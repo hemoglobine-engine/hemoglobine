@@ -40,7 +40,7 @@ samples/room/run.sh
 
 ## Models and rigs
 
-- `tools/models.sh FROM TO` makes `.body` files from Forma texts. Each file holds all levels of detail.
+- `tools/models.sh FROM TO` makes `.body` files from Forma texts. Each file holds all levels of detail. Two colours in one plane would flicker, so the tool refuses such a model.
 - `tools/rigs.sh FROM TO` makes `.bdc` files from BoneDry texts.
 
 ## Rules

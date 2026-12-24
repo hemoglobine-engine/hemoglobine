@@ -1,11 +1,11 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["numpy", "meshoptimizer"]
+# dependencies = ["numpy", "meshoptimizer", "shapely"]
 # ///
 """Makes one model, NAME.body, from the GLB that Forma wrote. tools/models.sh runs it.
 
 A model has levels of detail. A level misses at most half a pixel at the distance where the engine begins to draw it, so no
-change of level shows. Each point has a colour, and either a shine or a glow. The points of each named part of the scene have
+change of level shows. Two colours in one plane would flicker, so such a model is an error. Each point has a colour, and either a shine or a glow. The points of each named part of the scene have
 its number, so that a rig can move the parts apart. body/solid.blood reads the file.
 """
 import json
@@ -16,12 +16,15 @@ from pathlib import Path
 
 import meshoptimizer as mo
 import numpy as np
+from shapely import STRtree
+from shapely.geometry import Polygon
 
 # Must match DETAIL_PX in draw/view.blood.
 DETAIL_PX = 12
 MISS_PX = 0.5
 SHARP = np.cos(np.radians(35))
 FIRST, MOST_LEVELS, SAVES = 0.02, 12, 0.12
+SAME_PLANE, SAME_AREA = 0.0003, 1e-5
 FLOATS = {5121: "u1", 5123: "<u2", 5125: "<u4", 5126: "<f4"}
 
 
@@ -100,6 +103,31 @@ def normals(p):
     return out / np.maximum(np.linalg.norm(out, axis=1), 1e-20)[:, None]
 
 
+def shared(p, c, g, names):
+    """The pairs of parts with two colours in one plane. The lowest plane, on the ground, does not count."""
+    t, f = p.reshape(-1, 3, 3), faces(p)
+    size = np.linalg.norm(f, axis=1)
+    f = f / np.maximum(size, 1e-20)[:, None]
+    off = (f * t[:, 0]).sum(1)
+    use = (size > 1e-8) & ~((f[:, 1] < -0.999) & (t[:, :, 1].max(1) < p[:, 1].min() + 0.001))
+    ways, at = np.unique(f.round(2) + 0.0, axis=0, return_inverse=True)
+    found = {}
+    for k in range(len(ways)):
+        ids = np.flatnonzero((at.reshape(-1) == k) & use)
+        if len(np.unique(c[ids * 3])) < 2:
+            continue
+        n = f[ids[0]]
+        u = np.cross(n, [0, 1, 0] if abs(n[1]) < 0.9 else [1, 0, 0])
+        u /= np.linalg.norm(u)
+        flat = [Polygon(np.c_[t[i] @ u, t[i] @ np.cross(n, u)]) for i in ids]
+        for x, y in STRtree(flat).query(flat).T:
+            i, j = ids[x], ids[y]
+            if x < y and c[i * 3] != c[j * 3] and abs(off[i] - off[j]) < SAME_PLANE and (area := flat[x].intersection(flat[y]).area) > 0:
+                pair = tuple(sorted((names[g[i * 3]], names[g[j * 3]])))
+                found[pair] = found.get(pair, 0) + area
+    return [(a, b, area) for (a, b), area in found.items() if area > SAME_AREA]
+
+
 def coarser(p, c, g, miss):
     """The same surface with fewer triangles, at most `miss` metres off."""
     ps, ns, cs, gs = [], [], [], []
@@ -120,6 +148,8 @@ def coarser(p, c, g, miss):
 
 def main(glb, out, made_of):
     p, n, c, g, names = read(glb)
+    if flat := shared(p, c, g, names):
+        sys.exit("\n".join(f"levels.py: error: {Path(out).stem}: {a} and {b} share {area * 1e4:.1f} cm2 of one plane and would flicker" for a, b, area in flat))
     lo, hi = p.min(0), p.max(0)
     levels = [(0.0, (p, n, c, g))]
     f, longest = FIRST, (hi - lo).max()

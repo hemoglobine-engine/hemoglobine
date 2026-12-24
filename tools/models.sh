@@ -19,5 +19,6 @@ for n in "${names[@]}"; do
 	hash=$( (echo "$tool"; cat "$from/$n.forma") | shasum -a 256 | cut -c1-64)
 	[ -f "$to/$n.body" ] && [ "$(head -c 68 "$to/$n.body" | tail -c 64)" = "$hash" ] && continue
 	"$forma" eval --no-strict --scene --out "$work/$n.glb" "$from/$n.forma" > "$work/$n.said" 2>&1 || { grep '^ERR' "$work/$n.said" >&2; echo "models.sh: error: could not make $n" >&2; exit 1; }
+	! grep "self-intersecting" "$work/$n.said" >&2 || { echo "models.sh: error: the surface of $n passes through itself" >&2; exit 1; }
 	uv run -q --script "$here/levels.py" "$work/$n.glb" "$to/$n.body" "$hash"
 done
