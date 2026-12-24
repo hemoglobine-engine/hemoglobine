@@ -39,6 +39,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `man` | `.bdc` rigs, clips, and poses for models with joints | |
 | `inventory` | Things in cells, in slots or in a heap: room, piles, moves, weight | |
 | `stats` | Ranks, points, prices, levels, experience, perks, bonuses with their source and end | `roles` |
+| `needs` | Meters that drain and fill, with stages: hunger, breath, warmth, oxygen | `roles` |
 | `dialogue` | Talks as graphs: lines, choices, conditions, deeds, checks, memory | `rand`, `records`, `save` |
 | `notices` | Lines that come by place, ground, hour or event, once or again, and wait for a quiet moment | |
 | `fps` | Frame counter: pictures per second and the longest gap | |
