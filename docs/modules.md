@@ -38,6 +38,8 @@ A module is one folder with one concern. The folder name is its namespace.
 | `health` | Layers that stop a hit one after another, parts of a body, wounds and their care, bleeding, going down, morale as a bar with stages | `roles` |
 | `combat` | Sums of reasons with odds and grades, parts picked by weight, deeds that wait, leave and land, throws in an arc, shots, near misses, blasts and cover | `rand`, `roles` |
 | `traps` | Things that wait: what sets one off, whom it hurts not, a fuse, chains, who looks for them and finds them | |
+| `senses` | What a watcher knows of another one, from unclear to sure to lost: sight, movement at the edge of the eye, sound, smell, the direction of a sound | `rand`, `roles` |
+| `groups` | People who guard and act together: alert levels, shouts, bands, calls for help by radio, errands in bounds, routes, places to search, a hunt, prisoners | |
 | `scene` | Readers for scene files and settings | |
 | `sound` | Loads and makes sounds, plays them by group and in space, loops, motors, music with fades, files as streams, loudness | `plat`, `rand` |
 | `depot` | Mapped file for a made world | |
