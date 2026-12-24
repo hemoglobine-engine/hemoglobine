@@ -45,6 +45,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `optics` | Camera, frame constants, what the camera sees | |
 | `shading` | Loads shader texts, draws passes over the full picture | `plat` |
 | `ui` | Canvas, shapes, letters, cards that pop up, text writing, scrolling, hover states, key signs, motion | `plat`, `shading`, `text` |
+| `dialogue_screen` | A column for talks: rows that stay, offers, scrolling, keys and pointer, the place of each row for a painter. `Plain` is a ready painter | `dialogue`, `plat`, `ui` |
 | `tiling` | Sparse textures, masks and buffers that follow the eye | `plat` |
 | `shadows` | Shadow maps of the sun, for still and for moving things | `optics`, `plat` |
 | `lighting` | Lamps and their shadow maps | `optics`, `plat` |
