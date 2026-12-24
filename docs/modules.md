@@ -56,6 +56,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `rest` | Hours that pass fast, for sleep, for waiting and for long work, and what ends them | |
 | `dialogue` | Talks as graphs: lines, choices, conditions, deeds, checks, memory | `rand`, `records`, `save` |
 | `notices` | Lines that come by place, ground, hour or event, once or again, and wait for a quiet moment | |
+| `music` | Playlists from folders and from the game, a library that reads them a little in each step, and a player: order, time to find a song, seek, songs that break | `rand` |
 | `fps` | Frame counter: pictures per second and the longest gap | |
 | `resolution` | Share of the full resolution, fixed or by a time goal | `plat` |
 | `daylight` | Date, hour and place of the sun | |
