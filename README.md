@@ -69,8 +69,10 @@ tools/modules.py
 3. Add the engine to `deps` in the `package.blood` of the game:
 
    ```blood
-   Dep { name: "hemoglobine", source: .Path { path: "engine" } }
+   Dep { name: "hemoglobine", source: .Path { path: "engine" }, allow_ffi: true }
    ```
+
+   Without `allow_ffi` the check says `ok`, but the build does not link.
 
 Do not use a `.Git` source. Blood then allows only names that start with `hemoglobine.`, and the names here do not.
 
