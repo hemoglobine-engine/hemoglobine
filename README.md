@@ -91,6 +91,10 @@ mkdir -p samples/pasture/out && blood build pasture.main -o samples/pasture/out/
 
 ```zsh
 mkdir -p samples/papers/out && blood build papers.main -o samples/papers/out/papers && samples/papers/out/papers
+`samples/harbour` is a harbour in the terminal. A crane moves a box, a boat lays its three buoys, and the game hears what changed. Then it keeps the state and brings it back.
+
+```zsh
+mkdir -p samples/harbour/out && blood build harbour.main -o samples/harbour/out/harbour && samples/harbour/out/harbour
 ```
 
 ## Models and rigs
