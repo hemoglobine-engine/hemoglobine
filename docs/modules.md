@@ -45,7 +45,9 @@ A module is one folder with one concern. The folder name is its namespace.
 | `daylight` | Date, hour and place of the sun | |
 | `optics` | Camera, frame constants, what the camera sees | |
 | `shading` | Loads shader texts, draws passes over the full picture | `plat` |
+| `strokes` | Lines and dashes in the scene with a width in pixels: before things, faint behind them, or over all | `optics`, `plat`, `shading` |
 | `ui` | Canvas, shapes, letters, cards that pop up, text writing, scrolling, hover states, key signs, motion | `plat`, `shading`, `text` |
+| `guides` | Marks that show what a click does: ways, rings, flights, corners, sights, places for labels, a pointer that says why not | `optics`, `strokes`, `ui` |
 | `dialogue_screen` | A column for talks: rows that stay, offers, scrolling, keys and pointer, the place of each row for a painter. `Plain` is a ready painter | `dialogue`, `plat`, `ui` |
 | `rest_screen` | A picker of hours with the light of each hour, and a strip of the hours that pass | `plat`, `ui` |
 | `tiling` | Sparse textures, masks and buffers that follow the eye | `plat` |
@@ -61,4 +63,4 @@ A module is one folder with one concern. The folder name is its namespace.
 
 A shader text belongs to the module of the same name. `body.metal` and `sky.metal` hold what other shaders share about models and the sky. A game names the texts that it shares in `shading.Shaders.open`.
 
-A text can hold `#include "name.metal"`. A file of the game wins over a file of the engine. So a game adds its own marks to `ui` with its own `ui_marks.metal`.
+A text can hold `#include "name.metal"`. A file of the game wins over a file of the engine. So a game adds its own marks to `ui` with its own `ui_marks.metal`, and sets the depth of `strokes` with its own `strokes_look.metal`.

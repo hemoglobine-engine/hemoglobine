@@ -1,0 +1,144 @@
+namespace strokes
+
+/// Must match `Stroke` in `shaders/strokes.metal`.
+priv const STROKE: u64 = 12
+priv const DASHED: u32 = 7
+priv const GHOST: u32 = 8
+priv const LEAST_NEAR: f32 = 2.0
+
+pub trait Tone { fn n(tone: Self) -> u64 }
+
+@derive(Copy) pub struct Dash { pub on: f32, pub every: f32 }
+pub struct Style { pub colors: Vec<math.Vec3>, pub dash: Dash = Dash { on: 5.0, every: 9.0 }, pub hatch: f32 = 4.0, pub hidden: f32 = 1.0 }
+
+pub struct Strokes<T: Tone> {
+    pub style: Style
+    priv plain: plat.Pipe
+    priv ghost: plat.Pipe
+    priv front: plat.Depth
+    priv behind: plat.Depth
+    priv over: plat.Depth
+    priv buf: plat.Ring
+    priv most: u64
+    priv ghosts: bool = false
+    priv list: Vec<f32>
+    priv top: Vec<f32>
+    priv inks: Vec<f32> = []
+}
+
+pub fn Strokes.new<T: Tone>(gpu: plat.Gpu, shaders: shading.Shaders, to: plat.Fmt, most: u64, move style: Style) -> Strokes<T>
+        needs { plat.Rt, std.sys.Fs } fails { std.sys.IoError, plat.GpuError } {
+    let lib = shaders.lib(gpu, "strokes")?
+    Strokes {
+        style: move style
+        plain: gpu.pipe(lib, plat.PipeDesc { vs: "stroke_vs", fs: "stroke_fs", colors: [to], depth: .Some(.Depth32F), blend: .Mix })?
+        ghost: gpu.pipe(lib, plat.PipeDesc { vs: "stroke_vs", fs: "stroke_ghost_fs", colors: [to], depth: .Some(.Depth32F), blend: .Mix })?
+        front: gpu.depth(.GreaterEqual, false), behind: gpu.depth(.Less, false), over: gpu.depth(.Always, false)
+        buf: gpu.ring(most * STROKE * 4), most, list: Vec.with_capacity(most * STROKE), top: Vec.with_capacity(1024 * STROKE)
+    }
+}
+
+pub fn Strokes.clear<T: Tone>(mut strokes: Strokes<T>) {
+    strokes.list.clear()
+    strokes.top.clear()
+    strokes.ghosts = false
+}
+
+pub fn Strokes.count<T: Tone>(strokes: Strokes<T>) -> u64 { (strokes.list.len() + strokes.top.len()) / STROKE }
+
+priv fn Strokes.put<T: Tone>(mut strokes: Strokes<T>, over: bool, a: math.Vec3, b: math.Vec3, along: (f32, f32), wide: f32, tone: T, code: u32, ink: f32) {
+    if strokes.list.len() + strokes.top.len() + STROKE > strokes.most * STROKE { return }
+    if code & GHOST != 0 { strokes.ghosts = true }
+    let half = std.f32.max(wide * 0.5, 0.5)
+    let strong = ink * std.f32.min(wide, 1.0)
+    for x in [a.x, a.y, a.z, along.0, b.x, b.y, b.z, along.1, half, tone.n().to_f32(), code.to_f32(), strong] {
+        if over { strokes.top.push(x) } else { strokes.list.push(x) }
+    }
+}
+
+priv fn seen(view: optics.View, p: math.Vec3, near: f32) -> Option<math.Vec3> {
+    let q = view.on_screen(p)
+    let least = view.cam.near * LEAST_NEAR
+    if q.z <= least { return .None }
+    .Some(math.Vec3.new(q.x, q.y, std.f32.max(q.z - near, least)))
+}
+priv fn out(view: optics.View, a: math.Vec3, b: math.Vec3) -> bool {
+    (a.x < 0.0 && b.x < 0.0) || (a.y < 0.0 && b.y < 0.0) || (a.x > view.w && b.x > view.w) || (a.y > view.h && b.y > view.h)
+}
+
+/// `flat` leaves out the round end: 1 at `a`, 2 at `b`, 3 at both.
+pub fn Strokes.line<T: Tone>(
+    mut strokes: Strokes<T>, view: optics.View, a: math.Vec3, b: math.Vec3, wide: f32, tone: T, ink: f32, near: f32 = 0.15, flat: u32 = 0
+) {
+    let .Some(q) = seen(view, a, near) else { return }
+    let .Some(r) = seen(view, b, near) else { return }
+    if !out(view, q, r) { strokes.put(false, q, r, (0.0, 0.0), wide, tone, flat, ink) }
+}
+
+pub fn Strokes.through<T: Tone>(mut strokes: Strokes<T>, view: optics.View, a: math.Vec3, b: math.Vec3, wide: f32, tone: T, ink: f32, near: f32 = 0.15) {
+    strokes.line(view, a, b, wide, tone, ink, near, GHOST)
+}
+
+pub fn Strokes.dashed<T: Tone>(
+    mut strokes: Strokes<T>, view: optics.View, a: math.Vec3, b: math.Vec3, from: f32, wide: f32, tone: T, ink: f32, near: f32 = 0.15, through: bool = false
+) -> f32 {
+    let .Some(q) = seen(view, a, near) else { return from }
+    let .Some(r) = seen(view, b, near) else { return from }
+    let to = from + math.Vec2.new(r.x - q.x, r.y - q.y).length() / view.scale
+    if !out(view, q, r) { strokes.put(false, q, r, (from, to), wide, tone, DASHED | (if through { GHOST } else { 0 }), ink) }
+    let every = strokes.style.dash.every
+    to - every * std.f32.floor(to / every)
+}
+
+pub fn Strokes.bill<T: Tone>(
+    mut strokes: Strokes<T>, view: optics.View, at: math.Vec3, x0: f32, y0: f32, x1: f32, y1: f32, wide: f32, tone: T, ink: f32, near: f32 = 0.15,
+    over: bool = false, through: bool = false
+) {
+    let .Some(q) = seen(view, at, near) else { return }
+    strokes.put(
+        over, math.Vec3.new(q.x + x0, q.y + y0, q.z), math.Vec3.new(q.x + x1, q.y + y1, q.z), (0.0, 0.0), wide, tone, if through { GHOST } else { 0 }, ink
+    )
+}
+
+pub fn Strokes.flat<T: Tone>(mut strokes: Strokes<T>, a: math.Vec2, b: math.Vec2, wide: f32, tone: T, ink: f32) {
+    strokes.put(true, math.Vec3.new(a.x, a.y, 1.0), math.Vec3.new(b.x, b.y, 1.0), (0.0, 0.0), wide, tone, 0, ink)
+}
+
+pub fn Strokes.update<T: Tone>(mut strokes: Strokes<T>) needs { plat.Rt } {
+    if strokes.count() == 0 { return }
+    let buf = strokes.buf.next()
+    buf.put_f32(0, strokes.list)
+    buf.put_f32(strokes.list.len() * 4, strokes.top)
+    strokes.inks.clear()
+    for x in [strokes.style.dash.on, strokes.style.dash.every, strokes.style.hatch, strokes.style.hidden] { strokes.inks.push(x) }
+    for c in strokes.style.colors { for x in [c.x, c.y, c.z, 1.0] { strokes.inks.push(x) } }
+}
+
+pub fn Strokes.draw<T: Tone>(strokes: Strokes<T>, pass: plat.Pass, view: optics.View) needs { plat.Rt } {
+    if strokes.count() == 0 { return }
+    pass.cull(.None)
+    pass.vdata(0, view.data)
+    pass.fdata(0, view.data)
+    pass.fdata(2, strokes.inks)
+    let under = strokes.list.len() / STROKE
+    let over = strokes.top.len() / STROKE
+    if under > 0 {
+        pass.vbuf(1, strokes.buf.now(), 0)
+        pass.fbuf(1, strokes.buf.now(), 0)
+        pass.pipe(strokes.plain)
+        pass.depth(strokes.front)
+        pass.draw(.TriStrip, 0, 4, under, 0)
+        if strokes.ghosts {
+            pass.pipe(strokes.ghost)
+            pass.depth(strokes.behind)
+            pass.draw(.TriStrip, 0, 4, under, 0)
+        }
+    }
+    if over > 0 {
+        pass.vbuf(1, strokes.buf.now(), under * STROKE * 4)
+        pass.fbuf(1, strokes.buf.now(), under * STROKE * 4)
+        pass.pipe(strokes.plain)
+        pass.depth(strokes.over)
+        pass.draw(.TriStrip, 0, 4, over, 0)
+    }
+}
