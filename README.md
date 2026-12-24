@@ -51,6 +51,10 @@ mkdir -p samples/strider/out && blood build strider.main -o samples/strider/out/
 
 ```zsh
 mkdir -p samples/station/out && blood build station.main -o samples/station/out/station && samples/station/out/station
+`samples/town` is a small town in the terminal. People walk to work and home, lamps hang on a generator, and a grass fire spreads with the wind.
+
+```zsh
+mkdir -p samples/town/out && blood build town.main -o samples/town/out/town && samples/town/out/town
 ```
 
 ## Models and rigs

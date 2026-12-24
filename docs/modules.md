@@ -53,6 +53,11 @@ A module is one folder with one concern. The folder name is its namespace.
 | `space` | Solids, rooms, towers and tunnels with floors, doors, lines past them, a place out of a solid | `depot`, `overlay`, `roles` |
 | `walker` | One body that walks, runs, follows a way, slides, falls, leaps, vaults and climbs over any ground that the game describes | |
 | `inventory` | Things in cells, in slots or in a heap: room, piles, moves, weight | |
+| `rooms` | A house from its kind and a seed: rooms, inner walls, doorways and furniture, with a free way to each of them | `rand` |
+| `power` | Sources, users and their switches: who feeds whom, breaks, and repairs that take time | |
+| `breaks` | Wear of things by number, their broken forms, the fall of a tree or a bridge, a ready stock that takes hits | `overlay`, `roles` |
+| `fire` | Burning patches and things: spread by wind and wet, char, heat at a point | `roles` |
+| `lying` | Things that lie around: a bounded list, a free spot, a throw that lands and rolls out, a load that somebody drags | `roles` |
 | `stats` | Ranks, points, prices, levels, experience, perks, bonuses with their source and end | `roles` |
 | `needs` | Meters that drain and fill, with stages: hunger, breath, warmth, oxygen | `roles` |
 | `condition` | Change of a thing by use and by time: wear, faults, repair, spoiling, cooking | |
