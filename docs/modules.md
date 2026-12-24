@@ -42,7 +42,6 @@ A module is one folder with one concern. The folder name is its namespace.
 | `senses` | What a watcher knows of another one, from unclear to sure to lost: sight, movement at the edge of the eye, sound, smell, the direction of a sound | `rand`, `roles` |
 | `groups` | People who guard and act together: alert levels, shouts, bands, calls for help by radio, errands in bounds, routes, places to search, a hunt, prisoners | |
 | `mind` | Choice of acts and places by a worth of the game, a few in each step, plans of several acts, the time to think, places behind a thing | `roles` |
-| `scene` | Readers for scene files and settings | |
 | `scene` | Readers for scene files and settings, the place and turn of each node, a library that reads each file once | |
 | `sound` | Loads and makes sounds, plays them by group and in space, loops, motors, music with fades, files as streams, loudness | `plat`, `rand` |
 | `depot` | Mapped file for a made world: the key of its sources, groups that are made once, sheets, rows of the game, words in order | |
