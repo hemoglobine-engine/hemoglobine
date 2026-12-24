@@ -1,0 +1,181 @@
+namespace room
+
+priv const HELP: str = """
+room                    a room and its yard, in a window
+  W A S D, mouse        walk and look. Shift runs
+  E, F, V               the door, the lamp, first or third person
+  1 to 4                morning, noon, evening, night
+  Escape                lets the mouse go. Command Q ends
+  --hour H              the time of the day, 0 to 24
+  --behind              the window stays behind the others
+  --seconds N           ends after N seconds
+  --shot FILE           writes one picture as PNG and opens no window
+    --at X,Z --yaw D --pitch D --third --open --dark --w W --h H
+    --frames N          draws N frames first and prints their time on the graphics card
+"""
+
+priv const HOURS: [f64; 4] = [8.5, 12.5, 17.6, 22.5]
+priv const KEYS: [u64; 4] = [18, 19, 20, 21]
+
+fn option(name: str) -> Option<str> needs { std.sys.Env } {
+    let a = std.os.args()
+    for i in 0..a.len() { if a[i] == name && i + 1 < a.len() { return .Some(a[i + 1].clone()) } }
+    .None
+}
+fn flag(name: str) -> bool needs { std.sys.Env } { std.os.args().contains(name) }
+fn number(name: str, other: f64) -> f64 needs { std.sys.Env } {
+    let .Some(s) = option(name) else { return other }
+    std.num.parse_f64(s) ?? other
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if flag("--help") {
+        std.sys.Stdio.eprintln(HELP)
+        return 0
+    }
+    provide { plat.Rt, std.tasks.PoolTasks } {
+        try { run()? } catch {
+            plat.GpuError { what } | man.BadRig { what } | BadStage { what } => {
+                std.sys.Stdio.eprintln("room: $what")
+                return 1
+            }
+            scene.BadScene { what, line } => {
+                std.sys.Stdio.eprintln("room: room.tscn:$line: $what")
+                return 1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("room: $path does not read. Start the room in samples/room, or give that folder in ROOM")
+                return 1
+            }
+            _ => {
+                std.sys.Stdio.eprintln("room: the picture could not be made")
+                return 1
+            }
+        }
+    }
+    0
+}
+
+fn run() needs { plat.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks }
+        fails { plat.GpuError, std.sys.IoError, scene.BadScene, man.BadRig, BadStage, image.Error } {
+    let home = std.sys.Env.var("ROOM") ?? "."
+    let assets = "$home/assets"
+    let gpu = plat.Gpu.open()
+    let page = scene.parse(std.sys.Fs.read("$assets/room.tscn")?)?
+    let names = models_of(page)
+    names.push("figure")
+    let models: Vec<body.Solid> = []
+    for name in names {
+        let file = std.sys.Fs.read("$assets/models/$name.body")?
+        models.push(color.model(name, file) ?? fail BadStage { what: "$name.body is not a model" })
+    }
+    let renderer = color.Renderer.new(move gpu, ["$home/../../shaders"], move models)?
+    let stage = Stage.put(page, mut renderer)?
+    let game = Game.new(stage, mut renderer, assets)?
+    let day = draw.Day { month: 6, date: 12, hour: number("--hour", HOURS[0]), latitude: 47.0 }
+    if option("--shot") is .Some(path) { shot(mut renderer, mut game, stage, day, path)? } else { window(mut renderer, mut game, stage, mut day) }
+}
+
+fn picture(
+    mut renderer: color.Renderer, mut game: Game, day: draw.Day, frame: plat.Frame, to: plat.Tex, scale: f32, t: f32
+) needs { plat.Rt } {
+    let (camera, focus, dim) = game.show(mut renderer, t)
+    let look = color.Look.of(day)
+    look.exposure = std.f32.lerp(0.80, 2.3, dim)
+    if !day_out(day) { look.exposure = 2.4 }
+    renderer.draw(frame, camera, look, focus, scale, game.now.seconds, to)
+}
+
+fn day_out(day: draw.Day) -> bool {
+    let (el, _) = day.sun()
+    el > -3.0
+}
+
+fn shot(mut renderer: color.Renderer, mut game: Game, stage: Stage, day: draw.Day, path: str)
+        needs { plat.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, image.Error } {
+    let w = number("--w", 1600.0).to_u64()
+    let h = number("--h", 1000.0).to_u64()
+    if option("--at") is .Some(at) {
+        let parts = at.split(",")
+        if parts.len() == 2 {
+            game.now.at.x = (std.num.parse_f64(parts[0]) ?? 0.0).to_f32()
+            game.now.at.z = (std.num.parse_f64(parts[1]) ?? 0.0).to_f32()
+        }
+    }
+    game.yaw = (number("--yaw", (game.yaw * 57.29578).to_f64()) / 57.29578).to_f32()
+    game.pitch = (number("--pitch", -4.0) / 57.29578).to_f32()
+    game.third = flag("--third")
+    game.now.facing = game.yaw
+    game.door_open = flag("--open")
+    if flag("--dark") { game.use_lamp(mut renderer) }
+    game.settle(stage, 240)
+    let to = renderer.gpu.tex(.Bgra8, w, h, true, false)
+    let times: Vec<f64> = []
+    for _ in 0..number("--frames", 1.0).to_u64() {
+        let frame = renderer.gpu.begin()
+        picture(mut renderer, mut game, day, frame, to, 2.0, 1.0)
+        times.push(frame.commit_timed())
+    }
+    if times.len() > 4 {
+        times.sort()
+        std.sys.Stdio.eprintln("${times.len()} frames, median ${times[times.len() / 2] * 1000.0} ms on the graphics card")
+    }
+    std.sys.Fs.write(path, image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: to.read_rgba() })?)?
+}
+
+fn window(mut renderer: color.Renderer, mut game: Game, stage: Stage, mut day: draw.Day) needs { plat.Rt, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let win = plat.Window.open(renderer.gpu, "Hemoglobine: a room", 1280.0, 800.0, !flag("--behind"))
+    let seconds = number("--seconds", 0.0)
+    let input = plat.Input.new()
+    let under_way: [Option<plat.Pending>; 2] = [.None, .None]
+    let begun = std.sys.Clock.now()
+    let clock = plat.FixedClock.new(begun)
+    let pace = plat.Pace.new(begun, win.rate())
+    let held = false
+    let n: u64 = 0
+    while !input.quit {
+        if under_way[n % 2] is .Some(pending) { let _ = pending.wait() }
+        under_way[n % 2] = .None
+        let frame = renderer.gpu.begin()
+        let .Some(to) = win.drawable() else {
+            frame.commit(false)
+            win.poll(mut input)
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        }
+        let now = pace.frame(std.sys.Clock.now())
+        win.poll(mut input)
+        let hold = held
+        if input.lost { hold = false } else if input.left_down { hold = true }
+        for key in input.pressed {
+            match key {
+                53 => { hold = false }
+                14 => { game.use_door(renderer) }
+                3 => { game.use_lamp(mut renderer) }
+                9 => { game.third = !game.third }
+                _ => { for k in 0..KEYS.len() { if KEYS[k] == key { day.hour = HOURS[k] } } }
+            }
+        }
+        if hold != held {
+            held = hold
+            plat.Window.hold(held)
+        }
+        if held { game.look(input.drag_x.to_f32() * 0.0011, input.drag_y.to_f32() * 0.0011) }
+        let orders = Orders {
+            ahead: axis(input, 13, 1), aside: axis(input, 2, 0), fast: input.shift
+        }
+        for _ in 0..clock.tick(now) { game.step(orders, stage) }
+        picture(mut renderer, mut game, day, frame, to.tex, win.scale.to_f32(), clock.between())
+        frame.present(to)
+        under_way[n % 2] = .Some(frame.commit_later())
+        n += 1
+        if seconds > 0.0 && (now - begun).to_f64() * 1.0e-9 > seconds {
+            std.sys.Stdio.eprintln("$n frames in $seconds s")
+            break
+        }
+    }
+    if held { plat.Window.hold(false) }
+    for p in under_way { if p is .Some(pending) { let _ = pending.wait() } }
+}
+
+fn axis(input: plat.Input, more: u64, less: u64) -> f32 { (if input.down(more) { 1.0f32 } else { 0.0 }) - (if input.down(less) { 1.0f32 } else { 0.0 }) }

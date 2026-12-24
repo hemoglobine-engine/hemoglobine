@@ -1,0 +1,141 @@
+namespace color
+
+priv const SHARED: [str; 3] = ["view", "light", "solid"]
+priv const CLOSE: f32 = 30.0
+
+pub struct Renderer {
+    pub gpu: plat.Gpu
+    pub things: Vec<Thing>
+    pub lights: draw.Lights
+    pub view: draw.View
+    priv solids: Solids
+    priv skies: Skies
+    priv shades: draw.Shades
+    priv movers: draw.Movers
+    priv light: draw.View
+    priv look: Vec<f32>
+    priv lit: plat.Pipe
+    priv open: plat.Pipe
+    priv spread: plat.Pipe
+    priv shown: plat.Pipe
+    priv sheets: Option<Sheets>
+}
+
+@derive(Copy) priv struct Sheets { depth: plat.Tex, normal: plat.Tex, tint: plat.Tex, light: plat.Tex, sky: plat.Tex, halo: plat.Tex }
+
+pub fn Renderer.new(move gpu: plat.Gpu, dirs: [str], move models: Vec<body.Solid>) -> Renderer needs { plat.Rt, std.sys.Fs }
+        fails { plat.GpuError, std.sys.IoError } {
+    let shaders = draw.Shaders.open(dirs, SHARED)?
+    let lib = shaders.lib(gpu, "color")?
+    let solids = Solids.new(gpu, lib, move models)?
+    let lit = gpu.pipe(lib, plat.PipeDesc { vs: "full_vs", fs: "light_fs", colors: [.Rgba16F] })?
+    let open = gpu.pipe(lib, plat.PipeDesc { vs: "full_vs", fs: "sky_fs", colors: [.Rgba16F] })?
+    let spread = gpu.pipe(lib, plat.PipeDesc { vs: "full_vs", fs: "halo_fs", colors: [.Rgba16F] })?
+    let shown = gpu.pipe(lib, plat.PipeDesc { vs: "full_vs", fs: "show_fs", colors: [.Bgra8] })?
+    let skies = Skies.new(gpu)
+    let shades = draw.Shades.new(gpu)
+    Renderer {
+        gpu, things: [], lights: draw.Lights.new(), view: draw.View.new(), solids, skies, shades, movers: draw.Movers.new(), light: draw.View.new(),
+        look: [], lit, open, spread, shown, sheets: .None
+    }
+}
+
+pub fn model(name: str, file: [u8]) -> Option<body.Solid> { body.Solid.decode(name, file, LEAST) }
+
+pub fn Renderer.model(renderer: Renderer, name: str) -> Option<u64> {
+    for k in 0..renderer.solids.shapes.len() { if renderer.solids.shapes[k].solid.name == name { return .Some(k) } }
+    .None
+}
+
+pub fn Renderer.parts(renderer: Renderer, model: u64) -> Vec<str> { renderer.solids.shapes[model].solid.parts.clone() }
+
+priv fn Renderer.fit(mut renderer: Renderer, w: u64, h: u64) -> Sheets needs { plat.Rt } {
+    if renderer.sheets is .Some(sheets) {
+        if sheets.depth.w == w && sheets.depth.h == h { return sheets }
+        for tex in [sheets.depth, sheets.normal, sheets.tint, sheets.light, sheets.sky, sheets.halo] { tex.free() }
+    }
+    let sheets = Sheets {
+        depth: renderer.gpu.tex(.Depth32F, w, h, true, false), normal: renderer.gpu.tex(.Rgba16F, w, h, true, false),
+        tint: renderer.gpu.tex(.Rgba8, w, h, true, false), light: renderer.gpu.tex(.Rgba16F, w, h, true, true),
+        sky: renderer.gpu.tex(.Rgba16F, (w + 1) / 2, (h + 1) / 2, true, false), halo: renderer.gpu.tex(.Rgba16F, (w + 3) / 4, (h + 3) / 4, true, false)
+    }
+    renderer.sheets = .Some(sheets)
+    sheets
+}
+
+pub fn Renderer.draw(mut renderer: Renderer, frame: plat.Frame, camera: draw.Camera, look: Look, focus: math.Vec3, scale: f32, seconds: f32, to: plat.Tex)
+        needs { plat.Rt } {
+    renderer.view.set(camera, look.way, 1.0, to.w, to.h, scale, seconds)
+    let sheets = renderer.fit(to.w, to.h)
+    look.put(mut renderer.look)
+    renderer.shades.light(mut renderer.light, renderer.view, look.way, focus, CLOSE)
+    renderer.solids.start(renderer.things, renderer.view, mut renderer.movers)
+    renderer.movers.place(mut renderer.shades, renderer.view, renderer.light, look.way)
+    renderer.lights.place(mut renderer.shades, renderer.view, focus, 1.0)
+    renderer.skies.place(renderer.view, focus)
+    let within = renderer.movers.within
+    renderer.solids.gather(renderer.view.sight(), .Eye, within, 0.0)
+    renderer.solids.gather(renderer.light.sight(), .Still, within, LEAST_TEXELS * renderer.shades.sun[16])
+    let moving = within > 0.0
+    if moving { renderer.solids.gather(renderer.movers.view.sight(), .Mover, within, 0.0) }
+    let sky = renderer.solids.ends.len()
+    for i in 0..SKIES { renderer.solids.gather(renderer.skies.views[i].sight(), .Sky, within, LEAST_TEXELS * renderer.skies.data[0]) }
+    let lamp = renderer.solids.ends.len()
+    for i in 0..renderer.lights.used {
+        let cell = renderer.lights.cells[i]
+        renderer.solids.gather(cell.view.sight(), .Lamp(cell.at, cell.reach, cell.holder), within, 0.0)
+    }
+    renderer.solids.send(renderer.gpu)
+
+    let pass = frame.pass([], .Some(renderer.shades.common), .Some(0.0))
+    renderer.solids.draw(pass, renderer.light, 1, true)
+    pass.end()
+    frame.pass([], .Some(renderer.shades.trees), .Some(0.0)).end()
+    let pass = frame.pass([], .Some(renderer.shades.movers), .Some(0.0))
+    if moving { renderer.solids.draw(pass, renderer.movers.view, 2, true) }
+    pass.end()
+    let pass = frame.pass([], .Some(renderer.skies.map), .Some(0.0))
+    for i in 0..SKIES {
+        let (x, y) = Skies.corner(i)
+        pass.viewport(x, y, SKY_PX, SKY_PX)
+        renderer.solids.draw(pass, renderer.skies.views[i], sky + i, true)
+    }
+    pass.end()
+    if renderer.lights.used > 0 {
+        let pass = frame.pass([], .Some(renderer.shades.lamp_map), .Some(0.0))
+        for i in 0..renderer.lights.used {
+            pass.viewport(renderer.lights.cells[i].x, renderer.lights.cells[i].y, draw.LAMP_PX, draw.LAMP_PX)
+            renderer.solids.draw(pass, renderer.lights.cells[i].view, lamp + i, true)
+        }
+        pass.end()
+    }
+
+    let none = plat.Clear { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    let pass = frame.pass([plat.Target { tex: sheets.normal, clear: .Some(none) }, plat.Target { tex: sheets.tint, clear: .Some(none) }], .Some(sheets.depth), .Some(0.0))
+    renderer.solids.draw(pass, renderer.view, 0, false)
+    pass.end()
+
+    let pass = renderer.sheet(frame, renderer.open, sheets.sky, [sheets.depth, sheets.normal, sheets.tint, renderer.skies.map])
+    pass.fdata(2, renderer.skies.data)
+    fill(pass)
+    let pass = renderer.sheet(frame, renderer.lit, sheets.light, [sheets.depth, sheets.normal, sheets.tint, sheets.sky])
+    renderer.shades.bind(pass)
+    fill(pass)
+    frame.mips(sheets.light)
+    fill(renderer.sheet(frame, renderer.spread, sheets.halo, [sheets.light]))
+    fill(renderer.sheet(frame, renderer.shown, to, [sheets.light, sheets.halo]))
+}
+
+priv fn Renderer.sheet(renderer: Renderer, frame: plat.Frame, pipe: plat.Pipe, to: plat.Tex, from: [plat.Tex]) -> plat.Pass needs { plat.Rt } {
+    let pass = frame.pass([plat.Target { tex: to, clear: .Some(plat.Clear { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }], .None, .None)
+    pass.pipe(pipe)
+    pass.fdata(0, renderer.view.data)
+    pass.fdata(1, renderer.look)
+    for k in 0..from.len() { pass.ftex(k, from[k]) }
+    pass
+}
+
+priv fn fill(pass: plat.Pass) needs { plat.Rt } {
+    pass.draw(.Tris, 0, 3, 1, 0)
+    pass.end()
+}

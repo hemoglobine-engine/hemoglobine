@@ -4,16 +4,44 @@ Hemoglobine is a game engine in the Blood language. It runs on macOS on Apple si
 
 ## Modules
 
-Each folder is a namespace. None of them uses another one.
+Each folder is a namespace. The last column shows which other modules it uses.
 
-| Folder | What it does |
-|---|---|
-| `plat` | Objective-C bridge, Metal, sparse textures, window, pointer, audio, meters |
-| `depot` | Mapped file for a made world |
-| `text` | Font reader, rasteriser, glyph atlas |
-| `scene` | Readers for scene files and settings |
-| `rand` | Number streams |
-| `save` | Whole numbers of 64 bits in JSON |
+| Folder | What it does | Uses |
+|---|---|---|
+| `plat` | Objective-C bridge, Metal, sparse textures, window, pointer, audio, meters, fixed steps | nothing |
+| `depot` | Mapped file for a made world | nothing |
+| `text` | Font reader, rasteriser, glyph atlas | nothing |
+| `scene` | Readers for scene files and settings | nothing |
+| `rand` | Number streams | nothing |
+| `save` | Whole numbers of 64 bits in JSON | nothing |
+| `body` | `.body` models and their levels of detail | nothing |
+| `man` | `.bdc` rigs, clips, and poses for models with joints | nothing |
+| `draw` | Camera, frame constants, sun and lamp shadows, culling, tiles, shader loader. It holds no look | `plat` |
+| `color` | A ready renderer in flat colours: sun, sky light, lamps with shadows, halo, mist | `plat`, `draw`, `body` |
+
+`shaders/` holds `view.metal` (frame constants), `light.metal` (shadows), `solid.metal` (models) and `color.metal` (the colour look).
+
+## Look
+
+A game chooses one of two ways:
+
+- It uses `color.Renderer`. It gives models and a list of things, and gets a finished picture.
+- It writes its own passes on `draw`. It can add its own numbers to `View` in the macro `VIEW_OF_GAME`.
+
+## Sample
+
+`samples/room` is a small house with a garden. It uses `color`. Its models are placeholders.
+
+```zsh
+samples/room/run.sh
+```
+
+`run.sh --help` lists the options. `--shot FILE` writes a picture and opens no window.
+
+## Models and rigs
+
+- `tools/models.sh FROM TO` makes `.body` files from Forma texts. Each file holds all levels of detail.
+- `tools/rigs.sh FROM TO` makes `.bdc` files from BoneDry texts.
 
 ## Rules
 
