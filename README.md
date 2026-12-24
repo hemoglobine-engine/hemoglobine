@@ -77,6 +77,12 @@ mkdir -p samples/tunes/out && blood build tunes.main -o samples/tunes/out/tunes 
 mkdir -p samples/duel/out && blood build duel.main -o samples/duel/out/duel && samples/duel/out/duel
 ```
 
+`samples/rover` sends a rover over a crater in the terminal. It finds the places that its power can pay, weighs three sites, and plans what it does at the best one.
+
+```zsh
+mkdir -p samples/rover/out && blood build rover.main -o samples/rover/out/rover && samples/rover/out/rover
+```
+
 ## Models and rigs
 
 - `tools/models.sh FROM TO` makes `.body` files from Forma texts. Each file holds all levels of detail. Two colours in one plane would flicker, so the tool refuses such a model.
