@@ -45,6 +45,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `motion` | One moving body of any rig on legs, on wings or on wheels: gaits, planted feet, reach, limits, springs, layers of clips | `man`, `roles` |
 | `effects` | What comes and goes and changes no rule: flying bits and drops, marks on surfaces, prints that wear off, rings on water, tracers, throws, streams, cords | `rand` |
 | `space` | Solids, rooms, towers and tunnels with floors, doors, lines past them, a place out of a solid | `depot`, `overlay`, `roles` |
+| `walker` | One body that walks, runs, follows a way, slides, falls, leaps, vaults and climbs over any ground that the game describes | |
 | `inventory` | Things in cells, in slots or in a heap: room, piles, moves, weight | |
 | `stats` | Ranks, points, prices, levels, experience, perks, bonuses with their source and end | `roles` |
 | `needs` | Meters that drain and fill, with stages: hunger, breath, warmth, oxygen | `roles` |
