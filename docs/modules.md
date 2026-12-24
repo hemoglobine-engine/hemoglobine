@@ -75,6 +75,8 @@ A module is one folder with one concern. The folder name is its namespace.
 | `notices` | Lines that come by place, ground, hour or event, once or again, and wait for a quiet moment | |
 | `music` | Playlists from folders and from the game, a library that reads them a little in each step, and a player: order, time to find a song, seek, songs that break | `rand` |
 | `radio` | Channels with lines by chance and news by hour, a dial that tunes, scans and hears a channel more or less clearly, and a voice that lowers the music | `rand` |
+| `journal` | Entries that the game adds or the player writes, corrects and crosses out, what changed since a version, and offers that wait until the player takes or refuses them | |
+| `map` | Layers of markers, places with a name, routes, and which marker or place lies at a point | |
 | `fps` | Frame counter: pictures per second and the longest gap | |
 | `resolution` | Share of the full resolution, fixed or by a time goal | `plat` |
 | `daylight` | Date, hour and place of the sun | |
@@ -101,6 +103,8 @@ A module is one folder with one concern. The folder name is its namespace.
 | `inventory_screen` | Things on the screen: they fly, lift, shake and follow the pointer over cells and slots, and it answers what the player wants | `plat`, `ui` |
 | `stats_screen` | Values and perks on the screen: what the player looks at, the second press that buys, how a tree opens and fills. `Plain` is a ready painter | `plat`, `stats`, `ui` |
 | `turns_screen` | The screen of a fight in turns: the strip of the order, what is left in this turn, the button that ends it, the choice of a target. `Plain` is a ready screen | `hud`, `plat`, `turns`, `ui` |
+| `journal_screen` | Pages, leaves that turn, writing, crossing out and a pile of offers. It answers what the player did. `Plain` is a ready painter | `journal`, `plat`, `ui` |
+| `map_screen` | A view that pans and zooms, the thing under the pointer, names that do not overlap, a legend and a ruler. `Plain` is a ready painter | `map`, `plat`, `ui` |
 | `rest_screen` | A picker of hours with the light of each hour, and a strip of the hours that pass | `plat`, `ui` |
 | `music_screen` | A music player on the screen: songs and lists as rows, buttons, a volume wheel, a tray that takes and gives a disc, a note with the song that begins. `Plain` is a ready painter | `music`, `plat`, `ui` |
 | `radio_screen` | A radio on the screen: switch, knob, scale that the player drags, a needle that sweeps, and a strip of lines that come and go. `Plain` is a ready painter | `plat`, `radio`, `ui` |
