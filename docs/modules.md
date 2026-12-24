@@ -59,7 +59,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `vehicles` | Kinds of vehicles with numbers, driving over a road, springs, jumps, knocks, seats and doors, fuel, damage, keys, a driver that follows a way | `roles` |
 | `vehicles_view` | The rig of a vehicle in motion: wheels, doors, steering, lamps, and where the hands and feet of each rider rest | `man`, `motion`, `vehicles` |
 | `easing` | Values that follow others smoothly, and angles that wrap | |
-| `animals` | Herds that graze, rest, take fright and come back, beasts that guard a den, young that follow, and the steering round what is shut | `easing`, `rand`, `roles`, `save` |
+| `animals` | Herds that graze, rest, take fright and come back, beasts that guard a den, young that follow, the steering round what is shut, flocks that rise, circle and land, and yard birds with a leader | `easing`, `rand`, `roles`, `save` |
 | `inventory` | Things in cells, in slots or in a heap: room, piles, moves, weight | |
 | `rooms` | A house from its kind and a seed: rooms, inner walls, doorways and furniture, with a free way to each of them | `rand` |
 | `power` | Sources, users and their switches: who feeds whom, breaks, and repairs that take time | |
