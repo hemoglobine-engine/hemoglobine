@@ -46,6 +46,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `effects` | What comes and goes and changes no rule: flying bits and drops, marks on surfaces, prints that wear off, rings on water, tracers, throws, streams, cords | `rand` |
 | `vehicles` | Kinds of vehicles with numbers, driving over a road, springs, jumps, knocks, seats and doors, fuel, damage, keys, a driver that follows a way | `roles` |
 | `vehicles_view` | The rig of a vehicle in motion: wheels, doors, steering, lamps, and where the hands and feet of each rider rest | `man`, `motion`, `vehicles` |
+| `animals` | Herds that graze, rest, take fright and come back, beasts that guard a den, young that follow, and the steering round what is shut | `easing`, `rand`, `roles` |
 | `inventory` | Things in cells, in slots or in a heap: room, piles, moves, weight | |
 | `stats` | Ranks, points, prices, levels, experience, perks, bonuses with their source and end | `roles` |
 | `needs` | Meters that drain and fill, with stages: hunger, breath, warmth, oxygen | `roles` |
