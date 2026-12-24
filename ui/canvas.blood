@@ -1,0 +1,353 @@
+namespace ui
+
+@derive(Copy, Eq) pub enum Align { Left, Mid, Right }
+
+@derive(Copy) pub struct Print { buf: plat.Buf, pub count: u64, tex: Option<plat.Tex> }
+
+@derive(Copy) pub struct Clip { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+@derive(Copy) struct Step {
+    print: Option<Print>
+    first: u64
+    count: u64
+    clip: Option<Clip>
+    picture: Option<plat.Tex>
+    m: Frame
+    alpha: f32
+}
+
+priv const RING: u64 = 3
+
+pub struct Canvas {
+    pub s: Sheet
+    pub atlas: text.Atlas
+    pub field: Field
+    pub w: f32
+    pub h: f32
+    pub k: f32
+    pub gpu_ms: f32
+    priv steps: Vec<Step>
+    priv lower: u64 = 0
+    priv done: u64 = 0
+    priv from: u64
+    priv clip: Option<Clip>
+    priv picture: Option<plat.Tex>
+    priv glyphs: Vec<f32>
+    priv pipe: plat.Pipe
+    priv atlas_tex: plat.Tex
+    priv field_tex: plat.Tex
+    priv grain: plat.Tex
+    priv white: plat.Tex
+    priv ring: Vec<plat.Buf>
+    priv turn: u64
+}
+
+priv fn face(weight: u32) -> u64 { if weight >= 700 { 3 } else if weight >= 600 { 2 } else if weight >= 500 { 1 } else { 0 } }
+
+pub fn Canvas.new(gpu: plat.Gpu, sh: shading.Shaders, font: str, look: Look, grain: Option<plat.Tex> = .None) -> Canvas needs { plat.Rt, std.sys.Fs }
+        fails { std.sys.IoError, plat.GpuError, text.BadFont } {
+    let file = std.sys.Fs.read(font)?
+    let faces: Vec<text.Face> = [
+        text.Face.new(file.clone(), 400.0)?, text.Face.new(file.clone(), 500.0)?, text.Face.new(file.clone(), 600.0)?,
+        text.Face.new(file.clone(), 700.0)?
+    ]
+    let field = Field.new(text.Face.new(move file, 600.0)?)
+    let white = gpu.tex(.Rgba8, 1, 1, false, false)
+    white.put_u8(0, 1, 1, [255, 255, 255, 255])
+    let ring: Vec<plat.Buf> = []
+    for _ in 0..RING { ring.push(gpu.buf(1 << 21)) }
+    let lib = sh.lib(gpu, "ui")?
+    Canvas {
+        s: Sheet.new(look), atlas: text.Atlas.new(move faces), field: move field, w: 0.0, h: 0.0, k: 1.0, gpu_ms: 0.0, steps: [], from: 0,
+        clip: .None, picture: .None, glyphs: []
+        pipe: gpu.pipe(lib, plat.PipeDesc { vs: "ui_vs", fs: "ui_fs", colors: [.Bgra8], blend: .Mix })?
+        atlas_tex: gpu.tex(.R8, text.ATLAS, text.ATLAS, false, false), field_tex: gpu.tex(.R8, FIELD_W, FIELD_H, false, false), grain: grain ?? white, white,
+        ring: move ring, turn: 0
+    }
+}
+
+pub fn Canvas.begin(mut canvas: Canvas, w: u64, h: u64, retina: f32) {
+    let pw = w.to_f32() / retina
+    let ph = h.to_f32() / retina
+    let small = std.f32.min(pw / 900.0, ph / 600.0)
+    let large = std.f32.min(pw / 1280.0, ph / 800.0)
+    canvas.k = retina * (if small < 1.0 { std.f32.max(small, 0.3) } else { std.f32.max(large, 1.0) })
+    canvas.w = w.to_f32() / canvas.k
+    canvas.h = h.to_f32() / canvas.k
+    canvas.s.clear()
+    canvas.s.at = Frame.plain(0.0, 0.0, canvas.k)
+    canvas.s.alpha = 1.0
+    canvas.steps.clear()
+    canvas.lower = 0
+    canvas.done = 0
+    canvas.from = 0
+    canvas.clip = .None
+    canvas.picture = .None
+}
+
+priv fn Canvas.cut(mut canvas: Canvas) {
+    let n = canvas.s.count()
+    if n > canvas.from {
+        canvas.steps.push(
+            Step {
+                print: .None, first: canvas.from, count: n - canvas.from, clip: canvas.clip, picture: canvas.picture, m: Frame.plain(0.0, 0.0, 1.0), alpha: 1.0
+            }
+        )
+    }
+    canvas.from = n
+}
+
+pub fn Canvas.clip(mut canvas: Canvas, x: f32, y: f32, w: f32, h: f32) {
+    canvas.cut()
+    let (x0, y0) = canvas.s.at.px(x, y)
+    canvas.clip = .Some(Clip { x: x0, y: y0, w: w * canvas.s.at.k, h: h * canvas.s.at.k })
+}
+
+pub fn Canvas.unclip(mut canvas: Canvas) {
+    canvas.cut()
+    canvas.clip = .None
+}
+
+pub fn Canvas.picture(mut canvas: Canvas, tex: plat.Tex, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], tint: Ink) {
+    canvas.cut()
+    canvas.picture = .Some(tex)
+    let (x0, y0) = canvas.s.at.px(x, y)
+    let k = canvas.s.at.k
+    canvas.s.quad(x0, y0, x0 + w * k, y0 + h * k, uv[0], uv[1], uv[2], uv[3], tint.fade(canvas.s.alpha).pack(), PICTURE, 0.0, 0.0)
+    canvas.cut()
+    canvas.picture = .None
+}
+
+pub fn Canvas.skin(mut canvas: Canvas, tex: plat.Tex) {
+    canvas.cut()
+    canvas.picture = .Some(tex)
+}
+
+pub fn Canvas.unskin(mut canvas: Canvas) {
+    canvas.cut()
+    canvas.picture = .None
+}
+
+pub fn Canvas.print(mut canvas: Canvas, print: Print, x: f32, y: f32, turn: f32, size: f32, fade: f32) {
+    if print.count == 0 { return }
+    canvas.cut()
+    let frame = canvas.s.at.part(x, y, turn, size)
+    let k = 1.0 / PRINT_K
+    canvas.steps.push(Step {
+        print: .Some(print), first: 0, count: print.count, clip: canvas.clip, picture: print.tex,
+        m: Frame { a: frame.a * k, b: frame.b * k, c: frame.c * k, d: frame.d * k, x: frame.x, y: frame.y, k: 1.0 }, alpha: fade * canvas.s.alpha
+    })
+}
+
+pub const PRINT_K: f32 = 2.0
+
+pub fn Print.make(gpu: plat.Gpu, sheet: Sheet) -> Print needs { plat.Rt } {
+    if sheet.v.len() == 0 { return Print { buf: gpu.buf(16), count: 0, tex: .None } }
+    Print { buf: gpu.buf_u32(sheet.v), count: sheet.count(), tex: .None }
+}
+
+pub fn Print.with(print: Print, tex: plat.Tex) -> Print { Print { buf: print.buf, count: print.count, tex: .Some(tex) } }
+
+@derive(Copy) pub struct Plate { tex: Option<plat.Tex>, x: f32, y: f32, k: f32, off_x: f32, off_y: f32 }
+
+pub const NO_PLATE: Plate = Plate { tex: .None, x: 0.0, y: 0.0, k: 1.0, off_x: 0.0, off_y: 0.0 }
+
+pub fn Plate.free(plate: Plate) needs { plat.Rt } { if plate.tex is .Some(tex) { tex.free() } }
+
+pub fn Canvas.plate(canvas: Canvas, gpu: plat.Gpu, sheet: Sheet, skin: plat.Tex, k: f32, at: (f32, f32)) -> Plate needs { plat.Rt } {
+    let n = sheet.count()
+    if n == 0 { return NO_PLATE }
+    let m = k / PRINT_K
+    let x0: f32 = 1.0e9
+    let y0: f32 = 1.0e9
+    let x1: f32 = -1.0e9
+    let y1: f32 = -1.0e9
+    for i in 0..n {
+        let x = std.f32.from_bits(sheet.v[i * WORDS])
+        let y = std.f32.from_bits(sheet.v[i * WORDS + 1])
+        x0 = std.f32.min(x0, x)
+        x1 = std.f32.max(x1, x)
+        y0 = std.f32.min(y0, y)
+        y1 = std.f32.max(y1, y)
+    }
+    let off_x = at.0 - std.f32.floor(at.0)
+    let off_y = at.1 - std.f32.floor(at.1)
+    let left = std.f32.floor(x0 * m + off_x) - 1.0
+    let top = std.f32.floor(y0 * m + off_y) - 1.0
+    let w = (std.f32.ceil(x1 * m + off_x) + 1.0 - left).to_u64()
+    let h = (std.f32.ceil(y1 * m + off_y) + 1.0 - top).to_u64()
+    let tex = gpu.tex(.Bgra8, w, h, true, false)
+    let corners = gpu.buf_u32(sheet.v)
+    let frame = gpu.begin()
+    let pass = frame.pass([plat.Target { tex, clear: .Some(plat.Clear { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }], .None, .None)
+    pass.pipe(canvas.pipe)
+    pass.ftex(0, canvas.atlas_tex)
+    pass.ftex(1, canvas.grain)
+    pass.ftex(2, skin)
+    pass.ftex(3, canvas.field_tex)
+    pass.vbuf(0, corners, 0)
+    pass.vdata(1, [m, 0.0, 0.0, m, off_x - left, off_y - top, w.to_f32(), h.to_f32(), 1.0, 1.0, 1.0, 1.0])
+    pass.draw(.Tris, 0, n, 1, 0)
+    pass.end()
+    frame.commit(false)
+    corners.free()
+    Plate { tex: .Some(tex), x: left - off_x, y: top - off_y, k, off_x, off_y }
+}
+
+pub fn Canvas.lay(mut canvas: Canvas, plate: Plate, x: f32, y: f32) {
+    let .Some(t) = plate.tex else { return }
+    canvas.skin(t)
+    let at = canvas.s.at
+    let (ox, oy) = at.px(x, y)
+    if (at.a - plate.k).abs() < 0.001 && (at.d - plate.k).abs() < 0.001 && at.b == 0.0 && at.c == 0.0 {
+        ox = std.f32.round(ox - plate.off_x) + plate.off_x
+        oy = std.f32.round(oy - plate.off_y) + plate.off_y
+    }
+    let ink = Ink { r: 1.0, g: 1.0, b: 1.0, a: canvas.s.alpha }.pack()
+    for q in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+        let px = (plate.x + q.0 * t.w.to_f32()) / plate.k
+        let py = (plate.y + q.1 * t.h.to_f32()) / plate.k
+        canvas.s.corner(ox + at.a * px + at.b * py, oy + at.c * px + at.d * py, q.0, q.1, ink, PLATE, 0.0, 0.0)
+    }
+    canvas.unskin()
+}
+
+pub fn Canvas.width(mut canvas: Canvas, s: str, size: f32, weight: u32, track: f32) -> f32 {
+    if s.len() == 0 { return 0.0 }
+    let k = canvas.s.at.k
+    canvas.atlas.track = track * k
+    canvas.atlas.width(face(weight), size * k, s) / k - track
+}
+
+pub fn Canvas.fits(mut canvas: Canvas, s: str, size: f32, weight: u32, track: f32, room: f32) -> str {
+    if canvas.width(s, size, weight, track) <= room { return s.clone() }
+    let part = ""
+    let out = "…"
+    for ch in s.chars() {
+        part.push(std.text.from_scalar(ch))
+        let next = "${part.trim()}…"
+        if canvas.width(next, size, weight, track) > room { break }
+        out = move next
+    }
+    out
+}
+
+pub fn Canvas.write(mut canvas: Canvas, x: f32, y: f32, s: str, size: f32, weight: u32, track: f32, ink: Ink, align: Align) -> f32 {
+    let left = if align == .Left { x } else { x - canvas.width(s, size, weight, track) * (if align == .Mid { 0.5 } else { 1.0 }) }
+    let k = canvas.s.at.k
+    let (px, py) = canvas.s.at.px(left, y)
+    canvas.atlas.track = track * k
+    canvas.glyphs.clear()
+    let end = canvas.atlas.draw(mut canvas.glyphs, face(weight), size * k, px, py, text.Ink { r: 0.0, g: 0.0, b: 0.0 }, s)
+    let n = text.ATLAS.to_f32()
+    let i = ink.fade(canvas.s.alpha).pack()
+    let at: u64 = 0
+    while at < canvas.glyphs.len() {
+        let x0 = canvas.glyphs[at]
+        let y0 = canvas.glyphs[at + 1]
+        let glyph = canvas.glyphs[at + 2]
+        let h = canvas.glyphs[at + 3]
+        let u = canvas.glyphs[at + 4] * n
+        let v = canvas.glyphs[at + 5] * n
+        canvas.s.quad(x0, y0, x0 + glyph, y0 + h, u, v, u + glyph, v + h, i, GLYPH, 0.0, 0.0)
+        at += text.GLYPH_FLOATS
+    }
+    left + (end - px) / k
+}
+
+pub fn Canvas.slant(mut canvas: Canvas, x: f32, y: f32, s: str, size: f32, weight: u32, track: f32, ink: Ink, align: Align) -> f32 {
+    let frame = canvas.s.at
+    let from = canvas.s.count()
+    canvas.s.at = Frame.plain(0.0, 0.0, canvas.k)
+    let end = canvas.write(x, y, s, size, weight, track, ink, align)
+    canvas.s.at = frame
+    for i in from..canvas.s.count() {
+        let at = i * WORDS
+        let (px, py) = frame.px(std.f32.from_bits(canvas.s.v[at]) / canvas.k, std.f32.from_bits(canvas.s.v[at + 1]) / canvas.k)
+        canvas.s.v[at] = px.to_bits()
+        canvas.s.v[at + 1] = py.to_bits()
+        canvas.s.v[at + 5] = WARP
+    }
+    end
+}
+
+pub fn Canvas.caps(mut canvas: Canvas, x: f32, y: f32, s: str, size: f32, ink: Ink, align: Align) -> f32 {
+    canvas.write(x, y, s, size, 600, std.f32.round(size * 0.2), ink, align)
+}
+
+pub fn Canvas.nowhere(mut canvas: Canvas) { canvas.cut() }
+
+pub fn Canvas.under(mut canvas: Canvas) {
+    canvas.cut()
+    canvas.lower = canvas.steps.len()
+}
+
+pub fn Canvas.flush(mut canvas: Canvas, gpu: plat.Gpu, pass: plat.Pass, w: u64, h: u64) needs { plat.Rt } {
+    canvas.cut()
+    if canvas.done == 0 { canvas.load(gpu) }
+    canvas.send(pass, canvas.done, canvas.steps.len(), w, h)
+}
+pub fn Canvas.flush_lower(mut canvas: Canvas, gpu: plat.Gpu, pass: plat.Pass, w: u64, h: u64) needs { plat.Rt } {
+    canvas.cut()
+    if canvas.lower == 0 { return }
+    canvas.load(gpu)
+    canvas.send(pass, 0, canvas.lower, w, h)
+    canvas.done = canvas.lower
+}
+
+priv fn Canvas.load(mut canvas: Canvas, gpu: plat.Gpu) needs { plat.Rt } {
+    if canvas.atlas.dirty {
+        canvas.atlas_tex.put_u8(0, text.ATLAS, text.ATLAS, canvas.atlas.pixels)
+        canvas.atlas.dirty = false
+    }
+    if canvas.field.dirty {
+        canvas.field_tex.put_u8(0, FIELD_W, FIELD_H, canvas.field.pixels)
+        canvas.field.dirty = false
+    }
+    canvas.turn = (canvas.turn + 1) % RING
+    let bytes = canvas.s.v.len() * 4
+    if bytes > canvas.ring[canvas.turn].bytes {
+        // Safe while a frame is in flight: Metal retains the old buffer.
+        canvas.ring[canvas.turn].free()
+        canvas.ring[canvas.turn] = gpu.buf(bytes + bytes / 2)
+    }
+    if bytes > 0 { canvas.ring[canvas.turn].put_u32(0, canvas.s.v) }
+}
+
+priv fn Canvas.send(canvas: Canvas, pass: plat.Pass, from: u64, to: u64, w: u64, h: u64) needs { plat.Rt } {
+    pass.pipe(canvas.pipe)
+    pass.ftex(0, canvas.atlas_tex)
+    pass.ftex(1, canvas.grain)
+    pass.ftex(2, canvas.white)
+    pass.ftex(3, canvas.field_tex)
+    let clipped = false
+    let pictured = false
+    for n in from..to {
+        let step: view Step = canvas.steps[n]
+        if step.clip is .Some(clip) {
+            let x0 = std.f32.clamp(std.f32.round(clip.x), 0.0, w.to_f32()).to_u64()
+            let y0 = std.f32.clamp(std.f32.round(clip.y), 0.0, h.to_f32()).to_u64()
+            let x1 = std.f32.clamp(std.f32.round(clip.x + clip.w), 0.0, w.to_f32()).to_u64()
+            let y1 = std.f32.clamp(std.f32.round(clip.y + clip.h), 0.0, h.to_f32()).to_u64()
+            if x1 <= x0 || y1 <= y0 { continue }
+            pass.scissor(x0, y0, x1 - x0, y1 - y0)
+            clipped = true
+        } else if clipped {
+            pass.scissor(0, 0, w, h)
+            clipped = false
+        }
+        if step.picture is .Some(picture) {
+            pass.ftex(2, picture)
+            pictured = true
+        } else if pictured {
+            pass.ftex(2, canvas.white)
+            pictured = false
+        }
+        if step.print is .Some(print) { pass.vbuf(0, print.buf, 0) } else { pass.vbuf(0, canvas.ring[canvas.turn], 0) }
+        pass.vdata(1, [step.m.a, step.m.b, step.m.c, step.m.d, step.m.x, step.m.y, w.to_f32(), h.to_f32(), 1.0, 1.0, 1.0, step.alpha])
+        pass.draw(.Tris, step.first, step.count, 1, 0)
+    }
+    if clipped { pass.scissor(0, 0, w, h) }
+}
+
+pub fn Canvas.report(canvas: Canvas) -> str { "${canvas.steps.len()} draws, ${canvas.s.count()} corners" }

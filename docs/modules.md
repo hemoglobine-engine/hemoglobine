@@ -19,7 +19,10 @@ A module is one folder with one concern. The folder name is its namespace.
 | Module | Concern | Uses |
 |---|---|---|
 | `plat` | macOS: Metal, window, keys, pointer, audio output, meters | |
-| `timing` | Fixed steps of 1/60 s, and the time at which a picture shows | |
+| `timing` | Fixed steps at the rate that the game picks, and the time at which a picture shows | |
+| `controls` | Actions of the game, the keys that start them, key signs | `plat` |
+| `settings` | Choices of the player: name, kind, first value, file | |
+| `records` | Data tables in JSON, with errors that name the file and the key | |
 | `rand` | Number streams | |
 | `save` | Whole numbers of 64 bits in JSON | |
 | `scene` | Readers for scene files and settings | |
@@ -28,11 +31,13 @@ A module is one folder with one concern. The folder name is its namespace.
 | `body` | `.body` models and their levels of detail | |
 | `man` | `.bdc` rigs, clips, and poses for models with joints | |
 | `inventory` | Things in cells, in slots or in a heap: room, piles, moves, weight | |
+| `dialogue` | Talks as graphs: lines, choices, conditions, deeds, checks, memory | `rand`, `save` |
 | `fps` | Frame counter: pictures per second and the longest gap | |
 | `resolution` | Share of the full resolution, fixed or by a time goal | |
 | `daylight` | Date, hour and place of the sun | |
 | `optics` | Camera, frame constants, what the camera sees | |
 | `shading` | Loads shader texts, draws passes over the full picture | `plat` |
+| `ui` | Canvas, shapes, letters, cards that pop up, key signs, motion | `plat`, `shading`, `text` |
 | `tiling` | Sparse textures, masks and buffers that follow the eye | `plat` |
 | `shadows` | Shadow maps of the sun, for still and for moving things | `optics`, `plat` |
 | `lighting` | Lamps and their shadow maps | `optics`, `plat` |
@@ -43,3 +48,5 @@ A module is one folder with one concern. The folder name is its namespace.
 ## Shaders
 
 A shader text belongs to the module of the same name. `body.metal` and `sky.metal` hold what other shaders share about models and the sky. A game names the texts that it shares in `shading.Shaders.open`.
+
+A text can hold `#include "name.metal"`. A file of the game wins over a file of the engine. So a game adds its own marks to `ui` with its own `ui_marks.metal`.
