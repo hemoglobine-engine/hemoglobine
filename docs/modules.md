@@ -32,6 +32,8 @@ A module is one folder with one concern. The folder name is its namespace.
 | `rand` | Number streams | |
 | `save` | Slots with a title and a time, one struct of the game in each, written on a second task, and the faults of a file | |
 | `turns` | Turns by roll or by side: who joins and leaves, rounds, and what each may still do in a turn | `roles` |
+| `overlay` | Numbers of a mapped file with the changes on top: one writer, many readers | |
+| `outlines` | Rings and lines on the plane: inside, distance, cuts, round corners, triangles, fast lookup | |
 | `scene` | Readers for scene files and settings | |
 | `sound` | Loads and makes sounds, plays them by group and in space, loops, motors, music with fades, files as streams, loudness | `plat`, `rand` |
 | `depot` | Mapped file for a made world | |
@@ -63,6 +65,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `shadows` | Shadow maps of the sun, for still and for moving things | `optics`, `plat` |
 | `lighting` | Lamps and their shadow maps | `optics`, `plat` |
 | `skylight` | Colours of the sky by hour, and light from the open sky | `daylight`, `optics`, `plat`, `shading` |
+| `ground` | Land from heights or from terraces: height, slope and kind at a point, cliffs, roads, tunnels, ditches, pits, far land. It makes all that on all cores | `outlines`, `overlay`, `roles` |
 | `weather` | Kinds of weather, change, wind, gusts, a forecast, wet and snowy ground | `rand` |
 | `weather_view` | What falls over the picture, gusts as lines, dry places, roofs that catch snow | `body`, `optics`, `rand`, `roles`, `weather` |
 | `solids` | Draws many models in few calls, for the eye and for each shadow map | `body`, `man`, `optics`, `plat`, `shading`, `shadows` |

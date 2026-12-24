@@ -1,0 +1,512 @@
+namespace ground
+
+pub struct Terrace { pub ring: Vec<math.Vec2>, pub level: f64, pub wet: bool = false }
+@derive(Copy) pub struct Relief { pub rise: f64 = 1.0, pub cliff: f64 = 2.0 }
+
+priv const LEAST: f64 = 6.25e-8
+priv const NUDGE: f64 = 0.0625
+priv const BAND: f64 = 1.0
+priv const SQUARE: f64 = 4.0
+priv const REACH: f64 = 8.0
+priv const CLIFF_BAND: f64 = 4.0
+
+@derive(Copy) priv struct Near { d: f64, s: u32 }
+priv const QUEUED: u32 = 0x8000_0000
+
+priv struct Steps { ax: Vec<f64>, ay: Vec<f64>, bx: Vec<f64>, by: Vec<f64>, lo: Vec<u32>, hi: Vec<u32> }
+
+priv struct Belt { key: u32, row: u64, starts: Vec<u32>, col: Vec<u16>, dist: Vec<f32>, seg: Vec<u32> }
+
+struct Raw { h: Vec<f32>, rise: Vec<f32>, off: Vec<f32> }
+
+struct Terraces {
+    rings: Vec<outlines.Ring>
+    index: Vec<u32>
+    values: Vec<f64>
+    wet: Vec<bool>
+    zero: u32
+    wide: f64
+    deep: f64
+    cover: outlines.Cover
+}
+
+fn Terraces.of(list: [Terrace], more: [Terrace], wide: f64, deep: f64) -> Terraces needs { std.tasks.Tasks } {
+    let all: Vec<f64> = [0.0]
+    for terrace in list { all.push(terrace.level) }
+    for terrace in more { all.push(terrace.level) }
+    std.slice.sort_f64(mut all)
+    let values: Vec<f64> = []
+    for v in all { if values.len() == 0 || values[values.len() - 1] != v { values.push(v) } }
+    let wet: Vec<bool> = Vec.filled(values.len(), false)
+    let index: Vec<u32> = []
+    for i in 0..list.len() + more.len() {
+        let terrace: view Terrace = if i < list.len() { list[i] } else { more[i - list.len()] }
+        let k: u64 = 0
+        while values[k] != terrace.level { k += 1 }
+        index.push(k.to_u32())
+        if terrace.wet { wet[k] = true }
+    }
+    let zero: u32 = 0
+    for i in 0..values.len() { if values[i] == 0.0 { zero = i.to_u32() } }
+    let rings = std.tasks.for_n_bounded(list.len() + more.len(), std.tasks.Tasks.width(), { i =>
+        outlines.Ring.of(if i < list.len() { list[i].ring.clone() } else { more[i - list.len()].ring.clone() }, BAND)
+    })
+    let cover = outlines.Cover.of(rings, SQUARE, wide, deep)
+    Terraces { rings, index, values, wet, zero, wide, deep, cover }
+}
+
+priv fn Terraces.index_at(terraces: Terraces, x: f64, y: f64) -> u32 { if terraces.cover.last(terraces.rings, x, y) is .Some(k) { terraces.index[k] } else { terraces.zero } }
+
+priv fn Terraces.level_row(terraces: Terraces, step: f64, r: u64, mut out: [u16]) {
+    for c in 0..out.len() { out[c] = terraces.zero.to_u16() }
+    let y = r.to_f64() * step
+    let x: Vec<f64> = []
+    let cols = out.len().to_i64()
+    for i in 0..terraces.rings.len() {
+        let ring = terraces.rings[i]
+        if y < ring.y0 || y > ring.y1 { continue }
+        x.clear()
+        ring.crossings(y, mut x)
+        std.slice.sort_f64(mut x)
+        for k in 0..x.len() / 2 {
+            let c0 = std.num.max((x[k * 2] / step).ceil().to_i64() - 1, 0)
+            while c0.to_f64() * step < x[k * 2] { c0 += 1 }
+            let c = c0
+            while c < cols && c.to_f64() * step < x[k * 2 + 1] {
+                out[c.to_u64()] = terraces.index[i].to_u16()
+                c += 1
+            }
+        }
+    }
+}
+
+priv fn Terraces.steps_of(terraces: Terraces, i: u64) -> Steps {
+    let steps = Steps { ax: [], ay: [], bx: [], by: [], lo: [], hi: [] }
+    let points = terraces.rings[i].points
+    let count = points.len()
+    for k in 0..count {
+        let j = if k == 0 { count - 1 } else { k - 1 }
+        let ax = points[j].x.to_f64()
+        let ay = points[j].y.to_f64()
+        let bx = points[k].x.to_f64()
+        let by = points[k].y.to_f64()
+        let len = std.f64.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay))
+        if len < LEAST { continue }
+        let nx = -(by - ay) / len * NUDGE
+        let ny = (bx - ax) / len * NUDGE
+        let mx = (ax + bx) / 2.0
+        let my = (ay + by) / 2.0
+        let lx = mx + nx
+        let ly = my + ny
+        let rx = mx - nx
+        let ry = my - ny
+        if !(lx > 0.0 && ly > 0.0 && lx < terraces.wide && ly < terraces.deep && rx > 0.0 && ry > 0.0 && rx < terraces.wide && ry < terraces.deep) { continue }
+        let la = terraces.index_at(lx, ly)
+        let lb = terraces.index_at(rx, ry)
+        if la == lb { continue }
+        steps.ax.push(ax)
+        steps.ay.push(ay)
+        steps.bx.push(bx)
+        steps.by.push(by)
+        steps.lo.push(std.num.min(la, lb))
+        steps.hi.push(std.num.max(la, lb))
+    }
+    steps
+}
+
+priv fn Terraces.steps(terraces: Terraces) -> Steps needs { std.tasks.Tasks } {
+    let parts = std.tasks.for_n_bounded(terraces.rings.len(), std.tasks.Tasks.width(), { i => terraces.steps_of(i) })
+    let steps = Steps { ax: [], ay: [], bx: [], by: [], lo: [], hi: [] }
+    for part in parts {
+        for k in 0..part.ax.len() {
+            steps.ax.push(part.ax[k])
+            steps.ay.push(part.ay[k])
+            steps.bx.push(part.bx[k])
+            steps.by.push(part.by[k])
+            steps.lo.push(part.lo[k])
+            steps.hi.push(part.hi[k])
+        }
+    }
+    steps
+}
+
+priv struct Flood { step: f64, cols: u64, rows: u64, words: u64, near: Vec<Near>, seen: Vec<u64>, queue: Vec<u32> }
+
+priv fn Flood.new(grid: Grid) -> Flood {
+    let words = (grid.cols + 63) / 64
+    Flood {
+        step: grid.step, cols: grid.cols, rows: grid.rows, words, near: Vec.filled(grid.cols * grid.rows, Near { d: std.f64.INFINITY, s: 0 })
+        seen: Vec.filled(words * grid.rows, 0), queue: []
+    }
+}
+
+@inline(always)
+priv fn Flood.offer(mut flood: Flood, c: u64, r: u64, s: u32, ax: f64, ay: f64, ex: f64, ey: f64, l2: f64) {
+    let x = c.to_f64() * flood.step
+    let y = r.to_f64() * flood.step
+    let t = if l2 > 0.0 { std.f64.clamp(((x - ax) * ex + (y - ay) * ey) / l2, 0.0, 1.0) } else { 0.0 }
+    let dx = ax + ex * t - x
+    let dy = ay + ey * t - y
+    let d = std.f64.sqrt(dx * dx + dy * dy)
+    let i = r * flood.cols + c
+    let old = flood.near[i]
+    if d >= REACH || d >= old.d { return }
+    if old.d == std.f64.INFINITY { flood.seen[r * flood.words + c / 64] |= 1u64 << (c % 64) }
+    flood.near[i] = Near { d, s: s | QUEUED }
+    if old.s & QUEUED == 0 { flood.queue.push(i.to_u32()) }
+}
+
+priv fn Flood.run(mut flood: Flood, key: u32, own: [u32], steps: Steps) -> Belt {
+    let step = flood.step
+    for k in own {
+        let i = k.to_u64()
+        let ax = steps.ax[i]
+        let ay = steps.ay[i]
+        let ex = steps.bx[i] - ax
+        let ey = steps.by[i] - ay
+        let l2 = ex * ex + ey * ey
+        let c0 = std.f64.max(0.0, ((std.f64.min(ax, steps.bx[i]) - step) / step).ceil()).to_u64()
+        let c1 = std.num.min(((std.f64.max(ax, steps.bx[i]) + step) / step).floor().to_u64(), flood.cols - 1)
+        let r0 = std.f64.max(0.0, ((std.f64.min(ay, steps.by[i]) - step) / step).ceil()).to_u64()
+        let r1 = std.num.min(((std.f64.max(ay, steps.by[i]) + step) / step).floor().to_u64(), flood.rows - 1)
+        for r in r0..r1 + 1 { for c in c0..c1 + 1 { flood.offer(c, r, k, ax, ay, ex, ey, l2) } }
+    }
+    let q: u64 = 0
+    while q < flood.queue.len() {
+        let i = flood.queue[q].to_u64()
+        q += 1
+        let k = flood.near[i].s & ~QUEUED
+        flood.near[i].s = k
+        let c = i % flood.cols
+        let r = i / flood.cols
+        let e = k.to_u64()
+        let ax = steps.ax[e]
+        let ay = steps.ay[e]
+        let ex = steps.bx[e] - ax
+        let ey = steps.by[e] - ay
+        let l2 = ex * ex + ey * ey
+        let left = if c == 0 { 0u64 } else { c - 1 }
+        let right = std.num.min(c + 1, flood.cols - 1)
+        for rr in (if r == 0 { 0u64 } else { r - 1 })..std.num.min(r + 2, flood.rows) {
+            for cc in left..right + 1 { if cc != c || rr != r { flood.offer(cc, rr, k, ax, ay, ex, ey, l2) } }
+        }
+    }
+    flood.queue.clear()
+    flood.gather(key)
+}
+
+priv fn Flood.gather(mut flood: Flood, key: u32) -> Belt {
+    let first = flood.rows
+    let last: u64 = 0
+    let n: u64 = 0
+    for r in 0..flood.rows {
+        let any: u64 = 0
+        for w in 0..flood.words { any += flood.seen[r * flood.words + w].popcount() }
+        if any > 0 {
+            first = std.num.min(first, r)
+            last = r + 1
+            n += any
+        }
+    }
+    let belt = Belt { key, row: first, starts: [0], col: Vec.with_capacity(n), dist: Vec.with_capacity(n), seg: Vec.with_capacity(n) }
+    for r in first..last {
+        for w in 0..flood.words {
+            let m = flood.seen[r * flood.words + w]
+            flood.seen[r * flood.words + w] = 0
+            while m != 0 {
+                let c = w * 64 + m.trailing_zeros()
+                m &= m - 1
+                let i = r * flood.cols + c
+                let near = flood.near[i]
+                belt.col.push(c.to_u16())
+                belt.dist.push(near.d.to_f32())
+                belt.seg.push(near.s)
+                flood.near[i] = Near { d: std.f64.INFINITY, s: 0 }
+            }
+        }
+        belt.starts.push(belt.col.len().to_u32())
+    }
+    belt
+}
+
+priv fn belts(grid: Grid, terraces: Terraces, steps: Steps) -> Vec<Belt> needs { std.tasks.Tasks } {
+    let count = terraces.values.len()
+    let own: Vec<Vec<u32>> = []
+    for _ in 0..count { own.push([]) }
+    for i in 0..steps.lo.len() { for k in steps.lo[i] + 1..steps.hi[i] + 1 { own[k.to_u64()].push(i.to_u32()) } }
+    let order: Vec<u64> = []
+    for k in 1..count { if own[k].len() > 0 { order.push(k) } }
+    order.sort_by_key({ k => std.u64.MAX - own[k].len() })
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let parts = std.tasks.run_workers(std.num.min(std.tasks.Tasks.width(), order.len()), { _ =>
+        let flood = Flood.new(grid)
+        let out: Vec<Belt> = []
+        loop {
+            let at = next.fetch_add(1, .AcqRel)
+            if at >= order.len() { break }
+            out.push(flood.run(order[at].to_u32(), own[order[at]], steps))
+        }
+        out
+    })
+    let out: Vec<Belt> = []
+    while (try parts.pop()).ok() is .Some(p) { out.append_move(p) }
+    out.sort_by_key({ b => b.key })
+    out
+}
+
+priv fn bank(sd: f64) -> f64 {
+    let t = std.f64.clamp(0.5 + 0.5 * sd, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn rise(t: f64, m: f64) -> f64 { 0.5 * t * t * (3.0 - 2.0 * t) + m * t * (1.0 - t) * (1.0 - t) }
+
+priv fn ramp(sd: f64, below: f64, above: f64) -> f64 {
+    let up_room = std.f64.clamp(sd - above, 1.0, REACH)
+    let down_room = std.f64.clamp(below - sd, 1.0, REACH)
+    let up = std.f64.min(up_room, 2.0 * down_room)
+    let down = std.f64.min(down_room, 2.0 * up_room)
+    let slope = std.f64.min(2.0 / (up + down), std.f64.min(1.5 / up, 1.5 / down))
+    if sd >= 0.0 { return if sd >= up { 1.0 } else { 0.5 + rise(sd / up, slope * up) } }
+    if -sd >= down { 0.0 } else { 0.5 - rise(-sd / down, slope * down) }
+}
+
+priv struct Edges { bank: Vec<bool>, cliff: Vec<bool> }
+
+priv struct Row { starts: Vec<u32>, key: Vec<u32>, dist: Vec<f32>, seg: Vec<u32> }
+
+priv fn sum_row(grid: Grid, relief: Relief, terraces: Terraces, edges: Edges, belts: [Belt], level: [u16], r: u64, mut out: [f32]) {
+    let cols = grid.cols
+    let starts: Vec<u32> = Vec.filled(cols + 1, 0)
+    for belt in belts {
+        if r < belt.row || r - belt.row + 1 >= belt.starts.len() { continue }
+        for e in belt.starts[r - belt.row].to_u64()..belt.starts[r - belt.row + 1].to_u64() { starts[belt.col[e].to_u64() + 1] += 1 }
+    }
+    for c in 0..cols { starts[c + 1] += starts[c] }
+    let n = starts[cols].to_u64()
+    let key: Vec<u32> = Vec.filled(n, 0)
+    let dist: Vec<f64> = Vec.filled(n, 0.0)
+    let seg: Vec<u32> = Vec.filled(n, 0)
+    let next = starts.clone()
+    for belt in belts {
+        if r < belt.row || r - belt.row + 1 >= belt.starts.len() { continue }
+        for e in belt.starts[r - belt.row].to_u64()..belt.starts[r - belt.row + 1].to_u64() {
+            let c = belt.col[e].to_u64()
+            let k = next[c].to_u64()
+            key[k] = belt.key
+            dist[k] = belt.dist[e].to_f64()
+            seg[k] = belt.seg[e]
+            next[c] += 1
+        }
+    }
+    let count = terraces.values.len().to_u32()
+    for c in 0..cols {
+        let j = level[c].to_u32()
+        let value = terraces.values[j.to_u64()]
+        let from = starts[c].to_u64()
+        let to = starts[c + 1].to_u64()
+        let near: u32 = 0xFFFF_FFFF
+        let near_sd = CLIFF_BAND
+        let least = REACH
+        for e in from..to {
+            least = std.f64.min(least, dist[e])
+            if !edges.cliff[seg[e].to_u64()] || dist[e] >= near_sd.abs() { continue }
+            near = seg[e]
+            near_sd = if j >= key[e] { dist[e] } else { -dist[e] }
+        }
+        let cliff: f64 = 0.0
+        let e = from
+        while e < to {
+            let k = key[e]
+            let sd = if j >= k { dist[e] } else { -dist[e] }
+            let s = seg[e].to_u64()
+            let up = terraces.values[k.to_u64()] - terraces.values[k.to_u64() - 1]
+            if edges.bank[s] || edges.cliff[s] {
+                value += up * (bank(sd) - (if j >= k { 1.0 } else { 0.0 }))
+                if seg[e] == near { cliff += up }
+                e += 1
+                continue
+            }
+            let last = e
+            while last + 1 < to && key[last + 1] == key[last] + 1 && seg[last + 1] == seg[last] && terraces.wet[key[last].to_u64()] { last += 1 }
+            let below = if k <= 1 { std.f64.INFINITY } else {
+                let d = if e > from && key[e - 1] == k - 1 { dist[e - 1] } else { REACH }
+                if j >= k - 1 { d } else { -d }
+            }
+            let k1 = key[last] + 1
+            let above = if k1 >= count { std.f64.NEG_INFINITY } else {
+                let d = if last + 1 < to && key[last + 1] == k1 { dist[last + 1] } else { REACH }
+                if j >= k1 { d } else { -d }
+            }
+            let share = ramp(sd, below, above)
+            while e <= last {
+                let q = key[e].to_u64()
+                value += (terraces.values[q] - terraces.values[q - 1]) * (share - (if j >= key[e] { 1.0 } else { 0.0 }))
+                e += 1
+            }
+        }
+        out[c] = (value * relief.rise).to_f32()
+        let up = (cliff * relief.rise).to_f32()
+        out[cols + c] = up
+        out[cols * 2 + c] = if up > 0.0 { near_sd.to_f32() } else { 0.0 }
+        out[cols * 3 + c] = least.to_f32()
+    }
+}
+
+priv const WIDE: f64 = 20.0
+
+priv fn blur(grid: Grid, mut v: Vec<f32>, mut tmp: Vec<f32>) needs { std.tasks.Tasks } {
+    let cols = grid.cols
+    let rows = grid.rows
+    let reach = std.num.min((WIDE / grid.step).round().to_u64(), std.num.min(cols, rows) - 1)
+    let scale = (1.0f32 / (2 * reach + 1).to_f32()).to_f64()
+    let src = v.view_of()
+    std.tasks.par_for_chunks_mut(mut tmp, cols * 16, { chunk, mut out =>
+        for q in 0..out.len() / cols {
+            let a = (chunk * 16 + q) * cols
+            let line = src[a..a + cols]
+            let to = q * cols
+            let run: f64 = 0.0
+            for c in 0..reach + 1 { run += line[c].to_f64() }
+            for c in 0..cols {
+                out[to + c] = (run * scale).to_f32()
+                if c + reach + 1 < cols { run += line[c + reach + 1].to_f64() }
+                if c >= reach { run -= line[c - reach].to_f64() }
+            }
+        }
+    })
+    let mid = tmp.view_of()
+    let part: u64 = 226
+    std.tasks.par_for_chunks_mut(mut v, cols * part, { chunk, mut out =>
+        let r0 = chunk * part
+        let run: Vec<f64> = Vec.filled(cols, 0.0)
+        for r in (if r0 < reach { 0u64 } else { r0 - reach })..std.num.min(r0 + reach + 1, rows) {
+            let line = mid[r * cols..(r + 1) * cols]
+            for c in 0..cols { run[c] += line[c].to_f64() }
+        }
+        for q in 0..out.len() / cols {
+            let r = r0 + q
+            let to = q * cols
+            for c in 0..cols { out[to + c] = (run[c] * scale).to_f32() }
+            if r + reach + 1 < rows {
+                let line = mid[(r + reach + 1) * cols..(r + reach + 2) * cols]
+                for c in 0..cols { run[c] += line[c].to_f64() }
+            }
+            if r >= reach {
+                let line = mid[(r - reach) * cols..(r - reach + 1) * cols]
+                for c in 0..cols { run[c] -= line[c].to_f64() }
+            }
+        }
+    })
+}
+
+priv fn widen(grid: Grid, terraces: Terraces, level: [u16], rise: [f32], move near: Vec<f32>, mut h: Vec<f32>) needs { std.tasks.Tasks } {
+    let cols = grid.cols
+    let n = cols * grid.rows
+    let sum: Vec<f32> = Vec.filled(n, 0.0)
+    let dry: Vec<f32> = Vec.filled(n, 0.0)
+    let tmp: Vec<f32> = Vec.filled(n, 0.0)
+    let full = h.view_of()
+    std.tasks.par_for_chunks_mut(mut sum, cols, { r, mut out =>
+        for c in 0..cols { out[c] = if terraces.wet[level[r * cols + c].to_u64()] { 0.0 } else { full[r * cols + c] } }
+    })
+    std.tasks.par_for_chunks_mut(mut dry, cols, { r, mut out =>
+        for c in 0..cols { out[c] = if terraces.wet[level[r * cols + c].to_u64()] { 0.0 } else { 1.0 } }
+    })
+    for _ in 0..3 {
+        blur(grid, mut sum, mut tmp)
+        blur(grid, mut dry, mut tmp)
+        blur(grid, mut near, mut tmp)
+    }
+    std.tasks.par_for_chunks_mut(mut h, cols, { r, mut out =>
+        for c in 0..cols {
+            let i = r * cols + c
+            if terraces.wet[level[i].to_u64()] || dry[i] <= 1.0e-4 { continue }
+            let t = std.f64.clamp((near[i].to_f64() - 4.0) / 2.5, 0.0, 1.0)
+            let d = std.f64.clamp((dry[i].to_f64() - 0.9) / 0.1, 0.0, 1.0)
+            let w = t * t * (3.0 - 2.0 * t) * d * d * (3.0 - 2.0 * d)
+            if w > 0.0 { out[c] += (w * (sum[i] / dry[i] - out[c]).to_f64()).to_f32() }
+        }
+    })
+    std.tasks.par_for_chunks_mut(mut near, cols, { r, mut out =>
+        for c in 0..cols { out[c] = if terraces.wet[level[r * cols + c].to_u64()] || rise[r * cols + c] > 0.0 { 1.0 } else { 0.0 } }
+    })
+    let v = h.view_of()
+    std.tasks.par_for_chunks_mut(mut tmp, cols, { r, mut out =>
+        for c in 0..cols { out[c] = v[r * cols + c] }
+        if r == 0 || r + 1 == grid.rows { return }
+        let up = v[(r - 1) * cols..r * cols]
+        let at = v[r * cols..(r + 1) * cols]
+        let down = v[(r + 1) * cols..(r + 2) * cols]
+        let shut = near[(r - 1) * cols..(r + 2) * cols]
+        for c in 1..cols - 1 {
+            let above = shut[c - 1] + shut[c] + shut[c + 1]
+            let beside = shut[cols + c - 1] + shut[cols + c] + shut[cols + c + 1]
+            let below = shut[cols * 2 + c - 1] + shut[cols * 2 + c] + shut[cols * 2 + c + 1]
+            if above + beside + below > 0.0 {
+                continue
+            }
+            out[c] = (up[c - 1] + 2.0 * up[c] + up[c + 1] + 2.0 * (at[c - 1] + 2.0 * at[c] + at[c + 1]) + down[c - 1] + 2.0 * down[c] + down[c + 1]) / 16.0
+        }
+    })
+    h = tmp
+}
+
+priv fn rim(grid: Grid, mut h: Vec<f32>) {
+    let cols = grid.cols
+    let rows = grid.rows
+    let last = (rows - 1) * cols
+    for c in 0..cols {
+        rim_line(mut h, c, cols + c, cols * 2 + c, cols * 3 + c, cols * 4 + c, cols * 8 + c)
+        let e = last + c
+        rim_line(mut h, e, e - cols, e - cols * 2, e - cols * 3, e - cols * 4, e - cols * 8)
+    }
+    for r in 0..rows {
+        rim_line(mut h, r * cols, r * cols + 1, r * cols + 2, r * cols + 3, r * cols + 4, r * cols + 8)
+        let e = r * cols + cols - 1
+        rim_line(mut h, e, e - 1, e - 2, e - 3, e - 4, e - 8)
+    }
+}
+
+priv fn rim_line(mut h: Vec<f32>, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) {
+    let at = h[e]
+    let up = std.f32.clamp((at - h[f]) / 4.0, -0.5, 0.5)
+    h[a] = at + up * 4.0
+    h[b] = at + up * 3.0
+    h[c] = at + up * 2.0
+    h[d] = at + up
+}
+
+priv fn plane(grid: Grid, v: [f32], k: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled(grid.cols * grid.rows, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, grid.cols, { r, mut to =>
+        let from = v[(r * 4 + k) * grid.cols..(r * 4 + k + 1) * grid.cols]
+        for c in 0..to.len() { to[c] = from[c] }
+    })
+    out
+}
+
+fn Terraces.heights(terraces: Terraces, grid: Grid, relief: Relief) -> Raw needs { std.tasks.Tasks } {
+    let level: Vec<u16> = Vec.filled(grid.cols * grid.rows, 0)
+    std.tasks.par_for_chunks_mut(mut level, grid.cols, { r, mut out => terraces.level_row(grid.step, r, mut out) })
+    let steps = terraces.steps()
+    let edges = Edges { bank: [], cliff: [] }
+    for i in 0..steps.lo.len() {
+        let lo = steps.lo[i].to_u64()
+        let hi = steps.hi[i].to_u64()
+        let b = terraces.wet[lo] || terraces.wet[hi]
+        edges.bank.push(b)
+        edges.cliff.push(!b && terraces.values[hi] - terraces.values[lo] >= relief.cliff - 1.0e-6)
+    }
+    let near = belts(grid, terraces, steps)
+    let all: Vec<f32> = Vec.filled(grid.cols * grid.rows * 4, 0.0)
+    std.tasks.par_for_chunks_mut(
+        mut all, grid.cols * 4, { r, mut out => sum_row(grid, relief, terraces, edges, near, level[r * grid.cols..(r + 1) * grid.cols], r, mut out) }
+    )
+    let h = plane(grid, all, 0)
+    let up = plane(grid, all, 1)
+    let off = plane(grid, all, 2)
+    widen(grid, terraces, level, up, plane(grid, all, 3), mut h)
+    rim(grid, mut h)
+    Raw { h, rise: up, off }
+}
