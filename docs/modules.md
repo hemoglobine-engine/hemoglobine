@@ -55,6 +55,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `walker` | One body that walks, runs, follows a way, slides, falls, leaps, vaults and climbs over any ground that the game describes | |
 | `vehicles` | Kinds of vehicles with numbers, driving over a road, springs, jumps, knocks, seats and doors, fuel, damage, keys, a driver that follows a way | `roles` |
 | `vehicles_view` | The rig of a vehicle in motion: wheels, doors, steering, lamps, and where the hands and feet of each rider rest | `man`, `motion`, `vehicles` |
+| `easing` | Values that follow others smoothly, and angles that wrap | |
 | `animals` | Herds that graze, rest, take fright and come back, beasts that guard a den, young that follow, and the steering round what is shut | `easing`, `rand`, `roles` |
 | `inventory` | Things in cells, in slots or in a heap: room, piles, moves, weight | |
 | `rooms` | A house from its kind and a seed: rooms, inner walls, doorways and furniture, with a free way to each of them | `rand` |
@@ -81,7 +82,6 @@ A module is one folder with one concern. The folder name is its namespace.
 | `resolution` | Share of the full resolution, fixed or by a time goal | `plat` |
 | `daylight` | Date, hour and place of the sun | |
 | `optics` | Camera, frame constants, what the camera sees | |
-| `easing` | Values that follow others smoothly, and angles that wrap | |
 | `camera` | View from above, over the shoulder and through the eyes: zoom stops, turns, pans, groups, walls between | `easing`, `optics` |
 | `shading` | Loads shader texts, draws passes over the full picture | `plat` |
 | `strokes` | Lines and dashes in the scene with a width in pixels: before things, faint behind them, or over all | `optics`, `plat`, `shading` |
