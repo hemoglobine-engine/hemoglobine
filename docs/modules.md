@@ -73,6 +73,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `lighting` | Lamps and their shadow maps | `optics`, `plat` |
 | `skylight` | Colours of the sky by hour, and light from the open sky | `daylight`, `optics`, `plat`, `shading` |
 | `ground` | Land from heights or from terraces: height, slope and kind at a point, cliffs, roads, tunnels, ditches, pits, far land. It makes all that on all cores | `outlines`, `overlay`, `roles` |
+| `ground_view` | The land on the card: heights in tiles that follow the eye, squares in the right size for the eye, the sun and the lamps, holes | `depot`, `ground`, `optics`, `outlines`, `overlay`, `plat`, `tiling` |
 | `weather` | Kinds of weather, change, wind, gusts, a forecast, wet and snowy ground | `rand` |
 | `weather_view` | What falls over the picture, gusts as lines, dry places, roofs that catch snow | `body`, `optics`, `rand`, `roles`, `weather` |
 | `solids` | Draws many models in few calls, for the eye and for each shadow map | `body`, `man`, `optics`, `plat`, `shading`, `shadows` |

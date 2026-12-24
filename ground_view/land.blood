@@ -1,0 +1,132 @@
+namespace ground_view
+
+priv const CUTS: u64 = 32
+priv const FLOORS: u64 = 8
+priv const NEAR: u64 = 16
+priv const FLOATS: u64 = 148 + CUTS * 12 + NEAR * NEAR
+
+/// Must match `Land` and `LAND_ARGS` in `land.metal`.
+pub struct Land {
+    data: Vec<f32>
+    cut_at: Option<math.Vec2> = .None
+    nearest: Vec<(f32, u32)> = []
+    sheets: Sheets
+    index: plat.Buf
+    pub second: Option<(math.Vec2, math.Vec2)> = .None
+}
+
+pub fn Land.new(gpu: plat.Gpu, from: ground.Ground, mut d: depot.Depot, room: math.Vec2) -> Land needs { plat.Rt, depot.Pages, std.tasks.Tasks } {
+    let data: Vec<f32> = Vec.filled(FLOATS, 0.0)
+    for (at, x) in [
+        (0u64, from.cols.to_f32()), (1u64, from.rows.to_f32()), (2u64, from.step), (132u64, from.far.cols.to_f32()), (133u64, from.far.rows.to_f32())
+        (134u64, from.far.step), (135u64, from.far.join), (136u64, from.far.x), (137u64, from.far.z), (138u64, from.width()), (139u64, from.depth())
+        (147u64, 2.0 * from.far.round)
+    ] {
+        data[at] = x
+    }
+    let land = Land { data, sheets: Sheets.new(gpu, from, mut d, room), index: gpu.buf_u32(patch_index()) }
+    land.cuttings(from, math.Vec2.ZERO)
+    land
+}
+
+pub fn Land.follow(mut land: Land, gpu: plat.Gpu, frame: plat.Frame, from: ground.Ground, eye: math.Vec2) needs { plat.Rt, std.tasks.Tasks } {
+    land.cuttings(from, eye)
+    land.sheets.follow(gpu, frame, from, eye, land.second)
+}
+
+pub fn Land.changed(mut land: Land, from: ground.Ground, part: ground.Part) { land.sheets.changed(from, part) }
+
+pub fn Land.counts(land: Land) -> [(u64, u64); 4] { land.sheets.counts() }
+
+pub fn Land.vertex(land: Land, pass: plat.Pass) needs { plat.Rt } {
+    pass.vdata(10, land.data)
+    pass.vtex(10, land.sheets.heights.tex)
+    pass.vtex(11, land.sheets.cliff.tex)
+    pass.vtex(12, land.sheets.floors.tex)
+    pass.vtex(18, land.sheets.far.tex)
+}
+
+pub fn Land.fragment(land: Land, pass: plat.Pass) needs { plat.Rt } {
+    pass.fdata(10, land.data)
+    pass.ftex(10, land.sheets.heights.tex)
+    pass.ftex(11, land.sheets.cliff.tex)
+    pass.ftex(12, land.sheets.floors.tex)
+    pass.ftex(18, land.sheets.far.tex)
+}
+
+pub fn Land.draw(land: Land, pass: plat.Pass, patches: Patches) needs { plat.Rt } {
+    pass.vbuf(2, patches.buf.now(), 0)
+    pass.indexed(land.index, 0, PATCH_POINTS, patches.count())
+}
+
+priv fn Land.cuttings(mut land: Land, from: ground.Ground, eye: math.Vec2) {
+    if land.cut_at is .Some(cut_at) {
+        if from.floors.len() <= FLOORS && from.cuts.len() <= CUTS || cut_at.distance(eye) < 8.0 { return }
+    }
+    land.cut_at = .Some(eye)
+    land.nearest.clear()
+    for i in 0..from.floors.len() { land.nearest.push((from.floors[i].lo.max(eye).min(from.floors[i].hi).distance(eye), i.to_u32())) }
+    first_of(mut land.nearest, FLOORS)
+    let n = std.num.min(land.nearest.len(), FLOORS)
+    land.data[3] = n.to_f32()
+    for i in 0..n {
+        let floor: view ground.Floor = from.floors[land.nearest[i].1.to_u64()]
+        for k in 0..4 {
+            land.data[4 + i * 8 + k * 2] = floor.corners[k].x
+            land.data[5 + i * 8 + k * 2] = floor.corners[k].y
+        }
+        four(mut land.data, 68 + i * 4, floor.from, floor.to)
+        four(mut land.data, 100 + i * 4, floor.lo, floor.hi)
+    }
+    land.nearest.clear()
+    for i in 0..from.cuts.len() {
+        let (lo, hi) = from.cuts[i].reach()
+        land.nearest.push((lo.max(eye).min(hi).distance(eye), i.to_u32()))
+    }
+    first_of(mut land.nearest, CUTS)
+    let n = std.num.min(land.nearest.len(), CUTS)
+    let lo = from.cut_lo
+    let hi = from.cut_hi
+    land.data[144] = n.to_f32()
+    for i in 0..n {
+        let cut = from.cuts[land.nearest[i].1.to_u64()]
+        let (a, b) = cut.reach()
+        lo = if i == 0 { a } else { lo.min(a) }
+        hi = if i == 0 { b } else { hi.max(b) }
+        let at = 148 + i * 12
+        four(mut land.data, at, cut.a, cut.b)
+        four(mut land.data, at + 4, math.Vec2.new(cut.half, cut.from), math.Vec2.new(cut.total, cut.deep))
+        four(mut land.data, at + 8, math.Vec2.new(cut.deeper, if cut.first { 1.0f32 } else { 0.0 }), math.Vec2.new(if cut.last { 1.0f32 } else { 0.0 }, 0.0))
+    }
+    four(mut land.data, 140, lo, hi)
+    let per = math.Vec2.new(NEAR.to_f32() / std.f32.max(hi.x - lo.x, 0.1), NEAR.to_f32() / std.f32.max(hi.y - lo.y, 0.1))
+    land.data[145] = per.x
+    land.data[146] = per.y
+    let bits: [u32; 256] = [0u32; 256]
+    for i in 0..n {
+        let (a, b) = from.cuts[land.nearest[i].1.to_u64()].reach()
+        for y in square(a.y - lo.y, per.y)..square(b.y - lo.y, per.y) + 1 {
+            for x in square(a.x - lo.x, per.x)..square(b.x - lo.x, per.x) + 1 { bits[y * NEAR + x] |= 1u32 << i.to_u32() }
+        }
+    }
+    for i in 0..NEAR * NEAR { land.data[148 + CUTS * 12 + i] = std.f32.from_bits(bits[i]) }
+}
+priv fn square(off: f32, per: f32) -> u64 { std.num.min(std.f32.max(off * per, 0.0).to_u64(), NEAR - 1) }
+
+priv fn first_of(mut v: Vec<(f32, u32)>, n: u64) {
+    if v.len() <= n { return }
+    for i in 0..n {
+        let best = i
+        for k in i + 1..v.len() { if v[k].0 < v[best].0 { best = k } }
+        let was = v[i]
+        v[i] = v[best]
+        v[best] = was
+    }
+}
+
+priv fn four(mut out: Vec<f32>, at: u64, a: math.Vec2, b: math.Vec2) {
+    out[at] = a.x
+    out[at + 1] = a.y
+    out[at + 2] = b.x
+    out[at + 3] = b.y
+}
