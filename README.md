@@ -77,6 +77,12 @@ mkdir -p samples/tunes/out && blood build tunes.main -o samples/tunes/out/tunes 
 mkdir -p samples/duel/out && blood build duel.main -o samples/duel/out/duel && samples/duel/out/duel
 ```
 
+`samples/papers` keeps the papers of a ship in the terminal: a log with entries, corrections and lines crossed out, and a sea chart with a route, places, dangers and marks in pencil. A wave takes the papers, and the kept copy brings them back.
+
+```zsh
+mkdir -p samples/papers/out && blood build papers.main -o samples/papers/out/papers && samples/papers/out/papers
+```
+
 ## Models and rigs
 
 - `tools/models.sh FROM TO` makes `.body` files from Forma texts. Each file holds all levels of detail. Two colours in one plane would flicker, so the tool refuses such a model.
