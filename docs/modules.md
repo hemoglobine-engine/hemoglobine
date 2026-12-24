@@ -37,6 +37,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `text` | Font reader, rasteriser, glyph atlas | |
 | `body` | `.body` models and their levels of detail | |
 | `man` | `.bdc` rigs, clips, and poses for models with joints | |
+| `ways` | Search over the ground on foot and on wheels, links such as jumps and ladders, search on a second task, kept ways | `depot`, `roles` |
 | `inventory` | Things in cells, in slots or in a heap: room, piles, moves, weight | |
 | `stats` | Ranks, points, prices, levels, experience, perks, bonuses with their source and end | `roles` |
 | `needs` | Meters that drain and fill, with stages: hunger, breath, warmth, oxygen | `roles` |

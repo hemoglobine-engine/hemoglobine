@@ -1,0 +1,539 @@
+namespace ways
+
+@derive(Copy, Eq) pub enum Found { Nowhere, Nearly, There, Stale }
+
+@derive(Copy) pub struct Limits {
+    pub clear: f32 = 0.375
+    pub start: i64 = 6
+    pub goal: i64 = 16
+    pub slack: f32 = 0.75
+    pub most: u64 = 1_000_000
+    pub most_seek: u64 = 200_000
+}
+
+priv const DONE: u8 = 0x80
+priv const LINKED: u8 = 0x40
+priv const LOOKS_UP: u64 = 2048
+priv const WIDE: u64 = 250_000
+priv const MOST_RUNS: u32 = 0xFF_FFFE
+
+pub struct Search {
+    pub opened: u64 = 0
+    pub toll: f32 = 0.0
+    priv limits: Limits
+    priv grid: Grid
+    priv goer: Goer = Goer {}
+    priv bars: bool = false
+    priv cheapest: f32 = 1.0
+    priv parts: Parts
+    priv gates: Vec<u32> = []
+    priv seen: Vec<bool> = []
+    priv extra: Vec<Link> = []
+    priv stops: Vec<u64>
+    priv blocks: Vec<u32> = []
+    priv heard: u64
+    priv g: Vec<f32>
+    priv stamp: Vec<u32>
+    priv over: Vec<(u32, u32)> = []
+    priv legs: Vec<(u64, math.Vec2, math.Vec2)> = []
+    priv heap: Heap
+    priv cells: Vec<u32> = []
+    priv run: u32 = 0
+    priv used: u64 = 0
+    priv nearest: u64 = 0
+    priv first: u64 = 0
+    priv last: u64 = 0
+    priv round: f32 = 0.0
+    priv end: u64 = 0
+}
+
+pub fn Search.new<G: Ground>(ground: G, move parts: Parts, limits: Limits) -> Search {
+    let grid = ground.grid()
+    let count = grid.cols * grid.rows
+    let search = Search {
+        limits, grid, parts: move parts, stops: Vec.filled(count / 64 + 1, 0), heard: 0, g: Vec.filled(count, 0.0), stamp: Vec.filled(count, 0), heap: Heap.new(1 << 16)
+    }
+    let links = ground.links()
+    for k in 0..links.list.len() {
+        let (a, b) = (search.parts.at(links.list[k].a.to_u64()), search.parts.at(links.list[k].b.to_u64()))
+        if a != b || a == 0 { search.gates.push(k.to_u32()) }
+    }
+    for i in 0..count { if ground.stops(i) { search.set(i, true) } }
+    search.follow(ground, true)
+    search
+}
+
+priv fn Search.set(mut search: Search, i: u64, stops: bool) {
+    let bit = 1u64 << (i & 63)
+    search.stops[i >> 6] = if stops { search.stops[i >> 6] | bit } else { search.stops[i >> 6] & ~bit }
+}
+
+priv fn Search.follow<G: Ground>(mut search: Search, ground: G, all: bool) {
+    let n = ground.changes().count()
+    if n == search.heard { return }
+    let (cols, rows) = (search.grid.cols, search.grid.rows)
+    let whole = n - search.heard > RING / 2
+    for k in if whole { n - 1 } else { search.heard }..n {
+        let rect = if whole { Rect { c0: 1, c1: cols - 1, r0: 1, r1: rows - 1 } } else { ground.changes().rect(k) }
+        for r in std.num.max(rect.r0, 1)..std.num.min(rect.r1, rows - 1) { for c in std.num.max(rect.c0, 1)..std.num.min(rect.c1, cols - 1) {
+            let i = r * cols + c
+            let stops = ground.stops(i)
+            if !all && stops == search.closed(i) { continue }
+            search.set(i, stops)
+            if stops { continue }
+            let beside: [u64; 4] = [0; 4]
+            let count: u64 = 0
+            for j in [i - cols, i - 1, i + 1, i + cols] { if !search.closed(j) {
+                beside[count] = j
+                count += 1
+            } }
+            search.parts.opens(i, beside[..count])
+        } }
+    }
+    search.heard = n
+}
+
+pub fn Search.rest(mut search: Search) needs { depot.Pages } {
+    if search.used < WIDE && search.run < MOST_RUNS { return }
+    depot.wipe(mut search.stamp)
+    depot.wipe_f32(mut search.g)
+    search.used = 0
+    search.run = 0
+}
+
+@inline priv fn Search.way(s: Search, i: u64) -> u8 { (s.stamp[i] & 0xFF).to_u8() }
+@inline priv fn Search.known(s: Search, i: u64) -> bool { s.stamp[i] >> 8 == s.run }
+@inline priv fn Search.closed(s: Search, i: u64) -> bool { (s.stops[i >> 6] >> (i & 63) & 1) != 0 }
+
+priv fn Search.link<G: Ground>(search: Search, ground: G, n: u64) -> Link {
+    let fixed = ground.links().list.len()
+    if n < fixed { ground.links().list[n] } else { search.extra[n - fixed] }
+}
+
+priv fn Search.passes<G: Ground>(search: Search, ground: G, n: u64) -> bool { search.goer.takes(ground.links().list[n]) && !ground.links().shut(n) }
+
+priv fn Search.begins<G: Ground, B: Barrier>(mut search: Search, ground: G, goer: Goer, blocks: [B], extra: [Link]) {
+    search.goer = goer
+    search.bars = false
+    search.cheapest = 1.0
+    for price in goer.price {
+        if price >= SHUT { search.bars = true }
+        search.cheapest = std.f32.min(search.cheapest, price)
+    }
+    search.extra.clear()
+    for link in extra { search.extra.push(link) }
+    for k in 0..search.blocks.len() { search.set(search.blocks[k].to_u64(), false) }
+    search.blocks.clear()
+    search.follow(ground, false)
+    let grid = search.grid
+    let clear = search.limits.clear
+    for block in blocks {
+        let (at, reach) = (block.at(), block.reach())
+        for r in grid.row(at.y - reach.y - clear)..grid.row(at.y + reach.y + clear) + 1 {
+            for c in grid.col(at.x - reach.x - clear)..grid.col(at.x + reach.x + clear) + 1 {
+                let i = r * grid.cols + c
+                if search.closed(i) || block.gap(grid.middle(i)) >= clear { continue }
+                search.set(i, true)
+                search.blocks.push(i.to_u32())
+            }
+        }
+    }
+}
+
+priv fn Search.spread<G: Ground>(mut search: Search, ground: G, a: u64) {
+    search.seen.clear()
+    for _ in 0..search.parts.count + 1 { search.seen.push(false) }
+    search.seen[search.parts.at(a).to_u64()] = true
+    let more = true
+    while more {
+        more = false
+        for k in 0..search.parts.joined.len() {
+            let (c, d) = search.parts.joined[k]
+            if search.meet(c, d) || search.meet(d, c) { more = true }
+        }
+        for k in 0..search.extra.len() {
+            let link = search.extra[k]
+            if search.goer.takes(link) && search.meet(search.parts.at(link.a.to_u64()), search.parts.at(link.b.to_u64())) { more = true }
+        }
+        for k in 0..search.gates.len() {
+            let n = search.gates[k].to_u64()
+            let link = ground.links().list[n]
+            let (c, d) = (search.parts.at(link.a.to_u64()), search.parts.at(link.b.to_u64()))
+            if search.seen[c.to_u64()] && !search.seen[d.to_u64()] && search.passes(ground, n) && search.meet(c, d) { more = true }
+        }
+    }
+}
+
+priv fn Search.meet(mut search: Search, a: u32, b: u32) -> bool {
+    if a == 0 || b == 0 || !search.seen[a.to_u64()] || search.seen[b.to_u64()] { return false }
+    search.seen[b.to_u64()] = true
+    true
+}
+
+@inline priv fn Search.shut<G: Ground>(s: Search, ground: G, i: u64) -> bool {
+    if s.closed(i) || s.bars && s.goer.price[ground.kind(i)] >= SHUT { return true }
+    let k = s.goer.half
+    if k == 0 { return false }
+    let (cols, rows) = (s.grid.cols, s.grid.rows)
+    let c = i % cols
+    let r = i / cols
+    if c < k || r < k || c + k >= cols || r + k >= rows { return true }
+    for n in [k, (k + 1) / 2] {
+        let d = n * 7 / 10
+        for j in [i - n, i + n, i - n * cols, i + n * cols, i - d - d * cols, i + d - d * cols, i - d + d * cols, i + d + d * cols] {
+            if s.closed(j) { return !s.by_end(c, r, k) }
+        }
+    }
+    false
+}
+
+priv fn Search.by_end(search: Search, c: u64, r: u64, k: u64) -> bool {
+    for e in [search.first, search.last] {
+        let (a, b) = (e % search.grid.cols, e / search.grid.cols)
+        if (if c > a { c - a } else { a - c }) <= k && (if r > b { r - b } else { b - r }) <= k { return true }
+    }
+    false
+}
+
+priv fn Search.fits<G: Ground>(search: Search, ground: G, i: u64, there: bool, calm: bool) -> bool {
+    !search.shut(ground, i) && (!there || search.seen[search.parts.at(i).to_u64()]) && !(calm && ground.avoids(i))
+}
+
+priv fn Search.near<G: Ground>(search: Search, ground: G, i: u64, rings: i64, there: bool, calm: bool) -> Option<u64> {
+    if search.fits(ground, i, there, calm) { return .Some(i) }
+    let (cols, rows) = (search.grid.cols.to_i64(), search.grid.rows.to_i64())
+    let c = i.to_i64() % cols
+    let r = i.to_i64() / cols
+    let best: Option<u64> = .None
+    let least = std.i64.MAX
+    for k in 1..rings + 1 {
+        if k * k > least { break }
+        for a in -k..k + 1 {
+            for p in [(a, -k), (a, k), (-k, a), (k, a)] {
+                let x = c + p.0
+                let z = r + p.1
+                if x < 0 || z < 0 || x >= cols || z >= rows { continue }
+                let d = p.0 * p.0 + p.1 * p.1
+                if d < least && search.fits(ground, (z * cols + x).to_u64(), there, calm) {
+                    least = d
+                    best = .Some((z * cols + x).to_u64())
+                }
+            }
+        }
+    }
+    best
+}
+
+@inline priv fn Search.flat(s: Search, i: u64, j: u64) -> f32 {
+    let (c, gc) = (i % s.grid.cols, j % s.grid.cols)
+    let (r, gr) = (i / s.grid.cols, j / s.grid.cols)
+    let a = (std.num.max(c, gc) - std.num.min(c, gc)).to_f32()
+    let b = (std.num.max(r, gr) - std.num.min(r, gr)).to_f32()
+    (std.f32.max(a, b) + 0.41421356 * std.f32.min(a, b)) * s.cheapest
+}
+
+@inline priv fn Search.left<G: Ground>(s: Search, ground: G, j: u64, b: u64) -> f32 {
+    if s.round > 0.0 { std.f32.max(s.flat(j, b) - s.round, 0.0) } else { s.flat(j, b) + ground.least(j, b) }
+}
+
+priv fn Search.reach<G: Ground>(mut search: Search, ground: G, j: u64, b: u64, g: f32, by: u8) {
+    search.g[j] = g
+    search.stamp[j] = search.run << 8 | by.to_u32()
+    search.heap.push(g + search.left(ground, j, b), j)
+}
+
+priv fn Search.leap<G: Ground>(mut search: Search, ground: G, link: Link, n: u64, b: u64, here: f32) {
+    let j = link.b.to_u64()
+    let g = here + link.price
+    if search.closed(j) || search.known(j) && ((search.way(j) & DONE) != 0 || g >= search.g[j]) { return }
+    search.over.push((j.to_u32(), n.to_u32()))
+    search.reach(ground, j, b, g, LINKED)
+}
+
+priv fn Search.walk<G: Ground>(mut search: Search, ground: G, a: u64, b: u64, stale: () -> bool, ends: u64 -> bool) -> Found {
+    let cols = search.grid.cols
+    let goer = search.goer
+    let best = std.f32.INFINITY
+    search.nearest = a
+    if search.run >= MOST_RUNS {
+        for i in 0..search.stamp.len() { search.stamp[i] = 0 }
+        search.run = 0
+    }
+    search.run += 1
+    let run = search.run
+    search.heap.clear()
+    search.over.clear()
+    search.opened = 0
+    search.reach(ground, a, b, 0.0, 0)
+    let step = [0 - cols.to_i64(), 1 - cols.to_i64(), 1, cols.to_i64() + 1, cols.to_i64(), cols.to_i64() - 1, -1, -1 - cols.to_i64()]
+    while search.heap.len() > 0 {
+        let i = search.heap.pop()
+        if (search.way(i) & DONE) != 0 && search.known(i) { continue }
+        if ends(i) {
+            search.end = i
+            return .There
+        }
+        search.stamp[i] = search.stamp[i] | DONE.to_u32()
+        search.opened += 1
+        search.used += 1
+        if search.round > 0.0 && search.opened > search.limits.most_seek { return .Nowhere }
+        if goer.nearly {
+            let left = search.flat(i, b)
+            if left < best {
+                best = left
+                search.nearest = i
+            }
+            if search.opened > search.limits.most { return .Nearly }
+        }
+        if search.opened % LOOKS_UP == 0 { if stale() { return .Stale } }
+        let open: [bool; 8] = [false; 8]
+        let near: [u64; 8] = [0; 8]
+        for k in 0..8 {
+            near[k] = (i.to_i64() + step[k]).to_u64()
+            open[k] = !search.shut(ground, near[k])
+        }
+        let here = search.g[i]
+        let h = ground.height(i)
+        for k in 0..8 {
+            if !open[k] || ((k & 1) == 1 && (!open[k - 1] || !open[(k + 1) & 7])) { continue }
+            let j = near[k]
+            let old = search.known(j)
+            if old && (search.way(j) & DONE) != 0 { continue }
+            let far: f32 = if (k & 1) == 1 { 1.41421356 } else { 1.0 }
+            if goer.climb > 0.0 && (ground.height(j) - h).abs() > goer.climb * far * search.grid.cell + 0.1 { continue }
+            let g = here + priced(ground, goer, j, far) + ground.step(i, j)
+            if old && g >= search.g[j] { continue }
+            search.g[j] = g
+            search.stamp[j] = run << 8 | k.to_u32()
+            search.heap.push(g + search.left(ground, j, b), j)
+        }
+        if ground.links().any(i) {
+            let n = ground.links().first(i)
+            while n < ground.links().list.len() && ground.links().list[n].a.to_u64() == i {
+                if search.passes(ground, n) { search.leap(ground, ground.links().list[n], n, b, here) }
+                n += 1
+            }
+        }
+        for n in 0..search.extra.len() {
+            let link = search.extra[n]
+            if link.a.to_u64() == i && goer.takes(link) { search.leap(ground, link, ground.links().list.len() + n, b, here) }
+        }
+    }
+    .Nearly
+}
+
+@inline priv fn priced<G: Ground>(ground: G, goer: Goer, i: u64, long: f32) -> f32 {
+    let price = long * goer.price[ground.kind(i)]
+    if goer.off_road > 1.0 && !ground.road(i) { price * goer.off_road } else { price }
+}
+
+pub fn price_of_line<G: Ground>(ground: G, goer: Goer, a: math.Vec2, b: math.Vec2) -> Option<f32> { line(ground, goer, a, b, { i => ground.stops(i) }) }
+
+priv fn line<G: Ground>(ground: G, goer: Goer, a: math.Vec2, b: math.Vec2, shut: u64 -> bool) -> Option<f32> {
+    let grid = ground.grid()
+    let cell = grid.cell
+    let d = b.sub(a)
+    let long = d.length() / cell
+    let c = grid.col(a.x)
+    let r = grid.row(a.y)
+    let i = r * grid.cols + c
+    let end = grid.at(b)
+    if shut(i) { return .None }
+    if i == end { return .Some(priced(ground, goer, i, long)) }
+    let dx = d.x.abs() / cell
+    let dz = d.y.abs() / cell
+    let tx = if dx > 1.0e-6 { (if d.x > 0.0 { (c + 1).to_f32() - a.x / cell } else { a.x / cell - c.to_f32() }) / dx } else { std.f32.INFINITY }
+    let tz = if dz > 1.0e-6 { (if d.y > 0.0 { (r + 1).to_f32() - a.y / cell } else { a.y / cell - r.to_f32() }) / dz } else { std.f32.INFINITY }
+    let sx = if dx > 1.0e-6 { 1.0 / dx } else { std.f32.INFINITY }
+    let sz = if dz > 1.0e-6 { 1.0 / dz } else { std.f32.INFINITY }
+    let t: f32 = 0.0
+    let price: f32 = 0.0
+    let left = std.num.max(c, end % grid.cols) - std.num.min(c, end % grid.cols) + std.num.max(r, end / grid.cols) - std.num.min(r, end / grid.cols)
+    let h = ground.height(i)
+    let t_h: f32 = 0.0
+    while left > 0 {
+        let was = i
+        let to = std.f32.min(tx, tz)
+        price += priced(ground, goer, i, (std.f32.min(to, 1.0) - t) * long)
+        t = std.f32.min(to, 1.0)
+        if (tx - tz).abs() < 1.0e-6 && left >= 2 {
+            let x = if d.x > 0.0 { i + 1 } else { i - 1 }
+            let z = if d.y > 0.0 { i + grid.cols } else { i - grid.cols }
+            if shut(x) || shut(z) { return .None }
+            i = if d.y > 0.0 { x + grid.cols } else { x - grid.cols }
+            tx += sx
+            tz += sz
+            left -= 2
+        } else if tx < tz {
+            i = if d.x > 0.0 { i + 1 } else { i - 1 }
+            tx += sx
+            left -= 1
+        } else {
+            i = if d.y > 0.0 { i + grid.cols } else { i - grid.cols }
+            tz += sz
+            left -= 1
+        }
+        if shut(i) { return .None }
+        price += ground.step(was, i)
+        if (t - t_h) * long >= 1.0 || left == 0 {
+            if goer.climb > 0.0 && (ground.height(i) - h).abs() > goer.climb * std.f32.max((t - t_h) * long, 1.0) * cell + 0.1 { return .None }
+            h = ground.height(i)
+            t_h = t
+        }
+        if was == i { break }
+    }
+    .Some(price + priced(ground, goer, i, (1.0 - t) * long))
+}
+
+priv fn Search.line<G: Ground>(search: Search, ground: G, a: math.Vec2, b: math.Vec2) -> Option<f32> {
+    line(ground, search.goer, a, b, { i => search.shut(ground, i) })
+}
+
+priv fn Search.pull<G: Ground>(search: Search, ground: G, first: u64, last: u64, to: math.Vec2, mut out: Vec<math.Vec2>) {
+    let n = last + 1
+    let from = out.len() - 1
+    let at = first
+    while at + 1 < n {
+        let a = out[out.len() - 1]
+        let g0 = search.g[search.cells[at].to_u64()]
+        let good = at + 1
+        let bad = n
+        let jump: u64 = 2
+        while good < n - 1 {
+            let k = std.num.min(at + jump, n - 1)
+            if search.straight(ground, a, k, g0, to, n) { good = k } else {
+                bad = k
+                break
+            }
+            jump *= 2
+        }
+        while bad > good + 1 && bad < n {
+            let mid = (good + bad) / 2
+            if search.straight(ground, a, mid, g0, to, n) { good = mid } else { bad = mid }
+        }
+        out.push(if good == n - 1 { to } else { search.grid.middle(search.cells[good].to_u64()) })
+        at = good
+    }
+    if last == first && out[from].distance(to) > 0.02 { out.push(to) }
+    let k = from + 1
+    while k + 1 < out.len() {
+        let whole = search.line(ground, out[k - 1], out[k + 1])
+        let one = search.line(ground, out[k - 1], out[k])
+        let two = search.line(ground, out[k], out[k + 1])
+        if whole is .Some(w) {
+            if one is .Some(p) { if two is .Some(q) { if w <= p + q + 1.0e-3 {
+                for i in k..out.len() - 1 { out[i] = out[i + 1] }
+                out.truncate(out.len() - 1)
+                continue
+            } } }
+        }
+        k += 1
+    }
+}
+
+priv fn Search.straight<G: Ground>(search: Search, ground: G, a: math.Vec2, k: u64, g0: f32, to: math.Vec2, n: u64) -> bool {
+    let cell = search.cells[k].to_u64()
+    let p = if k == n - 1 { to } else { search.grid.middle(cell) }
+    if search.line(ground, a, p) is .Some(price) { return price <= search.g[cell] - g0 + search.limits.slack }
+    false
+}
+
+pub fn Search.find<G: Ground, B: Barrier>(
+    mut search: Search, ground: G, goer: Goer, from: math.Vec2, goal: math.Vec2, blocks: [B], extra: [Link], mut out: Vec<math.Vec2>, stale: () -> bool
+) -> Found {
+    out.clear()
+    search.opened = 0
+    search.toll = 0.0
+    search.begins(ground, goer, blocks, extra)
+    let i = search.grid.at(from)
+    let b = search.grid.at(goal)
+    search.first = i
+    search.last = b
+    let .Some(a) = search.near(ground, i, search.limits.start, false, false) else { return .Nowhere }
+    search.spread(ground, a)
+    let to = goal
+    if search.near(ground, b, search.limits.goal, true, true) is .Some(k) {
+        if k != b { to = search.grid.middle(k) }
+        b = k
+    } else if !goer.nearly { return .Nowhere }
+    if a == i {
+        if search.line(ground, from, to) is .Some(price) {
+            if price <= search.flat(a, b) + ground.least(a, b) + search.limits.slack {
+                out.push(from)
+                out.push(to)
+                return .There
+            }
+        }
+    }
+    let found = search.walk(ground, a, b, stale, { k => k == b })
+    if found != .There {
+        if found == .Stale { return .Stale }
+        if !goer.nearly || search.nearest == a { return .Nowhere }
+        b = search.nearest
+        to = search.grid.middle(b)
+        found = .Nearly
+    }
+    if !search.trace(ground, a, b) { return .Nowhere }
+    out.push(if a == i { from } else { search.grid.middle(a) })
+    let count = search.cells.len()
+    let first: u64 = 0
+    for m in 0..search.legs.len() {
+        let leg = search.legs[search.legs.len() - 1 - m]
+        let last = count - 1 - leg.0
+        search.pull(ground, first, last, leg.1, mut out)
+        out.push(leg.2)
+        first = last + 1
+    }
+    search.pull(ground, first, count - 1, to, mut out)
+    found
+}
+
+priv fn Search.trace<G: Ground>(mut search: Search, ground: G, a: u64, b: u64) -> bool {
+    search.cells.clear()
+    search.legs.clear()
+    let k = b
+    let cols = search.grid.cols.to_i64()
+    let back = [cols, cols - 1, -1, -1 - cols, 0 - cols, 1 - cols, 1, cols + 1]
+    while k != a {
+        search.cells.push(k.to_u32())
+        if (search.way(k) & LINKED) != 0 {
+            let count = search.over.len()
+            while count > 0 && search.over[count - 1].0.to_u64() != k { count -= 1 }
+            if count == 0 { return false }
+            let link = search.link(ground, search.over[count - 1].1.to_u64())
+            search.legs.push((search.cells.len(), link.from, link.to))
+            search.toll += link.toll
+            k = link.a.to_u64()
+        } else { k = (k.to_i64() + back[(search.way(k) & 7).to_u64()]).to_u64() }
+    }
+    search.cells.push(a.to_u32())
+    search.cells.reverse()
+    true
+}
+
+pub fn Search.seek<G: Ground, B: Barrier>(
+    mut search: Search, ground: G, goer: Goer, from: math.Vec2, around: math.Vec2, reach: f32, blocks: [B], extra: [Link], stale: () -> bool,
+    ends: u64 -> bool
+) -> Option<math.Vec2> {
+    search.opened = 0
+    search.begins(ground, goer, blocks, extra)
+    let i = search.grid.at(from)
+    let b = search.grid.at(around)
+    search.first = i
+    search.last = b
+    let .Some(a) = search.near(ground, i, search.limits.start, false, false) else { return .None }
+    search.spread(ground, a)
+    let far = (reach / search.grid.cell).to_i64()
+    let near = false
+    for r in -far..far + 1 { for c in -far..far + 1 {
+        if near { break }
+        let j = b.to_i64() + r * search.grid.cols.to_i64() + c
+        if j < 0 || j >= search.g.len().to_i64() || c * c + r * r > far * far { continue }
+        near = search.fits(ground, j.to_u64(), true, false)
+    } }
+    if !near { return .None }
+    search.round = reach / search.grid.cell + 1.0
+    let found = search.walk(ground, a, b, stale, ends)
+    search.round = 0.0
+    if found == .There { .Some(search.grid.middle(search.end)) } else { .None }
+}
