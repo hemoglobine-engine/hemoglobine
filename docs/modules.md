@@ -51,6 +51,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `loot` | Tables of what a place holds, drawn from a seed or a stream, and what is left in each place that somebody opened | `rand`, `roles` |
 | `dialogue` | Talks as graphs: lines, choices, conditions, deeds, checks, memory | `rand`, `records`, `save` |
 | `notices` | Lines that come by place, ground, hour or event, once or again, and wait for a quiet moment | |
+| `journal` | Entries that the game adds or the player writes, corrects and crosses out, what changed since a version, and offers that wait until the player takes or refuses them | |
 | `fps` | Frame counter: pictures per second and the longest gap | |
 | `resolution` | Share of the full resolution, fixed or by a time goal | `plat` |
 | `daylight` | Date, hour and place of the sun | |
