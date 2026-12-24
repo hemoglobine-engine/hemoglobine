@@ -34,6 +34,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `turns` | Turns by roll or by side: who joins and leaves, rounds, and what each may still do in a turn | `roles` |
 | `overlay` | Numbers of a mapped file with the changes on top: one writer, many readers | |
 | `outlines` | Rings and lines on the plane: inside, distance, cuts, round corners, triangles, fast lookup | |
+| `health` | Layers that stop a hit one after another, parts of a body, wounds and their care, bleeding, going down, morale as a bar with stages | `roles` |
 | `scene` | Readers for scene files and settings | |
 | `sound` | Loads and makes sounds, plays them by group and in space, loops, motors, music with fades, files as streams, loudness | `plat`, `rand` |
 | `depot` | Mapped file for a made world | |
