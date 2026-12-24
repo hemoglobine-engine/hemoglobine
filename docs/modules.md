@@ -52,6 +52,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `dialogue` | Talks as graphs: lines, choices, conditions, deeds, checks, memory | `rand`, `records`, `save` |
 | `notices` | Lines that come by place, ground, hour or event, once or again, and wait for a quiet moment | |
 | `journal` | Entries that the game adds or the player writes, corrects and crosses out, what changed since a version, and offers that wait until the player takes or refuses them | |
+| `map` | Layers of markers, places with a name, routes, and which marker or place lies at a point | |
 | `fps` | Frame counter: pictures per second and the longest gap | |
 | `resolution` | Share of the full resolution, fixed or by a time goal | `plat` |
 | `daylight` | Date, hour and place of the sun | |
@@ -66,6 +67,8 @@ A module is one folder with one concern. The folder name is its namespace.
 | `dialogue_screen` | A column for talks: rows that stay, offers, scrolling, keys and pointer, the place of each row for a painter. `Plain` is a ready painter | `dialogue`, `plat`, `ui` |
 | `inventory_screen` | Things on the screen: they fly, lift, shake and follow the pointer over cells and slots, and it answers what the player wants | `plat`, `ui` |
 | `stats_screen` | Values and perks on the screen: what the player looks at, the second press that buys, how a tree opens and fills. `Plain` is a ready painter | `plat`, `stats`, `ui` |
+| `journal_screen` | Pages, leaves that turn, writing, crossing out and a pile of offers. It answers what the player did. `Plain` is a ready painter | `journal`, `plat`, `ui` |
+| `map_screen` | A view that pans and zooms, the thing under the pointer, names that do not overlap, a legend and a ruler. `Plain` is a ready painter | `map`, `plat`, `ui` |
 | `rest_screen` | A picker of hours with the light of each hour, and a strip of the hours that pass | `plat`, `ui` |
 | `tiling` | Sparse textures, masks and buffers that follow the eye | `plat` |
 | `shadows` | Shadow maps of the sun, for still and for moving things | `optics`, `plat` |
