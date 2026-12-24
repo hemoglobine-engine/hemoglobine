@@ -44,6 +44,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `stats` | Ranks, points, prices, levels, experience, perks, bonuses with their source and end | `roles` |
 | `needs` | Meters that drain and fill, with stages: hunger, breath, warmth, oxygen | `roles` |
 | `condition` | Change of a thing by use and by time: wear, faults, repair, spoiling, cooking | |
+| `making` | Recipes: parts, tools, places, time, grade, what is missing, a bench that works on one job after the other | `roles` |
 | `dialogue` | Talks as graphs: lines, choices, conditions, deeds, checks, memory | `rand`, `records`, `save` |
 | `notices` | Lines that come by place, ground, hour or event, once or again, and wait for a quiet moment | |
 | `fps` | Frame counter: pictures per second and the longest gap | |
