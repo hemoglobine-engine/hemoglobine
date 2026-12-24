@@ -11,6 +11,11 @@ A module is one folder with one concern. The folder name is its namespace.
 5. Rules and picture never share a module. The rules of a module run without a window.
 6. A module that a game does not call costs nothing. A warm module allocates nothing in a frame.
 7. Only `plat` talks to macOS.
+8. A person is a number. Each module keeps its own record for that number. There is no common character type.
+9. Two modules of the game rules know each other only through a role of `roles`. For example, `combat` knows a `Target`, but not `health`.
+10. Time comes in seconds, and chance comes from a stream of the game. No module knows a step rate or holds a seed of its own.
+11. Each state can save itself as a plain struct.
+12. A switch that only one game needs shows a wrong cut. Move the cut, and do not add the switch.
 
 ## Table
 
@@ -22,6 +27,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `timing` | Fixed steps at the rate that the game picks, and the time at which a picture shows | |
 | `controls` | Actions of the game, the keys that start them, key signs | `plat` |
 | `settings` | Choices of the player: name, kind, first value, file | |
+| `roles` | What a module may know of another one: `Target`, `Actor`, `Owner`, `Values`, `Sign`, `Land`, `Guide`. A person is a number | |
 | `records` | Data tables in JSON, with errors that name the file and the key | |
 | `rand` | Number streams | |
 | `save` | Whole numbers of 64 bits in JSON | |
