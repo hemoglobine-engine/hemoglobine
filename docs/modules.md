@@ -30,7 +30,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `roles` | What a module may know of another one: `Target`, `Actor`, `Owner`, `Values`, `Sign`, `Land`, `Guide`. A person is a number | |
 | `records` | Data tables in JSON, with errors that name the file and the key | |
 | `rand` | Number streams | |
-| `save` | Whole numbers of 64 bits in JSON | |
+| `save` | Slots with a title and a time, one struct of the game in each, written on a second task, and the faults of a file | |
 | `scene` | Readers for scene files and settings | |
 | `sound` | Loads and makes sounds, plays them by group and in space, loops, motors, music with fades, files as streams, loudness | `plat`, `rand` |
 | `depot` | Mapped file for a made world | |
