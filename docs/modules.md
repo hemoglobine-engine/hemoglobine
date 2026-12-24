@@ -29,7 +29,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `settings` | Choices of the player: name, kind, first value, file | |
 | `roles` | What a module may know of another one: `Target`, `Actor`, `Owner`, `Values`, `Sign`, `Land`, `Guide`, `Shape`. Cells of the ground. A person is a number | |
 | `records` | Data tables in JSON, with errors that name the file and the key | |
-| `rand` | Number streams | |
+| `rand` | Number streams, and numbers that a name always gives | |
 | `save` | Slots with a title and a time, one struct of the game in each, written on a second task, and the faults of a file | |
 | `turns` | Turns by roll or by side: who joins and leaves, rounds, and what each may still do in a turn | `roles` |
 | `overlay` | Numbers of a mapped file with the changes on top: one writer, many readers | |
@@ -47,6 +47,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `needs` | Meters that drain and fill, with stages: hunger, breath, warmth, oxygen | `roles` |
 | `condition` | Change of a thing by use and by time: wear, faults, repair, spoiling, cooking | |
 | `making` | Recipes: parts, tools, places, time, grade, what is missing, a bench that works on one job after the other | `roles` |
+| `loot` | Tables of what a place holds, drawn from a seed or a stream, and what is left in each place that somebody opened | `rand`, `roles` |
 | `dialogue` | Talks as graphs: lines, choices, conditions, deeds, checks, memory | `rand`, `records`, `save` |
 | `notices` | Lines that come by place, ground, hour or event, once or again, and wait for a quiet moment | |
 | `fps` | Frame counter: pictures per second and the longest gap | |
