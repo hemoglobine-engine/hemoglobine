@@ -13,7 +13,7 @@ A game chooses one of two ways:
 - It uses `color.Renderer`. It gives models and a list of things, and gets a finished picture.
 - It writes its own passes on `optics`, `shadows`, `lighting`, `shading` and `tiling`. It can add its own numbers to `View` in the macro `VIEW_OF_GAME`.
 
-## Sample
+## Samples
 
 `samples/room` is a small house with a garden. It uses `color`. Its models are placeholders.
 
@@ -22,6 +22,12 @@ samples/room/run.sh
 ```
 
 `run.sh --help` lists the options. `--shot FILE` writes a picture and opens no window.
+
+`samples/bags` shows four kinds of inventory in the terminal: a case with cells, a belt with slots, a heap, and places on a body.
+
+```zsh
+mkdir -p samples/bags/out && blood build bags.main -o samples/bags/out/bags && samples/bags/out/bags
+```
 
 ## Models and rigs
 

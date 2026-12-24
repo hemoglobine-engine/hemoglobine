@@ -27,6 +27,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `text` | Font reader, rasteriser, glyph atlas | |
 | `body` | `.body` models and their levels of detail | |
 | `man` | `.bdc` rigs, clips, and poses for models with joints | |
+| `inventory` | Things in cells, in slots or in a heap: room, piles, moves, weight | |
 | `fps` | Frame counter: pictures per second and the longest gap | |
 | `resolution` | Share of the full resolution, fixed or by a time goal | |
 | `daylight` | Date, hour and place of the sun | |
