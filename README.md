@@ -29,6 +29,12 @@ samples/room/run.sh
 mkdir -p samples/bags/out && blood build bags.main -o samples/bags/out/bags && samples/bags/out/bags
 ```
 
+`samples/talk` plays a talk of `samples/talk/talk.json` in the terminal. The game writes only the talk file. The numbers after the name pick the answers.
+
+```zsh
+mkdir -p samples/talk/out && blood build talk.main -o samples/talk/out/talk && samples/talk/out/talk 0,1
+```
+
 ## Models and rigs
 
 - `tools/models.sh FROM TO` makes `.body` files from Forma texts. Each file holds all levels of detail. Two colours in one plane would flicker, so the tool refuses such a model.
