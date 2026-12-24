@@ -46,6 +46,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `text` | Font reader, rasteriser, glyph atlas | |
 | `body` | `.body` models and their levels of detail | |
 | `man` | `.bdc` rigs, clips, and poses for models with joints | |
+| `dress` | How each person looks: features drawn by a name, pieces on slots and what lies under them, models fitted to the body, one mesh with bones | `body`, `rand`, `records` |
 | `ways` | Search over the ground on foot and on wheels, links such as jumps and ladders, search on a second task, kept ways | `depot`, `roles` |
 | `motion` | One moving body of any rig on legs, on wings or on wheels: gaits, planted feet, reach, limits, springs, layers of clips | `man`, `roles` |
 | `effects` | What comes and goes and changes no rule: flying bits and drops, marks on surfaces, prints that wear off, rings on water, tracers, throws, streams, cords | `rand` |
@@ -73,6 +74,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `lens` | A look through a scope or through two tubes: how the eye comes to it, zoom, sway, kick | `camera`, `optics` |
 | `lens_view` | The picture of the tube around it, with a cross and with glare | `lens`, `plat`, `shading` |
 | `guides` | Marks that show what a click does: ways, rings, flights, corners, sights, places for labels, a pointer that says why not | `optics`, `strokes`, `ui` |
+| `portrait` | Pictures of a figure or a head for a screen: camera, light, size, when a new one is due. `Plain` is a ready look for a mesh of `dress` | `dress`, `optics`, `plat`, `shading` |
 | `hud` | Pieces over the picture: layout with no overlap, gauges, signs, slots, actions, prompts at a thing, compass, notes, rows. `Plain` is a ready screen | `plat`, `ui` |
 | `effects_view` | Lists of `effects` to draw, with places and widths in pixels for one view, and no look | `effects`, `optics` |
 | `debug` | A panel of live values with names: rows to press, sliders, lines below them | `plat`, `ui` |

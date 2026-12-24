@@ -43,6 +43,10 @@ mkdir -p samples/drill/out && blood build drill.main -o samples/drill/out/drill 
 
 ```zsh
 mkdir -p samples/island/out && blood build island.main -o samples/island/out/island && samples/island/out/island
+`samples/strider` walks a machine with six legs over a moon. The terminal shows each footfall, the prints and two portraits.
+
+```zsh
+mkdir -p samples/strider/out && blood build strider.main -o samples/strider/out/strider && samples/strider/out/strider
 ```
 
 ## Models and rigs
