@@ -27,7 +27,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `timing` | Fixed steps at the rate that the game picks, and the time at which a picture shows | |
 | `controls` | Actions of the game, the keys that start them, key signs | `plat` |
 | `settings` | Choices of the player: name, kind, first value, file | |
-| `roles` | What a module may know of another one: `Target`, `Actor`, `Owner`, `Values`, `Sign`, `Land`, `Guide`. A person is a number | |
+| `roles` | What a module may know of another one: `Target`, `Actor`, `Owner`, `Values`, `Sign`, `Land`, `Guide`, `Shape`. Cells of the ground. A person is a number | |
 | `records` | Data tables in JSON, with errors that name the file and the key | |
 | `rand` | Number streams | |
 | `save` | Slots with a title and a time, one struct of the game in each, written on a second task, and the faults of a file | |
@@ -70,6 +70,8 @@ A module is one folder with one concern. The folder name is its namespace.
 | `weather_view` | What falls over the picture, gusts as lines, dry places, roofs that catch snow | `body`, `optics`, `rand`, `roles`, `weather` |
 | `solids` | Draws many models in few calls, for the eye and for each shadow map | `body`, `man`, `optics`, `plat`, `shading`, `shadows` |
 | `color` | A ready look in flat colours. It only joins the modules above | `body`, `lighting`, `optics`, `plat`, `resolution`, `shading`, `shadows`, `skylight`, `solids` |
+| `seen` | Ground never seen, seen before and seen now, the view area of each eye, reach, lit places | `easing`, `roles` |
+| `seen_view` | The mask of the seen ground, and the view areas as lists to draw | `plat`, `roles`, `seen`, `tiling` |
 
 ## Shaders
 
