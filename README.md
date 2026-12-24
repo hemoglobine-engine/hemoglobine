@@ -35,6 +35,12 @@ mkdir -p samples/bags/out && blood build bags.main -o samples/bags/out/bags && s
 mkdir -p samples/talk/out && blood build talk.main -o samples/talk/out/talk && samples/talk/out/talk 0,1
 ```
 
+`samples/station` runs a space station for four days in the terminal: needs, trays that grow again, recipes, wear, levels, a night of sleep, a crew with a day of its own, a cat that follows, and a cable in a shaft.
+
+```zsh
+mkdir -p samples/station/out && blood build station.main -o samples/station/out/station && samples/station/out/station
+```
+
 ## Models and rigs
 
 - `tools/models.sh FROM TO` makes `.body` files from Forma texts. Each file holds all levels of detail. Two colours in one plane would flicker, so the tool refuses such a model.
