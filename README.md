@@ -35,6 +35,12 @@ mkdir -p samples/bags/out && blood build bags.main -o samples/bags/out/bags && s
 mkdir -p samples/talk/out && blood build talk.main -o samples/talk/out/talk && samples/talk/out/talk 0,1
 ```
 
+`samples/duel` plays a fight of five space ships in turns in the terminal. It shows the strip of the turns, the log and the choice of a target. The keys come from a list in the code.
+
+```zsh
+mkdir -p samples/duel/out && blood build duel.main -o samples/duel/out/duel && samples/duel/out/duel
+```
+
 ## Models and rigs
 
 - `tools/models.sh FROM TO` makes `.body` files from Forma texts. Each file holds all levels of detail. Two colours in one plane would flicker, so the tool refuses such a model.
