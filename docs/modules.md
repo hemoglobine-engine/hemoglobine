@@ -31,6 +31,8 @@ A module is one folder with one concern. The folder name is its namespace.
 | `records` | Data tables in JSON, with errors that name the file and the key | |
 | `rand` | Number streams | |
 | `save` | Slots with a title and a time, one struct of the game in each, written on a second task, and the faults of a file | |
+| `save` | Whole numbers of 64 bits in JSON | |
+| `turns` | Turns by roll or by side: who joins and leaves, rounds, and what each may still do in a turn | `roles` |
 | `scene` | Readers for scene files and settings | |
 | `sound` | Loads and makes sounds, plays them by group and in space, loops, motors, music with fades, files as streams, loudness | `plat`, `rand` |
 | `depot` | Mapped file for a made world | |
