@@ -1,0 +1,562 @@
+namespace sound
+
+priv const HEAD: f32 = 4.0
+priv const MIDDLE: f32 = 0.70710678
+priv const NOBODY: u64 = 1 << 40
+priv const FADES: f32 = 2.5
+
+priv struct Set { first: u64, takes: u64, pitches: u64, last: u64 }
+priv struct Shot { voice: plat.Voice, slates: [plat.Clip; 2], turn: u64, from: f64, until: f64, loud: f32, peak: f32 }
+priv struct Bed { voice: plat.Voice, clip: plat.Clip, gain: f32 = 0.0, set: f32 = 0.0, side: f32 }
+priv struct Looped { bed: u64, wide: bool, flow: Flow, want: f32 = 0.0, side: f32 = 0.0, pace: f32 = FADES, going: bool = false }
+priv struct Turning {
+    voice: plat.Voice
+    gear: plat.Gear
+    bus: plat.Bus
+    kind: Option<u64> = .None
+    who: u64 = NOBODY
+    starts: bool = false
+    on: bool = false
+    load: f32 = 0.0
+    to: f32 = 0.0
+    loud: f32 = 1.0
+    gain: f32 = 0.0
+    at: math.Vec3 = math.Vec3.ZERO
+    reach: f32 = 1.0
+}
+@derive(Copy) priv struct Geared { clip: plat.Clip, db: f32, slow: f32, fast: f32, idle: f32 }
+@derive(Copy) priv struct Span { group: u64, from: u64, to: u64 }
+
+pub struct Player {
+    priv audio: plat.Audio
+    priv buses: Vec<plat.Bus>
+    priv bases: Vec<f32>
+    priv loud: Vec<f32>
+    priv loud_set: Vec<f32>
+    priv master: f32 = 1.0
+    priv master_set: f32 = 1.0
+    priv clips: Vec<Vec<f32>>
+    priv peaks: Vec<f32>
+    priv left: Vec<f32>
+    priv right: Vec<f32>
+    priv sets: Vec<Set>
+    priv pools: Vec<(Span, Steals)>
+    priv shots: Vec<Shot>
+    priv beds: Vec<Bed>
+    priv loops: Vec<Looped>
+    priv motors: Vec<Geared>
+    priv spans: Vec<Span>
+    priv turning: Vec<Turning>
+    priv tunes: Vec<Tuned>
+    priv tune: Option<u64> = .None
+    priv tune_was: Option<u64> = .None
+    priv hushed: bool = false
+    priv streams: Vec<Streamed>
+    priv crowd: f32
+    priv hush: f32
+    priv ear: Ear
+    priv now: f64 = 0.0
+    priv up: bool = false
+    priv told: u64 = 0
+    priv resting: bool = false
+    priv retry: f32 = 1.0
+    priv wait: f32 = 1.0
+}
+
+priv enum Job { Take { source: u64, pitch: f32 }, Round { source: u64, gain: f32 } }
+
+priv fn made(source: Source) -> Wave {
+    match source {
+        .File(_) => Wave { rate: RATE, at: [] }
+        .Brook(brook) => Wave { rate: RATE, at: brook.make() }
+        .Surf(surf) => Wave { rate: RATE, at: surf.make() }
+        .Leaves(leaves) => Wave { rate: RATE, at: leaves.make() }
+        .Knock(knock) => Wave { rate: RATE, at: knock.make() }
+        .Wave(wave) => wave.clone()
+    }
+}
+
+priv fn louder(move wave: Wave, by: f32) -> Vec<f32> {
+    let Wave { at, .. } = move wave
+    for i in 0..at.len() { at[i] *= by }
+    at
+}
+
+pub fn Player.open(door: plat.AudioDoor, plan: Plan) -> Player needs { plat.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, plat.AudioError } {
+    let sources: Vec<Source> = []
+    let jobs: Vec<Job> = []
+    let sets: Vec<Set> = []
+    for sample in plan.samples {
+        sets.push(Set { first: jobs.len(), takes: sample.takes.len(), pitches: sample.pitches, last: sample.takes.len() })
+        for take in sample.takes {
+            for k in 0..sample.pitches {
+                let pitch = if sample.pitches == 1 { 1.0 } else { 1.0 + sample.spread * (2.0 * k.to_f32() / (sample.pitches - 1).to_f32() - 1.0) }
+                jobs.push(.Take { source: sources.len(), pitch })
+            }
+            sources.push(take.clone())
+        }
+    }
+    let loops = jobs.len()
+    for own in plan.loops {
+        jobs.push(.Round { source: sources.len(), gain: HEAD })
+        sources.push(own.source.clone())
+    }
+    let motors = jobs.len()
+    for motor in plan.motors {
+        jobs.push(.Round { source: sources.len(), gain: HEAD })
+        sources.push(motor.source.clone())
+    }
+    let rounds = jobs.len()
+    for tune in plan.tunes { if tune.plays is .Round(source) {
+        jobs.push(.Round { source: sources.len(), gain: gain_of(tune.db) })
+        sources.push(source.clone())
+    } }
+    let waves: Vec<Option<Wave>> = []
+    for source in sources { waves.push(if source is .File(path) { .Some(Wave.read(path, std.sys.Fs.read(path)?)?) } else { .None }) }
+    let between = Between.new()
+    let done = std.tasks.par_map_dynamic(jobs, 1, { job => match job {
+        Job.Take { source, pitch } => if waves[source] is .Some(wave) { between.stretch(wave, pitch, 1.0, false) } else { between.stretch(made(sources[source]), pitch, 1.0, false) }
+        Job.Round { source, gain } => if waves[source] is .Some(wave) { between.stretch(wave, 1.0, gain, true) } else { louder(made(sources[source]), gain) }
+    } })
+
+    let pool = plat.Rt.pool_push()
+    let audio = plat.Audio.open(door)?
+    let buses: Vec<plat.Bus> = []
+    for db in plan.groups {
+        let bus = audio.bus()
+        if db != 0.0 { bus.volume(gain_of(db)) }
+        buses.push(bus)
+    }
+    let beds: Vec<Bed> = []
+    let looped: Vec<Looped> = []
+    for i in 0..plan.loops.len() {
+        let own: view Loop = plan.loops[i]
+        looped.push(Looped { bed: beds.len(), wide: own.wide, flow: own.flow })
+        if own.wide {
+            beds.push(Bed { voice: audio.voice(buses[own.group]), clip: audio.clip(done[loops + i])?, side: -1.0 })
+            beds.push(Bed { voice: audio.voice(buses[own.group]), clip: audio.clip(shifted(done[loops + i]))?, side: 1.0 })
+        } else { beds.push(Bed { voice: audio.voice(buses[own.group]), clip: audio.clip(done[loops + i])?, side: 0.0 }) }
+    }
+    for bed in beds {
+        bed.voice.volume(0.0)
+        bed.voice.pan(bed.side)
+    }
+    let geared: Vec<Geared> = []
+    for i in 0..plan.motors.len() {
+        let motor: view Motor = plan.motors[i]
+        geared.push(Geared { clip: audio.clip(done[motors + i])?, db: motor.db, slow: motor.slow, fast: motor.fast, idle: motor.idle })
+    }
+    let spans: Vec<Span> = []
+    let turning: Vec<Turning> = []
+    for own in plan.motor_pools {
+        spans.push(Span { group: own.group, from: turning.len(), to: turning.len() + own.voices })
+        for _ in 0..own.voices {
+            let bus = audio.bus()
+            bus.volume(0.0)
+            let (voice, gear) = audio.geared_voice(bus)
+            turning.push(Turning { voice, gear, bus })
+        }
+    }
+    let tunes: Vec<Tuned> = []
+    let next = rounds
+    for tune in plan.tunes {
+        let clip: Option<plat.Clip> = .None
+        if tune.plays is .Round(_) {
+            clip = .Some(audio.clip(done[next])?)
+            next += 1
+        }
+        tunes.push(Tuned.new(audio, buses[plan.tune_group], tune, clip)?)
+    }
+    let streams: Vec<Streamed> = []
+    for stream in plan.streams { streams.push(Streamed.new(audio, stream)) }
+    let clips = move done
+    clips.truncate(loops)
+    let most: u64 = 1
+    let peaks: Vec<f32> = []
+    for clip in clips {
+        most = std.num.max(most, clip.len())
+        let top: f32 = 0.0
+        for x in clip { top = std.f32.max(top, x.abs()) }
+        peaks.push(top)
+    }
+    let pools: Vec<(Span, Steals)> = []
+    let shots: Vec<Shot> = []
+    for own in plan.pools {
+        pools.push((Span { group: own.group, from: shots.len(), to: shots.len() + own.voices }, own.steals))
+        for _ in 0..own.voices {
+            shots.push(Shot {
+                voice: audio.wide_voice(buses[own.group]), slates: [audio.slate(most)?, audio.slate(most)?], turn: 0, from: -1.0, until: 0.0, loud: 0.0, peak: 0.0
+            })
+        }
+    }
+    let groups = buses.len()
+    let player = Player {
+        audio: audio, buses: move buses, bases: plan.groups.clone(), loud: Vec.filled(groups, 1.0), loud_set: Vec.filled(groups, 1.0), clips, peaks
+        left: Vec.filled(most, 0.0), right: Vec.filled(most, 0.0), sets: move sets, pools: move pools, shots: move shots, beds: move beds, loops: move looped
+        motors: move geared, spans: move spans, turning: move turning, tunes: move tunes, streams: move streams, crowd: plan.crowd, hush: plan.hush, ear: Ear {}
+    }
+    for own in player.loops { if own.flow == .Always { for i in own.bed..own.bed + (if own.wide { 2 } else { 1 }) { player.beds[i].voice.play(player.beds[i].clip, true) } } }
+    if player.audio.start() && player.audio.eager() {
+        for own in player.loops { if own.flow == .Always { for i in own.bed..own.bed + (if own.wide { 2 } else { 1 }) { player.audio.run(player.beds[i].voice) } } }
+        for shot in player.shots { player.audio.run(shot.voice) }
+        for one in player.turning { player.audio.run(one.voice) }
+        player.told = player.voices()
+    }
+    plat.Rt.pool_pop(pool)
+    player
+}
+
+priv fn Player.voices(player: Player) -> u64 { player.loops.len() + player.shots.len() + player.tunes.len() + player.streams.len() + player.turning.len() }
+
+priv fn Player.rouse(mut player: Player, most: u64) needs { plat.Rt } {
+    for _ in 0..most {
+        if player.told == player.voices() { return }
+        let i = player.told
+        player.told += 1
+        if i < player.loops.len() {
+            player.loops[i].going = false
+            if player.loops[i].flow == .AtNeed { continue }
+            for k in player.loops[i].bed..player.loops[i].bed + (if player.loops[i].wide { 2 } else { 1 }) {
+                player.beds[k].voice.play(player.beds[k].clip, true)
+                player.audio.run(player.beds[k].voice)
+            }
+            continue
+        }
+        i -= player.loops.len()
+        if i < player.shots.len() {
+            player.shots[i].until = 0.0
+            player.audio.run(player.shots[i].voice)
+            continue
+        }
+        i -= player.shots.len()
+        if i < player.tunes.len() {
+            player.tunes[i].revive(player.audio)
+            continue
+        }
+        i -= player.tunes.len()
+        if i < player.streams.len() {
+            player.streams[i].revive(player.audio)
+            continue
+        }
+        i -= player.streams.len()
+        player.turning[i].kind = .None
+        player.turning[i].who = NOBODY
+        player.audio.run(player.turning[i].voice)
+    }
+}
+
+priv fn Player.runs_still(player: Player) -> bool needs { plat.Rt } { if player.shots.len() > 0 { player.shots[0].voice.runs() } else { true } }
+
+priv fn Player.keep(mut player: Player, dt: f32) needs { plat.Rt } {
+    if !player.up && player.audio.busy() { return }
+    if player.audio.running() {
+        if !player.up && player.told == player.voices() && !player.runs_still() { player.told = 0 }
+        player.up = true
+        player.wait = 1.0
+        player.retry = 0.0
+        player.rouse(3)
+        return
+    }
+    if player.up {
+        player.up = false
+        player.told = 0
+        player.retry = 0.0
+    }
+    player.retry -= dt
+    if player.retry > 0.0 { return }
+    let _ = player.audio.start()
+    player.retry = player.wait
+    player.wait = std.f32.min(player.wait * 2.0, 10.0)
+}
+
+pub fn Player.rest(mut player: Player) needs { plat.Rt } {
+    if player.resting { return }
+    player.resting = true
+    player.up = false
+    let pool = plat.Rt.pool_push()
+    player.audio.pause()
+    for own in player.loops {
+        if own.flow == .AtNeed { continue }
+        for i in own.bed..own.bed + (if own.wide { 2 } else { 1 }) {
+            player.beds[i].gain = 0.0
+            player.beds[i].set = 0.0
+            player.beds[i].voice.volume(0.0)
+        }
+    }
+    for one in mut player.turning {
+        one.gain = 0.0
+        one.bus.volume(0.0)
+    }
+    plat.Rt.pool_pop(pool)
+}
+
+pub fn Player.wake(mut player: Player) {
+    if !player.resting { return }
+    player.resting = false
+    player.retry = 0.0
+}
+
+pub fn Player.volume(mut player: Player, x: f32) { player.master = std.f32.clamp(x, 0.0, 1.0) }
+pub fn Player.group(mut player: Player, group: u64, x: f32) { player.loud[group] = std.f32.clamp(x, 0.0, 1.0) }
+pub fn Player.loudness(player: Player, group: u64) -> f32 { player.loud[group] }
+
+priv fn Player.levels(mut player: Player) needs { plat.Rt } {
+    if player.master != player.master_set {
+        player.master_set = player.master
+        player.audio.volume(player.master)
+    }
+    for k in 0..player.loud.len() {
+        if player.loud[k] == player.loud_set[k] { continue }
+        player.loud_set[k] = player.loud[k]
+        player.buses[k].volume(player.loud[k] * gain_of(player.bases[k]))
+    }
+}
+
+pub fn Player.hear(mut player: Player, ear: Ear) { player.ear = ear }
+
+pub fn Player.play(mut player: Player, cue: Cue, mut chance: rand.Pcg, more: f32 = 0.0) -> Option<f32> needs { plat.Rt } {
+    let db = cue.db + more
+    if cue.jitter > 0.0 { db += 2.0 * cue.jitter * chance.next().to_f32() - cue.jitter }
+    player.shoot(cue, gain_of(db), 0.0, 0.0, mut chance)
+}
+
+pub fn Player.play_at(mut player: Player, cue: Cue, at: math.Vec3, mut chance: rand.Pcg, more: f32 = 0.0, walls: f32 = 0.0) -> Option<f32> needs { plat.Rt } {
+    let db = cue.db + more
+    if cue.jitter > 0.0 { db += 2.0 * cue.jitter * chance.next().to_f32() - cue.jitter }
+    let (left, side) = player.ear.of(at, cue.reach)
+    player.shoot(cue, player.ear.gain * left * gain_of(db - walls), side, walls, mut chance)
+}
+
+priv fn Player.shoot(mut player: Player, cue: Cue, gain: f32, side: f32, walls: f32, mut chance: rand.Pcg) -> Option<f32> needs { plat.Rt } {
+    if !player.up || gain < 0.002 { return .None }
+    let (span, steals) = player.pools[cue.pool]
+    let pick = span.to
+    let least = if steals == .Any { 1.0e9f32 } else { gain }
+    for i in span.from..span.to {
+        let loud = if player.shots[i].until <= player.now { -1.0f32 } else if player.shots[i].from + 0.05 > player.now { 1.0e9 } else { player.shots[i].loud }
+        if loud < least {
+            least = loud
+            pick = i
+        }
+        if loud < 0.0 { break }
+    }
+    if pick == span.to { return .None }
+    let (takes, pitches, last) = (player.sets[cue.sample].takes, player.sets[cue.sample].pitches, player.sets[cue.sample].last)
+    let take = if takes == 1 {
+        0u64
+    } else if last >= takes {
+        (chance.next() * takes.to_f64()).to_u64()
+    } else {
+        (last + 1 + (chance.next() * (takes - 1).to_f64()).to_u64()) % takes
+    }
+    player.sets[cue.sample].last = take
+    let k = player.sets[cue.sample].first + take * pitches + (chance.next() * pitches.to_f64()).to_u64()
+    let count = player.clips[k].len()
+    let taken: f32 = 0.0
+    for shot in player.shots { if shot.from + 0.15 > player.now { taken += shot.peak } }
+    let peak = gain / MIDDLE * std.f32.sqrt(0.5 + 0.5 * side.abs()) * player.peaks[k]
+    let press = std.f32.clamp((player.crowd - taken) / peak, 0.1, 1.0)
+    let l = press * gain / MIDDLE * std.f32.sqrt(0.5 - 0.5 * side)
+    let r = press * gain / MIDDLE * std.f32.sqrt(0.5 + 0.5 * side)
+    for i in 0..count {
+        let clip = player.clips[k][i]
+        player.left[i] = clip * l
+        player.right[i] = clip * r
+    }
+    if walls > 0.0 {
+        let dull = std.f32.exp(-std.f32.TAU * 18000.0 * std.f32.exp2(-walls / 5.0) / RATE)
+        let (a, b) = (0.0f32, 0.0f32)
+        for i in 0..count {
+            a = player.left[i] + (a - player.left[i]) * dull
+            b = player.right[i] + (b - player.right[i]) * dull
+            player.left[i] = a
+            player.right[i] = b
+        }
+    }
+    let turn = 1 - player.shots[pick].turn
+    let long = count.to_f32() / RATE
+    player.shots[pick].turn = turn
+    player.shots[pick].slates[turn].fill(player.left[0..count], player.right[0..count])
+    player.shots[pick].voice.play(player.shots[pick].slates[turn], false)
+    player.shots[pick].loud = gain
+    player.shots[pick].peak = press * peak
+    player.shots[pick].from = player.now
+    player.shots[pick].until = player.now + long.to_f64() + 0.06
+    .Some(long)
+}
+
+pub fn Player.steer(mut player: Player, i: u64, gain: f32, side: f32 = 0.0, pace: f32 = FADES) {
+    player.loops[i].want = gain
+    player.loops[i].side = side
+    player.loops[i].pace = pace
+}
+
+pub fn Player.loops_at(player: Player, i: u64) -> (f32, f32) {
+    let own = player.loops[i].bed
+    (player.beds[own].gain, if player.loops[i].wide { player.beds[own + 1].gain } else { player.beds[own].gain })
+}
+
+priv fn Bed.to(mut bed: Bed, want: f32, part: f32) needs { plat.Rt } {
+    bed.gain += (want - bed.gain) * part
+    if want == 0.0 && bed.gain < 1.0e-5 { bed.gain = 0.0 }
+    if (bed.gain - bed.set).abs() <= 0.01 * bed.set { return }
+    bed.set = bed.gain
+    bed.voice.volume(std.f32.min(1.0, bed.gain / HEAD))
+}
+
+priv fn Player.turn_loops(mut player: Player, dt: f32) needs { plat.Rt } {
+    for i in 0..player.loops.len() {
+        let bed = player.loops[i].bed
+        let (want, side) = (player.loops[i].want, player.loops[i].side)
+        if player.loops[i].flow == .AtNeed {
+            player.fade_loop(i, bed, dt)
+            continue
+        }
+        let part = 1.0 - std.f32.exp(-player.loops[i].pace * dt)
+        if player.loops[i].wide {
+            let s = std.f32.clamp(side, -0.9, 0.9)
+            player.beds[bed].to(want * std.f32.sqrt(0.5 - 0.5 * s), part)
+            player.beds[bed + 1].to(want * std.f32.sqrt(0.5 + 0.5 * s), part)
+            continue
+        }
+        if player.beds[bed].side != side && want > 0.0 {
+            player.beds[bed].side += (side - player.beds[bed].side) * part
+            player.beds[bed].voice.pan(player.beds[bed].side)
+        }
+        player.beds[bed].to(want, part)
+    }
+}
+
+priv fn Player.fade_loop(mut player: Player, i: u64, bed: u64, dt: f32) needs { plat.Rt } {
+    let want = player.loops[i].want
+    if want > 0.0 && !player.loops[i].going {
+        for k in bed..bed + (if player.loops[i].wide { 2 } else { 1 }) {
+            player.beds[k].voice.play(player.beds[k].clip, true)
+            player.audio.run(player.beds[k].voice)
+        }
+        player.loops[i].going = true
+    }
+    let gain = player.beds[bed].gain
+    if gain != want {
+        let by = dt * player.loops[i].pace * std.f32.max(want, gain)
+        gain = if gain < want { std.f32.min(want, gain + by) } else { std.f32.max(want, gain - by) }
+        if gain < 0.0001 && want == 0.0 { gain = 0.0 }
+        for k in bed..bed + (if player.loops[i].wide { 2 } else { 1 }) {
+            player.beds[k].gain = gain
+            player.beds[k].voice.volume(std.f32.min(1.0, gain / HEAD))
+        }
+    }
+    if gain == 0.0 && want == 0.0 && player.loops[i].going {
+        for k in bed..bed + (if player.loops[i].wide { 2 } else { 1 }) { player.audio.hold(player.beds[k].voice) }
+        player.loops[i].going = false
+    }
+}
+
+pub fn Player.motors(mut player: Player, pool: u64, list: [Runs]) {
+    let span = player.spans[pool]
+    for i in span.from..span.to { player.turning[i].on = false }
+    for n in 0..std.num.min(list.len(), span.to - span.from) {
+        let runs = list[n]
+        let free = span.to
+        for i in span.from..span.to { if player.turning[i].who == runs.who { free = i } }
+        if free == span.to { for i in span.from..span.to {
+            let taken = player.turning[i].on
+            for other in list { taken = taken || other.who == player.turning[i].who }
+            if !taken { free = i }
+        } }
+        if free == span.to { continue }
+        let fresh = player.turning[free].who != runs.who || player.turning[free].kind != .Some(runs.motor)
+        player.turning[free].on = true
+        player.turning[free].to = std.f32.clamp(runs.load, 0.0, 1.0)
+        player.turning[free].loud = runs.loud
+        player.turning[free].at = runs.at
+        player.turning[free].reach = runs.reach
+        if fresh {
+            player.turning[free].who = runs.who
+            player.turning[free].kind = .Some(runs.motor)
+            player.turning[free].load = player.turning[free].to
+            player.turning[free].gain = 0.0
+            player.turning[free].starts = true
+        }
+    }
+}
+
+priv fn Player.turn_motors(mut player: Player, dt: f32) needs { plat.Rt } {
+    for span in player.spans {
+        for i in span.from..span.to {
+            let (left, side) = player.ear.of(player.turning[i].at, player.turning[i].reach)
+            if player.turning[i].on { player.turning[i].bus.pan(side) }
+            if player.turning[i].kind is .Some(k) { player.turning[i].turn(player.motors[k], dt, player.loud[span.group] * left) }
+        }
+    }
+}
+
+priv fn Turning.turn(mut turning: Turning, motor: Geared, dt: f32, loud: f32) needs { plat.Rt } {
+    if turning.starts {
+        turning.starts = false
+        turning.voice.play(motor.clip, true)
+    }
+    let on = turning.on && turning.loud > 0.0
+    if !on && turning.gain == 0.0 { return }
+    turning.load += (turning.to - turning.load) * (1.0 - std.f32.exp(-4.0 * dt))
+    let goal = if on { turning.loud * (motor.idle + (1.0 - motor.idle) * turning.load) } else { 0.0f32 }
+    turning.gain += (goal - turning.gain) * (1.0 - std.f32.exp(-6.0 * dt))
+    if !on && turning.gain < 0.004 { turning.gain = 0.0 }
+    turning.gear.rate(motor.slow + (motor.fast - motor.slow) * turning.load)
+    turning.bus.volume(gain_of(motor.db) * turning.gain / HEAD * loud)
+}
+
+pub fn Player.music(mut player: Player, tune: Option<u64>, hushed: bool = false) {
+    player.tune = tune
+    player.hushed = hushed
+}
+
+pub fn Player.at_full(mut player: Player, tune: u64) needs { plat.Rt } { player.tunes[tune].full() }
+
+pub fn Player.piece(player: Player) -> Option<(u64, f64)> {
+    let tune = player.tune?
+    let piece = player.tunes[tune].piece?
+    .Some((piece, player.tunes[tune].at))
+}
+
+pub fn Player.stream(mut player: Player, i: u64, path: str, from: f64 = 0.0) needs { plat.Rt } {
+    let pool = plat.Rt.pool_push()
+    player.streams[i].open(player.audio, path, from)
+    plat.Rt.pool_pop(pool)
+}
+
+pub fn Player.stop_stream(mut player: Player, i: u64) needs { plat.Rt } { player.streams[i].stop() }
+pub fn Player.streams_at(player: Player, i: u64) -> Played { player.streams[i].played() }
+
+pub fn Player.steer_stream(mut player: Player, i: u64, gain: f32, rate: f32 = 1.0, soft: bool = true) {
+    player.streams[i].gain = std.f32.clamp(gain, 0.0, 1.0)
+    player.streams[i].rate = rate
+    player.streams[i].soft = soft
+}
+
+pub fn Player.step(mut player: Player, dt: f32, mut chance: rand.Pcg) needs { plat.Rt } {
+    if player.resting { return }
+    let pool = plat.Rt.pool_push()
+    player.now += dt.to_f64()
+    player.keep(dt)
+    if player.up {
+        player.levels()
+        player.turn_loops(dt)
+        let fresh = player.tune != player.tune_was
+        player.tune_was = player.tune
+        for i in 0..player.tunes.len() {
+            player.tunes[i].step(player.audio, mut chance, player.tune == .Some(i), fresh, if player.hushed { .Some(player.hush) } else { .None }, dt)
+        }
+        for i in 0..player.streams.len() {
+            let group = player.streams[i].group
+            player.streams[i].step(player.audio, player.loud[group] * gain_of(player.bases[group]), dt)
+        }
+        player.turn_motors(dt)
+    }
+    plat.Rt.pool_pop(pool)
+}
+
+pub fn Player.render(player: Player, frames: u64, mut out: Vec<f32>) needs { plat.Rt } fails { plat.AudioError } { player.audio.render(frames, mut out)? }
+pub fn Player.engine(player: Player) -> plat.Audio { player.audio }
+pub fn Player.is_up(player: Player) -> bool { player.up }
+pub fn Player.heard_at(player: Player) -> Option<f64> needs { plat.Rt } { if player.shots.len() > 0 { player.audio.block_at(player.shots[0].voice) } else { .None } }

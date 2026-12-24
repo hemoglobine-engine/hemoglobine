@@ -32,6 +32,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `rand` | Number streams | |
 | `save` | Whole numbers of 64 bits in JSON | |
 | `scene` | Readers for scene files and settings | |
+| `sound` | Loads and makes sounds, plays them by group and in space, loops, motors, music with fades, files as streams, loudness | `plat`, `rand` |
 | `depot` | Mapped file for a made world | |
 | `text` | Font reader, rasteriser, glyph atlas | |
 | `body` | `.body` models and their levels of detail | |
