@@ -1,0 +1,347 @@
+namespace depot
+
+pub shareable extern service Pages {
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open"
+    fn size(fd: i32, bytes: i64) -> i32 = "ftruncate"
+    fn flush(fd: i32) -> i32 = "fsync"
+    fn lock(fd: i32, how: i32) -> i32 = "flock"
+    fn map(at: u64, bytes: u64, may: i32, how: i32, fd: i32, from: i64) -> u64 = "mmap"
+    fn advise(at: u64, bytes: u64, what: i32) -> i32 = "madvise"
+    fn at_f32(@ptr mut of: [f32], @ptr none: [u8], n: u64) -> u64 = "memcpy"
+    fn at_u32(@ptr mut of: [u32], @ptr none: [u8], n: u64) -> u64 = "memcpy"
+    fn at_u8(@ptr mut of: [u8], @ptr none: [u8], n: u64) -> u64 = "memcpy"
+    // Zero-byte `madvise`: forces the compiler to flush and reload the array around raw file I/O.
+    fn stir_f32(@ptr mut of: [f32], n: u64, what: i32) -> i32 = "madvise"
+    fn stir_u32(@ptr mut of: [u32], n: u64, what: i32) -> i32 = "madvise"
+    fn stir_u8(@ptr mut of: [u8], n: u64, what: i32) -> i32 = "madvise"
+    fn get(fd: i32, into: u64, bytes: u64, at: i64) -> i64 = "pread"
+    fn put(fd: i32, from: u64, bytes: u64, at: i64) -> i64 = "pwrite"
+}
+
+pub const PAGE: u64 = 16384
+priv const LEAST: u64 = 1 << 20
+priv const MOST: u64 = 1 << 37
+priv const MAGIC: u32 = 0x4F504544
+priv const LAYOUT: u32 = 4
+priv const HEAD: u64 = 65536
+priv const FIRST: u64 = 48
+priv const NAME: u64 = 32
+priv const ENTRY: u64 = 48
+priv const WRITE: i32 = 3
+priv const SHARED: i32 = 0x11
+priv const OWN: i32 = 0x12
+priv const EMPTY: i32 = 0x1012
+priv const WILL_NEED: i32 = 3
+
+pub struct NoDepot { pub what: str }
+
+struct Part { name: str, at: u64, n: u64 }
+pub struct Depot {
+    pub path: str
+    priv key: [u8; 32]
+    priv fd: i32
+    priv end: u64
+    priv parts: Vec<Part>
+    priv sealed: u64
+    pub told: bool = false
+    priv since: u64 = 0
+}
+
+pub fn Depot.step(mut depot: Depot, name: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    if depot.told && depot.since > 0 { std.sys.Stdio.eprintln("  $name ${(now - depot.since) / 1_000_000} ms") }
+    depot.since = now
+}
+
+priv fn opened(path: str) -> i32 needs { Pages } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { _ => return -1 }
+        Pages.open(name, 2)
+    }
+}
+
+pub fn open(path: str, key: [u8; 32]) -> Depot needs { Pages, std.sys.Fs } fails { NoDepot, std.sys.IoError } {
+    for tries in 0..2 {
+        if std.sys.Fs.exists(path)? {
+            let fd = opened(path)
+            if fd < 0 { fail NoDepot { what: "$path does not open" } }
+            let depot = Depot { path: path.clone(), key, fd, end: HEAD, parts: [], sealed: 0 }
+            if depot.read() { return depot }
+            if tries > 0 { break }
+        }
+        let head = std.bytes.Bytes.with_capacity(HEAD)
+        head.push_u32_le(MAGIC)
+        head.push_u32_le(LAYOUT)
+        head.push_bytes(key)
+        head.push_u32_le(0)
+        while head.len() < HEAD { head.push_byte(0) }
+        std.sys.Fs.write("$path.new", std.bytes.Bytes.into_vec(move head))?
+        std.sys.Fs.rename("$path.new", path)?
+    }
+    fail NoDepot { what: "$path does not keep what is written to it" }
+}
+
+priv fn Depot.read(mut depot: Depot) -> bool needs { Pages } {
+    let head: Vec<u8> = Vec.filled(HEAD, 0)
+    let none: Vec<u8> = [0]
+    if Pages.get(depot.fd, Pages.at_u8(mut head, none, 0), HEAD, 0) != HEAD.to_i64() { return false }
+    let _ = Pages.stir_u8(mut head, 0, 0)
+    if std.bytes.load_u32_le(head, 0) != MAGIC || std.bytes.load_u32_le(head, 4) != LAYOUT { return false }
+    for i in 0..32 { if head[8 + i] != depot.key[i] { return false } }
+    depot.parts.clear()
+    depot.end = HEAD
+    for k in 0..std.bytes.load_u32_le(head, 40).to_u64() {
+        let at = FIRST + k * ENTRY
+        let long: u64 = 0
+        while long < NAME && head[at + long] != 0 { long += 1 }
+        let part = Part {
+            name: std.text.from_utf8_lossy(head[at..at + long]), at: std.bytes.load_u64_le(head, at + NAME),
+            n: std.bytes.load_u64_le(head, at + NAME + 8)
+        }
+        if part.n == 0 { depot.end = std.num.max(depot.end, part.at) }
+        depot.parts.push(part)
+    }
+    if depot.end > MOST { return false }
+    depot.sealed = depot.parts.len()
+    true
+}
+
+pub fn Depot.has(depot: Depot, group: str) -> bool {
+    for k in 0..depot.sealed { if depot.parts[k].name == group { return true } }
+    false
+}
+
+pub fn Depot.begin(mut depot: Depot, group: str) -> bool needs { Pages } {
+    assert group.len() < NAME
+    let _ = Pages.lock(depot.fd, 2)
+    if depot.read() && !depot.has(group) { return true }
+    let _ = Pages.lock(depot.fd, 8)
+    false
+}
+
+pub fn Depot.seal(mut depot: Depot, group: str) needs { Pages } {
+    depot.parts.push(Part { name: group.clone(), at: depot.end, n: 0 })
+    let all = std.bytes.Bytes.with_capacity(HEAD)
+    all.push_u32_le(depot.parts.len().to_u32())
+    all.push_u32_le(0)
+    for part in depot.parts {
+        let from = all.len()
+        all.push_str(part.name)
+        while all.len() < from + NAME { all.push_byte(0) }
+        all.push_u64_le(part.at)
+        all.push_u64_le(part.n)
+    }
+    assert all.len() + 40 <= HEAD
+    let _ = Pages.flush(depot.fd)
+    let v = std.bytes.Bytes.into_vec(move all)
+    let none: Vec<u8> = [0]
+    let _ = Pages.stir_u8(mut v, 0, 0)
+    let long = v.len()
+    let _ = Pages.put(depot.fd, Pages.at_u8(mut v, none, 0), long, 40)
+    let _ = Pages.stir_u8(mut v, 0, 0)
+    let _ = Pages.flush(depot.fd)
+    depot.sealed = depot.parts.len()
+    let _ = Pages.lock(depot.fd, 8)
+}
+
+pub fn Depot.count(depot: Depot, name: str) -> u64 { if depot.find(name) is .Some(k) { depot.parts[k].n } else { 0 } }
+
+priv fn Depot.find(depot: Depot, name: str) -> Option<u64> {
+    let count = depot.parts.len()
+    while count > 0 {
+        count -= 1
+        if depot.parts[count].name == name { return .Some(count) }
+    }
+    .None
+}
+
+pub fn Depot.spread(mut depot: Depot, name: str, at: u64, n: u64, size: u64) needs { Pages } {
+    let from = depot.room(name, n, n * size)
+    let _ = depot.lay(at, n * size, from, SHARED)
+}
+
+priv fn Depot.room(mut depot: Depot, name: str, n: u64, bytes: u64) -> u64 needs { Pages } {
+    assert name.len() < NAME && n > 0
+    let at = depot.end
+    depot.end = (at + bytes + PAGE - 1) / PAGE * PAGE
+    depot.parts.push(Part { name: name.clone(), at, n })
+    assert depot.end <= MOST
+    assert Pages.size(depot.fd, depot.end.to_i64()) == 0
+    at
+}
+
+priv fn Depot.lay(depot: Depot, at: u64, bytes: u64, from: u64, how: i32) -> bool needs { Pages } {
+    if bytes < LEAST || at % PAGE != 0 { return false }
+    Pages.map(at, (bytes + PAGE - 1) / PAGE * PAGE, WRITE, how, depot.fd, from.to_i64()) == at
+}
+
+priv fn Depot.move_all(depot: Depot, at: u64, bytes: u64, from: u64, out: bool) -> bool needs { Pages } {
+    let done: u64 = 0
+    while done < bytes {
+        let n = std.num.min(bytes - done, 1 << 30)
+        let k = if out { Pages.put(depot.fd, at + done, n, (from + done).to_i64()) } else { Pages.get(depot.fd, at + done, n, (from + done).to_i64()) }
+        if k <= 0 { return false }
+        done += k.to_u64()
+    }
+    true
+}
+
+pub fn Depot.back(mut depot: Depot, name: str, at: u64, room: u64, n: u64, size: u64) needs { Pages } {
+    let .Some(k) = depot.find(name) else { return }
+    depot.parts[k].n = n
+    if room * size >= LEAST && at % PAGE == 0 {
+        let _ = Pages.map(at, (room * size + PAGE - 1) / PAGE * PAGE, WRITE, EMPTY, -1, 0)
+    } else {
+        let _ = depot.move_all(at, n * size, depot.parts[k].at, true)
+    }
+}
+
+pub fn Depot.fill(depot: Depot, name: str, at: u64, size: u64) needs { Pages } {
+    let .Some(k) = depot.find(name) else { return }
+    let part: view Part = depot.parts[k]
+    if !depot.lay(at, part.n * size, part.at, OWN) { let _ = depot.move_all(at, part.n * size, part.at, false) }
+}
+
+pub fn Depot.sheet_f32(mut depot: Depot, name: str, n: u64) -> Vec<f32> needs { Pages } {
+    let v: Vec<f32> = Vec.filled(n, 0.0)
+    let none: Vec<u8> = [0]
+    depot.spread(name, Pages.at_f32(mut v, none, 0), n, 4)
+    let _ = Pages.stir_f32(mut v, 0, 0)
+    v
+}
+pub fn Depot.keep_f32(mut depot: Depot, name: str, move v: Vec<f32>, n: u64) needs { Pages } {
+    let none: Vec<u8> = [0]
+    let _ = Pages.stir_f32(mut v, 0, 0)
+    let at = Pages.at_f32(mut v, none, 0)
+    depot.back(name, at, v.len(), n, 4)
+    let _ = Pages.stir_f32(mut v, 0, 0)
+}
+pub fn Depot.f32s(depot: Depot, name: str) -> Vec<f32> needs { Pages } {
+    let v: Vec<f32> = Vec.filled(depot.count(name), 0.0)
+    if v.len() == 0 { return v }
+    let none: Vec<u8> = [0]
+    depot.fill(name, Pages.at_f32(mut v, none, 0), 4)
+    let _ = Pages.stir_f32(mut v, 0, 0)
+    v
+}
+
+pub fn Depot.sheet_u32(mut depot: Depot, name: str, n: u64) -> Vec<u32> needs { Pages } {
+    let v: Vec<u32> = Vec.filled(n, 0)
+    let none: Vec<u8> = [0]
+    depot.spread(name, Pages.at_u32(mut v, none, 0), n, 4)
+    let _ = Pages.stir_u32(mut v, 0, 0)
+    v
+}
+pub fn Depot.keep_u32(mut depot: Depot, name: str, move v: Vec<u32>, n: u64) needs { Pages } {
+    let none: Vec<u8> = [0]
+    let _ = Pages.stir_u32(mut v, 0, 0)
+    let at = Pages.at_u32(mut v, none, 0)
+    depot.back(name, at, v.len(), n, 4)
+    let _ = Pages.stir_u32(mut v, 0, 0)
+}
+pub fn Depot.u32s(depot: Depot, name: str) -> Vec<u32> needs { Pages } {
+    let v: Vec<u32> = Vec.filled(depot.count(name), 0)
+    if v.len() == 0 { return v }
+    let none: Vec<u8> = [0]
+    depot.fill(name, Pages.at_u32(mut v, none, 0), 4)
+    let _ = Pages.stir_u32(mut v, 0, 0)
+    v
+}
+
+pub fn Depot.sheet_u8(mut depot: Depot, name: str, n: u64) -> Vec<u8> needs { Pages } {
+    let v: Vec<u8> = Vec.filled(n, 0)
+    let none: Vec<u8> = [0]
+    depot.spread(name, Pages.at_u8(mut v, none, 0), n, 1)
+    let _ = Pages.stir_u8(mut v, 0, 0)
+    v
+}
+pub fn Depot.keep_u8(mut depot: Depot, name: str, move v: Vec<u8>, n: u64) needs { Pages } {
+    let none: Vec<u8> = [0]
+    let _ = Pages.stir_u8(mut v, 0, 0)
+    let at = Pages.at_u8(mut v, none, 0)
+    depot.back(name, at, v.len(), n, 1)
+    let _ = Pages.stir_u8(mut v, 0, 0)
+}
+pub fn Depot.u8s(depot: Depot, name: str) -> Vec<u8> needs { Pages } {
+    let v: Vec<u8> = Vec.filled(depot.count(name), 0)
+    if v.len() == 0 { return v }
+    let none: Vec<u8> = [0]
+    depot.fill(name, Pages.at_u8(mut v, none, 0), 1)
+    let _ = Pages.stir_u8(mut v, 0, 0)
+    v
+}
+
+pub fn Depot.put_u8(mut depot: Depot, name: str, from: [u8]) needs { Pages } {
+    let v = depot.sheet_u8(name, std.num.max(from.len(), 1))
+    for i in 0..from.len() { v[i] = from[i] }
+    depot.keep_u8(name, move v, std.num.max(from.len(), 1))
+}
+
+pub fn Depot.put_f32(mut depot: Depot, name: str, from: [f32]) needs { Pages } {
+    let n = std.num.max(from.len(), 1)
+    let v = depot.sheet_f32(name, n)
+    for i in 0..from.len() { v[i] = from[i] }
+    depot.keep_f32(name, move v, n)
+}
+
+pub fn Depot.put_u32(mut depot: Depot, name: str, from: [u32]) needs { Pages } {
+    let n = std.num.max(from.len(), 1)
+    let v = depot.sheet_u32(name, n)
+    for i in 0..from.len() { v[i] = from[i] }
+    depot.keep_u32(name, move v, n)
+}
+
+pub fn Depot.roll(mut depot: Depot, name: str) needs { Pages } {
+    assert name.len() < NAME
+    depot.parts.push(Part { name: name.clone(), at: depot.end, n: 0 })
+}
+pub fn Depot.add_u32(mut depot: Depot, mut v: Vec<u32>) needs { Pages } {
+    if v.len() == 0 { return }
+    let last = depot.parts.len() - 1
+    let none: Vec<u8> = [0]
+    let _ = Pages.stir_u32(mut v, 0, 0)
+    let _ = depot.move_all(Pages.at_u32(mut v, none, 0), v.len() * 4, depot.parts[last].at + depot.parts[last].n * 4, true)
+    let _ = Pages.stir_u32(mut v, 0, 0)
+    depot.parts[last].n += v.len()
+}
+pub fn Depot.add_f32(mut depot: Depot, mut v: Vec<f32>) needs { Pages } {
+    if v.len() == 0 { return }
+    let last = depot.parts.len() - 1
+    let none: Vec<u8> = [0]
+    let _ = Pages.stir_f32(mut v, 0, 0)
+    let _ = depot.move_all(Pages.at_f32(mut v, none, 0), v.len() * 4, depot.parts[last].at + depot.parts[last].n * 4, true)
+    let _ = Pages.stir_f32(mut v, 0, 0)
+    depot.parts[last].n += v.len()
+}
+pub fn Depot.close(mut depot: Depot) -> u64 needs { Pages } {
+    let last = depot.parts.len() - 1
+    let n = depot.parts[last].n
+    if n == 0 {
+        let v: Vec<u32> = [0]
+        depot.add_u32(mut v)
+    }
+    depot.end = (depot.parts[last].at + depot.parts[last].n * 4 + PAGE - 1) / PAGE * PAGE
+    let _ = Pages.size(depot.fd, depot.end.to_i64())
+    n
+}
+
+pub fn wipe(mut v: Vec<u32>) needs { Pages } {
+    let none: Vec<u8> = [0]
+    let at = Pages.at_u32(mut v, none, 0)
+    if v.len() * 4 >= LEAST && at % PAGE == 0 {
+        let _ = Pages.map(at, (v.len() * 4 + PAGE - 1) / PAGE * PAGE, WRITE, EMPTY, -1, 0)
+    } else {
+        for i in 0..v.len() { v[i] = 0 }
+    }
+    let _ = Pages.stir_u32(mut v, 0, 0)
+}
+pub fn wipe_f32(mut v: Vec<f32>) needs { Pages } {
+    let none: Vec<u8> = [0]
+    let at = Pages.at_f32(mut v, none, 0)
+    if v.len() * 4 >= LEAST && at % PAGE == 0 {
+        let _ = Pages.map(at, (v.len() * 4 + PAGE - 1) / PAGE * PAGE, WRITE, EMPTY, -1, 0)
+    } else {
+        for i in 0..v.len() { v[i] = 0.0 }
+    }
+    let _ = Pages.stir_f32(mut v, 0, 0)
+}
