@@ -31,13 +31,13 @@ A module is one folder with one concern. The folder name is its namespace.
 | `body` | `.body` models and their levels of detail | |
 | `man` | `.bdc` rigs, clips, and poses for models with joints | |
 | `inventory` | Things in cells, in slots or in a heap: room, piles, moves, weight | |
-| `dialogue` | Talks as graphs: lines, choices, conditions, deeds, checks, memory | `rand`, `save` |
+| `dialogue` | Talks as graphs: lines, choices, conditions, deeds, checks, memory | `rand`, `records`, `save` |
 | `fps` | Frame counter: pictures per second and the longest gap | |
-| `resolution` | Share of the full resolution, fixed or by a time goal | |
+| `resolution` | Share of the full resolution, fixed or by a time goal | `plat` |
 | `daylight` | Date, hour and place of the sun | |
 | `optics` | Camera, frame constants, what the camera sees | |
 | `shading` | Loads shader texts, draws passes over the full picture | `plat` |
-| `ui` | Canvas, shapes, letters, cards that pop up, key signs, motion | `plat`, `shading`, `text` |
+| `ui` | Canvas, shapes, letters, cards that pop up, text writing, scrolling, hover states, key signs, motion | `plat`, `shading`, `text` |
 | `tiling` | Sparse textures, masks and buffers that follow the eye | `plat` |
 | `shadows` | Shadow maps of the sun, for still and for moving things | `optics`, `plat` |
 | `lighting` | Lamps and their shadow maps | `optics`, `plat` |
