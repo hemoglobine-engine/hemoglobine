@@ -41,6 +41,12 @@ mkdir -p samples/talk/out && blood build talk.main -o samples/talk/out/talk && s
 mkdir -p samples/drill/out && blood build drill.main -o samples/drill/out/drill && samples/drill/out/drill "keys D 5; tell"
 ```
 
+`samples/tunes` is a night in a taxi, in the terminal: a radio with three stations, a dial, a tunnel, and two tapes. A folder after the name adds the music files in it.
+
+```zsh
+mkdir -p samples/tunes/out && blood build tunes.main -o samples/tunes/out/tunes && samples/tunes/out/tunes
+```
+
 ## Models and rigs
 
 - `tools/models.sh FROM TO` makes `.body` files from Forma texts. Each file holds all levels of detail. Two colours in one plane would flicker, so the tool refuses such a model.
