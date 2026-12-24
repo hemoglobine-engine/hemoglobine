@@ -35,6 +35,12 @@ mkdir -p samples/bags/out && blood build bags.main -o samples/bags/out/bags && s
 mkdir -p samples/talk/out && blood build talk.main -o samples/talk/out/talk && samples/talk/out/talk 0,1
 ```
 
+`samples/island` prints an island with a river, two woods and a hut in the terminal. Then a day of weather passes. Storms fell trees, and snow may stay on the ground.
+
+```zsh
+mkdir -p samples/island/out && blood build island.main -o samples/island/out/island && samples/island/out/island
+```
+
 ## Models and rigs
 
 - `tools/models.sh FROM TO` makes `.body` files from Forma texts. Each file holds all levels of detail. Two colours in one plane would flicker, so the tool refuses such a model.

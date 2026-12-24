@@ -1,0 +1,247 @@
+namespace plants_view
+
+priv const BUFS: u64 = 3
+priv const BUCKETS: u64 = 16384
+priv const WOOD_BLOCK: u64 = 4
+
+@derive(Copy) pub struct Size { pub tall: f32 = 13.0, pub wide: f32 = 3.2, pub crown: f32 = 2.4, pub far: f32 = 1700.0 }
+
+@derive(Copy, Eq) pub enum Viewer { Eye, Sun }
+
+priv struct Crowd { bufs: [plat.Buf; 3], ids: Vec<u32>, count: u64 }
+
+pub struct Trees {
+    woods: Woods
+    pool: tiling.Pool
+    size: Size
+    highs: Vec<f32>
+    seen: Crowd
+    thrown: Crowd
+    squares: Vec<u32> = []
+    blocks: Vec<bool> = []
+    keys: Vec<f32>
+    found: Vec<u32>
+    starts: Vec<u32>
+    turn: u64 = 0
+    felled: Vec<(u64, f32)> = []
+}
+
+pub fn Trees.new(gpu: plat.Gpu, move woods: Woods, move highs: Vec<f32>, size: Size) -> Trees needs { plat.Rt } {
+    let most = woods.trees.len() / FLOATS
+    Trees {
+        pool: tiling.Pool.new(gpu, FLOATS * 4, woods.first.len(), 16384), woods, size, highs, seen: Crowd.new(gpu, most), thrown: Crowd.new(gpu, most)
+        keys: Vec.filled(most, 0.0), found: Vec.filled(most, 0), starts: Vec.filled(BUCKETS + 1, 0),
+    }
+}
+
+pub fn Trees.see(mut trees: Trees, gpu: plat.Gpu, view: optics.View, hidden: (math.Vec2, math.Vec2) -> bool) needs { plat.Rt } {
+    trees.turn = (trees.turn + 1) % BUFS
+    trees.pool.turn()
+    let n = trees.look(gpu, view, hidden)
+    sort(trees.found, trees.keys, mut trees.starts, n, BUCKETS, mut trees.seen.ids)
+    trees.seen.send(gpu, trees.turn, n)
+}
+
+pub fn Trees.light(
+    mut trees: Trees, gpu: plat.Gpu, view: optics.View, light: optics.View, sun: math.Vec3, land: ground.Ground, hidden: (math.Vec2, math.Vec2) -> bool
+) needs { plat.Rt } {
+    let lit = Lit.new(view, light, land, trees.size.tall)
+    let n = trees.shadows(gpu, view.cam.eye, hidden, lit, sun)
+    sort(trees.found, trees.keys, mut trees.starts, n, BUCKETS / 16, mut trees.thrown.ids)
+    trees.thrown.send(gpu, trees.turn, n)
+}
+
+pub fn Trees.count(trees: Trees, who: Viewer) -> u64 { if who == .Eye { trees.seen.count } else { trees.thrown.count } }
+pub fn Trees.held(trees: Trees) -> (u64, u64) { trees.pool.count() }
+
+pub fn Trees.vertex(trees: Trees, pass: plat.Pass, who: Viewer, ids: u64, list: u64) needs { plat.Rt } {
+    pass.vbuf(ids, if who == .Eye { trees.seen.bufs[trees.turn] } else { trees.thrown.bufs[trees.turn] }, 0)
+    pass.vbuf(list, trees.pool.buf, 0)
+}
+
+pub fn Trees.fragment(trees: Trees, pass: plat.Pass, list: u64) needs { plat.Rt } { pass.fbuf(list, trees.pool.buf, 0) }
+
+priv fn Crowd.new(gpu: plat.Gpu, most: u64) -> Crowd needs { plat.Rt } {
+    Crowd { bufs: [gpu.buf(4096 * 4), gpu.buf(4096 * 4), gpu.buf(4096 * 4)], ids: Vec.filled(most, 0), count: 0 }
+}
+
+priv fn Crowd.send(mut crowd: Crowd, gpu: plat.Gpu, turn: u64, n: u64) needs { plat.Rt } {
+    if crowd.bufs[turn].bytes < n * 4 {
+        crowd.bufs[turn].free()
+        crowd.bufs[turn] = gpu.buf(n * 6)
+    }
+    crowd.count = n
+    crowd.bufs[turn].put_u32(0, crowd.ids[0..n])
+}
+
+priv fn Trees.hold(mut trees: Trees, gpu: plat.Gpu, q: u64) -> i64 needs { plat.Rt } {
+    let first = trees.woods.first[q]
+    let at = trees.pool.has(q) ?? {
+        let n = trees.woods.first[q + 1] - first
+        let at = trees.pool.take(gpu, q, n)
+        trees.pool.buf.put_f32(
+            at.to_u64() * FLOATS * 4,
+            trees.woods.trees[first.to_u64() * FLOATS..(first + n).to_u64() * FLOATS]
+        )
+        at
+    }
+    at.to_i64() - first.to_i64()
+}
+
+priv fn Trees.round(mut trees: Trees, eye: math.Vec3, hidden: (math.Vec2, math.Vec2) -> bool, near: (math.Vec3, math.Vec3) -> bool) {
+    trees.squares.clear()
+    let (at, reach) = (math.Vec2.new(eye.x, eye.z), math.Vec2.new(trees.size.far, trees.size.far))
+    let (c0, c1, r0, r1) = trees.woods.over(at.sub(reach), at.add(reach))
+    let n = (c1 + WOOD_BLOCK - 1) / WOOD_BLOCK - c0 / WOOD_BLOCK
+    for r in r0..r1 {
+        if r == r0 || r % WOOD_BLOCK == 0 {
+            trees.blocks.clear()
+            for k in 0..n {
+                let c = (c0 / WOOD_BLOCK + k) * WOOD_BLOCK
+                let (lo, hi) = trees.woods.block(c, r / WOOD_BLOCK * WOOD_BLOCK, WOOD_BLOCK)
+                trees.blocks.push(near(lo, hi) && !hidden(math.Vec2.new(lo.x, lo.z), math.Vec2.new(hi.x, hi.z)))
+            }
+        }
+        for c in c0..c1 {
+            if !trees.blocks[c / WOOD_BLOCK - c0 / WOOD_BLOCK] { continue }
+            let q = r * trees.woods.cols + c
+            if trees.woods.first[q + 1] == trees.woods.first[q] { continue }
+            let (lo, hi) = trees.woods.box(q)
+            if near(lo, hi) && !hidden(math.Vec2.new(lo.x, lo.z), math.Vec2.new(hi.x, hi.z)) { trees.squares.push(q.to_u32()) }
+        }
+    }
+}
+
+priv fn Trees.look(mut trees: Trees, gpu: plat.Gpu, view: optics.View, hidden: (math.Vec2, math.Vec2) -> bool) -> u64 needs { plat.Rt } {
+    let sight = view.sight()
+    let up = view.cam.up
+    let ahead = math.Vec3.new(-view.cam.back.x, 0.0, -view.cam.back.z).normalize_or_zero()
+    let reach = up.scale(trees.size.tall)
+    let low = math.Vec3.new(std.f32.min(reach.x, 0.0) - trees.size.wide, -1.0, std.f32.min(reach.z, 0.0) - trees.size.wide)
+    let top = math.Vec3.new(std.f32.max(reach.x, 0.0) + trees.size.wide, reach.y + 1.0, std.f32.max(reach.z, 0.0) + trees.size.wide)
+    let n: u64 = 0
+    trees.round(view.cam.eye, hidden, { lo, hi => sight.sees(lo.add(low), hi.add(top)) })
+    for m in 0..trees.squares.len() {
+        let q = trees.squares[m].to_u64()
+        let (from, upto) = trees.woods.box(q)
+        let to = trees.hold(gpu, q)
+        let t = trees.woods.trees.view_of()
+        let (first, last) = (trees.woods.first[q].to_u64(), trees.woods.first[q + 1].to_u64())
+        if sight.holds(from.add(low), upto.add(top)) {
+            for i in first..last {
+                trees.found[n] = (i.to_i64() + to).to_u32()
+                trees.keys[n] = t[i * FLOATS] * ahead.x + t[i * FLOATS + 2] * ahead.z
+                n += 1
+            }
+            continue
+        }
+        for i in first..last {
+            let at = i * FLOATS
+            let half = trees.highs[t[at + 4].to_u64()] * t[at + 3] * 0.5
+            let x = t[at] + up.x * half
+            let y = t[at + 1] + up.y * half
+            let z = t[at + 2] + up.z * half
+            let r = half + 0.6
+            let out = false
+            for k in 0..5 {
+                let m = sight.n[k]
+                if m.x * x + m.y * y + m.z * z < sight.d[k] - r {
+                    out = true
+                    break
+                }
+            }
+            if out { continue }
+            trees.found[n] = (i.to_i64() + to).to_u32()
+            trees.keys[n] = t[at] * ahead.x + t[at + 2] * ahead.z
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn Trees.shadows(
+    mut trees: Trees, gpu: plat.Gpu, eye: math.Vec3, hidden: (math.Vec2, math.Vec2) -> bool, lit: Lit, sun: math.Vec3
+) -> u64 needs { plat.Rt } {
+    let n: u64 = 0
+    let ax = std.f32.abs(lit.m[0]) + std.f32.abs(lit.m[2])
+    let ay = std.f32.abs(lit.m[4]) + std.f32.abs(lit.m[6])
+    let low = math.Vec3.new(-trees.size.wide, -0.5, -trees.size.wide)
+    let top = math.Vec3.new(trees.size.wide, trees.size.tall, trees.size.wide)
+    trees.round(eye, hidden, { lo, hi => lit.under(lo.add(low), hi.add(top)) > 0 })
+    for m in 0..trees.squares.len() {
+        let q = trees.squares[m].to_u64()
+        let (from, upto) = trees.woods.box(q)
+        let some = lit.under(from.add(low), upto.add(top))
+        let to = trees.hold(gpu, q)
+        let t = trees.woods.trees.view_of()
+        for i in trees.woods.first[q].to_u64()..trees.woods.first[q + 1].to_u64() {
+            let at = i * FLOATS
+            let fx = t[at]
+            let fy = t[at + 1]
+            let fz = t[at + 2]
+            if some == 1 {
+                let half = trees.highs[t[at + 4].to_u64()] * t[at + 3] * 0.5
+                let wide = trees.size.crown * t[at + 3]
+                let y = fy + half
+                let cx = lit.m[0] * fx + lit.m[1] * y + lit.m[2] * fz + lit.m[3]
+                let cy = lit.m[4] * fx + lit.m[5] * y + lit.m[6] * fz + lit.m[7]
+                let ex = ax * wide + std.f32.abs(lit.m[1]) * half
+                let ey = ay * wide + std.f32.abs(lit.m[5]) * half
+                if cx + ex <= 0.0 || cy + ey <= 0.0 || cx - ex >= 64.0 || cy - ey >= 64.0 { continue }
+                let b = bits(std.f32.max(cx - ex, 0.0).to_u64(), std.f32.min(cx + ex, 63.0).to_u64())
+                let on = false
+                for r in std.f32.max(cy - ey, 0.0).to_u64()..std.f32.min(cy + ey, 63.0).to_u64() + 1 { if (lit.rows[r] & b) != 0 { on = true } }
+                if !on { continue }
+            }
+            trees.found[n] = (i.to_i64() + to).to_u32()
+            trees.keys[n] = -(fx * sun.x + fy * sun.y + fz * sun.z)
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn sort(found: [u32], keys: [f32], mut starts: [u32], n: u64, buckets: u64, mut out: [u32]) {
+    let lo = std.f32.INFINITY
+    let hi = std.f32.NEG_INFINITY
+    for i in 0..n {
+        lo = std.f32.min(lo, keys[i])
+        hi = std.f32.max(hi, keys[i])
+    }
+    let scale = (buckets - 1).to_f32() / std.f32.max(hi - lo, 1.0)
+    for i in 0..buckets + 1 { starts[i] = 0 }
+    for i in 0..n { starts[((keys[i] - lo) * scale).to_u64() + 1] += 1 }
+    for i in 0..buckets { starts[i + 1] += starts[i] }
+    for i in 0..n {
+        let b = ((keys[i] - lo) * scale).to_u64()
+        out[starts[b].to_u64()] = found[i]
+        starts[b] += 1
+    }
+}
+
+pub fn Trees.fell(mut trees: Trees, at: math.Vec2) needs { plat.Rt } {
+    for (dx, dz) in [(-0.1f32, -0.1f32), (0.1, -0.1), (-0.1, 0.1), (0.1, 0.1)] {
+        let q = trees.woods.at(at.x + dx, at.y + dz)
+        for i in trees.woods.first[q].to_u64()..trees.woods.first[q + 1].to_u64() {
+            let k = i * FLOATS
+            if (trees.woods.trees[k] - at.x).abs() > 0.02 || (trees.woods.trees[k + 2] - at.y).abs() > 0.02
+                    || trees.woods.trees[k + 3] == 0.0 {
+                continue
+            }
+            trees.felled.push((i, trees.woods.trees[k + 3]))
+            trees.resize(i, 0.0)
+            return
+        }
+    }
+}
+pub fn Trees.regrow(mut trees: Trees) needs { plat.Rt } {
+    let all = std.mem.take(mut trees.felled)
+    for (i, k) in all { trees.resize(i, k) }
+}
+priv fn Trees.resize(mut trees: Trees, i: u64, k: f32) needs { plat.Rt } {
+    trees.woods.trees[i * FLOATS + 3] = k
+    let q = trees.woods.at(trees.woods.trees[i * FLOATS], trees.woods.trees[i * FLOATS + 2])
+    if trees.pool.has(q) is .Some(at) {
+        trees.pool.buf.put_f32(((at.to_u64() + i - trees.woods.first[q].to_u64()) * FLOATS + 3) * 4, [k])
+    }
+}
