@@ -51,6 +51,8 @@ A module is one folder with one concern. The folder name is its namespace.
 | `shadows` | Shadow maps of the sun, for still and for moving things | `optics`, `plat` |
 | `lighting` | Lamps and their shadow maps | `optics`, `plat` |
 | `skylight` | Colours of the sky by hour, and light from the open sky | `daylight`, `optics`, `plat`, `shading` |
+| `weather` | Kinds of weather, change, wind, gusts, a forecast, wet and snowy ground | `rand` |
+| `weather_view` | What falls over the picture, gusts as lines, dry places, roofs that catch snow | `body`, `optics`, `rand`, `roles`, `weather` |
 | `solids` | Draws many models in few calls, for the eye and for each shadow map | `body`, `man`, `optics`, `plat`, `shading`, `shadows` |
 | `color` | A ready look in flat colours. It only joins the modules above | `body`, `lighting`, `optics`, `plat`, `resolution`, `shading`, `shadows`, `skylight`, `solids` |
 
