@@ -87,6 +87,10 @@ mkdir -p samples/rover/out && blood build rover.main -o samples/rover/out/rover 
 
 ```zsh
 mkdir -p samples/pasture/out && blood build pasture.main -o samples/pasture/out/pasture && samples/pasture/out/pasture
+`samples/papers` keeps the papers of a ship in the terminal: a log with entries, corrections and lines crossed out, and a sea chart with a route, places, dangers and marks in pencil. A wave takes the papers, and the kept copy brings them back.
+
+```zsh
+mkdir -p samples/papers/out && blood build papers.main -o samples/papers/out/papers && samples/papers/out/papers
 ```
 
 ## Models and rigs
