@@ -81,6 +81,8 @@ mkdir -p samples/duel/out && blood build duel.main -o samples/duel/out/duel && s
 
 ```zsh
 mkdir -p samples/rover/out && blood build rover.main -o samples/rover/out/rover && samples/rover/out/rover
+```
+
 `samples/pasture` is a farm in the terminal: sheep that run from a child, a goose that guards her goslings, a night, and a step back to a kept state.
 
 ```zsh
