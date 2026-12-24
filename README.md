@@ -35,6 +35,12 @@ mkdir -p samples/bags/out && blood build bags.main -o samples/bags/out/bags && s
 mkdir -p samples/talk/out && blood build talk.main -o samples/talk/out/talk && samples/talk/out/talk 0,1
 ```
 
+`samples/drill` drills through ice in the terminal. A script presses the keys, saves and loads. Then a hand plays by chance and looks for faults.
+
+```zsh
+mkdir -p samples/drill/out && blood build drill.main -o samples/drill/out/drill && samples/drill/out/drill "keys D 5; tell"
+```
+
 ## Models and rigs
 
 - `tools/models.sh FROM TO` makes `.body` files from Forma texts. Each file holds all levels of detail. Two colours in one plane would flicker, so the tool refuses such a model.
