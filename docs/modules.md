@@ -82,6 +82,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `resolution` | Share of the full resolution, fixed or by a time goal | `plat` |
 | `daylight` | Date, hour and place of the sun | |
 | `optics` | Camera, frame constants, what the camera sees | |
+| `use` | Things in reach: a ray against them, the gap to them, what the pointer means, the nearest of each rank. A deed that takes time: its share, the moment it acts, a pause, done or stopped | `optics` |
 | `camera` | View from above, over the shoulder and through the eyes: zoom stops, turns, pans, groups, walls between | `easing`, `optics` |
 | `shading` | Loads shader texts, draws passes over the full picture | `plat` |
 | `strokes` | Lines and dashes in the scene with a width in pixels: before things, faint behind them, or over all | `optics`, `plat`, `shading` |
