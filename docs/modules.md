@@ -1,0 +1,44 @@
+# Modules
+
+A module is one folder with one concern. The folder name is its namespace.
+
+## Rules
+
+1. A module uses only modules that stand above it in the table. `tools/modules.py` refuses anything else.
+2. There is no engine object, no base class, no object tree and no event bus. A module gives plain values. The game owns them and calls them.
+3. A module answers. It never calls the game back. It returns what happened, and the game decides what that means.
+4. The game brings its own types. A module asks them only for what it needs, through a small trait.
+5. Rules and picture never share a module. The rules of a module run without a window.
+6. A module that a game does not call costs nothing. A warm module allocates nothing in a frame.
+7. Only `plat` talks to macOS.
+
+## Table
+
+`tools/modules.py` reads this table. The column Uses must name exactly what the code uses.
+
+| Module | Concern | Uses |
+|---|---|---|
+| `plat` | macOS: Metal, window, keys, pointer, audio output, meters | |
+| `timing` | Fixed steps of 1/60 s, and the time at which a picture shows | |
+| `rand` | Number streams | |
+| `save` | Whole numbers of 64 bits in JSON | |
+| `scene` | Readers for scene files and settings | |
+| `depot` | Mapped file for a made world | |
+| `text` | Font reader, rasteriser, glyph atlas | |
+| `body` | `.body` models and their levels of detail | |
+| `man` | `.bdc` rigs, clips, and poses for models with joints | |
+| `fps` | Frame counter: pictures per second and the longest gap | |
+| `resolution` | Share of the full resolution, fixed or by a time goal | |
+| `daylight` | Date, hour and place of the sun | |
+| `optics` | Camera, frame constants, what the camera sees | |
+| `shading` | Loads shader texts, draws passes over the full picture | `plat` |
+| `tiling` | Sparse textures, masks and buffers that follow the eye | `plat` |
+| `shadows` | Shadow maps of the sun, for still and for moving things | `optics`, `plat` |
+| `lighting` | Lamps and their shadow maps | `optics`, `plat` |
+| `skylight` | Colours of the sky by hour, and light from the open sky | `daylight`, `optics`, `plat`, `shading` |
+| `solids` | Draws many models in few calls, for the eye and for each shadow map | `body`, `man`, `optics`, `plat`, `shading`, `shadows` |
+| `color` | A ready look in flat colours. It only joins the modules above | `body`, `lighting`, `optics`, `plat`, `resolution`, `shading`, `shadows`, `skylight`, `solids` |
+
+## Shaders
+
+A shader text belongs to the module of the same name. `body.metal` and `sky.metal` hold what other shaders share about models and the sky. A game names the texts that it shares in `shading.Shaders.open`.

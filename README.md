@@ -4,29 +4,14 @@ Hemoglobine is a game engine in the Blood language. It runs on macOS on Apple si
 
 ## Modules
 
-Each folder is a namespace. The last column shows which other modules it uses.
-
-| Folder | What it does | Uses |
-|---|---|---|
-| `plat` | Objective-C bridge, Metal, sparse textures, window, pointer, audio, meters, fixed steps | nothing |
-| `depot` | Mapped file for a made world | nothing |
-| `text` | Font reader, rasteriser, glyph atlas | nothing |
-| `scene` | Readers for scene files and settings | nothing |
-| `rand` | Number streams | nothing |
-| `save` | Whole numbers of 64 bits in JSON | nothing |
-| `body` | `.body` models and their levels of detail | nothing |
-| `man` | `.bdc` rigs, clips, and poses for models with joints | nothing |
-| `draw` | Camera, frame constants, sun and lamp shadows, culling, tiles, shader loader. It holds no look | `plat` |
-| `color` | A ready renderer in flat colours: sun, sky light, lamps with shadows, halo, mist | `plat`, `draw`, `body` |
-
-`shaders/` holds `view.metal` (frame constants), `light.metal` (shadows), `solid.metal` (models) and `color.metal` (the colour look).
+Each folder is one module with one concern. [`docs/modules.md`](docs/modules.md) lists them, with what each one uses, and holds the rules that they follow.
 
 ## Look
 
 A game chooses one of two ways:
 
 - It uses `color.Renderer`. It gives models and a list of things, and gets a finished picture.
-- It writes its own passes on `draw`. It can add its own numbers to `View` in the macro `VIEW_OF_GAME`.
+- It writes its own passes on `optics`, `shadows`, `lighting`, `shading` and `tiling`. It can add its own numbers to `View` in the macro `VIEW_OF_GAME`.
 
 ## Sample
 
@@ -48,6 +33,7 @@ samples/room/run.sh
 - The engine never names a game, or a thing, a place or a file of a game.
 - The engine holds no look of a game. The game gives its colours, fonts, shaders and paths.
 - The game owns the main loop and calls the engine.
+- A module uses only modules above it in the table.
 - Nothing depends on the frame rate.
 
 ## Check
@@ -56,6 +42,7 @@ Use Blood 0.0.22. Run this in the top folder:
 
 ```zsh
 blood check
+tools/modules.py
 ```
 
 ## Use it in a game
