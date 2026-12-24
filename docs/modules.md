@@ -60,6 +60,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `ui` | Canvas, shapes, letters, cards that pop up, text writing, scrolling, hover states, key signs, motion | `plat`, `shading`, `text` |
 | `guides` | Marks that show what a click does: ways, rings, flights, corners, sights, places for labels, a pointer that says why not | `optics`, `strokes`, `ui` |
 | `dialogue_screen` | A column for talks: rows that stay, offers, scrolling, keys and pointer, the place of each row for a painter. `Plain` is a ready painter | `dialogue`, `plat`, `ui` |
+| `inventory_screen` | Things on the screen: they fly, lift, shake and follow the pointer over cells and slots, and it answers what the player wants | `plat`, `ui` |
 | `rest_screen` | A picker of hours with the light of each hour, and a strip of the hours that pass | `plat`, `ui` |
 | `tiling` | Sparse textures, masks and buffers that follow the eye | `plat` |
 | `shadows` | Shadow maps of the sun, for still and for moving things | `optics`, `plat` |
@@ -72,6 +73,18 @@ A module is one folder with one concern. The folder name is its namespace.
 | `color` | A ready look in flat colours. It only joins the modules above | `body`, `lighting`, `optics`, `plat`, `resolution`, `shading`, `shadows`, `skylight`, `solids` |
 | `seen` | Ground never seen, seen before and seen now, the view area of each eye, reach, lit places | `easing`, `roles` |
 | `seen_view` | The mask of the seen ground, and the view areas as lists to draw | `plat`, `roles`, `seen`, `tiling` |
+
+## Things on the screen
+
+`inventory_screen.Board` holds places and things. It knows no rule of the game.
+
+1. Give each place once with `place`: a sheet of cells or a slot. Of two places that lie over each other, the first one counts. A place with a `reach` keeps a near miss from being a drop outside.
+2. After each change call `begin`, then `see` for each thing, then `end`. The board lets each thing fly from its old place to its new one. After `anew` the things lie at once.
+3. Give each input to `event`. The board answers what the player wants: `Lifts`, `Click`, `Asks`, `Drops`.
+4. In each frame call `carry` with the aim. If it answers yes, try the move without keeping it, and tell the board with `judge` if it fits. Then call `step`.
+5. On `Drops` move the thing in your own state, show all things again, and call `drop` last.
+
+A game paints the things from `View.pose` and the places from `Place.mark`. `Board.draw` is a ready painter. `Menu` is a short list beside a thing. `Jobs` is a list of what the player can make.
 
 ## Shaders
 
