@@ -39,6 +39,10 @@ mkdir -p samples/talk/out && blood build talk.main -o samples/talk/out/talk && s
 
 ```zsh
 mkdir -p samples/drill/out && blood build drill.main -o samples/drill/out/drill && samples/drill/out/drill "keys D 5; tell"
+`samples/island` prints an island with a river, two woods and a hut in the terminal. Then a day of weather passes. Storms fell trees, and snow may stay on the ground.
+
+```zsh
+mkdir -p samples/island/out && blood build island.main -o samples/island/out/island && samples/island/out/island
 ```
 
 ## Models and rigs
