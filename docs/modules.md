@@ -25,6 +25,7 @@ A module is one folder with one concern. The folder name is its namespace.
 |---|---|---|
 | `plat` | macOS: Metal, window, keys, pointer, audio output, meters | |
 | `timing` | Fixed steps at the rate that the game picks, and the time at which a picture shows | |
+| `frames` | The loop of a window: two pictures under way, the pace of the display, rest while nobody sees it, a limit below the display | `plat`, `timing` |
 | `controls` | Actions of the game, the keys that start them, key signs | `plat` |
 | `settings` | Choices of the player: name, kind, first value, file | |
 | `roles` | What a module may know of another one: `Target`, `Actor`, `Owner`, `Values`, `Sign`, `Land`, `Guide`, `Shape`. Cells of the ground. A person is a number | |
@@ -64,6 +65,8 @@ A module is one folder with one concern. The folder name is its namespace.
 | `shading` | Loads shader texts, draws passes over the full picture | `plat` |
 | `strokes` | Lines and dashes in the scene with a width in pixels: before things, faint behind them, or over all | `optics`, `plat`, `shading` |
 | `ui` | Canvas, shapes, letters, cards that pop up, text writing, scrolling, hover states, key signs, motion | `plat`, `shading`, `text` |
+| `lens` | A look through a scope or through two tubes: how the eye comes to it, zoom, sway, kick | `camera`, `optics` |
+| `lens_view` | The picture of the tube around it, with a cross and with glare | `lens`, `plat`, `shading` |
 | `guides` | Marks that show what a click does: ways, rings, flights, corners, sights, places for labels, a pointer that says why not | `optics`, `strokes`, `ui` |
 | `hud` | Pieces over the picture: layout with no overlap, gauges, signs, slots, actions, prompts at a thing, compass, notes, rows. `Plain` is a ready screen | `plat`, `ui` |
 | `effects_view` | Lists of `effects` to draw, with places and widths in pixels for one view, and no look | `effects`, `optics` |
@@ -83,6 +86,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `color` | A ready look in flat colours. It only joins the modules above | `body`, `lighting`, `optics`, `plat`, `resolution`, `shading`, `shadows`, `skylight`, `solids` |
 | `seen` | Ground never seen, seen before and seen now, the view area of each eye, reach, lit places | `easing`, `roles` |
 | `seen_view` | The mask of the seen ground, and the view areas as lists to draw | `plat`, `roles`, `seen`, `tiling` |
+| `start` | The core in one piece for a new game: window, picture in `color`, drawing over it, sound, fixed steps, frame counter | `body`, `color`, `fps`, `frames`, `optics`, `plat`, `rand`, `skylight`, `sound`, `text`, `timing`, `ui` |
 
 ## Things on the screen
 

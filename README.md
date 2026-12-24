@@ -15,7 +15,7 @@ A game chooses one of two ways:
 
 ## Samples
 
-`samples/room` is a small house with a garden. It uses `color`. Its models are placeholders.
+`samples/room` is a small house with a garden. It uses `start` and `color`. Its models are placeholders.
 
 ```zsh
 samples/room/run.sh
@@ -44,7 +44,7 @@ mkdir -p samples/talk/out && blood build talk.main -o samples/talk/out/talk && s
 
 - The engine never names a game, or a thing, a place or a file of a game.
 - The engine holds no look of a game. The game gives its colours, fonts, shaders and paths.
-- The game owns the main loop and calls the engine.
+- The game owns the main loop and calls the engine. `start.Core.next` gives it one picture at a time.
 - A module uses only modules above it in the table.
 - Nothing depends on the frame rate.
 

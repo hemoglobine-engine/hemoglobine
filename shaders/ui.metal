@@ -2,15 +2,15 @@ struct Mark { packed_float2 at, uv; uint ink, kind; float a, b; };
 
 struct Place { float4 m; float2 t; float2 size; float4 fade; };
 
-struct Drop { float4 at [[position]]; float2 uv; float2 ab; float4 ink; uint kind [[flat]]; };
+struct Drawn { float4 at [[position]]; float2 uv; float2 ab; float4 ink; uint kind [[flat]]; };
 
 constant uint MARK_FLAT = 0, MARK_GLYPH = 1, MARK_EDGE = 2, MARK_LINE = 3, MARK_BOX = 4, MARK_DISC = 5, MARK_GRAIN = 6, MARK_PICTURE = 7, MARK_FIELD = 8, MARK_DOTS = 9, MARK_VEIL = 10, MARK_WARP = 11, MARK_TILE = 12, MARK_PLATE = 14, MARK_OWN = 64;
 
-vertex Drop ui_vs(uint i [[vertex_id]], device const Mark* marks [[buffer(0)]], constant Place& p [[buffer(1)]]) {
+vertex Drawn ui_vs(uint i [[vertex_id]], device const Mark* marks [[buffer(0)]], constant Place& p [[buffer(1)]]) {
     Mark k = marks[i];
     float2 q = k.at;
     q = float2(p.m.x * q.x + p.m.y * q.y, p.m.z * q.x + p.m.w * q.y) + p.t;
-    Drop o;
+    Drawn o;
     o.at = float4(q.x / p.size.x * 2 - 1, 1 - q.y / p.size.y * 2, 0, 1);
     o.uv = k.uv;
     o.ab = float2(k.a, k.b);
@@ -21,7 +21,7 @@ vertex Drop ui_vs(uint i [[vertex_id]], device const Mark* marks [[buffer(0)]], 
 
 #include "ui_marks.metal"
 
-fragment float4 ui_fs(Drop v [[stage_in]], texture2d<float> glyphs [[texture(0)]], texture2d<float> grain [[texture(1)]],
+fragment float4 ui_fs(Drawn v [[stage_in]], texture2d<float> glyphs [[texture(0)]], texture2d<float> grain [[texture(1)]],
                       texture2d<float> picture [[texture(2)]], texture2d<float> field [[texture(3)]],
                       float4 under [[color(0)]]) {
     constexpr sampler near(coord::pixel, filter::nearest), between(coord::pixel, filter::linear), rep(filter::linear, address::repeat), smooth(filter::linear, mip_filter::linear, address::clamp_to_edge), tile(filter::linear, mip_filter::linear, address::repeat);
