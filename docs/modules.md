@@ -40,6 +40,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `traps` | Things that wait: what sets one off, whom it hurts not, a fuse, chains, who looks for them and finds them | |
 | `senses` | What a watcher knows of another one, from unclear to sure to lost: sight, movement at the edge of the eye, sound, smell, the direction of a sound | `rand`, `roles` |
 | `groups` | People who guard and act together: alert levels, shouts, bands, calls for help by radio, errands in bounds, routes, places to search, a hunt, prisoners | |
+| `mind` | Choice of acts and places over several steps, by a worth of the game, the time to think, places behind a thing | `roles` |
 | `scene` | Readers for scene files and settings | |
 | `sound` | Loads and makes sounds, plays them by group and in space, loops, motors, music with fades, files as streams, loudness | `plat`, `rand` |
 | `depot` | Mapped file for a made world | |
