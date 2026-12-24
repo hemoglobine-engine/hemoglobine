@@ -61,6 +61,10 @@ mkdir -p samples/town/out && blood build town.main -o samples/town/out/town && s
 
 ```zsh
 mkdir -p samples/tunes/out && blood build tunes.main -o samples/tunes/out/tunes && samples/tunes/out/tunes
+`samples/duel` plays a fight of five space ships in turns in the terminal. It shows the strip of the turns, the log and the choice of a target. The keys come from a list in the code.
+
+```zsh
+mkdir -p samples/duel/out && blood build duel.main -o samples/duel/out/duel && samples/duel/out/duel
 ```
 
 ## Models and rigs

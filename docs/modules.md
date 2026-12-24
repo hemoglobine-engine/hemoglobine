@@ -86,6 +86,10 @@ A module is one folder with one concern. The folder name is its namespace.
 | `guides` | Marks that show what a click does: ways, rings, flights, corners, sights, places for labels, a pointer that says why not | `optics`, `strokes`, `ui` |
 | `portrait` | Pictures of a figure or a head for a screen: camera, light, size, when a new one is due. `Plain` is a ready look for a mesh of `dress` | `dress`, `optics`, `plat`, `shading` |
 | `hud` | Pieces over the picture: layout with no overlap, gauges, signs, slots, actions, prompts at a thing, compass, notes, rows. `Plain` is a ready screen | `plat`, `ui` |
+| `ui` | Canvas, shapes, letters, cards that pop up, text writing, scrolling, hover states, key signs, motion | `plat`, `shading`, `text` |
+| `guides` | Marks that show what a click does: ways, ways with a price, rings, flights, corners, sights, arrows, places for labels, a pointer that says why not | `optics`, `strokes`, `ui` |
+| `tags` | Signs that stay with things of the world: over a head, at the side or at the rim when the thing is outside, together when they crowd, struck out when it ends | `optics`, `ui` |
+| `hud` | Pieces over the picture: layout with no overlap, gauges, signs, slots, actions, prompts at a thing, compass, notes, rows, a log, a card for the one thing that counts now, bars of shares, news. `Plain` is a ready screen | `plat`, `ui` |
 | `effects_view` | Lists of `effects` to draw, with places and widths in pixels for one view, and no look | `effects`, `optics` |
 | `debug` | A panel of live values with names: rows to press, sliders, lines below them | `plat`, `ui` |
 | `replay` | A script that presses keys and takes pictures, a hand that plays by chance with orders of the game, faults with their count, broken files, costs of frames | `controls`, `plat`, `rand` |
@@ -93,6 +97,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `dialogue_screen` | A column for talks: rows that stay, offers, scrolling, keys and pointer, the place of each row for a painter. `Plain` is a ready painter | `dialogue`, `plat`, `ui` |
 | `inventory_screen` | Things on the screen: they fly, lift, shake and follow the pointer over cells and slots, and it answers what the player wants | `plat`, `ui` |
 | `stats_screen` | Values and perks on the screen: what the player looks at, the second press that buys, how a tree opens and fills. `Plain` is a ready painter | `plat`, `stats`, `ui` |
+| `turns_screen` | The screen of a fight in turns: the strip of the order, what is left in this turn, the button that ends it, the choice of a target. `Plain` is a ready screen | `hud`, `plat`, `turns`, `ui` |
 | `rest_screen` | A picker of hours with the light of each hour, and a strip of the hours that pass | `plat`, `ui` |
 | `music_screen` | A music player on the screen: songs and lists as rows, buttons, a volume wheel, a tray that takes and gives a disc, a note with the song that begins. `Plain` is a ready painter | `music`, `plat`, `ui` |
 | `radio_screen` | A radio on the screen: switch, knob, scale that the player drags, a needle that sweeps, and a strip of lines that come and go. `Plain` is a ready painter | `plat`, `radio`, `ui` |
