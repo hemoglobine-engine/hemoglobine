@@ -70,6 +70,8 @@ A module is one folder with one concern. The folder name is its namespace.
 | `companions` | People who follow a leader over his trail: order in the file, short cuts, pace, orders, opinion. `Band` steps them all with a `Guide` | `roles`, `ways` |
 | `dialogue` | Talks as graphs: lines, choices, conditions, deeds, checks, memory | `rand`, `records`, `save` |
 | `notices` | Lines that come by place, ground, hour or event, once or again, and wait for a quiet moment | |
+| `music` | Playlists from folders and from the game, a library that reads them a little in each step, and a player: order, time to find a song, seek, songs that break | `rand` |
+| `radio` | Channels with lines by chance and news by hour, a dial that tunes, scans and hears a channel more or less clearly, and a voice that lowers the music | `rand` |
 | `fps` | Frame counter: pictures per second and the longest gap | |
 | `resolution` | Share of the full resolution, fixed or by a time goal | `plat` |
 | `daylight` | Date, hour and place of the sun | |
@@ -78,7 +80,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `camera` | View from above, over the shoulder and through the eyes: zoom stops, turns, pans, groups, walls between | `easing`, `optics` |
 | `shading` | Loads shader texts, draws passes over the full picture | `plat` |
 | `strokes` | Lines and dashes in the scene with a width in pixels: before things, faint behind them, or over all | `optics`, `plat`, `shading` |
-| `ui` | Canvas, shapes, letters, cards that pop up, text writing, scrolling, hover states, key signs, motion | `plat`, `shading`, `text` |
+| `ui` | Canvas, shapes, letters, cards that pop up, text writing, scrolling, hover states, key signs, motion, keys and wheels of a machine | `plat`, `shading`, `text` |
 | `lens` | A look through a scope or through two tubes: how the eye comes to it, zoom, sway, kick | `camera`, `optics` |
 | `lens_view` | The picture of the tube around it, with a cross and with glare | `lens`, `plat`, `shading` |
 | `guides` | Marks that show what a click does: ways, rings, flights, corners, sights, places for labels, a pointer that says why not | `optics`, `strokes`, `ui` |
@@ -92,6 +94,8 @@ A module is one folder with one concern. The folder name is its namespace.
 | `inventory_screen` | Things on the screen: they fly, lift, shake and follow the pointer over cells and slots, and it answers what the player wants | `plat`, `ui` |
 | `stats_screen` | Values and perks on the screen: what the player looks at, the second press that buys, how a tree opens and fills. `Plain` is a ready painter | `plat`, `stats`, `ui` |
 | `rest_screen` | A picker of hours with the light of each hour, and a strip of the hours that pass | `plat`, `ui` |
+| `music_screen` | A music player on the screen: songs and lists as rows, buttons, a volume wheel, a tray that takes and gives a disc, a note with the song that begins. `Plain` is a ready painter | `music`, `plat`, `ui` |
+| `radio_screen` | A radio on the screen: switch, knob, scale that the player drags, a needle that sweeps, and a strip of lines that come and go. `Plain` is a ready painter | `plat`, `radio`, `ui` |
 | `tiling` | Sparse textures, masks and buffers that follow the eye | `plat` |
 | `shadows` | Shadow maps of the sun, for still and for moving things | `optics`, `plat` |
 | `lighting` | Lamps and their shadow maps | `optics`, `plat` |
