@@ -45,6 +45,8 @@ A module is one folder with one concern. The folder name is its namespace.
 | `resolution` | Share of the full resolution, fixed or by a time goal | `plat` |
 | `daylight` | Date, hour and place of the sun | |
 | `optics` | Camera, frame constants, what the camera sees | |
+| `easing` | Values that follow others smoothly, and angles that wrap | |
+| `camera` | View from above, over the shoulder and through the eyes: zoom stops, turns, pans, groups, walls between | `easing`, `optics` |
 | `shading` | Loads shader texts, draws passes over the full picture | `plat` |
 | `strokes` | Lines and dashes in the scene with a width in pixels: before things, faint behind them, or over all | `optics`, `plat`, `shading` |
 | `ui` | Canvas, shapes, letters, cards that pop up, text writing, scrolling, hover states, key signs, motion | `plat`, `shading`, `text` |

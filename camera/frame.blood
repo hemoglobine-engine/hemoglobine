@@ -1,0 +1,199 @@
+namespace camera
+
+priv const LEAP: f32 = 8.0
+priv const PAN_NEAR: f32 = 8.0
+priv const PAN_FAR: f32 = 20.0
+
+priv struct Above { pivot: math.Vec3, pitch: f32, dist: f32 }
+
+priv fn bare<L: Land>(land: L, x: f32, z: f32) -> f32 { land.height(math.Vec2.new(x, z)) ?? std.f32.NEG_INFINITY }
+
+priv fn needs_angle<L: Land>(land: L, pivot: math.Vec3, sin: f32, cos: f32, dist: f32, room: f32, p: f32) -> f32 {
+    let reach = dist * std.f32.cos(p)
+    let most: f32 = -1.0
+    for k in 1..7 {
+        let f = k.to_f32() / 6.0
+        let y = bare(land, pivot.x + sin * reach * f, pivot.z + cos * reach * f) + room * (0.3 + 0.7 * f)
+        most = std.f32.max(most, (y - pivot.y) / (dist * f))
+    }
+    std.f32.asin(std.f32.clamp(most, -1.0, 1.0))
+}
+
+priv fn clear_angle<L: Land>(land: L, pivot: math.Vec3, sin: f32, cos: f32, dist: f32, room: f32, low: f32, most: f32) -> f32 {
+    let lo = low
+    let hi = std.f32.min(needs_angle(land, pivot, sin, cos, dist, room, low), most)
+    if hi <= lo { return low }
+    for _ in 0..5 {
+        let mid = (lo + hi) * 0.5
+        if needs_angle(land, pivot, sin, cos, dist, room, mid) <= mid { hi = mid } else { lo = mid }
+    }
+    hi
+}
+
+priv fn within(at: f32, lo: f32, hi: f32, from: f32, to: f32) -> f32 {
+    if hi - lo > to - from { return (from + to) * 0.5 - (lo + hi) * 0.5 }
+    std.f32.clamp(at, from - lo, to - hi)
+}
+
+priv fn Rig.footprint(rig: Rig, w: f32, h: f32) -> (math.Vec2, math.Vec2) {
+    let (sh, ch) = std.f32.sin_cos(rig.yaw)
+    let (sp, cp) = std.f32.sin_cos(rig.pitch())
+    let dist = rig.distance(h)
+    let half = tan_of(rig.plan.fov)
+    let middle = rig.plan.middle
+    let up = middle.from + (middle.to - middle.from) * rig.close()
+    let lo = math.Vec2.new(std.f32.INFINITY, std.f32.INFINITY)
+    let hi = math.Vec2.new(std.f32.NEG_INFINITY, std.f32.NEG_INFINITY)
+    for k in 0..4 {
+        let x = (if k % 2 == 0 { -half } else { half }) * w / h
+        let y = if k < 2 { -half } else { half }
+        let far = cp - y * sp
+        let down = sp + y * -cp
+        let along = std.f32.sqrt(x * x + far * far)
+        let t = if down > 1.0e-4 { (up + dist * sp) / down } else { std.f32.INFINITY }
+        if along * t > dist * 3.0 { t = dist * 3.0 / std.f32.max(along, 1.0e-4) }
+        let right = x * t
+        let back = dist * cp - far * t
+        let p = math.Vec2.new(ch * right + sh * back, -sh * right + ch * back)
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    (lo, hi)
+}
+
+priv fn Rig.inside_area<L: Land>(rig: Rig, land: L, p: math.Vec2, w: f32, h: f32) -> math.Vec2 {
+    let .Some((from, to)) = land.area() else { return p }
+    let (lo, hi) = rig.footprint(w, h)
+    math.Vec2.new(within(p.x, lo.x, hi.x, from.x, to.x), within(p.y, lo.y, hi.y, from.y, to.y))
+}
+
+priv fn Rig.follow<L: Land>(mut rig: Rig, land: L, him: Subject, w: f32, h: f32, dt: f32) {
+    if rig.close() > 0.0 { rig.pan = math.Vec2.ZERO }
+    if rig.pan.length_sq() > 0.0 { rig.pan = rig.pan.sub(him.at.sub(rig.followed)) }
+    rig.carried = him.carried && !rig.gathers && rig.pan.length_sq() == 0.0
+    if rig.carried && him.at.distance_sq(rig.followed) < LEAP * LEAP { rig.at = rig.at.add(him.at.sub(rig.followed)) }
+    rig.followed = him.at
+    if !rig.pushed && rig.pan.length() * rig.zoom < rig.plan.pan_least { rig.pan = math.Vec2.ZERO }
+    let to = if rig.close() > 0.5 && !rig.gathers { him.at } else { him.at.add(rig.beside) }
+    if rig.pan.length_sq() > 0.0 {
+        to = rig.inside_area(land, him.at.add(rig.pan), w, h)
+        rig.pan = to.sub(him.at)
+    }
+    rig.at = rig.at.lerp(to, easing.share(if rig.dragging { 30.0 } else if rig.slow && rig.pan.length_sq() == 0.0 { 3.0 } else { 8.0 }, dt))
+    rig.pushed = false
+    rig.dragging = false
+}
+
+priv fn Rig.above<L: Land>(mut rig: Rig, land: L, at: math.Vec2, h: f32, dt: f32) -> Above {
+    let c = rig.close()
+    let dist = rig.distance(h)
+    let pitch = rig.pitch()
+    let mid = rig.plan.middle
+    let middle = (land.height(at) ?? 0.0) + rig.lift + mid.from + (mid.to - mid.from) * c
+    let (sh, ch) = std.f32.sin_cos(rig.yaw)
+    let p = at
+    let low = easing.mix(rig.plan.ahead * c, rig.pair.low, std.f32.smoothstep(0.0, 1.0, rig.pairs))
+    if low != 0.0 {
+        let a = low * tan_of(rig.plan.fov)
+        let (sp, cp) = std.f32.sin_cos(pitch)
+        let shift = a * dist / (sp + a * cp)
+        p = math.Vec2.new(p.x - sh * shift, p.y - ch * shift)
+    }
+    if rig.pivot_y.is_nan() { rig.pivot_y = middle }
+    rig.pivot_y += (middle - rig.pivot_y) * easing.share(if rig.falls { 25.0 } else if rig.carried { 14.0 } else { 6.0 }, dt)
+    rig.pivot_y = std.f32.max(rig.pivot_y, middle - dist * easing.mix(0.5, 0.05, c))
+    let pivot = math.Vec3.new(p.x, rig.pivot_y, p.y)
+    let steepest = rig.plan.steepest * RAD
+    let room = rig.plan.room
+    let want = if rig.under { 0.0 } else { clear_angle(land, pivot, sh, ch, dist, room, pitch, steepest) - pitch }
+    rig.raise = if dt <= 0.0 { want } else { rig.raise + (want - rig.raise) * easing.share(if want > rig.raise { 10.0 } else { 3.0 }, dt) }
+    if rig.raise < want { rig.raise = std.f32.max(rig.raise, clear_angle(land, pivot, sh, ch, dist, room * 0.4, pitch, steepest) - pitch) }
+    Above { pivot, pitch: if rig.raise < 1.0e-4 { pitch } else { std.f32.max(std.f32.min(pitch + rig.raise, steepest), pitch) }, dist }
+}
+
+pub fn Rig.camera<L: Land>(mut rig: Rig, land: L, h: f32, dt: f32) -> optics.Camera {
+    rig.seen = rig.at
+    let above = rig.above(land, rig.at, h, dt)
+    let back = way_back(rig.yaw, above.pitch)
+    let eye = above.pivot.add(back.scale(above.dist))
+    eye.y = std.f32.max(eye.y, bare(land, eye.x, eye.z) + rig.plan.room * 0.4)
+    facing(eye, back, rig.yaw, tan_of(rig.plan.fov), rig.plan.near)
+}
+
+pub fn Rig.frame<P: Land + Walls>(mut rig: Rig, place: P, him: Subject, w: f32, h: f32, dt: f32) -> optics.Camera {
+    let camera = rig.stands(place, him, w, h, dt)
+    if rig.eyes || rig.inside > 0.0 { camera = rig.looks_out(camera, him, dt) }
+    if rig.shakes <= 0.0 { return camera }
+    rig.shakes = std.f32.max(rig.shakes - dt, 0.0)
+    let by = rig.shakes / rig.shakes_for * rig.shakes_by / rig.zoom
+    camera.eye = camera.eye.add(camera.right.scale(std.f32.sin(rig.shakes * 90.0) * by)).add(camera.up.scale(std.f32.cos(rig.shakes * 70.0) * by * 0.6))
+    camera
+}
+
+priv fn Rig.stands<P: Land + Walls>(mut rig: Rig, place: P, him: Subject, w: f32, h: f32, dt: f32) -> optics.Camera {
+    rig.zooms.ease(std.f32.ln(rig.zoom_to), if rig.slow { 5.0 } else { 20.0 }, dt)
+    rig.zoom = std.f32.exp(rig.zooms.at)
+    if (rig.zoom - rig.zoom_to).abs() < rig.plan.least * 0.0002 {
+        rig.zoom = rig.zoom_to
+        if rig.beside.length_sq() == 0.0 { rig.slow = false }
+    }
+    if !rig.tilts() { rig.tilt = 0.0 }
+    rig.follow(place, him, w, h, dt)
+    if rig.panel is .Some(p) { rig.middle = p }
+    rig.aside += ((if rig.panel.is_some() { 1.0 } else { 0.0 }) - rig.aside) * easing.share(5.0, dt)
+    let to = rig.at
+    let share_of = rig.plan.aside
+    if rig.aside > 1.0e-3 {
+        let by = rig.to_plan(math.Vec2.new(std.f32.min(share_of.y * h, share_of.x * w) / rig.zoom, 0.0))
+        to = to.lerp(rig.middle.add(by), rig.aside * (1.0 - rig.close_up.share()))
+    }
+    let at = rig.inside_area(place, to, w, h)
+    rig.seen = at
+    let behind = rig.plan.behind
+    rig.close_up.step(
+        behind, rig.behind(), rig.gathers || rig.eyes, rig.close(), h / (rig.plan.most * 2.0), rig.plan.pitch_close * RAD, him.size, dt
+    )
+    rig.lift = 0.0
+    rig.falls = him.falls
+    let below = if him.on == .Air { at } else { him.at }
+    let land = place.height(below)
+    if him.on != .Land || land.is_none() {
+        rig.lift = (him.foot - (land ?? 0.0)) * (1.0 - std.f32.smoothstep(PAN_NEAR, PAN_FAR, rig.pan.length()))
+    }
+    rig.under = him.roofed && rig.pan.length() < PAN_FAR
+    let above = rig.above(place, at, h, dt)
+    let back = way_back(rig.yaw, above.pitch)
+    let eye = above.pivot.add(back.scale(above.dist))
+    if !rig.under { eye.y = std.f32.max(eye.y, bare(place, eye.x, eye.z) + rig.plan.room * 0.4) }
+    let share = rig.close_up.share()
+    rig.close_up.arrive(him, if rig.eyes { 0.0 } else { behind.lowest }, if share > 0.0 || rig.eyes { dt } else { 0.0 })
+    if share <= 0.0 || rig.eyes && rig.inside >= 1.0 { return facing(eye, back, rig.yaw, tan_of(rig.plan.fov), rig.plan.near) }
+    rig.close_up.aside = rig.aside * std.f32.min(1.0, w / h * share_of.x / share_of.y)
+    let from = Far { pivot: above.pivot, back, dist: above.dist, fov: rig.plan.fov }
+    let (stand, look, tan_half) = rig.close_up.stand(place, behind, him, from, rig.yaw, dt)
+    facing(stand, look, rig.yaw, tan_half, easing.mix(rig.plan.near, behind.near, share))
+}
+
+priv fn Rig.looks_out(mut rig: Rig, from: optics.Camera, him: Subject, dt: f32) -> optics.Camera {
+    let eyes = rig.plan.eyes
+    let by = if dt <= 0.0 { 1.0 } else { dt / eyes.seconds }
+    rig.inside = std.f32.clamp(rig.inside + (if rig.eyes { by } else { -by }), 0.0, 1.0)
+    let e = std.f32.smoothstep(0.0, 1.0, rig.inside)
+    if !rig.eyes {
+        let behind = rig.plan.behind
+        let pitch = std.f32.clamp(rig.close_up.pitch, behind.up * RAD, behind.down * RAD)
+        rig.close_up.pitch = pitch + (rig.close_up.pitch - pitch) * std.f32.exp(-10.0 * dt)
+    }
+    if e <= 0.0 { return from }
+    let eye = math.Vec3.new(rig.close_up.body.x, rig.close_up.eye_y, rig.close_up.body.y)
+    let back = from.back.lerp(way_back(rig.yaw, rig.close_up.pitch), e).normalize_or_zero()
+    let tan_half = std.f32.exp(easing.mix(std.f32.ln(from.tan_half), std.f32.ln(tan_of(eyes.fov)), e))
+    facing(from.eye.lerp(eye, e), back, rig.yaw, tan_half, easing.mix(from.near, eyes.near, e))
+}
+
+pub fn Rig.focus(rig: Rig) -> math.Vec3 {
+    let e = if rig.inside > 0.0 { std.f32.max(rig.close_up.share(), rig.inside) } else { rig.close_up.share() }
+    if e <= 0.0 { return math.Vec3.new(rig.seen.x, rig.pivot_y, rig.seen.y) }
+    let p = rig.seen.lerp(rig.close_up.body, e)
+    math.Vec3.new(p.x, easing.mix(rig.pivot_y, rig.close_up.eye_y, e), p.y)
+}
