@@ -43,6 +43,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `ways` | Search over the ground on foot and on wheels, links such as jumps and ladders, search on a second task, kept ways | `depot`, `roles` |
 | `motion` | One moving body of any rig on legs, on wings or on wheels: gaits, planted feet, reach, limits, springs, layers of clips | `man`, `roles` |
 | `inventory` | Things in cells, in slots or in a heap: room, piles, moves, weight | |
+| `rooms` | A house from its kind and a seed: rooms, inner walls, doorways and furniture, with a free way to each of them | `rand` |
 | `stats` | Ranks, points, prices, levels, experience, perks, bonuses with their source and end | `roles` |
 | `needs` | Meters that drain and fill, with stages: hunger, breath, warmth, oxygen | `roles` |
 | `condition` | Change of a thing by use and by time: wear, faults, repair, spoiling, cooking | |
