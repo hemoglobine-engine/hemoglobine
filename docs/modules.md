@@ -40,9 +40,10 @@ A module is one folder with one concern. The folder name is its namespace.
 | `traps` | Things that wait: what sets one off, whom it hurts not, a fuse, chains, who looks for them and finds them | |
 | `senses` | What a watcher knows of another one, from unclear to sure to lost: sight, movement at the edge of the eye, sound, smell, the direction of a sound | `rand`, `roles` |
 | `groups` | People who guard and act together: alert levels, shouts, bands, calls for help by radio, errands in bounds, routes, places to search, a hunt, prisoners | |
-| `scene` | Readers for scene files and settings | |
+| `scene` | Readers for scene files and settings, the place and turn of each node, a library that reads each file once | |
 | `sound` | Loads and makes sounds, plays them by group and in space, loops, motors, music with fades, files as streams, loudness | `plat`, `rand` |
-| `depot` | Mapped file for a made world | |
+| `depot` | Mapped file for a made world: the key of its sources, groups that are made once, sheets, rows of the game, words in order | |
+| `places` | The loaded place: what stands in it, the things near a point, what moved, went or changed its look, ready things that come out one by one, which stand belongs to which thing | `outlines` |
 | `text` | Font reader, rasteriser, glyph atlas | |
 | `body` | `.body` models and their levels of detail | |
 | `man` | `.bdc` rigs, clips, and poses for models with joints | |
@@ -112,12 +113,12 @@ A module is one folder with one concern. The folder name is its namespace.
 | `shadows` | Shadow maps of the sun, for still and for moving things | `optics`, `plat` |
 | `lighting` | Lamps and their shadow maps | `optics`, `plat` |
 | `skylight` | Colours of the sky by hour, and light from the open sky | `daylight`, `optics`, `plat`, `shading` |
-| `ground` | Land from heights or from terraces: height, slope and kind at a point, cliffs, roads, tunnels, ditches, pits, far land. It makes all that on all cores | `outlines`, `overlay`, `roles` |
+| `ground` | Land from heights or from terraces: height, slope and kind at a point, cliffs, roads, tunnels, ditches, pits, far land. It makes all that on all cores and keeps it in a depot | `depot`, `outlines`, `overlay`, `roles` |
 | `ground_view` | The land on the card: heights in tiles that follow the eye, squares in the right size for the eye, the sun and the lamps, holes | `depot`, `ground`, `optics`, `outlines`, `overlay`, `plat`, `tiling` |
-| `water` | Rivers, lakes and creeks from their shores: which water is at a point, how deep it is, where it flows, the course of a river | `outlines`, `roles` |
+| `water` | Rivers, lakes and creeks from their shores: which water is at a point, how deep it is, where it flows, the course of a river | `depot`, `outlines`, `roles` |
 | `water_view` | The surface of the water as triangles, marks that drift with the flow | `ground`, `optics`, `outlines`, `plat`, `rand`, `water` |
-| `plants` | Plants from areas: density, clearings, sizes and kinds from a seed, turf that fades at its edges, rows of places, thinner growth past the edge, trunks as shapes | `outlines`, `rand`, `roles` |
-| `plants_view` | Plants on the card: squares near the eye, fewer tufts far away, trees from front to back for the eye and for the sun | `depot`, `ground`, `optics`, `plants`, `plat`, `tiling` |
+| `plants` | Plants from areas: density, clearings, sizes and kinds from a seed, turf that fades at its edges, rows of places, thinner growth past the edge, trunks as shapes | `depot`, `outlines`, `rand`, `roles` |
+| `plants_view` | Plants on the card: squares near the eye, fewer tufts far away, trees from front to back for the eye and for the sun | `depot`, `ground`, `optics`, `outlines`, `plat`, `tiling` |
 | `weather` | Kinds of weather, change, wind, gusts, a forecast, wet and snowy ground | `rand` |
 | `weather_view` | What falls over the picture, gusts as lines, dry places, roofs that catch snow | `body`, `optics`, `rand`, `roles`, `weather` |
 | `solids` | Draws many models in few calls, for the eye and for each shadow map | `body`, `man`, `optics`, `plat`, `shading`, `shadows` |
