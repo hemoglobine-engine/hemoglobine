@@ -35,6 +35,12 @@ mkdir -p samples/bags/out && blood build bags.main -o samples/bags/out/bags && s
 mkdir -p samples/talk/out && blood build talk.main -o samples/talk/out/talk && samples/talk/out/talk 0,1
 ```
 
+`samples/strider` walks a machine with six legs over a moon. The terminal shows each footfall, the prints and two portraits.
+
+```zsh
+mkdir -p samples/strider/out && blood build strider.main -o samples/strider/out/strider && samples/strider/out/strider
+```
+
 ## Models and rigs
 
 - `tools/models.sh FROM TO` makes `.body` files from Forma texts. Each file holds all levels of detail. Two colours in one plane would flicker, so the tool refuses such a model.
