@@ -60,6 +60,9 @@ A module is one folder with one concern. The folder name is its namespace.
 | `loot` | Tables of what a place holds, drawn from a seed or a stream, and what is left in each place that somebody opened | `rand`, `roles` |
 | `gather` | Spots on the ground that give things and grow again: scattering, seasons, the spots near a person | `roles` |
 | `rest` | Hours that pass fast, for sleep, for waiting and for long work, and what ends them | |
+| `ropes` | Ropes that a person ties and climbs: how a rope lies over the ground, where it can hold, why not, the part to climb | |
+| `folk` | People with a day of their own: which stop the hour wants, free places round a spot, rounds in file, passing others and making room. `Folk` steps them all with a `Guide` | `rand`, `roles`, `ways` |
+| `companions` | People who follow a leader over his trail: order in the file, short cuts, pace, orders, opinion. `Band` steps them all with a `Guide` | `roles`, `ways` |
 | `dialogue` | Talks as graphs: lines, choices, conditions, deeds, checks, memory | `rand`, `records`, `save` |
 | `notices` | Lines that come by place, ground, hour or event, once or again, and wait for a quiet moment | |
 | `fps` | Frame counter: pictures per second and the longest gap | |

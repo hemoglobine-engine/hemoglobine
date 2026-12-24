@@ -47,6 +47,10 @@ mkdir -p samples/island/out && blood build island.main -o samples/island/out/isl
 
 ```zsh
 mkdir -p samples/strider/out && blood build strider.main -o samples/strider/out/strider && samples/strider/out/strider
+`samples/station` runs a space station for four days in the terminal: needs, trays that grow again, recipes, wear, levels, a night of sleep, a crew with a day of its own, a cat that follows, and a cable in a shaft.
+
+```zsh
+mkdir -p samples/station/out && blood build station.main -o samples/station/out/station && samples/station/out/station
 ```
 
 ## Models and rigs
