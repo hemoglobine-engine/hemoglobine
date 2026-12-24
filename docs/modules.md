@@ -33,6 +33,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `rand` | Number streams, and numbers that a name always gives | |
 | `save` | Slots with a title and a time, one struct of the game in each, written on a second task, and the faults of a file | |
 | `turns` | Turns by roll or by side: who joins and leaves, rounds, and what each may still do in a turn | `roles` |
+| `orders` | Orders that wait: a queue whose first order runs, is refused or comes too late, and the one order that the player picks while the game stands still | `roles` |
 | `overlay` | Numbers of a mapped file with the changes on top: one writer, many readers | |
 | `outlines` | Rings and lines on the plane: inside, distance, cuts, round corners, triangles, fast lookup | |
 | `health` | Layers that stop a hit one after another, parts of a body, wounds and their care, bleeding, going down, morale as a bar with stages | `roles` |
@@ -90,13 +91,10 @@ A module is one folder with one concern. The folder name is its namespace.
 | `ui` | Canvas, shapes, letters, cards that pop up, text writing, scrolling, hover states, key signs, motion, keys and wheels of a machine | `plat`, `shading`, `text` |
 | `lens` | A look through a scope or through two tubes: how the eye comes to it, zoom, sway, kick | `camera`, `optics` |
 | `lens_view` | The picture of the tube around it, with a cross and with glare | `lens`, `plat`, `shading` |
-| `guides` | Marks that show what a click does: ways, rings, flights, corners, sights, places for labels, a pointer that says why not | `optics`, `strokes`, `ui` |
-| `portrait` | Pictures of a figure or a head for a screen: camera, light, size, when a new one is due. `Plain` is a ready look for a mesh of `dress` | `dress`, `optics`, `plat`, `shading` |
-| `hud` | Pieces over the picture: layout with no overlap, gauges, signs, slots, actions, prompts at a thing, compass, notes, rows. `Plain` is a ready screen | `plat`, `ui` |
-| `ui` | Canvas, shapes, letters, cards that pop up, text writing, scrolling, hover states, key signs, motion | `plat`, `shading`, `text` |
 | `guides` | Marks that show what a click does: ways, ways with a price, rings, flights, corners, sights, arrows, places for labels, a pointer that says why not | `optics`, `strokes`, `ui` |
-| `tags` | Signs that stay with things of the world: over a head, at the side or at the rim when the thing is outside, together when they crowd, struck out when it ends | `optics`, `ui` |
+| `portrait` | Pictures of a figure or a head for a screen: camera, light, size, when a new one is due. `Plain` is a ready look for a mesh of `dress` | `dress`, `optics`, `plat`, `shading` |
 | `hud` | Pieces over the picture: layout with no overlap, gauges, signs, slots, actions, prompts at a thing, compass, notes, rows, a log, a card for the one thing that counts now, bars of shares, news. `Plain` is a ready screen | `plat`, `ui` |
+| `tags` | Signs that stay with things of the world: over a head, at the side or at the rim when the thing is outside, together when they crowd, struck out when it ends | `optics`, `ui` |
 | `effects_view` | Lists of `effects` to draw, with places and widths in pixels for one view, and no look | `effects`, `optics` |
 | `debug` | A panel of live values with names: rows to press, sliders, lines below them | `plat`, `ui` |
 | `replay` | A script that presses keys and takes pictures, a hand that plays by chance with orders of the game, faults with their count, broken files, costs of frames | `controls`, `plat`, `rand` |
