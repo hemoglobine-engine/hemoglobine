@@ -39,18 +39,26 @@ mkdir -p samples/talk/out && blood build talk.main -o samples/talk/out/talk && s
 
 ```zsh
 mkdir -p samples/drill/out && blood build drill.main -o samples/drill/out/drill && samples/drill/out/drill "keys D 5; tell"
+```
+
 `samples/island` prints an island with a river, two woods and a hut in the terminal. Then a day of weather passes. Storms fell trees, and snow may stay on the ground.
 
 ```zsh
 mkdir -p samples/island/out && blood build island.main -o samples/island/out/island && samples/island/out/island
+```
+
 `samples/strider` walks a machine with six legs over a moon. The terminal shows each footfall, the prints and two portraits.
 
 ```zsh
 mkdir -p samples/strider/out && blood build strider.main -o samples/strider/out/strider && samples/strider/out/strider
+```
+
 `samples/station` runs a space station for four days in the terminal: needs, trays that grow again, recipes, wear, levels, a night of sleep, a crew with a day of its own, a cat that follows, and a cable in a shaft.
 
 ```zsh
 mkdir -p samples/station/out && blood build station.main -o samples/station/out/station && samples/station/out/station
+```
+
 `samples/town` is a small town in the terminal. People walk to work and home, lamps hang on a generator, and a grass fire spreads with the wind.
 
 ```zsh
@@ -61,6 +69,8 @@ mkdir -p samples/town/out && blood build town.main -o samples/town/out/town && s
 
 ```zsh
 mkdir -p samples/tunes/out && blood build tunes.main -o samples/tunes/out/tunes && samples/tunes/out/tunes
+```
+
 `samples/duel` plays a fight of five space ships in turns in the terminal. It shows the strip of the turns, the log and the choice of a target. The keys come from a list in the code.
 
 ```zsh
