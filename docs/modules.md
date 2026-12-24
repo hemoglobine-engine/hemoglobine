@@ -70,6 +70,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `guides` | Marks that show what a click does: ways, rings, flights, corners, sights, places for labels, a pointer that says why not | `optics`, `strokes`, `ui` |
 | `hud` | Pieces over the picture: layout with no overlap, gauges, signs, slots, actions, prompts at a thing, compass, notes, rows. `Plain` is a ready screen | `plat`, `ui` |
 | `effects_view` | Lists of `effects` to draw, with places and widths in pixels for one view, and no look | `effects`, `optics` |
+| `menus` | Pages around a game: front page, slots, settings from `Choice`, loading, a list to save and load, a question, an ending, and the stages of a change of the world behind them. `Plain` is a ready painter | `plat`, `save`, `settings`, `ui` |
 | `dialogue_screen` | A column for talks: rows that stay, offers, scrolling, keys and pointer, the place of each row for a painter. `Plain` is a ready painter | `dialogue`, `plat`, `ui` |
 | `inventory_screen` | Things on the screen: they fly, lift, shake and follow the pointer over cells and slots, and it answers what the player wants | `plat`, `ui` |
 | `stats_screen` | Values and perks on the screen: what the player looks at, the second press that buys, how a tree opens and fills. `Plain` is a ready painter | `plat`, `stats`, `ui` |
