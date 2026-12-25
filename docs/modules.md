@@ -143,7 +143,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `journal_screen` | Journal pages that turn, text input, crossed out entries and a pile of offers. It reports what the player did. `DefaultPainter` is a ready look | `controls`, `journal`, `platform`, `ui` |
 | `map_screen` | A map view that pans and zooms, hover, labels that do not overlap, a legend and a scale bar. `DefaultPainter` is a ready look | `controls`, `geometry`, `map`, `platform`, `ui` |
 | `rest_screen` | A dialog that picks the hours, with the daylight of each hour, and an overlay while time passes | `ui` |
-| `music_screen` | A music player: songs and playlists as rows, buttons, a volume wheel, a disc tray, a toast with the new song. `DefaultPainter` is a ready look | `controls`, `geometry`, `music`, `platform`, `ui` |
+| `music_screen` | A music player: songs and playlists as rows, buttons, a volume wheel, a disc tray, a toast with the new song. `Screen` is a ready screen, `ScreenState` is the same without a look | `geometry`, `music`, `platform`, `ui` |
 | `radio_screen` | A radio: power switch, knob, tuning scale, a needle, and a message feed. `Screen` is a ready screen, `ScreenState` is the same without a look | `geometry`, `platform`, `radio`, `ui` |
 | `fog_of_war` | Unexplored, explored and visible ground, the view cone of each observer, light pools | `geometry`, `interfaces` |
 | `fog_of_war_view` | The fog texture, and the view cones as draw lists | `fog_of_war`, `interfaces`, `platform`, `tile_streaming` |
@@ -186,7 +186,7 @@ Every ready screen of the engine has the name `Screen` in its module and the sam
 | `Screen.new(...)` | Takes the words and the look. It takes no position |
 | `open(..., now)` | Shows the screen |
 | `handle_input(context, ...) -> Event` | Reads one frame of input. `context` is a `ui.ScreenContext`, and the model of the screen follows it. The answer says what the player wants. `Event.Closed` says that the player closed the screen |
-| `update(canvas, area, ..., now)` | Runs once in each frame, before `draw`. `area` is where the screen lies in this frame, so the screen follows the window |
+| `update(canvas, area, ..., now)` | Runs once in each frame, before `draw`. A screen that measures no text takes no `canvas`. `area` is where the screen lies in this frame, so the screen follows the window |
 | `draw(canvas, ..., now)` | Draws the screen, also while it fades out. It changes nothing |
 | `close(now)` | Closes the screen from outside |
 | `is_open()`, `is_visible(now)` | An open screen takes input. A visible screen is open or still fades out |
