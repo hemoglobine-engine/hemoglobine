@@ -131,6 +131,33 @@ let spark_styles = [effects_view.ParticleStyle { color: math.Vec3.new(14.0, 7.0,
 
 A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`, `draw_opaque`, `begin_scene_pass`, `draw_output`. `draw` calls all four.
 
+## A tactics game on a grid
+
+All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.cols`, plus its column.
+
+| What you need | Call |
+|---|---|
+| Flat ground | `interfaces.FlatGround` for the camera rig and each module that asks for a terrain |
+| The cell under the mouse | `app.renderer.view.ground_cell(mouse_x, mouse_y, grid)`, after `begin_scene`. The mouse is in window pixels, as in `app.input` |
+| Walls and units in cells | `pathfinding.TileGrid`: `set_blocked`, `set_occupant`, `clear_occupant` |
+| The cells that a unit can reach | `pathfinding.FlatMovementRange`: `begin`, `expand` until `is_done`, then `cells` and `find_path` |
+| A unit on its path | `PlannedPath.point_at(distance)` |
+| Fog of war | `fog_of_war.TileVisibility.update`, then `app.renderer.fog.set(grid, level)` |
+| A clear shot | `fog_of_war.has_clear_line` |
+| Cover and hit chance | `combat.grid_cover`, `combat.ModifierSum`, `combat.PercentRoll` |
+| Coloured cells | `indicators.AreaRenderer` and `indicators.draw_area_outline`, in the scene pass |
+| Damage texts and health bars | `world_markers.FloatingTexts` and `world_markers.draw_health_bar` |
+| Clicks that belong to the HUD | `is_pointer_over` of `hud.Screen` and `turns_screen.Screen` |
+| Sounds with no recordings | `audio.PrototypeSound.sound_effect(.Shot)`, for `Setup.add_sound` |
+
+- The outer cells of a `TileGrid` are always blocked. Make the grid one cell larger on each side.
+- The start cell of a movement range is always allowed, also when it is blocked.
+- Set `NavAgent.unit_id`, so that a unit does not block itself. Other units block the movement range, but `Pathfinder` takes units as obstacles instead.
+- A fog level of 0 is clear, and 1 hides everything. The fog darkens models only. Hide the units in it with `is_visible`.
+- `AreaRenderer` needs the shader file `area_fill` and `indicators.shader_header()`.
+- `hud.Screen.reserve(rect)` keeps the HUD out of an area, for example out of `turns_screen.Screen.areas`. Call it in each frame before `update`.
+- `samples/tactics` does all of this.
+
 ## Tools for development
 
 - Set `AppConfig.log_folder`, and `App.log` writes a file there with the name of the program. The log of the run before lies beside it as `.previous.log`. In an app bundle take `platform.data_folder("My Game")`, because the folder must be writable.
@@ -191,7 +218,7 @@ To drag a thing with the mouse in window pixels, multiply the movement by `Canva
 |---|---|---|
 | `camera_rig`, `world_markers`, `hud`, `portrait`, each module with `_screen` in its name | yes | yes |
 | `vehicles_view` | yes, as poses of model instances | yes |
-| `line_renderer`, the lines of `indicators`, `effects_view` | yes, in the scene pass | yes |
+| `line_renderer`, `indicators`, `effects_view` | yes, in the scene pass | yes |
 | `scope_view` | no | yes |
 | `landscape_view`, `water_view`, `plants_view`, `weather_view`, `fog_of_war_view`, `tile_streaming` | no | yes |
 
