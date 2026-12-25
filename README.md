@@ -81,6 +81,8 @@ samples/hills/run.sh
 
 `samples/level_editor` is a small yard with gems, a guard and an exit. The yard comes from `level.json`. F1 opens the level editor in the running game, and Cmd+S saves the file. It uses `levels`, `level_editor` and `level_editor_view`. `samples/level_editor/run.sh` starts it.
 
+`samples/outpost` is a small settlement on a grid. You place houses, workshops and rows of walls. The workers carry the goods and build them. Keys 1 to 4 pick a building, R turns it, a click or a drag places it, and X demolishes the building under the mouse. It uses `jobs`, `grid_placement`, `pathfinding` and `time_of_day.Calendar`. Its rules are in `outpost.blood`. `samples/outpost/run.sh` starts it.
+
 The other samples run in the terminal. This command builds and runs one of them. Put its name in the first line, and arguments at the end of the second line.
 
 ```zsh

@@ -46,7 +46,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `skeleton` | `.bdc` rigs, clips, and poses for jointed models | |
 | `fps` | Frame counter: frames per second and the longest frame | |
 | `resolution_scale` | Render scale, fixed or by a target frame time | `platform` |
-| `time_of_day` | Date, hour and sun position | |
+| `time_of_day` | Date, hour and sun position. `Calendar` is a short year of four seasons, with an event at the end of each day and at each new season | |
 | `camera` | Camera, frame constants, frustum culling, the ground point and the grid cell under the mouse | `interfaces`, `platform` |
 | `shader_library` | Loads shader sources, loads changed ones again, draws fullscreen passes | `file_watch`, `platform` |
 | `ui` | Canvas, shapes, text that stays sharp when it turns or grows, line breaks, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones. The shape of a screen: its input, its area, its fade, the focus for keys and gamepad, and the stack of open screens | `controls`, `fonts`, `geometry`, `platform`, `shader_library` |
@@ -104,7 +104,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `weather` | Weather types, transitions, wind, gusts, a saved forecast that picks the next weather, wet and snowy ground | `data_tables`, `rand` |
 | `weather_view` | Rain and snow in the view, gusts as lines, dry areas, roofs that catch snow | `camera`, `interfaces`, `models`, `platform`, `rand`, `weather` |
 
-### Genre: the rules and screens of role-playing, survival and tactics games
+### Genre: the rules and screens of role-playing, survival, tactics and building games
 
 | Module | Concern | Uses |
 |---|---|---|
@@ -133,6 +133,8 @@ A new game needs the core modules. Take the others one by one when the game need
 | `rest` | Time that passes fast, for sleep, for waiting and for long work, and what interrupts it | |
 | `ropes` | Ropes that a person ties and climbs: how a rope lies on the ground, where it can be anchored, why not, and the climbable part | `interfaces` |
 | `npc_schedule` | People with a daily schedule: the stop for each hour, free spots, patrols, crowd avoidance, and the way out of the path of a moving box such as a car. `Npcs` updates them all with a `Navigator` | `interfaces`, `pathfinding`, `rand`, `save` |
+| `jobs` | A board of open work for many workers: a limit of workers for each job, the best job by a score of the game, and who is free again when a job goes. `Reservations` promises goods and space to a worker before the worker arrives | |
+| `grid_placement` | Buildings on a grid: a footprint that turns by quarters, its cells, its middle and the cell of its door, rows and areas from a drag, who owns a cell, and a test that names the cells in the way | `interfaces` |
 | `companions` | Companions that follow the trail of a leader: formation, short cuts, pace, orders, opinion. `Party` updates them all with a `Navigator` | `interfaces`, `pathfinding` |
 | `dialogue` | Dialogue graphs: lines, choices, conditions, actions, skill checks, memory. `Story` asks the game for its values and reports each changed value | `data_tables`, `interfaces`, `rand`, `save` |
 | `quests` | Quests with stages and objectives: counts, optional and hidden objectives, choices, several endings, failure, quests that need other quests, and the events since the last look. It reads them from a JSON file and refuses wrong data | `data_tables` |
