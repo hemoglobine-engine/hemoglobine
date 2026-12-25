@@ -1,23 +1,19 @@
 #include "flat_renderer_lighting.metal"
+#include "flat_renderer_instance_light.metal"
+#include "flat_renderer_sky.metal"
+#include "flat_renderer_weather.metal"
 #include "model_placement.metal"
 #include "model_textures.metal"
 #include "instance_effects.metal"
 #include "flat_renderer_outlines.metal"
-#include "flat_renderer_weather.metal"
 
-fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS,
-                         depth2d<float> depth [[texture(0)]], texture2d<float> normals [[texture(1)]], texture2d<float> tints [[texture(2)]],
-                         texture2d<float> skylight [[texture(3)]], SUN_ARGS, LAMP_ARGS, FOG_ARGS) {
-    uint2 at = uint2(in.at.xy);
-    float z = depth.read(at);
-    if (z <= 0) {
-        float3 d = normalize(point_at(v, in.at.xy, 1) - v.eye.xyz);
-        float disc = smoothstep(0.99985, 0.99992, dot(d, v.sun.xyz));
-        return float4(clouded(v, sky_colors, settings, d, sky_to(v, sky_colors, d) + sky_colors.sun.rgb * 20 * disc), 1);
-    }
-    float3 p = point_at(v, in.at.xy, z), n = normals.read(at).xyz;
-    Open sky = sky_filled(v, skylight, depth, normals, in.at.xy, p, n, length(p - v.eye.xyz));
-    return fogged(float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, weathered(settings, surface_point(p, n, tints.read(at)), sky.all), sky), 1), fog, fog_levels, p);
+fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], SURFACE_TARGET_ARGS, texture2d<float> skylight [[texture(3)]], LIGHTING_ARGS, FOG_ARGS) {
+    float2 pixel = in.at.xy;
+    float depth = surface_depth.read(uint2(pixel));
+    if (depth <= 0) return float4(sky_behind(v, sky_colors, settings, pixel), 1);
+    SurfacePoint surface = read_surface(v, SURFACE_TARGETS, pixel, depth);
+    Open sky = open_sky_at(v, skylight, SURFACE_TARGETS, pixel, surface);
+    return fogged(float4(lit_color(LIGHTING(v), weathered(settings, surface, sky.all), sky), 1), fog, fog_levels, surface.position);
 }
 
 struct EmissionVertex { float4 at [[position]]; float3 position; float3 emissive [[flat]]; float4 flash [[flat]]; };
@@ -55,12 +51,9 @@ vertex TransparentV transparent_vs(uint i [[vertex_id]], uint k [[instance_id]],
     return o;
 }
 
-static inline float4 with_instance_light(float4 color, float4 light) { return color * (1 - light.a) + light; }
-
-fragment float4 transparent_fs(TransparentV in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS) {
-    float3 n = normalize(in.n);
-    Open sky = { mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.5 + 0.5 * n.y), 1 };
-    float4 lit = float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(in.p, n, float4(in.color, in.material)), sky), 1);
+fragment float4 transparent_fs(TransparentV in [[stage_in]], constant View& v [[buffer(0)]], LIGHTING_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS) {
+    SurfacePoint surface = surface_point(in.p, normalize(in.n), float4(in.color, in.material));
+    float4 lit = float4(lit_color(LIGHTING(v), surface, open_sky_over(sky_colors, surface.normal)), 1);
     return fogged(with_instance_light(lit, instance_light(v, sky_colors, settings, last_exposure, in.p, in.emissive, in.flash)), fog, fog_levels, in.p) * in.opacity;
 }
 
@@ -81,11 +74,9 @@ vertex TexturedTransparentVertex textured_transparent_vs(uint i [[vertex_id]], u
     return out;
 }
 
-fragment float4 textured_transparent_fs(TexturedTransparentVertex in [[stage_in]], constant View& view [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS, MODEL_TEXTURE_ARGS) {
-    float3 normal = normalize(in.normal);
-    Open sky = { mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.5 + 0.5 * normal.y), 1 };
-    SurfacePoint surface = surface_point(in.position, normal, textured_tint(model_texture, in.uv, float4(in.color, in.material)));
-    float4 lit = float4(lit_color(view, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface, sky), 1);
+fragment float4 textured_transparent_fs(TexturedTransparentVertex in [[stage_in]], constant View& view [[buffer(0)]], LIGHTING_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS, MODEL_TEXTURE_ARGS) {
+    SurfacePoint surface = surface_point(in.position, normalize(in.normal), textured_tint(model_texture, in.uv, float4(in.color, in.material)));
+    float4 lit = float4(lit_color(LIGHTING(view), surface, open_sky_over(sky_colors, surface.normal)), 1);
     return fogged(with_instance_light(lit, instance_light(view, sky_colors, settings, last_exposure, in.position, in.emissive, in.flash)), fog, fog_levels, in.position) * in.opacity;
 }
 
@@ -148,12 +139,10 @@ vertex GlassV glass_vs(uint i [[vertex_id]], uint k [[instance_id]], constant Vi
 constant float GLASS_ABSORPTION = 0.08;
 
 fragment float4 glass_fs(GlassV in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS) {
-    float3 ray = in.p - v.eye.xyz;
-    float dist = length(ray);
-    float3 to_eye = -ray / dist, n = dot(in.n, to_eye) < 0 ? -in.n : in.n, mirrored = reflect(-to_eye, n);
-    float fresnel = 0.04 + 0.96 * pow(1 - saturate(dot(n, to_eye)), 5.0), kept = exp(-dist * settings.mist_density);
-    float3 c = sky_to(v, sky_colors, mirrored) + sky_colors.sun.rgb * 20 * smoothstep(0.9995, 0.9999, dot(mirrored, v.sun.xyz));
-    float4 glass = float4(c * fresnel, fresnel + GLASS_ABSORPTION * (1 - fresnel)) * kept;
+    float3 to_eye = direction_to_eye(v, in.p), n = dot(in.n, to_eye) < 0 ? -in.n : in.n;
+    float mirrored = fresnel(saturate(dot(n, to_eye)));
+    float3 c = sky_with_sun(v, sky_colors, reflect(-to_eye, n), SUN_DISC_IN_GLASS);
+    float4 glass = float4(c * mirrored, mirrored + GLASS_ABSORPTION * (1 - mirrored)) * mist_kept(settings, length(in.p - v.eye.xyz));
     return fogged(with_instance_light(glass, instance_light(v, sky_colors, settings, last_exposure, in.p, in.emissive, in.flash)), fog, fog_levels, in.p) * in.opacity;
 }
 
