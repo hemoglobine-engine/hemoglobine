@@ -23,6 +23,18 @@ blood run my_game.main -- --script "wait 1"      # arguments for the game follow
 
 The editor command "Make app" (palette, ⌘K) and the MCP tool `make_app` make the macOS app.
 
+"Make web page" and the tool `make_web` build the game for a browser, into its folder `out/web`. The game needs two things: a struct `Game` with the calls that `web/frame.blood.txt` names, which draws rectangles, and a file `web.json` with its title and the art that goes into the page:
+
+```json
+{
+  "title": "snake",
+  "art": {
+    "models": ["assets/models/cell.body"],
+    "letters": { "font": "assets/fonts/PirataOne.ttf", "sizes": [30, 60], "texts": ["paused"], "signs": "0123456789" }
+  }
+}
+```
+
 The new game is a copy of `samples/starter`: a ball that rolls, jumps and collects coins, with a main menu, a pause menu, settings and a save slot. The engine owns the program and its frames: `main.blood` only calls `rules_game.run`. What happens in the game stands in `rules.blood`, as plain functions that hold no service. Its numbers stand in `numbers.json`, its level in `level.json`, the kinds of things in `kinds.json`, and what must be true of the level in `rules.json`. The numbers, the kinds and the level load again while the game runs.
 
 | File | What it holds |
