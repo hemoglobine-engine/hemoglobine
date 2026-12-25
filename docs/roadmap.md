@@ -19,12 +19,13 @@ Animations, and the bodies of people and animals, wait for a word of the person:
 - `assets/{animation,bodies,clothes,props,skeletons}`, `assets/gestures.json`, `docs/animation.md`, `tools/built_clips.py`
 - `samples/{animation,studio,gait,legged_locomotion,warping,ragdoll,animal_behavior}`
 
-These files must compile without an edit. So every public call that they use keeps its name, its parameters, its `needs` and its `fails`. A new field of a public struct has a default value, and a new parameter has one too.
+These files must compile without an edit. So every public call that they use keeps its name and its parameters, and its `needs` and `fails` grow only where every such caller already holds them. A new field of a public struct has a default value, and a new parameter has one too.
 
 ## Threads
 
 - Every core culls, sorts, writes instance rows and records commands. There is no thread for rendering, and none for the game. Only events of the window stay on the main thread, because macOS demands it.
-- Parallel work goes through `std.tasks`. A public call of the renderer does not ask for `std.tasks.Tasks`. It provides `std.tasks.PoolTasks` inside, so old callers stay as they are. `BLOOD_THREADS` sets the number of workers.
+- Parallel work goes through `std.tasks`. Only the entry of a program can provide `std.tasks.PoolTasks`, so each call that a normal frame of a game goes through asks for `std.tasks.Tasks` and hands it on. These are `App.present`, `App.present_scene`, `App.begin_scene_pass`, the calls between them, and the calls of `flat_renderer.Renderer` below them. `BLOOD_THREADS` sets the number of workers.
+- `App.draw`, `App.begin_frame`, `App.begin_scene` and `flat_renderer.Renderer.draw` do not ask for it, because files that nobody changes call them without it. They provide `std.tasks.Tasks.Deterministic` inside and record on one worker. They serve pictures for files and the studio. No other path does this: a frame of a game that silently records on one core is a fault.
 - The picture does not depend on the number of workers. Each chunk writes to its own place, and the order of draws comes from the data, not from who finished first.
 - No worker waits for a lock in a frame. Each worker has its own upload memory.
 - A warm frame allocates nothing, on any worker.
