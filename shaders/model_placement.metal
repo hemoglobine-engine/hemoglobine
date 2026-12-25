@@ -1,15 +1,15 @@
-static inline float3 placed_point(constant Stand& s, constant float4* bones, uint bone, float3 p, thread float3& n) {
-    if (s.part > 0) {
-        constant float4* b = bones + 3 * (s.part - 1 + bone);
-        float4 q = float4(p, 1);
-        p = float3(dot(b[0], q), dot(b[1], q), dot(b[2], q));
-        n = float3(dot(b[0].xyz, n), dot(b[1].xyz, n), dot(b[2].xyz, n));
+static inline float3 placed_point(constant Stand& instance, constant float4* bones, uint bone, float3 position, thread float3& normal) {
+    if (instance.part > 0) {
+        constant float4* bone_rows = bones + 3 * (instance.part - 1 + bone);
+        float4 point = float4(position, 1);
+        position = float3(dot(bone_rows[0], point), dot(bone_rows[1], point), dot(bone_rows[2], point));
+        normal = float3(dot(bone_rows[0].xyz, normal), dot(bone_rows[1].xyz, normal), dot(bone_rows[2].xyz, normal));
     }
-    n = turned(s, n);
-    return stood(s, p);
+    normal = turned(instance, normal);
+    return stood(instance, position);
 }
 
-static inline float3 placed(constant Stand& s, constant float4* bones, const device uint* d, thread float3& n) {
-    n = unpack_snorm4x8_to_float(d[3]).xyz;
-    return placed_point(s, bones, d[4] >> 24, body_point(d, s.f), n);
+static inline float3 placed(constant Stand& instance, constant float4* bones, const device uint* vertex_words, thread float3& normal) {
+    normal = unpack_snorm4x8_to_float(vertex_words[3]).xyz;
+    return placed_point(instance, bones, vertex_words[4] >> 24, body_point(vertex_words, instance.f), normal);
 }
