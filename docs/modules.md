@@ -47,7 +47,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `utility_ai` | Utility scoring of actions and positions over several frames, plans of several actions, think time, cover positions | `interfaces` |
 | `scene_files` | Readers for scene files and config files, node transforms, and a cache that reads each file once | |
 | `audio` | Loads and synthesises sounds, plays them by group and in 3D, loops, engine sounds, music with crossfades, streamed files, loudness | `platform`, `rand` |
-| `asset_cache` | A mapped cache file for generated data: a key from its sources, groups that are built once, tables, words | |
+| `asset_cache` | A mapped cache file for generated data: a key from its sources and from the code that bakes it, groups that are built once, tables, words. A read of a missing entry or of another type stops the program | |
 | `placed_objects` | The instances in a level: lookup near a point, moved, hidden or changed instances, instance pools, and which instance belongs to which object | `polygons` |
 | `fonts` | Font reader, rasteriser, glyph atlas | |
 | `models` | `.body` models and their levels of detail | |
