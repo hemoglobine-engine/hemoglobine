@@ -28,7 +28,7 @@ A new game needs the core modules. Take the others one by one when the game need
 
 | Module | Concern | Uses |
 |---|---|---|
-| `platform` | macOS layer: Metal, GPU time of each render pass, window, keyboard, mouse, audio output, the files of the app, the folder for saves, memory and CPU usage | |
+| `platform` | macOS layer: Metal, GPU time of each render pass, window, keyboard, mouse, audio output, the files of the app, the folder for saves, the languages that the player prefers, memory and CPU usage | |
 | `timing` | Fixed time steps at a rate that the game picks, a time scale, and frame pacing | |
 | `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit | `platform`, `timing` |
 | `controls` | Input actions, their key bindings, and key names for prompts | `platform` |
@@ -39,7 +39,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `geometry` | Small maths that all modules share: angles and directions, interpolation, smooth steps | |
 | `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error. A saved row carries the id of its table row | |
 | `audio` | Loads and synthesises sounds, plays them by group and in 3D, loops, engine sounds, music with crossfades, streamed files, loudness. `Setup` gives a typed handle for each sound, and `Player.load_sound` adds one later | `interfaces`, `platform`, `rand` |
-| `fonts` | Font reader, rasteriser, glyph atlas | |
+| `fonts` | Font reader, fallback fonts for characters that the main font lacks, rasteriser, glyph atlas | |
 | `models` | `.body` models and their levels of detail | |
 | `skeleton` | `.bdc` rigs, clips, and poses for jointed models | |
 | `fps` | Frame counter: frames per second and the longest frame | |
@@ -47,7 +47,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `time_of_day` | Date, hour and sun position | |
 | `camera` | Camera, frame constants, frustum culling | `platform` |
 | `shader_library` | Loads shader sources, draws fullscreen passes | `platform` |
-| `ui` | Canvas, shapes, text, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones | `fonts`, `geometry`, `platform`, `shader_library` |
+| `ui` | Canvas, shapes, text, line breaks, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones | `fonts`, `geometry`, `platform`, `shader_library` |
 | `shadows` | Shadow maps of the sun, for static and for moving objects | `camera`, `platform` |
 | `lighting` | Lamps and their shadow maps | `camera`, `platform` |
 | `skylight` | Sky colours by hour, and light from the open sky | `camera`, `platform`, `shader_library`, `time_of_day` |
@@ -60,6 +60,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | Module | Concern | Uses |
 |---|---|---|
 | `format` | Numbers and positions as text | |
+| `localization` | The texts of the game from one JSON file for each language: plural forms, values in a text, the language that fits the player, and a list of the keys that a translation lacks | `data_tables` |
 | `copy_on_write` | Arrays over a mapped file, with changes in blocks on top: one writer, many readers | |
 | `polygons` | 2D geometry: point in polygon, distance, clipping, rounded corners, triangulation, fast lookup | |
 | `scene_files` | Readers for scene files and config files, node transforms, and a cache that reads each file once | |

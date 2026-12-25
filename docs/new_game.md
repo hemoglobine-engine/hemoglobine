@@ -61,6 +61,15 @@ To drag a thing with the mouse in window pixels, multiply the movement by `Canva
 - A game that reads files before `App.new` calls `platform.enter_bundle_resources` first.
 - `platform.data_folder("My Game")` gives the folder for saves and settings. Make it with `make_dir_all` before you write.
 
+## Fonts and languages
+
+- `AppConfig.font` is the main font. `AppConfig.fallback_fonts` lists the fonts that give the characters which the main font lacks. The first font with the character wins. Each font is a TrueType file with a `glyf` table.
+- `ui` measures and breaks text with the same fonts. Chinese and Japanese text also breaks between two characters.
+- `localization.load<Texts>(folder, code, "en")` reads `en.json` into a struct of your game. For another language it puts the texts of that file over the English ones. `Texts` derives `std.Json`.
+- A plural is a table of forms, for example `{ "one": "{count} save", "other": "{count} saves" }`. Its field in the struct is a `localization.PluralText`. `Localization.count_text` picks the form.
+- An unknown key, a wrong type or an unknown value in braces stops the load with the file and the key. `Localization.missing_keys` lists the keys that the translation lacks. The game shows the English text for them.
+- `localization.find_language(folder, platform.preferred_languages(), "en")` picks the first language of the player that has a file.
+
 ## Which renderer a module needs
 
 `flat_renderer` draws models, lamps, the sun and the sky. It takes no passes from outside.
