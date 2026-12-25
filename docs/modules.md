@@ -126,7 +126,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `gathering` | Resource spots that regrow: scattering, seasons, the spots near a person | `interfaces` |
 | `rest` | Time that passes fast, for sleep, for waiting and for long work, and what interrupts it | |
 | `ropes` | Ropes that a person ties and climbs: how a rope lies on the ground, where it can be anchored, why not, and the climbable part | `interfaces` |
-| `npc_schedule` | People with a daily schedule: the stop for each hour, free spots, patrols, crowd avoidance. `Npcs` updates them all with a `Navigator` | `interfaces`, `pathfinding`, `rand`, `save` |
+| `npc_schedule` | People with a daily schedule: the stop for each hour, free spots, patrols, crowd avoidance, and the way out of the path of a moving box such as a car. `Npcs` updates them all with a `Navigator` | `interfaces`, `pathfinding`, `rand`, `save` |
 | `companions` | Companions that follow the trail of a leader: formation, short cuts, pace, orders, opinion. `Party` updates them all with a `Navigator` | `interfaces`, `pathfinding` |
 | `dialogue` | Dialogue graphs: lines, choices, conditions, actions, skill checks, memory | `data_tables`, `rand`, `save` |
 | `barks` | Short comments that a place, a surface, an hour or an event triggers, once or repeatedly, and that wait for a quiet moment | |
