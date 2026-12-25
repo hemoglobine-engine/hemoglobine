@@ -5,18 +5,27 @@ priv const CENTERING: f32 = 0.12
 priv const PASSES: u64 = 4
 priv const LIGHTEST: f32 = 0.1
 
-pub struct Trajectory { pub problems: Vec<Problem>, pub step: f32, pub smooth: f32 = 0.004, pub balance: f32 = 25.0, pub least_load: f32 = 0.45, pub travel: f32 = 6.0, pub loops: bool = false }
+pub struct Trajectory { pub problems: Vec<Problem>, pub step: f32, pub smooth: f32 = 0.004, pub balance: f32 = 25.0, pub least_load: f32 = 0.45, pub travel: f32 = 6.0, pub loops: bool = false, pub cyclic: bool = false }
 
-struct Band { n: u64, frames: u64, h: Vec<f64>, g: Vec<f64> }
+struct Band { n: u64, frames: u64, wide: u64, cyclic: bool, h: Vec<f64>, g: Vec<f64> }
 
-fn Band.new(n: u64, frames: u64) -> Band { Band { n, frames, h: Vec.filled(n * frames * n * 3, 0.0), g: Vec.filled(n * frames, 0.0) } }
+// In a closed loop the frames lie folded as 0, last, 1, last - 1 and so on. Neighbours then stay near each other, across the seam too.
+fn Band.new(n: u64, frames: u64, cyclic: bool) -> Band {
+    let wide: u64 = n * if cyclic { 5 } else { 3 }
+    Band { n, frames, wide, cyclic, h: Vec.filled(n * frames * wide, 0.0), g: Vec.filled(n * frames, 0.0) }
+}
 
-@inline fn Band.at(band: Band, row: u64, col: u64) -> u64 { row * band.n * 3 + col - row / band.n * band.n }
+@inline fn Band.row(band: Band, t: u64) -> u64 { band.n * if !band.cyclic { t } else if t * 2 < band.frames { t * 2 } else { (band.frames - t) * 2 - 1 } }
+
+@inline fn Band.at(band: Band, a: u64, b: u64) -> u64 {
+    let (row, col) = if a / band.n <= b / band.n { (a, b) } else { (b, a) }
+    row * band.wide + col - row / band.n * band.n
+}
 
 fn Band.factor(mut band: Band) -> bool {
     let n = band.n
     let total = n * band.frames
-    let wide = n * 3
+    let wide = band.wide
     for k in 0..total {
         let frame = k / n
         let row = k * wide
@@ -40,7 +49,7 @@ fn Band.factor(mut band: Band) -> bool {
 fn Band.solve(band: Band, mut x: [f64]) {
     let n = band.n
     let total = n * band.frames
-    let wide = n * 3
+    let wide = band.wide
     for k in 0..total {
         let base = k / n * n
         let row = k * wide
@@ -60,6 +69,11 @@ fn Band.solve(band: Band, mut x: [f64]) {
     }
 }
 
+// The frames that have a frame on both sides.
+priv fn Trajectory.inner(trajectory: Trajectory, count: u64) -> (u64, u64) { if trajectory.cyclic { (0, count) } else { (1, std.num.max(count, 2) - 1) } }
+
+@inline priv fn beside(t: u64, a: u64, count: u64) -> u64 { (t + count + a - 1) % count }
+
 priv struct Seen { com: Vec<f64>, swing: Vec<f64>, masses: Vec<math.Vec3> }
 
 pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armature.Skeleton, mut frames: Vec<Vec<f32>>, most: u64 = 60) -> Result {
@@ -67,8 +81,8 @@ pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armatur
     let count = frames.len()
     let pose = rig.rest_pose()
     let system = System.new(n)
-    let band = Band.new(n, count)
-    let kept = Band.new(n, count)
+    let band = Band.new(n, count, trajectory.cyclic)
+    let kept = Band.new(n, count, trajectory.cyclic)
     let best: Vec<Vec<f32>> = [f.clone() for f in frames]
     let cost: f64 = std.f64.INFINITY
     let damp: f64 = 1.0e-4
@@ -95,19 +109,20 @@ pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armatur
             solver.gather(mut system, mut holds[t], rig, trajectory.problems[t], frames[t], pose)
             sum += system.cost
             for i in 0..n {
-                band.g[t * n + i] += system.g[i]
-                let row = (t * n + i) * n * 3
+                band.g[band.row(t) + i] += system.g[i]
+                let row = (band.row(t) + i) * band.wide
                 for j in i..n { band.h[row + j] += system.h[i * n + j] }
             }
             for i in 0..n * 3 { seen[t].com[i] = solver.com[i] }
             for i in 0..n * 2 { seen[t].swing[i] = solver.swing[i] }
             seen[t].masses = rig.mass_points(pose)
         }
-        for t in 1..std.num.max(count, 2) - 1 { if t + 1 < count {
+        let (first, end) = trajectory.inner(count)
+        for t in first..end {
             sum += trajectory.smoothness(solver, rig, frames, t, mut band)
             sum += trajectory.support(rig, n, seen, t, debts[t], mut band)
-        } }
-        if !trajectory.loops { for t in [0u64, count - 1] { sum += trajectory.rest(rig, solver, frames, t, seen, mut band) } }
+        }
+        if !trajectory.loops && !trajectory.cyclic { for t in [0u64, count - 1] { sum += trajectory.rest(rig, solver, frames, t, seen, mut band) } }
         if sum <= cost {
             let gain = cost - sum
             cost = sum
@@ -115,7 +130,7 @@ pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armatur
             for i in 0..band.h.len() { kept.h[i] = band.h[i] }
             for i in 0..band.g.len() { kept.g[i] = band.g[i] }
             damp = std.f64.max(damp * 0.3, 1.0e-7)
-            flat = if gain < 1.0e-3 * (1.0 + cost) { flat + 1 } else { 0 }
+            flat = if gain < 1.0e-5 * (1.0 + cost) { flat + 1 } else { 0 }
         } else {
             damp *= 8.0
         }
@@ -149,7 +164,7 @@ pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armatur
         for t in 0..count { for k in 0..n {
             let i = solver.free[k].to_u64()
             let limit = rig.dofs[i]
-            frames[t][i] = std.f32.clamp(best[t][i] + step[t * n + k], limit.lo, limit.hi)
+            frames[t][i] = std.f32.clamp(best[t][i] + step[band.row(t) + k], limit.lo, limit.hi)
         } }
     }
     for t in 0..count {
@@ -170,14 +185,17 @@ priv fn Trajectory.smoothness(trajectory: Trajectory, solver: Solver, rig: armat
         let i = solver.free[c].to_u64()
         let w = trajectory.smooth.to_f64() * std.f64.sqrt(rig.dofs[i].stiffness.to_f64()) * k * if i < 3 { trajectory.travel.to_f64() } else { 1.0 }
         let r = 0.0
-        for a in 0..3 { r += part[a] * (frames[t + a - 1][i] - trajectory.problems[t + a - 1].reference[i]).to_f64() }
+        for a in 0..3 {
+            let f = beside(t, a, frames.len())
+            r += part[a] * (frames[f][i] - trajectory.problems[f].reference[i]).to_f64()
+        }
         r *= w
         sum += r * r
         for a in 0..3 {
-            let row = (t + a - 1) * n + c
+            let row = band.row(beside(t, a, frames.len())) + c
             band.g[row] += w * part[a] * r
             for b in a..3 {
-                let at = band.at(row, (t + b - 1) * n + c)
+                let at = band.at(row, band.row(beside(t, b, frames.len())) + c)
                 band.h[at] += w * w * part[a] * part[b]
             }
         }
@@ -236,7 +254,7 @@ pub fn Trajectory.still_open(trajectory: Trajectory, mut solver: Solver, rig: ar
         holds.open(t, mut out)
     }
     if trajectory.balance > 0.0 && frames.len() > 2 {
-        let own = Trajectory { problems: [trajectory.problems[first + t].clone() for t in 0..frames.len()], step: trajectory.step }
+        let own = Trajectory { problems: [trajectory.problems[first + t].clone() for t in 0..frames.len()], step: trajectory.step, cyclic: trajectory.cyclic }
         let debts: Vec<math.Vec3> = Vec.filled(frames.len(), math.Vec3.ZERO)
         let off: Vec<f32> = Vec.filled(frames.len(), 0.0)
         let _ = own.stand(rig, frames, mut debts, mut off)
@@ -254,13 +272,15 @@ priv fn Trajectory.stand(trajectory: Trajectory, rig: armature.Skeleton, frames:
         masses.push(rig.mass_points(pose))
     }
     let worst: f32 = 0.0
-    for t in 1..frames.len() - 1 {
+    let count = frames.len()
+    let (first, end) = trajectory.inner(count)
+    for t in first..end {
         let points: view Vec<math.Vec3> = trajectory.problems[t].support
         off[t] = 0.0
         if points.len() == 0 { continue }
-        let now = pressure(rig, masses[t - 1], masses[t], masses[t + 1], trajectory.step)
+        let now = pressure(rig, masses[beside(t, 0, count)], masses[t], masses[beside(t, 2, count)], trajectory.step)
         debts[t] = support_push(points.view_of(), now.at.add(debts[t]))
-        if trajectory.problems[t - 1].support.len() == 0 || trajectory.problems[t + 1].support.len() == 0 { continue }
+        if trajectory.problems[beside(t, 0, count)].support.len() == 0 || trajectory.problems[beside(t, 2, count)].support.len() == 0 { continue }
         off[t] = support_push(points.view_of(), now.at).length() * now.share()
         worst = std.f32.max(worst, off[t])
     }
@@ -270,14 +290,15 @@ priv fn Trajectory.stand(trajectory: Trajectory, rig: armature.Skeleton, frames:
 priv fn Trajectory.support(trajectory: Trajectory, rig: armature.Skeleton, n: u64, seen: [Seen], t: u64, debt: math.Vec3, mut band: Band) -> f64 {
     let points: view Vec<math.Vec3> = trajectory.problems[t].support
     if trajectory.balance <= 0.0 || points.len() == 0 { return 0.0 }
-    let now = pressure(rig, seen[t - 1].masses, seen[t].masses, seen[t + 1].masses, trajectory.step)
+    let count = seen.len()
+    let now = pressure(rig, seen[beside(t, 0, count)].masses, seen[t].masses, seen[beside(t, 2, count)].masses, trajectory.step)
     let k = 1.0 / (trajectory.step * trajectory.step).to_f64()
     let part: [f64; 3] = [k, -2.0 * k, k]
     let sum = 0.0
     if now.load < trajectory.least_load {
         let w = trajectory.balance.to_f64() * 0.3
         let r = w * (now.load - trajectory.least_load).to_f64()
-        let rows: Vec<Vec<f64>> = [[w * part[a] / GRAVITY * seen[t + a - 1].com[i * 3 + 1] for i in 0..n] for a in 0..3]
+        let rows: Vec<Vec<f64>> = [[w * part[a] / GRAVITY * seen[beside(t, a, count)].com[i * 3 + 1] for i in 0..n] for a in 0..3]
         band.add_row(rows, t, r)
         sum += r * r
     }
@@ -301,7 +322,7 @@ priv fn Trajectory.support(trajectory: Trajectory, rig: armature.Skeleton, n: u6
         let up = if now.load > LIGHTEST { x * line.3.x.to_f64() + z * line.3.z.to_f64() } else { 0.0 }
         let rows: Vec<Vec<f64>> = []
         for a in 0..3 {
-            let own: view Seen = seen[t + a - 1]
+            let own: view Seen = seen[beside(t, a, count)]
             let row: Vec<f64> = Vec.with_capacity(n)
             for i in 0..n {
                 let v = part[a] * (x * own.swing[i * 2 + 1] - z * own.swing[i * 2] - up * own.com[i * 3 + 1])
@@ -361,28 +382,29 @@ priv fn Trajectory.rest(trajectory: Trajectory, rig: armature.Skeleton, solver: 
 
 fn Band.add_row(mut band: Band, rows: Vec<Vec<f64>>, t: u64, r: f64) {
     let n = band.n
+    let at = [band.row(beside(t, a, band.frames)) for a in 0..3]
     for a in 0..3 { for i in 0..n {
         let va = rows[a][i]
         if va == 0.0 { continue }
-        let row = (t + a - 1) * n + i
-        band.g[row] += va * r
-        for b in a..3 {
+        band.g[at[a] + i] += va * r
+        for b in 0..3 {
+            if at[b] < at[a] { continue }
             let first = if a == b { i } else { 0 }
-            let at = band.at(row, (t + b - 1) * n)
-            for j in first..n { band.h[at + j] += va * rows[b][j] }
+            let to = band.at(at[a] + i, at[b])
+            for j in first..n { band.h[to + j] += va * rows[b][j] }
         }
     } }
 }
 
 priv fn Trajectory.step_of(trajectory: Trajectory, solver: Solver, rig: armature.Skeleton, best: Vec<Vec<f32>>, kept: Band, mut band: Band, damp: f64) -> Option<Vec<f32>> {
     let n = band.n
-    let wide = n * 3
+    let wide = band.wide
     let total = n * band.frames
     let x: Vec<f64> = Vec.filled(total, 0.0)
     let fixed: Vec<bool> = Vec.filled(total, false)
     let to: Vec<f64> = Vec.filled(total, 0.0)
     for t in 0..band.frames { for k in 0..n {
-        let row = t * n + k
+        let row = band.row(t) + k
         let limit = rig.dofs[solver.free[k].to_u64()]
         let at = best[t][solver.free[k].to_u64()]
         fixed[row] = trajectory.problems[t].is_locked(solver.free[k]) || at <= limit.lo + 1.0e-6 && kept.g[row] > 0.0 || at >= limit.hi - 1.0e-6 && kept.g[row] < 0.0
@@ -412,7 +434,7 @@ priv fn Trajectory.step_of(trajectory: Trajectory, solver: Solver, rig: armature
         if pass + 1 == PASSES { break }
         let more = false
         for t in 0..band.frames { for k in 0..n {
-            let row = t * n + k
+            let row = band.row(t) + k
             if fixed[row] { continue }
             let limit = rig.dofs[solver.free[k].to_u64()]
             let at = best[t][solver.free[k].to_u64()]
