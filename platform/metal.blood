@@ -41,7 +41,14 @@ pub fn PixelFormat.bytes_per_pixel(pixel_format: PixelFormat) -> u64 {
 @derive(Copy, Eq) pub enum CompareFunction { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always }
 
 pub struct Gpu { priv device: Id, priv queue: Id, pub name: str }
-@derive(Copy) pub struct Buffer { priv id: Id, priv address: u64, pub bytes: u64 }
+/// The owner of a buffer. `free` takes it.
+pub struct Buffer { priv id: Id, priv address: u64, pub bytes: u64 }
+/// A second name for a buffer that another place owns, only to bind it. Do not use it after the owner is freed.
+@derive(Copy) pub struct BufferRef { priv id: Id, pub bytes: u64 }
+/// `Buffer` or `BufferRef`: a function that only binds a buffer takes both.
+pub trait BufferSource { fn as_ref(buffer: Self) -> BufferRef }
+impl BufferSource for Buffer { fn as_ref(buffer: Buffer) -> BufferRef { BufferRef { id: buffer.id, bytes: buffer.bytes } } }
+impl BufferSource for BufferRef { fn as_ref(buffer: BufferRef) -> BufferRef { buffer } }
 /// The owner of a texture. `free` takes it.
 pub struct Texture { priv id: Id, pub w: u64, pub h: u64, pub format: PixelFormat }
 /// A second name for a texture that another place owns. Do not use it after the owner is freed.
@@ -124,7 +131,10 @@ priv fn Buffer.create_larger(buffer: Buffer, bytes: u64) -> Buffer needs { Rt } 
     Buffer { id, address: Rt.u(id, Rt.sel(c"contents")), bytes: all }
 }
 
-pub fn Buffer.free(buffer: Buffer) needs { Rt } { Rt.v(buffer.id, Rt.sel(c"release")) }
+pub fn Buffer.free(move buffer: Buffer) needs { Rt } { Rt.v(buffer.id, Rt.sel(c"release")) }
+
+/// Frees the old buffer. A frame that already bound it keeps it until the GPU is done.
+pub fn Buffer.replace(mut buffer: Buffer, move replacement: Buffer) needs { Rt } { std.mem.replace(mut buffer, move replacement).free() }
 
 pub fn Gpu.create_texture(gpu: Gpu, pixel_format: PixelFormat, w: u64, h: u64, target: bool, mips: bool, storage: StorageMode = .Shared) -> Texture needs { Rt } {
     let m: u8 = if mips { 1 } else { 0 }
@@ -307,20 +317,27 @@ pub fn PendingFrame.wait(move pending_frame: PendingFrame) -> FrameResult needs 
 
 fn PendingFrame.wait_until_completed(pending_frame: PendingFrame) needs { Rt } { Rt.v(pending_frame.command_buffer, Rt.sel(c"waitUntilCompleted")) }
 
-@derive(Copy) pub struct RingBuffer { priv buffers: [Buffer; 3], priv index: u64 }
+/// One buffer for each frame that the GPU can still read, and one for the frame that is made now.
+pub struct RingBuffer { priv buffers: Vec<Buffer>, priv index: u64 }
 
 pub fn Gpu.create_ring_buffer(gpu: Gpu, bytes: u64) -> RingBuffer needs { Rt } { RingBuffer { buffers: [gpu.create_buffer(bytes), gpu.create_buffer(bytes), gpu.create_buffer(bytes)], index: 0 } }
-pub fn RingBuffer.free(ring_buffer: RingBuffer) needs { Rt } { for part in ring_buffer.buffers { part.free() } }
-pub fn RingBuffer.next_buffer(mut ring_buffer: RingBuffer, bytes: u64) -> Buffer needs { Rt } {
-    ring_buffer.index = (ring_buffer.index + 1) % 3
-    let part = ring_buffer.buffers[ring_buffer.index]
-    if part.bytes < bytes {
-        ring_buffer.buffers[ring_buffer.index] = part.create_larger(bytes)
-        part.free()
+pub fn RingBuffer.free(move ring_buffer: RingBuffer) needs { Rt } {
+    let RingBuffer { buffers, .. } = move ring_buffer
+    for part in move buffers { part.free() }
+}
+
+/// Call it once a frame and write the data of the frame. The answer is only lent, because a later call can free the buffer to make a larger one.
+pub fn RingBuffer.next_buffer(mut ring_buffer: RingBuffer, bytes: u64) -> view Buffer needs { Rt } {
+    ring_buffer.index = (ring_buffer.index + 1) % ring_buffer.buffers.len()
+    if ring_buffer.buffers[ring_buffer.index].bytes < bytes {
+        let larger = ring_buffer.buffers[ring_buffer.index].create_larger(bytes)
+        ring_buffer.buffers[ring_buffer.index].replace(move larger)
     }
     ring_buffer.buffers[ring_buffer.index]
 }
-pub fn RingBuffer.current_buffer(ring_buffer: RingBuffer) -> Buffer { ring_buffer.buffers[ring_buffer.index] }
+
+/// Bind it at once and do not keep it: the next `next_buffer` calls can free it.
+pub fn RingBuffer.current_buffer(ring_buffer: RingBuffer) -> BufferRef { ring_buffer.buffers[ring_buffer.index].as_ref() }
 
 pub fn Frame.commit_and_measure(move frame: Frame) -> f64 needs { Rt } { frame.commit_async().wait().gpu_time }
 
@@ -339,8 +356,8 @@ pub fn RenderPass.set_viewport(pass: RenderPass, x: u64, y: u64, w: u64, h: u64)
         pass.encoder, Rt.sel(c"setViewport:"), Viewport { x: x.to_f64(), y: y.to_f64(), w: w.to_f64(), h: h.to_f64(), near: 0.0, far: 1.0 }
     )
 }
-pub fn RenderPass.set_vertex_buffer(pass: RenderPass, at: u64, buffer: Buffer, off: u64) needs { Rt } { Rt.v_ouu(pass.encoder, Rt.sel(c"setVertexBuffer:offset:atIndex:"), buffer.id, off, at) }
-pub fn RenderPass.set_fragment_buffer(pass: RenderPass, at: u64, buffer: Buffer, off: u64) needs { Rt } { Rt.v_ouu(pass.encoder, Rt.sel(c"setFragmentBuffer:offset:atIndex:"), buffer.id, off, at) }
+pub fn RenderPass.set_vertex_buffer<T: BufferSource>(pass: RenderPass, at: u64, buffer: T, off: u64) needs { Rt } { Rt.v_ouu(pass.encoder, Rt.sel(c"setVertexBuffer:offset:atIndex:"), buffer.as_ref().id, off, at) }
+pub fn RenderPass.set_fragment_buffer<T: BufferSource>(pass: RenderPass, at: u64, buffer: T, off: u64) needs { Rt } { Rt.v_ouu(pass.encoder, Rt.sel(c"setFragmentBuffer:offset:atIndex:"), buffer.as_ref().id, off, at) }
 
 priv const MAX_INLINE_FLOATS: u64 = 1024
 
@@ -373,10 +390,10 @@ pub fn RenderPass.draw(pass: RenderPass, primitive: PrimitiveType, first: u64, c
     }
 }
 
-pub fn RenderPass.draw_indexed(pass: RenderPass, ix: Buffer, first: u64, count: u64, inst: u64) needs { Rt } {
+pub fn RenderPass.draw_indexed<T: BufferSource>(pass: RenderPass, ix: T, first: u64, count: u64, inst: u64) needs { Rt } {
     if count > 0 && inst > 0 {
         Rt.v_indexed(
-            pass.encoder, Rt.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:"), 3, count, 1, ix.id,
+            pass.encoder, Rt.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:"), 3, count, 1, ix.as_ref().id,
             first * 4, inst
         )
     }

@@ -28,7 +28,7 @@ A new game needs the core modules. Take the others one by one when the game need
 
 | Module | Concern | Uses |
 |---|---|---|
-| `platform` | macOS layer: Metal, textures with one owner and a `TextureRef` for each other place, the queue of the frames that the GPU still draws, GPU time of each render pass, pipelines that take a new shader, window, keyboard, mouse, gamepad with rumble, audio output, the files of the app, the folder for saves, the languages that the player prefers, memory and CPU usage | |
+| `platform` | macOS layer: Metal, buffers and textures with one owner and a `BufferRef` or `TextureRef` for each other place, the queue of the frames that the GPU still draws, GPU time of each render pass, pipelines that take a new shader, window, keyboard, mouse, gamepad with rumble, audio output, the files of the app, the folder for saves, the languages that the player prefers, memory and CPU usage | |
 | `log` | A log file with levels, and the log of the last run beside it. It tells if the last run crashed, and finds the crash report of macOS | `platform` |
 | `file_watch` | Tells which files changed, so that a game can load them again while it runs | |
 | `timing` | Fixed time steps at a rate that the game picks, a time scale, and frame pacing | |
@@ -311,6 +311,12 @@ A game paints the items from `ItemView.pose` and the panels from `SlotPanel.high
 ## Buffers of a frame
 
 `platform.RingBuffer` holds three buffers, one for each frame that the graphics card can still read. `RingBuffer.next_buffer` takes the size that the frame needs and makes the buffer larger if it is too small. So no draw list needs a fixed limit.
+
+Call `next_buffer` once a frame and write the data at once: the buffer is only lent. `current_buffer` gives a `platform.BufferRef` to bind in the same frame. A frame that bound a buffer keeps it until the GPU is done, also when the ring frees it to grow.
+
+## Owners of GPU memory
+
+`platform.Buffer` and `platform.Texture` have one owner, and `free` takes them. Another place that needs the same resource keeps a `BufferRef` or a `TextureRef` from `as_ref`. `replace` frees the old resource and stores the new one. `ui.CachedMesh` and `ui.CachedImage` work in the same way.
 
 ## Shaders
 
