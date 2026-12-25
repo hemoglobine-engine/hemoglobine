@@ -1,0 +1,275 @@
+namespace authoring
+
+@derive(std.Json) pub struct GaitSource {
+    pub name: str
+    pub posture: str = "stand"
+    pub rate: f32 = 60.0
+    pub effort: f32 = 1.0
+    pub speed: f32
+    pub direction: f32 = 0.0
+    pub cycle: f32
+    pub duty: f32
+    pub width: f32 = 0.09
+    pub forward: f32 = 0.0
+    pub clearance: f32 = 0.05
+    pub retraction: f32 = 0.2
+    pub strike: f32 = -16.0
+    pub flat_from: f32 = 0.16
+    pub flat_to: f32 = 0.55
+    pub push: f32 = 38.0
+    pub recovery: f32 = 6.0
+    pub circumduction: f32 = 0.0
+    pub toe_out: f32 = 6.0
+    pub crouch: f32 = 0.03
+    pub bounce: f32 = 0.022
+    pub lean: f32 = 2.0
+    pub hips: f32 = 0.0
+    pub hip_turn: f32 = 5.0
+    pub hip_drop: f32 = 3.0
+    pub chest_turn: f32 = 5.0
+    pub arm: f32 = 3.0
+    pub arm_swing: f32 = 20.0
+    pub arm_out: f32 = 0.0
+    pub elbow: f32 = 22.0
+    pub elbow_swing: f32 = 10.0
+    pub gesture: str = "relaxed"
+}
+@derive(std.Json) pub struct GaitsData { pub gaits: Vec<GaitSource> }
+
+priv const STAND: f32 = 0.012
+priv const TRAVEL: math.Vec3 = math.Vec3 { x: 0.8, y: 16.0, z: 0.8 }
+priv const G: f32 = 9.81
+
+priv struct Walker { source: GaitSource, toward: math.Vec3, left: math.Vec3, heights: Vec<f32>, middle: f32 }
+
+priv fn hump(u: f32) -> f32 {
+    let x = std.f32.clamp(u, 0.0, 1.0)
+    16.0 * x * x * (1.0 - x) * (1.0 - x)
+}
+
+// Height of the hips over one step: in the air they fall freely, on the ground a leg pushes with half a sine.
+priv fn heights_of(g: GaitSource, count: u64) -> Vec<f32> {
+    let half = std.num.max(count / 2, 2)
+    if g.duty >= 0.5 { return [-g.bounce * std.f32.cos(std.f32.TAU * (i.to_f32() / half.to_f32() - (g.duty - 0.5))) for i in 0..half] }
+    let step = g.cycle * 0.5 / half.to_f32()
+    let push = G * std.f32.PI / (4.0 * g.duty)
+    let speeds: Vec<f32> = []
+    let v: f32 = 0.0
+    for i in 0..half {
+        let s = i.to_f32() / half.to_f32() * 0.5 / g.duty
+        v += ((if s < 1.0 { push * std.f32.sin(std.f32.PI * s) } else { 0.0 }) - G) * step
+        speeds.push(v)
+    }
+    let mean = speeds.fold(0.0f32, { a, b => a + b }) / half.to_f32()
+    let out: Vec<f32> = []
+    let y: f32 = 0.0
+    for i in 0..half {
+        y += (speeds[i] - mean) * step
+        out.push(y)
+    }
+    let middle = out.fold(0.0f32, { a, b => a + b }) / half.to_f32()
+    [x - middle for x in out]
+}
+
+priv fn Walker.phase(walker: Walker, foot: u64, t: f32) -> f32 { std.f32.rem_euclid(t / walker.source.cycle + if foot == 0 { 0.0 } else { 0.5 }, 1.0) }
+
+priv fn Walker.foot(walker: Walker, rig: skeleton.Skeleton, foot: u64, t: f32) -> FootAt {
+    let g: view GaitSource = walker.source
+    let p = walker.phase(foot, t)
+    let side: f32 = if rig.bones[rig.feet[foot].bone.to_u64()].rest.x < 0.0 { -1.0 } else { 1.0 }
+    let hip = math.Quat.from_rotation_y(g.hips * DEGREE).mul_vec3(math.Vec3.new(side, 0.0, 0.0)).dot(walker.left)
+    let line = std.f32.max(std.f32.abs(hip), 0.6) * g.width * if hip > 0.0 { 1.0f32 } else { -1.0f32 }
+    let first = g.speed * g.duty * g.cycle * 0.5 + g.forward
+    let last = first - g.speed * g.duty * g.cycle
+    let out = FootPose { x: 0.0, z: 0.0, yaw: (g.hips - side * g.toe_out) * DEGREE, pitch: 0.0, lift: 0.0 }
+    let along = first - g.speed * p * g.cycle
+    let planted = p < g.duty
+    if planted {
+        let s = p / g.duty
+        out.pitch = if s < g.flat_from { g.strike * (1.0 - std.f32.smoothstep(0.0, g.flat_from, s)) } else if s > g.flat_to { g.push * std.f32.pow((s - g.flat_to) / (1.0 - g.flat_to), 1.7) } else { 0.0 }
+    } else {
+        let w = (p - g.duty) / (1.0 - g.duty)
+        along = quintic(last, first, -g.speed, -g.speed * g.retraction, (1.0 - g.duty) * g.cycle, w)
+        out.lift = g.clearance * hump(std.f32.pow(w, 0.8))
+        line += g.circumduction * hump(w) * if line > 0.0 { 1.0f32 } else { -1.0f32 }
+        out.pitch = std.f32.lerp(g.push, g.strike, std.f32.smoothstep(0.10, 0.92, w)) + g.recovery * hump(std.f32.min(w * 1.7, 1.0))
+    }
+    out.pitch *= DEGREE
+    let at = walker.toward.scale(along).add(walker.left.scale(line))
+    out.x = at.x
+    out.z = at.z
+    FootAt { pose: out, planted }
+}
+
+// The planned path of the weight: from the heel to the ball of the standing foot, then over to the heel of the next one.
+priv fn Walker.pressure(walker: Walker, rig: skeleton.Skeleton, t: f32) -> Option<math.Vec3> {
+    let g: view GaitSource = walker.source
+    let both = std.f32.max(g.duty - 0.5, 0.0)
+    let sum = math.Vec3.ZERO
+    let shares: f32 = 0.0
+    for foot in 0..rig.feet.len() {
+        let p = walker.phase(foot, t)
+        if p >= g.duty { continue }
+        let share = if both > 0.0 { std.f32.min(std.f32.smoothstep(0.0, both, p + 0.01), 1.0 - std.f32.smoothstep(g.duty - both, g.duty, p + 0.01)) } else { 1.0 }
+        let s = sole(rig, foot, FootPose { pitch: 0.0, ..walker.foot(rig, foot, t).pose })
+        let f: view skeleton.Foot = rig.feet[foot]
+        let heel = s.foot.point(rig.sites[f.points[0].to_u64()].local.p)
+        let u = std.f32.clamp((p - both) / (g.duty - both * 2.0), 0.0, 1.0)
+        sum = sum.add(heel.lerp(s.toe.p, 0.12 + 0.80 * u).scale(share))
+        shares += share
+    }
+    if shares < 1.0e-3 { return .None }
+    let at = sum.scale(1.0 / shares)
+    .Some(math.Vec3.new(at.x, 0.0, at.z))
+}
+
+// The linear inverted pendulum: the weight falls away from the point of pressure and comes back after one cycle.
+priv fn Walker.sway(walker: Walker, rig: skeleton.Skeleton, count: u64, step: f32, height: f32) -> Vec<math.Vec3> {
+    let n = walker.heights.len()
+    let pull: Vec<f32> = []
+    let at: Vec<math.Vec3> = []
+    for f in 0..count {
+        let y = walker.heights[f % n]
+        let up = (walker.heights[(f + n - 1) % n] + walker.heights[(f + 1) % n] - 2.0 * y) / (step * step)
+        let p = walker.pressure(rig, f.to_f32() * step)
+        pull.push(if p.is_some() { std.f32.max(G + up, 0.0) / (height + y) * step * step } else { 0.0 })
+        at.push(p ?? math.Vec3.ZERO)
+    }
+    let out: Vec<math.Vec3> = Vec.filled(count, math.Vec3.ZERO)
+    for _ in 0..count * 60 { for f in 0..count {
+        out[f] = out[(f + count - 1) % count].add(out[(f + 1) % count]).add(at[f].scale(pull[f])).scale(1.0 / (2.0 + pull[f]))
+    } }
+    out
+}
+
+pub fn walk(kit: Kit, source: GaitSource) -> Compiled fails { records.BadRecord } {
+    let rig: view skeleton.Skeleton = kit.rig
+    let count = std.f32.round(source.cycle * source.rate * 0.5).to_u64() * 2 + 1
+    let step = source.cycle / (count - 1).to_f32()
+    let turn = math.Quat.from_rotation_y(source.direction * DEGREE)
+    let walker = Walker { source: source.clone(), toward: turn.mul_vec3(math.Vec3.NEG_Z), left: turn.mul_vec3(math.Vec3.NEG_X), heights: heights_of(source, count - 1), middle: 0.0 }
+    let posture: view Posture = kit.style.postures[find_posture(kit, source.posture)?]
+    let base = rig.rest_angles()
+    for a in posture.angles { base[rig.dof(a.dof)?.to_u64()] = a.degrees * DEGREE }
+    for h in 0..rig.hands.len() {
+        let pose = grip.gesture_pose(rig, h, kit.gestures.all[kit.gestures.find(source.gesture)?])
+        for k in 0..pose.dofs.len() { base[pose.dofs[k].to_u64()] = pose.angles[k] }
+    }
+    let prior: Vec<f32> = Vec.filled(rig.dofs.len(), 6.0)
+    for limb in rig.limbs { for foot in rig.feet { if foot.bone == limb.end {
+        for i in 0..rig.dofs.len() { if rig.under(rig.dofs[i].bone, limb.root) { prior[i] = 0.4 } }
+    } } }
+    let arms: Vec<(u64, u64, u64)> = []
+    for side in ["l", "r"] { arms.push((rig.dof("upperarm_$side.flex")?.to_u64(), rig.dof("upperarm_$side.side")?.to_u64(), rig.dof("lowerarm_$side.flex")?.to_u64())) }
+    let chest = rig.sites[rig.site("chest")?.to_u64()].bone
+    let sway = walker.sway(rig, count - 1, step, rig.center_of_mass(rig.rest_pose()).y - source.crouch)
+    let solver = ik.Solver.new(rig, ik.body_dofs(rig))
+    let pose = rig.rest_pose()
+    let problems: Vec<ik.Problem> = []
+    let frames: Vec<Vec<f32>> = []
+    let now = [x for x in base]
+    for f in 0..count - 1 {
+        let t = f.to_f32() * step
+        let problem = ik.Problem { reference: [x for x in base], prior: [x for x in prior], balance: 0.0, coupling: 0.15, floor: .Some(0.0) }
+        for foot in 0..rig.feet.len() {
+            let at = walker.foot(rig, foot, t)
+            add_foot(rig, foot, at.pose, mut problem, if at.planted { 4.0 } else { 0.5 })
+            if at.planted { support_of(rig, foot, at.pose, mut problem.support) }
+        }
+        problem.center_at = walker.pressure(rig, t)
+        let angle = std.f32.TAU * (t / source.cycle)
+        let ahead = std.f32.cos(angle - 0.12)
+        let over = std.f32.sin(angle - std.f32.TAU * (source.duty * 0.5 - 0.25))
+        let high = base[1] - STAND - source.crouch + walker.heights[f % walker.heights.len()]
+        let lean = turn.mul_vec3(math.Vec3.X).scale(-source.lean * DEGREE)
+        let tilt = skeleton.from_rotation_vector(lean)
+        let hips = tilt.mul(math.Quat.from_rotation_y((source.hips - source.hip_turn * ahead) * DEGREE)).mul(math.Quat.from_rotation_z(source.hip_drop * over * DEGREE))
+        let up = skeleton.from_rotation_vector(lean.scale(1.15)).mul(math.Quat.from_rotation_y((source.hips * 0.12 + source.chest_turn * ahead) * DEGREE))
+        let hip = math.Vec3.new(sway[f].x, high, sway[f].z)
+        for i in 0..3 { problem.reference[i] = [hip.x, hip.y, hip.z][i] }
+        problem.goals.push(ik.Goal { from: ik.Anchor { bone: 0, local: skeleton.Transform.IDENTITY }, to: ik.Anchor.world(skeleton.Transform { p: hip, q: hips }), position: TRAVEL, rotation: math.Vec3.splat(3.0) })
+        problem.goals.push(ik.Goal { from: ik.Anchor { bone: chest, local: skeleton.Transform.IDENTITY }, to: ik.Anchor.world(skeleton.Transform { p: math.Vec3.ZERO, q: up }), position: math.Vec3.ZERO, rotation: math.Vec3.splat(3.0) })
+        problem.looks.push(look_of(rig, LookKey { at: [0.0, 1.62 - source.crouch, -12.0] }, 1.0)?)
+        for side in 0..2 {
+            let swing = ahead * if side == 0 { -1.0f32 } else { 1.0f32 }
+            problem.reference[arms[side].0] = (source.arm + source.arm_swing * swing) * DEGREE
+            problem.reference[arms[side].1] += source.arm_out * DEGREE
+            problem.reference[arms[side].2] = (source.elbow + source.elbow_swing * swing) * DEGREE
+        }
+        for i in 0..3 { now[i] = problem.reference[i] }
+        for i in 0..now.len() { if solver.column[i] == ik.NONE { now[i] = problem.reference[i] } }
+        solver.solve(rig, problem, mut now, mut pose, if f == 0 { 160 } else { 40 })
+        frames.push([x for x in now])
+        problems.push(move problem)
+    }
+    let smooth = looped_smooth(frames, 5)
+    let pad = std.num.min(PAD, count - 1)
+    let looped: Vec<Vec<f32>> = []
+    let padded: Vec<ik.Problem> = []
+    for f in 0..count + pad * 2 {
+        let own = (f + (count - 1) * 4 - pad) % (count - 1)
+        let problem = problems[own].clone()
+        for i in 0..3 { smooth[own][i] = problem.reference[i] }
+        for i in 3..problem.reference.len() { problem.reference[i] = smooth[own][i] }
+        problem.prior = Vec.filled(rig.dofs.len(), 1.0)
+        looped.push([x for x in smooth[own]])
+        padded.push(move problem)
+    }
+    let trajectory = ik.Trajectory { problems: move padded, step, loops: true, least_load: 0.0, travel: 80.0 }
+    let result = trajectory.solve(mut solver, rig, mut looped)
+    let own: Vec<Vec<f32>> = [looped[pad + f].clone() for f in 0..count]
+    close_loop(rig, mut own)
+    let clip = walker.written(rig, own, step)
+    Compiled { plan: Plan { keys: [], held: [], length: source.cycle, posture: move base, crouch: source.crouch }, clip: move clip, rounds: result.rounds, cost: result.cost }
+}
+
+priv fn looped_smooth(frames: Vec<Vec<f32>>, passes: u64) -> Vec<Vec<f32>> {
+    let out = [f.clone() for f in frames]
+    let n = out.len()
+    for _ in 0..passes {
+        let before = [f.clone() for f in out]
+        for f in 0..n { for i in 0..out[f].len() { out[f][i] = 0.25 * before[(f + n - 1) % n][i] + 0.5 * before[f][i] + 0.25 * before[(f + 1) % n][i] } }
+    }
+    out
+}
+
+fn close_loop(rig: skeleton.Skeleton, mut frames: Vec<Vec<f32>>) {
+    let last = frames.len() - 1
+    for i in 0..frames[0].len() {
+        let gap = frames[last][i] - frames[0][i]
+        for f in 0..=last { frames[f][i] -= gap * (f.to_f32() / last.to_f32() - 0.5) }
+    }
+    for f in 0..=last { rig.clamp(mut frames[f]) }
+}
+
+priv fn Walker.written(walker: Walker, rig: skeleton.Skeleton, frames: Vec<Vec<f32>>, step: f32) -> animation.Clip {
+    let g: view GaitSource = walker.source
+    let count = frames.len()
+    let clip = animation.Clip {
+        name: g.name.clone(), skeleton: rig.name.clone(), loops: true, step, width: rig.dofs.len(), count, angles: Vec.with_capacity(rig.dofs.len() * count),
+        roots: [], events: [], contacts: [], held: [], reaches: [], effort: g.effort
+    }
+    for f in 0..count {
+        for x in frames[f] { clip.angles.push(x) }
+        let at = walker.toward.scale(g.speed * f.to_f32() * step)
+        clip.roots.push(animation.Root { x: at.x, z: at.z, yaw: 0.0 })
+    }
+    for foot in 0..rig.feet.len() {
+        let side = if foot == 0 { "l" } else { "r" }
+        let from: Option<f32> = .None
+        for f in 0..=count {
+            let t = std.num.min(f, count - 1).to_f32() * step
+            let planted = f < count && walker.phase(foot, t - 1.0e-4) < g.duty - 0.5 * step / g.cycle
+            if planted && from.is_none() {
+                from = .Some(t)
+                if f > 0 && f + 1 < count { clip.events.push(animation.Event { time: t, name: "step_$side" }) }
+            }
+            if !planted { if from is .Some(start) {
+                clip.contacts.push(animation.Contact { foot: foot.to_u32(), from: start, to: if f == count { t } else { t - step } })
+                from = .None
+            } }
+        }
+    }
+    clip.events.sort_by { a, b => if a.time < b.time { .Less } else if a.time > b.time { .Greater } else { .Equal } }
+    clip
+}
