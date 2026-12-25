@@ -63,7 +63,7 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
 4. Build and check it: `samples/studio/run.sh build NAME`. The command names each fault with its time and its limit. Below the faults of a refused clip it prints the six largest costs at the time of the first fault, each with the name of its rule. The rule with the largest cost is the one to change.
 5. Correct the goals until the check says `passed`. `samples/studio/run.sh keys NAME FILE` shows the key poses, and what each goal costs. Two large numbers are two goals that pull against each other.
 6. Look at the contact sheet `out/NAME.png`: the front, the side and the back. A clip is made for the view from outside. The check cannot see that a motion is ugly.
-7. Copy the clip to `assets/animation/built`. Add it to `humanoid.states.json` as a state, or play it in a slot such as `upper_body`.
+7. Copy `NAME.clip` and `NAME.sources` to `assets/animation/built`. The second file holds a hash of all sources of the clip, and `tools/modules.py` refuses a built clip whose sources have changed. Add it to `humanoid.states.json` as a state, or play it in a slot such as `upper_body`.
 8. To show a clip in your own code, call `Clip.pose_at(clip, rig, time, mut pose)`. It applies the root too. Never sample the angles and apply them by hand. `Clip.event_time(name)` gives the time of an event.
 9. Measure it in motion: `samples/animation/run.sh --measure NAME --at 4` prints the worst jump of a joint and the longest slide of a foot. `--stress 60` does this with random input. It counts each sole at the height of the ground, so toes that drag on purpose in `get_up` count as a slide.
 
