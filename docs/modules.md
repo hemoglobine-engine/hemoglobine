@@ -284,6 +284,9 @@ These traits ask a game about its ground. `static_world` answers all of them but
 | `vehicles.Environment.wetness` | Each step of a vehicle | Ready: 0, dry. 1 is wet |
 | `vehicles.Environment.water_depth` | Each step of a vehicle | Ready: 0 |
 | `character_controller.PathCorridor.is_corner_free` | Before a corner of a path | True where the person can cut the corner |
+| `locomotion.bend_to_ground` | Before `solve_limb`, for a limb that lies on the ground | The bend direction that puts the knee or elbow at the given height, turned to the given side when it cannot go lower |
+| `locomotion.kneeling_hip_height` | For a person on one knee | The height of the hip joint when the rear knee and shin lie on the ground |
+| `skeleton.flat_hand_rotation` | For a palm on a surface | The turn of the hand from the directions of its fingers and palm |
 | `character_controller.PathCorridor.is_crossing` | At each point of a path | True where the person must jump or climb |
 
 ## Screens
