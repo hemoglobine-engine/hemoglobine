@@ -184,6 +184,22 @@ A start, a stop or a landing goes by the metres that are left, not by the time. 
 - Divide each distance by the scale of the body.
 - For a slot, call `Animator.drive_slot(slot, time)` before each step. `DistanceCurve.of_travel` and `of_height` measure a clip once at load, and `DistanceCurve.time_at` gives the time for a distance.
 
+### Fit the stride to the speed (stride warping)
+
+`animation.PoseWarping` works on the joint angles after `Animator.step` and before aim, look and `FootIk`. Each leg goes through `ik.LimbSolvers`, so no joint passes its limit.
+
+```blood
+let warping = animation.PoseWarping.new(skeleton, animation.PoseWarpData {})
+// In each step. `angles` holds a copy of `animator.output()`.
+warping.step(skeleton, mut limbs, mut angles, mut pose, animation.WarpMotion { clip: animator.root, velocity, yaw, ground, weight }, seconds)
+```
+
+- `velocity` is the real speed to the right and forward, divided by the scale of the body. `yaw` is the turn of the body, and `ground` is the normal of the ground in the world.
+- `weight` is 1 for a person who walks, runs or crouches on the ground. Give 0 in the air, in water, on a ladder, in a seat and for a person who lies.
+- The blend space picks the clips first, then the play rate follows the speed. The stride takes what is left, 20 percent at most (`most_stride`). So it works at speeds that are too slow or too fast for the clips. Between two clips it changes nothing.
+- A longer stride lowers the hips, by 7 percent of the leg at most (`most_drop`).
+- Call `reset` after a teleport.
+
 ## Place the hips of a person who stands or moves
 
 The game gives the hips that its stance wants, and gets the place back:
