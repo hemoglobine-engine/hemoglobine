@@ -1,4 +1,4 @@
-"""Finds built clips whose sources have changed. modules.py runs it."""
+"""Finds built clips that are not the solved clips of their sources. modules.py runs it."""
 import hashlib
 import json
 import pathlib
@@ -20,6 +20,8 @@ def source_files(creature, name):
     has_steps = not is_keyed and name in names_in(ASSETS / folder / "steps.json", "steps")
     files = [f"{folder}/steps.json"] if has_steps else []
     files += [keyed if is_keyed else f"{folder}/gaits.json", f"{folder}/style.json", "gestures.json", f"skeletons/{creature}.json"]
+    if body := json.loads((ASSETS / f"skeletons/{creature}.json").read_text()).get("body"):
+        files.append(f"skeletons/{body}")
     if creature != HUMAN or not is_keyed:
         return files
     lesson = f"animation/lessons/{name}.json"
@@ -48,7 +50,7 @@ def record(creature, name, clip):
     whole = hashlib.sha256()
     for file in source_files(creature, name):
         whole.update(file.encode() + hashlib.sha256((ASSETS / file).read_bytes()).digest())
-    return f"{whole.hexdigest()} {hashlib.sha256(clip).hexdigest()}\n"
+    return f"{whole.hexdigest()} {hashlib.sha256(clip).hexdigest()} solved\n"
 
 
 def folder_of(creature):
@@ -87,5 +89,5 @@ def faults():
                 clip = folder / "built" / f"{name}.clip"
                 stored = clip.with_suffix(".sources")
                 if not stored.exists() or stored.read_text() != record(creature, name, clip.read_bytes()):
-                    out.append(f"{where}: it is old. Run samples/studio/run.sh build {name}{option} and copy {name}.clip and {name}.sources")
+                    out.append(f"{where}: it is not the solved clip of its sources. Run samples/studio/run.sh build {name}{option}. When the build says SOLVED, copy {name}.clip and {name}.sources")
     return out

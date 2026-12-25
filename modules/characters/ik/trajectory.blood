@@ -3,9 +3,6 @@ namespace ik
 const GRAVITY: f64 = 9.81
 priv const CENTERING: f32 = 0.12
 priv const PASSES: u64 = 4
-priv const TURNS: u64 = 4
-priv const FIRMER: f32 = 4.0
-priv const MOST_OUTSIDE: f32 = 0.015
 priv const LIGHTEST: f32 = 0.1
 
 pub struct Trajectory { pub problems: Vec<Problem>, pub step: f32, pub smooth: f32 = 0.004, pub balance: f32 = 25.0, pub least_load: f32 = 0.45, pub travel: f32 = 6.0, pub loops: bool = false }
@@ -78,11 +75,13 @@ pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armatur
     let rounds: u64 = 0
     let flat: u64 = 0
     let turns: u64 = 0
-    let firm: Vec<f32> = Vec.filled(count, 1.0)
+    let debts: Vec<math.Vec3> = Vec.filled(count, math.Vec3.ZERO)
+    let off: Vec<f32> = Vec.filled(count, 0.0)
     let exact = trajectory.problems.any({ own => own.exact })
     let holds: Vec<Holds> = [Holds { on: own.exact } for own in trajectory.problems]
     let gap: f32 = 0.0
-    let whole = if exact { most * 4 } else { most }
+    let whole = if exact { most * HOLD_TURNS } else { most }
+    let progress = Progress {}
     let seen: Vec<Seen> = [Seen { com: Vec.filled(n * 3, 0.0), swing: Vec.filled(n * 2, 0.0), masses: [] } for _ in 0..count]
     for round in 0..whole {
         rounds = round + 1
@@ -105,7 +104,7 @@ pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armatur
         }
         for t in 1..std.num.max(count, 2) - 1 { if t + 1 < count {
             sum += trajectory.smoothness(solver, rig, frames, t, mut band)
-            sum += trajectory.support(rig, n, seen, t, firm[t], mut band)
+            sum += trajectory.support(rig, n, seen, t, debts[t], mut band)
         } }
         if !trajectory.loops { for t in [0u64, count - 1] { sum += trajectory.rest(rig, solver, frames, t, seen, mut band) } }
         if sum <= cost {
@@ -128,8 +127,8 @@ pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armatur
                 solver.gather(mut system, mut holds[t], rig, trajectory.problems[t], best[t], pose)
                 gap = std.f32.max(gap, holds[t].tighten())
             } }
-            let leans = trajectory.balance > 0.0 && turns < TURNS && firmer(trajectory.outside(rig, best), mut firm)
-            if turns >= HOLD_TURNS || !leans && gap < SOLVED { break }
+            if trajectory.balance > 0.0 { gap = std.f32.max(gap, trajectory.stand(rig, best, mut debts, mut off)) }
+            if turns >= HOLD_TURNS || progress.ends(gap) { break }
             cost = std.f64.INFINITY
             flat = 0
             damp = 1.0e-4
@@ -149,8 +148,7 @@ pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armatur
         rig.clamp(mut frames[t])
         for i in 0..best[t].len() { if trajectory.problems[t].is_locked(i.to_u32()) { frames[t][i] = best[t][i] } }
     }
-    let open: Vec<OpenHold> = []
-    for t in 0..count { holds[t].open(t, mut open) }
+    let open = trajectory.still_open(mut solver, rig, frames, 0)
     Result { cost, rounds, gap, open: move open }
 }
 
@@ -207,36 +205,60 @@ pub fn steady_pressure(rig: armature.Skeleton, masses: Vec<Vec<math.Vec3>>, t: u
     pressure(rig, middle(masses[t - 2], masses[t - 1]), masses[t], middle(masses[t + 1], masses[t + 2]), step * 1.5)
 }
 
-pub fn Trajectory.outside(trajectory: Trajectory, rig: armature.Skeleton, frames: Vec<Vec<f32>>) -> Vec<f32> {
-    let count = frames.len()
-    let out: Vec<f32> = Vec.filled(count, 0.0)
+pub fn Trajectory.leans(trajectory: Trajectory, rig: armature.Skeleton, frames: Vec<Vec<f32>>) -> f32 {
+    if trajectory.balance <= 0.0 || frames.len() < 3 { return 0.0 }
+    let debts: Vec<math.Vec3> = Vec.filled(frames.len(), math.Vec3.ZERO)
+    let off: Vec<f32> = Vec.filled(frames.len(), 0.0)
+    trajectory.stand(rig, frames, mut debts, mut off)
+}
+
+// Measures the finished frames, not the state of the solver, because later steps can still move a joint.
+pub fn Trajectory.still_open(trajectory: Trajectory, mut solver: Solver, rig: armature.Skeleton, frames: Vec<Vec<f32>>, first: u64) -> Vec<OpenHold> {
+    let out: Vec<OpenHold> = []
+    let pose = rig.rest_pose()
+    let system = System.new(solver.free.len())
+    for t in 0..frames.len() {
+        let problem: view Problem = trajectory.problems[first + t]
+        if !problem.exact { continue }
+        let holds = Holds { on: true }
+        rig.apply(frames[t], mut pose)
+        system.clear()
+        solver.gather(mut system, mut holds, rig, problem, frames[t], pose)
+        holds.open(t, mut out)
+    }
+    if trajectory.balance > 0.0 && frames.len() > 2 {
+        let own = Trajectory { problems: [trajectory.problems[first + t].clone() for t in 0..frames.len()], step: trajectory.step }
+        let debts: Vec<math.Vec3> = Vec.filled(frames.len(), math.Vec3.ZERO)
+        let off: Vec<f32> = Vec.filled(frames.len(), 0.0)
+        let _ = own.stand(rig, frames, mut debts, mut off)
+        for t in 0..frames.len() { if off[t] > SOLVED { out.push(OpenHold { hold: Hold { kind: .Balance, from: 0, to: NONE }, frame: t, by: off[t] }) } }
+    }
+    out
+}
+
+// The pressure point of a standing body lies inside its feet. The debt of a frame grows until the body obeys.
+priv fn Trajectory.stand(trajectory: Trajectory, rig: armature.Skeleton, frames: Vec<Vec<f32>>, mut debts: Vec<math.Vec3>, mut off: Vec<f32>) -> f32 {
     let pose = rig.rest_pose()
     let masses: Vec<Vec<math.Vec3>> = []
     for angles in frames {
         rig.apply(angles, mut pose)
         masses.push(rig.mass_points(pose))
     }
-    for t in 2..std.num.max(count, 4) - 2 {
+    let worst: f32 = 0.0
+    for t in 1..frames.len() - 1 {
         let points: view Vec<math.Vec3> = trajectory.problems[t].support
-        if points.len() == 0 || trajectory.problems[t - 2].support.len() == 0 || trajectory.problems[t + 2].support.len() == 0 { continue }
-        let now = steady_pressure(rig, masses, t, trajectory.step)
-        out[t] = support_push(points.view_of(), now.at).length() * now.share()
+        off[t] = 0.0
+        if points.len() == 0 { continue }
+        let now = pressure(rig, masses[t - 1], masses[t], masses[t + 1], trajectory.step)
+        debts[t] = support_push(points.view_of(), now.at.add(debts[t]))
+        if trajectory.problems[t - 1].support.len() == 0 || trajectory.problems[t + 1].support.len() == 0 { continue }
+        off[t] = support_push(points.view_of(), now.at).length() * now.share()
+        worst = std.f32.max(worst, off[t])
     }
-    out
+    worst
 }
 
-priv fn firmer(outside: [f32], mut firm: [f32]) -> bool {
-    let found = false
-    let count = firm.len()
-    for t in 0..count {
-        if outside[t] <= MOST_OUTSIDE { continue }
-        found = true
-        for near in std.num.max(t, 3) - 3..std.num.min(t + 4, count) { firm[near] = std.f32.min(std.f32.max(firm[near], 1.0) * if near == t { FIRMER } else { 1.15 }, 300.0) }
-    }
-    found
-}
-
-priv fn Trajectory.support(trajectory: Trajectory, rig: armature.Skeleton, n: u64, seen: [Seen], t: u64, more: f32, mut band: Band) -> f64 {
+priv fn Trajectory.support(trajectory: Trajectory, rig: armature.Skeleton, n: u64, seen: [Seen], t: u64, debt: math.Vec3, mut band: Band) -> f64 {
     let points: view Vec<math.Vec3> = trajectory.problems[t].support
     if trajectory.balance <= 0.0 || points.len() == 0 { return 0.0 }
     let now = pressure(rig, seen[t - 1].masses, seen[t].masses, seen[t + 1].masses, trajectory.step)
@@ -252,7 +274,7 @@ priv fn Trajectory.support(trajectory: Trajectory, rig: armature.Skeleton, n: u6
     }
     let share = std.f32.max(now.load, LIGHTEST)
     let load = share.to_f64() * GRAVITY
-    let push = support_push(points.view_of(), now.at)
+    let push = support_push(points.view_of(), now.at.add(debt))
     let long = push.length()
     let center = trajectory.problems[t].center_at ?? center_of(points.view_of())
     let away = now.at.sub(center)
@@ -260,7 +282,7 @@ priv fn Trajectory.support(trajectory: Trajectory, rig: armature.Skeleton, n: u6
     let pull = firm * CENTERING * trajectory.problems[t].centering
     let lines = [
         (math.Vec3.X, pull * away.x * share, pull, center), (math.Vec3.Z, pull * away.z * share, pull, center),
-        (push.scale(1.0 / std.f32.max(long, 1.0e-6)), firm * more * long * share, if long > 1.0e-5 { firm * more } else { 0.0 }, now.at.sub(push))
+        (push.scale(1.0 / std.f32.max(long, 1.0e-6)), firm * long * share, if long > 1.0e-5 { firm } else { 0.0 }, now.at.sub(push))
     ]
     for line in lines {
         if line.2 <= 0.0 { continue }

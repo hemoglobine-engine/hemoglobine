@@ -1,0 +1,145 @@
+namespace armature
+
+priv const SOLE_GIVES_PER_HEIGHT: f32 = 0.003
+priv const REST_ROUNDS: u64 = 16
+priv const REST_TOUCH: f32 = 1.0e-5
+priv const SOLE_POINTS: u64 = 4
+
+fn Skeleton.read_body(skeleton: Skeleton, path: str) -> body_measure.SkinnedBody needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let file = std.sys.Fs.read(path)?
+    let (header, at) = body_measure.read_header(file, path)?
+    let bones: Vec<u32> = []
+    for bone in header.bones { bones.push(skeleton.bone(bone)?) }
+    let body = body_measure.SkinnedBody.decode(file, at, header.levels[0], bones, path)?
+    let skin = body_measure.without_eyes(body.triangles, header.levels[0].parts)
+    body.triangles = move skin
+    body
+}
+
+pub fn Skeleton.measure(mut skeleton: Skeleton, body: body_measure.SkinnedBody) fails { data_tables.DataError } {
+    let skins = skeleton.skins(body)
+    for i in 0..skeleton.capsules.len() {
+        let fit = skeleton.fit_shape(i, skins)?
+        let was = skeleton.capsules[i]
+        let rest = skeleton.bones[was.bone.to_u64()].rest
+        skeleton.capsules[i] = Capsule { a: fit.a.sub(rest), b: fit.b.sub(rest), ra: fit.ra, rb: fit.rb, ..was }
+    }
+    skeleton.is_measured = true
+    skeleton.part_at_rest()
+    skeleton.measure_soles(skins)?
+}
+
+priv fn Skeleton.fit_shape(skeleton: Skeleton, shape: u64, skins: Vec<Vec<body_measure.SkinPoint>>) -> body_measure.CapsuleFit fails { data_tables.DataError } {
+    let bone = skeleton.capsules[shape].bone
+    let own: view Bone = skeleton.bones[bone.to_u64()]
+    let skin: Vec<body_measure.SkinPoint> = []
+    for b in skeleton.shape_bones[shape] { skin.append_copy(skins[b.to_u64()]) }
+    body_measure.fit_capsule(skin, own.aim, [own.aim, own.flex, own.side], own.mirror == bone) ?? fail data_tables.make_error("${skeleton.name}: the body has no skin on ${own.name}, so its shape cannot be measured")
+}
+
+priv fn Skeleton.skins(skeleton: Skeleton, body: body_measure.SkinnedBody) -> Vec<Vec<body_measure.SkinPoint>> {
+    let count = skeleton.bones.len()
+    let carriers: Vec<Vec<(u32, f32)>> = []
+    let out: Vec<Vec<body_measure.SkinPoint>> = []
+    for i in 0..count {
+        let own: Vec<(u32, f32)> = []
+        skeleton.add_carriers(i.to_u32(), 1.0, mut own)
+        carriers.push(move own)
+        out.push([])
+    }
+    let areas = body.areas()
+    let loads: Vec<f32> = Vec.filled(count, 0.0)
+    for i in 0..body.points.len() {
+        if areas[i] <= 0.0 { continue }
+        let most: u64 = 0
+        for pass in 0..2 { for k in 0..4 {
+            let share = body.shares[i][k]
+            if share <= 0.0 { continue }
+            for carrier in carriers[body.bones[i][k].to_u64()] {
+                let b = carrier.0.to_u64()
+                if pass == 0 { loads[b] += share * carrier.1 } else if loads[b] > loads[most] { most = b }
+            }
+        } }
+        out[most].push(body_measure.SkinPoint { at: body.points[i], area: areas[i] })
+        for k in 0..4 { for carrier in carriers[body.bones[i][k].to_u64()] { loads[carrier.0.to_u64()] = 0.0 } }
+    }
+    out
+}
+
+priv fn Skeleton.add_carriers(skeleton: Skeleton, bone: u32, share: f32, mut out: Vec<(u32, f32)>) {
+    let own: view Bone = skeleton.bones[bone.to_u64()]
+    if own.bend_of != NONE {
+        skeleton.add_carriers(own.bend_of, share * own.share, mut out)
+        skeleton.add_carriers(own.parent, share * (1.0 - own.share), mut out)
+    } else if own.twist_of != NONE { skeleton.add_carriers(own.parent, share, mut out) } else { out.push((bone, share)) }
+}
+
+fn Skeleton.part_at_rest(mut skeleton: Skeleton) {
+    for _ in 0..REST_ROUNDS {
+        let deepest: f32 = 0.0
+        for i in 0..skeleton.capsules.len() { for k in 0..i {
+            let (a, b) = (skeleton.capsules[i], skeleton.capsules[k])
+            if !skeleton.collides(a.layer, b.layer) { continue }
+            let (at_a, at_b) = (skeleton.bones[a.bone.to_u64()].rest, skeleton.bones[b.bone.to_u64()].rest)
+            let (s, t) = body_measure.closest_shares(at_a.add(a.a), at_a.add(a.b), at_b.add(b.a), at_b.add(b.b))
+            let way = at_a.add(a.a.lerp(a.b, s)).sub(at_b.add(b.a.lerp(b.b, t)))
+            let depth = std.f32.lerp(a.ra, a.rb, s) + std.f32.lerp(b.ra, b.rb, t) - way.length()
+            if depth <= REST_TOUCH { continue }
+            deepest = std.f32.max(deepest, depth)
+            let out = way.normalize_or_zero()
+            skeleton.capsules[i] = a.cut(s, out, depth * 0.25)
+            skeleton.capsules[k] = b.cut(t, out.neg(), depth * 0.25)
+        } }
+        if deepest <= REST_TOUCH { break }
+    }
+}
+
+priv fn Capsule.cut(capsule: Capsule, share: f32, out: math.Vec3, by: f32) -> Capsule {
+    let whole = (1.0 - share) * (1.0 - share) + share * share
+    let from = by * (1.0 - share) / whole
+    let to = by * share / whole
+    Capsule { a: capsule.a.add(out.scale(from)), b: capsule.b.add(out.scale(to)), ra: capsule.ra - from, rb: capsule.rb - to, ..capsule }
+}
+
+priv fn low_points(skin: [body_measure.SkinPoint], limit: f32) -> Vec<math.Vec3> { [s.at for s in skin if s.at.y <= limit] }
+
+priv fn Skeleton.measure_soles(mut skeleton: Skeleton, skins: Vec<Vec<body_measure.SkinPoint>>) fails { data_tables.DataError } {
+    for f in 0..skeleton.feet.len() {
+        let bone = skeleton.feet[f].bone
+        let toe = if skeleton.feet[f].toe == NONE { bone } else { skeleton.feet[f].toe }
+        if skeleton.feet[f].points.len() != SOLE_POINTS { fail data_tables.make_error("${skeleton.name}: a measured foot needs four points: heel, inner, outer, toe") }
+        let low = std.f32.INFINITY
+        for b in [bone, toe] { for s in skins[b.to_u64()] { low = std.f32.min(low, s.at.y) } }
+        if low == std.f32.INFINITY { fail data_tables.make_error("${skeleton.name}: the body has no skin on ${skeleton.bones[bone.to_u64()].name}, so its sole cannot be measured") }
+        let limit = low + skeleton.height * SOLE_GIVES_PER_HEIGHT
+        let foot_bone = bone
+        let foot_skin = low_points(skins[bone.to_u64()], limit)
+        let toe_bone = toe
+        let toe_skin = low_points(skins[toe.to_u64()], limit)
+        if foot_skin.len() == 0 {
+            foot_bone = toe
+            foot_skin = toe_skin.clone()
+        }
+        if toe_skin.len() == 0 {
+            toe_bone = bone
+            toe_skin = foot_skin.clone()
+        }
+        let (heel, inner, outer, tip) = (foot_skin[0], foot_skin[0], foot_skin[0], toe_skin[0])
+        for p in foot_skin {
+            if p.z > heel.z { heel = p }
+            if std.f32.abs(p.x) < std.f32.abs(inner.x) { inner = p }
+            if std.f32.abs(p.x) > std.f32.abs(outer.x) { outer = p }
+        }
+        for p in toe_skin { if p.z < tip.z { tip = p } }
+        let found = [heel, inner, outer, tip]
+        for k in 0..SOLE_POINTS {
+            let own = if k == SOLE_POINTS - 1 { toe_bone } else { foot_bone }
+            let site = skeleton.feet[f].points[k].to_u64()
+            let at = math.Vec3.new(found[k].x, low, found[k].z).sub(skeleton.bones[own.to_u64()].rest)
+            skeleton.sites[site].bone = own
+            skeleton.sites[site].local = Transform { p: at, q: sole_turn() }
+        }
+    }
+}
+
+fn sole_turn() -> math.Quat { frame_of(math.Vec3.NEG_Y, math.Vec3.NEG_Z) }

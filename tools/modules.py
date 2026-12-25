@@ -7,7 +7,7 @@
 It refuses a module without a row, a use that the row does not name, a name in the row that the code does not use,
 and a use of a module that stands lower. The three tables count as one, in the order of the file.
 It also refuses an example with `module.name` when the module has no such public name, and a module that does not lie
-in the group folder that the table of the folders names, and a built clip whose sources have changed.
+in the group folder that the table of the folders names, and a built clip that is not the solved clip of its sources.
 """
 import pathlib
 import re

@@ -1,5 +1,7 @@
 namespace armature
 
+pub const GROUND_FRICTION: f32 = 0.8
+
 @derive(std.Json) pub struct BoneData {
     pub name: str
     pub parent: str = ""
@@ -21,6 +23,7 @@ namespace armature
 priv fn BoneData.derived(bone: BoneData) -> bool { bone.twist_of != "" || bone.bend_of != "" }
 @derive(std.Json) pub struct SiteData { pub name: str, pub bone: str, pub at: Vec<f32>, pub out: Vec<f32> = [], pub up: Vec<f32> = [] }
 @derive(std.Json) pub struct CapsuleData { pub bone: str, pub layer: str, pub from: Vec<f32>, pub to: Vec<f32>, pub radius: Vec<f32> }
+@derive(std.Json) pub struct ShapeData { pub bone: str, pub layer: str, pub of: Vec<str> = [] }
 @derive(std.Json) pub struct CouplingData { pub dof: str, pub of: str, pub share: f32, pub weight: f32 = 1.0 }
 @derive(std.Json) pub struct ShoulderData { pub collarbone: str, pub arm: str, pub from: f32 = 30.0, pub share: f32 = 0.33, pub weight: f32 = 2.0 }
 @derive(std.Json) pub struct FootData { pub bone: str, pub toe: str = "", pub points: Vec<str> }
@@ -31,9 +34,11 @@ priv fn BoneData.derived(bone: BoneData) -> bool { bone.twist_of != "" || bone.b
     pub name: str
     pub height: f32
     pub eye: str = "eye"
+    pub body: str = ""
     pub bones: Vec<BoneData>
     pub sites: Vec<SiteData> = []
     pub capsules: Vec<CapsuleData> = []
+    pub shapes: Vec<ShapeData> = []
     pub collide: Vec<Vec<str>> = []
     pub couplings: Vec<CouplingData> = []
     pub shoulders: Vec<ShoulderData> = []
@@ -86,6 +91,8 @@ pub struct Skeleton {
     pub sites: Vec<Site>
     pub layers: Vec<str>
     pub capsules: Vec<Capsule>
+    pub shape_bones: Vec<Vec<u32>>
+    pub is_measured: bool
     pub collide: Vec<(u32, u32)>
     pub couplings: Vec<Coupling>
     pub shoulders: Vec<Shoulder>
@@ -104,7 +111,13 @@ pub fn Skeleton.load(path: str) -> Skeleton needs { std.sys.Fs } fails { std.sys
         let more: MoreSites = data_tables.load(beside)?
         for site in more.sites { data.sites.push(site.clone()) }
     }
-    Skeleton.of(data)?
+    let skeleton = Skeleton.of(data)?
+    if data.body != "" {
+        let folder = std.path.parent(path) catch { std.NotFound { .. } => "." }
+        let body = skeleton.read_body(std.path.join(folder, data.body))?
+        skeleton.measure(body)?
+    }
+    skeleton
 }
 
 pub fn mirrored(name: str) -> str {
@@ -128,9 +141,9 @@ priv fn Side.axis(side: Side, a: math.Vec3) -> math.Vec3 { if side.right { mirro
 
 priv fn degrees(range: [f32], k: u64) -> f32 { range[k] * std.f32.PI / 180.0 }
 
-pub fn Skeleton.of(data: SkeletonData) -> Skeleton fails { data_tables.DataError } {
+priv fn Skeleton.of(data: SkeletonData) -> Skeleton fails { data_tables.DataError } {
     let out = Skeleton {
-        name: data.name.clone(), height: data.height, eye: NONE, bones: [], dofs: [], sites: [], layers: [], capsules: [], collide: [], couplings: [], shoulders: [], feet: [], limbs: [], hands: [], mass: 0.0
+        name: data.name.clone(), height: data.height, eye: NONE, bones: [], dofs: [], sites: [], layers: [], capsules: [], shape_bones: [], is_measured: false, collide: [], couplings: [], shoulders: [], feet: [], limbs: [], hands: [], mass: 0.0
     }
     let both = [Side { right: false }, Side { right: true }]
     for side in both { for bone in data.bones {
@@ -150,6 +163,8 @@ pub fn Skeleton.of(data: SkeletonData) -> Skeleton fails { data_tables.DataError
     }
     if out.mass <= 0.0 { fail data_tables.make_error("${data.name}: the bones have no mass") }
     for bone in mut out.bones { bone.mass /= out.mass }
+    if data.body != "" && data.capsules.len() > 0 { fail data_tables.make_error("${data.name}: the shapes come from ${data.body}, so the file may not name capsules") }
+    if data.body == "" && data.shapes.len() > 0 { fail data_tables.make_error("${data.name}: the shapes need a body to be measured from") }
     for side in both {
         for site in data.sites {
             if side.right && !site.name.ends_with("_l") { continue }
@@ -167,6 +182,17 @@ pub fn Skeleton.of(data: SkeletonData) -> Skeleton fails { data_tables.DataError
             out.capsules.push(Capsule {
                 bone, layer, a: side.point(vec3(c.from, math.Vec3.ZERO)).sub(rest), b: side.point(vec3(c.to, math.Vec3.ZERO)).sub(rest), ra: c.radius[0], rb: c.radius[1]
             })
+            out.shape_bones.push([bone])
+        }
+        for shape in data.shapes {
+            if side.right && !shape.bone.ends_with("_l") { continue }
+            let bone = out.bone(side.name(shape.bone))?
+            let layer = out.layer(side.name(shape.layer))
+            let carriers: Vec<u32> = []
+            for name in shape.of { carriers.push(out.bone(side.name(name))?) }
+            if carriers.len() == 0 { carriers.push(bone) }
+            out.capsules.push(Capsule { bone, layer, a: math.Vec3.ZERO, b: math.Vec3.ZERO, ra: 0.0, rb: 0.0 })
+            out.shape_bones.push(move carriers)
         }
     }
     for side in both {
@@ -189,8 +215,16 @@ pub fn Skeleton.of(data: SkeletonData) -> Skeleton fails { data_tables.DataError
         }
         for foot in data.feet {
             let points: Vec<u32> = []
-            for p in foot.points { points.push(out.site(side.name(p))?) }
-            out.feet.push(Foot { bone: out.bone(side.name(foot.bone))?, toe: if foot.toe == "" { NONE } else { out.bone(side.name(foot.toe))? }, points: move points })
+            let bone = out.bone(side.name(foot.bone))?
+            for p in foot.points {
+                let name = side.name(p)
+                if data.body != "" {
+                    if out.find_site(name).is_some() { fail data_tables.make_error("${data.name}: the point $name of the sole comes from ${data.body}, so the file may not name it") }
+                    out.sites.push(Site { name: name.clone(), bone, local: Transform { p: math.Vec3.ZERO, q: sole_turn() } })
+                }
+                points.push(out.site(name)?)
+            }
+            out.feet.push(Foot { bone, toe: if foot.toe == "" { NONE } else { out.bone(side.name(foot.toe))? }, points: move points })
         }
         for limb in data.limbs {
             let (root, joint, end) = (out.bone(side.name(limb.root))?, out.bone(side.name(limb.joint))?, out.bone(side.name(limb.end))?)
