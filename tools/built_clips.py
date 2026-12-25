@@ -13,6 +13,10 @@ def names_in(file, kind):
     return {own["name"] for own in json.loads(file.read_text())[kind]} if file.exists() else set()
 
 
+def compendium_names():
+    return {path.stem for path in (ASSETS / "animation/compendium").glob("*.json") if path.name != "human.json"}
+
+
 def compendium_files(path):
     source = json.loads(path.read_text())
     kinds = json.loads((ASSETS / "animation/compendium.json").read_text())
@@ -39,8 +43,9 @@ def compendium_files(path):
         files.append(table)
     files.extend(entry.get("files", []))
     files.extend(f"props/{source[key]}.json" for key in props)
-    files.append(f"skeletons/{HUMAN}.json")
-    if body := json.loads((ASSETS / files[-1]).read_text()).get("body"):
+    skeleton = f"skeletons/{HUMAN}.json"
+    files.append(skeleton)
+    if body := json.loads((ASSETS / skeleton).read_text()).get("body"):
         files.append(f"skeletons/{body}")
     return files
 
@@ -107,6 +112,16 @@ def without_records():
 
 def faults():
     out = []
+    compendium = compendium_names()
+    invalid = set()
+    for name in sorted(compendium):
+        try:
+            for file in source_files(HUMAN, name):
+                if not (ASSETS / file).is_file():
+                    raise ValueError(f"missing source {file}")
+        except (OSError, ValueError) as error:
+            out.append(f"{name}: {error}")
+            invalid.add(name)
     unknown = without_records()
     for creature in creatures():
         if creature in unknown:
@@ -119,10 +134,14 @@ def faults():
             where = f"{(folder / 'built' / name).relative_to(ROOT)}.clip"
             if name not in sources:
                 out.append(f"{where}: it has no source")
-            elif name in built:
+            elif name in built and not (creature == HUMAN and name in invalid):
                 clip = folder / "built" / f"{name}.clip"
                 stored = clip.with_suffix(".sources")
-                if not stored.exists() or stored.read_text() not in [earlier_record(clip.read_bytes()), *(record(creature, name, clip.read_bytes(), verdict) for verdict in ("solved", "open"))]:
+                data = clip.read_bytes()
+                records = [record(creature, name, data, verdict) for verdict in ("solved", "open")]
+                if creature != HUMAN or name not in compendium:
+                    records.append(earlier_record(data))
+                if not stored.exists() or stored.read_text() not in records:
                     out.append(f"{where}: it is not made from its present sources. Run samples/studio/run.sh build {name}{option}, then copy {name}.clip and {name}.sources")
     return out
 
@@ -131,6 +150,8 @@ def sources_of(creature):
     folder = folder_of(creature)
     gaits = folder / "gaits.json"
     out = {path.stem for path in (folder / "clips").glob("*.json")} | names_in(folder / "steps.json", "steps")
+    if creature == HUMAN:
+        out.update(compendium_names())
     return out | ({name for gait in json.loads(gaits.read_text())["gaits"] for name in gait_clips(gait)} if gaits.exists() else set())
 
 
