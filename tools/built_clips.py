@@ -14,6 +14,8 @@ def source_files(creature, name):
     keyed = f"{folder}/clips/{name}.json"
     is_keyed = (ASSETS / keyed).exists()
     files = [keyed if is_keyed else f"{folder}/gaits.json", f"{folder}/style.json", "gestures.json", f"skeletons/{creature}.json"]
+    if body := json.loads((ASSETS / f"skeletons/{creature}.json").read_text()).get("body"):
+        files.append(f"skeletons/{body}")
     if creature != HUMAN or not is_keyed:
         return files
     lesson = f"animation/lessons/{name}.json"
