@@ -11,14 +11,40 @@ namespace character_controller
     pub max_duration: f32 = 30.0
     pub lie_duration: f32 = 1.0
     pub get_up_duration: f32 = 1.1
+    pub lies_down: bool = true
+    pub steering: f32 = 0.0
 }
 
 priv const MIN_SLIDE_SPEED: f32 = 0.3125
 priv const STILL_DURATION: f32 = 0.12
 priv const SLIDE_TURN_RATE: f32 = 7.0
 
+priv fn CharacterBody.can_slide_on_floor<P: Environment>(body: CharacterBody, place: P) -> bool { body.floor.structure.is_some() && place.max_floor_slope().is_some() }
+
+priv fn CharacterBody.slope_under<P: Environment>(body: CharacterBody, place: P) -> math.Vec2 {
+    if body.can_slide_on_floor(place) { body.floor.slope } else { slope_at(place, body.position) }
+}
+
+priv fn CharacterBody.height_under<P: Environment>(body: CharacterBody, place: P) -> f32 {
+    if body.can_slide_on_floor(place) { body.floor.height } else { place.ground_height(body.position) }
+}
+
+priv fn steepness_excess<P: Environment>(place: P, at: math.Vec2, floor: Floor) -> Option<f32> {
+    if floor.structure.is_none() { return place.slope_excess(at) }
+    let .Some(limit) = place.max_floor_slope() else { return .None }
+    let excess = floor.slope.length() - limit
+    if excess > 0.0 { .Some(excess) } else { .None }
+}
+
+fn CharacterBody.finish_slide(mut body: CharacterBody) {
+    body.slide_state = .None
+    body.slide_time = 0.0
+    body.push_velocity = body.push_velocity.add(body.slide_velocity)
+    body.slide_velocity = math.Vec2.ZERO
+}
+
 pub fn CharacterBody.slide_speed<P: Environment>(body: CharacterBody, place: P) -> f32 {
-    let climb = slope_at(place, body.position).dot(body.slide_velocity)
+    let climb = body.slope_under(place).dot(body.slide_velocity)
     std.f32.sqrt(body.slide_velocity.length_sq() + climb * climb)
 }
 
@@ -26,20 +52,23 @@ pub fn CharacterBody.get_up_progress(body: CharacterBody, by: SlideConfig) -> f3
 
 fn CharacterBody.try_start_slide<P: Environment>(mut body: CharacterBody, place: P, by: MoveConfig, dt: f32) -> bool {
     if body.is_moving { body.slide_locked = false }
-    if body.slide_locked || body.in_air || body.has_path() || body.floor.structure is .Some(_) { return false }
-    let .Some(over) = place.slope_excess(body.position) else { return false }
-    let rise = slope_at(place, body.position)
+    if body.slide_locked || body.in_air || body.has_path() { return false }
+    let on_floor = body.can_slide_on_floor(place)
+    if body.floor.structure.is_some() && !on_floor { return false }
+    let .Some(over) = steepness_excess(place, body.position, body.floor) else { return false }
+    let rise = body.slope_under(place)
     let steep = rise.length()
     if steep < 1.0e-3 { return false }
     let u = rise.scale(1.0 / steep)
     let went = body.position.sub(body.previous_position)
     let up = went.dot(u)
-    let came_on = place.slope_excess(body.previous_position).is_none()
+    let came_on = if on_floor { steepness_excess(place, body.previous_position, body.previous_floor).is_none() } else { place.slope_excess(body.previous_position).is_none() }
     if over >= by.slide.start_threshold && !(up > 0.0 && came_on) {
         let v = went.scale(1.0 / dt)
         body.stop()
         body.slide_state = .Sliding
-        body.slide_start_height = place.ground_height(body.position)
+        body.slide_start_height = body.height_under(place)
+        body.velocity = math.Vec2.ZERO
         body.slide_time = 0.0
         body.slide_still_time = 0.0
         body.slide_velocity = v.sub(u.scale(std.f32.max(v.dot(u), 0.0) + by.slide.start_speed))
@@ -50,7 +79,7 @@ fn CharacterBody.try_start_slide<P: Environment>(mut body: CharacterBody, place:
     false
 }
 
-fn CharacterBody.update_slide<P: Environment>(mut body: CharacterBody, place: P, by: MoveConfig, dt: f32) -> MoveEvent {
+fn CharacterBody.update_slide<P: Environment>(mut body: CharacterBody, place: P, by: MoveConfig, wish: Input, dt: f32) -> MoveEvent {
     body.stop()
     body.is_moving = false
     body.speed = 0.0
@@ -58,9 +87,11 @@ fn CharacterBody.update_slide<P: Environment>(mut body: CharacterBody, place: P,
     body.slide_time += dt
     let did = MoveEvent {}
     if body.slide_state == .Sliding {
-        let rise = slope_at(place, body.position)
+        let rise = body.slope_under(place)
         let n2 = 1.0 + rise.length_sq()
-        let v = body.slide_velocity.sub(rise.scale(by.gravity / n2 * dt))
+        let steering = wish.direction.normalize_or_zero().scale(by.slide.steering * dt)
+        let v = body.slide_velocity.add(body.push_velocity).add(steering).sub(rise.scale(by.gravity / n2 * dt))
+        body.push_velocity = math.Vec2.ZERO
         let climb = rise.dot(v)
         let fast = std.f32.sqrt(v.length_sq() + climb * climb)
         let slow = by.gravity * (by.slide.friction / std.f32.sqrt(n2) + by.slide.drag * fast * fast) * dt
@@ -86,16 +117,25 @@ fn CharacterBody.update_slide<P: Environment>(mut body: CharacterBody, place: P,
             body.facing = if l.length() > 1.0e-3 { l.normalize_or_zero() } else { math.Vec2.new(-v.y, v.x).normalize_or_zero() }
         }
         body.slide_still_time = if went < MIN_SLIDE_SPEED { body.slide_still_time + dt } else { 0.0 }
+        if !by.slide.lies_down {
+            if body.slide_still_time >= STILL_DURATION || steepness_excess(place, body.position, body.floor).is_none() {
+                body.slide_locked = body.slide_still_time >= STILL_DURATION
+                did.slide_stopped = .Some(std.f32.max(body.slide_start_height - body.height_under(place), 0.0))
+                body.finish_slide()
+            }
+            return did
+        }
         if body.slide_still_time >= STILL_DURATION || body.slide_time >= by.slide.max_duration {
             body.slide_state = .Resting
             body.slide_time = 0.0
             body.slide_velocity = math.Vec2.ZERO
             body.lie_duration = by.slide.lie_duration
             body.slide_locked = true
-            did.slide_stopped = .Some(std.f32.max(body.slide_start_height - place.ground_height(body.position), 0.0))
+            did.slide_stopped = .Some(std.f32.max(body.slide_start_height - body.height_under(place), 0.0))
         }
         return did
     }
+    body.push_velocity = math.Vec2.ZERO
     body.position = place.push_out(body.position, body.floor, by.radius)
     if body.slide_state == .Resting && body.slide_time >= body.lie_duration {
         body.slide_state = .GettingUp

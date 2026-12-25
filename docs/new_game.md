@@ -190,6 +190,64 @@ screen.draw(editor, mut app.canvas, app.renderer.view, pointer)
 - Cmd+W and Cmd+Q end the game, also in the editor. Save before.
 - `samples/level_editor` shows all of this. There F1 opens the editor in each build.
 
+## A figure that jumps
+
+```blood
+let move_config = character_controller.MoveConfig {
+    walk_speed: 6.0, run_speed: 6.0, turn_rate: .Some(16.0), momentum: .Some(character_controller.MomentumConfig {})
+    air: character_controller.AirConfig {
+        fall_gravity_scale: 3.9, release_gravity_scale: 6.3, max_fall_speed: 24.0, air_jumps: 1, late_jump_seconds: 0.1, early_jump_seconds: 0.12
+    }
+    slide: character_controller.SlideConfig { lies_down: false, steering: 6.0 }
+}.with_jump(2.2, 0.42)
+let hero = character_controller.Controller.new(start, move_config)
+hero.ledge_config = .Some(character_controller.LedgeConfig {})
+
+// In each fixed step.
+world.move_solids(platform_poses)
+let input = character_controller.Input { direction, jump: is_jump_pressed, jump_held: is_jump_held }
+let event = hero.step(world.for_body(move_config), input, app.steps.seconds)
+if hits_spring { hero.body.launch(math.Vec3.new(0.0, 14.0, 0.0)) }
+```
+
+- `with_jump(height, seconds_to_top)` sets the speed of a jump and the gravity on the way up, in metres and seconds. Each gravity scale multiplies `MoveConfig.gravity`.
+- `release_gravity_scale` works while the body rises and `jump_held` is false. It makes a short press a low jump. Below `rise_gravity_scale` it does nothing.
+- `jump` is true only in the step in which the player presses the key. `late_jump_seconds` lets him jump after an edge, and `early_jump_seconds` keeps a press until he lands.
+- Without `momentum` the body has its full speed at once, and a jump stops in the air when the player lets go of the direction.
+- `launch` adds a speed in metres each second. Use it for a spring or a blast.
+- `Input.acceleration` is wind or a lift, in metres each second squared. An upward one above the gravity raises the body from the ground.
+- `MoveEvent` says when the body jumps, jumps in the air, hits its head, lands or grabs a ledge.
+- `foot_radius` is how far the middle of the body can stand past an edge.
+- A body that falls or jumps against an edge grabs it when `ledge_config` is set and the player steers at it. The jump key or the direction takes it up, and the opposite direction lets go. `is_hanging` and `ledge_climb_progress` are for the animation.
+- A body slides on a solid that is steeper than `static_world.Config.max_slope`. With `lies_down: false` it stays on its feet, can jump, and takes its speed along.
+- `CharacterBody.step` does all of this but the ledges. `advance` moves only along the ground.
+
+A body with `turn_rate` gains speed on a path, rounds the corners and slows for a sharp turn and for the end. It stays on the path where the inside of a corner is not free. `corner_radius` is how far before a corner the turn starts. `MoveEvent.distance` always counts the length of the path.
+
+### Platforms, belts and volumes
+
+```blood
+let lift = world.add_solid(static_world.Solid.floor(min, max, 0.0, 0.2))
+let belt = static_world.Solid { surface_velocity: math.Vec2.new(2.0, 0.0), ..static_world.Solid.floor(belt_min, belt_max, 0.0, 0.2) }
+
+// In each fixed step, before the bodies.
+world.move_solids([static_world.SolidPose { solid: lift, position: lift_position, yaw }])
+
+let coins = static_world.TriggerVolumes.new([static_world.TriggerVolume { shape, value: Pickup.Coin }])
+for event in events {
+    if event.change == .Entered && coins.values[event.volume] == .Coin { coins.set_enabled(event.volume, false) }
+}
+```
+
+- Call `move_solids` once in each step with all solids that move. A solid that is not in the list stands still in this step.
+- `position` is the middle of the lower side of the solid, and `yaw` is as for `Solid.box`. `solid_pose` answers the present one. `place_solid` moves a solid and carries nobody, for example after a load.
+- A body rides on its floor, turns with it, and takes its speed into a jump. `CharacterBody.floor_velocity` is that speed.
+- Each query looks at every solid that has moved, so keep them to some dozens.
+- Crates of `rigid_bodies` meet a solid where it is now, but they do not ride on it.
+- A volume that is off or has moved away sends `Left`. `set_position` takes the middle of its lower side.
+- `TriggerTracker.reset(who)` forgets where a body was and sends no events. Use it after a jump to a checkpoint.
+- For wind, add the values of all volumes for which `tracker.is_inside(who, volume)` is true, and give the sum to `Input.acceleration`.
+
 ## Shapes without a file
 
 A first version of a game needs no models:

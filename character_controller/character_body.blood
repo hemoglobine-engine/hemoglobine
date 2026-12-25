@@ -13,10 +13,40 @@ namespace character_controller
     pub gravity: f32 = 9.8
     pub stuck_timeout: f32 = 1.5
     pub turn_rate: Option<f32> = .None
+    pub corner_radius: f32 = 0.3
+    pub foot_radius: f32 = 0.15
+    pub momentum: Option<MomentumConfig> = .None
+    pub air: AirConfig = AirConfig {}
     pub slide: SlideConfig = SlideConfig {}
 }
 
-@derive(Copy) pub struct Input { pub direction: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }, pub run: bool = false, pub jump: bool = false, pub speed_scale: f32 = 1.0 }
+@derive(Copy) pub struct MomentumConfig {
+    pub ground_acceleration: f32 = 40.0
+    pub ground_friction: f32 = 50.0
+    pub air_acceleration: f32 = 20.0
+    pub air_friction: f32 = 4.0
+}
+
+@derive(Copy) pub struct AirConfig {
+    pub rise_gravity_scale: f32 = 1.0
+    pub release_gravity_scale: f32 = 1.0
+    pub fall_gravity_scale: f32 = 1.0
+    pub max_fall_speed: f32 = std.f32.INFINITY
+    pub air_jumps: u64 = 0
+    pub air_jump_speed_scale: f32 = 1.0
+    pub late_jump_seconds: f32 = 0.0
+    pub early_jump_seconds: f32 = 0.0
+    pub step_height: f32 = 0.05
+}
+
+@derive(Copy) pub struct Input {
+    pub direction: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub run: bool = false
+    pub jump: bool = false
+    pub jump_held: bool = false
+    pub speed_scale: f32 = 1.0
+    pub acceleration: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
 
 @derive(Copy) pub struct MoveEvent {
     pub distance: f32 = 0.0
@@ -26,6 +56,10 @@ namespace character_controller
     pub started_getting_up: bool = false
     pub started_falling: bool = false
     pub landed: Option<f32> = .None
+    pub jumped: bool = false
+    pub air_jumped: bool = false
+    pub hit_head: bool = false
+    pub grabbed_ledge: bool = false
 }
 
 pub struct CharacterBody {
@@ -49,7 +83,17 @@ pub struct CharacterBody {
     pub stuck_time: f32 = 0.0
     pub in_air: bool = false
     pub vertical_velocity: f32 = 0.0
-    priv peak_height: f32 = 0.0
+    pub velocity: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub floor_velocity: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    push_velocity: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    peak_height: f32 = 0.0
+    previous_floor: Floor = Floor { height: 0.0 }
+    rises_by_jump: bool = false
+    air_jumps_used: u64 = 0
+    late_jump_time: f32 = 0.0
+    early_jump_time: f32 = 0.0
+    travel_speed: f32 = 0.0
+    path_corner: Option<PathCorner> = .None
     pub slide_state: SlideState = .None
     pub slide_time: f32 = 0.0
     pub lie_duration: f32 = 1.0
@@ -88,6 +132,7 @@ pub fn CharacterBody.interpolated_position(body: CharacterBody, f: f32) -> math.
 
 pub fn CharacterBody.stop(mut body: CharacterBody) {
     body.is_waiting = false
+    body.path_corner = .None
     body.path.clear()
     body.path_index = 0
 }
@@ -96,6 +141,7 @@ pub fn CharacterBody.follow_path(mut body: CharacterBody, mut points: Vec<math.V
     std.mem.swap(mut body.path, mut points)
     points.clear()
     body.path_index = next
+    body.path_corner = .None
     body.is_waiting = false
 }
 
@@ -110,6 +156,7 @@ pub fn CharacterBody.sync_previous(mut body: CharacterBody) {
 pub fn CharacterBody.stand_still(mut body: CharacterBody, by: MoveConfig, dt: f32) {
     body.sync_previous()
     body.speed = 0.0
+    body.travel_speed = 0.0
     body.fade_gait(by, dt)
 }
 
@@ -119,6 +166,10 @@ pub fn CharacterBody.reset_motion(mut body: CharacterBody) {
     body.speed = 0.0
     body.gait_weight = 0.0
     body.speed_scale = 0.0
+    body.travel_speed = 0.0
+    body.path_corner = .None
+    body.velocity = math.Vec2.ZERO
+    body.push_velocity = math.Vec2.ZERO
     body.slide_locked = true
 }
 
@@ -142,28 +193,61 @@ pub fn CharacterBody.apply_flow<P: Environment>(mut body: CharacterBody, place: 
     body.has_path()
 }
 
+fn signed_angle(from: math.Vec2, to: math.Vec2) -> f32 { std.f32.atan2(from.x * to.y - from.y * to.x, from.dot(to)) }
+
+fn rotated(way: math.Vec2, angle: f32) -> math.Vec2 {
+    let (sin, cos) = std.f32.sin_cos(angle)
+    math.Vec2.new(way.x * cos - way.y * sin, way.x * sin + way.y * cos)
+}
+
+fn CharacterBody.turn_by_spring(mut body: CharacterBody, rate: f32, left: f32, dt: f32) -> math.Vec2 {
+    let decay = std.f32.exp(-rate * dt)
+    let pull = (body.turn_velocity - rate * left) * dt
+    let turn = left - (left - pull) * decay
+    body.turn_velocity = (body.turn_velocity - rate * pull) * decay
+    rotated(body.facing, turn).normalize_or_zero()
+}
+
 priv fn CharacterBody.steer(mut body: CharacterBody, by: MoveConfig, to: math.Vec2, dt: f32) -> (math.Vec2, f32) {
     let .Some(rate) = by.turn_rate else { return (to, 1.0) }
     if !body.is_moving {
         body.turn_velocity = 0.0
         return (to, 1.0)
     }
-    let left = std.f32.atan2(body.facing.x * to.y - body.facing.y * to.x, body.facing.dot(to))
-    let decay = std.f32.exp(-rate * dt)
-    let pull = (body.turn_velocity - rate * left) * dt
-    let turn = left - (left - pull) * decay
-    body.turn_velocity = (body.turn_velocity - rate * pull) * decay
-    let (sn, cs) = std.f32.sin_cos(turn)
+    let left = signed_angle(body.facing, to)
+    let look = body.turn_by_spring(rate, left, dt)
     let back = std.f32.clamp((left.abs() - 1.2) / 1.4, 0.0, 1.0)
-    let look = math.Vec2.new(body.facing.x * cs - body.facing.y * sn, body.facing.x * sn + body.facing.y * cs)
-    (look.normalize_or_zero(), 1.0 - 0.8 * back * back * (3.0 - 2.0 * back))
+    (look, 1.0 - 0.8 * back * back * (3.0 - 2.0 * back))
+}
+
+priv fn CharacterBody.follow_path_at_once(mut body: CharacterBody, dt: f32) -> (math.Vec2, f32) {
+    let dir = body.facing
+    let moved: f32 = 0.0
+    let left = if body.is_waiting { 0.0 } else { body.speed * dt }
+    while left > 0.0 && body.has_path() {
+        let to = body.path[body.path_index].sub(body.position)
+        let far = to.length()
+        if far > 1.0e-5 { dir = to.scale(1.0 / far) }
+        if far <= left {
+            body.position = body.path[body.path_index]
+            left -= far
+            moved += far
+            body.path_index += 1
+        } else {
+            body.position = body.position.add(dir.scale(left))
+            moved += left
+            left = 0.0
+        }
+    }
+    (dir, moved)
 }
 
 pub fn CharacterBody.advance<P: Environment>(mut body: CharacterBody, place: P, by: MoveConfig, wish: Input, dt: f32) -> MoveEvent {
     body.previous_position = body.position
     body.previous_phase = body.phase
     body.previous_gait_weight = body.gait_weight
-    if body.slide_state != .None { return body.update_slide(place, by, dt) }
+    body.push_velocity = body.push_velocity.add(to_2d(wish.acceleration).scale(dt))
+    if body.slide_state != .None { return body.update_slide(place, by, wish, dt) }
 
     let pace = wish.speed_scale * place.speed_factor(body.position, body.floor, body.facing)
     body.speed_scale = if body.speed_scale > 0.0 { pace + (body.speed_scale - pace) * std.f32.exp(-dt / by.speed_smoothing_time) } else { pace }
@@ -171,77 +255,58 @@ pub fn CharacterBody.advance<P: Environment>(mut body: CharacterBody, place: P, 
     body.speed = (by.walk_speed + (by.run_speed - by.walk_speed) * body.run_blend) * body.speed_scale
 
     let moved: f32 = 0.0
+    let corner_saving: f32 = 0.0
     let dir = body.facing
-    if wish.direction.length_sq() > 1.0e-8 {
+    let is_steered = wish.direction.length_sq() > 1.0e-8
+    let has_momentum = by.momentum.is_some() && (is_steered || !body.has_path())
+    if is_steered {
         body.stop()
         let (to, share) = body.steer(by, wish.direction.normalize_or_zero(), dt)
         dir = to
-        moved = body.speed * share * dt
-        body.position = body.position.add(dir.scale(moved))
+        if !has_momentum {
+            moved = body.speed * share * dt
+            body.position = body.position.add(dir.scale(moved))
+        }
     } else {
-        let left = if body.is_waiting { 0.0 } else { body.speed * dt }
-        while left > 0.0 && body.has_path() {
-            let to = body.path[body.path_index].sub(body.position)
-            let far = to.length()
-            if far > 1.0e-5 { dir = to.scale(1.0 / far) }
-            if far <= left {
-                body.position = body.path[body.path_index]
-                left -= far
-                moved += far
-                body.path_index += 1
-            } else {
-                body.position = body.position.add(dir.scale(left))
-                moved += left
-                left = 0.0
-            }
+        if by.turn_rate is .Some(rate) {
+            let path_step = body.follow_path_smoothly(place, by, rate, dt)
+            moved = path_step.length
+            corner_saving = path_step.corner_saving
+            dir = body.facing
+        } else {
+            let (to, length) = body.follow_path_at_once(dt)
+            dir = to
+            moved = length
         }
         if !body.has_path() { body.stop() }
     }
+    if has_momentum { if by.momentum is .Some(momentum) {
+        let wished = if is_steered { wish.direction.normalize_or_zero().scale(body.speed) } else { math.Vec2.ZERO }
+        moved = body.move_with_momentum(place, by, momentum, wished, dt)
+    } }
     body.is_moving = moved > 0.0
     if body.is_moving { body.facing = dir }
     body.gait_weight = std.f32.clamp(body.gait_weight + (if body.is_moving { by.gait_blend_rate } else { -by.gait_blend_rate }) * dt, 0.0, 1.0)
-    body.phase += moved / by.stride_length
+    body.phase += (moved - corner_saving) / by.stride_length
     body.phase -= std.f32.floor(body.phase)
-    if !body.is_moving { body.speed = 0.0 }
-    body.position = place.push_out(body.position, body.floor, by.radius)
-    let did = MoveEvent { distance: body.position.distance(body.previous_position) }
+    body.travel_speed = moved / dt
+    if !body.is_moving {
+        body.speed = 0.0
+        if !body.has_path() { body.turn_velocity = 0.0 }
+    }
+    if body.push_velocity != math.Vec2.ZERO { body.move_by_push(place, by, dt) }
+    let to = body.position
+    body.position = body.push_out(place, by, to)
+    if !has_momentum { body.velocity = body.position.sub(body.previous_position).scale(1.0 / dt) }
+    let walked = body.position.distance(body.previous_position)
+    let did = MoveEvent { distance: walked + corner_saving }
     body.distance_traveled += did.distance
-    body.stuck_time = if body.has_path() && moved > 0.0 && did.distance < moved * 0.1 { body.stuck_time + dt } else { 0.0 }
+    body.stuck_time = if body.has_path() && moved > 0.0 && walked < moved * 0.1 { body.stuck_time + dt } else { 0.0 }
     if body.stuck_time > by.stuck_timeout {
         body.stop()
         body.stuck_time = 0.0
         did.got_stuck = true
     }
     did.started_sliding = body.try_start_slide(place, by, dt)
-    did
-}
-
-pub fn CharacterBody.step<P: Environment>(mut body: CharacterBody, place: P, by: MoveConfig, wish: Input, dt: f32) -> MoveEvent {
-    if body.foot_height.is_nan() { body.snap_to_floor(place) }
-    let did = body.advance(place, by, wish, dt)
-    body.previous_foot_height = body.foot_height
-    let floor = place.floor_at(body.position, body.foot_height)
-    let springs = wish.jump && !body.in_air && body.slide_state == .None
-    if springs || !body.in_air && body.foot_height - floor.height > by.step_height {
-        body.in_air = true
-        body.vertical_velocity = if springs { by.jump_speed } else { 0.0 }
-        body.peak_height = body.foot_height
-        did.started_falling = true
-    }
-    if !body.in_air {
-        body.floor = floor
-        body.foot_height = floor.height
-        return did
-    }
-    body.vertical_velocity -= by.gravity * dt
-    body.foot_height += body.vertical_velocity * dt
-    body.peak_height = std.f32.max(body.peak_height, body.foot_height)
-    body.floor = Floor { height: body.foot_height }
-    if body.vertical_velocity > 0.0 || body.foot_height > floor.height { return did }
-    body.in_air = false
-    body.vertical_velocity = 0.0
-    body.floor = floor
-    body.foot_height = floor.height
-    did.landed = .Some(body.peak_height - floor.height)
     did
 }
