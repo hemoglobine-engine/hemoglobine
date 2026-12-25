@@ -80,4 +80,6 @@ The game then writes `~/Library/Caches/hemoglobine/sessions/PROCESS.json` with t
 
 A picture does not go through the socket. The answer of `look` names a shared surface of macOS, and the reader sends `release` with its number when it has read it.
 
-A game without a window ends by itself when nobody asks it anything for ten minutes. An app of a game, from `make_app` or `tools/app.sh`, has no harness: a player's app opens no socket.
+A game says with `app.note_unsaved_changes` what would be lost at its end. `quit` refuses then and names it, and goes on with `{"discard_changes":true}`. The MCP tools `stop_game`, `start_game` and `open_folder` do the same.
+
+A game without a window ends by itself when nobody asks it anything for ten minutes. One with unsaved changes sleeps until somebody asks. An app of a game, from `make_app` or `tools/app.sh`, has no harness: a player's app opens no socket.
