@@ -1,0 +1,118 @@
+"""WORK-12 and CHECK-5 for CHECK-7. Exercise the book's gun and a two-hand export."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+
+from compendium import check_motion, invoke, unpack
+
+
+def swap(motion):
+    for frame in motion["frames"]:
+        frame["l"], frame["r"] = frame["r"], frame["l"]
+    # Reversing the hand frames also reverses the palm normal of HAND-1.
+    return "GATE-33", "fingers bend to the palm"
+
+
+def freeze(motion):
+    frames = motion["frames"]
+
+    def travel(hold):
+        name, first, last = hold["thing"], hold["from"], hold["to"]
+        start = frames[first]["marks"][name]
+        return max(math.dist(start, f["marks"][name]) for f in frames[first:last + 1])
+
+    hold = max(motion["holds"], key=travel)
+    side = hold["hand"]
+    for frame in frames:
+        frame[side] = frames[hold["from"]][side]
+    return "GATE-37", f"{hold['thing']} does not swim in {side}"
+
+
+def penetrate(motion):
+    frames = motion["frames"]
+
+    def centre(hold):
+        index = (hold["from"] + hold["to"]) // 2
+        shape = frames[index]["things"][hold["thing"]]
+        if "box" in shape:
+            point, *axes, size = shape["box"]
+            return min(size), index, point, axes[size.index(min(size))]
+        if "capsule" in shape:
+            a, b, radius = shape["capsule"]
+            axis = [y - x for x, y in zip(a, b)]
+            u, v = sorted(range(3), key=lambda i: abs(axis[i]))[-2:]
+            direction = [0.0, 0.0, 0.0]
+            direction[u], direction[v] = -axis[v], axis[u]
+            return radius, index, [(x + y) / 2 for x, y in zip(a, b)], direction
+        raise ValueError("Use the rifle export with box or capsule grips")
+
+    # GATE-34 prints only the deepest penetration. Pick the thickest held
+    # solid, then demand the exact finger, frame and solid in the report.
+    hold = max(motion["holds"], key=lambda h: centre(h)[0])
+    _, index, point, direction = centre(hold)
+    side = hold["hand"]
+    # A point exactly on the centreline has no surface normal in HAND-6.
+    # Offset one GATE-34 tolerance toward the nearest face.
+    step = 0.002 * motion["axes"]["units_per_metre"] / math.hypot(*direction)
+    frames[index][side]["index"][3] = [p + step * d for p, d in zip(point, direction)]
+    return "GATE-34", f"frame {index} {side} index bone 3 in {hold['thing']}"
+
+
+def prove(code, source, fault):
+    # Each invocation starts from an untouched file. The book and exports
+    # remain intact, and the temporary faults and checker logs are discarded.
+    motion = json.loads(source.read_bytes())
+    expected = fault(motion) if fault else None
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "hands.json"
+        path.write_text(json.dumps(motion, allow_nan=False))
+        rows = check_motion(code, path, True)
+    return rows, expected
+
+
+def exercise(code, source, pool, reference):
+    baseline, _ = prove(code, source, None)
+    failures = [gate for status, gate, _ in baseline if status == "FAIL"]
+    print(f"{source.name} baseline: {len(baseline)} rows, failures {failures}", flush=True)
+    if reference and failures:
+        raise ValueError("The unmodified reference must pass")
+    cases = {f.__name__: pool.submit(prove, code, source, f) for f in (swap, freeze, penetrate)}
+    for name, case in cases.items():
+        rows, (gate, detail) = case.result()
+        # An existing red gate is never sufficient. Require a new failure
+        # for this fault, including the measured target when GATE-34 was red.
+        def hits(report):
+            return [text for status, key, text in report if status == "FAIL" and key == gate and detail in text]
+        caught = hits(rows)
+        if len(caught) <= len(hits(baseline)):
+            raise ValueError(f"{source.name} {name} did not trigger a new {gate} ({detail})")
+        print(f"{source.name} {name}: FAIL {gate} {caught[0]}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--book", type=Path, required=True, help="Unmodified animation-compendium.zip")
+    parser.add_argument("--jobs", type=int, default=3)
+    parser.add_argument("hands", type=Path, help="Rifle reload from studio motion --hands")
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("Use at least one job")
+    with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        root = Path(folder)
+        code = unpack(args.book, root)
+        gun = root / "gun.json"
+        invoke([sys.executable, "-E", "-s", "-B", "demo_hands.py", "gun", gun], code, root / "demo.log")
+        exercise(code, gun, pool, True)
+        exercise(code, args.hands, pool, False)
+    print("WORK-12 proved fault detection. Baseline failures still need repair.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+        sys.exit(f"WORK-12 incomplete: {exc}")
