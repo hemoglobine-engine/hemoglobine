@@ -1,0 +1,185 @@
+namespace authoring
+
+const BALANCE_PASSES: u64 = 4
+const BALANCED: f32 = 0.01
+priv const STAY: f32 = 0.1
+priv const STAY_AT_HAND: f32 = 1.0
+priv const FIRM_GOAL: f32 = 80.0
+priv const PINNED: f32 = 1.0e6
+priv const SHRINK: f32 = 0.25
+priv const SAME_POINT: f32 = 0.03
+priv const STEADY: u64 = 2
+priv const LEAST_LOAD: f32 = 0.15
+priv const THIGH_LAGS: f32 = 0.25
+priv const SHIN_LAGS: f32 = 0.75
+
+fn Rest.carries_hips(rest: Rest, rig: armature.Skeleton) -> bool {
+    if rest.carries_trunk(rig) { return true }
+    for f in 0..rig.feet.len() { if leg_of(rig, f) is .Some(leg) { if rest.bone == leg.root { return true } } }
+    false
+}
+
+@derive(Copy) priv struct Kneel { root: u32, knee: math.Vec3, thigh: f32, weight: f32 }
+
+priv fn kneels_of(rig: armature.Skeleton, rests: [RestAt]) -> Vec<Kneel> {
+    let out: Vec<Kneel> = []
+    for f in 0..rig.feet.len() { if leg_of(rig, f) is .Some(leg) { for at in rests {
+        if at.rest.bone == leg.joint && at.rest.place.is_some() { out.push(Kneel { root: leg.root, knee: at.rest.ground(), thigh: leg.thigh, weight: at.weight }) }
+    } } }
+    out
+}
+
+priv fn sink_over_knees(kneels: [Kneel], pose: armature.Pose, shift: math.Vec3) -> f32 {
+    let sum: f32 = 0.0
+    let count: f32 = 0.0
+    for own in kneels {
+        let from = pose.global[own.root.to_u64()].p.sub(own.knee)
+        let to = from.add(shift)
+        sum += own.weight * (drop_of(own.thigh, std.f32.hypot(to.x, to.z)) - drop_of(own.thigh, std.f32.hypot(from.x, from.z)))
+        count += own.weight
+    }
+    if count > 0.0 { sum / std.f32.max(count, 1.0) } else { 0.0 }
+}
+
+struct Balance { kneels: Vec<Vec<Kneel>>, homes: Vec<math.Vec3>, moves: Vec<bool>, stays: Vec<f32>, follows: f32, step: f32, first: u64, count: u64, loops: bool, first_way: math.Vec3, last_way: math.Vec3, moved: Vec<math.Vec3> }
+
+priv fn mass_with_hips(rig: armature.Skeleton) -> f32 {
+    let whole: f32 = 0.0
+    let left: f32 = 0.0
+    for b in 0..rig.bones.len() {
+        let mass = rig.bones[b].mass
+        whole += mass
+        for limb in rig.limbs { if rig.feet.any({ foot => foot.bone == limb.end }) && rig.under(b.to_u32(), limb.root) {
+            left += mass * if rig.under(b.to_u32(), limb.end) { 1.0 } else if rig.under(b.to_u32(), limb.joint) { SHIN_LAGS } else { THIGH_LAGS }
+        } }
+    }
+    std.f32.max(1.0 - left / std.f32.max(whole, 1.0e-6), 0.3)
+}
+
+fn Balance.new(plan: Plan, rig: armature.Skeleton, spans: [Span], times: [f32], wide: f32, step: f32, pad: u64, problems: [ik.Problem], frames: Vec<Vec<f32>>) -> Balance {
+    let pose = rig.rest_pose()
+    let homes: Vec<math.Vec3> = []
+    let moves: Vec<bool> = []
+    let kneels: Vec<Vec<Kneel>> = []
+    let stays: Vec<f32> = []
+    for f in 0..frames.len() {
+        rig.apply(frames[f], mut pose)
+        let at = rig.center_of_mass(pose)
+        homes.push(math.Vec3.new(at.x, 0.0, at.z))
+        let k = plan.key_at(times[f])
+        let rests = plan.rests_at(k, times[f], wide)
+        kneels.push(kneels_of(rig, rests))
+        let reaches = spans.any({ s => s.data.to == "world" && times[f] >= s.from - 1.0e-4 && times[f] <= s.to + 1.0e-4 })
+        stays.push(if reaches { STAY_AT_HAND } else { STAY })
+        let seated = rests.any({ at => at.rest.carries_hips(rig) })
+        let flies = !plan.keys[k].falls && problems[f].support.len() == 0
+        moves.push(!seated && !flies && plan.motion(HIPS_PART, times[f], wide).share > 0.0)
+    }
+    let count = if plan.loops { frames.len() - pad * 2 - 1 } else { frames.len() }
+    Balance {
+        kneels: move kneels, homes: move homes, moves: move moves, stays: move stays, follows: mass_with_hips(rig), step, first: pad, count, loops: plan.loops, first_way: plan.travel.way(plan.travel.speed_at_start, step), last_way: plan.travel.way(plan.travel.speed_at_end, step)
+        moved: Vec.filled(frames.len(), math.Vec3.ZERO)
+    }
+}
+
+fn Balance.can_move(balance: Balance) -> bool { balance.count >= 3 && balance.moves.any({ own => own }) }
+
+priv fn Travel.way(travel: Travel, speed: f32, step: f32) -> math.Vec3 { math.Vec3.new(travel.velocity(speed, 0), 0.0, travel.velocity(speed, 2)).scale(step) }
+
+priv fn steady_support(problems: [ik.Problem], f: u64) -> Vec<math.Vec3> {
+    let before: view Vec<math.Vec3> = problems[f - std.num.min(f, STEADY)].support
+    let after: view Vec<math.Vec3> = problems[std.num.min(f + STEADY, problems.len() - 1)].support
+    let stays = [p for p in problems[f].support if has_point(before.view_of(), p) && has_point(after.view_of(), p)]
+    let hull = ik.hull_of(if stays.len() > 0 { stays.view_of() } else { problems[f].support.view_of() })
+    let middle = ik.center_of(hull.view_of())
+    for p in mut hull { p = p.lerp(middle, SHRINK) }
+    hull
+}
+
+priv fn has_point(points: [math.Vec3], p: math.Vec3) -> bool {
+    for own in points { if own.distance(p) < SAME_POINT { return true } }
+    false
+}
+
+priv fn beyond(rig: armature.Skeleton, at: [math.Vec3], next: [math.Vec3], way: math.Vec3) -> Vec<math.Vec3> {
+    let gone = math.Vec3.ZERO
+    for b in 0..rig.bones.len() { gone = gone.add(next[b].sub(at[b]).scale(rig.bones[b].mass)) }
+    let more = math.Vec3.new(gone.x - way.x, 0.0, gone.z - way.z)
+    [at[i].scale(2.0).sub(next[i]).add(more) for i in 0..at.len()]
+}
+
+fn Balance.shift(balance: Balance, rig: armature.Skeleton, problems: [ik.Problem], frames: Vec<Vec<f32>>) -> Vec<math.Vec3> {
+    let pose = rig.rest_pose()
+    let masses: Vec<Vec<math.Vec3>> = []
+    for angles in frames {
+        rig.apply(angles, mut pose)
+        masses.push(rig.mass_points(pose))
+    }
+    let last = frames.len() - 1
+    let moments: Vec<ik.MassMoment> = []
+    for own in 0..balance.count {
+        let f = balance.first + own
+        let before = if f == 0 { beyond(rig, masses[0], masses[1], balance.first_way) } else { masses[f - 1].clone() }
+        let after = if f == last { beyond(rig, masses[last], masses[last - 1], balance.last_way.neg()) } else { masses[f + 1].clone() }
+        let now = ik.pressure(rig, before, masses[f], after, balance.step)
+        let high: f32 = 0.0
+        for b in 0..rig.bones.len() { high += rig.bones[b].mass * masses[f][b].y }
+        let carried = now.load >= LEAST_LOAD && problems[f].support.len() > 0
+        let support = if carried { steady_support(problems, f) } else { [] }
+        moments.push(ik.MassMoment {
+            pressure: now.at, wanted: balance.homes[f].sub(ik.support_push(support.view_of(), balance.homes[f])), height: high / (GRAVITY * if carried { now.load } else { 1.0 }), support: move support, load: if carried { std.f32.min(now.load, 1.0) } else { 1.0 }
+            stay: if balance.moves[f] { balance.stays[f] } else { PINNED }, home: balance.moved[f].scale(-balance.follows)
+        })
+    }
+    let path = ik.MassPath { moments: move moments, step: balance.step, loops: balance.loops }.solve()
+    let out: Vec<math.Vec3> = []
+    for f in 0..frames.len() {
+        let own = if balance.loops { (f + balance.count * 4 - balance.first) % balance.count } else { f }
+        out.push(if balance.moves[f] { path[own].scale(1.0 / balance.follows) } else { math.Vec3.ZERO })
+    }
+    out
+}
+
+fn Balance.move_hips(mut balance: Balance, rig: armature.Skeleton, shift: [math.Vec3], mut problems: Vec<ik.Problem>, mut frames: Vec<Vec<f32>>) {
+    let pose = rig.rest_pose()
+    for f in 0..shift.len() {
+        balance.moved[f] = balance.moved[f].add(shift[f])
+        rig.apply(frames[f], mut pose)
+        let down = sink_over_knees(balance.kneels[f], pose, shift[f])
+        for (dof, far) in [(0u64, shift[f].x), (1u64, down), (2u64, shift[f].z)] {
+            frames[f][dof] += far
+            problems[f].reference[dof] += far
+        }
+    }
+}
+
+fn Balance.hold_hips(balance: Balance, mut problems: Vec<ik.Problem>, frames: Vec<Vec<f32>>) {
+    for f in 0..problems.len() { if balance.moves[f] { for dof in [0u64, 2u64] {
+        problems[f].reference[dof] = frames[f][dof]
+        problems[f].locked[dof] = true
+    } } }
+}
+
+priv fn missed(problems: [ik.Problem], rig: armature.Skeleton, frames: Vec<Vec<f32>>) -> f32 {
+    let sum: f32 = 0.0
+    let pose = rig.rest_pose()
+    for f in 0..frames.len() {
+        rig.apply(frames[f], mut pose)
+        for goal in problems[f].goals {
+            let to = goal.to.at(pose)
+            let off = to.q.conjugate().mul_vec3(goal.from.at(pose).p.sub(to.p))
+            for (far, weight) in [(off.x, goal.position.x), (off.y, goal.position.y), (off.z, goal.position.z)] { if weight >= FIRM_GOAL { sum += far * far } }
+        }
+    }
+    sum
+}
+
+fn unbalance(path: ik.Trajectory, reaches: [ik.Problem], rig: armature.Skeleton, frames: Vec<Vec<f32>>) -> (f32, f32) {
+    let sum = missed(path.problems, rig, frames) + missed(reaches, rig, frames)
+    let most: f32 = 0.0
+    for off in path.outside(rig, frames) {
+        sum += off * off
+        most = std.f32.max(most, off)
+    }
+    (sum, most)
+}

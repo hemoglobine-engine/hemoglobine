@@ -216,55 +216,57 @@ pub fn compile(kit: Kit, source: ClipSource) -> Compiled fails { data_tables.Dat
         lower_problems.push(move lower)
         upper_problems.push(move upper)
     }
-    plan.keep_leg_length(kit, times, mut lower_problems, mut frames)
     let lower_dofs = plan.half_dofs(rig, false)
     let upper_dofs = plan.half_dofs(rig, true)
-    if !source.loops || !plan.lies() { move_hips(mass_shift(plan, rig, times, kit.style.ramp, lower_problems, frames, 0), mut lower_problems, mut frames) }
+    let balance = Balance.new(plan, rig, spans, times, kit.style.ramp, step, pad, lower_problems, frames)
+    let arms = [f.clone() for f in frames]
+    plan.keep_leg_length(kit, times, mut lower_problems, mut frames)
+    balance.hold_hips(mut lower_problems, frames)
     let rounds: u64 = 0
     let cost: f64 = 0.0
-    let lower_path = ik.Trajectory { problems: move lower_problems, step, loops: source.loops }
-    if anything_moves(lower_path.problems, lower_dofs) {
-        let solver = lower_solver(rig, lower_dofs)
-        let result = lower_path.solve(mut solver, rig, mut frames)
-        rounds += result.rounds
-        cost += result.cost
-        if !plan.lies() {
-            let best = frames.clone()
-            let kept = lower_path.problems.clone()
-            let least = std.f32.INFINITY
-            let part: f32 = 1.0
-            for pass in 0..=MASS_PASSES {
-                let worst = lower_path.outside(rig, frames).fold(0.0f32, { a, x => std.f32.max(a, x) })
-                if worst < least {
-                    best = frames.clone()
-                    kept = lower_path.problems.clone()
-                    least = worst
-                } else {
-                    frames = best.clone()
-                    lower_path.problems = kept.clone()
-                    part *= 0.5
-                }
-                if worst < MASS_REST || pass == MASS_PASSES { break }
-                let shift = mass_shift(plan, rig, times, kit.style.ramp, lower_path.problems, frames, MASS_WINDOW)
-                for s in mut shift { s = s.scale(part) }
-                move_hips(shift, mut lower_path.problems, mut frames)
-                plan.keep_leg_length(kit, times, mut lower_path.problems, mut frames)
-                let again = lower_path.solve(mut solver, rig, mut frames)
-                rounds += again.rounds
-                cost = again.cost
-            }
-            frames = move best
-            lower_path.problems = move kept
+    let lower_path = ik.Trajectory { problems: move lower_problems, step, balance: 0.0, loops: source.loops }
+    let upper_path = ik.Trajectory { problems: [p.clone() for p in upper_problems], step, balance: 0.0, loops: source.loops }
+    let lower = lower_solver(rig, lower_dofs)
+    let upper = ik.Solver.new(rig, upper_dofs)
+    let kept: Vec<(Vec<Vec<f32>>, Vec<ik.Problem>, Vec<ik.Problem>, Vec<math.Vec3>)> = []
+    let least = std.f32.INFINITY
+    let part: f32 = 1.0
+    for pass in 0..=BALANCE_PASSES {
+        if anything_moves(lower_path.problems, lower_dofs) {
+            let result = lower_path.solve(mut lower, rig, mut frames)
+            rounds += result.rounds
+            cost = result.cost
         }
+        for f in 0..total { for d in 0..upper_dofs.len() { if plan.is_upper(d) { frames[f][d] = arms[f][d] } } }
+        upper_path.problems = [p.clone() for p in upper_problems]
+        plan.lay_palms(kit, spans, times, frames, mut upper_path.problems)?
+        plan.hang_arms(kit, spans, times, step, mut upper_path.problems, mut frames)?
+        if anything_moves(upper_path.problems, upper_dofs) {
+            let result = upper_path.solve(mut upper, rig, mut frames)
+            rounds += result.rounds
+            cost += result.cost
+        }
+        if !balance.can_move() { break }
+        for f in 0..total { plan.keep_unnamed(times[f], kit.style.ramp, mut frames[f]) }
+        let (off, most) = unbalance(lower_path, upper_path.problems, rig, frames)
+        if off < least {
+            least = off
+            kept = [(frames.clone(), lower_path.problems.clone(), upper_path.problems.clone(), balance.moved.clone())]
+        } else {
+            frames = kept[0].0.clone()
+            lower_path.problems = kept[0].1.clone()
+            upper_path.problems = kept[0].2.clone()
+            balance.moved = kept[0].3.clone()
+            part *= 0.5
+        }
+        if most < BALANCED || pass == BALANCE_PASSES { break }
+        balance.move_hips(rig, [s.scale(part) for s in balance.shift(rig, lower_path.problems, frames)], mut lower_path.problems, mut frames)
+        plan.keep_leg_length(kit, times, mut lower_path.problems, mut frames)
     }
-    plan.lay_palms(kit, spans, times, frames, mut upper_problems)?
-    plan.hang_arms(kit, spans, times, step, mut upper_problems, mut frames)?
-    let upper_path = ik.Trajectory { problems: move upper_problems, step, balance: 0.0, loops: source.loops }
-    if anything_moves(upper_path.problems, upper_dofs) {
-        let solver = ik.Solver.new(rig, upper_dofs)
-        let result = upper_path.solve(mut solver, rig, mut frames)
-        rounds += result.rounds
-        cost += result.cost
+    if kept.len() > 0 {
+        frames = kept[0].0.clone()
+        lower_path.problems = kept[0].1.clone()
+        upper_path.problems = kept[0].2.clone()
     }
     for f in 0..total { plan.keep_unnamed(times[f], kit.style.ramp, mut frames[f]) }
     let own: Vec<Vec<f32>> = [frames[pad + f].clone() for f in 0..count]
@@ -297,56 +299,6 @@ priv fn both(lower: ik.Problem, upper: ik.Problem) -> ik.Problem {
     for look in upper.looks { out.looks.push(look) }
     for held in upper.held { out.held.push(held) }
     out
-}
-
-priv const MASS_PASSES: u64 = 4
-priv const MASS_REST: f32 = 0.005
-priv const MASS_WINDOW: u64 = 2
-priv const SAME_POINT: f32 = 0.03
-
-priv fn mass_shift(plan: Plan, rig: armature.Skeleton, times: [f32], wide: f32, problems: [ik.Problem], frames: Vec<Vec<f32>>, window: u64) -> Vec<math.Vec2> {
-    let count = frames.len()
-    if count < 3 { return [] }
-    let step = times[count / 2] - times[count / 2 - 1]
-    let pose = rig.rest_pose()
-    let masses: Vec<Vec<math.Vec3>> = []
-    for f in 0..count {
-        rig.apply(frames[f], mut pose)
-        masses.push(rig.mass_points(pose))
-    }
-    let stances: Vec<ik.Stance> = []
-    for f in 0..count {
-        let mid = std.num.clamp(f, 1, count - 2)
-        let (a, c) = if mid == f { (f - 1, f + 1) } else { (f, f) }
-        stances.push(ik.Stance.new(rig, masses[a], masses[f], masses[c], step, steady_support(problems, f, window)))
-    }
-    let shift = ik.shift_mass(stances, step)
-    for f in 0..count { shift[f] = shift[f].scale(plan.motion(HIPS_PART, times[f], wide).share) }
-    shift
-}
-
-priv fn steady_support(problems: [ik.Problem], f: u64, window: u64) -> Vec<math.Vec3> {
-    let own = [p for p in problems[f].support]
-    if window == 0 { return own }
-    let before = f - std.num.min(f, window)
-    let after = std.num.min(f + window, problems.len() - 1)
-    let out: Vec<math.Vec3> = []
-    for p in own { if has_point(problems[before].support, p) && has_point(problems[after].support, p) { out.push(p) } }
-    if out.len() > 0 { out } else { own }
-}
-
-priv fn has_point(points: [math.Vec3], p: math.Vec3) -> bool {
-    for own in points { if own.distance(p) < SAME_POINT { return true } }
-    false
-}
-
-priv fn move_hips(shift: [math.Vec2], mut problems: Vec<ik.Problem>, mut frames: Vec<Vec<f32>>) {
-    for f in 0..shift.len() {
-        frames[f][0] += shift[f].x
-        frames[f][2] += shift[f].y
-        problems[f].reference[0] += shift[f].x
-        problems[f].reference[2] += shift[f].y
-    }
 }
 
 priv fn Plan.carry(plan: Plan, rig: armature.Skeleton, mut clip: animation.Clip) {
@@ -412,7 +364,7 @@ priv fn written(plan: Plan, kit: Kit, source: ClipSource, frames: Vec<Vec<f32>>,
         clip.reaches.push(animation.Reach {
             name: "${s.data.point} to ${if kit.is_butt(s.data.point) { "the shoulder" } else { s.data.to.clone() }}", from: s.from, to: s.to, position: if s.data.lies_flat() { FLAT_PALM_PLACE } else if s.data.contact || s.data.grip != "" { 0.004 } else if plan.keys[s.key].pass { 0.05 } else { 0.012 }, rotation: if target.turn.is_some() { 0.0 } else if s.data.grip != "" { 0.05 } else if target.full || target.aims { 0.14 } else { 0.0 },
             bone: rig.bones[target.from.bone.to_u64()].name.clone(), at: [a.p.x, a.p.y, a.p.z], turn: [a.q.x, a.q.y, a.q.z, a.q.w],
-            target: if target.to.bone == ik.NONE { "" } else { rig.bones[target.to.bone.to_u64()].name.clone() }, target_at: [b.p.x, b.p.y, b.p.z], target_turn: [b.q.x, b.q.y, b.q.z, b.q.w], axis_only: target.aims, free_depth: s.data.extension >= 0.0
+            target: if target.to.bone == ik.NONE { "" } else { rig.bones[target.to.bone.to_u64()].name.clone() }, target_at: [b.p.x, b.p.y, b.p.z], target_turn: [b.q.x, b.q.y, b.q.z, b.q.w], axis_only: target.aims, free_depth: s.data.extension >= 0.0, carries: s.data.contact && target.to.bone == ik.NONE
         })
         if target.turn is .Some(q) { clip.reaches.push(animation.Reach {
             name: "${s.data.point} in the world", from: s.from, to: s.to, position: 0.0, rotation: 0.06, bone: rig.bones[target.from.bone.to_u64()].name.clone(), at: [a.p.x, a.p.y, a.p.z],
