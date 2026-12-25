@@ -1,0 +1,189 @@
+namespace short_story
+
+priv const QUEST_FILE: str = "quests.json"
+priv const TALK_FILE: str = "talks.json"
+priv const SAVE_SLOT: u64 = 0
+priv const TALK_WIDTH: f32 = 380.0
+priv const NOTICE_DURATION: f64 = 3.0
+
+@derive(std.Json) struct SavedGame { x: f32, z: f32, coins: u64, found_lanterns: Vec<bool>, quest_log: quests.SaveState<QuestId, StageId>, talk_memory: dialogue.Memory }
+
+struct Game {
+    walker: Walker
+    quest_log: quests.QuestLog<QuestId, StageId, Goal>
+    story: dialogue.Story
+    talk_screen: dialogue_screen.Screen
+    cutscene_player: cutscenes.Player<SceneEvent>
+    commands: Commands
+    notice: hud.Toast
+    subtitle: str = ""
+    scene: Scene
+}
+
+fn Game.new(mut app: application.App) -> Game needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let quest_log: quests.QuestLog<QuestId, StageId, Goal> = quests.QuestLog.load(QUEST_FILE)?
+    let story = dialogue.Story.load(TALK_FILE, 1)?
+    let cutscene_player = cutscenes.Player.new<SceneEvent>()
+    cutscene_player.play(new_intro())
+    Game {
+        walker: Walker.new(), quest_log: move quest_log, story: move story, talk_screen: dialogue_screen.Screen.new(), cutscene_player: move cutscene_player, commands: Commands.new()
+        notice: hud.Toast.new(hud.SUBTITLE_STYLE, NOTICE_DURATION), scene: Scene.new(mut app.renderer)
+    }
+}
+
+fn Game.update(mut game: Game, mut app: application.App) -> math.Vec3 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let now = app.frame_time.total_seconds
+    for event in app.take_save_events() { game.handle_save_event(mut app, event, now) }
+    let is_watching = game.cutscene_player.is_playing()
+    let is_talking = game.talk_screen.is_open()
+    game.commands.update(app, if is_watching || is_talking { Context.Story } else { Context.Play })
+    if is_watching { game.control_cutscene() } else if is_talking { game.control_talk(app, now) } else { game.control_walker(mut app, now) }
+    for _ in 0..app.steps.count {
+        game.commands.play.begin_step()
+        game.cutscene_player.step(app.steps.seconds)
+        let picked_count = game.walker.step(game.commands.play.direction(.Left, .Right, .Up, .Down), app.steps.seconds)
+        if picked_count > 0 { let _ = game.quest_log.report(.Lantern, picked_count) }
+    }
+    for played in game.cutscene_player.take_events() { game.apply_scene_event(played) }
+    for event in game.quest_log.take_events() { game.show_quest_event(mut app.canvas, event, now) }
+
+    let position = game.walker.previous_position.lerp(game.walker.position, app.steps.fraction)
+    let focus_point = math.Vec3.new(position.x, 0.8, position.y)
+    let has_returned = game.quest_log.is_at(.LostLanterns, .Returned)
+    game.scene.update(mut app.renderer.instances, position, game.walker.found_lanterns, has_returned)
+    let shown = game.cutscene_player.view(camera.Camera.orbit(focus_point, 0.0, 38.0, 13.0, 40.0), app.steps.fraction)
+    let _ = app.begin_scene(shown.camera)
+    game.draw_overlay(mut app, shown, now)
+    focus_point
+}
+
+priv fn Game.control_cutscene(mut game: Game) {
+    if game.commands.menu.is_pressed(.Cancel) { game.cutscene_player.skip() }
+    if game.commands.menu.is_pressed(.Confirm) || game.commands.menu.is_pressed(.Advance) { let _ = game.cutscene_player.confirm() }
+}
+
+priv fn Game.talk_values(game: Game) -> TalkValues { TalkValues { has_all_lanterns: game.quest_log.is_at(.LostLanterns, .Report) } }
+
+priv fn Game.control_talk(mut game: Game, app: application.App, now: f64) {
+    let values = game.talk_values()
+    let context = ui.ScreenContext.new(app.input, game.commands.menu, app.canvas.scale, now)
+    match game.talk_screen.handle_input(context, mut game.story, values) {
+        .ValueChanged(change) => {
+            if change.name == "returned_lanterns" { let _ = game.quest_log.report(.ReturnedLanterns) }
+            if change.name == "kept_lanterns" { let _ = game.quest_log.report(.KeptLanterns) }
+        }
+        .Nothing | .CheckRolled(_) | .Closed => ()
+    }
+}
+
+priv fn Game.control_walker(mut game: Game, mut app: application.App, now: f64) {
+    if game.commands.play.is_pressed(.Talk) && game.walker.is_near_mara() {
+        let values = game.talk_values()
+        let _ = game.talk_screen.open(mut game.story, "mara", values, now)
+    }
+    if game.commands.play.is_pressed(.Save) { app.save(SAVE_SLOT, "Short Story", game.saved_game()) }
+    if game.commands.play.is_pressed(.Load) { app.load(SAVE_SLOT) }
+}
+
+priv fn Game.apply_scene_event(mut game: Game, played: cutscenes.PlayedEvent<SceneEvent>) {
+    match played.event {
+        .Subtitle(text) => { game.subtitle = if played.is_skipped { "" } else { text.clone() } }
+        .StartQuest => { let _ = game.quest_log.start(.LostLanterns) }
+    }
+}
+
+priv fn Game.show_quest_event(mut game: Game, mut canvas: ui.Canvas, event: quests.Event<QuestId, StageId>, now: f64) {
+    match event {
+        .Started(quest) => {
+            let text = "New quest: ${game.quest_log.quest(quest).title}"
+            game.notice.show(mut canvas, text, false, now)
+        }
+        .ObjectiveCounted { count, needed, .. } => if needed > 1 { game.notice.show(mut canvas, "Lanterns: $count of $needed", false, now) }
+        .StageReached(quest, stage) => if stage != .Search {
+            let text = game.quest_log.quest(quest).stage(stage).text.clone()
+            game.notice.show(mut canvas, text, false, now)
+        }
+        .Completed(quest, _) => {
+            game.walker.coins += REWARD_COINS
+            let text = "Quest completed: ${game.quest_log.quest(quest).title}. You got $REWARD_COINS coins"
+            game.notice.show(mut canvas, text, false, now)
+        }
+        .Failed(quest, _) => {
+            let text = "Quest failed: ${game.quest_log.quest(quest).title}"
+            game.notice.show(mut canvas, text, true, now)
+        }
+    }
+}
+
+priv fn Game.saved_game(game: Game) -> SavedGame {
+    SavedGame {
+        x: game.walker.position.x, z: game.walker.position.y, coins: game.walker.coins, found_lanterns: game.walker.found_lanterns.clone(), quest_log: game.quest_log.save_state()
+        talk_memory: game.story.memory.clone()
+    }
+}
+
+priv fn Game.restore(mut game: Game, saved: SavedGame) {
+    let position = math.Vec2.new(saved.x, saved.z)
+    game.walker = Walker { position, previous_position: position, found_lanterns: saved.found_lanterns.clone(), coins: saved.coins }
+    game.quest_log.restore(saved.quest_log)
+    game.story.memory = saved.talk_memory.clone()
+}
+
+priv fn Game.handle_save_event(mut game: Game, mut app: application.App, event: application.SaveEvent, now: f64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match event {
+        .Saved(_) => game.notice.show(mut app.canvas, "Game saved", false, now)
+        .Loaded(_, state) => {
+            try {
+                let saved = state.decode<SavedGame>()?
+                game.restore(saved)
+                game.notice.show(mut app.canvas, "Game loaded", false, now)
+            } catch {
+                std.json.Bad { .. } => {
+                    app.log.write(.Error, "the slot holds another kind of state")
+                    game.notice.show(mut app.canvas, "This save does not load", true, now)
+                }
+            }
+        }
+        .SaveFailed(_, reason) => game.notice.show(mut app.canvas, "Save failed: $reason", true, now)
+        .LoadFailed(_, reason) => game.notice.show(mut app.canvas, "Load failed: $reason", true, now)
+    }
+}
+
+priv fn Game.draw_overlay(mut game: Game, mut app: application.App, shown: cutscenes.View, now: f64) {
+    let device = app.input.last_device
+    let area = app.canvas.area()
+    let theme = app.canvas.draw_list.theme
+    if game.cutscene_player.is_playing() {
+        app.canvas.draw_list.draw_rect(0.0, 0.0, area.w, area.h, ui.Color { r: 0.0, g: 0.0, b: 0.0, a: shown.darkness })
+        let bar = area.h * shown.bar_height
+        let black = ui.Color { r: 0.0, g: 0.0, b: 0.0 }
+        app.canvas.draw_list.draw_rect(0.0, 0.0, area.w, bar, black)
+        app.canvas.draw_list.draw_rect(0.0, area.h - bar, area.w, bar, black)
+        let _ = app.canvas.draw_text(area.w * 0.5, area.h - 40.0, game.subtitle, 20.0, 500, 0.0, theme.text, .Center)
+        let hint = if game.cutscene_player.is_waiting() { game.commands.hint(.Menu(.Confirm), "Continue", device) } else { game.commands.hint(.Menu(.Cancel), "Skip", device) }
+        let _ = app.canvas.draw_text(area.w - 24.0, 36.0, hint, 14.0, 600, 0.0, theme.muted_text, .Right)
+        return
+    }
+    game.draw_tracker(mut app.canvas)
+    let _ = app.canvas.draw_text(24.0, area.h - 24.0, "Coins ${game.walker.coins}", 16.0, 600, 0.0, theme.text, .Left)
+    if !game.talk_screen.is_open() {
+        let help = "${game.commands.hint(.Save, "Save", device)}     ${game.commands.hint(.Load, "Load", device)}"
+        let _ = app.canvas.draw_text(area.w - 24.0, area.h - 24.0, help, 14.0, 600, 0.0, theme.muted_text, .Right)
+        if game.walker.is_near_mara() { let _ = app.canvas.draw_text(area.w * 0.5, area.h - 64.0, game.commands.hint(.Talk, "Talk to Mara", device), 18.0, 600, 0.0, theme.text, .Center) }
+    }
+    game.talk_screen.update(mut app.canvas, area.place(TALK_WIDTH, area.h, .Right), now)
+    game.talk_screen.draw(mut app.canvas, now)
+    game.notice.update(24.0, now)
+    game.notice.draw(mut app.canvas, area.w * 0.5, now)
+}
+
+priv fn Game.draw_tracker(game: Game, mut canvas: ui.Canvas) {
+    if game.quest_log.status(.LostLanterns) != .Active { return }
+    let theme = canvas.draw_list.theme
+    let lines: Vec<str> = []
+    game.quest_log.for_each_objective(.LostLanterns) { objective, count, state =>
+        if state == .Active { lines.push(if objective.count > 1 { "${objective.text}  $count/${objective.count}" } else { objective.text.clone() }) }
+    }
+    let _ = canvas.draw_text(24.0, 40.0, game.quest_log.quest(.LostLanterns).title, 18.0, 700, 0.0, theme.text, .Left)
+    for i in 0..lines.len() { let _ = canvas.draw_text(24.0, 66.0 + i.to_f32() * 22.0, lines[i], 15.0, 500, 0.0, theme.text, .Left) }
+}
