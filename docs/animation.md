@@ -164,6 +164,7 @@ The next faults come from `animation_check.motion_faults`. It needs only a list 
 | | The foot of a straight leg against the hips | 75 degrees |
 | `floating prop` | The distance from the nearest palm to a grip | 6 cm |
 | `hand off the grip` | A palm that rests on a long prop for 0.2 s, away from its grips | 6 cm |
+| `eye off the sights` | The distance from the eye to the line of the sights for 0.2 s, in moments with a `sight_line` | 1.5 cm |
 | `prop in the ground` | The depth of the muzzle or the butt | 0.5 cm |
 | `wrong gait` | How far a hand swings along the travel with the foot of its own side | 3 cm |
 | | How much lower the hips of a walk are over one foot than over both feet | 0.4 cm |
