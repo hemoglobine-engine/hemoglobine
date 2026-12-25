@@ -30,7 +30,7 @@ pub struct Mixer {
 }
 
 pub fn Mixer.new(setup: Setup) -> Mixer {
-    let effects = [EffectState.new(effect) for effect in setup.effects]
+    let effects = [EffectState.new(effect, setup.air.sound_speed()) for effect in setup.effects]
     let buses: Vec<Bus> = []
     for i in 0..setup.buses.len() {
         let held = 0u64
@@ -69,9 +69,7 @@ priv fn Mixer.render_block(mut mixer: Mixer, desk: Desk) {
         let sample_rate = SAMPLE_RATE
         if clip < mixer.clips.len() {
             sample_rate = mixer.clips[clip].sample_rate
-            if mixer.voices[i].space.is_some() {
-                mixer.voices[i].render_spot(mixer.clips[clip], mut mixer.resampler, mut mixer.room, mut mixer.lines[i], mut mixer.left, mut mixer.right, mut mixer.buses[bus])
-            } else { mixer.voices[i].render(mixer.clips[clip], mut mixer.resampler, mut mixer.left, mut mixer.right, mut mixer.buses[bus]) }
+            if mixer.voices[i].space.is_some() { mixer.render_spot(i) } else { mixer.voices[i].render(mixer.clips[clip], mut mixer.resampler, mut mixer.left, mut mixer.right, mut mixer.buses[bus]) }
         } else {
             mixer.voices[i].render_stream(desk.streams[clip - mixer.clips.len()], mut mixer.resampler, mut mixer.left, mut mixer.right, mut mixer.buses[bus])
             if i < mixer.voice_count { desk.streams[clip - mixer.clips.len()].publish_place(mixer.voices[i].position) }
@@ -86,6 +84,35 @@ priv fn Mixer.render_block(mut mixer: Mixer, desk: Desk) {
     mixer.frame += BLOCK_FRAMES
     desk.limiter_gain.store(mixer.limiter.lowest_gain.to_bits(), .Relaxed)
     desk.rendered_frames.store(mixer.frame, .Relaxed)
+}
+
+priv fn Mixer.render_spot(mut mixer: Mixer, voice: u64) {
+    let (clip, bus) = (mixer.voices[voice].clip, mixer.voices[voice].bus)
+    let block = mixer.voices[voice].read_spot(mixer.clips[clip], mut mixer.resampler, mut mixer.left, mut mixer.right)
+    mixer.send_to_rooms(voice, block)
+    if !mixer.voices[voice].spot.is_unheard { mixer.voices[voice].send_to_ears(mut mixer.room, mut mixer.lines[voice], mut mixer.left, mut mixer.right, block.left_gain, block.right_gain, mut mixer.buses[bus]) }
+    mixer.voices[voice].finish_spot(mixer.clips[clip], block)
+}
+
+// A room gets the sound as the source makes it: no wall and no air is on this way. The volumes of the buses above the voice count here
+// too, but for the master, which comes after the room.
+priv fn Mixer.send_to_rooms(mut mixer: Mixer, voice: u64, block: SpotBlock) {
+    let spot = mixer.voices[voice].spot
+    if !spot.is_in_room() { return }
+    let (first_gain, last_gain) = (0.5 * (block.left_gain.first + block.right_gain.first), 0.5 * (block.left_gain.last + block.right_gain.last))
+    let bus = mixer.voices[voice].bus
+    while bus > 0 {
+        let (volume, unmuted) = (mixer.buses[bus].volume, mixer.buses[bus].unmuted)
+        let (first_volume, last_volume) = volume.advance()
+        let (first_unmuted, last_unmuted) = unmuted.advance()
+        first_gain *= first_volume * first_unmuted
+        last_gain *= last_volume * last_unmuted
+        bus = mixer.buses[bus].parent
+    }
+    for i in 0..mixer.room.rooms.len() {
+        if spot.first_rooms[i] == 0.0 && spot.last_rooms[i] == 0.0 { continue }
+        mixer.buses[mixer.room.rooms[i].bus].receive(mixer.left, mixer.left, first_gain * spot.first_rooms[i], last_gain * spot.last_rooms[i])
+    }
 }
 
 priv fn Mixer.report_end(mixer: Mixer, desk: Desk, voice: u64) {
@@ -124,7 +151,16 @@ priv fn Mixer.has_started(mixer: Mixer, voice: u64, number: u64) -> bool { mixer
 priv fn Mixer.obey(mut mixer: Mixer, desk: Desk, order: Order) {
     match order {
         .Start { voice, number, start, space } => if mixer.fetch_clip(desk, start.clip.index) { mixer.start(voice, number, start, space) }
-        .Prepare { place } => mixer.room.prepared = place
+        .Prepare { place } => {
+            mixer.room.prepared = place
+            mixer.room.prepared_passage = Passage {}
+        }
+        .PreparePassage { passage } => mixer.room.prepared_passage = passage
+        .SetPassage { voice, number, passage, time } => if mixer.has_started(voice, number) { mixer.voices[voice].spot.passage.approach(passage, time) }
+        .SetRoom { room, shape } => {
+            mixer.effects[mixer.room.rooms[room].effect].set_room(shape, mixer.room.air.sound_speed)
+            mixer.room.rooms[room].tune(shape)
+        }
         .SetPlace { voice, number, place, time } => if mixer.has_started(voice, number) { mixer.voices[voice].spot.place.approach(place, time) }
         .SetEar { ear, time } => mixer.room.ear.approach(ear, time)
         .Stop { voice, number, time } => if mixer.has_started(voice, number) {
@@ -195,12 +231,12 @@ priv fn Mixer.fetch_clip(mut mixer: Mixer, desk: Desk, index: u64) -> bool {
 priv fn Mixer.start(mut mixer: Mixer, voice: u64, number: u64, start: VoiceStart, space: Option<u64>) {
     mixer.fade_out_copy(voice)
     let (length, clip_peak) = if start.clip.index < mixer.clips.len() { (mixer.clips[start.clip.index].left.len(), mixer.clips[start.clip.index].peak) } else { (std.u64.MAX, 1.0f32) }
-    let place = mixer.room.prepared
-    let loudness = if space is .Some(index) { mixer.room.spaces[index].loudness(mixer.room.ear.value, place) } else { 1.0f32 }
+    let (place, passage) = (mixer.room.prepared, mixer.room.prepared_passage)
+    let loudness = if space is .Some(index) { mixer.room.spaces[index].loudness(mixer.room.ear.value, place) * passage.gain } else { 1.0f32 }
     let peak = std.f32.max(start.left_gain, start.right_gain) * clip_peak * loudness
     let limiter_gain = if start.priority is .Some(priority) { mixer.make_room(priority, peak) } else { 1.0 }
     let first_frame = std.num.min(start.first_frame, length)
-    mixer.voices[voice] = Voice.new(number, VoiceStart { first_frame, ..start }, limiter_gain, limiter_gain * peak, mixer.frame, space, place)
+    mixer.voices[voice] = Voice.new(number, VoiceStart { first_frame, ..start }, limiter_gain, limiter_gain * peak, mixer.frame, space, place, passage)
 }
 
 // The new sound gets what the sounds of its priority and above leave,

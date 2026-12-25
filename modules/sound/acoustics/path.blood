@@ -1,0 +1,143 @@
+namespace acoustics
+
+// The most rays that one `Path.trace` takes: one to find a place at the source, and four on each of three ways.
+pub const RAYS_PER_TRACE: u64 = 13
+
+priv const PLACES: u64 = 4
+// The corners of a tetrahedron.
+priv const CORNERS: [math.Vec3; 4] = [math.Vec3 { x: 0.57735027, y: 0.57735027, z: 0.57735027 }, math.Vec3 { x: -0.57735027, y: 0.57735027, z: -0.57735027 }, math.Vec3 { x: 0.57735027, y: -0.57735027, z: -0.57735027 }, math.Vec3 { x: -0.57735027, y: -0.57735027, z: 0.57735027 }]
+// No source: a source without a size counts as a ball with this radius, so it goes behind the edge of a wall in steps and not at once.
+priv const SMALLEST_RADIUS: f32 = 0.5
+// No source: a place at the source keeps this share of its way to the next wall, so it never lies in the wall.
+priv const FREE_SHARE: f32 = 0.9
+// A screen takes at most this much at its one edge (ISO 9613-2, 7.4).
+priv const MOST_SCREEN_LOSS: f32 = 20.0
+priv const SOUND_SPEED: f32 = 343.2
+// The time in which Unreal Engine 4.27 changes the filter of a sound behind a wall (`FSoundAttenuationSettings`, OcclusionInterpolationTime).
+priv const SMOOTH_TIME: f32 = 0.1
+// No source: nobody hears a step of this many decibels or meters, so the smoothing ends there. And below this power there is nothing to hear.
+priv const LAST_STEP: f32 = 0.05
+priv const LOWEST_POWER: f32 = 1.0e-10
+// Nobody hears a tone below it, so no filter begins lower.
+priv const LOWEST_LOW_PASS: f32 = 20.0
+
+// The shares of the power that a way leaves of the low and of the high tones.
+@derive(Copy) priv struct Kept { low: f32 = 1.0, high: f32 = 1.0 }
+
+// The way of one sound to the ear, straight through the walls and around the corner of an opening. A new one is free.
+@derive(Copy) pub struct Path {
+    priv places: [Kept; 4] = [Kept {}; 4]
+    priv next_place: u64 = 0
+    priv is_traced: bool = false
+    priv is_settled: bool = true
+    // The way through the nearest opening.
+    priv round: Kept = Kept { low: 0.0, high: 0.0 }
+    priv corner: math.Vec3 = math.Vec3.ZERO
+    // What the ear gets at this moment, and which part of it comes from the corner.
+    priv loss: Wall = Wall {}
+    priv round_share: f32 = 0.0
+    priv heard_corner: math.Vec3 = math.Vec3.ZERO
+}
+
+pub fn Path.new() -> Path { Path {} }
+
+priv fn Kept.after(loss: Wall) -> Kept { Kept { low: std.f32.pow(10.0, -0.1 * loss.low_loss), high: std.f32.pow(10.0, -0.1 * loss.high_loss) } }
+
+// What a tone loses at the edge of a screen, for a way that is longer by `extra_length` meters (Maekawa, Noise Reduction by Screens,
+// Applied Acoustics 1, 1968, as the formula of ISO 9613-2).
+priv fn screen_loss(extra_length: f32, frequency: f32) -> f32 { std.f32.min(10.0 * std.f32.log10(3.0 + 40.0 * extra_length * frequency / SOUND_SPEED), MOST_SCREEN_LOSS) }
+priv fn screen(extra_length: f32) -> Wall { Wall { low_loss: screen_loss(extra_length, mixer.LOW_TONE), high_loss: screen_loss(extra_length, mixer.HIGH_TONE) } }
+
+// One turn of a sound: the walls between the ear and one place at the source, and if something is in the way, the way through the nearest
+// opening. The first turn counts for the whole sound, and each later one for a quarter of it. It gives the rays that it took.
+// A thing that makes the sound itself must not lie in the layers of the walls, or it counts as one.
+pub fn Path.trace<W: interfaces.WorldQueries>(mut path: Path, world: W, walls: Walls, zones: ZoneMap, ear: math.Vec3, source: math.Vec3, size: f32 = 0.0) -> u64 {
+    let radius = std.f32.max(size, SMALLEST_RADIUS)
+    let rays = 0u64
+    let place = source
+    if path.is_traced {
+        let way = CORNERS[path.next_place]
+        let hit = interfaces.WorldQueries.find_ray_hit(world, source, way, radius, walls.layers)
+        place = source.add(way.scale(if hit is .Some(wall) { FREE_SHARE * wall.distance } else { radius }))
+        rays += 1
+    }
+    let straight = walls.trace(world, ear, place)
+    rays += straight.rays
+    let loss = straight.loss
+    if zones.is_one_place(ear, source) {
+        // Sound finds a way around a thing in the same room. All that is known of the thing is that it hides the source, so the way goes around the radius.
+        let half = 0.5 * ear.distance(source)
+        let around = screen(2.0 * (std.f32.sqrt(half * half + radius * radius) - half))
+        loss = Wall { low_loss: std.f32.min(loss.low_loss, around.low_loss), high_loss: std.f32.min(loss.high_loss, around.high_loss) }
+    }
+    let kept = Kept.after(loss)
+    if path.is_traced { path.places[path.next_place] = kept } else { path.places = [kept; 4] }
+    path.next_place = (path.next_place + 1) % PLACES
+
+    path.round = Kept { low: 0.0, high: 0.0 }
+    let direct = path.straight()
+    if direct.low + direct.high < 1.999 && zones.find_detour(ear, source) is .Some(detour) {
+        let (first, second) = (walls.trace(world, ear, detour.through), walls.trace(world, detour.through, source))
+        rays += first.rays + second.rays
+        path.round = Kept.after(screen(detour.extra_length).add(first.loss).add(second.loss))
+        path.corner = detour.through
+    }
+    path.is_settled = false
+    if !path.is_traced {
+        path.is_traced = true
+        path.settle(1.0)
+    }
+    rays
+}
+
+priv fn Path.straight(path: Path) -> Kept {
+    let sum = Kept { low: 0.0, high: 0.0 }
+    for kept in path.places { sum = Kept { low: sum.low + kept.low / PLACES.to_f32(), high: sum.high + kept.high / PLACES.to_f32() } }
+    sum
+}
+
+priv fn loss_of(power: f32) -> f32 { -10.0 * std.f32.log10(std.f32.clamp(power, LOWEST_POWER, 1.0)) }
+
+priv fn Path.settle(mut path: Path, part: f32) {
+    let straight = path.straight()
+    let target = Wall { low_loss: loss_of(straight.low + path.round.low), high_loss: loss_of(straight.high + path.round.high) }
+    let round = path.round.low + path.round.high
+    let share = round / std.f32.max(round + straight.low + straight.high, LOWEST_POWER)
+    if round > 0.0 { path.heard_corner = if path.round_share > 0.0 && path.heard_corner.distance(path.corner) > LAST_STEP { path.heard_corner.lerp(path.corner, part) } else { path.corner } }
+    let (low_step, high_step, share_step) = (target.low_loss - path.loss.low_loss, target.high_loss - path.loss.high_loss, share - path.round_share)
+    // The last part of a way of 20 dB and the last part of the share end together.
+    let is_near = low_step.abs() < LAST_STEP && high_step.abs() < LAST_STEP && share_step.abs() < LAST_STEP / MOST_SCREEN_LOSS
+    if part >= 1.0 || is_near {
+        path.loss = target
+        path.round_share = share
+        path.is_settled = round == 0.0 || path.heard_corner == path.corner
+        return
+    }
+    path.loss = Wall { low_loss: path.loss.low_loss + low_step * part, high_loss: path.loss.high_loss + high_step * part }
+    path.round_share += share_step * part
+}
+
+// The sound goes on to what the last rays have found.
+pub fn Path.step(mut path: Path, dt: f32) { if !path.is_settled { path.settle(1.0 - std.f32.exp(-dt / SMOOTH_TIME)) } }
+
+// The gain, and the frequency of a filter with one pole, that together take the two losses.
+pub fn Path.gain_and_low_pass(path: Path) -> (f32, f32) {
+    if path.loss == Wall.NOTHING { return (1.0, mixer.NO_LOW_PASS) }
+    let (low, high) = (std.f32.pow(10.0, -0.1 * path.loss.low_loss), std.f32.pow(10.0, -0.1 * path.loss.high_loss))
+    if high >= low { return (std.f32.sqrt(low), mixer.NO_LOW_PASS) }
+    let ratio = low / high
+    let (low_square, high_square) = (mixer.LOW_TONE * mixer.LOW_TONE, mixer.HIGH_TONE * mixer.HIGH_TONE)
+    // From |H|² = 1 / (1 + (f / fc)²) at both tones. No single pole is steeper than the square of the two tones.
+    let rest = high_square - ratio * low_square
+    let slope = if rest > 0.0 { std.f32.min((ratio - 1.0) / rest, 1.0 / (LOWEST_LOW_PASS * LOWEST_LOW_PASS)) } else { 1.0 / (LOWEST_LOW_PASS * LOWEST_LOW_PASS) }
+    (std.f32.min(std.f32.sqrt(low * (1.0 + slope * low_square)), 1.0), std.f32.min(1.0 / std.f32.sqrt(slope), mixer.NO_LOW_PASS))
+}
+
+// Where the sound seems to be. What comes around a corner comes from the corner, and from as far away as its whole way is long.
+pub fn Path.heard_place(path: Path, ear: math.Vec3, source: math.Vec3) -> math.Vec3 {
+    if path.round_share <= 0.0 { return source }
+    let (to_source, to_corner) = (source.sub(ear), path.heard_corner.sub(ear))
+    let length = std.f32.lerp(to_source.length(), to_corner.length() + path.heard_corner.distance(source), path.round_share)
+    let direction = to_source.normalize_or_zero().lerp(to_corner.normalize_or_zero(), path.round_share).try_normalize() ?? to_corner.normalize_or_zero()
+    ear.add(direction.scale(length))
+}

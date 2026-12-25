@@ -9,13 +9,20 @@ priv const TAIL_FRAMES: f64 = 136.0
 // The place of a voice in the world. A voice that nobody can hear is virtual: its time goes on, and nothing else is done for it.
 @derive(Copy) struct Spot {
     place: PlaceRamp = PlaceRamp { value: Place {}, target: Place {} }
+    passage: PassageRamp = PassageRamp {}
     // At the start and at the end of the block.
     first: Hearing = Hearing {}
     last: Hearing = Hearing {}
+    // How much of the voice goes to each room.
+    first_rooms: [f32; 4] = [0.0; 4]
+    last_rooms: [f32; 4] = [0.0; 4]
     left: EarPath = EarPath {}
     right: EarPath = EarPath {}
     is_new: bool = true
+    // Neither an ear nor a room gets anything.
     is_virtual: bool = false
+    // No ear gets anything on the direct way.
+    is_unheard: bool = false
     // The block before has left nothing that this one could go on with.
     is_fresh: bool = true
     // If the filters of the head were in use, and if they are now.
@@ -34,6 +41,7 @@ struct SpotLines {
     priv right_memory: f32 = 0.0
     priv near_memory: f32 = 0.0
     priv far_memory: f32 = 0.0
+    priv wall_memory: f32 = 0.0
 }
 
 @derive(Copy) priv struct Near { voice: u64, distance: f32 }
@@ -45,6 +53,10 @@ struct Surroundings {
     ear: EarRamp = EarRamp {}
     // The place of the next voice that starts. Its order comes right before the start.
     prepared: Place = Place {}
+    prepared_passage: Passage = Passage {}
+    rooms: Vec<RoomReach>
+    // How much of all its directions a source of each space fills with sound.
+    priv spreads: Vec<f32>
     priv head: Option<HeadFilters>
     priv head_voice_count: u64
     priv nearest: Vec<Near>
@@ -66,6 +78,7 @@ fn SpotLines.for_all(setup: Setup) -> Vec<SpotLines> {
 
 fn Surroundings.new(setup: Setup) -> Surroundings {
     Surroundings {
+        rooms: [RoomReach.new(room) for room in setup.rooms], spreads: [space.spread() for space in setup.spaces]
         spaces: setup.spaces.clone(), air: AirTable.new(setup.air), head: setup.head.clone(), head_voice_count: setup.head_voice_count, nearest: Vec.with_capacity(setup.head_voice_count + 1)
         left_weights: Vec.filled(HEAD_TAPS, 0.0f32), right_weights: Vec.filled(HEAD_TAPS, 0.0f32)
     }
@@ -81,6 +94,7 @@ priv fn SpotLines.clear(mut lines: SpotLines) {
     lines.right_memory = 0.0
     lines.near_memory = 0.0
     lines.far_memory = 0.0
+    lines.wall_memory = 0.0
 }
 
 // The weights change their owner, so nothing is copied.
@@ -92,15 +106,32 @@ priv fn SpotLines.take_weights(mut lines: SpotLines, mut room: Surroundings) {
 // Where the voice is in this block. `loudness` is the peak that it would have at the reference distance.
 fn Voice.move_spot(mut voice: Voice, room: Surroundings, space: u64, loudness: f32) {
     voice.spot.place.advance()
-    let hearing = room.spaces[space].hear(room.air, room.ear.value, voice.spot.place.value)
-    if hearing.gain * loudness < QUIETEST { hearing = Hearing { gain: 0.0, ..hearing } }
-    voice.spot.is_fresh = voice.spot.is_new || voice.spot.is_virtual
-    voice.spot.first = if voice.spot.is_new { hearing } else if voice.spot.is_virtual { Hearing { gain: 0.0, ..hearing } } else { voice.spot.last }
+    voice.spot.passage.advance()
+    let passage = voice.spot.passage
+    let clear = room.spaces[space].hear(room.air, room.ear.value, voice.spot.place.value)
+    let gain = clear.gain * passage.gain.value
+    let hearing = Hearing { gain: if gain * loudness < QUIETEST { 0.0 } else { gain }, wall: low_pass_share(passage.low_pass.value), ..clear }
+    let rooms: [f32; 4] = [0.0; 4]
+    for i in 0..room.rooms.len() {
+        if passage.rooms[i].value == 0.0 { continue }
+        let level = passage.rooms[i].value * room.spreads[space] * room.rooms[i].gain(room.spaces[space], hearing.distance)
+        if level * loudness >= QUIETEST { rooms[i] = level }
+    }
+    voice.spot.is_fresh = voice.spot.is_new || voice.spot.is_unheard
+    voice.spot.first = if voice.spot.is_new { hearing } else if voice.spot.is_unheard { Hearing { gain: 0.0, ..hearing } } else { voice.spot.last }
     voice.spot.last = hearing
+    voice.spot.first_rooms = if voice.spot.is_new { rooms } else { voice.spot.last_rooms }
+    voice.spot.last_rooms = rooms
     voice.spot.is_new = false
-    voice.spot.is_virtual = voice.spot.first.gain == 0.0 && hearing.gain == 0.0
+    voice.spot.is_unheard = voice.spot.first.gain == 0.0 && hearing.gain == 0.0
+    voice.spot.is_virtual = voice.spot.is_unheard && !voice.spot.is_in_room()
     voice.spot.had_head = voice.spot.has_head
     voice.spot.has_head = false
+}
+
+fn Spot.is_in_room(spot: Spot) -> bool {
+    for i in 0..MOST_ROOMS { if spot.first_rooms[i] > 0.0 || spot.last_rooms[i] > 0.0 { return true } }
+    false
 }
 
 // All voices in space move before the first one is rendered, because only the nearest ones get the filters of the head.
@@ -114,7 +145,7 @@ fn Mixer.move_spots(mut mixer: Mixer) {
         let .Some(space) = mixer.voices[i].space else { continue }
         let loudness = mixer.voices[i].highest_gain() * mixer.clips[mixer.voices[i].clip].peak
         mixer.voices[i].move_spot(mixer.room, space, loudness)
-        if uses_head && !mixer.voices[i].spot.is_virtual { mixer.room.offer_head(i, mixer.voices[i].spot.last.distance) }
+        if uses_head && !mixer.voices[i].spot.is_unheard { mixer.room.offer_head(i, mixer.voices[i].spot.last.distance) }
     }
     for near in mixer.room.nearest { mixer.voices[near.voice].spot.has_head = true }
 }
@@ -143,9 +174,10 @@ priv fn Surroundings.find_paths(mut room: Surroundings, hearing: Hearing, has_he
 }
 
 // `samples` holds one block of the voice as one channel, and `scratch` is free. The gains are the ones of the voice without its place.
-priv fn Voice.send_to_ears(mut voice: Voice, mut room: Surroundings, mut lines: SpotLines, mut samples: Vec<f32>, mut scratch: Vec<f32>, left: GainLine, right: GainLine, mut bus: Bus) {
+fn Voice.send_to_ears(mut voice: Voice, mut room: Surroundings, mut lines: SpotLines, mut samples: Vec<f32>, mut scratch: Vec<f32>, left: GainLine, right: GainLine, mut bus: Bus) {
     let spot = voice.spot
     if spot.is_fresh { lines.clear() }
+    if spot.first.wall < 1.0 || spot.last.wall < 1.0 { lines.wall_memory = soften(mut samples, lines.wall_memory, spot.first.wall, spot.last.wall) } else { lines.wall_memory = samples[BLOCK_FRAMES - 1] }
     if spot.first.air < 1.0 || spot.last.air < 1.0 {
         lines.near_memory = soften(mut samples, lines.near_memory, spot.first.air, spot.last.air)
         lines.far_memory = soften(mut samples, lines.far_memory, spot.first.air, spot.last.air)
@@ -244,7 +276,10 @@ priv fn add_filtered(mut sum: Vec<f32>, ear: [f32], weights: [f32], from: f32, t
     }
 }
 
-fn Voice.render_spot(mut voice: Voice, clip: Clip, mut resampler: Resampler, mut room: Surroundings, mut lines: SpotLines, mut left: Vec<f32>, mut right: Vec<f32>, mut bus: Bus) {
+@derive(Copy) struct SpotBlock { first_step: f64, last_step: f64, left_gain: GainLine, right_gain: GainLine }
+
+// The block of the voice as one channel in `left`, before its way to the ears. The gains are the ones of the voice without its place.
+fn Voice.read_spot(mut voice: Voice, clip: Clip, mut resampler: Resampler, mut left: Vec<f32>, mut right: Vec<f32>) -> SpotBlock {
     let (first_rate, last_rate) = voice.advance_step(clip.sample_rate)
     let first_step = std.f64.min(first_rate * voice.spot.first.doppler.to_f64(), MAX_STEP)
     let last_step = std.f64.min(last_rate * voice.spot.last.doppler.to_f64(), MAX_STEP)
@@ -258,7 +293,8 @@ fn Voice.render_spot(mut voice: Voice, clip: Clip, mut resampler: Resampler, mut
             for k in 0..BLOCK_FRAMES { left[k] = 0.5 * (left[k] + right[k]) }
         }
         voice.muffle(false, first_frequency, last_frequency, mut left, mut right)
-        voice.send_to_ears(mut room, mut lines, mut left, mut right, left_gain, right_gain, mut bus)
     }
-    voice.finish_clip(clip, first_step, last_step, TAIL_FRAMES * last_step)
+    SpotBlock { first_step, last_step, left_gain, right_gain }
 }
+
+fn Voice.finish_spot(mut voice: Voice, clip: Clip, block: SpotBlock) { voice.finish_clip(clip, block.first_step, block.last_step, TAIL_FRAMES * block.last_step) }
