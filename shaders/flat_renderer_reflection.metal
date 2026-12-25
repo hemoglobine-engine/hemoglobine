@@ -45,17 +45,22 @@ static inline float3 material_gloss(SurfacePoint surface, float3 to_eye, float3 
     return k * k * seen * (upright + (grazing_reflectance(upright) - upright) * pow(1 - lh, 5.0));
 }
 
-// The share of the light from all sides that it reflects. The formula takes the place of a table (Karis, "Physically Based Shading on Mobile", 2014, `EnvBRDFApprox`).
-static inline float3 mirrored_share(SurfacePoint surface, float3 to_eye) {
+// The share of the light from all sides that it reflects after one bounce between the tiny faces of a rough surface.
+static inline float3 mirrored_share(Surroundings around, SurfacePoint surface, float3 to_eye) {
     float3 upright = upright_reflectance(surface);
-    float4 r = surface.roughness * float4(-1, -0.0275, -0.572, 0.022) + float4(1, 0.0425, 1.04, -0.04);
-    float2 parts = float2(-1.04, 1.04) * (min(r.x * r.x, exp2(-9.28 * cosine_to_eye(surface, to_eye))) * r.x + r.y) + r.zw;
+    float2 parts = reflectance_parts(around, cosine_to_eye(surface, to_eye), surface.roughness);
     return upright * parts.x + grazing_reflectance(upright) * parts.y;
 }
 
-// How much of the mirrored light a crevice lets through. A smooth surface looks out of it into one direction only (Lagarde and de Rousiers, "Moving Frostbite to Physically Based Rendering", 2014, `computeSpecularAO` in the document).
-static inline float mirrored_opening(SurfacePoint surface, float3 to_eye) {
-    return saturate(pow(cosine_to_eye(surface, to_eye) + surface.occlusion, exp2(-16 * surface.roughness * surface.roughness - 1)) - 1 + surface.occlusion);
+// One bounce alone loses light, the more the rougher the surface is. This gives the light of all bounces back to the sun and the lamps ("Physically Based Rendering in Filament", "Energy loss in specular reflectance"). The light from the surroundings has a form of its own, in flat_renderer_ambient.
+static inline float3 all_bounces(Surroundings around, SurfacePoint surface, float3 to_eye) {
+    float2 parts = reflectance_parts(around, cosine_to_eye(surface, to_eye), surface.roughness);
+    return 1 + upright_reflectance(surface) * (1 / (parts.x + parts.y) - 1);
+}
+
+// How much of the mirrored light reaches a surface that sees the share `seen` of its surroundings. A smooth surface looks into one direction only (Lagarde and de Rousiers, "Moving Frostbite to Physically Based Rendering", 2014, `computeSpecularAO` in the document).
+static inline float mirrored_opening(SurfacePoint surface, float3 to_eye, float seen) {
+    return saturate(pow(cosine_to_eye(surface, to_eye) + seen, exp2(-16 * surface.roughness * surface.roughness - 1)) - 1 + seen);
 }
 
 static inline void add_light(thread ReflectedLight& sum, SurfacePoint surface, float3 to_eye, ArrivingLight light) {

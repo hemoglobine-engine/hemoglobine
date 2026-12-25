@@ -6,10 +6,11 @@
 #include "flat_renderer_sun.slang"
 
 [ForceInline] ReflectedLight reflected_light(SurfacePoint surface, float3 to_eye, Open sky) {
-    ReflectedLight sum = { ambient_light(surface, sky) * surface.occlusion, float3(0) };
+    ReflectedLight around = light_from_all_sides(surface, to_eye, sky), sum = { around.diffuse, float3(0) };
     add_sun(sum, surface, to_eye);
     add_lamps(sum, surface, to_eye, sky);
-    sum.shine += mirrored_sky(surface, to_eye, sky);
+    if (surface.has_material) sum.shine *= all_bounces(surface, to_eye);
+    sum.shine += around.shine;
     return sum;
 }
 

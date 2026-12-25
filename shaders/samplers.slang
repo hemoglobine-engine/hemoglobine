@@ -44,6 +44,16 @@
     }
 }
 
+// `direction` leads from the middle of the cube to the place, and its length does not matter.
+[ForceInline] float4 sample_cube_mip(TextureCube<float4> image, float3 direction, float mip_level) {
+    __target_switch {
+    case metal:
+        __requirePrelude("constexpr sampler mip_sampler(filter::linear, mip_filter::linear, address::clamp_to_edge);");
+        __intrinsic_asm "$0.sample(mip_sampler, $1, level($2))";
+    default: return image.SampleLevel(mip_sampler_slot, direction, mip_level);
+    }
+}
+
 // `step_x` and `step_y` say how far `place` moves from one pixel to the next.
 [ForceInline] float4 sample_sharp(Texture2D<float4> image, float2 place, float2 step_x, float2 step_y) {
     __target_switch {

@@ -1,6 +1,7 @@
 // The sum of all light at a surface. Each light has a file of its own, and this one only adds them up. flat_renderer_lighting.slang holds the same for the shaders in Slang: change both.
 #include "flat_renderer_data.metal"
 #include "flat_renderer_surface.metal"
+#include "surroundings.metal"
 #include "flat_renderer_reflection.metal"
 #include "flat_renderer_mist.metal"
 #include "flat_renderer_fog.metal"
@@ -9,15 +10,16 @@
 #include "flat_renderer_lamps.metal"
 
 // A light that needs one more buffer or texture puts it into its own struct and its own `ARGS`, so no shader that lights a surface has to change.
-struct Lighting { constant View& view; constant SkyData& sky_colors; constant RenderSettings& settings; SunShadows sun; Lamps lamps; };
-#define LIGHTING_ARGS SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS
-#define LIGHTING(view) (Lighting{ view, sky_colors, settings, SUN_SHADOWS, LAMPS })
+struct Lighting { constant View& view; constant SkyData& sky_colors; constant RenderSettings& settings; SunShadows sun; Lamps lamps; Surroundings around; };
+#define LIGHTING_ARGS SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, SURROUNDINGS_ARGS
+#define LIGHTING(view) (Lighting{ view, sky_colors, settings, SUN_SHADOWS, LAMPS, SURROUNDINGS })
 
 static inline ReflectedLight reflected_light(Lighting light, SurfacePoint surface, float3 to_eye, Open sky) {
-    ReflectedLight sum = { ambient_light(light.view, light.sky_colors, light.settings, surface, sky) * surface.occlusion, float3(0) };
+    ReflectedLight around = light_from_all_sides(light.view, light.sky_colors, light.settings, light.around, surface, to_eye, sky), sum = { around.diffuse, float3(0) };
     add_sun(sum, light.view, light.sky_colors, light.sun, surface, to_eye);
-    add_lamps(sum, light.lamps, surface, to_eye, sky);
-    sum.shine += mirrored_sky(light.view, light.sky_colors, light.settings, surface, to_eye, sky);
+    add_lamps(sum, light.lamps, light.around, surface, to_eye, sky);
+    if (surface.has_material) sum.shine *= all_bounces(light.around, surface, to_eye);
+    sum.shine += around.shine;
     return sum;
 }
 
