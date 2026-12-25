@@ -1,0 +1,53 @@
+namespace platform
+
+// What the `Id` of a buffer stands for.
+@repr(C) @derive(VulkanData, Copy) struct VulkanBuffer { object: VulkanObject, buffer: u64, gpu_address: u64, bytes: u64, memory: VulkanMemory }
+
+fn VulkanBuffer.of(id: Id) -> VulkanBuffer needs { Rt } { load_struct(id.memory_address()) }
+
+// Everything that a buffer of the engine can be used for, because `create_buffer` does not ask.
+priv const BUFFER_USAGE: u32 = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+
+// Gives the address of a `VulkanBuffer`.
+fn VulkanDevice.create_buffer_object(device: VulkanDevice, bytes: u64, purpose: MemoryUse, has_queue_lock: bool) -> u64 needs { Rt } {
+    let arguments = Arguments.open()
+    defer arguments.close()
+    // `vkCmdFillBuffer` clears whole words.
+    let size = round_up(std.num.max(bytes, 1), 4)
+    let made_at = arguments.reserve(8)
+    let info = arguments.put(VkBufferCreateInfo { size, usage: BUFFER_USAGE, sharing_mode: VK_SHARING_MODE_EXCLUSIVE })
+    check_vulkan(call_vulkan_once(device.calls.create_buffer, device.device, info, 0, made_at), "vkCreateBuffer")
+    let buffer = word_at(made_at)
+
+    let own_at = arguments.put(VkMemoryDedicatedRequirements {})
+    let needed_at = arguments.put(VkMemoryRequirements2 { p_next: own_at })
+    let _ = call_vulkan_once(device.calls.get_buffer_requirements, device.device, arguments.put(VkBufferMemoryRequirementsInfo2 { buffer }), needed_at)
+    let needs_own = load_struct<VkMemoryDedicatedRequirements>(own_at).prefers_dedicated_allocation != 0
+    let memory = device.take_memory(load_struct<VkMemoryRequirements2>(needed_at).memory_requirements, purpose, MemoryOwner { buffer, needs_own }, has_queue_lock)
+    check_vulkan(call_vulkan_once(device.calls.bind_buffer_memory, device.device, buffer, memory.memory, memory.offset), "vkBindBufferMemory")
+    let gpu_address = call_vulkan([TAKES_WORDS, device.calls.get_buffer_address, device.device, arguments.put(VkBufferDeviceAddressInfo { buffer }), 0, 0, 0, 0, 0, 0])
+    let address = allocate_memory(std.mem.size_of<VulkanBuffer>())
+    store_struct(address, VulkanBuffer { object: VulkanObject { device: device.address, kind: BUFFER_OBJECT }, buffer, gpu_address, bytes: size, memory })
+    address
+}
+
+// A new buffer of Metal holds zeros, so this one does too, unless the caller fills it at once.
+fn VulkanDevice.create_vulkan_buffer(device: VulkanDevice, bytes: u64, purpose: MemoryUse, is_cleared: bool) -> Buffer needs { Rt } {
+    let address = device.create_buffer_object(bytes, purpose, false)
+    let made = load_struct<VulkanBuffer>(address)
+    if is_cleared && purpose != .Private { let _ = Rt.clear_memory(made.memory.address, 0, made.bytes) }
+    if is_cleared && purpose == .Private {
+        let state = device.lock_queue()
+        let command_buffer = device.open_upload_batch(mut state).command_buffer
+        let _ = call_vulkan_once(device.calls.fill_buffer, command_buffer, made.buffer, 0, VK_WHOLE_SIZE, 0)
+        device.unlock_queue(state)
+    }
+    Buffer { id: vulkan_id(address), address: made.memory.address, bytes }
+}
+
+fn VulkanDevice.destroy_buffer(device: VulkanDevice, address: u64) needs { Rt } {
+    let object = load_struct<VulkanBuffer>(address)
+    let _ = call_vulkan_once(device.calls.destroy_buffer, device.device, object.buffer, 0)
+    device.free_memory(object.memory)
+    Rt.free_memory(address)
+}

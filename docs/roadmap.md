@@ -187,7 +187,7 @@ All files have the namespace `platform`, so a file can move without a change for
 | `metal` | The graphics of macOS |
 | `macos` | The window, cursors, gamepads, haptics, sound, processes, local sockets, languages, and what reads Objective-C objects |
 | `windows` | What Windows does in another way. A function that a public call hands over to begins with `win_` |
-| `vulkan` | Finds Vulkan and calls it. It has no code for one system but the place of the library, so it also runs on a Mac |
+| `vulkan` | The graphics of Windows. It has no code for one system but the place of the library, the surface of a window and the locks, so it also runs on a Mac |
 
 ### What each platform gives
 
@@ -199,7 +199,8 @@ All files have the namespace `platform`, so a file can move without a change for
 | Working folder, values of the environment, folder for saves, languages | Foundation | Compiled. Saves go to `%APPDATA%` |
 | Clock, time of a thread | Foundation, `clock_gettime_nsec_np` | Compiled. The clock is `QueryPerformanceCounter`, as for the sound of Windows |
 | Finding and calling Vulkan | Compiled | Compiled |
-| Graphics | Metal | Missing: all of `metal`, with Vulkan |
+| Device, queue, memory, buffers, textures, views, samplers, uploads, reading back, the pictures of a window | Metal, and Vulkan through MoltenVK | Written, but never compiled for Windows and never run on either system |
+| Shaders, pipelines, frames, passes, fences, pass timer | Metal | Missing. `Gpu.compile_library` fails with a `GpuError`, so a game with Vulkan ends at its start with a reason |
 | Window, screen, events, clipboard | AppKit | Missing: user32. `Key` has the key codes of macOS, which are also in the saved bindings, so Windows needs a table from its own codes to `Key` |
 | Cursors | `NSCursor` | Missing: `CreateIconIndirect`. The outlines are shared, but `create_cursor` still draws the pixels and makes the `NSCursor` in one function |
 | Gamepads, rumble | GameController, Core Haptics | Missing: XInput or GameInput. `Gamepad` and `RumbleMixer` are shared |
@@ -255,15 +256,20 @@ blood build GAME.main --target x86_64-pc-windows-msvc -o GAME.exe
 
 ### Vulkan, also on a Mac
 
-Vulkan can be proved only on the Mac, so the same code has to run there through MoltenVK. This is decided, and `vulkan/` holds the first part of it. The renderer behind it is missing.
+Vulkan can be proved only on the Mac, so the same code has to run there through MoltenVK. `vulkan/` holds the device and its resources. The shaders, pipelines, frames and passes behind it are missing.
 
-- **The choice is made at the start.** Windows always takes Vulkan. On macOS `Gpu.open` takes Metal, and Vulkan if `HEMOGLOBINE_GRAPHICS` is `vulkan`. If no Vulkan is found, that is an error and not a silent Metal. `Gpu.open` does not ask yet. It will be the only place that does: everything else comes from the `Gpu`.
+- **The choice is made at the start.** Windows always takes Vulkan. On macOS `Gpu.open` takes Metal, and Vulkan if `HEMOGLOBINE_GRAPHICS` is `vulkan`. If no Vulkan is found, that is a `GpuError` and not a silent Metal. `Gpu.open` is the only place that asks: everything else comes from the `Gpu`.
+- **`HEMOGLOBINE_GRAPHICS_DEBUG=1` turns on the validation layers.** Their warnings and errors go to the errors of the program. Without the layers the game does not start and says how to install them.
+- **`Id` minus 1 is an address.** There lies a `VulkanDevice`, `VulkanBuffer`, `VulkanTexture` or `VulkanSwapchain`, and `load_struct` reads it. For a sampler it is one word, the `VkSampler`.
+- **`tools/vulkan_layouts.py` compares the declarations with the headers of Khronos.** Run it after each change of `structs`, `constants` or the features in `device`. The compiler itself compares only the sizes.
 - **The handle says which it is.** The `Id` of a Metal object is an address and therefore even, and that of a Vulkan object is odd. So a call of the graphics begins with `if std.os.target() is .Windows || pass.encoder.is_vulkan() { return ... }`. A program for Windows has no code for Metal. A program for macOS has both, and pays one test of a bit for each call.
 - **Nobody links Vulkan.** `VulkanLibrary.open` loads `vulkan-1.dll` on Windows, and on a Mac the loader of Khronos or MoltenVK from Homebrew. So a game also starts where no Vulkan is and can say what is missing, and a game for macOS ships no MoltenVK. MoltenVK calls itself a portability driver, so the loader of Khronos shows it only to an instance with `VK_KHR_portability_enumeration`.
 - **A pass writes its calls down.** Blood calls an address that it finds at run time only through an `@indirect` function, and `Rt` can have none, because the callbacks of the sound need `Rt`. So `call_vulkan` hands a list of calls to one function for C, which makes them all. Each entry into that function costs three lookups of values of the thread and a few checks, too much for each draw. So a draw of a `RenderPass` only writes ten words into memory that the frame keeps, and `RenderPass.end` hands them over at once. The compiled code of a trial makes three small copies for each draw. Its time has not been measured.
 - **The list lies behind the `Id` of the pass.** A `RenderPass` is borrowed and not `mut` when it draws, and one worker owns it. What a call takes by address, such as a viewport, must lie in the same memory until the pass ends.
 - **Each function of Vulkan takes at most eight words**, or a command buffer and three `f32`. Only `vkCmdPipelineBarrier` and `vkCmdWaitEvents` of the Khronos functions take more, and `vkCmdPipelineBarrier2` and `vkCmdWaitEvents2` do their work.
-- **Metal orders the passes by itself, and Vulkan does not.** `render_graph` knows what each pass reads and writes. A pass outside of it needs a barrier for everything in front of it.
+- **Metal orders the passes by itself, and Vulkan does not.** `render_graph` knows what each pass reads and writes. A pass outside of it needs a barrier for everything in front of it. A barrier names no texture, because every texture stays in the layout `GENERAL`.
+- **A frame tells the device when it begins and ends.** `VulkanDevice.begin_work` gives it a number, `submit` hands its command buffers to the queue and gives the number to wait for, and `end_work` comes after that. What anybody frees in between lives on until the graphics card is done, as with Metal. An upload of `Texture.write_level` or a new private buffer goes in front of the next `submit`.
+- **`submit` takes the drawables too.** It waits until the picture of the window is free, changes its layout, and shows it. A `Drawable` must be drawn into by the same `submit` that gets it.
 - **The Y axis of the screen points the other way in Vulkan.** A viewport with a negative height turns it, so no shader changes. Depth goes from 0 to 1 in both.
 
 The Mac cannot prove everything. MoltenVK 1.4.2 gives Vulkan 1.4, but names no extension for ray queries or for mesh shaders, and a graphics card in a PC has memory of its own. Both need a computer with Windows.

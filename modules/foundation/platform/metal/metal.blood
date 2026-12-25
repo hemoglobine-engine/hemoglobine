@@ -35,7 +35,14 @@ pub fn PixelFormat.code(pixel_format: PixelFormat) -> u64 {
 // A queue without a number takes 64 (Apple, `MTLDevice.makeCommandQueue`) and then stops the thread that asks for one more. A frame with a part for each worker needs more, and it would wait for itself. The number is that of wgpu-hal 29.0.2, `MAX_COMMAND_BUFFERS`.
 priv const MAX_COMMAND_BUFFERS: u64 = 4096
 
-pub fn Gpu.open() -> Gpu needs { Rt } {
+priv const GRAPHICS_SWITCH: str = "HEMOGLOBINE_GRAPHICS"
+
+// Windows has only Vulkan. A Mac takes Metal, and Vulkan if somebody asks for it, to try the code of Windows. Nothing but this call chooses: the rest follows from the `Gpu`.
+pub fn Gpu.open() -> Gpu needs { Rt } fails { GpuError } {
+    if std.os.target() is .Windows { return open_vulkan_gpu()? }
+    let wanted = environment_value(GRAPHICS_SWITCH) ?? ""
+    if wanted == "vulkan" { return open_vulkan_gpu()? }
+    if !wanted.is_empty() && wanted != "metal" { fail GpuError { message: "$GRAPHICS_SWITCH is \"$wanted\", but it can only be metal or vulkan." } }
     let dev = Rt.metal_device()
     let queue = Rt.o_u(dev, Rt.sel(c"newCommandQueueWithMaxCommandBufferCount:"), MAX_COMMAND_BUFFERS)
     let name = Rt.cstr(Rt.o(dev, Rt.sel(c"name")), Rt.sel(c"UTF8String")).to_str() ?? "?"
@@ -44,18 +51,33 @@ pub fn Gpu.open() -> Gpu needs { Rt } {
 
 pub fn Gpu.create_buffer_f32(gpu: Gpu, data: [f32]) -> Buffer needs { Rt } {
     if data.len() == 0 { return gpu.create_buffer(4) }
+    if std.os.target() is .Windows || gpu.device.is_vulkan() {
+        let buffer = VulkanDevice.of(gpu.device).create_vulkan_buffer(data.len() * 4, .Shared, false)
+        buffer.write_f32(0, data)
+        return buffer
+    }
     let id = Rt.o_f32s(gpu.device, Rt.sel(c"newBufferWithBytes:length:options:"), data, data.len() * 4, 0)
     Buffer { id, address: Rt.u(id, Rt.sel(c"contents")), bytes: data.len() * 4 }
 }
 
 pub fn Gpu.create_buffer_u32(gpu: Gpu, data: [u32]) -> Buffer needs { Rt } {
     if data.len() == 0 { return gpu.create_buffer(4) }
+    if std.os.target() is .Windows || gpu.device.is_vulkan() {
+        let buffer = VulkanDevice.of(gpu.device).create_vulkan_buffer(data.len() * 4, .Shared, false)
+        buffer.write_u32(0, data)
+        return buffer
+    }
     let id = Rt.o_u32s(gpu.device, Rt.sel(c"newBufferWithBytes:length:options:"), data, data.len() * 4, 0)
     Buffer { id, address: Rt.u(id, Rt.sel(c"contents")), bytes: data.len() * 4 }
 }
 
 pub fn Gpu.create_buffer_u8(gpu: Gpu, data: [u8]) -> Buffer needs { Rt } {
     if data.len() == 0 { return gpu.create_buffer(4) }
+    if std.os.target() is .Windows || gpu.device.is_vulkan() {
+        let buffer = VulkanDevice.of(gpu.device).create_vulkan_buffer(data.len(), .Shared, false)
+        let _ = Rt.copy_bytes(buffer.address, data, data.len())
+        return buffer
+    }
     let id = Rt.o_bytes(gpu.device, Rt.sel(c"newBufferWithBytes:length:options:"), data, data.len(), 0)
     Buffer { id, address: Rt.u(id, Rt.sel(c"contents")), bytes: data.len() }
 }
@@ -63,6 +85,7 @@ pub fn Gpu.create_buffer_u8(gpu: Gpu, data: [u8]) -> Buffer needs { Rt } {
 pub fn Gpu.create_buffer(gpu: Gpu, bytes: u64) -> Buffer needs { Rt } { create_shared_buffer(gpu.device, bytes) }
 
 fn create_shared_buffer(device: Id, bytes: u64) -> Buffer needs { Rt } {
+    if std.os.target() is .Windows || device.is_vulkan() { return VulkanDevice.of(device).create_vulkan_buffer(bytes, .Shared, true) }
     let id = Rt.o_uu(device, Rt.sel(c"newBufferWithLength:options:"), bytes, 0)
     Buffer { id, address: Rt.u(id, Rt.sel(c"contents")), bytes }
 }
@@ -88,24 +111,43 @@ priv const PRIVATE_STORAGE: u64 = 32
 
 fn Buffer.create_larger(buffer: Buffer, bytes: u64) -> Buffer needs { Rt } {
     let all = std.num.max(bytes, buffer.bytes * 2)
+    if std.os.target() is .Windows || buffer.id.is_vulkan() { return load_struct<VulkanDevice>(VulkanBuffer.of(buffer.id).object.device).create_vulkan_buffer(all, .Shared, true) }
     let id = Rt.o_uu(Rt.o(buffer.id, Rt.sel(c"device")), Rt.sel(c"newBufferWithLength:options:"), all, 0)
     Buffer { id, address: Rt.u(id, Rt.sel(c"contents")), bytes: all }
 }
 
-pub fn Buffer.free(move buffer: Buffer) needs { Rt } { Rt.v(buffer.id, Rt.sel(c"release")) }
+pub fn Buffer.free(move buffer: Buffer) needs { Rt } {
+    if std.os.target() is .Windows || buffer.id.is_vulkan() { return retire_vulkan_object(buffer.id) }
+    Rt.v(buffer.id, Rt.sel(c"release"))
+}
 
 // A frame that already bound the old buffer keeps it until the GPU is done.
 pub fn Buffer.replace(mut buffer: Buffer, move replacement: Buffer) needs { Rt } { std.mem.replace(mut buffer, move replacement).free() }
 
-pub fn Gpu.create_private_buffer(gpu: Gpu, bytes: u64) -> PrivateBuffer needs { Rt } { PrivateBuffer { id: Rt.o_uu(gpu.device, Rt.sel(c"newBufferWithLength:options:"), bytes, PRIVATE_STORAGE), bytes } }
+pub fn Gpu.create_private_buffer(gpu: Gpu, bytes: u64) -> PrivateBuffer needs { Rt } {
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return PrivateBuffer { id: VulkanDevice.of(gpu.device).create_vulkan_buffer(bytes, .Private, true).id, bytes } }
+    PrivateBuffer { id: Rt.o_uu(gpu.device, Rt.sel(c"newBufferWithLength:options:"), bytes, PRIVATE_STORAGE), bytes }
+}
 
-pub fn PrivateBuffer.free(move buffer: PrivateBuffer) needs { Rt } { Rt.v(buffer.id, Rt.sel(c"release")) }
+pub fn PrivateBuffer.free(move buffer: PrivateBuffer) needs { Rt } {
+    if std.os.target() is .Windows || buffer.id.is_vulkan() { return retire_vulkan_object(buffer.id) }
+    Rt.v(buffer.id, Rt.sel(c"release"))
+}
 
 // A frame that already bound the old buffer keeps it until the GPU is done.
 pub fn PrivateBuffer.replace(mut buffer: PrivateBuffer, move replacement: PrivateBuffer) needs { Rt } { std.mem.replace(mut buffer, move replacement).free() }
 
 // All Macs with an Apple chip have the BC formats (Apple, "Metal Feature Set Tables"), but not every device that runs Metal.
-pub fn Gpu.has_bc_formats(gpu: Gpu) -> bool needs { Rt } { Rt.b(gpu.device, Rt.sel(c"supportsBCTextureCompression")) != 0 }
+pub fn Gpu.has_bc_formats(gpu: Gpu) -> bool needs { Rt } {
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return VulkanDevice.of(gpu.device).has_bc_formats != 0 }
+    Rt.b(gpu.device, Rt.sel(c"supportsBCTextureCompression")) != 0
+}
+
+// Vulkan names each number of samples by the bit with that value (Vulkan specification, `VkSampleCountFlagBits`).
+priv fn Gpu.takes_samples(gpu: Gpu, samples: u64) -> bool needs { Rt } {
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return std.u64.popcount(samples) == 1 && samples & VulkanDevice.of(gpu.device).sample_counts.to_u64() != 0 }
+    Rt.b_u(gpu.device, Rt.sel(c"supportsTextureSampleCount:"), samples) != 0
+}
 
 // Metal does not compress a texture with `shader_write` (Apple, "Optimizing texture data"), so ask for it only where a shader writes.
 pub fn Gpu.create_texture(gpu: Gpu, pixel_format: PixelFormat, w: u64, h: u64, target: bool, mips: bool, storage: StorageMode = .Shared, shader_write: bool = false) -> Texture needs { Rt } {
@@ -118,7 +160,8 @@ pub fn Gpu.create_texture_with(gpu: Gpu, descriptor: TextureDescriptor) -> Textu
     assert !shader_write || (format != .Depth32F && storage != .Memoryless)
     assert !format.is_compressed() || (gpu.has_bc_formats() && !target && !shader_write && storage != .Memoryless)
     assert shape.takes_size(w, h) && levels >= 1 && levels <= full_level_count(w, h, shape.depth())
-    assert samples == 1 || ((shape is .Flat | .Array(_)) && levels == 1 && !shader_write && Rt.b_u(gpu.device, Rt.sel(c"supportsTextureSampleCount:"), samples) != 0)
+    assert samples == 1 || ((shape is .Flat | .Array(_)) && levels == 1 && !shader_write && gpu.takes_samples(samples))
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return Texture { id: VulkanDevice.of(gpu.device).create_vulkan_texture(descriptor), w, h, format, shape, levels, samples } }
     let d = Rt.o(Rt.cls(c"MTLTextureDescriptor"), Rt.sel(c"new"))
     Rt.v_u(d, Rt.sel(c"setTextureType:"), shape.code(samples))
     Rt.v_u(d, Rt.sel(c"setPixelFormat:"), format.code())
@@ -158,6 +201,7 @@ pub fn Texture.create_view(texture: Texture, range: TextureRange) -> Texture nee
     assert levels >= 1 && first.level + levels <= source.levels && first.slice + seen.slice_count(0) <= source.slice_count(first.level)
     assert shape.takes_size(size.w, size.h) && is_volume == (shape is .Volume(_)) && (!is_volume || shape.depth() == size.d)
     assert source.samples == 1 || (shape is .Flat | .Array(_))
+    if std.os.target() is .Windows || texture.id.is_vulkan() { return Texture { id: create_vulkan_view(source.id, range), w: size.w, h: size.h, format: source.format, shape, levels, samples: source.samples } }
     let slices = if is_volume { IndexRange { first: 0, count: 1 } } else { IndexRange { first: first.slice, count: seen.slice_count(0) } }
     let id = Rt.o_view(
         source.id, Rt.sel(c"newTextureViewWithPixelFormat:textureType:levels:slices:"), source.format.code(), shape.code(source.samples), IndexRange { first: first.level, count: levels }, slices
@@ -165,23 +209,29 @@ pub fn Texture.create_view(texture: Texture, range: TextureRange) -> Texture nee
     Texture { id, w: size.w, h: size.h, format: source.format, shape, levels, samples: source.samples }
 }
 
-pub fn Texture.free(move texture: Texture) needs { Rt } { Rt.v(texture.id, Rt.sel(c"release")) }
+pub fn Texture.free(move texture: Texture) needs { Rt } {
+    if std.os.target() is .Windows || texture.id.is_vulkan() { return retire_vulkan_object(texture.id) }
+    Rt.v(texture.id, Rt.sel(c"release"))
+}
 
 // A frame that already bound the old texture keeps it until the GPU is done.
 pub fn Texture.replace(mut texture: Texture, move replacement: Texture) needs { Rt } { std.mem.replace(mut texture, move replacement).free() }
 
 pub fn Texture.write_level(texture: Texture, level: u64, w: u64, h: u64, data: [u8]) needs { Rt } {
     assert data.len() >= texture.format.image_bytes(w, h)
+    if std.os.target() is .Windows || texture.id.is_vulkan() { return write_vulkan_texture(texture.id, TextureArea { level, w, h }, texture.format, data, texture.format.row_bytes(w)) }
     Rt.v_region(texture.id, Rt.sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), Region { x: 0, y: 0, z: 0, w, h, d: 1 }, level, data, texture.format.row_bytes(w))
 }
 
 pub fn Texture.write_region(texture: Texture, x: u64, y: u64, w: u64, h: u64, data: [u8], row: u64) needs { Rt } {
     assert h == 0 || data.len() >= (h - 1) * row + w * texture.format.bytes_per_pixel()
+    if std.os.target() is .Windows || texture.id.is_vulkan() { return write_vulkan_texture(texture.id, TextureArea { x, y, w, h }, texture.format, data, row) }
     Rt.v_region(texture.id, Rt.sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), Region { x, y, z: 0, w, h, d: 1 }, 0, data, row)
 }
 
 pub fn Texture.write_region_f32(texture: Texture, x: u64, y: u64, w: u64, h: u64, data: [f32]) needs { Rt } {
     assert data.len() * 4 >= w * h * texture.format.bytes_per_pixel()
+    if std.os.target() is .Windows || texture.id.is_vulkan() { return write_vulkan_texture_f32(texture.id, TextureArea { x, y, w, h }, texture.format, data) }
     Rt.v_region_f32(texture.id, Rt.sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), Region { x, y, z: 0, w, h, d: 1 }, 0, data, w * texture.format.bytes_per_pixel())
 }
 
@@ -193,6 +243,8 @@ fn from_first_error(text: str) -> str {
 }
 
 pub fn Gpu.compile_library(gpu: Gpu, source: str) -> ShaderLibrary needs { Rt } fails { GpuError } {
+    // Every game compiles its shaders before its first frame, so it stops here and not in a call that Vulkan does not have yet.
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { fail GpuError { message: "${gpu.name} runs with Vulkan, but the engine cannot draw with Vulkan yet: its shaders, pipelines and passes are missing." } }
     let err: u64 = 0
     let lib = Rt.o_ooe(gpu.device, Rt.sel(c"newLibraryWithSource:options:error:"), ns_string(source), .None, mut err)
     let .Some(id) = lib else { fail GpuError { message: "shader: ${from_first_error(error_text(err))}" } }
@@ -298,6 +350,7 @@ priv fn CompareFunction.code(compare: CompareFunction) -> u64 {
 
 pub fn Gpu.create_sampler(gpu: Gpu, descriptor: SamplerDescriptor) -> Sampler needs { Rt } {
     assert descriptor.max_anisotropy >= 1 && descriptor.max_anisotropy <= 16
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return Sampler { id: VulkanDevice.of(gpu.device).create_vulkan_sampler(descriptor) } }
     let d = Rt.o(Rt.cls(c"MTLSamplerDescriptor"), Rt.sel(c"new"))
     Rt.v_u(d, Rt.sel(c"setMinFilter:"), descriptor.min_filter.code())
     Rt.v_u(d, Rt.sel(c"setMagFilter:"), descriptor.mag_filter.code())
@@ -719,6 +772,13 @@ pub fn RenderPass.update_fence(pass: RenderPass, fence: Fence, after: RenderStag
 pub fn Texture.read_depth(texture: Texture, x: u64, y: u64, w: u64, h: u64) -> Vec<f32> needs { Rt } {
     assert texture.format == .Depth32F && x + w <= texture.w && y + h <= texture.h
     let depths: Vec<f32> = Vec.filled(w * h, 0.0)
+    if std.os.target() is .Windows || texture.id.is_vulkan() {
+        if depths.is_empty() { return depths }
+        let buffer = read_vulkan_texture(texture.id, TextureArea { x, y, w, h }, texture.format)
+        let _ = Rt.f32s_at(mut depths, buffer.address, w * h * 4)
+        buffer.free()
+        return depths
+    }
     if depths.len() > 0 { Rt.v_read_f32(texture.id, Rt.sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:"), mut depths, w * 4, Region { x, y, z: 0, w, h, d: 1 }, 0) }
     depths
 }
@@ -727,13 +787,21 @@ pub fn Texture.read_depth(texture: Texture, x: u64, y: u64, w: u64, h: u64) -> V
 pub fn Texture.read_region(texture: Texture, x: u64, y: u64, w: u64, h: u64) -> Vec<u8> needs { Rt } {
     assert texture.format.bytes_per_pixel() == 4 && x + w <= texture.w && y + h <= texture.h
     let pixels: Vec<u8> = Vec.filled(w * h * 4, 0)
+    if std.os.target() is .Windows || texture.id.is_vulkan() {
+        if !pixels.is_empty() { read_vulkan_bytes(texture.id, TextureArea { x, y, w, h }, texture.format, mut pixels) }
+        return pixels
+    }
     if pixels.len() > 0 { Rt.v_read(texture.id, Rt.sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:"), mut pixels, w * 4, Region { x, y, z: 0, w, h, d: 1 }, 0) }
     pixels
 }
 
 pub fn Texture.read_rgba(texture: Texture) -> Vec<u8> needs { Rt } {
     let out: Vec<u8> = Vec.filled(texture.w * texture.h * 4, 0)
-    Rt.v_read(texture.id, Rt.sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:"), mut out, texture.w * 4, Region { x: 0, y: 0, z: 0, w: texture.w, h: texture.h, d: 1 }, 0)
+    if std.os.target() is .Windows || texture.id.is_vulkan() {
+        read_vulkan_bytes(texture.id, TextureArea { w: texture.w, h: texture.h }, texture.format, mut out)
+    } else {
+        Rt.v_read(texture.id, Rt.sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:"), mut out, texture.w * 4, Region { x: 0, y: 0, z: 0, w: texture.w, h: texture.h, d: 1 }, 0)
+    }
     if texture.format is .Bgra8 | .Bgra8Srgb {
         for i in 0..texture.w * texture.h {
             let b = out[i * 4]

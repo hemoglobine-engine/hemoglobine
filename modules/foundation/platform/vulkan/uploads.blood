@@ -1,0 +1,165 @@
+namespace platform
+
+// What the processor writes into a texture goes through memory that both sides see, and a command buffer copies it from there. All uploads of all threads share one open batch. It goes in front of the next submission, so whoever submits later finds them done.
+
+// The command buffer and the memory of one batch. They are used again when the submission that had them is done.
+@repr(C) @derive(VulkanData, Copy) struct UploadBatch { command_pool: u64, command_buffer: u64, staging: u64, staging_address: u64, used: u64 = 0, submission: u64 = 0 }
+
+// No source. Two can wait for the graphics card, as many as the frames of `FrameQueue`, while the third fills.
+const UPLOAD_BATCHES: u64 = 3
+// 16 MB, as the ring buffer for textures in the example of Unity, `QualitySettings.asyncUploadBufferSize`. That it is the best size has no source.
+const STAGING_BYTES: u64 = 16777216
+
+// Where the processor writes the bytes of one upload, and where the copy finds them. `is_own` says that they have a buffer for themselves.
+@derive(Copy) struct StagingPlace { command_buffer: u64, buffer: u64, offset: u64, address: u64, is_own: bool = false }
+
+fn VulkanDevice.open_upload_batch(device: VulkanDevice, mut state: QueueState) -> UploadBatch needs { Rt } {
+    if state.open_batch != 0 { return load_struct(state.open_batch) }
+    let address = device.work + UPLOAD_BATCHES_AT + state.batches_opened % UPLOAD_BATCHES * std.mem.size_of<UploadBatch>()
+    let batch = load_struct<UploadBatch>(address)
+    if batch.command_pool == 0 {
+        batch = device.create_upload_batch()
+    } else {
+        device.wait_with_lock(mut state, batch.submission)
+        check_vulkan(call_vulkan_once(device.calls.reset_command_pool, device.device, batch.command_pool, 0), "vkResetCommandPool")
+    }
+    batch.used = 0
+    store_struct(address, batch)
+    state.open_batch = address
+    state.batches_opened += 1
+    let arguments = state.arguments_for()
+    device.begin_commands(mut arguments, batch.command_buffer, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
+    device.record_barrier(mut arguments, batch.command_buffer, ALL_WORK, COPIES)
+    batch
+}
+
+priv fn VulkanDevice.create_upload_batch(device: VulkanDevice) -> UploadBatch needs { Rt } {
+    let arguments = Arguments.open()
+    defer arguments.close()
+    let command_pool = device.create_command_pool(mut arguments, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT)
+    let staging = load_struct<VulkanBuffer>(device.create_buffer_object(STAGING_BYTES, .Staging, true))
+    UploadBatch { command_pool, command_buffer: device.create_command_buffer(mut arguments, command_pool), staging: staging.buffer, staging_address: staging.memory.address }
+}
+
+// Gives the command buffer of the open batch, or 0.
+fn VulkanDevice.close_upload_batch(device: VulkanDevice, mut state: QueueState, submission: u64) -> u64 needs { Rt } {
+    if state.open_batch == 0 { return 0 }
+    let batch = load_struct<UploadBatch>(state.open_batch)
+    let arguments = state.arguments_for()
+    device.record_barrier(mut arguments, batch.command_buffer, COPIES, ALL_WORK)
+    device.end_commands(batch.command_buffer)
+    batch.submission = submission
+    store_struct(state.open_batch, batch)
+    state.open_batch = 0
+    batch.command_buffer
+}
+
+priv fn VulkanDevice.reserve_staging(device: VulkanDevice, mut state: QueueState, bytes: u64, alignment: u64) -> StagingPlace needs { Rt } {
+    let batch = device.open_upload_batch(mut state)
+    if bytes > STAGING_BYTES {
+        let address = device.create_buffer_object(bytes, .Staging, true)
+        let own = load_struct<VulkanBuffer>(address)
+        state.add_waiting(address, state.submitted + 1)
+        return StagingPlace { command_buffer: batch.command_buffer, buffer: own.buffer, offset: 0, address: own.memory.address, is_own: true }
+    }
+    let offset = round_up(batch.used, alignment)
+    if offset + bytes > STAGING_BYTES {
+        let _ = device.submit_with_lock(mut state, [], [])
+        batch = device.open_upload_batch(mut state)
+        offset = 0
+    }
+    batch.used = offset + bytes
+    store_struct(state.open_batch, batch)
+    StagingPlace { command_buffer: batch.command_buffer, buffer: batch.staging, offset, address: batch.staging_address + offset }
+}
+
+// A part of one picture of a texture. `slice` is a depth in a `Volume`.
+@derive(Copy) struct TextureArea { level: u64 = 0, slice: u64 = 0, x: u64 = 0, y: u64 = 0, w: u64, h: u64 }
+
+// An upload whose bytes are still missing. It holds the lock of the queue until `finish`.
+struct TextureWrite { device: VulkanDevice, state: QueueState, texture: VulkanTexture, area: TextureArea, place: StagingPlace }
+
+fn begin_texture_write(id: Id, area: TextureArea, format: PixelFormat) -> TextureWrite needs { Rt } {
+    let texture = VulkanTexture.of(id)
+    let device = load_struct<VulkanDevice>(texture.object.device)
+    let state = device.lock_queue()
+    // An offset is a multiple of 4 and of the bytes of a block (Vulkan specification, `vkCmdCopyBufferToImage`). All of these are powers of two.
+    let alignment = std.num.max(std.num.max(format.bytes_per_block(), 4), device.copy_alignment)
+    let place = device.reserve_staging(mut state, format.image_bytes(area.w, area.h), alignment)
+    TextureWrite { device, state, texture, area, place }
+}
+
+fn TextureWrite.finish(mut write: TextureWrite) needs { Rt } {
+    let TextureWrite { device, texture, area, place, .. } = write
+    let arguments = write.state.arguments_for()
+    // Two copies of one batch have no order, so one that writes into the same level again waits for the ones before it. `mark` holds the number of the batch that wrote last, and its levels as bits.
+    let level_bit = 1u64 << (texture.first_level.to_u64() + area.level)
+    let is_same_batch = word_at(texture.mark) == write.state.batches_opened
+    let written_levels = if is_same_batch { word_at(texture.mark + 8) } else { 0 }
+    if written_levels & level_bit != 0 {
+        device.record_barrier(mut arguments, place.command_buffer, COPIES, COPIES)
+        written_levels = 0
+    }
+    set_word_at(texture.mark, write.state.batches_opened)
+    set_word_at(texture.mark + 8, written_levels | level_bit)
+    let copy_at = arguments.put(texture.copy_of(area, place.offset))
+    let _ = call_vulkan_once(device.calls.copy_buffer_to_image, place.command_buffer, place.buffer, texture.image, VK_IMAGE_LAYOUT_GENERAL.to_u64(), 1, copy_at)
+    // So the memory of large uploads does not pile up while a level loads.
+    if place.is_own { let _ = device.submit_with_lock(mut write.state, [], []) }
+    device.unlock_queue(write.state)
+}
+
+// What `vkCmdCopyBufferToImage` and `vkCmdCopyImageToBuffer` take, for rows with no gap between them.
+fn VulkanTexture.copy_of(texture: VulkanTexture, area: TextureArea, buffer_offset: u64) -> VkBufferImageCopy {
+    let (layer, z): (u64, u64) = if texture.is_volume != 0 { (0, area.slice) } else { (texture.first_slice.to_u64() + area.slice, 0) }
+    VkBufferImageCopy {
+        buffer_offset, image_subresource: VkImageSubresourceLayers { aspect_mask: texture.aspect, mip_level: texture.first_level + area.level.to_u32(), base_array_layer: layer.to_u32(), layer_count: 1 }
+        image_offset: VkOffset3D { x: area.x.to_i32(), y: area.y.to_i32(), z: z.to_i32() }, image_extent: VkExtent3D { width: area.w.to_u32(), height: area.h.to_u32(), depth: 1 }
+    }
+}
+
+// Rows of `data` that begin every `row` bytes.
+fn write_vulkan_texture(id: Id, area: TextureArea, format: PixelFormat, data: [u8], row: u64) needs { Rt } {
+    if area.w == 0 || area.h == 0 { return }
+    let write = begin_texture_write(id, area, format)
+    let row_bytes = format.row_bytes(area.w)
+    let row_count = format.image_bytes(area.w, area.h) / row_bytes
+    if row == row_bytes {
+        let _ = Rt.copy_bytes(write.place.address, data, row_bytes * row_count)
+    } else {
+        for y in 0..row_count { let _ = Rt.copy_bytes(write.place.address + y * row_bytes, data[y * row..y * row + row_bytes], row_bytes) }
+    }
+    write.finish()
+}
+
+fn write_vulkan_texture_f32(id: Id, area: TextureArea, format: PixelFormat, data: [f32]) needs { Rt } {
+    if area.w == 0 || area.h == 0 { return }
+    let write = begin_texture_write(id, area, format)
+    let _ = Rt.copy_f32s(write.place.address, data, format.image_bytes(area.w, area.h))
+    write.finish()
+}
+
+// Copies a part of a texture into a buffer that the processor reads, and waits for the graphics card. It sees all that was submitted before. Free the buffer.
+fn read_vulkan_texture(id: Id, area: TextureArea, format: PixelFormat) -> Buffer needs { Rt } {
+    let texture = VulkanTexture.of(id)
+    let device = load_struct<VulkanDevice>(texture.object.device)
+    let buffer = device.create_vulkan_buffer(format.image_bytes(area.w, area.h), .Readback, false)
+    let state = device.lock_queue()
+    let command_buffer = device.open_upload_batch(mut state).command_buffer
+    let arguments = state.arguments_for()
+    device.record_barrier(mut arguments, command_buffer, COPIES, COPIES)
+    let copy_at = arguments.put(texture.copy_of(area, 0))
+    let _ = call_vulkan_once(device.calls.copy_image_to_buffer, command_buffer, texture.image, VK_IMAGE_LAYOUT_GENERAL.to_u64(), VulkanBuffer.of(buffer.id).buffer, 1, copy_at)
+    device.record_barrier(mut arguments, command_buffer, COPIES, PROCESSOR_READS)
+    let submission = device.submit_with_lock(mut state, [], [])
+    device.unlock_queue(state)
+    device.wait_for(submission)
+    buffer
+}
+
+fn read_vulkan_bytes(id: Id, area: TextureArea, format: PixelFormat, mut into: [u8]) needs { Rt } {
+    assert into.len() == format.image_bytes(area.w, area.h)
+    let buffer = read_vulkan_texture(id, area, format)
+    let _ = Rt.bytes_at(mut into, buffer.address, into.len())
+    buffer.free()
+}
