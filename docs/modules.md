@@ -87,7 +87,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `fps` | Frame counter: frames per second and the longest frame | |
 | `resolution_scale` | Render scale, fixed or by a target frame time | `platform` |
 | `time_of_day` | Date, hour and sun position | |
-| `camera` | Camera, frame constants, frustum culling | |
+| `camera` | Camera, frame constants, frustum culling | `platform` |
 | `interaction` | Interactive objects: ray test, distance, mouse hover, the nearest object of each rank. Timed tasks with progress, a pause and a result | `camera` |
 | `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way | `camera`, `easing`, `geometry` |
 | `shader_library` | Loads shader sources, draws fullscreen passes | `platform` |

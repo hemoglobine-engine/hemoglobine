@@ -11,7 +11,7 @@ Each folder is one module with one concern. [`docs/modules.md`](docs/modules.md)
 A game chooses one of two ways:
 
 - It uses `flat_renderer.Renderer`. It gives models and a list of instances, and gets a finished picture.
-- It writes its own passes on `camera`, `shadows`, `lighting`, `shader_library` and `tile_streaming`. It can add its own numbers to `View` in the macro `VIEW_OF_GAME`.
+- It writes its own passes on `camera`, `shadows`, `lighting`, `shader_library` and `tile_streaming`. It can add its own fields to `View` with `camera.shader_header(fields)`.
 
 ## Samples
 
