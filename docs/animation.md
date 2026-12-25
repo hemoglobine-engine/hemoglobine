@@ -137,6 +137,18 @@ These functions place a limb each frame, before `locomotion.solve_limb`:
 - `locomotion.kneeling_hip_height` gives the height of the hip joint of a person on one knee, whose rear knee and shin lie on the ground.
 - `skeleton.flat_hand_rotation` turns a hand from the direction of its fingers and the direction of its palm, for a palm on a surface.
 
+## Place the hips of a person who stands or moves
+
+The game gives the hips that its stance wants, and gets the place back:
+
+- `LocomotionState.place_hips` takes the wanted place, the legs (`HipLegs`), the hips of the gait clip (`ClipHips`) and the ground (`HipGround`).
+  - In a walk forward on level ground, the knee of the leg that carries the body sets the height (`LocomotionState.carried_hip_height`).
+  - On a slope and in each other walk, the hips stay as far below the highest place of the legs as in the clip.
+  - In a run the clip gives the height, because no foot carries the body in the air.
+  - The hips of a person who stands go down with the lower foot and over the foot that carries more.
+- `LocomotionState.drop_to_reach` gives how far the hips must go down until each leg reaches its foot. Give the ankles after the roll of the foot. Let a spring follow the result, so that the hips do not jump.
+- `LocomotionState.level_walk_weight` is 1 in a walk forward on level ground and 0 on a steep slope.
+
 ## Known limits
 
 - The first person shows no arms in a walk or a run with empty hands.
