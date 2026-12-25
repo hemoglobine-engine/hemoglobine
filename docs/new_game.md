@@ -172,6 +172,28 @@ let _ = app.renderer.instances.add(wall)
 - The plane is flat and shows only its upper side.
 - `axis_scale` works for each model and comes on top of `scale`.
 
+## Light, flash and outline of an instance
+
+These fields of `ModelInstance` say "this thing here". Each one works for each model, also for a transparent one.
+
+```blood
+app.renderer.instances.update(lantern) { mut instance =>
+    instance.emissive_color = model_renderer.Tint.from_hex(0xffa030)
+    instance.emissive_strength = 4.0
+}
+app.renderer.instances.update(target) { mut instance => instance.flash_share = share }
+app.renderer.instances.update(hovered) { mut instance => instance.outline = .Some(model_renderer.Outline { width: 3.0 }) }
+```
+
+- `emissive_strength` is light that the surface gives off, for a lamp, a screen or a pickup. The light around it does not change it. The exposure, the mist and the fog of war do. White paper in the sun has about 3, and a higher strength glows.
+- An emissive instance does not light other things. Add a `lighting.Light` at the same place for that. Give both the same `owner_id`, so that the lamp casts no shadow in its own light.
+- `flash_share` moves the surface toward `flash_color`, from 0 to 1. The game moves the share, for example from 1 to 0 in a quarter of a second after a hit. The colour looks the same by day and by night.
+- `outline` draws one line around the visible shape. `width` is in window pixels, so multiply it by `Canvas.scale` for the same size on each screen.
+- With `is_visible_through_walls` the line shows the whole shape, also behind a wall.
+- Instances with the same `owner_id` share one line, for example the body and the head of a figure. With `owner_id` 0 each instance has its own line.
+- A frame without an outline costs nothing, and a frame without a flash and without emissive light costs nothing.
+- `samples/tactics` has outlines and a flash, and the lanterns of `samples/short_story` give light.
+
 ## Exposure
 
 - `app.renderer.auto_exposure` follows the brightness of the lighter half of the picture. A black part, such as fog of war, does not count. So a dark room and a sunny yard both read well.
@@ -266,6 +288,7 @@ All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.
 | A clear shot | `fog_of_war.has_clear_line` |
 | Cover and hit chance | `combat.grid_cover`, `combat.ModifierSum`, `combat.PercentRoll` |
 | Coloured cells | `indicators.AreaRenderer` and `indicators.draw_area_outline`, in the scene pass |
+| The unit under the pointer and the active unit | `ModelInstance.outline` |
 | Damage texts and health bars | `world_markers.FloatingTexts` and `world_markers.draw_health_bar` |
 | Clicks that belong to the HUD | `is_pointer_over` of `hud.Screen` and `turns_screen.Screen` |
 | Sounds with no recordings | `audio.PrototypeSound.sound_effect(.Shot)`, for `Setup.add_sound` |
