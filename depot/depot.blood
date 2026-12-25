@@ -2,11 +2,12 @@ namespace depot
 
 pub shareable extern service Pages {
     fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open"
+    fn shut(fd: i32) -> i32 = "close"
     fn size(fd: i32, bytes: i64) -> i32 = "ftruncate"
+    fn seek(fd: i32, at: i64, whence: i32) -> i64 = "lseek"
     fn flush(fd: i32) -> i32 = "fsync"
     fn lock(fd: i32, how: i32) -> i32 = "flock"
     fn map(at: u64, bytes: u64, may: i32, how: i32, fd: i32, from: i64) -> u64 = "mmap"
-    fn advise(at: u64, bytes: u64, what: i32) -> i32 = "madvise"
     fn at_f32(@ptr mut of: [f32], @ptr none: [u8], n: u64) -> u64 = "memcpy"
     fn at_u32(@ptr mut of: [u32], @ptr none: [u8], n: u64) -> u64 = "memcpy"
     fn at_u8(@ptr mut of: [u8], @ptr none: [u8], n: u64) -> u64 = "memcpy"
@@ -31,7 +32,7 @@ priv const WRITE: i32 = 3
 priv const SHARED: i32 = 0x11
 priv const OWN: i32 = 0x12
 priv const EMPTY: i32 = 0x1012
-priv const WILL_NEED: i32 = 3
+priv const FROM_END: i32 = 2
 
 pub struct NoDepot { pub what: str }
 
@@ -55,7 +56,7 @@ pub fn Depot.step(mut depot: Depot, name: str) needs { std.sys.Clock, std.sys.St
 
 priv fn opened(path: str) -> i32 needs { Pages } {
     provide { std.mem.Arena } {
-        let name = std.ffi.CStr.from_str(path) catch { _ => return -1 }
+        let name = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return -1 }
         Pages.open(name, 2)
     }
 }
@@ -67,6 +68,7 @@ pub fn open(path: str, key: [u8; 32]) -> Depot needs { Pages, std.sys.Fs } fails
             if fd < 0 { fail NoDepot { what: "$path does not open" } }
             let depot = Depot { path: path.clone(), key, fd, end: HEAD, parts: [], sealed: 0 }
             if depot.read() { return depot }
+            let _ = Pages.shut(fd)
             if tries > 0 { break }
         }
         let head = std.bytes.Bytes.with_capacity(HEAD)
@@ -88,9 +90,12 @@ priv fn Depot.read(mut depot: Depot) -> bool needs { Pages } {
     let _ = Pages.stir_u8(mut head, 0, 0)
     if std.bytes.load_u32_le(head, 0) != MAGIC || std.bytes.load_u32_le(head, 4) != LAYOUT { return false }
     for i in 0..32 { if head[8 + i] != depot.key[i] { return false } }
+    let count = std.bytes.load_u32_le(head, 40).to_u64()
+    if count > (HEAD - FIRST) / ENTRY { return false }
     depot.parts.clear()
+    depot.sealed = 0
     depot.end = HEAD
-    for k in 0..std.bytes.load_u32_le(head, 40).to_u64() {
+    for k in 0..count {
         let at = FIRST + k * ENTRY
         let long: u64 = 0
         while long < NAME && head[at + long] != 0 { long += 1 }
@@ -101,7 +106,7 @@ priv fn Depot.read(mut depot: Depot) -> bool needs { Pages } {
         if part.n == 0 { depot.end = std.num.max(depot.end, part.at) }
         depot.parts.push(part)
     }
-    if depot.end > MOST { return false }
+    if depot.end > MOST || Pages.seek(depot.fd, 0, FROM_END) < depot.end.to_i64() { return false }
     depot.sealed = depot.parts.len()
     true
 }
@@ -115,7 +120,12 @@ pub fn Depot.begin(mut depot: Depot, group: str) -> bool needs { Pages } {
     assert group.len() < NAME
     if depot.has(group) { return false }
     let _ = Pages.lock(depot.fd, 2)
-    if depot.read() && !depot.has(group) { return true }
+    assert depot.read()
+    if !depot.has(group) {
+        // An earlier try that did not end may have left its bytes past the end.
+        assert Pages.size(depot.fd, depot.end.to_i64()) == 0
+        return true
+    }
     let _ = Pages.lock(depot.fd, 8)
     false
 }
@@ -133,12 +143,12 @@ pub fn Depot.seal(mut depot: Depot, group: str) needs { Pages } {
         all.push_u64_le(part.n)
     }
     assert all.len() + 40 <= HEAD
-    let _ = Pages.flush(depot.fd)
+    assert Pages.flush(depot.fd) == 0
     let v = std.bytes.Bytes.into_vec(move all)
     let none: Vec<u8> = [0]
     let _ = Pages.stir_u8(mut v, 0, 0)
     let long = v.len()
-    let _ = Pages.put(depot.fd, Pages.at_u8(mut v, none, 0), long, 40)
+    assert Pages.put(depot.fd, Pages.at_u8(mut v, none, 0), long, 40) == long.to_i64()
     let _ = Pages.stir_u8(mut v, 0, 0)
     let _ = Pages.flush(depot.fd)
     depot.sealed = depot.parts.len()
@@ -158,13 +168,17 @@ priv fn Depot.find(depot: Depot, name: str) -> Option<u64> {
 
 pub fn Depot.spread(mut depot: Depot, name: str, at: u64, n: u64, size: u64) needs { Pages } {
     let from = depot.room(name, n, n * size)
-    let _ = depot.lay(at, n * size, from, SHARED)
+    if fits(at, n * size) { assert depot.lay(at, n * size, from, SHARED) }
 }
+
+priv fn fits(at: u64, bytes: u64) -> bool { bytes >= LEAST && at % PAGE == 0 }
+priv fn paged(bytes: u64) -> u64 { (bytes + PAGE - 1) / PAGE * PAGE }
+priv fn emptied(at: u64, bytes: u64) -> bool needs { Pages } { fits(at, bytes) && Pages.map(at, paged(bytes), WRITE, EMPTY, -1, 0) == at }
 
 priv fn Depot.room(mut depot: Depot, name: str, n: u64, bytes: u64) -> u64 needs { Pages } {
     assert name.len() < NAME && n > 0
     let at = depot.end
-    depot.end = (at + bytes + PAGE - 1) / PAGE * PAGE
+    depot.end = paged(at + bytes)
     depot.parts.push(Part { name: name.clone(), at, n })
     assert depot.end <= MOST
     assert Pages.size(depot.fd, depot.end.to_i64()) == 0
@@ -172,8 +186,7 @@ priv fn Depot.room(mut depot: Depot, name: str, n: u64, bytes: u64) -> u64 needs
 }
 
 priv fn Depot.lay(depot: Depot, at: u64, bytes: u64, from: u64, how: i32) -> bool needs { Pages } {
-    if bytes < LEAST || at % PAGE != 0 { return false }
-    Pages.map(at, (bytes + PAGE - 1) / PAGE * PAGE, WRITE, how, depot.fd, from.to_i64()) == at
+    fits(at, bytes) && Pages.map(at, paged(bytes), WRITE, how, depot.fd, from.to_i64()) == at
 }
 
 priv fn Depot.move_all(depot: Depot, at: u64, bytes: u64, from: u64, out: bool) -> bool needs { Pages } {
@@ -190,17 +203,13 @@ priv fn Depot.move_all(depot: Depot, at: u64, bytes: u64, from: u64, out: bool) 
 pub fn Depot.back(mut depot: Depot, name: str, at: u64, room: u64, n: u64, size: u64) needs { Pages } {
     let .Some(k) = depot.find(name) else { return }
     depot.parts[k].n = n
-    if room * size >= LEAST && at % PAGE == 0 {
-        let _ = Pages.map(at, (room * size + PAGE - 1) / PAGE * PAGE, WRITE, EMPTY, -1, 0)
-    } else {
-        let _ = depot.move_all(at, n * size, depot.parts[k].at, true)
-    }
+    if fits(at, room * size) { assert emptied(at, room * size) } else { assert depot.move_all(at, n * size, depot.parts[k].at, true) }
 }
 
 pub fn Depot.fill(depot: Depot, name: str, at: u64, size: u64) needs { Pages } {
     let .Some(k) = depot.find(name) else { return }
     let part: view Part = depot.parts[k]
-    if !depot.lay(at, part.n * size, part.at, OWN) { let _ = depot.move_all(at, part.n * size, part.at, false) }
+    if !depot.lay(at, part.n * size, part.at, OWN) { assert depot.move_all(at, part.n * size, part.at, false) }
 }
 
 pub fn Depot.sheet_f32(mut depot: Depot, name: str, n: u64) -> Vec<f32> needs { Pages } {
@@ -301,17 +310,8 @@ pub fn Depot.add_u32(mut depot: Depot, mut v: Vec<u32>) needs { Pages } {
     let last = depot.parts.len() - 1
     let none: Vec<u8> = [0]
     let _ = Pages.stir_u32(mut v, 0, 0)
-    let _ = depot.move_all(Pages.at_u32(mut v, none, 0), v.len() * 4, depot.parts[last].at + depot.parts[last].n * 4, true)
+    assert depot.move_all(Pages.at_u32(mut v, none, 0), v.len() * 4, depot.parts[last].at + depot.parts[last].n * 4, true)
     let _ = Pages.stir_u32(mut v, 0, 0)
-    depot.parts[last].n += v.len()
-}
-pub fn Depot.add_f32(mut depot: Depot, mut v: Vec<f32>) needs { Pages } {
-    if v.len() == 0 { return }
-    let last = depot.parts.len() - 1
-    let none: Vec<u8> = [0]
-    let _ = Pages.stir_f32(mut v, 0, 0)
-    let _ = depot.move_all(Pages.at_f32(mut v, none, 0), v.len() * 4, depot.parts[last].at + depot.parts[last].n * 4, true)
-    let _ = Pages.stir_f32(mut v, 0, 0)
     depot.parts[last].n += v.len()
 }
 pub fn Depot.close(mut depot: Depot) -> u64 needs { Pages } {
@@ -321,28 +321,20 @@ pub fn Depot.close(mut depot: Depot) -> u64 needs { Pages } {
         let v: Vec<u32> = [0]
         depot.add_u32(mut v)
     }
-    depot.end = (depot.parts[last].at + depot.parts[last].n * 4 + PAGE - 1) / PAGE * PAGE
-    let _ = Pages.size(depot.fd, depot.end.to_i64())
+    depot.end = paged(depot.parts[last].at + depot.parts[last].n * 4)
+    assert Pages.size(depot.fd, depot.end.to_i64()) == 0
     n
 }
 
 pub fn wipe(mut v: Vec<u32>) needs { Pages } {
     let none: Vec<u8> = [0]
     let at = Pages.at_u32(mut v, none, 0)
-    if v.len() * 4 >= LEAST && at % PAGE == 0 {
-        let _ = Pages.map(at, (v.len() * 4 + PAGE - 1) / PAGE * PAGE, WRITE, EMPTY, -1, 0)
-    } else {
-        for i in 0..v.len() { v[i] = 0 }
-    }
+    if !emptied(at, v.len() * 4) { for x in mut v { x = 0 } }
     let _ = Pages.stir_u32(mut v, 0, 0)
 }
 pub fn wipe_f32(mut v: Vec<f32>) needs { Pages } {
     let none: Vec<u8> = [0]
     let at = Pages.at_f32(mut v, none, 0)
-    if v.len() * 4 >= LEAST && at % PAGE == 0 {
-        let _ = Pages.map(at, (v.len() * 4 + PAGE - 1) / PAGE * PAGE, WRITE, EMPTY, -1, 0)
-    } else {
-        for i in 0..v.len() { v[i] = 0.0 }
-    }
+    if !emptied(at, v.len() * 4) { for x in mut v { x = 0.0 } }
     let _ = Pages.stir_f32(mut v, 0, 0)
 }
