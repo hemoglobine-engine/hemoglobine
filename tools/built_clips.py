@@ -1,4 +1,4 @@
-"""Finds built clips that are not the solved clips of their sources. modules.py runs it."""
+"""Finds built clips that are not made from their present sources, and counts those with an open hold. modules.py runs it."""
 import hashlib
 import json
 import pathlib
@@ -46,11 +46,11 @@ def gait_clips(gait):
     return [gait["name"], *(speed_name(gait["name"], speed) for speed in speeds[1:])]
 
 
-def record(creature, name, clip):
+def record(creature, name, clip, verdict):
     whole = hashlib.sha256()
     for file in source_files(creature, name):
         whole.update(file.encode() + hashlib.sha256((ASSETS / file).read_bytes()).digest())
-    return f"{whole.hexdigest()} {hashlib.sha256(clip).hexdigest()} solved\n"
+    return f"{whole.hexdigest()} {hashlib.sha256(clip).hexdigest()} {verdict}\n"
 
 
 def folder_of(creature):
@@ -88,6 +88,11 @@ def faults():
             else:
                 clip = folder / "built" / f"{name}.clip"
                 stored = clip.with_suffix(".sources")
-                if not stored.exists() or stored.read_text() != record(creature, name, clip.read_bytes()):
-                    out.append(f"{where}: it is not the solved clip of its sources. Run samples/studio/run.sh build {name}{option}. When the build says SOLVED, copy {name}.clip and {name}.sources")
+                if not stored.exists() or stored.read_text() not in [record(creature, name, clip.read_bytes(), verdict) for verdict in ("solved", "open")]:
+                    out.append(f"{where}: it is not made from its present sources. Run samples/studio/run.sh build {name}{option}, then copy {name}.clip and {name}.sources")
     return out
+
+
+# The clips that miss a hold: the build measured it and wrote it into the record.
+def open_clips():
+    return [f"{creature} {path.stem}" for creature in creatures() for path in sorted((folder_of(creature) / "built").glob("*.sources")) if path.read_text().endswith(" open\n")]

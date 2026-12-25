@@ -76,7 +76,7 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
 4. Build it: `samples/studio/run.sh build NAME`. The command says `SOLVED` or `IMPOSSIBLE AS WRITTEN`. Under an impossible clip it names each hold that the body cannot meet, with its size and its time. Then it prints the six largest costs at the time of the largest open hold, each with the name of its rule. The rule with the largest cost is the one to change.
 5. Correct the goals until the build says `SOLVED`. `samples/studio/run.sh keys NAME FILE` shows the key poses, and what each goal costs. Two large numbers are two goals that pull against each other.
 6. Look at the contact sheet `out/NAME.png`: the front, the side and the back. A clip is made for the view from outside. The solver cannot see that a motion is ugly.
-7. Copy `NAME.clip` and `NAME.sources` to `assets/animation/built`. Only a solved clip gets the second file. It holds a hash of all sources of the clip and a hash of the clip, and `tools/modules.py` refuses a built clip that does not fit to it. Add it to `humanoid.states.json` as a state, or play it in a slot such as `upper_body`.
+7. Copy `NAME.clip` and `NAME.sources` to `assets/animation/built`. The second file holds a hash of all sources of the clip, a hash of the clip, and the word `solved` or `open`. `tools/modules.py` refuses a built clip that does not fit to it, and names the clips that are `open`. Add it to `humanoid.states.json` as a state, or play it in a slot such as `upper_body`.
 8. To show a clip in your own code, call `Clip.pose_at(clip, rig, time, mut pose)`. It applies the root too. Never sample the angles and apply them by hand. `Clip.event_time(name)` gives the time of an event.
 9. Measure it in motion: `samples/animation/run.sh --measure NAME --at 4` prints the worst jump of a joint and the longest slide of a foot. `--stress 60` does this with random input. It counts each sole at the height of the ground, so toes that drag on purpose in `get_up` count as a slide.
 
@@ -326,7 +326,7 @@ The only number in this decision is `SOLVED` in `ik/holds.blood` (0.5 mm), the p
 
 A gait whose solver holds nothing exactly is `NOT SOLVED`. The build says so, because nobody has asked the question.
 
-Only a solved clip gets a file `NAME.sources`. The clip and the contact sheet of the others are written too, so that you can look at them, but `tools/modules.py` refuses a built clip without that file. `samples/studio/run.sh check [NAME ...] --creature NAME` names the built clips that are not the solved clips of their sources. It solves nothing. With the name of a clip it also prints its measurements.
+Each built clip gets a file `NAME.sources`, which ends in `solved`, or in `open` when the body misses a hold. `tools/modules.py` refuses a built clip whose sources have changed since, and names the open ones, so nobody takes an open clip for a solved one. `samples/studio/run.sh check [NAME ...] --creature NAME` names the built clips that are not the solved clips of their sources. It solves nothing. With the name of a clip it also prints its measurements.
 
 The solver sees only its own frames. So `animation_check.check` reads the written clip again and plays it at 240 poses a second. Between two frames it bends the joints as the game does. It prints the largest distance from what was solved, and names each hold that is off by more than that precision. This does not change the answer.
 

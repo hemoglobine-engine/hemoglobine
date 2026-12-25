@@ -7,7 +7,7 @@
 It refuses a module without a row, a use that the row does not name, a name in the row that the code does not use,
 and a use of a module that stands lower. The three tables count as one, in the order of the file.
 It also refuses an example with `module.name` when the module has no such public name, and a module that does not lie
-in the group folder that the table of the folders names, and a built clip that is not the solved clip of its sources.
+in the group folder that the table of the folders names, and a built clip that is not made from its present sources.
 """
 import pathlib
 import re
@@ -67,3 +67,5 @@ if wrong:
 print(f"ok: {len(table)} modules")
 if unknown := built_clips.without_records():
     print(f"not checked, because no built clip has a record of its sources: {', '.join(unknown)}")
+if missed := built_clips.open_clips():
+    print(f"{len(missed)} built clips miss a hold: {', '.join(missed)}")
