@@ -59,7 +59,7 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
    - `look`: where the eyes go. With `sight` the eye stands on the line of that point of a prop. `eye_side` picks the eye: 0.032 is the right one, 0 is the middle of the head.
    - `pass`: the motion goes through this key without a stop.
 3. Name the held props in `held`, with a grip of the prop. Never write an angle of a finger. A hand comes to a prop along the normal of its palm, opens before the grip and closes at the grip. No key has to say that.
-4. Build and check it: `samples/studio/run.sh build NAME`. The command names each fault with its time and its limit. Below the faults it prints the rules at that time with their costs. The rule with the largest cost is the one to change.
+4. Build and check it: `samples/studio/run.sh build NAME`. The command names each fault with its time and its limit. Below the faults of a refused clip it prints the six largest costs at the time of the first fault, each with the name of its rule. The rule with the largest cost is the one to change.
 5. Correct the goals until the check says `passed`. `samples/studio/run.sh keys NAME FILE` shows the key poses, and what each goal costs. Two large numbers are two goals that pull against each other.
 6. Look at the contact sheet `out/NAME.png`: three sides and the first person. The check cannot see that a motion is ugly.
 7. Copy the clip to `assets/animation/built`. Add it to `humanoid.states.json` as a state, or play it in a slot such as `upper_body`.
@@ -202,6 +202,7 @@ The next faults come from `animation_check.motion_faults`. It needs only a list 
 | | How much lower the hips of a walk are over one foot than over both feet | 0.4 cm |
 | | How much lower the hips of an upright walk forward are as the legs pass than an eighth of the cycle before | 0.4 cm |
 | | The bend of the carrying knee in that walk, as the legs pass and as the heel lands | 20 degrees |
+| | How far the hips turn and tilt from side to side. The two limits are for the turn and for the tilt (`MotionLimits.walk_hips_turn`, `walk_hips_tilt`, `run_hips_turn`, `run_hips_tilt`) | walk: 6 and 4 degrees, run: 10 and 6 degrees |
 
 `animation_check.strap_faults` needs a list of `StrapMoment`: the points of a strap and the limbs near it, all in the space of the prop. It reports `strap through a limb` when a limb goes through the strap between two moments. A limb that leaves past its own end is no fault.
 
@@ -212,6 +213,8 @@ The next faults come from `animation_check.motion_faults`. It needs only a list 
 - `twisted body` counts for a body that lies or falls too.
 - The bend of a knee starts at the hip joint of the measured body: `BodyMoment.thighs`.
 - `wrong gait` counts only for a clip that loops, travels and holds no prop. `motion_faults` does not measure it.
+- A game measures the gait of its own characters with `GaitKind.faults`. `GaitKind` says which faults count: the swing of the hips in `Walk`, `Crouch` and `Run`, and the carrying knee only in `Walk`. A built clip on the body of a game has passed the check of the swing before: give `is_checked_clip`. `BodyMoment.feet_down` says which foot is on the ground, and `BodyMoment.planted` which foot stays on its place in the whole motion.
+- `GaitKind.carrying_knee` gives the bend of the knee as the legs pass and as the heel lands, and `animation_check.hip_move` gives how far the hips move and turn from the first moment. Use them for a report without a limit.
 - A shoulder at the butt holds a prop alone for 0.25 s, no longer.
 - A prop needs the points `muzzle` and `butt` for the last two faults.
 - A clip that moves the hips or leans on purpose says `"hips_move": true` in its source. That turns off `sway` and `crooked stance` for this clip. Do not raise a limit for it.
