@@ -28,6 +28,7 @@ pub struct TreeRenderer {
 }
 
 pub fn TreeRenderer.new(gpu: platform.Gpu, move trees: TreeStore, move highs: Vec<f32>, tree_bounds: TreeBounds) -> TreeRenderer needs { platform.Rt } {
+    assert platform.shader_size<TreeData>() == FLOATS_PER_TREE * 4
     let most = std.num.max(trees.trees.len() / FLOATS_PER_TREE, 1)
     TreeRenderer {
         pool: tile_streaming.BufferPool.new(gpu, FLOATS_PER_TREE * 4, trees.offsets.len(), 16384), store: trees, bounds: tree_bounds, heights: highs, visible: InstanceList.new(gpu, most), shadow_casters: InstanceList.new(gpu, most)
@@ -140,17 +141,19 @@ priv fn TreeRenderer.collect_visible(mut tree_renderer: TreeRenderer, gpu: platf
         if sight.contains_box(from.add(low), upto.add(top)) {
             for i in first..last {
                 tree_renderer.found_ids[n] = (i.to_i64() + to).to_u32()
-                tree_renderer.sort_keys[n] = t[i * FLOATS_PER_TREE] * ahead.x + t[i * FLOATS_PER_TREE + 2] * ahead.z
+                let foot = tree_renderer.store.foot(i)
+                tree_renderer.sort_keys[n] = foot[0] * ahead.x + foot[2] * ahead.z
                 n += 1
             }
             continue
         }
         for i in first..last {
-            let at = i * FLOATS_PER_TREE
-            let half = tree_renderer.heights[t[at + 4].to_u64()] * t[at + 3] * 0.5
-            let x = t[at] + up.x * half
-            let y = t[at + 1] + up.y * half
-            let z = t[at + 2] + up.z * half
+            let tree = TreeData.read_floats(t, i * FLOATS_PER_TREE)
+            let foot = std.simd.f32x4.to_array(tree.foot)
+            let half = tree_renderer.heights[tree.variant.to_u64()] * foot[3] * 0.5
+            let x = foot[0] + up.x * half
+            let y = foot[1] + up.y * half
+            let z = foot[2] + up.z * half
             let r = half + 0.6
             let out = for k in 0..5 {
                 let m = sight.normals[k]
@@ -158,7 +161,7 @@ priv fn TreeRenderer.collect_visible(mut tree_renderer: TreeRenderer, gpu: platf
             } else { false }
             if out { continue }
             tree_renderer.found_ids[n] = (i.to_i64() + to).to_u32()
-            tree_renderer.sort_keys[n] = t[at] * ahead.x + t[at + 2] * ahead.z
+            tree_renderer.sort_keys[n] = foot[0] * ahead.x + foot[2] * ahead.z
             n += 1
         }
     }
@@ -181,13 +184,12 @@ priv fn TreeRenderer.collect_shadow_casters(
         let to = tree_renderer.load_chunk(gpu, q)
         let t = tree_renderer.store.trees.view_of()
         for i in tree_renderer.store.offsets[q].to_u64()..tree_renderer.store.offsets[q + 1].to_u64() {
-            let at = i * FLOATS_PER_TREE
-            let fx = t[at]
-            let fy = t[at + 1]
-            let fz = t[at + 2]
+            let tree = TreeData.read_floats(t, i * FLOATS_PER_TREE)
+            let foot = std.simd.f32x4.to_array(tree.foot)
+            let (fx, fy, fz, scale) = (foot[0], foot[1], foot[2], foot[3])
             if some == 1 {
-                let half = tree_renderer.heights[t[at + 4].to_u64()] * t[at + 3] * 0.5
-                let wide = tree_renderer.bounds.crown_radius * t[at + 3]
+                let half = tree_renderer.heights[tree.variant.to_u64()] * scale * 0.5
+                let wide = tree_renderer.bounds.crown_radius * scale
                 let y = fy + half
                 let cx = light_mask.matrix[0] * fx + light_mask.matrix[1] * y + light_mask.matrix[2] * fz + light_mask.matrix[3]
                 let cy = light_mask.matrix[4] * fx + light_mask.matrix[5] * y + light_mask.matrix[6] * fz + light_mask.matrix[7]
@@ -230,12 +232,9 @@ pub fn TreeRenderer.fell(mut tree_renderer: TreeRenderer, at: math.Vec2) needs {
     for (dx, dz) in [(-0.1f32, -0.1f32), (0.1, -0.1), (-0.1, 0.1), (0.1, 0.1)] {
         let q = tree_renderer.store.chunk_at(at.x + dx, at.y + dz)
         for i in tree_renderer.store.offsets[q].to_u64()..tree_renderer.store.offsets[q + 1].to_u64() {
-            let k = i * FLOATS_PER_TREE
-            if (tree_renderer.store.trees[k] - at.x).abs() > 0.02 || (tree_renderer.store.trees[k + 2] - at.y).abs() > 0.02
-                    || tree_renderer.store.trees[k + 3] == 0.0 {
-                continue
-            }
-            tree_renderer.felled.push((i, tree_renderer.store.trees[k + 3]))
+            let foot = tree_renderer.store.foot(i)
+            if (foot[0] - at.x).abs() > 0.02 || (foot[2] - at.y).abs() > 0.02 || foot[3] == 0.0 { continue }
+            tree_renderer.felled.push((i, foot[3]))
             tree_renderer.set_scale(i, 0.0)
             return
         }
@@ -246,10 +245,13 @@ pub fn TreeRenderer.regrow(mut tree_renderer: TreeRenderer) needs { platform.Rt 
     for (i, k) in all { tree_renderer.set_scale(i, k) }
 }
 priv fn TreeRenderer.set_scale(mut tree_renderer: TreeRenderer, i: u64, k: f32) needs { platform.Rt } {
-    tree_renderer.store.trees[i * FLOATS_PER_TREE + 3] = k
+    let tree = TreeData.read_floats(tree_renderer.store.trees, i * FLOATS_PER_TREE)
+    let foot = std.simd.f32x4.to_array(tree.foot)
+    let scaled = TreeData { foot: platform.float4(foot[0], foot[1], foot[2], k), ..tree }
+    let _ = scaled.write_floats(i * FLOATS_PER_TREE, mut tree_renderer.store.trees)
     tree_renderer.shadow_map_is_current = false
-    let q = tree_renderer.store.chunk_at(tree_renderer.store.trees[i * FLOATS_PER_TREE], tree_renderer.store.trees[i * FLOATS_PER_TREE + 2])
+    let q = tree_renderer.store.chunk_at(foot[0], foot[2])
     if tree_renderer.pool.find(q) is .Some(at) {
-        tree_renderer.pool.buffer.write_f32(((at.to_u64() + i - tree_renderer.store.offsets[q].to_u64()) * FLOATS_PER_TREE + 3) * 4, [k])
+        tree_renderer.pool.buffer.write_values((at.to_u64() + i - tree_renderer.store.offsets[q].to_u64()) * FLOATS_PER_TREE * 4, [scaled])
     }
 }

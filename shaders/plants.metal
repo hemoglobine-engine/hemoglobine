@@ -1,5 +1,3 @@
-struct Tree { float4 foot; float4 more; };
-
 static inline float wind_gust(float4 wind, float time, float2 p) { return gust_share((time - dot(p, wind.xy) / 260) * wind.w); }
 static inline float wind_push(float4 wind, float time, float2 p, float gust) {
     return wind.z * (0.45 + 0.3 * noise2(p / 240 - wind.xy * time * 0.35) + 0.75 * gust + 0.18 * sin(time * 4.7 + hash21(floor(p / 9)) * 6.2831853));
@@ -25,11 +23,11 @@ static inline float3 tree_sway(float4 wind, float time, float2 foot, float tall)
 static inline float tree_bend(float h) { h = saturate(h); return h * (0.35 + 0.65 * h); }
 
 static inline float unpack_16(uint v) { return float(v & 65535) / 65535; }
-static inline float2 tuft_foot(uint v, float4 span) { return span.xy + float2(unpack_16(v), unpack_16(v >> 16)) * span.zw; }
+static inline float2 tuft_foot(uint v, float4 span) { return span.xy + float2(v & ((1u << POSITION_BITS) - 1), v >> POSITION_BITS) / float((1u << POSITION_BITS) - 1) * span.zw; }
 
-static inline float far_share(float d) { return mix(1.0, 0.55, smoothstep(110.0, 200.0, d)) * (1 - smoothstep(200.0, 320.0, d)); }
+static inline float far_share(float d) { return mix(1.0, THIN_SHARE, smoothstep(THIN_START, THIN_END, d)) * (1 - smoothstep(THIN_END, PLANT_VIEW_DISTANCE, d)); }
 static inline float tuft_share(float2 g, float3 to, float d, float px) {
     float3 n = normalize(float3(-g.x, 1, -g.y));
     float slope = 1 - (to.y - dot(n, to)) / max(to.y, 0.35);
-    return min3(slope, far_share(d), saturate(px * px * abs(to.y) / 40));
+    return min3(slope, far_share(d), saturate(px * px * abs(to.y) / FULL_TUFT_PIXELS));
 }

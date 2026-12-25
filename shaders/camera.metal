@@ -1,23 +1,4 @@
-#include <metal_stdlib>
-using namespace metal;
-
-#ifndef VIEW_OF_GAME
-#define VIEW_OF_GAME
-#endif
-
-struct View {
-    float4x4 clip;
-    float4 eye;
-    float4 right;
-    float4 up;
-    float4 back;
-    float4 size;
-    float4 unit;
-    float4 sun;
-    VIEW_OF_GAME
-};
-
-static inline float4 to_clip(constant View& v, float3 p) { return v.clip * float4(p, 1); }
+static inline float4 to_clip(constant View& v, float3 p) { return v.clip[0] * p.x + v.clip[1] * p.y + v.clip[2] * p.z + v.clip[3]; }
 
 static inline float3 point_at(constant View& v, float2 frag, float d) {
     float z = v.back.w / d;

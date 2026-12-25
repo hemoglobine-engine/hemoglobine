@@ -45,7 +45,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `fps` | Frame counter: frames per second and the longest frame | |
 | `resolution_scale` | Render scale, fixed or by a target frame time | `platform` |
 | `time_of_day` | Date, hour and sun position | |
-| `camera` | Camera, frame constants, frustum culling | |
+| `camera` | Camera, frame constants, frustum culling | `platform` |
 | `shader_library` | Loads shader sources, draws fullscreen passes | `platform` |
 | `ui` | Canvas, shapes, text, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones | `fonts`, `geometry`, `platform`, `shader_library` |
 | `shadows` | Shadow maps of the sun, for static and for moving objects | `camera`, `platform` |
@@ -93,7 +93,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `plants` | Plants from areas: density, clearings, sizes and species from a seed, turf with soft edges, row patterns, trunks as colliders | `asset_cache`, `interfaces`, `polygons`, `rand` |
 | `plants_view` | Plant rendering: chunks near the camera, fewer plants far away, trees sorted from front to back for the camera and for the sun | `asset_cache`, `camera`, `landscape`, `platform`, `polygons`, `tile_streaming` |
 | `weather` | Weather types, transitions, wind, gusts, a forecast, wet and snowy ground | `rand` |
-| `weather_view` | Rain and snow in the view, gusts as lines, dry areas, roofs that catch snow | `camera`, `interfaces`, `models`, `rand`, `weather` |
+| `weather_view` | Rain and snow in the view, gusts as lines, dry areas, roofs that catch snow | `camera`, `interfaces`, `models`, `platform`, `rand`, `weather` |
 
 ### Genre: the rules and screens of role-playing, survival and tactics games
 

@@ -1,5 +1,3 @@
-struct Look { float fill, exposure, glow, mist, halo; };
-
 static inline float gloss(float3 n, float3 to_eye, float3 to_light, float rough) {
     float3 h = normalize(to_eye + to_light);
     float a = max(rough * rough, 0.02), a2 = a * a, nh = saturate(dot(n, h)), lh = saturate(dot(to_light, h));
@@ -7,7 +5,7 @@ static inline float gloss(float3 n, float3 to_eye, float3 to_light, float rough)
     return a2 / (d * d) * (0.04 + 0.96 * pow(1 - lh, 5.0)) / max(4 * lh * lh, 0.2);
 }
 
-fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], constant Sky& k [[buffer(1)]], constant Look& look [[buffer(2)]],
+fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS,
                          depth2d<float> depth [[texture(0)]], texture2d<float> normals [[texture(1)]], texture2d<float> tints [[texture(2)]],
                          texture2d<float> skylight [[texture(3)]], SUN_ARGS, LAMP_ARGS) {
     uint2 at = uint2(in.at.xy);
@@ -15,7 +13,7 @@ fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], c
     if (z <= 0) {
         float3 d = normalize(point_at(v, in.at.xy, 1) - v.eye.xyz);
         float disc = smoothstep(0.99985, 0.99992, dot(d, v.sun.xyz));
-        return float4(sky_to(v, k, d) + k.sun.rgb * 20 * disc, 1);
+        return float4(sky_to(v, sky_colors, d) + sky_colors.sun.rgb * 20 * disc, 1);
     }
     float3 p = point_at(v, in.at.xy, z), n = normals.read(at).xyz, ray = p - v.eye.xyz;
     float dist = length(ray);
@@ -26,37 +24,37 @@ fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], c
 
     Open sky = sky_filled(v, skylight, depth, normals, in.at.xy, p, n, dist);
     float within = saturate(1 - 2.2 * sky.all), down = 0.5 - 0.5 * n.y;
-    float3 day = k.sun.rgb * max(v.sun.y, 0.0) + mix(k.low.rgb, k.high.rgb, 0.6);
-    float3 light = sky.light + k.ground.rgb * day * sky.all * (0.35 + 0.65 * down) + look.fill * day * (0.75 + 0.25 * n.y);
+    float3 day = sky_colors.sun.rgb * max(v.sun.y, 0.0) + mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6);
+    float3 light = sky.light + sky_colors.ground.rgb * day * sky.all * (0.35 + 0.65 * down) + settings.fill_light * day * (0.75 + 0.25 * n.y);
     float3 shine = 0;
 
     float facing = dot(n, v.sun.xyz);
     if (facing > 0) {
-        Lit lit = sun_at(v, sun, SUN_TEX, p + n * (1.5 * sun.info.x * (1 - facing)), n, view_depth(v, p));
+        Lit lit = sun_at(v, sun, SUN_TEX, p + n * (1.5 * sun.static_texel * (1 - facing)), n, view_depth(v, p));
         float open = lit.common * lit.trees * smoothstep(0.0, 0.08, facing);
-        light += k.sun.rgb * facing * open;
-        shine += k.sun.rgb * facing * open * gloss(n, to_eye, v.sun.xyz, rough);
+        light += sky_colors.sun.rgb * facing * open;
+        shine += sky_colors.sun.rgb * facing * open * gloss(n, to_eye, v.sun.xyz, rough);
     }
-    for (int i = 0; i < int(lamps.info.x); i++) {
-        constant Lamp& a = lamps.all[i];
-        float3 r = p - a.at.xyz;
+    for (int i = 0; i < int(lamps.count); i++) {
+        constant LightData& lamp = lamps.all[i];
+        float3 r = p - lamp.position_range.xyz;
         float far = length(r);
-        if (far >= a.at.w) continue;
-        float3 to_lamp = -r / max(far, 1e-4), c = a.color.rgb * lamps.info.y * lamp_falls(a, r, far);
+        if (far >= lamp.position_range.w) continue;
+        float3 to_lamp = -r / max(far, 1e-4), c = lamp.color.rgb * lamps.night * lamp_attenuation(lamp, r, far);
         float on = saturate(dot(n, to_lamp));
         light += c * within * 0.10 * (0.6 + 0.4 * dot(n, to_lamp)) / (far * far + 2);
         if (on <= 0) continue;
-        if (a.more.y >= 0) on *= lamp_open(lamps, a, lamp_map, r + n * (0.012 + 0.008 * far + 0.06 * sqrt(1 - on * on)));
+        if (lamp.first_shadow_cell >= 0) on *= lamp_open(lamps, lamp, lamp_map, r + n * (0.012 + 0.008 * far + 0.06 * sqrt(1 - on * on)));
         c *= on / (far * far + 0.15);
         light += c;
         shine += c * gloss(n, to_eye, to_lamp, rough);
     }
     float edge = pow(1 - saturate(dot(n, to_eye)), 5.0) * (1 - rough) * (1 - rough);
-    shine += sky_to(v, k, reflect(-to_eye, n)) * sky.all * (0.04 * (1 - rough) + 0.6 * edge);
+    shine += sky_to(v, sky_colors, reflect(-to_eye, n)) * sky.all * (0.04 * (1 - rough) + 0.6 * edge);
 
-    float3 c = own * light + shine + own * glows * look.glow;
-    float lost = 1 - exp(-dist * look.mist);
-    return float4(mix(c, sky_to(v, k, normalize(float3(ray.x, max(ray.y, 0.02 * dist), ray.z))), lost), 1);
+    float3 c = own * light + shine + own * glows * settings.glow_strength;
+    float lost = 1 - exp(-dist * settings.mist_density);
+    return float4(mix(c, sky_to(v, sky_colors, normalize(float3(ray.x, max(ray.y, 0.02 * dist), ray.z))), lost), 1);
 }
 
 static inline float3 fits(float3 c) {
@@ -95,11 +93,11 @@ static inline float3 grown(texture2d<float> t, float2 uv) {
     return max(sum / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y), 0.0);
 }
 
-fragment float4 show_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], constant Look& look [[buffer(2)]], constant float4& out [[buffer(3)]],
+fragment float4 show_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], SETTINGS_ARGS, OUTPUT_ARGS,
                         texture2d<float> light [[texture(0)]], texture2d<float> halos [[texture(1)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float2 uv = in.at.xy * out.zw;
     float3 c = all(out.xy == v.size.xy) ? light.read(uint2(in.at.xy)).rgb : grown(light, uv);
-    c = to_srgb(fits(mix(c, halos.sample(s, uv).rgb, look.halo) * look.exposure));
+    c = to_srgb(fits(mix(c, halos.sample(s, uv).rgb, settings.halo_strength) * settings.exposure));
     return float4(c + (hash21(in.at.xy) - 0.5) / 255, 1);
 }
