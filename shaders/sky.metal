@@ -27,3 +27,13 @@ static inline Open sky_filled(constant View& view, texture2d<float> skylight, de
     light_sum /= max(weight_sum, 1e-9);
     return { light_sum.rgb, light_sum.a };
 }
+
+static inline bool is_sheltered(constant SkylightData& skylight, depth2d<float> sky_depth, float3 position) {
+    int highest = SKY_DIRECTIONS - 1, columns = int(skylight.atlas_cells.x);
+    constant SkyDirection& sky_direction = skylight.directions[highest];
+    float4 point = float4(position, 1);
+    float2 place = float2(dot(sky_direction.x_row, point), dot(sky_direction.y_row, point));
+    if (any(place <= 0) || any(place >= 1)) return false;
+    float2 uv = (float2(highest % columns, highest / columns) + place) / skylight.atlas_cells;
+    return sky_depth.read(uint2(uv * float2(sky_depth.get_width(), sky_depth.get_height()))) > dot(sky_direction.depth_row, point);
+}
