@@ -28,7 +28,7 @@ A new game needs the core modules. Take the others one by one when the game need
 
 | Module | Concern | Uses |
 |---|---|---|
-| `platform` | macOS layer: Metal, GPU time of each render pass, pipelines that take a new shader, window, keyboard, mouse, gamepad with rumble, audio output, the files of the app, the folder for saves, the languages that the player prefers, memory and CPU usage | |
+| `platform` | macOS layer: Metal, the queue of the frames that the GPU still draws, GPU time of each render pass, pipelines that take a new shader, window, keyboard, mouse, gamepad with rumble, audio output, the files of the app, the folder for saves, the languages that the player prefers, memory and CPU usage | |
 | `log` | A log file with levels, and the log of the last run beside it. It tells if the last run crashed, and finds the crash report of macOS | `platform` |
 | `file_watch` | Tells which files changed, so that a game can load them again while it runs | |
 | `timing` | Fixed time steps at a rate that the game picks, a time scale, and frame pacing | |

@@ -14,7 +14,7 @@ pub struct Runner {
     priv last_frame_time: u64
     priv last_display_time: u64
     priv pacer: timing.FramePacer
-    priv frames_in_flight: [Option<platform.PendingFrame>; 2]
+    priv frames_in_flight: platform.FrameQueue
     priv mouse_locked: bool = false
     priv has_unread_input: bool = false
     priv gpu_error: Option<str> = .None
@@ -24,11 +24,12 @@ pub struct Runner {
     priv has_timed_passes: [bool; 2] = [false, false]
 }
 
-@derive(Copy) pub struct FrameContext { pub frame: platform.Frame, pub drawable: platform.Drawable, pub display_time: u64, pub start_time: u64, pub elapsed: u64, pub dt: f32, pub total_time: f64, pub gpu_time: f64 }
+/// `Runner.end_frame` takes the frame.
+pub struct FrameContext { pub frame: platform.Frame, pub drawable: platform.Drawable, pub display_time: u64, pub start_time: u64, pub elapsed: u64, pub dt: f32, pub total_time: f64, pub gpu_time: f64 }
 
 pub fn Runner.new(move window: platform.Window) -> Runner needs { platform.Rt, std.sys.Clock } {
     let (rate, now) = (window.refresh_rate(), std.sys.Clock.now())
-    Runner { window: move window, refresh_rate: rate, start_time: now, last_frame_time: now, last_display_time: now, pacer: timing.FramePacer.new(now, rate), frames_in_flight: [.None, .None] }
+    Runner { window: move window, refresh_rate: rate, start_time: now, last_frame_time: now, last_display_time: now, pacer: timing.FramePacer.new(now, rate), frames_in_flight: platform.FrameQueue.new() }
 }
 
 pub fn Runner.begin_frame(mut runner: Runner, gpu: platform.Gpu, mut input: platform.Input) -> Option<FrameContext> needs { platform.Rt, std.sys.Clock } {
@@ -46,14 +47,15 @@ pub fn Runner.begin_frame(mut runner: Runner, gpu: platform.Gpu, mut input: plat
         if early < next { std.sys.Clock.sleep(std.time.nanos(next - early)) }
     }
     let k = runner.frame_index % 2
-    let gpu_time = runner.finish_frame(k)
+    let gpu_time = runner.finish_older_frame(k)
     let frame = runner.start_frame(gpu, k)
-    let .Some(to) = runner.window.next_drawable() else {
+    let .Some(drawable) = runner.window.next_drawable() else {
         frame.commit(false)
         runner.read_input(mut input)
         std.sys.Clock.sleep(std.time.millis(5))
         return .None
     }
+    frame.present(drawable)
     let began = std.sys.Clock.now()
     let now = runner.pacer.next_display_time(began)
     let dt = std.f32.min((now - runner.last_display_time).to_f32() * 1.0e-9, MAX_DELTA_TIME)
@@ -62,7 +64,7 @@ pub fn Runner.begin_frame(mut runner: Runner, gpu: platform.Gpu, mut input: plat
     runner.last_frame_time = began
     runner.read_input(mut input)
     runner.has_unread_input = false
-    .Some(FrameContext { frame, drawable: to, display_time: now, start_time: began, elapsed: since, dt, total_time: (now - runner.start_time).to_f64() * 1.0e-9, gpu_time })
+    .Some(FrameContext { frame: move frame, drawable, display_time: now, start_time: began, elapsed: since, dt, total_time: (now - runner.start_time).to_f64() * 1.0e-9, gpu_time })
 }
 
 /// A frame without a drawable shows its input to nobody, so the next frame gets it too.
@@ -72,9 +74,8 @@ priv fn Runner.read_input(mut runner: Runner, mut input: platform.Input) needs {
     runner.has_unread_input = true
 }
 
-pub fn Runner.end_frame(mut runner: Runner, context: FrameContext) needs { platform.Rt } {
-    context.frame.present(context.drawable)
-    runner.frames_in_flight[runner.frame_index % 2] = .Some(context.frame.commit_async())
+pub fn Runner.end_frame(mut runner: Runner, move frame: platform.Frame) needs { platform.Rt } {
+    runner.frames_in_flight.push(frame.commit_async())
     runner.frame_index += 1
     if runner.frame_index % REFRESH_RATE_CHECK_INTERVAL == 0 {
         runner.refresh_rate = runner.window.refresh_rate()
@@ -82,10 +83,8 @@ pub fn Runner.end_frame(mut runner: Runner, context: FrameContext) needs { platf
     }
 }
 
-priv fn Runner.finish_frame(mut runner: Runner, slot: u64) -> f64 needs { platform.Rt } {
-    let .Some(pending) = runner.frames_in_flight[slot] else { return 0.0 }
-    runner.frames_in_flight[slot] = .None
-    let result = pending.wait()
+priv fn Runner.finish_older_frame(mut runner: Runner, slot: u64) -> f64 needs { platform.Rt } {
+    let .Some(result) = runner.frames_in_flight.wait_for_space() else { return 0.0 }
     if result.error is .Some(message) { runner.gpu_error = .Some(message.clone()) }
     if runner.has_timed_passes[slot] { if runner.pass_timers is .Some(timers) { runner.pass_times = timers[slot].read() } }
     result.gpu_time
@@ -113,7 +112,10 @@ pub fn Runner.set_mouse_locked(mut runner: Runner, on: bool) needs { platform.Rt
 }
 pub fn Runner.is_mouse_locked(runner: Runner) -> bool { runner.mouse_locked }
 
-pub fn Runner.stop(mut runner: Runner) needs { platform.Rt } {
+/// Waits for the last frames. Answers the last GPU error that `take_gpu_error` has not taken.
+pub fn Runner.stop(move runner: Runner) -> Option<str> needs { platform.Rt } {
     runner.set_mouse_locked(false)
-    for slot in 0..2 { let _ = runner.finish_frame(slot) }
+    let Runner { frames_in_flight, gpu_error, .. } = move runner
+    if frames_in_flight.finish() is .Some(message) { return .Some(message.clone()) }
+    gpu_error
 }

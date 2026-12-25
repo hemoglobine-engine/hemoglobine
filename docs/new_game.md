@@ -34,12 +34,13 @@ while !app.input.quit_requested {
     // 2. Place the model instances between the last two steps with app.steps.fraction.
     let _ = app.begin_scene(camera)
     // 3. Draw the HUD on app.canvas and pick with the mouse. app.renderer.view is the view of this frame.
-    app.present(mut runner, context, application.Scene { focus_point, sky })
+    app.present(mut runner, move context, application.Scene { focus_point, sky })
 }
-app.stop(mut runner)?
+app.stop(move runner)?
 ```
 
 - `next_frame` answers `.None` while the window is hidden. Skip the frame then.
+- Each `context` must go to `present`. The compiler refuses a loop that leaves with `break` before that. Set `app.input.quit_requested` to end the game.
 - `steps` holds the number of rule steps that are due, the length of one step in seconds, and how far the picture lies between the last two steps.
 - `set_paused(true)` stops the steps. `set_time_scale(0.5)` gives slow motion. At most eight steps run in one frame.
 - Time that passes while the game is paused or hidden is dropped.
@@ -189,7 +190,7 @@ particles.clear()
 particles.add_particles(app.renderer.view, sparks, spark_styles, (1.0 - app.steps.fraction) * app.steps.seconds)
 particles.upload()
 particles.draw(scene_pass.pass, app.renderer.view)
-app.present_scene(mut runner, context, scene_pass)
+app.present_scene(mut runner, move context, move scene_pass)
 ```
 
 The game makes the particle renderer once:
@@ -241,7 +242,7 @@ All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.
 - Set `AppConfig.log_folder`, and `App.log` writes a file there with the name of the program. The log of the run before lies beside it as `.previous.log`. In an app bundle take `platform.data_folder("My Game")`, because the folder must be writable.
 - In an app bundle the log also gets each line that the program prints as an error, and the message of a trap.
 - `App.log.last_run` says if the last run crashed, and where the crash report of macOS lies.
-- End the game with `app.stop(mut runner)?`. Without it the next start takes the run for a crash.
+- End the game with `app.stop(move runner)?`. The compiler demands it, because it waits for the last frames. It also writes the normal end into the log.
 - `app.show_profiler(mut runner, true)` shows the time of each part of a frame on the CPU, and of each render pass on the GPU. Put `app.profiler.begin("Rules")` and `app.profiler.end()` around a part of your own.
 - With `AppConfig.is_development` the game loads each shader again when its file changes. `App.changed_files` then names the files of `AppConfig.watched_files` that changed since the last frame. The game loads those itself.
 - `samples/room/run.sh --develop` shows all of this.
