@@ -1,0 +1,332 @@
+namespace outpost
+
+const GRID_SIZE: u64 = 28
+priv const WORKER_SPEED: f32 = 2.8
+
+priv const STOREHOUSE_ID: u64 = 0
+priv const START_WORKERS: u64 = 4
+priv const DAY_SECONDS: f32 = 90.0
+priv const DAYS_PER_SEASON: u64 = 3
+priv const LOAD_SIZE: u64 = 4
+priv const BUILD_SECONDS: f32 = 6.0
+priv const WORK_SECONDS: f32 = 4.0
+priv const WINTER_WORK_SECONDS: f32 = 8.0
+priv const WORKSHOP_CAPACITY: u64 = 8
+priv const WORKERS_PER_WORKSHOP: u64 = 2
+priv const BUILDERS_PER_BUILDING: u64 = 2
+priv const RETRY_SECONDS: f32 = 3.0
+priv const MAX_SEARCH_CELLS: u64 = 4000
+
+priv const BUILD_PRIORITY: f32 = 8.0
+priv const DELIVERY_PRIORITY: f32 = 6.0
+priv const COLLECT_PRIORITY: f32 = 4.0
+priv const WORK_PRIORITY: f32 = 2.0
+priv const PRIORITY_LOSS_PER_METER: f32 = 0.05
+
+@derive(Copy, Eq) enum Task { Deliver { building: u64, good: Good }, Build { building: u64 }, Collect { building: u64, good: Good }, Work { building: u64, good: Good } }
+
+fn Task.building(task: Task) -> u64 {
+    match task {
+        .Deliver { building, .. } => building
+        .Build { building } => building
+        .Collect { building, .. } => building
+        .Work { building, .. } => building
+    }
+}
+
+@derive(Copy, Eq) struct StockKey { building: u64, good: Good }
+
+@derive(Copy) struct Trip { good: Good, count: u64, from: u64, to: u64, is_loaded: bool = false }
+
+struct Worker { position: math.Vec2, previous_position: math.Vec2, trip: Option<Trip> = .None, work_time: f32 = 0.0, wait_time: f32 = 0.0 }
+
+struct Outpost {
+    grid: interfaces.Grid
+    tiles: pathfinding.TileGrid
+    pathfinder: pathfinding.Pathfinder
+    followers: pathfinding.PathFollowers
+    occupancy: grid_placement.Occupancy<u64>
+    board: jobs.JobBoard<Task>
+    reservations: jobs.Reservations<StockKey>
+    calendar: time_of_day.Calendar
+    calendar_events: Vec<time_of_day.CalendarEvent> = []
+    buildings: Vec<Building> = []
+    workers: Vec<Worker> = []
+    freed_workers: Vec<u64> = []
+    next_building_id: u64 = STOREHOUSE_ID
+    next_thinker: u64 = 0
+    message: str = ""
+}
+
+fn Outpost.new() -> Outpost {
+    let half = GRID_SIZE.to_f32() * 0.5
+    let grid = interfaces.Grid { cols: GRID_SIZE, rows: GRID_SIZE, cell_size: 1.0, origin: math.Vec2.new(-half, -half) }
+    let tiles = pathfinding.TileGrid.new(grid)
+    let pathfinder = pathfinding.Pathfinder.new(tiles, pathfinding.SearchConfig {})
+    let outpost = Outpost {
+        grid, tiles: move tiles, pathfinder: move pathfinder, followers: pathfinding.PathFollowers.new(), occupancy: grid_placement.Occupancy.new<u64>(grid)
+        board: jobs.JobBoard.new<Task>(), reservations: jobs.Reservations.new<StockKey>(), calendar: time_of_day.Calendar { days_per_season: DAYS_PER_SEASON }
+    }
+    let center = grid.cell_index(math.Vec2.ZERO)
+    let storehouse: BuildingKind = .Storehouse
+    if storehouse.definition().size.centered_on(grid, center, 0) is .Some(footprint) { let _ = outpost.place(storehouse, footprint) }
+    outpost.buildings[0].build_progress = 1.0
+    outpost.buildings[0].stock = [40, 16]
+    for _ in 0..START_WORKERS { outpost.add_worker() }
+    outpost
+}
+
+fn Outpost.building_index(outpost: Outpost, id: u64) -> Option<u64> { outpost.buildings.find_index({ building => building.id == id }) }
+
+fn Outpost.door_cell(outpost: Outpost, kind: BuildingKind, footprint: grid_placement.Footprint) -> Option<u64> {
+    let size = kind.definition().size
+    footprint.turned_cell(outpost.grid, (size.cols / 2).to_i64(), size.rows.to_i64())
+}
+
+priv fn Outpost.is_door_in_use(outpost: Outpost, cell: u64) -> bool {
+    outpost.buildings.find_index({ building => building.door_cell == cell && !(building.kind == .Wall && building.is_finished()) }).is_some()
+}
+
+fn Outpost.can_place(outpost: Outpost, kind: BuildingKind, footprint: grid_placement.Footprint, mut blocked_cells: Vec<u64>) -> bool {
+    let is_free = outpost.occupancy.can_place(footprint, { cell => outpost.tiles.is_blocked(cell) || outpost.is_door_in_use(cell) }, mut blocked_cells)
+    let .Some(door_cell) = outpost.door_cell(kind, footprint) else { return false }
+    if outpost.tiles.is_blocked(door_cell) {
+        blocked_cells.push(door_cell)
+        return false
+    }
+    is_free
+}
+
+fn Outpost.place(mut outpost: Outpost, kind: BuildingKind, footprint: grid_placement.Footprint) -> bool {
+    let blocked_cells: Vec<u64> = []
+    if !outpost.can_place(kind, footprint, mut blocked_cells) { return false }
+    let .Some(door_cell) = outpost.door_cell(kind, footprint) else { return false }
+    let id = outpost.next_building_id
+    outpost.next_building_id += 1
+    outpost.occupancy.place(footprint, id)
+    outpost.set_blocked(footprint, true)
+    outpost.buildings.push(Building { id, kind, footprint, door_cell, stock: [0, 0], build_progress: 0.0 })
+    let price = kind.definition().price
+    for good in GOODS {
+        let needed = price[good.index()]
+        if needed > 0 { let _ = outpost.board.offer(.Deliver { building: id, good }, DELIVERY_PRIORITY, (needed + LOAD_SIZE - 1) / LOAD_SIZE) }
+    }
+    true
+}
+
+fn Outpost.place_row(mut outpost: Outpost, kind: BuildingKind, row: grid_placement.Footprint) {
+    let size = kind.definition().size
+    let grid = outpost.grid
+    for i in 0..row.cell_count() { if size.centered_on(grid, row.cell(grid, i), row.quarter_turns) is .Some(footprint) { let _ = outpost.place(kind, footprint) } }
+}
+
+fn Outpost.remove_building(mut outpost: Outpost, id: u64) {
+    let .Some(index) = outpost.building_index(id) else { return }
+    if id == STOREHOUSE_ID { return }
+    outpost.board.remove_where({ task => task.building() == id }, mut outpost.freed_workers)
+    outpost.stop_freed_workers()
+    let stock = outpost.buildings[index].stock
+    for i in 0..GOODS.len() { outpost.buildings[0].stock[i] += stock[i] }
+    let footprint = outpost.buildings[index].footprint
+    let _ = try outpost.buildings.remove(index)
+    outpost.occupancy.remove(id)
+    outpost.set_blocked(footprint, false)
+}
+
+priv fn Outpost.set_blocked(mut outpost: Outpost, footprint: grid_placement.Footprint, is_blocked: bool) {
+    for i in 0..footprint.cell_count() { outpost.tiles.set_blocked(footprint.cell(outpost.grid, i), is_blocked) }
+    for worker in 0..outpost.workers.len() { outpost.followers.reset(worker) }
+}
+
+priv fn Outpost.add_worker(mut outpost: Outpost) {
+    let worker = outpost.workers.len()
+    let position = outpost.grid.cell_center(outpost.buildings[0].door_cell)
+    outpost.workers.push(Worker { position, previous_position: position })
+    outpost.followers.add(worker, pathfinding.NavAgent {})
+}
+
+fn Outpost.step(mut outpost: Outpost, seconds: f32) {
+    outpost.calendar_events.clear()
+    outpost.calendar.advance((seconds / DAY_SECONDS * 24.0).to_f64(), mut outpost.calendar_events)
+    for i in 0..outpost.calendar_events.len() {
+        let event = outpost.calendar_events[i]
+        match event {
+            .DayEnded(_) => outpost.welcome_worker()
+            .SeasonChanged(season) => { outpost.message = "${season_name(season)} begins" }
+        }
+    }
+    for worker in mut outpost.workers {
+        worker.previous_position = worker.position
+        worker.wait_time = std.f32.max(worker.wait_time - seconds, 0.0)
+    }
+    outpost.next_thinker = (outpost.next_thinker + 1) % outpost.workers.len()
+    let thinker = outpost.next_thinker
+    if outpost.workers[thinker].wait_time == 0.0 && outpost.board.job_of(thinker).is_none() { outpost.choose_job(thinker) }
+    for worker in 0..outpost.workers.len() { outpost.step_worker(worker, seconds) }
+    outpost.followers.find_paths<pathfinding.TileGrid, interfaces.RoundedBox>(mut outpost.pathfinder, outpost.tiles, [], MAX_SEARCH_CELLS)
+}
+
+fn season_name(season: time_of_day.Season) -> str { match season { .Spring => "Spring", .Summer => "Summer", .Autumn => "Autumn", .Winter => "Winter" } }
+
+priv fn Outpost.welcome_worker(mut outpost: Outpost) {
+    let house_count = outpost.buildings.count({ building => building.kind == .House && building.is_finished() })
+    if outpost.workers.len() >= START_WORKERS + house_count * 2 { return }
+    outpost.add_worker()
+    outpost.message = "A new worker arrived"
+}
+
+priv fn Outpost.choose_job(mut outpost: Outpost, worker: u64) {
+    let position = outpost.workers[worker].position
+    let .Some(job) = outpost.board.find_best({ job => outpost.score(job, position) }) else { return }
+    match job.task {
+        .Deliver { building, good } => {
+            let count = outpost.delivery_count(building, good)
+            outpost.plan_trip(worker, Trip { good, count, from: STOREHOUSE_ID, to: building })
+        }
+        .Collect { building, good } => outpost.plan_trip(worker, Trip { good, count: LOAD_SIZE, from: building, to: STOREHOUSE_ID })
+        .Work { building, good } => {
+            let stored = outpost.stored(building, good)
+            let is_reserved = outpost.reservations.reserve_space(worker, StockKey { building, good }, 1, stored, WORKSHOP_CAPACITY)
+            assert is_reserved
+        }
+        .Build { .. } => ()
+    }
+    let is_claimed = outpost.board.claim(job.id, worker)
+    assert is_claimed
+}
+
+priv fn Outpost.score(outpost: Outpost, job: jobs.Job<Task>, position: math.Vec2) -> Option<f32> {
+    let is_available = match job.task {
+        .Deliver { building, good } => outpost.delivery_count(building, good) > 0
+        .Collect { building, good } => outpost.stored(building, good) >= outpost.reservations.reserved_goods(StockKey { building, good }) + LOAD_SIZE
+        .Work { building, good } => outpost.stored(building, good) + outpost.reservations.reserved_space(StockKey { building, good }) < WORKSHOP_CAPACITY
+        .Build { .. } => true
+    }
+    let .Some(index) = outpost.building_index(job.task.building()) else { return .None }
+    let distance = outpost.grid.cell_center(outpost.buildings[index].door_cell).distance(position)
+    if is_available { .Some(job.priority - distance * PRIORITY_LOSS_PER_METER) } else { .None }
+}
+
+fn Outpost.stored(outpost: Outpost, building: u64, good: Good) -> u64 {
+    let .Some(index) = outpost.building_index(building) else { return 0 }
+    outpost.buildings[index].stock[good.index()]
+}
+
+priv fn Outpost.price(outpost: Outpost, building: u64, good: Good) -> u64 {
+    let .Some(index) = outpost.building_index(building) else { return 0 }
+    outpost.buildings[index].kind.definition().price[good.index()]
+}
+
+priv fn Outpost.delivery_count(outpost: Outpost, building: u64, good: Good) -> u64 {
+    let missing = outpost.price(building, good) - outpost.stored(building, good) - outpost.reservations.reserved_space(StockKey { building, good })
+    let available = outpost.stored(STOREHOUSE_ID, good) - outpost.reservations.reserved_goods(StockKey { building: STOREHOUSE_ID, good })
+    std.num.min(LOAD_SIZE, std.num.min(missing, available))
+}
+
+priv fn Outpost.plan_trip(mut outpost: Outpost, worker: u64, trip: Trip) {
+    let stored = outpost.stored(trip.from, trip.good)
+    let has_goods = outpost.reservations.reserve_goods(worker, StockKey { building: trip.from, good: trip.good }, trip.count, stored)
+    assert has_goods
+    if trip.to != STOREHOUSE_ID {
+        let (delivered, price) = (outpost.stored(trip.to, trip.good), outpost.price(trip.to, trip.good))
+        let has_space = outpost.reservations.reserve_space(worker, StockKey { building: trip.to, good: trip.good }, trip.count, delivered, price)
+        assert has_space
+    }
+    outpost.workers[worker].trip = .Some(trip)
+}
+
+priv fn Outpost.step_worker(mut outpost: Outpost, worker: u64, seconds: f32) {
+    let .Some(job) = outpost.board.job_of(worker) else { return }
+    let goal = job.task.building()
+    if outpost.workers[worker].trip is .Some(trip) { goal = if trip.is_loaded { trip.to } else { trip.from } }
+    let .Some(index) = outpost.building_index(goal) else { return }
+    let position = outpost.workers[worker].position
+    let door = outpost.grid.cell_center(outpost.buildings[index].door_cell)
+    match outpost.followers.next_step(worker, position, door) {
+        .MoveTo(point) => outpost.walk(worker, point, seconds)
+        .Arrived => outpost.do_job(worker, job, index, seconds)
+        .Unreachable | .ArrivedNear(_) => {
+            outpost.message = "No path to the ${outpost.buildings[index].kind.definition().name}"
+            let _ = outpost.board.release(worker)
+            outpost.stop_worker(worker)
+            outpost.followers.reset(worker)
+            outpost.workers[worker].wait_time = RETRY_SECONDS
+        }
+        .Wait => ()
+    }
+}
+
+priv fn Outpost.walk(mut outpost: Outpost, worker: u64, point: math.Vec2, seconds: f32) {
+    let position = outpost.workers[worker].position
+    let way = point.sub(position)
+    let distance = way.length()
+    outpost.workers[worker].position = if distance <= WORKER_SPEED * seconds { point } else { position.add(way.scale(WORKER_SPEED * seconds / distance)) }
+}
+
+priv fn Outpost.do_job(mut outpost: Outpost, worker: u64, job: jobs.Job<Task>, index: u64, seconds: f32) {
+    match job.task {
+        .Deliver { .. } | .Collect { .. } => outpost.move_goods(worker, job, index)
+        .Build { .. } => {
+            outpost.buildings[index].build_progress += seconds / BUILD_SECONDS
+            if outpost.buildings[index].is_finished() { outpost.finish_building(job, index) }
+        }
+        .Work { good, .. } => {
+            outpost.workers[worker].work_time += seconds
+            if outpost.workers[worker].work_time < (if outpost.calendar.season() == .Winter { WINTER_WORK_SECONDS } else { WORK_SECONDS }) { return }
+            outpost.buildings[index].stock[good.index()] += 1
+            let _ = outpost.board.release(worker)
+            outpost.stop_worker(worker)
+        }
+    }
+}
+
+priv fn Outpost.move_goods(mut outpost: Outpost, worker: u64, job: jobs.Job<Task>, index: u64) {
+    let .Some(trip) = outpost.workers[worker].trip else { return }
+    let good = trip.good.index()
+    if !trip.is_loaded {
+        outpost.buildings[index].stock[good] -= trip.count
+        outpost.reservations.release_goods(worker)
+        outpost.workers[worker].trip = .Some(Trip { is_loaded: true, ..trip })
+        return
+    }
+    outpost.buildings[index].stock[good] += trip.count
+    outpost.workers[worker].trip = .None
+    outpost.reservations.release(worker)
+    let _ = outpost.board.release(worker)
+    if trip.to == STOREHOUSE_ID { return }
+    let price = outpost.buildings[index].kind.definition().price
+    let stock = outpost.buildings[index].stock
+    if stock[good] < price[good] { return }
+    let _ = outpost.board.remove(job.id, mut outpost.freed_workers)
+    outpost.stop_freed_workers()
+    if stock[0] < price[0] || stock[1] < price[1] { return }
+    let _ = outpost.board.offer(.Build { building: trip.to }, BUILD_PRIORITY, BUILDERS_PER_BUILDING)
+}
+
+priv fn Outpost.finish_building(mut outpost: Outpost, job: jobs.Job<Task>, index: u64) {
+    let _ = outpost.board.remove(job.id, mut outpost.freed_workers)
+    outpost.stop_freed_workers()
+    let building = outpost.buildings[index].id
+    let definition = outpost.buildings[index].kind.definition()
+    outpost.buildings[index].build_progress = 1.0
+    outpost.buildings[index].stock = [0, 0]
+    outpost.message = "${definition.name} finished"
+    let .Some(good) = definition.product else { return }
+    let _ = outpost.board.offer(.Work { building, good }, WORK_PRIORITY, WORKERS_PER_WORKSHOP)
+    let _ = outpost.board.offer(.Collect { building, good }, COLLECT_PRIORITY)
+}
+
+priv fn Outpost.stop_freed_workers(mut outpost: Outpost) {
+    for i in 0..outpost.freed_workers.len() {
+        let worker = outpost.freed_workers[i]
+        outpost.stop_worker(worker)
+    }
+    outpost.freed_workers.clear()
+}
+
+priv fn Outpost.stop_worker(mut outpost: Outpost, worker: u64) {
+    outpost.reservations.release(worker)
+    if outpost.workers[worker].trip is .Some(trip) && trip.is_loaded { outpost.buildings[0].stock[trip.good.index()] += trip.count }
+    outpost.workers[worker].trip = .None
+    outpost.workers[worker].work_time = 0.0
+}

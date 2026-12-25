@@ -1,0 +1,150 @@
+namespace ground_view
+
+const TILE_CELLS: u64 = 32
+const TILE_SIDE: u64 = 33
+priv const LOD_COUNT: u64 = 4
+priv const COARSEST_STEP: u64 = 8
+priv const WATER_BLOCK_CELLS: u64 = 4
+priv const SKIRT_DEPTH_IN_CELLS: f32 = 4.0
+
+struct MeshBuilder { center: math.Vec3, vertices: Vec<u32> = [], tints: Vec<u32> = [], indices: Vec<u32> = [] }
+
+fn pack_tint(color: math.Vec3, roughness: f32) -> u32 {
+    let shine = ((1.0 - std.f32.clamp(roughness, 0.0, 1.0)) * 127.0 + 0.5).to_u32()
+    pack_channel(color.x) | pack_channel(color.y) << 8 | pack_channel(color.z) << 16 | shine << 24
+}
+
+priv fn pack_channel(value: f32) -> u32 { (std.f32.clamp(value, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+priv fn pack_snorm8(value: f32) -> u32 { (value * 127.0).round().to_i32().cast_unsigned() & 255 }
+
+fn MeshBuilder.add_vertex(mut mesh: MeshBuilder, position: math.Vec3, normal: math.Vec3, tint: u32, sink_height: f32, sink_end: f32) {
+    let local = position.sub(mesh.center)
+    for value in [local.x, local.y, local.z] { mesh.vertices.push(value.to_bits()) }
+    mesh.vertices.push(pack_snorm8(normal.x) | pack_snorm8(normal.y) << 8 | pack_snorm8(normal.z) << 16)
+    for _ in 0..3 { mesh.vertices.push(0) }
+    mesh.vertices.push(models.pack_half2x16(local.x, sink_height - mesh.center.y))
+    mesh.vertices.push(models.pack_half2x16(local.z, sink_end))
+    mesh.tints.push(tint)
+}
+
+fn MeshBuilder.add_triangle(mut mesh: MeshBuilder, a: u64, b: u64, c: u64) { for i in [a, b, c] { mesh.indices.push(i.to_u32()) } }
+
+fn build_model(move mesh: MeshBuilder, name: str, bounds_min: math.Vec3, bounds_max: math.Vec3, move lods: Vec<models.Lod>) -> models.Model {
+    let MeshBuilder { center, vertices, tints, indices } = move mesh
+    models.Model {
+        name: name.clone(), bounds_min, bounds_max, center, lod_end: std.f32.INFINITY, vertices: move vertices, indices: move indices, lods: move lods, shadow_lod: .None
+        lines: [], panes: [], pieces: [], tints: move tints, part_names: []
+    }
+}
+
+priv fn find_sink(heights: [f32], c: u64, r: u64) -> Option<(f32, u64)> {
+    let step: u64 = 1
+    while step < COARSEST_STEP && c % (step * 2) == 0 && r % (step * 2) == 0 { step *= 2 }
+    if step >= COARSEST_STEP { return .None }
+    let col_offset = if c % (step * 2) != 0 { step } else { 0 }
+    let row_offset = if r % (step * 2) != 0 { step } else { 0 }
+    let first = heights[(r - row_offset) * TILE_SIDE + c + col_offset]
+    let second = heights[(r + row_offset) * TILE_SIDE + c - col_offset]
+    .Some(((first + second) * 0.5, step * 2))
+}
+
+priv fn edge_vertex(side: u64, k: u64) -> (u64, u64) {
+    match side {
+        0 => (k, 0)
+        1 => (k, TILE_CELLS)
+        2 => (0, k)
+        _ => (TILE_CELLS, k)
+    }
+}
+
+fn build_ground_tile(name: str, samples: TileSamples, corner: math.Vec2, cell: math.Vec2, spacing: f32) -> models.Model {
+    let lowest = std.f32.INFINITY
+    let highest = std.f32.NEG_INFINITY
+    for height in samples.heights {
+        lowest = std.f32.min(lowest, height)
+        highest = std.f32.max(highest, height)
+    }
+    let skirt_depth = spacing * SKIRT_DEPTH_IN_CELLS
+    let bounds_min = math.Vec3.new(corner.x, lowest - skirt_depth, corner.y)
+    let bounds_max = math.Vec3.new(corner.x + cell.x * TILE_CELLS.to_f32(), highest, corner.y + cell.y * TILE_CELLS.to_f32())
+    let mesh = MeshBuilder { center: bounds_min.lerp(bounds_max, 0.5) }
+    for r in 0..TILE_SIDE { for c in 0..TILE_SIDE { mesh.add_ground_vertex(samples, corner, cell, spacing, c, r, 0.0) } }
+    for side in 0..4 { for k in 0..TILE_SIDE {
+        let (c, r) = edge_vertex(side, k)
+        mesh.add_ground_vertex(samples, corner, cell, spacing, c, r, skirt_depth)
+    } }
+    let lods: Vec<models.Lod> = []
+    let step: u64 = 1
+    for level in 0..LOD_COUNT {
+        let first_index = mesh.indices.len()
+        for row in 0..TILE_CELLS / step { for col in 0..TILE_CELLS / step {
+            let a = row * step * TILE_SIDE + col * step
+            let (b, c) = (a + step, a + step * TILE_SIDE)
+            mesh.add_triangle(a, b, c)
+            mesh.add_triangle(c + step, c, b)
+        } }
+        for side in 0..4 { for piece in 0..TILE_CELLS / step { mesh.add_skirt_piece(side, piece * step, step) } }
+        lods.push(models.Lod { start: if level == 0 { 0.0f32 } else { spacing * step.to_f32() }, first_index, index_count: mesh.indices.len() - first_index })
+        step *= 2
+    }
+    build_model(move mesh, name, bounds_min, bounds_max, move lods)
+}
+
+priv fn MeshBuilder.add_ground_vertex(mut mesh: MeshBuilder, samples: TileSamples, corner: math.Vec2, cell: math.Vec2, spacing: f32, c: u64, r: u64, depth: f32) {
+    let i = r * TILE_SIDE + c
+    let position = math.Vec3.new(corner.x + c.to_f32() * cell.x, samples.heights[i] - depth, corner.y + r.to_f32() * cell.y)
+    let (sink_height, sink_end) = if find_sink(samples.heights, c, r) is .Some((height, step)) { (height - depth, spacing * step.to_f32()) } else { (position.y, 0.0f32) }
+    mesh.add_vertex(position, samples.normals[i], samples.tints[i], sink_height, sink_end)
+}
+
+priv fn MeshBuilder.add_skirt_piece(mut mesh: MeshBuilder, side: u64, k: u64, step: u64) {
+    let (first_col, first_row) = edge_vertex(side, k)
+    let (next_col, next_row) = edge_vertex(side, k + step)
+    let first_top = first_row * TILE_SIDE + first_col
+    let next_top = next_row * TILE_SIDE + next_col
+    let first_bottom = TILE_SIDE * TILE_SIDE + side * TILE_SIDE + k
+    let next_bottom = first_bottom + step
+    if side == 0 || side == 3 {
+        mesh.add_triangle(first_top, first_bottom, next_top)
+        mesh.add_triangle(next_bottom, next_top, first_bottom)
+    } else {
+        mesh.add_triangle(first_top, next_top, first_bottom)
+        mesh.add_triangle(next_bottom, first_bottom, next_top)
+    }
+}
+
+fn build_water_tile(name: str, samples: TileSamples, corner: math.Vec2, cell: math.Vec2, tint: u32) -> models.Model {
+    let lowest = std.f32.INFINITY
+    let highest = std.f32.NEG_INFINITY
+    for i in 0..samples.heights.len() {
+        let level = samples.water_levels[i] ?? continue
+        if level <= samples.heights[i] { continue }
+        lowest = std.f32.min(lowest, level)
+        highest = std.f32.max(highest, level)
+    }
+    let bounds_min = math.Vec3.new(corner.x, lowest, corner.y)
+    let bounds_max = math.Vec3.new(corner.x + cell.x * TILE_CELLS.to_f32(), highest, corner.y + cell.y * TILE_CELLS.to_f32())
+    let mesh = MeshBuilder { center: bounds_min.lerp(bounds_max, 0.5) }
+    for block_row in 0..TILE_CELLS / WATER_BLOCK_CELLS { for block_col in 0..TILE_CELLS / WATER_BLOCK_CELLS {
+        let (col, row) = (block_col * WATER_BLOCK_CELLS, block_row * WATER_BLOCK_CELLS)
+        let .Some(level) = samples.find_water_level(col, row) else { continue }
+        let first = mesh.tints.len()
+        for (c, r) in [(col, row), (col + WATER_BLOCK_CELLS, row), (col, row + WATER_BLOCK_CELLS), (col + WATER_BLOCK_CELLS, row + WATER_BLOCK_CELLS)] {
+            let height = samples.water_levels[r * TILE_SIDE + c] ?? level
+            mesh.add_vertex(math.Vec3.new(corner.x + c.to_f32() * cell.x, height, corner.y + r.to_f32() * cell.y), math.Vec3.Y, tint, height, 0.0)
+        }
+        mesh.add_triangle(first, first + 1, first + 2)
+        mesh.add_triangle(first + 3, first + 2, first + 1)
+    } }
+    let index_count = mesh.indices.len()
+    build_model(move mesh, name, bounds_min, bounds_max, [models.Lod { start: 0.0, first_index: 0, index_count }])
+}
+
+priv fn TileSamples.find_water_level(samples: TileSamples, col: u64, row: u64) -> Option<f32> {
+    for r in row..row + WATER_BLOCK_CELLS + 1 { for c in col..col + WATER_BLOCK_CELLS + 1 {
+        let i = r * TILE_SIDE + c
+        if samples.water_levels[i] is .Some(level) { if level > samples.heights[i] { return .Some(level) } }
+    } }
+    .None
+}

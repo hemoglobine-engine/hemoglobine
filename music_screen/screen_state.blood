@@ -1,0 +1,219 @@
+namespace music_screen
+
+@derive(Copy, Eq) pub enum Button { Previous, Play, Stop, Toggle, Next, Eject }
+
+@derive(Copy, Eq) pub enum HitTarget { Nothing, Body, Button(u64), VolumeDial, SeekBar, Song(u64), Playlist(u64), ExtraRow(u64) }
+
+pub enum Event { Nothing, Closed, Play, Stop, Previous, Next, PlaySong(u64), Seek(f64), Eject, LoadPlaylist(str), SetLid(bool), ChangeVolume(f32), ExtraRow(u64) }
+
+pub struct ControlLayout {
+    pub buttons: Vec<(Button, ui.Rect)> = []
+    pub volume_dial: Option<ui.Rect> = .None
+    pub seek_bar: Option<ui.Rect> = .None
+    pub body_rects: Vec<ui.Rect> = []
+}
+
+@derive(Copy) pub struct Style {
+    pub open_duration: f32 = 0.18
+    pub close_duration: f32 = 0.14
+    pub list_delay: f32 = 0.04
+    pub volume_step: f32 = 0.05
+    pub fine_volume_scale: f32 = 0.01
+    pub dial_drag_distance: f32 = 120.0
+}
+
+pub struct ScreenState {
+    pub control_layout: ControlLayout
+    pub style: Style
+    pub playlist_view: PlaylistView
+    pub disc_tray: DiscTray
+    pub volume_dial: ui.Dial = ui.Dial {}
+    pub button_presses: Vec<ui.ButtonPress>
+    pub hovered: HitTarget = .Nothing
+    fade: ui.ScreenFade
+    list_opacity: ui.Tween
+    player_version: u64 = 0
+    last_update_time: f64 = 0.0
+    delta_time: f32 = 0.0
+}
+
+pub fn ScreenState.new(move list_layout: ListLayout, move control_layout: ControlLayout, manner: Style = Style {}, tray_timing: TrayTiming = TrayTiming {}, timing: Timing = Timing {}) -> ScreenState {
+    let still = ui.Tween.new(0.0)
+    let pushes = Vec.filled(control_layout.buttons.len(), ui.ButtonPress {})
+    ScreenState { control_layout: move control_layout, style: manner, playlist_view: PlaylistView.new(move list_layout, timing), disc_tray: DiscTray.new(tray_timing), button_presses: move pushes, fade: ui.ScreenFade { open_duration: manner.open_duration, close_duration: manner.close_duration }, list_opacity: still }
+}
+
+pub fn ScreenState.opacity(state: ScreenState, now: f64) -> f32 { state.fade.opacity(now) }
+pub fn ScreenState.list_opacity(state: ScreenState, now: f64) -> f32 { state.list_opacity.value(now) }
+pub fn ScreenState.is_open(state: ScreenState) -> bool { state.fade.is_open }
+pub fn ScreenState.is_visible(state: ScreenState, now: f64) -> bool { state.fade.is_visible(now) }
+
+pub fn ScreenState.open(mut state: ScreenState, library: music.Library, player: music.Player, volume: f32, now: f64) -> bool {
+    if state.is_open() { return false }
+    if !state.is_visible(now) {
+        state.disc_tray.reset(player)
+        state.volume_dial = ui.Dial { position: volume }
+        for i in 0..state.button_presses.len() { state.button_presses[i].snap(is_button_held(player, state.control_layout.buttons[i].0)) }
+        state.last_update_time = now
+    }
+    state.fade.open(now)
+    state.playlist_view.refresh(library, player, false, now)
+    state.player_version = player.version
+    state.list_opacity.animate_to(now, 1.0, state.style.open_duration, .OutCubic, state.style.list_delay)
+    true
+}
+
+pub fn ScreenState.close(mut state: ScreenState, now: f64, mut out: Vec<Event>) {
+    if !state.is_open() { return }
+    state.disc_tray.finish_insert(mut out)
+    state.fade.close(now)
+    state.volume_dial.held = false
+    state.hovered = .Nothing
+    state.list_opacity.animate_to(now, 0.0, state.style.close_duration, .InCubic, 0.0)
+}
+
+priv fn is_button_held(player: music.Player, button: Button) -> bool {
+    match button {
+        .Previous => player.wind_direction < 0
+        .Play | .Toggle => player.playing
+        .Next => player.wind_direction > 0
+        .Stop | .Eject => false
+    }
+}
+
+pub fn ScreenState.press_button(mut state: ScreenState, button: Button, library: music.Library, player: music.Player, mut out: Vec<Event>) {
+    if state.control_layout.buttons.find_index({ place => place.0 == button }) is .Some(i) { state.button_presses[i].press() }
+    match button {
+        .Previous => out.push(.Previous)
+        .Next => out.push(.Next)
+        .Play => {
+            if state.disc_tray.is_opening && state.disc_tray.disc_motion == .Idle { state.disc_tray.close_lid(mut out) }
+            if state.disc_tray.disc_motion == .Idle { out.push(.Play) } else { state.disc_tray.resume_playback = true }
+        }
+        .Stop => {
+            state.disc_tray.resume_playback = false
+            out.push(.Stop)
+        }
+        .Toggle => state.press_button(if player.playing { Button.Stop } else { .Play }, library, player, mut out)
+        .Eject => state.disc_tray.eject(state.playlist_view, library, player, mut out)
+    }
+}
+
+priv fn ScreenState.hit_test(state: ScreenState, x: f32, y: f32) -> HitTarget {
+    let places: view ControlLayout = state.control_layout
+    for i in 0..places.buttons.len() { if places.buttons[i].1.contains(x, y) { return .Button(i) } }
+    if places.volume_dial is .Some(wheel) && wheel.contains(x, y) { return .VolumeDial }
+    if places.seek_bar is .Some(bar) && bar.contains(x, y) { return .SeekBar }
+    let row = state.playlist_view.hit_test(x, y)
+    if row != .Nothing { return row }
+    for body in places.body_rects { if body.contains(x, y) { return .Body } }
+    .Nothing
+}
+
+priv fn ScreenState.change_playlist(mut state: ScreenState, is_forward: bool, library: music.Library, player: music.Player, mut out: Vec<Event>) {
+    let count = library.playlists.len()
+    if count == 0 { return }
+    let current: Option<u64> = if player.playlist is .Some(playlist) { library.index_of(playlist.id) } else { .None }
+    let next = if current is .Some(index) { (index + (if is_forward { 1 } else { count - 1 })) % count } else { 0 }
+    state.disc_tray.change_disc(next, state.playlist_view, library, player, mut out)
+}
+
+pub fn ScreenState.handle_input(
+    mut state: ScreenState, context: ui.ScreenContext, library: music.Library, player: music.Player, mut out: Vec<Event>
+) -> bool {
+    if !state.is_open() { return false }
+    let (x, y) = (context.pointer.x, context.pointer.y)
+    for action in context.actions.pressed {
+        match action {
+            .Cancel => {
+                state.close(context.now, mut out)
+                out.push(.Closed)
+                return true
+            }
+            .NextPage => state.change_playlist(true, library, player, mut out)
+            .PreviousPage => state.change_playlist(false, library, player, mut out)
+            .Confirm => state.press_button(.Toggle, library, player, mut out)
+            .Left => state.press_button(.Previous, library, player, mut out)
+            .Right => state.press_button(.Next, library, player, mut out)
+            .Up => out.push(.ChangeVolume(state.style.volume_step))
+            .Down => out.push(.ChangeVolume(-state.style.volume_step))
+            _ => ()
+        }
+    }
+    if state.volume_dial.held && !context.input.left_held { state.volume_dial.held = false }
+    if state.volume_dial.held {
+        let by = state.volume_dial.drag(y, state.style.dial_drag_distance, state.style.fine_volume_scale)
+        if by != 0.0 { out.push(.ChangeVolume(by)) }
+        state.hovered = .VolumeDial
+    } else { state.hovered = if context.has_pointer() { state.hit_test(x, y) } else { .Nothing } }
+    if context.input.wheel_y != 0.0 && context.input.mouse_inside {
+        let by = -context.input.wheel_notches()
+        if !state.playlist_view.handle_wheel(x, y, by) { out.push(.ChangeVolume(-by * state.style.volume_step)) }
+    }
+    if !context.is_clicked() { return true }
+    match state.hovered {
+        .Button(i) => state.press_button(state.control_layout.buttons[i].0, library, player, mut out)
+        .VolumeDial => state.volume_dial.grab(y)
+        .SeekBar => if state.control_layout.seek_bar is .Some(bar) { out.push(.Seek(player.song_length * ui.fraction_at(x, bar.x, bar.w).to_f64())) }
+        .Song(i) => if state.disc_tray.disc_motion == .Idle && player.playlist.is_some() {
+            if state.disc_tray.is_opening { state.disc_tray.close_lid(mut out) }
+            out.push(.PlaySong(i))
+        }
+        .Playlist(i) => state.disc_tray.change_disc(i, state.playlist_view, library, player, mut out)
+        .ExtraRow(i) => out.push(.ExtraRow(i))
+        .Body => {}
+        .Nothing => if !state.playlist_view.bounds().contains(x, y) {
+            state.close(context.now, mut out)
+            out.push(.Closed)
+        }
+    }
+    true
+}
+
+pub fn ScreenState.update(mut state: ScreenState, library: music.Library, player: music.Player, now: f64, mut out: Vec<Event>) {
+    state.delta_time = std.f64.clamp(now - state.last_update_time, 0.0, 0.1).to_f32()
+    state.last_update_time = now
+    if !state.is_visible(now) { return }
+    for i in 0..state.button_presses.len() { state.button_presses[i].update(is_button_held(player, state.control_layout.buttons[i].0), state.delta_time) }
+    state.disc_tray.update(state.playlist_view, library, state.delta_time, mut out)
+}
+
+pub fn ScreenState.refresh(mut state: ScreenState, library: music.Library, player: music.Player, volume: f32, now: f64) {
+    if !state.is_visible(now) { return }
+    if player.version != state.player_version {
+        state.player_version = player.version
+        state.disc_tray.refresh(player)
+        state.playlist_view.refresh(library, player, true, now)
+    }
+    state.volume_dial.ease_to(volume, state.delta_time)
+    state.playlist_view.update(state.hovered, now, state.delta_time)
+}
+
+pub fn ScreenState.cursor_shape(state: ScreenState) -> platform.CursorShape { match state.hovered { .Nothing | .Body => .Arrow, .VolumeDial => .ResizeVertical, _ => .Hand } }
+
+pub fn apply_event(did: Event, library: music.Library, mut player: music.Player) -> bool {
+    match did {
+        .Play => player.play()
+        .Previous => player.previous()
+        .Next => player.next()
+        .PlaySong(i) => player.play_song(i)
+        .Stop => {
+            player.stop()
+            true
+        }
+        .Seek(seconds) => {
+            player.seek(seconds)
+            true
+        }
+        .Eject => {
+            player.eject()
+            true
+        }
+        .LoadPlaylist(id) => {
+            let .Some(i) = library.index_of(id) else { return false }
+            player.load_playlist(library.playlists[i])
+            true
+        }
+        .Nothing | .Closed | .SetLid(_) | .ChangeVolume(_) | .ExtraRow(_) => false
+    }
+}

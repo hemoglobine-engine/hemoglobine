@@ -1,0 +1,219 @@
+namespace pathfinding
+
+priv const SETTLED: u8 = 0x80
+priv const AT_TARGET: u8 = 8
+priv const UNREACHED_STEP: u8 = 0x7F
+priv const CELL_UNKNOWN: u8 = 0
+priv const CELL_OPEN: u8 = 1
+priv const CELL_BLOCKED: u8 = 2
+priv const STEP_DIRECTIONS: [math.Vec2; 8] = [
+    math.Vec2 { x: 0.0, y: -1.0 }
+    math.Vec2 { x: 0.70710678, y: -0.70710678 }
+    math.Vec2 { x: 1.0, y: 0.0 }
+    math.Vec2 { x: 0.70710678, y: 0.70710678 }
+    math.Vec2 { x: 0.0, y: 1.0 }
+    math.Vec2 { x: -0.70710678, y: 0.70710678 }
+    math.Vec2 { x: -1.0, y: 0.0 }
+    math.Vec2 { x: -0.70710678, y: -0.70710678 }
+]
+
+pub struct FlowField {
+    pub agent: NavAgent
+    pub max_cells_per_update: u64
+    priv grid: interfaces.Grid
+    priv costs: Vec<f32>
+    priv steps: Vec<u8>
+    priv search_costs: Vec<f32>
+    priv search_steps: Vec<u8>
+    priv walkable: Vec<u8>
+    priv heap: Heap
+    priv targets: Vec<math.Vec2> = []
+    priv target_cells: Vec<u64> = []
+    priv change_count: u64 = 0
+    priv is_searching: bool = false
+    priv has_result: bool = false
+}
+
+pub fn FlowField.new<G: interfaces.BlockedCells + NavGrid>(ground: G, agent: NavAgent = NavAgent {}, max_cells_per_update: u64 = 2048) -> FlowField {
+    let grid = ground.grid()
+    assert grid.cols >= 3 && grid.rows >= 3 && max_cells_per_update > 0
+    let count = grid.cols * grid.rows
+    FlowField {
+        agent, max_cells_per_update, grid, costs: Vec.filled(count, 0.0), steps: Vec.filled(count, UNREACHED_STEP), search_costs: Vec.filled(count, 0.0), search_steps: Vec.filled(count, UNREACHED_STEP)
+        walkable: Vec.filled(count, CELL_UNKNOWN), heap: Heap.new(count)
+    }
+}
+
+pub fn FlowField.update<G: interfaces.BlockedCells + NavGrid>(mut flow: FlowField, ground: G, targets: [math.Vec2]) {
+    flow.targets.clear()
+    for target in targets { flow.targets.push(target) }
+    if !flow.is_searching {
+        if !flow.needs_search(ground) { return }
+        flow.begin_search(ground)
+    }
+    let cell_count = if flow.has_result { flow.max_cells_per_update } else { std.u64.MAX }
+    flow.expand(ground, cell_count)
+    if flow.heap.len() > 0 { return }
+    std.mem.swap(mut flow.costs, mut flow.search_costs)
+    std.mem.swap(mut flow.steps, mut flow.search_steps)
+    flow.is_searching = false
+    flow.has_result = true
+}
+
+pub fn FlowField.path_length(flow: FlowField, position: math.Vec2) -> Option<f32> {
+    let cell = flow.grid.cell_index(position)
+    if flow.step_at(cell) == UNREACHED_STEP { .None } else { .Some(flow.costs[cell] * flow.grid.cell_size) }
+}
+
+pub fn FlowField.direction_at(flow: FlowField, position: math.Vec2) -> math.Vec2 {
+    let cell = flow.grid.cell_index(position)
+    let step = flow.step_at(cell)
+    if step == UNREACHED_STEP { return flow.direction_to_open_cell(cell, position) }
+    if step == AT_TARGET || flow.step_at(flow.neighbor(cell, step.to_u64())) == AT_TARGET { return flow.direction_to_target(position) }
+    let blended = flow.blended_direction(position)
+    if blended == math.Vec2.ZERO { STEP_DIRECTIONS[step.to_u64()] } else { blended }
+}
+
+@inline priv fn FlowField.step_at(flow: FlowField, cell: u64) -> u8 { flow.steps[cell] & ~SETTLED }
+
+@inline priv fn FlowField.neighbor(flow: FlowField, cell: u64, step: u64) -> u64 {
+    let cols = flow.grid.cols
+    match step {
+        0 => cell - cols
+        1 => cell - cols + 1
+        2 => cell + 1
+        3 => cell + cols + 1
+        4 => cell + cols
+        5 => cell + cols - 1
+        6 => cell - 1
+        _ => cell - cols - 1
+    }
+}
+
+@inline priv fn FlowField.is_border(flow: FlowField, cell: u64) -> bool {
+    let (col, row) = (cell % flow.grid.cols, cell / flow.grid.cols)
+    col == 0 || row == 0 || col + 1 == flow.grid.cols || row + 1 == flow.grid.rows
+}
+
+priv fn FlowField.needs_search<G: interfaces.BlockedCells + NavGrid>(flow: FlowField, ground: G) -> bool {
+    if !flow.has_result || flow.change_count != ground.changes().count() || flow.targets.len() != flow.target_cells.len() { return true }
+    for k in 0..flow.targets.len() { if flow.grid.cell_index(flow.targets[k]) != flow.target_cells[k] { return true } }
+    false
+}
+
+priv fn FlowField.begin_search<G: interfaces.BlockedCells + NavGrid>(mut flow: FlowField, ground: G) {
+    flow.change_count = ground.changes().count()
+    flow.is_searching = true
+    std.slice.fill(mut flow.search_costs, std.f32.INFINITY)
+    std.slice.fill(mut flow.search_steps, UNREACHED_STEP)
+    std.slice.fill(mut flow.walkable, CELL_UNKNOWN)
+    flow.heap.clear()
+    flow.target_cells.clear()
+    for target in flow.targets { flow.target_cells.push(flow.grid.cell_index(target)) }
+    for cell in flow.target_cells {
+        flow.search_costs[cell] = 0.0
+        flow.search_steps[cell] = AT_TARGET
+        flow.heap.push(0.0, cell)
+    }
+}
+
+priv fn FlowField.expand<G: interfaces.BlockedCells + NavGrid>(mut flow: FlowField, ground: G, cell_count: u64) {
+    let left = cell_count
+    while left > 0 && flow.heap.len() > 0 {
+        let cell = flow.heap.pop()
+        if (flow.search_steps[cell] & SETTLED) != 0 { continue }
+        flow.search_steps[cell] = flow.search_steps[cell] | SETTLED
+        left -= 1
+        if flow.is_border(cell) { continue }
+        let open: [bool; 8] = [false; 8]
+        let near: [u64; 8] = [0; 8]
+        for k in 0..8 {
+            near[k] = flow.neighbor(cell, k)
+            open[k] = flow.is_walkable(ground, near[k])
+        }
+        for k in 0..8 {
+            if !open[k] || (k & 1) == 1 && (!open[k - 1] || !open[(k + 1) & 7]) { continue }
+            flow.relax(ground, cell, near[k], k)
+        }
+    }
+}
+
+priv fn FlowField.relax<G: interfaces.BlockedCells + NavGrid>(mut flow: FlowField, ground: G, toward: u64, cell: u64, step_from_target: u64) {
+    if (flow.search_steps[cell] & SETTLED) != 0 { return }
+    let length: f32 = if (step_from_target & 1) == 1 { 1.41421356 } else { 1.0 }
+    if flow.agent.max_slope > 0.0 && (ground.height_at(cell) - ground.height_at(toward)).abs() > flow.agent.max_slope * length * flow.grid.cell_size + 0.1 { return }
+    let terrain_cost = flow.agent.terrain_costs[ground.terrain_kind(toward)]
+    let cost = flow.search_costs[toward] + length * (if terrain_cost >= IMPASSABLE { 1.0 } else { terrain_cost }) + ground.step_cost(cell, toward)
+    if cost >= flow.search_costs[cell] { return }
+    flow.search_costs[cell] = cost
+    flow.search_steps[cell] = ((step_from_target + 4) & 7).to_u8()
+    flow.heap.push(cost, cell)
+}
+
+priv fn FlowField.is_walkable<G: interfaces.BlockedCells + NavGrid>(mut flow: FlowField, ground: G, cell: u64) -> bool {
+    if flow.walkable[cell] == CELL_UNKNOWN { flow.walkable[cell] = if flow.has_room(ground, cell) { CELL_OPEN } else { CELL_BLOCKED } }
+    flow.walkable[cell] == CELL_OPEN
+}
+
+priv fn FlowField.has_room<G: interfaces.BlockedCells + NavGrid>(flow: FlowField, ground: G, cell: u64) -> bool {
+    if ground.is_blocked(cell) || flow.agent.terrain_costs[ground.terrain_kind(cell)] >= IMPASSABLE { return false }
+    let reach = flow.agent.half_width
+    if reach == 0 || flow.is_near_target(cell, reach) { return true }
+    let (col, row) = (cell % flow.grid.cols, cell / flow.grid.cols)
+    if col < reach || row < reach || col + reach >= flow.grid.cols || row + reach >= flow.grid.rows { return false }
+    let area = CellRect { col_start: col - reach, col_end: col + reach + 1, row_start: row - reach, row_end: row + reach + 1 }
+    !area.blocks_cell(ground, reach, cell)
+}
+
+priv fn FlowField.is_near_target(flow: FlowField, cell: u64, reach: u64) -> bool {
+    let (col, row) = (cell % flow.grid.cols, cell / flow.grid.cols)
+    for target in flow.target_cells {
+        let (target_col, target_row) = (target % flow.grid.cols, target / flow.grid.cols)
+        if col + reach >= target_col && col <= target_col + reach && row + reach >= target_row && row <= target_row + reach { return true }
+    }
+    false
+}
+
+priv fn FlowField.direction_to_target(flow: FlowField, position: math.Vec2) -> math.Vec2 {
+    let best = math.Vec2.ZERO
+    let least = std.f32.INFINITY
+    for target in flow.targets {
+        let offset = target.sub(position)
+        if offset.length_sq() >= least { continue }
+        least = offset.length_sq()
+        best = offset
+    }
+    best.normalize_or_zero()
+}
+
+priv fn FlowField.direction_to_open_cell(flow: FlowField, cell: u64, position: math.Vec2) -> math.Vec2 {
+    let (col, row) = (cell % flow.grid.cols, cell / flow.grid.cols)
+    let best: Option<u64> = .None
+    let least = std.f32.INFINITY
+    let reach = flow.agent.half_width + 1
+    for r in row.saturating_sub(reach)..std.num.min(row + reach + 1, flow.grid.rows) { for c in col.saturating_sub(reach)..std.num.min(col + reach + 1, flow.grid.cols) {
+        let near = r * flow.grid.cols + c
+        let distance = flow.grid.cell_center(near).distance_sq(position)
+        if flow.step_at(near) == UNREACHED_STEP || distance >= least { continue }
+        least = distance
+        best = .Some(near)
+    } }
+    if best is .Some(near) { flow.grid.cell_center(near).sub(position).normalize_or_zero() } else { math.Vec2.ZERO }
+}
+
+priv fn FlowField.blended_direction(flow: FlowField, position: math.Vec2) -> math.Vec2 {
+    let grid = flow.grid
+    let x = std.f32.max((position.x - grid.origin.x) / grid.cell_size - 0.5, 0.0)
+    let y = std.f32.max((position.y - grid.origin.y) / grid.cell_size - 0.5, 0.0)
+    let (col, row) = (std.num.min(x.to_u64(), grid.cols - 2), std.num.min(y.to_u64(), grid.rows - 2))
+    let (right, down) = (std.f32.min(x - col.to_f32(), 1.0), std.f32.min(y - row.to_f32(), 1.0))
+    let sum = math.Vec2.ZERO
+    for (cell, weight) in [
+        (row * grid.cols + col, (1.0 - right) * (1.0 - down)), (row * grid.cols + col + 1, right * (1.0 - down)), ((row + 1) * grid.cols + col, (1.0 - right) * down), ((row + 1) * grid.cols + col + 1, right * down)
+    ] {
+        let step = flow.step_at(cell)
+        if step >= AT_TARGET { return math.Vec2.ZERO }
+        sum = sum.add(STEP_DIRECTIONS[step.to_u64()].scale(weight))
+    }
+    if sum.length_sq() < 0.01 { math.Vec2.ZERO } else { sum.normalize_or_zero() }
+}

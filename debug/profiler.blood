@@ -11,12 +11,13 @@ priv struct Span {
     frame_time: f64 = 0.0
     total_time: f64 = 0.0
     worst_time: f64 = 0.0
+    start_allocations: u64 = 0
+    allocations: u64 = 0
     has_run: bool = false
 }
 
-struct ProfilerRow { name: str, depth: u64, mean: str, worst: str }
+struct ProfilerRow { name: str, depth: u64, mean: str, worst: str, allocations: str }
 
-/// Measures named parts of a frame on the CPU, and takes the GPU time of each render pass. It costs nothing while it is off.
 pub struct Profiler {
     priv enabled: bool = false
     priv spans: Vec<Span> = []
@@ -36,14 +37,15 @@ pub fn Profiler.is_enabled(profiler: Profiler) -> bool { profiler.enabled }
 
 pub fn Profiler.set_enabled(mut profiler: Profiler, on: bool) { if on != profiler.enabled { profiler = Profiler { enabled: on } } }
 
-/// Each `begin` needs one `end` in the same frame. Spans may lie in each other.
+// Each `begin` needs one `end` in the same frame.
 pub fn Profiler.begin(mut profiler: Profiler, name: str) needs { std.sys.Clock } {
     if !profiler.enabled { return }
     let count = profiler.open_spans.len()
     let parent: Option<u64> = if count > 0 { .Some(profiler.open_spans[count - 1]) } else { .None }
     let index = find_or_add_span(mut profiler.spans, name, parent, count)
-    profiler.spans[index].start_time = std.sys.Clock.now()
     profiler.open_spans.push(index)
+    profiler.spans[index].start_allocations = std.perf.heap_allocs()
+    profiler.spans[index].start_time = std.sys.Clock.now()
 }
 
 pub fn Profiler.end(mut profiler: Profiler) needs { std.sys.Clock } {
@@ -52,6 +54,7 @@ pub fn Profiler.end(mut profiler: Profiler) needs { std.sys.Clock } {
     let index = profiler.open_spans[count - 1]
     profiler.open_spans.truncate(count - 1)
     let duration = std.sys.Clock.now() - profiler.spans[index].start_time
+    profiler.spans[index].allocations += std.perf.heap_allocs() - profiler.spans[index].start_allocations
     profiler.spans[index].add(duration.to_f64() * NANOSECONDS)
 }
 
@@ -61,11 +64,11 @@ priv fn find_or_add_span(mut spans: Vec<Span>, name: str, parent: Option<u64>, d
     spans.len() - 1
 }
 
-/// Call it once at the start of each frame. The times are seconds, and `pass_times` belongs to the last frame that the GPU finished.
 pub fn Profiler.begin_frame(mut profiler: Profiler, now: f64, frame_time: f64, gpu_time: f64, pass_times: [platform.PassTime]) {
     if !profiler.enabled { return }
     profiler.open_spans.clear()
     profiler.frame.add(frame_time)
+    if profiler.frame.start_allocations > 0 { profiler.frame.allocations += std.perf.heap_allocs() - profiler.frame.start_allocations }
     profiler.gpu_frame.add(gpu_time)
     for i in 0..pass_times.len() {
         let index = find_or_add_span(mut profiler.gpu_spans, pass_times[i].name, .None, 0)
@@ -76,10 +79,21 @@ pub fn Profiler.begin_frame(mut profiler: Profiler, now: f64, frame_time: f64, g
     for i in 0..profiler.spans.len() { profiler.spans[i].finish_frame() }
     for i in 0..profiler.gpu_spans.len() { profiler.gpu_spans[i].finish_frame() }
     profiler.frame_count += 1
-    if now - profiler.last_update < UPDATE_INTERVAL { return }
-    profiler.last_update = now
-    profiler.update_rows()
+    if now - profiler.last_update >= UPDATE_INTERVAL {
+        profiler.last_update = now
+        profiler.update_rows()
+    }
+    profiler.frame.start_allocations = std.perf.heap_allocs()
 }
+
+pub fn Profiler.report(profiler: Profiler) -> str {
+    let lines: Vec<str> = ["mean ms, worst ms, allocations in a frame"]
+    for i in 0..profiler.cpu_rows.len() { lines.push(profiler.cpu_rows[i].text()) }
+    for i in 0..profiler.gpu_rows.len() { lines.push(profiler.gpu_rows[i].text()) }
+    std.text.join(lines, "\n")
+}
+
+priv fn ProfilerRow.text(row: ProfilerRow) -> str { "${"  ".repeat(row.depth)}${row.name}: ${row.mean}, ${row.worst}, ${if row.allocations.is_empty() { "-" } else { row.allocations }}" }
 
 priv fn Span.add(mut span: Span, seconds: f64) {
     span.frame_time += seconds
@@ -95,26 +109,33 @@ priv fn Span.finish_frame(mut span: Span) {
 priv fn Profiler.update_rows(mut profiler: Profiler) {
     let frame_count = profiler.frame_count
     profiler.frame_count = 0
-    profiler.cpu_rows = [profiler.frame.take_row(frame_count)]
-    append_child_rows(mut profiler.spans, .None, frame_count, mut profiler.cpu_rows)
-    profiler.gpu_rows = [profiler.gpu_frame.take_row(frame_count)]
-    append_child_rows(mut profiler.gpu_spans, .None, frame_count, mut profiler.gpu_rows)
+    profiler.cpu_rows = [profiler.frame.take_row(frame_count, true)]
+    append_child_rows(mut profiler.spans, .None, frame_count, true, mut profiler.cpu_rows)
+    profiler.gpu_rows = [profiler.gpu_frame.take_row(frame_count, false)]
+    append_child_rows(mut profiler.gpu_spans, .None, frame_count, false, mut profiler.gpu_rows)
 }
 
-priv fn append_child_rows(mut spans: Vec<Span>, parent: Option<u64>, frame_count: u64, mut rows: Vec<ProfilerRow>) {
+priv fn append_child_rows(mut spans: Vec<Span>, parent: Option<u64>, frame_count: u64, counts_allocations: bool, mut rows: Vec<ProfilerRow>) {
     for i in 0..spans.len() {
         if spans[i].parent != parent || !spans[i].has_run { continue }
-        rows.push(spans[i].take_row(frame_count))
-        append_child_rows(mut spans, .Some(i), frame_count, mut rows)
+        rows.push(spans[i].take_row(frame_count, counts_allocations))
+        append_child_rows(mut spans, .Some(i), frame_count, counts_allocations, mut rows)
     }
 }
 
-priv fn Span.take_row(mut span: Span, frame_count: u64) -> ProfilerRow {
-    let row = ProfilerRow { name: span.name.clone(), depth: span.depth, mean: milliseconds_text(span.total_time / frame_count.to_f64()), worst: milliseconds_text(span.worst_time) }
+priv fn Span.take_row(mut span: Span, frame_count: u64, counts_allocations: bool) -> ProfilerRow {
+    let allocations = if counts_allocations { tenths_text(span.allocations.to_f64() / frame_count.to_f64()) } else { "" }
+    let row = ProfilerRow { name: span.name.clone(), depth: span.depth, mean: milliseconds_text(span.total_time / frame_count.to_f64()), worst: milliseconds_text(span.worst_time), allocations: move allocations }
+    span.allocations = 0
     span.total_time = 0.0
     span.worst_time = 0.0
     span.has_run = false
     row
+}
+
+priv fn tenths_text(value: f64) -> str {
+    let tenths = (value * 10.0).round().to_u64()
+    "${tenths / 10}.${tenths % 10}"
 }
 
 priv fn milliseconds_text(seconds: f64) -> str {

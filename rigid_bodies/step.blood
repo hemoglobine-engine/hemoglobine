@@ -1,0 +1,294 @@
+namespace rigid_bodies
+
+pub fn RigidBodies.step<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, seconds: f32, mut hits: Vec<Hit>) {
+    assert seconds > 0.0
+    bodies.start_moving_solids(seconds)
+    if bodies.awake_count() == 0 { return }
+    bodies.begin_step(seconds)
+    loop {
+        bodies.find_pairs()
+        if !bodies.wake_touched() { break }
+    }
+    bodies.fill_solver()
+    for i in 0..bodies.slots.len() { if bodies.is_dynamic(i) { bodies.add_world_contacts(ground, solids, i) } }
+    bodies.add_body_contacts()
+    let config = bodies.config
+    bodies.solver.run(config, seconds)
+    bodies.store_motions()
+    for i in 0..bodies.slots.len() {
+        if !bodies.is_active(i) { continue }
+        if bodies.is_dynamic(i) { bodies.stop_at_world(ground, solids, i) }
+        bodies.refresh_convex(i)
+    }
+    bodies.report_hits(mut hits)
+    bodies.update_sleep(seconds)
+}
+
+priv fn RigidBodies.is_active(bodies: RigidBodies, index: u64) -> bool { bodies.slots[index].is_used && bodies.slots[index].body.is_awake }
+
+priv fn RigidBodies.is_dynamic(bodies: RigidBodies, index: u64) -> bool { bodies.is_active(index) && !bodies.slots[index].body.is_moving_solid }
+
+// A moving solid at rest must not be awake, or its load never falls asleep.
+priv fn RigidBodies.start_moving_solids(mut bodies: RigidBodies, seconds: f32) {
+    for i in 0..bodies.slots.len() {
+        if !bodies.slots[i].is_used || !bodies.slots[i].body.is_moving_solid { continue }
+        let body = bodies.slots[i].body
+        body.velocity = body.target.position.sub(body.position).scale(1.0 / seconds)
+        body.angular_velocity = turn_between(body.rotation, body.target.rotation).scale(1.0 / seconds)
+        body.is_awake = body.velocity != math.Vec3.ZERO || body.angular_velocity != math.Vec3.ZERO
+        body.previous_position = body.position
+        body.previous_rotation = body.rotation
+        bodies.slots[i].body = body
+        bodies.refresh_bounds(i, seconds)
+    }
+}
+
+priv fn turn_between(from: math.Quat, to: math.Quat) -> math.Vec3 {
+    let turn = to.mul(from.conjugate())
+    let axis = math.Vec3.new(turn.x, turn.y, turn.z)
+    let size = axis.length()
+    if size < 1.0e-7 { return math.Vec3.ZERO }
+    axis.scale((if turn.w < 0.0 { -2.0f32 } else { 2.0 }) * std.f32.atan2(size, turn.w.abs()) / size)
+}
+
+priv fn RigidBodies.begin_step(mut bodies: RigidBodies, seconds: f32) {
+    for i in 0..bodies.slots.len() {
+        if !bodies.is_active(i) { continue }
+        bodies.slots[i].body.previous_position = bodies.slots[i].body.position
+        bodies.slots[i].body.previous_rotation = bodies.slots[i].body.rotation
+        bodies.refresh_bounds(i, seconds)
+    }
+    bodies.sort_order()
+}
+
+priv fn RigidBodies.sort_order(mut bodies: RigidBodies) {
+    for i in 1..bodies.order.len() {
+        let index = bodies.order[i]
+        let start = bodies.bounds[index].min.x
+        let place = i
+        while place > 0 {
+            let other = bodies.order[place - 1]
+            let other_start = bodies.bounds[other].min.x
+            if other_start < start || other_start == start && other < index { break }
+            bodies.order[place] = other
+            place -= 1
+        }
+        bodies.order[place] = index
+    }
+}
+
+priv fn RigidBodies.find_pairs(mut bodies: RigidBodies) {
+    bodies.pairs.clear()
+    for i in 0..bodies.order.len() {
+        let index = bodies.order[i]
+        let bounds = bodies.bounds[index]
+        let is_awake = bodies.slots[index].body.is_awake
+        for k in i + 1..bodies.order.len() {
+            let other = bodies.order[k]
+            if bodies.bounds[other].min.x > bounds.max.x { break }
+            if bodies.slots[index].body.is_moving_solid && bodies.slots[other].body.is_moving_solid { continue }
+            if !is_awake && !bodies.slots[other].body.is_awake || !bodies.bounds[other].overlaps(bounds.min, bounds.max) { continue }
+            bodies.pairs.push(BodyPair { first: std.num.min(index, other), second: std.num.max(index, other) })
+        }
+    }
+}
+
+priv fn RigidBodies.pair_margin(bodies: RigidBodies, pair: BodyPair) -> f32 { std.f32.max(bodies.bounds[pair.first].margin, bodies.bounds[pair.second].margin) }
+
+priv fn RigidBodies.wake_touched(mut bodies: RigidBodies) -> bool {
+    let has_woken = false
+    for i in 0..bodies.pairs.len() {
+        let pair = bodies.pairs[i]
+        if bodies.slots[pair.first].body.is_awake == bodies.slots[pair.second].body.is_awake { continue }
+        let sleeper = if bodies.slots[pair.first].body.is_awake { pair.second } else { pair.first }
+        if bodies.slots[sleeper].body.is_moving_solid { continue }
+        let margin = bodies.pair_margin(pair)
+        if find_separation(bodies.convexes[pair.first], bodies.convexes[pair.second], margin).distance > margin { continue }
+        bodies.wake_slot(sleeper)
+        has_woken = true
+    }
+    has_woken
+}
+
+priv fn RigidBodies.fill_solver(mut bodies: RigidBodies) {
+    bodies.solver.begin()
+    bodies.solver.awake.clear()
+    for i in 0..bodies.slots.len() {
+        if !bodies.slots[i].is_used || !bodies.slots[i].body.is_awake && !bodies.slots[i].body.is_moving_solid { continue }
+        let body = bodies.slots[i].body
+        let inverse_inertia = bodies.convexes[i].world_inverse_inertia(body.inverse_inertia)
+        bodies.solver.motions[i + 1] = Motion { velocity: body.velocity, angular_velocity: body.angular_velocity, inverse_mass: body.inverse_mass, inverse_inertia }
+        bodies.solver.poses[i + 1] = Pose { position: body.position, rotation: body.rotation }
+        bodies.solver.dampings[i + 1] = (body.material.damping, body.material.angular_damping)
+        if !body.is_moving_solid { bodies.solver.awake.push(i + 1) }
+    }
+}
+
+priv fn Body.rolling_resistance(body: Body) -> f32 { body.material.rolling_resistance * body.shape.rolling_radius() }
+
+priv fn RigidBodies.add_contacts(mut bodies: RigidBodies, first: u64, second: u64, target: HitTarget, contacts: ContactPoints, surface: SurfacePair) {
+    for i in 0..contacts.count { bodies.solver.add_contact(first, second, target, contacts.points[i], surface) }
+}
+
+priv fn RigidBodies.add_world_contacts<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, index: u64) {
+    let config = bodies.config
+    let body = bodies.slots[index].body
+    let convex = bodies.convexes[index]
+    let bounds = bodies.bounds[index]
+    let surface = SurfacePair {
+        friction: std.f32.sqrt(body.material.friction * config.world_friction), bounciness: std.f32.max(body.material.bounciness, config.world_bounciness), rolling_resistance: body.rolling_resistance()
+    }
+    bodies.add_contacts(WORLD, index + 1, .Ground, find_ground_contacts(ground, convex, bounds.margin), surface)
+    solids.find_solids(math.Vec2.new(bounds.min.x, bounds.min.z), math.Vec2.new(bounds.max.x, bounds.max.z), mut bodies.nearby_solids)
+    for i in 0..bodies.nearby_solids.len() {
+        let id = bodies.nearby_solids[i]
+        let solid = solids.solid(id)
+        if solid.highest_top() < bounds.min.y || solid.shape.bottom > bounds.max.y { continue }
+        bodies.add_contacts(WORLD, index + 1, .Solid(id), find_solid_contacts(solid_convex(solid), convex, bounds.margin, config.seam_height), surface)
+    }
+}
+
+priv fn RigidBodies.add_body_contacts(mut bodies: RigidBodies) {
+    for i in 0..bodies.pairs.len() {
+        let pair = bodies.pairs[i]
+        // The first body of a contact carries, and the second one gives the hit.
+        if bodies.slots[pair.second].body.is_moving_solid { pair = BodyPair { first: pair.second, second: pair.first } }
+        let first = bodies.slots[pair.first].body
+        let second = bodies.slots[pair.second].body
+        if !first.is_awake && !first.is_moving_solid || !second.is_awake { continue }
+        let margin = bodies.pair_margin(pair)
+        let (first_convex, second_convex) = (bodies.convexes[pair.first], bodies.convexes[pair.second])
+        let found = find_separation(first_convex, second_convex, margin)
+        if found.distance > margin { continue }
+        let surface = SurfacePair {
+            friction: std.f32.sqrt(first.material.friction * second.material.friction), bounciness: std.f32.max(first.material.bounciness, second.material.bounciness)
+            rolling_resistance: std.f32.max(first.rolling_resistance(), second.rolling_resistance())
+        }
+        let target = HitTarget.Body(bodies.handle_at(pair.first))
+        bodies.add_contacts(pair.first + 1, pair.second + 1, target, find_contacts(first_convex, second_convex, found, margin, false), surface)
+    }
+}
+
+priv fn RigidBodies.store_motions(mut bodies: RigidBodies) {
+    for i in 0..bodies.slots.len() {
+        if !bodies.is_active(i) { continue }
+        if bodies.slots[i].body.is_moving_solid {
+            let target = bodies.slots[i].body.target
+            bodies.slots[i].body.position = target.position
+            bodies.slots[i].body.rotation = target.rotation
+            continue
+        }
+        let motion = bodies.solver.motions[i + 1]
+        let pose = bodies.solver.poses[i + 1]
+        bodies.slots[i].body.velocity = motion.velocity
+        bodies.slots[i].body.angular_velocity = motion.angular_velocity
+        bodies.slots[i].body.position = pose.position
+        bodies.slots[i].body.rotation = pose.rotation
+    }
+}
+
+priv fn RigidBodies.stop_at_world<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, index: u64) {
+    let config = bodies.config
+    let body = bodies.slots[index].body
+    let travel = body.position.sub(body.previous_position)
+    let distance = travel.length()
+    let inner_radius = body.shape.inner_radius()
+    if distance <= inner_radius * 0.5 { return }
+    let start = body.shape.convex(body.previous_position, body.previous_rotation)
+    let half = start.half_extents()
+    let min = body.previous_position.min(body.position).sub(half)
+    let max = body.previous_position.max(body.position).add(half)
+    let fraction: f32 = 1.0
+    solids.find_solids(math.Vec2.new(min.x, min.z), math.Vec2.new(max.x, max.z), mut bodies.nearby_solids)
+    for i in 0..bodies.nearby_solids.len() {
+        let solid = solids.solid(bodies.nearby_solids[i])
+        if solid.highest_top() < min.y || solid.shape.bottom > max.y { continue }
+        fraction = std.f32.min(fraction, free_fraction(solid_convex(solid), start, travel, config.allowed_overlap, config.seam_height))
+    }
+    let lowest = body.previous_position.sub(math.Vec3.Y.scale(inner_radius))
+    if lowest.y - ground.height(math.Vec2.new(lowest.x, lowest.z)) > config.allowed_overlap {
+        if ground.ray_distance(lowest, travel.scale(1.0 / distance), distance) is .Some(reach) { fraction = std.f32.min(fraction, reach / distance) }
+    }
+    if fraction < 1.0 { bodies.slots[index].body.position = body.previous_position.add(travel.scale(fraction)) }
+}
+
+// The contacts of two bodies stand one after the other, so each pair gives one hit.
+priv fn RigidBodies.report_hits(bodies: RigidBodies, mut hits: Vec<Hit>) {
+    let hardest: Option<Contact> = .None
+    for i in 0..bodies.solver.contacts.len() {
+        let contact = bodies.solver.contacts[i]
+        if contact.peak_impulse > 0.0 && contact.start_speed <= -bodies.config.min_hit_speed {
+            let is_harder = if hardest is .Some(other) { contact.start_speed < other.start_speed } else { true }
+            if is_harder { hardest = .Some(contact) }
+        }
+        let is_last = i + 1 == bodies.solver.contacts.len() || bodies.solver.contacts[i + 1].second != contact.second || bodies.solver.contacts[i + 1].target != contact.target
+        if !is_last { continue }
+        if hardest is .Some(hit) {
+            let speed = -hit.start_speed
+            hits.push(Hit { body: bodies.handle_at(hit.second - 1), target: hit.target, position: hit.position, normal: hit.normal, speed, impulse: speed * hit.normal_mass })
+        }
+        hardest = .None
+    }
+}
+
+priv fn find_root(mut parents: Vec<u64>, index: u64) -> u64 {
+    let root = index
+    while parents[root] != root {
+        let parent = parents[root]
+        let grandparent = parents[parent]
+        parents[root] = grandparent
+        root = grandparent
+    }
+    root
+}
+
+priv fn RigidBodies.update_sleep(mut bodies: RigidBodies, seconds: f32) {
+    let config = bodies.config
+    bodies.island_parents.clear()
+    bodies.island_times.clear()
+    bodies.island_groups.clear()
+    for i in 0..bodies.slots.len() {
+        bodies.island_parents.push(i)
+        bodies.island_times.push(std.f32.INFINITY)
+        bodies.island_groups.push(0)
+    }
+    for i in 0..bodies.solver.contacts.len() {
+        let contact = bodies.solver.contacts[i]
+        if contact.first == WORLD || bodies.slots[contact.first - 1].body.is_moving_solid { continue }
+        let first_root = find_root(mut bodies.island_parents, contact.first - 1)
+        let second_root = find_root(mut bodies.island_parents, contact.second - 1)
+        bodies.island_parents[std.num.max(first_root, second_root)] = std.num.min(first_root, second_root)
+    }
+    for i in 0..bodies.slots.len() {
+        if !bodies.is_dynamic(i) { continue }
+        let body = bodies.slots[i].body
+        let is_still = body.velocity.length() < config.sleep_speed && body.angular_velocity.length() < config.sleep_angular_speed
+        let still_time = if is_still { body.still_time + seconds } else { 0.0 }
+        bodies.slots[i].body.still_time = still_time
+        let root = find_root(mut bodies.island_parents, i)
+        bodies.island_times[root] = std.f32.min(bodies.island_times[root], still_time)
+    }
+    for i in 0..bodies.slots.len() {
+        if !bodies.is_dynamic(i) { continue }
+        let root = find_root(mut bodies.island_parents, i)
+        if bodies.island_times[root] < config.sleep_delay { continue }
+        if bodies.island_groups[root] == 0 {
+            bodies.sleep_group_count += 1
+            bodies.island_groups[root] = bodies.sleep_group_count
+        }
+        let group = bodies.island_groups[root]
+        bodies.put_to_sleep(i, group)
+    }
+}
+
+priv fn RigidBodies.put_to_sleep(mut bodies: RigidBodies, index: u64, group: u64) {
+    let body = bodies.slots[index].body
+    body.is_awake = false
+    body.sleep_group = group
+    body.velocity = math.Vec3.ZERO
+    body.angular_velocity = math.Vec3.ZERO
+    body.previous_position = body.position
+    body.previous_rotation = body.rotation
+    bodies.slots[index].body = body
+    bodies.refresh_bounds(index, 0.0)
+}

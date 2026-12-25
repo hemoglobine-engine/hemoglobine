@@ -11,13 +11,13 @@ A module is one folder with one concern. The folder name is its namespace.
 5. Rules and rendering never share a module. The rules of a module run without a window.
 6. A module that a game does not call costs nothing. A warm module allocates nothing in a frame.
 7. Only `platform` talks to macOS.
-8. A person is an id. Each module keeps its own record for that id. There is no common character type. `turns`, `squads` and `turns_screen` take the id type of the game. The other modules take the plain index.
+8. A person is an id. Each module keeps its own record for that id. There is no common character type. `turns`, `squads`, `turns_screen`, `animals`, the riders of `vehicles` and the follow order of `companions` take the id type of the game. The other modules take the plain index.
 9. Two modules of game rules know each other only through a trait of `interfaces`. For example, `combat` knows a `Damageable`, but not `health`.
 10. Time comes in seconds, and random numbers come from a generator or a seed of the game. No module knows a step rate or picks a seed of its own.
 11. Each state can save itself as a plain struct.
 12. A switch that only one game needs shows a wrong split. Move the split, and do not add the switch.
 13. A name says what the thing is, in the usual words of game development. Shorten nothing that a new reader must guess.
-14. A world may lie anywhere, also at negative x and z. `interfaces.Grid.origin` is the corner with the smallest x and z. Only `landscape`, `plants` and the ambient field of `audio` start at x 0 and z 0.
+14. A world may lie anywhere, also at negative x and z. `interfaces.Grid.origin` is the corner with the smallest x and z. `landscape.HeightGrid.centered` lays a terrain around 0. Only the backdrop of `landscape`, `landscape_view`, `water_view.Surface`, `plants.plant_groves` and the ambient field of `audio` start at x 0 and z 0.
 15. A question about the ground that several modules ask stands in `interfaces`. A module keeps an own trait only for what no other module asks.
 
 ## Tables
@@ -28,22 +28,20 @@ A new game needs the core modules. Take the others one by one when the game need
 
 | Module | Concern | Uses |
 |---|---|---|
-| `platform` | macOS layer: Metal, GPU time of each render pass, pipelines that take a new shader, window, keyboard, mouse, gamepad with rumble, audio output, the files of the app, the folder for saves, the languages that the player prefers, memory and CPU usage | |
+| `platform` | macOS layer: Metal, buffers and textures with one owner and a `BufferRef` or `TextureRef` for each other place, the queue of the frames that the GPU still draws, GPU time of each render pass, pipelines that take a new shader, window, keyboard, mouse, all gamepads with mixed rumble, audio output, the files of the app, the folder for saves, the languages that the player prefers, memory and CPU usage | |
 | `log` | A log file with levels, and the log of the last run beside it. It tells if the last run crashed, and finds the crash report of macOS | `platform` |
 | `file_watch` | Tells which files changed, so that a game can load them again while it runs | |
-| `timing` | Fixed time steps at a rate that the game picks, a time scale, and frame pacing | |
+| `timing` | Fixed time steps at a rate that the game picks, a time scale, a freeze and a slow motion for a time, frame pacing, a cooldown, and `Stepped`, a value that lies between two steps | |
 | `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit, errors of the GPU | `platform`, `timing` |
-| `settings` | Player settings: name, kind, default value, file | |
-| `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ActionSpender`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain` with height and slope, `SurfaceKinds`, `BlockedCells`, `RayTest`, `Navigator`, `Shape2D`, `StreamOutput`. The cell grid | |
-| `data_tables` | JSON data tables, with errors that name the file and the key. A table reader refuses a wrong type and a key that nothing reads | |
-| `controls` | The actions of a game and their bindings to keys, mouse and gamepad: contexts on top of each other, pressed, held and repeated actions, axes, labels for the device in use, a file of the player's own bindings, and the menu actions that every screen of the engine takes | `data_tables`, `platform` |
+| `settings` | Player settings: name, kind, default value, a file in a folder that it makes | |
+| `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ActionSpender`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain` with height, slope, water height and ray distance, `SurfaceKinds`, `BlockedCells`, `RayTest`, `Navigator`, `Shape2D`, `StreamOutput`. The cell grid, and `FlatGround`, a flat terrain for a game with no hills | |
+| `data_tables` | JSON data tables, with errors that name the file and the key. A table reader refuses a wrong type and a key that nothing reads, and reads the ids of a game as its own enums. `TableFile` holds one parsed file for several readers | |
+| `controls` | The actions of a game and their bindings to keys, mouse and gamepad: contexts on top of each other, pressed, held and repeated actions, presses that wait for the next fixed step, axes, labels for the device in use, a file of the player's own bindings, a pointer that a stick moves, a button that tells a tap from a hold, and the menu actions that every screen of the engine takes | `data_tables`, `platform` |
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
 | `geometry` | Small maths that all modules share: angles and directions, ranges, interpolation, smooth steps | |
-| `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error. A saved row carries the id of its table row | |
-| `audio` | Loads and synthesises sounds, plays them by group and in 3D, loops, engine sounds, music with crossfades, streamed files, loudness. `Setup` gives a typed handle for each sound, and `Player.load_sound` adds one later | `interfaces`, `platform`, `rand` |
+| `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error. Slots for autosaves. `DataFile` is one small file outside the slots, `ScoreTable` holds the best scores, and `IdList` is a list with ids that stay. A saved row carries the id of its table row. `EncodedState` holds a state of any type | |
+| `audio` | Loads and synthesises sounds, plays them by group and in 3D, loops, engine sounds, music with crossfades, streamed files, loudness. A sound has a priority, a shortest interval and a voice limit. `Setup` gives a typed handle for each sound, and `Player.load_sound` adds one later. `PrototypeSound` and `PrototypeLoop` have made sounds for a game with no recordings, and `Gearbox` makes the engine sound of a car | `interfaces`, `platform`, `rand` |
 | `fonts` | Font reader, fallback fonts for characters that the main font lacks, rasteriser, glyph atlas that drops the rows of glyphs which no frame has used for the longest time | |
-| `models` | `.body` models and their levels of detail | |
-| `skeleton` | `.bdc` rigs, clips, and poses for jointed models | |
 | `armature` | A skeleton as data: bones, joint limits, poses from angles, mirror, proportions, sites such as a mouth | `data_tables` |
 | `ik` | Goals, looks, contacts, balance and collision between capsules. A solver for one pose, a solver for a whole clip, a fast solver for one limb | `armature` |
 | `grip` | Props with shapes, points and grips. Fingers that touch a grip point or close until they touch, and gestures of an empty hand | `armature`, `data_tables`, `ik` |
@@ -51,79 +49,94 @@ A new game needs the core modules. Take the others one by one when the game need
 | `animation` | Clips of joint angles, events, root motion, blend spaces, masks, layers, a state machine, inertialization, foot IK, aim, recoil, the view of the first person | `armature`, `data_tables`, `ik` |
 | `authoring` | Goals and contacts in time become clips: key poses, timing by a style, the solver over the whole clip | `animation`, `armature`, `data_tables`, `grip`, `ik` |
 | `animation_check` | Measures a clip and names each fault: limits, speed, pops, sliding feet, missed goals, penetration, balance | `animation`, `armature`, `grip`, `ik` |
+| `models` | `.body` models, their levels of detail, and texture coordinates for a model that has textures | |
 | `character_mesh` | Bare bodies as skinned meshes in four levels of detail, sliders for height, build and face, clothes that follow the skin, skin hidden under clothes | `armature`, `data_tables`, `models` |
+| `skeleton` | `.bdc` rigs, clips, and poses for jointed models, from clips or from the places of the joints | |
 | `fps` | Frame counter: frames per second and the longest frame | |
 | `resolution_scale` | Render scale, fixed or by a target frame time | `platform` |
-| `time_of_day` | Date, hour and sun position | |
-| `camera` | Camera, frame constants, frustum culling | `platform` |
+| `time_of_day` | Date, hour and sun position. `Calendar` is a short year of four seasons, with an event at the end of each day and at each new season | |
+| `camera` | Camera, a shake in degrees, frame constants, frustum culling, the ground point and the grid cell under the mouse | `interfaces`, `platform` |
 | `shader_library` | Loads shader sources, loads changed ones again, draws fullscreen passes | `file_watch`, `platform` |
-| `ui` | Canvas, shapes, text, line breaks, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones | `fonts`, `geometry`, `platform`, `shader_library` |
-| `debug` | For development: a panel of live values with buttons, sliders and lines of text, and a profiler. The profiler measures named parts of a frame on the CPU, takes the GPU time of each render pass, and draws both as a table | `platform`, `ui` |
-| `shadows` | Shadow maps of the sun, for static and for moving objects | `camera`, `platform` |
-| `lighting` | Lamps and their shadow maps | `camera`, `platform` |
-| `skylight` | Sky colours by hour, and light from the open sky | `camera`, `platform`, `shader_library`, `time_of_day` |
-| `model_renderer` | Loads groups of models, keeps their instances behind handles, and draws them in few calls, for the camera and for each shadow map. Sorts transparent models and glass | `camera`, `models`, `platform`, `shader_library`, `shadows`, `skeleton` |
+| `ui` | Canvas, shapes, text that stays sharp when it turns or grows, line breaks, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones. The shape of a screen: its input, its area, its fade, the focus for keys and gamepad, and the stack of open screens. Layers that draw over each other, a layout by content, and a size of the interface that the player sets | `controls`, `fonts`, `geometry`, `platform`, `shader_library` |
+| `debug` | For development: a panel of live values with buttons, sliders and lines of text, and a profiler. The profiler measures the time and the memory allocations of named parts of a frame on the CPU, takes the GPU time of each render pass, and draws both as a table | `platform`, `ui` |
+| `shadows` | Shadow maps of the sun, for static and for moving objects. With the heights of what takes shadows, the static map stays sharp under a low sun | `camera`, `platform` |
+| `lighting` | Lamps and their shadow maps, with ready values for a lamp, a torch and a headlight | `camera`, `platform` |
+| `skylight` | Sky colours by hour, and light from the open sky. Clouds dim the sun and gray the sky | `camera`, `platform`, `shader_library`, `time_of_day` |
+| `model_renderer` | Loads groups of models, keeps their instances behind handles, each with a scale for each axis, a tint, light of its own, a flash and an outline, and draws them in few calls, for the camera and for each shadow map. `InstanceSet` shows a list of the game that grows and shrinks, and removes a whole level in one call. Sorts transparent models and glass. Reads the PNG and JPEG textures of the models on all cores and makes their mip levels | `camera`, `models`, `platform`, `shader_library`, `shadows`, `skeleton` |
+| `replay` | Scripts that press keys and gamepad buttons and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `platform`, `rand` |
 | `character_renderer` | Draws skinned characters and their shadows, picks their level of detail | `camera`, `character_mesh`, `platform`, `shader_library`, `shadows` |
-| `flat_renderer` | A ready renderer in flat colours, built only from the modules above. The game can draw into its scene pass | `camera`, `character_renderer`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
-| `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, audio, fixed steps with pause and time scale, frame counter, log, profiler, reload of changed files | `audio`, `camera`, `debug`, `file_watch`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `log`, `model_renderer`, `models`, `platform`, `rand`, `shader_library`, `skylight`, `timing`, `ui` |
+| `flat_renderer` | A ready renderer for models with flat colours or a base colour texture, built only from the modules above. It has a box, a cylinder, a sphere and a plane without any file, and an exposure that follows the brightness of the picture. It draws the light, the flash and the outline of an instance, and pictures of single models for buttons and inventories. It puts decals on walls and on the ground, soft round shadows below figures, and fog of war over a grid. It shows clouds, wet ground and snow on the ground. The game can draw solid surfaces before the light, and more into its scene pass | `camera`, `character_renderer`, `interfaces`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
+| `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, sound calls that work with and without audio, saves with their events, autosaves, rumble, cursor, full screen, a script that plays without a window and makes pictures, fixed steps with pause, freeze and time scale, actions for the frame and for the steps, frame counter, log, profiler, reload of changed files | `audio`, `camera`, `controls`, `debug`, `file_watch`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `log`, `model_renderer`, `models`, `platform`, `rand`, `replay`, `save`, `shader_library`, `shadows`, `skylight`, `timing`, `ui` |
 
 ### Common: worlds, bodies, cameras and tools for many kinds of games
 
 | Module | Concern | Uses |
 |---|---|---|
-| `format` | Numbers and positions as text | |
+| `format` | Numbers, large numbers, durations, distances, positions and the time of a day as text | |
+| `widgets` | Ready controls for mouse, keys and gamepad: buttons, toggles, tabs, sliders, number and text fields, drop-downs, progress bars, lists, sortable tables, graphs, tooltips, a choice between cards, a wheel of actions for a stick, and windows that lie over each other. It knows whether the pointer belongs to the interface or to the world | `controls`, `format`, `platform`, `ui` |
 | `localization` | The texts of the game from one JSON file for each language: plural forms, values in a text, the language that fits the player, and a list of the keys that a translation lacks | `data_tables` |
 | `copy_on_write` | Arrays over a mapped file, with changes in blocks on top: one writer, many readers | |
 | `polygons` | 2D geometry: point in polygon, distance, clipping, rounded corners, circles, the outline of a line with a width, triangulation, fast lookup | |
-| `scene_files` | Readers for scene files and config files, node transforms, and a cache that reads each file once. A wrong value gives an error with the file, the node and the key | |
+| `scene_files` | Readers for scene files and config files, node transforms, and a cache that reads each file once. A wrong value gives an error with the file, the node and the key | `data_tables` |
+| `levels` | A level as one JSON file: objects with the data of the game, points, areas and paths. Each item keeps its id for ever. Wrong data gives an error with the file, the item and the key | `data_tables` |
 | `asset_cache` | A mapped cache file for generated data: a key from its sources and from the code that bakes it, groups that are built once, tables, words. A read of a missing entry or of another type stops the program | |
 | `placed_objects` | The instances in a level: lookup near a point, moved, hidden or changed instances, pools that grow when the game places more, and which instance belongs to which object | `polygons` |
+| `level_editor` | The rules of a level editor without a picture: select by a ray, by a box or by a list, move, rotate and scale with snapping, add from a palette, duplicate, delete, properties as text, undo and redo | `data_tables`, `interfaces`, `levels` |
 | `appearance` | The looks of a person: features from a name, equipment slots and what lies under them, clothes fitted to the body, one skinned mesh | `data_tables`, `models`, `rand` |
-| `pathfinding` | Path search on foot and on wheels, links such as jumps and ladders, search on a second task, cached paths, and all cells within a movement cost, on a flat map or on the ground and on floors | `asset_cache`, `interfaces` |
+| `pathfinding` | Path search on foot and on wheels, links such as jumps and ladders, search on a second task, cached paths, the trail that a leader walked, and all cells within a movement cost, on a flat map or on the ground and on floors. Units that stand in cells. `PathFollowers` walks many people, each to an own goal, and `FlowField` leads many to the same targets. Both notice a changed cell | `asset_cache`, `interfaces` |
+| `spatial_index` | An index of points that move: who is in a circle, in a box, along a line, or nearest. Layers tell sides apart | `interfaces` |
+| `crowds` | Many bodies that push each other apart by radius and weight, get knocked back, and stay out of walls | `interfaces`, `spatial_index` |
+| `roads` | A road network of nodes and edges, from a file, from lines or from calls: the nearest road, the route between two places and the length that is left, trimmed ends at a junction, and a graph of lanes and turns with speeds and right of way | `data_tables`, `geometry`, `pathfinding`, `polygons` |
+| `traffic` | Cars on the lanes of `roads`: they keep their lane, their distance and the order at a junction, stop for obstacles, and appear and go away out of sight | `geometry`, `polygons`, `rand`, `roads` |
 | `locomotion` | Procedural movement of any rig on legs, on wings or on wheels: gaits, foot planting, IK, joint limits, springs, additive layers | `interfaces`, `skeleton` |
-| `effects` | Effects that change no rule: particles, droplets, surface marks, footprints, ripples, tracers, throws, ropes | `geometry`, `rand` |
+| `effects` | Effects that change no rule: particles, droplets, surface marks, trails that fade, footprints, ripples, tracers, throws, ropes | `geometry`, `rand` |
 | `destruction` | Hit points of objects, their damage stages, falling trees and bridges, a pool of destructible objects | `copy_on_write`, `interfaces` |
-| `collision` | Colliders, structures made of floors, walls, openings and a centre line, line of sight past them, and moving a point out of a collider | `asset_cache`, `copy_on_write`, `destruction`, `interfaces` |
-| `character_controller` | One body that walks, runs, follows a path, slides, falls, jumps, vaults and climbs over any ground that the game describes | |
-| `easing` | Values that follow a target smoothly | |
-| `interaction` | Interactive objects: ray test, distance, mouse hover, the nearest object of each rank. Timed tasks with progress, a pause and a result | `camera` |
-| `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way | `camera`, `easing`, `geometry`, `interfaces` |
-| `static_world` | A level of boxes, walls, floors and ramps. It answers `character_controller`, `camera_rig` and the shared ground traits: floor under a foot, push out, overlap, ray test. Trigger volumes with enter and leave events | `camera_rig`, `character_controller`, `collision`, `interfaces` |
+| `collision` | Colliders, a compact store for thousands of upright cylinders with foliage, structures made of floors, walls, openings and a centre line, line of sight past them, and moving a point out of a collider | `asset_cache`, `copy_on_write`, `destruction`, `interfaces` |
+| `character_controller` | One body that walks, runs, follows a path with round corners, slides, falls, jumps, vaults and climbs over any ground that the game describes. Momentum, jump height by key, air jumps, launches, ledges, and floors that move. `PathMotion` gives the smooth motion on a path to people without a body | `interfaces` |
+| `easing` | Values that follow a target smoothly, and curves from 0 to 1 | |
+| `interaction` | Things to use: ray test, distance, mouse hover, and `find_best_target` for the key. The game gives each thing a rank: 0 wins over 1, up to 15, and the nearest one wins in a rank. `None` as the rank means that the thing cannot be used now. The answer is the index in the list of targets, or `None`. Timed tasks with progress, a pause and a result. `BoxSelection` selects targets with a click or a box | `camera`, `ui` |
+| `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way, a free camera without a target, a zoom to a point, a chase camera with speed | `camera`, `easing`, `geometry`, `interfaces` |
+| `cutscenes` | A timed sequence over the game: camera shots with cuts and blends, fades, black bars, events of the game at a time, a wait for a confirm, pause and skip. It gives values and draws nothing | `camera`, `easing`, `geometry` |
+| `static_world` | A level of boxes, cylinders, walls, floors and ramps on any ground. It answers `character_controller`, `camera_rig` and the shared ground traits: floor under a foot, push out, deep water, overlap, ray test. Solids that move and turn carry the bodies on them. It makes the tiles for paths. Trigger volumes with a value of the game and enter and leave events | `camera_rig`, `character_controller`, `collision`, `interfaces`, `pathfinding` |
+| `rigid_bodies` | Loose things that fall, bounce, roll, slide, tip over and come to rest: spheres, boxes, cylinders and capsules. They meet a ground, the solids of `static_world` or `collision`, and each other. Impulses, blasts, the push of a character, hits with their strength, bodies that sleep. Solids that the game moves carry a load | `collision`, `interfaces`, `static_world` |
 | `line_renderer` | Lines and dashes in the scene with a width in pixels: in front of objects, faint behind them, or on top of all | `camera`, `platform`, `shader_library` |
-| `indicators` | Marks that show what a click does: paths, paths with a cost, rings, throw arcs, view cones, arrows, label placement, and a cursor that says why not | `camera`, `line_renderer`, `ui` |
+| `indicators` | Marks that show what a click does: paths, paths with a cost, areas of grid cells, rings, throw arcs, view cones, arrows, label placement, and a cursor that says why not | `camera`, `interfaces`, `line_renderer`, `platform`, `shader_library`, `ui` |
 | `portrait` | Pictures of a person for a screen: framing, light, size, and when to redraw. `DefaultPainter` is a ready look for a mesh of `appearance` | `appearance`, `camera`, `platform`, `shader_library` |
-| `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, compass, toasts, animated lists, a log, a focus panel, segmented bars, banners. `DefaultPainter` is a ready HUD | `geometry`, `platform`, `ui` |
-| `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd | `camera`, `ui` |
+| `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, a compass with markers, toasts, animated lists, a log, a focus panel, segmented bars, banners, counters, a combo meter, a boss bar, a dial with a needle and a large number, a tracker with objectives and time left. `Alerts` is a list of alerts with a weight and a place. `Screen` is a ready HUD, and says when the pointer is over it | `format`, `geometry`, `platform`, `ui` |
+| `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd. Floating texts that add up amounts at one place, and health bars | `camera`, `ui` |
+| `ground_view` | A simple ground for `flat_renderer`: tiles with levels of detail from any `Terrain`, colours from the game, and a flat water surface. It loads the ground in one call or in steps with a progress value. Road surfaces with sharp edges, markings and junctions | `flat_renderer`, `interfaces`, `model_renderer`, `models`, `platform`, `polygons`, `roads` |
+| `minimap` | A small map, round or square, that turns with the player or has north at the top: areas, roads, a route, markers that stay at the edge, arrows, a frame. It cuts all of that at its own edge | `polygons`, `ui` |
+| `level_editor_view` | The picture of `level_editor` with mouse and keys: palette, tools, properties, handles, grid, names and the camera of the editor | `camera`, `indicators`, `interfaces`, `level_editor`, `levels`, `line_renderer`, `platform`, `polygons`, `ui`, `world_markers` |
 | `effects_view` | Turns `effects` into instance lists for one view, and draws them as soft streaks and rings in the colours of the game | `camera`, `effects`, `platform`, `shader_library` |
-| `replay` | Scripts that press keys and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `platform`, `rand` |
-| `menus` | Menus around a game: main menu, save slots, options, loading screen, confirm dialog, end screen, and transitions. `DefaultPainter` is a ready look | `controls`, `geometry`, `platform`, `save`, `settings`, `ui` |
+| `menus` | Menus around a game: main menu, pause menu, a page to save and to load, a page of rows that can be locked, a list screen for a shop or a job board, options, a page that changes the keys, loading screen, confirm dialog, end screen, and transitions. `Screen` is a ready main menu and pause menu | `controls`, `geometry`, `platform`, `save`, `settings`, `ui`, `widgets` |
 | `tile_streaming` | Sparse textures, masks and buffers that follow the camera | `platform` |
-| `landscape` | Terrain from heights or from terraces: height, slope and ground type at a point, cliffs, roads, tunnels, trenches, pits, backdrop hills. It builds all that on all cores and caches it | `asset_cache`, `copy_on_write`, `interfaces`, `polygons` |
-| `landscape_view` | Terrain rendering: height tiles that follow the camera, patches with a level of detail, sun and lamps, holes | `asset_cache`, `camera`, `copy_on_write`, `landscape`, `platform`, `polygons`, `tile_streaming` |
+| `landscape` | Terrain from heights or from terraces: height, slope and ground type at a point, a water level, cliffs, roads, tunnels, trenches, pits, backdrop hills. It takes the roads of `roads` and fills the ground types under them. It builds all that on all cores and caches it | `asset_cache`, `copy_on_write`, `interfaces`, `polygons`, `roads` |
+| `landscape_view` | Terrain rendering: height tiles that follow the camera, patches with a level of detail, sun and lamps, holes. Also a ready ground for `flat_renderer`, whose hills cast shadows | `asset_cache`, `camera`, `copy_on_write`, `flat_renderer`, `landscape`, `platform`, `polygons`, `shader_library`, `shadows`, `tile_streaming` |
 | `water` | Rivers, lakes and streams from their shores: the water at a point, its depth, its flow, the course of a river | `asset_cache`, `interfaces`, `polygons` |
-| `water_view` | The water surface as triangles, and marks that drift with the flow | `camera`, `landscape`, `platform`, `polygons`, `rand`, `water` |
+| `water_view` | The water surface as triangles, and marks that drift with the flow. Also a ready lake with waves for `flat_renderer`, from any `Terrain` | `camera`, `flat_renderer`, `interfaces`, `landscape`, `platform`, `polygons`, `rand`, `shader_library`, `water` |
 | `plants` | Plants from areas: density, clearings, sizes and species from a seed, turf with soft edges, row patterns, trunks as colliders | `asset_cache`, `interfaces`, `polygons`, `rand` |
-| `plants_view` | Plant rendering: chunks near the camera, fewer plants far away, trees sorted from front to back for the camera and for the sun | `asset_cache`, `camera`, `landscape`, `platform`, `polygons`, `tile_streaming` |
-| `weather` | Weather types, transitions, wind, gusts, a forecast, wet and snowy ground | `rand` |
-| `weather_view` | Rain and snow in the view, gusts as lines, dry areas, roofs that catch snow | `camera`, `interfaces`, `models`, `platform`, `rand`, `weather` |
+| `plants_view` | Plant rendering: chunks near the camera, fewer plants far away, trees sorted from front to back for the camera and for the sun. For `flat_renderer` also ready tree models, trees that sway, and grass around the camera | `asset_cache`, `camera`, `flat_renderer`, `interfaces`, `landscape`, `model_renderer`, `models`, `plants`, `platform`, `polygons`, `rand`, `shader_library`, `tile_streaming` |
+| `weather` | Weather types, transitions, wind, gusts, a saved forecast that picks the next weather, wet and snowy ground | `data_tables`, `rand` |
+| `weather_view` | Rain and snow in the view, gusts as lines, dry areas, roofs that catch snow. For `flat_renderer` also the sky and the ground of each weather, and rain and snow around the camera | `camera`, `flat_renderer`, `interfaces`, `models`, `platform`, `rand`, `shader_library`, `skylight`, `time_of_day`, `weather` |
 
-### Genre: the rules and screens of role-playing, survival and tactics games
+### Genre: the rules and screens of role-playing, survival, tactics and building games
 
 | Module | Concern | Uses |
 |---|---|---|
 | `turns` | Turn order by initiative or by side: who joins and leaves, rounds, and the action budget of a turn. `start` begins the first round, after the start time if there is one. The game brings the type of the id | `interfaces` |
 | `command_queue` | Queued commands that run, fail or expire, and the one command that the player plans while the game is paused | `interfaces` |
 | `health` | Armour layers, body parts, wounds and treatment, bleeding, the downed state, morale as a bar with stages | `interfaces`, `save` |
-| `combat` | Hit chance from a list of modifiers, weighted choice of a body part, queued actions, throw arcs, shots, near misses, explosions and cover | `interfaces`, `rand` |
+| `combat` | Hit chance from a list of modifiers, a roll in percent, weighted choice of a body part, queued actions, throw arcs, shots, near misses, explosions and cover, also from the cells of a grid. Projectiles that fly, drop, pierce and hit walls, and aim assist for a stick | `geometry`, `interfaces`, `rand`, `spatial_index` |
+| `waves` | Waves of enemies: a budget, weighted kinds with a cost, a pause between two spawns, a limit of the living, and a free place that the game confirms | `rand` |
 | `traps` | Triggers, fuses, chain reactions, who is safe from a trap, and who detects it | |
 | `perception` | What an observer knows about a target, from unsure to certain to lost: sight, peripheral movement, hearing, smell, and the direction of a sound | `interfaces`, `rand` |
 | `squads` | Group behaviour: alert levels, shouts, radio calls for help, missions with advances, patrol routes, search, prisoners. The game brings the type of the id | |
 | `utility_ai` | Utility scoring of actions and positions over several frames, plans of several actions, think time, cover positions | `interfaces` |
-| `vehicles` | Vehicle kinds, driving on a road, suspension, jumps, impacts, seats and doors, fuel, damage, keys, and a driver AI that follows a path | `geometry`, `interfaces` |
+| `vehicles` | Vehicle kinds, driving on any ground or in a `static_world`, grip and slides, a handbrake, suspension, jumps, hits that two vehicles share, water, the pose of the body and the wheels, getting in and out, doors, fuel, damage, keys, lamps, and a driver AI that follows a path | `character_controller`, `geometry`, `interfaces`, `static_world` |
 | `vehicles_view` | The rig of a moving vehicle: wheels, doors, steering, lamps, and the hands and feet of each rider | `locomotion`, `skeleton`, `vehicles` |
-| `animals` | Herds that graze and flee, animals that guard a den, young that follow, steering around obstacles, bird flocks, and poultry with a leader | `easing`, `geometry`, `interfaces`, `rand`, `save` |
-| `inventory` | Items in a grid, in slots or in a pile: free space, stacks, moves, weight | |
-| `house_generator` | A house from a type and a seed: rooms, inner walls, doorways and furniture, with a free path to each | `rand` |
+| `animals` | Kinds with their own pace and turn rates. Herds that graze and flee, animals that guard a den, young that follow, steering around obstacles, bird flocks, and poultry with a leader | `easing`, `geometry`, `interfaces`, `rand`, `save` |
+| `inventory` | Items in a grid, in slots or in a pile: free space, stacks, splitting, moves inside a container and between containers, weight | |
+| `house_generator` | A house from a type and a seed: rooms, inner walls, doorways and furniture, with a free path to each | `data_tables`, `rand` |
 | `power_grid` | Power sources, consumers and switches: who supplies whom, damage, and timed repairs | |
 | `fire` | Burning ground and objects: spread by wind and wetness, char, heat at a point | `interfaces` |
 | `dropped_items` | Items on the ground: a bounded list, a free spot, a thrown item that lands and rolls, a dragged load | `interfaces` |
@@ -135,9 +148,12 @@ A new game needs the core modules. Take the others one by one when the game need
 | `gathering` | Resource spots that regrow: scattering, seasons, the spots near a person | `interfaces` |
 | `rest` | Time that passes fast, for sleep, for waiting and for long work, and what interrupts it | |
 | `ropes` | Ropes that a person ties and climbs: how a rope lies on the ground, where it can be anchored, why not, and the climbable part | `interfaces` |
-| `npc_schedule` | People with a daily schedule: the stop for each hour, free spots, patrols, crowd avoidance. `Npcs` updates them all with a `Navigator` | `interfaces`, `pathfinding`, `rand`, `save` |
+| `npc_schedule` | People with a daily schedule: the stop for each hour, free spots, patrols, crowd avoidance, and the way out of the path of a moving box such as a car. `Npcs` updates them all with a `Navigator` | `interfaces`, `pathfinding`, `rand`, `save` |
+| `jobs` | A board of open work for many workers: a limit of workers for each job, the best job by a score of the game, and who is free again when a job goes. `Reservations` promises goods and space to a worker before the worker arrives | |
+| `grid_placement` | Buildings on a grid: a footprint that turns by quarters, its cells, its middle and the cell of its door, rows and areas from a drag, who owns a cell, and a test that names the cells in the way | `interfaces` |
 | `companions` | Companions that follow the trail of a leader: formation, short cuts, pace, orders, opinion. `Party` updates them all with a `Navigator` | `interfaces`, `pathfinding` |
-| `dialogue` | Dialogue graphs: lines, choices, conditions, actions, skill checks, memory | `data_tables`, `rand`, `save` |
+| `dialogue` | Dialogue graphs: lines, choices, conditions, actions, skill checks, memory. `Story` asks the game for its values and reports each changed value | `data_tables`, `interfaces`, `rand`, `save` |
+| `quests` | Quests with stages and objectives: counts, optional and hidden objectives, choices, several endings with rewards of the game, failure, time limits, quests that can be done again, quests that need other quests, and the events since the last look. It reads them from a JSON file and refuses wrong data | `data_tables` |
 | `barks` | Short comments that a place, a surface, an hour or an event triggers, once or repeatedly, and that wait for a quiet moment | |
 | `music` | Playlists from folders and from the game, a library that scans a little in each step, and a player: order, load time, seek, broken files. `Player.update_stream` plays it through a stream of `audio` | `interfaces`, `rand` |
 | `radio` | Channels with random lines and hourly news, a dial that tunes and scans with signal strength, and a voice that lowers the music | `rand`, `save` |
@@ -145,21 +161,21 @@ A new game needs the core modules. Take the others one by one when the game need
 | `map` | Marker layers, named places, routes, and picking a marker or a place at a point | `save` |
 | `scope` | Aiming through a scope or binoculars: raise and lower, zoom, sway, recoil | `camera`, `camera_rig` |
 | `scope_view` | The picture of the scope around the view, with a reticle and glare | `platform`, `scope`, `shader_library` |
-| `dialogue_screen` | A dialogue panel: history, choices, scrolling, keys and mouse, the position of each row. `DefaultPainter` is a ready look | `controls`, `dialogue`, `platform`, `ui` |
-| `inventory_screen` | Items on the screen that move, lift, shake and follow the mouse over grids and slots. It reports what the player wants | `geometry`, `platform`, `ui` |
-| `stats_screen` | Stats and perks on the screen: hover, a second press to buy, a perk tree that opens and fills. `DefaultPainter` is a ready look | `platform`, `stats`, `ui` |
-| `turns_screen` | The screen of a turn-based fight: turn order bar, action points, the end turn button, target selection. `DefaultPainter` is a ready look | `controls`, `hud`, `platform`, `turns`, `ui` |
-| `journal_screen` | Journal pages that turn, text input, crossed out entries and a pile of offers. It reports what the player did. `DefaultPainter` is a ready look | `controls`, `journal`, `platform`, `ui` |
-| `map_screen` | A map view that pans and zooms, hover, labels that do not overlap, a legend and a scale bar. `DefaultPainter` is a ready look | `controls`, `geometry`, `map`, `platform`, `ui` |
-| `rest_screen` | A dialog that picks the hours, with the daylight of each hour, and an overlay while time passes | `controls`, `platform`, `ui` |
-| `music_screen` | A music player: songs and playlists as rows, buttons, a volume wheel, a disc tray, a toast with the new song. `DefaultPainter` is a ready look | `controls`, `geometry`, `music`, `platform`, `ui` |
-| `radio_screen` | A radio: power switch, knob, tuning scale, a needle, and a message feed. `DefaultPainter` is a ready look | `geometry`, `platform`, `radio`, `ui` |
-| `fog_of_war` | Unexplored, explored and visible ground, the view cone of each observer, light pools | `geometry`, `interfaces` |
+| `dialogue_screen` | A dialogue panel: history, choices, scrolling, keys and mouse, the position of each row. `Screen` is a ready screen, `DialoguePanel` is the same without a look | `dialogue`, `interfaces`, `platform`, `ui` |
+| `inventory_screen` | Items on the screen that move, lift, shake and follow the pointer over grids and slots. `Screen` is a ready bag screen for one or more containers of `inventory`. `Board` is for a game with its own items and its own look | `geometry`, `inventory`, `ui` |
+| `stats_screen` | Stats and perks on the screen: hover, a second press to buy, a perk tree that opens and fills. `Screen` is a ready screen, `StatList` and `PerkTree` are the same without a look | `stats`, `ui` |
+| `turns_screen` | The screen of a turn-based fight: turn order bar, action points, the end turn button, target selection. `Screen` is a ready screen, and says when the pointer is over it | `hud`, `platform`, `turns`, `ui` |
+| `journal_screen` | Journal pages that turn, text input, crossed out entries and a pile of offers. It reports what the player did. `Screen` is a ready screen, `Book` and `OfferList` are the same without a look | `controls`, `journal`, `platform`, `ui` |
+| `map_screen` | A map view that pans and zooms, hover, labels that do not overlap, a legend and a scale bar. `Screen` is a ready screen, `MapView` is the same without a look | `geometry`, `map`, `ui` |
+| `rest_screen` | A dialog that picks the hours, with the daylight of each hour, and an overlay while time passes | `ui` |
+| `music_screen` | A music player: songs and playlists as rows, buttons, a volume wheel, a disc tray, a toast with the new song. `Screen` is a ready screen, `ScreenState` is the same without a look | `geometry`, `music`, `platform`, `ui` |
+| `radio_screen` | A radio: power switch, knob, tuning scale, a needle, and a message feed. `Screen` is a ready screen, `ScreenState` is the same without a look | `geometry`, `platform`, `radio`, `ui` |
+| `fog_of_war` | Unexplored, explored and visible ground, the view cone of each observer, light pools. `TileVisibility` does the same for a game on a grid | `geometry`, `interfaces` |
 | `fog_of_war_view` | The fog texture, and the view cones as draw lists | `fog_of_war`, `interfaces`, `platform`, `tile_streaming` |
 
 ## A level
 
-`static_world` holds what stands still. The game lists solids, and a cell grid finds them.
+`static_world` holds what blocks a body: what stands still, and platforms and doors that the game moves. The game lists solids and gives a ground, and a cell grid finds the solids. The ground is any `interfaces.Terrain`, for example `interfaces.FlatGround` or `landscape.Terrain`.
 
 ```blood
 let solids = [
@@ -167,8 +183,9 @@ let solids = [
     static_world.Solid.wall(math.Vec2.new(-5.0, -5.0), math.Vec2.new(5.0, -5.0), 0.2, 0.0, 3.0),
     static_world.Solid.ramp(math.Vec3.new(5.0, 0.0, 0.0), math.Vec3.new(9.0, 2.0, 0.0), 2.0)
 ]
-let world = static_world.StaticWorld.new(move solids, static_world.Config { ground_height: -0.2 })
-let exits = static_world.TriggerVolumes.new([static_world.box_shape(math.Vec3.new(9.0, 2.0, 0.0), math.Vec3.new(1.0, 2.0, 2.0), 0.0)])
+let world = static_world.StaticWorld.new(move solids, interfaces.FlatGround { height: -0.2 })
+let place = world.for_body(move_config)
+let exits = static_world.TriggerVolumes.new([static_world.TriggerVolume { shape: static_world.box_shape(math.Vec3.new(9.0, 2.0, 0.0), math.Vec3.new(1.0, 2.0, 2.0), 0.0), value: "cellar" }])
 let tracker = static_world.TriggerTracker.new()
 let events: Vec<static_world.TriggerEvent> = []
 ```
@@ -176,35 +193,233 @@ let events: Vec<static_world.TriggerEvent> = []
 One step of the game:
 
 ```blood
-let _ = body.step(world, move_config, input, dt)
+let _ = body.step(place, move_config, input, dt)
 events.clear()
 tracker.update(exits, 0, static_world.Body { position: math.Vec3.new(body.position.x, body.foot_height, body.position.y) }, mut events)
 ```
 
-- The camera asks for one storey: `rig.update(world.at_height(body.foot_height), target, width, height, dt)`.
+- `for_body` gives the world as one body meets it. The radius and the step height come from the `MoveConfig` of the body, and its height is the second argument.
+- The camera asks for one storey: `rig.update(place.at_height(body.foot_height), target, width, height, dt)`.
+- `world.cast_ray` hits the ground and the solids. A hit on the ground has no `solid`.
 - `set_enabled` takes a solid out of the world, for example an open door.
-- `step_height`, `body_radius` and `body_height` in `Config` must fit the bodies of the game.
-- `samples/room` builds its level this way.
+- `place.build_tiles(grid)` makes a `pathfinding.TileGrid`. Deep water, steep ground and solids block a tile. After a change such as a closed door, `place.update_tiles(tiles, min, max)` looks at one area again. `Pathfinder`, `PathFollowers` and `FlowField` see the change by themselves.
+- The tiles hold one layer: the ground and what a body can step on from it. They do not lead to an upper storey.
+- A body walks into water up to `Config.max_wading_depth` and stops there. A floor or a ramp over the water carries it.
+- `move_solids` moves platforms, lifts and sliding doors. `docs/guide/movement.md` has an example.
+- A body slides down ground and solids that are steeper than `Config.max_slope`, in metres of rise for each metre of way.
+- Each solid takes a material as its last argument. `SurfaceKinds.kind` answers it for steps on that solid.
+- `samples/room` builds its level on flat ground, and `samples/hills` on hills with water.
 
-## Items on the screen
+## A level from a file
+
+Three modules read or hold what stands in a level:
+
+| You have | Take |
+|---|---|
+| A level that you build in the level editor of the engine | `levels` |
+| A scene file of another editor, or a config file | `scene_files` |
+| Thousands of instances to find near a point, to hide or to move while the game runs | `placed_objects`. It has no file of its own |
+
+- `levels` keeps the data. `static_world`, `placed_objects` and the renderer keep what the game makes of it.
+- An id belongs to one item for ever. A deleted id never comes back, because the file keeps `next_id`.
+- `level_editor` has no window. A game with another look of the editor writes its own view on it.
+- `docs/guide/world.md` shows how a game loads a level and turns the editor on.
+
+## Loose things
+
+`rigid_bodies` moves crates, balls and barrels. Its method is sequential impulses with warm starting, in short substeps with soft contacts. A stack stands still, and a pile at rest falls asleep. 500 moving crates take about 1.3 ms of a step on an Apple M5, and bodies that sleep take nothing.
+
+Several modules move things. Take the smallest one that does the job.
+
+| What moves | Module |
+|---|---|
+| Things that push each other, stack, roll or tip over | `rigid_bodies` |
+| Items that the player drops or throws and picks up again. They do not touch each other | `dropped_items` |
+| Sparks, drops and throws that change no rule | `effects` |
+| A tree or a bridge that breaks and falls in a fixed way | `destruction` |
+| A person who walks, jumps and climbs | `character_controller` |
+| A car, a motorcycle or a tracked vehicle | `vehicles` |
+
+- `rigid_bodies.Solids` asks the game for what stands still. `static_world.StaticWorld` and `collision.Colliders` answer it. `NoSolids` is for a world with only a ground.
+- A body meets the ground at its corners or its ends. A ridge that is narrower than the body can go through its side.
+- `rigid_bodies` has no joints and no soft bodies. Water does not carry a body. `vehicles` moves cars, and moving solids let a car carry and push loose things.
+- `samples/crates` shows it, and `samples/driving` shows a load in a van.
+
+## The ground
+
+These traits ask a game about its ground. `static_world` answers all of them but `vehicles.Environment`, which `vehicles.StaticRoad` answers for a `static_world`. A game that answers them itself writes only the methods without a ready answer.
+
+| Method | Who asks | What a simple game answers |
+|---|---|---|
+| `interfaces.Terrain.height` | Each module that stands on the ground | The height in metres |
+| `interfaces.Terrain.slope` | `static_world`, `rigid_bodies`, `ground_view`, `plants_view`, `vehicles`, `dropped_items` | Ready: it compares four heights around the point |
+| `interfaces.Terrain.water_height` | `static_world`, `ground_view`, `plants_view`, `water_view` | Ready: no water. Else the height of the water surface, also where the ground is above it |
+| `interfaces.Terrain.ray_distance` | `static_world`, `rigid_bodies` | Ready: it walks along the ray. Ground that is thinner than 0.25 m can slip through |
+| `interfaces.SurfaceKinds.kind` | `vehicles` for the grip of the wheels, and the game for footsteps | Ready: 0 |
+| `interfaces.RayTest.free_distance` | `camera_rig` | Ready: nothing is in the way |
+| `camera_rig.ViewBounds.bounds` | `camera_rig` | Ready: no bounds |
+| `camera_rig.CollisionQuery.floor_height` | `camera_rig` | The floor under the camera. `soft` is true when the camera asks for the shape of the hill, and false when it must not go through the floor. A simple game ignores it |
+| `camera_rig.CollisionQuery.free_distance_outside` | `camera_rig`, after `free_distance` | Ready: `far`. A game with separate indoor walls answers the distance to its outer walls |
+| `character_controller.Environment.floor_at` | Each step of a body | The highest floor that the foot can reach. In the first step `foot` is NaN: answer the ground |
+| `character_controller.Environment.push_out` | Each step of a body | The nearest free position. Deep water belongs here, because this stops a walking body |
+| `character_controller.Environment.speed_factor` | Each step of a body | 1.0 |
+| `character_controller.Environment.ground_height` | Sliding | The height of the ground without floors |
+| `character_controller.Environment.slope_excess` | Sliding | `.None` where a body can stand. Else how much too steep the ground is |
+| `character_controller.Environment.is_deep_water` | Sliding, the target of a jump, the next points of a path | True where a body cannot stand |
+| `character_controller.Environment.air_floor_at` | Each step in the air, ledges | Ready: `floor_at`. Better with a small step height, or a falling body snaps up to an edge |
+| `character_controller.Environment.push_out_in_air` | Each step in the air | Ready: `push_out`. It needs the same small step height |
+| `character_controller.Environment.headroom_at` | Each step of a rise, ledges | Ready: no ceiling. Else how far the body can rise |
+| `character_controller.Environment.floor_motion` | Each step on a floor, ledges | Ready: the floor stands still. Else how far it carried this point in this step, its turn, and the speed of a belt |
+| `character_controller.Environment.max_floor_slope` | Sliding | Ready: a body never slides on a floor with a `structure`. Else the steepest slope on which it stands |
+| `vehicles.Environment.gravity` | Each step of a vehicle | 9.81 |
+| `vehicles.Environment.is_inside` | Each step of a vehicle | False beyond the edge of the world |
+| `vehicles.Environment.level` | Each step of a vehicle | The number of the storey at this height, for example of a bridge. A world with one storey answers 0 |
+| `vehicles.Environment.ground_height` | Each step of a vehicle, for each wheel | The height of the ground or the floor of this level |
+| `vehicles.Environment.ground_type` | Each step of a vehicle | The index into `Kind.ground_types` |
+| `vehicles.Environment.ground_change` | Each step of a vehicle | `.Slope` with the rise for each metre of the way. `.Ledge` with the height of a step, which is below 0 on the way down |
+| `vehicles.Environment.find_obstacle` | Each step of a vehicle | What the circle of the probe touches. `obstacle_from_box` makes the answer |
+| `vehicles.Environment.find_person` | Each step of a vehicle | The person in the circle of the probe, or `.None` |
+| `vehicles.Environment.wetness` | Each step of a vehicle | Ready: 0, dry. 1 is wet |
+| `vehicles.Environment.water_depth` | Each step of a vehicle | Ready: 0 |
+| `character_controller.PathCorridor.is_corner_free` | Before a corner of a path | True where the person can cut the corner |
+| `character_controller.PathCorridor.is_crossing` | At each point of a path | True where the person must jump or climb |
+
+## Screens
+
+Every ready screen of the engine has the name `Screen` in its module and the same shape. So a game that knows one of them knows all.
+
+| Function | What it does |
+|---|---|
+| `Screen.new(...)` | Takes the words and the look. It takes no position |
+| `open(..., now)` | Shows the screen |
+| `handle_input(context, ...) -> Event` | Reads one frame of input. `context` is a `ui.ScreenContext`, and the model of the screen follows it. The answer says what the player wants. `Event.Closed` says that the player closed the screen |
+| `update(canvas, area, ..., now)` | Runs once in each frame, before `draw`. A screen that measures no text takes no `canvas`. `area` is where the screen lies in this frame, so the screen follows the window |
+| `draw(canvas, ..., now)` | Draws the screen, also while it fades out. It changes nothing |
+| `close(now)` | Closes the screen from outside |
+| `is_open()`, `is_visible(now)` | An open screen takes input. A visible screen is open or still fades out |
+
+- `ui.ScreenContext.new(input, actions, canvas.scale, now)` holds the input of the frame, the menu actions, and the pointer in points of the canvas. If a part of the game above the screen has the pointer, pass `false` for `is_pointer_free`.
+- Every screen works with the direction keys, `Confirm` and `Cancel` of `controls.MenuAction`, so also with a gamepad. `ui.RectFocus` moves a selection between rectangles by direction. `ui.Cursor` is a pointer that the mouse moves freely and the direction keys move from one rectangle to the next. `Confirm` is its button, so a held `Confirm` drags.
+- `ui.Rect` gives the areas: `canvas.area()` is the whole window, `place` puts a size at an anchor with a margin, and `row`, `column` and `grid_cell` divide an area.
+- When two screens are open, only the one on top gets input. `ui.ScreenStack` holds the open screens of a game, and `top` tells which one it is. The others still get `update` and `draw`.
+- The HUD is always open and fills the window. So `hud.Screen` has no `open` and no `close`, and its `update` takes no `area`.
+- A game with its own art takes the part without a look, for example `radio_screen.ScreenState`, and draws it.
+
+```blood
+if screens.top() == .Some(.Radio) && radio_view.handle_input(context, mut radio, hour) is .Closed { screens.close(.Radio) }
+radio_view.update(mut canvas, canvas.area().place(460.0, 300.0), radio, radio_events, now, dt)
+radio_view.draw(mut canvas, radio, hour, now)
+```
+
+`samples/room` opens every screen this way.
+
+## Menus
+
+`menus.Screen` is the main menu and the pause menu. The game gives the rows of both in `menus.Texts`, and the sizes in `menus.Style`. The colours come from the `ui.Theme` of the canvas.
+
+```blood
+let texts = menus.Texts {
+    title: "MY GAME", rows: [(.Continue, "Continue"), (.NewGame, "New Game"), (.Load, "Load"), (.Settings, "Settings"), (.Quit, "Quit")]
+    pause_title: "PAUSED", pause_rows: [(.Resume, "Resume"), (.Save, "Save"), (.Load, "Load"), (.Settings, "Settings"), (.MainMenu, "Main Menu"), (.Quit, "Quit")]
+    slot_names: ["Slot 1", "Slot 2", "Slot 3"]
+}
+```
+
+These texts have a default value. A game in another language sets all of them:
+
+- `slot_names`, with no default: the rows of the save page and the load page, one for each slot of the player.
+- `autosave`, "Autosave": the rows of the autosave slots on the load page. With more than one slot a number follows.
+- `new_game`, "New Game", and `loading`, "Loading": the loading page.
+- `load_failed`, "This save does not load": the main page after `show_load_failure`.
+- `overwrite`, "Overwrite this save?", with `yes` and `no`: the question before a save goes over an old save.
+- `back`, "Back": the last row of each page.
+- `empty`, "Empty", `broken`, "Damaged", and `outdated`, "Old version": a slot without a save that loads.
+
+A game without saves leaves `slot_names` out, has no `Save` and `Load` row, and passes `save.SlotList.new(0)`.
+
+- `open` shows the main menu. `open_paused` shows the pause menu over the game. There `Resume` and `Cancel` close the menu and return `Closed`.
+- `Save` and `Load` open a page with the slots. `MenuEvent.Save(slot)` and `MenuEvent.Load(slot)` name the slot. The save page stays open and shows the new save as soon as the `save.SlotList` holds it. The menu asks before it saves over an old save.
+- The load page also shows the autosave slots of the `save.SlotList`. The save page does not.
+- `set_row_enabled(item, false)` turns a row off, and `set_row_text(item, text)` changes its text.
+- `menus.ListPage` is a page of your own rows, for example levels. A row has a name, a detail, a value on the right, `is_enabled`, and `disabled_reason`.
+- `menus.ListScreen` shows the same rows in a panel over the game, for a shop or a job board. Its controls come from `widgets`, so one call, `update_and_draw`, reads the input and draws.
+- `main_menu.saving_locked` turns `Save` off, for example during a fight.
+- After `NewGame` and `Load` the menu shows a loading page. The game calls `main_menu.set_load_progress`, and then `close`. If `main_menu.has_loading_page` is false, the menu closes at once, for a game that loads in one frame.
+- If a save does not load, call `main_menu.show_load_failure`. It opens the main page again with the text `load_failed`.
+- After `MenuEvent.MainMenu` the game ends its session and calls `open`.
+
+## Talks
+
+A name in a condition or an action of a talk belongs to the game or to the talk. `dialogue.Story` asks the game first, through `interfaces.ValueSource<str>`. If the game answers `.None`, the talk keeps the value in its own memory.
+
+```blood
+impl interfaces.ValueSource<str> for Bag {
+    fn find_value(bag: Bag, who: u64, what: str) -> Option<f64> { if what == "batteries" { .Some(bag.batteries.to_f64()) } else { .None } }
+}
+```
+
+- `StoryEvent.ValueChanged` reports each changed value with its old and its new number. For a value of the game, the game must set it before it calls `next_event` again. `dialogue_screen.Event.ValueChanged` is the same for the ready screen.
+- `Story.player` is the `who` of each question.
+- A game without own values passes `dialogue.NoGameValues {}`.
+- `dialogue_screen.Screen` takes its whole layout from the area of each `update`.
+
+## Quests
+
+`quests` holds the rules of the quests, `journal` holds the texts that the player reads, and `dialogue` holds the talks. None of them knows another one. The game connects them.
+
+- `quests` to `journal`: the game loops over `take_events`. On `StageReached`, `Completed` and `Failed` it adds the text of the stage with `Journal.add`. The journal keeps its texts when a quest goes on, so it is the history. `quests` always tells the present state.
+- `quests` to `dialogue`: a condition of a talk names a value, for example `"if": "has_all_coins == 1"`. The `interfaces.ValueSource<str>` of the game answers it with `quest_log.is_at(.LostCoins, .Report)` or `quest_log.status(.LostCoins)`.
+- `dialogue` to `quests`: an answer in a talk sets a value, for example `"do": [{ "set": "returned_coins", "value": 1 }]`. The game gets `ValueChanged` and calls `quest_log.report(.ReturnedCoins)`.
+
+A quest starts with its first stage. When all required objectives of a stage are done, the quest goes on to `next` of the stage. An objective with its own `next` is a choice: it leads there at once, whatever else is open. A stage without objectives is an ending.
+
+## A bag
+
+`inventory_screen.Screen` shows a `Vec` of `inventory.Container`. The id of an item must be unique in all of them. The rules of the game implement `inventory.ItemRules` and `inventory_screen.ItemInfo`.
+
+```blood
+match bag_screen.handle_input(context, mut containers, rules) {
+    .Used { id, container } => eat(mut containers[container], id)
+    .Split { id, container, count } => { let _ = containers[container].split(rules, id, count, new_id()) }
+    .Dropped { item, from } => put_on_ground(move item)
+    .Closed => screens.close(.Bag)
+    .Moved { .. } | .Nothing => ()
+}
+bag_screen.update(canvas.area(), containers, rules, now, dt)
+bag_screen.draw(mut canvas, now)
+```
+
+- The screen moves the items itself, and then reports `Moved`. It takes a dropped item out of its container and gives it to the game. `Used` and `Split` are wishes, and the game does them.
+- The player drags an item, or opens its menu with the right mouse button or `Secondary`. A double click moves the item to the next container. With only one container it uses the item.
+- A held `Confirm` drags with the keyboard and the gamepad.
+- The screen sees each change of the containers, so the game may change them at any time.
+- `inventory_screen.Style` holds the sizes and how many containers stand in a row. The screen lies in the middle of its area, and gets smaller if the area is too small. `Screen.size` tells how much room it wants without its margin.
+
+## Items with their own look
 
 `inventory_screen.Board` holds panels and items. It knows no rule of the game.
 
 1. Add each panel once with `set_panel`: a grid or a slot. If two panels overlap, the first one counts. A panel with an `outer_margin` keeps a near miss from being a drop outside.
 2. After each change call `begin_update`, then `update_item` for each item, then `end_update`. The board moves each item from its old position to its new one. After `reset_layout` the items appear in place at once.
-3. Give each input to `handle_input`. It returns an `Event`: `DragStarted`, `Clicked`, `RightClicked`, `Dropped`.
+3. Update a `ui.Cursor` with the input and give it to `handle_input`. It returns a `BoardEvent`: `DragStarted`, `Clicked`, `RightClicked`, `Dropped`.
 4. In each frame call `update_drag` with the aim. If it answers yes, try the move without keeping it, and tell the board with `set_can_drop` if it fits. Then call `update`.
 5. On `Dropped` move the item in your own state, show all items again, and call `end_drag` last.
 
-A game paints the items from `ItemView.pose` and the panels from `SlotPanel.highlight`. `Board.draw` is a ready painter. `ContextMenu` is a short list beside an item. `RecipeList` lists what the player can make.
+A game paints the items from `ItemView.pose` and the panels from `SlotPanel.highlight`. `Board.draw` is a ready painter for items with an `ItemLabel`. `inventory_screen.Screen` does all five steps for the containers of `inventory`. `ContextMenu` is a short list beside an item. `RecipeList` lists what the player can make.
 
 `ui.CachedMesh` and `ui.CachedImage` keep shapes that do not change, but no text. Draw the text again in each frame.
 
-`stats_screen.DefaultPainter` takes its words from the game in `stats_screen.Texts`. No screen of the engine holds a word of its own.
+`stats_screen.Screen` takes its words from the game in `stats_screen.Texts`. `menus` has English default values for its common words, and a game can set each of them.
 
 ## Buffers of a frame
 
 `platform.RingBuffer` holds three buffers, one for each frame that the graphics card can still read. `RingBuffer.next_buffer` takes the size that the frame needs and makes the buffer larger if it is too small. So no draw list needs a fixed limit.
+
+Call `next_buffer` once a frame and write the data at once: the buffer is only lent. `current_buffer` gives a `platform.BufferRef` to bind in the same frame. A frame that bound a buffer keeps it until the GPU is done, also when the ring frees it to grow.
+
+## Owners of GPU and sound memory
+
+`platform.Buffer`, `RingBuffer`, `Texture`, `SparseHeap`, `ShaderLibrary`, `AudioClip` and `AudioFile` have one owner, and `free` takes them. Another place that needs the same buffer or texture keeps a `BufferRef` or a `TextureRef` from `as_ref`. `replace` frees the old resource and stores the new one. `Shaders.library` only lends a library. `ui.CachedMesh` and `ui.CachedImage` work in the same way.
 
 ## Shaders
 

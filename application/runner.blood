@@ -1,0 +1,195 @@
+namespace application
+
+pub struct ScriptConfig { pub text: str, pub width: u64 = 1600, pub height: u64 = 1000, pub scale: f32 = 2.0, pub picture_folder: str = "out", pub key_aliases: Vec<(str, platform.Key)> = [] }
+
+pub struct ScriptError { pub message: str }
+
+pub fn ScriptConfig.from_arguments() -> Option<ScriptConfig> needs { std.sys.Env } {
+    let arguments = std.os.args()
+    for i in 1..arguments.len() { if arguments[i - 1] == "--script" { return .Some(ScriptConfig { text: arguments[i].clone() }) } }
+    .None
+}
+
+struct ScriptRun { target: platform.Texture, script: replay.Script, config: ScriptConfig, time: u64 = 0, picture_name: Option<str> = .None }
+
+pub struct Runner {
+    pub window: Option<frame_loop.Runner> = .None
+    pub frame_count: u64 = 0
+    script_run: Option<ScriptRun> = .None
+    script_error: Option<str> = .None
+    mouse_locked: bool = false
+    cursors: Option<platform.CursorSet> = .None
+    has_own_cursors: bool = false
+    shown_cursor: platform.CursorShape = .Arrow
+}
+
+pub struct FrameContext { pub frame: platform.Frame, pub target: platform.TextureRef, pub dt: f32, pub total_time: f64 }
+
+pub fn App.start(mut app: App, config: AppConfig) -> Runner needs { platform.Rt, std.sys.Clock } {
+    if config.script is .Some(script) {
+        app.skips_elapsed_time = true
+        app.input.focused = true
+        let target = app.renderer.gpu.create_texture(.Bgra8, script.width, script.height, true, false)
+        return Runner { script_run: .Some(ScriptRun { target, script: replay.Script.parse(script.text), config: script.clone() }) }
+    }
+    let window = frame_loop.Runner.new(platform.Window.open(app.renderer.gpu, config.title, config.width, config.height, config.bring_to_front))
+    window.run_when_hidden = config.run_when_hidden
+    if config.is_fullscreen { app.set_fullscreen(true) }
+    let cursors = if config.cursor_styles is .Some(styles) { platform.CursorSet.new(styles.plain, styles.hand) } else { platform.CursorSet.system() }
+    Runner { window: .Some(move window), cursors: .Some(move cursors), has_own_cursors: config.cursor_styles.is_some() }
+}
+
+pub fn App.next_frame(mut app: App, mut runner: Runner) -> Option<FrameContext> needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if runner.script_run.take() is .Some(taken) {
+        let script_run = move taken
+        let context = app.begin_script_frame(mut script_run, mut runner.script_error)
+        runner.script_run = .Some(move script_run)
+        return context
+    }
+    let .Some(taken) = runner.window.take() else { return .None }
+    let window = move taken
+    let context = app.begin_window_frame(mut window)
+    runner.set_window(move window)
+    context
+}
+
+fn Runner.set_window(mut runner: Runner, move window: frame_loop.Runner) needs { platform.Rt } {
+    if std.mem.replace(mut runner.window, .Some(move window)) is .Some(previous) { let _ = previous.stop() }
+}
+
+fn App.begin_window_frame(mut app: App, mut window: frame_loop.Runner) -> Option<FrameContext> needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if app.has_shown_lost_input {
+        app.lost_input = false
+        app.has_shown_lost_input = false
+    }
+    let used_gamepad = app.input.gamepad.connected && app.input.last_device is .Gamepad(_)
+    let next = window.begin_frame(app.renderer.gpu, mut app.input)
+    if app.input.focus_lost || used_gamepad && !app.input.gamepad.connected { app.lost_input = true }
+    if window.take_gpu_error() is .Some(message) { app.log.write(.Error, "GPU: $message") }
+    app.set_sound_suspended(window.suspended)
+    if window.suspended { app.skips_elapsed_time = true }
+    let .Some(turn) = next else { return .None }
+    app.has_shown_lost_input = app.lost_input
+    let _ = app.renderer.dynamic_resolution.add_frame_time(turn.gpu_time)
+    let _ = app.fps_counter.add_frame(turn.total_time)
+    app.profiler.begin_frame(turn.total_time, turn.elapsed.to_f64() * 1.0e-9, turn.gpu_time, window.pass_times)
+    app.reload_shaders(turn.total_time)
+    app.log_decal_limit()
+    app.changed_files = app.watcher.take_changed_files(turn.total_time)
+    app.frame_time = FrameTime { seconds: turn.dt, total_seconds: turn.total_time }
+    app.update_steps(turn.display_time)
+    app.begin_frame(turn.drawable.texture.w, turn.drawable.texture.h, window.window.scale.to_f32(), turn.total_time.to_f32())
+    let frame_loop.FrameContext { frame, drawable, dt, total_time, .. } = move turn
+    .Some(FrameContext { frame: move frame, target: drawable.texture, dt, total_time })
+}
+
+fn App.begin_script_frame(mut app: App, mut script_run: ScriptRun, mut script_error: Option<str>) -> Option<FrameContext> needs { platform.Rt } {
+    if script_run.script.is_done() {
+        app.input.quit_requested = true
+        return .None
+    }
+    script_run.time += app.step_clock.step_nanoseconds()
+    app.frame_time = FrameTime { seconds: app.steps.seconds, total_seconds: script_run.time.to_f64() * 1.0e-9 }
+    app.profiler.begin_frame(app.frame_time.total_seconds, app.frame_time.seconds.to_f64(), 0.0, [])
+    app.input.begin_frame()
+    if script_run.play_commands(mut app.input, app.steps.seconds) is .Some(message) {
+        script_error = .Some(move message)
+        app.input.quit_requested = true
+        return .None
+    }
+    app.input.update_last_device()
+    app.update_steps(script_run.time)
+    app.begin_frame(script_run.target.w, script_run.target.h, script_run.config.scale, app.frame_time.total_seconds.to_f32())
+    .Some(FrameContext { frame: app.renderer.gpu.begin_frame(), target: script_run.target.as_ref(), dt: app.frame_time.seconds, total_time: app.frame_time.total_seconds })
+}
+
+fn ScriptRun.play_commands(mut script_run: ScriptRun, mut input: platform.Input, seconds: f32) -> Option<str> {
+    let scale = script_run.config.scale.to_f64()
+    script_run.script.begin_frame(seconds)
+    while script_run.script.current_command() is .Some(command) {
+        match script_run.script.play_command(command, mut input, script_run.config.key_aliases, replay.ScreenMapping { scale, window_scale: scale }) {
+            .Running => continue
+            .Finished => return .None
+            .Screenshot(name) => {
+                script_run.picture_name = .Some(name)
+                return .None
+            }
+            .Unknown => return .Some("the script has an unknown command ${command[0]}")
+        }
+    }
+    .None
+}
+
+pub fn App.present(mut app: App, mut runner: Runner, move context: FrameContext, scene: Scene) needs { platform.Rt, std.sys.Fs, std.sys.Clock } {
+    let scene_pass = app.begin_scene_pass(context.frame, scene)
+    app.present_scene(mut runner, move context, move scene_pass)
+}
+
+pub fn App.present_scene(mut app: App, mut runner: Runner, move context: FrameContext, move scene_pass: ScenePass) needs { platform.Rt, std.sys.Fs, std.sys.Clock } {
+    let FrameContext { frame, target, dt, total_time } = move context
+    app.finish_scene(frame, target, move scene_pass)
+    app.end_frame(mut runner, FrameContext { frame: move frame, target, dt, total_time })
+}
+
+pub fn App.end_frame(mut app: App, mut runner: Runner, move context: FrameContext) needs { platform.Rt, std.sys.Fs, std.sys.Clock } {
+    let FrameContext { frame, dt, .. } = move context
+    app.step_sound(dt)
+    runner.frame_count += 1
+    if runner.window.take() is .Some(taken) {
+        let window = move taken
+        window.end_frame(move frame)
+        runner.set_window(move window)
+        app.send_window_requests(mut runner)
+        return
+    }
+    app.window_requests.rumbles.clear()
+    frame.commit(true)
+    let .Some(taken) = runner.script_run.take() else { return }
+    let script_run = move taken
+    if script_run.picture_name.take() is .Some(name) { if script_run.save_picture_named(name) is .Some(message) {
+        runner.script_error = .Some(move message)
+        app.input.quit_requested = true
+    } }
+    runner.script_run = .Some(move script_run)
+}
+
+fn ScriptRun.save_picture_named(script_run: ScriptRun, name: str) -> Option<str> needs { platform.Rt, std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(script_run.config.picture_folder)?
+        save_picture(script_run.target, "${script_run.config.picture_folder}/$name.png")?
+    } catch {
+        std.sys.IoError { kind, path } => { return .Some("$path: ${kind.message()}") }
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => { return .Some("cannot make the picture $name") }
+    }
+    .None
+}
+
+pub fn App.stop(mut app: App, move runner: Runner) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ScriptError } {
+    let Runner { window, script_error, .. } = move runner
+    if move window is .Some(window_runner) { if window_runner.stop() is .Some(message) { app.log.write(.Error, "GPU: $message") } }
+    if script_error is .Some(message) { app.log.write(.Error, "Script: $message") }
+    app.log.close()
+    if script_error is .Some(message) { fail ScriptError { message: message.clone() } }
+}
+
+pub fn Runner.set_mouse_locked(mut runner: Runner, on: bool) needs { platform.Rt } {
+    runner.mouse_locked = on
+    let .Some(taken) = runner.window.take() else { return }
+    let window = move taken
+    window.set_mouse_locked(on)
+    runner.set_window(move window)
+}
+
+pub fn Runner.is_mouse_locked(runner: Runner) -> bool { if runner.window is .Some(window) { window.is_mouse_locked() } else { runner.mouse_locked } }
+
+pub fn App.show_profiler(mut app: App, mut runner: Runner, on: bool) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    app.profiler.set_enabled(on)
+    let .Some(taken) = runner.window.take() else { return }
+    let window = move taken
+    try { window.set_pass_timing(app.renderer.gpu, on)? } catch { platform.GpuError { message } => app.log.write(.Warning, message) }
+    runner.set_window(move window)
+}
+
+pub fn save_picture(texture: platform.Texture, path: str) needs { platform.Rt, std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    std.sys.Fs.write(path, image.png_encode(image.Image { w: texture.w.to_u32(), h: texture.h.to_u32(), pixels: texture.read_rgba() })?)?
+}

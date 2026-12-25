@@ -1,62 +1,111 @@
 namespace radio_screen
 
-@derive(Copy) pub enum HitArea { Rect(ui.Rect), Circle(f32, f32, f32) }
+pub struct Screen { pub state: ScreenState, pub feed: MessageFeed<Vec<str>>, area: ui.Rect = ui.EMPTY_RECT, fade: ui.ScreenFade = ui.ScreenFade {}, hover: ui.HoverStates<HitTarget> }
 
-@derive(Copy, Eq) pub enum HitTarget { Nothing, Power, Knob, Scale, Channel(u64) }
+priv const PADDING: f32 = 14.0
+priv const SCALE_HEIGHT: f32 = 44.0
+priv const CHANNELS_TOP: f32 = 70.0
+priv const ROW_HEIGHT: f32 = 24.0
+priv const LINE_HEIGHT: f32 = 18.0
+priv const KEY_TUNING_STEPS: f32 = 200.0
 
-@derive(Copy) pub enum Event { Nothing, Power, Knob, Tune(f32), Channel(u64) }
-
-pub struct ControlLayout { pub hit_areas: Vec<(HitTarget, HitArea)>, pub scale_rect: Option<ui.Rect> = .None, pub min_frequency: f32 = 0.0, pub max_frequency: f32 = 1.0 }
-
-@derive(Copy) pub struct Needle { pub speed: f32 = 2.5, pub scan_sway_speed: f32 = 1.7, position: Option<f32> = .None, scan_phase: f32 = 0.0 }
-
-pub struct Screen { pub control_layout: ControlLayout, pub hovered: HitTarget = .Nothing, pub needle: Needle = Needle {}, highlight: ui.Tween = ui.Tween.new(0.0), is_dragging: bool = false }
-
-pub fn HitArea.contains(area: HitArea, x: f32, y: f32) -> bool { match area { .Rect(rect) => rect.contains(x, y), .Circle(mx, my, r) => std.f32.hypot(x - mx, y - my) <= r } }
-
-pub fn Needle.update(mut needle: Needle, to: f32, scans: bool, dt: f32) {
-    let x = std.f32.clamp(to, 0.0, 1.0)
-    if scans {
-        needle.scan_phase += needle.scan_sway_speed * dt
-        x = 0.5 + 0.5 * std.f32.sin(needle.scan_phase)
-    }
-    needle.position = .Some(geometry.move_toward(needle.position ?? x, x, needle.speed * dt))
+pub fn Screen.new(min_frequency: f32, max_frequency: f32) -> Screen {
+    Screen { state: ScreenState.new(ControlLayout { hit_areas: [], min_frequency, max_frequency }), feed: MessageFeed.new(), hover: ui.HoverStates.new() }
 }
-pub fn Needle.position(needle: Needle) -> f32 { needle.position ?? 0.0 }
 
-pub fn Screen.new(move control_layout: ControlLayout) -> Screen { Screen { control_layout: move control_layout } }
+pub fn Screen.open(mut screen: Screen, now: f64) { screen.fade.open(now) }
+pub fn Screen.close(mut screen: Screen, now: f64) { screen.fade.close(now) }
+pub fn Screen.is_open(screen: Screen) -> bool { screen.fade.is_open }
+pub fn Screen.is_visible(screen: Screen, now: f64) -> bool { screen.fade.is_visible(now) }
 
-pub fn ControlLayout.frequency_fraction(control_layout: ControlLayout, at: f32) -> f32 { std.f32.clamp((at - control_layout.min_frequency) / (control_layout.max_frequency - control_layout.min_frequency), 0.0, 1.0) }
-
-pub fn Screen.handle_input(mut screen: Screen, input: platform.Input, x: f32, y: f32, free: bool) -> Event {
-    if screen.is_dragging && !input.left_held { screen.is_dragging = false }
-    if screen.is_dragging { return screen.tune_at(x) }
-    screen.hovered = .Nothing
-    if free && input.mouse_inside { for (spot, area) in screen.control_layout.hit_areas { if area.contains(x, y) {
-        screen.hovered = spot
-        break
-    } } }
-    if !input.left_pressed { return .Nothing }
-    match screen.hovered {
-        .Nothing => .Nothing
-        .Power => .Power
-        .Knob => .Knob
-        .Channel(i) => .Channel(i)
-        .Scale => {
-            screen.is_dragging = true
-            screen.tune_at(x)
+priv fn Screen.handle_keys(screen: Screen, context: ui.ScreenContext, mut radio: radio.Radio, hour: f64) -> Event {
+    let layout: view ControlLayout = screen.state.control_layout
+    let step = (layout.max_frequency - layout.min_frequency) / KEY_TUNING_STEPS
+    let event: Event = if context.actions.is_pressed(.Confirm) { .Power } else { .Nothing }
+    for action in context.actions.repeated {
+        let frequency = radio.dial.frequency ?? layout.min_frequency
+        match action {
+            .Left => { event = .Tune(std.f32.max(frequency - step, layout.min_frequency)) }
+            .Right => { event = .Tune(std.f32.min(frequency + step, layout.max_frequency)) }
+            .Up => { if radio.tune_next(false, hour) is .Some(channel) { event = .Channel(channel) } }
+            .Down => { if radio.tune_next(true, hour) is .Some(channel) { event = .Channel(channel) } }
+            _ => ()
         }
     }
+    event
 }
 
-priv fn Screen.tune_at(screen: Screen, x: f32) -> Event {
-    let .Some(scale) = screen.control_layout.scale_rect else { return .Nothing }
-    .Tune(screen.control_layout.min_frequency + (screen.control_layout.max_frequency - screen.control_layout.min_frequency) * ui.fraction_at(x, scale.x, scale.w))
+pub fn Screen.handle_input(mut screen: Screen, context: ui.ScreenContext, mut radio: radio.Radio, hour: f64) -> Event {
+    if !screen.fade.is_open { return .Nothing }
+    if context.actions.is_pressed(.Cancel) {
+        screen.close(context.now)
+        return .Closed
+    }
+    let event = screen.state.handle_input(context)
+    screen.hover.update(if screen.state.hovered == .Nothing { .None } else { .Some(screen.state.hovered) }, context.now)
+    if event is .Nothing { event = screen.handle_keys(context, mut radio, hour) }
+    match event {
+        .Power => { radio.enabled = !radio.enabled }
+        .Tune(frequency) => radio.dial.tune(frequency)
+        .Channel(i) => { if i < radio.channels.len() { radio.dial.tune(radio.channels[i].frequency) } }
+        .Nothing | .Knob | .Closed => {}
+    }
+    event
 }
 
-pub fn Screen.update(mut screen: Screen, rests: f32, scans: bool, now: f64, dt: f32) {
-    screen.needle.update(screen.control_layout.frequency_fraction(rests), scans, dt)
-    screen.highlight.animate_hover(now, screen.hovered != .Nothing)
+priv fn Screen.update_layout(mut screen: Screen, area: ui.Rect, channel_count: u64) {
+    screen.area = area
+    let scale = ui.Rect { x: area.x + PADDING + 50.0, y: area.y + 12.0, w: area.w - 2.0 * PADDING - 60.0, h: SCALE_HEIGHT }
+    let rows = ui.Rect { x: area.x + PADDING, y: area.y + CHANNELS_TOP, w: area.w - 2.0 * PADDING, h: area.h - CHANNELS_TOP }
+    screen.state.control_layout.scale_rect = .Some(scale)
+    screen.state.control_layout.hit_areas.clear()
+    screen.state.control_layout.hit_areas.push((.Power, .Rect(ui.Rect { x: area.x + PADDING, y: area.y + 18.0, w: 34.0, h: 28.0 })))
+    screen.state.control_layout.hit_areas.push((.Scale, .Rect(scale.expand(5.0))))
+    for i in 0..channel_count { screen.state.control_layout.hit_areas.push((.Channel(i), .Rect(rows.row(i, ROW_HEIGHT - 2.0, 2.0)))) }
 }
-pub fn Screen.highlight(screen: Screen, now: f64) -> f32 { screen.highlight.value(now) }
-pub fn Screen.cursor_shape(screen: Screen) -> platform.CursorShape { if screen.hovered == .Nothing { .Arrow } else { .Hand } }
+
+pub fn Screen.update(mut screen: Screen, mut canvas: ui.Canvas, area: ui.Rect, radio: radio.Radio, radio_events: [radio.Event], now: f64, dt: f32) {
+    screen.update_layout(area, radio.channels.len())
+    for event in radio_events { if event is .Line(channel, text) {
+        let lines = canvas.wrap_text("${radio.channels[channel].name}: $text", ui.regular(13.0), area.w - 2.0 * PADDING)
+        let height = lines.len().to_f32() * LINE_HEIGHT + 8.0
+        screen.feed.add_message(move lines, height, now)
+    } }
+    screen.feed.update(now, dt)
+    screen.state.update(radio.dial.frequency ?? screen.state.control_layout.min_frequency, radio.dial.scan_progress.is_some(), now, dt)
+}
+
+pub fn Screen.draw(screen: Screen, mut canvas: ui.Canvas, radio: radio.Radio, hour: f64, now: f64) {
+    if !screen.is_visible(now) { return }
+    let theme = canvas.draw_list.theme
+    let area = screen.area
+    let outer_alpha = canvas.draw_list.alpha
+    let alpha = outer_alpha * screen.fade.opacity(now)
+    canvas.draw_list.alpha = alpha
+    let ink = if radio.enabled { theme.text } else { theme.muted_text }
+    canvas.draw_list.draw_rect(area.x, area.y, area.w, area.h, theme.surface)
+    let tuned = radio.tuned_channel(hour)
+    for (target, hit_area) in screen.state.control_layout.hit_areas { if hit_area is .Rect(rect) {
+        if target != .Scale { canvas.draw_list.draw_raised_rect(rect, screen.hover.blend(target, now)) }
+        match target {
+            .Power => canvas.draw_list.draw_circle(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5, 7.0, if radio.enabled { theme.accent } else { theme.raised_surface })
+            .Channel(i) => if i < radio.channels.len() {
+                let is_tuned = tuned is .Some((channel, _)) && channel == i
+                let _ = canvas.draw_text(rect.x + 8.0, rect.y + 16.0, radio.channels[i].name, ui.semibold(12.0), if is_tuned { theme.accent } else { ink }, .Left)
+            }
+            _ => {}
+        }
+    } }
+    if screen.state.control_layout.scale_rect is .Some(scale) {
+        let y = scale.y + scale.h * 0.5
+        canvas.draw_list.draw_rect(scale.x, y, scale.w, 1.0, theme.muted_text)
+        for channel in radio.channels { canvas.draw_list.draw_rect(scale.x + scale.w * screen.state.control_layout.frequency_fraction(channel.frequency), y - 6.0, 2.0, 12.0, ink) }
+        canvas.draw_list.draw_rect(scale.x + scale.w * screen.state.needle.position() - 1.0, scale.y + 6.0, 2.0, scale.h - 12.0, theme.accent)
+    }
+    let feed_bottom = area.y + area.h - 6.0
+    for message in screen.feed.messages {
+        canvas.draw_list.alpha = alpha * message.opacity(now)
+        for i in 0..message.content.len() { let _ = canvas.draw_text(area.x + PADDING, feed_bottom + message.top(now) + 14.0 + i.to_f32() * LINE_HEIGHT, message.content[i], ui.regular(13.0), ink, .Left) }
+    }
+    canvas.draw_list.alpha = outer_alpha
+}

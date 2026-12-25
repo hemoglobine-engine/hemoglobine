@@ -1,0 +1,243 @@
+# World
+
+## A level
+
+```blood
+@derive(Copy, Eq, std.Json) enum Kind { Wall, Crate, Gem }
+@derive(Copy, std.Json) struct ObjectData { pub points: u64 = 0 }
+@derive(Copy, Eq, std.Json) enum PointName { PlayerStart }
+
+let level: levels.Level<Kind, ObjectData> = levels.Level.load("level.json")?
+let start = level.require_point(PointName.PlayerStart)?.position
+for object in level.objects { add_instance(object.id, object.kind, object.position, object.orientation(), object.scale) }
+
+let editor = level_editor.Editor.new(move level, move palette)       // One PaletteEntry for each kind
+let screen = level_editor_view.Screen.new()
+// In each frame of the editor, after app.begin_scene(screen.camera.to_camera())
+if screen.update(mut editor, mut app.canvas, app.renderer.view, pointer, ground) == .Save { editor.save()? }
+editor.take_changed_ids(mut changed_ids)                             // Make the instances of these ids again
+screen.draw_marks(editor, mut lines, app.renderer.view, ground)      // Into a line_renderer.Renderer<level_editor_view.MarkColor>
+screen.draw(editor, mut app.canvas, app.renderer.view, pointer)
+```
+
+- Start with a file that has only `{"next_id": 1, "objects": [], "points": [], "areas": [], "paths": []}`, and build the rest in the editor.
+- A save of the game keeps a `levels.ItemId`, never the index of an object. The index changes when somebody deletes an object before it.
+- `require_point`, `require_area` and `require_path` take an enum of the game. A name that the level lacks gives an error at the start, and not in the middle of the game.
+- An id of `take_changed_ids` that `level.find_object` does not find belongs to a deleted object, or to a point, an area or a path.
+- The editor changes only the level. Make the solids and the paths of the game again when the player goes back to play, and call `screen.close(mut editor)` before.
+- Pause the rules with `app.set_paused(true)` while the editor is open. Open it with a key only when `AppConfig.is_development` is on, so the players never see it.
+- The marks need `line_renderer` in `AppConfig.shader_files` and `line_renderer.shader_header()` in `AppConfig.shader_headers`. Take the colours from `level_editor_view.line_style()`.
+- `PaletteEntry.bounds` is the size of a kind at scale 1, around its position. The mouse finds the object by it.
+- The editor shows each key of the data of an object. An `Option` that is `.None` has no key in the list, so give each value a default.
+- Points and paths have no scale. A group scales each object at its own place.
+- Cmd+W and Cmd+Q end the game, also in the editor. Save before.
+- `samples/level_editor` shows all of this. There F1 opens the editor in each build.
+
+## Ground and water
+
+```blood
+@derive(Copy) struct Hills {}
+
+impl interfaces.Terrain for Hills {
+    fn height(hills: Hills, at: math.Vec2) -> f32 { 3.0 * std.f32.sin(at.x / 20.0) }
+    fn water_height(hills: Hills, at: math.Vec2) -> Option<f32> { .Some(0.0) }
+}
+
+let config = ground_view.Config { min: math.Vec2.new(-96.0, -96.0), max: math.Vec2.new(96.0, 96.0) }
+let colors = ground_view.GroundColors { high_height: 7.0 }
+ground_view.load_ground(mut app.renderer, "ground", Hills {}, config, { point => colors.color_at(point) })?
+let world = static_world.StaticWorld.new(move solids, Hills {})
+let place = world.for_body(move_config)
+let _ = body.step(place, move_config, input, app.steps.seconds)
+```
+
+- `ground_view` draws the ground, and `static_world` lets bodies, rays, paths and the camera meet it. Give both the same ground.
+- The ground casts shadows and takes them. The water is transparent, and it takes shadows but casts none.
+- `load_ground` reads the ground once. After a change of the ground, call `app.renderer.unload_models("ground")` and then `load_ground` again.
+- `load_ground` uses all cores, but the frame waits for it. For a large ground use a `ground_view.GroundLoader`, as the next part shows.
+- The game gives the colour of each point. `ground_view.GroundColors` is a ready choice by height, steepness and water.
+- For a ground from data, use `landscape.Terrain`. `landscape.HeightGrid.centered(width, depth, step)` lies around 0, `build_heights` fills it, and `water_level` sets the water.
+- A walking body stops at deep water by itself. `static_world.Config.max_wading_depth` sets the depth.
+- `samples/hills` is a small program with all of this. `docs/modules.md` lists each question about the ground.
+
+## Trees, grass, a lake and weather
+
+These parts work with `App`. Name their shaders in the config:
+
+```blood
+let config = application.AppConfig {
+    title, shader_dirs, font, shader_files: ["grass", "lake", "falling_weather"]
+    shader_headers: [plants_view.grass_shader_header(), water_view.lake_shader_header(), weather_view.fall_shader_header()]
+}
+```
+
+Make them once:
+
+```blood
+let handles = app.renderer.load_models("trees", [plants_view.new_conifer("conifer"), plants_view.new_broadleaf("broadleaf")])?
+let kind_models: Vec<Vec<model_renderer.ModelHandle>> = [[handles[0]], [handles[1]]]
+let trees = plants_view.TreeInstances.new(mut app.renderer.instances, ground, plant_collection, kind_models)
+let grass = plants_view.Grass.new(app.renderer.gpu, app.shaders)?
+let lake = water_view.Lake.new(app.renderer.gpu, app.shaders, ground, water_view.LakeArea { min, max })?
+let falling_weather = weather_view.FallingWeather.new(app.renderer.gpu, app.shaders)?
+```
+
+In each frame, update them and draw them in two passes. These lines replace `app.present`:
+
+```blood
+let conditions = current_weather.conditions(app.steps.fraction)
+let wind = weather_view.wind_push_at(current_weather, conditions, player_position)
+trees.update(mut app.renderer.instances, view_camera.eye, context.dt, { at => weather_view.wind_push_at(current_weather, conditions, at) })
+grass.update(ground, view_camera.eye, wind, context.dt, { point => if point.y > 0.5 { 1.0 } else { 0.0 } })
+falling_weather.update(current_weather.wind, conditions, context.dt)
+let _ = app.begin_scene(view_camera)
+let render_settings = weather_view.render_settings_in(flat_renderer.RenderSettings {}, conditions, ground_cover)
+let scene = application.Scene { focus_point, sky: weather_view.sky_in(day, conditions), render_settings }
+let surface_pass = app.begin_surface_pass(context.frame, scene)
+grass.draw(surface_pass.pass, app.renderer.view)
+let scene_pass = app.light_surfaces(context.frame, move surface_pass)
+lake.draw(scene_pass.pass, app.renderer.view, wind, conditions.rain)
+falling_weather.draw(scene_pass.pass, app.renderer.view, app.renderer.ambient_sky)
+app.present_scene(mut runner, move context, move scene_pass)
+```
+
+- `current_weather` is a `weather.Weather` and `ground_cover` is a `weather.GroundCover`. The game updates both in its fixed steps. The kinds of weather are data of the game.
+- The trees are instances of models, so they take and cast shadows. A game with its own tree models gives their handles in `kind_models`. `plants_view.TreeShape` changes the size, the colours and the seed of the ready ones.
+- `plants.PlantCollection` holds the places of the trees. Give `static_world` a cylinder for each trunk. When a tree falls, call `fell` of the collection and `remove` of the instances with the same index.
+- `Grass` keeps chunks near the camera, up to 46 m away. Call `reset` after a change of the ground.
+- With a `Lake`, set `ground_view.Config.has_flat_water` to `false`.
+- Rain and snow fall only where the sky is open, up to about 16 m from `focus_point`. Under a roof the ground stays dry.
+- `App.begin_surface_pass` is for solid things that are no models. A pipeline for it needs `flat_renderer.SURFACE_COLOR_FORMATS` and `SCENE_DEPTH_FORMAT`, and its shader includes `flat_renderer_surface.metal`.
+- `samples/forest` shows all of this.
+
+`ground_view` makes its whole mesh at the load, which is good for a few hundred metres. A ground of several kilometres takes `landscape_view.LandscapeGround`, which loads the heights near the camera:
+
+```blood
+let cache = asset_cache.open("out/ground.cache", cache_key)?
+let ground = landscape_view.LandscapeGround.new(app.renderer.gpu, app.shaders, terrain, mut cache, { point => if point.steepness > 0.8 { rock_color } else { grass_color } })?
+ground.update(app.renderer.gpu, context.frame, terrain, app.renderer.view)   // After `begin_scene`, before the first pass
+ground.draw(surface_pass.pass, app.renderer.view)
+```
+
+- `terrain` is a `landscape.Terrain` that starts at x 0 and z 0. `cache_key` must change with the heights.
+- The config needs the shader file `landscape_ground` and the header `landscape_view.shader_header()`, and `main` provides `asset_cache.Pages` too.
+- The hills cast shadows when the game draws them into the shadow map of the sun. `Scene.ground_heights` keeps the map sharp under a low sun:
+
+```blood
+let ground_heights = landscape_view.ground_heights_near(terrain, app.renderer.view, focus_point)
+let scene = application.Scene { focus_point, sky, ground_heights: .Some(ground_heights) }
+let shadow_pass = app.begin_shadow_pass(context.frame, scene)
+ground.draw_shadows(shadow_pass.pass, app.renderer.sun_view(), app.renderer.view, terrain)
+let surface_pass = app.draw_surfaces(context.frame, move shadow_pass)
+```
+
+- The shadows reach 1.6 times the distance from the camera to the focus point, and at most 420 metres.
+- `samples/mountains` shows all of this on a ground of two kilometres.
+
+### A large ground behind a loading page
+
+```blood
+let loader = ground_view.GroundLoader.new("ground", config)?
+// In each frame, until loader.is_done()
+loader.load_next(mut app.renderer, Hills {}, 16, { point => colors.color_at(point) })?
+menu.set_load_progress(loader.progress())
+```
+
+- One call loads up to 16 tiles. A tile has 32 cells on each side. More tiles in a call load sooner, and make the frame longer.
+- Between `next_frame` and `present`, catch the error instead of passing it on. `samples/country_roads` shows it.
+- `menu` is a `menus.MainMenu` on its loading page. When the game loads more than the ground, give each part a share of the bar.
+- `loader.unload(mut app.renderer)` takes the ground away, also when it is only half loaded.
+
+## Roads
+
+```blood
+let network = roads.RoadNetwork.new()
+let farm = network.add_node(math.Vec2.new(-80.0, 0.0))
+let bridge = network.add_node(math.Vec2.new(20.0, 10.0))
+let village = network.add_node(math.Vec2.new(90.0, -30.0))
+let highway = roads.RoadConfig { kind: PAVED, half_width: 3.5, speed_limit: 20.0, priority: 1 }
+let _ = network.add_road(farm, bridge, [math.Vec2.new(-30.0, 18.0)], highway)
+let _ = network.add_road(bridge, village, [], highway)
+
+let route = network.find_route_between(player_position, village_position, .Fastest)
+if route is .Some(found) { show_distance(found.remaining_distance()) }
+```
+
+- `roads.RoadNetwork.load(path, ["dirt", "paved"])` reads the same from a JSON file with `nodes` and `roads`. The place of a name in the list is the `kind` of the road.
+- `roads.RoadNetwork.from_lines(lines, join_distance)` makes a network from loose lines. It joins ends that lie close together. It cuts a line where another line ends on it. It does not cut two lines that only cross.
+- `find_nearest(position, max_distance)` returns the edge, the distance along it and the offset from its middle.
+- Call `route.follow(position)` as the player moves. It sets `progress`, and `offset` is the distance from the route. Find a new route when `offset` grows too large.
+- `route.lane_line(network)` is the line of the lane along the route. Give it to `vehicles.Driver`.
+- A road with a higher `priority` has the right of way.
+- A road with `is_on_ground: false` is a bridge or a tunnel. It has routes and lanes, but it gets no surface on the ground.
+
+### The surface of a road
+
+```blood
+ground_view.load_roads(mut app.renderer, "roads", Hills {}, config, network, { kind =>
+    if kind == PAVED { ground_view.RoadLook { center_line: .Dashed, has_edge_lines: true } } else { ground_view.RoadLook { color: DIRT_COLOR } }
+})?
+```
+
+- Each road is a mesh of its own on the ground, so its edge is sharp at each distance. Give it the same `config` and the same ground as `load_ground`.
+- The junctions and the round ends come by themselves. The markings stop before a junction, and they go away far from the camera.
+- The surface is 3 cm above the ground. It does not change the height at a point.
+- `app.renderer.unload_models("roads")` takes the roads away.
+
+### Roads in a `landscape`
+
+```blood
+let plan = landscape.LandscapePlan { width: 400.0, depth: 400.0, origin: math.Vec2.new(-200.0, -200.0), kind_cell_size: .Some(0.5), heights }
+plan.add_network(network, { edge, mut road => road.verge_width = 2.0 })
+let landscape.BuildResult { terrain, road_weights, holes } = plan.build()
+let ground_type = terrain.kinds.at(x, z)
+```
+
+- `origin` is the corner with the lowest x and z. The rings, the roads and the shores of the plan are places in the world.
+- `add_network` adds each road that lies on the ground. The function changes the `landscape.Road` of an edge before the plan takes it.
+- With `kind_cell_size` the plan fills `terrain.kinds`. A cell under a road holds the `kind` of the road, and each other cell holds 0. So start the kinds of your roads at 1. The road with the higher `rank` wins.
+- Without `kind_cell_size` the kinds stay empty, and the game fills its own `KindGrid`.
+- `KindGrid.fill_line(line, half, keep, put, spares, hidden)` paints a line that is `2 * half` metres wide. A new cell is `(old & keep) | put`. A cell with one of the bits of `spares` stays as it is. A cell for which `hidden(x, z)` is true stays too, for example above a tunnel.
+- `road_weights` has one value for each point of the height grid, from 0 beside a road to 1 on it. Use it to mix the colour of the ground.
+- `holes` are the outlines of the tunnel mouths. The ground has no surface there. Give them to `landscape_view`.
+
+## Traffic
+
+```blood
+let lanes = roads.LaneGraph.new(network)
+let cars = traffic.Traffic.new(lanes, traffic.TrafficConfig { car_count: 30 }, [traffic.CarSize {}, traffic.CarSize { length: 7.5, width: 2.3 }], seed)
+cars.fill(lanes, player_position)
+
+let obstacles = [traffic.Obstacle { position: player_position, radius: 0.5 }]                        // In each fixed step
+cars.step(lanes, player_position, obstacles, app.steps.seconds, { position => is_in_view(position) })
+for i in 0..cars.cars.len() { if cars.cars[i].is_active { draw_car(i, cars.pose(i, app.steps.fraction)) } }   // In each frame
+```
+
+- The car at index `i` always has the size at `i % sizes.len()`. So the game can keep one model for each index.
+- `variation` is a random number that a car gets when it appears. Pick the paint with it.
+- A car appears only between `min_spawn_distance` and `max_spawn_distance` from the player, and only where the last argument returns false. Beyond `remove_distance` it goes away.
+- `CarPose.angle` is 0 along x and grows toward z, as in `vehicles`. `travelled_distance` turns the wheels.
+- For a car near the player that must drive with real physics, call `set_guided(i, true)`. Then drive it with `vehicles.Driver` along `append_path_ahead`, and report its place with `guide` in each step. The other cars keep their distance to it.
+- A save does not need the cars. Call `fill` after a load.
+
+## People on paths
+
+`pathfinding.PathFollowers` is the `Navigator` for people with an own goal each.
+
+- Call `next_step` for each person, and `find_paths` once after them. `find_paths` drops each path that a new wall blocks, and tries goals again that nobody could reach before.
+- With a search on a second task, use `create_request` and `accept_result`, and call `update_changes(ground)` once in each step.
+- `Arrived` means that the person stands at the goal. `ArrivedNear(distance)` means that the way ends that many metres before it, for example at a wall. Then do not start the work at the goal.
+- Call `remove(id)` when a person dies or leaves.
+- For your own paths, `pathfinding.PathChanges` answers the same question: `update(ground)` tells whether the world changed, and `blocks_path` whether a path is cut.
+
+## A short year
+
+```blood
+let calendar = time_of_day.Calendar { days_per_season: 6 }
+calendar.advance(hours, mut events)   // DayEnded(day), then SeasonChanged(season)
+let sky = skylight.Sky.from_day(calendar.sky_day(47.0))
+```
+
+- `days_passed` starts at 0, and the first day is in spring. Set `days_passed` to start in another season.
+- `advance` adds to `events`. The game clears the list. A long rest gives one `DayEnded` for each day.
+- `sky_day` spreads the short year over the real one, so the sun is high in summer and low in winter. A latitude below 0 is south of the equator.

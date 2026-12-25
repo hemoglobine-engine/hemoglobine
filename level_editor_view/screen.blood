@@ -1,0 +1,293 @@
+namespace level_editor_view
+
+@derive(Copy, Eq) pub enum Tool { Move, Rotate, Scale }
+
+@derive(Copy, Eq) pub enum ScreenEvent { Nothing, Save }
+
+@derive(Copy, Eq) enum Command { Move, Rotate, Scale, Snap, Undo, Redo, Duplicate, Delete, Save }
+
+@derive(Copy) enum MouseDrag { None, Orbit, Pan, SelectBox(math.Vec2) }
+
+struct PropertyEdit { id: level_editor.PropertyId, editor: ui.TextEditor }
+
+pub struct Screen {
+    pub tool: Tool = .Move
+    pub camera: EditorCamera = EditorCamera {}
+    pub new_item: Option<level_editor.NewItem> = .None
+    first_palette_row: u64 = 0
+    projection: world_markers.Screen = world_markers.Screen { w: 1.0, h: 1.0 }
+    hovered: Option<levels.ItemId> = .None
+    hovered_handle: Option<Handle> = .None
+    handle_drag: Option<HandleDrag> = .None
+    mouse_drag: MouseDrag = .None
+    ground_pointer: Option<math.Vec3> = .None
+    last_pointer: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    last_time: f64 = 0.0
+    properties: Vec<level_editor.Property> = []
+    shown_revision: Option<u64> = .None
+    property_edit: Option<PropertyEdit> = .None
+    message: str = ""
+    message_end: f64 = 0.0
+}
+
+priv const POINTER_DISTANCE: f32 = 500.0
+priv const MIN_SELECT_BOX: f32 = 4.0
+priv const MESSAGE_TIME: f64 = 5.0
+priv const MAX_FRAME_TIME: f64 = 0.1
+priv const PROPERTY_TEXT_LIMITS: ui.TextLimits = ui.TextLimits { max_length: 200, max_lines: 1 }
+priv const PROPERTY_TEXT_STYLE: ui.TextStyle = ui.TextStyle { size: PROPERTY_TEXT_SIZE, weight: 500 }
+
+pub fn Screen.new() -> Screen { Screen {} }
+
+pub fn Screen.show_message(mut screen: Screen, text: str, now: f64) {
+    screen.message = text.clone()
+    screen.message_end = now + MESSAGE_TIME
+}
+
+pub fn Screen.close<K: std.Clone + std.Storable, D: std.Clone + std.Storable>(mut screen: Screen, mut editor: level_editor.Editor<K, D>) {
+    editor.cancel_drag()
+    screen.handle_drag = .None
+    screen.mouse_drag = .None
+    screen.property_edit = .None
+    screen.new_item = .None
+}
+
+pub fn Screen.update<K: Copy + Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable, T: interfaces.Terrain>(
+    mut screen: Screen, mut editor: level_editor.Editor<K, D>, mut canvas: ui.Canvas, view: camera.View, context: ui.ScreenContext, land: T
+) -> ScreenEvent {
+    let seconds = std.f64.clamp(context.now - screen.last_time, 0.0, MAX_FRAME_TIME).to_f32()
+    let pointer_delta = context.pointer.sub(screen.last_pointer)
+    screen.last_time = context.now
+    screen.last_pointer = context.pointer
+    screen.projection = world_markers.Screen.from_canvas(canvas, view)
+    screen.refresh_properties(editor)
+    screen.find_ground_pointer(view, context, land)
+    let is_editing_text = screen.property_edit.is_some()
+    screen.update_property_edit(mut editor, mut canvas, context)
+    screen.refresh_properties(editor)
+    let event = ScreenEvent.Nothing
+    if !is_editing_text {
+        event = screen.handle_keys(mut editor, context, land)
+        screen.camera.handle_keys(context.input, seconds)
+    }
+    if screen.is_mouse_busy() { screen.continue_mouse_drag(mut editor, canvas, view, context, pointer_delta, land) } else {
+        let area_event = screen.handle_mouse(mut editor, canvas, view, context, land)
+        if area_event != .Nothing { event = area_event }
+    }
+    screen.refresh_properties(editor)
+    event
+}
+
+pub fn Screen.is_pointer_over(screen: Screen, canvas: ui.Canvas, context: ui.ScreenContext) -> bool { screen.is_mouse_busy() || screen.is_over_panel(canvas, context) }
+
+priv fn Screen.is_mouse_busy(screen: Screen) -> bool { screen.handle_drag.is_some() || !(screen.mouse_drag is .None) }
+
+priv fn Screen.is_over_panel(screen: Screen, canvas: ui.Canvas, context: ui.ScreenContext) -> bool {
+    context.is_pointer_over(toolbar_area(canvas)) || context.is_pointer_over(palette_area(canvas)) || context.is_pointer_over(key_line_area(canvas)) || context.is_pointer_over(screen.property_area(canvas))
+}
+
+priv fn Screen.refresh_properties<K, D: std.Json>(mut screen: Screen, editor: level_editor.Editor<K, D>) {
+    if screen.shown_revision == .Some(editor.revision) { return }
+    screen.shown_revision = .Some(editor.revision)
+    screen.properties = editor.properties()
+}
+
+priv fn Screen.find_ground_pointer<T: interfaces.Terrain>(mut screen: Screen, view: camera.View, context: ui.ScreenContext, land: T) {
+    screen.ground_pointer = .None
+    if !context.has_pointer() { return }
+    let ray = screen.pointer_ray(view, context.pointer)
+    if land.ray_distance(ray.origin, ray.dir, POINTER_DISTANCE) is .Some(distance) { screen.ground_pointer = .Some(ray.at(distance)) }
+}
+
+priv fn Screen.handle_keys<K: Copy + Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable, T: interfaces.Terrain>(
+    mut screen: Screen, mut editor: level_editor.Editor<K, D>, context: ui.ScreenContext, land: T
+) -> ScreenEvent {
+    if context.input.pressed.contains(.Escape) {
+        screen.cancel(mut editor)
+        return .Nothing
+    }
+    if screen.is_mouse_busy() { return .Nothing }
+    let event = ScreenEvent.Nothing
+    for key in context.input.pressed {
+        if key == .End { editor.drop_to_ground(land) }
+        if key == .F && editor.pivot() is .Some(pivot) { screen.camera.target = pivot }
+        if key == .A && context.input.cmd { editor.select_all() }
+        if key == .P && screen.ground_pointer is .Some(position) { if !editor.add_path_point(math.Vec2.new(position.x, position.z), land) { screen.show_message("Select a path first", context.now) } }
+        if command_of_key(key, context.input.cmd, context.input.shift) is .Some(command) { if screen.run_command(command, mut editor, context.now) == .Save { event = .Save } }
+    }
+    event
+}
+
+priv fn Screen.cancel<K: std.Clone + std.Storable, D: std.Clone + std.Storable>(mut screen: Screen, mut editor: level_editor.Editor<K, D>) {
+    if screen.is_mouse_busy() {
+        editor.cancel_drag()
+        screen.handle_drag = .None
+        screen.mouse_drag = .None
+    } else if screen.new_item.is_some() { screen.new_item = .None } else { editor.clear_selection() }
+}
+
+priv fn command_of_key(key: platform.Key, cmd: bool, shift: bool) -> Option<Command> {
+    if cmd { return match key {
+        .Z => if shift { .Some(.Redo) } else { .Some(.Undo) }
+        .D => .Some(.Duplicate)
+        .S => .Some(.Save)
+        _ => .None
+    } }
+    match key {
+        .W => .Some(.Move)
+        .E => .Some(.Rotate)
+        .R => .Some(.Scale)
+        .G => .Some(.Snap)
+        .Delete | .Backspace => .Some(.Delete)
+        _ => .None
+    }
+}
+
+priv fn Screen.run_command<K: std.Clone + std.Storable, D: std.Clone + std.Storable>(mut screen: Screen, command: Command, mut editor: level_editor.Editor<K, D>, now: f64) -> ScreenEvent {
+    match command {
+        .Move => { screen.tool = .Move }
+        .Rotate => { screen.tool = .Rotate }
+        .Scale => { screen.tool = .Scale }
+        .Snap => { editor.snapping.is_enabled = !editor.snapping.is_enabled }
+        .Undo => { let _ = editor.undo() }
+        .Redo => { let _ = editor.redo() }
+        .Duplicate => { let _ = editor.duplicate() }
+        .Delete => if !editor.delete() && editor.active_path_point.is_some() { screen.show_message("A path needs at least two points", now) }
+        .Save => return .Save
+    }
+    .Nothing
+}
+
+priv fn Screen.handle_mouse<K: Copy + Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable, T: interfaces.Terrain>(
+    mut screen: Screen, mut editor: level_editor.Editor<K, D>, canvas: ui.Canvas, view: camera.View, context: ui.ScreenContext, land: T
+) -> ScreenEvent {
+    screen.hovered = .None
+    screen.hovered_handle = .None
+    if !context.has_pointer() { return .Nothing }
+    if screen.is_over_panel(canvas, context) { return screen.handle_panels(mut editor, canvas, context) }
+    screen.camera.zoom(context.input)
+    if context.input.middle_pressed || (context.input.right_pressed && context.input.shift) {
+        screen.mouse_drag = .Pan
+        return .Nothing
+    }
+    if context.input.right_pressed {
+        screen.mouse_drag = .Orbit
+        return .Nothing
+    }
+    if screen.new_item is .Some(new_item) {
+        if context.input.left_pressed && screen.ground_pointer is .Some(position) {
+            let _ = editor.add(new_item, math.Vec2.new(position.x, position.z), land)
+            if !context.input.shift { screen.new_item = .None }
+        }
+        return .Nothing
+    }
+    if editor.pivot() is .Some(pivot) { screen.hovered_handle = screen.find_handle(view, pivot, context.pointer) }
+    if screen.hovered_handle is .Some(handle) {
+        if context.input.left_pressed && editor.pivot() is .Some(pivot) { screen.handle_drag = .Some(screen.start_handle_drag(view, handle, pivot, context.pointer)) }
+        return .Nothing
+    }
+    let hit = editor.pick(screen.pointer_ray(view, context.pointer))
+    if hit is .Some(found) { screen.hovered = .Some(found.id) }
+    if context.input.left_pressed { screen.press_item(mut editor, hit, view, context) }
+    .Nothing
+}
+
+priv fn Screen.press_item<K: Copy + Eq + std.Clone + std.Storable, D: std.Clone + std.Storable>(mut screen: Screen, mut editor: level_editor.Editor<K, D>, hit: Option<level_editor.PickHit>, view: camera.View, context: ui.ScreenContext) {
+    let .Some(found) = hit else {
+        screen.mouse_drag = .SelectBox(context.pointer)
+        return
+    }
+    if context.input.shift {
+        editor.select([found.id], .Toggle)
+        return
+    }
+    if found.path_point is .Some(point) { editor.select_path_point(found.id, point) } else if !editor.is_selected(found.id) || editor.active_path_point.is_some() { editor.select([found.id], .Replace) }
+    if screen.tool != .Move { return }
+    if editor.pivot() is .Some(pivot) { screen.handle_drag = .Some(screen.start_handle_drag(view, .Center, pivot, context.pointer)) }
+}
+
+priv fn Screen.continue_mouse_drag<K: Copy + Eq + std.Clone + std.Storable, D: std.Clone + std.Storable, T: interfaces.Terrain>(
+    mut screen: Screen, mut editor: level_editor.Editor<K, D>, canvas: ui.Canvas, view: camera.View, context: ui.ScreenContext, pointer_delta: math.Vec2, land: T
+) {
+    if screen.handle_drag.take() is .Some(taken) {
+        let drag = taken
+        screen.update_handle_drag(mut drag, mut editor, view, context.pointer, land)
+        if context.input.left_held { screen.handle_drag = .Some(drag) } else { editor.finish_drag() }
+        return
+    }
+    let mouse_drag = screen.mouse_drag
+    match mouse_drag {
+        .None => ()
+        .Orbit => {
+            screen.camera.orbit(pointer_delta)
+            if !context.input.right_held { screen.mouse_drag = .None }
+        }
+        .Pan => {
+            screen.camera.pan(pointer_delta, canvas.h)
+            if !context.input.right_held && !context.input.middle_held { screen.mouse_drag = .None }
+        }
+        .SelectBox(start) => {
+            if context.input.left_held { return }
+            screen.mouse_drag = .None
+            screen.select_box(mut editor, start, context.pointer, view, context.input.shift)
+        }
+    }
+}
+
+priv fn Screen.select_box<K: Copy + Eq, D>(screen: Screen, mut editor: level_editor.Editor<K, D>, start: math.Vec2, end: math.Vec2, view: camera.View, adds: bool) {
+    let (low, high) = (start.min(end), start.max(end))
+    if high.x - low.x < MIN_SELECT_BOX && high.y - low.y < MIN_SELECT_BOX {
+        if !adds { editor.clear_selection() }
+        return
+    }
+    let projection = screen.projection
+    editor.select_where(if adds { .Add } else { .Replace }, { position =>
+        if projection.project(view, position) is .Some(place) { place.x >= low.x && place.y >= low.y && place.x <= high.x && place.y <= high.y } else { false }
+    })
+}
+
+priv fn Screen.handle_panels<K: Copy + Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(
+    mut screen: Screen, mut editor: level_editor.Editor<K, D>, canvas: ui.Canvas, context: ui.ScreenContext
+) -> ScreenEvent {
+    let row_count = palette_row_count(editor)
+    if context.is_pointer_over(palette_area(canvas)) {
+        let visible_count = visible_palette_rows(canvas)
+        if context.input.wheel_y > 0.0 && screen.first_palette_row > 0 { screen.first_palette_row -= 1 }
+        if context.input.wheel_y < 0.0 && screen.first_palette_row + visible_count < row_count { screen.first_palette_row += 1 }
+    }
+    if !context.input.left_pressed { return .Nothing }
+    for i in 0..COMMANDS.len() { if context.is_pointer_over(command_rect(canvas, i)) { return screen.run_command(COMMANDS[i].command, mut editor, context.now) } }
+    for row in 0..visible_palette_rows(canvas) {
+        let index = screen.first_palette_row + row
+        if index >= row_count || !context.is_pointer_over(palette_row_rect(canvas, row)) { continue }
+        let new_item = palette_item(editor, index)
+        screen.new_item = if screen.new_item == .Some(new_item) { .None } else { .Some(new_item) }
+        return .Nothing
+    }
+    for i in 0..screen.properties.len() { if context.is_pointer_over(screen.property_rect(canvas, i)) { screen.press_property(mut editor, i, context.now) } }
+    .Nothing
+}
+
+priv fn Screen.press_property<K: std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(mut screen: Screen, mut editor: level_editor.Editor<K, D>, index: u64, now: f64) {
+    let id = screen.properties[index].id
+    let value = screen.properties[index].value.clone()
+    if screen.properties[index].kind == .Flag {
+        if editor.set_property(id, if value == "true" { "false" } else { "true" }) is .Some(problem) { screen.show_message(problem, now) }
+        return
+    }
+    let text_editor = ui.TextEditor.new(move value, now)
+    text_editor.selection_anchor = 0
+    screen.property_edit = .Some(PropertyEdit { id, editor: move text_editor })
+}
+
+priv fn Screen.update_property_edit<K: std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(mut screen: Screen, mut editor: level_editor.Editor<K, D>, mut canvas: ui.Canvas, context: ui.ScreenContext) {
+    let .Some(taken) = screen.property_edit.take() else { return }
+    let edit = move taken
+    let result = edit.editor.handle_input(mut canvas, PROPERTY_TEXT_STYLE, PROPERTY_TEXT_LIMITS, context.now, context.input)
+    if context.input.pressed.contains(.Escape) { return }
+    if result != .Finished && !context.input.left_pressed {
+        screen.property_edit = .Some(move edit)
+        return
+    }
+    if editor.set_property(edit.id, edit.editor.text) is .Some(problem) { screen.show_message(problem, context.now) }
+}

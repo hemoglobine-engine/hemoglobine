@@ -1,0 +1,151 @@
+namespace country_roads
+
+priv const TITLE: str = "Country Roads"
+priv const HALF_SIZE: f32 = 512.0
+priv const TILES_PER_FRAME: u64 = 8
+priv const TURN_SPEED: f32 = 1.8
+priv const CAR_COUNT: u64 = 40
+priv const CAR_HEIGHT: f32 = 1.5
+priv const TRAFFIC_SEED: u64 = 7
+priv const START_NODE: u64 = 1
+priv const GOAL_NODE: u64 = 5
+priv const PAVED: u64 = 1
+priv const MOVE_CONFIG: character_controller.MoveConfig = character_controller.MoveConfig {}
+
+@derive(Copy) struct Fields {}
+
+impl interfaces.Terrain for Fields {
+    fn height(fields: Fields, at: math.Vec2) -> f32 { 6.0 * std.f32.sin(at.x / 90.0) * std.f32.cos(at.y / 70.0) + 1.5 * std.f32.sin(at.x / 31.0 + at.y / 43.0) }
+}
+
+impl interfaces.SurfaceKinds for Fields {}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    provide { platform.Rt, std.tasks.PoolTasks } {
+        try { run()? } catch {
+            platform.GpuError { message } | platform.AudioError { message } | fonts.FontError { message } | application.ScriptError { message } | data_tables.DataError { message } => {
+                std.sys.Stdio.eprintln("$TITLE: $message")
+                return 1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("$TITLE: cannot read $path")
+                return 1
+            }
+        }
+    }
+    0
+}
+
+fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+        fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError, application.ScriptError, data_tables.DataError } {
+    let config = application.AppConfig { title: TITLE, shader_dirs: ["../../shaders"], font: "../hello/assets/fonts/IBMPlexSans.ttf", script: application.ScriptConfig.from_arguments() }
+    let app = application.App.new(config)?
+    let fields = Fields {}
+    let network = roads.RoadNetwork.load("roads.json", ["dirt", "paved"])?
+    let corner = math.Vec2.new(HALF_SIZE, HALF_SIZE)
+    let ground_config = ground_view.Config { min: corner.neg(), max: corner, spacing: 2.0 }
+    let colors = ground_view.GroundColors { low_height: -6.0, high_height: 7.0 }
+    ground_view.load_roads(mut app.renderer, "roads", fields, ground_config, network, { kind =>
+        if kind == PAVED { ground_view.RoadLook { center_line: .Dashed, has_edge_lines: true } } else { ground_view.RoadLook { color: math.Vec3.new(0.50, 0.42, 0.31) } }
+    })?
+    let loader = ground_view.GroundLoader.new("ground", ground_config)?
+
+    let lanes = roads.LaneGraph.new(network)
+    let cars = traffic.Traffic.new(lanes, traffic.TrafficConfig { car_count: CAR_COUNT }, [traffic.CarSize {}, traffic.CarSize { length: 4.7, width: 1.9 }, traffic.CarSize { length: 7.5, width: 2.3 }], TRAFFIC_SEED)
+    let start = network.nodes[START_NODE].add(math.Vec2.new(9.0, 9.0))
+    cars.fill(lanes, start)
+    let car_models = model_renderer.InstanceSet.new()
+    let car_model = app.renderer.shapes.box
+
+    let world = static_world.StaticWorld.new([], fields)
+    let place = world.for_body(MOVE_CONFIG)
+    let body = character_controller.CharacterBody.new(start)
+    let _ = body.step(place, MOVE_CONFIG, character_controller.Input {}, app.steps.seconds)
+    let rig = camera_rig.Rig.new_third_person(camera_rig.Config {}, start, 0.0)
+    rig.set_first_person(true)
+    let sky = skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour: 9.0, latitude: 47.0 })
+
+    let goal = network.nodes[GOAL_NODE]
+    let .Some(route) = network.find_route_between(start, goal) else { fail data_tables.make_error("roads.json: no road leads from node $START_NODE to node $GOAL_NODE") }
+    let route_line: Vec<math.Vec2> = []
+    let map = minimap.Minimap.new(minimap.MinimapView { area: ui.Rect { x: 24.0, y: 60.0, w: 200.0, h: 200.0 }, center: start })
+    let slots = save.SlotList.new(0)
+    let choices = settings.Settings.new([])
+    let menu = new_loading_menu(choices)
+    menu.main_menu.open_loading("Loading", .None, 0.0)
+
+    let runner = app.start(config)
+    while !app.input.quit_requested {
+        let .Some(context) = app.next_frame(mut runner) else { continue }
+        let now = app.frame_time.total_seconds
+        if !loader.is_done() {
+            loader.load_next(mut app.renderer, fields, TILES_PER_FRAME, { point => colors.color_at(point) }) catch { platform.GpuError { message } => {
+                std.sys.Stdio.eprintln("$TITLE: $message")
+                app.input.quit_requested = true
+            } }
+            menu.main_menu.set_load_progress(loader.progress())
+            if loader.is_done() { menu.close(now) }
+        }
+
+        rig.rotate(key_axis(app.input, .Left, .Right) * TURN_SPEED * context.dt, 0.0)
+        let direction = rig.rotate_to_world(math.Vec2.new(key_axis(app.input, .A, .D), key_axis(app.input, .W, .S)))
+        let ahead = rig.rotate_to_world(math.Vec2.new(0.0, -1.0))
+        if loader.is_done() {
+            for _ in 0..app.steps.count {
+                let _ = body.step(place, MOVE_CONFIG, character_controller.Input { direction, run: app.input.is_down(.Shift) }, app.steps.seconds)
+                let walker = body.interpolated_position(1.0)
+                cars.step(lanes, walker, [traffic.Obstacle { position: walker, radius: 0.5 }], app.steps.seconds, { position => position.sub(walker).dot(ahead) > 0.0 })
+            }
+        }
+        let position = body.interpolated_position(app.steps.fraction)
+        car_models.begin()
+        for i in 0..CAR_COUNT {
+            if !cars.cars[i].is_active { continue }
+            let pose = cars.pose(i, app.steps.fraction)
+            let size = cars.cars[i].size
+            let paint = geometry.direction_from_angle(i.to_f32() * 2.4)
+            let _ = car_models.show(mut app.renderer.instances, model_renderer.ModelInstance {
+                model: car_model, position: math.Vec3.new(pose.position.x, fields.height(pose.position) + CAR_HEIGHT * 0.5 + 0.2, pose.position.y), rotation: math.Quat.from_rotation_y(-pose.angle)
+                axis_scale: math.Vec3.new(size.length, CAR_HEIGHT, size.width), tint: model_renderer.Tint.new(0.5 + 0.3 * paint.x, 0.5, 0.5 + 0.3 * paint.y), is_moving: true
+            })
+        }
+        car_models.end(mut app.renderer.instances)
+
+        let foot_height = std.f32.lerp(body.previous_foot_height, body.foot_height, app.steps.fraction)
+        let target = camera_rig.FollowTarget { position, foot_height, move_direction: direction, steering: .Keys }
+        let view_camera = rig.update(place.at_height(foot_height), target, context.target.w.to_f32(), context.target.h.to_f32(), context.dt)
+        let _ = app.begin_scene(view_camera)
+        let theme = app.canvas.draw_list.theme
+        let _ = app.canvas.draw_text(24.0, 36.0, "W A S D walks, the arrow keys turn, Shift runs", ui.semibold(16.0), theme.text, .Left)
+
+        map.view.center = position
+        map.view.ahead = ahead
+        map.draw_background(mut app.canvas, theme.surface)
+        for edge in network.edges { map.draw_road(mut app.canvas, edge.line, edge.config.half_width, 2.0, theme.muted_text) }
+        route.follow(position)
+        route_line.clear()
+        route.append_rest(mut route_line)
+        map.draw_line(mut app.canvas, route_line, 4.0, theme.accent)
+        for car in cars.cars { if car.is_active { map.draw_dot(mut app.canvas, lanes.paths[car.path].position_at(car.distance), 2.0, theme.text) } }
+        map.draw_dot(mut app.canvas, goal, 5.0, theme.accent, true)
+        map.draw_arrow(mut app.canvas, position, ahead, 9.0, theme.text)
+        map.draw_frame(mut app.canvas, 2.0, theme.text)
+        map.draw_north(mut app.canvas, "N", 13.0, theme.text)
+
+        menu.update(app.canvas, app.canvas.area(), now)
+        menu.draw(mut app.canvas, slots, choices, now)
+        app.present(mut runner, move context, application.Scene { focus_point: view_camera.eye, sky })
+    }
+    app.stop(move runner)?
+}
+
+fn new_loading_menu(choices: settings.Settings) -> menus.Screen {
+    let texts = menus.Texts {
+        title: TITLE.clone(), rows: [], slot_names: [], new_game: "New Game", loading: "Loading", load_failed: "", overwrite: "", yes: "Yes", no: "No", back: "Back", empty: "", broken: "", outdated: ""
+    }
+    menus.Screen.new(move texts, choices, [], [])
+}
+
+fn key_axis(input: platform.Input, negative: platform.Key, positive: platform.Key) -> f32 {
+    (if input.is_down(positive) { 1.0f32 } else { 0.0 }) - (if input.is_down(negative) { 1.0f32 } else { 0.0 })
+}

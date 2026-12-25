@@ -1,0 +1,106 @@
+namespace vehicles
+
+priv const AXLE_PASSES: u64 = 6
+priv const TRACTION_SHARE: f32 = 0.7
+priv const MIN_SLIP_SPEED: f32 = 0.3
+priv const MIN_COUNTER_STEER_SPEED: f32 = 2.0
+priv const MIN_SLIP_ANGLE_SPEED: f32 = 0.5
+priv const REST_SPEED: f32 = 1.0e-3
+
+@derive(Copy) priv struct BodyMotion { forward: f32, side: f32, yaw_rate: f32, inverse_inertia: f32 }
+
+priv fn BodyMotion.push(mut motion: BodyMotion, impulse: math.Vec2, forward_offset: f32) {
+    motion.forward += impulse.x
+    motion.side += impulse.y
+    motion.yaw_rate += forward_offset * impulse.y * motion.inverse_inertia
+}
+
+priv fn BodyMotion.velocity_at(motion: BodyMotion, forward_offset: f32) -> math.Vec2 { math.Vec2.new(motion.forward, motion.side + forward_offset * motion.yaw_rate) }
+
+@derive(Copy) priv struct Axle { forward_offset: f32, side_direction: math.Vec2, limit: f32, is_locked: bool = false, impulse: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 } }
+
+priv fn Axle.solve(mut axle: Axle, mut motion: BodyMotion) {
+    let slip = motion.velocity_at(axle.forward_offset)
+    let arm = axle.forward_offset * axle.side_direction.y
+    let effective_mass = 1.0 / (1.0 + arm * arm * motion.inverse_inertia)
+    let wanted = if axle.is_locked { axle.impulse.sub(slip.scale(effective_mass)) } else { axle.impulse.sub(axle.side_direction.scale(slip.dot(axle.side_direction) * effective_mass)) }
+    let size = wanted.length()
+    let impulse = if size > axle.limit { wanted.scale(axle.limit / size) } else { wanted }
+    motion.push(impulse.sub(axle.impulse), axle.forward_offset)
+    axle.impulse = impulse
+}
+
+priv fn Axle.slip_speed(axle: Axle, motion: BodyMotion) -> f32 {
+    let slip = motion.velocity_at(axle.forward_offset)
+    let speed = if axle.is_locked { slip.length() } else { slip.dot(axle.side_direction).abs() }
+    if speed > MIN_SLIP_SPEED { speed } else { 0.0 }
+}
+
+fn SteeringConfig.max_curvature(steering: SteeringConfig) -> f32 { std.f32.min(std.f32.tan(steering.max_steer_angle) / steering.wheelbase, 1.0 / std.f32.max(steering.min_turn_radius, 0.0625)) }
+
+fn Vehicle.smooth_steering(mut vehicle: Vehicle, steering: SteeringConfig, key: f32, dt: f32) {
+    let out = key.abs() > vehicle.smoothed_steer.abs() && key * vehicle.smoothed_steer >= 0.0
+    vehicle.smoothed_steer = geometry.move_toward(vehicle.smoothed_steer, key, (if out { steering.turn_in_rate } else { steering.return_rate }) * dt)
+}
+
+priv fn Vehicle.wheel_angle(vehicle: Vehicle, kind: Kind, gravity: f32, grip: f32) -> f32 {
+    let steering = kind.steering
+    let speed = vehicle.current.speed
+    let grip_curvature = kind.tires.steer_past_grip * grip * gravity / std.f32.max(speed * speed, 0.01)
+    let wanted = std.f32.atan(vehicle.smoothed_steer * std.f32.min(steering.max_curvature(), grip_curvature) * steering.wheelbase)
+    let help = kind.tires.counter_steer * (1.0 - 0.5 * vehicle.smoothed_steer.abs())
+    let counter = if speed > MIN_COUNTER_STEER_SPEED { vehicle.current.slip_angle * help } else { 0.0 }
+    std.f32.clamp(wanted + counter, -steering.max_steer_angle, steering.max_steer_angle)
+}
+
+fn Vehicle.update_slide(mut vehicle: Vehicle, kind: Kind, gravity: f32, ground_grip: f32, input: DriveInput, mut drive_event: DriveEvent, dt: f32) -> f32 {
+    let steering = kind.steering
+    let tires = kind.tires
+    let grip = steering.grip * ground_grip
+    vehicle.smooth_steering(steering, input.steer, dt)
+    let angle = vehicle.wheel_angle(kind, gravity, grip)
+    vehicle.current.steer_amount = std.f32.clamp(angle / steering.max_steer_angle, -1.0, 1.0)
+    if vehicle.in_air { return vehicle.current.yaw_rate }
+    let half_base = steering.wheelbase * vehicle.scale * 0.5
+    let motion = BodyMotion { forward: vehicle.current.speed, side: vehicle.current.side_speed, yaw_rate: vehicle.current.yaw_rate, inverse_inertia: kind.mass / kind.yaw_inertia(vehicle.scale) }
+    let limit = grip * gravity * 0.5 * dt
+    let traction = std.f32.min(vehicle.current.acceleration.abs() * 0.5 * dt, limit) * TRACTION_SHARE
+    let side_limit = std.f32.sqrt(limit * limit - traction * traction)
+    let (sin, cos) = std.f32.sin_cos(angle)
+    let front = Axle { forward_offset: half_base, side_direction: math.Vec2.new(-sin, cos), limit: side_limit * (if vehicle.front_slides { tires.sliding_grip } else { 1.0 }) }
+    let rear = Axle {
+        forward_offset: -half_base, side_direction: math.Vec2.new(0.0, 1.0), is_locked: input.handbrake
+        limit: if input.handbrake { limit * tires.handbrake_grip } else if vehicle.rear_slides { side_limit * tires.sliding_grip } else { side_limit }
+    }
+    for _ in 0..AXLE_PASSES {
+        front.solve(mut motion)
+        rear.solve(mut motion)
+    }
+    drive_event.front_slip_speed = front.slip_speed(motion)
+    drive_event.rear_slip_speed = rear.slip_speed(motion)
+    vehicle.front_slides = drive_event.front_slip_speed > 0.0
+    vehicle.rear_slides = drive_event.rear_slip_speed > 0.0
+    if motion.forward.abs() < REST_SPEED && motion.side.abs() < REST_SPEED && motion.yaw_rate.abs() < REST_SPEED {
+        vehicle.stop_motion()
+        return 0.0
+    }
+    let rear_velocity = motion.velocity_at(-half_base)
+    vehicle.current.speed = motion.forward
+    vehicle.current.side_speed = motion.side
+    vehicle.current.slip_angle = if motion.forward.abs() > MIN_SLIP_ANGLE_SPEED { std.f32.atan2(rear_velocity.y, motion.forward.abs()) } else { 0.0 }
+    motion.yaw_rate
+}
+
+fn Vehicle.turn_velocity(mut vehicle: Vehicle, turn: f32) {
+    let (sin, cos) = std.f32.sin_cos(turn)
+    let (forward, side) = (vehicle.current.speed, vehicle.current.side_speed)
+    vehicle.current.speed = forward * cos + side * sin
+    vehicle.current.side_speed = side * cos - forward * sin
+}
+
+fn Vehicle.fade_hit_motion(mut vehicle: Vehicle, kind: Kind, gravity: f32, ground_grip: f32, dt: f32) -> f32 {
+    let friction = kind.steering.grip * ground_grip * gravity * dt
+    vehicle.current.side_speed = geometry.move_toward(vehicle.current.side_speed, 0.0, friction)
+    vehicle.hit_spin = geometry.move_toward(vehicle.hit_spin, 0.0, friction * 2.0 / kind.steering.wheelbase)
+    vehicle.hit_spin
+}

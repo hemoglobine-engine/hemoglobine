@@ -2,6 +2,7 @@ namespace platform
 
 @derive(Copy, Eq) pub enum GamepadButton { A, B, X, Y, LeftShoulder, RightShoulder, LeftStick, RightStick, DpadUp, DpadDown, DpadLeft, DpadRight, Menu, Options }
 @derive(Copy, Eq) pub enum GamepadAxis { LeftX, LeftY, RightX, RightY, LeftTrigger, RightTrigger }
+@derive(Copy, Eq) pub enum GamepadStick { Left, Right }
 @derive(Copy, Eq) pub enum GamepadStyle { Xbox, PlayStation }
 
 struct GamepadButtonInfo { button: GamepadButton, name: str, xbox_label: str, playstation_label: str }
@@ -73,11 +74,10 @@ pub fn GamepadAxis.index(axis: GamepadAxis) -> u64 {
     }
 }
 
-/// How far a stick or a trigger must go to count as a press.
 pub const AXIS_PRESS_VALUE: f32 = 0.5
 
-/// The raw state of the gamepad that was used last. Sticks go from -1 to 1, up and right are positive. Triggers go from 0 to 1.
 pub struct Gamepad {
+    pub id: u64 = 0
     pub connected: bool = false
     pub style: GamepadStyle = .Xbox
     pub held: Vec<GamepadButton> = []
@@ -88,6 +88,12 @@ pub struct Gamepad {
 }
 
 pub fn Gamepad.axis(gamepad: Gamepad, axis: GamepadAxis) -> f32 { gamepad.axes[axis.index()] }
+pub fn Gamepad.stick(gamepad: Gamepad, stick: GamepadStick) -> math.Vec2 {
+    match stick {
+        .Left => math.Vec2.new(gamepad.axis(.LeftX), gamepad.axis(.LeftY))
+        .Right => math.Vec2.new(gamepad.axis(.RightX), gamepad.axis(.RightY))
+    }
+}
 pub fn Gamepad.previous_axis(gamepad: Gamepad, axis: GamepadAxis) -> f32 { gamepad.previous_axes[axis.index()] }
 
 pub fn Gamepad.set_button(mut gamepad: Gamepad, button: GamepadButton, on: bool) {
@@ -121,15 +127,83 @@ fn Gamepad.was_used(gamepad: Gamepad) -> bool {
     false
 }
 
-/// The gamepad of GameController and the haptic engine that belongs to it.
-struct GamepadDevice { controller: Option<Id> = .None, haptic_engine: Option<Id> = .None, haptic_player: Option<Id> = .None }
+struct GamepadDevice { id: u64, controller: Id, motor: HapticMotor }
 
-fn GamepadDevice.poll(mut device: GamepadDevice, mut gamepad: Gamepad) needs { Rt } {
-    gamepad.begin_frame()
+struct GamepadDevices { devices: Vec<GamepadDevice> = [], connected: Vec<Id> = [], last_id: u64 = 0, current: Option<u64> = .None }
+
+fn GamepadDevices.poll(mut devices: GamepadDevices, mut input: Input) needs { Rt } {
+    devices.update_connections()
+    input.gamepads.retain({ gamepad => devices.devices.any({ device => device.id == gamepad.id }) })
+    for device in devices.devices {
+        let index = input.find_gamepad(device.id) ?? input.gamepads.len()
+        if index == input.gamepads.len() { input.gamepads.push(device.new_gamepad()) }
+        device.read(mut input.gamepads[index])
+    }
     let current = Rt.maybe(Rt.cls(c"GCController"), Rt.sel(c"current"))
-    if current != device.controller { device.connect(current, mut gamepad) }
-    let .Some(controller) = device.controller else { return }
-    let .Some(profile) = Rt.maybe(controller, Rt.sel(c"extendedGamepad")) else { return }
+    devices.current = devices.devices.find_index({ device => current == .Some(device.controller) })
+    let .Some(index) = devices.current else {
+        if input.gamepad.connected {
+            input.gamepad.release_all()
+            input.gamepad.connected = false
+        }
+        return
+    }
+    if !input.gamepad.connected || input.gamepad.id != devices.devices[index].id {
+        input.gamepad.release_all()
+        input.gamepad.connected = true
+        input.gamepad.id = devices.devices[index].id
+        input.gamepad.style = devices.devices[index].style()
+    }
+    devices.devices[index].read(mut input.gamepad)
+}
+
+priv fn GamepadDevices.update_connections(mut devices: GamepadDevices) needs { Rt } {
+    let controllers = Rt.o(Rt.cls(c"GCController"), Rt.sel(c"controllers"))
+    let count = Rt.u(controllers, Rt.sel(c"count"))
+    let connected = std.mem.take(mut devices.connected)
+    connected.clear()
+    for i in 0..count { connected.push(Rt.o_u(controllers, Rt.sel(c"objectAtIndex:"), i)) }
+    for device in mut devices.devices { if !connected.contains(device.controller) { device.release() } }
+    devices.devices.retain({ device => connected.contains(device.controller) })
+    for i in 0..count {
+        let controller = connected[i]
+        if devices.devices.any({ device => device.controller == controller }) { continue }
+        devices.last_id += 1
+        let device = GamepadDevice.connect(devices.last_id, controller)
+        devices.devices.push(move device)
+    }
+    devices.connected = move connected
+}
+
+fn GamepadDevices.add_rumble(mut devices: GamepadDevices, rumble: Rumble) {
+    let index = if rumble.gamepad_id is .Some(id) { devices.devices.find_index({ device => device.id == id }) } else { devices.current }
+    if index is .Some(i) { devices.devices[i].motor.mixer.add(rumble) }
+}
+
+fn GamepadDevices.update_rumble(mut devices: GamepadDevices, seconds: f32) needs { Rt } { for device in mut devices.devices { device.motor.update(seconds) } }
+
+priv fn GamepadDevice.connect(id: u64, controller: Id) -> GamepadDevice needs { Rt } {
+    let motor = HapticMotor {}
+    if Rt.maybe(controller, Rt.sel(c"haptics")) is .Some(haptics) {
+        if Rt.maybe_o(haptics, Rt.sel(c"createEngineWithLocality:"), ns_string("Default")) is .Some(engine) { motor.engine = .Some(Rt.o(engine, Rt.sel(c"retain"))) }
+    }
+    GamepadDevice { id, controller: Rt.o(controller, Rt.sel(c"retain")), motor: move motor }
+}
+
+priv fn GamepadDevice.release(mut device: GamepadDevice) needs { Rt } {
+    device.motor.release()
+    release_object(.Some(device.controller))
+}
+
+priv fn GamepadDevice.style(device: GamepadDevice) -> GamepadStyle needs { Rt } {
+    let category = Rt.cstr(Rt.o(device.controller, Rt.sel(c"productCategory")), Rt.sel(c"UTF8String")).to_str() ?? ""
+    if category.starts_with("Dual") { .PlayStation } else { .Xbox }
+}
+
+priv fn GamepadDevice.new_gamepad(device: GamepadDevice) -> Gamepad needs { Rt } { Gamepad { id: device.id, connected: true, style: device.style() } }
+
+priv fn GamepadDevice.read(device: GamepadDevice, mut gamepad: Gamepad) needs { Rt } {
+    let .Some(profile) = Rt.maybe(device.controller, Rt.sel(c"extendedGamepad")) else { return }
     gamepad.read_button(.A, profile, Rt.sel(c"buttonA"))
     gamepad.read_button(.B, profile, Rt.sel(c"buttonB"))
     gamepad.read_button(.X, profile, Rt.sel(c"buttonX"))
@@ -162,47 +236,4 @@ priv fn Gamepad.read_button(mut gamepad: Gamepad, button: GamepadButton, owner: 
 
 priv fn Gamepad.read_axis(mut gamepad: Gamepad, axis: GamepadAxis, owner: Id, element: Selector) needs { Rt } { gamepad.set_axis(axis, Rt.f32_of(Rt.o(owner, element), Rt.sel(c"value"))) }
 
-priv fn GamepadDevice.connect(mut device: GamepadDevice, controller: Option<Id>, mut gamepad: Gamepad) needs { Rt } {
-    release_object(device.haptic_player)
-    release_object(device.haptic_engine)
-    release_object(device.controller)
-    device.haptic_player = .None
-    device.haptic_engine = .None
-    device.controller = .None
-    gamepad.release_all()
-    gamepad.connected = false
-    let .Some(found) = controller else { return }
-    device.controller = .Some(Rt.o(found, Rt.sel(c"retain")))
-    gamepad.connected = true
-    let category = Rt.cstr(Rt.o(found, Rt.sel(c"productCategory")), Rt.sel(c"UTF8String")).to_str() ?? ""
-    gamepad.style = if category.starts_with("Dual") { .PlayStation } else { .Xbox }
-    let .Some(haptics) = Rt.maybe(found, Rt.sel(c"haptics")) else { return }
-    if Rt.maybe_o(haptics, Rt.sel(c"createEngineWithLocality:"), ns_string("Default")) is .Some(engine) { device.haptic_engine = .Some(Rt.o(engine, Rt.sel(c"retain"))) }
-}
-
-priv fn release_object(object: Option<Id>) needs { Rt } { if object is .Some(id) { Rt.v(id, Rt.sel(c"release")) } }
-
-/// Strength and sharpness go from 0 to 1. A gamepad without motors does nothing.
-fn GamepadDevice.rumble(mut device: GamepadDevice, strength: f32, sharpness: f32, seconds: f64) needs { Rt } {
-    let .Some(engine) = device.haptic_engine else { return }
-    let err: u64 = 0
-    if Rt.b_e(engine, Rt.sel(c"startAndReturnError:"), mut err) == 0 { return }
-    let parameters = Rt.o_u(Rt.cls(c"NSMutableArray"), Rt.sel(c"arrayWithCapacity:"), 2)
-    Rt.v_o(parameters, Rt.sel(c"addObject:"), .Some(haptic_parameter("HapticIntensity", strength)))
-    Rt.v_o(parameters, Rt.sel(c"addObject:"), .Some(haptic_parameter("HapticSharpness", sharpness)))
-    let event = Rt.o(Rt.o_oodd(Rt.o(Rt.cls(c"CHHapticEvent"), Rt.sel(c"alloc")), Rt.sel(c"initWithEventType:parameters:relativeTime:duration:"), ns_string("HapticContinuous"), parameters, 0.0, seconds), Rt.sel(c"autorelease"))
-    let events = Rt.o_o(Rt.cls(c"NSArray"), Rt.sel(c"arrayWithObject:"), event)
-    let no_parameters = Rt.o(Rt.cls(c"NSArray"), Rt.sel(c"array"))
-    let .Some(pattern) = Rt.o_ooe(Rt.o(Rt.cls(c"CHHapticPattern"), Rt.sel(c"alloc")), Rt.sel(c"initWithEvents:parameters:error:"), events, .Some(no_parameters), mut err) else { return }
-    let player = Rt.o_oe(engine, Rt.sel(c"createPlayerWithPattern:error:"), pattern, mut err)
-    Rt.v(pattern, Rt.sel(c"release"))
-    let .Some(started) = player else { return }
-    release_object(device.haptic_player)
-    device.haptic_player = .Some(Rt.o(started, Rt.sel(c"retain")))
-    let _ = Rt.b_de(started, Rt.sel(c"startAtTime:error:"), 0.0, mut err)
-}
-
-priv fn haptic_parameter(name: str, value: f32) -> Id needs { Rt } {
-    let parameter = Rt.o_of(Rt.o(Rt.cls(c"CHHapticEventParameter"), Rt.sel(c"alloc")), Rt.sel(c"initWithParameterID:value:"), ns_string(name), value)
-    Rt.o(parameter, Rt.sel(c"autorelease"))
-}
+fn release_object(object: Option<Id>) needs { Rt } { if object is .Some(id) { Rt.v(id, Rt.sel(c"release")) } }

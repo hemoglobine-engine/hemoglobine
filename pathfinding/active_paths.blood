@@ -86,9 +86,32 @@ pub fn RequestPool.recycle<B, W>(mut pool: RequestPool<B, W>, move points: Vec<m
     pool.spare_obstacles.push(move blocks)
 }
 
-priv struct Follower { actor_id: u64, agent: NavAgent, from: math.Vec2, to: math.Vec2, path: Path = Path {}, needs_path: bool = false, request_id: u64 = 0, is_unreachable: bool = false }
+priv struct Follower {
+    actor_id: u64
+    agent: NavAgent
+    from: math.Vec2
+    to: math.Vec2
+    position: math.Vec2
+    path: Path = Path {}
+    path_end: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    has_goal: bool = false
+    needs_path: bool = false
+    request_id: u64 = 0
+    is_unreachable: bool = false
+    changed_while_searching: bool = false
+}
 
-pub struct PathFollowers { pub arrival_distance: f32 = 0.2, pub repath_distance: f32 = 0.5, priv followers: Vec<Follower> = [], priv index_by_actor: Map<u64, u64> }
+priv fn Follower.new(actor_id: u64, agent: NavAgent) -> Follower {
+    Follower { actor_id, agent, from: math.Vec2.ZERO, to: math.Vec2.new(std.f32.INFINITY, 0.0), position: math.Vec2.ZERO }
+}
+
+pub struct PathFollowers {
+    pub arrival_distance: f32 = 0.2
+    pub repath_distance: f32 = 0.5
+    priv followers: Vec<Follower> = []
+    priv index_by_actor: Map<u64, u64>
+    priv changes: PathChanges = PathChanges {}
+}
 
 pub fn PathFollowers.new() -> PathFollowers { PathFollowers { index_by_actor: Map.new() } }
 
@@ -98,13 +121,45 @@ pub fn PathFollowers.add(mut followers: PathFollowers, who: u64, agent: NavAgent
         return
     }
     followers.index_by_actor.insert(who, followers.followers.len())
-    followers.followers.push(Follower { actor_id: who, agent: agent, from: math.Vec2.ZERO, to: math.Vec2.new(std.f32.INFINITY, 0.0) })
+    followers.followers.push(Follower.new(who, agent))
 }
 
 pub fn PathFollowers.reset(mut followers: PathFollowers, who: u64) {
     let .Some(k) = followers.index_by_actor.lookup(who) else { return }
-    followers.followers[k] = Follower { actor_id: who, agent: followers.followers[k].agent, from: math.Vec2.ZERO, to: math.Vec2.new(std.f32.INFINITY, 0.0) }
+    let agent = followers.followers[k].agent
+    followers.followers[k] = Follower.new(who, agent)
 }
+
+pub fn PathFollowers.remove(mut followers: PathFollowers, who: u64) {
+    let .Some(k) = followers.index_by_actor.remove(who) else { return }
+    let _ = (try { followers.followers.swap_remove(k)? }).ok()
+    if k < followers.followers.len() { followers.index_by_actor.insert(followers.followers[k].actor_id, k) }
+}
+
+pub fn PathFollowers.update_changes<G: interfaces.BlockedCells + NavGrid>(mut followers: PathFollowers, ground: G) {
+    let is_changed = followers.changes.update(ground)
+    let changed_cells = followers.changes.changed_cells
+    let grid = ground.grid()
+    let all_cells = CellRect { col_start: 0, col_end: grid.cols, row_start: 0, row_end: grid.rows }
+    let tolerance = followers.goal_tolerance()
+    for follower in mut followers.followers {
+        if follower.request_id != 0 {
+            if is_changed { follower.changed_while_searching = true }
+            continue
+        }
+        if !follower.has_goal || follower.needs_path || !is_changed && !follower.changed_while_searching { continue }
+        let area = if follower.changed_while_searching { all_cells } else { changed_cells }
+        follower.changed_while_searching = false
+        let is_path_blocked = follower.path.is_active() && crosses_blocked_cell(ground, area, follower.agent.half_width, follower.position, follower.path.points, follower.path.next_index)
+        if is_path_blocked { follower.path.clear() }
+        if is_path_blocked || follower.is_unreachable || follower.path_end.distance(follower.to) > tolerance {
+            follower.from = follower.position
+            follower.needs_path = true
+        }
+    }
+}
+
+priv fn PathFollowers.goal_tolerance(followers: PathFollowers) -> f32 { std.f32.max(followers.arrival_distance, followers.repath_distance) }
 
 pub fn PathFollowers.next_waiting(mut followers: PathFollowers) -> Option<u64> {
     for trip in followers.followers { if trip.needs_path { return .Some(trip.actor_id) } }
@@ -122,6 +177,7 @@ pub fn PathFollowers.create_request<B, W>(mut followers: PathFollowers, mut pool
 pub fn PathFollowers.accept_result<B, W>(mut followers: PathFollowers, mut pool: RequestPool<B, W>, move path_result: PathResult<B, W>) -> Option<u64> {
     let reached = path_result.has_path()
     let PathResult { id, points, obstacles: blocks, .. } = move path_result
+    let _ = pool.accept_result(id)
     let who: Option<u64> = .None
     for trip in mut followers.followers { if trip.request_id == id {
         trip.finish(reached, mut points)
@@ -132,6 +188,7 @@ pub fn PathFollowers.accept_result<B, W>(mut followers: PathFollowers, mut pool:
 }
 
 pub fn PathFollowers.find_paths<G: interfaces.BlockedCells + NavGrid, B: interfaces.Shape2D>(mut followers: PathFollowers, mut pathfinder: Pathfinder, ground: G, blocks: [B], max_count: u64) {
+    followers.update_changes(ground)
     let opened: u64 = 0
     let points: Vec<math.Vec2> = []
     for trip in mut followers.followers {
@@ -146,21 +203,34 @@ pub fn PathFollowers.find_paths<G: interfaces.BlockedCells + NavGrid, B: interfa
 priv fn Follower.finish(mut follower: Follower, reached: bool, mut points: Vec<math.Vec2>) {
     follower.request_id = 0
     follower.is_unreachable = !reached
-    if reached { follower.path.set(mut points, 1) } else { follower.path.clear() }
+    if !reached { return follower.path.clear() }
+    follower.path_end = points[points.len() - 1]
+    follower.path.set(mut points, 1)
 }
 
 impl interfaces.Navigator for PathFollowers {
     fn next_step(mut followers: PathFollowers, who: u64, from: math.Vec2, to: math.Vec2) -> interfaces.NavigationStep {
         if from.distance(to) <= followers.arrival_distance { return .Arrived }
         let .Some(k) = followers.index_by_actor.lookup(who) else { return .Unreachable }
+        followers.followers[k].position = from
         if !(followers.followers[k].to.distance(to) <= followers.repath_distance) {
             followers.followers[k].from = from
             followers.followers[k].to = to
+            followers.followers[k].has_goal = true
             followers.followers[k].needs_path = true
             followers.followers[k].is_unreachable = false
         }
         while followers.followers[k].path.is_active() && followers.followers[k].path.next_point().distance(from) <= followers.arrival_distance { followers.followers[k].path.next_index += 1 }
         if followers.followers[k].path.is_active() { return .MoveTo(followers.followers[k].path.next_point()) }
-        if followers.followers[k].needs_path || followers.followers[k].request_id != 0 { .Wait } else if followers.followers[k].is_unreachable { .Unreachable } else { .Arrived }
+        if followers.followers[k].needs_path || followers.followers[k].request_id != 0 { return .Wait }
+        if followers.followers[k].is_unreachable { return .Unreachable }
+        let tolerance = followers.goal_tolerance()
+        if from.distance(followers.followers[k].path_end) > tolerance {
+            followers.followers[k].from = from
+            followers.followers[k].needs_path = true
+            return .Wait
+        }
+        let goal_distance = followers.followers[k].path_end.distance(to)
+        if goal_distance <= tolerance { .Arrived } else { .ArrivedNear(goal_distance) }
     }
 }

@@ -1,0 +1,179 @@
+namespace character_controller
+
+priv const GROUND_PUSH_FRICTION: f32 = 20.0
+priv const MAX_MOVE_PIECES: u64 = 64
+
+pub fn MoveConfig.with_jump(by: MoveConfig, height: f32, seconds_to_top: f32) -> MoveConfig {
+    let gravity = 2.0 * height / (seconds_to_top * seconds_to_top)
+    MoveConfig { jump_speed: gravity * seconds_to_top, air: AirConfig { rise_gravity_scale: gravity / by.gravity, ..by.air }, ..by }
+}
+
+pub fn CharacterBody.launch(mut body: CharacterBody, velocity: math.Vec3) {
+    body.push_velocity = body.push_velocity.add(to_2d(velocity))
+    if velocity.y <= 0.0 { return }
+    body.stop()
+    if !body.in_air { body.leave_floor() }
+    body.slide_state = .None
+    body.vertical_velocity = velocity.y
+    body.peak_height = body.foot_height
+    body.rises_by_jump = false
+    body.late_jump_time = 0.0
+    body.early_jump_time = 0.0
+    body.air_jumps_used = 0
+}
+
+fn move_toward(value: math.Vec2, target: math.Vec2, max_change: f32) -> math.Vec2 {
+    let change = target.sub(value)
+    let length = change.length()
+    if length <= max_change { target } else { value.add(change.scale(max_change / length)) }
+}
+
+fn CharacterBody.push_out<P: Environment>(body: CharacterBody, place: P, by: MoveConfig, at: math.Vec2) -> math.Vec2 {
+    if body.in_air { place.push_out_in_air(at, body.foot_height, by.radius) } else { place.push_out(at, body.floor, by.radius) }
+}
+
+priv fn CharacterBody.move_freely<P: Environment>(mut body: CharacterBody, place: P, by: MoveConfig, velocity: math.Vec2, dt: f32) -> math.Vec2 {
+    let length = velocity.length() * dt
+    if length < 1.0e-7 { return velocity }
+    let count = std.num.clamp(std.f32.ceil(length / std.f32.max(by.radius, 0.05)).to_u64(), 1, MAX_MOVE_PIECES)
+    let piece_seconds = dt / count.to_f32()
+    let free_velocity = velocity
+    for _ in 0..count {
+        let wanted = body.position.add(free_velocity.scale(piece_seconds))
+        let free = body.push_out(place, by, wanted)
+        let push = free.sub(wanted)
+        body.position = free
+        if push.length_sq() < 1.0e-10 { continue }
+        let normal = push.normalize_or_zero()
+        free_velocity = free_velocity.sub(normal.scale(std.f32.min(free_velocity.dot(normal), 0.0)))
+    }
+    free_velocity
+}
+
+fn CharacterBody.move_with_momentum<P: Environment>(mut body: CharacterBody, place: P, by: MoveConfig, momentum: MomentumConfig, wished: math.Vec2, dt: f32) -> f32 {
+    let is_steered = wished != math.Vec2.ZERO
+    let change_rate = if body.in_air {
+        if is_steered { momentum.air_acceleration } else { momentum.air_friction }
+    } else if is_steered { momentum.ground_acceleration } else { momentum.ground_friction }
+    let velocity = move_toward(body.velocity.add(body.push_velocity), wished, change_rate * dt)
+    body.push_velocity = math.Vec2.ZERO
+    let free_velocity = body.move_freely(place, by, velocity, dt)
+    body.velocity = free_velocity
+    free_velocity.length() * dt
+}
+
+fn CharacterBody.move_by_push<P: Environment>(mut body: CharacterBody, place: P, by: MoveConfig, dt: f32) {
+    let velocity = if body.in_air { body.push_velocity } else { move_toward(body.push_velocity, math.Vec2.ZERO, GROUND_PUSH_FRICTION * dt) }
+    let free_velocity = body.move_freely(place, by, velocity, dt)
+    body.push_velocity = free_velocity
+}
+
+priv fn CharacterBody.position_3d(body: CharacterBody) -> math.Vec3 { math.Vec3.new(body.position.x, body.foot_height, body.position.y) }
+
+priv fn FloorMotion.velocity(motion: FloorMotion, dt: f32) -> math.Vec3 {
+    motion.offset.scale(1.0 / dt).add(math.Vec3.new(motion.surface_velocity.x, 0.0, motion.surface_velocity.y))
+}
+
+priv fn CharacterBody.ride_floor<P: Environment>(mut body: CharacterBody, place: P, dt: f32) {
+    let motion = place.floor_motion(body.floor, body.position_3d())
+    body.floor_velocity = motion.velocity(dt)
+    body.position = body.position.add(to_2d(motion.offset)).add(motion.surface_velocity.scale(dt))
+    body.foot_height += motion.offset.y
+    body.floor = Floor { height: body.floor.height + motion.offset.y, ..body.floor }
+    if motion.turn != 0.0 { body.facing = rotated(body.facing, motion.turn).normalize_or_zero() }
+}
+
+priv fn CharacterBody.leave_floor(mut body: CharacterBody) {
+    body.in_air = true
+    body.vertical_velocity = 0.0
+    body.peak_height = body.foot_height
+    body.rises_by_jump = false
+    body.push_velocity = body.push_velocity.add(to_2d(body.floor_velocity))
+    body.floor_velocity = math.Vec3.ZERO
+}
+
+priv fn CharacterBody.update_jump_windows(mut body: CharacterBody, by: AirConfig, wish: Input, dt: f32) {
+    body.late_jump_time = if body.in_air { std.f32.max(body.late_jump_time - dt, 0.0) } else { by.late_jump_seconds }
+    body.early_jump_time = if wish.jump { by.early_jump_seconds } else { std.f32.max(body.early_jump_time - dt, 0.0) }
+}
+
+priv fn CharacterBody.try_jump(mut body: CharacterBody, by: MoveConfig, wish: Input, mut did: MoveEvent) -> bool {
+    if body.slide_state != .None && by.slide.lies_down || !wish.jump && body.early_jump_time <= 0.0 { return false }
+    let was_on_floor = !body.in_air
+    let is_floor_jump = was_on_floor || body.late_jump_time > 0.0
+    if !is_floor_jump && (!wish.jump || body.air_jumps_used >= by.air.air_jumps) { return false }
+    let floor_rise = std.f32.max(body.floor_velocity.y, 0.0)
+    if body.slide_state != .None { body.finish_slide() }
+    if was_on_floor {
+        body.leave_floor()
+        did.started_falling = true
+    }
+    body.vertical_velocity = if is_floor_jump { by.jump_speed + floor_rise } else { by.jump_speed * by.air.air_jump_speed_scale }
+    if is_floor_jump { did.jumped = true } else {
+        did.air_jumped = true
+        body.air_jumps_used += 1
+    }
+    body.rises_by_jump = true
+    body.late_jump_time = 0.0
+    body.early_jump_time = 0.0
+    true
+}
+
+priv fn CharacterBody.gravity_scale(body: CharacterBody, by: AirConfig, wish: Input) -> f32 {
+    if body.vertical_velocity <= 0.0 { return by.fall_gravity_scale }
+    if body.rises_by_jump && !wish.jump_held { std.f32.max(by.rise_gravity_scale, by.release_gravity_scale) } else { by.rise_gravity_scale }
+}
+
+priv fn CharacterBody.land<P: Environment>(mut body: CharacterBody, place: P, floor: Floor, dt: f32) {
+    body.previous_floor = floor
+    body.floor = floor
+    body.foot_height = floor.height
+    body.in_air = false
+    body.vertical_velocity = 0.0
+    body.rises_by_jump = false
+    body.air_jumps_used = 0
+    body.floor_velocity = place.floor_motion(floor, body.position_3d()).velocity(dt)
+    body.push_velocity = body.push_velocity.sub(to_2d(body.floor_velocity))
+}
+
+pub fn CharacterBody.step<P: Environment>(mut body: CharacterBody, place: P, by: MoveConfig, wish: Input, dt: f32) -> MoveEvent {
+    if body.foot_height.is_nan() { body.snap_to_floor(place) }
+    let start = body.position
+    let start_height = body.foot_height
+    body.update_jump_windows(by.air, wish, dt)
+    if !body.in_air { body.ride_floor(place, dt) }
+    let did = body.advance(place, by, wish, dt)
+    body.previous_position = start
+    body.previous_foot_height = start_height
+    let floor = if body.in_air { place.air_floor_at(body.position, body.foot_height) } else { place.floor_at(body.position, body.foot_height) }
+    let has_jumped = body.try_jump(by, wish, mut did)
+    if !has_jumped && !body.in_air && (body.foot_height - floor.height > by.step_height || wish.acceleration.y > by.gravity * by.air.fall_gravity_scale) {
+        if body.slide_state != .None && !by.slide.lies_down { body.finish_slide() }
+        body.leave_floor()
+        did.started_falling = true
+    }
+    if !body.in_air {
+        body.previous_floor = body.floor
+        body.floor = floor
+        body.foot_height = floor.height
+        return did
+    }
+    let gravity = by.gravity * body.gravity_scale(by.air, wish)
+    body.vertical_velocity = std.f32.max(body.vertical_velocity + (wish.acceleration.y - gravity) * dt, -by.air.max_fall_speed)
+    let rise = body.vertical_velocity * dt
+    if rise > 0.0 {
+        let headroom = place.headroom_at(body.position, body.foot_height, by.radius)
+        if rise > headroom {
+            rise = headroom
+            body.vertical_velocity = 0.0
+            did.hit_head = true
+        }
+    }
+    body.foot_height += rise
+    body.peak_height = std.f32.max(body.peak_height, body.foot_height)
+    body.floor = Floor { height: body.foot_height }
+    if body.vertical_velocity > 0.0 || body.foot_height > floor.height { return did }
+    did.landed = .Some(body.peak_height - floor.height)
+    body.land(place, floor, dt)
+    did
+}

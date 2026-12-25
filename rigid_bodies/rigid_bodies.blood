@@ -1,0 +1,247 @@
+namespace rigid_bodies
+
+@derive(Copy) pub struct Config {
+    pub gravity: f32 = 9.81
+    pub world_friction: f32 = 0.7
+    pub world_bounciness: f32 = 0.0
+    pub substep_count: u64 = 4
+    pub contact_frequency: f32 = 30.0
+    pub contact_damping_ratio: f32 = 10.0
+    pub max_push_out_speed: f32 = 3.0
+    // Bodies at rest overlap by this much, so that their contacts stay.
+    pub allowed_overlap: f32 = 0.005
+    pub contact_distance: f32 = 0.02
+    pub seam_height: f32 = 0.02
+    pub min_bounce_speed: f32 = 1.0
+    pub min_hit_speed: f32 = 1.0
+    pub sleep_speed: f32 = 0.06
+    pub sleep_angular_speed: f32 = 0.12
+    pub sleep_delay: f32 = 0.5
+    pub max_speed: f32 = 100.0
+    pub max_angular_speed: f32 = 50.0
+}
+
+@derive(Copy, std.Json) pub struct Material {
+    pub friction: f32 = 0.6
+    pub bounciness: f32 = 0.1
+    pub rolling_resistance: f32 = 0.02
+    pub damping: f32 = 0.02
+    pub angular_damping: f32 = 0.2
+}
+
+@derive(Copy) pub struct BodyConfig {
+    pub shape: Shape
+    pub position: math.Vec3
+    pub mass: f32
+    pub rotation: math.Quat = math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub velocity: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub angular_velocity: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub material: Material = Material {}
+}
+
+@derive(Copy, Eq, std.Json) pub struct BodyHandle { priv index: u64, priv generation: u32 }
+
+@derive(Copy) pub struct Body {
+    pub shape: Shape
+    pub material: Material
+    pub mass: f32
+    pub position: math.Vec3
+    pub rotation: math.Quat
+    pub velocity: math.Vec3
+    pub angular_velocity: math.Vec3
+    pub is_awake: bool = true
+    pub is_moving_solid: bool = false
+    target: Pose
+    previous_position: math.Vec3
+    previous_rotation: math.Quat
+    inverse_mass: f32
+    inverse_inertia: math.Vec3
+    still_time: f32 = 0.0
+    sleep_group: u64 = 0
+}
+
+@derive(Copy) struct BodySlot { generation: u32 = 0, is_used: bool = true, body: Body }
+
+@derive(Copy) struct Bounds { min: math.Vec3, max: math.Vec3, margin: f32 }
+
+@derive(Copy) struct BodyPair { first: u64, second: u64 }
+
+@derive(Copy) pub struct Pose { pub position: math.Vec3, pub rotation: math.Quat }
+
+@derive(Copy, Eq) pub enum HitTarget { Ground, Solid(u64), Body(BodyHandle) }
+
+@derive(Copy) pub struct Hit { pub body: BodyHandle, pub target: HitTarget, pub position: math.Vec3, pub normal: math.Vec3, pub speed: f32, pub impulse: f32 }
+
+pub struct RigidBodies {
+    pub config: Config
+    slots: Vec<BodySlot> = []
+    free_slots: Vec<u64> = []
+    convexes: Vec<Convex> = []
+    bounds: Vec<Bounds> = []
+    order: Vec<u64> = []
+    pairs: Vec<BodyPair> = []
+    nearby_solids: Vec<u64> = []
+    island_parents: Vec<u64> = []
+    island_times: Vec<f32> = []
+    island_groups: Vec<u64> = []
+    sleep_group_count: u64 = 0
+    solver: Solver
+}
+
+pub fn RigidBodies.new(config: Config = Config {}) -> RigidBodies {
+    assert config.substep_count > 0
+    RigidBodies { config, solver: Solver.new() }
+}
+
+fn Body.new(from: BodyConfig) -> Body {
+    assert from.shape.is_valid() && from.mass > 0.0
+    let inertia = from.shape.unit_inertia().scale(from.mass)
+    let rotation = from.rotation.normalize_or_identity()
+    Body {
+        shape: from.shape, material: from.material, mass: from.mass, position: from.position, rotation, velocity: from.velocity, angular_velocity: from.angular_velocity
+        target: Pose { position: from.position, rotation }, previous_position: from.position, previous_rotation: rotation, inverse_mass: 1.0 / from.mass, inverse_inertia: math.Vec3.new(1.0 / inertia.x, 1.0 / inertia.y, 1.0 / inertia.z)
+    }
+}
+
+fn RigidBodies.add_slot(mut bodies: RigidBodies, slot: BodySlot) {
+    bodies.slots.push(slot)
+    bodies.convexes.push(slot.body.shape.convex(slot.body.position, slot.body.rotation))
+    bodies.bounds.push(Bounds { min: slot.body.position, max: slot.body.position, margin: 0.0 })
+    bodies.solver.add_slot()
+}
+
+pub fn RigidBodies.add(mut bodies: RigidBodies, from: BodyConfig) -> BodyHandle {
+    let body = Body.new(from)
+    let index = bodies.slots.len()
+    if bodies.free_slots.len() == 0 { bodies.add_slot(BodySlot { body }) } else {
+        index = bodies.free_slots[bodies.free_slots.len() - 1]
+        bodies.free_slots.truncate(bodies.free_slots.len() - 1)
+        bodies.slots[index].body = body
+        bodies.slots[index].is_used = true
+        bodies.refresh_convex(index)
+    }
+    bodies.refresh_bounds(index, 0.0)
+    bodies.order.push(index)
+    bodies.handle_at(index)
+}
+
+pub fn RigidBodies.add_moving_solid(mut bodies: RigidBodies, shape: Shape, pose: Pose, material: Material = Material {}) -> BodyHandle {
+    let handle = bodies.add(BodyConfig { shape, position: pose.position, rotation: pose.rotation, mass: 1.0, material })
+    bodies.slots[handle.index].body.make_moving_solid()
+    bodies.slots[handle.index].body.is_awake = false
+    handle
+}
+
+fn Body.make_moving_solid(mut body: Body) {
+    body.is_moving_solid = true
+    body.inverse_mass = 0.0
+    body.inverse_inertia = math.Vec3.ZERO
+}
+
+pub fn RigidBodies.move_solid(mut bodies: RigidBodies, handle: BodyHandle, pose: Pose) {
+    assert bodies.contains(handle) && bodies.slots[handle.index].body.is_moving_solid
+    bodies.slots[handle.index].body.target = Pose { position: pose.position, rotation: pose.rotation.normalize_or_identity() }
+}
+
+pub fn RigidBodies.remove(mut bodies: RigidBodies, handle: BodyHandle) {
+    assert bodies.contains(handle)
+    let index = handle.index
+    let bounds = bodies.bounds[index]
+    bodies.wake_slot(index)
+    bodies.slots[index].is_used = false
+    bodies.slots[index].body.is_awake = false
+    bodies.slots[index].generation += 1
+    bodies.free_slots.push(index)
+    bodies.order.retain { other => other != index }
+    bodies.solver.forget(index + 1)
+    bodies.wake_area(bounds.min, bounds.max)
+}
+
+pub fn RigidBodies.contains(bodies: RigidBodies, handle: BodyHandle) -> bool {
+    handle.index < bodies.slots.len() && bodies.slots[handle.index].is_used && bodies.slots[handle.index].generation == handle.generation
+}
+
+pub fn RigidBodies.count(bodies: RigidBodies) -> u64 { bodies.order.len() }
+
+pub fn RigidBodies.awake_count(bodies: RigidBodies) -> u64 {
+    let count = 0u64
+    for index in bodies.order { if bodies.slots[index].body.is_awake { count += 1 } }
+    count
+}
+
+pub fn RigidBodies.get(bodies: RigidBodies, handle: BodyHandle) -> view Body {
+    assert bodies.contains(handle)
+    bodies.slots[handle.index].body
+}
+
+pub fn RigidBodies.pose(bodies: RigidBodies, handle: BodyHandle, fraction: f32) -> Pose {
+    assert bodies.contains(handle)
+    let body = bodies.slots[handle.index].body
+    Pose { position: body.previous_position.lerp(body.position, fraction), rotation: body.previous_rotation.nlerp(body.rotation, fraction) }
+}
+
+pub fn RigidBodies.set_pose(mut bodies: RigidBodies, handle: BodyHandle, pose: Pose) {
+    assert bodies.contains(handle)
+    let index = handle.index
+    let bounds = bodies.bounds[index]
+    bodies.wake_slot(index)
+    bodies.wake_area(bounds.min, bounds.max)
+    let rotation = pose.rotation.normalize_or_identity()
+    bodies.slots[index].body.position = pose.position
+    bodies.slots[index].body.rotation = rotation
+    bodies.slots[index].body.previous_position = pose.position
+    bodies.slots[index].body.previous_rotation = rotation
+    bodies.slots[index].body.target = Pose { position: pose.position, rotation }
+    bodies.refresh_convex(index)
+    bodies.refresh_bounds(index, 0.0)
+}
+
+pub fn RigidBodies.set_velocity(mut bodies: RigidBodies, handle: BodyHandle, velocity: math.Vec3, angular_velocity: math.Vec3) {
+    assert bodies.contains(handle)
+    bodies.wake_slot(handle.index)
+    bodies.slots[handle.index].body.velocity = velocity
+    bodies.slots[handle.index].body.angular_velocity = angular_velocity
+}
+
+pub fn RigidBodies.wake(mut bodies: RigidBodies, handle: BodyHandle) {
+    assert bodies.contains(handle)
+    bodies.wake_slot(handle.index)
+}
+
+// Call it after a change of the world, because bodies that sleep do not see the change.
+pub fn RigidBodies.wake_area(mut bodies: RigidBodies, min: math.Vec3, max: math.Vec3) {
+    for i in 0..bodies.order.len() {
+        let index = bodies.order[i]
+        if !bodies.slots[index].body.is_awake && bodies.bounds[index].overlaps(min, max) { bodies.wake_slot(index) }
+    }
+}
+
+fn Bounds.overlaps(bounds: Bounds, min: math.Vec3, max: math.Vec3) -> bool {
+    bounds.min.x <= max.x && bounds.max.x >= min.x && bounds.min.y <= max.y && bounds.max.y >= min.y && bounds.min.z <= max.z && bounds.max.z >= min.z
+}
+
+fn RigidBodies.wake_slot(mut bodies: RigidBodies, index: u64) {
+    bodies.slots[index].body.still_time = 0.0
+    if bodies.slots[index].body.is_awake { return }
+    let group = bodies.slots[index].body.sleep_group
+    for i in 0..bodies.order.len() {
+        let other = bodies.order[i]
+        if bodies.slots[other].body.is_awake || bodies.slots[other].body.sleep_group != group { continue }
+        bodies.slots[other].body.is_awake = true
+        bodies.slots[other].body.still_time = 0.0
+    }
+}
+
+fn RigidBodies.handle_at(bodies: RigidBodies, index: u64) -> BodyHandle { BodyHandle { index, generation: bodies.slots[index].generation } }
+
+fn RigidBodies.refresh_convex(mut bodies: RigidBodies, index: u64) {
+    let body = bodies.slots[index].body
+    bodies.convexes[index] = body.shape.convex(body.position, body.rotation)
+}
+
+fn RigidBodies.refresh_bounds(mut bodies: RigidBodies, index: u64, seconds: f32) {
+    let body = bodies.slots[index].body
+    let margin = bodies.config.contact_distance + std.f32.min(body.velocity.length() * seconds, body.shape.inner_radius())
+    let half = bodies.convexes[index].half_extents().add(math.Vec3.splat(margin))
+    bodies.bounds[index] = Bounds { min: body.position.sub(half), max: body.position.add(half), margin }
+}

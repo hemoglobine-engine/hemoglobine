@@ -1,0 +1,164 @@
+namespace rigid_bodies
+
+@derive(Copy, Eq, std.Json) pub enum Shape {
+    Sphere { radius: f32 }
+    Box { width: f32, height: f32, depth: f32 }
+    Cylinder { radius: f32, height: f32 }
+    Capsule { radius: f32, height: f32 }
+}
+
+@derive(Copy, Eq) enum ConvexKind { Round, Box, Cylinder }
+
+@derive(Copy) struct Convex {
+    kind: ConvexKind
+    center: math.Vec3
+    axis_x: math.Vec3 = math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    axis_y: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    axis_z: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    half_size: math.Vec3
+    radius: f32 = 0.0
+    top_slope: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+}
+
+fn capsule_half_line(radius: f32, height: f32) -> f32 { std.f32.max(height * 0.5 - radius, 0.0) }
+
+pub fn Shape.is_valid(shape: Shape) -> bool {
+    match shape {
+        .Sphere(radius) => radius > 0.0
+        .Box { width, height, depth } => width > 0.0 && height > 0.0 && depth > 0.0
+        .Cylinder { radius, height } => radius > 0.0 && height > 0.0
+        .Capsule { radius, height } => radius > 0.0 && height > 0.0
+    }
+}
+
+fn Shape.inner_radius(shape: Shape) -> f32 {
+    match shape {
+        .Sphere(radius) => radius
+        .Box { width, height, depth } => std.f32.min(width, std.f32.min(height, depth)) * 0.5
+        .Cylinder { radius, height } => std.f32.min(radius, height * 0.5)
+        .Capsule { radius, .. } => radius
+    }
+}
+
+fn Shape.rolling_radius(shape: Shape) -> f32 {
+    match shape {
+        .Sphere(radius) => radius
+        .Box { .. } => 0.0
+        .Cylinder { radius, .. } => radius
+        .Capsule { radius, .. } => radius
+    }
+}
+
+fn Shape.unit_inertia(shape: Shape) -> math.Vec3 {
+    match shape {
+        .Sphere(radius) => math.Vec3.splat(0.4 * radius * radius)
+        .Box { width, height, depth } => math.Vec3.new(height * height + depth * depth, width * width + depth * depth, width * width + height * height).scale(1.0 / 12.0)
+        .Cylinder { radius, height } => {
+            let across = radius * radius * 0.25 + height * height / 12.0
+            math.Vec3.new(across, 0.5 * radius * radius, across)
+        }
+        .Capsule { radius, height } => {
+            let half_line = capsule_half_line(radius, height)
+            let line_part = 2.0 * half_line / (2.0 * half_line + radius * 4.0 / 3.0)
+            let end_part = 1.0 - line_part
+            let radius_sq = radius * radius
+            let across = line_part * (radius_sq * 0.25 + half_line * half_line / 3.0) + end_part * (0.4 * radius_sq + half_line * half_line + 0.75 * half_line * radius)
+            math.Vec3.new(across, line_part * 0.5 * radius_sq + end_part * 0.4 * radius_sq, across)
+        }
+    }
+}
+
+fn Shape.convex(shape: Shape, position: math.Vec3, rotation: math.Quat) -> Convex {
+    let (kind, half_size, radius) = match shape {
+        .Sphere(radius) => (ConvexKind.Round, math.Vec3.ZERO, radius)
+        .Box { width, height, depth } => (ConvexKind.Box, math.Vec3.new(width * 0.5, height * 0.5, depth * 0.5), 0.0f32)
+        .Cylinder { radius, height } => (ConvexKind.Cylinder, math.Vec3.new(0.0, height * 0.5, 0.0), radius)
+        .Capsule { radius, height } => (ConvexKind.Round, math.Vec3.new(0.0, capsule_half_line(radius, height), 0.0), radius)
+    }
+    Convex { kind, center: position, axis_x: rotation.mul_vec3(math.Vec3.X), axis_y: rotation.mul_vec3(math.Vec3.Y), axis_z: rotation.mul_vec3(math.Vec3.Z), half_size, radius }
+}
+
+fn solid_convex(solid: static_world.Solid) -> Convex {
+    let shape = solid.shape
+    let half_height = (shape.top - shape.bottom) * 0.5
+    let center = math.Vec3.new(shape.center.x, (shape.bottom + shape.top) * 0.5, shape.center.y)
+    if shape.half_size == math.Vec2.ZERO { return Convex { kind: .Cylinder, center, half_size: math.Vec3.new(0.0, half_height, 0.0), radius: shape.radius } }
+    let across = math.Vec2.new(-shape.axis.y, shape.axis.x)
+    Convex {
+        kind: .Box, center, axis_x: math.Vec3.new(shape.axis.x, 0.0, shape.axis.y), axis_z: math.Vec3.new(across.x, 0.0, across.y)
+        half_size: math.Vec3.new(shape.half_size.x + shape.radius, half_height, shape.half_size.y + shape.radius)
+        top_slope: math.Vec2.new(solid.slope.dot(shape.axis), solid.slope.dot(across))
+    }
+}
+
+@inline priv fn with_sign_of(size: f32, side: f32) -> f32 { if side < 0.0 { -size } else { size } }
+
+fn Convex.is_sloped(convex: Convex) -> bool { convex.top_slope != math.Vec2.ZERO }
+
+fn Convex.top_normal(convex: Convex) -> math.Vec3 {
+    if !convex.is_sloped() { return convex.axis_y }
+    convex.axis_y.sub(convex.axis_x.scale(convex.top_slope.x)).sub(convex.axis_z.scale(convex.top_slope.y)).normalize_or_zero()
+}
+
+fn Convex.corner(convex: Convex, x: f32, z: f32, is_top: bool) -> math.Vec3 {
+    let y = if is_top { convex.half_size.y + convex.top_slope.x * x + convex.top_slope.y * z } else { -convex.half_size.y }
+    convex.center.add(convex.axis_x.scale(x)).add(convex.axis_y.scale(y)).add(convex.axis_z.scale(z))
+}
+
+fn Convex.radial(convex: Convex, direction: math.Vec3) -> math.Vec3 { direction.sub(convex.axis_y.scale(direction.dot(convex.axis_y))) }
+
+fn Convex.support(convex: Convex, direction: math.Vec3) -> math.Vec3 {
+    let along = direction.dot(convex.axis_y)
+    match convex.kind {
+        .Round => convex.center.add(convex.axis_y.scale(with_sign_of(convex.half_size.y, along))).add(direction.scale(convex.radius))
+        .Cylinder => convex.center.add(convex.axis_y.scale(with_sign_of(convex.half_size.y, along))).add(convex.radial(direction).normalize_or_zero().scale(convex.radius))
+        .Box => {
+            let x = direction.dot(convex.axis_x)
+            let z = direction.dot(convex.axis_z)
+            if !convex.is_sloped() { return convex.corner(with_sign_of(convex.half_size.x, x), with_sign_of(convex.half_size.z, z), along >= 0.0) }
+            let bottom = convex.corner(with_sign_of(convex.half_size.x, x), with_sign_of(convex.half_size.z, z), false)
+            let top = convex.corner(with_sign_of(convex.half_size.x, x + along * convex.top_slope.x), with_sign_of(convex.half_size.z, z + along * convex.top_slope.y), true)
+            if top.dot(direction) > bottom.dot(direction) { top } else { bottom }
+        }
+    }
+}
+
+fn Convex.closest_point(convex: Convex, point: math.Vec3, on_axis: bool) -> math.Vec3 {
+    let offset = point.sub(convex.center)
+    let along = offset.dot(convex.axis_y)
+    let on_line = convex.center.add(convex.axis_y.scale(std.f32.max(std.f32.min(along, convex.half_size.y), -convex.half_size.y)))
+    match convex.kind {
+        .Round => on_line
+        .Cylinder => {
+            if on_axis { return on_line }
+            let radial = convex.radial(offset)
+            let distance = radial.length()
+            on_line.add(if distance > convex.radius { radial.scale(convex.radius / distance) } else { radial })
+        }
+        .Box => {
+            let x = std.f32.max(std.f32.min(offset.dot(convex.axis_x), convex.half_size.x), -convex.half_size.x)
+            let z = std.f32.max(std.f32.min(offset.dot(convex.axis_z), convex.half_size.z), -convex.half_size.z)
+            let top = convex.half_size.y + convex.top_slope.x * x + convex.top_slope.y * z
+            let y = std.f32.max(std.f32.min(along, top), -convex.half_size.y)
+            convex.center.add(convex.axis_x.scale(x)).add(convex.axis_y.scale(y)).add(convex.axis_z.scale(z))
+        }
+    }
+}
+
+fn Convex.top_height(convex: Convex, point: math.Vec3) -> f32 {
+    let offset = point.sub(convex.center)
+    let x = std.f32.max(std.f32.min(offset.dot(convex.axis_x), convex.half_size.x), -convex.half_size.x)
+    let z = std.f32.max(std.f32.min(offset.dot(convex.axis_z), convex.half_size.z), -convex.half_size.z)
+    convex.center.y + convex.half_size.y + convex.top_slope.x * x + convex.top_slope.y * z
+}
+
+fn Convex.half_extents(convex: Convex) -> math.Vec3 {
+    let up = convex.axis_y.abs()
+    match convex.kind {
+        .Round => up.scale(convex.half_size.y).add(math.Vec3.splat(convex.radius))
+        .Cylinder => up.scale(convex.half_size.y).add(math.Vec3.new(across_axis(up.x), across_axis(up.y), across_axis(up.z)).scale(convex.radius))
+        .Box => convex.axis_x.abs().scale(convex.half_size.x).add(up.scale(convex.half_size.y)).add(convex.axis_z.abs().scale(convex.half_size.z))
+    }
+}
+
+priv fn across_axis(along: f32) -> f32 { std.f32.sqrt(std.f32.max(1.0 - along * along, 0.0)) }

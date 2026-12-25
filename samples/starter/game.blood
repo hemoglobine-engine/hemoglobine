@@ -1,0 +1,152 @@
+namespace starter
+
+priv const SETTINGS_FILE: str = "settings.json"
+priv const CONTROLS_FILE: str = "controls.json"
+priv const COIN_FREEZE_SECONDS: f32 = 0.05
+priv const COIN_SHAKE_DEGREES: f32 = 0.4
+
+pub struct Game {
+    pub state: GameState
+    ball_position: timing.Stepped<math.Vec3>
+    shake: camera.Shake
+    commands: Commands
+    menu: Menu
+    data_folder: Option<str>
+    notice: str = ""
+    ball: model_renderer.InstanceHandle
+    coins: model_renderer.InstanceSet
+}
+
+pub fn Game.new(mut app: application.App, title: str, move data_folder: Option<str>) -> Game needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let shapes = app.renderer.shapes
+    let _ = app.renderer.instances.add(model_renderer.ModelInstance {
+        model: shapes.box, position: math.Vec3.new(0.0, -0.5, 0.0), axis_scale: math.Vec3.new(FIELD_HALF_SIZE * 2.0, 1.0, FIELD_HALF_SIZE * 2.0), tint: model_renderer.Tint.from_hex(0x7d9a5b)
+    })
+    let state = GameState.new()
+    let ball = app.renderer.instances.add(model_renderer.ModelInstance { model: shapes.sphere, position: state.ball_position(), scale: BALL_RADIUS * 2.0, tint: model_renderer.Tint.from_hex(0xc8553d), is_moving: true })
+    let commands = Commands.new()
+    let menu = Menu.new(title, commands.map)
+    if data_folder is .Some(folder) {
+        try { menu.settings.load("$folder/$SETTINGS_FILE")? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => ()
+            std.sys.IoError { kind, path } => app.log.write(.Error, "$path: ${kind.message()}")
+            std.json.Bad { .. } => app.log.write(.Error, "$SETTINGS_FILE is not valid JSON, so the default settings stay")
+        }
+        try { commands.map.load("$folder/$CONTROLS_FILE")? } catch {
+            std.sys.IoError { kind, path } => app.log.write(.Error, "$path: ${kind.message()}")
+            data_tables.DataError { message } => app.log.write(.Error, message)
+        }
+    }
+    let game = Game { ball_position: timing.Stepped.new(state.ball_position()), shake: camera.Shake.new(), state: move state, commands: move commands, menu: move menu, data_folder: move data_folder, ball, coins: model_renderer.InstanceSet.new() }
+    game.apply_settings(mut app)
+    game
+}
+
+pub fn Game.open_main_menu(mut game: Game, app: application.App) { game.menu.screen.open(app.saves.slot_list, 0.0, true) }
+
+pub fn Game.update(mut game: Game, mut app: application.App, frame: platform.Frame) -> application.ScenePass needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let now = app.frame_time.total_seconds
+    for event in app.take_save_events() { game.handle_save_event(mut app, event, now) }
+    game.commands.update(app, game.menu.screen.is_open())
+    if game.menu.screen.is_open() { game.handle_menu(mut app, now) } else if game.commands.play.is_pressed(.OpenMenu) || app.has_lost_input() { game.menu.screen.open_paused(app.saves.slot_list, now) }
+    app.set_paused(game.menu.screen.is_open())
+    let coin_count = game.state.coin_count()
+    for _ in 0..app.steps.count {
+        game.commands.play.begin_step()
+        game.state.step(game.commands.play.direction(.Left, .Right, .Up, .Down), game.commands.play.is_pressed_in_step(.Jump), app.steps.seconds)
+        game.ball_position.step(game.state.ball_position())
+    }
+    if game.state.coin_count() > coin_count { game.celebrate_coin(mut app) }
+    let _ = app.autosave(game.status_text(), game.state)
+    game.shake.update(app.frame_time.seconds)
+    let position = game.ball_position.at(app.steps.fraction)
+    app.renderer.instances.update(game.ball) { mut ball => ball.position = position }
+    game.show_coins(mut app.renderer)
+    app.renderer.decals.add_blob_shadow(flat_renderer.BlobShadow { ground_position: math.Vec3.new(position.x, 0.0, position.z), height: position.y - BALL_RADIUS, radius: BALL_RADIUS * 1.2 })
+    let _ = app.begin_scene(game.shake.apply(camera.Camera.orbit(position, 0.0, 35.0, 14.0, 40.0)))
+    let _ = app.canvas.draw_text(24.0, 36.0, game.status_text(), ui.semibold(18.0), app.canvas.draw_list.theme.text, .Left)
+    game.menu.draw(mut app.canvas, app.saves.slot_list, game.commands.map, app.input.last_device, app.frame_time.seconds, now)
+    let _ = app.canvas.draw_text(24.0, app.canvas.h - 24.0, game.notice, ui.semibold(14.0), app.canvas.draw_list.theme.error, .Left)
+    let sky = skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour: game.state.hour, latitude: 47.0 })
+    let render_settings = flat_renderer.RenderSettings { exposure: std.f32.lerp(0.5, 1.5, game.menu.settings.fraction(BRIGHTNESS)) }
+    app.begin_scene_pass(frame, application.Scene { focus_point: position, sky, render_settings })
+}
+
+priv fn Game.show_coins(mut game: Game, mut renderer: flat_renderer.Renderer) {
+    let shapes = renderer.shapes
+    game.coins.begin()
+    for i in 0..COIN_COUNT {
+        if game.state.taken_coins[i] { continue }
+        let _ = game.coins.show(mut renderer.instances, model_renderer.ModelInstance {
+            model: shapes.cylinder, position: coin_position(i), rotation: math.Quat.from_rotation_x(std.f32.PI * 0.5), axis_scale: math.Vec3.new(0.7, 0.1, 0.7), tint: model_renderer.Tint.from_hex(0xe3b23c)
+        })
+    }
+    game.coins.end(mut renderer.instances)
+}
+
+priv fn Game.celebrate_coin(mut game: Game, mut app: application.App) {
+    app.rumble(0.5, 0.15)
+    app.freeze(COIN_FREEZE_SECONDS)
+    game.shake.add(COIN_SHAKE_DEGREES)
+}
+
+priv fn Game.status_text(game: Game) -> str { "Coins ${game.state.coin_count()} of $COIN_COUNT, ${format.clock(game.state.hour)}" }
+
+priv fn Game.handle_menu(mut game: Game, mut app: application.App, now: f64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if game.menu.bindings_page.is_open {
+        let context = ui.ScreenContext.new(app.input, game.commands.menu, app.canvas.scale, now)
+        let event = game.menu.bindings_page.handle_input(mut game.commands.map, context)
+        if event is .Changed(_) || event == .Reset { game.save_controls(mut app) }
+        return
+    }
+    match game.menu.handle_input(mut app.canvas, app.input, game.commands.menu, app.saves.slot_list, now) {
+        .NewGame => game.set_state(mut app, GameState.new())
+        .Save(slot) => app.save(slot, game.status_text(), game.state)
+        .Load(slot) => app.load(slot)
+        .MainMenu => game.menu.screen.open(app.saves.slot_list, now)
+        .Quit => { app.input.quit_requested = true }
+        .Changed | .Stepped(_, _) | .Pressed(_) => {
+            game.apply_settings(mut app)
+            game.save_settings(mut app)
+        }
+        .Custom(_) => game.menu.bindings_page.open(now)
+        .Closed | .Nothing => ()
+    }
+}
+
+priv fn Game.set_state(mut game: Game, mut app: application.App, move state: GameState) {
+    game.ball_position.teleport(state.ball_position())
+    game.state = move state
+    app.renderer.auto_exposure.reset()
+}
+
+priv fn Game.handle_save_event(mut game: Game, mut app: application.App, event: application.SaveEvent, now: f64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match event {
+        .Saved(_) => { game.notice = "" }
+        .Loaded(slot, state) => {
+            try { game.set_state(mut app, state.decode<GameState>()?) } catch {
+                std.json.Bad { .. } => {
+                    app.log.write(.Error, "slot ${slot + 1} holds another kind of state")
+                    game.menu.screen.main_menu.show_load_failure(app.saves.slot_list, now)
+                }
+            }
+        }
+        .LoadFailed(_, _) => game.menu.screen.main_menu.show_load_failure(app.saves.slot_list, now)
+        .SaveFailed(slot, reason) => { game.notice = "Slot ${slot + 1} could not be saved: $reason" }
+    }
+}
+
+priv fn Game.apply_settings(game: Game, mut app: application.App) {
+    if app.fps_counter.enabled != game.menu.settings.is_enabled(FPS_COUNTER) { app.fps_counter.toggle() }
+    app.set_fullscreen(game.menu.settings.is_enabled(FULLSCREEN))
+}
+
+priv fn Game.save_settings(game: Game, mut app: application.App) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(folder) = game.data_folder else { return }
+    try { game.menu.settings.save("$folder/$SETTINGS_FILE")? } catch { std.sys.IoError { kind, path } => app.log.write(.Error, "$path: ${kind.message()}") }
+}
+
+priv fn Game.save_controls(game: Game, mut app: application.App) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(folder) = game.data_folder else { return }
+    try { game.commands.map.save("$folder/$CONTROLS_FILE")? } catch { std.sys.IoError { kind, path } => app.log.write(.Error, "$path: ${kind.message()}") }
+}

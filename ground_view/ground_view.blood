@@ -1,0 +1,155 @@
+namespace ground_view
+
+@derive(Copy) pub struct Config {
+    pub min: math.Vec2
+    pub max: math.Vec2
+    pub spacing: f32 = 1.0
+    pub water_color: math.Vec3 = math.Vec3 { x: 0.20, y: 0.38, z: 0.44 }
+    pub water_opacity: f32 = 0.78
+    pub water_roughness: f32 = 0.15
+    pub has_flat_water: bool = true
+}
+
+@derive(Copy) pub struct GroundPoint { pub position: math.Vec3, pub steepness: f32, pub water_depth: f32 }
+
+@derive(Copy) pub struct GroundColors {
+    pub bed: math.Vec3 = math.Vec3 { x: 0.55, y: 0.50, z: 0.38 }
+    pub low: math.Vec3 = math.Vec3 { x: 0.36, y: 0.49, z: 0.24 }
+    pub high: math.Vec3 = math.Vec3 { x: 0.58, y: 0.60, z: 0.38 }
+    pub steep: math.Vec3 = math.Vec3 { x: 0.47, y: 0.45, z: 0.42 }
+    pub low_height: f32 = 0.0
+    pub high_height: f32 = 20.0
+    pub steep_start: f32 = 0.6
+    pub steep_end: f32 = 0.9
+}
+
+pub fn GroundColors.color_at(colors: GroundColors, point: GroundPoint) -> math.Vec3 {
+    if point.water_depth > 0.0 { return colors.bed }
+    let height_share = std.f32.clamp((point.position.y - colors.low_height) / (colors.high_height - colors.low_height), 0.0, 1.0)
+    let steep_share = std.f32.clamp((point.steepness - colors.steep_start) / (colors.steep_end - colors.steep_start), 0.0, 1.0)
+    colors.low.lerp(colors.high, height_share).lerp(colors.steep, steep_share)
+}
+
+struct TileSamples { heights: Vec<f32>, normals: Vec<math.Vec3>, steepness: Vec<f32>, tints: Vec<u32>, water_levels: Vec<Option<f32>>, has_water: bool }
+
+@derive(Copy) struct TileGrid { config: Config, cols: u64, rows: u64, cell: math.Vec2 }
+
+struct GroundMesh { model: models.Model, is_water: bool }
+
+fn TileGrid.new(group: str, config: Config) -> TileGrid fails { platform.GpuError } {
+    let size = config.max.sub(config.min)
+    if !(size.x > 0.0 && size.y > 0.0 && config.spacing > 0.0) { fail platform.GpuError { message: "the ground $group needs a max above its min and a spacing above 0" } }
+    let tile_size = config.spacing * TILE_CELLS.to_f32()
+    let (cols, rows) = ((size.x / tile_size).ceil().to_u64(), (size.y / tile_size).ceil().to_u64())
+    TileGrid { config, cols, rows, cell: math.Vec2.new(size.x / (cols * TILE_CELLS).to_f32(), size.y / (rows * TILE_CELLS).to_f32()) }
+}
+
+fn TileGrid.tile_count(grid: TileGrid) -> u64 { grid.cols * grid.rows }
+
+fn TileGrid.point(grid: TileGrid, tile: u64, col: u64, row: u64) -> math.Vec2 {
+    let (first_col, first_row) = (tile % grid.cols * TILE_CELLS, tile / grid.cols * TILE_CELLS)
+    math.Vec2.new(grid.config.min.x + (first_col + col).to_f32() * grid.cell.x, grid.config.min.y + (first_row + row).to_f32() * grid.cell.y)
+}
+
+fn TileGrid.mesh_height<G: interfaces.Terrain>(grid: TileGrid, ground: G, at: math.Vec2) -> f32 {
+    let place = at.sub(grid.config.min)
+    let (col, row) = ((place.x / grid.cell.x).floor(), (place.y / grid.cell.y).floor())
+    let (share_x, share_y) = (place.x / grid.cell.x - col, place.y / grid.cell.y - row)
+    let corner = grid.config.min.add(math.Vec2.new(col * grid.cell.x, row * grid.cell.y))
+    let east = ground.height(corner.add(math.Vec2.new(grid.cell.x, 0.0)))
+    let south = ground.height(corner.add(math.Vec2.new(0.0, grid.cell.y)))
+    if share_x + share_y <= 1.0 {
+        let height = ground.height(corner)
+        return height + (east - height) * share_x + (south - height) * share_y
+    }
+    let height = ground.height(corner.add(grid.cell))
+    height + (south - height) * (1.0 - share_x) + (east - height) * (1.0 - share_y)
+}
+
+priv fn TileGrid.sample_tile<G: interfaces.Terrain>(grid: TileGrid, ground: G, tile: u64) -> TileSamples {
+    let samples = TileSamples { heights: [], normals: [], steepness: [], tints: [], water_levels: [], has_water: false }
+    for row in 0..TILE_SIDE { for col in 0..TILE_SIDE {
+        let at = grid.point(tile, col, row)
+        let height = ground.height(at)
+        let slope = ground.slope(at)
+        let water_level = ground.water_height(at)
+        if (water_level ?? height) > height { samples.has_water = true }
+        samples.heights.push(height)
+        samples.normals.push(math.Vec3.new(-slope.x, 1.0, -slope.y).normalize_or_zero())
+        samples.steepness.push(slope.length())
+        samples.water_levels.push(water_level)
+    } }
+    samples
+}
+
+priv fn TileGrid.build_tile(grid: TileGrid, samples: TileSamples, tile: u64) -> Vec<GroundMesh> {
+    let (col, row) = (tile % grid.cols, tile / grid.cols)
+    let corner = grid.point(tile, 0, 0)
+    let meshes: Vec<GroundMesh> = [GroundMesh { model: build_ground_tile("ground $col $row", samples, corner, grid.cell, grid.config.spacing), is_water: false }]
+    if samples.has_water && grid.config.has_flat_water {
+        let tint = pack_tint(grid.config.water_color, grid.config.water_roughness)
+        meshes.push(GroundMesh { model: build_water_tile("water $col $row", samples, corner, grid.cell, tint), is_water: true })
+    }
+    meshes
+}
+
+priv fn load_tiles<G: interfaces.Terrain>(mut renderer: flat_renderer.Renderer, group: str, ground: G, grid: TileGrid, first_tile: u64, tile_count: u64, color: GroundPoint -> math.Vec3)
+        needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
+    let tiles: Vec<u64> = Vec.from_fn(tile_count, { i => first_tile + i })
+    let sampled = std.tasks.par_map_dynamic(tiles, 1, { tile => grid.sample_tile(ground, tile) })
+    for number in 0..sampled.len() {
+        for i in 0..TILE_SIDE * TILE_SIDE {
+            let at = grid.point(tiles[number], i % TILE_SIDE, i / TILE_SIDE)
+            let height = sampled[number].heights[i]
+            let water_depth = std.f32.max((sampled[number].water_levels[i] ?? height) - height, 0.0)
+            let point_color = color(GroundPoint { position: math.Vec3.new(at.x, height, at.y), steepness: sampled[number].steepness[i], water_depth })
+            sampled[number].tints.push(pack_tint(point_color, 1.0))
+        }
+    }
+    let numbers: Vec<u64> = Vec.from_fn(tile_count, { i => i })
+    let built = std.tasks.par_map_dynamic(numbers, 1, { number => grid.build_tile(sampled[number], tiles[number]) })
+    let meshes: Vec<models.Model> = []
+    let are_water: Vec<bool> = []
+    for tile_meshes in move built {
+        for mesh in move tile_meshes {
+            let GroundMesh { model, is_water } = move mesh
+            meshes.push(move model)
+            are_water.push(is_water)
+        }
+    }
+    let handles = renderer.load_models(group, move meshes)?
+    for i in 0..handles.len() {
+        let opacity = if are_water[i] { grid.config.water_opacity } else { 1.0f32 }
+        let _ = renderer.instances.add(model_renderer.ModelInstance { model: handles[i], position: math.Vec3.ZERO, opacity, casts_shadow: !are_water[i] })
+    }
+}
+
+pub fn load_ground<G: interfaces.Terrain>(mut renderer: flat_renderer.Renderer, group: str, ground: G, config: Config, color: GroundPoint -> math.Vec3)
+        needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
+    let grid = TileGrid.new(group, config)?
+    load_tiles(mut renderer, group, ground, grid, 0, grid.tile_count(), color)?
+}
+
+pub struct GroundLoader { group: str, grid: TileGrid, next_tile: u64 = 0, batch_count: u64 = 0 }
+
+pub fn GroundLoader.new(group: str, config: Config) -> GroundLoader fails { platform.GpuError } { GroundLoader { group: group.clone(), grid: TileGrid.new(group, config)? } }
+
+pub fn GroundLoader.progress(loader: GroundLoader) -> f32 { loader.next_tile.to_f32() / loader.grid.tile_count().to_f32() }
+pub fn GroundLoader.is_done(loader: GroundLoader) -> bool { loader.next_tile == loader.grid.tile_count() }
+
+priv fn GroundLoader.batch_group(loader: GroundLoader, batch: u64) -> str { "${loader.group} $batch" }
+
+pub fn GroundLoader.load_next<G: interfaces.Terrain>(mut loader: GroundLoader, mut renderer: flat_renderer.Renderer, ground: G, tile_count: u64, color: GroundPoint -> math.Vec3)
+        needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
+    let count = std.num.min(tile_count, loader.grid.tile_count() - loader.next_tile)
+    if count == 0 { return }
+    load_tiles(mut renderer, loader.batch_group(loader.batch_count), ground, loader.grid, loader.next_tile, count, color)?
+    loader.next_tile += count
+    loader.batch_count += 1
+}
+
+pub fn GroundLoader.unload(mut loader: GroundLoader, mut renderer: flat_renderer.Renderer) needs { platform.Rt } {
+    for batch in 0..loader.batch_count { renderer.unload_models(loader.batch_group(batch)) }
+    loader.next_tile = 0
+    loader.batch_count = 0
+}

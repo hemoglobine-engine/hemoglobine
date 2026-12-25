@@ -1,0 +1,105 @@
+namespace traffic
+
+priv const LINE_GAP: f32 = 0.5
+priv const OBSTACLE_MARGIN: f32 = 15.0
+priv const SIDE_CLEARANCE: f32 = 0.4
+priv const MIN_GAP_FOR_BRAKING: f32 = 0.1
+priv const SPEED_CORRECTION_TIME: f32 = 0.4
+
+@derive(Copy) priv struct Leader { gap: f32, speed: f32 }
+
+fn Traffic.choose_acceleration(traffic: Traffic, graph: roads.LaneGraph, index: u64, obstacles: [Obstacle]) -> f32 {
+    let car = traffic.cars[index]
+    let config = traffic.config
+    let wanted_speed = traffic.wanted_speed(graph, car)
+    let acceleration = if car.speed <= wanted_speed {
+        let share = car.speed / std.f32.max(wanted_speed, 0.1)
+        config.acceleration * (1.0 - share * share * share * share)
+    } else {
+        std.f32.max((wanted_speed - car.speed) / SPEED_CORRECTION_TIME, -config.braking * 1.5)
+    }
+    acceleration = std.f32.min(acceleration, config.follow(car.speed, traffic.find_leader(graph, index)))
+    if traffic.junction_gap(graph, car) is .Some(gap) { acceleration = std.f32.min(acceleration, config.follow(car.speed, .Some(Leader { gap: gap + config.min_gap - LINE_GAP, speed: 0.0 }))) }
+    for obstacle in obstacles { acceleration = std.f32.min(acceleration, config.follow(car.speed, car.find_obstacle(graph, obstacle, config))) }
+    std.f32.max(acceleration, -config.max_braking)
+}
+
+priv fn TrafficConfig.follow(config: TrafficConfig, speed: f32, leader: Option<Leader>) -> f32 {
+    let .Some(ahead) = leader else { return config.acceleration }
+    let closing = speed * (speed - ahead.speed) / (2.0 * std.f32.sqrt(config.acceleration * config.braking))
+    let wanted_gap = config.min_gap + std.f32.max(speed * config.time_gap + closing, 0.0)
+    let share = wanted_gap / std.f32.max(ahead.gap, MIN_GAP_FOR_BRAKING)
+    config.acceleration * (1.0 - share * share)
+}
+
+priv fn Traffic.wanted_speed(traffic: Traffic, graph: roads.LaneGraph, car: Car) -> f32 {
+    let path: view roads.LanePath = graph.paths[car.path]
+    let speed = path.speed_at(car.distance)
+    if car.path_after(graph, car.path) is .Some(next) {
+        let next_speed = graph.paths[next].speeds[0]
+        speed = std.f32.min(speed, std.f32.sqrt(next_speed * next_speed + 2.0 * traffic.config.braking * (path.length() - car.distance)))
+    }
+    speed * car.speed_factor
+}
+
+priv fn Traffic.junction_gap(traffic: Traffic, graph: roads.LaneGraph, car: Car) -> Option<f32> {
+    if graph.is_turn(car.path) { return .None }
+    let left = graph.paths[car.path].length() - car.distance - car.size.length * 0.5
+    let .Some(turn) = car.next_turn else { return .Some(left) }
+    if graph.paths[turn].conflicts.len() == 0 || car.reserved_turn == .Some(turn) { .None } else { .Some(left) }
+}
+
+priv fn Traffic.leader_from(traffic: Traffic, car: Car, other_index: u64, path_offset: f32) -> Leader {
+    let other = traffic.cars[other_index]
+    Leader { gap: path_offset + other.distance - car.distance - (car.size.length + other.size.length) * 0.5, speed: other.speed }
+}
+
+priv fn Traffic.find_leader(traffic: Traffic, graph: roads.LaneGraph, index: u64) -> Option<Leader> {
+    let car = traffic.cars[index]
+    let place = traffic.car_places[index] + 1
+    if place < traffic.car_order.len() {
+        let other = traffic.car_order[place]
+        if traffic.cars[other].path == car.path { return .Some(traffic.leader_from(car, other, 0.0)) }
+    }
+    let path_offset = graph.paths[car.path].length()
+    let next = car.path_after(graph, car.path)?
+    if traffic.first_on_path[next] != NO_CAR { return .Some(traffic.leader_from(car, traffic.first_on_path[next], path_offset)) }
+    for branch in graph.paths[car.path].next {
+        let other = traffic.first_on_path[branch]
+        if other != NO_CAR && traffic.cars[other].distance < traffic.cars[other].size.length * 0.5 { return .Some(traffic.leader_from(car, other, path_offset)) }
+    }
+    path_offset += graph.paths[next].length()
+    let after = car.path_after(graph, next)?
+    if traffic.first_on_path[after] == NO_CAR || traffic.first_on_path[after] == index { return .None }
+    .Some(traffic.leader_from(car, traffic.first_on_path[after], path_offset))
+}
+
+fn Car.project_ahead(car: Car, graph: roads.LaneGraph, at: math.Vec2, reach: f32) -> (f32, f32) {
+    let nearest = std.f32.INFINITY
+    let ahead: f32 = 0.0
+    let path = car.path
+    let path_offset = -car.distance
+    loop {
+        let lane: view roads.LanePath = graph.paths[path]
+        for i in 1..lane.line.len() {
+            if path_offset + lane.distances[i] < 0.0 { continue }
+            if path_offset + lane.distances[i - 1] > reach { return (ahead, nearest) }
+            let share = polygons.segment_fraction(at, lane.line[i - 1], lane.line[i])
+            let distance = at.distance(lane.line[i - 1].lerp(lane.line[i], share))
+            if distance >= nearest { continue }
+            nearest = distance
+            ahead = std.f32.max(path_offset + geometry.lerp(lane.distances[i - 1], lane.distances[i], share), 0.0)
+        }
+        path_offset += lane.length()
+        path = car.path_after(graph, path) ?? return (ahead, nearest)
+    }
+}
+
+priv fn Car.find_obstacle(car: Car, graph: roads.LaneGraph, obstacle: Obstacle, config: TrafficConfig) -> Option<Leader> {
+    let look_distance = car.speed * car.speed / (2.0 * config.braking) + OBSTACLE_MARGIN + obstacle.radius
+    if car.pose.position.distance(obstacle.position) > look_distance { return .None }
+    let (ahead, side_distance) = car.project_ahead(graph, obstacle.position, look_distance)
+    if ahead <= 0.0 || side_distance > obstacle.radius + car.size.width * 0.5 + SIDE_CLEARANCE { return .None }
+    let direction = car.point_near(graph, ahead + 0.5).sub(car.point_near(graph, ahead - 0.5)).normalize_or_zero()
+    .Some(Leader { gap: ahead - obstacle.radius - car.size.length * 0.5, speed: std.f32.max(obstacle.velocity.dot(direction), 0.0) })
+}
