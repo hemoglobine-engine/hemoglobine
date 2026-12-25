@@ -28,15 +28,15 @@ A new game needs the core modules. Take the others one by one when the game need
 
 | Module | Concern | Uses |
 |---|---|---|
-| `platform` | macOS layer: Metal, GPU time of each render pass, pipelines that take a new shader, window, keyboard, mouse, audio output, the files of the app, the folder for saves, the languages that the player prefers, memory and CPU usage | |
+| `platform` | macOS layer: Metal, GPU time of each render pass, pipelines that take a new shader, window, keyboard, mouse, gamepad with rumble, audio output, the files of the app, the folder for saves, the languages that the player prefers, memory and CPU usage | |
 | `log` | A log file with levels, and the log of the last run beside it. It tells if the last run crashed, and finds the crash report of macOS | `platform` |
 | `file_watch` | Tells which files changed, so that a game can load them again while it runs | |
 | `timing` | Fixed time steps at a rate that the game picks, a time scale, and frame pacing | |
 | `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit, errors of the GPU | `platform`, `timing` |
-| `controls` | Input actions, their key bindings, and key names for prompts | `platform` |
 | `settings` | Player settings: name, kind, default value, file | |
 | `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain` with height and slope, `SurfaceKinds`, `BlockedCells`, `RayTest`, `Navigator`, `Shape2D`, `StreamOutput`. The cell grid | |
 | `data_tables` | JSON data tables, with errors that name the file and the key. A table reader refuses a wrong type and a key that nothing reads | |
+| `controls` | The actions of a game and their bindings to keys, mouse and gamepad: contexts on top of each other, pressed, held and repeated actions, axes, labels for the device in use, a file of the player's own bindings, and the menu actions that every screen of the engine takes | `data_tables`, `platform` |
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
 | `geometry` | Small maths that all modules share: angles and directions, ranges, interpolation, smooth steps | |
 | `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error. A saved row carries the id of its table row | |
@@ -86,8 +86,8 @@ A new game needs the core modules. Take the others one by one when the game need
 | `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, compass, toasts, animated lists, a log, a focus panel, segmented bars, banners. `DefaultPainter` is a ready HUD | `geometry`, `platform`, `ui` |
 | `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd | `camera`, `ui` |
 | `effects_view` | Turns `effects` into instance lists for one view, and draws them as soft streaks and rings in the colours of the game | `camera`, `effects`, `platform`, `shader_library` |
-| `replay` | Scripts that press keys and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `controls`, `platform`, `rand` |
-| `menus` | Menus around a game: main menu, save slots, options, loading screen, confirm dialog, end screen, and transitions. `DefaultPainter` is a ready look | `geometry`, `platform`, `save`, `settings`, `ui` |
+| `replay` | Scripts that press keys and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `platform`, `rand` |
+| `menus` | Menus around a game: main menu, save slots, options, loading screen, confirm dialog, end screen, and transitions. `DefaultPainter` is a ready look | `controls`, `geometry`, `platform`, `save`, `settings`, `ui` |
 | `tile_streaming` | Sparse textures, masks and buffers that follow the camera | `platform` |
 | `landscape` | Terrain from heights or from terraces: height, slope and ground type at a point, cliffs, roads, tunnels, trenches, pits, backdrop hills. It builds all that on all cores and caches it | `asset_cache`, `copy_on_write`, `interfaces`, `polygons` |
 | `landscape_view` | Terrain rendering: height tiles that follow the camera, patches with a level of detail, sun and lamps, holes | `asset_cache`, `camera`, `copy_on_write`, `landscape`, `platform`, `polygons`, `tile_streaming` |
@@ -136,14 +136,14 @@ A new game needs the core modules. Take the others one by one when the game need
 | `map` | Marker layers, named places, routes, and picking a marker or a place at a point | `save` |
 | `scope` | Aiming through a scope or binoculars: raise and lower, zoom, sway, recoil | `camera`, `camera_rig` |
 | `scope_view` | The picture of the scope around the view, with a reticle and glare | `platform`, `scope`, `shader_library` |
-| `dialogue_screen` | A dialogue panel: history, choices, scrolling, keys and mouse, the position of each row. `DefaultPainter` is a ready look | `dialogue`, `platform`, `ui` |
+| `dialogue_screen` | A dialogue panel: history, choices, scrolling, keys and mouse, the position of each row. `DefaultPainter` is a ready look | `controls`, `dialogue`, `platform`, `ui` |
 | `inventory_screen` | Items on the screen that move, lift, shake and follow the mouse over grids and slots. It reports what the player wants | `geometry`, `platform`, `ui` |
 | `stats_screen` | Stats and perks on the screen: hover, a second press to buy, a perk tree that opens and fills. `DefaultPainter` is a ready look | `platform`, `stats`, `ui` |
-| `turns_screen` | The screen of a turn-based fight: turn order bar, action points, the end turn button, target selection. `DefaultPainter` is a ready look | `hud`, `platform`, `turns`, `ui` |
-| `journal_screen` | Journal pages that turn, text input, crossed out entries and a pile of offers. It reports what the player did. `DefaultPainter` is a ready look | `journal`, `platform`, `ui` |
-| `map_screen` | A map view that pans and zooms, hover, labels that do not overlap, a legend and a scale bar. `DefaultPainter` is a ready look | `geometry`, `map`, `platform`, `ui` |
-| `rest_screen` | A dialog that picks the hours, with the daylight of each hour, and an overlay while time passes | `platform`, `ui` |
-| `music_screen` | A music player: songs and playlists as rows, buttons, a volume wheel, a disc tray, a toast with the new song. `DefaultPainter` is a ready look | `geometry`, `music`, `platform`, `ui` |
+| `turns_screen` | The screen of a turn-based fight: turn order bar, action points, the end turn button, target selection. `DefaultPainter` is a ready look | `controls`, `hud`, `platform`, `turns`, `ui` |
+| `journal_screen` | Journal pages that turn, text input, crossed out entries and a pile of offers. It reports what the player did. `DefaultPainter` is a ready look | `controls`, `journal`, `platform`, `ui` |
+| `map_screen` | A map view that pans and zooms, hover, labels that do not overlap, a legend and a scale bar. `DefaultPainter` is a ready look | `controls`, `geometry`, `map`, `platform`, `ui` |
+| `rest_screen` | A dialog that picks the hours, with the daylight of each hour, and an overlay while time passes | `controls`, `platform`, `ui` |
+| `music_screen` | A music player: songs and playlists as rows, buttons, a volume wheel, a disc tray, a toast with the new song. `DefaultPainter` is a ready look | `controls`, `geometry`, `music`, `platform`, `ui` |
 | `radio_screen` | A radio: power switch, knob, tuning scale, a needle, and a message feed. `DefaultPainter` is a ready look | `geometry`, `platform`, `radio`, `ui` |
 | `fog_of_war` | Unexplored, explored and visible ground, the view cone of each observer, light pools | `geometry`, `interfaces` |
 | `fog_of_war_view` | The fog texture, and the view cones as draw lists | `fog_of_war`, `interfaces`, `platform`, `tile_streaming` |

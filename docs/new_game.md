@@ -100,6 +100,15 @@ A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`
 - With `AppConfig.is_development` the game loads each shader again when its file changes. `App.changed_files` then names the files of `AppConfig.watched_files` that changed since the last frame. The game loads those itself.
 - `samples/room/run.sh --develop` shows all of this.
 
+## Input
+
+- `app.input` holds the raw keys, mouse and gamepad of the frame. A small program can read them there: `app.input.pressed.contains(.Space)`.
+- A game makes an enum of its actions and an enum of its contexts, and binds them in a `controls.ActionMap`.
+- Call `Actions.update` once in each frame, before the steps. The last context in the list lies on top: it takes its bindings away from the ones below. Two actions may have the same key when they have no context in common.
+- `is_pressed`, `is_held`, `is_released`, `value`, `axis` and `direction` answer for the keyboard and the gamepad alike.
+- The screens of the engine take `controls.Actions<controls.MenuAction>`. Give the game one action `Menu(controls.MenuAction)`, bind it with `controls.default_menu_bindings`, and read it with `Actions.select`. `samples/room/keys.blood` shows this.
+- `Window.rumble` shakes the gamepad.
+
 ## Units and axes
 
 - One unit is one metre. Time is in seconds.
