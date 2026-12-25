@@ -13,7 +13,8 @@ priv const OTHER_BUILD: str = "source was superseded by a newer owner"
 // One part of a job. `about` says what it does while it runs.
 enum Step {
     // A quiet program says something only when it fails.
-    Run { about: str, words: Vec<str>, is_quiet: bool = false }
+    // With a limit it is stopped when it takes longer, in seconds.
+    Run { about: str, words: Vec<str>, is_quiet: bool = false, limit: u64 = 0 }
     // Fails with its reason when one of the paths is not there.
     Need { paths: Vec<str>, reason: str }
     // Makes a folder for the work of the job. It goes away when the job ends.
@@ -21,6 +22,9 @@ enum Step {
     // Puts the program that the step before has built to its place.
     TakeProgram { from: str, to: str }
     WriteGame(NewGame)
+    // Makes a copy of a game with new rules in the work folder, and later puts the files of that copy into the game.
+    WriteDraft(RulesDraft)
+    TakeDraft(RulesDraft)
     WriteApp(AppPlan)
     PlaceApp(AppPlan)
     Say(str)
@@ -43,6 +47,10 @@ pub struct Job {
     priv blood: str
     priv words: Vec<str> = []
     priv is_quiet: bool = false
+    priv limit: u64 = 0
+    priv program_started: u64 = 0
+    // Files that wait for the workbench, which saves everything in a project.
+    drafts: Vec<RulesDraft> = []
     priv steps: Vec<Step> = []
     // The files that the step of right now still has to copy.
     priv copies: Vec<FileCopy> = []
@@ -79,10 +87,11 @@ priv fn Job.next_step(mut job: Job) needs { std.sys.Process, std.sys.Clock, std.
             return
         }
         let problem: Option<str> = match move step {
-            .Run { about, words, is_quiet } => {
+            .Run { about, words, is_quiet, limit } => {
                 job.doing = move about
                 job.words = move words
                 job.is_quiet = is_quiet
+                job.limit = limit
                 job.tries = 1
                 let refusal = job.launch()
                 if refusal.is_none() { return }
@@ -98,6 +107,14 @@ priv fn Job.next_step(mut job: Job) needs { std.sys.Process, std.sys.Clock, std.
             .WriteGame(game) => {
                 job.doing = "Writing the game"
                 game.write()
+            }
+            .WriteDraft(draft) => {
+                job.doing = "Copying the game"
+                draft.write_copy()
+            }
+            .TakeDraft(draft) => {
+                job.drafts.push(move draft)
+                return
             }
             .WriteApp(plan) => {
                 job.doing = "Copying the files"
@@ -143,6 +160,7 @@ priv fn Job.fail(mut job: Job, reason: str) needs { std.sys.Fs } {
 priv fn Job.clean_up(mut job: Job) needs { std.sys.Fs } {
     job.steps.clear()
     job.copies.clear()
+    job.drafts.clear()
     for folder in [job.work_folder.clone(), if job.state == .Passed { "" } else { job.own_folder.clone() }] {
         if folder == "" { continue }
         try { std.sys.Fs.remove_tree(folder)? } catch { std.sys.IoError { kind, path } => job.say("$path is still there: ${kind.message()}") }
@@ -168,6 +186,7 @@ priv fn Job.launch(mut job: Job) -> Option<str> needs { std.sys.Process, std.sys
     std.sys.in_dir(mut command, job.folder)
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
     job.began = std.sys.Clock.wall()
+    job.program_started = std.sys.Clock.now()
     try {
         let child = std.sys.spawn_io(command, options)?
         job.child.push(move child)
@@ -198,6 +217,7 @@ pub fn Job.is_running(job: Job) -> bool { job.state == .Running }
 fn Job.update(mut job: Job) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     if job.state != .Running { return }
     job.seconds = (std.sys.Clock.now() - job.started).to_f64() / 1.0e9
+    if job.drafts.len() > 0 { return }
     if job.child.len() == 0 {
         job.copy_files()
         return
@@ -207,10 +227,19 @@ fn Job.update(mut job: Job) needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
         if count == 0 { break }
     }
     let exit = job.child[0].try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
-    if exit.is_some() { job.finish() } else if job.bytes.len() > MAX_OUTPUT_BYTES {
+    if exit.is_some() { job.finish() } else if job.limit > 0 && std.sys.Clock.now() - job.program_started > job.limit * 1_000_000_000 {
+        job.end_program()
+        job.fail("${job.doing} took more than ${job.limit} seconds, so it was stopped.")
+    } else if job.bytes.len() > MAX_OUTPUT_BYTES {
         job.end_program()
         job.fail("${job.words[0]} wrote more than ${MAX_OUTPUT_BYTES / 1_000_000} MB, so it was stopped.")
     }
+}
+
+// The workbench has saved the files of the draft, or says why not.
+fn Job.finish_draft(mut job: Job, problem: Option<str>) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    job.drafts.clear()
+    if problem is .Some(reason) { job.fail(reason) } else { job.next_step() }
 }
 
 priv fn Job.copy_files(mut job: Job) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
