@@ -38,7 +38,7 @@ static inline float2 rain_ring_slope(float2 place, float time, float rain, float
     return slope * strength * 0.35;
 }
 
-fragment float4 lake_fs(LakeFragment in [[stage_in]], constant View& view [[buffer(VIEW_SLOT)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, FOG_ARGS, LAKE_FRAGMENT_ARGS) {
+fragment float4 lake_fs(LakeFragment in [[stage_in]], constant View& view [[buffer(VIEW_SLOT)]], SKY_ARGS, AIR_ARGS, SETTINGS_ARGS, SUN_ARGS, FOG_ARGS, LAKE_FRAGMENT_ARGS) {
     if (in.depth <= 0) discard_fragment();
     float3 ray = in.world - view.eye.xyz;
     float distance = length(ray);
@@ -53,8 +53,8 @@ fragment float4 lake_fs(LakeFragment in [[stage_in]], constant View& view [[buff
     float3 sun_light = sky_colors.sun.rgb * open, sky_light = mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6);
     float cover = 1 - exp(-in.depth / lake.clear_depth);
     float3 body = to_linear(mix(lake.shallow_color.rgb, lake.deep_color.rgb, cover)) * (sky_light + sun_light * saturate(view.sun.y));
-    float3 shine = sky_to(view, sky_colors, reflected) * mirror + sun_light * gloss(normal, to_eye, view.sun.xyz, 0.12 + 0.2 * length(lake.wind.xy)) * saturate(dot(normal, view.sun.xyz));
+    float3 shine = sky_to(view, sky_colors, AIR, reflected) * mirror + sun_light * gloss(normal, to_eye, view.sun.xyz, 0.12 + 0.2 * length(lake.wind.xy)) * saturate(dot(normal, view.sun.xyz));
     float shore = saturate(in.depth / 0.08), opacity = saturate(cover + mirror) * shore;
     float4 color = float4(body * cover * (1 - mirror) * shore + shine * shore, opacity);
-    return fogged(float4(misted(view, sky_colors, settings, in.world, color), color.a), fog, fog_levels, in.world);
+    return fogged(float4(misted(view, sky_colors, AIR, settings, in.world, color), color.a), fog, fog_levels, in.world);
 }

@@ -1,7 +1,7 @@
 namespace flat_renderer
 
 // The passes of the engine, in the order in which the graphics card runs them.
-@derive(Copy) enum EnginePass { SunShadows, MovingShadows, SkyShadows, LampShadows, People, Surface, Probe, ProbeCopies, Decals, SkyLight, Lighting, Scene, Mipmaps, Exposure, Halo, Output, Outlines }
+@derive(Copy) enum EnginePass { SunShadows, MovingShadows, SkyShadows, LampShadows, People, Surface, Probe, ProbeCopies, Decals, Atmosphere, SkyLight, Lighting, Scene, Mipmaps, Exposure, Halo, Output, Outlines }
 
 // No source. The passes of the engine write no upload memory yet, and an arena takes its first chunk only when somebody writes.
 const UPLOAD_CHUNK_BYTES: u64 = 65536
@@ -92,14 +92,16 @@ priv fn Renderer.add_light_passes(renderer: Renderer, mut graph: render_graph.Gr
     let material = targets.material.as_ref().resource_id()
     let decal_draws = renderer.decals.batches.len()
     if decal_draws > 0 { graph.add_commands(.Decals, "decals", [depth, normal], [tint], render_graph.PassSize { draws: decal_draws }) }
-    graph.add_commands(.SkyLight, "sky light", [depth, normal, renderer.ambient_sky.depth_atlas.as_ref().resource_id()], [sky])
+    let air = renderer.atmosphere.resources()
+    if renderer.atmosphere.is_on() { graph.add_compute_pass(.Atmosphere, "atmosphere", [], air, render_graph.PassSize { draws: renderer.atmosphere.dispatch_count() }) }
+    graph.add_commands(.SkyLight, "sky light", [depth, normal, renderer.ambient_sky.depth_atlas.as_ref().resource_id(), air[3]], [sky])
     let (sun_shadows, moving_shadows) = (renderer.sun_shadows.static_map.as_ref().resource_id(), renderer.sun_shadows.dynamic_map.as_ref().resource_id())
     let lamp_shadows = renderer.lights.shadow_map.as_ref().resource_id()
-    graph.add_commands(.Lighting, "lighting", [depth, normal, tint, material, sky, sun_shadows, moving_shadows, lamp_shadows], [targets.light.as_ref().resource_id()])
+    graph.add_commands(.Lighting, "lighting", [depth, normal, tint, material, sky, sun_shadows, moving_shadows, lamp_shadows, air[0], air[1], air[2], air[3]], [targets.light.as_ref().resource_id()])
     let scene_draws = renderer.emissive_draw_count(lists) + renderer.model_draws.draw_count(lists.transparent)
     graph.add_render_pass(
         .Scene, "scene", [platform.ColorTarget { texture: targets.light.as_ref() }], .Some(render_graph.DepthTarget { texture: targets.depth.as_ref() }),
-        [sun_shadows, moving_shadows, lamp_shadows, renderer.auto_exposure.last_exposure().resource_id()], render_graph.PassSize { draws: scene_draws, parts: std.num.max(scene_draws, 1) }
+        [sun_shadows, moving_shadows, lamp_shadows, renderer.auto_exposure.last_exposure().resource_id(), air[0], air[1], air[2], air[3]], render_graph.PassSize { draws: scene_draws + renderer.night_draw_count(), parts: std.num.max(scene_draws, 1) }
     )
     graph.leave_open()
 }
@@ -124,7 +126,12 @@ priv fn Renderer.record_pass(renderer: Renderer, recording: render_graph.Recordi
     match recording.commands {
         .Render(pass) => renderer.record_parts(pass, recording.pass, recording.first_part, recording.end_part, data)
         .Frame(frame) => renderer.record_commands(frame, recording.pass, data)
-        .Compute(_) => {}
+        .Compute(pass) => {
+            match recording.pass {
+                .Atmosphere => renderer.atmosphere.record(pass, renderer.view)
+                _ => { assert false }
+            }
+        }
     }
 }
 
@@ -164,9 +171,10 @@ priv fn Renderer.draw_view(renderer: Renderer, pass: platform.RenderPass, view: 
     if end_part > model_draws { renderer.character_draws.draw(pass, view, characters, true) }
 }
 
-// First the parts that shine, then the transparent ones from back to front.
+// First the stars and the moon, because everything else stands before them. Then the parts that shine, and then the transparent ones from back to front.
 priv fn Renderer.draw_scene_parts(renderer: Renderer, pass: platform.RenderPass, first_part: u64, end_part: u64, data: FrameData) needs { platform.Rt } {
     renderer.bind_scene(pass, data)
+    if first_part == 0 { renderer.draw_night_sky(pass, data) }
     let emissive_draws = renderer.emissive_draw_count(data.lists)
     if data.lists.emissive is .Some(list) && first_part < emissive_draws {
         pass.set_depth_state(renderer.scene_depth_state)
@@ -182,7 +190,7 @@ priv fn Renderer.record_commands(renderer: Renderer, frame: platform.Frame, engi
     match engine_pass {
         .ProbeCopies => renderer.copy_probe(frame)
         .Decals => renderer.decals.draw(frame, renderer.view, targets.tint.as_ref(), targets.depth.as_ref(), targets.normal.as_ref())
-        .SkyLight => renderer.ambient_sky.draw(frame, renderer.view, data.sky, targets.depth.as_ref(), targets.normal.as_ref(), targets.sky.as_ref())
+        .SkyLight => renderer.ambient_sky.draw(frame, renderer.view, data.sky, targets.depth.as_ref(), targets.normal.as_ref(), targets.sky.as_ref(), renderer.measured_sky())
         .Lighting => {
             // The order is that of the slots in shaders/flat_renderer_surface.slang, with the light of the sky from flat_renderer_ambient.slang as number 3.
             let from = [targets.depth.as_ref(), targets.normal.as_ref(), targets.tint.as_ref(), targets.sky.as_ref(), targets.material.as_ref()]

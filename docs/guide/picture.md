@@ -331,3 +331,12 @@ To drag a thing with the mouse in window pixels, multiply the movement by `Canva
 - Forma makes the models: <https://github.com/wrong-nebula/forma>, version 0.4.6. Give its path in `FORMA`.
 - BoneDry makes the rigs: <https://github.com/wrong-nebula/bonedry>. The engine reads version 2 of `.bdc`. Commit `a2cc208` of BoneDry does not write that version without changes. Give the path of a BoneDry that writes it in `BONEDRY`.
 - `uv` runs the Python scripts.
+
+
+## Sun, air, stars and moon
+
+Use `skylight.Sky.from_day(day, .Some(atmosphere.Air {}))` or pass the same last argument to `weather_view.sky_in` to compute daylight, haze and the night sky. With no air argument the sky uses its original colors. The atmosphere uses kilometers internally. Give `Air.height_above_sea` in meters and set `Air.haze` to 1 for a clear day or 0 for clean air.
+
+Set `AppConfig.night_sky_folder` to `.Some("../../assets/sky")` when launching from a sample folder. Include the two [night sky assets](../../assets/sky/SOURCES.md) at the configured path when packing the app. A game can also call `app.renderer.load_night_sky(folder)?` after startup. Without those files, leave the folder unset to keep the moonlight without drawing the disc and stars.
+
+The date, hour and latitude come from `time_of_day.Day`. The year defaults to 2026. The time is local solar time at the prime meridian. The existing calendar still has 365 days.

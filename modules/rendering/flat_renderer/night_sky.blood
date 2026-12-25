@@ -1,0 +1,103 @@
+namespace flat_renderer
+
+// Slots of shaders/flat_renderer_night.slang. The moon has the last texture of the range of the atmosphere.
+const NIGHT_SLOT: u64 = 3
+priv const STARS_SLOT: u64 = 2
+priv const MOON_PICTURE_SLOT: u64 = 51
+priv const STAR_BYTES: u64 = 8
+priv const QUAD_VERTICES: u64 = 6
+// The mean of assets/sky/moon.png in linear light, as tools/night_sky.py makes it.
+priv const MOON_PICTURE_MEAN: f32 = 0.25
+
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+pub struct NightData {
+    // They turn the place of a star into its direction.
+    pub star_rows: [simd<f32, 4>; 3]
+    pub moon_right: simd<f32, 4>
+    pub moon_up: simd<f32, 4>
+    pub sun_from_moon: simd<f32, 4>
+    pub star_limit: f32
+    pub star_light: f32
+    pub moon_brightness: f32
+    pub reserved: f32
+}
+
+fn night_shader_header() -> platform.ShaderHeader {
+    let struct_text = platform.shader_struct<NightData>()
+    platform.ShaderHeader {
+        shader: "flat_renderer_night", text: "$struct_text\n#define NIGHT_ARGS constant NightData& night [[buffer(${NIGHT_SLOT})]]\n"
+        slang: "$struct_text\n${platform.slang_constants("NightData", "night", NIGHT_SLOT)}\n"
+    }
+}
+
+struct NightSky { stars: platform.Buffer, star_count: u64, moon_picture: platform.Texture }
+
+@derive(Copy) struct NightPipelines { stars: platform.Pipeline, moon: platform.Pipeline }
+
+fn NightPipelines.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> NightPipelines needs { platform.Rt } fails { platform.GpuError } {
+    let library = shaders.library("flat_renderer_night")?
+    let stars = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "star_vs", fragment_function: "star_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha })?
+    let moon = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "moon_vs", fragment_function: "moon_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha })?
+    NightPipelines { stars, moon }
+}
+
+// Loads the stars and the picture of the moon from assets/sky of the engine. Without them a sky with air has the light of the moon, but shows neither.
+pub fn Renderer.load_night_sky(mut renderer: Renderer, folder: str) needs { platform.Rt, std.sys.Fs } fails { platform.GpuError } {
+    let path = "$folder/stars.bin"
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail platform.GpuError { message: "cannot read the stars in $path" } }
+    if bytes.is_empty() || bytes.len() % STAR_BYTES != 0 { fail platform.GpuError { message: "$path holds no whole stars" } }
+    let picture = model_renderer.load_texture(folder, "moon.png")?
+    let loaded = NightSky { stars: renderer.gpu.create_buffer_u8(bytes), star_count: bytes.len() / STAR_BYTES, moon_picture: picture.upload(renderer.gpu) }
+    if std.mem.replace(mut renderer.night_sky, .Some(move loaded)) is .Some(old) {
+        let NightSky { stars, moon_picture, .. } = move old
+        stars.free()
+        moon_picture.free()
+    }
+}
+
+// The stars and the moon.
+fn Renderer.night_draw_count(renderer: Renderer) -> u64 { if renderer.night_sky.is_some() && renderer.atmosphere.is_on() { 2 } else { 0 } }
+
+// The pass has the sky and the air for its fragment shaders already.
+fn Renderer.draw_night_sky(renderer: Renderer, pass: platform.RenderPass, data: FrameData) needs { platform.Rt } {
+    let .Some(night_sky) = renderer.night_sky else { return }
+    let .Some(lit) = data.lit_air else { return }
+    let night = night_data(lit)
+    pass.set_vertex_data(camera.VIEW_SLOT, renderer.view.constants)
+    renderer.atmosphere.bind_vertex(pass)
+    pass.set_vertex_value(NIGHT_SLOT, night)
+    // The clouds hide the stars.
+    pass.set_vertex_value(SETTINGS_SLOT, data.settings)
+    pass.set_depth_state(renderer.scene_depth_state)
+    pass.set_cull_mode(.None)
+    // The brightest star of the catalogue has the magnitude -1.46. By day it is not visible, so the graphics card has nothing to do.
+    if lit.star_limit > -1.5 {
+        pass.set_pipeline(renderer.night_pipelines.stars)
+        pass.set_vertex_buffer(STARS_SLOT, night_sky.stars, 0)
+        pass.draw(.Triangles, 0, night_sky.star_count * QUAD_VERTICES, 1, 0)
+    }
+    if lit.heavens.moon_direction.y > -lit.heavens.moon_radius {
+        pass.set_pipeline(renderer.night_pipelines.moon)
+        pass.set_fragment_value(NIGHT_SLOT, night)
+        pass.set_fragment_texture(MOON_PICTURE_SLOT, night_sky.moon_picture)
+        pass.draw(.Triangles, 0, QUAD_VERTICES, 1, 0)
+    }
+}
+
+priv fn night_data(lit: atmosphere.LitAir) -> NightData {
+    let heavens = lit.heavens
+    let right = heavens.moon_direction.cross(heavens.moon_north).normalize_or_zero()
+    let brightness = lit.moon_brightness / MOON_PICTURE_MEAN * (atmosphere.moon_phase_share(heavens.moon_phase.to_f64()) / disc_share(heavens.moon_phase.to_f64())).to_f32()
+    NightData {
+        star_rows: [platform.float4_from(heavens.star_rows[0], 0.0), platform.float4_from(heavens.star_rows[1], 0.0), platform.float4_from(heavens.star_rows[2], 0.0)]
+        moon_right: platform.float4_from(right, 0.0), moon_up: platform.float4_from(right.cross(heavens.moon_direction), 0.0), sun_from_moon: platform.float4_from(heavens.sun_from_moon, 0.0)
+        star_limit: lit.star_limit, star_light: lit.star_light, moon_brightness: brightness, reserved: 0.0
+    }
+}
+
+// How bright a moon is in this phase, against a full one, if its ground follows the law of Lommel and Seeliger alone (Hapke, "Theory of Reflectance and Emittance Spectroscopy", for the whole disc). The real moon loses more, and the rest goes into the brightness of its disc.
+priv fn disc_share(phase: f64) -> f64 {
+    // A new moon has no light, and the formula ends there. At 170 degrees nothing is left to see.
+    let half = std.f64.clamp(phase, 1.0e-3, 170.0 * std.f64.PI / 180.0) / 2.0
+    1.0 - std.f64.sin(half) * std.f64.tan(half) * std.f64.ln(1.0 / std.f64.tan(half / 2.0))
+}

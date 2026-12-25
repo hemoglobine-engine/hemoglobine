@@ -35,6 +35,15 @@
     }
 }
 
+[ForceInline] float4 sample_volume(Texture3D<float4> volume, float3 place) {
+    __target_switch {
+    case metal:
+        __requirePrelude("constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);");
+        __intrinsic_asm "$0.sample(linear_sampler, $1)";
+    default: return volume.SampleLevel(linear_sampler_slot, place, 0);
+    }
+}
+
 [ForceInline] float4 sample_mip(Texture2D<float4> image, float2 place, float mip_level) {
     __target_switch {
     case metal:

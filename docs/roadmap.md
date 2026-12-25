@@ -62,7 +62,7 @@ These files must compile without an edit. So every public call that they use kee
 
 ### Slots of the shaders
 
-These tables hold every slot of `shaders/`. There is no compute shader yet, so no slot for compute is in use. On Metal no sampler has a slot either: each stands in its shader as a `constexpr sampler`.
+These tables hold every slot of `shaders/`. On Metal no sampler has a slot either: each stands in its shader as a `constexpr sampler`.
 
 One function can have 31 buffers, 128 textures and 16 samplers, and a `constexpr sampler` counts too (Apple, Metal Feature Set Tables, October 2026, page 6). The light pass has 2 of them, and the textured transparent models have 3.
 
@@ -160,7 +160,15 @@ Samplers of `samplers.slang`. They have a slot on Vulkan only, where the pipelin
 
 The game picks the numbers for `fog_of_war_view.FanRenderer`, `water_view.Surface`, `water_view.FlowMarks`, `plants_view.TreeRenderer` and `plants_view.InstanceStreamer`. The shaders of `samples/studio` take fragment buffers 0 and 1 and fragment textures 0 to 2.
 
-These ranges are reserved, with the same numbers for vertex, fragment and compute. Nothing uses them yet. What has a slot today keeps it until its owner moves it. The sizes of the ranges have no source: each has some room to grow.
+The sky uses these slots when a game supplies an atmosphere.
+
+| Stage | Buffers | Textures |
+|---|---|---|
+| Atmosphere compute | View 0, sky colors 1, air 25 | Output 0, volume output 1, multiple scattering 2, sky 48, transmittance 50 |
+| Stars and moon | View 0, stars 2, night 3, settings 11, air 25 | Transmittance 50, moon 51 |
+| Lighting and scene | Air 25 | Sky 48, haze 49, transmittance 50 |
+
+These ranges are reserved, with the same numbers for vertex, fragment and compute. What has a slot today keeps it until its owner moves it. The sizes of the ranges have no source: each has some room to grow.
 
 | For | Buffers | Textures | Samplers |
 |---|---|---|---|
