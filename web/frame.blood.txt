@@ -1,24 +1,36 @@
-// Connects Game of the package GAME to the browser host of Blood, ui.web. The function make_web of the editor writes this file.
+// Connects Game of the package GAME to the browser host of Blood. The function make_web of the editor writes this file.
+// The game draws everything as rectangles and prints its own texts, so the program needs nothing of Blood's package ui, only the form of its pictures: web/host/abi.js.
 namespace web_frame
 
-@derive(Copy) enum Msg { None }
+priv const ABI_VERSION: u32 = 2
+// FLAG_BUSY and FLAG_ANIMATING: the page asks for the next picture at once.
+priv const MOVING: u32 = 5
 
-struct Page {}
+// One rectangle as the shader reads it, 80 bytes. Four numbers of 16 bits stand in two words.
+@repr(C) @derive(Copy)
+pub struct Quad {
+    x: f32, y: f32, w: f32, h: f32
+    clip_x: f32 = 0.0, clip_y: f32 = 0.0, clip_w: f32, clip_h: f32
+    kind: u32 = 0, flags: u32 = 0
+    radii: (u32, u32) = (0, 0), border: (u32, u32) = (0, 0)
+    fill: (u32, u32), second_ink: (u32, u32)
+    shadow: (u32, u32) = (0, 0)
+}
 
 struct State {
     game: GAME.Game
-    page: Page
-    surface: ui.web.Surface<Msg>
-    inks: Vec<ui.Color>
+    inks: Vec<(u32, u32)>
     w: f32
     h: f32
     last_ns: u64 = 0
 }
 
-// The game prints its own texts, so the page adds nothing.
-fn draw(page: Page, mut v: ui.View<Msg>) { v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v => () } }
+fn half_pair(a: f32, b: f32) -> u32 { a.to_f16().to_bits().to_u32() | b.to_f16().to_bits().to_u32() << 16 }
 
-fn on(mut page: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { cmds }
+fn linear(color: u32, shift: u32) -> f32 {
+    let share = (color >> shift & 255).to_f32() / 255.0
+    if share <= 0.04045 { share / 12.92 } else { std.f32.pow((share + 0.055) / 1.055, 2.4) }
+}
 
 fn new_game(is_still: bool) -> GAME.Game needs { std.tasks.Tasks } {
     let made = try { GAME.Game.new(files(), 20251, is_still)? }
@@ -30,12 +42,10 @@ fn new_game(is_still: bool) -> GAME.Game needs { std.tasks.Tasks } {
 
 @export("open_surface")
 pub fn open_surface(width: f32, height: f32, reduced: bool) -> u64 {
-    let inks: Vec<ui.Color> = []
-    for (color, opacity) in halftone.inks() { inks.push(ui.Color.from_rgb(color, opacity)) }
+    let inks: Vec<(u32, u32)> = []
+    for (color, opacity) in halftone.inks() { inks.push((half_pair(linear(color, 16) * opacity, linear(color, 8) * opacity), half_pair(linear(color, 0) * opacity, opacity))) }
     let game = provide { std.tasks.PoolTasks } { new_game(reduced) }
-    std.hot.box_new<State>(State {
-        game: move game, page: Page {}, surface: ui.web.Surface.open<Msg>(width, height, reduced), inks: move inks, w: width, h: height
-    })
+    std.hot.box_new<State>(State { game: move game, inks: move inks, w: width, h: height })
 }
 
 @export("close_surface")
@@ -45,7 +55,7 @@ pub fn close_surface(handle: u64) -> bool { std.hot.try_box_drop<State>(handle) 
 pub fn step_surface(handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32]) -> u32 {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
     defer { std.hot.box_put<State>(handle, move s) }
-    // The numbers of the events are those of js/abi.js. Places come in sixteenths of a pixel.
+    // The numbers of the events are those of abi.js. Places come in sixteenths of a pixel.
     let (x, y) = (a.to_f32() / 16.0, b.to_f32() / 16.0)
     match kind {
         2 => {
@@ -64,115 +74,23 @@ pub fn step_surface(handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i
         s.last_ns = now_ns
         s.game.update(dt, s.w, s.h)
     }
-    let h = s.surface.step_with(mut s.page, now_ns, kind, mods, a, b, draw, on)
-    h.quads += s.game.strokes.len().to_u32()
-    h.wakeup = .Now
-    ui.web.write_header(h, mut header)
+    for i in 0..header.len() { header[i] = 0 }
+    header[0] = ABI_VERSION
+    header[1] = MOVING
+    header[2] = s.game.strokes.len().to_u32()
+    1
 }
 
-@export("edit_surface")
-pub fn edit_surface(handle: u64, id: u64, time_ns: u64, basis: u64, command: u32, anchor: u32, caret: u32, data: [u8]) -> bool { false }
-
 @export("read_surface_quads")
-pub fn read_surface_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+pub fn read_surface_quads(handle: u64, mut out: [Quad]) -> u32 {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
     defer { std.hot.box_put<State>(handle, move s) }
     let count = s.game.strokes.len()
     if out.len() < count { return 0 }
-    let page = ui.Rect.new(0.0, 0.0, s.w, s.h)
     for i in 0..count {
         let stroke = s.game.strokes[i]
         let ink = s.inks[stroke.ink]
-        out[i] = ui.engine.quad(ui.Rect.new(stroke.x, stroke.y, stroke.w, stroke.h), page, 0, 0, 0.0, 0.0, ink, ink, 0.0, 0.0, 0.0, 1.0)
+        out[i] = Quad { x: stroke.x, y: stroke.y, w: stroke.w, h: stroke.h, clip_w: s.w, clip_h: s.h, fill: ink, second_ink: ink }
     }
-    let len = out.len()
-    count.to_u32() + s.surface.copy_quads(mut out[count..len])
-}
-
-@export("read_surface_text")
-pub fn read_surface_text(handle: u64, mut out: [u8]) -> u32 {
-    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
-    defer { std.hot.box_put<State>(handle, move s) }
-    let len = out.len()
-    s.surface.copy_text(mut out[0u64..len])
-}
-
-@export("read_surface_tris")
-pub fn read_surface_tris(handle: u64, mut out: [ui.engine.TriInst]) -> u32 {
-    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
-    defer { std.hot.box_put<State>(handle, move s) }
-    let len = out.len()
-    s.surface.copy_tris(mut out[0u64..len])
-}
-
-@export("read_surface_icons")
-pub fn read_surface_icons(handle: u64, mut out: [ui.engine.IconRun]) -> u32 {
-    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
-    defer { std.hot.box_put<State>(handle, move s) }
-    let len = out.len()
-    s.surface.copy_icons(mut out[0u64..len])
-}
-
-@export("read_surface_runs")
-pub fn read_surface_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
-    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
-    defer { std.hot.box_put<State>(handle, move s) }
-    let len = out.len()
-    s.surface.copy_runs(mut out[0u64..len])
-}
-
-@export("read_surface_glyphs")
-pub fn read_surface_glyphs(handle: u64, mut out: [ui.engine.GlyphInst]) -> u32 {
-    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
-    defer { std.hot.box_put<State>(handle, move s) }
-    let len = out.len()
-    s.surface.copy_glyphs(mut out[0u64..len])
-}
-
-@export("read_surface_strokes")
-pub fn read_surface_strokes(handle: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
-    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
-    defer { std.hot.box_put<State>(handle, move s) }
-    let len = out.len()
-    s.surface.copy_strokes(mut out[0u64..len])
-}
-
-@export("read_surface_images")
-pub fn read_surface_images(handle: u64, mut out: [ui.engine.ImageInst]) -> u32 {
-    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
-    defer { std.hot.box_put<State>(handle, move s) }
-    let len = out.len()
-    s.surface.copy_images(mut out[0u64..len])
-}
-
-@export("read_surface_clips")
-pub fn read_surface_clips(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 {
-    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
-    defer { std.hot.box_put<State>(handle, move s) }
-    let len = out.len()
-    s.surface.copy_clips(mut out[0u64..len])
-}
-
-@export("read_surface_controls")
-pub fn read_surface_controls(handle: u64, mut out: [ui.engine.A11yNode]) -> u32 {
-    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
-    defer { std.hot.box_put<State>(handle, move s) }
-    let len = out.len()
-    s.surface.copy_controls(mut out[0u64..len])
-}
-
-@export("read_surface_names")
-pub fn read_surface_names(handle: u64, mut out: [u8]) -> u32 {
-    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
-    defer { std.hot.box_put<State>(handle, move s) }
-    let len = out.len()
-    s.surface.copy_names(mut out[0u64..len])
-}
-
-@export("read_surface_surfaces")
-pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 {
-    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
-    defer { std.hot.box_put<State>(handle, move s) }
-    let len = out.len()
-    s.surface.copy_surfaces(mut out[0u64..len])
+    count.to_u32()
 }
