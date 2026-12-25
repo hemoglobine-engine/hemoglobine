@@ -1,0 +1,193 @@
+namespace character
+
+@derive(std.Json) pub struct EffectData {
+    pub bone: str
+    pub at: Vec<f32>
+    pub to: Vec<f32> = []
+    pub radius: f32
+    pub groups: Vec<str> = []
+    pub scale: f32 = 0.0
+    pub push: f32 = 0.0
+    pub offset: Vec<f32> = []
+}
+@derive(std.Json) pub struct FeatureData {
+    pub name: str
+    pub lowest: f32 = -1.0
+    pub highest: f32 = 1.0
+    pub lengths: Vec<skeleton.GroupScale> = []
+    pub effects: Vec<EffectData> = []
+}
+@derive(std.Json) pub struct FeaturesData { pub features: Vec<FeatureData> }
+
+@derive(std.Json) pub struct Slider { pub feature: str, pub value: f32 }
+@derive(std.Json) pub struct Shape {
+    pub height: f32 = 0.0
+    pub lengths: Vec<skeleton.GroupScale> = []
+    pub sliders: Vec<Slider> = []
+    pub skin: Vec<f32> = [0.78, 0.60, 0.50]
+    pub hair: Vec<f32> = [0.20, 0.15, 0.11]
+    pub eyes: Vec<f32> = [0.90, 0.89, 0.86]
+}
+
+@derive(Copy) pub struct Effect {
+    pub bone: u32
+    pub at: math.Vec3
+    pub to: math.Vec3
+    pub radius: f32
+    pub groups: u64
+    pub scale: f32
+    pub push: f32
+    pub offset: math.Vec3
+}
+
+pub struct Feature { pub name: str, pub lowest: f32, pub highest: f32, pub lengths: Vec<skeleton.GroupScale>, pub effects: Vec<Effect> }
+pub struct Features { pub list: Vec<Feature>, pub groups: Vec<u64> }
+
+pub struct Deformer {
+    pub from: Vec<math.Vec3>
+    pub to: Vec<math.Vec3>
+    pub aims: Vec<math.Vec3>
+    pub sizes: Vec<f32>
+    pub groups: Vec<u64>
+    pub effects: Vec<Effect>
+}
+
+pub fn Features.load(path: str, rig: skeleton.Skeleton) -> Features needs { std.sys.Fs } fails { std.sys.IoError, records.BadRecord } {
+    Features.of(records.load(path)?, rig, path)?
+}
+
+pub fn Features.of(data: FeaturesData, rig: skeleton.Skeleton, name: str) -> Features fails { records.BadRecord } {
+    let names: Vec<str> = []
+    let groups: Vec<u64> = []
+    for bone in rig.bones {
+        let at = names.find_index({ n => n == bone.group }) ?? names.len()
+        if at == names.len() { names.push(bone.group.clone()) }
+        groups.push(1u64 << std.num.min(at, 63))
+    }
+    let list: Vec<Feature> = []
+    for feature in data.features {
+        let effects: Vec<Effect> = []
+        for e in feature.effects {
+            if e.radius <= 0.0 { fail records.bad("$name: ${feature.name} has an effect with no radius") }
+            let mask: u64 = 0
+            for group in e.groups {
+                let .Some(at) = names.find_index({ n => n == group }) else { fail records.bad("$name: ${feature.name} names the group $group, which no bone has") }
+                mask = mask | 1u64 << std.num.min(at, 63)
+            }
+            let at = skeleton.vec3(e.at, math.Vec3.ZERO)
+            let own = Effect {
+                bone: rig.bone(e.bone)?, at, to: skeleton.vec3(e.to, at), radius: e.radius, groups: mask, scale: e.scale, push: e.push, offset: skeleton.vec3(e.offset, math.Vec3.ZERO)
+            }
+            effects.push(own)
+            if at.x != 0.0 || own.to.x != 0.0 {
+                effects.push(Effect {
+                    bone: rig.bones[own.bone.to_u64()].mirror, at: skeleton.mirror_point(own.at), to: skeleton.mirror_point(own.to), offset: skeleton.mirror_point(own.offset), ..own
+                })
+            }
+        }
+        list.push(Feature { name: feature.name.clone(), lowest: feature.lowest, highest: feature.highest, lengths: feature.lengths.clone(), effects: move effects })
+    }
+    Features { list: move list, groups: move groups }
+}
+
+pub fn Features.find(features: Features, name: str) -> Option<u64> { features.list.find_index({ f => f.name == name }) }
+
+pub fn Shape.value(shape: Shape, feature: Feature) -> f32 {
+    for slider in shape.sliders { if slider.feature == feature.name { return std.f32.clamp(slider.value, feature.lowest, feature.highest) } }
+    0.0
+}
+
+pub fn Features.proportions(features: Features, shape: Shape) -> skeleton.Proportions {
+    let groups = shape.lengths.clone()
+    for feature in features.list {
+        let value = shape.value(feature)
+        if value == 0.0 { continue }
+        for length in feature.lengths {
+            let k = 1.0 + value * (length.length - 1.0)
+            let at = groups.find_index({ g => g.group == length.group }) ?? groups.len()
+            if at == groups.len() { groups.push(skeleton.GroupScale { group: length.group.clone(), length: k }) } else { groups[at].length *= k }
+        }
+    }
+    skeleton.Proportions { height: shape.height, groups: move groups }
+}
+
+pub fn Deformer.new(reference: skeleton.Skeleton, features: Features, shape: Shape) -> (skeleton.Skeleton, Deformer) {
+    let fitted = reference.with(features.proportions(shape))
+    let deformer = Deformer { from: [], to: [], aims: [], sizes: [], groups: features.groups.clone(), effects: [] }
+    for i in 0..reference.bones.len() {
+        let long = reference.bones[i].end.length()
+        deformer.from.push(reference.bones[i].rest)
+        deformer.to.push(fitted.bones[i].rest)
+        deformer.aims.push(reference.bones[i].direction())
+        deformer.sizes.push(if long > 1.0e-6 { fitted.bones[i].end.length() / long } else { 1.0 })
+    }
+    for feature in features.list {
+        let value = shape.value(feature)
+        if value == 0.0 { continue }
+        for e in feature.effects { deformer.effects.push(Effect { scale: e.scale * value, push: e.push * value, offset: e.offset.scale(value), ..e }) }
+    }
+    deformer.fit(reference, mut fitted)
+    (fitted, deformer)
+}
+
+priv fn Effect.fall(effect: Effect, p: math.Vec3) -> f32 {
+    let line = effect.to.sub(effect.at)
+    let long = line.length_sq()
+    let t = if long > 0.0 { std.f32.clamp(p.sub(effect.at).dot(line) / long, 0.0, 1.0) } else { 0.0 }
+    let d = effect.at.add(line.scale(t)).distance_sq(p) / (effect.radius * effect.radius)
+    if d >= 1.0 { 0.0 } else { (1.0 - d) * (1.0 - d) }
+}
+
+pub fn Deformer.point(deformer: Deformer, p: math.Vec3, normal: math.Vec3, weights: Weights) -> math.Vec3 {
+    let own = p
+    for effect in deformer.effects {
+        let fall = effect.fall(p)
+        if fall <= 0.0 { continue }
+        if effect.groups != 0 {
+            let share: f32 = 0.0
+            for k in 0..4 { if deformer.groups[weights.bone[k].to_u64()] & effect.groups != 0 { share += weights.share[k] } }
+            fall *= share
+        }
+        if effect.scale != 0.0 {
+            let b = effect.bone.to_u64()
+            let v = p.sub(deformer.from[b])
+            own = own.add(v.sub(deformer.aims[b].scale(v.dot(deformer.aims[b]))).scale(effect.scale * fall))
+        }
+        own = own.add(normal.scale(effect.push * fall)).add(effect.offset.scale(fall))
+    }
+    let sum = math.Vec3.ZERO
+    for k in 0..4 {
+        if weights.share[k] <= 0.0 { continue }
+        let b = weights.bone[k].to_u64()
+        sum = sum.add(deformer.to[b].add(own.sub(deformer.from[b]).scale(deformer.sizes[b])).scale(weights.share[k]))
+    }
+    sum
+}
+
+priv fn Deformer.fit(deformer: Deformer, reference: skeleton.Skeleton, mut fitted: skeleton.Skeleton) {
+    if deformer.effects.len() == 0 { return }
+    for i in 0..reference.sites.len() {
+        let bone = reference.sites[i].bone
+        let local = reference.sites[i].local
+        let p = deformer.from[bone.to_u64()].add(local.p)
+        fitted.sites[i].local.p = deformer.point(p, local.turn(math.Vec3.NEG_Z), one_bone(bone)).sub(deformer.to[bone.to_u64()])
+    }
+    for i in 0..reference.capsules.len() {
+        let c = reference.capsules[i]
+        let rest = deformer.from[c.bone.to_u64()]
+        let line = c.b.sub(c.a).normalize_or_zero()
+        let line = if line.length_sq() < 0.5 { math.Vec3.Y } else { line }
+        let side = line.cross(if std.f32.abs(line.x) < 0.7 { math.Vec3.X } else { math.Vec3.Y }).normalize_or_zero()
+        let up = line.cross(side)
+        fitted.capsules[i].ra = deformer.ring(c.bone, rest.add(c.a), side, up, c.ra)
+        fitted.capsules[i].rb = deformer.ring(c.bone, rest.add(c.b), side, up, c.rb)
+    }
+}
+
+priv fn Deformer.ring(deformer: Deformer, bone: u32, middle: math.Vec3, side: math.Vec3, up: math.Vec3, radius: f32) -> f32 {
+    let b = bone.to_u64()
+    let center = deformer.to[b].add(middle.sub(deformer.from[b]).scale(deformer.sizes[b]))
+    let sum: f32 = 0.0
+    for way in [side, side.neg(), up, up.neg()] { sum += deformer.point(middle.add(way.scale(radius)), way, one_bone(bone)).distance(center) }
+    sum * 0.25
+}
