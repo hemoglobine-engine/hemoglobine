@@ -1,0 +1,185 @@
+namespace authoring
+
+priv const GRAVITY: f32 = 9.81
+priv const SUBSTEPS: u64 = 16
+priv const TENDON: f32 = 3.0
+priv const DAMPING: f32 = 0.8
+priv const DRIVEN: u64 = 2
+priv const OPENS_FROM: f32 = 0.45
+priv const OPENS_TO: f32 = 0.9
+
+priv struct Link { dof: u64, sense: f32, rest: f32, lo: f32, hi: f32, long: f32, center: f32, mass: f32, spin: f32, straight: f32, folds: f32 }
+@derive(Copy) priv struct Drive { ahead: f32, up: f32, turn: f32 }
+
+priv struct PassiveLeg { links: Vec<Link>, upper: Link, bones: Vec<u32> }
+
+priv fn ahead_angle(v: math.Vec3) -> f32 { std.f32.atan2(-v.z, -v.y) }
+priv fn wrapped(angle: f32) -> f32 { angle - std.f32.TAU * std.f32.round(angle / std.f32.TAU) }
+
+fn swings_by_weight(rig: armature.Skeleton) -> bool { several_pairs(rig) }
+
+priv fn Link.of(rig: armature.Skeleton, bones: [u32], k: u64) -> Option<Link> {
+    let bone: view armature.Bone = rig.bones[bones[k].to_u64()]
+    if bone.dofs[0] == armature.NONE { return .None }
+    let limit = rig.dofs[bone.dofs[0].to_u64()]
+    let way = if k + 1 < bones.len() { rig.bones[bones[k + 1].to_u64()].offset } else { bone.end }
+    let long = std.f32.hypot(way.y, way.z)
+    let mass = std.f32.max(bone.mass, 1.0e-5)
+    let sense: f32 = if bone.flex.x > 0.0 { 1.0 } else { -1.0 }
+    let rest = wrapped(ahead_angle(way) - ahead_angle(bone.offset))
+    let straight = -sense * rest
+    .Some(Link {
+        dof: bone.dofs[0].to_u64(), sense, rest, lo: limit.lo, hi: limit.hi, long, center: long * 0.5, mass, spin: mass * long * long / 12.0
+        straight, folds: if limit.lo + limit.hi >= straight * 2.0 { 1.0 } else { -1.0 }
+    })
+}
+
+priv fn PassiveLeg.of(rig: armature.Skeleton, foot: u64) -> Option<PassiveLeg> {
+    let own: view armature.Foot = rig.feet[foot]
+    for limb in rig.limbs {
+        if limb.end != own.bone { continue }
+        let bones = limb.chain.clone()
+        if own.toe != armature.NONE { bones.push(own.toe) }
+        let links: Vec<Link> = []
+        for k in DRIVEN..bones.len() { links.push(Link.of(rig, bones, k)?) }
+        return .Some(PassiveLeg { links: move links, upper: Link.of(rig, bones, DRIVEN - 1)?, bones: move bones })
+    }
+    .None
+}
+
+priv fn PassiveLeg.angles(leg: PassiveLeg, frame: [f32], upper: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let up = upper
+    for link in leg.links {
+        up += link.rest + link.sense * frame[link.dof]
+        out.push(up)
+    }
+    out
+}
+
+priv fn PassiveLeg.fall(leg: PassiveLeg, at: [f32], speed: [f32], drive: Drive, upper: f32, relaxed: [f32]) -> Vec<f32> {
+    let n = leg.links.len()
+    let hung: Vec<f32> = Vec.filled(n, 0.0)
+    let inertia: Vec<f32> = Vec.filled(n, 0.0)
+    let after: f32 = 0.0
+    for back in 0..n {
+        let k = n - 1 - back
+        let own: view Link = leg.links[k]
+        hung[k] = own.mass * own.center + own.long * after
+        inertia[k] = own.spin + own.mass * own.center * own.center + own.long * own.long * after
+        after += own.mass
+    }
+    let grip: Vec<f32> = []
+    for k in 0..n {
+        let own: view Link = leg.links[k]
+        let (up, up_speed) = if k == 0 { (upper, drive.turn) } else { (at[k - 1], speed[k - 1]) }
+        let pull = TENDON * hung[k] * GRAVITY
+        grip.push(pull * (up + own.rest + own.sense * relaxed[k] - at[k]) - 2.0 * DAMPING * std.f32.sqrt(pull * inertia[k]) * (speed[k] - up_speed))
+    }
+    let h: Vec<f64> = Vec.filled(n * n, 0.0)
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+    for k in 0..n {
+        let push = grip[k] - if k + 1 < n { grip[k + 1] } else { 0.0 }
+        push -= hung[k] * (drive.ahead * std.f32.cos(at[k]) + (drive.up + GRAVITY) * std.f32.sin(at[k]))
+        for j in 0..n {
+            let shared = if j == k { inertia[k] } else { leg.links[std.num.min(j, k)].long * hung[std.num.max(j, k)] }
+            h[k * n + j] = (shared * std.f32.cos(at[k] - at[j])).to_f64()
+            push -= shared * std.f32.sin(at[k] - at[j]) * speed[j] * speed[j]
+        }
+        x[k] = push.to_f64()
+    }
+    if !ik.cholesky(mut h, n) { return Vec.filled(n, 0.0) }
+    ik.cholesky_solve(h, n, mut x)
+    [v.to_f32() for v in x]
+}
+
+priv fn PassiveLeg.stop(leg: PassiveLeg, mut at: [f32], mut speed: [f32], upper: f32, upper_speed: f32) {
+    for k in 0..leg.links.len() {
+        let own: view Link = leg.links[k]
+        let (up, up_speed) = if k == 0 { (upper, upper_speed) } else { (at[k - 1], speed[k - 1]) }
+        let bend = own.sense * (at[k] - up - own.rest)
+        let kept = std.f32.clamp(bend, own.lo, own.hi)
+        if kept == bend { continue }
+        at[k] = up + own.rest + own.sense * kept
+        speed[k] = up_speed
+    }
+}
+
+priv fn PassiveLeg.relaxed(leg: PassiveLeg, lifted: [f32], now: f32) -> Vec<f32> {
+    let fold = std.f32.max(leg.upper.folds * (now - lifted[leg.upper.dof]), 0.0)
+    [std.f32.clamp(if k == 0 { lifted[leg.links[k].dof] + leg.links[k].folds * fold } else { leg.links[k].straight }, leg.links[k].lo, leg.links[k].hi) for k in 0..leg.links.len()]
+}
+
+priv fn PassiveLeg.swing(leg: PassiveLeg, rig: armature.Skeleton, mut frames: Vec<Vec<f32>>, lifts: u64, long: u64, step: f32) {
+    let count = frames.len()
+    let first = (lifts + long) % count
+    let before = (lifts + count - 1) % count
+    let after = (first + 1) % count
+    let time = long.to_f32() * step
+    for d in 0..rig.dofs.len() {
+        if !rig.under(rig.dofs[d].bone, leg.bones[DRIVEN]) { continue }
+        let (va, vb) = ((frames[lifts][d] - frames[before][d]) / step, (frames[after][d] - frames[first][d]) / step)
+        for i in 1..long { frames[(lifts + i) % count][d] = quintic(frames[lifts][d], frames[first][d], va, vb, time, i.to_f32() / long.to_f32()) }
+    }
+    let top = leg.bones[DRIVEN].to_u64()
+    let pose = rig.rest_pose()
+    let places: Vec<math.Vec3> = []
+    let turns: Vec<f32> = []
+    for i in 0..long + 3 {
+        rig.apply(frames[(lifts + count + i - 1) % count], mut pose)
+        places.push(pose.global[top].p)
+        turns.push(ahead_angle(pose.global[top].p.sub(pose.global[leg.bones[DRIVEN - 1].to_u64()].p)))
+    }
+    let drives: Vec<Drive> = []
+    for i in 0..=long {
+        let push = places[i].add(places[i + 2]).sub(places[i + 1].scale(2.0)).scale(1.0 / (step * step))
+        drives.push(Drive { ahead: -push.z, up: push.y, turn: wrapped(turns[i + 2] - turns[i]) / (2.0 * step) })
+    }
+    let at = leg.angles(frames[lifts], turns[1])
+    let was = leg.angles(frames[before], turns[0])
+    let speed = [wrapped(at[k] - was[k]) / step for k in 0..at.len()]
+    let landing = leg.angles(frames[first], turns[long + 1])
+    let landed = leg.angles(frames[after], turns[long + 2])
+    let landing_speed = [wrapped(landed[k] - landing[k]) / step for k in 0..at.len()]
+    let dt = step / SUBSTEPS.to_f32()
+    let lifted = frames[lifts].clone()
+    for i in 0..long {
+        let relaxed = leg.relaxed(lifted, frames[(lifts + i) % count][leg.upper.dof])
+        for s in 0..SUBSTEPS {
+            let u = s.to_f32() / SUBSTEPS.to_f32()
+            let (a, b) = (drives[i], drives[i + 1])
+            let drive = Drive { ahead: std.f32.lerp(a.ahead, b.ahead, u), up: std.f32.lerp(a.up, b.up, u), turn: std.f32.lerp(a.turn, b.turn, u) }
+            let turned = turns[i + 1] + wrapped(turns[i + 2] - turns[i + 1]) * u
+            let gone = (i.to_f32() + u) * step
+            let left = std.f32.max(time - gone, step)
+            let share = std.f32.smoothstep(OPENS_FROM, OPENS_TO, gone / time)
+            let falls = leg.fall(at, speed, drive, turned, relaxed)
+            for k in 0..at.len() {
+                let opens = 6.0 * (landing[k] - at[k]) / (left * left) - (4.0 * speed[k] + 2.0 * landing_speed[k]) / left
+                speed[k] += std.f32.lerp(falls[k], opens, share) * dt
+            }
+            for k in 0..at.len() { at[k] += speed[k] * dt }
+            leg.stop(mut at, mut speed, turned + drive.turn * dt, drive.turn)
+        }
+        if i + 1 == long { break }
+        let up = turns[i + 2]
+        for k in 0..leg.links.len() {
+            let own: view Link = leg.links[k]
+            frames[(lifts + i + 1) % count][own.dof] = std.f32.clamp(own.sense * (at[k] - up - own.rest), own.lo, own.hi)
+            up = at[k]
+        }
+    }
+}
+
+fn swing_legs(rig: armature.Skeleton, planted: Vec<Vec<bool>>, mut frames: Vec<Vec<f32>>, step: f32) {
+    let count = frames.len()
+    for foot in 0..rig.feet.len() {
+        let .Some(leg) = PassiveLeg.of(rig, foot) else { continue }
+        for f in 0..count {
+            if !planted[foot][f] || planted[foot][(f + 1) % count] { continue }
+            let long: u64 = 1
+            while !planted[foot][(f + long) % count] { long += 1 }
+            leg.swing(rig, mut frames, f, long, step)
+        }
+    }
+}

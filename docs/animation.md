@@ -73,6 +73,8 @@ A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with it
 
 In a gait with a flight (`duty` below 0.5), the height of the body follows from the time when each foot lands and from its own `duty`. `pitch` rocks the trunk about the centre of mass once in each cycle: `middle` and `degrees` lean it forward, and `at` is the phase at which the chest is lowest. A gallop needs it: the chest is up when the hind legs push, and down when the fore legs carry. `rounds` (60) is the most rounds that the solver may take. The studio prints how many it took: at the limit the solve was cut off, so give a gallop more.
 
+The legs of a body with two pairs of feet fold by themselves in the swing, so `recovery`, `recovery_pace` and `toe_curl` are errors in the `feet` of such a gait. The muscles move the leg down to its first hinge (the elbow or the stifle) along the path of the foot. All joints below it are passive: they swing by their weight, a tendon folds the second hinge (the carpus or the hock) with the first one, and the fetlock and the toes hang. In the second half of the swing they open again for the landing. `clearance` is the least height of such a foot in the air.
+
 A gait also makes the motions that repeat without a step. `swings` moves a joint by a cosine: `middle` and `degrees` give its range, `times` how often it goes in one cycle, and `at` the phase of its highest value.
 
 - `"duty": 1` with `"speed": 0` keeps all feet on the ground, for an animal that stands, grazes or beats its wings on the spot.
@@ -134,7 +136,7 @@ A person is a list of sliders between -1 and 1, such as `weight`, `muscle`, `sho
 
 The dog is the example. Its files are `assets/skeletons/dog.json`, `assets/animation/dog/` and `assets/bodies/dog*`. The goose is the example of a body with two legs and two wings. It has no body mesh. The bird hops: in its gait `hop` both feet have the same `lands`. The fish has no feet, so all its gaits are `airborne`. Its length is 1, and the game scales it.
 
-1. Write `assets/skeletons/NAME.json`: bones with `flex`, `side` and `twist` limits, the mass of each part, `feet`, `limbs`, `sites` with an eye, and capsules. The origin lies on the ground under the centre of mass.
+1. Write `assets/skeletons/NAME.json`: bones with `flex`, `side` and `twist` limits, the mass of each part, `feet`, `limbs`, `sites` with an eye, and capsules. The origin lies on the ground under the centre of mass. A limb has a `root`, a `joint` (its first hinge) and an `end`, and any number of hinges between the last two: a leg of a deer has the elbow and the carpus, or the stifle and the hock. A limit of 0 is the rest pose, so a hinge that is bent at rest has its range moved by that bend. The top of a shoulder blade lies at or below the line of the back.
 2. Write `assets/animation/NAME/`: `gaits.json`, `style.json` with one posture, `limits.json` for the checker, `states.json`, `masks.json`, `foot_ik.json` and `clips/`.
 3. Build the clips: `samples/studio/run.sh build --creature NAME`. Look at the sheets. Without a body the sheet draws the capsules.
 4. Make a body mesh with the same bone names. `assets/bodies/source/make.sh WORK dog` makes the one of the dog.
