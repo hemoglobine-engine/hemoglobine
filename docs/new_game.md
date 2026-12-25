@@ -148,6 +148,23 @@ if route is .Some(found) { show_distance(found.remaining_distance()) }
 - A road with a higher `priority` has the right of way.
 - A road with `is_on_ground: false` is a bridge or a tunnel. It has routes and lanes, but it gets no surface on the ground.
 
+### Roads in a `landscape`
+
+```blood
+let plan = landscape.LandscapePlan { width: 400.0, depth: 400.0, origin: math.Vec2.new(-200.0, -200.0), kind_cell_size: .Some(0.5), heights }
+plan.add_network(network, { edge, mut road => road.verge_width = 2.0 })
+let landscape.BuildResult { terrain, road_weights, holes } = plan.build()
+let ground_type = terrain.kinds.at(x, z)
+```
+
+- `origin` is the corner with the lowest x and z. The rings, the roads and the shores of the plan are places in the world.
+- `add_network` adds each road that lies on the ground. The function changes the `landscape.Road` of an edge before the plan takes it.
+- With `kind_cell_size` the plan fills `terrain.kinds`. A cell under a road holds the `kind` of the road, and each other cell holds 0. So start the kinds of your roads at 1. The road with the higher `rank` wins.
+- Without `kind_cell_size` the kinds stay empty, and the game fills its own `KindGrid`.
+- `KindGrid.fill_line(line, half, keep, put, spares, hidden)` paints a line that is `2 * half` metres wide. A new cell is `(old & keep) | put`. A cell with one of the bits of `spares` stays as it is. A cell for which `hidden(x, z)` is true stays too, for example above a tunnel.
+- `road_weights` has one value for each point of the height grid, from 0 beside a road to 1 on it. Use it to mix the colour of the ground.
+- `holes` are the outlines of the tunnel mouths. The ground has no surface there. Give them to `landscape_view`.
+
 ## Crates, balls and barrels
 
 ```blood
