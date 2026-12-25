@@ -33,13 +33,13 @@ A new game needs the core modules. Take the others one by one when the game need
 | `file_watch` | Tells which files changed, so that a game can load them again while it runs | |
 | `timing` | Fixed time steps at a rate that the game picks, a time scale, and frame pacing | |
 | `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit, errors of the GPU | `platform`, `timing` |
-| `settings` | Player settings: name, kind, default value, file | |
+| `settings` | Player settings: name, kind, default value, a file in a folder that it makes | |
 | `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ActionSpender`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain` with height, slope, water height and ray distance, `SurfaceKinds`, `BlockedCells`, `RayTest`, `Navigator`, `Shape2D`, `StreamOutput`. The cell grid, and `FlatGround`, a flat terrain for a game with no hills | |
 | `data_tables` | JSON data tables, with errors that name the file and the key. A table reader refuses a wrong type and a key that nothing reads. `TableFile` holds one parsed file for several readers | |
-| `controls` | The actions of a game and their bindings to keys, mouse and gamepad: contexts on top of each other, pressed, held and repeated actions, axes, labels for the device in use, a file of the player's own bindings, and the menu actions that every screen of the engine takes | `data_tables`, `platform` |
+| `controls` | The actions of a game and their bindings to keys, mouse and gamepad: contexts on top of each other, pressed, held and repeated actions, presses that wait for the next fixed step, axes, labels for the device in use, a file of the player's own bindings, and the menu actions that every screen of the engine takes | `data_tables`, `platform` |
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
 | `geometry` | Small maths that all modules share: angles and directions, ranges, interpolation, smooth steps | |
-| `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error. A saved row carries the id of its table row | |
+| `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error. A saved row carries the id of its table row. `EncodedState` holds a state of any type | |
 | `audio` | Loads and synthesises sounds, plays them by group and in 3D, loops, engine sounds, music with crossfades, streamed files, loudness. `Setup` gives a typed handle for each sound, and `Player.load_sound` adds one later. `PrototypeSound` has made sounds for a game with no recordings | `interfaces`, `platform`, `rand` |
 | `fonts` | Font reader, fallback fonts for characters that the main font lacks, rasteriser, glyph atlas that drops the rows of glyphs which no frame has used for the longest time | |
 | `models` | `.body` models, their levels of detail, and texture coordinates for a model that has textures | |
@@ -54,15 +54,16 @@ A new game needs the core modules. Take the others one by one when the game need
 | `shadows` | Shadow maps of the sun, for static and for moving objects | `camera`, `platform` |
 | `lighting` | Lamps and their shadow maps | `camera`, `platform` |
 | `skylight` | Sky colours by hour, and light from the open sky | `camera`, `platform`, `shader_library`, `time_of_day` |
-| `model_renderer` | Loads groups of models, keeps their instances behind handles, and draws them in few calls, for the camera and for each shadow map. Sorts transparent models and glass. Reads the PNG and JPEG textures of the models on all cores and makes their mip levels | `camera`, `models`, `platform`, `shader_library`, `shadows`, `skeleton` |
-| `flat_renderer` | A ready renderer for models with flat colours or a base colour texture, built only from the modules above. It puts decals on walls and on the ground, and fog of war over a grid. The game can draw into its scene pass | `camera`, `interfaces`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
-| `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, audio, fixed steps with pause and time scale, frame counter, log, profiler, reload of changed files | `audio`, `camera`, `debug`, `file_watch`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `log`, `model_renderer`, `models`, `platform`, `rand`, `shader_library`, `skylight`, `timing`, `ui` |
+| `model_renderer` | Loads groups of models, keeps their instances behind handles, each with a scale for each axis and a tint, and draws them in few calls, for the camera and for each shadow map. Sorts transparent models and glass. Reads the PNG and JPEG textures of the models on all cores and makes their mip levels | `camera`, `models`, `platform`, `shader_library`, `shadows`, `skeleton` |
+| `flat_renderer` | A ready renderer for models with flat colours or a base colour texture, built only from the modules above. It has a box, a cylinder, a sphere and a plane without any file, and an exposure that follows the brightness of the picture. It puts decals on walls and on the ground, and fog of war over a grid. The game can draw into its scene pass | `camera`, `interfaces`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
+| `replay` | Scripts that press keys and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `platform`, `rand` |
+| `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, sound calls that work with and without audio, saves with their events, a script that plays without a window and makes pictures, fixed steps with pause and time scale, actions for the frame and for the steps, frame counter, log, profiler, reload of changed files | `audio`, `camera`, `controls`, `debug`, `file_watch`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `log`, `model_renderer`, `models`, `platform`, `rand`, `replay`, `save`, `shader_library`, `skylight`, `timing`, `ui` |
 
 ### Common: worlds, bodies, cameras and tools for many kinds of games
 
 | Module | Concern | Uses |
 |---|---|---|
-| `format` | Numbers and positions as text | |
+| `format` | Numbers, positions and the time of a day as text | |
 | `localization` | The texts of the game from one JSON file for each language: plural forms, values in a text, the language that fits the player, and a list of the keys that a translation lacks | `data_tables` |
 | `copy_on_write` | Arrays over a mapped file, with changes in blocks on top: one writer, many readers | |
 | `polygons` | 2D geometry: point in polygon, distance, clipping, rounded corners, circles, the outline of a line with a width, triangulation, fast lookup | |
@@ -87,7 +88,6 @@ A new game needs the core modules. Take the others one by one when the game need
 | `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, compass, toasts, animated lists, a log, a focus panel, segmented bars, banners. `Screen` is a ready HUD, and says when the pointer is over it | `geometry`, `ui` |
 | `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd. Floating texts and health bars | `camera`, `ui` |
 | `effects_view` | Turns `effects` into instance lists for one view, and draws them as soft streaks and rings in the colours of the game | `camera`, `effects`, `platform`, `shader_library` |
-| `replay` | Scripts that press keys and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `platform`, `rand` |
 | `menus` | Menus around a game: main menu, pause menu, a page to save and to load, options, loading screen, confirm dialog, end screen, and transitions. `Screen` is a ready main menu and pause menu | `geometry`, `platform`, `save`, `settings`, `ui` |
 | `tile_streaming` | Sparse textures, masks and buffers that follow the camera | `platform` |
 | `landscape` | Terrain from heights or from terraces: height, slope and ground type at a point, a water level, cliffs, roads, tunnels, trenches, pits, backdrop hills. It builds all that on all cores and caches it | `asset_cache`, `copy_on_write`, `interfaces`, `polygons` |

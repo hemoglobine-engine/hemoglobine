@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts a new game from samples/hello: a window with a model, a camera and a key.
+# Starts a new game from samples/starter: a ball that rolls and jumps, a menu, settings and a save slot.
 #   tools/new_game.sh NAME FOLDER [TITLE]
 # NAME is the package: small letters, digits and _. FOLDER must not exist yet. TITLE is the name that the player sees.
 # The game gets its own Git repository, with this engine at the current commit as a submodule in engine/.
@@ -21,10 +21,15 @@ git -C "$folder" init -q
 git clone -q "$engine" "$folder/engine"
 git -C "$folder/engine" remote set-url origin "$url"
 git -C "$folder" submodule --quiet add "$url" engine
-cp -RL "$engine/samples/hello/assets" "$folder/assets"
+mkdir "$folder/assets"
+cp -RL "$engine/samples/hello/assets/fonts" "$folder/assets/fonts"
 cp "$engine/package.lock" "$folder/package.lock"
-sed -e "s/^namespace hello\$/namespace $name/" -e "s/\"Hello\"/\"$title\"/" -e 's#"../../shaders"#"engine/shaders"#' "$engine/samples/hello/main.blood" > "$folder/main.blood"
-sed -e "s/\"hello\"/\"$name\"/" -e "s/\"hello\.main\"/\"$name.main\"/" -e 's#"../.."#"engine"#' "$engine/samples/hello/package.blood" > "$folder/package.blood"
+for source in "$engine"/samples/starter/*.blood; do
+	file=$(basename "$source")
+	[ "$file" != package.blood ] || continue
+	sed -e "s/^namespace starter\$/namespace $name/" -e "s/\"Starter\"/\"$title\"/" -e 's#"../../shaders"#"engine/shaders"#' -e 's#"../hello/assets/#"assets/#' "$source" > "$folder/$file"
+done
+sed -e "s/\"starter\"/\"$name\"/" -e "s/\"starter\.main\"/\"$name.main\"/" -e 's#"../.."#"engine"#' "$engine/samples/starter/package.blood" > "$folder/package.blood"
 cat > "$folder/workspace.blood" <<END
 Workspace { members: [".", "engine"], toolchain: "0.0.22" }
 END

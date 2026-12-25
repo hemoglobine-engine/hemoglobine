@@ -8,7 +8,17 @@ tools/new_game.sh my_game ../my_game "My Game"
 ../my_game/app.sh
 ```
 
-The first line makes the folder `../my_game` with its own Git repository, the engine in `engine/`, one model, a font and `main.blood`. It does not touch a folder that exists. `run.sh` builds and starts the game. `app.sh` makes `out/My Game.app`.
+The first line makes the folder `../my_game` with its own Git repository, the engine in `engine/`, a font and the code. It does not touch a folder that exists. `run.sh` builds and starts the game. `app.sh` makes `out/My Game.app`.
+
+The new game is a copy of `samples/starter`: a ball that rolls, jumps and collects coins, with a main menu, a pause menu, settings and a save slot.
+
+| File | What it holds |
+|---|---|
+| `rules.blood` | The state that a save holds, and one fixed step |
+| `commands.blood` | The actions and their keys |
+| `menu.blood` | The texts of the menus and the settings |
+| `game.blood` | One frame: saves, input, menu, steps, scene |
+| `main.blood` | The window, a script without a window, and the save worker |
 
 `tools/app.sh` makes the app for any game. Its first lines list the options.
 
@@ -35,7 +45,46 @@ app.stop(mut runner)
 - Time that passes while the game is paused or hidden is dropped.
 - `context.dt` and `context.total_time` go on during a pause. Use them for the camera and the screens.
 - `begin_scene` must come before `present` in each frame.
-- For a picture without a window, call `begin_frame` with the size, then `begin_scene`, then `draw`.
+
+## A run without a window
+
+A script can play the game and make pictures. The window and the script call the same function of the game:
+
+```blood
+fn Game.update(mut game: Game, mut app: application.App, frame: platform.Frame) -> application.ScenePass {
+    app.update_actions(mut game.actions, game.action_map, [.Play])
+    for _ in 0..app.steps.count {
+        game.actions.begin_step()
+        game.step(app.steps.seconds)
+    }
+    let _ = app.begin_scene(game.camera())
+    app.begin_scene_pass(frame, game.scene())
+}
+
+// With a window:
+while !app.input.quit_requested {
+    let .Some(context) = app.next_frame(mut runner) else { continue }
+    let scene_pass = game.update(mut app, context.frame)
+    app.present_scene(mut runner, context, scene_pass)
+}
+
+// Without a window:
+let script_run = app.start_script(application.ScriptConfig { text: "wait 1; key SPACE; wait 0.5; shot jump" })
+loop {
+    let .Some(frame) = app.next_script_frame(mut script_run)? else { break }
+    let scene_pass = game.update(mut app, frame)
+    app.finish_script_frame(mut script_run, frame, scene_pass)?
+}
+app.log.close()
+```
+
+- Each frame of a script is as long as one step, so each run gives the same result.
+- `app.frame_time` holds the length of the frame and the time since the start, with and without a window.
+- `shot jump` writes `jump.png` in `ScriptConfig.picture_folder`. `application.save_picture` writes any texture as PNG.
+- `key` takes a label from `platform.Key.label`: a letter, a digit, or a name such as `ESC`, `ENTER`, `SPACE`, `TAB`, `UP`, `DOWN`, `LEFT` and `RIGHT`. In code the same keys are `platform.Key.Escape` and `platform.Key.Enter`. `ScriptConfig.key_aliases` adds names of the game.
+- A place of the mouse is in points: the pixels of the picture, divided by `ScriptConfig.scale`.
+- An unknown command ends the run with an error that names it.
+- `samples/starter/run.sh --script "key ENTER; wait 1; shot start"` shows this. A script has its own folder for saves, so it does not touch the saves of the player.
 
 ## Models and instances
 
@@ -85,6 +134,29 @@ let _ = body.step(place, move_config, input, app.steps.seconds)
 - A walking body stops at deep water by itself. `static_world.Config.max_wading_depth` sets the depth.
 - `samples/hills` is a small program with all of this. `docs/modules.md` lists each question about the ground.
 
+## Shapes without a file
+
+A first version of a game needs no models:
+
+```blood
+let shapes = app.renderer.shapes
+let wall = model_renderer.ModelInstance { model: shapes.box, position: math.Vec3.new(0.0, 1.5, -4.0), axis_scale: math.Vec3.new(8.0, 3.0, 0.2), tint: model_renderer.Tint.from_hex(0xb8a88c) }
+let _ = app.renderer.instances.add(wall)
+```
+
+- `shapes` holds a `box`, a `cylinder`, a `sphere` and a `plane`. Each one is 1 m long in each direction, so `axis_scale` is its size in metres.
+- The position is the middle of the shape. A box of 3 m that stands on the ground has y 1.5.
+- The plane is flat and shows only its upper side.
+- `axis_scale` works for each model and comes on top of `scale`.
+
+## Exposure
+
+- `app.renderer.auto_exposure` follows the average brightness of the picture. So a dark room and a sunny yard both read well.
+- `min_exposure` and `max_exposure` are its limits. A lower `max_exposure` makes the nights darker. `middle_brightness` makes the whole picture brighter or darker.
+- `RenderSettings.exposure` multiplies the result. Use it for a fade or a flash.
+- Set `is_enabled` to false, and only `RenderSettings.exposure` counts.
+- Call `app.renderer.auto_exposure.reset()` when the camera jumps to another place. The next frame then has the right exposure at once.
+
 ## Models from Blender or from a model pack
 
 1. In Blender, export the model as glTF Binary (`.glb`) with normals and texture coordinates, with images and without compression. A `.glb` of a model pack needs no change.
@@ -103,7 +175,7 @@ The engine reads these parts of the file:
 | The names of the top nodes | The parts, 128 at most |
 
 - The tool names what it leaves out: normal maps, roughness and emissive textures, transparency, vertex colours, the skeleton.
-- `ModelInstance.tint` multiplies the texture. `opacity` works as for each other model.
+- `ModelInstance.tint` multiplies the texture. `model_renderer.Tint.from_hex(0xff8000)` takes red, green and blue as on the web, and `Tint.new` takes them from 0 to 1. `opacity` works as for each other model.
 - Models with the same picture share one texture file, and a group loads it once.
 - A game that loads on another task calls `model_renderer.load_model`, then `model_renderer.load_model_textures`, and gives both to `app.renderer.load_models`.
 
@@ -198,10 +270,50 @@ All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.
 
 - `app.input` holds the raw keys, mouse and gamepad of the frame. A small program can read them there: `app.input.pressed.contains(.Space)`.
 - A game makes an enum of its actions and an enum of its contexts, and binds them in a `controls.ActionMap`.
-- Call `Actions.update` once in each frame, before the steps. The last context in the list lies on top: it takes its bindings away from the ones below. Two actions may have the same key when they have no context in common.
+- Call `app.update_actions(mut actions, map, contexts)` once in each frame, before the steps. The last context in the list lies on top: it takes its bindings away from the ones below. Two actions may have the same key when they have no context in common.
 - `is_pressed`, `is_held`, `is_released`, `value`, `axis` and `direction` answer for the keyboard and the gamepad alike.
+- A frame can have no step, one step or several steps. So read a press for the rules with `actions.is_pressed_in_step(.Jump)`, and call `actions.begin_step()` at the start of each step. A press waits until a step takes it, and only one step gets it.
+- Read a press for a screen or the camera with `is_pressed`, once in the frame. The frame and the step both see the same press.
+- A press does not wait while the game is paused. `consume` takes a press away from the frame and from the steps.
+- A game without `App` calls `Actions.update` with `keeps_for_steps: true` when its steps read presses.
+- `ActionMap.key_label(action, app.input.last_device)` gives the name of the key for a hint on the screen. `last_device` is the keyboard or the gamepad, whichever the player used last.
 - The screens of the engine take `controls.Actions<controls.MenuAction>`. Give the game one action `Menu(controls.MenuAction)`, bind it with `controls.default_menu_bindings`, and read it with `Actions.select`. `samples/room/keys.blood` shows this.
 - `Window.rumble` shakes the gamepad.
+
+## Saves
+
+A game derives `std.Json` for a struct with its state, and names its slots in `AppConfig.saves`:
+
+```blood
+let saves = application.SaveConfig { folder_name: "My Game", slot_names: ["slot_1", "slot_2"] }
+let save_files = saves.files()
+let save_worker = application.new_save_worker()
+scope {
+    let save_task = fork { save_worker.run(save_files) }
+    play(mut app, save_worker)   // At its end it calls app.finish_saves(save_worker), and then app.stop.
+    save_worker.stop()
+    let _ = std.tasks.Task.join(move save_task)
+}
+save.Worker.release(move save_worker)
+```
+
+- The game starts the worker, because a task in Blood cannot outlive the `scope` that starts it.
+- Call `app.update_saves(save_worker)` once in each frame. The worker reads and writes the files, so the frame never waits for the disk.
+- To know the slots before the first menu, call `update_saves` and then `finish_saves` once.
+- `app.save(slot, title, state)` saves the state as it is at that moment. `app.load(slot)` asks for a saved state.
+- `app.finish_saves(save_worker)` waits until the last save is on the disk. Call it before `app.stop`.
+- `app.take_save_events()` tells what is done: `Saved`, `Loaded` with the state, or `SaveFailed` and `LoadFailed` with the reason. Read the state with `state.decode<GameState>()`. The log also gets each error.
+- `app.saves.slot_list` is the list of slots for `menus.Screen`. `app.saves.has_unsaved_progress()` tells whether steps ran since the last save.
+- `samples/starter` shows all of it.
+- `app.save` makes the text of the state in the frame. A game with a state of many megabytes uses `save.Manager` with its own type, as `samples/save_and_replay` does. Then the worker makes the text.
+
+## Sound
+
+- `AppConfig.audio_setup` lists the sounds. `audio.Setup` gives a handle for each group, sound, loop and playlist.
+- `app.play_sound(cue)` plays a sound, and `app.play_sound_at(cue, position)` plays it at a place in the world.
+- `app.set_sound_loop`, `app.set_engine_sounds` and `app.set_music` set what goes on. `app.set_volume` and `app.set_group_volume` take a volume from 0 to 1.
+- The player hears from the camera of `begin_scene`. `app.set_listener` sets another place, for example the head of the hero.
+- Without an audio setup these calls do nothing. So the rules can call them in a run without sound.
 
 ## Units and axes
 
@@ -225,7 +337,9 @@ To drag a thing with the mouse in window pixels, multiply the movement by `Canva
 
 - `App.new` goes into the resources of the app bundle, if the program runs from one. So a path such as `assets/models` works from the shell and from Finder.
 - A game that reads files before `App.new` calls `platform.enter_bundle_resources` first.
-- `platform.data_folder("My Game")` gives the folder for saves and settings. Make it with `make_dir_all` before you write.
+- `platform.data_folder("My Game")` gives the folder for saves and settings.
+- `Settings.save` makes the folder of its file. `Settings.load` fails with `NotFound` on the first start, and the default values stay.
+- `format.clock(day.hour)` gives the time as `07:05`.
 
 ## Fonts and languages
 

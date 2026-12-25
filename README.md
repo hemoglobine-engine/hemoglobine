@@ -39,7 +39,7 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
 
 ```zsh
 samples/hello/run.sh                                  # shows it
-tools/new_game.sh my_game ../my_game "My Game"        # starts a game of your own from it
+tools/new_game.sh my_game ../my_game "My Game"        # starts a game of your own from samples/starter
 ```
 
 [`docs/new_game.md`](docs/new_game.md) explains the frame, the units and axes, the pixels, the files, and which renderer each module needs.
@@ -56,6 +56,8 @@ A game chooses one of two ways:
 - It writes its own passes on `camera`, `shadows`, `lighting`, `shader_library` and `tile_streaming`. It can add its own fields to `View` with `camera.shader_header(fields)`.
 
 ## Samples
+
+`samples/starter` is the game that `tools/new_game.sh` copies: a ball that rolls, jumps and collects coins. It has a main menu, a pause menu, settings, a save slot and a script that plays it without a window. It needs no model file.
 
 `samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. Its models are placeholders. The crate has a texture and comes from a `.glb`, the poster is a decal, and `samples/room/tools/make_pictures.py` makes both. Sparks fly when the lamp goes on or off. `static_world` holds its walls, floors and door. It also opens each ready screen of the engine, all with the same calls and one `ui.ScreenStack`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
 
