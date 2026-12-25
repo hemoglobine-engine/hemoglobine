@@ -147,6 +147,57 @@ app.renderer.characters[0].hidden_parts = character.head
 - A rifle sling or a bag strap is an `animation.Strap.new(path, prop_shape, animation.StrapData {})`. `path` goes from swivel to swivel in the space of the prop, and its length is the length of the strap. `prop_shape` is a list of capsules in that space that the strap must stay out of. The strap is a chain of 12 points with fixed ends. Keep one `animation.StrapMotion` for each strap and call `StrapMotion.step` in each frame, with the place of the prop in the world, the limbs as `animation.StrapObstacle` capsules in the world and the frame time. The chain runs at 60 steps a second whatever the frame time is, and the picture shows it at the time of the frame. A limb pushes the strap and never jumps through it, and a strap that is caught slides along the limb. Up to 16 capsules count, those of the prop included. Each capsule must keep its place in the list, and a capsule with a radius of 0 is left out. `StrapMotion.links` has one transform for each point, in the space of the prop: bind the mesh to them as bones, with `Strap.points` as the rest pose and `Strap.nearest_link` for the weights. Call `StrapMotion.reset` when the strap appears: the next step puts it at rest outside all limbs, on the side it would hang to. `animation_check.strap_faults` reports a strap that passes through a limb or that is hidden.
 - `samples/animation` does all of this, with jumps, stairs, props and four bodies.
 
+## A character that animates itself
+
+`character_animator` turns one request for each step into the finished pose. It plays the states and clips, turns the body in place, aims, looks, puts the feet on the ground and keeps hands and feet on their contacts. It works for people and for animals: an animal has only the parts that its skeleton and its files have.
+
+Tell it where the ground is:
+
+```blood
+impl character_animator.Ground for Level {
+    fn foot_ground(level: Level, probe: math.Vec3) -> animation.FootGround {
+        animation.FootGround { height: level.ground_height(probe.x, probe.z), normal: level.ground_normal(probe.x, probe.z) }
+    }
+}
+```
+
+Load the files once. A name that the files do not have is an error here, and not later in the game:
+
+```blood
+let assets = "engine/assets"
+let human = armature.Skeleton.load("$assets/skeletons/humanoid.json")?
+let set = animation.AnimationSet.load(human, "$assets/animation/built", "$assets/animation/humanoid.masks.json", "$assets/animation/humanoid.states.json")?
+let animations = character_animator.CharacterAnimations.new(human, move set, character_animator.Config {})?
+let throw_stone = character_animator.Action { clip: animations.clip("throw_stone")?, slot: animations.slot("upper_body")? }
+let body = character_animator.CharacterAnimator.new(human, animations, start, 0.0)
+let request = character_animator.Request {}
+let shown_pose = human.rest_pose()
+```
+
+In each fixed step, fill the request and call `step`:
+
+```blood
+request.position = position
+request.velocity = velocity
+request.facing = facing
+request.stance = if is_crouching { .Crouch } else { .Stand }
+request.actions.clear()
+if throws { request.actions.push(throw_stone) }
+body.step(human, animations, request, level, app.steps.seconds)
+```
+
+In each frame, show the pose between the last two steps:
+
+```blood
+body.output.pose_between(human, app.steps.fraction, mut shown_pose)
+```
+
+- An action plays as long as it stands in `request.actions`. Leave it out and it fades. Change its `serial` to play it again.
+- A `Contact` holds a hand, a foot or a site at a place in the world. Give the place anew in each step, and the hand follows it. When the place is out of reach, the hand stays behind and no bone gets longer.
+- With `root_motion`, an action moves the body. Read `body.position` after `step`.
+- `body.output.events` has the events of this step, and `body.output.props` has the place of each held prop.
+- `./run.sh --stress 60`, `--contacts 20` and `--states 4` in `samples/animation` print what slides and what breaks.
+
 ## Crates, balls and barrels
 
 ```blood
