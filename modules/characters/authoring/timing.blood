@@ -12,6 +12,42 @@ fn quintic(a: f32, b: f32, va: f32, vb: f32, long: f32, u: f32) -> f32 {
     a + u * (p + u * u * ((10.0 * d - 6.0 * p - 4.0 * q) + u * ((-15.0 * d + 8.0 * p + 7.0 * q) + u * (6.0 * d - 3.0 * p - 3.0 * q))))
 }
 
+fn speed_through(before: f32, value: f32, after: f32, gone: f32, left: f32) -> f32 {
+    let s0 = (value - before) / std.f32.max(gone, 0.01)
+    let s1 = (after - value) / std.f32.max(left, 0.01)
+    if s0 * s1 <= 0.0 { return 0.0 }
+    let v = (s0 * left + s1 * gone) / std.f32.max(gone + left, 0.01)
+    let most = 1.8 * std.f32.min(std.f32.abs(s0), std.f32.abs(s1))
+    std.f32.clamp(v, -most, most)
+}
+
+@derive(Copy) pub struct Travel { pub x: f32 = 0.0, pub z: f32 = 0.0, pub yaw: f32 = 0.0, pub speed_at_start: f32 = 0.0, pub speed_at_end: f32 = 0.0 }
+
+fn Travel.of(last: KeyState, source: ClipSource) -> Travel {
+    let share = 1.0 / last.feet.len().to_f32()
+    Travel {
+        x: last.feet.fold(0.0f32, { a, f => a + f.x * share }), z: last.feet.fold(0.0f32, { a, f => a + f.z * share }), yaw: last.body.turn * DEGREE,
+        speed_at_start: std.f32.max(source.speed_at_start, 0.0), speed_at_end: std.f32.max(source.speed_at_end, 0.0)
+    }
+}
+
+fn Travel.has_speed(travel: Travel) -> bool { travel.speed_at_start > 0.0 || travel.speed_at_end > 0.0 }
+
+fn Travel.velocity(travel: Travel, speed: f32, dof: u64) -> f32 {
+    let far = std.f32.hypot(travel.x, travel.z)
+    if far < 1.0e-3 { 0.0 } else if dof == 0 { speed * travel.x / far } else if dof == 2 { speed * travel.z / far } else { 0.0 }
+}
+
+fn Travel.share_at(travel: Travel, t: f32, first: f32, last: f32) -> f32 {
+    let whole = std.f32.max(last - first, 0.01)
+    let far = std.f32.hypot(travel.x, travel.z)
+    if !travel.has_speed() || far < 1.0e-3 { return minimum_jerk((t - first) / whole) }
+    let (start, end) = (travel.speed_at_start, travel.speed_at_end)
+    let long = if start > 0.0 && end > 0.0 { whole } else { std.f32.min(2.0 * far / (start + end), whole) }
+    let begin = if start > 0.0 { first } else { last - long }
+    quintic(0.0, 1.0, start / far, end / far, long, std.f32.clamp((t - begin) / long, 0.0, 1.0))
+}
+
 @derive(Copy) priv struct Knot { arrive: f32, leave: f32, value: f32, speed: f32 }
 
 priv fn knots_of(plan: Plan, group: GroupStyle, longest: f32, settle: f32, dof: u64, loops: bool) -> Vec<Knot> {
@@ -37,28 +73,29 @@ priv fn knots_of(plan: Plan, group: GroupStyle, longest: f32, settle: f32, dof: 
     for k in 0..n {
         if !plan.keys[k].pass { continue }
         let wraps = loops && (k == 0 || k + 1 == n)
-        if (k == 0 || k + 1 == n) && !wraps { continue }
+        if (k == 0 || k + 1 == n) && !wraps {
+            let speed = if k == 0 { plan.travel.speed_at_start } else { plan.travel.speed_at_end }
+            if n < 2 || speed == 0.0 { continue }
+            let (a, b) = if k == 0 { (out[0], out[1]) } else { (out[k - 1], out[k]) }
+            out[k].speed = if dof == 0 || dof == 2 { plan.travel.velocity(speed, dof) } else { (b.value - a.value) / std.f32.max(b.arrive - a.leave, 0.01) }
+            continue
+        }
         let (a, b) = if wraps { (out[n - 2], out[1]) } else { (out[k - 1], out[k + 1]) }
         let gone = if wraps { out[n - 1].arrive - a.leave } else { out[k].arrive - a.leave }
         let left = if wraps { b.arrive - out[0].leave } else { b.arrive - out[k].leave }
-        let s0 = (out[k].value - a.value) / std.f32.max(gone, 0.01)
-        let s1 = (b.value - out[k].value) / std.f32.max(left, 0.01)
-        if s0 * s1 <= 0.0 { continue }
-        let v = (s0 * left + s1 * gone) / std.f32.max(gone + left, 0.01)
-        let most = 1.8 * std.f32.min(std.f32.abs(s0), std.f32.abs(s1))
-        out[k].speed = std.f32.clamp(v, -most, most)
+        out[k].speed = speed_through(a.value, out[k].value, b.value, gone, left)
     }
     out
 }
 
-priv fn value_at(knots: [Knot], t: f32, warp: f32) -> f32 {
+priv fn value_at(knots: [Knot], t: f32, warp: f32, loops: bool) -> f32 {
     let n = knots.len()
-    if t <= knots[0].leave { return knots[0].value }
+    if t <= knots[0].leave { return if loops { knots[0].value } else { knots[0].value + knots[0].speed * (t - knots[0].leave) } }
     for k in 1..n {
         let a = knots[k - 1]
         let b = knots[k]
         if t >= b.arrive {
-            if t <= b.leave || k + 1 == n { return b.value }
+            if t <= b.leave || k + 1 == n { return if loops { b.value } else { b.value + b.speed * std.f32.max(t - b.leave, 0.0) } }
             continue
         }
         let long = std.f32.max(b.arrive - a.leave, 1.0e-3)
@@ -82,17 +119,17 @@ pub fn Plan.timeline(plan: Plan, kit: Kit, loops: bool, step: f32, count: u64) -
         let knots = knots_of(plan, group, longest, kit.style.settle, d, loops)
         let omega = group.frequency * std.f32.TAU
         let ahead = 2.0 * group.damping / omega
-        let first = value_at(knots, if loops { 0.0 } else { plan.keys[0].time }, warp)
+        let first = value_at(knots, if loops { 0.0 } else { plan.keys[0].time }, warp, loops)
         let x = first
-        let v: f32 = 0.0
         let h = step / 4.0
+        let v = if loops || knots[0].speed == 0.0 { 0.0 } else { (value_at(knots, plan.keys[0].time + h, warp, loops) - first) / h }
         let rounds: u64 = if loops { 3 } else { 1 }
         for round in 0..rounds { for f in 0..count {
             let write = round + 1 == rounds
             if write { frames[f][d] = x }
             for s in 0..4 {
                 let t = (f * 4 + s).to_f32() * h + ahead
-                let to = value_at(knots, if loops { std.f32.rem_euclid(t, std.f32.max(length, 1.0e-3)) } else { t }, warp)
+                let to = value_at(knots, if loops { std.f32.rem_euclid(t, std.f32.max(length, 1.0e-3)) } else { t }, warp, loops)
                 if loops && f + 1 == count { break }
                 v += (omega * omega * (to - x) - 2.0 * group.damping * omega * v) * h
                 x += v * h

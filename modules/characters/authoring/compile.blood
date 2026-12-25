@@ -64,6 +64,28 @@ priv const FOOT_TURN_RADIUS: f32 = 0.2
 priv const FULL_STEP: f32 = 0.2
 priv const LEAST_STEP: f32 = 0.15
 
+priv fn Plan.swing_time(plan: Plan, foot: u64, k: u64) -> (f32, f32) {
+    let a: view KeyState = plan.keys[k - 1]
+    let b: view KeyState = plan.keys[k]
+    let long = b.time - a.leaves
+    let (s0, s1) = b.steps[foot]
+    (if a.feet[foot].planted() { a.leaves + long * s0 } else { a.leaves }, if b.feet[foot].planted() { a.leaves + long * s1 } else { b.time })
+}
+
+priv fn Plan.foot_speed(plan: Plan, foot: u64, k: u64) -> FootPose {
+    let own = plan.keys[k].feet[foot]
+    let last = plan.keys.len() - 1
+    if own.planted() || own.free || plan.keys[k].leaves > plan.keys[k].time { return FootPose.STILL }
+    let before = if k > 0 { plan.keys[k - 1].feet[foot] } else { own }
+    let after = if k < last { plan.keys[k + 1].feet[foot] } else { own }
+    if before.free || after.free { return FootPose.STILL }
+    let gone = if k > 0 { plan.keys[k].time - plan.swing_time(foot, k).0 } else { 0.0 }
+    let left = if k < last { plan.swing_time(foot, k + 1).1 - plan.keys[k].time } else { 0.0 }
+    if k == 0 && plan.travel.speed_at_start > 0.0 { return own.rate_to(after, left) }
+    if k == last && plan.travel.speed_at_end > 0.0 { return before.rate_to(own, gone) }
+    own.speed_through(before, after, gone, left)
+}
+
 pub fn Plan.foot_at(plan: Plan, kit: Kit, foot: u64, t: f32) -> FootAt {
     let n = plan.keys.len()
     for k in 1..n {
@@ -77,14 +99,12 @@ pub fn Plan.foot_at(plan: Plan, kit: Kit, foot: u64, t: f32) -> FootAt {
         let long = b.time - a.leaves
         let still = !from.free && !to.free && std.f32.abs(from.x - to.x) + std.f32.abs(from.z - to.z) + std.f32.abs(from.yaw - to.yaw) + from.lift + to.lift < 1.0e-4
         if still { return FootAt { pose: from.lerp(to, minimum_jerk((t - a.leaves) / long)), planted: true } }
-        let (s0, s1) = b.steps[foot]
-        let t0 = if from.planted() { a.leaves + long * s0 } else { a.leaves }
-        let t1 = if to.planted() { a.leaves + long * s1 } else { b.time }
+        let (t0, t1) = plan.swing_time(foot, k)
         if t <= t0 { return FootAt { pose: from, planted: from.planted() } }
         if t >= t1 { return FootAt { pose: to, planted: to.planted() } }
         let u = (t - t0) / (t1 - t0)
         let s = minimum_jerk(u)
-        let out = from.lerp(to, s)
+        let out = if plan.travel.has_speed() { from.swing(to, plan.foot_speed(foot, k - 1), plan.foot_speed(foot, k), t1 - t0, u) } else { from.lerp(to, s) }
         let far = std.f32.hypot(to.x - from.x, to.z - from.z)
         let way = far + FOOT_TURN_RADIUS * std.f32.abs(to.yaw - from.yaw)
         let high = kit.style.step_height * std.f32.clamp(way / FULL_STEP, LEAST_STEP, 1.0) + 0.10 * std.f32.min(far, 1.0)
@@ -192,7 +212,7 @@ pub fn compile(kit: Kit, source: ClipSource) -> Compiled fails { data_tables.Dat
     }
     let lower_dofs = plan.half_dofs(rig, false)
     let upper_dofs = plan.half_dofs(rig, true)
-    if !source.loops { carry_mass(plan, rig, step, kit.style.ramp, mut lower_problems, mut frames) }
+    if !source.loops { move_hips(mass_shift(plan, rig, step, kit.style.ramp, lower_problems, frames, 0), mut lower_problems, mut frames) }
     let rounds: u64 = 0
     let cost: f64 = 0.0
     let lower_path = ik.Trajectory { problems: move lower_problems, step, loops: source.loops }
@@ -201,6 +221,25 @@ pub fn compile(kit: Kit, source: ClipSource) -> Compiled fails { data_tables.Dat
         let result = lower_path.solve(mut solver, rig, mut frames)
         rounds += result.rounds
         cost += result.cost
+        if plan.travel.has_speed() {
+            let best = frames.clone()
+            let least = std.f32.INFINITY
+            for pass in 0..=MASS_PASSES {
+                let shift = mass_shift(plan, rig, step, kit.style.ramp, lower_path.problems, frames, MASS_WINDOW)
+                let most = shift.fold(0.0f32, { a, s => std.f32.max(a, s.length()) })
+                if most >= least {
+                    frames = move best
+                    break
+                }
+                if most < MASS_REST || pass == MASS_PASSES { break }
+                best = frames.clone()
+                least = most
+                move_hips(shift, mut lower_path.problems, mut frames)
+                let again = lower_path.solve(mut solver, rig, mut frames)
+                rounds += again.rounds
+                cost = again.cost
+            }
+        }
     }
     let upper_path = ik.Trajectory { problems: move upper_problems, step, balance: 0.0, loops: source.loops }
     if anything_moves(upper_path.problems, upper_dofs) {
@@ -242,9 +281,14 @@ priv fn both(lower: ik.Problem, upper: ik.Problem) -> ik.Problem {
     out
 }
 
-priv fn carry_mass(plan: Plan, rig: armature.Skeleton, step: f32, wide: f32, mut problems: Vec<ik.Problem>, mut frames: Vec<Vec<f32>>) {
+priv const MASS_PASSES: u64 = 2
+priv const MASS_REST: f32 = 0.005
+priv const MASS_WINDOW: u64 = 2
+priv const SAME_POINT: f32 = 0.03
+
+priv fn mass_shift(plan: Plan, rig: armature.Skeleton, step: f32, wide: f32, problems: [ik.Problem], frames: Vec<Vec<f32>>, window: u64) -> Vec<math.Vec2> {
     let count = frames.len()
-    if count < 3 { return }
+    if count < 3 { return [] }
     let pose = rig.rest_pose()
     let masses: Vec<Vec<math.Vec3>> = []
     for f in 0..count {
@@ -255,26 +299,41 @@ priv fn carry_mass(plan: Plan, rig: armature.Skeleton, step: f32, wide: f32, mut
     for f in 0..count {
         let mid = std.num.clamp(f, 1, count - 2)
         let (a, c) = if mid == f { (f - 1, f + 1) } else { (f, f) }
-        stances.push(ik.Stance.new(rig, masses[a], masses[f], masses[c], step, [p for p in problems[f].support]))
+        stances.push(ik.Stance.new(rig, masses[a], masses[f], masses[c], step, steady_support(problems, f, window)))
     }
     let shift = ik.shift_mass(stances, step)
-    for f in 0..count {
-        let moved = shift[f].scale(plan.motion(HIPS_PART, f.to_f32() * step, wide).share)
-        frames[f][0] += moved.x
-        frames[f][2] += moved.y
-        problems[f].reference[0] += moved.x
-        problems[f].reference[2] += moved.y
+    for f in 0..count { shift[f] = shift[f].scale(plan.motion(HIPS_PART, f.to_f32() * step, wide).share) }
+    shift
+}
+
+priv fn steady_support(problems: [ik.Problem], f: u64, window: u64) -> Vec<math.Vec3> {
+    let own = [p for p in problems[f].support]
+    if window == 0 { return own }
+    let before = f - std.num.min(f, window)
+    let after = std.num.min(f + window, problems.len() - 1)
+    let out: Vec<math.Vec3> = []
+    for p in own { if has_point(problems[before].support, p) && has_point(problems[after].support, p) { out.push(p) } }
+    if out.len() > 0 { out } else { own }
+}
+
+priv fn has_point(points: [math.Vec3], p: math.Vec3) -> bool {
+    for own in points { if own.distance(p) < SAME_POINT { return true } }
+    false
+}
+
+priv fn move_hips(shift: [math.Vec2], mut problems: Vec<ik.Problem>, mut frames: Vec<Vec<f32>>) {
+    for f in 0..shift.len() {
+        frames[f][0] += shift[f].x
+        frames[f][2] += shift[f].y
+        problems[f].reference[0] += shift[f].x
+        problems[f].reference[2] += shift[f].y
     }
 }
 
 priv fn Plan.carry(plan: Plan, rig: armature.Skeleton, mut clip: animation.Clip) {
-    let last: view KeyState = plan.keys[plan.keys.len() - 1]
-    let share = 1.0 / last.feet.len().to_f32()
-    let whole = animation.Root { x: last.feet.fold(0.0f32, { a, f => a + f.x * share }), z: last.feet.fold(0.0f32, { a, f => a + f.z * share }), yaw: last.body.turn * DEGREE }
-    let first = plan.keys[0].leaves
     for f in 0..clip.count {
-        let u = minimum_jerk((f.to_f32() * clip.step - first) / std.f32.max(last.time - first, 0.01))
-        let root = animation.Root { x: whole.x * u, z: whole.z * u, yaw: whole.yaw * u }
+        let u = plan.travel.share_at(f.to_f32() * clip.step, plan.keys[0].leaves, plan.keys[plan.keys.len() - 1].time)
+        let root = animation.Root { x: plan.travel.x * u, z: plan.travel.z * u, yaw: plan.travel.yaw * u }
         clip.roots[f] = root
         let row = f * clip.width
         root.inverse().place(rig, mut clip.angles[row..row + clip.width])
