@@ -49,7 +49,7 @@ fragment float4 lake_fs(LakeFragment in [[stage_in]], constant View& view [[buff
     float facing = saturate(dot(normal, to_eye)), mirror = 0.02 + 0.98 * pow(1 - facing, 5.0);
     float3 reflected = reflect(-to_eye, normal);
     reflected.y = abs(reflected.y);
-    float open = sunlight(view, sun, SUN_SHADOW_MAPS, in.world, float3(0, 1, 0), view_depth(view, in.world));
+    float open = sunlight(view, sun, SUN_SHADOW_MAPS, in.world, float3(0, 1, 0), view_depth(view, in.world)) * light_under_clouds(view, AIR, in.world);
     float3 sun_light = sky_colors.sun.rgb * open, sky_light = mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6);
     float cover = 1 - exp(-in.depth / lake.clear_depth);
     float3 body = to_linear(mix(lake.shallow_color.rgb, lake.deep_color.rgb, cover)) * (sky_light + sun_light * saturate(view.sun.y));

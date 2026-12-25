@@ -1,8 +1,8 @@
 // Reads the tables of the air, which atmosphere_tables.metal fills. Only a sky with `air.data.sun.w` above 0 has them. atmosphere.slang holds the same for the shaders in Slang: change both.
 constexpr sampler air_sampler(filter::linear, address::clamp_to_edge);
 
-struct Air { constant AirData& data; texture2d<float> sky_view; texture3d<float> haze_volume; texture2d<float> transmittance_table; };
-#define AIR (Air{ air_data, sky_view, haze_volume, transmittance_table })
+struct Air { constant AirData& data; texture2d<float> sky_view; texture3d<float> haze_volume; texture2d<float> transmittance_table; texture2d<float> cloud_shadows; };
+#define AIR (Air{ air_data, sky_view, haze_volume, transmittance_table, cloud_shadows })
 
 // Heights and distances are in kilometres. A height counts from the ground, because the radius of the earth leaves no digits for the metres. `cosine` belongs to the angle between a direction and the zenith.
 static inline bool has_air(Air air) { return air.data.sun.w > 0; }
