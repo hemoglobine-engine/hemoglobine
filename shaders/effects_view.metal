@@ -12,7 +12,7 @@ static inline float soft_coverage(float distance, float half_width, float softne
 vertex StreakFragment streak_vs(uint vertex_id [[vertex_id]], uint instance_id [[instance_id]], constant View& view [[buffer(0)]], STREAK_ARGS) {
     const device StreakData& streak = streaks[instance_id];
     float4 start_clip = to_clip(view, streak.start.xyz), end_clip = to_clip(view, streak.end.xyz);
-    float near_limit = 1.01 * view.back.w;
+    float near_limit = 1.01 * view.near_distance;
     if (start_clip.w < near_limit) start_clip = mix(start_clip, end_clip, (near_limit - start_clip.w) / max(end_clip.w - start_clip.w, 1e-6));
     if (end_clip.w < near_limit) end_clip = mix(end_clip, start_clip, (near_limit - end_clip.w) / max(start_clip.w - end_clip.w, 1e-6));
     StreakFragment out;

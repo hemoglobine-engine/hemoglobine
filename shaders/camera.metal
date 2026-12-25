@@ -1,13 +1,13 @@
 static inline float4 to_clip(constant View& view, float3 position) { return view.clip[0] * position.x + view.clip[1] * position.y + view.clip[2] * position.z + view.clip[3]; }
 
 static inline float3 point_at(constant View& view, float2 pixel, float depth) {
-    float distance = view.back.w / depth;
+    float distance = view.near_distance / depth;
     float2 ndc = float2(pixel.x * view.size.z * 2 - 1, 1 - pixel.y * view.size.w * 2);
-    return view.eye.xyz + view.right.xyz * (ndc.x * distance / view.right.w) + view.up.xyz * (ndc.y * distance / view.up.w) - view.back.xyz * distance;
+    return view.eye.xyz + view.right.xyz * (ndc.x * distance / view.projection_scale.x) + view.up.xyz * (ndc.y * distance / view.projection_scale.y) - view.back.xyz * distance;
 }
 
 static inline float view_depth(constant View& view, float3 position) { return dot(view.eye.xyz - position, view.back.xyz); }
-static inline float pixels_per_meter_at(constant View& view, float distance) { return view.unit.y / max(distance, 1e-4); }
+static inline float pixels_per_meter_at(constant View& view, float distance) { return view.pixels_per_meter_at_1m / max(distance, 1e-4); }
 
 static inline float3 to_srgb(float3 color) { return select(1.055 * pow(max(color, 0.0), 1.0 / 2.4) - 0.055, color * 12.92, color < 0.0031308); }
 static inline float3 to_linear(float3 color) { return select(pow((color + 0.055) / 1.055, 2.4), color / 12.92, color < 0.04045); }

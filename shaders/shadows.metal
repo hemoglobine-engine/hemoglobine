@@ -46,7 +46,7 @@ constant float SUN_ANGULAR_SIZE = 0.0093;
 
 static inline Lit sun_at(constant View& view, constant SunShadowData& sun, SunTex shadow_maps, float3 position, float3 normal, float depth) {
     Lit out = { 1, 1 };
-    if (view.sun.w <= 0) return out;
+    if (view.shadow_strength <= 0) return out;
     float dynamic_light = sun.has_dynamic > 0 ? sample_dynamic_shadow(sun, shadow_maps.movers, position, 1 / pixels_per_meter_at(view, depth)) : 1;
     out.common = dynamic_light;
     if (depth >= sun.static_range) return out;
