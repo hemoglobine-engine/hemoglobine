@@ -236,7 +236,7 @@ for i in 0..cars.cars.len() { if cars.cars[i].is_active { draw_car(i, cars.pose(
 - `Arrived` means that the person stands at the goal. `ArrivedNear(distance)` means that the way ends that many metres before it, for example at a wall. Then do not start the work at the goal.
 - Call `remove(id)` when a person dies or leaves.
 - `npc_schedule.Npcs` walks people through their day with such a `Navigator`. `Npcs.new(grid)` takes a grid over the area where they walk, with cells of a few metres. `crew.update(mut followers, mut random, others, minute, seconds, { position, feet_height, radius => place.push_out_of_solids(position, feet_height, radius) })` keeps them out of walls when they make room for each other.
-- In a house with several floors, set `feet_height` of each person in `crew.list` to the floor under the person. Otherwise people make room for somebody who stands a floor above.
+- Before each `crew.update`, set `feet_height` of each person in `crew.list` to the floor under the person, for example with `place.find_floor(person.position, person.feet_height).height`. Walls are looked for at this height, and it starts at 0.0. So on ground at another height people would walk through walls. It also keeps people from making room for somebody who stands a floor above. `find_floor` finds no floor that is more than a step above the height that it gets. So after a jump of the clock to a stop on a higher floor, the game sets the height itself.
 - For your own paths, `pathfinding.PathChanges` answers the same question: `update(ground)` tells whether the world changed, and `blocks_path` whether a path is cut.
 
 ## A short year

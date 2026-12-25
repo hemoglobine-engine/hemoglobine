@@ -13,7 +13,7 @@ pub struct Npc<D: Copy> {
     pub stops: Vec<ScheduleStop<D>>
     pub position: math.Vec2
     pub previous_position: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
-    // The game sets it to the floor under the person. People on different floors do not get in each other's way.
+    // The game sets it to the floor under the person before each update. Walls are looked for at this height, and people on different floors do not get in each other's way.
     pub feet_height: f32 = 0.0
     pub facing: f32 = 0.0
     pub speed: f32 = 1.4
@@ -22,6 +22,8 @@ pub struct Npc<D: Copy> {
     pub time_at_stop: f32 = 0.0
     pub moving: bool = false
     pub goal: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    // Where the last step that `push_out` has seen ended. A person who stands elsewhere was put there, for example onto a bed.
+    priv walked_position: Option<math.Vec2> = .None
     priv yield_offset: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
     priv stuck_time: f32 = 0.0
     priv wait_time: f32 = 0.0
@@ -45,6 +47,8 @@ pub struct Npcs<D: Copy> {
 priv const STUCK_TIMEOUT: f32 = 1.0
 priv const SIDESTEP_SPEED: f32 = 0.95
 priv const MAX_STEP: f32 = 0.1
+// A push shorter than this is rounding, and not a solid. No source.
+priv const PUSH_TOLERANCE: f32 = 1.0e-3
 
 // The grid covers the area where people walk, as in `Neighbors.new`.
 pub fn Npcs.new<D: Copy>(grid: interfaces.Grid) -> Npcs<D> { Npcs { neighbors: Neighbors.new(grid) } }
@@ -154,14 +158,30 @@ priv fn Npcs.retry_goal<D: Copy>(mut npcs: Npcs<D>, i: u64) {
 }
 
 // A person never moves further at once than the body is wide, so nobody jumps over a thin wall.
-priv fn move_past_walls(from: math.Vec2, to: math.Vec2, feet_height: f32, radius: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2) -> math.Vec2 {
+priv fn Npcs.move_past_walls<D: Copy>(mut npcs: Npcs<D>, i: u64, to: math.Vec2, push_out: (math.Vec2, f32, f32) -> math.Vec2) {
+    let from = npcs.list[i].position
+    let radius = npcs.avoidance.radius
     let distance = to.distance(from)
-    if distance <= radius || radius <= 0.0 { return push_out(to, feet_height, radius) }
+    if distance <= radius || radius <= 0.0 { return npcs.move_step(i, to, push_out) }
     let step_count = std.f32.ceil(distance / radius).to_u64()
     let step = to.sub(from).scale(1.0 / step_count.to_f32())
-    let at = from
-    for _ in 0..step_count { at = push_out(at.add(step), feet_height, radius) }
-    at
+    for _ in 0..step_count { npcs.move_step(i, npcs.list[i].position.add(step), push_out) }
+}
+
+// A person who was put into a solid moves freely until it is out. `push_out` would take the person to the nearest side of the whole bed at once, perhaps through the wall behind it.
+priv fn Npcs.move_step<D: Copy>(mut npcs: Npcs<D>, i: u64, to: math.Vec2, push_out: (math.Vec2, f32, f32) -> math.Vec2) {
+    let at = npcs.list[i].position
+    if npcs.list[i].walked_position != .Some(at) && npcs.is_in_solid(i, at, push_out) {
+        npcs.list[i].position = to
+        return
+    }
+    let on = push_out(to, npcs.list[i].feet_height, npcs.avoidance.radius)
+    npcs.list[i].position = on
+    npcs.list[i].walked_position = .Some(on)
+}
+
+priv fn Npcs.is_in_solid<D: Copy>(npcs: Npcs<D>, i: u64, at: math.Vec2, push_out: (math.Vec2, f32, f32) -> math.Vec2) -> bool {
+    push_out(at, npcs.list[i].feet_height, npcs.avoidance.radius).distance(at) > PUSH_TOLERANCE
 }
 
 priv fn Npcs.walk_to<D: Copy>(mut npcs: Npcs<D>, i: u64, to: math.Vec2, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2) {
@@ -176,8 +196,8 @@ priv fn Npcs.walk_to<D: Copy>(mut npcs: Npcs<D>, i: u64, to: math.Vec2, dt: f32,
     let (side, keep) = npcs.avoidance.steer(npcs.neighbors.nearby, agent, way)
     let on = at.add(way.scale(std.f32.min(meant * keep, distance))).add(geometry.perpendicular(way).scale(side * SIDESTEP_SPEED * dt))
     on = npcs.avoidance.separate(npcs.neighbors.nearby, AvoidingAgent { position: on, ..agent }, npcs.avoidance.radius * 2.0, 1.0)
-    on = move_past_walls(at, on, feet_height, npcs.avoidance.radius, push_out)
-    npcs.list[i].position = on
+    npcs.move_past_walls(i, on, push_out)
+    on = npcs.list[i].position
     npcs.list[i].facing = std.f32.atan2(way.y, way.x)
     npcs.list[i].moving = true
     npcs.list[i].stuck_time = update_stuck_time(npcs.list[i].stuck_time, on.sub(at).dot(way), std.f32.min(meant, distance), dt)
@@ -194,9 +214,10 @@ priv fn Npcs.idle<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
     let agent = AvoidingAgent { index: own, position: at, feet_height: npcs.list[i].feet_height }
     let aside = npcs.avoidance.step_aside(npcs.neighbors.nearby, agent, goal, npcs.list[i].yield_offset, (i % 7).to_f32() / 7.0, dt)
     let .Some(to) = aside else { return }
-    let on = move_past_walls(at, goal.add(to), agent.feet_height, npcs.avoidance.radius, push_out)
-    npcs.list[i].yield_offset = on.sub(goal)
-    npcs.list[i].position = on
+    // The way back to a stop on a bed or a chair would otherwise end at its side.
+    let returns_into_solid = to.length_sq() < npcs.list[i].yield_offset.length_sq() && npcs.is_in_solid(i, goal, push_out)
+    if returns_into_solid { npcs.list[i].position = goal.add(to) } else { npcs.move_past_walls(i, goal.add(to), push_out) }
+    npcs.list[i].yield_offset = npcs.list[i].position.sub(goal)
 }
 
 priv fn Npcs.patrol<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
