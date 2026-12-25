@@ -16,6 +16,20 @@ tools/agent_server.sh
 
 The skills in `.claude/skills` say how to work with it: `hemoglobine`, `hemoglobine-verify`, `hemoglobine-new-game` and `hemoglobine-module`.
 
+## Check levels without a game
+
+What stands in a file needs no running game and no picture. `check_levels` reads the levels of the project and computes what is wrong, in the process of the MCP server:
+
+```
+FAIL  float: Wall 1 hangs 1.5 m above the ground, and 0.02 m is allowed (level.json)
+```
+
+It finds objects that float, sink, overlap, stand twice at one place or outside of the field, unknown kinds and models, and broken numbers and rows. `kinds.json` beside the level says how large each kind is and what it looks like. `levels.KindTable` reads it for the game too, as in `samples/level_editor`, so the game and the checks cannot disagree. `rules.json` holds what must be true in this game: `reach`, such as that the player gets to each gem, and `count`. A walker goes over flat ground only.
+
+An agent does not get past the checks in silence. `start_game` and the start of the editor refuse while a level has faults, each tool that changes a level answers with the new ones, and a hook of Claude Code checks each edit and the end of a turn. An agent ends only when the faults are mended or when its last message names them. A game that an agent starts from the shell is not stopped at its start, only at the next edit or end. A person starts a game all the same, and the page Problems of the editor shows the faults. A person can also accept faults: `tools/check_scenes.sh --accept` writes them into `known_faults.json`.
+
+`tools/check_scenes.sh [FOLDER or FILE]` is the same for a build. Its exit code is 0 without a fault and 1 with one.
+
 ## What the harness promises
 
 - **No call stops the game.** Commands wait in the game until a frame can answer them, and the answers come in any order.

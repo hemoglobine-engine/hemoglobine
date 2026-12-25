@@ -1,0 +1,273 @@
+namespace agent_server
+
+// The command of `level_commands` that gives the level as it is in the running game.
+const LEVEL_TEXT_COMMAND: str = "level_text"
+priv const TEXT_NANOSECONDS: u64 = 3_000_000_000
+priv const MAX_FAULT_LINES: u64 = 20
+
+// What an answer is about. It decides which faults go with it.
+@derive(Copy) enum AnswerScope { Other, Game(u64), Workspace }
+
+@derive(Copy) enum LevelStep { Open, Asked { request: u64, until: u64 }, Known, Silent }
+
+// An answer that waits for the end of the turn. No answer goes out before the levels are checked, so nobody works on without knowing their faults.
+struct OpenAnswer { call: agent_protocol.Call, contents: Vec<agent_protocol.Content>, is_failure: bool, scope: AnswerScope, step: LevelStep = .Open }
+
+// The checks of one workspace. They live as long as the server, so that a check reads only what has changed.
+struct LevelWatch {
+    root: str
+    checker: scene_checks.Checker
+    // False from the end of a turn on, because files may change until the next one.
+    is_fresh: bool = false
+    report: scene_checks.Report = scene_checks.Report {}
+    // Faults that no answer has carried yet.
+    news: Vec<scene_checks.Finding> = []
+    newly_accepted: Vec<scene_checks.Finding> = []
+    // What could not be checked, and levels that are gone.
+    notes: Vec<str> = []
+}
+
+// The level inside of a running game while it differs from its file.
+struct GameLevel {
+    game: u64
+    folder: str
+    checker: scene_checks.Checker
+    file: str = ""
+    revision: Option<u64> = .None
+    text: Option<str> = .None
+    faults: Vec<scene_checks.Finding> = []
+    questions: Vec<u64> = []
+    // The number of the last question that the game has answered.
+    answered: u64 = 0
+}
+
+@derive(std.Json) priv struct LevelText { file: str, revision: u64, is_saved: bool, text: Option<str> = .None }
+
+priv fn is_same(first: scene_checks.Finding, second: scene_checks.Finding) -> bool { first.level == second.level && first.rule == second.rule && first.object == second.object && first.other == second.other }
+
+priv fn fault_words(count: u64) -> str { if count == 1 { "1 fault" } else { "$count faults" } }
+
+priv fn fault_lines(faults: [scene_checks.Finding]) -> str {
+    let lines: Vec<str> = [faults[i].line() for i in 0..std.num.min(faults.len(), MAX_FAULT_LINES)]
+    if faults.len() > lines.len() { lines.push("and ${faults.len() - lines.len()} more. `check_levels` lists all") }
+    std.text.join(lines, "\n")
+}
+
+// Reads what has changed since the last turn. Calls that overlap share one check.
+fn LevelWatch.refresh(mut watch: LevelWatch) needs { std.sys.Fs, std.sys.Clock } {
+    if watch.is_fresh { return }
+    watch.is_fresh = true
+    let report = watch.checker.check_all()
+    for finding in report.findings {
+        let is_first = !watch.report.levels.contains(finding.level)
+        if finding.is_fault() && (finding.is_new || is_first) { watch.news.push(finding.clone()) }
+        if finding.is_accepted && !watch.report.findings.any({ old => old.is_accepted && is_same(old, finding) }) { watch.newly_accepted.push(finding.clone()) }
+    }
+    // A project without levels hears nothing.
+    if report.levels.len() + watch.report.levels.len() > 0 { for note in report.notes { if !watch.report.notes.contains(note) { watch.notes.push(note.clone()) } } }
+    // What was repaired before anybody heard of it is no news.
+    let faults = report.faults()
+    watch.news.retain({ finding => faults.any({ fault => is_same(fault, finding) }) })
+    watch.report = move report
+}
+
+fn Server.watch_index(mut server: Server) -> u64 {
+    let root = server.bench.workspace.root.clone()
+    if server.watches.find_index({ watch => watch.root == root }) is .Some(index) { return index }
+    server.watches.push(LevelWatch { checker: scene_checks.Checker.new(root), root })
+    server.watches.len() - 1
+}
+
+// The faults in the files of a game: in the levels of its folder, and in those that belong to no project.
+fn Server.file_faults(mut server: Server, project: Option<u64>) -> Vec<scene_checks.Finding> needs { std.sys.Fs, std.sys.Clock } {
+    let at = server.watch_index()
+    server.watches[at].refresh()
+    let faults: Vec<scene_checks.Finding> = []
+    for fault in server.watches[at].report.faults() {
+        let owner = server.owner_of(fault.level)
+        if project.is_none() || owner.is_none() || owner == project { faults.push(fault.clone()) }
+    }
+    faults
+}
+
+// The project whose folder holds the file. A project can stand inside of the folder of another one.
+priv fn Server.owner_of(server: Server, file: str) -> Option<u64> {
+    let owner: Option<u64> = .None
+    let depth: u64 = 0
+    for i in 0..server.bench.workspace.projects.len() {
+        let folder = server.bench.workspace.projects[i].folder.clone()
+        if file.starts_with("$folder/") && folder.len() > depth {
+            owner = .Some(i)
+            depth = folder.len()
+        }
+    }
+    owner
+}
+
+// Why the game does not start, or nothing. `verb` says what does not happen.
+fn Server.level_refusal(mut server: Server, project: Option<u64>, verb: str = "does not start") -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let faults = server.file_faults(project)
+    if faults.len() == 0 { return .None }
+    let name = if project is .Some(index) { server.bench.workspace.projects[index].name.clone() } else { "The game" }
+    .Some("$name $verb: ${fault_words(faults.len())} in its levels.\n${fault_lines(faults)}\nRepair the files. `check_levels` says in milliseconds if they are right. Only a person accepts a fault, in ${scene_checks.KNOWN_FILE} beside the level.")
+}
+
+// A task that makes a program which somebody can start by hand.
+fn Server.task_refusal(mut server: Server, tool: str, arguments: std.json.Value) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let key = match tool { "build" | "make_app" => "game", "run_program" => "program", _ => return .None }
+    let .Some(index) = server.bench.workspace.find(data_tables.text_or(arguments, key, "")) else { return .None }
+    if !server.bench.workspace.projects[index].is_game { return .None }
+    if tool == "run_program" { return .Some("${server.bench.workspace.projects[index].name} is a game and does not end by itself. `start_game` starts it, and all tools reach it then.") }
+    server.level_refusal(.Some(index), "is not built")
+}
+
+fn Server.check_levels(mut server: Server, call: agent_protocol.Call, arguments: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    let root = server.bench.workspace.root.clone()
+    let file = data_tables.text_or(arguments, "file", "")
+    let at = server.watch_index()
+    server.watches[at].refresh()
+    let report = if file == "" { server.watches[at].report.clone() } else { server.watches[at].checker.check_file(file) }
+    let time = "${format.decimal(report.milliseconds.to_f32(), 2)} ms"
+    if report.levels.len() == 0 {
+        let known: Vec<str> = [level.replace("$root/", "") for level in server.watches[at].report.levels]
+        let levels = if known.len() == 0 { "This workspace has no level." } else { "The levels: ${std.text.join(known, ", ")}" }
+        if file == "" { server.say(call, "$levels $time") } else if is_there(root, file) { server.say(call, "$file has a part in no level, so nothing was checked. $levels") } else { server.refuse(call, "there is no file $file. $levels") }
+        return
+    }
+    let faults = report.faults()
+    let count = if report.levels.len() == 1 { "1 level" } else { "${report.levels.len()} levels" }
+    let verdict = if faults.len() == 0 { "passed: $count in $time" } else { "FAILED: ${fault_words(faults.len())} in $count, checked in $time" }
+    server.say(call, "$verdict\n${std.text.join(report.lines(data_flag(arguments, "passed")), "\n")}")
+}
+
+priv fn is_there(root: str, file: str) -> bool needs { std.sys.Fs } { (try { std.sys.Fs.exists(if file.starts_with("/") { file.clone() } else { "$root/$file" })? }).ok() ?? false }
+
+fn Server.answer(mut server: Server, call: agent_protocol.Call, move contents: Vec<agent_protocol.Content>, scope: AnswerScope, is_failure: bool = false) { if call != NOBODY { server.answers.push(OpenAnswer { call, contents: move contents, is_failure, scope }) } }
+
+// Sends the answers of this turn, each with the faults that its reader must know. An answer of a game with a level waits until the game has said how that level is now.
+fn Server.send_answers(mut server: Server, replies: [workbench.Reply]) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if server.answers.len() > 0 { server.send_ready_answers(replies) }
+    for watch in mut server.watches { watch.is_fresh = false }
+}
+
+priv fn Server.send_ready_answers(mut server: Server, replies: [workbench.Reply]) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let now = std.sys.Clock.now()
+    server.read_level_texts(replies)
+    let open = std.mem.take(mut server.answers)
+    let asked: Vec<AskedGame> = []
+    let ready: Vec<OpenAnswer> = []
+    for one in move open {
+        let answer = move one
+        answer.step = server.next_level_step(answer, now, mut asked)
+        if answer.step is .Asked { .. } { server.answers.push(move answer) } else { ready.push(move answer) }
+    }
+    if ready.len() == 0 { return }
+    let at = server.watch_index()
+    server.watches[at].refresh()
+    for one in move ready {
+        let OpenAnswer { call, contents, is_failure, scope, step } = move one
+        let words = server.level_words(contents, scope, step)
+        if words != "" { contents.push(.Text(words)) }
+        server.connection.answer(call, contents, is_failure)
+    }
+    server.watches[at].news.clear()
+    server.watches[at].newly_accepted.clear()
+    server.watches[at].notes.clear()
+}
+
+// Asks a game once for all answers of one turn.
+priv fn Server.next_level_step(mut server: Server, answer: OpenAnswer, now: u64, mut asked: Vec<AskedGame>) -> LevelStep needs { platform.Rt, std.sys.Fs, std.sys.Env } {
+    let .Game(game) = answer.scope else { return .Known }
+    if answer.step is .Asked { request, until } {
+        let is_known = server.game_levels.any({ level => level.game == game && level.answered >= request })
+        if is_known || server.has_ended(game) { return .Known }
+        return if now < until { answer.step } else { .Silent }
+    }
+    let until = now + TEXT_NANOSECONDS
+    for one in asked { if one.game == game { return .Asked { request: one.request, until } } }
+    let .Some(at) = server.bench.find_game(game) else { return .Known }
+    if server.bench.games[at].state != .Running || !server.bench.games[at].commands.any({ info => info.name == LEVEL_TEXT_COMMAND }) { return .Known }
+    let index = server.game_level_index(at)
+    let arguments = if server.game_levels[index].revision is .Some(revision) { "{\"known_revision\":$revision}" } else { "{}" }
+    let .Some(request) = server.bench.send(game, LEVEL_TEXT_COMMAND, arguments) else { return .Known }
+    server.game_levels[index].questions.push(request)
+    asked.push(AskedGame { game, request })
+    .Asked { request, until }
+}
+
+// A game of somebody else may stand in another workspace. Its session knows the folder.
+priv fn Server.game_level_index(mut server: Server, at: u64) -> u64 needs { platform.Rt, std.sys.Fs, std.sys.Env } {
+    let (game, process) = (server.bench.games[at].number, server.bench.games[at].process)
+    if server.game_levels.find_index({ level => level.game == game }) is .Some(index) { return index }
+    let folder = server.bench.workspace.root.clone()
+    let project = if server.bench.games[at].is_own { server.bench.workspace.find(server.bench.games[at].name) } else { Option<u64>.None }
+    if project is .Some(index) { folder = server.bench.workspace.projects[index].folder.clone() } else {
+        for session in harness.running_sessions(harness.session_folder()) { if session.process == process { folder = session.working_folder.clone() } }
+    }
+    // The lines of the faults name files from the folder of the checker.
+    let root = server.bench.workspace.root.clone()
+    server.game_levels.push(GameLevel { game, checker: scene_checks.Checker.new(if folder.starts_with("$root/") { root } else { folder.clone() }), folder })
+    server.game_levels.len() - 1
+}
+
+priv fn Server.read_level_texts(mut server: Server, replies: [workbench.Reply]) needs { std.sys.Fs, std.sys.Clock } {
+    for level in mut server.game_levels {
+        for request in level.questions.clone() {
+            match hear(replies, level.game, request) {
+                .Says(value) => level.take_text(value)
+                .Refuses(_) => ()
+                .Waits => continue
+            }
+            level.answered = std.num.max(level.answered, request)
+            level.questions.retain({ open => open != request })
+        }
+    }
+}
+
+priv fn GameLevel.take_text(mut level: GameLevel, value: str) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(answer) = (try { std.json.decode<LevelText>(value)? }).ok() else { return }
+    level.revision = .Some(answer.revision)
+    level.file = answer.file.clone()
+    if answer.is_saved {
+        level.text = .None
+        level.faults.clear()
+        // The next change is new compared with the file, and not with the change before the save.
+        level.checker = scene_checks.Checker.new(level.checker.folder)
+        return
+    }
+    if answer.text is .Some(text) { level.text = .Some(text.clone()) }
+    // The kinds and the rules may have changed although the level has not.
+    let .Some(text) = level.text else { return }
+    let report = level.checker.check_text(level.path(), text)
+    level.faults = report.faults()
+}
+
+priv fn GameLevel.path(level: GameLevel) -> str { std.path.normalize(if level.file.starts_with("/") { level.file.clone() } else { "${level.folder}/${level.file}" }) }
+
+// What the reader of an answer must know about the levels, or nothing.
+priv fn Server.level_words(mut server: Server, contents: [agent_protocol.Content], scope: AnswerScope, step: LevelStep) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let at = server.watch_index()
+    let said = std.text.join([text.clone() for content in contents if content is .Text(text)], "\n")
+    let parts: Vec<str> = []
+    let news: Vec<scene_checks.Finding> = [finding.clone() for finding in server.watches[at].news if !said.contains(finding.text)]
+    if news.len() > 0 { parts.push("FAULTS in the level files:\n${fault_lines(news)}") }
+    let accepted = server.watches[at].newly_accepted.len()
+    if accepted > 0 { parts.push("NOTE: ${scene_checks.KNOWN_FILE} accepts ${fault_words(accepted)}: ${std.text.join([finding.text.clone() for finding in server.watches[at].newly_accepted], ". ")}. Only a person decides that.") }
+    for note in server.watches[at].notes { if !said.contains(note) { parts.push("NOTE: $note.") } }
+    let unsaved_file = ""
+    if scope is .Game(game) { if server.game_levels.find_index({ level => level.game == game }) is .Some(index) { if server.game_levels[index].text.is_some() {
+        unsaved_file = server.game_levels[index].path()
+        let faults = server.game_levels[index].faults.clone()
+        if faults.len() > 0 { parts.push("FAULTS in the level of the running game, which is not saved:\n${fault_lines(faults)}") }
+    } } }
+    if step is .Silent { parts.push("NOTE: the game did not say how its level is now, so only the files were checked.") }
+    let standing: Vec<scene_checks.Finding> = match scope {
+        .Other => []
+        .Workspace => server.file_faults(.None)
+        .Game(game) => if server.bench.workspace.find(server.name_of(game)) is .Some(project) { server.file_faults(.Some(project)) } else { [] }
+    }
+    let untold: u64 = 0
+    for fault in standing { if fault.level != unsaved_file && !said.contains(fault.text) && !news.any({ finding => is_same(finding, fault) }) { untold += 1 } }
+    if untold > 0 { parts.push("NOTE: ${fault_words(untold)} in the level files. `check_levels` lists them, and no game starts with them.") }
+    std.text.join(parts, "\n")
+}
