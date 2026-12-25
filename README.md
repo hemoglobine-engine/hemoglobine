@@ -79,6 +79,8 @@ samples/hills/run.sh
 
 `samples/crates` is a yard with stacks of crates, balls, barrels and a ramp. You push them, throw balls and set off explosions. It uses `rigid_bodies` and `static_world`. `samples/crates/run.sh` starts it. With `--script "wait 10"` it opens no window and prints how many bodies are awake and the lowest position of all.
 
+`samples/outpost` is a small settlement on a grid. You place houses, workshops and rows of walls. The workers carry the goods and build them. Keys 1 to 4 pick a building, R turns it, a click or a drag places it, and X demolishes the building under the mouse. It uses `jobs`, `grid_placement`, `pathfinding` and `time_of_day.Calendar`. Its rules are in `outpost.blood`. `samples/outpost/run.sh` starts it.
+
 The other samples run in the terminal. This command builds and runs one of them. Put its name in the first line, and arguments at the end of the second line.
 
 ```zsh

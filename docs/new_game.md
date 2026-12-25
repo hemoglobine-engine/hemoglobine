@@ -278,6 +278,75 @@ All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.
 - `hud.Screen.reserve(rect)` keeps the HUD out of an area, for example out of `turns_screen.Screen.areas`. Call it in each frame before `update`.
 - `samples/tactics` does all of this.
 
+## Workers and jobs
+
+The game brings the type of a task, and a worker is a number.
+
+```blood
+@derive(Copy, Eq, std.Json) pub enum Task { Deliver { site: u64 }, Build { site: u64 } }
+
+let board = jobs.JobBoard.new<Task>()
+let reservations = jobs.Reservations.new<u64>()   // The key of a stock. Here it is the id of a building
+let _ = board.offer(.Deliver { site }, 5.0, 3)    // Priority 5, at most 3 workers
+
+// A worker with nothing to do. `score` is a function of the game, and .None means that the job cannot be done now.
+if board.find_best({ job => score(job, position) }) is .Some(job) {
+    if reservations.reserve_goods(worker, storehouse, 4, stored) { let _ = board.claim(job.id, worker) }
+}
+
+// The site is gone.
+board.remove_where({ task => task.site() == site }, mut freed_workers)
+for worker in freed_workers { reservations.release(worker) }
+freed_workers.clear()
+```
+
+- `offer` with a task that is on the board already changes its priority and its limit. It adds no second job.
+- `find_best` skips full jobs. Of two equal scores, the job that was offered first wins.
+- `claim` answers false when the job is gone or full, or when the worker still has a job.
+- `release` takes the worker off a job that stays open. Call it when the worker dies, too. `remove` ends the job for all its workers. Call it when the work is done.
+- The board does not know the reservations. Release them for each worker that `release`, `remove` or `remove_where` sets free.
+- `remove` and `remove_where` add to `freed_workers`. The game clears the list.
+- `reserve_goods` answers false when the stock has too little that is not promised yet. `reserve_space` does the same for the space at the target.
+- When the worker takes the goods, lower the stock and call `release_goods`. The space stays reserved until `release`.
+- Both structs save themselves with `std.Json`.
+
+## Buildings on a grid
+
+```blood
+let occupancy = grid_placement.Occupancy.new<u64>(grid)
+let size = grid_placement.FootprintSize { cols: 2, rows: 3 }
+
+let .Some(footprint) = size.centered_on(grid, hovered_cell, quarter_turns) else { return }
+blocked_cells.clear()
+if occupancy.can_place(footprint, { cell => tiles.is_blocked(cell) }, mut blocked_cells) {
+    occupancy.place(footprint, building_id)
+    for i in 0..footprint.cell_count() { tiles.set_blocked(footprint.cell(grid, i), true) }
+}
+let door = footprint.turned_cell(grid, 1, 3)   // Column 1, one row in front of the south side
+```
+
+- A quarter turn goes against the clock, seen from above. A door in the south then looks east. `Quat.from_rotation_y(footprint.yaw())` turns the model the same way.
+- `Footprint.cols` and `rows` are those after the turn. Give a model the size from `FootprintSize`, and let its rotation turn it.
+- `turned_cell` takes the column and the row before the turn. They may lie outside the footprint. It answers `.None` outside the grid.
+- `centered_on` answers `.None` when the footprint does not fit into the grid.
+- `can_place` adds each cell in the way to `blocked_cells`. The game clears the list. The function `is_blocked` is for water, rocks and doors.
+- `place` stops the program when a cell has an owner. Ask `can_place` first.
+- `Footprint.row_between(grid, from, to)` gives the straight row of a drag for walls, and `area_between` the rectangle. `centered_on` with each cell of the row makes one piece for each cell.
+- Save the footprints of the buildings, and call `place` for each after a load. `Occupancy` has no save of its own.
+- `samples/outpost` shows jobs, reservations and buildings together.
+
+## A short year
+
+```blood
+let calendar = time_of_day.Calendar { days_per_season: 6 }
+calendar.advance(hours, mut events)   // DayEnded(day), then SeasonChanged(season)
+let sky = skylight.Sky.from_day(calendar.sky_day(47.0))
+```
+
+- `days_passed` starts at 0, and the first day is in spring. Set `days_passed` to start in another season.
+- `advance` adds to `events`. The game clears the list. A long rest gives one `DayEnded` for each day.
+- `sky_day` spreads the short year over the real one, so the sun is high in summer and low in winter. A latitude below 0 is south of the equator.
+
 ## Quests
 
 The game has an enum for its quests, one for the stages and one for what counts. All three derive `Copy, Eq, std.Json`. The JSON file uses the same names.
@@ -450,6 +519,7 @@ save.Worker.release(move save_worker)
 | Particles and decals | `samples/room/sparks.blood`, `samples/room/decals.blood` |
 | A fight with turns, without a grid | `samples/room/water_fight.blood` |
 | A fight on a grid, with cover and fog of war | `samples/tactics/game.blood` |
+| Workers with jobs, and buildings that the player places | `samples/outpost` |
 | Hills and water | `samples/hills` |
 
 ## Units and axes
