@@ -3,11 +3,19 @@ namespace authoring
 const PAD: u64 = 18
 priv const TRAJECTORY_PRIOR: f32 = 8.0
 
-pub struct Compiled { pub plan: Plan, pub clip: animation.Clip, pub rounds: u64, pub cost: f64 }
+pub struct Compiled { pub plan: Plan, pub clip: animation.Clip, pub rounds: u64, pub cost: f64, pub problems: Vec<ik.Problem>, pub frames: Vec<Vec<f32>> }
 
-priv struct Span { hand: u64, key: u64, last: u64, from: f32, to: f32, before: f32, after: f32, data: HandKey }
+// What each rule costs at one time of the clip: two large numbers are two rules that pull against each other.
+pub fn Compiled.explain(made: Compiled, kit: Kit, t: f32) -> Vec<(str, f64)> {
+    let pad = (made.frames.len() - made.clip.count) / 2
+    let f = pad + std.num.min(std.f32.round(std.f32.max(t, 0.0) / made.clip.step).to_u64(), made.clip.count - 1)
+    let solver = ik.Solver.new(kit.rig, ik.body_dofs(kit.rig))
+    let pose = kit.rig.rest_pose()
+    kit.rig.apply(made.frames[f], mut pose)
+    solver.parts(kit.rig, made.problems[f], made.frames[f], pose)
+}
 
-priv fn spans_of(plan: Plan) -> Vec<Span> {
+fn spans_of(plan: Plan) -> Vec<Span> {
     let out: Vec<Span> = []
     for h in 0..plan.keys[0].hands.len() {
         for i in 0..plan.keys.len() {
@@ -36,7 +44,9 @@ priv fn ramp(t: f32, span: Span, wide: f32, begins: bool, ends: bool) -> f32 {
     std.f32.min(a, b)
 }
 
-pub struct FootAt { pub pose: FootPose, pub planted: bool }
+pub struct FootAt { pub pose: FootPose, pub planted: bool, pub weight: f32 = 0.45 }
+
+fn FootAt.goal_weight(at: FootAt) -> f32 { if at.planted { 1.0 } else if at.pose.free { 0.0 } else { at.weight } }
 
 pub fn Plan.foot_at(plan: Plan, kit: Kit, foot: u64, t: f32) -> FootAt {
     let n = plan.keys.len()
@@ -49,7 +59,7 @@ pub fn Plan.foot_at(plan: Plan, kit: Kit, foot: u64, t: f32) -> FootAt {
         let to = b.feet[foot]
         if from.same(to) { return FootAt { pose: to, planted: to.planted() } }
         let long = b.time - a.leaves
-        let still = std.f32.abs(from.x - to.x) + std.f32.abs(from.z - to.z) + std.f32.abs(from.yaw - to.yaw) + from.lift + to.lift < 1.0e-4
+        let still = !from.free && !to.free && std.f32.abs(from.x - to.x) + std.f32.abs(from.z - to.z) + std.f32.abs(from.yaw - to.yaw) + from.lift + to.lift < 1.0e-4
         if still { return FootAt { pose: from.lerp(to, minimum_jerk((t - a.leaves) / long)), planted: true } }
         let (s0, s1) = b.steps[foot]
         let t0 = if from.planted() { a.leaves + long * s0 } else { a.leaves }
@@ -69,7 +79,7 @@ pub fn Plan.foot_at(plan: Plan, kit: Kit, foot: u64, t: f32) -> FootAt {
         let land = std.f32.sin(std.f32.PI * std.f32.clamp((u - 0.55) / 0.45, 0.0, 1.0))
         if from.planted() { out.pitch += 0.65 * std.f32.max(reach, 0.15) * off }
         if to.planted() { out.pitch -= 0.30 * reach * land }
-        return FootAt { pose: out, planted: false }
+        return FootAt { pose: out, planted: false, weight: 0.45 * if from.free && to.free { 0.0 } else if from.free { std.f32.smoothstep(0.55, 1.0, u) } else if to.free { 1.0 - std.f32.smoothstep(0.0, 0.45, u) } else { 1.0 } }
     }
     FootAt { pose: plan.keys[n - 1].feet[foot], planted: plan.keys[n - 1].feet[foot].planted() }
 }
@@ -92,6 +102,7 @@ pub fn compile(kit: Kit, source: ClipSource) -> Compiled fails { records.BadReco
     let timeline = plan.timeline(kit, source.loops, step, count)
     let pad: u64 = if source.loops { std.num.min(PAD, count - 1) } else { 0 }
     let spans = spans_of(plan)
+    plan.find_approaches(kit, mut spans)
     let total = count + pad * 2
     let ends = plan.keys.len() - 1
     let frames: Vec<Vec<f32>> = []
@@ -108,9 +119,16 @@ pub fn compile(kit: Kit, source: ClipSource) -> Compiled fails { records.BadReco
         let planted: u64 = 0
         for foot in 0..rig.feet.len() {
             let at = plan.foot_at(kit, foot, t)
-            add_foot(rig, foot, at.pose, mut problem, if at.planted { 1.0 } else { 0.45 })
+            add_foot(rig, foot, at.pose, mut problem, at.goal_weight())
             if at.planted {
                 support_of(rig, foot, at.pose, mut problem.support)
+                planted += 1
+            }
+        }
+        for at in plan.rests_at(k, t, kit.style.ramp) {
+            at.rest.add(mut problem, at.weight)
+            if at.weight >= 1.0 {
+                at.rest.support(mut problem.support)
                 planted += 1
             }
         }
@@ -118,11 +136,15 @@ pub fn compile(kit: Kit, source: ClipSource) -> Compiled fails { records.BadReco
         problem.floor = .Some(0.0)
         for s in spans {
             let w = ramp(t, s, kit.style.ramp, s.from <= plan.keys[0].time + 1.0e-4 || source.loops && s.from <= 1.0e-4, s.to >= plan.length - 1.0e-4)
+            let approach = s.approach(t)
+            if approach.weight >= 0.0 { w = approach.weight }
             if w <= 0.0 { continue }
             let near = std.f32.clamp(t, s.from, s.to)
             let target = plan.target(kit, s.hand, s.data, near)?
+            if approach.away > 0.0 { target.move_away(rig, s.hand, approach.away) }
             if !s.data.contact { target.to.local.p = target.to.local.p.add(drift(kit, s.hand * 17, t, plan.length, source.loops)) }
             target.add(mut problem, w * s.data.weight)
+            if t >= s.from - 1.0e-4 && t <= s.to + 1.0e-4 { target.support(s.data.contact, mut problem.support) }
             if s.data.extension >= 0.0 { extend(rig, s.hand, s.data, w, mut problem) }
         }
         if plan.keys[k].look.weight > 0.0 {
@@ -138,12 +160,40 @@ pub fn compile(kit: Kit, source: ClipSource) -> Compiled fails { records.BadReco
     }
     let solver = ik.Solver.new(rig, ik.body_dofs(rig))
     let trajectory = ik.Trajectory { problems: move problems, step, loops: source.loops }
+    if !source.loops {
+        carry_mass(rig, step, mut trajectory.problems, mut frames)
+    }
     let result = trajectory.solve(mut solver, rig, mut frames)
     let own: Vec<Vec<f32>> = [frames[pad + f].clone() for f in 0..count]
     if source.loops { close_loop(rig, mut own) }
     let clip = written(plan, kit, source, own, spans, step)?
     if source.moves { plan.carry(rig, mut clip) }
-    Compiled { plan: move plan, clip: move clip, rounds: result.rounds, cost: result.cost }
+    Compiled { plan: move plan, clip: move clip, rounds: result.rounds, cost: result.cost, problems: move trajectory.problems, frames: move frames }
+}
+
+// A body cannot shift its weight at once, so the way of its mass is planned before the pose of each frame is solved.
+priv fn carry_mass(rig: skeleton.Skeleton, step: f32, mut problems: Vec<ik.Problem>, mut frames: Vec<Vec<f32>>) {
+    let count = frames.len()
+    if count < 3 { return }
+    let pose = rig.rest_pose()
+    let masses: Vec<Vec<math.Vec3>> = []
+    for f in 0..count {
+        rig.apply(frames[f], mut pose)
+        masses.push(rig.mass_points(pose))
+    }
+    let stances: Vec<ik.Stance> = []
+    for f in 0..count {
+        let mid = std.num.clamp(f, 1, count - 2)
+        let (a, c) = if mid == f { (f - 1, f + 1) } else { (f, f) }
+        stances.push(ik.Stance.new(rig, masses[a], masses[f], masses[c], step, [p for p in problems[f].support]))
+    }
+    let shift = ik.shift_mass(stances, step)
+    for f in 0..count {
+        frames[f][0] += shift[f].x
+        frames[f][2] += shift[f].y
+        problems[f].reference[0] += shift[f].x
+        problems[f].reference[2] += shift[f].y
+    }
 }
 
 // Moves the whole way of the clip out of the hips and into the root.
@@ -198,12 +248,19 @@ priv fn written(plan: Plan, kit: Kit, source: ClipSource, frames: Vec<Vec<f32>>,
             turn: [], target: rig.bones[to.bone.to_u64()].name.clone(), target_at: [to.local.p.x, to.local.p.y, to.local.p.z], target_turn: [to.local.q.x, to.local.q.y, to.local.q.z, to.local.q.w], axis_only: false, free_depth: true
         })
     }
+    for span in plan.rest_spans() {
+        let to = span.rest.ground()
+        clip.reaches.push(animation.Reach {
+            name: "${rig.sites[span.rest.site.to_u64()].name} on the ground", from: span.from, to: span.to, position: 0.012, rotation: 0.0, bone: rig.bones[span.rest.bone.to_u64()].name.clone()
+            at: [span.rest.center.x, span.rest.center.y, span.rest.center.z], turn: [], target: "", target_at: [to.x, to.y, to.z], target_turn: [], axis_only: false, free_depth: false
+        })
+    }
     for s in spans {
         let target = plan.target(kit, s.hand, s.data, s.from)?
         let a = target.from.local
         let b = target.to.local
         clip.reaches.push(animation.Reach {
-            name: "${s.data.point} to ${s.data.to}", from: s.from, to: s.to, position: if s.data.contact || s.data.grip != "" { 0.004 } else if plan.keys[s.key].pass { 0.05 } else { 0.012 }, rotation: if target.turn.is_some() { 0.0 } else if target.full || target.aims { 0.14 } else { 0.0 },
+            name: "${s.data.point} to ${s.data.to}", from: s.from, to: s.to, position: if s.data.contact || s.data.grip != "" { 0.004 } else if plan.keys[s.key].pass { 0.05 } else { 0.012 }, rotation: if target.turn.is_some() { 0.0 } else if s.data.grip != "" { 0.05 } else if target.full || target.aims { 0.14 } else { 0.0 },
             bone: rig.bones[target.from.bone.to_u64()].name.clone(), at: [a.p.x, a.p.y, a.p.z], turn: [a.q.x, a.q.y, a.q.z, a.q.w],
             target: if target.to.bone == ik.NONE { "" } else { rig.bones[target.to.bone.to_u64()].name.clone() }, target_at: [b.p.x, b.p.y, b.p.z], target_turn: [b.q.x, b.q.y, b.q.z, b.q.w], axis_only: target.aims, free_depth: s.data.extension >= 0.0
         })

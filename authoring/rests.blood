@@ -1,0 +1,110 @@
+namespace authoring
+
+priv const REST: f32 = 160.0
+priv const REST_HEIGHT: f32 = 120.0
+priv const ON_GROUND: f32 = 0.03
+
+// A part of the body that lies on the ground: a ball of its surface, and the place it stays at.
+@derive(Copy) pub struct Rest { pub site: u32, pub bone: u32, pub center: math.Vec3, pub radius: f32, pub place: Option<math.Vec2> }
+
+@derive(Copy) pub struct RestSpan { pub rest: Rest, pub from: f32, pub to: f32 }
+
+pub fn Rest.new(rig: skeleton.Skeleton, key: RestKey) -> Rest fails { records.BadRecord } {
+    let site = rig.site(key.part)?
+    let own: view skeleton.Site = rig.sites[site.to_u64()]
+    let out = Rest { site, bone: own.bone, center: math.Vec3.ZERO, radius: 0.0, place: if key.at.len() == 2 { .Some(math.Vec2.new(key.at[0], key.at[1])) } else { .None } }
+    let least = std.f32.INFINITY
+    for c in rig.capsules {
+        if c.bone != own.bone { continue }
+        let along = c.b.sub(c.a)
+        let share = std.f32.clamp(own.local.p.sub(c.a).dot(along) / std.f32.max(along.length_sq(), 1.0e-9), 0.0, 1.0)
+        let center = c.a.add(along.scale(share))
+        let radius = std.f32.lerp(c.ra, c.rb, share)
+        let gap = std.f32.abs(own.local.p.sub(center).length() - radius)
+        if gap < least {
+            least = gap
+            out.center = center
+            out.radius = radius
+        }
+    }
+    if out.radius == 0.0 { fail records.bad("${key.part} has no surface that can rest on the ground") }
+    out
+}
+
+pub fn Rest.anchor(rest: Rest) -> ik.Anchor { ik.Anchor { bone: rest.bone, local: skeleton.Transform { p: rest.center, q: math.Quat.IDENTITY } } }
+pub fn Rest.ground(rest: Rest) -> math.Vec3 {
+    let place = rest.place ?? math.Vec2.new(0.0, 0.0)
+    math.Vec3.new(place.x, rest.radius, place.y)
+}
+
+pub fn Rest.add(rest: Rest, mut problem: ik.Problem, weight: f32) {
+    if weight <= 0.0 { return }
+    problem.goals.push(ik.Goal {
+        from: rest.anchor(), to: ik.Anchor.world(skeleton.Transform { p: rest.ground(), q: math.Quat.IDENTITY })
+        position: if rest.place.is_some() { math.Vec3.new(REST * weight, REST_HEIGHT * weight, REST * weight) } else { math.Vec3.new(0.0, REST_HEIGHT * weight, 0.0) }, rotation: math.Vec3.ZERO
+    })
+}
+
+pub fn Rest.support(rest: Rest, mut out: Vec<math.Vec3>) { if rest.place is .Some(place) { out.push(math.Vec3.new(place.x, 0.0, place.y)) } }
+
+// A palm that is flat on the ground carries weight.
+fn Target.support(target: Target, contact: bool, mut out: Vec<math.Vec3>) {
+    if contact && target.to.bone == ik.NONE && target.to.local.p.y < ON_GROUND { out.push(math.Vec3.new(target.to.local.p.x, 0.0, target.to.local.p.z)) }
+}
+
+// A part with no given place stays where it was, or lies down where the solved pose has it.
+fn KeyState.follow_rests(mut state: KeyState, before: KeyState) {
+    for rest in mut state.rests { if rest.place.is_none() { for old in before.rests { if old.site == rest.site { rest.place = old.place } } } }
+}
+
+fn KeyState.place_rests(mut state: KeyState, pose: skeleton.Pose) {
+    for rest in mut state.rests { if rest.place.is_none() {
+        let p = rest.anchor().at(pose).p
+        rest.place = .Some(math.Vec2.new(p.x, p.z))
+    } }
+}
+
+fn Plan.rest_spans(plan: Plan) -> Vec<RestSpan> {
+    let out: Vec<RestSpan> = []
+    for k in 0..plan.keys.len() {
+        let key: view KeyState = plan.keys[k]
+        for rest in key.rests {
+            let joined = false
+            if k > 0 { for s in mut out { if s.rest.site == rest.site && s.to == plan.keys[k - 1].leaves && same_place(s.rest, rest) {
+                s.to = key.leaves
+                joined = true
+            } } }
+            if !joined { out.push(RestSpan { rest, from: key.time, to: key.leaves }) }
+        }
+    }
+    out
+}
+
+priv fn same_place(a: Rest, b: Rest) -> bool { a.ground().sub(b.ground()).length() < 1.0e-4 }
+
+priv fn KeyState.rest_of(state: KeyState, site: u32) -> Option<Rest> {
+    for rest in state.rests { if rest.site == site { return .Some(rest) } }
+    .None
+}
+
+@derive(Copy) pub struct RestAt { pub rest: Rest, pub weight: f32 }
+
+// A part that rests in two keys at two places slides from one to the other and carries weight all the way.
+fn Plan.rests_at(plan: Plan, k: u64, t: f32, wide: f32) -> Vec<RestAt> {
+    let own: view KeyState = plan.keys[k]
+    let out: Vec<RestAt> = []
+    if t <= own.leaves || k + 1 >= plan.keys.len() {
+        for rest in own.rests { out.push(RestAt { rest, weight: 1.0 }) }
+        return out
+    }
+    let next: view KeyState = plan.keys[k + 1]
+    let long = std.f32.min(wide, (next.time - own.leaves) * 0.5)
+    for rest in own.rests {
+        if next.rest_of(rest.site) is .Some(to) {
+            let p = rest.ground().lerp(to.ground(), minimum_jerk((t - own.leaves) / (next.time - own.leaves)))
+            out.push(RestAt { rest: Rest { place: .Some(math.Vec2.new(p.x, p.z)), ..rest }, weight: 1.0 })
+        } else { out.push(RestAt { rest, weight: 1.0 - std.f32.smoothstep(own.leaves, own.leaves + long, t) }) }
+    }
+    for rest in next.rests { if own.rest_of(rest.site).is_none() { out.push(RestAt { rest, weight: std.f32.smoothstep(next.time - long, next.time, t) }) } }
+    out
+}
