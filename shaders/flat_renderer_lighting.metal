@@ -17,7 +17,7 @@ static inline float3 lit_color(Lighting light, SurfacePoint surface, Open sky) {
     float3 to_eye = direction_to_eye(light.view, surface.position);
     ReflectedLight sum = { ambient_light(light.view, light.sky_colors, light.settings, surface, sky), float3(0) };
     add_sun(sum, light.view, light.sky_colors, light.sun, surface, to_eye);
-    add_lamps(sum, light.lamps, surface, to_eye, sky);
+    add_lamps(sum, light.view, light.lamps, surface, to_eye, sky);
     sum.shine += mirrored_sky(light.view, light.sky_colors, surface, to_eye, sky);
     return misted(light.view, light.sky_colors, light.settings, surface.position, float4(surface.color * sum.diffuse + sum.shine + surface.color * surface.glow * light.settings.glow_strength, 1));
 }

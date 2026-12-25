@@ -1,0 +1,89 @@
+namespace flat_renderer
+
+// How many lamps a worker takes at once when it asks what has changed in their light. No source.
+priv const LAMPS_PER_TASK: u64 = 8
+
+@derive(Copy) priv struct CharacterBox { bounds: math.Aabb, owner_id: u32 }
+
+// What the renderer needs to draw some tiles of the shadow map again while the others stay.
+priv struct LampShadows {
+    clear_pipeline: platform.Pipeline
+    clear_state: platform.DepthState
+    // The characters that cast a shadow in this frame and in the last one. They always move a little.
+    characters: Vec<CharacterBox> = []
+    last_characters: Vec<CharacterBox> = []
+}
+
+fn LampShadows.new(gpu: platform.Gpu, library: platform.ShaderLibrary) -> LampShadows needs { platform.Rt } fails { platform.GpuError } {
+    // The triangle of `full_vs` lies at a depth of 0, which is infinitely far away.
+    LampShadows {
+        clear_pipeline: gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "", color_formats: [], depth_format: .Some(.Depth32F) })?
+        clear_state: gpu.create_depth_state(.Always, true)
+    }
+}
+
+// Finds the lamps in the view and what this frame draws of their shadows, and hands them to the shaders. Call it after `begin_frame` of the models and the characters.
+fn Renderer.update_lamps(mut renderer: Renderer, focus: math.Vec3) needs { platform.Rt, std.tasks.Tasks } {
+    renderer.lights.update(renderer.view, focus, 1.0)
+    renderer.list_character_boxes()
+    let watched = std.mem.take(mut renderer.lights.watched)
+    let shared: view Renderer = renderer
+    std.tasks.par_for_chunks_mut(mut watched, LAMPS_PER_TASK, { _, mut lamps => for i in 0..lamps.len() { lamps[i].has_change = shared.has_change_near(lamps[i]) } })
+    renderer.lights.watched = move watched
+    renderer.lights.update_shadows(renderer.view)
+    renderer.lights.upload(renderer.view)
+}
+
+priv fn Renderer.list_character_boxes(mut renderer: Renderer) {
+    std.mem.swap(mut renderer.lamp_shadows.characters, mut renderer.lamp_shadows.last_characters)
+    renderer.lamp_shadows.characters.clear()
+    for i in 0..renderer.characters.len() {
+        let character: view character_renderer.CharacterInstance = renderer.characters[i]
+        if !character.casts_shadow { continue }
+        if renderer.character_draws.character_bounds(character) is .Some(bounds) { renderer.lamp_shadows.characters.push(CharacterBox { bounds, owner_id: character.owner_id }) }
+    }
+}
+
+priv fn Renderer.has_change_near(renderer: Renderer, lamp: lighting.WatchedLamp) -> bool {
+    let light = model_renderer.LitSpace { position: lamp.position, range: lamp.range, frustum: lamp.frustum }
+    has_character(renderer.lamp_shadows.characters, light, lamp.owner_id) || has_character(renderer.lamp_shadows.last_characters, light, lamp.owner_id) || renderer.model_draws.has_changed_caster(light, lamp.owner_id)
+}
+
+priv fn has_character(boxes: [CharacterBox], light: model_renderer.LitSpace, owner_id: u32) -> bool {
+    for character in boxes { if (character.owner_id == 0 || character.owner_id != owner_id) && light.touches(character.bounds.min, character.bounds.max) { return true } }
+    false
+}
+
+// The views of the tiles that this frame draws, in the order of the cells.
+fn Renderer.add_lamp_views(renderer: Renderer, mut views: Vec<model_renderer.CullView>) {
+    for i in 0..renderer.lights.used_cells {
+        let cell: view lighting.ShadowCell = renderer.lights.shadow_cells[i]
+        views.push(model_renderer.CullView { frustum: cell.view.frustum(), draw_filter: .CasterNear(cell.position, cell.range, cell.owner_id) })
+    }
+}
+
+// One pass for each page of the shadow map that has something to draw, and one part for each tile.
+fn Renderer.add_lamp_passes(renderer: Renderer, mut graph: render_graph.Graph<EnginePass>, first_list: u64) {
+    for i in 0..renderer.lights.drawn_pages.len() {
+        let page = renderer.lights.drawn_pages[i]
+        let draws: u64 = 0
+        for cell in page.first_cell..page.first_cell + page.cell_count { draws += renderer.list_size(first_list + cell).draws + 1 }
+        let target = render_graph.DepthTarget { texture: renderer.lights.shadow_map.as_ref(), clear: if page.keeps_tiles { .None } else { .Some(0.0) }, place: platform.TexturePlace { slice: page.page } }
+        graph.add_render_pass(.LampShadows(i), "lamp shadows", [], .Some(target), [], render_graph.PassSize { draws, parts: page.cell_count })
+    }
+}
+
+fn Renderer.record_lamp_page(renderer: Renderer, pass: platform.RenderPass, number: u64, first_part: u64, end_part: u64, first_list: u64) needs { platform.Rt } {
+    let page = renderer.lights.drawn_pages[number]
+    for i in page.first_cell + first_part..page.first_cell + end_part {
+        let cell: view lighting.ShadowCell = renderer.lights.shadow_cells[i]
+        pass.set_viewport(cell.x, cell.y, cell.size, cell.size)
+        if page.keeps_tiles {
+            pass.set_pipeline(renderer.lamp_shadows.clear_pipeline)
+            pass.set_depth_state(renderer.lamp_shadows.clear_state)
+            pass.draw(.Triangles, 0, 3, 1, 0)
+        }
+        renderer.model_draws.draw(pass, cell.view, first_list + i, true)
+        renderer.character_draws.draw(pass, cell.view, first_list + i, true)
+    }
+}

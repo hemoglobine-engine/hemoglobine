@@ -172,7 +172,17 @@ app.renderer.lights.add_dynamic(lighting.Light { owner_id: CAR_OWNER, ..lighting
 
 - `cone_angle` is the angle from the middle of a beam to its rim, in radians. The beam gets weaker toward the rim. An angle of 0 gives light to all sides.
 - `is_omnidirectional` also gives shadows above the lamp. Leave it off for a lamp below a ceiling, and it needs less.
-- The nearest 12 lamps count. `app.renderer.lights.dropped_count` says how many were left out.
+- A scene can hold any number of lamps. A frame lights with the 1024 most important ones in view, and `app.renderer.lights.dropped_count` says how many it left out. A pixel only pays for the lamps whose range reaches its part of the view, so keep `range` short.
+- `falloff: .InverseSquare` gives `color / distance²`, as a real lamp does. It is much brighter close to the lamp than the ready lights, which have `.Soft`.
+- `radius` is the size of a round lamp and `tube` the way from one end of a long lamp to the other, in meters. A smooth surface then mirrors the lamp as large as it is. The shadow does not get softer from it:
+
+```blood
+let ceiling_light = lighting.Light { radius: 0.02, tube: math.Vec3.X.scale(1.2), falloff: .InverseSquare, ..lighting.Light.lamp(position) }
+```
+
+- Every lamp but one with `is_fire` can cast shadows. It gets room in the shadow map by its size on the screen, and none when its shadow would be too small to see. A lamp that gets or loses its room fades its shadow in or out.
+- A shadow is drawn again only when the lamp or something in its light has changed. The renderer notices this for models and characters itself. A frame draws at most two lamps that shine to all sides, or 12 beams, and the others wait for the next frames with their old shadows. So many lamps that move at once have late shadows.
+- An instance that belongs to a lamp takes the `owner_id` of the lamp. Then its moves do not count as a change either.
 
 ## Posing a figure of rigid parts
 

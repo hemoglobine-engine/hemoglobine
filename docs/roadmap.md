@@ -51,7 +51,7 @@ These files must compile without an edit. So every public call that they use kee
 | What a surface is | `flat_renderer_surface.slang`* | `SurfaceOutput` for the targets, `SurfacePoint` for the light, `read_surface`, `surface_point` |
 | How it answers to light | `flat_renderer_reflection.slang`* | `ArrivingLight`, `ReflectedLight`, `add_light`, `gloss`, `fresnel` |
 | The sun and its shadow | `flat_renderer_sun.slang`*, `shadows.slang`* | `add_sun`, `sunlight` |
-| Lamps and their shadows | `flat_renderer_lamps.slang`*, `lighting.slang`* | `add_lamps`, `lamp_open` |
+| Lamps and their shadows | `flat_renderer_lamps.slang`*, `lighting.slang`* | `add_lamps`, `lamps_in_glass`, `lamp_open`, `lamp_reflection` |
 | Light of the sky, and what the ground and the walls throw back | `flat_renderer_ambient.slang`*, `skylight.slang` | `open_sky_at`, `open_sky_over`, `ambient_light`, `lamp_light_from_walls`, `mirrored_sky` |
 | The haze of the air | `flat_renderer_mist.slang`* | `mist_kept`, `misted` |
 | The picture of the sky and the clouds | `flat_renderer_sky.slang`, `sky.slang`* | `sky_behind`, `sky_with_sun` |
@@ -116,9 +116,10 @@ Fragment buffers:
 | 4 | Exposure | `flat_renderer` | `flat_renderer_exposure` |
 | 9 | Outlines | `model_renderer` | `flat_renderer_outlines` |
 | 10 | The ground | `landscape_view` | `landscape_ground` |
-| 13 | Lamps | `lighting` | `flat_renderer` |
+| 13 | The clusters of the lamps | `lighting` | `flat_renderer` |
 | 14, 15 | Fog of war, its levels | `flat_renderer` | `flat_renderer`, `lake`, `falling_weather` |
 | 18 | Cascades of the sun | `shadows` | `flat_renderer`, `lake` |
+| 20, 21, 22 | Lamps, the list of each cluster, the shadow tiles of the lamps | `lighting` | `flat_renderer` |
 
 Fragment textures:
 
@@ -136,7 +137,7 @@ Fragment textures:
 | 0 | Colours of the ground | `landscape_view` | `landscape_ground` |
 | 0 to 3 | Glyphs, grain, picture, glyphs as distances | `game_ui` | `ui` |
 | 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
-| 19 | Shadows of the lamps | `lighting` | `flat_renderer` |
+| 19 | Shadows of the lamps, with a layer for each page of tiles | `lighting` | `flat_renderer` |
 | 20 | Exposure of the last frame | `flat_renderer` | `flat_renderer` |
 | 32, 33 | Still and moving shadows of the sun, with a layer for each cascade | `shadows` | `flat_renderer`, `lake` |
 
@@ -165,7 +166,7 @@ These ranges are reserved, with the same numbers for vertex, fragment and comput
 |---|---|---|---|
 | Materials | 16, 17 | 24 to 31 | 0, 1 |
 | Cascades, beside the slots above | 19 | 34, 35 | 2 |
-| Clustered lamps | 20 to 22 | 36 to 39 | 3 |
+| Clustered lamps, beside the slots above | | 36 to 39 | 3 |
 | Probes | 23, 24 | 40 to 47 | 4 |
 | Atmosphere | 25 | 48 to 51 | 5 |
 | Fog volumes | 26, 27 | 52 to 55 | 6 |
