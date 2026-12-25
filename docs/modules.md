@@ -24,7 +24,7 @@ A module is one folder with one concern. The folder name is its namespace.
 
 | Module | Concern | Uses |
 |---|---|---|
-| `platform` | macOS layer: Metal, window, keyboard, mouse, audio output, memory and CPU usage | |
+| `platform` | macOS layer: Metal, GPU time of each render pass, window, keyboard, mouse, audio output, memory and CPU usage | |
 | `timing` | Fixed time steps at a rate that the game picks, and frame pacing | |
 | `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit | `platform`, `timing` |
 | `controls` | Input actions, their key bindings, and key names for prompts | `platform` |
