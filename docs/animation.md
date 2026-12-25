@@ -107,3 +107,41 @@ The dog is the example. Its files are `assets/skeletons/dog.json`, `assets/anima
 - `airborne` counts at a key and its hold, not between two keys. A long fall needs a key in the middle.
 - The dog has no run, no sit and no jump. The sample shows it only as a picture.
 - No clip has two people who touch each other, such as one who drags the other.
+
+## What the check refuses
+
+`animation_check.check` measures each frame of a clip. The limits are in `limits.json`. `motion` in that file changes a limit of the second table. A limit that the file leaves out has the value below.
+
+| Fault | What it means |
+|---|---|
+| `joint limit`, `joint speed`, `pop`, `strained joint` | A joint goes too far, too fast or with a jerk, or stays at its limit |
+| `foot slide`, `foot height` | A planted foot slides, floats or sinks |
+| `goal missed` | A hand or another part does not reach its goal |
+| `penetration` | A part of the body is in another part, in a prop or in the ground |
+| `balance` | The point of support lies outside the feet |
+| `loop` | The last frame does not fit the first one |
+
+The next faults come from `animation_check.motion_faults`. It needs only a list of `BodyMoment`, so a game can measure its own characters with it. All transforms of a moment have no turn when the person stands in the rest pose.
+
+| Fault | What it measures | Limit |
+|---|---|---|
+| `sway` | How far the hips are from their median pose while both feet stay planted | 3 cm, 6 degrees |
+| `crooked stance` | The side axis of the hips and of the chest against the ground, and the hips outside the box of the feet. A stance that never changes fails too | 5 degrees, 8 degrees, 3 cm |
+| `twisted body` | The turn of the chest against the hips | 50 degrees |
+| | The bend of the chest against the hips | 85 degrees |
+| | The turn of the head against the chest | 85 degrees |
+| | A knee that bends 15 degrees or more, against the hips | 55 degrees |
+| | A foot against its knee | 45 degrees |
+| | The foot of a straight leg against the hips | 75 degrees |
+| `floating prop` | The distance from the nearest palm to a grip | 6 cm |
+| `hand off the grip` | A palm that rests on a long prop for 0.2 s, away from its grips | 6 cm |
+| `prop in the ground` | The depth of the muzzle or the butt | 0.5 cm |
+
+- `sway` and `crooked stance` leave out 0.4 s before a foot lifts and after it lands. The weight must move there.
+- `sway` allows more when a hand cannot reach its place with the hips in the median pose. An arm is 65 cm long.
+- `crooked stance` adds the slope between the two ankles. It leaves out a body that kneels, sits or lies.
+- `twisted body` counts for a body that lies or falls too.
+- A shoulder at the butt holds a prop alone for 0.25 s, no longer.
+- A prop needs the points `muzzle` and `butt` for the last two faults.
+- A clip that moves the hips or leans on purpose says `"hips_move": true` in its source. That turns off `sway` and `crooked stance` for this clip. Do not raise a limit for it.
+- These faults need a skeleton with two hands, two feet and the site `chest`. The dog has only the faults of the first table.
