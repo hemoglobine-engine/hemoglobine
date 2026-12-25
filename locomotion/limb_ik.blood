@@ -12,11 +12,96 @@ pub fn solve_limb(from: math.Vec3, to: math.Vec3, upper: f32, lower: f32, way: m
     Limb { joint, end, bend_direction: out }
 }
 
+priv const MAX_FOOT_OUT: f32 = 30.0 * std.f32.PI / 180.0
+priv const MAX_FOOT_IN: f32 = 20.0 * std.f32.PI / 180.0
+priv const MAX_KNEE_FOLLOW: f32 = 45.0 * std.f32.PI / 180.0
+priv const NEAR_HEAD: f32 = 0.5
+priv const AWAY_FROM_HEAD: f32 = 0.8
+
+priv fn foot_turn_out(leg: Limb, from: math.Vec3, foot: math.Quat, side: u64) -> (math.Quat, f32) {
+    let hinge = leg.joint.sub(from).normalize_or_zero().cross(leg.bend_direction).normalize_or_zero()
+    let shin = skeleton.limb_rotation(leg.end.sub(leg.joint).normalize_or_zero(), hinge)
+    let against_shin = shin.conjugate().mul(foot)
+    let sign = if against_shin.w < 0.0 { -1.0f32 } else { 1.0 }
+    (shin, -skeleton.side_sign(side) * 2.0 * std.f32.atan2(against_shin.y * sign, against_shin.w * sign))
+}
+
+pub fn solve_leg(hip: math.Vec3, ankle: math.Vec3, upper: f32, lower: f32, way: math.Vec3, foot: math.Quat, side: u64) -> (Limb, math.Quat) {
+    let leg = solve_limb(hip, ankle, upper, lower, way)
+    let (_, turn_out) = foot_turn_out(leg, hip, foot, side)
+    let excess = turn_out - std.f32.clamp(turn_out, -MAX_FOOT_IN, MAX_FOOT_OUT)
+    if excess == 0.0 { return (leg, foot) }
+    let straight = skeleton.smoothstep(0.3, 0.95, leg.joint.sub(hip).normalize_or_zero().dot(leg.end.sub(leg.joint).normalize_or_zero()))
+    let follow = std.f32.clamp(excess, -MAX_KNEE_FOLLOW, MAX_KNEE_FOLLOW) * straight
+    let up = hip.sub(leg.end).normalize_or_zero()
+    let leg = solve_limb(hip, ankle, upper, lower, math.Quat.from_axis_angle(up, -skeleton.side_sign(side) * follow).mul_vec3(leg.bend_direction))
+    let (shin, turn_out) = foot_turn_out(leg, hip, foot, side)
+    let back = std.f32.clamp(turn_out, -MAX_FOOT_IN, MAX_FOOT_OUT) - turn_out
+    let limited = shin.mul(skeleton.rotation_y(-skeleton.side_sign(side) * back)).mul(shin.conjugate()).mul(foot).normalize_or_identity()
+    (leg, limited)
+}
+
+pub fn solve_arm(shoulder: math.Vec3, wrist: math.Vec3, upper: f32, lower: f32, way: math.Vec3, head: math.Vec3, chest: math.Quat) -> Limb {
+    let arm = solve_limb(shoulder, wrist, upper, lower, way)
+    let near = 1.0 - skeleton.smoothstep(NEAR_HEAD, AWAY_FROM_HEAD, arm.end.distance(head) / (upper + lower))
+    if near <= 0.0 { return arm }
+    let up = chest.mul_vec3(math.Vec3.Y)
+    let line = arm.end.sub(shoulder).normalize_or_zero()
+    let across = up.sub(line.scale(up.dot(line)))
+    let slope = across.length()
+    if slope < 0.05 { return arm }
+    let rise = across.scale(1.0 / slope)
+    let elbow = arm.joint.sub(shoulder)
+    let along = elbow.dot(line)
+    let radius = elbow.sub(line.scale(along)).length()
+    if radius < 1.0e-4 { return arm }
+    let highest = std.f32.max(arm.end.sub(shoulder).dot(up), 0.0)
+    let most = std.f32.clamp((highest - along * line.dot(up)) / (radius * slope), -1.0, 1.0)
+    let limit = skeleton.lerp(1.0, most, near)
+    if arm.bend_direction.dot(rise) <= limit { return arm }
+    let outside = line.cross(rise)
+    let outside = if outside.dot(shoulder.sub(head)) < 0.0 { outside.neg() } else { outside }
+    let aside = skeleton.orthonormalize(arm.bend_direction, rise, outside)
+    solve_limb(shoulder, wrist, upper, lower, rise.scale(limit).add(aside.scale(std.f32.sqrt(1.0 - limit * limit))))
+}
+
+pub fn bend_to_ground(from: math.Vec3, to: math.Vec3, upper: f32, lower: f32, side: math.Vec3, joint_height: f32) -> math.Vec3 {
+    let line = to.sub(from)
+    let length = std.f32.clamp(line.length(), (upper - lower).abs() + 1e-3, (upper + lower) * 0.998)
+    let axis = skeleton.normalize_or(line, math.Vec3.NEG_Y)
+    let along = (upper * upper - lower * lower + length * length) / (2.0 * length)
+    let radius = std.f32.sqrt(std.f32.max(0.0, upper * upper - along * along))
+    let down = skeleton.orthonormalize(math.Vec3.NEG_Y, axis, skeleton.FORWARD)
+    let across = axis.cross(down)
+    if across.dot(side) < 0.0 { across = across.neg() }
+    let drop = -radius * down.y
+    let share = if drop > 1e-4 { std.f32.clamp((from.y + axis.y * along - joint_height) / drop, -1.0, 1.0) } else { 1.0f32 }
+    down.scale(share).add(across.scale(std.f32.sqrt(1.0 - share * share)))
+}
+
+pub fn kneeling_hip_height(hip: math.Vec3, ankle: math.Vec3, thigh: f32, shin: f32, knee_height: f32) -> f32 {
+    let rise = ankle.y - knee_height
+    let shin_on_ground = std.f32.sqrt(std.f32.max(0.0, shin * shin - rise * rise))
+    let knee_behind = std.f32.clamp(std.f32.hypot(ankle.x - hip.x, ankle.z - hip.z) - shin_on_ground, -0.5 * thigh, 0.5 * thigh)
+    knee_height + std.f32.sqrt(thigh * thigh - knee_behind * knee_behind)
+}
+
 pub fn limit_tilt(q: math.Quat, line: math.Vec3, most: f32) -> math.Quat {
     let up = q.mul_vec3(math.Vec3.Y)
     let off = std.f32.acos(std.f32.clamp(up.dot(line), -1.0, 1.0))
     if off <= most { return q }
     math.Quat.IDENTITY.slerp(math.Quat.from_rotation_arc(up, line), (off - most) / off).mul(q).normalize_or_identity()
+}
+
+pub fn solve_gripping_limb(from: math.Vec3, wrist: math.Vec3, hand: math.Quat, palm: math.Vec3, upper: f32, lower: f32, way: math.Vec3, max_wrist_angle: f32) -> (Limb, math.Quat) {
+    let grip = wrist.add(hand.mul_vec3(palm))
+    let limb = solve_limb(from, wrist, upper, lower, way)
+    let turned = limit_tilt(hand, limb.joint.sub(limb.end).normalize_or_zero(), max_wrist_angle)
+    for _ in 0..4 {
+        limb = solve_limb(from, grip.sub(turned.mul_vec3(palm)), upper, lower, way)
+        turned = limit_tilt(hand, limb.joint.sub(limb.end).normalize_or_zero(), max_wrist_angle)
+    }
+    (limb, turned)
 }
 
 @derive(Copy) pub struct Trunk { pub hip: math.Vec3, pub neck: math.Vec3, pub pelvis: math.Quat, pub chest: math.Quat }

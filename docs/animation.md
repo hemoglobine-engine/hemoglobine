@@ -59,12 +59,12 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
 5. Correct the goals until the check says `passed`. `samples/studio/run.sh keys NAME FILE` shows the key poses, and what each goal costs. Two large numbers are two goals that pull against each other.
 6. Look at the contact sheet `out/NAME.png`: three sides and the first person. The check cannot see that a motion is ugly.
 7. Copy the clip to `assets/animation/built`. Add it to `humanoid.states.json` as a state, or play it in a slot such as `upper_body`.
-8. To show a clip in your own code, call `Clip.pose_at(clip, rig, time, mut pose)`. It applies the root too. Never sample the angles and apply them by hand.
+8. To show a clip in your own code, call `Clip.pose_at(clip, rig, time, mut pose)`. It applies the root too. Never sample the angles and apply them by hand. `Clip.event_time(name)` gives the time of an event.
 9. Measure it in motion: `samples/animation/run.sh --measure NAME --at 4` prints the worst jump of a joint and the longest slide of a foot. `--stress 60` does this with random input. It counts each sole at the height of the ground, so toes that drag on purpose in `get_up` count as a slide.
 
 Never call a clip good before steps 4, 6 and 9. Never loosen a limit to pass the check.
 
-A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with its speed, its cycle and the share of time on the ground. Then add it to a blend space in `humanoid.states.json`.
+A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with its speed, its cycle and the share of time on the ground. For a walk, `stance_knee` gives the bend of the knee in degrees in the middle of the stance (5 to 10). The height of the hips follows from it. Then add it to a blend space in `humanoid.states.json`.
 
 ## Correct an animation by hand
 
@@ -84,6 +84,10 @@ A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with it
 2. A grip names the place of the palm and what each finger does. A finger can touch a point (`contacts`), or it can close until it touches the shape.
 3. A part that can come off, such as a magazine, is a prop of its own. Name the place for it in the `points` of the large prop, and write `"attachments": [{"prop": "magazine", "to": "well"}]`. The part follows the large prop until a hand holds it.
 4. `samples/studio/run.sh hands FILE` shows all grips.
+   - A clip that changes a prop for a new one, such as `rifle_reload`, has six events: `NAME_out`, `NAME_at_opening`, `NAME_stored`, `NAME_taken`, `NAME_clear` and `NAME_in`. `retarget.PropSwap.from_clip` reads them.
+   - `PropSwap.is_prop_hidden` is true from `NAME_stored` to `NAME_taken`. The game hides the prop then.
+   - `Container.place_at` gives the place of the prop at a pocket. A long prop slides down through the hand until its top is below the opening. `Clip.event_time` gives the time of any event.
+   - `exit_well_straight` keeps a prop on its own axis until it is out of a deep well, such as the grip of a pistol. `clearance` is 0 inside the well and 1 outside.
 5. Add a model with the same name to `samples/animation/models`, or let `models.sh` make one from the shapes.
 
 ## Add a piece of clothing
@@ -116,6 +120,14 @@ The dog is the example. Its files are `assets/skeletons/dog.json`, `assets/anima
 3. Build the clips: `samples/studio/run.sh build --creature NAME`. Look at the sheets. Without a body the sheet draws the capsules.
 4. Make a body mesh with the same bone names. `assets/bodies/source/make.sh WORK dog` makes the one of the dog.
 5. Look at it: `samples/animation/run.sh --creature dog --do trot --view side --picture FILE`.
+
+## Put a limb on the ground in a game
+
+These functions place a limb each frame, before `locomotion.solve_limb`:
+
+- `locomotion.bend_to_ground` gives the bend direction for a limb that lies on the ground. The knee or the elbow comes to the given height above the ground. If the limb is bent too much for that, the joint goes out to the given side.
+- `locomotion.kneeling_hip_height` gives the height of the hip joint of a person on one knee, whose rear knee and shin lie on the ground.
+- `skeleton.flat_hand_rotation` turns a hand from the direction of its fingers and the direction of its palm, for a palm on a surface.
 
 ## Known limits
 
@@ -153,11 +165,15 @@ The next faults come from `animation_check.motion_faults`. It needs only a list 
 | `floating prop` | The distance from the nearest palm to a grip | 6 cm |
 | `hand off the grip` | A palm that rests on a long prop for 0.2 s, away from its grips | 6 cm |
 | `prop in the ground` | The depth of the muzzle or the butt | 0.5 cm |
+| `wrong gait` | How far a hand swings along the travel with the foot of its own side | 3 cm |
+| | How much lower the hips of a walk are over one foot than over both feet | 0.4 cm |
 
+- `hand off the grip` leaves out a hand that holds another prop, such as a magazine: `BodyMoment.holds_other_prop`. With `PropMoment.support_rear` the hand may rest anywhere between `support` and that point.
 - `sway` and `crooked stance` leave out 0.4 s before a foot lifts and after it lands. The weight must move there.
 - `sway` allows more when a hand cannot reach its place with the hips in the median pose. An arm is 65 cm long.
 - `crooked stance` adds the slope between the two ankles. It leaves out a body that kneels, sits or lies.
 - `twisted body` counts for a body that lies or falls too.
+- `wrong gait` counts only for a clip that loops, travels and holds no prop. `motion_faults` does not measure it.
 - A shoulder at the butt holds a prop alone for 0.25 s, no longer.
 - A prop needs the points `muzzle` and `butt` for the last two faults.
 - A clip that moves the hips or leans on purpose says `"hips_move": true` in its source. That turns off `sway` and `crooked stance` for this clip. Do not raise a limit for it.

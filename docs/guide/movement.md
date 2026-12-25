@@ -144,6 +144,7 @@ app.renderer.characters[0].hidden_parts = character.head
 - `animator.play(animations, "upper_body", "smoke", animation.PlayOptions {})?` plays a clip over the walk.
 - Keep the poses of the last two steps and show the pose between them with `app.steps.fraction`. Otherwise the body stutters on a fast screen.
 - In third person, set `hidden_parts` back to 0. `animation.fit_view` turns the trunk and the arms with the camera, so that the hands show in first person.
+- A rifle sling or a bag strap is an `animation.Strap.new(path, animation.StrapData {})`. `path` goes from swivel to swivel in the space of the prop. In each rule step, `StrapSwing.step` takes the place of the prop, an extra swing in radians, the obstacles as `animation.StrapObstacle` capsules and the step time. The strap hangs down and turns to the nearest angle that is clear of them. At most 16 capsules near the strap count. `StrapSwing.offset` is the place of the strap in the space of the prop. Call `StrapSwing.reset` when the strap appears.
 - `samples/animation` does all of this, with jumps, stairs, props and four bodies.
 
 ## Crates, balls and barrels
