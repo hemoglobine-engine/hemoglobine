@@ -17,6 +17,7 @@ A module is one folder with one concern. The folder name is its namespace.
 11. Each state can save itself as a plain struct.
 12. A switch that only one game needs shows a wrong split. Move the split, and do not add the switch.
 13. A name says what the thing is, in the usual words of game development. Shorten nothing that a new reader must guess.
+14. A world may lie anywhere, also at negative x and z. `interfaces.Grid.origin` is the corner with the smallest x and z. Only `landscape`, `plants` and the ambient field of `audio` start at x 0 and z 0.
 
 ## Table
 
