@@ -7,6 +7,8 @@ struct JointWork {
     second: u64
     first_local: math.Vec3
     second_local: math.Vec3
+    first_rotation: math.Quat
+    second_rotation: math.Quat
     target: Option<Pose>
     kind: JointKind
     impulses: [f32; 9]
@@ -26,6 +28,7 @@ struct JointWork {
     lower: f32 = std.f32.NEG_INFINITY
     upper: f32 = std.f32.INFINITY
     relax: bool = true
+    angular: bool = false
 }
 
 @derive(Copy) struct Anchors {
@@ -50,14 +53,20 @@ fn Solver.prepare_joints(mut solver: Solver, config: Config, seconds: f32, fract
         if work.substep != seconds { work.impulses = [0.0; 9] }
         work.substep = seconds
         work.count = 0
-        work.prepare_rows(ends, softness)
+        let axes = JointAxes { first: first.rotation.mul(work.first_rotation), second: second.rotation.mul(work.second_rotation) }
+        work.prepare_rows(ends, axes, softness)
         let one = solver.motions[work.first]
         let other = solver.motions[work.second]
         for i in 0..work.count {
             let row = work.rows[i]
-            let inverse = one.mobility(row.first_offset, row.axis) + other.mobility(row.second_offset, row.axis)
+            let inverse = if row.angular {
+                row.axis.dot(one.inverse_inertia.apply(row.axis).add(other.inverse_inertia.apply(row.axis)))
+            } else { one.mobility(row.first_offset, row.axis) + other.mobility(row.second_offset, row.axis) }
             row.mass = if inverse > 0.0 { 1.0 / inverse } else { 0.0 }
-            if row.lower < 0.0 || row.bias < 0.0 { row.bias = std.f32.clamp(row.bias, -config.max_push_out_speed, config.max_push_out_speed) }
+            if row.lower < 0.0 || row.bias < 0.0 {
+                let limit = if row.angular { config.max_angular_speed } else { config.max_push_out_speed }
+                row.bias = std.f32.clamp(row.bias, -limit, limit)
+            }
             work.rows[i] = row
             row.apply(mut one, mut other, work.impulses[i])
         }
@@ -66,9 +75,17 @@ fn Solver.prepare_joints(mut solver: Solver, config: Config, seconds: f32, fract
     }
 }
 
-fn JointWork.prepare_rows(mut work: JointWork, ends: Anchors, softness: Softness) {
+fn JointWork.prepare_rows(mut work: JointWork, ends: Anchors, axes: JointAxes, softness: Softness) {
     match work.kind {
         .Filter => {}
+        .Ball { cone, twist } => {
+            work.pin(ends, softness, .None)
+            work.limit_ball(axes, cone, twist, softness)
+        }
+        .Weld { linear, angular } => {
+            work.pin(ends, softness, linear)
+            work.lock_rotation(axes, softness, angular)
+        }
         .Distance { length, spring, max_length } => {
             let axis = ends.delta.try_normalize() ?? math.Vec3.X
             let distance = ends.delta.length()
@@ -106,6 +123,11 @@ fn JointWork.stop(mut work: JointWork, ends: Anchors, axis: math.Vec3, gap: f32,
 
 fn JointRow.apply(row: JointRow, mut first: Motion, mut second: Motion, amount: f32) {
     let impulse = row.axis.scale(amount)
+    if row.angular {
+        first.angular_velocity = first.angular_velocity.sub(first.inverse_inertia.apply(impulse))
+        second.angular_velocity = second.angular_velocity.add(second.inverse_inertia.apply(impulse))
+        return
+    }
     first.apply_impulse(impulse.neg(), row.first_offset)
     second.apply_impulse(impulse, row.second_offset)
 }
@@ -127,7 +149,10 @@ fn JointWork.solve(mut work: JointWork, mut first: Motion, mut second: Motion, r
     for i in 0..work.count {
         let row = work.rows[i]
         if relaxing && !row.relax { continue }
-        let speed = second.velocity_at(row.second_offset).sub(first.velocity_at(row.first_offset)).dot(row.axis)
+        let velocity = if row.angular { second.angular_velocity.sub(first.angular_velocity) } else {
+            second.velocity_at(row.second_offset).sub(first.velocity_at(row.first_offset))
+        }
+        let speed = velocity.dot(row.axis)
         let old = work.impulses[i]
         let change = if relaxing { -row.mass * speed } else { -row.mass * row.scale * (speed + row.bias) - row.feedback * old }
         let total = std.f32.clamp(old + change, row.lower, row.upper)
