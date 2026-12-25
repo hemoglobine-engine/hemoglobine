@@ -109,7 +109,7 @@ fragment float4 textured_transparent_fs(TexturedTransparentVertex in [[stage_in]
     return float4(lit_color(view, sky_colors, settings, sun, SUN_TEX, lamps, lamp_map, surface, sky), 1) * in.opacity;
 }
 
-// The corners of a box with the bits x, y and z. Each face turns counterclockwise seen from outside.
+// Each face must turn counterclockwise seen from outside, or a pixel gets the decal twice.
 constant uchar DECAL_BOX_CORNERS[36] = { 4, 5, 7, 4, 7, 6, 1, 0, 2, 1, 2, 3, 5, 1, 3, 5, 3, 7, 0, 4, 6, 0, 6, 2, 6, 7, 3, 6, 3, 2, 0, 1, 5, 0, 5, 4 };
 constant float DECAL_MIN_FACING = 0.4;
 

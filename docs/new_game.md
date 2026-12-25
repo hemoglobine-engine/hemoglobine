@@ -95,7 +95,9 @@ app.renderer.unload_decal_textures("harbor")
 - `position` is the middle of the picture on the surface, and `normal` points away from the surface.
 - A decal lies on all solid models within `depth`, so it follows uneven ground. It does not lie on transparent models and glass. Keep `depth` small where people walk, because it also lies on what moves through it.
 - It gets the light, the shadows and the shine of the surface. The transparent parts of the picture show the surface.
+- On a wall the top of the picture is up, and on the ground it is north. `rotation` turns it around `normal`, in radians.
 - A later decal covers an earlier one.
+- `unload_decal_textures` also removes each decal that shows a picture of the group.
 - A frame draws the nearest 256 decals in view. `app.renderer.decals.dropped_count` says how many it left out, and `App` writes one warning into the log.
 
 ## Particles, lines and your own drawing in the scene
