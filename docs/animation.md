@@ -41,7 +41,7 @@ An author never writes the angle of a joint. The author writes goals: which hand
 5. Correct the goals until the check says `passed`. `samples/studio/run.sh keys NAME FILE` shows the key poses, and what each goal costs. Two large numbers are two goals that pull against each other.
 6. Look at the contact sheet `out/NAME.png`: three sides and the first person. The check cannot see that a motion is ugly.
 7. Copy the clip to `assets/animation/built`. Add it to `humanoid.states.json` as a state, or play it in a slot such as `upper_body`.
-8. Measure it in motion: `samples/animation/run.sh --measure NAME --at 4` prints the worst jump of a joint and the longest slide of a foot. `--stress 60` does this with random input.
+8. Measure it in motion: `samples/animation/run.sh --measure NAME --at 4` prints the worst jump of a joint and the longest slide of a foot. `--stress 60` does this with random input. It counts each sole at the height of the ground, so toes that drag on purpose in `get_up` count as a slide.
 
 Never call a clip good before steps 4, 6 and 8. Never loosen a limit to pass the check.
 
