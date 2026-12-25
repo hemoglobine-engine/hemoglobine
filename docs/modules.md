@@ -34,20 +34,20 @@ A new game needs the core modules. Take the others one by one when the game need
 | `timing` | Fixed time steps at a rate that the game picks, a time scale, and frame pacing | |
 | `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit, errors of the GPU | `platform`, `timing` |
 | `settings` | Player settings: name, kind, default value, file | |
-| `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ActionSpender`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain` with height and slope, `SurfaceKinds`, `BlockedCells`, `RayTest`, `Navigator`, `Shape2D`, `StreamOutput`. The cell grid | |
+| `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ActionSpender`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain` with height and slope, `SurfaceKinds`, `BlockedCells`, `RayTest`, `Navigator`, `Shape2D`, `StreamOutput`. The cell grid, and `FlatGround`, a flat terrain for a game with no hills | |
 | `data_tables` | JSON data tables, with errors that name the file and the key. A table reader refuses a wrong type and a key that nothing reads. `TableFile` holds one parsed file for several readers | |
 | `controls` | The actions of a game and their bindings to keys, mouse and gamepad: contexts on top of each other, pressed, held and repeated actions, axes, labels for the device in use, a file of the player's own bindings, and the menu actions that every screen of the engine takes | `data_tables`, `platform` |
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
 | `geometry` | Small maths that all modules share: angles and directions, ranges, interpolation, smooth steps | |
 | `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error. A saved row carries the id of its table row | |
-| `audio` | Loads and synthesises sounds, plays them by group and in 3D, loops, engine sounds, music with crossfades, streamed files, loudness. `Setup` gives a typed handle for each sound, and `Player.load_sound` adds one later | `interfaces`, `platform`, `rand` |
+| `audio` | Loads and synthesises sounds, plays them by group and in 3D, loops, engine sounds, music with crossfades, streamed files, loudness. `Setup` gives a typed handle for each sound, and `Player.load_sound` adds one later. `PrototypeSound` has made sounds for a game with no recordings | `interfaces`, `platform`, `rand` |
 | `fonts` | Font reader, fallback fonts for characters that the main font lacks, rasteriser, glyph atlas that drops the rows of glyphs which no frame has used for the longest time | |
 | `models` | `.body` models, their levels of detail, and texture coordinates for a model that has textures | |
 | `skeleton` | `.bdc` rigs, clips, and poses for jointed models | |
 | `fps` | Frame counter: frames per second and the longest frame | |
 | `resolution_scale` | Render scale, fixed or by a target frame time | `platform` |
 | `time_of_day` | Date, hour and sun position | |
-| `camera` | Camera, frame constants, frustum culling | `platform` |
+| `camera` | Camera, frame constants, frustum culling, the ground point and the grid cell under the mouse | `interfaces`, `platform` |
 | `shader_library` | Loads shader sources, loads changed ones again, draws fullscreen passes | `file_watch`, `platform` |
 | `ui` | Canvas, shapes, text that stays sharp when it turns or grows, line breaks, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones. The shape of a screen: its input, its area, its fade, the focus for keys and gamepad, and the stack of open screens | `controls`, `fonts`, `geometry`, `platform`, `shader_library` |
 | `debug` | For development: a panel of live values with buttons, sliders and lines of text, and a profiler. The profiler measures named parts of a frame on the CPU, takes the GPU time of each render pass, and draws both as a table | `platform`, `ui` |
@@ -70,7 +70,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `asset_cache` | A mapped cache file for generated data: a key from its sources and from the code that bakes it, groups that are built once, tables, words. A read of a missing entry or of another type stops the program | |
 | `placed_objects` | The instances in a level: lookup near a point, moved, hidden or changed instances, pools that grow when the game places more, and which instance belongs to which object | `polygons` |
 | `appearance` | The looks of a person: features from a name, equipment slots and what lies under them, clothes fitted to the body, one skinned mesh | `data_tables`, `models`, `rand` |
-| `pathfinding` | Path search on foot and on wheels, links such as jumps and ladders, search on a second task, cached paths, the trail that a leader walked, and all cells within a movement cost, on a flat map or on the ground and on floors | `asset_cache`, `interfaces` |
+| `pathfinding` | Path search on foot and on wheels, links such as jumps and ladders, search on a second task, cached paths, the trail that a leader walked, and all cells within a movement cost, on a flat map or on the ground and on floors. Units that stand in cells | `asset_cache`, `interfaces` |
 | `locomotion` | Procedural movement of any rig on legs, on wings or on wheels: gaits, foot planting, IK, joint limits, springs, additive layers | `interfaces`, `skeleton` |
 | `effects` | Effects that change no rule: particles, droplets, surface marks, footprints, ripples, tracers, throws, ropes | `geometry`, `rand` |
 | `destruction` | Hit points of objects, their damage stages, falling trees and bridges, a pool of destructible objects | `copy_on_write`, `interfaces` |
@@ -83,8 +83,8 @@ A new game needs the core modules. Take the others one by one when the game need
 | `line_renderer` | Lines and dashes in the scene with a width in pixels: in front of objects, faint behind them, or on top of all | `camera`, `platform`, `shader_library` |
 | `indicators` | Marks that show what a click does: paths, paths with a cost, rings, throw arcs, view cones, arrows, label placement, and a cursor that says why not | `camera`, `line_renderer`, `ui` |
 | `portrait` | Pictures of a person for a screen: framing, light, size, and when to redraw. `DefaultPainter` is a ready look for a mesh of `appearance` | `appearance`, `camera`, `platform`, `shader_library` |
-| `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, compass, toasts, animated lists, a log, a focus panel, segmented bars, banners. `Screen` is a ready HUD | `geometry`, `ui` |
-| `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd | `camera`, `ui` |
+| `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, compass, toasts, animated lists, a log, a focus panel, segmented bars, banners. `Screen` is a ready HUD, and says when the pointer is over it | `geometry`, `ui` |
+| `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd. Floating texts and health bars | `camera`, `ui` |
 | `effects_view` | Turns `effects` into instance lists for one view, and draws them as soft streaks and rings in the colours of the game | `camera`, `effects`, `platform`, `shader_library` |
 | `replay` | Scripts that press keys and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `platform`, `rand` |
 | `menus` | Menus around a game: main menu, save slots, options, loading screen, confirm dialog, end screen, and transitions. `Screen` is a ready main menu | `geometry`, `platform`, `save`, `settings`, `ui` |
@@ -105,7 +105,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `turns` | Turn order by initiative or by side: who joins and leaves, rounds, and the action budget of a turn. `start` begins the first round, after the start time if there is one. The game brings the type of the id | `interfaces` |
 | `command_queue` | Queued commands that run, fail or expire, and the one command that the player plans while the game is paused | `interfaces` |
 | `health` | Armour layers, body parts, wounds and treatment, bleeding, the downed state, morale as a bar with stages | `interfaces`, `save` |
-| `combat` | Hit chance from a list of modifiers, weighted choice of a body part, queued actions, throw arcs, shots, near misses, explosions and cover | `interfaces`, `rand` |
+| `combat` | Hit chance from a list of modifiers, a roll in percent, weighted choice of a body part, queued actions, throw arcs, shots, near misses, explosions and cover, also from the cells of a grid | `interfaces`, `rand` |
 | `traps` | Triggers, fuses, chain reactions, who is safe from a trap, and who detects it | |
 | `perception` | What an observer knows about a target, from unsure to certain to lost: sight, peripheral movement, hearing, smell, and the direction of a sound | `interfaces`, `rand` |
 | `squads` | Group behaviour: alert levels, shouts, radio calls for help, missions with advances, patrol routes, search, prisoners. The game brings the type of the id | |
@@ -139,13 +139,13 @@ A new game needs the core modules. Take the others one by one when the game need
 | `dialogue_screen` | A dialogue panel: history, choices, scrolling, keys and mouse, the position of each row. `Screen` is a ready screen, `DialoguePanel` is the same without a look | `dialogue`, `platform`, `ui` |
 | `inventory_screen` | Items on the screen that move, lift, shake and follow the pointer over grids and slots. It reports what the player wants. `Screen` is a ready screen, `Board` is the same without a look | `geometry`, `ui` |
 | `stats_screen` | Stats and perks on the screen: hover, a second press to buy, a perk tree that opens and fills. `Screen` is a ready screen, `StatList` and `PerkTree` are the same without a look | `stats`, `ui` |
-| `turns_screen` | The screen of a turn-based fight: turn order bar, action points, the end turn button, target selection. `Screen` is a ready screen | `hud`, `platform`, `turns`, `ui` |
+| `turns_screen` | The screen of a turn-based fight: turn order bar, action points, the end turn button, target selection. `Screen` is a ready screen, and says when the pointer is over it | `hud`, `platform`, `turns`, `ui` |
 | `journal_screen` | Journal pages that turn, text input, crossed out entries and a pile of offers. It reports what the player did. `Screen` is a ready screen, `Book` and `OfferList` are the same without a look | `controls`, `journal`, `platform`, `ui` |
 | `map_screen` | A map view that pans and zooms, hover, labels that do not overlap, a legend and a scale bar. `Screen` is a ready screen, `MapView` is the same without a look | `geometry`, `map`, `ui` |
 | `rest_screen` | A dialog that picks the hours, with the daylight of each hour, and an overlay while time passes | `ui` |
 | `music_screen` | A music player: songs and playlists as rows, buttons, a volume wheel, a disc tray, a toast with the new song. `Screen` is a ready screen, `ScreenState` is the same without a look | `geometry`, `music`, `platform`, `ui` |
 | `radio_screen` | A radio: power switch, knob, tuning scale, a needle, and a message feed. `Screen` is a ready screen, `ScreenState` is the same without a look | `geometry`, `platform`, `radio`, `ui` |
-| `fog_of_war` | Unexplored, explored and visible ground, the view cone of each observer, light pools | `geometry`, `interfaces` |
+| `fog_of_war` | Unexplored, explored and visible ground, the view cone of each observer, light pools. `TileVisibility` does the same for a game on a grid | `geometry`, `interfaces` |
 | `fog_of_war_view` | The fog texture, and the view cones as draw lists | `fog_of_war`, `interfaces`, `platform`, `tile_streaming` |
 
 ## A level
