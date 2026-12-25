@@ -1,7 +1,7 @@
 static inline float gust_strength(float turns) {
     float angle = turns * 6.2831853;
     float strength = GUST_CENTER;
-    for (int i = 0; i < GUST_WAVE_COUNT; i++) strength += GUST_WAVES[i][0] * sin(angle * GUST_WAVES[i][1] + GUST_WAVES[i][2]);
+    for (int i = 0; i < GUST_WAVE_COUNT; i++) strength += GUST_WAVES[i].amplitude * sin(angle * GUST_WAVES[i].frequency + GUST_WAVES[i].phase);
     return smoothstep(0.0, 1.0, saturate((strength - GUST_THRESHOLD) / GUST_RANGE));
 }
 
