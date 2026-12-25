@@ -21,7 +21,9 @@ def source_files(creature, name):
         files.append(lesson)
     text = (ASSETS / keyed).read_text()
     props = sorted(path.stem for path in (ASSETS / "props").glob("*.json"))
-    return files + [f"props/{prop}.json" for prop in props if f'"{prop}"' in text or f'"{prop}.' in text]
+    held = [f"props/{prop}.json" for prop in props if f'"{prop}"' in text or f'"{prop}.' in text]
+    has_butt = any('"kind": "butt"' in (ASSETS / prop).read_text() for prop in held)
+    return files + held + ([f"skeletons/{creature}.sites.json"] if has_butt else [])
 
 
 def record(creature, name, clip):
