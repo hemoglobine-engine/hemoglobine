@@ -211,6 +211,31 @@ for i in 0..cars.cars.len() { if cars.cars[i].is_active { draw_car(i, cars.pose(
 - For a car near the player that must drive with real physics, call `set_guided(i, true)`. Then drive it with `vehicles.Driver` along `append_path_ahead`, and report its place with `guide` in each step. The other cars keep their distance to it.
 - A save does not need the cars. Call `fill` after a load.
 
+## A minimap
+
+```blood
+let map = minimap.Minimap.new(minimap.MinimapView { area: ui.Rect { x: 24.0, y: 24.0, w: 180.0, h: 180.0 }, center: math.Vec2.ZERO })
+let lake = minimap.MapArea.new(shore)
+
+map.view.center = player_position                                    // In each frame
+map.view.ahead = look_direction
+map.draw_background(mut app.canvas, theme.surface)
+map.draw_area(mut app.canvas, lake, water_color)
+for edge in network.edges { map.draw_road(mut app.canvas, edge.line, edge.config.half_width, 2.0, theme.muted_text) }
+route_line.clear()
+route.append_rest(mut route_line)
+map.draw_line(mut app.canvas, route_line, 4.0, theme.accent)
+map.draw_dot(mut app.canvas, goal, 4.0, theme.accent, stays_at_edge: true)
+map.draw_arrow(mut app.canvas, player_position, look_direction, 8.0, theme.text)
+map.draw_frame(mut app.canvas, 2.0, theme.text)
+map.draw_north(mut app.canvas, "N", 12.0, theme.text)
+```
+
+- `ahead` is the direction that points up on the map, with a length of 1. Leave it at its default for a map with north at the top.
+- `shape` is `.Round` or `.Square`. `meters_across` is the zoom.
+- Things are drawn in the order of the calls.
+- `view.to_world(position)` turns a click into a place in the world, and `view.contains(position)` says whether the click is on the map.
+
 ## Crates, balls and barrels
 
 ```blood
