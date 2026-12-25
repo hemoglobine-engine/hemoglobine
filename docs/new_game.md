@@ -336,32 +336,36 @@ All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.
 
 ## Quests
 
-The game has an enum for its quests, one for the stages and one for what counts. All three derive `Copy, Eq, std.Json`. The JSON file uses the same names.
+The game has an enum for its quests, one for the stages and one for what counts. All three derive `Copy, Eq, std.Json`. The JSON file uses the same names. A fourth type is a reward, for example `@derive(Copy, std.Json) struct Reward { coins: u64 }`. A game without rewards takes `quests.NoReward`.
 
 ```json
 { "LostCoins": { "title": "Lost Coins", "stages": {
   "Search": { "text": "Mara lost her coins.", "objectives": [{ "goal": "Coin", "text": "Find the coins", "count": 5 }], "next": "Report" },
   "Report": { "text": "Mara waits.", "objectives": [
     { "goal": "ReturnedCoins", "text": "Give the coins back", "next": "Returned" }, { "goal": "KeptCoins", "text": "Keep the coins", "next": "Kept" }] },
-  "Returned": { "text": "Mara has her coins." },
+  "Returned": { "text": "Mara has her coins.", "rewards": [{ "coins": 20 }] },
   "Kept": { "text": "Mara is angry.", "failure": true } } } }
 ```
 
 ```blood
-let quest_log: quests.QuestLog<QuestId, StageId, Goal> = quests.QuestLog.load("quests.json")?
+let quest_log: quests.QuestLog<QuestId, StageId, Goal, Reward> = quests.QuestLog.load("quests.json")?
 let _ = quest_log.start(.LostCoins)
 let _ = quest_log.report(.Coin)   // Counts in each active quest that waits for it
+quest_log.update(app.steps.seconds)   // In each fixed step, for the time limits
 for event in quest_log.take_events() {
     match event {
         .ObjectiveCounted { count, needed, .. } => show_notice("$count of $needed")
-        .Completed(_, ending) => give_reward(ending)
+        .Completed(quest, ending) => for reward in quest_log.quest(quest).stage(ending).rewards { coins += reward.coins }
         _ => ()
     }
 }
 ```
 
 - An objective also takes `optional` and `hidden`, a quest takes `requires` with a list of quests. A hidden objective shows only when its stage begins.
-- `QuestLog.new` takes quests from code and checks them in the same way.
+- `QuestLog.new` takes quests from code. It cannot fail: the program stops when the code defines a wrong quest. Give it a local with its whole type, `let jobs: Vec<quests.Quest<QuestId, StageId, Goal, Reward>> = [...]`.
+- `"time_limit": 90` gives a quest 90 seconds from its start. `time_left` is for the clock on the screen. Without time left, the quest gives `TimeExpired` and then `Failed`.
+- `"repeatable": true` lets `start` begin a quest again after it ended. `can_start` answers for a job board, and `completion_count` says how often the player did it. One time is enough for the quests that require it.
+- `rewards` belong to a stage, so each ending can have its own. The quest log only holds them, and the game gives them.
 - Loading fails for an unknown name, a missing text, a stage that nothing leads to and a stage without a way to an ending.
 - Only the present stage counts. If the player can have the things before, call `set_count` with the number that they have when the event `StageReached` comes. `set_count` can also lower a count.
 - The last stage gives `Completed` or `Failed`, and no `StageReached`.
