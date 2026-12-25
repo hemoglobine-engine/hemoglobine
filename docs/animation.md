@@ -149,6 +149,14 @@ The game gives the hips that its stance wants, and gets the place back:
 - `LocomotionState.drop_to_reach` gives how far the hips must go down until each leg reaches its foot. Give the ankles after the roll of the foot. Let a spring follow the result, so that the hips do not jump.
 - `LocomotionState.level_walk_weight` is 1 in a walk forward on level ground and 0 on a steep slope.
 
+## Carry a long gun in a game
+
+The game gives the places on its own bodies and guns. The gun points along -Z.
+
+- `Trunk.shoulder_stock` gives the place of the gun whose butt sits in the pocket of the shoulder. The pocket is a place from the neck in the space of the chest. Use a pocket farther out for the carry than for the aim, so that the elbow stays outside and the eye still comes behind the sights. `Stock` holds the butt and half the size of its plate, so that the plate lies on the chest and not in it.
+- `SupportHand.step` holds the handguard with the other hand, between `SupportGrip.front` and `SupportGrip.rear`. When the arm does not reach, the hand slides back, and then `SupportHold.pull` brings the gun closer. Add `pull` to the place of the gun. With `aim` 1 the pull goes only along the barrel, so it never moves the sights away from the eye. `weight` is the share of the hand that holds the gun.
+- `GunElbow.TRIGGER_HAND` and `GunElbow.SUPPORT_HAND` give the direction of each elbow in the carry, in the aim and for a person who lies. They are for a person who shoots with the right hand.
+
 ## Known limits
 
 - The first person shows no arms in a walk or a run with empty hands.
