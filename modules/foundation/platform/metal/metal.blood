@@ -438,6 +438,11 @@ pub fn Frame.begin_pass(
     frame: Frame, targets: [ColorTarget], depth: Option<TextureRef>, depth_clear: Option<f64>, name: str = "pass", depth_store: StoreAction = .Store,
     depth_place: TexturePlace = TexturePlace {}
 ) -> RenderPass needs { Rt } {
+    if std.os.target() is .Windows || frame.commands.queue.is_vulkan() {
+        let recorder = frame.vulkan_recorder()
+        begin_vulkan_rendering(recorder, targets, depth, depth_clear, depth_store, depth_place, false)
+        return RenderPass { encoder: vulkan_id(recorder) }
+    }
     let d = frame.describe_pass(targets, depth, depth_clear, name, depth_store, depth_place)
     RenderPass { encoder: Rt.o_o(frame.command_buffer(), Rt.sel(c"renderCommandEncoderWithDescriptor:"), d) }
 }
@@ -449,6 +454,11 @@ pub fn Frame.begin_parallel_pass(
     frame: Frame, count: u64, mut parts: Vec<PassPart>, targets: [ColorTarget], depth: Option<TextureRef>, depth_clear: Option<f64>, name: str = "pass",
     depth_store: StoreAction = .Store, depth_place: TexturePlace = TexturePlace {}
 ) -> RenderPass needs { Rt } {
+    if std.os.target() is .Windows || frame.commands.queue.is_vulkan() {
+        let recorder = frame.vulkan_recorder()
+        begin_vulkan_rendering(recorder, targets, depth, depth_clear, depth_store, depth_place, true)
+        return reserve_vulkan_parts(recorder, count, mut parts)
+    }
     let d = frame.describe_pass(targets, depth, depth_clear, name, depth_store, depth_place)
     let parallel_encoder = Rt.o_o(frame.command_buffer(), Rt.sel(c"parallelRenderCommandEncoderWithDescriptor:"), d)
     parts.clear()
@@ -458,7 +468,10 @@ pub fn Frame.begin_parallel_pass(
 }
 
 // Call it on the worker that records the part, and end the pass on the same worker.
-pub fn PassPart.begin(part: PassPart) -> RenderPass needs { Rt } { RenderPass { encoder: part.encoder, autorelease_pool: .Some(Rt.pool_push()) } }
+pub fn PassPart.begin(part: PassPart) -> RenderPass needs { Rt } {
+    if std.os.target() is .Windows || part.encoder.is_vulkan() { begin_vulkan_part(part.encoder.memory_address()); return RenderPass { encoder: part.encoder } }
+    RenderPass { encoder: part.encoder, autorelease_pool: .Some(Rt.pool_push()) }
+}
 
 priv fn Frame.describe_pass(
     frame: Frame, targets: [ColorTarget], depth: Option<TextureRef>, depth_clear: Option<f64>, name: str, depth_store: StoreAction, depth_place: TexturePlace
@@ -498,6 +511,7 @@ priv fn Frame.describe_pass(
 }
 
 pub fn Frame.begin_compute_pass(frame: Frame, name: str = "compute", order: DispatchOrder = .Serial) -> ComputePass needs { Rt } {
+    if std.os.target() is .Windows || frame.commands.queue.is_vulkan() { return begin_vulkan_compute(frame.vulkan_recorder(), order) }
     let d = Rt.o(Rt.cls(c"MTLComputePassDescriptor"), Rt.sel(c"computePassDescriptor"))
     Rt.v_u(d, Rt.sel(c"setDispatchType:"), match order { .Serial => 0, .Concurrent => 1 })
     if frame.timer_section() is .Some(section) { section.attach_compute(d, name) }
@@ -644,33 +658,58 @@ fn PendingFrame.wait_until_completed(pending_frame: PendingFrame) needs { Rt } {
 
 pub fn Frame.commit_and_measure(move frame: Frame) -> f64 needs { Rt } { frame.commit_async().wait().gpu_time }
 
-pub fn RenderPass.set_pipeline(pass: RenderPass, pipeline: Pipeline) needs { Rt } { Rt.v_o(pass.encoder, Rt.sel(c"setRenderPipelineState:"), .Some(pipeline.state())) }
-pub fn RenderPass.set_depth_state(pass: RenderPass, depth_state: DepthState) needs { Rt } { Rt.v_o(pass.encoder, Rt.sel(c"setDepthStencilState:"), .Some(depth_state.id)) }
-pub fn RenderPass.set_depth_bias(pass: RenderPass, bias: f32, slope: f32) needs { Rt } { Rt.v_fff(pass.encoder, Rt.sel(c"setDepthBias:slopeScale:clamp:"), bias, slope, 0.0) }
+pub fn RenderPass.set_pipeline(pass: RenderPass, pipeline: Pipeline) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_vulkan_pipeline(pass.encoder.memory_address(), pipeline.slot, VK_PIPELINE_BIND_POINT_GRAPHICS); return }
+    Rt.v_o(pass.encoder, Rt.sel(c"setRenderPipelineState:"), .Some(pipeline.state()))
+}
+pub fn RenderPass.set_depth_state(pass: RenderPass, depth_state: DepthState) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_vulkan_depth_state(pass.encoder.memory_address(), depth_state.id); return }
+    Rt.v_o(pass.encoder, Rt.sel(c"setDepthStencilState:"), .Some(depth_state.id))
+}
+pub fn RenderPass.set_depth_bias(pass: RenderPass, bias: f32, slope: f32) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_vulkan_depth_bias(pass.encoder.memory_address(), bias, slope); return }
+    Rt.v_fff(pass.encoder, Rt.sel(c"setDepthBias:slopeScale:clamp:"), bias, slope, 0.0)
+}
 
 pub fn RenderPass.set_cull_mode(pass: RenderPass, cull_mode: CullMode) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_vulkan_cull_mode(pass.encoder.memory_address(), cull_mode); return }
     Rt.v_u(pass.encoder, Rt.sel(c"setFrontFacingWinding:"), 1)
     Rt.v_u(pass.encoder, Rt.sel(c"setCullMode:"), match cull_mode { .None => 0, .Front => 1, .Back => 2 })
 }
 
-pub fn RenderPass.set_scissor(pass: RenderPass, x: u64, y: u64, w: u64, h: u64) needs { Rt } { Rt.v_scissor(pass.encoder, Rt.sel(c"setScissorRect:"), ScissorRect { x, y, w, h }) }
+pub fn RenderPass.set_scissor(pass: RenderPass, x: u64, y: u64, w: u64, h: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_vulkan_scissor(pass.encoder.memory_address(), x, y, w, h); return }
+    Rt.v_scissor(pass.encoder, Rt.sel(c"setScissorRect:"), ScissorRect { x, y, w, h })
+}
 pub fn RenderPass.set_viewport(pass: RenderPass, x: u64, y: u64, w: u64, h: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_vulkan_viewport(pass.encoder.memory_address(), x, y, w, h); return }
     Rt.v_viewport(
         pass.encoder, Rt.sel(c"setViewport:"), Viewport { x: x.to_f64(), y: y.to_f64(), w: w.to_f64(), h: h.to_f64(), near: 0.0, far: 1.0 }
     )
 }
-pub fn RenderPass.set_vertex_buffer<T: BufferSource>(pass: RenderPass, at: u64, buffer: T, off: u64) needs { Rt } { Rt.v_ouu(pass.encoder, Rt.sel(c"setVertexBuffer:offset:atIndex:"), buffer.as_ref().id, off, at) }
+pub fn RenderPass.set_vertex_buffer<T: BufferSource>(pass: RenderPass, at: u64, buffer: T, off: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_buffer(vertex_stage(pass.encoder.memory_address()), at, buffer.as_ref().id, off); return }
+    Rt.v_ouu(pass.encoder, Rt.sel(c"setVertexBuffer:offset:atIndex:"), buffer.as_ref().id, off, at)
+}
 // The slot must hold a buffer already.
-pub fn RenderPass.set_vertex_buffer_offset(pass: RenderPass, at: u64, off: u64) needs { Rt } { Rt.v_uu(pass.encoder, Rt.sel(c"setVertexBufferOffset:atIndex:"), off, at) }
-pub fn RenderPass.set_fragment_buffer<T: BufferSource>(pass: RenderPass, at: u64, buffer: T, off: u64) needs { Rt } { Rt.v_ouu(pass.encoder, Rt.sel(c"setFragmentBuffer:offset:atIndex:"), buffer.as_ref().id, off, at) }
+pub fn RenderPass.set_vertex_buffer_offset(pass: RenderPass, at: u64, off: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_buffer_offset(vertex_stage(pass.encoder.memory_address()), at, off); return }
+    Rt.v_uu(pass.encoder, Rt.sel(c"setVertexBufferOffset:atIndex:"), off, at)
+}
+pub fn RenderPass.set_fragment_buffer<T: BufferSource>(pass: RenderPass, at: u64, buffer: T, off: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_buffer(fragment_stage(pass.encoder.memory_address()), at, buffer.as_ref().id, off); return }
+    Rt.v_ouu(pass.encoder, Rt.sel(c"setFragmentBuffer:offset:atIndex:"), buffer.as_ref().id, off, at)
+}
 
 priv const MAX_INLINE_FLOATS: u64 = 1024
 
 pub fn RenderPass.set_vertex_data(pass: RenderPass, at: u64, data: [f32]) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { assert data.len() <= MAX_INLINE_FLOATS; set_stage_data(pass.encoder.memory_address(), vertex_stage(pass.encoder.memory_address()), at, data); return }
     assert data.len() <= MAX_INLINE_FLOATS
     Rt.v_f32s(pass.encoder, Rt.sel(c"setVertexBytes:length:atIndex:"), data, data.len() * 4, at)
 }
 pub fn RenderPass.set_fragment_data(pass: RenderPass, at: u64, data: [f32]) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { assert data.len() <= MAX_INLINE_FLOATS; set_stage_data(pass.encoder.memory_address(), fragment_stage(pass.encoder.memory_address()), at, data); return }
     assert data.len() <= MAX_INLINE_FLOATS
     Rt.v_f32s(pass.encoder, Rt.sel(c"setFragmentBytes:length:atIndex:"), data, data.len() * 4, at)
 }
@@ -684,14 +723,27 @@ pub fn RenderPass.set_fragment_value<T: ShaderData>(pass: RenderPass, at: u64, v
     let count = value.write_floats(0, mut floats)
     pass.set_fragment_data(at, floats[0..count])
 }
-pub fn RenderPass.set_vertex_texture<T: TextureSource>(pass: RenderPass, at: u64, texture: T) needs { Rt } { Rt.v_ou(pass.encoder, Rt.sel(c"setVertexTexture:atIndex:"), texture.as_ref().id, at) }
-pub fn RenderPass.set_fragment_texture<T: TextureSource>(pass: RenderPass, at: u64, texture: T) needs { Rt } { Rt.v_ou(pass.encoder, Rt.sel(c"setFragmentTexture:atIndex:"), texture.as_ref().id, at) }
-pub fn RenderPass.set_vertex_sampler(pass: RenderPass, at: u64, sampler: Sampler) needs { Rt } { Rt.v_ou(pass.encoder, Rt.sel(c"setVertexSamplerState:atIndex:"), sampler.id, at) }
-pub fn RenderPass.set_fragment_sampler(pass: RenderPass, at: u64, sampler: Sampler) needs { Rt } { Rt.v_ou(pass.encoder, Rt.sel(c"setFragmentSamplerState:atIndex:"), sampler.id, at) }
+pub fn RenderPass.set_vertex_texture<T: TextureSource>(pass: RenderPass, at: u64, texture: T) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_texture(vertex_stage(pass.encoder.memory_address()), at, texture.as_ref().id); return }
+    Rt.v_ou(pass.encoder, Rt.sel(c"setVertexTexture:atIndex:"), texture.as_ref().id, at)
+}
+pub fn RenderPass.set_fragment_texture<T: TextureSource>(pass: RenderPass, at: u64, texture: T) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_texture(fragment_stage(pass.encoder.memory_address()), at, texture.as_ref().id); return }
+    Rt.v_ou(pass.encoder, Rt.sel(c"setFragmentTexture:atIndex:"), texture.as_ref().id, at)
+}
+pub fn RenderPass.set_vertex_sampler(pass: RenderPass, at: u64, sampler: Sampler) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_sampler(vertex_stage(pass.encoder.memory_address()), at, sampler); return }
+    Rt.v_ou(pass.encoder, Rt.sel(c"setVertexSamplerState:atIndex:"), sampler.id, at)
+}
+pub fn RenderPass.set_fragment_sampler(pass: RenderPass, at: u64, sampler: Sampler) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_sampler(fragment_stage(pass.encoder.memory_address()), at, sampler); return }
+    Rt.v_ou(pass.encoder, Rt.sel(c"setFragmentSamplerState:atIndex:"), sampler.id, at)
+}
 
 priv fn PrimitiveType.code(primitive: PrimitiveType) -> u64 { match primitive { .Points => 0, .Lines => 1, .LineStrip => 2, .Triangles => 3, .TriangleStrip => 4 } }
 
 pub fn RenderPass.draw(pass: RenderPass, primitive: PrimitiveType, first: u64, count: u64, inst: u64, base: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { if count > 0 && inst > 0 { draw_vulkan(pass.encoder.memory_address(), primitive, first, count, inst, base) }; return }
     if count > 0 && inst > 0 {
         Rt.v_draw(pass.encoder, Rt.sel(c"drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"), primitive.code(), first, count, inst, base)
     }
@@ -699,6 +751,7 @@ pub fn RenderPass.draw(pass: RenderPass, primitive: PrimitiveType, first: u64, c
 
 // In the shader `vertex_id` counts from `base_vertex`, and `instance_id` from `base_instance`.
 pub fn RenderPass.draw_indexed<T: BufferSource>(pass: RenderPass, ix: T, first: u64, count: u64, inst: u64, base_vertex: i64 = 0, base_instance: u64 = 0) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { if count > 0 && inst > 0 { draw_vulkan_indexed(pass.encoder.memory_address(), ix.as_ref().id, first, count, inst, base_vertex, base_instance) }; return }
     if count > 0 && inst > 0 {
         Rt.v_indexed(
             pass.encoder, Rt.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:"), TRIANGLES, count, INDEX_U32, ix.as_ref().id,
@@ -711,10 +764,14 @@ priv const TRIANGLES: u64 = 3
 priv const INDEX_U32: u64 = 1
 
 // `off` is the place of one `DrawArguments` in bytes, a multiple of 4.
-pub fn RenderPass.draw_indirect<T: BufferSource>(pass: RenderPass, primitive: PrimitiveType, arguments: T, off: u64) needs { Rt } { Rt.v_uou(pass.encoder, Rt.sel(c"drawPrimitives:indirectBuffer:indirectBufferOffset:"), primitive.code(), arguments.as_ref().id, off) }
+pub fn RenderPass.draw_indirect<T: BufferSource>(pass: RenderPass, primitive: PrimitiveType, arguments: T, off: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { draw_vulkan_indirect(pass.encoder.memory_address(), primitive, arguments.as_ref().id, off); return }
+    Rt.v_uou(pass.encoder, Rt.sel(c"drawPrimitives:indirectBuffer:indirectBufferOffset:"), primitive.code(), arguments.as_ref().id, off)
+}
 
 // `off` is the place of one `IndexedDrawArguments` in bytes, a multiple of 4.
 pub fn RenderPass.draw_indexed_indirect<T: BufferSource, U: BufferSource>(pass: RenderPass, ix: T, arguments: U, off: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { draw_vulkan_indexed_indirect(pass.encoder.memory_address(), ix.as_ref().id, arguments.as_ref().id, off); return }
     Rt.v_indexed_indirect(
         pass.encoder, Rt.sel(c"drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:"), TRIANGLES, INDEX_U32, ix.as_ref().id, 0,
         arguments.as_ref().id, off
@@ -734,16 +791,30 @@ pub fn OpenPass.resume(open_pass: OpenPass) -> RenderPass { RenderPass { encoder
 
 pub fn RenderPass.end(move pass: RenderPass) needs { Rt } {
     let RenderPass { encoder, parallel_encoder, autorelease_pool } = move pass
+    if std.os.target() is .Windows || encoder.is_vulkan() { end_vulkan_rendering(encoder.memory_address(), parallel_encoder); return }
     Rt.v(encoder, Rt.sel(c"endEncoding"))
     if parallel_encoder is .Some(whole_pass) { Rt.v(whole_pass, Rt.sel(c"endEncoding")) }
     if autorelease_pool is .Some(pool) { Rt.pool_pop(pool) }
 }
 
-pub fn ComputePass.set_pipeline(pass: ComputePass, pipeline: ComputePipeline) needs { Rt } { Rt.v_o(pass.encoder, Rt.sel(c"setComputePipelineState:"), .Some(pipeline.state())) }
-pub fn ComputePass.set_buffer<T: BufferSource>(pass: ComputePass, at: u64, buffer: T, off: u64) needs { Rt } { Rt.v_ouu(pass.encoder, Rt.sel(c"setBuffer:offset:atIndex:"), buffer.as_ref().id, off, at) }
-pub fn ComputePass.set_texture<T: TextureSource>(pass: ComputePass, at: u64, texture: T) needs { Rt } { Rt.v_ou(pass.encoder, Rt.sel(c"setTexture:atIndex:"), texture.as_ref().id, at) }
-pub fn ComputePass.set_sampler(pass: ComputePass, at: u64, sampler: Sampler) needs { Rt } { Rt.v_ou(pass.encoder, Rt.sel(c"setSamplerState:atIndex:"), sampler.id, at) }
+pub fn ComputePass.set_pipeline(pass: ComputePass, pipeline: ComputePipeline) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_vulkan_pipeline(pass.encoder.memory_address(), pipeline.slot, VK_PIPELINE_BIND_POINT_COMPUTE); return }
+    Rt.v_o(pass.encoder, Rt.sel(c"setComputePipelineState:"), .Some(pipeline.state()))
+}
+pub fn ComputePass.set_buffer<T: BufferSource>(pass: ComputePass, at: u64, buffer: T, off: u64) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_buffer(vertex_stage(pass.encoder.memory_address()), at, buffer.as_ref().id, off); return }
+    Rt.v_ouu(pass.encoder, Rt.sel(c"setBuffer:offset:atIndex:"), buffer.as_ref().id, off, at)
+}
+pub fn ComputePass.set_texture<T: TextureSource>(pass: ComputePass, at: u64, texture: T) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_texture(vertex_stage(pass.encoder.memory_address()), at, texture.as_ref().id); return }
+    Rt.v_ou(pass.encoder, Rt.sel(c"setTexture:atIndex:"), texture.as_ref().id, at)
+}
+pub fn ComputePass.set_sampler(pass: ComputePass, at: u64, sampler: Sampler) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { set_stage_sampler(vertex_stage(pass.encoder.memory_address()), at, sampler); return }
+    Rt.v_ou(pass.encoder, Rt.sel(c"setSamplerState:atIndex:"), sampler.id, at)
+}
 pub fn ComputePass.set_data(pass: ComputePass, at: u64, data: [f32]) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { assert data.len() <= MAX_INLINE_FLOATS; set_stage_data(pass.encoder.memory_address(), vertex_stage(pass.encoder.memory_address()), at, data); return }
     assert data.len() <= MAX_INLINE_FLOATS
     Rt.v_f32s(pass.encoder, Rt.sel(c"setBytes:length:atIndex:"), data, data.len() * 4, at)
 }
@@ -755,39 +826,66 @@ pub fn ComputePass.set_value<T: ShaderData>(pass: ComputePass, at: u64, value: T
 
 // Metal cuts the groups at the edge of the grid, so `threads` needs no multiple of the group.
 pub fn ComputePass.dispatch_threads(pass: ComputePass, threads: Extent, threads_per_group: Extent) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { if threads.w > 0 && threads.h > 0 && threads.d > 0 { dispatch_vulkan_threads(pass.encoder.memory_address(), threads) }; return }
     if threads.w > 0 && threads.h > 0 && threads.d > 0 { Rt.v_extents(pass.encoder, Rt.sel(c"dispatchThreads:threadsPerThreadgroup:"), threads, threads_per_group) }
 }
 
 pub fn ComputePass.dispatch_groups(pass: ComputePass, groups: Extent, threads_per_group: Extent) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { if groups.w > 0 && groups.h > 0 && groups.d > 0 { dispatch_vulkan_groups(pass.encoder.memory_address(), groups, threads_per_group) }; return }
     if groups.w > 0 && groups.h > 0 && groups.d > 0 { Rt.v_extents(pass.encoder, Rt.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"), groups, threads_per_group) }
 }
 
 // `off` is the place of one `DispatchArguments` in bytes, a multiple of 4.
 pub fn ComputePass.dispatch_indirect<T: BufferSource>(pass: ComputePass, arguments: T, off: u64, threads_per_group: Extent) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { dispatch_vulkan_indirect(pass.encoder.memory_address(), arguments.as_ref().id, off, threads_per_group); return }
     Rt.v_ou_extent(pass.encoder, Rt.sel(c"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"), arguments.as_ref().id, off, threads_per_group)
 }
 
 priv const BUFFERS_AND_TEXTURES: u64 = 3
 
 // The next dispatches of a `Concurrent` pass see what the earlier ones wrote.
-pub fn ComputePass.memory_barrier(pass: ComputePass) needs { Rt } { Rt.v_u(pass.encoder, Rt.sel(c"memoryBarrierWithScope:"), BUFFERS_AND_TEXTURES) }
+pub fn ComputePass.memory_barrier(pass: ComputePass) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { record_ready_barrier(pass.encoder.memory_address(), BARRIER_OF_ALL_WORK); return }
+    Rt.v_u(pass.encoder, Rt.sel(c"memoryBarrierWithScope:"), BUFFERS_AND_TEXTURES)
+}
 
 pub fn ComputePass.end(move pass: ComputePass) needs { Rt } {
     let ComputePass { encoder } = move pass
+    if std.os.target() is .Windows || encoder.is_vulkan() { return }
     Rt.v(encoder, Rt.sel(c"endEncoding"))
 }
 
 priv fn RenderStage.code(stage: RenderStage) -> u64 { match stage { .Vertex => 1, .Fragment => 2 } }
 
-pub fn Gpu.create_fence(gpu: Gpu) -> Fence needs { Rt } { Fence { id: Rt.o(gpu.device, Rt.sel(c"newFence")) } }
-pub fn Fence.free(move fence: Fence) needs { Rt } { Rt.v(fence.id, Rt.sel(c"release")) }
+// Vulkan has one queue. Barriers before rendering cover waits in the pass,
+// where a barrier would be illegal. Compute can also wait between dispatches.
+pub fn Gpu.create_fence(gpu: Gpu) -> Fence needs { Rt } {
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return Fence { id: gpu.device } }
+    Fence { id: Rt.o(gpu.device, Rt.sel(c"newFence")) }
+}
+pub fn Fence.free(move fence: Fence) needs { Rt } {
+    if std.os.target() is .Windows || fence.id.is_vulkan() { return }
+    Rt.v(fence.id, Rt.sel(c"release"))
+}
 
 // A pass must not wait for a fence that it has updated.
-pub fn ComputePass.wait_for_fence(pass: ComputePass, fence: Fence) needs { Rt } { Rt.v_o(pass.encoder, Rt.sel(c"waitForFence:"), .Some(fence.id)) }
-pub fn ComputePass.update_fence(pass: ComputePass, fence: Fence) needs { Rt } { Rt.v_o(pass.encoder, Rt.sel(c"updateFence:"), .Some(fence.id)) }
+pub fn ComputePass.wait_for_fence(pass: ComputePass, fence: Fence) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { record_ready_barrier(pass.encoder.memory_address(), BARRIER_OF_ALL_WORK); return }
+    Rt.v_o(pass.encoder, Rt.sel(c"waitForFence:"), .Some(fence.id))
+}
+pub fn ComputePass.update_fence(pass: ComputePass, fence: Fence) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { return }
+    Rt.v_o(pass.encoder, Rt.sel(c"updateFence:"), .Some(fence.id))
+}
 // `before` is the first stage that reads what the other pass wrote.
-pub fn RenderPass.wait_for_fence(pass: RenderPass, fence: Fence, before: RenderStage) needs { Rt } { Rt.v_ou(pass.encoder, Rt.sel(c"waitForFence:beforeStages:"), fence.id, before.code()) }
-pub fn RenderPass.update_fence(pass: RenderPass, fence: Fence, after: RenderStage) needs { Rt } { Rt.v_ou(pass.encoder, Rt.sel(c"updateFence:afterStages:"), fence.id, after.code()) }
+pub fn RenderPass.wait_for_fence(pass: RenderPass, fence: Fence, before: RenderStage) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { return }
+    Rt.v_ou(pass.encoder, Rt.sel(c"waitForFence:beforeStages:"), fence.id, before.code())
+}
+pub fn RenderPass.update_fence(pass: RenderPass, fence: Fence, after: RenderStage) needs { Rt } {
+    if std.os.target() is .Windows || pass.encoder.is_vulkan() { return }
+    Rt.v_ou(pass.encoder, Rt.sel(c"updateFence:afterStages:"), fence.id, after.code())
+}
 
 // One number for each pixel of a part of a depth texture that the processor can read.
 pub fn Texture.read_depth(texture: Texture, x: u64, y: u64, w: u64, h: u64) -> Vec<f32> needs { Rt } {
