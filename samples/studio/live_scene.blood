@@ -1,0 +1,216 @@
+namespace studio
+
+@derive(Copy, Eq) enum Side { Front, SideOn, Back, Quarter, First }
+
+priv const FOV: f32 = 30.0
+priv const FIRST_FOV: f32 = 78.0
+priv const RADIAN: f32 = 57.29578
+const HIPS_HIGH: f32 = 0.92
+priv const TURN_TIME: f32 = 0.045
+priv const NEAREST: f32 = 0.6
+priv const FARTHEST: f32 = 14.0
+const PREVIEWS: [(Side, str); 3] = [(.Front, "Front"), (.SideOn, "Side"), (.Back, "Back")]
+
+fn Side.of(name: str) -> Option<Side> {
+    match name {
+        "front" => .Some(.Front)
+        "side" => .Some(.SideOn)
+        "back" => .Some(.Back)
+        "quarter" => .Some(.Quarter)
+        "first" => .Some(.First)
+        _ => .None
+    }
+}
+
+fn Side.heading(side: Side) -> f32 { match side { .Front => 180.0, .SideOn => 90.0, .Back => 0.0, _ => 145.0 } }
+
+struct Eye {
+    first_person: bool = false
+    heading: f32 = 145.0
+    pitch: f32 = 8.0
+    far: f32 = 5.0
+    pan: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    heading_to: f32 = 145.0
+    pitch_to: f32 = 8.0
+    far_to: f32 = 5.0
+}
+
+fn Eye.look_from(mut eye: Eye, side: Side) {
+    eye.first_person = side == .First
+    if side == .First { return }
+    let turn = side.heading() - eye.heading
+    eye.heading += std.f32.round(turn / 360.0) * 360.0
+    eye.heading_to = side.heading()
+    eye.pitch_to = if side == .Quarter { 8.0 } else { 2.0 }
+    eye.pan = math.Vec3.ZERO
+}
+
+fn Eye.orbit(mut eye: Eye, x: f32, y: f32) {
+    eye.heading_to -= x * 0.4
+    eye.pitch_to = std.f32.clamp(eye.pitch_to + y * 0.3, -8.0, 88.0)
+}
+
+fn Eye.zoom(mut eye: Eye, by: f32) { eye.far_to = std.f32.clamp(eye.far_to * std.f32.exp(-by), NEAREST, FARTHEST) }
+
+fn Eye.step(mut eye: Eye, dt: f32) {
+    eye.heading = ui.approach(eye.heading, eye.heading_to, TURN_TIME, dt)
+    eye.pitch = ui.approach(eye.pitch, eye.pitch_to, TURN_TIME, dt)
+    eye.far = ui.approach(eye.far, eye.far_to, TURN_TIME, dt)
+}
+
+// The middle of the free part of the window lies beside the middle of the window by `off`, a share of its height.
+fn Eye.camera(eye: Eye, rig: skeleton.Skeleton, pose: skeleton.Pose, at: math.Vec3, off: math.Vec2) -> optics.Camera {
+    if eye.first_person {
+        let head = rig.site_at(pose, rig.eye)
+        return optics.Camera { eye: head.p, right: head.turn(math.Vec3.X), up: head.turn(math.Vec3.Y), back: head.turn(math.Vec3.Z), tan_half: std.f32.tan(FIRST_FOV * 0.5 / RADIAN), near: 0.03 }
+    }
+    let seen = optics.Camera.orbit(at.add(eye.pan), eye.heading, eye.pitch, eye.far, FOV)
+    let high = 2.0 * eye.far * seen.tan_half
+    seen.eye = seen.eye.sub(seen.right.scale(off.x * high)).add(seen.up.scale(off.y * high))
+    seen
+}
+
+struct PropModel { name: str, model: Option<u64>, thing: u64 }
+
+struct Stage {
+    dressed: Vec<u64>
+    head: u32
+    person: character.Character
+    props: Vec<PropModel>
+    grid: plat.Pipe
+    preview: Preview
+    view: optics.View
+}
+
+struct Preview {
+    solids: solids.Solids
+    figures: character_view.Characters
+    things: Vec<solids.Thing>
+    movers: shadows.Movers
+    pipe: plat.Pipe
+    views: Vec<optics.View>
+    normal: Option<plat.Tex> = .None
+    tint: Option<plat.Tex> = .None
+    depth: Option<plat.Tex> = .None
+    pictures: Vec<plat.Tex> = []
+}
+
+priv fn models_of(home: str, names: [str]) -> Vec<body.Solid> needs { std.sys.Fs } fails { std.sys.IoError, records.BadRecord } {
+    let out: Vec<body.Solid> = []
+    out.push(solids.model("floor", std.sys.Fs.read("$home/assets/models/floor.body")?) ?? fail records.bad("floor.body is not a model"))
+    for name in names {
+        let path = "$home/../animation/assets/models/$name.body"
+        if !std.sys.Fs.exists(path)? { continue }
+        out.push(solids.model(name, std.sys.Fs.read(path)?) ?? fail records.bad("$name.body is not a model"))
+    }
+    out
+}
+
+fn stage_models(home: str, kit: authoring.Kit) -> Vec<body.Solid> needs { std.sys.Fs } fails { std.sys.IoError, records.BadRecord } { models_of(home, [p.name.clone() for p in kit.props])? }
+
+fn Stage.new(home: str, assets: str, kit: authoring.Kit, mut world: color.Renderer) -> Stage needs { plat.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, plat.GpuError, records.BadRecord } {
+    let human = character.BodyMesh.load("$assets/bodies/human.mesh", kit.rig)?
+    let features = character.Features.load("$assets/bodies/human.features.json", kit.rig)?
+    let wardrobe = character.garments("$assets/clothes/clothes.json", kit.rig, human)?
+    let worn: Vec<u64> = []
+    for i in 0..wardrobe.len() { if !worn.any({ own => wardrobe[own].slot == wardrobe[i].slot }) { worn.push(i) } }
+    let bare = character.Character.new(kit.rig, human, features, character.Shape {}, wardrobe, [])?
+    let clothed = character.Character.new(kit.rig, human, features, character.Shape {}, wardrobe, worn)?
+    let shaders = color.shaders(["$home/../../shaders", "$home/shaders"])?
+    let lib = shaders.lib(world.gpu, "studio")?
+    let grid = world.gpu.pipe(lib, plat.PipeDesc { vs: "full_vs", fs: "grid_fs", colors: [.Bgra8], blend: .Mix })?
+    let pipe = world.gpu.pipe(lib, plat.PipeDesc { vs: "full_vs", fs: "preview_fs", colors: [.Bgra8] })?
+    let preview = Preview {
+        solids: solids.Solids.new(world.gpu, shaders, stage_models(home, kit)?)?, figures: character_view.Characters.new(world.gpu, shaders)?, things: [], movers: shadows.Movers.new(), pipe
+        views: [optics.View.new() for _ in PREVIEWS]
+    }
+    let dressed: Vec<u64> = []
+    dressed.push(world.figures.add(world.gpu, bare))
+    dressed.push(world.figures.add(world.gpu, clothed))
+    let _ = preview.figures.add(world.gpu, bare)
+    let _ = preview.figures.add(world.gpu, clothed)
+    world.characters.push(character_view.Figure { model: dressed[1], matrices: [] })
+    let floor = world.solids.model("floor") ?? fail records.bad("there is no floor")
+    world.things.push(solids.Thing { model: floor, at: math.Vec3.ZERO, casts: false })
+    let props: Vec<PropModel> = []
+    for p in kit.props {
+        let model = world.solids.model(p.name)
+        props.push(PropModel { name: p.name.clone(), model, thing: world.things.len() })
+        let thing = solids.Thing { model: model ?? floor, at: math.Vec3.ZERO, moves: true, shown: false, casts: false }
+        world.things.push(thing.clone())
+        preview.things.push(move thing)
+    }
+    let head = clothed.head
+    Stage { dressed: move dressed, head, person: move clothed, props: move props, grid, preview: move preview, view: optics.View.new() }
+}
+
+fn Stage.place(mut stage: Stage, mut world: color.Renderer, rig: skeleton.Skeleton, pose: skeleton.Pose, held: [animation.Held], time: f32, clothed: bool, first_person: bool) {
+    world.characters[0].model = stage.dressed[if clothed { 1u64 } else { 0u64 }]
+    world.characters[0].hidden = if first_person { stage.head } else { 0 }
+    stage.person.matrices(pose, mut world.characters[0].matrices)
+    for prop in stage.props {
+        world.things[prop.thing].shown = false
+        world.things[prop.thing].casts = false
+    }
+    for own in held {
+        if time < own.from - 1.0e-4 || time > own.to + 1.0e-4 { continue }
+        let .Some(k) = stage.props.find_index({ p => p.name == own.prop }) else { continue }
+        if stage.props[k].model.is_none() { continue }
+        let at = pose.global[rig.hands[own.hand.to_u64()].bone.to_u64()].mul(own.transform())
+        let i = stage.props[k].thing
+        world.things[i].at = at.p
+        world.things[i].turn = at.q
+        world.things[i].shown = true
+        world.things[i].casts = true
+    }
+    for k in 0..stage.props.len() { stage.preview.things[k] = world.things[stage.props[k].thing].clone() }
+}
+
+fn Stage.draw_grid(stage: Stage, frame: plat.Frame, world: color.Renderer, to: plat.Tex, scale: f32) needs { plat.Rt } {
+    let .Some(depth) = world.depth() else { return }
+    let pass = frame.pass([plat.Target { tex: to }], .None, .None)
+    pass.pipe(stage.grid)
+    pass.ftex(0, depth)
+    pass.fdata(0, world.view.data)
+    pass.fdata(1, [scale, 0.0, 0.0, 0.0])
+    shading.fill(pass)
+}
+
+priv fn Preview.fit(mut preview: Preview, gpu: plat.Gpu, w: u64, h: u64) needs { plat.Rt } {
+    if preview.pictures.len() > 0 && preview.pictures[0].w == w && preview.pictures[0].h == h { return }
+    for tex in [preview.normal, preview.tint, preview.depth] { if tex is .Some(old) { old.free() } }
+    for tex in preview.pictures { tex.free() }
+    preview.normal = .Some(gpu.tex(.Rgba16F, w, h, true, false))
+    preview.tint = .Some(gpu.tex(.Rgba8, w, h, true, false))
+    preview.depth = .Some(gpu.tex(.Depth32F, w, h, true, false))
+    preview.pictures = [gpu.tex(.Bgra8, w, h, true, false) for _ in PREVIEWS]
+}
+
+fn Preview.draw(mut preview: Preview, gpu: plat.Gpu, frame: plat.Frame, figure: character_view.Figure, at: math.Vec3, w: u64, h: u64, scale: f32) needs { plat.Rt } {
+    preview.fit(gpu, w, h)
+    let (.Some(normal), .Some(tint), .Some(depth)) = (preview.normal, preview.tint, preview.depth) else { return }
+    for k in 0..PREVIEWS.len() {
+        let seen = optics.Camera.orbit(at, PREVIEWS[k].0.heading(), 3.0, std.f32.max(4.3, 3.1 * h.to_f32() / w.to_f32()), FOV)
+        preview.views[k].set(seen, math.Vec3.Y, 0.0, w, h, scale, 0.0)
+    }
+    preview.solids.start(preview.things, preview.views[0], mut preview.movers)
+    preview.figures.start([character_view.Figure { model: figure.model, matrices: figure.matrices.clone() }], preview.views[0], mut preview.movers)
+    let lists: Vec<(u64, u64)> = []
+    for k in 0..PREVIEWS.len() {
+        let sight = preview.views[k].sight()
+        lists.push((preview.solids.gather(sight, .Eye, 0.0, 0.0), preview.figures.gather(sight, .Eye, 0.0)))
+    }
+    preview.solids.send()
+    preview.figures.send()
+    let none = plat.Clear { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    for k in 0..PREVIEWS.len() {
+        let pass = frame.pass([plat.Target { tex: normal, clear: .Some(none) }, plat.Target { tex: tint, clear: .Some(none) }], .Some(depth), .Some(0.0))
+        preview.solids.draw(pass, preview.views[k], lists[k].0, false)
+        preview.figures.draw(pass, preview.views[k], lists[k].1, false)
+        pass.end()
+        let pass = shading.over(frame, preview.pipe, preview.pictures[k], [depth, normal, tint])
+        pass.fdata(0, preview.views[k].data)
+        pass.fdata(1, [scale, 0.0, 0.0, 0.0])
+        shading.fill(pass)
+    }
+}
