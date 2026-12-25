@@ -27,6 +27,12 @@ blood run my_game.main -- --script "wait 1"      # arguments for the game follow
 
 The editor command "Make app" (palette, ⌘K) and the MCP tool `make_app` make the macOS app.
 
+"Make web page" and the tool `make_web` build the game for a browser, into its folder `out/web`. The game needs two things: a struct `Game` with the calls that `web/frame.blood.txt` names, which draws rectangles, and a file `web.json`:
+
+```json
+{ "title": "snake", "files": ["assets/models/cell.body"] }
+```
+
 The new game is a copy of `samples/starter`: a ball that rolls, jumps and collects coins, with a main menu, a pause menu, settings and a save slot.
 
 | File | What it holds |

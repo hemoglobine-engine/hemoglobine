@@ -168,7 +168,6 @@ static inline float3 fits(float3 c) {
 }
 
 #include "flat_renderer_exposure.metal"
-#include "flat_renderer_dots.metal"
 
 fragment float4 halo_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], texture2d<float> light [[texture(0)]]) {
     constexpr sampler s(filter::linear, mip_filter::linear, address::clamp_to_edge);
@@ -200,10 +199,6 @@ fragment float4 show_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], SE
                         texture2d<float> light [[texture(0)]], texture2d<float> halos [[texture(1)]], texture2d<float> exposure [[texture(2)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float2 uv = in.at.xy * out.zw;
-    if (settings.dot_size > 0) {
-        float points = v.pixels_per_point * out.y / v.size.y;
-        return float4(to_srgb(dotted(settings, in.at.xy, points, v.time, out.zw, settings.exposure * exposure.read(uint2(0)).r, light, halos)), 1);
-    }
     float3 c = all(out.xy == v.size.xy) ? light.read(uint2(in.at.xy)).rgb : grown(light, uv);
     c = to_srgb(fits(mix(c, halos.sample(s, uv).rgb, settings.halo_strength) * settings.exposure * exposure.read(uint2(0)).r));
     return float4(c + (hash21(in.at.xy) - 0.5) / 255, 1);
