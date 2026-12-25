@@ -35,7 +35,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit, errors of the GPU | `platform`, `timing` |
 | `settings` | Player settings: name, kind, default value, file | |
 | `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ActionSpender`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain` with height and slope, `SurfaceKinds`, `BlockedCells`, `RayTest`, `Navigator`, `Shape2D`, `StreamOutput`. The cell grid | |
-| `data_tables` | JSON data tables, with errors that name the file and the key. A table reader refuses a wrong type and a key that nothing reads | |
+| `data_tables` | JSON data tables, with errors that name the file and the key. A table reader refuses a wrong type and a key that nothing reads. `TableFile` holds one parsed file for several readers | |
 | `controls` | The actions of a game and their bindings to keys, mouse and gamepad: contexts on top of each other, pressed, held and repeated actions, axes, labels for the device in use, a file of the player's own bindings, and the menu actions that every screen of the engine takes | `data_tables`, `platform` |
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
 | `geometry` | Small maths that all modules share: angles and directions, ranges, interpolation, smooth steps | |
@@ -49,7 +49,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `time_of_day` | Date, hour and sun position | |
 | `camera` | Camera, frame constants, frustum culling | `platform` |
 | `shader_library` | Loads shader sources, loads changed ones again, draws fullscreen passes | `file_watch`, `platform` |
-| `ui` | Canvas, shapes, text, line breaks, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones | `fonts`, `geometry`, `platform`, `shader_library` |
+| `ui` | Canvas, shapes, text that stays sharp when it turns or grows, line breaks, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones | `fonts`, `geometry`, `platform`, `shader_library` |
 | `debug` | For development: a panel of live values with buttons, sliders and lines of text, and a profiler. The profiler measures named parts of a frame on the CPU, takes the GPU time of each render pass, and draws both as a table | `platform`, `ui` |
 | `shadows` | Shadow maps of the sun, for static and for moving objects | `camera`, `platform` |
 | `lighting` | Lamps and their shadow maps | `camera`, `platform` |
@@ -66,11 +66,11 @@ A new game needs the core modules. Take the others one by one when the game need
 | `localization` | The texts of the game from one JSON file for each language: plural forms, values in a text, the language that fits the player, and a list of the keys that a translation lacks | `data_tables` |
 | `copy_on_write` | Arrays over a mapped file, with changes in blocks on top: one writer, many readers | |
 | `polygons` | 2D geometry: point in polygon, distance, clipping, rounded corners, circles, the outline of a line with a width, triangulation, fast lookup | |
-| `scene_files` | Readers for scene files and config files, node transforms, and a cache that reads each file once. A wrong value gives an error with the file, the node and the key | |
+| `scene_files` | Readers for scene files and config files, node transforms, and a cache that reads each file once. A wrong value gives an error with the file, the node and the key | `data_tables` |
 | `asset_cache` | A mapped cache file for generated data: a key from its sources and from the code that bakes it, groups that are built once, tables, words. A read of a missing entry or of another type stops the program | |
 | `placed_objects` | The instances in a level: lookup near a point, moved, hidden or changed instances, pools that grow when the game places more, and which instance belongs to which object | `polygons` |
 | `appearance` | The looks of a person: features from a name, equipment slots and what lies under them, clothes fitted to the body, one skinned mesh | `data_tables`, `models`, `rand` |
-| `pathfinding` | Path search on foot and on wheels, links such as jumps and ladders, search on a second task, cached paths, and all cells within a movement cost, on a flat map or on the ground and on floors | `asset_cache`, `interfaces` |
+| `pathfinding` | Path search on foot and on wheels, links such as jumps and ladders, search on a second task, cached paths, the trail that a leader walked, and all cells within a movement cost, on a flat map or on the ground and on floors | `asset_cache`, `interfaces` |
 | `locomotion` | Procedural movement of any rig on legs, on wings or on wheels: gaits, foot planting, IK, joint limits, springs, additive layers | `interfaces`, `skeleton` |
 | `effects` | Effects that change no rule: particles, droplets, surface marks, footprints, ripples, tracers, throws, ropes | `geometry`, `rand` |
 | `destruction` | Hit points of objects, their damage stages, falling trees and bridges, a pool of destructible objects | `copy_on_write`, `interfaces` |
@@ -95,7 +95,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `water_view` | The water surface as triangles, and marks that drift with the flow | `camera`, `landscape`, `platform`, `polygons`, `rand`, `water` |
 | `plants` | Plants from areas: density, clearings, sizes and species from a seed, turf with soft edges, row patterns, trunks as colliders | `asset_cache`, `interfaces`, `polygons`, `rand` |
 | `plants_view` | Plant rendering: chunks near the camera, fewer plants far away, trees sorted from front to back for the camera and for the sun | `asset_cache`, `camera`, `landscape`, `platform`, `polygons`, `tile_streaming` |
-| `weather` | Weather types, transitions, wind, gusts, a forecast, wet and snowy ground | `rand` |
+| `weather` | Weather types, transitions, wind, gusts, a forecast, wet and snowy ground | `data_tables`, `rand` |
 | `weather_view` | Rain and snow in the view, gusts as lines, dry areas, roofs that catch snow | `camera`, `interfaces`, `models`, `platform`, `rand`, `weather` |
 
 ### Genre: the rules and screens of role-playing, survival and tactics games
@@ -114,7 +114,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `vehicles_view` | The rig of a moving vehicle: wheels, doors, steering, lamps, and the hands and feet of each rider | `locomotion`, `skeleton`, `vehicles` |
 | `animals` | Herds that graze and flee, animals that guard a den, young that follow, steering around obstacles, bird flocks, and poultry with a leader | `easing`, `geometry`, `interfaces`, `rand`, `save` |
 | `inventory` | Items in a grid, in slots or in a pile: free space, stacks, moves, weight | |
-| `house_generator` | A house from a type and a seed: rooms, inner walls, doorways and furniture, with a free path to each | `rand` |
+| `house_generator` | A house from a type and a seed: rooms, inner walls, doorways and furniture, with a free path to each | `data_tables`, `rand` |
 | `power_grid` | Power sources, consumers and switches: who supplies whom, damage, and timed repairs | |
 | `fire` | Burning ground and objects: spread by wind and wetness, char, heat at a point | `interfaces` |
 | `dropped_items` | Items on the ground: a bounded list, a free spot, a thrown item that lands and rolls, a dragged load | `interfaces` |

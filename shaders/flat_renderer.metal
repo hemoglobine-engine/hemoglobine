@@ -9,7 +9,7 @@ static inline float gloss(float3 n, float3 to_eye, float3 to_light, float rough)
 
 struct SurfacePoint { float3 p, n, color; float rough, glows; };
 
-static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings, constant SunShadowData& sun, SunTex sun_maps,
+static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings, constant SunShadowData& sun, SunShadowMaps sun_maps,
                                constant LightList& lamps, depth2d<float> lamp_map, SurfacePoint s, Open sky) {
     float3 p = s.p, n = s.n, ray = p - v.eye.xyz;
     float dist = length(ray), rough = s.rough;
@@ -21,8 +21,7 @@ static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, c
 
     float facing = dot(n, v.sun.xyz);
     if (facing > 0) {
-        Lit lit = sun_at(v, sun, sun_maps, p + n * (1.5 * sun.static_texel * (1 - facing)), n, view_depth(v, p));
-        float open = lit.common * lit.trees * smoothstep(0.0, 0.08, facing);
+        float open = sunlight(v, sun, sun_maps, p + n * (1.5 * sun.static_texel * (1 - facing)), n, view_depth(v, p)) * smoothstep(0.0, 0.08, facing);
         light += sky_colors.sun.rgb * facing * open;
         shine += sky_colors.sun.rgb * facing * open * gloss(n, to_eye, v.sun.xyz, rough);
     }
@@ -65,7 +64,7 @@ fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], S
     }
     float3 p = point_at(v, in.at.xy, z), n = normals.read(at).xyz;
     Open sky = sky_filled(v, skylight, depth, normals, in.at.xy, p, n, length(p - v.eye.xyz));
-    return float4(lit_color(v, sky_colors, settings, sun, SUN_TEX, lamps, lamp_map, surface_point(p, n, tints.read(at)), sky), 1);
+    return float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(p, n, tints.read(at)), sky), 1);
 }
 
 struct TransparentV { float4 at [[position]]; float3 p, n; float4 tint [[flat]]; float opacity [[flat]]; };
@@ -84,7 +83,7 @@ vertex TransparentV transparent_vs(uint i [[vertex_id]], uint k [[instance_id]],
 fragment float4 transparent_fs(TransparentV in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS) {
     float3 n = normalize(in.n);
     Open sky = { mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.5 + 0.5 * n.y), 1 };
-    return float4(lit_color(v, sky_colors, settings, sun, SUN_TEX, lamps, lamp_map, surface_point(in.p, n, in.tint), sky), 1) * in.opacity;
+    return float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(in.p, n, in.tint), sky), 1) * in.opacity;
 }
 
 struct GlassV { float4 at [[position]]; float3 p; float3 n [[flat]]; float opacity [[flat]]; };
