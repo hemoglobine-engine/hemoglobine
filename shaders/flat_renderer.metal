@@ -1,12 +1,27 @@
 #include "model_placement.metal"
 #include "model_textures.metal"
 #include "flat_renderer_fog.metal"
+#include "instance_effects.metal"
+#include "flat_renderer_outlines.metal"
 
 static inline float gloss(float3 n, float3 to_eye, float3 to_light, float rough) {
     float3 h = normalize(to_eye + to_light);
     float a = max(rough * rough, 0.02), a2 = a * a, nh = saturate(dot(n, h)), lh = saturate(dot(to_light, h));
     float d = nh * nh * (a2 - 1) + 1;
     return a2 / (d * d) * (0.04 + 0.96 * pow(1 - lh, 5.0)) / max(4 * lh * lh, 0.2);
+}
+
+static inline float3 misted(constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings, float3 p, float4 light) {
+    float3 ray = p - v.eye.xyz;
+    float dist = length(ray), lost = 1 - exp(-dist * settings.mist_density);
+    return mix(light.rgb, sky_to(v, sky_colors, normalize(float3(ray.x, max(ray.y, 0.02 * dist), ray.z))) * light.a, lost);
+}
+
+// The exposure of the last frame is divided out, so a flash has the same colour on the screen at each time of the day.
+static inline float4 instance_light(constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings, texture2d<float> last_exposure, float3 p, float3 emissive, float4 flash) {
+    float exposure = max(settings.exposure * last_exposure.read(uint2(0)).r, 0.05);
+    float4 light = float4(mix(emissive, flash.rgb / exposure, flash.a), flash.a);
+    return float4(misted(v, sky_colors, settings, p, light), light.a);
 }
 
 struct SurfacePoint { float3 p, n, color; float rough, glows; };
@@ -44,9 +59,7 @@ static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, c
     float edge = pow(1 - saturate(dot(n, to_eye)), 5.0) * (1 - rough) * (1 - rough);
     shine += sky_to(v, sky_colors, reflect(-to_eye, n)) * sky.all * (0.04 * (1 - rough) + 0.6 * edge);
 
-    float3 c = s.color * light + shine + s.color * s.glows * settings.glow_strength;
-    float lost = 1 - exp(-dist * settings.mist_density);
-    return mix(c, sky_to(v, sky_colors, normalize(float3(ray.x, max(ray.y, 0.02 * dist), ray.z))), lost);
+    return misted(v, sky_colors, settings, p, float4(s.color * light + shine + s.color * s.glows * settings.glow_strength, 1));
 }
 
 static inline SurfacePoint surface_point(float3 p, float3 n, float4 tint) {
@@ -69,7 +82,26 @@ fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], S
     return fogged(float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(p, n, tints.read(at)), sky), 1), fog, fog_levels, p);
 }
 
-struct TransparentV { float4 at [[position]]; float3 p, n, color; float material [[flat]]; float opacity [[flat]]; };
+struct EmissionVertex { float4 at [[position]]; float3 position; float3 emissive [[flat]]; float4 flash [[flat]]; };
+
+vertex EmissionVertex emission_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& view [[buffer(0)]], MODEL_ARGS) {
+    constant Stand& instance = stands[shown[k]];
+    float3 normal;
+    EmissionVertex out;
+    out.position = placed(instance, bones, verts + i * 9, normal);
+    out.at = to_clip(view, out.position);
+    // Two shaders can round differently, so this surface lies a little in front of the lit one.
+    out.at.z *= 1.00002;
+    out.emissive = emissive_light(instance);
+    out.flash = flash_color(instance);
+    return out;
+}
+
+fragment float4 emission_fs(EmissionVertex in [[stage_in]], constant View& view [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS) {
+    return fogged(instance_light(view, sky_colors, settings, last_exposure, in.position, in.emissive, in.flash), fog, fog_levels, in.position);
+}
+
+struct TransparentV { float4 at [[position]]; float3 p, n, color; float material [[flat]]; float opacity [[flat]]; float3 emissive [[flat]]; float4 flash [[flat]]; };
 
 vertex TransparentV transparent_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], MODEL_ARGS, MODEL_TINT_ARGS) {
     constant Stand& s = stands[shown[k]];
@@ -80,16 +112,21 @@ vertex TransparentV transparent_vs(uint i [[vertex_id]], uint k [[instance_id]],
     o.color = own.rgb * unpack_unorm4x8_to_float(s.tint).rgb;
     o.material = own.a;
     o.opacity = s.more.x;
+    o.emissive = emissive_light(s);
+    o.flash = flash_color(s);
     return o;
 }
 
-fragment float4 transparent_fs(TransparentV in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, FOG_ARGS) {
+static inline float4 with_instance_light(float4 color, float4 light) { return color * (1 - light.a) + light; }
+
+fragment float4 transparent_fs(TransparentV in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS) {
     float3 n = normalize(in.n);
     Open sky = { mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.5 + 0.5 * n.y), 1 };
-    return fogged(float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(in.p, n, float4(in.color, in.material)), sky), 1), fog, fog_levels, in.p) * in.opacity;
+    float4 lit = float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(in.p, n, float4(in.color, in.material)), sky), 1);
+    return fogged(with_instance_light(lit, instance_light(v, sky_colors, settings, last_exposure, in.p, in.emissive, in.flash)), fog, fog_levels, in.p) * in.opacity;
 }
 
-struct TexturedTransparentVertex { float4 at [[position]]; float3 position, normal, color; float2 uv; float material [[flat]]; float opacity [[flat]]; };
+struct TexturedTransparentVertex { float4 at [[position]]; float3 position, normal, color; float2 uv; float material [[flat]]; float opacity [[flat]]; float3 emissive [[flat]]; float4 flash [[flat]]; };
 
 vertex TexturedTransparentVertex textured_transparent_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& view [[buffer(0)]], MODEL_ARGS, MODEL_TINT_ARGS, MODEL_TEXTURE_COORDINATE_ARGS) {
     constant Stand& instance = stands[shown[k]];
@@ -101,14 +138,17 @@ vertex TexturedTransparentVertex textured_transparent_vs(uint i [[vertex_id]], u
     out.material = tint.a;
     out.uv = texture_coordinates[i];
     out.opacity = instance.more.x;
+    out.emissive = emissive_light(instance);
+    out.flash = flash_color(instance);
     return out;
 }
 
-fragment float4 textured_transparent_fs(TexturedTransparentVertex in [[stage_in]], constant View& view [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, FOG_ARGS, MODEL_TEXTURE_ARGS) {
+fragment float4 textured_transparent_fs(TexturedTransparentVertex in [[stage_in]], constant View& view [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS, MODEL_TEXTURE_ARGS) {
     float3 normal = normalize(in.normal);
     Open sky = { mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.5 + 0.5 * normal.y), 1 };
     SurfacePoint surface = surface_point(in.position, normal, textured_tint(model_texture, in.uv, float4(in.color, in.material)));
-    return fogged(float4(lit_color(view, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface, sky), 1), fog, fog_levels, in.position) * in.opacity;
+    float4 lit = float4(lit_color(view, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface, sky), 1);
+    return fogged(with_instance_light(lit, instance_light(view, sky_colors, settings, last_exposure, in.position, in.emissive, in.flash)), fog, fog_levels, in.position) * in.opacity;
 }
 
 // Each face must turn counterclockwise seen from outside, or a pixel gets the decal twice.
@@ -151,7 +191,7 @@ fragment float4 decal_fs(DecalVertex in [[stage_in]], constant View& view [[buff
     return float4(to_srgb(to_linear(surface_tint.rgb) * (1 - color.a) + color.rgb * to_linear(decal.tint.rgb)), surface_tint.a);
 }
 
-struct GlassV { float4 at [[position]]; float3 p; float3 n [[flat]]; float opacity [[flat]]; };
+struct GlassV { float4 at [[position]]; float3 p; float3 n [[flat]]; float opacity [[flat]]; float3 emissive [[flat]]; float4 flash [[flat]]; };
 
 vertex GlassV glass_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], MODEL_ARGS, MODEL_PANE_ARGS) {
     constant Stand& s = stands[shown[2 * k]];
@@ -162,18 +202,21 @@ vertex GlassV glass_vs(uint i [[vertex_id]], uint k [[instance_id]], constant Vi
     o.p = placed_point(s, bones, uint(pane.b.w), corner, o.n);
     o.at = to_clip(v, o.p);
     o.opacity = s.more.x * share_of(pane.a.w, s.f);
+    o.emissive = emissive_light(s);
+    o.flash = flash_color(s);
     return o;
 }
 
 constant float GLASS_ABSORPTION = 0.08;
 
-fragment float4 glass_fs(GlassV in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, FOG_ARGS) {
+fragment float4 glass_fs(GlassV in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS) {
     float3 ray = in.p - v.eye.xyz;
     float dist = length(ray);
     float3 to_eye = -ray / dist, n = dot(in.n, to_eye) < 0 ? -in.n : in.n, mirrored = reflect(-to_eye, n);
     float fresnel = 0.04 + 0.96 * pow(1 - saturate(dot(n, to_eye)), 5.0), kept = exp(-dist * settings.mist_density);
     float3 c = sky_to(v, sky_colors, mirrored) + sky_colors.sun.rgb * 20 * smoothstep(0.9995, 0.9999, dot(mirrored, v.sun.xyz));
-    return fogged(float4(c * fresnel, fresnel + GLASS_ABSORPTION * (1 - fresnel)), fog, fog_levels, in.p) * in.opacity * kept;
+    float4 glass = float4(c * fresnel, fresnel + GLASS_ABSORPTION * (1 - fresnel)) * kept;
+    return fogged(with_instance_light(glass, instance_light(v, sky_colors, settings, last_exposure, in.p, in.emissive, in.flash)), fog, fog_levels, in.p) * in.opacity;
 }
 
 static inline float3 fits(float3 c) {
