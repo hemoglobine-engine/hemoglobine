@@ -1,0 +1,310 @@
+namespace workbench
+
+// Beside the rules of a game. A person writes the goals, and an agent only the proposals.
+pub const GOALS_FILE: str = "goals.json"
+pub const PROPOSALS_FILE: str = "goal_proposals.json"
+pub const NUMBERS_FILE: str = "numbers.json"
+priv const RULES_FILE: str = "rules.blood"
+// What the engine measured lies beside the program that it measured, and is no file of the project.
+priv const RESULTS_FILE: str = "out/goal_results.json"
+priv const MEASURED_FILES: [str; 4] = [GOALS_FILE, NUMBERS_FILE, "level.json", "kinds.json"]
+// Who chose a number that a person typed.
+pub const PERSON: str = "a person"
+
+// A goal that an agent wants. It counts for nothing until a person accepts it.
+@derive(std.Json) pub struct Proposal { pub goal: goals.Goal, pub why: str = "" }
+
+@derive(std.Json) priv struct ProposalFile { proposals: Vec<Proposal> = [] }
+
+// What one measurement found, with the goal as it was then. Times are nanoseconds since 1970.
+@derive(std.Json) pub struct GoalResult { pub goal: goals.Goal, pub measured: goals.Measured, pub measured_at: i64 = 0, pub built_at: i64 = 0 }
+
+@derive(std.Json) priv struct ResultFile { results: Vec<GoalResult> = [], measured_at: i64 = 0, problem: str = "" }
+
+// Everything about the goals of one project. A result stands at the place of its goal, and there is none for a goal that nobody has measured in its form of today.
+pub struct GoalSheet {
+    pub goals: Vec<goals.Goal> = []
+    pub results: Vec<Option<GoalResult>> = []
+    pub proposals: Vec<Proposal> = []
+    pub numbers: game_rules.Numbers = game_rules.Numbers {}
+    // Why a file cannot be read, or why the last measurement failed.
+    pub problem: str = ""
+    // Something changed after the last measurement.
+    pub is_old: bool = false
+    pub is_measuring: bool = false
+}
+
+// A job that plays the rules, and what it is for.
+struct Measuring { job: u64, folder: str, program: str, goals: Vec<goals.Goal>, entry: str = "", goal: str = "", order_path: str, began: i64, words: Option<str> = .None, is_solved: bool = false }
+
+priv fn read_table<T: std.Json>(path: str) -> Result<Option<T>, str> needs { std.sys.Fs } {
+    if !exists(path) { return .Ok(.None) }
+    let .Some(text) = read_text(path) else { return .Err("$path cannot be read") }
+    try { .Ok(.Some(std.json.decode<T>(text)?)) } catch { bad => .Err("$path: ${bad}") }
+}
+
+priv fn read_project_goals(folder: str) -> Result<Vec<goals.Goal>, str> needs { std.sys.Fs } {
+    let path = "$folder/$GOALS_FILE"
+    if !exists(path) { return .Ok([]) }
+    let .Some(text) = read_text(path) else { return .Err("$path cannot be read") }
+    goals.read_goals(text)
+}
+
+priv fn same_goal(one: goals.Goal, other: goals.Goal) -> bool { std.json.encode(one) == std.json.encode(other) }
+
+// Only a game whose rules play without a window can be measured.
+pub fn Project.has_rules(project: Project) -> bool needs { std.sys.Fs } { exists("${project.folder}/$RULES_FILE") }
+
+pub fn Workbench.goal_sheet(bench: Workbench, project: u64) -> GoalSheet needs { std.sys.Fs } {
+    let folder = bench.workspace.projects[project].folder.clone()
+    let sheet = GoalSheet { is_measuring: bench.measurings.any({ one => one.folder == folder && one.words.is_none() }) }
+    match read_project_goals(folder) {
+        .Ok(found) => { sheet.goals = found.clone() }
+        .Err(reason) => { sheet.problem = reason.clone() }
+    }
+    match read_table<game_rules.Numbers>("$folder/$NUMBERS_FILE") {
+        .Ok(found) => if found is .Some(table) { sheet.numbers = table.clone() }
+        .Err(reason) => { sheet.problem = reason.clone() }
+    }
+    match read_table<ProposalFile>("$folder/$PROPOSALS_FILE") {
+        .Ok(found) => if found is .Some(file) { sheet.proposals = file.proposals.clone() }
+        .Err(reason) => { sheet.problem = reason.clone() }
+    }
+    let last = ResultFile {}
+    if read_table<ResultFile>("$folder/$RESULTS_FILE") is .Ok(found) { if found is .Some(file) { last = file.clone() } }
+    for goal in sheet.goals {
+        let at = last.results.find_index({ result => same_goal(result.goal, goal) })
+        sheet.results.push(if at is .Some(index) { .Some(last.results[index].clone()) } else { .None })
+    }
+    if sheet.problem == "" { sheet.problem = last.problem.clone() }
+    sheet.is_old = sheet.goals.len() > 0 && bench.is_older(project, last.measured_at)
+    sheet
+}
+
+priv fn Workbench.is_older(bench: Workbench, project: u64, measured_at: i64) -> bool needs { std.sys.Fs } {
+    if measured_at == 0 { return true }
+    let folder = bench.workspace.projects[project].folder.clone()
+    for name in MEASURED_FILES { if changed_at("$folder/$name") is .Some(time) { if time.ns > measured_at { return true } } }
+    bench.workspace.changed_files(bench.workspace.projects[project], std.time.Timestamp { ns: measured_at }).len() > 0
+}
+
+// Saves the goals of a person. Only the window of the editor calls this, and no tool of an agent.
+pub fn Workbench.save_goals(bench: Workbench, project: u64, wanted: [goals.Goal]) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let text = goals.write_goals(wanted)
+    if goals.read_goals(text) is .Err(reason) { return .Some(reason) }
+    bench.save_text("${bench.workspace.projects[project].folder}/$GOALS_FILE", text)
+}
+
+priv fn Workbench.save_proposals(bench: Workbench, project: u64, proposals: [Proposal]) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let text = std.json.encode(ProposalFile { proposals: [proposal.clone() for proposal in proposals] })
+    bench.save_text("${bench.workspace.projects[project].folder}/$PROPOSALS_FILE", "${(try { std.json.format_pretty(text)? }).ok() ?? text}\n")
+}
+
+// Keeps the proposal of an agent until a person answers it. The same sentence again takes the place of the first one.
+pub fn Workbench.propose_goal(bench: Workbench, project: u64, proposal: Proposal) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if proposal.goal.problem() is .Some(reason) { return .Some(reason) }
+    let sheet = bench.goal_sheet(project)
+    if sheet.goals.any({ goal => same_goal(goal, proposal.goal) }) { return .Some("This goal stands already.") }
+    let kept: Vec<Proposal> = [one.clone() for one in sheet.proposals if one.goal.sentence != proposal.goal.sentence]
+    kept.push(proposal.clone())
+    bench.save_proposals(project, kept)
+}
+
+// The answer of a person to a proposal. An accepted goal takes the place of the one with the same sentence.
+pub fn Workbench.answer_proposal(bench: Workbench, project: u64, sentence: str, accepts: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let sheet = bench.goal_sheet(project)
+    let .Some(at) = sheet.proposals.find_index({ one => one.goal.sentence == sentence }) else { return .Some("There is no proposal `$sentence`.") }
+    if accepts {
+        let wanted: Vec<goals.Goal> = [goal.clone() for goal in sheet.goals if goal.sentence != sentence]
+        wanted.push(sheet.proposals[at].goal.clone())
+        if bench.save_goals(project, wanted) is .Some(reason) { return .Some(reason) }
+    }
+    let kept: Vec<Proposal> = [one.clone() for one in sheet.proposals if one.goal.sentence != sentence]
+    bench.save_proposals(project, kept)
+}
+
+// Writes one entry of the table of numbers, with who chose it.
+pub fn Workbench.save_number(bench: Workbench, project: u64, name: str, value: f64, from: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let folder = bench.workspace.projects[project].folder.clone()
+    let found = match read_table<game_rules.Numbers>("$folder/$NUMBERS_FILE") {
+        .Ok(table) => table.clone()
+        .Err(reason) => return .Some(reason.clone())
+    }
+    let table = found ?? game_rules.Numbers {}
+    let .Some(at) = table.find(name) else { return .Some("The table of the numbers has no entry $name.") }
+    if !std.f64.is_finite(value) { return .Some("$name must be a number.") }
+    table.numbers[at].value = value
+    table.numbers[at].from = "$from"
+    bench.save_text("$folder/$NUMBERS_FILE", write_numbers(table))
+}
+
+// One number in each line, so that a change of one shows as one line.
+priv fn write_numbers(table: game_rules.Numbers) -> str {
+    let lines: Vec<str> = []
+    for number in table.numbers {
+        lines.push("    {\"name\": ${std.json.encode(number.name)}, \"value\": ${std.json.encode(number.value)}, \"unit\": ${std.json.encode(number.unit)}, \"about\": ${std.json.encode(number.about)}, \"from\": ${std.json.encode(number.from)}}")
+    }
+    "{\n  \"numbers\": [\n${std.text.join(lines, ",\n")}\n  ]\n}\n"
+}
+
+// Measures all goals in a job: it builds the program when that is older than its source, and the program plays the rules without a window.
+pub fn Workbench.measure_goals(mut bench: Workbench, project: u64) -> Result<u64, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } { bench.start_measuring(project, "", "") }
+
+// Looks for a value of the entry with which all goals hold. `finish_measuring` saves it, and only then.
+pub fn Workbench.solve_number(mut bench: Workbench, project: u64, entry: str, goal: str) -> Result<u64, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let sheet = bench.goal_sheet(project)
+    if sheet.numbers.find(entry).is_none() { return .Err("The table of the numbers has no entry $entry. It has: ${std.text.join([number.name.clone() for number in sheet.numbers.numbers], ", ")}.") }
+    if !sheet.goals.any({ one => one.sentence == goal }) { return .Err("There is no goal `$goal`. The goals are: ${std.text.join([one.sentence.clone() for one in sheet.goals], "; ")}. Only a person makes a goal, and `propose_goal` proposes one.") }
+    bench.start_measuring(project, entry, goal)
+}
+
+priv fn Workbench.start_measuring(mut bench: Workbench, project: u64, entry: str, goal: str) -> Result<u64, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let (name, folder, program, source) = (bench.workspace.projects[project].name.clone(), bench.workspace.projects[project].folder.clone(), bench.workspace.projects[project].program.clone(), bench.workspace.projects[project].entry.clone())
+    if !bench.workspace.projects[project].has_rules() { return .Err("$name has no $RULES_FILE, so the engine cannot play its rules without a window. No goal of it can be measured.") }
+    let wanted = match read_project_goals(folder) {
+        .Ok(found) => found.clone()
+        .Err(reason) => return .Err(reason.clone())
+    }
+    if wanted.len() == 0 { return .Err("$name has no goals. A person writes them on the page Goals of the editor.") }
+    // What changes from now on is not in this measurement.
+    let began = std.sys.Clock.wall().ns
+    let number = bench.take_number()
+    let order_path = "$folder/out/goal_order-${std.sys.Process.pid()}-$number.json"
+    let order = goals.Order { goals: wanted.clone(), solve: "$entry", goal: "$goal" }
+    try {
+        std.sys.Fs.make_dir_all("$folder/out")?
+        std.sys.Fs.write_atomic(order_path, std.bytes.of_str(std.json.encode(order)))?
+    } catch { std.sys.IoError { kind, path } => return .Err("$path: ${kind.message()}") }
+    let steps: Vec<Step> = []
+    let is_fresh = if bench.workspace.projects[project].built_at() is .Some(moment) { bench.workspace.changed_files(bench.workspace.projects[project], moment).len() == 0 } else { false }
+    if !is_fresh {
+        let build = Build { blood: bench.blood.clone(), entry: source, work: work_folder(parent_folder(program), number), program: program.clone() }
+        for step in move build.steps() { steps.push(step) }
+    }
+    steps.push(.Run { about: "Measuring", words: [program.clone(), "--measure", order_path.clone()] })
+    bench.jobs.push(Job.start_steps(number, if entry == "" { "measure the goals of $name" } else { "solve $entry of $name" }, steps, folder, "", bench.blood))
+    bench.measurings.push(Measuring { job: number, folder, program, goals: wanted, entry: "$entry", goal: "$goal", order_path, began })
+    .Ok(number)
+}
+
+// The last line that is an answer. The compiler and the game may say other things before.
+priv fn read_answer(output: str) -> Option<goals.Answer> {
+    let lines = std.text.split(output, "\n")
+    for i in 0..lines.len() {
+        let line = lines[lines.len() - 1 - i].trim()
+        if !line.starts_with("{") { continue }
+        if (try { std.json.decode<goals.Answer>(line)? }).ok() is .Some(answer) { return .Some(answer) }
+    }
+    .None
+}
+
+// Takes the results of the measurements that have ended, and saves a number that was solved. The owner of the workbench calls it after `update`.
+pub fn Workbench.finish_measuring(mut bench: Workbench) needs { std.sys.Fs, std.sys.Env } {
+    for i in 0..bench.measurings.len() {
+        if bench.measurings[i].words.is_some() { continue }
+        let at = bench.find_job(bench.measurings[i].job)
+        if at is .Some(index) { if bench.jobs[index].is_running() { continue } }
+        let (is_solved, words) = bench.take_answer(i, at)
+        bench.measurings[i].is_solved = is_solved
+        bench.measurings[i].words = .Some(words)
+        // The order of a measurement is of no use after its end, and one that stays harms nobody.
+        let _ = (try { std.sys.Fs.remove(bench.measurings[i].order_path)? }).ok()
+    }
+}
+
+priv fn Workbench.take_answer(bench: Workbench, i: u64, job: Option<u64>) -> (bool, str) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(at) = job else { return (false, "The measurement was forgotten.") }
+    let (state, output) = (bench.jobs[at].state, bench.jobs[at].output.clone())
+    let measuring: view Measuring = bench.measurings[i]
+    let measured_at = bench.measurings[i].began
+    let built_at = if changed_at(measuring.program) is .Some(moment) { moment.ns } else { 0 }
+    let answer = if state == .Passed { read_answer(output) } else { Option<goals.Answer>.None }
+    let problem = if answer is .Some(found) { found.problem.clone() } else if state == .Stopped { "The measurement was stopped." } else if state == .Failed { "The measurement failed:\n${output.trim()}" } else { "The program gave no answer to `--measure`:\n${output.trim()}" }
+    if problem != "" {
+        write_results(measuring.folder, ResultFile { measured_at, problem: problem.clone() })
+        return (false, problem)
+    }
+    let found = answer ?? goals.Answer {}
+    if found.solution is .Some(solution) {
+        // The search played many values, so its rounds are no measurement of the game as it stands. The next one measures that.
+        if !solution.is_solved { return (false, solution.words.clone()) }
+        let folder = measuring.folder.clone()
+        let .Some(project) = bench.workspace.projects.find_index({ one => one.folder == folder }) else { return (false, "The project is no longer open. Nothing is saved.") }
+        // A person may have changed a goal while the engine searched.
+        let is_same = match read_project_goals(folder) {
+            .Ok(now) => goals.write_goals(now) == goals.write_goals(measuring.goals)
+            .Err(_) => false
+        }
+        if !is_same { return (false, "The goals changed during the search. Nothing is saved. Ask again.") }
+        if bench.save_number(project, solution.entry, solution.value, solution.goal) is .Some(reason) { return (false, "${solution.words} It is not saved: $reason") }
+        return (true, "${solution.words} It is saved in $NUMBERS_FILE.")
+    }
+    let results: Vec<GoalResult> = []
+    let words = ""
+    for goal in measuring.goals {
+        let .Some(place) = found.measured.find_index({ one => one.goal == goal.sentence }) else { continue }
+        let result = GoalResult { goal: goal.clone(), measured: found.measured[place].clone(), measured_at, built_at }
+        words = "$words${if words == "" { "" } else { "\n" }}${result.line()}"
+        results.push(result)
+    }
+    write_results(measuring.folder, ResultFile { results, measured_at })
+    (true, words)
+}
+
+priv fn write_results(folder: str, file: ResultFile) needs { std.sys.Fs } {
+    // Without the file the goals show as not measured, which is true.
+    let _ = (try { std.sys.Fs.write_atomic("$folder/$RESULTS_FILE", std.bytes.of_str(std.json.encode(file)))? }).ok()
+}
+
+pub fn GoalResult.value_words(result: GoalResult) -> str {
+    let unit = goals.unit_of(result.goal)
+    let .Some(value) = result.measured.value else { return "no value" }
+    if unit == "" { goals.number_text(value) } else { "${goals.number_text(value)} $unit" }
+}
+
+// One result in a line, from what the engine measured and nothing else.
+pub fn GoalResult.line(result: GoalResult) -> str {
+    let more = if result.measured.words == "" { "" } else { " (${result.measured.words})" }
+    "${if result.measured.holds { "holds" } else { "does not hold" }}: ${result.goal.sentence}: ${result.value_words()}, wanted ${result.goal.bound_words()}$more"
+}
+
+// What a measurement or a search said, when it has ended, and if it did what it was for.
+pub fn Workbench.measuring_answer(bench: Workbench, job: u64) -> Option<(bool, str)> {
+    let .Some(at) = bench.measurings.find_index({ one => one.job == job }) else { return .None }
+    if bench.measurings[at].words is .Some(words) { .Some((bench.measurings[at].is_solved, words.clone())) } else { .None }
+}
+
+// Measures again after each change of the rules, the level, the numbers or the goals, and says how the goals stand. The owner of a window calls it from time to time.
+pub fn Workbench.keep_measuring(mut bench: Workbench, project: u64) -> GoalSheet needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let sheet = bench.goal_sheet(project)
+    if sheet.goals.len() == 0 || !sheet.is_old || sheet.is_measuring || !bench.workspace.projects[project].has_rules() { return sheet }
+    if bench.measure_goals(project) is .Err(reason) { write_results(bench.workspace.projects[project].folder, ResultFile { measured_at: std.sys.Clock.wall().ns, problem: reason }) }
+    bench.goal_sheet(project)
+}
+
+// Who chose a number, in words. An empty `from` means that nobody has.
+pub fn chosen_words(number: game_rules.Number) -> str { if number.from == "" { "nobody has chosen it" } else if number.from == PERSON { "chosen by a person" } else { "solved for: ${number.from}" } }
+
+priv fn two(number: u64) -> str { if number < 10 { "0$number" } else { "$number" } }
+
+// The build of a result as its time of the day in UTC, which tells one build from the next.
+pub fn build_words(built_at: i64) -> str {
+    let seconds = std.num.max(built_at, 0).to_u64() / 1_000_000_000 % 86_400
+    "build ${two(seconds / 3600)}:${two(seconds / 60 % 60)}:${two(seconds % 60)} UTC"
+}
+
+// The goals, the proposals and the numbers of a project as text for an agent.
+pub fn Workbench.goals_text(bench: Workbench, project: u64) -> str needs { std.sys.Fs } {
+    let sheet = bench.goal_sheet(project)
+    let lines: Vec<str> = ["Goals of ${bench.workspace.projects[project].name}. Only a person writes, changes or deletes one."]
+    if sheet.problem != "" { lines.push(sheet.problem.clone()) }
+    if sheet.goals.len() == 0 { lines.push("There are none.") }
+    for i in 0..sheet.goals.len() {
+        lines.push(if sheet.results[i] is .Some(result) { "- ${result.line()}, ${build_words(result.built_at)}" } else { "- not measured: ${sheet.goals[i].sentence}, wanted ${sheet.goals[i].bound_words()}" })
+    }
+    if sheet.proposals.len() > 0 { lines.push("Proposals that wait for the person, and count for nothing until then:") }
+    for proposal in sheet.proposals { lines.push("- ${proposal.goal.sentence}, ${proposal.goal.bound_words()}") }
+    if sheet.numbers.numbers.len() > 0 { lines.push("Numbers. `solve_number` finds one for a goal:") }
+    for number in sheet.numbers.numbers { lines.push("- ${number.name} = ${goals.number_text(number.value)}${if number.unit == "" { "" } else { " ${number.unit}" }}, ${chosen_words(number)}${if number.about == "" { "" } else { ". ${number.about}" }}") }
+    std.text.join(lines, "\n")
+}
