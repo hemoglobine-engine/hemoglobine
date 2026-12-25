@@ -28,7 +28,7 @@ These files must compile without an edit. So every public call that they use kee
 - `App.draw`, `App.begin_frame`, `App.begin_scene` and `flat_renderer.Renderer.draw` do not ask for it, because files that nobody changes call them without it. They provide `std.tasks.Tasks.Deterministic` inside and record on one worker. They serve pictures for files and the studio. No other path does this: a frame of a game that silently records on one core is a fault.
 - The picture does not depend on the number of workers. Each chunk writes to its own place, and the order of draws comes from the data, not from who finished first.
 - No worker waits for a lock in a frame. Each worker has its own upload memory.
-- A warm frame allocates nothing, on any worker.
+- A warm frame allocates nothing, on any worker. Blood 0.0.22 breaks this itself, and the engine cannot avoid it: each job that `std.tasks.par_for_chunks_mut` hands to a worker holds more than the 40 bytes of `std.rt.JOB_INLINE`, so `std.rt.pool_fork` takes memory for it with `malloc` and frees it after the job. The repair belongs into Blood. This is a known fault and no permission for other allocations. `std.perf.heap_allocs` does not count this memory, so a 0 in the profiler does not prove that a frame allocates nothing.
 
 ## Recording a frame
 

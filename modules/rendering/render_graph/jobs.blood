@@ -24,8 +24,12 @@ pub struct Job<P> {
     priv targets: Vec<platform.ColorTarget> = []
     // In draws, with the passes themselves.
     priv weight: u64 = 0
+    // Without the passes.
+    priv draws: u64 = 0
     upload: Option<platform.UploadArena> = .None
     seconds: f64 = 0.0
+    // Only the calls of `record`. The begin and the commit of the commands are missing here, because their number grows with the number of jobs.
+    record_seconds: f64 = 0.0
     allocations: u64 = 0
     thread: u64 = 0
 }
@@ -33,8 +37,21 @@ pub struct Job<P> {
 // `WholePass` is an open pass that this job records alone.
 @derive(Copy) enum JobPart { OfFrame(platform.FramePart), OfPass(platform.PassPart), WholePass(platform.OpenPass) }
 
-// What one call of `Graph.record` cost in the last frame, over all workers.
-@derive(Copy) struct RecordCost { weight: u64, seconds: f64 }
+// What one call of `Graph.record` cost in each of the last frames, over all workers: the `record_seconds` of all jobs, divided by their weight.
+// Only the smallest of them counts. A larger one tells of a cold cache, a slow core or another program, and not of more work. Python advises the smallest time for the same reason, and measures five times (Python documentation, "timeit", `Timer.repeat`).
+@derive(Copy) struct RecordCost { seconds_per_draw: [f64; 5] = [0.0; 5], frame_count: u64 = 0 }
+
+fn RecordCost.add_frame(mut cost: RecordCost, seconds_per_draw: f64) {
+    cost.seconds_per_draw[cost.frame_count % cost.seconds_per_draw.len()] = seconds_per_draw
+    cost.frame_count += 1
+}
+
+priv fn RecordCost.least_seconds_per_draw(cost: RecordCost) -> Option<f64> {
+    if cost.frame_count == 0 { return .None }
+    let least = cost.seconds_per_draw[0]
+    for i in 1..std.num.min(cost.frame_count, cost.seconds_per_draw.len()) { least = std.f64.min(least, cost.seconds_per_draw[i]) }
+    .Some(least)
+}
 
 priv struct JobPass<P> { pass: Pass<P>, first_part: u64, end_part: u64 }
 
@@ -57,10 +74,15 @@ fn Graph.plan_jobs<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, w
     graph.open_splits.clear()
     graph.frame_part_count = 0
     let weight: u64 = 0
-    for i in graph.recorded_count..graph.passes.len() { if !graph.passes[i].is_empty() { weight += graph.passes[i].size.draws + DRAWS_PER_PASS } }
-    let task_count = if worker_count == 1 { 1 } else { graph.count_tasks(weight) }
+    let draws: u64 = 0
+    for i in graph.recorded_count..graph.passes.len() {
+        if graph.passes[i].is_empty() { continue }
+        draws += graph.passes[i].size.draws
+        weight += graph.passes[i].size.draws + DRAWS_PER_PASS
+    }
+    let task_count = if worker_count == 1 { 1 } else { graph.count_tasks(weight, draws) }
     graph.jobs_per_task = if task_count == 1 { std.u64.MAX } else { JOBS_PER_TASK }
-    graph.weight_per_task = if task_count == 1 { std.u64.MAX } else { std.num.max((weight + task_count - 1) / task_count, MIN_DRAWS_PER_JOB) }
+    graph.weight_per_task = if task_count == 1 { std.u64.MAX } else { (weight + task_count - 1) / task_count }
     // The measured time differs a little from frame to frame, and so does the division. All places get their memory now, so that a later frame does not need any.
     if task_count > 1 { while graph.jobs.len() < MOST_JOBS * JOBS_PER_TASK { graph.jobs.push(Job { passes: Vec.with_capacity(PASSES_IN_ROOM), targets: Vec.with_capacity(PASSES_IN_ROOM * 2) }) } }
     let open_job: Option<u64> = .None
@@ -80,19 +102,21 @@ fn Graph.plan_jobs<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, w
         let job = open_job ?? graph.add_job(.Some(graph.frame_part_count))
         if open_job.is_none() { graph.frame_part_count += 1 }
         graph.add_to_job(job, i, 0, graph.passes[i].size.parts, graph.passes[i].size.draws)
+        let has_enough = graph.jobs[job].weight >= graph.weight_per_task && graph.jobs[job].draws >= MIN_DRAWS_PER_JOB
         // The pass timer has no samples for more passes in one part of a frame.
-        let is_full = graph.jobs[job].weight >= graph.weight_per_task || graph.jobs[job].passes.len() >= platform.TIMED_PASSES_PER_PART
+        let is_full = has_enough || graph.jobs[job].passes.len() >= platform.TIMED_PASSES_PER_PART
         open_job = if is_full { .None } else { .Some(job) }
     }
     weight
 }
 
-// The time that the same passes took in the last frame says how much work they are, and no number of draws could. If there are more draws than in the last frame, it grows with them, so that a sudden crowd does not wait for the next frame. The first frame knows no time and stays on one thread.
-priv fn Graph.count_tasks<P: Copy + std.Portable + std.Storable>(graph: Graph<P>, weight: u64) -> u64 {
-    if graph.record_number >= graph.costs.len() || graph.costs[graph.record_number].weight == 0 { return 1 }
-    let last = graph.costs[graph.record_number]
-    let growth = std.f64.max(weight.to_f64() / last.weight.to_f64(), 1.0)
-    let task_count = std.f64.min(last.seconds * growth / SECONDS_PER_TASK, MOST_JOBS.to_f64()).to_u64()
+// The time that the same passes took in the last frames says how much work they are, and no number of draws could. It grows with the draws, so that a sudden crowd does not wait for the next frame. If other passes come that take longer for each draw, the old times count for up to four frames more. The first frame knows no time and stays on one thread.
+// There are never more tasks than jobs that the draws can fill. So `weight_per_task` is at least `MIN_DRAWS_PER_JOB`, and the parts of a large pass have enough draws too.
+priv fn Graph.count_tasks<P: Copy + std.Portable + std.Storable>(graph: Graph<P>, weight: u64, draws: u64) -> u64 {
+    let most_tasks = std.num.min(draws / MIN_DRAWS_PER_JOB, MOST_JOBS)
+    if most_tasks < LEAST_TASKS || graph.record_number >= graph.costs.len() { return 1 }
+    let .Some(seconds_per_draw) = graph.costs[graph.record_number].least_seconds_per_draw() else { return 1 }
+    let task_count = std.f64.min(seconds_per_draw * weight.to_f64() / SECONDS_PER_TASK, most_tasks.to_f64()).to_u64()
     if task_count < LEAST_TASKS { 1 } else { task_count }
 }
 
@@ -127,6 +151,7 @@ priv fn Graph.add_job<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>
     graph.jobs[index].passes.clear()
     graph.jobs[index].targets.clear()
     graph.jobs[index].weight = 0
+    graph.jobs[index].draws = 0
     index
 }
 
@@ -136,6 +161,7 @@ priv fn Graph.add_to_job<P: Copy + std.Portable + std.Storable>(mut graph: Graph
     pass.first_target = graph.jobs[job].targets.len()
     for target in targets { graph.jobs[job].targets.push(target) }
     graph.jobs[job].weight += draws + DRAWS_PER_PASS
+    graph.jobs[job].draws += draws
     graph.task_weight += draws + DRAWS_PER_PASS
     graph.jobs[job].passes.push(JobPass { pass: move pass, first_part, end_part })
 }
@@ -149,46 +175,56 @@ priv fn Job.run<P: Copy + std.Portable + std.Storable>(mut job: Job<P>, record: 
     let upload = move taken
     let start_time = std.perf.now_ns()
     let start_allocations = std.perf.heap_allocs()
+    let record_time: u64 = 0
     match part {
         .OfFrame(place) => {
             let frame = place.begin()
-            for i in 0..job.passes.len() { job.passes[i].record(frame, job.targets, mut upload, record) }
+            for i in 0..job.passes.len() { record_time += job.passes[i].record(frame, job.targets, mut upload, record) }
             frame.commit(false)
         }
         .OfPass(place) => {
             let pass = place.begin()
-            for own in job.passes { record(own.recording(.Render(pass)), mut upload) }
+            for own in job.passes { record_time += own.call(.Render(pass), mut upload, record) }
             pass.end()
         }
         .WholePass(place) => {
             // The pool of a part belongs to its frame or its pass. This pass goes on, perhaps on another thread, so the job has a pool of its own.
             let pool = platform.Rt.pool_push()
             let pass = place.resume()
-            for own in job.passes { record(own.recording(.Render(pass)), mut upload) }
+            for own in job.passes { record_time += own.call(.Render(pass), mut upload, record) }
             let _ = pass.set_aside()
             platform.Rt.pool_pop(pool)
         }
     }
     job.seconds = (std.perf.now_ns() - start_time).to_f64() * 1.0e-9
+    job.record_seconds = record_time.to_f64() * 1.0e-9
     job.allocations = std.perf.heap_allocs() - start_allocations
     job.thread = std.perf.thread_id()
     job.upload = .Some(move upload)
 }
 
-priv fn JobPass.record<P: Copy + std.Portable + std.Storable>(own: JobPass<P>, frame: platform.Frame, targets: [platform.ColorTarget], mut upload: platform.UploadArena, record: |Recording<P>, mut platform.UploadArena| -> ()) needs { platform.Rt } {
+// Gives back the nanoseconds of `JobPass.call`.
+priv fn JobPass.record<P: Copy + std.Portable + std.Storable>(own: JobPass<P>, frame: platform.Frame, targets: [platform.ColorTarget], mut upload: platform.UploadArena, record: |Recording<P>, mut platform.UploadArena| -> ()) -> u64 needs { platform.Rt } {
     match own.pass.kind {
         .Render => {
             let pass = own.pass.begin_render(frame, targets[own.pass.first_target..own.pass.first_target + own.pass.target_count])
-            record(own.recording(.Render(pass)), mut upload)
+            let time = own.call(.Render(pass), mut upload, record)
             pass.end()
+            time
         }
         .Compute(order) => {
             let pass = frame.begin_compute_pass(own.pass.name, order)
-            record(own.recording(.Compute(pass)), mut upload)
+            let time = own.call(.Compute(pass), mut upload, record)
             pass.end()
+            time
         }
-        .Commands => record(own.recording(.Frame(frame)), mut upload)
+        .Commands => own.call(.Frame(frame), mut upload, record)
     }
 }
 
-priv fn JobPass.recording<P: Copy + std.Portable + std.Storable>(own: JobPass<P>, move commands: Commands) -> Recording<P> { Recording { pass: own.pass.pass, first_part: own.first_part, end_part: own.end_part, commands: move commands } }
+// Gives back how many nanoseconds the code of the caller took.
+priv fn JobPass.call<P: Copy + std.Portable + std.Storable>(own: JobPass<P>, move commands: Commands, mut upload: platform.UploadArena, record: |Recording<P>, mut platform.UploadArena| -> ()) -> u64 {
+    let start_time = std.perf.now_ns()
+    record(Recording { pass: own.pass.pass, first_part: own.first_part, end_part: own.end_part, commands: move commands }, mut upload)
+    std.perf.now_ns() - start_time
+}
