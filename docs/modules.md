@@ -50,7 +50,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `camera` | Camera, frame constants, frustum culling, the ground point and the grid cell under the mouse | `interfaces`, `platform` |
 | `shader_library` | Loads shader sources, loads changed ones again, draws fullscreen passes | `file_watch`, `platform` |
 | `ui` | Canvas, shapes, text that stays sharp when it turns or grows, line breaks, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones. The shape of a screen: its input, its area, its fade, the focus for keys and gamepad, and the stack of open screens | `controls`, `fonts`, `geometry`, `platform`, `shader_library` |
-| `debug` | For development: a panel of live values with buttons, sliders and lines of text, and a profiler. The profiler measures named parts of a frame on the CPU, takes the GPU time of each render pass, and draws both as a table | `platform`, `ui` |
+| `debug` | For development: a panel of live values with buttons, sliders and lines of text, and a profiler. The profiler measures the time and the memory allocations of named parts of a frame on the CPU, takes the GPU time of each render pass, and draws both as a table | `platform`, `ui` |
 | `shadows` | Shadow maps of the sun, for static and for moving objects | `camera`, `platform` |
 | `lighting` | Lamps and their shadow maps | `camera`, `platform` |
 | `skylight` | Sky colours by hour, and light from the open sky | `camera`, `platform`, `shader_library`, `time_of_day` |

@@ -242,7 +242,7 @@ All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.
 - In an app bundle the log also gets each line that the program prints as an error, and the message of a trap.
 - `App.log.last_run` says if the last run crashed, and where the crash report of macOS lies.
 - End the game with `app.stop(mut runner)?`. Without it the next start takes the run for a crash.
-- `app.show_profiler(mut runner, true)` shows the time of each part of a frame on the CPU, and of each render pass on the GPU. Put `app.profiler.begin("Rules")` and `app.profiler.end()` around a part of your own.
+- `app.show_profiler(mut runner, true)` shows the time and the memory allocations of each part of a frame on the CPU, and the time of each render pass on the GPU. A part that allocates in each frame costs time: keep its buffers. `app.profiler.report()` gives the table as text, also in a script. Put `app.profiler.begin("Rules")` and `app.profiler.end()` around a part of your own.
 - With `AppConfig.is_development` the game loads each shader again when its file changes. `App.changed_files` then names the files of `AppConfig.watched_files` that changed since the last frame. The game loads those itself.
 - `samples/room/run.sh --develop` shows all of this.
 
