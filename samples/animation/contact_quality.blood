@@ -1,0 +1,92 @@
+namespace animation_sample
+
+@derive(Copy, Eq) priv enum ContactScene { Stand, Drive, OutOfReach }
+
+priv const CONTACT_BLEND: f32 = 0.25
+priv const RELEASE_SECONDS: f32 = 4.0
+priv const FREE_SECONDS: f32 = 0.5
+priv const REACHABLE_SHARE: f32 = 0.98
+priv const DRIVING_SPEED: f32 = 12.0
+priv const WHEEL_TURN: f32 = 0.6
+priv const PEDAL_TRAVEL: f32 = 0.03
+
+@derive(Copy) priv struct ContactQuality { measured: u64 = 0, skipped: u64 = 0, farthest: f32 = 0.0, sum: f32 = 0.0 }
+
+priv fn wave(time: f32, seconds: f32) -> f32 { std.f32.sin(std.f32.TAU * time / seconds) }
+
+priv fn driven_place(time: f32) -> armature.Transform {
+    let yaw = 0.8 * wave(time, 9.0)
+    let tilt = math.Quat.from_rotation_x(0.2 * wave(time, 3.1)).mul(math.Quat.from_rotation_z(0.2 * wave(time, 2.3)))
+    let position = math.Vec3.new(6.0 * wave(time, 7.0), 0.4 * wave(time, 2.0), -DRIVING_SPEED * time)
+    armature.Transform { p: position, q: math.Quat.from_rotation_y(yaw).mul(tilt).normalize_or_identity() }
+}
+
+priv fn moved_part(scene: ContactScene, start: armature.Transform, wheel_center: math.Vec3, part: u64, time: f32) -> armature.Transform {
+    match scene {
+        .Drive => {
+            if part >= 2 { return armature.Transform { p: start.p.add(math.Vec3.new(0.0, 0.0, PEDAL_TRAVEL * wave(time + part.to_f32(), 1.7))), q: start.q } }
+            let turn = math.Quat.from_rotation_z(WHEEL_TURN * wave(time, 2.6))
+            armature.Transform { p: wheel_center.add(turn.mul_vec3(start.p.sub(wheel_center))), q: turn.mul(start.q).normalize_or_identity() }
+        }
+        .Stand => {
+            let side = if start.p.x < 0.0 { -1.0f32 } else { 1.0 }
+            armature.Transform { p: math.Vec3.new(side * 0.2 + 0.12 * wave(time, 1.9), 1.15 + 0.15 * wave(time + 0.4, 1.3), -0.33 + 0.08 * wave(time, 2.7)), q: start.q }
+        }
+        .OutOfReach => armature.Transform { p: start.p.add(math.Vec3.new(1.6 * wave(time, 1.7), 1.6 * wave(time, 2.3), 1.6 * wave(time, 1.1))), q: start.q }
+    }
+}
+
+fn measure_contacts(mut game: Game, seconds: f64) needs { std.sys.Stdio } fails { data_tables.DataError } {
+    for scene in [ContactScene.Stand, .Drive, .OutOfReach] { measure_contact_scene(mut game, scene, seconds)? }
+}
+
+priv fn measure_contact_scene(mut game: Game, scene: ContactScene, seconds: f64) needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let skeleton: view armature.Skeleton = game.library.models[game.model_index].character.skeleton
+    let animations: view character_animator.CharacterAnimations = game.actor.animations
+    let body = character_animator.CharacterAnimator.new(skeleton, animations, START_POSITION, 0.0)
+    body.scale = game.library.models[game.model_index].scale
+    let request = character_animator.Request { position: START_POSITION }
+    if scene == .Drive { request.actions.push(character_animator.Action { clip: animations.clip("seat_drive")?, slot: animations.slot("full_body")?, loops: true }) }
+    if scene == .Drive { request.mount = .Some(driven_place(0.0)) }
+    for _ in 0..SETTLE_STEPS { body.step(skeleton, animations, request, game.level, STEP_SECONDS) }
+
+    let parts: [character_animator.BodyPart; 4] = [.Hand(0), .Hand(1), .Foot(0), .Foot(1)]
+    let bones = [skeleton.hands[0].bone, skeleton.hands[1].bone, skeleton.feet[0].bone, skeleton.feet[1].bone]
+    let part_count: u64 = if scene == .Stand { 2 } else { 4 }
+    let starts = [body.output.root.inverse().mul(body.output.pose.global[bones[i].to_u64()]) for i in 0..4]
+    let wheel_center = starts[0].p.add(starts[1].p).scale(0.5)
+    let quality = ContactQuality {}
+    let playback = animation_check.Playback {}
+    for step in 0..step_count(seconds) {
+        let time = step.to_f32() * STEP_SECONDS
+        if scene == .Drive { request.mount = .Some(driven_place(time)) }
+        let root = if request.mount is .Some(mount) { mount } else { body.output.root }
+        let held_time = std.f32.rem_euclid(time, RELEASE_SECONDS)
+        let serial = std.f32.floor(time / RELEASE_SECONDS).to_u32()
+        let is_held = held_time < RELEASE_SECONDS - FREE_SECONDS
+        request.contacts.clear()
+        if is_held { for part in 0..part_count {
+            let place = root.mul(moved_part(scene, starts[part], wheel_center, part, time))
+            request.contacts.push(character_animator.Contact { part: parts[part], place, serial, blend: CONTACT_BLEND, keeps_rotation: scene != .Drive })
+        } }
+        body.step(skeleton, animations, request, game.level, STEP_SECONDS)
+        playback.step(skeleton, body.output.pose, "contacts", STEP_SECONDS) { point => point.y }
+        if !is_held || held_time < CONTACT_BLEND + 2.0 * STEP_SECONDS { continue }
+        for part in 0..part_count { quality.measure(skeleton, body.output.pose, bones[part], request.contacts[part].place.p) }
+    }
+    let name = match scene { .Stand => "stand", .Drive => "drive", .OutOfReach => "out of reach" }
+    if scene != .OutOfReach { std.sys.Stdio.eprintln("$name: largest distance ${quality.farthest * 1000.0} mm, mean ${quality.sum / std.num.max(quality.measured, 1).to_f32() * 1000.0} mm, in reach ${quality.measured}, out of reach ${quality.skipped}") }
+    std.sys.Stdio.eprintln("$name: broken hinges ${playback.broken_hinges}, broken bone lengths ${playback.broken_bones}")
+}
+
+priv fn ContactQuality.measure(mut quality: ContactQuality, skeleton: armature.Skeleton, pose: armature.Pose, bone: u32, place: math.Vec3) {
+    let .Some(limb) = animation.limb_of(skeleton, bone) else { return }
+    if pose.global[skeleton.limbs[limb].root.to_u64()].p.distance(place) > REACHABLE_SHARE * animation.limb_length(skeleton, limb) {
+        quality.skipped += 1
+        return
+    }
+    let distance = pose.global[bone.to_u64()].p.distance(place)
+    quality.measured += 1
+    quality.sum += distance
+    quality.farthest = std.f32.max(quality.farthest, distance)
+}
