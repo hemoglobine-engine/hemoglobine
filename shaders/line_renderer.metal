@@ -1,48 +1,44 @@
 #include "line_renderer_style.metal"
 
-struct Stroke { float4 a, b, pen; };
-struct StrokeStyle { float4 dash; float4 colors[1]; };
-constant uint FLAT_A = 1, FLAT_B = 2, DASHED = 4, GHOST = 8;
+struct LineFragment { float4 position [[position]]; uint index [[flat]]; };
 
-struct StrokeV { float4 at [[position]]; uint n [[flat]]; };
-
-vertex StrokeV stroke_vs(uint i [[vertex_id]], uint n [[instance_id]], constant View& v [[buffer(0)]], constant Stroke* s [[buffer(1)]]) {
-    Stroke k = s[n];
-    float2 d = k.b.xy - k.a.xy;
-    float len = length(d);
-    float2 u = len > 1e-4 ? d / len : float2(1, 0), side = float2(-u.y, u.x);
-    float room = k.pen.x + 1;
-    bool end = (i & 1) != 0;
-    float past = (uint(k.pen.z) & (end ? FLAT_B : FLAT_A)) != 0 ? 0.0 : (end ? room : -room);
-    float2 p = (end ? k.b.xy : k.a.xy) + u * past + side * ((i & 2) != 0 ? room : -room);
-    float z = end ? k.b.z : k.a.z;
-    StrokeV o;
-    o.at = float4((p.x * v.size.z * 2 - 1) * z, (1 - p.y * v.size.w * 2) * z, stroke_depth(v, v.back.w, z), z);
-    o.n = n;
+vertex LineFragment stroke_vs(uint i [[vertex_id]], uint n [[instance_id]], constant View& v [[buffer(0)]], LINE_LIST) {
+    constant Line& line = lines[n];
+    float2 along = line.end - line.start;
+    float len = length(along);
+    float2 direction = len > 1e-4 ? along / len : float2(1, 0), side = float2(-direction.y, direction.x);
+    float room = line.half_width + 1;
+    bool at_end = (i & 1) != 0;
+    float past = (line.flags & (at_end ? FLAT_CAP_END : FLAT_CAP_START)) != 0 ? 0.0 : (at_end ? room : -room);
+    float2 pixel = (at_end ? line.end : line.start) + direction * past + side * ((i & 2) != 0 ? room : -room);
+    float depth = at_end ? line.end_depth : line.start_depth;
+    LineFragment o;
+    o.position = float4((pixel.x * v.size.z * 2 - 1) * depth, (1 - pixel.y * v.size.w * 2) * depth, stroke_depth(v, v.back.w, depth), depth);
+    o.index = n;
     return o;
 }
 
-static inline float4 stroke_ink(constant View& v, constant StrokeStyle& style, Stroke k, float2 frag) {
-    float2 d = k.b.xy - k.a.xy;
-    float t = saturate(dot(frag - k.a.xy, d) / max(dot(d, d), 1e-6));
-    float cover = 1 - smoothstep(k.pen.x - 0.5, k.pen.x + 0.5, distance(frag, k.a.xy + d * t));
-    if ((uint(k.pen.z) & DASHED) != 0) {
-        float s = mix(k.a.w, k.b.w, t), half_on = 0.5 * style.dash.x;
-        cover *= 1 - smoothstep(-0.5, 0.5, (abs(s - style.dash.y * floor(s / style.dash.y) - half_on) - half_on) * v.unit.x);
+static inline float4 line_color(constant View& v, constant LineStyle& style, constant float4* colors, constant Line& line, float2 pixel) {
+    float2 along = line.end - line.start;
+    float t = saturate(dot(pixel - line.start, along) / max(dot(along, along), 1e-6));
+    float cover = 1 - smoothstep(line.half_width - 0.5, line.half_width + 0.5, distance(pixel, line.start + along * t));
+    if ((line.flags & DASHED) != 0) {
+        float s = mix(line.start_distance, line.end_distance, t), half_on = 0.5 * style.dash_length;
+        cover *= 1 - smoothstep(-0.5, 0.5, (abs(s - style.dash_period * floor(s / style.dash_period) - half_on) - half_on) * v.unit.x);
     }
-    return float4(style.colors[uint(k.pen.y)].rgb, cover * k.pen.w);
+    return float4(colors[line.color].rgb, cover * line.opacity);
 }
 
-fragment float4 stroke_fs(StrokeV o [[stage_in]], constant View& v [[buffer(0)]], constant Stroke* s [[buffer(1)]], constant StrokeStyle& style [[buffer(2)]]) {
-    float4 c = stroke_ink(v, style, s[o.n], o.at.xy);
+fragment float4 stroke_fs(LineFragment o [[stage_in]], constant View& v [[buffer(0)]], LINE_LIST, LINE_STYLE) {
+    float4 c = line_color(v, style, colors, lines[o.index], o.position.xy);
     if (c.a <= 0) discard_fragment();
     return c;
 }
 
-fragment float4 stroke_ghost_fs(StrokeV o [[stage_in]], constant View& v [[buffer(0)]], constant Stroke* s [[buffer(1)]], constant StrokeStyle& style [[buffer(2)]]) {
-    if ((uint(s[o.n].pen.z) & GHOST) == 0) discard_fragment();
-    if (style.dash.z > 0 && fract((o.at.x + o.at.y) / style.dash.z) >= 0.5) discard_fragment();
-    float4 c = stroke_ink(v, style, s[o.n], o.at.xy);
+fragment float4 stroke_ghost_fs(LineFragment o [[stage_in]], constant View& v [[buffer(0)]], LINE_LIST, LINE_STYLE) {
+    if ((lines[o.index].flags & XRAY) == 0) discard_fragment();
+    if (style.xray_hatch_spacing > 0 && fract((o.position.x + o.position.y) / style.xray_hatch_spacing) >= 0.5) discard_fragment();
+    float4 c = line_color(v, style, colors, lines[o.index], o.position.xy);
     if (c.a <= 0) discard_fragment();
-    return float4(c.rgb, c.a * style.dash.w);
+    return float4(c.rgb, c.a * style.xray_opacity);
 }
