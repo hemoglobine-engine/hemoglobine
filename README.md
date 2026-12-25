@@ -34,7 +34,7 @@ mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/
 |---|---|---|
 | `inventory_containers` | Puts the same items into a backpack with cells, a belt with slots and an unlimited chest. Then it equips a helmet and a rifle, and shrinks the backpack | `format`, `inventory` |
 | `dialogue_tree` | Plays two conversations with a guard from `dialogue.json`: conditions, a skill check, and flags that the second conversation remembers. `0,1` as argument picks the answers | `data_tables`, `dialogue` |
-| `drill` | ROW | |
+| `save_and_replay` | Drills through ice. A script presses the keys, saves and loads a slot. Then an input bot plays at random and looks for faults. Script commands as argument replace the script, for example `"keys D 5; status"` | `format`, `menus`, `platform`, `replay`, `save`, `settings` |
 | `duel` | ROW | |
 | `papers` | ROW | |
 | `harbour` | ROW | |
