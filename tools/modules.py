@@ -6,7 +6,8 @@
 
 It refuses a module without a row, a use that the row does not name, a name in the row that the code does not use,
 and a use of a module that stands lower. The three tables count as one, in the order of the file.
-It also refuses an example with `module.name` when the module has no such public name.
+It also refuses an example with `module.name` when the module has no such public name, and a module that does not lie
+in the group folder that the table of the folders names.
 """
 import pathlib
 import re
@@ -19,15 +20,23 @@ EXAMPLE = re.compile(r"```blood\n(.*?)```|`([^`\n]+)`", re.S)
 FILE_ENDINGS = {"blood", "metal", "json", "md", "py", "sh", "cfg"}
 USE = re.compile(r"(?<![\w.$])([a-z]\w*)\.(\w+)")
 QUIET = re.compile(r"//[^\n]*")
+GROUP = re.compile(r"^\| `modules/(\w+)/` \|([^|]*)\|$", re.M)
 
-table = {name: set(re.findall(r"`(\w+)`", uses)) for name, uses in ROW.findall((ROOT / "docs/modules.md").read_text())}
+page = (ROOT / "docs/modules.md").read_text()
+table = {name: set(re.findall(r"`(\w+)`", uses)) for name, uses in ROW.findall(page)}
 order = {name: at for at, name in enumerate(table)}
+folders = {(group, name) for group, names in GROUP.findall(page) for name in re.findall(r"`(\w+)`", names)}
 texts = {}
-for path in sorted(ROOT.glob("*/*.blood")):
+for path in sorted(ROOT.glob("modules/*/*/*.blood")):
     texts.setdefault(path.parent.name, []).append((path, QUIET.sub("", path.read_text())))
 public = {name: {word for _, text in files for word in PUBLIC.findall(text)} for name, files in texts.items()}
 
 wrong = []
+found = {(path.parent.parent.name, name) for name, files in texts.items() for path, _ in files}
+for group, name in found - folders:
+    wrong.append(f"modules/{group}/{name}: the table of the folders in docs/modules.md does not name it there")
+for group, name in folders - found:
+    wrong.append(f"modules/{group}/{name}: the table of the folders in docs/modules.md names it, but it is not there")
 for name in texts.keys() - table.keys():
     wrong.append(f"{name}: it has no row in docs/modules.md")
 for name in table.keys() - texts.keys():

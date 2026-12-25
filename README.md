@@ -46,7 +46,7 @@ tools/new_game.sh my_game ../my_game "My Game"        # starts a game of your ow
 
 ## Modules
 
-Each folder is one module with one concern. [`docs/modules.md`](docs/modules.md) lists them in three tables: core, common and genre. It says what each one uses, and holds the rules that they follow.
+Each folder `modules/GROUP/MODULE` is one module with one concern. [`docs/modules.md`](docs/modules.md) lists the groups, and the modules in three tables: core, common and genre. It says what each one uses, and holds the rules that they follow.
 
 ## Look
 

@@ -59,7 +59,7 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
    - `look`: where the eyes go. With `sight` the eye stands on the line of that point of a prop. `eye_side` picks the eye: 0.032 is the right one, 0 is the middle of the head.
    - `pass`: the motion goes through this key without a stop.
 3. Name the held props in `held`, with a grip of the prop. Never write an angle of a finger. A hand comes to a prop along the normal of its palm, opens before the grip and closes at the grip. No key has to say that.
-4. Build and check it: `samples/studio/run.sh build NAME`. The command names each fault with its time and its limit. Below the faults it prints the rules at that time with their costs. The rule with the largest cost is the one to change.
+4. Build and check it: `samples/studio/run.sh build NAME`. The command names each fault with its time and its limit. Below the faults of a refused clip it prints the six largest costs at the time of the first fault, each with the name of its rule. The rule with the largest cost is the one to change.
 5. Correct the goals until the check says `passed`. `samples/studio/run.sh keys NAME FILE` shows the key poses, and what each goal costs. Two large numbers are two goals that pull against each other.
 6. Look at the contact sheet `out/NAME.png`: three sides and the first person. The check cannot see that a motion is ugly.
 7. Copy the clip to `assets/animation/built`. Add it to `humanoid.states.json` as a state, or play it in a slot such as `upper_body`.
@@ -92,6 +92,8 @@ A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with it
    - `PropSwap.is_prop_hidden` is true from `NAME_stored` to `NAME_taken`. The game hides the prop then.
    - `Container.place_at` gives the place of the prop at a pocket. A long prop slides down through the hand until its top is below the opening. `Clip.event_time` gives the time of any event.
    - `Retargeter.keep_prop_out_of_trunk` keeps a carried prop its own thickness away from the trunk, and tilts it when only one end is in the way. The end that goes into its `Container` is free. The opening lies on the clothes, so it also tells how thick they are.
+   - `Retargeter.carry_to_container` joins these rules for the whole way: out of the well (`PropWell`), clear of the trunk and the clothes, into the container and back with the new prop. The game gives the container and the prop in the rest pose of the body, and gets the place of the prop. It puts the hand on it. `CarriedProp.slide` is how far the prop has slid through the hand.
+   - `Retargeter.trunk_frame` gives the frame of the trunk at a height of the rest pose. A pocket on the hips goes with the hips, and one above `TargetBody.chest_height` goes with the chest.
    - `exit_well_straight` keeps a prop on its own axis until it is out of a deep well, such as the grip of a pistol. `clearance` is 0 inside the well and 1 outside.
 5. Add a model with the same name to `samples/animation/models`, or let `models.sh` make one from the shapes.
 
@@ -137,6 +139,28 @@ These functions place a limb each frame, before `locomotion.solve_limb`:
 - `locomotion.kneeling_hip_height` gives the height of the hip joint of a person on one knee, whose rear knee and shin lie on the ground.
 - `skeleton.flat_hand_rotation` turns a hand from the direction of its fingers and the direction of its palm, for a palm on a surface.
 
+## Place the hips of a person who stands or moves
+
+The game gives the hips that its stance wants, and gets the place back:
+
+- `LocomotionState.place_hips` takes the wanted place, the legs (`HipLegs`), the hips of the gait clip (`ClipHips`) and the ground (`HipGround`).
+  - In a walk forward on level ground, the knee of the leg that carries the body sets the height (`LocomotionState.carried_hip_height`).
+  - On a slope and in each other walk, the hips stay as far below the highest place of the legs as in the clip.
+  - In a run the clip gives the height, because no foot carries the body in the air.
+  - The hips of a person who stands go down with the lower foot and over the foot that carries more.
+- `LocomotionState.drop_to_reach` gives how far the hips must go down until each leg reaches its foot. Give the ankles after the roll of the foot. Let a spring follow the result, so that the hips do not jump.
+- `LocomotionState.level_walk_weight` is 1 in a walk forward on level ground and 0 on a steep slope.
+
+## Carry a long gun in a game
+
+The game gives the places on its own bodies and guns. The gun points along -Z.
+
+- `Trunk.shoulder_stock` gives the place of the gun whose butt sits in the pocket of the shoulder. The pocket is a place from the neck in the space of the chest. Use a pocket farther out for the carry than for the aim, so that the elbow stays outside and the eye still comes behind the sights. `Stock` holds the butt and half the size of its plate, so that the plate lies on the chest and not in it.
+- `SupportHand.step` holds the handguard with the other hand, between `SupportGrip.front` and `SupportGrip.rear`. When the arm does not reach, the hand slides back, and then `SupportHold.pull` brings the gun closer. Add `pull` to the place of the gun. With `aim` 1 the pull goes only along the barrel, so it never moves the sights away from the eye. `weight` is the share of the hand that holds the gun.
+- `Trunk.bring_sight_to_eye` moves an aimed gun until the point `SightFit.sight` is at the eye. That point is the top of the rear sight, or the middle of the scope when the gun has one. `play` says how far the gun may move to the side and up. A gun with `is_shouldered` slides along the chest, so the butt stays in the shoulder.
+- `Trunk.lay_cheek_on_stock` then turns the head by 15 degrees at most, until the eye is on the line of the sights. The game gives the place of the eye for a turn of the head.
+- `GunElbow.TRIGGER_HAND` and `GunElbow.SUPPORT_HAND` give the direction of each elbow in the carry, in the aim and for a person who lies. They are for a person who shoots with the right hand.
+
 ## Known limits
 
 - The first person shows no arms in a walk or a run with empty hands.
@@ -178,6 +202,8 @@ The next faults come from `animation_check.motion_faults`. It needs only a list 
 | | How much lower the hips of a walk are over one foot than over both feet | 0.4 cm |
 | | How much lower the hips of an upright walk forward are as the legs pass than an eighth of the cycle before | 0.4 cm |
 | | The bend of the carrying knee in that walk, as the legs pass and as the heel lands | 20 degrees |
+| | How far the hips turn and tilt from side to side. The two limits are for the turn and for the tilt (`MotionLimits.walk_hips_turn`, `walk_hips_tilt`, `run_hips_turn`, `run_hips_tilt`) | walk: 6 and 4 degrees, run: 10 and 6 degrees |
+| | The angle between the line from foot to foot and the way the hips face, at the longest point of a step of 35 cm or more. The feet of a walk, a run or a walk with fast turns must step along the hips (`MotionLimits.diagonal_step`, `GaitKind.Weave`) | 25 degrees |
 
 `animation_check.strap_faults` needs a list of `StrapMoment`: the points of a strap, the limbs near it with their radius, other surfaces that can hold it up, the shape of the prop and the way down, all in the space of the prop. A moment without `surfaces` and `prop_shape` is allowed.
 
@@ -196,6 +222,8 @@ The free depth is the depth at which a strap of that length hangs between those 
 - `twisted body` counts for a body that lies or falls too.
 - The bend of a knee starts at the hip joint of the measured body: `BodyMoment.thighs`.
 - `wrong gait` counts only for a clip that loops, travels and holds no prop. `motion_faults` does not measure it.
+- A game measures the gait of its own characters with `GaitKind.faults`. `GaitKind` says which faults count: the swing of the hips in `Walk`, `Crouch` and `Run`, and the carrying knee only in `Walk`. A built clip on the body of a game has passed the check of the swing before: give `is_checked_clip`. `BodyMoment.feet_down` says which foot is on the ground, and `BodyMoment.planted` which foot stays on its place in the whole motion.
+- `GaitKind.carrying_knee` gives the bend of the knee as the legs pass and as the heel lands, and `animation_check.hip_move` gives how far the hips move and turn from the first moment. Use them for a report without a limit.
 - A shoulder at the butt holds a prop alone for 0.25 s, no longer.
 - A prop needs the points `muzzle` and `butt` for the last two faults.
 - A clip that moves the hips or leans on purpose says `"hips_move": true` in its source. That turns off `sway` and `crooked stance` for this clip. Do not raise a limit for it.

@@ -10,7 +10,7 @@ name=$1 folder=$2 title=${3:-$1}
 engine=$(cd "$(dirname "$0")/.." && pwd)
 [[ $name =~ ^[a-z][a-z0-9_]*$ ]] || fail "$name is no package name. Use small letters, digits and _"
 [[ ! $name =~ ^(std|math|image|hemoglobine)$ ]] || fail "$name is the name of a library. Take another name"
-[ ! -e "$engine/$name" ] || fail "$name is a folder of the engine. Take another name"
+[ ! -e "$engine/$name" ] && [ -z "$(find "$engine/modules" -mindepth 2 -maxdepth 2 -name "$name")" ] || fail "$name is a folder of the engine. Take another name"
 [[ $title =~ ^[A-Za-z0-9][A-Za-z0-9\ _-]*$ ]] || fail "use only letters, digits, spaces, - and _ in the title"
 [ ! -e "$folder" ] && [ ! -L "$folder" ] || fail "$folder is there already"
 url=$(git -C "$engine" remote get-url origin) || fail "the engine has no Git remote with the name origin"
