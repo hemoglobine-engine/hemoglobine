@@ -217,6 +217,12 @@ warping.step(skeleton, mut limbs, mut angles, mut pose, animation.WarpMotion { c
 - The hips lean into a hill by a fifth of its slope (`slope_lean`), and the trunk by half of that. For the height of the hips on a slope set `FootIk.slope`.
 - The turn follows the speed that the game gives. Give a speed that grows and turns with a limit, not one that jumps.
 
+## The stance of an aim
+
+The game asks for an aim in the slot `upper_body`, and never says what the feet do. The slot has `"aim_stance": "full_body"` in the states file. While the person stands still, the animator plays the clip in that slot instead, so the feet, the hips and the legs of the clip are used. When a step, a turn or another stance begins, the clip goes back to the upper body at the same time of the clip. Both ways blend with the `blend_in` of the action.
+
+The rule holds for a clip that holds a prop and keeps both feet on the ground from its first frame to its last. The request must have an `aim`, or the action must play once, such as a reload. A looped clip without an aim, such as `rifle_ready`, stays on the upper body.
+
 ## Place the hips of a person who stands or moves
 
 The game gives the hips that its stance wants, and gets the place back:
