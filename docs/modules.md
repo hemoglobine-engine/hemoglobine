@@ -137,7 +137,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `scope` | Aiming through a scope or binoculars: raise and lower, zoom, sway, recoil | `camera`, `camera_rig` |
 | `scope_view` | The picture of the scope around the view, with a reticle and glare | `platform`, `scope`, `shader_library` |
 | `dialogue_screen` | A dialogue panel: history, choices, scrolling, keys and mouse, the position of each row. `Screen` is a ready screen, `DialoguePanel` is the same without a look | `dialogue`, `platform`, `ui` |
-| `inventory_screen` | Items on the screen that move, lift, shake and follow the mouse over grids and slots. It reports what the player wants | `geometry`, `platform`, `ui` |
+| `inventory_screen` | Items on the screen that move, lift, shake and follow the pointer over grids and slots. It reports what the player wants. `Screen` is a ready screen, `Board` is the same without a look | `geometry`, `ui` |
 | `stats_screen` | Stats and perks on the screen: hover, a second press to buy, a perk tree that opens and fills. `Screen` is a ready screen, `StatList` and `PerkTree` are the same without a look | `stats`, `ui` |
 | `turns_screen` | The screen of a turn-based fight: turn order bar, action points, the end turn button, target selection. `DefaultPainter` is a ready look | `controls`, `hud`, `platform`, `turns`, `ui` |
 | `journal_screen` | Journal pages that turn, text input, crossed out entries and a pile of offers. It reports what the player did. `DefaultPainter` is a ready look | `controls`, `journal`, `platform`, `ui` |
@@ -192,7 +192,7 @@ Every ready screen of the engine has the name `Screen` in its module and the sam
 | `is_open()`, `is_visible(now)` | An open screen takes input. A visible screen is open or still fades out |
 
 - `ui.ScreenContext.new(input, actions, canvas.scale, now)` holds the input of the frame, the menu actions, and the pointer in points of the canvas. If a part of the game above the screen has the pointer, pass `false` for `is_pointer_free`.
-- Every screen works with the direction keys, `Confirm` and `Cancel` of `controls.MenuAction`, so also with a gamepad. `ui.RectFocus` moves a selection between rectangles by direction.
+- Every screen works with the direction keys, `Confirm` and `Cancel` of `controls.MenuAction`, so also with a gamepad. `ui.RectFocus` moves a selection between rectangles by direction. `ui.Cursor` is a pointer that the mouse moves freely and the direction keys move from one rectangle to the next. `Confirm` is its button, so a held `Confirm` drags.
 - `ui.Rect` gives the areas: `canvas.area()` is the whole window, `place` puts a size at an anchor with a margin, and `row`, `column` and `grid_cell` divide an area.
 - When two screens are open, only the one on top gets input. `ui.ScreenStack` holds the open screens of a game, and `top` tells which one it is. The others still get `update` and `draw`.
 - A game with its own art takes the part without a look, for example `radio_screen.ScreenState`, and draws it.
@@ -211,11 +211,11 @@ radio_view.draw(mut canvas, radio, hour, now)
 
 1. Add each panel once with `set_panel`: a grid or a slot. If two panels overlap, the first one counts. A panel with an `outer_margin` keeps a near miss from being a drop outside.
 2. After each change call `begin_update`, then `update_item` for each item, then `end_update`. The board moves each item from its old position to its new one. After `reset_layout` the items appear in place at once.
-3. Give each input to `handle_input`. It returns an `Event`: `DragStarted`, `Clicked`, `RightClicked`, `Dropped`.
+3. Update a `ui.Cursor` with the input and give it to `handle_input`. It returns a `BoardEvent`: `DragStarted`, `Clicked`, `RightClicked`, `Dropped`.
 4. In each frame call `update_drag` with the aim. If it answers yes, try the move without keeping it, and tell the board with `set_can_drop` if it fits. Then call `update`.
 5. On `Dropped` move the item in your own state, show all items again, and call `end_drag` last.
 
-A game paints the items from `ItemView.pose` and the panels from `SlotPanel.highlight`. `Board.draw` is a ready painter. `ContextMenu` is a short list beside an item. `RecipeList` lists what the player can make.
+A game paints the items from `ItemView.pose` and the panels from `SlotPanel.highlight`. `Board.draw` is a ready painter, and `inventory_screen.Screen` does steps 3 and 4 with a board, a menu and a cursor. `ContextMenu` is a short list beside an item. `RecipeList` lists what the player can make.
 
 `ui.CachedMesh` and `ui.CachedImage` keep shapes that do not change, but no text. Draw the text again in each frame.
 
