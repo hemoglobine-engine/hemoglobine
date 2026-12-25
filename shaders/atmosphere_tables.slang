@@ -1,4 +1,4 @@
-// Fills the tables of the air: Hillaire, "A Scalable and Production Ready Sky and Atmosphere Rendering Technique" (2020). `Atmosphere.record` runs these functions in their order. atmosphere_tables.metal holds the same: change both.
+// Fills the tables of the air: Hillaire, "A Scalable and Production Ready Sky and Atmosphere Rendering Technique" (2020). `Atmosphere.record` runs these functions in their order.
 #include "atmosphere.slang"
 
 // Each function has one output. On Metal a storage texture takes the first number that is free, in the order of these two rows.

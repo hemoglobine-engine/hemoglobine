@@ -47,7 +47,7 @@ These files must compile without an edit. So every public call that they use kee
 - What comes after the scene is one chain of pictures, in `finishing.blood`: the antialiasing, the exposure, the depth of field, the motion blur, the halo or the bloom, the table of the film and the output. Each pass takes the picture that the last one gave, and a part that is off has no pass and no textures. The exposure and the halo read the picture before the lens. The halo is on unless a game turns it off, and it keeps its look. A bloom takes its place when a game asks for one.
 - A slot of a shader has one owner. The table of slots stands here, and a new slot is added to it in the same commit.
 - The light has one file for each concern, so that several people can change it side by side. A new input is declared once, in its own file or in the header of its module, and no shader that lights a surface has to change.
-- The renderer is written in Slang. Until packing puts the compiled text into an app, each of its files has a twin in Metal that draws the same, also a new one, and both change together. After that only a file with a star keeps its twin, for the shaders of other modules that are still in Metal, until the last of these has moved.
+- The renderer is written in Slang. The app packs compiled Slang. Files marked with a star keep a Metal version for modules that still include it. Change both versions together.
 
 | Concern | File in `shaders/` | What it gives |
 |---|---|---|

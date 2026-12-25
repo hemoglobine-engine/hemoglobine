@@ -1,4 +1,4 @@
-// The stars and the moon. They add their light to the sky behind the picture. flat_renderer_night.metal holds the same: change both.
+// The stars and the moon. They add their light to the sky behind the picture.
 #include "atmosphere.slang"
 
 // `NightSky.draw` binds them. tools/night_sky.py says what the two numbers of a star hold.
