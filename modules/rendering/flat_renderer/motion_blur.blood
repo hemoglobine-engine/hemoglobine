@@ -1,0 +1,81 @@
+namespace flat_renderer
+
+// The longest way that a blur goes to each side, in pixels, and the side of a tile (Guertin, McGuire and Nowrouzezahrai, "A Fast and Stable Feature-Aware Motion Blur Filter", 2013, section 5).
+const MOTION_TILE: u64 = 40
+
+// The passes of `MotionBlur`. shaders/flat_renderer_motion_blur.slang says how they work.
+struct MotionBlurPasses {
+    priv way_pipeline: platform.Pipeline
+    priv tile_pipeline: platform.Pipeline
+    priv near_tile_pipeline: platform.Pipeline
+    priv blur_pipeline: platform.Pipeline
+    priv textures: Option<MotionTextures> = .None
+    // It is known for each frame of the window, so the blur can begin in any of them.
+    priv last_camera: Option<camera.Camera> = .None
+}
+
+priv struct MotionTextures { ways: platform.Texture, tiles: platform.Texture, near_tiles: platform.Texture, picture: platform.Texture }
+
+fn MotionBlurPasses.new(gpu: platform.Gpu, library: platform.ShaderLibrary) -> MotionBlurPasses needs { platform.Rt } fails { platform.GpuError } {
+    MotionBlurPasses {
+        way_pipeline: fullscreen_pipeline(gpu, library, "way_fs", [.Rgba16F])?, tile_pipeline: fullscreen_pipeline(gpu, library, "widest_way_fs", [.Rg16F])?
+        near_tile_pipeline: fullscreen_pipeline(gpu, library, "widest_near_way_fs", [.Rg16F])?, blur_pipeline: fullscreen_pipeline(gpu, library, "motion_blur_fs", [SCENE_COLOR_FORMAT])?
+    }
+}
+
+// What the shutter sees in this frame, or nothing when the picture stays as it is. A picture that does not follow the last one has no motion, and leaves everything as it is for the frame after it. After a cut nobody knows the motion.
+fn MotionBlurPasses.begin_frame(mut passes: MotionBlurPasses, view: camera.View, settings: Option<MotionBlur>, follows_last_frame: bool, has_jumped: bool) -> Option<ShutterData> {
+    if !follows_last_frame { return .None }
+    let last_camera = passes.last_camera
+    passes.last_camera = .Some(view.cam)
+    let .Some(blur) = settings else { return .None }
+    let .Some(last) = last_camera else { return .None }
+    if has_jumped || blur.shutter_angle <= 0.0 || !sees_same_place(view, last) { return .None }
+    // Both sides of the blur go over a half of the time in which the shutter is open (McGuire et al. 2012, section 2).
+    .Some(ShutterData { eye_change: platform.float4_from(view.cam.eye.sub(last.eye), 0.0), half_share: std.f32.min(blur.shutter_angle, 360.0) / 360.0 * 0.5, reserved: 0.0, spare: platform.float2(0.0, 0.0) })
+}
+
+fn MotionBlurPasses.resize(mut passes: MotionBlurPasses, gpu: platform.Gpu, width: u64, height: u64) needs { platform.Rt } {
+    if passes.textures is .Some(textures) && textures.picture.w == width && textures.picture.h == height { return }
+    passes.free_textures()
+    let (columns, rows) = (tiles_along(width, MOTION_TILE), tiles_along(height, MOTION_TILE))
+    passes.textures = .Some(MotionTextures {
+        ways: gpu.create_texture(.Rgba16F, width, height, true, false, .Private), tiles: gpu.create_texture(.Rg16F, columns, rows, true, false, .Private)
+        near_tiles: gpu.create_texture(.Rg16F, columns, rows, true, false, .Private), picture: gpu.create_texture(SCENE_COLOR_FORMAT, width, height, true, false, .Private)
+    })
+}
+
+fn MotionBlurPasses.free_textures(mut passes: MotionBlurPasses) needs { platform.Rt } {
+    let .Some(taken) = passes.textures.take() else { return }
+    let MotionTextures { ways, tiles, near_tiles, picture } = move taken
+    ways.free()
+    tiles.free()
+    near_tiles.free()
+    picture.free()
+}
+
+fn MotionBlurPasses.picture(passes: MotionBlurPasses) -> Option<platform.TextureRef> { if passes.textures is .Some(textures) { .Some(textures.picture.as_ref()) } else { .None } }
+
+fn MotionBlurPasses.draw(passes: MotionBlurPasses, frame: platform.Frame, view: camera.View, shutter: ShutterData, targets: RenderTargets, sharp: platform.TextureRef) needs { platform.Rt } {
+    let .Some(textures) = passes.textures else { return }
+    let (ways, tiles, near_tiles, picture) = (textures.ways.as_ref(), textures.tiles.as_ref(), textures.near_tiles.as_ref(), textures.picture.as_ref())
+    let pass = shader_library.begin_fullscreen_pass(frame, passes.way_pipeline, ways, [targets.depth.as_ref()], "motion, ways")
+    // The numbers are those of flat_renderer_motion.slang and flat_renderer_surface.slang.
+    pass.set_fragment_texture(2, targets.motion)
+    pass.set_fragment_texture(4, targets.material)
+    pass.set_fragment_data(0, view.constants)
+    pass.set_fragment_value(SHUTTER_SLOT, shutter)
+    set_output_size(pass, ways)
+    shader_library.draw_fullscreen(move pass)
+
+    let pass = shader_library.begin_fullscreen_pass(frame, passes.tile_pipeline, tiles, [ways], "motion, tiles")
+    shader_library.draw_fullscreen(move pass)
+
+    let pass = shader_library.begin_fullscreen_pass(frame, passes.near_tile_pipeline, near_tiles, [tiles], "motion, near tiles")
+    set_output_size(pass, near_tiles)
+    shader_library.draw_fullscreen(move pass)
+
+    let pass = shader_library.begin_fullscreen_pass(frame, passes.blur_pipeline, picture, [ways, near_tiles, sharp], "motion, blur")
+    set_output_size(pass, picture)
+    shader_library.draw_fullscreen(move pass)
+}

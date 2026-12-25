@@ -6,20 +6,29 @@ const DECAL_SLOT: u64 = 1
 const DECAL_TEXTURE_SLOT: u64 = 2
 const EXPOSURE_SLOT: u64 = 4
 const HISTORY_SLOT: u64 = 5
+const BLOOM_SLOT: u64 = 4
+const BRIGHTNESS_COUNTS_SLOT: u64 = 5
+const SHUTTER_SLOT: u64 = 6
+const LENS_SLOT: u64 = 7
+const FILM_SLOT: u64 = 8
+// The table of the film has a pass of its own, without a shutter and a lens.
+const GRADING_SLOT: u64 = 6
+const COLOR_TABLE_SLOT: u64 = 7
 const LAST_EXPOSURE_SLOT: u64 = 20
 const FOG_SLOT: u64 = 14
 const FOG_LEVEL_SLOT: u64 = 15
 
+// What the shaders get of `RenderSettings`. They know it by that name.
 @repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
-pub struct RenderSettings {
-    pub fill_light: f32 = 0.03
-    pub exposure: f32 = 1.0
-    pub glow_strength: f32 = 4.0
-    pub mist_density: f32 = 0.0015
-    pub halo_strength: f32 = 0.05
-    pub wetness: f32 = 0.0
-    pub snow_cover: f32 = 0.0
-    pub cloud_cover: f32 = 0.0
+struct SettingsData {
+    fill_light: f32
+    exposure: f32
+    glow_strength: f32
+    mist_density: f32
+    halo_strength: f32
+    wetness: f32
+    snow_cover: f32
+    cloud_cover: f32
 }
 
 // The last number of an axis is the size of the decal along it, and that of `tint` is the opacity.
@@ -38,6 +47,10 @@ pub struct ExposureData {
     pub max_exposure: f32
     pub middle_brightness: f32
     pub blend: f32
+    // Only for the histogram: the shares of the pixels, from dark to bright, between which the light counts.
+    pub low_share: f32
+    pub high_share: f32
+    pub reserved: simd<f32, 2>
 }
 
 // The last number of `color_scale` is the count of cells in one metre. Without fog, `cols` is 0.
@@ -58,10 +71,38 @@ pub struct HistoryData {
     pub reserved: simd<f32, 2>
 }
 
+// For the motion blur. `eye_change` is the way of the eye since the last frame, and `half_share` the share of its way that a point goes from the middle of the time with an open shutter to the end.
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct ShutterData { eye_change: simd<f32, 4>, half_share: f32, reserved: f32, spare: simd<f32, 2> }
+
+// For the depth of field. A spread is the radius of the circle that a point makes, in pixels of the picture in half size, and `farthest_spread` that of a point without end.
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct LensData { focus_distance: f32, farthest_spread: f32, largest_spread: f32, tile_size: f32 }
+
+// What the film does to a pixel because of its place. The table holds everything else.
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct FilmData { vignette: f32, grain: f32, grain_shift: simd<f32, 2> }
+
+// What goes into the table of the film. Without a table of the game, `color_table_size` is 0. The domain is the range of colours that such a table takes.
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct GradingData {
+    white_balance: simd<f32, 4>
+    gain: simd<f32, 4>
+    lift: simd<f32, 4>
+    inverse_gamma: simd<f32, 4>
+    domain_min: simd<f32, 4>
+    domain_max: simd<f32, 4>
+    contrast: f32
+    saturation: f32
+    tone_curve: u32
+    color_table_size: u32
+}
+
 const PICTURE_SUPERSAMPLING: u64 = 3
 
 pub fn shader_header() -> platform.ShaderHeader {
-    let shared = "${platform.shader_struct<FogData>()}\n${platform.shader_struct<RenderSettings>()}"
+    let settings = "struct RenderSettings {\n${platform.shader_fields<SettingsData>()}};\nstatic_assert(sizeof(RenderSettings) == ${platform.shader_size<SettingsData>()}, \"RenderSettings: size\");"
+    let shared = "${platform.shader_struct<FogData>()}\n$settings"
     let structs = "$shared\n${platform.shader_struct<ExposureData>()}\n${platform.shader_struct<DecalData>()}\n${platform.shader_struct<HistoryData>()}"
     let fog = "${platform.slang_constants("FogData", "fog", FOG_SLOT)}\n${platform.slang_buffer("float", "fog_levels", FOG_LEVEL_SLOT)}"
     let exposure = "${platform.slang_constants("ExposureData", "exposure_data", EXPOSURE_SLOT)}\n${platform.slang_texture("Texture2D<float4>", "last_exposure", LAST_EXPOSURE_SLOT)}"
@@ -71,8 +112,19 @@ pub fn shader_header() -> platform.ShaderHeader {
     platform.ShaderHeader {
         shader: "flat_renderer_data"
         text: "$shared\n#define FOG_ARGS constant FogData& fog [[buffer(${FOG_SLOT})]], const device float* fog_levels [[buffer(${FOG_LEVEL_SLOT})]]\n#define SETTINGS_ARGS constant RenderSettings& settings [[buffer(${SETTINGS_SLOT})]]\n"
-        slang: "$structs\n$fog\n$exposure\n$decals\n$history\n$output\n"
+        slang: "$structs\n$fog\n$exposure\n$decals\n$history\n$output\n${finishing_header()}\n"
     }
+}
+
+// For the lens, the shutter and the film.
+priv fn finishing_header() -> str {
+    let structs = "${platform.shader_struct<ShutterData>()}\n${platform.shader_struct<LensData>()}\n${platform.shader_struct<FilmData>()}\n${platform.shader_struct<GradingData>()}"
+    let numbers = "static const uint MOTION_TILE = ${MOTION_TILE}, FILM_TABLE_SIZE = ${FILM_TABLE_SIZE}, TONE_CURVE_AGX = ${ToneCurve.Agx.code()}, TONE_CURVE_ACES = ${ToneCurve.Aces.code()};"
+    let picture = "${platform.slang_constants("float4", "smaller_share", BLOOM_SLOT)}\n${platform.slang_constants("ShutterData", "shutter", SHUTTER_SLOT)}\n${platform.slang_constants("LensData", "lens", LENS_SLOT)}\n${platform.slang_constants("FilmData", "film", FILM_SLOT)}"
+    let table = "${platform.slang_constants("GradingData", "grading", GRADING_SLOT)}\n${platform.slang_buffer("float4", "color_table", COLOR_TABLE_SLOT)}"
+    // The compute shader counts, and the exposure reads.
+    let counts = "[[vk::binding($BRIGHTNESS_COUNTS_SLOT, 0)]] RWStructuredBuffer<uint> brightness_counts : register(u$BRIGHTNESS_COUNTS_SLOT);\n${platform.slang_buffer("uint", "counted_brightness", BRIGHTNESS_COUNTS_SLOT)}"
+    "$structs\n$numbers\n$picture\n$table\n$counts"
 }
 
 fn picture_shader_header() -> platform.ShaderHeader { platform.ShaderHeader { shader: "model_pictures", slang: "static const int PICTURE_SUPERSAMPLING = ${PICTURE_SUPERSAMPLING};\n" } }

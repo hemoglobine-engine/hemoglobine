@@ -1,7 +1,7 @@
 namespace flat_renderer
 
 // The passes of the engine, in the order in which the graphics card runs them.
-@derive(Copy) enum EnginePass { SunShadows, MovingShadows, SkyShadows, LampShadows, People, Surface, Probe, ProbeCopies, Decals, SkyLight, Lighting, Scene, Antialiasing, Mipmaps, Exposure, Halo, Output, Outlines }
+@derive(Copy) enum EnginePass { SunShadows, MovingShadows, SkyShadows, LampShadows, People, Surface, Probe, ProbeCopies, Decals, SkyLight, Lighting, Scene, Antialiasing, Mipmaps, BrightnessCounts, Exposure, DepthOfField, MotionBlur, Bloom, FilmTable, Output, Outlines }
 
 // No source. The passes of the engine write no upload memory yet, and an arena takes its first chunk only when somebody writes.
 const UPLOAD_CHUNK_BYTES: u64 = 65536
@@ -28,6 +28,8 @@ fn Renderer.record_until_scene(mut renderer: Renderer, frame: platform.Frame, da
 fn Renderer.record_output(mut renderer: Renderer, frame: platform.Frame, data: FrameData, to: platform.TextureRef) needs { platform.Rt, std.tasks.Tasks } {
     if data.lists.outlined.is_some() { renderer.outlines.resize(renderer.gpu, to.w, to.h) }
     if data.is_smoothed { renderer.antialiasing.begin_picture(renderer.gpu, to.w, to.h) }
+    let light = renderer.finished_light(data)
+    renderer.finishing.prepare(renderer.gpu, data.settings, light.w, light.h)
     let graph = take_back(mut renderer.graph)
     let shared: view Renderer = renderer
     shared.add_output_passes(mut graph, data, to)
@@ -107,21 +109,25 @@ priv fn Renderer.add_light_passes(renderer: Renderer, mut graph: render_graph.Gr
 
 priv fn Renderer.emissive_draw_count(renderer: Renderer, lists: DrawLists) -> u64 { if lists.emissive is .Some(list) { renderer.model_draws.draw_count(list) } else { 0 } }
 
-// The light with everything that is drawn over it, as the exposure, the halo and the output take it.
+// The light with everything that is drawn over it, as the exposure and the passes of `Finishing` take it.
 priv fn Renderer.finished_light(renderer: Renderer, data: FrameData) -> platform.TextureRef { if data.is_smoothed { renderer.antialiasing.picture() } else { renderer.targets.light.as_ref() } }
 
 priv fn Renderer.add_output_passes(renderer: Renderer, mut graph: render_graph.Graph<EnginePass>, data: FrameData, to: platform.TextureRef) {
     let targets: view RenderTargets = renderer.targets
-    let (light, halo) = (renderer.finished_light(data).resource_id(), targets.halo.as_ref().resource_id())
+    let light = renderer.finished_light(data)
     if data.is_smoothed {
         let from = [targets.depth.as_ref().resource_id(), targets.light.as_ref().resource_id(), targets.motion.as_ref().resource_id(), renderer.antialiasing.last_picture().resource_id(), targets.material.as_ref().resource_id()]
-        graph.add_commands(.Antialiasing, "antialiasing", from, [light])
+        graph.add_commands(.Antialiasing, "antialiasing", from, [light.resource_id()])
     }
-    let exposure = renderer.auto_exposure.current_exposure().resource_id()
-    graph.add_commands(.Mipmaps, "mipmaps", [], [light])
-    graph.add_commands(.Exposure, "exposure", [light, renderer.auto_exposure.last_exposure().resource_id()], [exposure])
-    graph.add_commands(.Halo, "halo", [light], [halo])
-    graph.add_commands(.Output, "output", [light, halo, exposure], [to.resource_id()])
+    let exposure: view AutoExposure = renderer.auto_exposure
+    if exposure.counts_pixels() {
+        graph.add_compute_pass(.BrightnessCounts, "brightness counts", [light.resource_id()], [exposure.counts_id()], render_graph.PassSize { draws: 2 })
+        graph.add_commands(.Exposure, "exposure", [exposure.counts_id(), exposure.last_exposure().resource_id()], [exposure.current_exposure().resource_id()])
+    } else {
+        graph.add_commands(.Mipmaps, "mipmaps", [], [light.resource_id()])
+        graph.add_commands(.Exposure, "exposure", [light.resource_id(), exposure.last_exposure().resource_id()], [exposure.current_exposure().resource_id()])
+    }
+    renderer.add_finishing_passes(mut graph, data, light, to)
     if data.lists.outlined is .Some(list) {
         // The mask, and then the lines around it.
         graph.add_commands(.Outlines, "outlines", [targets.depth.as_ref().resource_id()], [to.resource_id()], render_graph.PassSize { draws: renderer.model_draws.draw_count(list) + 1 })
@@ -203,30 +209,24 @@ priv fn Renderer.record_commands(renderer: Renderer, frame: platform.Frame, engi
 }
 
 priv fn Renderer.record_output_pass(renderer: Renderer, recording: render_graph.Recording<EnginePass>, data: FrameData, to: platform.TextureRef) needs { platform.Rt } {
-    let render_graph.Commands.Frame(frame) = recording.commands else { return }
-    let targets: view RenderTargets = renderer.targets
     let light = renderer.finished_light(data)
+    let frame = match recording.commands {
+        .Frame(frame) => frame
+        .Compute(pass) => {
+            if recording.pass is .BrightnessCounts { renderer.auto_exposure.count_brightness(pass, light) }
+            return
+        }
+        .Render(_) => return
+    }
     match recording.pass {
-        .Antialiasing => renderer.antialiasing.draw(frame, renderer.view, targets)
+        .Antialiasing => renderer.antialiasing.draw(frame, renderer.view, renderer.targets)
         .Mipmaps => frame.generate_mipmaps(light)
         .Exposure => renderer.auto_exposure.draw(frame, light)
-        .Halo => {
-            let pass = shader_library.begin_fullscreen_pass(frame, renderer.halo_pipeline, targets.halo.as_ref(), [light], "halo")
-            pass.set_fragment_data(0, renderer.view.constants)
-            shader_library.draw_fullscreen(move pass)
-        }
-        .Output => {
-            let pass = shader_library.begin_fullscreen_pass(frame, renderer.output_pipeline, to, [light, targets.halo.as_ref(), renderer.auto_exposure.current_exposure()], "output")
-            pass.set_fragment_data(0, renderer.view.constants)
-            pass.set_fragment_value(SETTINGS_SLOT, data.settings)
-            pass.set_fragment_data(OUTPUT_SLOT, [to.w.to_f32(), to.h.to_f32(), 1.0 / to.w.to_f32(), 1.0 / to.h.to_f32()])
-            shader_library.draw_fullscreen(move pass)
-        }
         .Outlines => {
             // They lie over the finished picture, so they must not move with the jitter.
             let steady: view camera.View = if data.is_smoothed { renderer.antialiasing.steady_view } else { renderer.view }
-            if data.lists.outlined is .Some(list) { renderer.outlines.draw(frame, renderer.model_draws, steady, list, targets.depth.as_ref(), to) }
+            if data.lists.outlined is .Some(list) { renderer.outlines.draw(frame, renderer.model_draws, steady, list, renderer.targets.depth.as_ref(), to) }
         }
-        _ => {}
+        _ => renderer.record_finishing_pass(frame, recording.pass, data, light, to)
     }
 }

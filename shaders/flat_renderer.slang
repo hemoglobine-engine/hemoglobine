@@ -1,4 +1,3 @@
-#include "catmull_rom.slang"
 #include "flat_renderer_lighting.slang"
 #include "flat_renderer_fog.slang"
 #include "flat_renderer_instance_light.slang"
@@ -161,48 +160,10 @@ float4 glass_fs(GlassV in) : SV_Target {
     return fogged(with_instance_light(glass, instance_light(in.p, in.emissive, in.flash)), in.p) * in.opacity;
 }
 
-[ForceInline] float3 fits(float3 c) {
-    float low = min(c.r, min(c.g, c.b));
-    c -= low < 0.08 ? low - 6.25 * low * low : 0.04;
-    float top = max(c.r, max(c.g, c.b));
-    if (top < 0.76) return c;
-    float all = 1 - 0.24 * 0.24 / (top + 0.24 - 0.76);
-    c *= all / top;
-    return lerp(c, float3(all), 1 - 1 / (0.15 * (top - all) + 1));
-}
-
 #include "flat_renderer_exposure.slang"
+#include "flat_renderer_histogram.slang"
 #include "flat_renderer_antialiasing.slang"
-
-[[vk::binding(0, 1)]] Texture2D<float4> lit_picture : register(t0);
-[[vk::binding(1, 1)]] Texture2D<float4> halo_picture : register(t1);
-[[vk::binding(2, 1)]] Texture2D<float4> measured_exposure : register(t2);
-
-[shader("fragment")]
-float4 halo_fs(Full in) : SV_Target {
-    // After the antialiasing the picture can be larger than the targets of the surfaces.
-    uint width, height;
-    lit_picture.GetDimensions(width, height);
-    float2 at = in.at.xy * 4 * view.size.zw;
-    float3 halo = 0;
-    float high = log2(float(height) / 1600);
-    for (int l = 0; l < 4; l++) {
-        float mip_level = 3 + l + high;
-        float2 step = exp2(mip_level) / float2(width, height);
-        float3 sum = 0;
-        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++)
-            sum += sample_mip(lit_picture, at + float2(x, y) * step, mip_level).rgb * (2 - abs(x)) * (2 - abs(y));
-        halo += min(sum / 16, 8.0) / 4;
-    }
-    return float4(halo, 1);
-}
-
-[shader("fragment")]
-float4 show_fs(Full in) : SV_Target {
-    float2 uv = in.at.xy * output_size.zw;
-    uint width, height;
-    lit_picture.GetDimensions(width, height);
-    float3 c = all(output_size.xy == float2(width, height)) ? lit_picture[uint2(in.at.xy)].rgb : grown(lit_picture, uv);
-    c = to_srgb(fits(lerp(c, sample_linear(halo_picture, uv).rgb, settings.halo_strength) * settings.exposure * measured_exposure[uint2(0)].r));
-    return float4(c + (hash21(in.at.xy) - 0.5) / 255, 1);
-}
+#include "flat_renderer_motion_blur.slang"
+#include "flat_renderer_depth_of_field.slang"
+#include "flat_renderer_bloom.slang"
+#include "flat_renderer_film.slang"

@@ -1,0 +1,90 @@
+namespace flat_renderer
+
+// The steps of the table for each colour, as in the "Color Lookup Tables" of Epic Games, "Unreal Engine" 4, and in Unity, "High Definition Render Pipeline".
+const FILM_TABLE_SIZE: u64 = 32
+// A film shows 24 pictures in each second, and each has other grains.
+priv const FILM_PICTURES_PER_SECOND: f32 = 24.0
+
+// Shows the light on the screen. shaders/flat_renderer_film.slang says how.
+struct FilmPasses {
+    priv plain_pipeline: platform.Pipeline
+    priv graded_pipeline: platform.Pipeline
+    priv table_pipeline: platform.Pipeline
+    // Its layers stand side by side. shaders/flat_renderer_film.slang says how.
+    priv table: Option<platform.Texture> = .None
+}
+
+fn FilmPasses.new(gpu: platform.Gpu, library: platform.ShaderLibrary) -> FilmPasses needs { platform.Rt } fails { platform.GpuError } {
+    FilmPasses {
+        plain_pipeline: fullscreen_pipeline(gpu, library, "show_fs", [.Bgra8])?, graded_pipeline: fullscreen_pipeline(gpu, library, "show_graded_fs", [.Bgra8])?
+        table_pipeline: fullscreen_pipeline(gpu, library, "film_table_fs", [.Rgba16F])?
+    }
+}
+
+// Only a film that changes the colours has a table.
+fn FilmPasses.prepare(mut passes: FilmPasses, gpu: platform.Gpu, film: Film) needs { platform.Rt } {
+    if film.changes_colors() == passes.table.is_some() { return }
+    if passes.table.take() is .Some(table) {
+        table.free()
+        return
+    }
+    passes.table = .Some(gpu.create_texture(.Rgba16F, FILM_TABLE_SIZE * FILM_TABLE_SIZE, FILM_TABLE_SIZE, true, false, .Private))
+}
+
+fn FilmPasses.table(passes: FilmPasses) -> Option<platform.TextureRef> { if passes.table is .Some(table) { .Some(table.as_ref()) } else { .None } }
+
+fn ToneCurve.code(curve: ToneCurve) -> u32 { match curve { .Neutral => 0, .Agx => 1, .Aces => 2 } }
+
+// How much more each kind of cone in the eye gets, so that a light of another colour looks white (Unity, "Post Processing Stack" 2, ColorUtilities.cs, `ComputeColorBalance`).
+priv fn Film.white_balance(film: Film) -> math.Vec3 {
+    let warmth = film.temperature / 65.0
+    let x = 0.31271 - warmth * (if warmth < 0.0 { 0.1 } else { 0.05 })
+    let y = 2.87 * x - 3.0 * x * x - 0.27509507 + film.tint / 65.0 * 0.05
+    let (wide_x, wide_z) = (x / y, (1.0 - x - y) / y)
+    // The matrix is that of CAT02, and the first numbers are the white of D65.
+    math.Vec3.new(0.949237 / (0.7328 * wide_x + 0.4296 - 0.1624 * wide_z), 1.03542 / (-0.7036 * wide_x + 1.6975 + 0.0061 * wide_z), 1.08728 / (0.0030 * wide_x + 0.0136 + 0.9834 * wide_z))
+}
+
+priv fn Film.grading_data(film: Film, table: Option<view LoadedColorTable>) -> GradingData {
+    let size: u64 = if table is .Some(loaded) { loaded.size } else { 0 }
+    let (low, high) = if table is .Some(loaded) { (loaded.domain_min, loaded.domain_max) } else { (math.Vec3.ZERO, math.Vec3.new(1.0, 1.0, 1.0)) }
+    // A gamma of 0 has no curve. No source for the limit.
+    let gamma = math.Vec3.new(1.0 / std.f32.max(film.gamma.x, 0.01), 1.0 / std.f32.max(film.gamma.y, 0.01), 1.0 / std.f32.max(film.gamma.z, 0.01))
+    GradingData {
+        white_balance: platform.float4_from(film.white_balance(), 0.0), gain: platform.float4_from(film.gain, 0.0), lift: platform.float4_from(film.lift, 0.0), inverse_gamma: platform.float4_from(gamma, 0.0)
+        domain_min: platform.float4_from(low, 0.0), domain_max: platform.float4_from(high, 0.0), contrast: film.contrast, saturation: film.saturation, tone_curve: film.tone_curve.code(), color_table_size: size.to_u32()
+    }
+}
+
+// Metal wants a buffer in each slot that the shader names, so without a table of the game the numbers of the film stand there. The shader does not read them then.
+fn FilmPasses.draw_table(passes: FilmPasses, frame: platform.Frame, film: Film, tables: ColorTables) needs { platform.Rt } {
+    let .Some(table) = passes.table else { return }
+    let loaded: Option<view LoadedColorTable> = if film.color_table is .Some(handle) { tables.find(handle) } else { .None }
+    let data = film.grading_data(loaded)
+    let pass = shader_library.begin_fullscreen_pass(frame, passes.table_pipeline, table.as_ref(), [], "film table")
+    pass.set_fragment_value(GRADING_SLOT, data)
+    if loaded is .Some(colors) { pass.set_fragment_buffer(COLOR_TABLE_SLOT, colors.colors, 0) } else { pass.set_fragment_value(COLOR_TABLE_SLOT, data) }
+    shader_library.draw_fullscreen(move pass)
+}
+
+priv fn Film.pixel_data(film: Film, seconds: f32) -> FilmData {
+    let picture = std.f32.floor(seconds * FILM_PICTURES_PER_SECOND)
+    // The places of these points lie far from each other (Roberts, "The Unreasonable Effectiveness of Quasirandom Sequences", 2018). `hash21` repeats nothing within 1000 pixels. No source for that size.
+    let shift = platform.float2(std.f32.floor(std.f32.fract(picture * 0.7548776662) * 1000.0), std.f32.floor(std.f32.fract(picture * 0.5698402910) * 1000.0))
+    FilmData { vignette: std.f32.max(film.vignette, 0.0), grain: std.f32.max(film.grain, 0.0), grain_shift: shift }
+}
+
+// Without a bloom, `bloom` is the light itself.
+fn FilmPasses.draw(passes: FilmPasses, frame: platform.Frame, view: camera.View, settings: RenderSettings, light: platform.TextureRef, bloom: platform.TextureRef, exposure: platform.TextureRef, to: platform.TextureRef) needs { platform.Rt } {
+    // The order of the textures is that of the slots in shaders/flat_renderer_film.slang.
+    let pass = if passes.table is .Some(table) {
+        shader_library.begin_fullscreen_pass(frame, passes.graded_pipeline, to, [light, bloom, exposure, table.as_ref()], "output")
+    } else {
+        shader_library.begin_fullscreen_pass(frame, passes.plain_pipeline, to, [light, bloom, exposure], "output")
+    }
+    pass.set_fragment_data(0, view.constants)
+    pass.set_fragment_value(SETTINGS_SLOT, settings.shader_data())
+    pass.set_fragment_value(FILM_SLOT, settings.film.pixel_data(view.time))
+    set_output_size(pass, to)
+    shader_library.draw_fullscreen(move pass)
+}

@@ -4,18 +4,15 @@
 // What is drawn over the light, such as glass, water, smoke and lines, is in it already, and nobody knows how it moves. The same is true for people. Their pixels take more of the new frame and allow less of the old one, so they flicker a little and do not smear.
 #include "catmull_rom.slang"
 #include "flat_renderer_data.slang"
-#include "flat_renderer_surface.slang"
+#include "flat_renderer_motion.slang"
 #include "fullscreen.slang"
 
-// The numbers follow `Antialiasing.draw` in modules/rendering/flat_renderer/antialiasing.blood. The depth and the material are textures 0 and 4 of flat_renderer_surface.slang.
+// The numbers follow `Antialiasing.draw` in modules/rendering/flat_renderer/antialiasing.blood. The depth and the material are textures 0 and 4 of flat_renderer_surface.slang, and the motion is texture 2 of flat_renderer_motion.slang.
 // The alpha of the light says how much of the pixel is covered by something that was drawn over the light.
 [[vk::binding(1, 1)]] Texture2D<float4> new_light : register(t1);
-[[vk::binding(2, 1)]] Texture2D<float2> surface_motion : register(t2);
 // Its alpha holds the distance of the surface in the pixel.
 [[vk::binding(3, 1)]] Texture2D<float4> last_picture : register(t3);
 
-// The largest number that a target with 16 bits holds. The sky lies there.
-static const float FARTHEST = 65504;
 // A Gaussian that fits a Blackman-Harris window with a width of 3.3 pixels, as a power of 2 (Karis 2014; the number is from Google, "Filament" 1.32, PostProcessManager.cpp).
 static const float SAMPLE_FALLOFF = 3.3;
 // How far a colour of the last frame may lie from the mean of the new ones, in standard deviations: 1 gives good results (Salvi, "An Excursion in Temporal Supersampling", GDC 2016), and 0.75 is the lowest that people take (the survey, section 4.2).
@@ -76,22 +73,12 @@ struct NewSamples { float3 color, soft_color, mean, deviation; float confidence,
     return { color / max(weights, 1e-30), soft_color / soft_weights, mean, sqrt(max(squares / 9 - mean * mean, 0.0)), confidence, saturate(covered), middle_depth, nearest_depth, nearest };
 }
 
-[ForceInline] float distance_of(float depth) { return depth <= 0 ? FARTHEST : min(view.near_distance / depth, FARTHEST); }
-
 [ForceInline] float last_distance_at(float2 pixel) { return last_picture[uint2(clamp(pixel, 0.0, output_size.xy - 1))].a; }
 
 // Moves a colour of the last frame towards the mean of the new ones until it is near enough (Karis 2014, with the box of Salvi 2016).
 [ForceInline] float3 clipped(float3 color, float3 mean, float3 allowed) {
     float3 way = color - mean, shares = abs(way) / max(allowed, 1e-6);
     return mean + way / max(max(shares.x, max(shares.y, shares.z)), 1.0);
-}
-
-// Where the camera of the last frame saw what it sees now at `corner`, a place from -1 to 1. It is for `screen_motion`, and z is the distance.
-// It counts from the eye, because the places in a large world are not exact enough.
-[ForceInline] float3 place_in_last_view(float2 corner, float distance, bool is_sky) {
-    float3 ray = view.right.xyz * (corner.x / view.projection_scale.x) + view.up.xyz * (corner.y / view.projection_scale.y) - view.back.xyz;
-    float3 way = is_sky ? ray : ray * distance + history.eye_change.xyz;
-    return (view.last_clip[0] * way.x + view.last_clip[1] * way.y + view.last_clip[2] * way.z).xyw;
 }
 
 // 1 when two surfaces are as good as one, and 0 when one of them lies far behind the other. `gap` is the way between them, and `distance` that to the one behind.
@@ -111,7 +98,7 @@ float4 antialiasing_fs(Full in) : SV_Target {
     float2 seen = (float2(samples.nearest) + 0.5 - view.jitter) * view.size.zw, corner = float2(seen.x * 2 - 1, 1 - seen.y * 2);
     bool is_sky = samples.nearest_depth <= 0;
     float distance = distance_of(samples.nearest_depth);
-    float3 before = place_in_last_view(corner, distance, is_sky);
+    float3 before = place_in_last_view(corner, distance, is_sky, history.eye_change.xyz);
     uint flags = uint(round(surface_material[samples.nearest].a * 255));
     float2 last_place = place - ((flags & SURFACE_HAS_MOTION) != 0 ? surface_motion[samples.nearest] : screen_motion(float3(corner, 1), before));
     if (any(last_place < 0) || any(last_place > 1)) return alone;
