@@ -155,6 +155,31 @@ A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`
 - The screens of the engine take `controls.Actions<controls.MenuAction>`. Give the game one action `Menu(controls.MenuAction)`, bind it with `controls.default_menu_bindings`, and read it with `Actions.select`. `samples/room/keys.blood` shows this.
 - `Window.rumble` shakes the gamepad.
 
+## Saves
+
+A game derives `std.Json` for a struct with its state, and names its slots in `AppConfig.saves`:
+
+```blood
+let saves = application.SaveConfig { folder_name: "My Game", slot_names: ["slot_1", "slot_2"] }
+let save_files = saves.files()
+let save_worker = application.new_save_worker()
+scope {
+    let save_task = fork { save_worker.run(save_files) }
+    play(mut app, save_worker)
+    app.finish_saves(save_worker)
+    save_worker.stop()
+    let _ = std.tasks.Task.join(move save_task)
+}
+save.Worker.release(move save_worker)
+```
+
+- The game starts the worker, because a task in Blood cannot outlive the `scope` that starts it.
+- Call `app.update_saves(save_worker)` once in each frame. The worker reads and writes the files, so the frame never waits for the disk.
+- `app.save(slot, title, state)` saves the state as it is at that moment. `app.load(slot)` asks for a saved state.
+- `app.take_save_events()` tells what is done: `Saved`, `Loaded` with the state, or `SaveFailed` and `LoadFailed` with the reason. Read the state with `state.decode<GameState>()`. The log also gets each error.
+- `app.saves.slot_list` is the list of slots for `menus.Screen`. `app.saves.has_unsaved_progress()` tells whether steps ran since the last save.
+- `app.save` makes the text of the state in the frame. A game with a state of many megabytes uses `save.Manager` with its own type, as `samples/save_and_replay` does. Then the worker makes the text.
+
 ## Sound
 
 - `AppConfig.audio_setup` lists the sounds. `audio.Setup` gives a handle for each group, sound, loop and playlist.
