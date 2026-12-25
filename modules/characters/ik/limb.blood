@@ -13,31 +13,175 @@ pub fn two_bone(root: math.Vec3, joint: math.Vec3, end: math.Vec3, to: math.Vec3
     (knee, root.add(n.scale(reach)))
 }
 
-pub fn reach(rig: armature.Skeleton, mut pose: armature.Pose, limb: armature.Limb, to: armature.Transform, share: f32) {
-    if share <= 0.0 { return }
-    let r = limb.root.to_u64()
-    let j = limb.joint.to_u64()
-    let e = limb.end.to_u64()
-    let root = pose.global[r].p
-    let joint = pose.global[j].p
-    let end = pose.global[e].p
-    let goal = end.lerp(to.p, share)
-    let turn = pose.global[e].q.slerp(to.q, share).normalize_or_identity()
-    let line = end.sub(root)
-    let bend = joint.sub(root)
-    let bend = bend.sub(line.scale(bend.dot(line) / std.f32.max(line.length_sq(), 1.0e-8)))
-    let pole = if bend.length_sq() > 1.0e-6 { bend } else { pose.global[j].turn(rig.bones[j].flex.cross(rig.bones[j].direction())).neg() }
-    let swing = math.Quat.from_rotation_arc(line.normalize_or_zero(), goal.sub(root).normalize_or_zero())
-    let (knee, foot) = two_bone(root, joint, end, goal, swing.mul_vec3(pole))
-    let first = math.Quat.from_rotation_arc(swing.mul_vec3(bend_of(joint, root)), bend_of(knee, root)).mul(swing)
-    let upper = first.mul(pose.global[r].q).normalize_or_identity()
-    let old = first.mul_vec3(end.sub(joint)).normalize_or_zero()
-    let lower = math.Quat.from_rotation_arc(old, bend_of(foot, knee)).mul(first).mul(pose.global[j].q).normalize_or_identity()
-    let up = rig.bones[r].parent
-    let over = if up == NONE { math.Quat.IDENTITY } else { pose.global[up.to_u64()].q }
-    pose.local[r] = over.conjugate().mul(upper).normalize_or_identity()
-    pose.local[j] = upper.conjugate().mul(lower).normalize_or_identity()
-    pose.local[e] = lower.conjugate().mul(turn).normalize_or_identity()
+priv const POSITION: f32 = 200.0
+priv const ROTATION: f32 = 4.0
+priv const ROUNDS: u64 = 12
+priv const ROOT_WEIGHT: f32 = 25.0
+priv const SWIVEL_WEIGHT: f32 = 0.002
+priv const EXACT: f32 = 1.0e-6
+priv const SWIVEL_STEP: f32 = 0.3
+priv const SWIVEL_STEPS: u64 = 4
+priv const REFINES: u64 = 4
+priv const CONTACT_ROUNDS: u64 = 4
+priv const CONTACT_SLACK: f32 = 1.0e-4
+
+pub struct LimbSolver { solver: Solver, work: Workspace, problem: Problem }
+
+pub struct LimbSolvers { list: Vec<LimbSolver> }
+
+pub fn LimbSolvers.new(rig: armature.Skeleton) -> LimbSolvers {
+    let list: Vec<LimbSolver> = []
+    for limb in rig.limbs {
+        let solver = Solver.of_limb(rig, limb)
+        let work = Workspace.new(rig, solver)
+        let goal = Goal.new(Anchor { bone: limb.end, local: armature.Transform.IDENTITY }, Anchor.world(armature.Transform.IDENTITY), POSITION, ROTATION)
+        let problem = Problem { goals: [goal], collision: 0.0, floor: .None, coupling: 0.0, ease: 0.0, ..Problem.new(rig) }
+        list.push(LimbSolver { solver: move solver, work: move work, problem: move problem })
+    }
+    LimbSolvers { list: move list }
 }
 
-priv fn bend_of(to: math.Vec3, from: math.Vec3) -> math.Vec3 { to.sub(from).normalize_or_zero() }
+// Bones outside the limb follow only when the caller applies the angles again.
+pub fn LimbSolvers.reach(
+    mut limbs: LimbSolvers, rig: armature.Skeleton, index: u64, mut angles: [f32], mut pose: armature.Pose, to: armature.Transform, share: f32, contact: math.Vec3 = math.Vec3.ZERO, most: f32 = std.f32.INFINITY
+) {
+    if share <= 0.0 { return }
+    let limb: view armature.Limb = rig.limbs[index]
+    let end = pose.global[limb.end.to_u64()]
+    let goal = armature.Transform { p: end.p.lerp(to.p, share), q: end.q.slerp(to.q, share).normalize_or_identity() }
+    let holds = place_limb(rig, limb, mut angles, pose, goal, contact, most)
+    if !holds { limbs.list[index].approach(rig, mut angles, mut pose, goal, contact) }
+    for bone in [limb.root, limb.joint, limb.end] { rig.apply_bone(angles, mut pose, bone) }
+}
+
+priv fn LimbSolver.approach(mut own: LimbSolver, rig: armature.Skeleton, mut angles: [f32], mut pose: armature.Pose, goal: armature.Transform, contact: math.Vec3) {
+    for i in 0..angles.len() { own.problem.reference[i] = angles[i] }
+    own.problem.goals[0].from.local.p = contact
+    own.problem.goals[0].to.local = armature.Transform { p: goal.point(contact), q: goal.q }
+    let _ = own.solver.solve_in(mut own.work, rig, own.problem, mut angles, mut pose, ROUNDS) { _, _, _ => }
+}
+
+@derive(Copy) priv struct LimbPlane { root: u64, joint: u64, end: u64, over: math.Quat, line: math.Vec3, first: math.Quat, goal: math.Quat }
+@derive(Copy) priv struct Swivel { at: f32, cost: f32 }
+
+priv fn place_limb(rig: armature.Skeleton, limb: armature.Limb, mut angles: [f32], pose: armature.Pose, goal: armature.Transform, contact: math.Vec3, most: f32) -> bool {
+    let root = limb.root.to_u64()
+    let joint = limb.joint.to_u64()
+    let up = rig.bones[root].parent
+    let from = pose.global[root].p
+    let hold = goal.point(contact)
+    let plane = LimbPlane { root, joint, end: limb.end.to_u64(), over: if up == NONE { math.Quat.IDENTITY } else { pose.global[up.to_u64()].q }, line: math.Vec3.NEG_Y, first: pose.global[root].q, goal: goal.q }
+    let at = goal.p
+    let best = Swivel { at: 0.0, cost: 0.0 }
+    let rounds: u64 = if contact.length_sq() > 0.0 { CONTACT_ROUNDS } else { 1 }
+    for round in 0..rounds {
+        if rounds > 1 {
+            plane.goal = lean_to_reach(plane.goal, contact, hold, from, most)
+            if round == 0 { at = hold.sub(plane.goal.mul_vec3(contact)) }
+        }
+        plane.first = pose.global[root].q
+        plane.bend(rig, mut angles, at.sub(from))
+        best = plane.nearest(rig, mut angles, best.at, round == 0)
+        if rounds == 1 { break }
+        let next = hold.sub(plane.end_turn(rig, angles).mul_vec3(contact))
+        let off = next.distance(at)
+        at = next
+        if off < CONTACT_SLACK { break }
+    }
+    plane.root_excess(rig, angles, best.at) < EXACT
+}
+
+priv fn lean_to_reach(turn: math.Quat, contact: math.Vec3, hold: math.Vec3, from: math.Vec3, most: f32) -> math.Quat {
+    let arm = turn.mul_vec3(contact).neg()
+    let way = from.sub(hold)
+    if arm.sub(way).length() <= most { return turn }
+    let a = arm.length()
+    let w = way.length()
+    let axis = arm.cross(way).normalize_or_zero()
+    if a < 1.0e-4 || w < 1.0e-4 || axis.length_sq() < 0.5 { return turn }
+    let now = std.f32.acos(std.f32.clamp(arm.dot(way) / (a * w), -1.0, 1.0))
+    let wanted = std.f32.acos(std.f32.clamp((a * a + w * w - most * most) / (2.0 * a * w), -1.0, 1.0))
+    math.Quat.from_axis_angle(axis, std.f32.max(now - wanted, 0.0)).mul(turn).normalize_or_identity()
+}
+
+priv fn LimbPlane.bend(mut plane: LimbPlane, rig: armature.Skeleton, mut angles: [f32], way: math.Vec3) {
+    let upper = rig.bones[plane.joint].offset
+    let lower = rig.bones[plane.end].offset
+    let axis = rig.bones[plane.joint].flex
+    let dof = rig.bones[plane.joint].dofs[0]
+    if dof != NONE {
+        let limit = rig.dofs[dof.to_u64()]
+        let along = upper.dot(axis) * lower.dot(axis)
+        let c = upper.dot(lower) - along
+        let s = upper.dot(axis.cross(lower))
+        let cos = ((way.length_sq() - upper.length_sq() - lower.length_sq()) * 0.5 - along) / std.f32.max(std.f32.hypot(c, s), 1.0e-6)
+        let middle = std.f32.atan2(s, c)
+        let open = std.f32.acos(std.f32.clamp(cos, -1.0, 1.0))
+        let was = angles[dof.to_u64()]
+        let a = std.f32.clamp(middle + open, limit.lo, limit.hi)
+        let b = std.f32.clamp(middle - open, limit.lo, limit.hi)
+        let miss_a = std.f32.abs(a - middle - open)
+        let miss_b = std.f32.abs(b - middle + open)
+        angles[dof.to_u64()] = if miss_a + 1.0e-3 < miss_b { a } else if miss_b + 1.0e-3 < miss_a { b } else if std.f32.abs(a - was) < std.f32.abs(b - was) { a } else { b }
+    }
+    let twist = rig.bones[plane.joint].dofs[2]
+    if twist != NONE { angles[twist.to_u64()] = 0.0 }
+    let reach = upper.add(rig.bones[plane.joint].turn(angles).mul_vec3(lower))
+    plane.line = way.normalize_or_zero()
+    if plane.line.length_sq() < 0.5 { plane.line = plane.first.mul_vec3(reach).normalize_or_zero() }
+    plane.first = math.Quat.from_rotation_arc(plane.first.mul_vec3(reach).normalize_or_zero(), plane.line).mul(plane.first).normalize_or_identity()
+}
+
+priv fn settle(rig: armature.Skeleton, bone: u64, mut angles: [f32], wanted: math.Quat) -> f32 {
+    rig.bones[bone].angles(wanted, mut angles)
+    rig.clamp_bone(mut angles, bone)
+    let left = rig.bones[bone].turn(angles).conjugate().mul(wanted)
+    4.0 * (left.x * left.x + left.y * left.y + left.z * left.z)
+}
+
+priv fn LimbPlane.upper(plane: LimbPlane, swivel: f32) -> math.Quat { math.Quat.from_axis_angle(plane.line, swivel).mul(plane.first) }
+
+priv fn LimbPlane.root_excess(plane: LimbPlane, rig: armature.Skeleton, angles: [f32], swivel: f32) -> f32 {
+    let left = rig.bones[plane.root].turn(angles).conjugate().mul(plane.over.conjugate().mul(plane.upper(swivel)))
+    4.0 * (left.x * left.x + left.y * left.y + left.z * left.z)
+}
+
+priv fn LimbPlane.end_turn(plane: LimbPlane, rig: armature.Skeleton, angles: [f32]) -> math.Quat {
+    plane.over.mul(rig.bones[plane.root].turn(angles)).mul(rig.bones[plane.joint].turn(angles)).mul(rig.bones[plane.end].turn(angles)).normalize_or_identity()
+}
+
+priv fn LimbPlane.cost(plane: LimbPlane, rig: armature.Skeleton, mut angles: [f32], swivel: f32) -> f32 {
+    let upper = plane.upper(swivel)
+    let sum = SWIVEL_WEIGHT * swivel * swivel + ROOT_WEIGHT * settle(rig, plane.root, mut angles, plane.over.conjugate().mul(upper).normalize_or_identity())
+    let twist = rig.bones[plane.joint].dofs[2]
+    if twist != NONE {
+        angles[twist.to_u64()] = 0.0
+        let rest = upper.mul(rig.bones[plane.joint].turn(angles)).conjugate().mul(plane.goal).normalize_or_identity()
+        let limit = rig.dofs[twist.to_u64()]
+        angles[twist.to_u64()] = std.f32.clamp(armature.twist_angle(rest, rig.bones[plane.joint].aim), limit.lo, limit.hi)
+    }
+    let lower = upper.mul(rig.bones[plane.joint].turn(angles))
+    sum + settle(rig, plane.end, mut angles, lower.conjugate().mul(plane.goal).normalize_or_identity())
+}
+
+priv fn LimbPlane.nearest(plane: LimbPlane, rig: armature.Skeleton, mut angles: [f32], start: f32, scans: bool) -> Swivel {
+    let best = Swivel { at: start, cost: plane.cost(rig, mut angles, start) }
+    if best.cost < EXACT { return best }
+    if scans { for k in 1..=SWIVEL_STEPS { for way in [-1.0f32, 1.0] {
+        let at = start + way * k.to_f32() * SWIVEL_STEP
+        let cost = plane.cost(rig, mut angles, at)
+        if cost < best.cost { best = Swivel { at, cost } }
+    } } }
+    let step = SWIVEL_STEP * 0.5
+    for _ in 0..REFINES {
+        let before = plane.cost(rig, mut angles, best.at - step)
+        let after = plane.cost(rig, mut angles, best.at + step)
+        let bow = before + after - 2.0 * best.cost
+        let at = best.at + if bow > 1.0e-12 { std.f32.clamp(0.5 * step * (before - after) / bow, -step, step) } else if before < after { -step } else { step }
+        let cost = plane.cost(rig, mut angles, at)
+        if cost < best.cost { best = Swivel { at, cost } }
+        step *= 0.3
+    }
+    let _ = plane.cost(rig, mut angles, best.at)
+    best
+}
