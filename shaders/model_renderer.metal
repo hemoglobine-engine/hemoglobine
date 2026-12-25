@@ -1,17 +1,6 @@
-struct SolidV { float4 at [[position]]; float3 n; float4 tint [[flat]]; };
+#include "model_placement.metal"
 
-static inline float3 placed(constant Stand& s, constant float4* bones, const device uint* d, thread float3& n) {
-    float3 p = body_point(d, s.f);
-    n = unpack_snorm4x8_to_float(d[3]).xyz;
-    if (s.part > 0) {
-        constant float4* b = bones + 3 * (s.part - 1 + (d[4] >> 24));
-        float4 q = float4(p, 1);
-        p = float3(dot(b[0], q), dot(b[1], q), dot(b[2], q));
-        n = float3(dot(b[0].xyz, n), dot(b[1].xyz, n), dot(b[2].xyz, n));
-    }
-    n = turned(s, n);
-    return stood(s, p);
-}
+struct SolidV { float4 at [[position]]; float3 n; float4 tint [[flat]]; };
 
 vertex SolidV solid_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], MODEL_ARGS, MODEL_TINT_ARGS) {
     constant Stand& s = stands[shown[k]];

@@ -1,0 +1,107 @@
+namespace effects_view
+
+@derive(Copy) pub struct ParticleStyle { pub color: math.Vec3, pub opacity: f32 = 1.0, pub softness: f32 = 0.0, pub is_additive: bool = false }
+
+pub struct ParticleRenderer {
+    priv streak_pipeline: platform.Pipeline
+    priv ring_pipeline: platform.Pipeline
+    priv depth_state: platform.DepthState
+    priv streak_buffers: platform.RingBuffer
+    priv ring_buffers: platform.RingBuffer
+    priv collected_streaks: Vec<StreakInstance> = []
+    priv collected_rings: Vec<RingInstance> = []
+    priv streaks: Vec<StreakData> = []
+    priv rings: Vec<RingData> = []
+}
+
+pub fn ParticleRenderer.new(gpu: platform.Gpu, shaders: shader_library.Shaders, color_format: platform.PixelFormat) -> ParticleRenderer needs { platform.Rt } fails { platform.GpuError } {
+    let library = shaders.library("effects_view")?
+    let initial_bytes: u64 = 4096
+    ParticleRenderer {
+        streak_pipeline: gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "streak_vs", fragment_function: "streak_fs", color_formats: [color_format], depth_format: .Some(.Depth32F), blend: .PremultipliedAlpha })?
+        ring_pipeline: gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "ring_vs", fragment_function: "ring_fs", color_formats: [color_format], depth_format: .Some(.Depth32F), blend: .PremultipliedAlpha })?
+        depth_state: gpu.create_depth_state(.GreaterEqual, false), streak_buffers: gpu.create_ring_buffer(initial_bytes), ring_buffers: gpu.create_ring_buffer(initial_bytes)
+    }
+}
+
+pub fn ParticleRenderer.clear(mut renderer: ParticleRenderer) {
+    renderer.streaks.clear()
+    renderer.rings.clear()
+}
+
+pub fn ParticleRenderer.count(renderer: ParticleRenderer) -> u64 { renderer.streaks.len() + renderer.rings.len() }
+
+pub fn ParticleRenderer.add_particles(mut renderer: ParticleRenderer, view: camera.View, particles: effects.Particles, styles: [ParticleStyle], seconds_back: f32 = 0.0) {
+    collect_particles(particles, view, seconds_back, mut renderer.collected_streaks)
+    renderer.add_collected_streaks(view, styles)
+}
+
+pub fn ParticleRenderer.add_drops(mut renderer: ParticleRenderer, view: camera.View, droplets: effects.Droplets, styles: [ParticleStyle], seconds_back: f32 = 0.0) {
+    collect_drops(droplets, view, seconds_back, mut renderer.collected_streaks)
+    renderer.add_collected_streaks(view, styles)
+}
+
+pub fn ParticleRenderer.add_marks(mut renderer: ParticleRenderer, view: camera.View, marks: [effects.Mark], styles: [ParticleStyle], min_pixel_width: f32 = 0.35) {
+    collect_marks(marks, view, min_pixel_width, mut renderer.collected_streaks)
+    renderer.add_collected_streaks(view, styles)
+}
+
+pub fn ParticleRenderer.add_rings(mut renderer: ParticleRenderer, view: camera.View, rings: effects.Rings, styles: [ParticleStyle], seconds_back: f32 = 0.0) {
+    collect_rings(rings, view, seconds_back, mut renderer.collected_rings)
+    for ring in renderer.collected_rings {
+        let depth = view_depth(view, ring.center)
+        if ring.remaining <= 0.0 || depth <= view.cam.near { continue }
+        let style = styles[ring.kind]
+        let pixels = std.f32.max(ring.pixel_width, 1.0)
+        renderer.rings.push(RingData {
+            center_radius: platform.float4_from(ring.center, ring.radius), color: style.shader_color(ring.remaining * std.f32.min(ring.pixel_width, 1.0))
+            half_width: pixels * 0.5 / view.pixels_per_meter(depth), softness: style.softness, depth, reserved: 0.0
+        })
+    }
+    renderer.collected_rings.clear()
+}
+
+priv fn view_depth(view: camera.View, point: math.Vec3) -> f32 { view.cam.eye.sub(point).dot(view.cam.back) }
+
+priv fn ParticleStyle.shader_color(style: ParticleStyle, visibility: f32) -> simd<f32, 4> {
+    let opacity = style.opacity * visibility
+    platform.float4_from(style.color.scale(opacity), if style.is_additive { 0.0 } else { opacity })
+}
+
+priv fn ParticleRenderer.add_collected_streaks(mut renderer: ParticleRenderer, view: camera.View, styles: [ParticleStyle]) {
+    for streak in renderer.collected_streaks {
+        let (start_depth, end_depth) = (view_depth(view, streak.start), view_depth(view, streak.end))
+        if streak.remaining <= 0.0 || std.f32.max(start_depth, end_depth) <= view.cam.near { continue }
+        let style = styles[streak.kind]
+        renderer.streaks.push(StreakData {
+            start: platform.float4_from(streak.start, 1.0), end: platform.float4_from(streak.end, 1.0), color: style.shader_color(streak.remaining * std.f32.min(streak.pixel_width, 1.0))
+            half_width: std.f32.max(streak.pixel_width * 0.5, 0.5), softness: style.softness, depth: (start_depth + end_depth) * 0.5
+            flags: (if streak.joins.previous { FLAT_START } else { 0 }) | (if streak.joins.next { FLAT_END } else { 0 })
+        })
+    }
+    renderer.collected_streaks.clear()
+}
+
+pub fn ParticleRenderer.upload(mut renderer: ParticleRenderer) needs { platform.Rt } {
+    renderer.streaks.sort_by { a, b => std.Ord.cmp((b.depth * 1000.0).to_i64(), (a.depth * 1000.0).to_i64()) }
+    renderer.rings.sort_by { a, b => std.Ord.cmp((b.depth * 1000.0).to_i64(), (a.depth * 1000.0).to_i64()) }
+    renderer.streak_buffers.next_buffer(renderer.streaks.len() * platform.shader_size<StreakData>()).write_values(0, renderer.streaks)
+    renderer.ring_buffers.next_buffer(renderer.rings.len() * platform.shader_size<RingData>()).write_values(0, renderer.rings)
+}
+
+pub fn ParticleRenderer.draw(renderer: ParticleRenderer, pass: platform.RenderPass, view: camera.View) needs { platform.Rt } {
+    if renderer.count() == 0 { return }
+    pass.set_cull_mode(.None)
+    pass.set_depth_state(renderer.depth_state)
+    pass.set_vertex_data(0, view.constants)
+    if renderer.rings.len() > 0 {
+        pass.set_pipeline(renderer.ring_pipeline)
+        pass.set_vertex_buffer(PARTICLE_SLOT, renderer.ring_buffers.current_buffer(), 0)
+        pass.draw(.TriangleStrip, 0, 4, renderer.rings.len(), 0)
+    }
+    if renderer.streaks.len() > 0 {
+        pass.set_pipeline(renderer.streak_pipeline)
+        pass.set_vertex_buffer(PARTICLE_SLOT, renderer.streak_buffers.current_buffer(), 0)
+        pass.draw(.TriangleStrip, 0, 4, renderer.streaks.len(), 0)
+    }
+}

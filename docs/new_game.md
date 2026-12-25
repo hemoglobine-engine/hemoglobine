@@ -21,7 +21,7 @@ while !app.input.quit_requested {
     let .Some(context) = app.next_frame(mut runner) else { continue }
     // 1. Read app.input.
     for _ in 0..app.steps.count { game.step(app.steps.seconds) }
-    // 2. Place app.renderer.instances between the last two steps with app.steps.fraction.
+    // 2. Place the model instances between the last two steps with app.steps.fraction.
     let _ = app.begin_scene(camera)
     // 3. Draw the HUD on app.canvas and pick with the mouse. app.renderer.view is the view of this frame.
     app.present(mut runner, context, application.Scene { focus_point, sky })
@@ -36,6 +36,59 @@ app.stop(mut runner)
 - `context.dt` and `context.total_time` go on during a pause. Use them for the camera and the screens.
 - `begin_scene` must come before `present` in each frame.
 - For a picture without a window, call `begin_frame` with the size, then `begin_scene`, then `draw`.
+
+## Models and instances
+
+```blood
+let models = app.load_models("harbor", "assets/models", ["crate", "boat"])?
+let boat = app.renderer.instances.add(model_renderer.ModelInstance { model: models[1], position })
+app.renderer.instances.update(boat) { mut instance => instance.position = new_position }
+app.renderer.instances.remove(boat)
+app.renderer.unload_models("harbor")
+```
+
+- A game loads its models in groups, for example one group for each level. `App.new` needs no model.
+- `load_models` gives one handle for each name, in the same order. `app.renderer.find_model("harbor", "boat")` finds a handle later.
+- `load_models` fails when the group is loaded already.
+- `unload_models` frees the memory of the group. It also removes each instance that shows one of its models.
+- `model_renderer.load_model` only reads and decodes a file, so it can run on another task. `app.renderer.load_models(group, meshes)` then copies the decoded models to the graphics card.
+- `menus.LoadingTransition` times the change to another level: cover the screen, load, show the new level.
+- `instances.add` gives a handle. It stays valid until the game removes the instance, whatever else the game adds or removes.
+- The program stops when it uses the handle of a removed instance with `get`, `update` or `remove`. `contains` says whether a handle is still valid.
+- An `opacity` below 1 makes an instance transparent. An opacity of 0 hides it. Its shadow stays until `casts_shadow` is false.
+- The glass in a Forma model is transparent without any setting.
+- The renderer sorts transparent models and glass from far to near. Two transparent things that cross each other can show in the wrong order.
+
+## Particles, lines and your own drawing in the scene
+
+A game opens the scene pass itself when it draws more than models. These lines replace `app.present`:
+
+```blood
+let scene_pass = app.begin_scene_pass(context.frame, application.Scene { focus_point, sky })
+particles.clear()
+particles.add_particles(app.renderer.view, sparks, spark_styles, (1.0 - app.steps.fraction) * app.steps.seconds)
+particles.upload()
+particles.draw(scene_pass.pass, app.renderer.view)
+app.present_scene(mut runner, context, scene_pass)
+```
+
+The game makes the particle renderer once:
+
+```blood
+let config = application.AppConfig { title, shader_dirs, font, shader_files: ["effects_view"], shader_headers: [effects_view.shader_header()] }
+let particles = effects_view.ParticleRenderer.new(app.renderer.gpu, app.shaders, flat_renderer.SCENE_COLOR_FORMAT)?
+let spark_styles = [effects_view.ParticleStyle { color: math.Vec3.new(14.0, 7.0, 2.0), is_additive: true }]
+```
+
+- The styles stand in the order of `Particles.kinds`. `add_drops`, `add_marks` and `add_rings` take the other lists of `effects`.
+- The scene pass comes after the light and before the glow. Colours are linear, and a colour above 1 glows.
+- The solid models hide what lies behind them. Nothing in this pass writes depth.
+- `line_renderer.Renderer` draws in the same pass. Give it the shader file `line_renderer`, its header and `SCENE_COLOR_FORMAT`.
+- A pipeline of the game needs `SCENE_COLOR_FORMAT` and `SCENE_DEPTH_FORMAT`. The sky, the settings, the sun shadows and the lamps are bound for its fragment shader.
+- Call `finish_scene` instead of `present_scene` for a picture without a window.
+- `samples/room` draws sparks this way when the lamp goes on or off.
+
+A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`, `draw_opaque`, `begin_scene_pass`, `draw_output`. `draw` calls all four.
 
 ## Tools for development
 
@@ -82,13 +135,14 @@ To drag a thing with the mouse in window pixels, multiply the movement by `Canva
 
 ## Which renderer a module needs
 
-`flat_renderer` draws models, lamps, the sun and the sky. It takes no passes from outside.
+`flat_renderer` draws models, lamps, the sun and the sky. A game adds its own drawing in the scene pass.
 
 | Module | With `App` and `flat_renderer` | With your own passes |
 |---|---|---|
 | `camera_rig`, `world_markers`, `hud`, `portrait`, each module with `_screen` in its name | yes | yes |
 | `vehicles_view` | yes, as poses of model instances | yes |
-| `line_renderer`, the lines of `indicators`, `effects_view`, `scope_view` | no | yes |
+| `line_renderer`, the lines of `indicators`, `effects_view` | yes, in the scene pass | yes |
+| `scope_view` | no | yes |
 | `landscape_view`, `water_view`, `plants_view`, `weather_view`, `fog_of_war_view`, `tile_streaming` | no | yes |
 
 ## Tools for models and rigs
