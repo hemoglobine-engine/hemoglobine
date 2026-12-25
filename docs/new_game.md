@@ -651,7 +651,7 @@ let _ = app.renderer.instances.add(wall)
 ```blood
 let pixels = std.f32.round(64.0 * app.canvas.scale).to_u64()
 let picture = app.renderer.model_picture(flat_renderer.ModelPicture { model: crate_model, width: pixels, height: pixels })
-app.canvas.draw_image(picture, x, y, 64.0, 64.0, [0.0, 0.0, 1.0, 1.0], ui.Color { r: 1.0, g: 1.0, b: 1.0 })
+app.canvas.draw_image(picture, ui.Rect { x, y, w: 64.0, h: 64.0 })
 ```
 
 - Ask for the picture in each frame that shows it, between `begin_scene` and `present`. The renderer draws it once and keeps it.
