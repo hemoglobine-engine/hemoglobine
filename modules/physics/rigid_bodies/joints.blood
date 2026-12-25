@@ -29,8 +29,20 @@ pub fn Body.joint_frame(body: Body, position: math.Vec3, rotation: math.Quat = m
     JointFrame.new(inverse.mul_vec3(position.sub(body.position)), inverse.mul(rotation))
 }
 
-// A filter alone prevents two bodies from touching, as in Box2D v3, Filter Joint.
-@derive(Copy, std.Json) pub enum JointKind { Filter }
+// Hertz and damping ratio, as in Box2D v3, Distance Joint. A ratio of one gives critical damping.
+@derive(Copy, std.Json) pub struct Spring { pub frequency: f32, pub damping_ratio: f32 = 1.0 }
+
+fn Spring.is_valid(spring: Spring) -> bool {
+    spring.frequency > 0.0 && std.f32.is_finite(spring.frequency) && spring.damping_ratio >= 0.0 && std.f32.is_finite(spring.damping_ratio)
+}
+
+@derive(Copy, std.Json) pub enum JointKind {
+    // A filter alone prevents two bodies from touching, as in Box2D v3, Filter Joint.
+    Filter
+    // A rod without a spring. An optional rope can stop a spring at its greatest length.
+    Distance { length: f32, spring: Option<Spring> = .None, max_length: Option<f32> = .None }
+    Rope { max_length: f32 }
+}
 
 // The second body is dynamic. The first may also be a solid that the game moves, or the world.
 @derive(Copy, std.Json) pub struct Joint {
@@ -42,9 +54,18 @@ pub fn Body.joint_frame(body: Body, position: math.Vec3, rotation: math.Quat = m
     pub collide_connected: bool = false
 }
 
-@derive(Copy, std.Json) pub struct JointSaveState {
+@derive(std.Json) pub struct JointSaveState {
+    pub generation: u32
+    pub joint: Option<Joint>
+    pub impulses: Vec<f32> = []
+    pub substep: f32 = 0.0
+}
+
+@derive(Copy) struct JointSlot {
     pub generation: u32 = 0
     pub joint: Option<Joint> = .None
+    impulses: [f32; 9] = [0.0; 9]
+    substep: f32 = 0.0
 }
 
 @derive(Copy, Eq, Hash) struct JoinedPair { first: u64, second: u64 }
@@ -52,7 +73,7 @@ pub fn Body.joint_frame(body: Body, position: math.Vec3, rotation: math.Quat = m
 priv fn joined_pair(a: u64, b: u64) -> JoinedPair { JoinedPair { first: std.num.min(a, b), second: std.num.max(a, b) } }
 
 struct Joints {
-    slots: Vec<JointSaveState> = []
+    slots: Vec<JointSlot> = []
     free: Vec<u64> = []
     // Several joints can prevent the same contact. Only the last removal releases it.
     priv blocked: Map<JoinedPair, u64> = Map.new()
@@ -76,6 +97,12 @@ pub fn RigidBodies.can_join(bodies: RigidBodies, joint: Joint) -> bool {
     if !joint.first_frame.position().is_finite() || !joint.second_frame.position().is_finite() { return false }
     match joint.kind {
         .Filter => joint.first.is_some() && !joint.collide_connected
+        .Distance { length, spring, max_length } => {
+            if spring is .Some(settings) { if !settings.is_valid() { return false } }
+            if max_length is .Some(limit) { if spring.is_none() || !std.f32.is_finite(limit) || limit < length { return false } }
+            length > 0.0 && std.f32.is_finite(length)
+        }
+        .Rope { max_length } => max_length > 0.0 && std.f32.is_finite(max_length)
     }
 }
 
@@ -88,7 +115,7 @@ priv fn RigidBodies.wake_ends(mut bodies: RigidBodies, joint: Joint) {
 pub fn RigidBodies.add_joint(mut bodies: RigidBodies, joint: Joint) -> JointHandle {
     assert bodies.can_join(joint)
     let index = bodies.joints.slots.len()
-    if bodies.joints.free.len() == 0 { bodies.joints.slots.push(JointSaveState {}) } else {
+    if bodies.joints.free.len() == 0 { bodies.joints.slots.push(JointSlot {}) } else {
         index = bodies.joints.free[bodies.joints.free.len() - 1]
         bodies.joints.free.truncate(bodies.joints.free.len() - 1)
     }
@@ -114,7 +141,7 @@ pub fn RigidBodies.set_joint(mut bodies: RigidBodies, handle: JointHandle, joint
     if !bodies.can_join(joint) { return false }
     bodies.joints.change_filter(old, false)
     bodies.wake_ends(old)
-    bodies.joints.slots[handle.index].joint = .Some(joint)
+    bodies.joints.slots[handle.index] = JointSlot { generation: handle.generation, joint: .Some(joint) }
     bodies.joints.change_filter(joint, true)
     bodies.wake_ends(joint)
     true
@@ -124,8 +151,7 @@ pub fn RigidBodies.remove_joint(mut bodies: RigidBodies, handle: JointHandle) ->
     let .Some(joint) = bodies.get_joint(handle) else { return false }
     bodies.joints.change_filter(joint, false)
     bodies.wake_ends(joint)
-    bodies.joints.slots[handle.index].joint = .None
-    bodies.joints.slots[handle.index].generation += 1
+    bodies.joints.slots[handle.index] = JointSlot { generation: handle.generation + 1 }
     bodies.joints.free.push(handle.index)
     true
 }
@@ -140,7 +166,11 @@ fn RigidBodies.remove_joints_of(mut bodies: RigidBodies, body: BodyHandle) {
 
 fn RigidBodies.restore_joints(mut bodies: RigidBodies, slots: [JointSaveState]) {
     for i in 0..slots.len() {
-        let slot = slots[i]
+        let slot = JointSlot { generation: slots[i].generation, joint: slots[i].joint }
+        if slots[i].impulses.len() == slot.impulses.len() {
+            for k in 0..slot.impulses.len() { slot.impulses[k] = slots[i].impulses[k] }
+            slot.substep = slots[i].substep
+        }
         if slot.joint is .Some(joint) {
             if bodies.can_join(joint) { bodies.joints.change_filter(joint, true) } else {
                 slot.joint = .None
@@ -150,4 +180,8 @@ fn RigidBodies.restore_joints(mut bodies: RigidBodies, slots: [JointSaveState]) 
         if slot.joint.is_none() { bodies.joints.free.push(i) }
         bodies.joints.slots.push(slot)
     }
+}
+
+fn JointSlot.save_state(slot: JointSlot) -> JointSaveState {
+    JointSaveState { generation: slot.generation, joint: slot.joint, impulses: slot.impulses.to_vec(), substep: slot.substep }
 }
