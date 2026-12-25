@@ -155,6 +155,14 @@ A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`
 - The screens of the engine take `controls.Actions<controls.MenuAction>`. Give the game one action `Menu(controls.MenuAction)`, bind it with `controls.default_menu_bindings`, and read it with `Actions.select`. `samples/room/keys.blood` shows this.
 - `Window.rumble` shakes the gamepad.
 
+## Sound
+
+- `AppConfig.audio_setup` lists the sounds. `audio.Setup` gives a handle for each group, sound, loop and playlist.
+- `app.play_sound(cue)` plays a sound, and `app.play_sound_at(cue, position)` plays it at a place in the world.
+- `app.set_sound_loop`, `app.set_engine_sounds` and `app.set_music` set what goes on. `app.set_volume` and `app.set_group_volume` take a volume from 0 to 1.
+- The player hears from the camera of `begin_scene`. `app.set_listener` sets another place, for example the head of the hero.
+- Without an audio setup these calls do nothing. So the rules can call them in a run without sound.
+
 ## Units and axes
 
 - One unit is one metre. Time is in seconds.
@@ -177,7 +185,9 @@ To drag a thing with the mouse in window pixels, multiply the movement by `Canva
 
 - `App.new` goes into the resources of the app bundle, if the program runs from one. So a path such as `assets/models` works from the shell and from Finder.
 - A game that reads files before `App.new` calls `platform.enter_bundle_resources` first.
-- `platform.data_folder("My Game")` gives the folder for saves and settings. Make it with `make_dir_all` before you write.
+- `platform.data_folder("My Game")` gives the folder for saves and settings.
+- `Settings.save` makes the folder of its file. `Settings.load` fails with `NotFound` on the first start, and the default values stay.
+- `format.clock(day.hour)` gives the time as `07:05`.
 
 ## Fonts and languages
 

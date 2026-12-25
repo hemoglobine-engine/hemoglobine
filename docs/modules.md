@@ -33,7 +33,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `file_watch` | Tells which files changed, so that a game can load them again while it runs | |
 | `timing` | Fixed time steps at a rate that the game picks, a time scale, and frame pacing | |
 | `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit, errors of the GPU | `platform`, `timing` |
-| `settings` | Player settings: name, kind, default value, file | |
+| `settings` | Player settings: name, kind, default value, a file in a folder that it makes | |
 | `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ActionSpender`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain` with height and slope, `SurfaceKinds`, `BlockedCells`, `RayTest`, `Navigator`, `Shape2D`, `StreamOutput`. The cell grid | |
 | `data_tables` | JSON data tables, with errors that name the file and the key. A table reader refuses a wrong type and a key that nothing reads. `TableFile` holds one parsed file for several readers | |
 | `controls` | The actions of a game and their bindings to keys, mouse and gamepad: contexts on top of each other, pressed, held and repeated actions, presses that wait for the next fixed step, axes, labels for the device in use, a file of the player's own bindings, and the menu actions that every screen of the engine takes | `data_tables`, `platform` |
@@ -56,13 +56,13 @@ A new game needs the core modules. Take the others one by one when the game need
 | `skylight` | Sky colours by hour, and light from the open sky | `camera`, `platform`, `shader_library`, `time_of_day` |
 | `model_renderer` | Loads groups of models, keeps their instances behind handles, and draws them in few calls, for the camera and for each shadow map. Sorts transparent models and glass. Reads the PNG and JPEG textures of the models on all cores and makes their mip levels | `camera`, `models`, `platform`, `shader_library`, `shadows`, `skeleton` |
 | `flat_renderer` | A ready renderer for models with flat colours or a base colour texture, built only from the modules above. It puts decals on walls and on the ground. The game can draw into its scene pass | `camera`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
-| `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, audio, fixed steps with pause and time scale, actions for the frame and for the steps, frame counter, log, profiler, reload of changed files | `audio`, `camera`, `controls`, `debug`, `file_watch`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `log`, `model_renderer`, `models`, `platform`, `rand`, `shader_library`, `skylight`, `timing`, `ui` |
+| `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, sound calls that work with and without audio, fixed steps with pause and time scale, actions for the frame and for the steps, frame counter, log, profiler, reload of changed files | `audio`, `camera`, `controls`, `debug`, `file_watch`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `log`, `model_renderer`, `models`, `platform`, `rand`, `shader_library`, `skylight`, `timing`, `ui` |
 
 ### Common: worlds, bodies, cameras and tools for many kinds of games
 
 | Module | Concern | Uses |
 |---|---|---|
-| `format` | Numbers and positions as text | |
+| `format` | Numbers, positions and the time of a day as text | |
 | `localization` | The texts of the game from one JSON file for each language: plural forms, values in a text, the language that fits the player, and a list of the keys that a translation lacks | `data_tables` |
 | `copy_on_write` | Arrays over a mapped file, with changes in blocks on top: one writer, many readers | |
 | `polygons` | 2D geometry: point in polygon, distance, clipping, rounded corners, circles, the outline of a line with a width, triangulation, fast lookup | |
