@@ -79,7 +79,7 @@ A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with it
    - `regions`: the groups of bones whose skin it covers.
    - `ease`: the least room over the skin, in metres.
    - `stiffness`: 0 for cloth, 1 for a helmet.
-4. The engine does the rest: weights, the fit on each body, room over the layer below, no skin under the cloth, and no lining more than 12 cm from an opening.
+4. The engine does the rest: weights, the fit on each body, room over the layer below, no skin under the cloth, and no lining more than 8 cm from an opening.
 5. Look at it on all four bodies: `samples/animation/run.sh --body 1 --do crouch_walk --picture FILE`. Look at the armpits, the crotch and the knees.
 
 ## Change a body
