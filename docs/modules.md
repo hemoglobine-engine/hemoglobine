@@ -83,7 +83,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `line_renderer` | Lines and dashes in the scene with a width in pixels: in front of objects, faint behind them, or on top of all | `camera`, `platform`, `shader_library` |
 | `indicators` | Marks that show what a click does: paths, paths with a cost, rings, throw arcs, view cones, arrows, label placement, and a cursor that says why not | `camera`, `line_renderer`, `ui` |
 | `portrait` | Pictures of a person for a screen: framing, light, size, and when to redraw. `DefaultPainter` is a ready look for a mesh of `appearance` | `appearance`, `camera`, `platform`, `shader_library` |
-| `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, compass, toasts, animated lists, a log, a focus panel, segmented bars, banners. `DefaultPainter` is a ready HUD | `geometry`, `platform`, `ui` |
+| `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, compass, toasts, animated lists, a log, a focus panel, segmented bars, banners. `Screen` is a ready HUD | `geometry`, `ui` |
 | `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd | `camera`, `ui` |
 | `effects_view` | Turns `effects` into instance lists for one view, and draws them as soft streaks and rings in the colours of the game | `camera`, `effects`, `platform`, `shader_library` |
 | `replay` | Scripts that press keys and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `platform`, `rand` |
@@ -195,6 +195,7 @@ Every ready screen of the engine has the name `Screen` in its module and the sam
 - Every screen works with the direction keys, `Confirm` and `Cancel` of `controls.MenuAction`, so also with a gamepad. `ui.RectFocus` moves a selection between rectangles by direction. `ui.Cursor` is a pointer that the mouse moves freely and the direction keys move from one rectangle to the next. `Confirm` is its button, so a held `Confirm` drags.
 - `ui.Rect` gives the areas: `canvas.area()` is the whole window, `place` puts a size at an anchor with a margin, and `row`, `column` and `grid_cell` divide an area.
 - When two screens are open, only the one on top gets input. `ui.ScreenStack` holds the open screens of a game, and `top` tells which one it is. The others still get `update` and `draw`.
+- The HUD is always open and fills the window. So `hud.Screen` has no `open` and no `close`, and its `update` takes no `area`.
 - A game with its own art takes the part without a look, for example `radio_screen.ScreenState`, and draws it.
 
 ```blood
