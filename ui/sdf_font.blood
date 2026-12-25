@@ -1,15 +1,16 @@
 namespace ui
 
-pub const SDF_ATLAS_WIDTH: u64 = 1024
-pub const SDF_ATLAS_HEIGHT: u64 = 512
+pub const SDF_ATLAS_WIDTH: u64 = 2048
+pub const SDF_ATLAS_HEIGHT: u64 = 1024
 pub const SDF_EM_SIZE: f32 = 48.0
 pub const SDF_SPREAD: f32 = 13.0
 
-@derive(Copy) pub struct SdfGlyph { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub left: f32, pub top: f32, pub advance: f32 }
+priv const FACE_WEIGHTS: [u32; 4] = [400, 500, 600, 700]
+
+@derive(Copy) pub struct SdfGlyph { id: u64, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub left: f32, pub top: f32, pub advance: f32 }
 
 pub struct SdfFont {
-    priv face: fonts.Face
-    priv glyphs: Map<u32, SdfGlyph>
+    priv glyphs: Map<u64, SdfGlyph>
     pub pixels: Vec<u8>
     pub dirty: bool
     priv cursor_x: u64
@@ -18,8 +19,8 @@ pub struct SdfFont {
     priv full: bool = false
 }
 
-pub fn SdfFont.new(move face: fonts.Face) -> SdfFont {
-    SdfFont { face: move face, glyphs: Map.new(), pixels: Vec.filled(SDF_ATLAS_WIDTH * SDF_ATLAS_HEIGHT, 0), dirty: true, cursor_x: 1, cursor_y: 1, row_height: 0 }
+pub fn SdfFont.new() -> SdfFont {
+    SdfFont { glyphs: Map.new(), pixels: Vec.filled(SDF_ATLAS_WIDTH * SDF_ATLAS_HEIGHT, 0), dirty: true, cursor_x: 1, cursor_y: 1, row_height: 0 }
 }
 
 fn SdfFont.reset_if_full(mut sdf_font: SdfFont) {
@@ -82,34 +83,74 @@ priv fn flatten_outline(outline: fonts.Outline, scale: f32) -> Vec<f32> {
 priv struct GlyphField { glyph: SdfGlyph, cols: u64, rows: u64, distances: Vec<u8> }
 
 priv fn GlyphField.new(face: fonts.Face, ch: u32) -> GlyphField {
-    let outline = face.outline(face.glyph_index(ch))
+    let id = face.glyph_index(ch)
+    let outline = face.outline(id)
     let scale = SDF_EM_SIZE / face.units_per_em
     let advance = outline.advance * scale
-    let p = flatten_outline(outline, scale)
-    if p.len() == 0 { return GlyphField { glyph: SdfGlyph { x: 0.0, y: 0.0, w: 0.0, h: 0.0, left: 0.0, top: 0.0, advance }, cols: 0, rows: 0, distances: [] } }
+    let lines = flatten_outline(outline, scale)
+    if lines.len() == 0 { return GlyphField { glyph: SdfGlyph { id, x: 0.0, y: 0.0, w: 0.0, h: 0.0, left: 0.0, top: 0.0, advance }, cols: 0, rows: 0, distances: [] } }
     let x0: f32 = 1.0e9
     let y0: f32 = 1.0e9
     let x1: f32 = -1.0e9
     let y1: f32 = -1.0e9
-    for i in 0..p.len() / 2 {
-        x0 = std.f32.min(x0, p[i * 2])
-        x1 = std.f32.max(x1, p[i * 2])
-        y0 = std.f32.min(y0, p[i * 2 + 1])
-        y1 = std.f32.max(y1, p[i * 2 + 1])
+    for i in 0..lines.len() / 2 {
+        x0 = std.f32.min(x0, lines[i * 2])
+        x1 = std.f32.max(x1, lines[i * 2])
+        y0 = std.f32.min(y0, lines[i * 2 + 1])
+        y1 = std.f32.max(y1, lines[i * 2 + 1])
     }
     x0 = std.f32.floor(x0 - SDF_SPREAD)
     y0 = std.f32.floor(y0 - SDF_SPREAD)
     let cols = std.f32.ceil(x1 + SDF_SPREAD - x0).to_u64()
     let rows = std.f32.ceil(y1 + SDF_SPREAD - y0).to_u64()
-    let distances: Vec<u8> = Vec.with_capacity(cols * rows)
-    for r in 0..rows { for c in 0..cols {
-        let d = signed_distance(p, x0 + c.to_f32() + 0.5, y0 + r.to_f32() + 0.5)
-        distances.push((std.f32.clamp(0.5 + 0.5 * d / SDF_SPREAD, 0.0, 1.0) * 255.0 + 0.5).to_u8())
-    } }
-    GlyphField { glyph: SdfGlyph { x: 0.0, y: 0.0, w: cols.to_f32(), h: rows.to_f32(), left: x0, top: y0, advance }, cols, rows, distances: move distances }
+    let distances = signed_distances(lines, x0, y0, cols, rows)
+    GlyphField { glyph: SdfGlyph { id, x: 0.0, y: 0.0, w: cols.to_f32(), h: rows.to_f32(), left: x0, top: y0, advance }, cols, rows, distances: move distances }
 }
 
-priv fn SdfFont.pack(mut sdf_font: SdfFont, ch: u32, field: GlyphField) -> SdfGlyph {
+priv fn signed_distances(lines: [f32], x0: f32, y0: f32, cols: u64, rows: u64) -> Vec<u8> {
+    let nearest: Vec<f32> = Vec.filled(cols * rows, SDF_SPREAD * SDF_SPREAD)
+    let windings: Vec<i32> = Vec.filled(cols * rows, 0)
+    for i in 0..lines.len() / 4 {
+        let ax = lines[i * 4] - x0
+        let ay = lines[i * 4 + 1] - y0
+        let bx = lines[i * 4 + 2] - x0
+        let by = lines[i * 4 + 3] - y0
+        let ex = bx - ax
+        let ey = by - ay
+        let length_sq = ex * ex + ey * ey
+        let first_col = std.f32.max(std.f32.min(ax, bx) - SDF_SPREAD, 0.0).to_u64()
+        let last_col = std.num.min(std.f32.ceil(std.f32.max(ax, bx) + SDF_SPREAD).to_u64(), cols)
+        let first_row = std.f32.max(std.f32.min(ay, by) - SDF_SPREAD, 0.0).to_u64()
+        let last_row = std.num.min(std.f32.ceil(std.f32.max(ay, by) + SDF_SPREAD).to_u64(), rows)
+        for r in first_row..last_row {
+            let y = r.to_f32() + 0.5
+            for c in first_col..last_col {
+                let x = c.to_f32() + 0.5
+                let t = if length_sq > 0.0 { std.f32.clamp(((x - ax) * ex + (y - ay) * ey) / length_sq, 0.0, 1.0) } else { 0.0 }
+                let dx = ax + ex * t - x
+                let dy = ay + ey * t - y
+                let k = r * cols + c
+                nearest[k] = std.f32.min(nearest[k], dx * dx + dy * dy)
+            }
+            if (ay <= y) == (by <= y) { continue }
+            let turn: i32 = if ay <= y { 1 } else { -1 }
+            let crossing = ax + ex * (y - ay) / ey
+            for c in 0..cols {
+                if c.to_f32() + 0.5 >= crossing { break }
+                windings[r * cols + c] += turn
+            }
+        }
+    }
+    let distances: Vec<u8> = Vec.with_capacity(cols * rows)
+    for k in 0..cols * rows {
+        let distance = std.f32.sqrt(nearest[k])
+        let signed = if windings[k] != 0 { distance } else { -distance }
+        distances.push((std.f32.clamp(0.5 + 0.5 * signed / SDF_SPREAD, 0.0, 1.0) * 255.0 + 0.5).to_u8())
+    }
+    distances
+}
+
+priv fn SdfFont.pack(mut sdf_font: SdfFont, key: u64, field: GlyphField) -> SdfGlyph {
     let glyph = field.glyph
     if field.cols > 0 {
         if sdf_font.cursor_x + field.cols + 1 > SDF_ATLAS_WIDTH {
@@ -127,54 +168,39 @@ priv fn SdfFont.pack(mut sdf_font: SdfFont, ch: u32, field: GlyphField) -> SdfGl
         sdf_font.row_height = std.num.max(sdf_font.row_height, field.rows)
         sdf_font.dirty = true
     }
-    sdf_font.glyphs.insert(ch, glyph)
+    sdf_font.glyphs.insert(key, glyph)
     glyph
 }
 
-pub fn SdfFont.glyph(mut sdf_font: SdfFont, ch: u32) -> SdfGlyph {
-    if sdf_font.glyphs.lookup(ch) is .Some(glyph) { return glyph }
-    let field = GlyphField.new(sdf_font.face, ch)
-    sdf_font.pack(ch, field)
+priv fn glyph_key(face: u64, ch: u32) -> u64 { (face << 32) | ch.to_u64() }
+
+pub fn Canvas.sdf_glyph(mut canvas: Canvas, ch: u32, weight: u32 = 600) -> SdfGlyph {
+    let face = face_index(weight)
+    let key = glyph_key(face, ch)
+    if canvas.sdf_font.glyphs.lookup(key) is .Some(glyph) { return glyph }
+    let field = GlyphField.new(canvas.atlas.face(face), ch)
+    canvas.sdf_font.pack(key, field)
 }
 
-pub fn SdfFont.preload(mut sdf_font: SdfFont, letters: str) needs { std.tasks.Tasks } {
-    let missing: Vec<u32> = []
-    for ch: u32 in letters.chars() { if sdf_font.glyphs.lookup(ch).is_none() && !missing.contains(ch) { missing.push(ch) } }
-    let face: view fonts.Face = sdf_font.face
-    let fields = std.tasks.par_map_dynamic(missing, 1, { ch => GlyphField.new(face, ch) })
-    for i in 0..missing.len() { let _ = sdf_font.pack(missing[i], fields[i]) }
+pub fn Canvas.preload_sdf_glyphs(mut canvas: Canvas, letters: str) needs { std.tasks.Tasks } {
+    let missing: Vec<u64> = []
+    for weight in FACE_WEIGHTS { for ch: u32 in letters.chars() {
+        let key = glyph_key(face_index(weight), ch)
+        if canvas.sdf_font.glyphs.lookup(key).is_none() && !missing.contains(key) { missing.push(key) }
+    } }
+    let atlas: view fonts.Atlas = canvas.atlas
+    let fields = std.tasks.par_map_dynamic(missing, 1, { key => GlyphField.new(atlas.face(key >> 32), (key & 0xffff_ffff).to_u32()) })
+    for i in 0..missing.len() { let _ = canvas.sdf_font.pack(missing[i], fields[i]) }
 }
 
-priv fn signed_distance(p: [f32], x: f32, y: f32) -> f32 {
-    let best: f32 = 1.0e9
-    let turns: i64 = 0
-    for i in 0..p.len() / 4 {
-        let ax = p[i * 4]
-        let ay = p[i * 4 + 1]
-        let bx = p[i * 4 + 2]
-        let by = p[i * 4 + 3]
-        let ex = bx - ax
-        let ey = by - ay
-        let l2 = ex * ex + ey * ey
-        let t = if l2 > 0.0 { std.f32.clamp(((x - ax) * ex + (y - ay) * ey) / l2, 0.0, 1.0) } else { 0.0 }
-        let dx = ax + ex * t - x
-        let dy = ay + ey * t - y
-        best = std.f32.min(best, dx * dx + dy * dy)
-        let side = ex * (y - ay) - ey * (x - ax)
-        if ay <= y && by > y && side > 0.0 { turns += 1 } else if ay > y && by <= y && side < 0.0 { turns -= 1 }
-    }
-    let d = std.f32.sqrt(best)
-    if turns != 0 { d } else { -d }
-}
-
-pub fn SdfFont.text_width(mut sdf_font: SdfFont, s: str, size: f32, track: f32) -> f32 {
+pub fn Canvas.sdf_text_width(mut canvas: Canvas, s: str, size: f32, track: f32, weight: u32 = 600) -> f32 {
     let w: f32 = 0.0
-    for ch in s.chars() { w += sdf_font.glyph(ch).advance * size / SDF_EM_SIZE + track }
+    for ch in s.chars() { w += canvas.sdf_glyph(ch, weight).advance * size / SDF_EM_SIZE + track }
     w
 }
 
-pub fn Canvas.draw_sdf_glyph(mut canvas: Canvas, at: Transform, ch: u32, x: f32, y: f32, size: f32, grow: f32, slant: f32, color: Color) -> f32 {
-    let letter = canvas.sdf_font.glyph(ch)
+pub fn Canvas.draw_sdf_glyph(mut canvas: Canvas, at: Transform, ch: u32, x: f32, y: f32, size: f32, grow: f32, slant: f32, color: Color, weight: u32 = 600) -> f32 {
+    let letter = canvas.sdf_glyph(ch, weight)
     let k = size / SDF_EM_SIZE
     if letter.w > 0.0 {
         let x0 = x + letter.left * k
@@ -201,4 +227,20 @@ pub fn Canvas.draw_outlined_text(mut canvas: Canvas, at: Transform, s: str, x: f
         let pen = x
         for ch in s.chars() { pen += canvas.draw_sdf_glyph(at, ch, pen, y, size, if pass == 0 { grow } else { 0.0 }, 0.0, if pass == 0 { under } else { color }) }
     }
+}
+
+pub fn Canvas.draw_transformed_text(mut canvas: Canvas, x: f32, y: f32, s: str, size: f32, weight: u32, track: f32, color: Color, align: Align) -> f32 {
+    let at = canvas.draw_list.transform
+    let face = face_index(weight)
+    let units_per_em = canvas.atlas.face(face).units_per_em
+    let grow = canvas.atlas.extra_weight / canvas.scale
+    let pen = if align == .Left { x } else { x - canvas.text_width(s, size, weight, track) * (if align == .Center { 0.5 } else { 1.0 }) }
+    let last: Option<u64> = .None
+    for ch in s.chars() {
+        let glyph = canvas.sdf_glyph(ch, weight)
+        if last is .Some(before) { pen += canvas.atlas.kerning(face, before, glyph.id) * size / units_per_em }
+        pen += canvas.draw_sdf_glyph(at, ch, pen, y, size, grow, 0.0, color, weight) + track
+        last = .Some(glyph.id)
+    }
+    pen
 }
