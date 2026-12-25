@@ -1,0 +1,179 @@
+namespace flat_renderer
+
+/// A frame draws at most this many decals. It leaves out the farthest ones, and `Decals.dropped_count` says how many.
+pub const MAX_VISIBLE_DECALS: u64 = 256
+
+priv const DECAL_BOX_VERTICES: u64 = 36
+
+@derive(Copy, Eq) pub struct DecalTexture { priv index: u64, priv generation: u32 }
+
+@derive(Copy, Eq) pub struct DecalHandle { priv index: u64, priv generation: u32 }
+
+/// A picture on a wall or on the ground. `normal` points away from the surface. On a wall the top of the picture is up, and on the ground it is north.
+/// `rotation` turns the picture around `normal`, in radians. The picture covers what lies at most half of `depth` before or behind `position`.
+@derive(Copy) pub struct Decal {
+    pub texture: DecalTexture
+    pub position: math.Vec3
+    pub normal: math.Vec3
+    pub width: f32
+    pub height: f32
+    pub rotation: f32 = 0.0
+    pub depth: f32 = 0.1
+    pub tint: u32 = 0xffffff
+    pub opacity: f32 = 1.0
+}
+
+priv struct DecalTextureEntry { group: str, generation: u32 = 0, texture: Option<platform.Texture> }
+
+@derive(Copy) priv struct DecalSlot { generation: u32, is_used: bool, order: u64, texture: DecalTexture, data: DecalData, bounds_min: math.Vec3, bounds_max: math.Vec3 }
+
+@derive(Copy) priv struct VisibleDecal { index: u64, order: u64, distance: f32 }
+
+@derive(Copy) priv struct DecalBatch { texture: DecalTexture, first: u64, count: u64 }
+
+pub struct Decals {
+    pub dropped_count: u64 = 0
+    priv pipeline: platform.Pipeline
+    priv buffers: platform.RingBuffer
+    priv textures: Vec<DecalTextureEntry> = []
+    priv slots: Vec<DecalSlot> = []
+    priv free_slots: Vec<u64> = []
+    priv next_order: u64 = 0
+    priv visible: Vec<VisibleDecal> = []
+    priv rows: Vec<DecalData> = []
+    priv batches: Vec<DecalBatch> = []
+}
+
+fn Decals.new(gpu: platform.Gpu, library: platform.ShaderLibrary) -> Decals needs { platform.Rt } fails { platform.GpuError } {
+    let pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "decal_vs", fragment_function: "decal_fs", color_formats: [.Rgba8] })?
+    Decals { pipeline, buffers: gpu.create_ring_buffer(platform.shader_size<DecalData>()) }
+}
+
+fn Decals.add_texture(mut decals: Decals, group: str, texture: platform.Texture) -> DecalTexture {
+    for index in 0..decals.textures.len() {
+        if decals.textures[index].texture.is_some() { continue }
+        decals.textures[index].group = group.clone()
+        decals.textures[index].texture = .Some(texture)
+        return DecalTexture { index, generation: decals.textures[index].generation }
+    }
+    decals.textures.push(DecalTextureEntry { group: group.clone(), texture: .Some(texture) })
+    DecalTexture { index: decals.textures.len() - 1, generation: 0 }
+}
+
+fn Decals.unload_textures(mut decals: Decals, group: str) needs { platform.Rt } {
+    for index in 0..decals.textures.len() {
+        if decals.textures[index].group != group { continue }
+        let loaded_texture = decals.textures[index].texture
+        let .Some(texture) = loaded_texture else { continue }
+        texture.free()
+        decals.textures[index].texture = .None
+        decals.textures[index].generation += 1
+        for number in 0..decals.slots.len() { if decals.slots[number].is_used && decals.slots[number].texture.index == index { decals.free_slot(number) } }
+    }
+}
+
+priv fn Decals.has_texture(decals: Decals, texture: DecalTexture) -> bool {
+    texture.index < decals.textures.len() && decals.textures[texture.index].texture.is_some() && decals.textures[texture.index].generation == texture.generation
+}
+
+/// A later decal covers an earlier one.
+pub fn Decals.add(mut decals: Decals, decal: Decal) -> DecalHandle {
+    assert decals.has_texture(decal.texture)
+    assert decal.width > 0.0 && decal.height > 0.0 && decal.depth > 0.0 && decal.normal.length_sq() > 0.0
+    let normal = decal.normal.normalize_or_zero()
+    let picture_top = if std.f32.abs(normal.y) > 0.99 { math.Vec3.NEG_Z } else { math.Vec3.Y }
+    let level_right = picture_top.cross(normal).normalize_or_zero()
+    let level_up = normal.cross(level_right)
+    let cosine = std.f32.cos(decal.rotation)
+    let sine = std.f32.sin(decal.rotation)
+    let right = level_right.scale(cosine).add(level_up.scale(sine))
+    let up = level_up.scale(cosine).sub(level_right.scale(sine))
+    let half_size = right.abs().scale(decal.width * 0.5).add(up.abs().scale(decal.height * 0.5)).add(normal.abs().scale(decal.depth * 0.5))
+    let red = (decal.tint & 255).to_f32() / 255.0
+    let green = ((decal.tint >> 8) & 255).to_f32() / 255.0
+    let blue = ((decal.tint >> 16) & 255).to_f32() / 255.0
+    let data = DecalData {
+        center: platform.float4_from(decal.position, 0.0), right_width: platform.float4_from(right, decal.width), up_height: platform.float4_from(up, decal.height),
+        normal_depth: platform.float4_from(normal, decal.depth), tint: platform.float4(red, green, blue, std.f32.clamp(decal.opacity, 0.0, 1.0))
+    }
+    let slot = DecalSlot { generation: 0, is_used: true, order: decals.next_order, texture: decal.texture, data, bounds_min: decal.position.sub(half_size), bounds_max: decal.position.add(half_size) }
+    decals.next_order += 1
+    if decals.free_slots.is_empty() {
+        decals.slots.push(slot)
+        return DecalHandle { index: decals.slots.len() - 1, generation: 0 }
+    }
+    let index = decals.free_slots[decals.free_slots.len() - 1]
+    decals.free_slots.truncate(decals.free_slots.len() - 1)
+    slot.generation = decals.slots[index].generation
+    decals.slots[index] = slot
+    DecalHandle { index, generation: slot.generation }
+}
+
+pub fn Decals.count(decals: Decals) -> u64 { decals.slots.len() - decals.free_slots.len() }
+
+pub fn Decals.contains(decals: Decals, handle: DecalHandle) -> bool {
+    handle.index < decals.slots.len() && decals.slots[handle.index].is_used && decals.slots[handle.index].generation == handle.generation
+}
+
+pub fn Decals.remove(mut decals: Decals, handle: DecalHandle) {
+    assert decals.contains(handle)
+    decals.free_slot(handle.index)
+}
+
+pub fn Decals.clear(mut decals: Decals) { for index in 0..decals.slots.len() { if decals.slots[index].is_used { decals.free_slot(index) } } }
+
+priv fn Decals.free_slot(mut decals: Decals, index: u64) {
+    decals.slots[index].is_used = false
+    decals.slots[index].generation += 1
+    decals.free_slots.push(index)
+}
+
+fn Decals.prepare(mut decals: Decals, view: camera.View) needs { platform.Rt } {
+    decals.dropped_count = 0
+    decals.visible.clear()
+    decals.rows.clear()
+    decals.batches.clear()
+    if decals.count() == 0 { return }
+    let frustum = view.frustum()
+    for index in 0..decals.slots.len() {
+        let slot = decals.slots[index]
+        if !slot.is_used || !frustum.intersects_box(slot.bounds_min, slot.bounds_max) { continue }
+        decals.visible.push(VisibleDecal { index, order: slot.order, distance: camera.distance_to_box(view.cam.eye, slot.bounds_min, slot.bounds_max) })
+    }
+    if decals.visible.len() > MAX_VISIBLE_DECALS {
+        decals.dropped_count = decals.visible.len() - MAX_VISIBLE_DECALS
+        decals.visible.sort_by { first, second => std.Ord.cmp((first.distance * 1000.0).to_i64(), (second.distance * 1000.0).to_i64()) }
+        decals.visible.truncate(MAX_VISIBLE_DECALS)
+    }
+    decals.visible.sort_by { first, second => std.Ord.cmp(first.order, second.order) }
+    for i in 0..decals.visible.len() {
+        let slot = decals.slots[decals.visible[i].index]
+        decals.rows.push(slot.data)
+        let last = decals.batches.len()
+        if last > 0 && decals.batches[last - 1].texture == slot.texture {
+            decals.batches[last - 1].count += 1
+        } else {
+            decals.batches.push(DecalBatch { texture: slot.texture, first: i, count: 1 })
+        }
+    }
+    if decals.rows.is_empty() { return }
+    decals.buffers.next_buffer(decals.rows.len() * platform.shader_size<DecalData>()).write_values(0, decals.rows)
+}
+
+fn Decals.draw(decals: Decals, frame: platform.Frame, view: camera.View, tints: platform.Texture, depths: platform.Texture, normals: platform.Texture) needs { platform.Rt } {
+    if decals.batches.is_empty() { return }
+    let pass = frame.begin_pass([platform.ColorTarget { texture: tints }], .None, .None, "decals")
+    pass.set_pipeline(decals.pipeline)
+    pass.set_cull_mode(.Front)
+    pass.set_vertex_data(0, view.constants)
+    pass.set_fragment_data(0, view.constants)
+    pass.set_vertex_buffer(DECAL_SLOT, decals.buffers.current_buffer(), 0)
+    pass.set_fragment_buffer(DECAL_SLOT, decals.buffers.current_buffer(), 0)
+    pass.set_fragment_texture(0, depths)
+    pass.set_fragment_texture(1, normals)
+    for batch in decals.batches {
+        if decals.textures[batch.texture.index].texture is .Some(texture) { pass.set_fragment_texture(DECAL_TEXTURE_SLOT, texture) }
+        pass.draw(.Triangles, 0, DECAL_BOX_VERTICES, batch.count, batch.first)
+    }
+    pass.end()
+}

@@ -1,0 +1,110 @@
+namespace model_renderer
+
+priv const MAX_TEXTURE_SIDE: u32 = 16384
+priv const ENCODED_COLOR_COUNT: u64 = 4096
+
+/// A picture and its smaller mip levels, ready for the graphics card. The colours are sRGB.
+pub struct TextureImage { pub file: str, pub width: u64, pub height: u64, pub levels: Vec<Vec<u8>> }
+
+priv struct ColorTables { linear: Vec<f32>, encoded: Vec<u8> }
+
+priv fn decode_srgb(value: f32) -> f32 { if value <= 0.04045 { value / 12.92 } else { std.f32.pow((value + 0.055) / 1.055, 2.4) } }
+priv fn encode_srgb(value: f32) -> f32 { if value <= 0.0031308 { value * 12.92 } else { 1.055 * std.f32.pow(value, 1.0 / 2.4) - 0.055 } }
+
+priv fn ColorTables.new() -> ColorTables {
+    let linear = [decode_srgb(i.to_f32() / 255.0) for i in 0..256]
+    let encoded = [(encode_srgb(i.to_f32() / (ENCODED_COLOR_COUNT - 1).to_f32()) * 255.0 + 0.5).to_u32().to_u8() for i in 0..ENCODED_COLOR_COUNT]
+    ColorTables { linear, encoded }
+}
+
+priv fn ColorTables.encode(tables: ColorTables, linear: f32) -> u8 { tables.encoded[(linear * (ENCODED_COLOR_COUNT - 1).to_f32() + 0.5).to_u64()] }
+
+/// Reads a PNG or a JPEG and makes its mip levels. It needs no graphics card, so it can run on another task.
+/// `premultiply_alpha` is for a picture that blends with what lies behind it.
+pub fn load_texture(folder: str, file: str, premultiply_alpha: bool = false) -> TextureImage needs { std.sys.Fs } fails { platform.GpuError } {
+    let path = "$folder/$file"
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail platform.GpuError { message: "cannot read the texture $path" } }
+    let picture = image.decode(bytes, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) catch {
+        image.Error.PixelLimit { .. } => fail platform.GpuError { message: "the texture $path is larger than 8192 x 8192 pixels" }
+        image.Error.Malformed | image.Error.Unsupported => fail platform.GpuError { message: "the texture $path is not a PNG or a JPEG" }
+    }
+    if picture.w == 0 || picture.h == 0 || picture.w > MAX_TEXTURE_SIDE || picture.h > MAX_TEXTURE_SIDE { fail platform.GpuError { message: "the texture $path has ${picture.w} x ${picture.h} pixels, and $MAX_TEXTURE_SIDE is the longest side" } }
+    let width = picture.w.to_u64()
+    let height = picture.h.to_u64()
+    let pixels = move picture.pixels
+    let tables = ColorTables.new()
+    if premultiply_alpha { premultiply(mut pixels, tables) }
+    TextureImage { file: file.clone(), width, height, levels: make_mip_levels(move pixels, width, height, tables) }
+}
+
+/// Reads the files on all cores.
+pub fn load_textures(folder: str, files: [str], premultiply_alpha: bool = false) -> Vec<TextureImage> needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
+    let results = std.tasks.par_map_dynamic(files, 1, { file => try { load_texture(folder, file, premultiply_alpha)? } })
+    let images: Vec<TextureImage> = []
+    for result in move results { images.push(result?) }
+    images
+}
+
+/// Reads the textures that `meshes` name. A file that several models share is read once.
+pub fn load_model_textures(folder: str, meshes: [models.Model]) -> Vec<TextureImage> needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
+    let files: Vec<str> = []
+    for mesh in meshes { for file in mesh.texture_files { if !files.contains(file) { files.push(file.clone()) } } }
+    if files.is_empty() { return [] }
+    load_textures(folder, files)?
+}
+
+pub fn TextureImage.upload(texture_image: TextureImage, gpu: platform.Gpu) -> platform.Texture needs { platform.Rt } {
+    let texture = gpu.create_texture(.Rgba8Srgb, texture_image.width, texture_image.height, false, true)
+    let width = texture_image.width
+    let height = texture_image.height
+    for level in 0..texture_image.levels.len() {
+        texture.write_level(level, width, height, texture_image.levels[level])
+        width = std.num.max(width / 2, 1)
+        height = std.num.max(height / 2, 1)
+    }
+    texture
+}
+
+priv fn premultiply(mut pixels: Vec<u8>, tables: ColorTables) {
+    for i in 0..pixels.len() / 4 {
+        let alpha = pixels[i * 4 + 3].to_f32() / 255.0
+        for channel in 0..3 { pixels[i * 4 + channel] = tables.encode(tables.linear[pixels[i * 4 + channel].to_u64()] * alpha) }
+    }
+}
+
+priv fn make_mip_levels(move pixels: Vec<u8>, full_width: u64, full_height: u64, tables: ColorTables) -> Vec<Vec<u8>> {
+    let levels: Vec<Vec<u8>> = [move pixels]
+    let width = full_width
+    let height = full_height
+    while width > 1 || height > 1 {
+        let smaller = halve(levels[levels.len() - 1], width, height, tables)
+        levels.push(move smaller)
+        width = std.num.max(width / 2, 1)
+        height = std.num.max(height / 2, 1)
+    }
+    levels
+}
+
+priv fn halve(pixels: [u8], width: u64, height: u64, tables: ColorTables) -> Vec<u8> {
+    let half_width = std.num.max(width / 2, 1)
+    let half_height = std.num.max(height / 2, 1)
+    let out: Vec<u8> = Vec.with_capacity(half_width * half_height * 4)
+    for y in 0..half_height {
+        let row = y * 2 * width * 4
+        let next_row = std.num.min(y * 2 + 1, height - 1) * width * 4
+        for x in 0..half_width {
+            let left = x * 8
+            let right = std.num.min(x * 2 + 1, width - 1) * 4
+            let corners = [row + left, row + right, next_row + left, next_row + right]
+            for channel in 0..3 {
+                let sum: f32 = 0.0
+                for corner in corners { sum += tables.linear[pixels[corner + channel].to_u64()] }
+                out.push(tables.encode(sum * 0.25))
+            }
+            let alpha: u32 = 2
+            for corner in corners { alpha += pixels[corner + 3].to_u32() }
+            out.push((alpha / 4).to_u8())
+        }
+    }
+    out
+}

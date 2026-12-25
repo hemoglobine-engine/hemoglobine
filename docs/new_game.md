@@ -59,6 +59,45 @@ app.renderer.unload_models("harbor")
 - The glass in a Forma model is transparent without any setting.
 - The renderer sorts transparent models and glass from far to near. Two transparent things that cross each other can show in the wrong order.
 
+## Models from Blender or from a model pack
+
+1. In Blender, export the model as glTF Binary (`.glb`) with normals and texture coordinates, with images and without compression. A `.glb` of a model pack needs no change.
+2. Put it into a folder with your model sources, for example `models/crate.glb`. The file name is the name of the model.
+3. Run `engine/tools/models.sh models assets/models`. It writes `assets/models/crate.body` and the pictures in `assets/models/textures`.
+4. Load it like each other model: `app.load_models("start", "assets/models", ["crate"])`.
+
+The engine reads these parts of the file:
+
+| In the `.glb` | In the game |
+|---|---|
+| Triangles with their normals, one or more meshes with their places in the scene | The surface. One unit is one metre, and y is up |
+| Base colour factor and base colour texture, PNG or JPEG | The colour. The texture repeats outside of 0 to 1 |
+| Roughness factor | The shine |
+| Emissive factor | The glow, when the material has no emissive texture |
+| The names of the top nodes | The parts, 128 at most |
+
+- The tool names what it leaves out: normal maps, roughness and emissive textures, transparency, vertex colours, the skeleton.
+- `ModelInstance.tint` multiplies the texture. `opacity` works as for each other model.
+- Models with the same picture share one texture file, and a group loads it once.
+- A game that loads on another task calls `model_renderer.load_model`, then `model_renderer.load_model_textures`, and gives both to `app.renderer.load_models`.
+
+## Decals
+
+A decal is a picture on a wall or on the ground: a poster, a sign, a stain, a bullet hole. The game loads the pictures once and places each decal with one call.
+
+```blood
+let textures = app.renderer.load_decal_textures("harbor", "assets/pictures", ["poster.png"])?
+let poster = app.renderer.decals.add(flat_renderer.Decal { texture: textures[0], position, normal, width: 0.6, height: 0.8 })
+app.renderer.decals.remove(poster)
+app.renderer.unload_decal_textures("harbor")
+```
+
+- `position` is the middle of the picture on the surface, and `normal` points away from the surface.
+- A decal lies on all solid models within `depth`, so it follows uneven ground. It does not lie on transparent models and glass. Keep `depth` small where people walk, because it also lies on what moves through it.
+- It gets the light, the shadows and the shine of the surface. The transparent parts of the picture show the surface.
+- A later decal covers an earlier one.
+- A frame draws the nearest 256 decals in view. `app.renderer.decals.dropped_count` says how many it left out, and `App` writes one warning into the log.
+
 ## Particles, lines and your own drawing in the scene
 
 A game opens the scene pass itself when it draws more than models. These lines replace `app.present`:
