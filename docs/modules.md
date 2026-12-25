@@ -125,7 +125,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `utility_ai` | Utility scoring of actions and positions over several frames, plans of several actions, think time, cover positions | `interfaces` |
 | `vehicles` | Vehicle kinds, driving on any ground or in a `static_world`, grip and slides, a handbrake, suspension, jumps, hits that two vehicles share, water, the pose of the body and the wheels, getting in and out, doors, fuel, damage, keys, lamps, and a driver AI that follows a path | `character_controller`, `geometry`, `interfaces`, `static_world` |
 | `vehicles_view` | The rig of a moving vehicle: wheels, doors, steering, lamps, and the hands and feet of each rider | `locomotion`, `skeleton`, `vehicles` |
-| `animals` | Herds that graze and flee, animals that guard a den, young that follow, steering around obstacles, bird flocks, and poultry with a leader | `easing`, `geometry`, `interfaces`, `rand`, `save` |
+| `animals` | Kinds with their own pace and turn rates. Herds that graze and flee, animals that guard a den, young that follow, steering around obstacles, bird flocks, and poultry with a leader | `easing`, `geometry`, `interfaces`, `rand`, `save` |
 | `inventory` | Items in a grid, in slots or in a pile: free space, stacks, splitting, moves inside a container and between containers, weight | |
 | `house_generator` | A house from a type and a seed: rooms, inner walls, doorways and furniture, with a free path to each | `data_tables`, `rand` |
 | `power_grid` | Power sources, consumers and switches: who supplies whom, damage, and timed repairs | |
