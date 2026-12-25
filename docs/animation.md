@@ -175,6 +175,8 @@ The next faults come from `animation_check.motion_faults`. It needs only a list 
 | | How much lower the hips of an upright walk forward are as the legs pass than an eighth of the cycle before | 0.4 cm |
 | | The bend of the carrying knee in that walk, as the legs pass and as the heel lands | 20 degrees |
 
+`animation_check.strap_faults` needs a list of `StrapMoment`: the points of a strap and the limbs near it, all in the space of the prop. It reports `strap through a limb` when a limb goes through the strap between two moments. A limb that leaves past its own end is no fault.
+
 - `hand off the grip` leaves out a hand that holds another prop, such as a magazine: `BodyMoment.holds_other_prop`. With `PropMoment.support_rear` the hand may rest anywhere between `support` and that point.
 - `sway` and `crooked stance` leave out 0.4 s before a foot lifts and after it lands. The weight must move there.
 - `sway` allows more when a hand cannot reach its place with the hips in the median pose. An arm is 65 cm long.
