@@ -1,6 +1,6 @@
 # Hemoglobine logo, splash screen and loading screen
 
-`brand` draws the HEMOGLOBINE wordmark into a `ui.Canvas`. The letters are a grid of 256 × 61 cells in `lettering.blood`. They need no image and no font.
+`brand` draws the HEMOGLOBINE wordmark into a `game_ui.Canvas`. The letters are a grid of 256 × 61 cells in `lettering.blood`. They need no image and no font.
 
 | You want to show | Take |
 |---|---|

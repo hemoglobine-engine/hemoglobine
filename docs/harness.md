@@ -1,0 +1,99 @@
+# Agents and the running game
+
+Everything that a person can do with the engine, an agent can do too. Three parts make this work:
+
+- The harness inside of each game (`application`, `harness`, `inspection`). Other programs send it commands while the game runs.
+- The MCP server `apps/agent_server`. Agents reach the harness, the compiler and the documents through it.
+- The editor `apps/game_editor`. It uses the same harness, so a person and an agent work on the same game at the same time.
+
+## Start
+
+`.mcp.json` names the server, so an agent that opens this repository or the folder of a game made in the editor or with `new_game` has its tools at once. By hand:
+
+```zsh
+tools/agent_server.sh
+```
+
+The skills in `.claude/skills` say how to work with it: `hemoglobine`, `hemoglobine-verify`, `hemoglobine-new-game` and `hemoglobine-module`.
+
+## Check levels without a game
+
+What stands in a file needs no running game and no picture. `check_levels` reads the levels of the project and computes what is wrong, in the process of the MCP server:
+
+```
+FAIL  float: Wall 1 hangs 1.5 m above the ground, and 0.02 m is allowed (level.json)
+```
+
+It finds objects that float, sink, overlap, stand twice at one place or outside of the field, unknown kinds and models, and broken numbers and rows. `kinds.json` beside the level says how large each kind is and what it looks like. `levels.KindTable` reads it for the game too, as in `samples/level_editor`, so the game and the checks cannot disagree. `rules.json` holds what must be true in this game: `reach`, such as that the player gets to each gem, and `count`. A walker goes over flat ground only.
+
+An agent does not get past the checks in silence. `start_game` and the start of the editor refuse while a level has faults, each tool that changes a level answers with the new ones, and a hook of Claude Code checks each edit and the end of a turn. An agent ends only when the faults are mended or when its last message names them. A game that an agent starts from the shell is not stopped at its start, only at the next edit or end. A person starts a game all the same, and the page Problems of the editor shows the faults. A person can also accept faults: `tools/check_scenes.sh --accept` writes them into `known_faults.json`.
+
+`tools/check_scenes.sh [FOLDER or FILE]` is the same for a build. Its exit code is 0 without a fault and 1 with one.
+
+## What the harness promises
+
+- **No call stops the game.** Commands wait in the game until a frame can answer them, and the answers come in any order.
+- **Any number at once.** Many agents and the editor use one game, and one agent uses many games.
+- **A look is not seen by the player.** It is an extra frame without time in it, with a camera of its own.
+- **An answer is measured.** `check` counts the pixels of an object that are really visible, by drawing it alone and comparing the depth with the scene.
+- **Time is free.** `run` plays a minute of a small game in about two seconds. The rules of the game take the same fixed steps as in play.
+
+## The editor
+
+```zsh
+tools/editor.sh                  # opens this workspace
+tools/editor.sh ../my_game       # opens the workspace of a game
+```
+
+The window is made with the `ui` package of Blood. The picture in its middle comes from the game itself, which runs as a program of its own and draws into memory that both share. So the picture costs no copy, a game that crashes does not take the editor along, and a new build takes the place of the old one while the window stays.
+
+| Place | What it holds |
+|---|---|
+| Left | Above, the scene: the objects of the game, and its level if it has one. Below, the files of the project. A click on a file opens it in the program that the person uses for it |
+| Middle | The game. Play sends keys and mouse to it. Inspect turns the camera, chooses objects, and moves, turns and sizes them with handles |
+| Right | The values of the object, the light and the weather, and a form for each command |
+| Below | The log, the problems of the last build, the published values, what agents ask and get, and the time of each part of a frame |
+
+The start screen (⇧⌘O) has the recent projects, the samples, and the games that run now, also those of agents. `editor` opens it with `start_screen`, and `open_folder` with the folder of a project opens that project.
+
+⌘K finds everything: buttons, projects, and each command that an agent has. A change of a level item goes into the level, with undo and a file. A change of another object only holds that object in the picture (`set_object`), until `free` gives it back to the game.
+
+Changes of a level live in the running game until Save writes the file. Start, Stop and opening another folder refuse while there are such changes; the same order once more throws them away. When a person closes the window, the changes go into the file of the level.
+
+Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press its buttons, click and type. With `own` an agent gets an editor without a window for itself.
+
+## A game for agents
+
+A game with `application.App` answers all common commands without a line of code. Two calls make it easy to talk about, and they cost nothing while nobody is connected:
+
+```blood
+app.publish("points", game.points)
+app.label(gate_instance, "Gate")
+```
+
+`check` and `run` then take `{"value":"points","above":10}` and `{"object":"Gate","visible":true}`. All instances with the same label count as one object.
+
+A game can offer commands of its own:
+
+```blood
+app.offer_commands([harness.CommandInfo { name: "jump_to_wave", about: "Starts a wave.", parameters: [harness.Parameter { name: "wave", kind: .Integer, about: "Its number.", is_required: true }] }])
+```
+
+It takes them once a frame with `app.take_commands()` and answers each with `app.answer` or `app.refuse`. `samples/level_editor` offers the commands of `level_commands` this way.
+
+## Without the MCP server
+
+Two variables turn the harness on:
+
+| Variable | Meaning |
+|---|---|
+| `HEMOGLOBINE_HARNESS` | `offscreen` draws without a window, `window` shows one |
+| `HEMOGLOBINE_PICTURE` | The size of the picture without a window, such as `1600x1000@2` |
+
+The game then writes `~/Library/Caches/hemoglobine/sessions/PROCESS.json` with the path of its socket. Each line there is one JSON object: `{"id":1,"command":"look","arguments":{"object":"Gate"}}`. The answer has the same `id`, and a `result` or an `error`. The command `commands` lists everything that the game takes.
+
+A picture does not go through the socket. The answer of `look` names a shared surface of macOS, and the reader sends `release` with its number when it has read it.
+
+A game says with `app.note_unsaved_changes` what would be lost at its end. `quit` refuses then and names it, and goes on with `{"discard_changes":true}`. The MCP tools `stop_game`, `start_game` and `open_folder` do the same.
+
+A game without a window ends by itself when nobody asks it anything for ten minutes. One with unsaved changes sleeps until somebody asks. An app of a game, from `make_app` or `tools/app.sh`, has no harness: a player's app opens no socket.

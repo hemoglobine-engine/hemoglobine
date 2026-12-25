@@ -16,6 +16,7 @@ pub struct Runner {
     pub window: Option<frame_loop.Runner> = .None
     pub frame_count: u64 = 0
     script_run: Option<ScriptRun> = .None
+    harness_run: Option<HarnessRun> = .None
     script_error: Option<str> = .None
     mouse_locked: bool = false
     cursors: Option<platform.CursorSet> = .None
@@ -32,32 +33,71 @@ pub fn App.start(mut app: App, config: AppConfig) -> Runner needs { platform.Rt,
         let target = app.renderer.gpu.create_texture(.Bgra8, script.width, script.height, true, false)
         return Runner { script_run: .Some(ScriptRun { target, script: replay.Script.parse(script.text), config: script.clone() }) }
     }
+    if app.link.offscreen_size.is_some() { return Runner {} }
     let window = frame_loop.Runner.new(platform.Window.open(app.renderer.gpu, config.title, config.width, config.height, config.bring_to_front))
-    window.run_when_hidden = config.run_when_hidden
+    window.run_when_hidden = config.run_when_hidden || app.link.is_on
     if config.is_fullscreen { app.set_fullscreen(true) }
     let cursors = if config.cursor_styles is .Some(styles) { platform.CursorSet.new(styles.plain, styles.hand) } else { platform.CursorSet.system() }
     Runner { window: .Some(move window), cursors: .Some(move cursors), has_own_cursors: config.cursor_styles.is_some() }
 }
 
 pub fn App.next_frame(mut app: App, mut runner: Runner) -> Option<FrameContext> needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if app.link.is_on { return app.next_harness_frame(mut runner) }
     if runner.script_run.take() is .Some(taken) {
         let script_run = move taken
         let context = app.begin_script_frame(mut script_run, mut runner.script_error)
         runner.script_run = .Some(move script_run)
         return context
     }
+    app.next_window_frame(mut runner)
+}
+
+fn App.next_window_frame(mut app: App, mut runner: Runner) -> Option<FrameContext> needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let .Some(taken) = runner.window.take() else { return .None }
     let window = move taken
-    let context = app.begin_window_frame(mut window)
+    let context = app.begin_window_frame(mut window, mut runner)
     runner.set_window(move window)
     context
 }
+
+fn App.next_harness_frame(mut app: App, mut runner: Runner) -> Option<FrameContext> needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if runner.harness_run.is_none() {
+        let opened = HarnessRun.open(app.link.folder, app.link.title, app.link.offscreen_size)
+        if opened.is_none() {
+            app.log.write(.Error, "The harness cannot open a socket in ${app.link.folder}")
+            app.link.is_on = false
+            if app.link.offscreen_size.is_some() { app.input.quit_requested = true }
+        }
+        if std.mem.replace(mut runner.harness_run, move opened) is .Some(previous) { previous.close() }
+    }
+    let .Some(taken) = runner.harness_run.take() else { return .None }
+    let run = move taken
+    app.log_file_problems(mut run)
+    let turn = app.serve_harness(mut run)
+    let context: Option<FrameContext> = match move turn {
+        .Look { context } => .Some(move context)
+        .Idle => .None
+        .Normal => if run.offscreen.is_some() { app.begin_offscreen_frame(mut run) } else {
+            runner.set_harness_run(move run)
+            return app.next_window_frame(mut runner)
+        }
+    }
+    runner.set_harness_run(move run)
+    context
+}
+
+// Files of other programs that ended badly, and those of this one when it ends.
+priv fn App.log_file_problems(mut app: App, mut run: HarnessRun) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } { for problem in run.server.take_problems() { app.log.write(.Warning, problem) } }
 
 fn Runner.set_window(mut runner: Runner, move window: frame_loop.Runner) needs { platform.Rt } {
     if std.mem.replace(mut runner.window, .Some(move window)) is .Some(previous) { let _ = previous.stop() }
 }
 
-fn App.begin_window_frame(mut app: App, mut window: frame_loop.Runner) -> Option<FrameContext> needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+fn Runner.set_harness_run(mut runner: Runner, move run: HarnessRun) needs { platform.Rt, std.sys.Fs } {
+    if std.mem.replace(mut runner.harness_run, .Some(move run)) is .Some(previous) { previous.close() }
+}
+
+fn App.begin_window_frame(mut app: App, mut window: frame_loop.Runner, mut runner: Runner) -> Option<FrameContext> needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     if app.has_shown_lost_input {
         app.lost_input = false
         app.has_shown_lost_input = false
@@ -77,10 +117,19 @@ fn App.begin_window_frame(mut app: App, mut window: frame_loop.Runner) -> Option
     app.log_decal_limit()
     app.changed_files = app.watcher.take_changed_files(turn.total_time)
     app.frame_time = FrameTime { seconds: turn.dt, total_seconds: turn.total_time }
-    app.update_steps(turn.display_time)
-    app.begin_frame(turn.drawable.texture.w, turn.drawable.texture.h, window.window.scale.to_f32(), turn.total_time.to_f32())
-    let frame_loop.FrameContext { frame, drawable, dt, total_time, .. } = move turn
-    .Some(FrameContext { frame: move frame, target: drawable.texture, dt, total_time })
+    let step_time = turn.display_time
+    if runner.harness_run.take() is .Some(taken) {
+        let run = move taken
+        app.frame_time = app.link.advance(turn.dt.to_f64())
+        app.play_harness_input(mut run, app.frame_time.seconds)
+        step_time = app.link.clock_time()
+        runner.set_harness_run(move run)
+    }
+    let time = app.frame_time
+    app.update_steps(step_time)
+    app.begin_frame(turn.drawable.texture.w, turn.drawable.texture.h, window.window.scale.to_f32(), time.total_seconds.to_f32())
+    let frame_loop.FrameContext { frame, drawable, .. } = move turn
+    .Some(FrameContext { frame: move frame, target: drawable.texture, dt: time.seconds, total_time: time.total_seconds })
 }
 
 fn App.begin_script_frame(mut app: App, mut script_run: ScriptRun, mut script_error: Option<str>) -> Option<FrameContext> needs { platform.Rt } {
@@ -132,9 +181,31 @@ pub fn App.present_scene(mut app: App, mut runner: Runner, move context: FrameCo
 }
 
 pub fn App.end_frame(mut app: App, mut runner: Runner, move context: FrameContext) needs { platform.Rt, std.sys.Fs, std.sys.Clock } {
-    let FrameContext { frame, dt, .. } = move context
+    let FrameContext { frame, target, dt, total_time } = move context
+    if app.link.look.is_some() {
+        if runner.harness_run.take() is .Some(taken) {
+            let run = move taken
+            app.end_look(mut run, move frame)
+            runner.set_harness_run(move run)
+        } else { frame.commit(true) }
+        return
+    }
     app.step_sound(dt)
     runner.frame_count += 1
+    if runner.harness_run.take() is .Some(taken) {
+        let run = move taken
+        app.link.last_width = target.w
+        app.link.last_height = target.h
+        app.link.last_scale = app.input_scale()
+        app.finish_harness_frame(mut run)
+        if run.offscreen.is_some() {
+            run.show_frame(move frame, total_time, shown_camera(app.renderer.view.cam))
+            runner.set_harness_run(move run)
+            app.window_requests.rumbles.clear()
+            return
+        }
+        runner.set_harness_run(move run)
+    }
     if runner.window.take() is .Some(taken) {
         let window = move taken
         window.end_frame(move frame)
@@ -165,7 +236,13 @@ fn ScriptRun.save_picture_named(script_run: ScriptRun, name: str) -> Option<str>
 }
 
 pub fn App.stop(mut app: App, move runner: Runner) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ScriptError } {
-    let Runner { window, script_error, .. } = move runner
+    let Runner { window, script_error, harness_run, .. } = move runner
+    if move harness_run is .Some(open_run) {
+        let run = move open_run
+        run.leave_list()
+        app.log_file_problems(mut run)
+        run.close()
+    }
     if move window is .Some(window_runner) { if window_runner.stop() is .Some(message) { app.log.write(.Error, "GPU: $message") } }
     if script_error is .Some(message) { app.log.write(.Error, "Script: $message") }
     app.log.close()

@@ -1,0 +1,167 @@
+namespace harness
+
+priv const MAX_LINE_BYTES: u64 = 16_000_000
+priv const MAX_ACTIVITY_TEXT: u64 = 400
+priv const MAX_OPEN_COMMANDS: u64 = 200
+// These come many times a second, and say nothing that a person wants to read.
+priv const QUIET_COMMANDS: [str; 6] = ["input", "watch", "release", "commands", "introduce", "describe"]
+
+priv struct ClientSlot { number: u64, connection: platform.LocalConnection, input: LineBuffer = LineBuffer {}, events: Vec<str> = [], name: str = "" }
+
+priv struct OpenCommand { ticket: Ticket, name: str, arguments: str }
+
+// What one client did, for the others that watch `activity`.
+@derive(std.Json) pub struct Activity { pub who: str, pub command: str, pub arguments: str, pub is_failure: bool, pub answer: str }
+
+// Any number of clients talk to one running game at the same time. No call waits for a client.
+pub struct Server { priv listener: platform.LocalListener, priv session: Session, priv clients: Vec<ClientSlot> = [], priv next_client: u64 = 1, priv open_commands: Vec<OpenCommand> = [], priv problems: Vec<str> = [] }
+
+pub fn Server.open(folder: str, title: str, is_offscreen: bool) -> Option<Server> needs { platform.Rt, std.sys.Fs } {
+    let process = platform.process_id()
+    let session = Session { process, title: title.clone(), program: platform.process_name(), working_folder: platform.working_folder(), is_offscreen, socket: "$folder/$process.sock" }
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        if std.sys.Fs.exists(session.socket)? { std.sys.Fs.remove(session.socket)? }
+    } catch { std.sys.IoError { .. } => return .None }
+    let .Some(listener) = platform.LocalListener.open(session.socket) else { return .None }
+    try { std.sys.Fs.write(session.info_path(folder), std.bytes.of_str(std.json.encode(session)))? } catch { std.sys.IoError { .. } => {
+        listener.close()
+        return .None
+    } }
+    .Some(Server { listener: move listener, session: move session, problems: remove_old_sessions(folder) })
+}
+
+// What went wrong with the files of the sessions since the last call. The owner writes it where somebody reads it.
+pub fn Server.take_problems(mut server: Server) -> Vec<str> { std.mem.take(mut server.problems) }
+
+// Gives the session another title, for a program that turns to other work. Whoever looks for it finds the new one.
+pub fn Server.set_title(mut server: Server, folder: str, title: str) needs { std.sys.Fs } {
+    if server.session.title == title { return }
+    server.session.title = "$title"
+    try { std.sys.Fs.write_atomic(server.session.info_path(folder), std.bytes.of_str(std.json.encode(server.session)))? } catch {
+        std.sys.IoError { kind, path } => server.problems.push("Others do not find this program as $title, because $path cannot be written: ${kind.message()}")
+    }
+}
+
+pub fn Server.process(server: Server) -> u64 { server.session.process }
+
+pub fn Server.client_count(server: Server) -> u64 { server.clients.len() }
+
+// Appends the commands that have arrived. A line that is no command gets its answer here.
+pub fn Server.receive(mut server: Server, mut out: Vec<Command>) needs { platform.Rt } {
+    while server.listener.accept() is .Some(connection) {
+        server.clients.push(ClientSlot { number: server.next_client, connection: move connection })
+        server.next_client += 1
+    }
+    for i in 0..server.clients.len() {
+        server.clients[i].connection.flush()
+        let _ = server.clients[i].connection.receive(mut server.clients[i].input.bytes)
+        if server.clients[i].input.bytes.len() > MAX_LINE_BYTES { server.clients[i].input.bytes.clear() }
+        for line in server.clients[i].input.take_lines() {
+            match parse_request(line, server.clients[i].number) {
+                .Ok(command) => {
+                    server.note_command(command)
+                    out.push(command)
+                }
+                .Err(text) => server.clients[i].connection.send(std.bytes.of_str(failure_line(0, "no command: $text")))
+            }
+        }
+    }
+    server.drop_closed_clients()
+}
+
+priv fn Server.drop_closed_clients(mut server: Server) needs { platform.Rt } {
+    let clients = std.mem.take(mut server.clients)
+    for slot in move clients {
+        if slot.connection.is_open() {
+            server.clients.push(move slot)
+            continue
+        }
+        let ClientSlot { connection, .. } = move slot
+        connection.close()
+    }
+}
+
+priv fn Server.send_line(mut server: Server, client: u64, line: str) needs { platform.Rt } {
+    for i in 0..server.clients.len() { if server.clients[i].number == client { server.clients[i].connection.send(std.bytes.of_str(line)) } }
+}
+
+// `value` is JSON.
+pub fn Server.answer(mut server: Server, ticket: Ticket, value: str) needs { platform.Rt } {
+    server.send_activity(ticket, value, false)
+    server.send_line(ticket.client, result_line(ticket.request, value))
+}
+
+pub fn Server.refuse(mut server: Server, ticket: Ticket, text: str) needs { platform.Rt } {
+    server.send_activity(ticket, text, true)
+    server.send_line(ticket.client, failure_line(ticket.request, text))
+}
+
+pub fn Server.is_connected(server: Server, ticket: Ticket) -> bool { server.clients.find_index({ client => client.number == ticket.client }).is_some() }
+
+pub fn Server.name_client(mut server: Server, ticket: Ticket, name: str) { for i in 0..server.clients.len() { if server.clients[i].number == ticket.client { server.clients[i].name = "$name" } } }
+
+priv fn Server.note_command(mut server: Server, command: Command) {
+    if !server.has_watcher("activity") || QUIET_COMMANDS.any({ name => name == command.name }) { return }
+    if server.open_commands.len() >= MAX_OPEN_COMMANDS { let _ = (try { server.open_commands.remove(0)? }).ok() }
+    server.open_commands.push(OpenCommand { ticket: command.ticket, name: command.name.clone(), arguments: shorten(command.arguments) })
+}
+
+priv fn shorten(text: str) -> str {
+    if text.len() <= MAX_ACTIVITY_TEXT { return "$text" }
+    let end = MAX_ACTIVITY_TEXT
+    while end > 0 && !std.text.is_char_boundary(text, end) { end -= 1 }
+    "${text[..end]}…"
+}
+
+// The client that sent the command gets its answer, and all others hear what happened.
+priv fn Server.send_activity(mut server: Server, ticket: Ticket, answer: str, is_failure: bool) needs { platform.Rt } {
+    let .Some(index) = server.open_commands.find_index({ open => open.ticket == ticket }) else { return }
+    let .Some(open) = (try { server.open_commands.remove(index)? }).ok() else { return }
+    let who = "client ${ticket.client}"
+    for client in server.clients { if client.number == ticket.client && client.name != "" { who = client.name.clone() } }
+    let line = event_line("activity", std.json.encode(Activity { who, command: open.name.clone(), arguments: open.arguments.clone(), is_failure, answer: shorten(answer) }))
+    for i in 0..server.clients.len() { if server.clients[i].number != ticket.client && server.clients[i].events.contains("activity") && !server.clients[i].connection.has_unsent() { server.clients[i].connection.send(std.bytes.of_str(line)) } }
+}
+
+pub fn Server.watch_event(mut server: Server, ticket: Ticket, name: str) {
+    for i in 0..server.clients.len() { if server.clients[i].number == ticket.client && !server.clients[i].events.contains(name) { server.clients[i].events.push(name.clone()) } }
+}
+
+pub fn Server.has_watcher(server: Server, name: str) -> bool {
+    for client in server.clients { if client.events.contains(name) { return true } }
+    false
+}
+
+// A client that has not read its last messages misses an event, so a slow client never fills the memory.
+pub fn Server.send_event(mut server: Server, name: str, value: str) needs { platform.Rt } {
+    let line = event_line(name, value)
+    for i in 0..server.clients.len() {
+        if server.clients[i].events.contains(name) && !server.clients[i].connection.has_unsent() { server.clients[i].connection.send(std.bytes.of_str(line)) }
+    }
+}
+
+// The files that have something to read when a client comes or speaks, for a program that waits for other things too.
+pub fn Server.wait_files(server: Server) -> Vec<i32> {
+    let files: Vec<i32> = [server.listener.file_number()]
+    for client in server.clients { files.push(client.connection.file_number()) }
+    files
+}
+
+// Returns when a client has something to say, or after the time.
+pub fn Server.wait(server: Server, milliseconds: u64) needs { platform.Rt } { let _ = platform.wait_for_input(server.wait_files(), milliseconds) }
+
+// Takes the session out of the list, so that nobody finds it any more. `take_problems` says then what stayed behind.
+pub fn Server.leave_list(mut server: Server, folder: str) needs { std.sys.Fs } { server.session.remove_files(folder, mut server.problems) }
+
+// Without `leave_list` before it, the next `Server.open` in this folder removes what stays behind here, or reports it.
+pub fn Server.close(move server: Server, folder: str) needs { platform.Rt, std.sys.Fs } {
+    let Server { listener, session, clients, .. } = move server
+    for slot in move clients {
+        let ClientSlot { connection, .. } = move slot
+        connection.close()
+    }
+    listener.close()
+    let left: Vec<str> = []
+    session.remove_files(folder, mut left)
+}

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Opens the editor of the engine: tools/editor.sh [WORKSPACE] [--open GAME] [--headless] | --build | --app
+# WORKSPACE is the folder with workspace.blood, and the current folder without it. --open starts with that game.
+# --headless draws into memory, for agents. --build only builds the program.
+# --app makes "out/Hemoglobine Editor.app" in the engine, which opens with a double click.
+# It needs Blood 0.0.22 ($BLOOD, blood on the PATH, or ~/.blood/bin/blood).
+set -euo pipefail
+engine=$(cd "$(dirname "$0")/.." && pwd)
+root=$PWD
+only_build=false
+makes_app=false
+options=()
+while [ $# -gt 0 ]; do
+	case $1 in
+	--build) only_build=true ;;
+	--app) makes_app=true ;;
+	--open) options+=(--open "${2:?--open needs the name of a game}"); shift ;;
+	--headless) options+=(--headless) ;;
+	-*) echo "editor.sh: error: there is no option $1" >&2; exit 1 ;;
+	*) root=$(cd "$1" && pwd) ;;
+	esac
+	shift
+done
+export BLOOD=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
+program=$engine/apps/game_editor/out/editor
+mkdir -p "$(dirname "$program")"
+cd "$engine"
+if ! "$BLOOD" build game_editor.main -o "$program" >&2; then
+	if $only_build || [ ! -x "$program" ]; then
+		echo "editor.sh: error: the editor does not build" >&2
+		exit 1
+	fi
+	echo "editor.sh: the engine does not compile, so the last editor opens" >&2
+fi
+if $only_build; then exit 0; fi
+if $makes_app; then exec "$program" --root "$engine" --make-app; fi
+cd "$root"
+exec "$program" --root "$root" ${options[@]+"${options[@]}"}

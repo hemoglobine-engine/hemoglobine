@@ -1,0 +1,116 @@
+namespace workbench
+
+priv const PICTURE: str = "apps/game_editor/icon.png"
+// The script of a build that makes a small program.
+priv const GOOD_BUILD: str = "cp /usr/bin/true \"$$3\"\n"
+
+priv fn json_of(text: str) -> std.json.Value { (try { std.json.decode<std.json.Value>(text)? }).ok() ?? std.json.Value.from_u64(0) }
+
+// The output of a program that passes, or nothing.
+priv fn output_of(words: [str]) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let job = Job.start(1, "tool", words, "/")
+    let started = std.sys.Clock.now()
+    while job.is_running() && std.sys.Clock.now() - started < 10_000_000_000 { job.update() }
+    let answer: Option<str> = if job.state == .Passed { .Some("${job.output.trim()}") } else { .None }
+    job.drop()
+    answer
+}
+
+priv fn text_in(path: str) -> str needs { std.sys.Fs } { (try { std.sys.Fs.read_text(path)? }).ok() ?? "no text" }
+
+test "a packed game has its program, its files, its facts, an icon and a signature" {
+    provide { platform.Rt, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let picture = std.sys.Fs.resolve(PICTURE)?
+        let root = make_toy("pack", GOOD_BUILD)?
+        std.sys.Fs.make_dir_all("$root/assets/deep/empty")?
+        std.sys.Fs.make_dir_all("$root/shared")?
+        std.sys.write_text("$root/shared/sound", "loud")?
+        std.sys.write_text("$root/assets/deep/model", "round")?
+        std.sys.write_text("$root/engine/shader", "bright")?
+        std.sys.Fs.symlink("../shared", "$root/assets/linked")?
+        std.sys.Fs.symlink("deep/model", "$root/assets/model")?
+        let .Some(bench) = open_toy(root) else { std.test.fail_msg("no workspace"); return }
+        let started = bench.start_task("make_app", json_of("{\"game\":\"toy\",\"title\":\"Tom & <Toy>\",\"files\":[\"./assets/\",\"engine/shader\"],\"icon\":\"$picture\"}"))
+        finish_jobs(mut bench)
+        let app = "$root/out/Tom & <Toy>.app"
+        assert started == .Ok(1)
+        if bench.jobs[0].state != .Passed { std.test.fail_msg(bench.jobs[0].output) }
+        assert bench.jobs[0].output.starts_with("$app is ready. It has ") && names_in("$root/out") == "Tom & <Toy>.app toy"
+        let resources = "$app/Contents/Resources"
+        assert names_in("$app/Contents") == "Info.plist MacOS Resources _CodeSignature" && names_in("$app/Contents/MacOS") == "toy" && names_in(resources) == "assets engine icon.icns"
+        // Links have become files, and a folder without files is there too.
+        assert names_in("$resources/assets") == "deep linked model" && names_in("$resources/assets/deep") == "empty model" && text_in("$resources/assets/linked/sound") == "loud" && text_in("$resources/assets/model") == "round" && text_in("$resources/engine/shader") == "bright"
+        assert is_file("$resources/assets/model") && (try { std.sys.Fs.stat("$resources/assets/linked")?.kind }).ok() == .Some(.Dir)
+        for (key, value) in [("CFBundleName", "Tom & <Toy>"), ("CFBundleIdentifier", "local.toy"), ("CFBundleExecutable", "toy"), ("CFBundlePackageType", "APPL"), ("CFBundleShortVersionString", "0.1"), ("LSMinimumSystemVersion", "14.0"), ("LSApplicationCategoryType", "public.app-category.games"), ("NSHighResolutionCapable", "true"), ("CFBundleIconFile", "icon")] {
+            let found = output_of(["/usr/bin/plutil", "-extract", "$key", "raw", "$app/Contents/Info.plist"]) ?? "nothing"
+            if found != value { std.test.fail_msg("$key is $found") }
+        }
+        assert output_of(["/usr/bin/codesign", "--verify", "--strict", app.clone()]).is_some()
+        // The next one does not take its place.
+        assert bench.start_task("make_app", json_of("{\"game\":\"toy\",\"title\":\"Tom & <Toy>\",\"files\":[\"assets\"]}")) == .Err("$app is there already. Remove it first.")
+        bench.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "an app that cannot be made says why and leaves nothing behind" {
+    provide { platform.Rt, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = make_toy("no-pack", GOOD_BUILD)?
+        std.sys.Fs.make_dir_all("$root/assets")?
+        std.sys.write_text("$root/no_picture.png", "text")?
+        std.sys.Fs.make_dir_all("$root/round")?
+        std.sys.Fs.symlink("../round", "$root/round/again")?
+        std.sys.Fs.symlink("..", "$root/assets/all")?
+        let .Some(bench) = open_toy(root) else { std.test.fail_msg("no workspace"); return }
+        // Nothing of these begins.
+        for (title, files, icon, reason) in [
+            (" ", "\"build\"", "", "needs a name"), ("a/b", "\"build\"", "", "cannot contain / or :"), (".a", "\"build\"", "", "begin with a point"), ("A", "", "", "at least one file"), ("A", "\"/etc/hosts\"", "", "/etc/hosts is not a path inside of $root")
+            ("A", "\"round/../../x\"", "", "is not a path inside of"), ("A", "\"sounds\"", "", "There is no $root/sounds."), ("A", "\".\"", "", "holds the app itself"), ("A", "\"out\"", "", "holds the app itself"), ("A", "\"build\"", "x.png", "There is no picture $root/x.png.")
+        ] {
+            let answer = match bench.start_task("make_app", json_of("{\"game\":\"toy\",\"title\":\"$title\",\"files\":[$files],\"icon\":\"$icon\"}")) { .Ok(_) => "it began", .Err(problem) => move problem }
+            if !answer.contains(reason) { std.test.fail_msg("$title $files: $answer") }
+        }
+        assert bench.jobs.len() == 0
+        // These fail in the middle.
+        for (files, icon, reason) in [("\"round\"", "", "leads back to a folder that holds it"), ("\"assets\"", "", "leads back to a folder that holds it"), ("\"build\"", "no_picture.png", "Cannot extract image")] {
+            let _ = bench.start_task("make_app", json_of("{\"game\":\"toy\",\"files\":[$files],\"icon\":\"$icon\"}"))
+            finish_jobs(mut bench)
+            let last = bench.jobs.len() - 1
+            if bench.jobs[last].state != .Failed || !bench.jobs[last].output.contains(reason) { std.test.fail_msg("$files $icon: ${bench.jobs[last].output}") }
+            assert names_in("$root/out") == "toy"
+        }
+        // A person stops this one.
+        let _ = bench.start_task("make_app", json_of("{\"game\":\"toy\",\"files\":[\"build\"]}"))
+        bench.stop_job(4)
+        assert bench.jobs[3].state == .Stopped && names_in("$root/out") == "toy"
+        bench.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "the app of the editor knows its engine and takes the place of an older one only when it is complete" {
+    provide { platform.Rt, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let picture = std.sys.Fs.resolve(PICTURE)?
+        let root = make_toy("pack-editor", "")?
+        let engine = "${std.sys.Fs.resolve(root)?}/engine"
+        let app = "$engine/out/Hemoglobine Editor.app"
+        std.sys.Fs.make_dir_all("$engine/apps/game_editor")?
+        std.sys.Fs.make_dir_all(app)?
+        std.sys.write_text("$app/old", "old")?
+        let _ = std.sys.Fs.copy_file(picture, "$engine/apps/game_editor/icon.png")?
+        std.sys.write_text("$engine/build", "exit 1\n")?
+        let .Some(bench) = open_toy(root) else { std.test.fail_msg("no workspace"); return }
+        let _ = bench.start_task("make_editor_app", json_of("{}"))
+        finish_jobs(mut bench)
+        assert bench.jobs[0].state == .Failed && names_in(app) == "old" && names_in("$engine/out") == "Hemoglobine Editor.app"
+        let is_written = (try { std.sys.write_text("$engine/build", "test $$1 = game_editor.main && $GOOD_BUILD")? }).is_ok()
+        let _ = bench.start_task("make_editor_app", json_of("{}"))
+        finish_jobs(mut bench)
+        if bench.jobs[1].state != .Passed { std.test.fail_msg(bench.jobs[1].output) }
+        assert is_written && names_in(app) == "Contents" && names_in("$app/Contents/MacOS") == "editor" && names_in("$app/Contents/Resources") == "engine_folder icon.icns" && names_in("$engine/out") == "Hemoglobine Editor.app"
+        assert text_in("$app/Contents/Resources/engine_folder") == engine
+        for (key, value) in [("CFBundleName", "Hemoglobine Editor"), ("CFBundleIdentifier", "org.hemoglobine.editor"), ("LSApplicationCategoryType", "public.app-category.developer-tools")] { assert output_of(["/usr/bin/plutil", "-extract", "$key", "raw", "$app/Contents/Info.plist"]) == .Some("$value") }
+        bench.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}

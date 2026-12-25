@@ -1,0 +1,547 @@
+namespace application
+
+priv const FAST_STEPS: u64 = 6
+priv const MAX_LOOK_SURFACES: u64 = 8
+priv const LEASE_NANOSECONDS: u64 = 20_000_000_000
+priv const LONELY_NANOSECONDS: u64 = 600_000_000_000
+// A window keeps two frames in flight and a game without one keeps a single frame. The frame of a probe is complete when so many more have begun.
+priv const PROBE_FRAMES_WITH_WINDOW: u64 = 2
+priv const PROBE_FRAMES_OFFSCREEN: u64 = 1
+priv const IDLE_MILLISECONDS: u64 = 50
+priv const ANSWERED_WITH_FACTS: [str; 6] = ["describe", "find", "pick", "texts", "values", "click"]
+
+priv struct CheckJob { ticket: harness.Ticket, checks: Vec<inspection.Check>, seen: Vec<Option<inspection.CheckResult>> }
+
+priv struct RunJob { ticket: harness.Ticket, left: u64, played: u64 = 0, until: Vec<inspection.Check> = [], is_fast: bool = false, holds_after: bool = false, started: u64 }
+
+priv struct ScriptJob { ticket: harness.Ticket, script: replay.Script, answer: str }
+
+// Somebody wants the game to end.
+@derive(Copy)
+struct QuitJob { ticket: harness.Ticket, discards_changes: bool }
+
+@derive(Copy)
+priv struct ProfileJob { ticket: harness.Ticket, until: u64 }
+
+struct LookJob { ticket: harness.Ticket, options: inspection.LookOptions }
+
+struct LookSurface { shared: platform.SharedTexture, holder: Option<harness.Ticket> = .None, since: u64 = 0 }
+
+@derive(Copy, Eq) priv enum ProbeUse { Free, Check(u64), Look }
+
+@std.Json(deny_unknown_fields) @derive(std.Json) priv struct CheckArguments { checks: Vec<inspection.Check> }
+@std.Json(deny_unknown_fields) @derive(std.Json) priv struct RunArguments { seconds: f64 = 10.0, until: Vec<inspection.Check> = [], fast: bool = true, hold: Option<bool> = .None }
+@std.Json(deny_unknown_fields) @derive(std.Json, Copy) priv struct StepArguments { steps: u64 = 1 }
+@std.Json(deny_unknown_fields) @derive(std.Json, Copy) priv struct HoldArguments { on: bool }
+@std.Json(deny_unknown_fields) @derive(std.Json, Copy) priv struct SpeedArguments { factor: f64 }
+@std.Json(deny_unknown_fields) @derive(std.Json) priv struct PlayArguments { script: str }
+@std.Json(deny_unknown_fields) @derive(std.Json) priv struct IntroduceArguments { name: str }
+@std.Json(deny_unknown_fields) @derive(std.Json, Copy) priv struct ProfileArguments { seconds: f64 = 1.0 }
+@std.Json(deny_unknown_fields) @derive(std.Json, Copy) priv struct ResizeArguments { width: u64, height: u64, scale: f32 = 1.0 }
+@std.Json(deny_unknown_fields) @derive(std.Json, Copy) struct QuitArguments { discard_changes: bool = false }
+@std.Json(deny_unknown_fields) @derive(std.Json) priv struct WatchArguments { event: str }
+@std.Json(deny_unknown_fields) @derive(std.Json, Copy) priv struct ReleaseArguments { surface: u32 }
+@std.Json(deny_unknown_fields) @derive(std.Json, Copy) priv struct LogArguments { after: u64 = 0, only_problems: bool = false }
+
+@derive(std.Json) priv struct NamedCheckResult { passed: bool, found: str }
+@derive(std.Json) priv struct CheckAnswer { passed: bool, results: Vec<NamedCheckResult> }
+@derive(std.Json) priv struct RunAnswer { reached: bool, game_seconds: f64, real_seconds: f64, results: Vec<NamedCheckResult> }
+
+@derive(Copy) struct Size { width: u64, height: u64, scale: f32 }
+
+// All that agents and the editor have asked of this game. The game itself never waits for them.
+struct HarnessRun {
+    server: harness.Server
+    priv folder: str
+    priv fact_commands: Vec<harness.Command> = []
+    priv checks: Vec<CheckJob> = []
+    priv runs: Vec<RunJob> = []
+    priv scripts: Vec<ScriptJob> = []
+    live_events: Vec<LiveInput> = []
+    // The keys and buttons that a person holds down in another program.
+    live_held: Vec<str> = []
+    priv profiles: Vec<ProfileJob> = []
+    quits: Vec<QuitJob> = []
+    looks: Vec<LookJob> = []
+    drawn_look: Option<DrawnLook> = .None
+    surfaces: Vec<LookSurface> = []
+    priv was_look: bool = false
+    priv is_held: bool = false
+    priv speed: f64 = 1.0
+    priv probe_use: ProbeUse = .Free
+    priv probe_age: u64 = 0
+    priv frames_owed: u64 = 2
+    priv sent_log_line: u64 = 0
+    last_company: u64
+    offscreen: Option<OffscreenRun> = .None
+}
+
+enum HarnessTurn { Normal, Look { context: FrameContext }, Idle }
+
+fn HarnessRun.open(folder: str, title: str, offscreen: Option<Size>) -> Option<HarnessRun> needs { platform.Rt, std.sys.Fs, std.sys.Clock } {
+    let .Some(server) = harness.Server.open(folder, title, offscreen.is_some()) else { return .None }
+    let now = std.sys.Clock.now()
+    let screen: Option<OffscreenRun> = if offscreen is .Some(size) { .Some(OffscreenRun { size, due: now }) } else { .None }
+    .Some(HarnessRun { server: move server, folder: "$folder", last_company: now, offscreen: move screen })
+}
+
+fn HarnessRun.set_offscreen(mut run: HarnessRun, move screen: OffscreenRun) needs { platform.Rt } { if std.mem.replace(mut run.offscreen, .Some(move screen)) is .Some(previous) { previous.free() } }
+
+fn HarnessRun.set_drawn_look(mut run: HarnessRun, move look: DrawnLook) needs { platform.Rt } { if std.mem.replace(mut run.drawn_look, .Some(move look)) is .Some(previous) { previous.drop() } }
+
+fn HarnessRun.leave_list(mut run: HarnessRun) needs { std.sys.Fs } { run.server.leave_list(run.folder) }
+
+fn HarnessRun.close(move run: HarnessRun) needs { platform.Rt, std.sys.Fs } {
+    let HarnessRun { server, folder, drawn_look, surfaces, offscreen, .. } = move run
+    if move drawn_look is .Some(look) { look.drop() }
+    for surface in move surfaces {
+        let LookSurface { shared, .. } = move surface
+        shared.free()
+    }
+    if move offscreen is .Some(screen) { screen.free() }
+    server.close(folder)
+}
+
+// Reads what has arrived, answers what is ready, and says what the next frame is for.
+fn App.serve_harness(mut app: App, mut run: HarnessRun) -> HarnessTurn needs { platform.Rt, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if run.decide_quits(app.link) { app.input.quit_requested = true }
+    let arrived: Vec<harness.Command> = []
+    run.server.receive(mut arrived)
+    // A client that only stays connected keeps no game alive.
+    if arrived.len() > 0 || run.server.has_watcher("frame") { run.last_company = now }
+    for command in move arrived {
+        run.frames_owed = 2
+        app.start_command(mut run, move command, now)
+    }
+    if run.decide_quits(app.link) { app.input.quit_requested = true }
+    app.end_live_input(mut run)
+    app.send_answers(mut run.server)
+    app.finish_shown_frame(mut run, false)
+    app.finish_look(mut run, false)
+    app.read_check_probe(mut run)
+    run.end_old_leases(now)
+    if run.is_lonely(now) {
+        if app.link.unsaved_changes != "" {
+            // Nobody is there to hear what would be lost. So the game sleeps, and wakes at the next command.
+            run.server.wait(IDLE_MILLISECONDS)
+            return .Idle
+        }
+        app.input.quit_requested = true
+    }
+    if run.looks.len() > 0 && !(run.was_look && run.offscreen.is_none()) {
+        app.finish_look(mut run, run.offscreen.is_some())
+        if run.drawn_look.is_none() && run.probe_use == .Free { if app.begin_look(mut run, now) is .Some(context) {
+            run.was_look = true
+            return .Look { context: move context }
+        } }
+    }
+    run.was_look = false
+    app.set_pace(run)
+    let has_work = run.has_work()
+    if run.offscreen is .Some(screen) {
+        let is_free_running = app.link.pace is .Exact(_)
+        if !has_work && run.is_held && run.frames_owed == 0 {
+            run.server.wait(if run.drawn_look.is_some() || screen.has_pending() { 1 } else { IDLE_MILLISECONDS })
+            return .Idle
+        }
+        if !is_free_running && !(has_work && run.is_held) && now < screen.due {
+            run.server.wait(1)
+            return .Idle
+        }
+    }
+    let wants_facts = run.fact_commands.len() > 0 || run.checks.len() > 0 || run.runs.any({ job => job.until.len() > 0 })
+    app.link.wants_values = wants_facts
+    app.link.values.clear()
+    app.canvas.set_text_recording(wants_facts)
+    run.probe_age += 1
+    app.begin_check_probe(mut run)
+    .Normal
+}
+
+// Answers those who want the game to end, and says if it ends. A change that came before `quit` counts, so the commands of the game itself run first.
+fn HarnessRun.decide_quits(mut run: HarnessRun, link: HarnessLink) -> bool needs { platform.Rt } {
+    if run.quits.len() == 0 || link.commands.len() > 0 { return false }
+    let ends = false
+    for job in std.mem.take(mut run.quits) {
+        if link.quit_refusal(job.discards_changes) is .Some(reason) {
+            run.server.refuse(job.ticket, reason)
+            continue
+        }
+        run.server.answer(job.ticket, "true")
+        ends = true
+    }
+    ends
+}
+
+// Nobody has asked this game without a window anything for a long time.
+fn HarnessRun.is_lonely(run: HarnessRun, now: u64) -> bool { run.offscreen.is_some() && now - run.last_company > LONELY_NANOSECONDS }
+
+fn HarnessRun.is_clock_held(run: HarnessRun) -> bool { run.is_held }
+
+fn HarnessRun.free_probe(mut run: HarnessRun) { run.probe_use = .Free }
+
+fn HarnessRun.add_script(mut run: HarnessRun, ticket: harness.Ticket, script: str, answer: str) { run.scripts.push(ScriptJob { ticket, script: replay.Script.parse(script), answer: "$answer" }) }
+
+priv fn HarnessRun.has_work(run: HarnessRun) -> bool {
+    run.fact_commands.len() + run.checks.len() + run.runs.len() + run.scripts.len() + run.profiles.len() + run.live_events.len() + run.quits.len() > 0 || run.probe_use != .Free
+}
+
+priv fn App.set_pace(mut app: App, run: HarnessRun) {
+    let step = app.step_clock.step_nanoseconds()
+    if run.runs.any({ job => job.is_fast }) {
+        let time = step * FAST_STEPS
+        for job in run.runs { time = std.num.min(time, std.num.max(job.left, step)) }
+        app.link.pace = .Exact(time)
+        return
+    }
+    let is_playing = run.runs.len() + run.scripts.len() + run.profiles.len() > 0
+    app.link.pace = if run.is_held && !is_playing { .Held } else { .Real(run.speed) }
+}
+
+priv fn HarnessRun.end_old_leases(mut run: HarnessRun, now: u64) {
+    for i in 0..run.surfaces.len() { if run.surfaces[i].holder is .Some(holder) {
+        if now - run.surfaces[i].since > LEASE_NANOSECONDS || !run.server.is_connected(holder) { run.surfaces[i].holder = .None }
+    } }
+}
+
+// The index of a surface of this size that nobody reads.
+fn HarnessRun.find_surface(mut run: HarnessRun, gpu: platform.Gpu, width: u64, height: u64) -> Option<u64> needs { platform.Rt } {
+    let free: Option<u64> = .None
+    for i in 0..run.surfaces.len() {
+        if run.surfaces[i].holder.is_some() { continue }
+        if run.surfaces[i].shared.texture.w == width && run.surfaces[i].shared.texture.h == height { return .Some(i) }
+        free = .Some(i)
+    }
+    if free.is_none() && run.surfaces.len() >= MAX_LOOK_SURFACES { return .None }
+    let .Some(shared) = gpu.create_shared_texture(width, height) else { return .None }
+    if free is .Some(i) {
+        std.mem.replace(mut run.surfaces[i].shared, move shared).free()
+        return .Some(i)
+    }
+    run.surfaces.push(LookSurface { shared: move shared })
+    .Some(run.surfaces.len() - 1)
+}
+
+priv fn App.start_command(mut app: App, mut run: HarnessRun, move command: harness.Command, now: u64) needs { platform.Rt } {
+    let ticket = command.ticket
+    let result: Result<str, str> = match command.name {
+        "commands" => {
+            let infos = builtin_commands()
+            for info in app.link.command_infos { infos.push(info.clone()) }
+            .Ok(std.json.encode(infos))
+        }
+        "check" => match command.decode<CheckArguments>() {
+            .Ok(arguments) => {
+                let seen: Vec<Option<inspection.CheckResult>> = []
+                for _ in 0..arguments.checks.len() { seen.push(.None) }
+                run.checks.push(CheckJob { ticket, checks: arguments.checks.clone(), seen: move seen })
+                return
+            }
+            .Err(reason) => .Err(reason)
+        }
+        "look" => match command.decode<inspection.LookOptions>() {
+            .Ok(options) => {
+                run.looks.push(LookJob { ticket, options })
+                return
+            }
+            .Err(reason) => .Err(reason)
+        }
+        "run" => match command.decode<RunArguments>() {
+            .Ok(arguments) => {
+                if arguments.until.any({ check => check.visible.is_some() }) { .Err("`until` cannot ask for visible. Use on_screen here, and visible in `check`") } else {
+                    let left = (std.f64.clamp(arguments.seconds, 0.0, 86_400.0) * 1.0e9).to_u64()
+                    run.runs.push(RunJob { ticket, left, until: arguments.until.clone(), is_fast: arguments.fast, holds_after: arguments.hold ?? run.is_held, started: now })
+                    return
+                }
+            }
+            .Err(reason) => .Err(reason)
+        }
+        "step" => match command.decode<StepArguments>() {
+            .Ok(arguments) => {
+                run.runs.push(RunJob { ticket, left: arguments.steps * app.step_clock.step_nanoseconds(), is_fast: true, holds_after: true, started: now })
+                return
+            }
+            .Err(reason) => .Err(reason)
+        }
+        "play" => match command.decode<PlayArguments>() {
+            .Ok(arguments) => {
+                run.scripts.push(ScriptJob { ticket, script: replay.Script.parse(arguments.script), answer: "true" })
+                return
+            }
+            .Err(reason) => .Err(reason)
+        }
+        "input" => match command.decode<LiveInput>() {
+            .Ok(event) => {
+                run.live_events.push(move event)
+                .Ok("true")
+            }
+            .Err(reason) => .Err(reason)
+        }
+        "introduce" => match command.decode<IntroduceArguments>() {
+            .Ok(arguments) => {
+                run.server.name_client(ticket, arguments.name)
+                .Ok("true")
+            }
+            .Err(reason) => .Err(reason)
+        }
+        "profile" => match command.decode<ProfileArguments>() {
+            .Ok(arguments) => {
+                app.link.is_profiling = true
+                app.profiler.set_enabled(true)
+                run.profiles.push(ProfileJob { ticket, until: now + (std.f64.clamp(arguments.seconds, 0.6, 60.0) * 1.0e9).to_u64() })
+                return
+            }
+            .Err(reason) => .Err(reason)
+        }
+        "hold" => match command.decode<HoldArguments>() {
+            .Ok(arguments) => {
+                run.is_held = arguments.on
+                .Ok("true")
+            }
+            .Err(reason) => .Err(reason)
+        }
+        "speed" => match command.decode<SpeedArguments>() {
+            .Ok(arguments) => {
+                run.speed = std.f64.clamp(arguments.factor, 0.05, 8.0)
+                .Ok("${run.speed}")
+            }
+            .Err(reason) => .Err(reason)
+        }
+        "resize" => match command.decode<ResizeArguments>() {
+            .Ok(arguments) => run.resize(arguments)
+            .Err(reason) => .Err(reason)
+        }
+        "watch" => match command.decode<WatchArguments>() {
+            .Ok(arguments) => {
+                run.server.watch_event(ticket, arguments.event)
+                .Ok("true")
+            }
+            .Err(reason) => .Err(reason)
+        }
+        "release" => match command.decode<ReleaseArguments>() {
+            .Ok(arguments) => {
+                for i in 0..run.surfaces.len() { if run.surfaces[i].shared.surface_id == arguments.surface { run.surfaces[i].holder = .None } }
+                .Ok("true")
+            }
+            .Err(reason) => .Err(reason)
+        }
+        "log" => match command.decode<LogArguments>() {
+            .Ok(arguments) => {
+                let lines = app.log.lines_after(arguments.after)
+                if arguments.only_problems { lines.retain({ line => line.level != "INFO" }) }
+                .Ok(std.json.encode(lines))
+            }
+            .Err(reason) => .Err(reason)
+        }
+        "set_object" => app.set_object(command)
+        "set_camera" => app.set_camera(command)
+        "set_rendering" => match command.decode<RenderingChange>() {
+            .Ok(change) => {
+                app.link.rendering = change
+                .Ok("true")
+            }
+            .Err(reason) => .Err(reason)
+        }
+        "rendering" => .Ok("{\"game\":${std.json.encode(app.link.own_rendering)},\"changed\":${std.json.encode(app.link.rendering)}}")
+        "quit" => match command.decode<QuitArguments>() {
+            .Ok(arguments) => {
+                run.quits.push(QuitJob { ticket, discards_changes: arguments.discard_changes })
+                return
+            }
+            .Err(reason) => .Err(reason)
+        }
+        _ => {
+            if ANSWERED_WITH_FACTS.any({ name => name == command.name }) { run.fact_commands.push(move command) } else if app.link.command_infos.any({ info => info.name == command.name }) { app.link.commands.push(move command) } else {
+                run.server.refuse(ticket, "the game has no command ${command.name}. `commands` lists them")
+            }
+            return
+        }
+    }
+    match result {
+        .Ok(value) => run.server.answer(ticket, value)
+        .Err(reason) => run.server.refuse(ticket, reason)
+    }
+}
+
+priv fn HarnessRun.resize(mut run: HarnessRun, arguments: ResizeArguments) -> Result<str, str> needs { platform.Rt } {
+    let .Some(taken) = run.offscreen.take() else { return .Err("only a game without a window changes its size") }
+    let screen = move taken
+    screen.size = Size { width: std.num.clamp(arguments.width, 64, 8192), height: std.num.clamp(arguments.height, 64, 8192), scale: std.f32.clamp(arguments.scale, 0.5, 4.0) }
+    run.set_offscreen(move screen)
+    .Ok("true")
+}
+
+// Plays the input of the first script. The others wait for their turn, because the game has only one mouse.
+fn App.play_harness_input(mut app: App, mut run: HarnessRun, seconds: f32) needs { platform.Rt } {
+    app.play_live_input(mut run)
+    if run.scripts.len() == 0 { return }
+    let scale = app.link.last_scale.to_f64()
+    run.scripts[0].script.begin_frame(seconds)
+    while run.scripts[0].script.current_command() is .Some(order) {
+        match run.scripts[0].script.play_command(order, mut app.input, [], replay.ScreenMapping { scale, window_scale: scale }) {
+            .Running => continue
+            .Finished | .Screenshot(_) => return
+            .Unknown => {
+                run.server.refuse(run.scripts[0].ticket, "the script has an unknown part ${order[0]}")
+                let _ = (try { run.scripts.remove(0)? }).ok()
+                return
+            }
+        }
+    }
+    run.server.answer(run.scripts[0].ticket, run.scripts[0].answer)
+    let _ = (try { run.scripts.remove(0)? }).ok()
+}
+
+// Answers what the frame that the game has drawn makes known.
+fn App.finish_harness_frame(mut app: App, mut run: HarnessRun) needs { platform.Rt, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if run.frames_owed > 0 { run.frames_owed -= 1 }
+    let facts = inspection.CheckFacts { texts: app.canvas.take_text_records(), values: std.mem.take(mut app.link.values), errors: [line.text.clone() for line in app.log.lines_after(0) if line.level == "ERROR"] }
+    for command in std.mem.take(mut run.fact_commands) {
+        match app.answer_with_facts(mut run, command, facts) {
+            .Some(.Ok(value)) => run.server.answer(command.ticket, value)
+            .Some(.Err(reason)) => run.server.refuse(command.ticket, reason)
+            .None => ()
+        }
+    }
+    app.finish_checks(mut run, facts)
+    app.finish_runs(mut run, facts, now)
+    app.finish_profiles(mut run, now)
+    app.send_answers(mut run.server)
+    if run.server.has_watcher("log") { for line in app.log.lines_after(run.sent_log_line) {
+        run.sent_log_line = line.number
+        run.server.send_event("log", std.json.encode(line))
+    } }
+}
+
+priv fn named_result(result: inspection.CheckResult) -> NamedCheckResult { NamedCheckResult { passed: result.passed, found: result.found.clone() } }
+
+priv fn App.finish_checks(mut app: App, mut run: HarnessRun, facts: inspection.CheckFacts) needs { platform.Rt } {
+    let waiting: Vec<CheckJob> = []
+    let jobs = std.mem.take(mut run.checks)
+    for job in move jobs {
+        let is_ready = true
+        for i in 0..job.checks.len() { if job.checks[i].visible.is_some() && job.seen[i].is_none() { is_ready = false } }
+        if !is_ready {
+            waiting.push(move job)
+            continue
+        }
+        let results: Vec<NamedCheckResult> = []
+        for i in 0..job.checks.len() {
+            let result = job.checks[i].evaluate(app.renderer, app.link.labels, facts)
+            if job.seen[i] is .Some(seen) { result.join(seen.passed, seen.found) }
+            results.push(named_result(result))
+        }
+        run.server.answer(job.ticket, std.json.encode(CheckAnswer { passed: !results.any({ result => !result.passed }), results: results.clone() }))
+    }
+    run.checks = move waiting
+}
+
+priv fn App.finish_runs(mut app: App, mut run: HarnessRun, facts: inspection.CheckFacts, now: u64) needs { platform.Rt } {
+    let waiting: Vec<RunJob> = []
+    let jobs = std.mem.take(mut run.runs)
+    for job in move jobs {
+        job.left -= std.num.min(app.link.last_delta, job.left)
+        job.played += app.link.last_delta
+        let results: Vec<NamedCheckResult> = [named_result(check.evaluate(app.renderer, app.link.labels, facts)) for check in job.until]
+        let is_reached = results.len() > 0 && !results.any({ result => !result.passed })
+        if !is_reached && job.left > 0 {
+            waiting.push(move job)
+            continue
+        }
+        run.is_held = job.holds_after
+        let answer = RunAnswer { reached: is_reached || results.len() == 0, game_seconds: job.played.to_f64() * 1.0e-9, real_seconds: (now - job.started).to_f64() * 1.0e-9, results: results.clone() }
+        run.server.answer(job.ticket, std.json.encode(answer))
+    }
+    run.runs = move waiting
+}
+
+priv fn App.finish_profiles(mut app: App, mut run: HarnessRun, now: u64) needs { platform.Rt } {
+    if run.profiles.len() == 0 { return }
+    let waiting: Vec<ProfileJob> = []
+    let jobs = std.mem.take(mut run.profiles)
+    for job in move jobs { if now < job.until { waiting.push(move job) } else { run.server.answer(job.ticket, std.json.encode(app.profiler.report())) } }
+    run.profiles = move waiting
+    if run.profiles.len() > 0 { return }
+    app.profiler.set_enabled(false)
+    app.link.is_profiling = false
+}
+
+// The next check that asks what is visible gets the probe of the next frame.
+priv fn App.begin_check_probe(mut app: App, mut run: HarnessRun) {
+    if run.probe_use != .Free || run.drawn_look.is_some() || app.link.player_camera.is_none() { return }
+    for k in 0..run.checks.len() { for i in 0..run.checks[k].checks.len() {
+        if run.checks[k].checks[i].visible.is_none() || run.checks[k].seen[i].is_some() { continue }
+        let name = run.checks[k].checks[i].object ?? ""
+        let found = inspection.find_objects(app.renderer, app.link.labels, name)
+        let target: Option<flat_renderer.ProbeTarget> = if name == "" { .None } else { probe_target(found) }
+        if target.is_none() {
+            run.checks[k].seen[i] = .Some(inspection.CheckResult { passed: false, found: "visible needs the name of an object that exists" })
+            continue
+        }
+        app.renderer.set_probe(move target)
+        run.probe_use = .Check(i)
+        run.probe_age = 0
+        return
+    } }
+}
+
+fn probe_target(found: [inspection.FoundObject]) -> Option<flat_renderer.ProbeTarget> {
+    let .Some(bounds) = inspection.join_bounds(found) else { return .None }
+    let instances: Vec<model_renderer.InstanceHandle> = []
+    let characters: Vec<u64> = []
+    for item in found { for part in item.parts { match part {
+        .Model(handle) => instances.push(handle)
+        .Character(index) => characters.push(index)
+    } } }
+    .Some(flat_renderer.ProbeTarget { instances: move instances, characters: move characters, bounds })
+}
+
+priv fn App.read_check_probe(mut app: App, mut run: HarnessRun) needs { platform.Rt } {
+    let .Check(index) = run.probe_use else { return }
+    let is_complete = if run.offscreen is .Some(screen) { !screen.has_pending() || run.probe_age >= PROBE_FRAMES_OFFSCREEN } else { run.probe_age >= PROBE_FRAMES_WITH_WINDOW }
+    if !is_complete { return }
+    run.probe_use = .Free
+    let .Some(result) = app.renderer.read_probe() else { return }
+    for k in 0..run.checks.len() {
+        if index >= run.checks[k].checks.len() || run.checks[k].checks[index].visible.is_none() || run.checks[k].seen[index].is_some() { continue }
+        let is_seen = result.visible_pixels >= run.checks[k].checks[index].min_pixels
+        run.checks[k].seen[index] = .Some(inspection.CheckResult { passed: run.checks[k].checks[index].visible == .Some(is_seen), found: app.describe_probe(result, run.checks[k].checks[index].object ?? "") })
+        return
+    }
+}
+
+// `name` is what the probe asked for, which does not cover itself.
+fn App.describe_probe(app: App, result: flat_renderer.ProbeResult, name: str) -> str {
+    if result.alone_pixels == 0 { return "it is not in the picture" }
+    let share = (result.visible_pixels.to_f64() * 100.0 / result.alone_pixels.to_f64()).round().to_u64()
+    let size = "${result.visible_pixels} pixels visible, $share% of it"
+    let covers = app.cover_names(result, name)
+    if covers.len() == 0 { size } else { "$size, covered by ${std.text.join(covers, ", ")}" }
+}
+
+// The objects whose boxes hold the places that stand in front, those that cover the most first.
+fn App.cover_names(app: App, result: flat_renderer.ProbeResult, target: str) -> Vec<str> {
+    let names: Vec<(str, u64)> = []
+    if result.cover_points.len() == 0 { return [] }
+    let own: Vec<str> = [object.name.clone() for object in inspection.find_objects(app.renderer, app.link.labels, target)]
+    let objects = inspection.find_objects(app.renderer, app.link.labels, "")
+    for point in result.cover_points {
+        let best: Option<(str, f32)> = .None
+        for object in objects {
+            if !object.is_shown || own.contains(object.name) { continue }
+            let reach = object.bounds.max.sub(object.bounds.min).length()
+            let margin = math.Vec3.splat(0.02 + reach * 0.01)
+            let is_inside = object.bounds.min.sub(margin).max(point) == point && object.bounds.max.add(margin).min(point) == point
+            let is_smaller = if best is .Some((_, size)) { reach < size } else { true }
+            if is_inside && is_smaller { best = .Some((object.name.clone(), reach)) }
+        }
+        let name = if best is .Some((found, _)) { found.clone() } else { "something that the game draws itself, such as the ground" }
+        let known = names.find_index({ entry => entry.0 == name })
+        if known is .Some(i) { names[i] = (names[i].0.clone(), names[i].1 + 1) } else { names.push((name, 1)) }
+    }
+    names.sort_by_key { entry => 1000 - entry.1 }
+    names.truncate(4)
+    [name.clone() for (name, _) in names]
+}

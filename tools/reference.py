@@ -97,7 +97,7 @@ def entries(module):
 
 def uses_in_samples(module):
     use = re.compile(rf"(?<![\w.$]){module}\.\w")
-    for path in sorted((ROOT / "samples").glob("*/*.blood")):
+    for path in sorted((ROOT / "samples").glob("*/[!.]*.blood")):
         for number, line in enumerate(path.read_text().split("\n"), 1):
             if use.search(line):
                 yield f"{path.relative_to(ROOT)}:{number}: {line.strip()[:150]}"

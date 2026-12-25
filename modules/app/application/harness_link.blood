@@ -1,0 +1,187 @@
+namespace application
+
+priv struct Answer { ticket: harness.Ticket, result: Result<str, str> }
+
+// What the harness changes in the pictures of the game until it is told otherwise.
+@std.Json(deny_unknown_fields) @derive(std.Json) struct RenderingChange {
+    hour: Option<f64> = .None
+    month: u64 = 6
+    day: u64 = 12
+    latitude: f64 = 47.0
+    fill_light: Option<f32> = .None
+    exposure: Option<f32> = .None
+    glow_strength: Option<f32> = .None
+    mist_density: Option<f32> = .None
+    halo_strength: Option<f32> = .None
+    wetness: Option<f32> = .None
+    snow_cover: Option<f32> = .None
+    cloud_cover: Option<f32> = .None
+}
+
+// How the clock of the game moves in the next frame.
+@derive(Copy) enum Pace { Real(f64), Exact(u64), Held }
+
+// What the game and the harness hand to each other inside of a frame.
+struct HarnessLink {
+    is_on: bool = false
+    title: str = ""
+    folder: str = ""
+    offscreen_size: Option<Size> = .None
+    pace: Pace = .Real(1.0)
+    clock_start: u64 = 0
+    clock: u64 = 0
+    last_delta: u64 = 0
+    last_width: u64 = 0
+    last_height: u64 = 0
+    last_scale: f32 = 1.0
+    last_frame_start: u64 = 0
+    priv mean_frame_seconds: f64 = 0.0
+    look: Option<LookDraft> = .None
+    look_camera: Option<camera.Camera> = .None
+    player_camera: Option<camera.Camera> = .None
+    camera_override: Option<camera.Camera> = .None
+    held_objects: Vec<HeldObject> = []
+    shown_alone: Option<flat_renderer.ProbeTarget> = .None
+    rendering: RenderingChange = RenderingChange {}
+    // What the game asked for in its last picture, without the change.
+    own_rendering: RenderingChange = RenderingChange {}
+    // What would be lost with the game now, in a sentence, or nothing.
+    unsaved_changes: str = ""
+    hides_interface: bool = false
+    is_profiling: bool = false
+    wants_values: bool = false
+    values: Vec<(str, str)> = []
+    labels: inspection.Labels = inspection.Labels.new()
+    command_infos: Vec<harness.CommandInfo> = []
+    commands: Vec<harness.Command> = []
+    priv answers: Vec<Answer> = []
+}
+
+// Moves the clock of the game by the time since the last frame, as far as the harness lets it.
+fn HarnessLink.advance(mut link: HarnessLink, real_seconds: f64) -> FrameTime {
+    link.mean_frame_seconds = if link.mean_frame_seconds == 0.0 { real_seconds } else { link.mean_frame_seconds * 0.95 + real_seconds * 0.05 }
+    link.last_delta = match link.pace {
+        .Real(speed) => (real_seconds * speed * 1.0e9).to_u64()
+        .Exact(nanoseconds) => nanoseconds
+        .Held => 0
+    }
+    link.clock += link.last_delta
+    FrameTime { seconds: (link.last_delta.to_f64() * 1.0e-9).to_f32(), total_seconds: link.clock.to_f64() * 1.0e-9 }
+}
+
+fn HarnessLink.clock_time(link: HarnessLink) -> u64 { link.clock_start + link.clock }
+
+fn HarnessLink.frame_rate(link: HarnessLink) -> f64 { if link.mean_frame_seconds > 0.0 { 1.0 / link.mean_frame_seconds } else { 0.0 } }
+
+// Why the game does not end now, or nothing.
+fn HarnessLink.quit_refusal(link: HarnessLink, discards_changes: bool) -> Option<str> { if discards_changes || link.unsaved_changes == "" { .None } else { .Some("${link.unsaved_changes} `discard_changes` throws them away.") } }
+
+// `HEMOGLOBINE_HARNESS` is `window` or `offscreen`, and `HEMOGLOBINE_PICTURE` is a size such as `1600x1000@2`.
+fn HarnessLink.from_environment(title: str) -> HarnessLink needs { std.sys.Env, std.sys.Clock } {
+    let mode = std.sys.Env.var("HEMOGLOBINE_HARNESS") ?? ""
+    if mode != "window" && mode != "offscreen" { return HarnessLink {} }
+    let size: Option<Size> = if mode == "offscreen" { .Some(parse_size(std.sys.Env.var("HEMOGLOBINE_PICTURE") ?? "") ?? Size { width: 1280, height: 800, scale: 1.0 }) } else { .None }
+    HarnessLink { is_on: true, title: "$title", folder: harness.session_folder(), offscreen_size: size, clock_start: std.sys.Clock.now() }
+}
+
+priv fn parse_size(text: str) -> Option<Size> {
+    let parts: Vec<str> = [part.clone() for part in text.split("@")]
+    let sides: Vec<str> = [side.clone() for side in parts[0].split("x")]
+    if sides.len() != 2 { return .None }
+    let .Some(width) = (try { std.num.parse_u64(sides[0])? }).ok() else { return .None }
+    let .Some(height) = (try { std.num.parse_u64(sides[1])? }).ok() else { return .None }
+    let scale = if parts.len() > 1 { (try { std.num.parse_f64(parts[1])? }).ok() ?? 1.0 } else { 1.0 }
+    if width < 64 || height < 64 || width > 8192 || height > 8192 { return .None }
+    .Some(Size { width, height, scale: std.f64.clamp(scale, 0.5, 4.0).to_f32() })
+}
+
+// True in a game that an agent or the editor started, or that waits for one.
+pub fn App.has_harness(app: App) -> bool { app.link.is_on }
+
+// Agents and the editor read the value by its name. Call it in each frame: without a reader it does nothing.
+pub fn App.publish<T: std.Json>(mut app: App, name: str, value: T) { if app.link.wants_values { app.link.values.push(("$name", std.json.encode(value))) } }
+
+pub fn App.publish_point(mut app: App, name: str, point: math.Vec3) { app.publish(name, inspection.from_point(point)) }
+
+// Gives an object a name that agents and the editor use in place of the name of its model.
+pub fn App.label(mut app: App, instance: model_renderer.InstanceHandle, name: str) { if app.link.is_on { app.link.labels.set(.Model(instance), name) } }
+
+pub fn App.label_character(mut app: App, index: u64, name: str) { if app.link.is_on { app.link.labels.set(.Character(index), name) } }
+
+// Says that the game holds changes that no file has, and how to keep them: "The level caves.json has changes that are not saved. `level_save` writes them."
+// While it stands, `quit` refuses with this sentence. An empty text takes it back. Call it in each frame after `take_commands`.
+pub fn App.note_unsaved_changes(mut app: App, what: str) { if app.link.is_on && app.link.unsaved_changes != what { app.link.unsaved_changes = "$what" } }
+
+// Adds commands of the game itself. They come out of `take_commands`, and each needs one `answer` or `refuse`.
+pub fn App.offer_commands(mut app: App, commands: [harness.CommandInfo]) { if app.link.is_on { for info in commands { app.link.command_infos.push(info.clone()) } } }
+
+pub fn App.take_commands(mut app: App) -> Vec<harness.Command> { std.mem.take(mut app.link.commands) }
+
+pub fn App.answer<T: std.Json>(mut app: App, command: harness.Command, value: T) { app.link.answers.push(Answer { ticket: command.ticket, result: .Ok(std.json.encode(value)) }) }
+
+// For a value that is JSON already.
+pub fn App.answer_text(mut app: App, command: harness.Command, json: str) { app.link.answers.push(Answer { ticket: command.ticket, result: .Ok("$json") }) }
+
+pub fn App.refuse(mut app: App, command: harness.Command, reason: str) { app.link.answers.push(Answer { ticket: command.ticket, result: .Err("$reason") }) }
+
+fn App.send_answers(mut app: App, mut server: harness.Server) needs { platform.Rt } {
+    for reply in std.mem.take(mut app.link.answers) {
+        match reply.result {
+            .Ok(value) => server.answer(reply.ticket, value)
+            .Err(reason) => server.refuse(reply.ticket, reason)
+        }
+    }
+}
+
+fn RenderingChange.change_sky(change: RenderingChange, sky: skylight.Sky) -> skylight.Sky {
+    if change.hour is .Some(hour) { skylight.Sky.from_day(time_of_day.Day { month: change.month, day_of_month: change.day, hour, latitude: change.latitude }) } else { sky }
+}
+
+fn RenderingChange.change_settings(change: RenderingChange, settings: flat_renderer.RenderSettings) -> flat_renderer.RenderSettings {
+    flat_renderer.RenderSettings {
+        fill_light: change.fill_light ?? settings.fill_light, exposure: change.exposure ?? settings.exposure, glow_strength: change.glow_strength ?? settings.glow_strength,
+        mist_density: change.mist_density ?? settings.mist_density, halo_strength: change.halo_strength ?? settings.halo_strength, wetness: change.wetness ?? settings.wetness,
+        snow_cover: change.snow_cover ?? settings.snow_cover, cloud_cover: change.cloud_cover ?? settings.cloud_cover
+    }
+}
+
+fn RenderingChange.of_game(settings: flat_renderer.RenderSettings) -> RenderingChange {
+    RenderingChange {
+        fill_light: .Some(settings.fill_light), exposure: .Some(settings.exposure), glow_strength: .Some(settings.glow_strength), mist_density: .Some(settings.mist_density)
+        halo_strength: .Some(settings.halo_strength), wetness: .Some(settings.wetness), snow_cover: .Some(settings.snow_cover), cloud_cover: .Some(settings.cloud_cover)
+    }
+}
+
+// Hides each object that the look does not ask for. `show_others` brings them back after the renderer has read them.
+fn App.hide_others(mut app: App) -> Vec<(inspection.ObjectRef, bool, bool)> {
+    let hidden: Vec<(inspection.ObjectRef, bool, bool)> = []
+    let .Some(target) = app.link.shown_alone else { return hidden }
+    for handle in app.renderer.instances.handles() {
+        if target.instances.any({ shown => shown == handle }) { continue }
+        app.renderer.instances.update(handle, { instance =>
+            hidden.push((.Model(handle), instance.is_visible, instance.casts_shadow))
+            instance.is_visible = false
+            instance.casts_shadow = false
+        })
+    }
+    for i in 0..app.renderer.characters.len() {
+        if target.characters.any({ shown => shown == i }) { continue }
+        hidden.push((.Character(i), app.renderer.characters[i].is_visible, app.renderer.characters[i].casts_shadow))
+        app.renderer.characters[i].is_visible = false
+        app.renderer.characters[i].casts_shadow = false
+    }
+    hidden
+}
+
+fn App.show_others(mut app: App, hidden: [(inspection.ObjectRef, bool, bool)]) {
+    for (object, is_visible, casts_shadow) in hidden { match object {
+        .Model(handle) => app.renderer.instances.update(handle, { instance =>
+            instance.is_visible = is_visible
+            instance.casts_shadow = casts_shadow
+        })
+        .Character(i) => {
+            app.renderer.characters[i].is_visible = is_visible
+            app.renderer.characters[i].casts_shadow = casts_shadow
+        }
+    } }
+}

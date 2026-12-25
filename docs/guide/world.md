@@ -20,6 +20,9 @@ screen.draw_marks(editor, mut lines, app.renderer.view, ground)      // Into a l
 screen.draw(editor, mut app.canvas, app.renderer.view, pointer)
 ```
 
+- `kinds.json` beside the level gives the shape or model, the size and the field, so that `tools/check_scenes.sh` and the hook can find objects that float, sink or overlap without a game. `samples/level_editor/kinds.json` shows it.
+- `rules.json` beside the level says what must be true in it. `{"rules": [{"rule": "reach", "from": "PlayerStart", "to": "Gem", "within": 0.8}, {"rule": "count", "of": "Gem", "at_least": 1}]}` means that a player walks from the point to each gem, and that there is a gem. `from` and `to` are a kind, a point or an area. `walker` gives the `radius`, `height` and `step_height` of the player, and `"levels": ["level.json"]` in a rule names the levels that it is for.
+- `reach` walks on flat ground over cells of 0.25 m. A gap that is less than a cell wider than the player can count as closed.
 - Start with a file that has only `{"next_id": 1, "objects": [], "points": [], "areas": [], "paths": []}`, and build the rest in the editor.
 - A save of the game keeps a `levels.ItemId`, never the index of an object. The index changes when somebody deletes an object before it.
 - `require_point`, `require_area` and `require_path` take an enum of the game. A name that the level lacks gives an error at the start, and not in the middle of the game.

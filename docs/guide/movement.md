@@ -75,7 +75,7 @@ for event in events {
 
 ## A character with clothes
 
-The body, the clothes and the clips of the engine lie in `engine/assets`. Add this folder to the last line of the `app.sh` of your game, so that the app bundle holds it too.
+The body, the clothes and the clips of the engine lie in `engine/assets`. When you make the app of your game, add `engine/assets` to its files, so that the app bundle holds it too.
 
 Load the character once. It needs no model group:
 

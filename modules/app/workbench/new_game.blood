@@ -1,0 +1,140 @@
+namespace workbench
+
+priv const STARTER_FOLDER: str = "samples/starter"
+priv const FONT_FOLDER: str = "samples/hello/assets/fonts"
+// Without them neither the editor nor an agent can work on a game.
+priv const NEEDED_PATHS: [str; 4] = [".claude/skills", "tools/agent_server.sh", "tools/check_scenes.sh", "modules/app/harness"]
+priv const MAX_GIT_BYTES: u64 = 1_000_000
+// Blood finds a package by its name, so a game cannot have the name of a library or of a program of the engine.
+priv const TAKEN_NAMES: [str; 9] = ["std", "math", "image", "ui", "audio", "log", "hemoglobine", "agent_server", "game_editor"]
+priv const IGNORED_FILES: str = "/out/\n.blood/\n.DS_Store\n"
+// An agent in the folder of the game has the tools of the engine.
+priv const SERVER_FILE: str = "{\n  \"mcpServers\": {\n    \"hemoglobine\": {\n      \"command\": \"$${CLAUDE_PROJECT_DIR:-.}/engine/tools/agent_server.sh\",\n      \"args\": [\"$${CLAUDE_PROJECT_DIR:-.}\"]\n    }\n  }\n}\n"
+
+// Claude Code checks the levels after each edit of an agent and before it ends. A level with faults holds the agent.
+priv const HOOKS_FILE: str = "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\n        \"matcher\": \"SubagentHandback\",\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"$$CLAUDE_PROJECT_DIR/engine/tools/check_scenes.sh --hook\",\n            \"timeout\": 60\n          }\n        ]\n      }\n    ],\n    \"PostToolUse\": [\n      {\n        \"matcher\": \"Edit|Write|MultiEdit\",\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"$$CLAUDE_PROJECT_DIR/engine/tools/check_scenes.sh --hook\",\n            \"timeout\": 60\n          }\n        ]\n      }\n    ],\n    \"Stop\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"$$CLAUDE_PROJECT_DIR/engine/tools/check_scenes.sh --hook\",\n            \"timeout\": 60\n          }\n        ]\n      }\n    ],\n    \"SubagentStop\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"$$CLAUDE_PROJECT_DIR/engine/tools/check_scenes.sh --hook\",\n            \"timeout\": 60\n          }\n        ]\n      }\n    ]\n  }\n}\n"
+
+// A game that does not exist yet. `name` is its package, `title` is what the player sees, and `folder` is a whole path.
+pub struct NewGame { pub name: str, pub title: str, pub folder: str }
+
+// The package of a game with this title: `my_game` for "My Game".
+pub fn package_name(title: str) -> str {
+    let name: str = ""
+    for letter in std.text.lower(title).chars() {
+        let sign = std.text.from_scalar(letter)
+        if sign >= "a" && sign <= "z" || sign >= "0" && sign <= "9" { name.push(sign) } else if name != "" && !name.ends_with("_") { name.push("_") }
+    }
+    while name.ends_with("_") { name = "${name[..name.len() - 1]}" }
+    if name != "" && name[..1] >= "0" && name[..1] <= "9" { "game_$name" } else { name }
+}
+
+priv fn is_package_name(name: str) -> bool { name != "" && package_name(name) == name }
+
+// Takes `.` and `..` out of a path that begins with a slash.
+priv fn without_dots(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in std.text.split(path, "/") { if part == ".." { let _ = (try { parts.pop()? }).ok() } else if part != "" && part != "." { parts.push("$part") } }
+    "/${std.text.join(parts, "/")}"
+}
+
+// `~` is the home folder, and a path without a slash at its start begins at `base`.
+pub fn whole_path(path: str, base: str) -> str needs { std.sys.Env } {
+    let text = "${path.trim()}"
+    while text.len() > 1 && text.ends_with("/") { text = "${text[..text.len() - 1]}" }
+    let whole = if text == "~" || text.starts_with("~/") { "${std.sys.Env.var("HOME") ?? ""}${text[1..]}" } else if text.starts_with("/") { text } else { "$base/$text" }
+    if whole.starts_with("/") { without_dots(whole) } else { whole }
+}
+
+pub fn parent_folder(path: str) -> str {
+    let parts = std.text.split(path, "/")
+    if parts.len() < 3 { return "/" }
+    std.text.join(["${parts[i]}" for i in 0..parts.len() - 1], "/")
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try { std.sys.Fs.exists(path)? }).ok() ?? false }
+
+// The words that Git writes. Without Git the error says so, and it is empty when Git fails.
+priv fn ask_git(folder: str, words: [str]) -> Result<str, str> needs { std.sys.Process } {
+    let command = std.sys.command("git")
+    for word in words { std.sys.arg(mut command, word) }
+    std.sys.in_dir(mut command, folder)
+    let answer = std.sys.run_bytes(command, MAX_GIT_BYTES) catch { std.sys.IoError { .. } => return .Err(missing_program("git", "")) }
+    let is_good = if answer.status is .Code { code } { code == 0 } else { false }
+    if !is_good { return .Err("") }
+    .Ok("${std.text.from_utf8_lossy(answer.stdout).trim()}")
+}
+
+// A new game gets the last commit of the engine. True when the engine has changes that it will miss.
+pub fn Workbench.has_uncommitted_engine(bench: Workbench) -> bool needs { std.sys.Process } { ask_git(bench.workspace.engine, ["status", "--porcelain"]) is .Ok(changes) && changes != "" }
+
+// Says why this game cannot be made, or nothing.
+pub fn Workbench.check_new_game(bench: Workbench, game: NewGame) -> Option<str> needs { std.sys.Fs } {
+    if game.title.trim() == "" { return .Some("The game needs a name.") }
+    for sign in ["\"", "\\", "$$", "/", ":", "\n"] { if game.title.contains(sign) { return .Some("The name of a game cannot contain ${if sign == "\n" { "a new line" } else { sign }}") } }
+    if !is_package_name(game.name) { return .Some(if game.name == "" { "The name needs a letter from a to z." } else { "${game.name} is no package name. It has small letters, digits and _, and begins with a letter." }) }
+    let engine: view str = bench.workspace.engine
+    let modules = std.sys.Fs.list("$engine/modules") catch { std.sys.IoError { .. } => return .Some("The engine is not in $engine.") }
+    if TAKEN_NAMES.any({ taken => taken == game.name }) || exists("$engine/${game.name}") || modules.any({ group => exists("$engine/modules/${group.name}/${game.name}") }) { return .Some("${game.name} is the name of a part of the engine. Take another name.") }
+    if exists(game.folder) { return .Some("${game.folder} is there already.") }
+    for root in [engine, bench.workspace.root] { if game.folder.starts_with("$root/") { return .Some("The folder lies inside of $root. A game has a folder of its own beside it.") } }
+    .None
+}
+
+// Makes the game from the starter sample in a new folder, with a Git repository of its own and the engine as a submodule.
+// It returns the number of the job. A job that does not pass takes its folder away again.
+pub fn Workbench.create_game(mut bench: Workbench, game: NewGame) -> Result<u64, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if bench.check_new_game(game) is .Some(reason) { return .Err(reason) }
+    let engine = bench.workspace.engine.clone()
+    let address = match ask_git(engine, ["remote", "get-url", "origin"]) {
+        .Ok(address) => move address
+        .Err(reason) => return .Err(if reason == "" { "The engine in $engine has no Git remote with the name origin, and the game needs its address." } else { move reason })
+    }
+    // Only a folder that this call makes is taken away again.
+    try {
+        std.sys.Fs.make_dir_all(parent_folder(game.folder))?
+        std.sys.Fs.create_dir_mode(game.folder, 0o755)?
+    } catch { std.sys.IoError { kind, path } => return .Err("$path: ${kind.message()}") }
+    let steps: Vec<Step> = [
+        .Run { about: "Making the repository", words: ["git", "init", "-q"] }
+        .Run { about: "Copying the engine", words: ["git", "clone", "-q", engine.clone(), "engine"] }
+        .Need { paths: ["${game.folder}/engine/$path" for path in NEEDED_PATHS], reason: "The last commit of the engine in $engine has no editor and no agent tools yet. Commit the engine, then make the game." }
+        .Run { about: "Copying the engine", words: ["git", "-C", "engine", "remote", "set-url", "origin", address.clone()] }
+        .Run { about: "Copying the engine", words: ["git", "submodule", "--quiet", "add", address, "engine"] }
+        .WriteGame(game.clone())
+        .Run { about: "Fixing the versions of the libraries", words: [bench.blood_path(), "pkg", "lock"] }
+        .Run { about: "Adding the files to Git", words: ["git", "add", "-A"] }
+        .Say("${game.title} is ready in ${game.folder}.")
+    ]
+    let number = bench.take_number()
+    bench.jobs.push(Job.start_steps(number, "new game ${game.title}", move steps, game.folder, game.folder, bench.blood_path()))
+    .Ok(number)
+}
+
+// The starter in the words of the new game.
+priv fn NewGame.adapt(game: NewGame, text: str) -> str {
+    let out = text.replace("namespace starter\n", "namespace ${game.name}\n")
+    for (old, next) in [("\"Starter\"", "\"${game.title}\""), ("\"starter\"", "\"${game.name}\""), ("\"starter.main\"", "\"${game.name}.main\""), ("\"../..\"", "\"engine\""), ("\"../../shaders\"", "\"engine/shaders\""), ("\"../hello/assets/", "\"assets/")] { out = out.replace(old, next) }
+    out
+}
+
+// Writes the files of the game. Its engine is there already, so the starter always fits to it. It says what went wrong, or nothing.
+fn NewGame.write(game: NewGame) -> Option<str> needs { std.sys.Fs } {
+    let folder: view str = game.folder
+    let engine = "$folder/engine"
+    try {
+        for entry in std.sys.Fs.list("$engine/$STARTER_FOLDER")? { if entry.name.ends_with(".blood") { std.sys.Fs.write("$folder/${entry.name}", std.bytes.of_str(game.adapt(std.sys.Fs.read_text("$engine/$STARTER_FOLDER/${entry.name}")?)))? } }
+        std.sys.Fs.make_dir_all("$folder/assets/fonts")?
+        for entry in std.sys.Fs.list("$engine/$FONT_FOLDER")? { std.sys.Fs.write("$folder/assets/fonts/${entry.name}", std.sys.Fs.read("$engine/$FONT_FOLDER/${entry.name}")?)? }
+        let toolchain = text_after(std.sys.Fs.read_text("$engine/workspace.blood")?, "toolchain:") ?? ""
+        std.sys.Fs.write("$folder/workspace.blood", std.bytes.of_str("Workspace { members: [\".\", \"engine\"], toolchain: \"$toolchain\" }\n"))?
+        std.sys.Fs.write("$folder/.gitignore", std.bytes.of_str(IGNORED_FILES))?
+        std.sys.Fs.write("$folder/.mcp.json", std.bytes.of_str(SERVER_FILE))?
+        std.sys.Fs.make_dir_all("$folder/.claude/skills")?
+        std.sys.Fs.write("$folder/.claude/settings.json", std.bytes.of_str(HOOKS_FILE))?
+        for entry in std.sys.Fs.list("$engine/.claude/skills")? { if entry.kind == .Dir { std.sys.Fs.symlink("../../engine/.claude/skills/${entry.name}", "$folder/.claude/skills/${entry.name}")? } }
+    } catch {
+        std.sys.IoError { kind, path } => return .Some("$path: ${kind.message()}")
+        std.Malformed { .. } => return .Some("A file of the starter is no text.")
+    }
+    .None
+}

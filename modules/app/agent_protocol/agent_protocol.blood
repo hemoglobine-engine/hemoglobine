@@ -1,0 +1,228 @@
+namespace agent_protocol
+
+// The Model Context Protocol, the way in which agents reach tools. In this version each request names its version itself.
+pub const NEWEST_VERSION: str = "2026-07-28"
+// The versions that begin with a handshake.
+priv const HANDSHAKE_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+priv const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+priv const CLIENT_KEY: str = "io.modelcontextprotocol/clientInfo"
+priv const SUBSCRIPTION_KEY: str = "io.modelcontextprotocol/subscriptionId"
+priv const SERVER_KEY: str = "io.modelcontextprotocol/serverInfo"
+// The lists never change while the server runs.
+priv const LIST_LIFETIME: str = "\"ttlMs\":3600000,\"cacheScope\":\"private\""
+
+priv const PARSE_ERROR: i64 = -32700
+priv const NO_REQUEST: i64 = -32600
+priv const NO_METHOD: i64 = -32601
+priv const WRONG_PARAMETERS: i64 = -32602
+priv const WRONG_VERSION: i64 = -32022
+
+pub enum Content { Text(str), Png(Vec<u8>) }
+
+// Names one open request. The answer may come later and in any order.
+@derive(Copy, Eq, Show) pub struct Call { pub number: u64 }
+
+pub enum Event {
+    ToolCall { pub call: Call, pub tool: str, pub arguments: str }
+    ResourceRead { pub call: Call, pub uri: str }
+    PromptWanted { pub call: Call, pub prompt: str, pub arguments: str }
+    Cancelled(Call)
+}
+
+priv struct OpenRequest { call: Call, id: str, progress_token: Option<str>, is_modern: bool, uri: str }
+
+// One client on one pair of pipes. It holds no pipe itself: the owner hands it bytes and writes what `take_output` gives.
+pub struct Connection {
+    priv catalog: Catalog
+    priv input: harness.LineBuffer = harness.LineBuffer {}
+    priv output: Vec<u8> = []
+    priv open: Vec<OpenRequest> = []
+    priv subscriptions: Vec<str> = []
+    priv next_call: u64 = 1
+    // How the program at the other end calls itself.
+    pub client_name: str = ""
+}
+
+pub fn Connection.new(move catalog: Catalog) -> Connection { Connection { catalog: move catalog } }
+
+pub fn Connection.take_output(mut connection: Connection) -> Vec<u8> { std.mem.take(mut connection.output) }
+
+pub fn Connection.is_open(connection: Connection, call: Call) -> bool { connection.open.any({ request => request.call == call }) }
+
+pub fn Connection.receive(mut connection: Connection, bytes: [u8]) -> Vec<Event> {
+    connection.input.bytes.push_bytes(bytes)
+    let events: Vec<Event> = []
+    for line in connection.input.take_lines() { if connection.read_line(line) is .Some(event) { events.push(move event) } }
+    events
+}
+
+priv fn Connection.send(mut connection: Connection, line: str) {
+    connection.output.push_bytes(std.bytes.of_str(line))
+    connection.output.push(10)
+}
+
+priv fn Connection.send_error(mut connection: Connection, id: str, code: i64, text: str, data: str = "") {
+    let tail = if data == "" { "" } else { ",\"data\":$data" }
+    connection.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(text)}$tail}}")
+}
+
+// `fields` holds the inside of the JSON object of the result.
+priv fn Connection.send_result(mut connection: Connection, id: str, fields: str, is_modern: bool, meta: str = "") {
+    if !is_modern {
+        connection.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{$fields}}")
+        return
+    }
+    let separator = if fields == "" { "" } else { "," }
+    connection.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resultType\":\"complete\"$separator$fields,\"_meta\":{${std.json.encode(SERVER_KEY)}:${connection.server_info()}$meta}}}")
+}
+
+priv fn Connection.server_info(connection: Connection) -> str { "{\"name\":${std.json.encode(connection.catalog.name)},\"version\":${std.json.encode(connection.catalog.version)}}" }
+
+priv fn supported_versions() -> str {
+    let versions: Vec<str> = [NEWEST_VERSION]
+    for version in HANDSHAKE_VERSIONS { versions.push(version.clone()) }
+    std.json.encode(versions)
+}
+
+priv fn text_of(value: std.json.Value, key: str) -> str { if value.get_view(key) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+priv fn json_of(value: std.json.Value, key: str) -> Option<str> { if value.get_view(key) is .Some(found) { .Some(found.encode()) } else { .None } }
+
+priv fn Connection.read_line(mut connection: Connection, line: str) -> Option<Event> {
+    let .Some(message) = (try { std.json.Value.parse(line)? }).ok() else {
+        connection.send_error("null", PARSE_ERROR, "This line is no JSON")
+        return .None
+    }
+    let method = text_of(message, "method")
+    let empty = std.json.Value.parse("{}") catch { std.json.Bad { .. } => return .None }
+    let parameters = message.get_view("params") ?? empty
+    let .Some(id) = json_of(message, "id") else {
+        if method == "notifications/cancelled" { return connection.cancel(json_of(parameters, "requestId") ?? "") }
+        return .None
+    }
+    if method == "" {
+        connection.send_error(id, NO_REQUEST, "This message has no method")
+        return .None
+    }
+    let meta = parameters.get_view("_meta") ?? empty
+    let version = text_of(meta, VERSION_KEY)
+    let is_modern = version == NEWEST_VERSION
+    // The newest protocol names the client in each request, the older ones only in the first.
+    let client = meta.get_view(CLIENT_KEY) ?? parameters.get_view("clientInfo") ?? empty
+    let name = text_of(client, "title")
+    if name == "" { name = text_of(client, "name") }
+    if name != "" { connection.client_name = name }
+    if version != "" && !is_modern {
+        connection.send_error(id, WRONG_VERSION, "Unsupported protocol version", "{\"supported\":${supported_versions()},\"requested\":${std.json.encode(version)}}")
+        return .None
+    }
+    connection.start_request(id, method, parameters, json_of(meta, "progressToken"), is_modern)
+}
+
+priv fn Connection.start_request(mut connection: Connection, id: str, method: str, parameters: std.json.Value, move progress_token: Option<str>, is_modern: bool) -> Option<Event> {
+    let lifetime = if is_modern { ",$LIST_LIFETIME" } else { "" }
+    let capabilities = "\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}},\"instructions\":${std.json.encode(connection.catalog.instructions)}"
+    match method {
+        "initialize" => {
+            let wanted = text_of(parameters, "protocolVersion")
+            let version = if HANDSHAKE_VERSIONS.any({ known => known == wanted }) { wanted } else { "${HANDSHAKE_VERSIONS[0]}" }
+            connection.send_result(id, "\"protocolVersion\":${std.json.encode(version)},\"serverInfo\":${connection.server_info()},$capabilities", false)
+        }
+        "server/discover" => connection.send_result(id, "\"supportedVersions\":${supported_versions()},$capabilities,$LIST_LIFETIME", true)
+        "ping" => connection.send_result(id, "", is_modern)
+        "tools/list" => connection.send_result(id, "\"tools\":${connection.catalog.tools_json()}$lifetime", is_modern)
+        "resources/list" => connection.send_result(id, "\"resources\":${connection.catalog.resources_json()}$lifetime", is_modern)
+        "resources/templates/list" => connection.send_result(id, "\"resourceTemplates\":${connection.catalog.templates_json()}$lifetime", is_modern)
+        "prompts/list" => connection.send_result(id, "\"prompts\":${connection.catalog.prompts_json()}$lifetime", is_modern)
+        "subscriptions/listen" => {
+            // Nothing here changes, so the server promises no notification.
+            connection.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":{${std.json.encode(SUBSCRIPTION_KEY)}:$id},\"notifications\":{}}}")
+            connection.subscriptions.push("$id")
+        }
+        "tools/call" => {
+            let name = text_of(parameters, "name")
+            let arguments = json_of(parameters, "arguments") ?? "{}"
+            let .Some(index) = connection.catalog.tools.find_index({ tool => tool.name == name }) else {
+                connection.send_error(id, WRONG_PARAMETERS, "There is no tool $name")
+                return .None
+            }
+            let call = connection.open_request(id, move progress_token, is_modern)
+            let .Some(given) = (try { std.json.Value.parse(arguments)? }).ok() else { return .None }
+            if argument_problem(connection.catalog.tools[index].parameters, given) is .Some(problem) {
+                connection.answer(call, [.Text("$name: $problem")], true)
+                return .None
+            }
+            return .Some(.ToolCall { call, tool: name, arguments })
+        }
+        "resources/read" => {
+            let uri = text_of(parameters, "uri")
+            let call = connection.open_request(id, move progress_token, is_modern, uri)
+            return .Some(.ResourceRead { call, uri })
+        }
+        "prompts/get" => {
+            let name = text_of(parameters, "name")
+            if !connection.catalog.prompts.any({ prompt => prompt.name == name }) {
+                connection.send_error(id, WRONG_PARAMETERS, "There is no prompt $name")
+                return .None
+            }
+            let call = connection.open_request(id, move progress_token, is_modern)
+            return .Some(.PromptWanted { call, prompt: name, arguments: json_of(parameters, "arguments") ?? "{}" })
+        }
+        _ => connection.send_error(id, NO_METHOD, "This server does not know $method")
+    }
+    .None
+}
+
+priv fn Connection.open_request(mut connection: Connection, id: str, move progress_token: Option<str>, is_modern: bool, uri: str = "") -> Call {
+    let call = Call { number: connection.next_call }
+    connection.next_call += 1
+    connection.open.push(OpenRequest { call, id: "$id", progress_token: move progress_token, is_modern, uri: "$uri" })
+    call
+}
+
+priv fn Connection.cancel(mut connection: Connection, id: str) -> Option<Event> {
+    connection.subscriptions.retain({ subscription => subscription != id })
+    let .Some(index) = connection.open.find_index({ request => request.id == id }) else { return .None }
+    let call = connection.open[index].call
+    connection.open.retain({ request => request.call != call })
+    .Some(.Cancelled(call))
+}
+
+priv fn Connection.close_request(mut connection: Connection, call: Call) -> Option<OpenRequest> {
+    let .Some(index) = connection.open.find_index({ request => request.call == call }) else { return .None }
+    (try { connection.open.remove(index)? }).ok()
+}
+
+priv fn content_json(content: Content) -> str {
+    match content {
+        .Text(text) => "{\"type\":\"text\",\"text\":${std.json.encode(text)}}"
+        .Png(bytes) => "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"${std.enc.base64_str(bytes, std.enc.Base64.Standard)}\"}"
+    }
+}
+
+// An answer to a call that the client took back goes nowhere.
+pub fn Connection.answer(mut connection: Connection, call: Call, contents: [Content], is_failure: bool = false) {
+    let .Some(request) = connection.close_request(call) else { return }
+    let parts: Vec<str> = [content_json(content) for content in contents]
+    connection.send_result(request.id, "\"content\":[${std.text.join(parts, ",")}],\"isError\":$is_failure", request.is_modern)
+}
+
+pub fn Connection.answer_resource(mut connection: Connection, call: Call, text: Option<str>, media_type: str = "text/markdown") {
+    let .Some(request) = connection.close_request(call) else { return }
+    let lifetime = if request.is_modern { ",\"ttlMs\":0,\"cacheScope\":\"private\"" } else { "" }
+    match text {
+        .Some(found) => connection.send_result(request.id, "\"contents\":[{\"uri\":${std.json.encode(request.uri)},\"mimeType\":${std.json.encode(media_type)},\"text\":${std.json.encode(found)}}]$lifetime", request.is_modern)
+        .None => connection.send_error(request.id, WRONG_PARAMETERS, "There is no resource ${request.uri}")
+    }
+}
+
+pub fn Connection.answer_prompt(mut connection: Connection, call: Call, text: str) {
+    let .Some(request) = connection.close_request(call) else { return }
+    connection.send_result(request.id, "\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}]", request.is_modern)
+}
+
+// Says how far a slow call is, if its client wants to know. `progress` must grow from report to report.
+pub fn Connection.report_progress(mut connection: Connection, call: Call, progress: f64, text: str) {
+    let .Some(index) = connection.open.find_index({ request => request.call == call }) else { return }
+    if connection.open[index].progress_token is .Some(token) { connection.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":$token,\"progress\":${std.json.encode(progress)},\"message\":${std.json.encode(text)}}}") }
+}
