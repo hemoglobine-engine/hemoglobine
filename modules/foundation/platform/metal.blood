@@ -47,6 +47,9 @@ pub struct Buffer { priv id: Id, priv address: u64, pub bytes: u64 }
 pub trait BufferSource { fn as_ref(buffer: Self) -> BufferRef }
 impl BufferSource for Buffer { fn as_ref(buffer: Buffer) -> BufferRef { BufferRef { id: buffer.id, bytes: buffer.bytes } } }
 impl BufferSource for BufferRef { fn as_ref(buffer: BufferRef) -> BufferRef { buffer } }
+// Only the graphics card reads and writes it: a compute shader or `Frame.copy_buffer` fills it.
+pub struct PrivateBuffer { priv id: Id, pub bytes: u64 }
+impl BufferSource for PrivateBuffer { fn as_ref(buffer: PrivateBuffer) -> BufferRef { BufferRef { id: buffer.id, bytes: buffer.bytes } } }
 pub struct Texture { priv id: Id, pub w: u64, pub h: u64, pub format: PixelFormat }
 // Do not use it after the owner of the texture is freed.
 @derive(Copy) pub struct TextureRef { priv id: Id, pub w: u64, pub h: u64, pub format: PixelFormat }
@@ -55,9 +58,11 @@ impl TextureSource for Texture { fn as_ref(texture: Texture) -> TextureRef { Tex
 impl TextureSource for TextureRef { fn as_ref(texture: TextureRef) -> TextureRef { texture } }
 pub struct ShaderLibrary { priv id: Id, priv pipelines: Id }
 @derive(Copy) pub struct Pipeline { priv slot: Id }
+@derive(Copy) pub struct ComputePipeline { priv slot: Id }
 @derive(Copy) pub struct DepthState { priv id: Id }
 pub linear struct Frame { priv command_buffer: Id, priv autorelease_pool: u64, priv pass_timer: Option<PassTimer> }
 pub linear struct RenderPass { priv encoder: Id }
+pub linear struct ComputePass { priv encoder: Id }
 
 pub struct PipelineDescriptor {
     pub vertex_function: str
@@ -119,6 +124,8 @@ pub fn Buffer.copy_from(buffer: Buffer, from: Buffer) needs { Rt } {
     let _ = Rt.copy_bufs(buffer.address, from.address, from.bytes)
 }
 
+priv const PRIVATE_STORAGE: u64 = 32
+
 priv fn Buffer.create_larger(buffer: Buffer, bytes: u64) -> Buffer needs { Rt } {
     let all = std.num.max(bytes, buffer.bytes * 2)
     let id = Rt.o_uu(Rt.o(buffer.id, Rt.sel(c"device")), Rt.sel(c"newBufferWithLength:options:"), all, 0)
@@ -130,10 +137,20 @@ pub fn Buffer.free(move buffer: Buffer) needs { Rt } { Rt.v(buffer.id, Rt.sel(c"
 // A frame that already bound the old buffer keeps it until the GPU is done.
 pub fn Buffer.replace(mut buffer: Buffer, move replacement: Buffer) needs { Rt } { std.mem.replace(mut buffer, move replacement).free() }
 
-pub fn Gpu.create_texture(gpu: Gpu, pixel_format: PixelFormat, w: u64, h: u64, target: bool, mips: bool, storage: StorageMode = .Shared) -> Texture needs { Rt } {
+pub fn Gpu.create_private_buffer(gpu: Gpu, bytes: u64) -> PrivateBuffer needs { Rt } { PrivateBuffer { id: Rt.o_uu(gpu.device, Rt.sel(c"newBufferWithLength:options:"), bytes, PRIVATE_STORAGE), bytes } }
+
+pub fn PrivateBuffer.free(move buffer: PrivateBuffer) needs { Rt } { Rt.v(buffer.id, Rt.sel(c"release")) }
+
+// A frame that already bound the old buffer keeps it until the GPU is done.
+pub fn PrivateBuffer.replace(mut buffer: PrivateBuffer, move replacement: PrivateBuffer) needs { Rt } { std.mem.replace(mut buffer, move replacement).free() }
+
+// Metal does not compress a texture with `shader_write` (Apple, "Optimizing texture data"), so ask for it only where a shader writes.
+pub fn Gpu.create_texture(gpu: Gpu, pixel_format: PixelFormat, w: u64, h: u64, target: bool, mips: bool, storage: StorageMode = .Shared, shader_write: bool = false) -> Texture needs { Rt } {
+    // No shader can write a depth format (Apple, "Metal Feature Set Tables"), and a memoryless texture lives only inside of a render pass.
+    assert !shader_write || (pixel_format != .Depth32F && storage != .Memoryless)
     let m: u8 = if mips { 1 } else { 0 }
     let d = Rt.o_uuub(Rt.cls(c"MTLTextureDescriptor"), Rt.sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), pixel_format.code(), w, h, m)
-    Rt.v_u(d, Rt.sel(c"setUsage:"), if storage is .Memoryless { 4 } else if target { 5 } else { 1 })
+    Rt.v_u(d, Rt.sel(c"setUsage:"), if storage is .Memoryless { 4 } else { (if target { 5 } else { 1 }) + (if shader_write { 2 } else { 0 }) })
     Rt.v_u(d, Rt.sel(c"setStorageMode:"), match storage { .Shared => 0, .Private => 2, .Memoryless => 3 })
     Texture { id: Rt.o_o(gpu.device, Rt.sel(c"newTextureWithDescriptor:"), d), w, h, format: pixel_format }
 }
@@ -220,8 +237,30 @@ pub fn Gpu.create_pipeline(gpu: Gpu, library: ShaderLibrary, descriptor: Pipelin
     let .Some(id) = got else { fail GpuError { message: "pipeline ${descriptor.vertex_function}/${descriptor.fragment_function}: ${error_text(err)}" } }
     let pipeline = Pipeline.new(id, p)
     Rt.v(p, Rt.sel(c"release"))
-    library.add_pipeline(pipeline)
+    library.add_slot(pipeline.slot)
     pipeline
+}
+
+pub fn Gpu.create_compute_pipeline(gpu: Gpu, library: ShaderLibrary, function: str) -> ComputePipeline needs { Rt } fails { GpuError } {
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    let kernel = Rt.o(find_shader_function(library, function)?, Rt.sel(c"autorelease"))
+    let descriptor = Rt.o(Rt.o(Rt.cls(c"MTLComputePipelineDescriptor"), Rt.sel(c"new")), Rt.sel(c"autorelease"))
+    Rt.v_o(descriptor, Rt.sel(c"setComputeFunction:"), .Some(kernel))
+    let err: u64 = 0
+    let .Some(state) = gpu.create_compute_state(descriptor, mut err) else { fail GpuError { message: "compute pipeline $function: ${error_text(err)}" } }
+    let pipeline = ComputePipeline.new(state, descriptor)
+    library.add_slot(pipeline.slot)
+    pipeline
+}
+
+fn Gpu.create_compute_state(gpu: Gpu, descriptor: Id, mut err: u64) -> Option<Id> needs { Rt } { Rt.o_ouoe(gpu.device, Rt.sel(c"newComputePipelineStateWithDescriptor:options:reflection:error:"), descriptor, 0, .None, mut err) }
+
+// The group for a grid of pixels, from Apple's "Calculating threadgroup and grid sizes". It can change when the shader is loaded again, so ask for it in each frame.
+pub fn ComputePipeline.threads_per_group(pipeline: ComputePipeline) -> Extent needs { Rt } {
+    let state = pipeline.state()
+    let w = Rt.u(state, Rt.sel(c"threadExecutionWidth"))
+    Extent { w, h: Rt.u(state, Rt.sel(c"maxTotalThreadsPerThreadgroup")) / w, d: 1 }
 }
 
 pub fn Gpu.create_depth_state(gpu: Gpu, compare: CompareFunction, write: bool) -> DepthState needs { Rt } {
@@ -282,6 +321,16 @@ pub fn Frame.begin_pass(frame: Frame, targets: [ColorTarget], depth: Option<Text
     RenderPass { encoder: Rt.o_o(frame.command_buffer, Rt.sel(c"renderCommandEncoderWithDescriptor:"), d) }
 }
 
+// The dispatches of a `Serial` pass run one after the other, and each one sees what the one before it wrote.
+@derive(Copy, Eq) pub enum DispatchOrder { Serial, Concurrent }
+
+pub fn Frame.begin_compute_pass(frame: Frame, name: str = "compute", order: DispatchOrder = .Serial) -> ComputePass needs { Rt } {
+    let d = Rt.o(Rt.cls(c"MTLComputePassDescriptor"), Rt.sel(c"computePassDescriptor"))
+    Rt.v_u(d, Rt.sel(c"setDispatchType:"), match order { .Serial => 0, .Concurrent => 1 })
+    if frame.pass_timer is .Some(timer) { timer.attach_compute(d, name) }
+    ComputePass { encoder: Rt.o_o(frame.command_buffer, Rt.sel(c"computeCommandEncoderWithDescriptor:"), d) }
+}
+
 pub fn Frame.generate_mipmaps<T: TextureSource>(frame: Frame, texture: T) needs { Rt } {
     let b = Rt.o(frame.command_buffer, Rt.sel(c"blitCommandEncoder"))
     Rt.v_o(b, Rt.sel(c"generateMipmapsForTexture:"), .Some(texture.as_ref().id))
@@ -292,6 +341,16 @@ pub fn Frame.generate_mipmaps<T: TextureSource>(frame: Frame, texture: T) needs 
 pub fn Frame.copy_texture<T: TextureSource>(frame: Frame, from: T, to: Texture) needs { Rt } {
     let encoder = Rt.o(frame.command_buffer, Rt.sel(c"blitCommandEncoder"))
     Rt.v_oo(encoder, Rt.sel(c"copyFromTexture:toTexture:"), from.as_ref().id, to.id)
+    Rt.v(encoder, Rt.sel(c"endEncoding"))
+}
+
+pub fn Frame.copy_buffer<T: BufferSource, U: BufferSource>(frame: Frame, from: T, from_off: u64, to: U, to_off: u64, bytes: u64) needs { Rt } {
+    let source = from.as_ref()
+    let destination = to.as_ref()
+    assert from_off + bytes <= source.bytes && to_off + bytes <= destination.bytes
+    if bytes == 0 { return }
+    let encoder = Rt.o(frame.command_buffer, Rt.sel(c"blitCommandEncoder"))
+    Rt.v_ououu(encoder, Rt.sel(c"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"), source.id, from_off, destination.id, to_off, bytes)
     Rt.v(encoder, Rt.sel(c"endEncoding"))
 }
 
@@ -367,6 +426,8 @@ pub fn RenderPass.set_viewport(pass: RenderPass, x: u64, y: u64, w: u64, h: u64)
     )
 }
 pub fn RenderPass.set_vertex_buffer<T: BufferSource>(pass: RenderPass, at: u64, buffer: T, off: u64) needs { Rt } { Rt.v_ouu(pass.encoder, Rt.sel(c"setVertexBuffer:offset:atIndex:"), buffer.as_ref().id, off, at) }
+// The slot must hold a buffer already.
+pub fn RenderPass.set_vertex_buffer_offset(pass: RenderPass, at: u64, off: u64) needs { Rt } { Rt.v_uu(pass.encoder, Rt.sel(c"setVertexBufferOffset:atIndex:"), off, at) }
 pub fn RenderPass.set_fragment_buffer<T: BufferSource>(pass: RenderPass, at: u64, buffer: T, off: u64) needs { Rt } { Rt.v_ouu(pass.encoder, Rt.sel(c"setFragmentBuffer:offset:atIndex:"), buffer.as_ref().id, off, at) }
 
 priv const MAX_INLINE_FLOATS: u64 = 1024
@@ -400,19 +461,105 @@ pub fn RenderPass.draw(pass: RenderPass, primitive: PrimitiveType, first: u64, c
     }
 }
 
-pub fn RenderPass.draw_indexed<T: BufferSource>(pass: RenderPass, ix: T, first: u64, count: u64, inst: u64) needs { Rt } {
+// In the shader `vertex_id` counts from `base_vertex`, and `instance_id` from `base_instance`.
+pub fn RenderPass.draw_indexed<T: BufferSource>(pass: RenderPass, ix: T, first: u64, count: u64, inst: u64, base_vertex: i64 = 0, base_instance: u64 = 0) needs { Rt } {
     if count > 0 && inst > 0 {
         Rt.v_indexed(
-            pass.encoder, Rt.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:"), 3, count, 1, ix.as_ref().id,
-            first * 4, inst
+            pass.encoder, Rt.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:"), TRIANGLES, count, INDEX_U32, ix.as_ref().id,
+            first * 4, inst, base_vertex, base_instance
         )
     }
+}
+
+priv const TRIANGLES: u64 = 3
+priv const INDEX_U32: u64 = 1
+
+// What a compute shader or `Buffer.write_values` writes for an indirect call. The fields lie as Metal reads them, and `shader_struct` gives the same struct to a shader.
+@repr(C, nopad) @derive(abi.Metal, ShaderData, Copy) pub struct DrawArguments { pub vertex_count: u32, pub instance_count: u32, pub first_vertex: u32, pub base_instance: u32 }
+@repr(C, nopad) @derive(abi.Metal, ShaderData, Copy) pub struct IndexedDrawArguments { pub index_count: u32, pub instance_count: u32, pub first_index: u32, pub base_vertex: i32, pub base_instance: u32 }
+@repr(C, nopad) @derive(abi.Metal, ShaderData, Copy) pub struct DispatchArguments { pub groups_w: u32, pub groups_h: u32, pub groups_d: u32 }
+
+impl ShaderData for i32 {
+    @inline fn write_floats(value: Self, at: u64, mut floats: [f32]) -> u64 {
+        floats[at] = std.f32.from_bits(value.cast_unsigned())
+        at + 1
+    }
+}
+
+// `off` is the place of one `DrawArguments` in bytes, a multiple of 4.
+pub fn RenderPass.draw_indirect<T: BufferSource>(pass: RenderPass, primitive: PrimitiveType, arguments: T, off: u64) needs { Rt } { Rt.v_uou(pass.encoder, Rt.sel(c"drawPrimitives:indirectBuffer:indirectBufferOffset:"), primitive.code(), arguments.as_ref().id, off) }
+
+// `off` is the place of one `IndexedDrawArguments` in bytes, a multiple of 4.
+pub fn RenderPass.draw_indexed_indirect<T: BufferSource, U: BufferSource>(pass: RenderPass, ix: T, arguments: U, off: u64) needs { Rt } {
+    Rt.v_indexed_indirect(
+        pass.encoder, Rt.sel(c"drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:"), TRIANGLES, INDEX_U32, ix.as_ref().id, 0,
+        arguments.as_ref().id, off
+    )
 }
 
 pub fn RenderPass.end(move pass: RenderPass) needs { Rt } {
     let RenderPass { encoder } = move pass
     Rt.v(encoder, Rt.sel(c"endEncoding"))
 }
+
+pub fn ComputePass.set_pipeline(pass: ComputePass, pipeline: ComputePipeline) needs { Rt } { Rt.v_o(pass.encoder, Rt.sel(c"setComputePipelineState:"), .Some(pipeline.state())) }
+pub fn ComputePass.set_buffer<T: BufferSource>(pass: ComputePass, at: u64, buffer: T, off: u64) needs { Rt } { Rt.v_ouu(pass.encoder, Rt.sel(c"setBuffer:offset:atIndex:"), buffer.as_ref().id, off, at) }
+pub fn ComputePass.set_texture<T: TextureSource>(pass: ComputePass, at: u64, texture: T) needs { Rt } { Rt.v_ou(pass.encoder, Rt.sel(c"setTexture:atIndex:"), texture.as_ref().id, at) }
+pub fn ComputePass.set_data(pass: ComputePass, at: u64, data: [f32]) needs { Rt } {
+    assert data.len() <= MAX_INLINE_FLOATS
+    Rt.v_f32s(pass.encoder, Rt.sel(c"setBytes:length:atIndex:"), data, data.len() * 4, at)
+}
+pub fn ComputePass.set_value<T: ShaderData>(pass: ComputePass, at: u64, value: T) needs { Rt } {
+    let floats: [f32; 1024] = [0.0; 1024]
+    let count = value.write_floats(0, mut floats)
+    pass.set_data(at, floats[0..count])
+}
+
+// Metal cuts the groups at the edge of the grid, so `threads` needs no multiple of the group.
+pub fn ComputePass.dispatch_threads(pass: ComputePass, threads: Extent, threads_per_group: Extent) needs { Rt } {
+    if threads.w > 0 && threads.h > 0 && threads.d > 0 { Rt.v_extents(pass.encoder, Rt.sel(c"dispatchThreads:threadsPerThreadgroup:"), threads, threads_per_group) }
+}
+
+pub fn ComputePass.dispatch_groups(pass: ComputePass, groups: Extent, threads_per_group: Extent) needs { Rt } {
+    if groups.w > 0 && groups.h > 0 && groups.d > 0 { Rt.v_extents(pass.encoder, Rt.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"), groups, threads_per_group) }
+}
+
+// `off` is the place of one `DispatchArguments` in bytes, a multiple of 4.
+pub fn ComputePass.dispatch_indirect<T: BufferSource>(pass: ComputePass, arguments: T, off: u64, threads_per_group: Extent) needs { Rt } {
+    Rt.v_ou_extent(pass.encoder, Rt.sel(c"dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"), arguments.as_ref().id, off, threads_per_group)
+}
+
+priv const BUFFERS_AND_TEXTURES: u64 = 3
+
+// The next dispatches of a `Concurrent` pass see what the earlier ones wrote.
+pub fn ComputePass.memory_barrier(pass: ComputePass) needs { Rt } { Rt.v_u(pass.encoder, Rt.sel(c"memoryBarrierWithScope:"), BUFFERS_AND_TEXTURES) }
+
+pub fn ComputePass.end(move pass: ComputePass) needs { Rt } {
+    let ComputePass { encoder } = move pass
+    Rt.v(encoder, Rt.sel(c"endEncoding"))
+}
+
+// Metal lets a pass wait for an earlier pass of the same queue that writes what it reads, so a render pass after a compute pass needs nothing. For that, every buffer and texture of this layer keeps its hazard tracking. It does not hold in these places (Apple, "Resource synchronization"):
+// - Inside one pass. A `Concurrent` compute pass needs `memory_barrier`, and no draw may read what an earlier draw of its pass wrote.
+// - For a resource that a shader reaches through an argument buffer and not through a slot of the pass.
+// - For a resource of a heap, unless the heap and the resource ask for tracking, as in `sparse_textures.blood`.
+// - Between the processor and the graphics card. There `RingBuffer` gives each frame its own memory.
+// A `Fence` orders two passes in the second and the third place: the pass that writes updates it, and the pass that reads waits for it. The writer runs first on the queue.
+pub struct Fence { priv id: Id }
+
+@derive(Copy, Eq) pub enum RenderStage { Vertex, Fragment }
+
+priv fn RenderStage.code(stage: RenderStage) -> u64 { match stage { .Vertex => 1, .Fragment => 2 } }
+
+pub fn Gpu.create_fence(gpu: Gpu) -> Fence needs { Rt } { Fence { id: Rt.o(gpu.device, Rt.sel(c"newFence")) } }
+pub fn Fence.free(move fence: Fence) needs { Rt } { Rt.v(fence.id, Rt.sel(c"release")) }
+
+// A pass must not wait for a fence that it has updated.
+pub fn ComputePass.wait_for_fence(pass: ComputePass, fence: Fence) needs { Rt } { Rt.v_o(pass.encoder, Rt.sel(c"waitForFence:"), .Some(fence.id)) }
+pub fn ComputePass.update_fence(pass: ComputePass, fence: Fence) needs { Rt } { Rt.v_o(pass.encoder, Rt.sel(c"updateFence:"), .Some(fence.id)) }
+// `before` is the first stage that reads what the other pass wrote.
+pub fn RenderPass.wait_for_fence(pass: RenderPass, fence: Fence, before: RenderStage) needs { Rt } { Rt.v_ou(pass.encoder, Rt.sel(c"waitForFence:beforeStages:"), fence.id, before.code()) }
+pub fn RenderPass.update_fence(pass: RenderPass, fence: Fence, after: RenderStage) needs { Rt } { Rt.v_ou(pass.encoder, Rt.sel(c"updateFence:afterStages:"), fence.id, after.code()) }
 
 // One number for each pixel of a part of a depth texture that the processor can read.
 pub fn Texture.read_depth(texture: Texture, x: u64, y: u64, w: u64, h: u64) -> Vec<f32> needs { Rt } {

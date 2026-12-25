@@ -5,9 +5,10 @@ priv const SAMPLES_PER_PASS: u64 = 4
 priv const AT_STAGE_BOUNDARY: u64 = 0
 priv const NANOSECONDS: f64 = 1.0e-9
 
-@derive(Copy) pub struct PassTimer { priv sample_buffer: Id, priv pass_names: Id }
+@derive(Copy) pub struct PassTimer { priv sample_buffer: Id, priv pass_names: Id, priv compute_passes: Id }
 
-pub struct PassTime { pub name: str, pub vertex_seconds: f64, pub fragment_seconds: f64 }
+// A render pass has no compute time, and a compute pass has nothing else.
+pub struct PassTime { pub name: str, pub vertex_seconds: f64, pub fragment_seconds: f64, pub compute_seconds: f64 = 0.0 }
 
 pub fn Gpu.create_pass_timer(gpu: Gpu) -> PassTimer needs { Rt } fails { GpuError } {
     if Rt.b_u(gpu.device, Rt.sel(c"supportsCounterSampling:"), AT_STAGE_BOUNDARY) == 0 { fail GpuError { message: "${gpu.name} cannot time render passes" } }
@@ -19,7 +20,7 @@ pub fn Gpu.create_pass_timer(gpu: Gpu) -> PassTimer needs { Rt } fails { GpuErro
     let made = Rt.o_oe(gpu.device, Rt.sel(c"newCounterSampleBufferWithDescriptor:error:"), descriptor, mut err)
     Rt.v(descriptor, Rt.sel(c"release"))
     let .Some(sample_buffer) = made else { fail GpuError { message: "pass timer: ${error_text(err)}" } }
-    PassTimer { sample_buffer, pass_names: Rt.o(Rt.cls(c"NSMutableArray"), Rt.sel(c"new")) }
+    PassTimer { sample_buffer, pass_names: Rt.o(Rt.cls(c"NSMutableArray"), Rt.sel(c"new")), compute_passes: Rt.o(Rt.cls(c"NSMutableIndexSet"), Rt.sel(c"new")) }
 }
 
 priv fn Gpu.find_timestamp_counters(gpu: Gpu) -> Id needs { Rt } fails { GpuError } {
@@ -36,16 +37,36 @@ priv fn text_of(string: Id) -> str needs { Rt } { Rt.cstr(string, Rt.sel(c"UTF8S
 
 pub fn Gpu.begin_timed_frame(gpu: Gpu, timer: PassTimer) -> Frame needs { Rt } {
     Rt.v(timer.pass_names, Rt.sel(c"removeAllObjects"))
+    Rt.v(timer.compute_passes, Rt.sel(c"removeAllIndexes"))
     gpu.open_frame(.Some(timer))
 }
 
-fn PassTimer.attach(timer: PassTimer, pass_descriptor: Id, name: str) needs { Rt } {
+priv fn PassTimer.add_pass(timer: PassTimer, name: str) -> u64 needs { Rt } {
     let index = Rt.u(timer.pass_names, Rt.sel(c"count"))
     assert index < MAX_TIMED_PASSES
     Rt.v_o(timer.pass_names, Rt.sel(c"addObject:"), .Some(ns_string(name)))
+    index
+}
+
+priv fn PassTimer.use_samples(timer: PassTimer, pass_descriptor: Id) -> Id needs { Rt } {
     let attachment = Rt.o_u(Rt.o(pass_descriptor, Rt.sel(c"sampleBufferAttachments")), Rt.sel(c"objectAtIndexedSubscript:"), 0)
-    let first = index * SAMPLES_PER_PASS
     Rt.v_o(attachment, Rt.sel(c"setSampleBuffer:"), .Some(timer.sample_buffer))
+    attachment
+}
+
+fn PassTimer.attach_compute(timer: PassTimer, pass_descriptor: Id, name: str) needs { Rt } {
+    let index = timer.add_pass(name)
+    // The two samples that a compute pass does not write keep the times of an older frame.
+    Rt.v_u(timer.compute_passes, Rt.sel(c"addIndex:"), index)
+    let first = index * SAMPLES_PER_PASS
+    let attachment = timer.use_samples(pass_descriptor)
+    Rt.v_u(attachment, Rt.sel(c"setStartOfEncoderSampleIndex:"), first)
+    Rt.v_u(attachment, Rt.sel(c"setEndOfEncoderSampleIndex:"), first + 1)
+}
+
+fn PassTimer.attach(timer: PassTimer, pass_descriptor: Id, name: str) needs { Rt } {
+    let first = timer.add_pass(name) * SAMPLES_PER_PASS
+    let attachment = timer.use_samples(pass_descriptor)
     Rt.v_u(attachment, Rt.sel(c"setStartOfVertexSampleIndex:"), first)
     Rt.v_u(attachment, Rt.sel(c"setEndOfVertexSampleIndex:"), first + 1)
     Rt.v_u(attachment, Rt.sel(c"setStartOfFragmentSampleIndex:"), first + 2)
@@ -64,9 +85,12 @@ pub fn PassTimer.read(timer: PassTimer) -> Vec<PassTime> needs { Rt } {
     let _ = Rt.words_at(mut samples, Rt.u(data, Rt.sel(c"bytes")), sample_count * 8)
     for i in 0..count {
         let first = i * SAMPLES_PER_PASS
-        times.push(PassTime {
-            name: text_of(Rt.o_u(timer.pass_names, Rt.sel(c"objectAtIndex:"), i)),
-            vertex_seconds: seconds_between(samples[first], samples[first + 1]), fragment_seconds: seconds_between(samples[first + 2], samples[first + 3])
+        let name = text_of(Rt.o_u(timer.pass_names, Rt.sel(c"objectAtIndex:"), i))
+        let first_seconds = seconds_between(samples[first], samples[first + 1])
+        times.push(if Rt.b_u(timer.compute_passes, Rt.sel(c"containsIndex:"), i) != 0 {
+            PassTime { name, vertex_seconds: 0.0, fragment_seconds: 0.0, compute_seconds: first_seconds }
+        } else {
+            PassTime { name, vertex_seconds: first_seconds, fragment_seconds: seconds_between(samples[first + 2], samples[first + 3]) }
         })
     }
     Rt.pool_pop(pool)
