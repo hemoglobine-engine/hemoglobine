@@ -36,7 +36,7 @@ An author never writes the angle of a joint. The author writes goals: which hand
 | `feet` | that leg |
 | `look` | the neck and the head |
 | `body.bend`, `side`, `twist` | the spine |
-| `body.at`, `crouch`, `weight`, `pitch`, `roll`, `turn` | the hips, and the legs that keep the feet on their places |
+| `body.at`, `crouch`, `weight`, `pitch`, `roll`, `turn`, `firm` | the hips, and the legs that keep the feet on their places |
 | `rests` | the hips, the spine and the legs, because the ground decides how they lie |
 
 The first key names the whole body. In a loop, the last key names all that the keys between have named, so the body returns to the first pose. The breath moves only a bone that is named at both ends. The small noise does the same for the arms, the legs and the head, and never touches the hips or the spine.
@@ -50,10 +50,11 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
    - `hands`: which `point` of the hand or of the held prop goes `to` which site (`mouth`, `chest`, `world`), and `at` which place.
    - `out` and `up` of a hand turn it. `out` is where the point looks. For the `palm`, `out` is where the palm looks, and `up` is the side of the thumb, not the fingers.
      A wrist bends back by 68 degrees at most, so a flat palm cannot stay on the ground when the shoulder passes over it. Let the hand roll over its fingers: turn `out` back by the angle of the roll (25 degrees in `get_up.json`), raise `at` so that the knuckles stay in place, and name the gesture `push`, which bends the fingers back by 20 degrees at the knuckles.
-   - `feet`: the place and the angle of a foot. A foot that no key moves stays on the ground. A foot with `"free": true` has no goal, for example when the body lies.
-   - `body`: `weight` on a foot, `bend`, `twist`, `side`, `turn`, `crouch`. A field that a key leaves out keeps the value of the last key that names it. Write 0 to end it. `"at": []` ends a place of the hips. `pitch` leans the whole body forward: 88 lies face down. `roll` leans it to the side.
+     A hand on the ground carries weight only from a key to the next one with the same goal and the same gesture.
+   - `feet`: the place and the angle of a foot. A foot that no key moves stays on the ground. A foot with `"free": true` has no goal, for example when the body lies. With a `pitch` above 0 the toes stay level with the ground. In the air or in water give `toe` the same angle as `pitch`, and the toes go on in the line of the foot.
+   - `body`: `weight` on a foot, `bend`, `twist`, `side`, `turn`, `crouch`. A field that a key leaves out keeps the value of the last key that names it. Write 0 to end it. The solver gives the trunk away first when goals disagree. `firm` 3 makes it hold the hips and the chest three times as hard, for a kneel or a sit that must stay upright. Name both feet in such a key: a leg that a key leaves out keeps its last angles, and the hips bend around it. `at` counts from the middle between the two feet, a free foot too, so a foot that moves takes the hips with it. `"at": []` ends a place of the hips. `pitch` leans the whole body forward: 88 lies face down. `roll` leans it to the side. On an animal with two pairs of legs, `roll` turns the body about its long axis: 90 lies on the right side, -90 on the left side.
      The spine and the hips take these numbers and nothing more. `bend`, `side` and `twist` are the angle of the chest against the hips, added to the posture. To lean the hips too, give `pitch`.
-   - `airborne`: no foot carries the body at this key. Between two airborne keys the body stays in the air, so a long fall needs no key in the middle.
+   - `airborne`: no foot carries the body at this key: he jumps, or water, a rope, a slope or another person carries him. Between two airborne keys the body stays in the air, so a long fall needs no key in the middle.
    - `falls`: the body falls from this key to the next one. Nothing keeps its balance there, and the checker asks none.
    - `rests`: the parts of the body that lie on the ground and carry weight, such as `chest`, `hip_l` or `knee_r`, each with a place `at: [x, z]`. A part that rests in two keys at two places slides from one to the other.
    - `look`: where the eyes go. With `sight` the eye stands on the line of that point of a prop. `eye_side` picks the eye: 0.032 is the right one, 0 is the middle of the head.
@@ -69,6 +70,12 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
 Never call a clip good before steps 4, 6 and 9. Never loosen a limit to pass the check.
 
 A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with its speed, its cycle and the share of time on the ground. For a walk, `stance_knee` gives the bend of the knee in degrees in the middle of the stance (5 to 10). The height of the hips follows from it. Then add it to a blend space in `humanoid.states.json`.
+
+In a gait with a flight (`duty` below 0.5), the height of the body follows from the time when each foot lands and from its own `duty`. `pitch` rocks the trunk about the centre of mass once in each cycle: `middle` and `degrees` lean it forward, and `at` is the phase at which the chest is lowest. A gallop needs it: the chest is up when the hind legs push, and down when the fore legs carry. `rounds` (60) is the most rounds that the solver may take. The studio prints how many it took: at the limit the solve was cut off, so give a gallop more.
+
+- `hip_drop` lowers the hip of the leg that swings, in degrees.
+- `chest_side` leans the chest to his left all the time, in degrees.
+- `chest_sway` leans the chest over the foot that carries, in degrees.
 
 ## Correct an animation by hand
 
@@ -162,7 +169,7 @@ The game gives the places on its own bodies and guns. The gun points along -Z.
 - `Trunk.shoulder_stock` gives the place of the gun whose butt sits in the pocket of the shoulder. The pocket is a place from the neck in the space of the chest. Use a pocket farther out for the carry than for the aim, so that the elbow stays outside and the eye still comes behind the sights. `Stock` holds the butt and half the size of its plate, so that the plate lies on the chest and not in it.
 - `SupportHand.step` holds the handguard with the other hand, between `SupportGrip.front` and `SupportGrip.rear`. When the arm does not reach, the hand slides back, and then `SupportHold.pull` brings the gun closer. Add `pull` to the place of the gun. With `aim` 1 the pull goes only along the barrel, so it never moves the sights away from the eye. `weight` is the share of the hand that holds the gun.
 - `Trunk.bring_sight_to_eye` moves an aimed gun until the point `SightFit.sight` is at the eye. That point is the top of the rear sight, or the middle of the scope when the gun has one. `play` says how far the gun may move to the side and up. A gun with `is_shouldered` slides along the chest, so the butt stays in the shoulder.
-- `Trunk.lay_cheek_on_stock` then turns the head by 15 degrees at most, until the eye is on the line of the sights. The game gives the place of the eye for a turn of the head.
+- `Trunk.lay_cheek_on_stock` then turns the head by 20 degrees at most, until the eye is on the line of the sights. The game gives the place of the eye for a turn of the head.
 - `GunElbow.TRIGGER_HAND` and `GunElbow.SUPPORT_HAND` give the direction of each elbow in the carry, in the aim and for a person who lies. They are for a person who shoots with the right hand.
 
 ## Known limits
