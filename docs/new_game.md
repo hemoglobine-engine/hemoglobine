@@ -36,7 +36,7 @@ while !app.input.quit_requested {
     // 3. Draw the HUD on app.canvas and pick with the mouse. app.renderer.view is the view of this frame.
     app.present(mut runner, context, application.Scene { focus_point, sky })
 }
-app.stop(mut runner)
+app.stop(mut runner)?
 ```
 
 - `next_frame` answers `.None` while the window is hidden. Skip the frame then.
@@ -48,42 +48,23 @@ app.stop(mut runner)
 
 ## A run without a window
 
-A script can play the game and make pictures. The window and the script call the same function of the game:
+A script can play the game and make pictures. The game needs one more field in its config, and its loop stays the same:
 
 ```blood
-fn Game.update(mut game: Game, mut app: application.App, frame: platform.Frame) -> application.ScenePass {
-    app.update_actions(mut game.actions, game.action_map, [.Play])
-    for _ in 0..app.steps.count {
-        game.actions.begin_step()
-        game.step(app.steps.seconds)
-    }
-    let _ = app.begin_scene(game.camera())
-    app.begin_scene_pass(frame, game.scene())
-}
-
-// With a window:
-while !app.input.quit_requested {
-    let .Some(context) = app.next_frame(mut runner) else { continue }
-    let scene_pass = game.update(mut app, context.frame)
-    app.present_scene(mut runner, context, scene_pass)
-}
-
-// Without a window:
-let script_run = app.start_script(application.ScriptConfig { text: "wait 1; key SPACE; wait 0.5; shot jump" })
-loop {
-    let .Some(frame) = app.next_script_frame(mut script_run)? else { break }
-    let scene_pass = game.update(mut app, frame)
-    app.finish_script_frame(mut script_run, frame, scene_pass)?
-}
-app.log.close()
+let config = application.AppConfig { title, shader_dirs, font, script: application.ScriptConfig.from_arguments() }
+let app = application.App.new(config)?
+let runner = app.start(config)   // A window, or the script without a window
 ```
+
+Now `run.sh --script "wait 1; key SPACE; wait 0.5; shot jump"` plays the game and writes `out/jump.png`.
 
 - Each frame of a script is as long as one step, so each run gives the same result.
 - `app.frame_time` holds the length of the frame and the time since the start, with and without a window.
 - `shot jump` writes `jump.png` in `ScriptConfig.picture_folder`. `application.save_picture` writes any texture as PNG.
 - `key` takes a label from `platform.Key.label`: a letter, a digit, or a name such as `ESC`, `ENTER`, `SPACE`, `TAB`, `UP`, `DOWN`, `LEFT` and `RIGHT`. In code the same keys are `platform.Key.Escape` and `platform.Key.Enter`. `ScriptConfig.key_aliases` adds names of the game.
 - A place of the mouse is in points: the pixels of the picture, divided by `ScriptConfig.scale`.
-- An unknown command ends the run with an error that names it.
+- An unknown command ends the run, and `stop` fails with an error that names it.
+- A script opens no audio, and `update_saves` waits for the disk.
 - `samples/starter/run.sh --script "key ENTER; wait 1; shot start"` shows this. A script has its own folder for saves, so it does not touch the saves of the player.
 
 ## Models and instances
@@ -224,7 +205,6 @@ let spark_styles = [effects_view.ParticleStyle { color: math.Vec3.new(14.0, 7.0,
 - The solid models hide what lies behind them. Nothing in this pass writes depth.
 - `line_renderer.Renderer` draws in the same pass. Give it the shader file `line_renderer`, its header and `SCENE_COLOR_FORMAT`.
 - A pipeline of the game needs `SCENE_COLOR_FORMAT` and `SCENE_DEPTH_FORMAT`. The sky, the settings, the sun shadows and the lamps are bound for its fragment shader.
-- Call `finish_scene` instead of `present_scene` for a picture without a window.
 - `samples/room` draws sparks this way when the lamp goes on or off.
 
 A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`, `draw_opaque`, `begin_scene_pass`, `draw_output`. `draw` calls all four.
@@ -261,7 +241,7 @@ All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.
 - Set `AppConfig.log_folder`, and `App.log` writes a file there with the name of the program. The log of the run before lies beside it as `.previous.log`. In an app bundle take `platform.data_folder("My Game")`, because the folder must be writable.
 - In an app bundle the log also gets each line that the program prints as an error, and the message of a trap.
 - `App.log.last_run` says if the last run crashed, and where the crash report of macOS lies.
-- End the game with `app.stop(mut runner)`. Without it the next start takes the run for a crash.
+- End the game with `app.stop(mut runner)?`. Without it the next start takes the run for a crash.
 - `app.show_profiler(mut runner, true)` shows the time of each part of a frame on the CPU, and of each render pass on the GPU. Put `app.profiler.begin("Rules")` and `app.profiler.end()` around a part of your own.
 - With `AppConfig.is_development` the game loads each shader again when its file changes. `App.changed_files` then names the files of `AppConfig.watched_files` that changed since the last frame. The game loads those itself.
 - `samples/room/run.sh --develop` shows all of this.
