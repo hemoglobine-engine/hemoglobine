@@ -124,8 +124,8 @@ static inline Rise land_at(constant LandscapeData& data, LandTex t, float2 p, in
 
 __attribute__((noinline)) static Rise land_at_call(constant LandscapeData& data, LandTex t, float2 p, int s) { return land_at(data, t, p, s, false); }
 
-static inline float land_rough(constant LandscapeData& data, LandTex t, float2 p, int s) {
-    bool far = data.backdrop_size.x > 0 && (any(p < 0) || any(p > data.extent));
+template <bool HAS_BACKDROP = true> static inline float land_rough(constant LandscapeData& data, LandTex t, float2 p, int s) {
+    bool far = HAS_BACKDROP && data.backdrop_size.x > 0 && (any(p < 0) || any(p > data.extent));
     float st = far ? data.backdrop_spacing : data.spacing;
     int k = far ? max(1, s / 4) : s;
     float2 size = far ? data.backdrop_size : data.size, g = clamp((far ? p - data.backdrop_origin : p) / st, float2(0), size - 1.001) / k, f = fract(g);
@@ -212,8 +212,8 @@ static inline float2 land_cut_slope(constant LandscapeData& data, float2 p) {
 static inline float land_out(constant LandscapeData& data, float2 p) { return distance(p, clamp(p, float2(0), data.extent)); }
 static inline float land_drop(constant LandscapeData& data, float out) { return out * out / data.curvature_diameter; }
 
-static inline Rise land(constant LandscapeData& data, LandTex t, float2 eye, float2 p, bool soft) {
-    if (data.backdrop_size.x > 0 && (any(p < 0) || any(p > data.extent))) return land_far(data, t, eye, p, soft);
+template <bool HAS_BACKDROP = true, bool HAS_TRENCHES = true> static inline Rise land(constant LandscapeData& data, LandTex t, float2 eye, float2 p, bool soft) {
+    if (HAS_BACKDROP && data.backdrop_size.x > 0 && (any(p < 0) || any(p > data.extent))) return land_far(data, t, eye, p, soft);
     float b;
     int s = land_stride(distance(eye, p), b);
     Rise o = land_at(data, t, p, s, soft && s == 1);
@@ -223,7 +223,7 @@ static inline Rise land(constant LandscapeData& data, LandTex t, float2 eye, flo
         o.g = mix(o.g, q.g, b);
         o.lit = mix(o.lit, q.lit, b);
     }
-    if (data.trench_count > 0 && all(p >= data.trench_min) && all(p <= data.trench_max)) {
+    if (HAS_TRENCHES && data.trench_count > 0 && all(p >= data.trench_min) && all(p <= data.trench_max)) {
         float2 slope = land_cut_slope(data, p);
         o.h += land_cut(data, p);
         o.g += slope;
