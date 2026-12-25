@@ -1,6 +1,7 @@
 """Finds built clips that do not fit to their records, and names those that are open, earlier or not built. modules.py runs it."""
 import hashlib
 import json
+import math
 import pathlib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -12,15 +13,43 @@ def names_in(file, kind):
     return {own["name"] for own in json.loads(file.read_text())[kind]} if file.exists() else set()
 
 
+def compendium_files(path):
+    source = json.loads(path.read_text())
+    kinds = json.loads((ASSETS / "animation/compendium.json").read_text())
+    kind = source.get("kind") if isinstance(source, dict) else None
+    if not isinstance(kind, str) or kind not in kinds:
+        raise ValueError(f"{path}: unknown compendium kind {kind!r}")
+    entry = kinds[kind]
+    props = entry.get("props", [])
+    names = entry.get("names", []) + props
+    numbers = entry.get("numbers", [])
+    for key in source:
+        if key not in ["kind", *names, *numbers] and not key.startswith("_"):
+            raise ValueError(f"{path}: unknown key {key}")
+    for key in names:
+        if not isinstance(source.get(key), str) or not source[key].strip():
+            raise ValueError(f"{path}: {key} needs a name")
+        if key in props and ("/" in source[key] or "\\" in source[key]):
+            raise ValueError(f"{path}: {key} must name a prop")
+    for key in numbers:
+        if type(source.get(key)) not in (int, float) or not math.isfinite(source[key]):
+            raise ValueError(f"{path}: {key} needs a number")
+    files = [path.relative_to(ASSETS).as_posix()]
+    if table := entry.get("table"):
+        files.append(table)
+    files.extend(entry.get("files", []))
+    files.extend(f"props/{source[key]}.json" for key in props)
+    files.append(f"skeletons/{HUMAN}.json")
+    if body := json.loads((ASSETS / files[-1]).read_text()).get("body"):
+        files.append(f"skeletons/{body}")
+    return files
+
+
 # Must match source_files in samples/studio/clip_sources.blood.
 def source_files(creature, name):
     folder = "animation" if creature == HUMAN else f"animation/{creature}"
-    if creature == HUMAN and (ASSETS / f"{folder}/compendium/{name}.json").exists():
-        body = json.loads((ASSETS / f"skeletons/{creature}.json").read_text())["body"]
-        source = json.loads((ASSETS / f"{folder}/compendium/{name}.json").read_text())
-        if source["kind"] == "first_person_reload":
-            return [f"{folder}/compendium/{name}.json", f"{folder}/style.json", "gestures.json", f"props/{source['gun']}.json", f"props/{source['part']}.json", f"skeletons/{creature}.json", f"skeletons/{body}"]
-        return [f"{folder}/compendium/{name}.json", f"{folder}/compendium/human.json", f"skeletons/{creature}.json", f"skeletons/{body}"]
+    if creature == HUMAN and name != "human" and (path := ASSETS / f"{folder}/compendium/{name}.json").exists():
+        return compendium_files(path)
     keyed = f"{folder}/clips/{name}.json"
     is_keyed = (ASSETS / keyed).exists()
     has_steps = not is_keyed and name in names_in(ASSETS / folder / "steps.json", "steps")
