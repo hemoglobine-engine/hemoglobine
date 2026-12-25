@@ -47,6 +47,12 @@ mkdir -p samples/drill/out && blood build drill.main -o samples/drill/out/drill 
 mkdir -p samples/island/out && blood build island.main -o samples/island/out/island && samples/island/out/island
 ```
 
+`samples/gait` runs one body through quick changes of direction and prints how far its legs lean, cross and slip. Look at these numbers after each change of `motion` or `walker`.
+
+```sh
+mkdir -p samples/gait/out && blood build gait.main -o samples/gait/out/gait && samples/gait/out/gait
+```
+
 `samples/strider` walks a machine with six legs over a moon. The terminal shows each footfall, the prints and two portraits.
 
 ```zsh
