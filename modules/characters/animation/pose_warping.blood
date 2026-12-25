@@ -1,0 +1,165 @@
+namespace animation
+
+@derive(std.Json) pub struct PoseWarpData {
+    pub most_turn: f32 = 36.0
+    pub hips_share: f32 = 0.5
+    pub most_stride: f32 = STRIDE_WARP
+    pub most_drop: f32 = 0.07
+    pub slope_lean: f32 = 0.2
+    pub trunk_upright: f32 = 0.5
+    pub most_lean: f32 = 15.0
+    pub halflife: f32 = 0.08
+}
+
+@derive(Copy) pub struct WarpMotion { pub clip: Root, pub velocity: math.Vec2, pub yaw: f32 = 0.0, pub ground: math.Vec3 = math.Vec3.Y, pub weight: f32 = 1.0 }
+
+pub struct PoseWarping {
+    pub data: PoseWarpData
+    pub turn: Spring = Spring {}
+    pub stride: Spring = Spring { at: 1.0 }
+    pub slope: Spring = Spring {}
+    pub push_x: Spring = Spring {}
+    pub push_z: Spring = Spring {}
+    trunk: Vec<u32>
+    goals: Vec<armature.Transform>
+    naturals: Vec<f32>
+    velocity: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    fresh: bool = true
+}
+
+priv const GRAVITY: f32 = 9.81
+priv const STEEPEST: f32 = 35.0
+priv const NEARLY_STRAIGHT: f32 = 0.995
+priv const REACH_SOFTNESS: f32 = 0.03
+priv const LEAST_WARP: f32 = 1.0e-3
+
+pub fn PoseWarping.new(rig: armature.Skeleton, data: PoseWarpData) -> PoseWarping {
+    let chains = Chains.of(rig)
+    PoseWarping { data: data.clone(), trunk: chains.trunk.clone(), goals: Vec.filled(rig.feet.len(), armature.Transform.IDENTITY), naturals: Vec.filled(rig.feet.len(), 0.0) }
+}
+
+pub fn PoseWarping.reset(mut warping: PoseWarping) { warping.fresh = true }
+
+pub fn PoseWarping.clip_velocity(warping: PoseWarping, velocity: math.Vec2) -> math.Vec2 {
+    let speed = velocity.length()
+    if speed < 1.0e-4 { return velocity }
+    let quarter = 0.5 * std.f32.PI
+    let most = std.f32.min(warping.data.most_turn * RADIANS, 0.9 * quarter)
+    let angle = std.f32.atan2(velocity.x, velocity.y)
+    let size = std.f32.abs(angle)
+    let is_backward = size > quarter
+    let off = if is_backward { std.f32.PI - size } else { size }
+    let left = std.f32.max(off - most, 0.0) * quarter / (quarter - most)
+    let way = (if is_backward { std.f32.PI - left } else { left }) * std.f32.signum(angle)
+    let (sine, cosine) = std.f32.sin_cos(way)
+    math.Vec2.new(sine, cosine).scale(speed)
+}
+
+priv fn world_direction(yaw: f32, across: f32, ahead: f32) -> math.Vec2 {
+    let (sine, cosine) = std.f32.sin_cos(yaw)
+    math.Vec2.new(across * cosine - ahead * sine, -across * sine - ahead * cosine)
+}
+
+priv fn PoseWarping.follow(mut warping: PoseWarping, motion: WarpMotion, clip: math.Vec2, dt: f32) {
+    let fresh = warping.fresh
+    warping.fresh = false
+    let real = motion.velocity
+    let moves = std.f32.smoothstep(0.15, 0.4, std.f32.min(clip.length(), real.length())) * std.f32.clamp(motion.weight, 0.0, 1.0)
+    let off = wrap(std.f32.atan2(clip.x, clip.y) - std.f32.atan2(real.x, real.y))
+    let most = warping.data.most_turn * RADIANS
+    let fits = 1.0 - std.f32.smoothstep(0.5 * std.f32.PI, 0.85 * std.f32.PI, std.f32.abs(off))
+    let stride = std.f32.clamp(real.length() / std.f32.max(clip.length(), 1.0e-3), 1.0 - warping.data.most_stride, 1.0 + warping.data.most_stride)
+    let halflife = if fresh { 0.0 } else { warping.data.halflife }
+    warping.turn.follow(std.f32.clamp(off, -most, most) * fits * moves, halflife, dt)
+    warping.stride.follow(1.0 + (stride - 1.0) * moves, halflife, dt)
+    let normal = math.Quat.from_rotation_y(-motion.yaw).mul_vec3(limited_normal(motion.ground, STEEPEST))
+    warping.slope.follow(std.f32.atan2(normal.z, normal.y) * std.f32.clamp(motion.weight, 0.0, 1.0), halflife, dt)
+    let now = world_direction(motion.yaw, real.x, real.y)
+    let change = if fresh { math.Vec2.ZERO } else { now.sub(warping.velocity).scale(1.0 / std.f32.max(dt, 1.0e-4)) }
+    warping.velocity = now
+    let ahead = now.normalize_or_zero()
+    let push = change.sub(ahead.scale(change.dot(ahead))).scale(moves)
+    warping.push_x.follow(push.x, 1.5 * halflife, dt)
+    warping.push_z.follow(push.y, 1.5 * halflife, dt)
+}
+
+priv fn PoseWarping.lean(warping: PoseWarping, yaw: f32) -> math.Quat {
+    let push = math.Quat.from_rotation_y(-yaw).mul_vec3(math.Vec3.new(warping.push_x.at, 0.0, warping.push_z.at))
+    let size = push.length()
+    if size < 1.0e-3 { return math.Quat.IDENTITY }
+    let angle = std.f32.min(std.f32.atan2(size, GRAVITY), warping.data.most_lean * RADIANS)
+    armature.from_rotation_vector(math.Vec3.Y.cross(push).scale(angle / size))
+}
+
+pub fn PoseWarping.step(mut warping: PoseWarping, rig: armature.Skeleton, mut limbs: ik.LimbSolvers, mut angles: [f32], mut pose: armature.Pose, motion: WarpMotion, dt: f32) {
+    let clip = math.Vec2.new(motion.clip.x, -motion.clip.z).scale(1.0 / std.f32.max(dt, 1.0e-4))
+    warping.follow(motion, clip, dt)
+    rig.apply(angles, mut pose)
+    let lean = warping.lean(motion.yaw)
+    let pitch = -warping.slope.at * warping.data.slope_lean
+    let turn = warping.turn.at
+    let is_still = std.f32.abs(turn) < LEAST_WARP && std.f32.abs(warping.stride.at - 1.0) < LEAST_WARP && std.f32.abs(pitch) < LEAST_WARP && std.f32.abs(lean.w) > 1.0 - 1.0e-7
+    if is_still { return }
+    warping.aim_feet(rig, pose, clip)
+    let hips = lean.mul(math.Quat.from_rotation_x(pitch)).mul(math.Quat.from_rotation_y(turn * warping.data.hips_share)).normalize_or_identity()
+    let chest = lean.mul(math.Quat.from_rotation_x(pitch * (1.0 - warping.data.trunk_upright))).normalize_or_identity()
+    let at = lean.mul_vec3(pose.global[0].p)
+    angles[0] = at.x
+    angles[1] = at.y
+    angles[2] = at.z
+    rig.bones[0].angles(hips.mul(pose.global[0].q).normalize_or_identity(), mut angles)
+    turn_trunk(rig, mut angles, pose, warping.trunk, hips, chest)
+    rig.apply(angles, mut pose)
+    angles[1] -= warping.drop(rig, pose)
+    rig.apply(angles, mut pose)
+    for i in 0..rig.feet.len() {
+        let .Some(limb) = limb_of(rig, rig.feet[i].bone) else { continue }
+        reach_softly(rig, mut limbs, mut angles, mut pose, limb, warping.goals[i], 1.0, warping.naturals[i], REACH_SOFTNESS)
+    }
+    rig.apply(angles, mut pose)
+}
+
+priv fn PoseWarping.aim_feet(mut warping: PoseWarping, rig: armature.Skeleton, pose: armature.Pose, clip: math.Vec2) {
+    let turn = math.Quat.from_rotation_y(warping.turn.at)
+    let hips_turn = math.Quat.from_rotation_y(warping.turn.at * warping.data.hips_share)
+    let way = turn.mul_vec3(math.Vec3.new(clip.x, 0.0, -clip.y).normalize_or_zero())
+    let hips = pose.global[0].p
+    for i in 0..rig.feet.len() {
+        let foot = pose.global[rig.feet[i].bone.to_u64()]
+        warping.goals[i] = foot
+        let .Some(limb) = limb_of(rig, rig.feet[i].bone) else { continue }
+        let root = rig.limbs[limb].root
+        let joint = pose.global[root.to_u64()].p
+        let on_trunk = warping.trunk.len() > 0 && rig.under(root, warping.trunk[0])
+        let turned = if on_trunk { joint } else { hips.add(hips_turn.mul_vec3(joint.sub(hips))) }
+        let off = turn.mul_vec3(foot.p.sub(joint))
+        warping.naturals[i] = off.length()
+        warping.goals[i] = armature.Transform { p: turned.add(off).add(way.scale(off.dot(way) * (warping.stride.at - 1.0))), q: turn.mul(foot.q).normalize_or_identity() }
+    }
+}
+
+priv fn PoseWarping.drop(warping: PoseWarping, rig: armature.Skeleton, pose: armature.Pose) -> f32 {
+    let drop: f32 = 0.0
+    for i in 0..rig.feet.len() {
+        let .Some(limb) = limb_of(rig, rig.feet[i].bone) else { continue }
+        let joint = pose.global[rig.limbs[limb].root.to_u64()].p
+        let to = warping.goals[i].p
+        let whole = limb_length(rig, limb)
+        let long = std.f32.max(whole * NEARLY_STRAIGHT, std.f32.min(warping.naturals[i], whole))
+        let across = std.f32.hypot(to.x - joint.x, to.z - joint.z)
+        if across < long { drop = std.f32.max(drop, std.f32.min(joint.y - to.y - std.f32.sqrt(long * long - across * across), whole * warping.data.most_drop)) }
+    }
+    drop
+}
+
+priv fn turn_trunk(rig: armature.Skeleton, mut angles: [f32], pose: armature.Pose, trunk: [u32], hips: math.Quat, chest: math.Quat) {
+    let now = hips.mul(pose.global[0].q).normalize_or_identity()
+    let above: u32 = 0
+    for i in 0..trunk.len() {
+        let b = trunk[i].to_u64()
+        let parent = now.mul(path_turn(rig, angles, rig.bones[b].parent, above)).normalize_or_identity()
+        let turn = hips.slerp(chest, (i + 1).to_f32() / trunk.len().to_f32())
+        now = turn_bone(rig, mut angles, b, parent, turn.mul(pose.global[b].q).normalize_or_identity())
+        above = trunk[i]
+    }
+}
