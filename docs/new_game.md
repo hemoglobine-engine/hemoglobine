@@ -1073,6 +1073,7 @@ projectiles.update(world, crowd.index, mut targets, seconds, mut events)
 - Fire with `projectiles.fire(start, velocity, combat.ProjectileConfig { damage: 14.0, target_layers: ENEMY_LAYER }, .Some(PLAYER_ID))`. The owner and the targets share one kind of id, and a projectile never hits its owner. When the pool is full, `fire` returns `.None`.
 - The world of the projectiles is any `interfaces.RayTest`. The targets are your `interfaces.Damageable`, and the ids of the index go into it. Give a dead target no parts, because it stays in the index until the next update. The radius of a point in the index must cover all parts of the target.
 - `Projectiles.update` applies the damage. The events are `HitTarget`, `HitWall` and `Expired`. With `pierce_count: 2` a projectile goes through two targets and stops at the third.
+- `crowd.save_state()` and `projectiles.save_state()` go into the save. `crowd.restore(saved, { id => config_of_kind(id) })` asks the game for the config of each agent. `projectiles.restore(saved)` keeps what each projectile has struck.
 - For aiming with a stick, call `aim_assist.apply(crowd.index, from, direction, { id => can_see(id) })`. It turns the direction towards the target that is nearest to the aim. Multiply the turn speed of the aim by `turn_speed_factor`. `max_angle` is in radians.
 
 Spawn like this:
