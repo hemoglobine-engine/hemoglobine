@@ -1,0 +1,439 @@
+namespace authoring
+
+pub struct StepMotion { pub source: StepSource, pub gait: GaitSource }
+
+priv const PATH_HOLD: math.Vec3 = math.Vec3 { x: 9.0, y: 90.0, z: 9.0 }
+priv const HIPS_TURN: f32 = 40.0
+priv const CHEST_TURN: f32 = 3.0
+priv const MASS_ROUNDS: u64 = 3
+priv const PATH_ROUNDS: u64 = 3
+priv const LIMIT_ROUNDS: u64 = 30
+priv const SETTLED: f32 = 1.0e-4
+priv const SMOOTHING: u64 = 5
+priv const BALLISTIC: f64 = 100.0
+priv const FIXED: f64 = 1.0e6
+priv const HELD_BACK: f64 = 3000.0
+priv const FAR: f32 = 12.0
+priv const SAME_SPEED: f32 = 1.0e-3
+
+pub fn StepsData.motion(data: StepsData, name: str, gaits: GaitsData) -> Option<StepMotion> fails { data_tables.DataError } {
+    let i = data.steps.find_index({ own => own.name == name }) ?? return .None
+    let source = data.steps[i].clone()
+    let g = gaits.gaits.find_index({ own => own.name == source.gait }) ?? fail data_tables.make_error("$name: there is no gait ${source.gait}")
+    .Some(StepMotion { source: move source, gait: gaits.gaits[g].clone() })
+}
+
+priv struct Rows { count: u64, part: Vec<[f64; 3]>, to: Vec<f64> }
+
+priv fn Rows.new(count: u64) -> Rows { Rows { count, part: Vec.filled(count, [0.0, 0.0, 0.0]), to: Vec.filled(count, 0.0) } }
+
+priv fn Rows.add(mut rows: Rows, first: u64, part: [f64; 3], to: f64, weight: f64) {
+    for a in 0..3 { if part[a] != 0.0 {
+        rows.to[first + a] += weight * part[a] * to
+        for b in a..3 { rows.part[first + a][b - a] += weight * part[a] * part[b] }
+    } }
+}
+
+priv fn Rows.solved(rows: Rows) -> Vec<f32> {
+    let n = rows.count
+    let part = rows.part.clone()
+    let x = rows.to.clone()
+    for k in 0..n { for a in 1..3 {
+        if k + a >= n { continue }
+        let f = part[k][a] / part[k][0]
+        for b in a..3 { part[k + a][b - a] -= f * part[k][b] }
+        x[k + a] -= f * x[k]
+    } }
+    for turn in 0..n {
+        let k = n - 1 - turn
+        for a in 1..3 { if k + a < n { x[k] -= part[k][a] * x[k + a] } }
+        x[k] /= part[k][0]
+    }
+    [v.to_f32() for v in x]
+}
+
+@derive(Copy) priv struct Moment { center: math.Vec3, speed: math.Vec3, hips: math.Vec3, climb: f32 }
+
+priv fn moment_of(rig: armature.Skeleton, clip: animation.Clip, toward: math.Vec3, speed: f32, phase: f32) -> Moment {
+    let whole = clip.count - 1
+    let own = std.f32.round(phase * whole.to_f32()).to_u64() % whole
+    let pose = rig.rest_pose()
+    let centers: Vec<math.Vec3> = []
+    let heights: Vec<f32> = []
+    for f in [(own + whole - 1) % whole, own, own + 1] {
+        rig.apply(clip.angles[f * clip.width..(f + 1) * clip.width], mut pose)
+        centers.push(rig.center_of_mass(pose))
+        heights.push(pose.root.y)
+    }
+    let row = clip.angles[own * clip.width..own * clip.width + 3]
+    Moment { center: centers[1], speed: centers[2].sub(centers[0]).scale(0.5 / clip.step).add(toward.scale(speed)), hips: math.Vec3.new(row[0], row[1], row[2]), climb: (heights[2] - heights[0]) * 0.5 / clip.step }
+}
+
+priv fn Moment.moved(own: Moment, root: animation.Root) -> Moment {
+    let turn = math.Quat.from_rotation_y(root.yaw)
+    Moment { center: root.point(own.center), speed: turn.mul_vec3(own.speed), hips: root.point(own.hips), climb: own.climb }
+}
+
+priv struct Course {
+    plan: StepPlan
+    gait: GaitSource
+    first: Moment
+    last: Moment
+    stand_height: f32
+    ride_height: f32
+    step: f32
+    count: u64
+    heights: Vec<f32>
+    path: Vec<math.Vec3>
+    hips_off: Vec<math.Vec3>
+}
+
+priv fn Course.time(course: Course, f: u64) -> f32 { f.to_f32() * course.step }
+
+priv fn Course.share(course: Course, t: f32) -> f32 { std.f32.clamp(course.plan.speed_at(t) / course.gait.speed, 0.0, 1.0) }
+
+priv fn Course.at(course: Course, f: i64) -> math.Vec3 {
+    let last = course.count.to_i64() - 1
+    if f < 0 { return course.path[0].add(course.first.speed.scale(f.to_f32() * course.step)) }
+    if f > last { return course.path[last.to_u64()].add(course.last.speed.scale((f - last).to_f32() * course.step)) }
+    course.path[f.to_u64()]
+}
+
+priv fn Course.fly_push(course: Course, t: f32) -> (f32, f32) {
+    let list: view Vec<Carry> = course.plan.carries
+    let whole = (0.5 - course.gait.duty) * course.gait.cycle
+    if whole <= 0.0 { return (0.0, 0.0) }
+    for k in 0..list.len() {
+        let next = if k + 1 < list.len() { list[k + 1].from } else { std.f32.INFINITY }
+        if t < list[k].from || t >= next || list[k].both { continue }
+        let stands = list[k].to - list[k].from
+        let period = if next < std.f32.INFINITY { next - list[k].from } else { stands }
+        let share = std.f32.clamp((period - stands) / whole, 0.0, 1.0)
+        let wave = std.f32.HALF_PI * std.f32.sin(std.f32.PI * std.f32.clamp((t - list[k].from) / stands, 0.0, 1.0))
+        return (share, G * (share * (period / stands * wave - 1.0) + (1.0 - share) * (period - stands) / stands))
+    }
+    (0.0, 0.0)
+}
+
+priv fn Course.reach(course: Course, rig: armature.Skeleton, leg: Leg, f: u64) -> Option<LegReach> {
+    let t = course.time(f)
+    let at = course.plan.foot_at(rig, course.gait, leg.foot, t)
+    if !at.planted { return .None }
+    let ankle = sole(rig, leg.foot, at.pose).foot.p
+    let hips = course.path[f].add(course.hips_off[f])
+    let hip = hips.add(math.Quat.from_rotation_y(course.plan.heading(t)).mul_vec3(leg.hip))
+    .Some(LegReach { s: course.plan.stance_share(course.gait.duty * course.gait.cycle, leg.foot, t), across: std.f32.hypot(hip.x - ankle.x, hip.z - ankle.z), rise: ankle.y - leg.hip.y })
+}
+
+priv fn Course.ride(mut course: Course, rig: armature.Skeleton, legs: [Leg], half: i64, leaving_limits: bool) {
+    let count = course.count
+    let k = 1.0 / (course.step * course.step).to_f64()
+    let ease = std.f64.pow(HIP_EASE.to_f64(), 4.0)
+    let limits: Vec<f32> = Vec.filled(count, std.f32.INFINITY)
+    let rows = Rows.new(count)
+    let speed = 1.0 / course.step.to_f64()
+    rows.add(0, [1.0, 0.0, 0.0], course.first.hips.y.to_f64(), FIXED)
+    rows.add(count - 3, [0.0, 0.0, 1.0], course.last.hips.y.to_f64(), FIXED)
+    rows.add(0, [-speed, speed, 0.0], course.first.climb.to_f64(), 1.0)
+    rows.add(count - 3, [0.0, -speed, speed], course.last.climb.to_f64(), 1.0)
+    for f in 0..count {
+        let t = course.time(f)
+        let push = course.push_at(f, half)
+        let top = std.f32.lerp(course.stand_height, course.ride_height, course.share(t)) * lowered(std.f32.hypot(push.x, push.z))
+        let (share, rise) = course.fly_push(t)
+        let wanted: f32 = 0.0
+        let weights: f32 = 0.0
+        let planted = false
+        for leg in legs { if course.reach(rig, leg, f) is .Some(at) {
+            planted = true
+            let weight = 1.0 - std.f32.smoothstep(HEEL_OFF - 0.1, HEEL_OFF, at.s)
+            wanted += weight * std.f32.min(top, leg.stretched(at, knee_under_load(at.s)))
+            weights += weight
+            if leaving_limits || at.s <= 0.5 { limits[f] = std.f32.min(limits[f], leg.stretched(at, LEAST_KNEE)) }
+        } }
+        let first = std.num.clamp(f, 1, count - 2) - 1
+        let own: [f64; 3] = if f == 0 { [1.0, 0.0, 0.0] } else if f + 1 == count { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] }
+        rows.add(first, own, top.to_f64(), 0.02)
+        if weights > 0.0 { rows.add(first, own, (wanted / weights).to_f64(), (weights * (1.0 - share)).to_f64()) }
+        if f > 0 && f + 1 < count { rows.add(first, [k, -2.0 * k, k], (if planted { rise } else { -G }).to_f64(), ease * if planted { 1.0 + (BALLISTIC - 1.0) * share.to_f64() } else { BALLISTIC }) }
+    }
+    course.heights = rows.solved()
+    for _ in 0..LIMIT_ROUNDS {
+        let bounded = Rows { count, part: rows.part.clone(), to: rows.to.clone() }
+        let most_off: f32 = 0.0
+        for f in 1..count - 1 {
+            if limits[f] == std.f32.INFINITY { continue }
+            if course.heights[f] > limits[f] { bounded.add(f - 1, [0.0, 1.0, 0.0], limits[f].to_f64(), HELD_BACK) }
+            let up = (course.heights[f - 1] + course.heights[f + 1] - 2.0 * course.heights[f]) * k.to_f32()
+            let bound = std.f32.clamp(up, (course.gait.least_load - 1.0) * G, (MOST_LOAD - 1.0) * G)
+            if up != bound { bounded.add(f - 1, [k, -2.0 * k, k], bound.to_f64(), ease * BALLISTIC) }
+        }
+        let next = bounded.solved()
+        for f in 0..count { most_off = std.f32.max(most_off, std.f32.abs(next[f] - course.heights[f])) }
+        course.heights = move next
+        if most_off < SETTLED { break }
+    }
+}
+
+priv fn Course.roll_off(mut course: Course, rig: armature.Skeleton, legs: [Leg]) {
+    for i in 0..course.plan.falls.len() {
+        let foot = course.plan.falls[i].foot
+        let lifts = course.plan.falls[i].lifts
+        for leg in legs {
+            if leg.foot != foot || course.gait.push <= 0.0 { continue }
+            while course.plan.falls[i].push * course.gait.push < MOST_ROLL_OFF {
+                let short = false
+                for f in 0..course.count {
+                    let t = course.time(f)
+                    if t > lifts || t < lifts - course.gait.duty * course.gait.cycle { continue }
+                    if course.reach(rig, leg, f) is .Some(at) { if at.s > 0.5 && leg.stretched(at, LEAST_KNEE) < course.heights[f] { short = true } }
+                }
+                if !short { break }
+                course.plan.falls[i].push += 1.0 / course.gait.push
+            }
+        }
+    }
+}
+
+priv fn Course.travel(mut course: Course, rig: armature.Skeleton) {
+    let count = course.count
+    let k = 1.0 / (course.step * course.step).to_f64()
+    let speed = 1.0 / course.step.to_f64()
+    let sides = [Rows.new(count), Rows.new(count)]
+    let ends = [(course.first.center.x, course.last.center.x, course.first.speed.x, course.last.speed.x), (course.first.center.z, course.last.center.z, course.first.speed.z, course.last.speed.z)]
+    for side in 0..2 {
+        sides[side].add(0, [1.0, 0.0, 0.0], ends[side].0.to_f64(), FIXED)
+        sides[side].add(count - 3, [0.0, 0.0, 1.0], ends[side].1.to_f64(), FIXED)
+        sides[side].add(0, [-speed, speed, 0.0], ends[side].2.to_f64(), FIXED)
+        sides[side].add(count - 3, [0.0, -speed, speed], ends[side].3.to_f64(), FIXED)
+    }
+    for f in 1..count - 1 {
+        let up = (course.heights[f - 1] + course.heights[f + 1] - 2.0 * course.heights[f]) * k.to_f32()
+        let pressure = course.plan.pressure(rig, course.gait, course.time(f))
+        let pull = if pressure.is_some() { (std.f32.max(G + up, 0.0) / (course.first.center.y + course.heights[f] - course.first.hips.y)).to_f64() } else { 0.0 }
+        let at = pressure ?? math.Vec3.ZERO
+        for side in 0..2 { sides[side].add(f - 1, [k, -2.0 * k - pull, k], -pull * (if side == 0 { at.x } else { at.z }).to_f64(), if pressure.is_some() { 1.0 } else { BALLISTIC }) }
+    }
+    let x = sides[0].solved()
+    let z = sides[1].solved()
+    course.path = [math.Vec3.new(x[f], 0.0, z[f]) for f in 0..count]
+}
+
+priv fn Course.push_at(course: Course, f: u64, half: i64) -> math.Vec3 {
+    let own = f.to_i64()
+    let after = course.at(own + half + 1).sub(course.at(own + half))
+    let before = course.at(own - half).sub(course.at(own - half - 1))
+    after.sub(before).scale(1.0 / ((2 * half + 1).to_f32() * course.step * course.step))
+}
+
+priv fn Course.roots(course: Course, half: i64) -> Vec<animation.Root> {
+    let smooth: Vec<math.Vec3> = []
+    for f in 0..course.count {
+        let sum = math.Vec3.ZERO
+        for near in -half..half + 1 { sum = sum.add(course.at(f.to_i64() + near)) }
+        smooth.push(sum.scale(1.0 / (2 * half + 1).to_f32()))
+    }
+    let last = course.count - 1
+    let end = course.plan.root_at_end
+    let out: Vec<animation.Root> = []
+    for f in 0..course.count {
+        let off = smooth[0].scale(-1.0).lerp(math.Vec3.new(end.x, 0.0, end.z).sub(smooth[last]), minimum_jerk(f.to_f32() / last.to_f32()))
+        out.push(animation.Root { x: smooth[f].x + off.x, z: smooth[f].z + off.z, yaw: course.plan.heading(course.time(f)) })
+    }
+    out
+}
+
+priv fn Course.phase(course: Course, lands: [f32], t: f32) -> f32 {
+    let half = course.gait.cycle * 0.5
+    let marks: Vec<(f32, f32)> = []
+    for foot in 0..2 { if std.f32.abs(course.plan.landed[foot]) < 1.0e-4 { marks.push((0.0, lands[foot])) } }
+    for fall in course.plan.falls { marks.push((fall.lands, lands[fall.foot])) }
+    if t < marks[0].0 { return marks[0].1 - (marks[0].0 - t) / half * 0.5 }
+    for k in 1..marks.len() { if t < marks[k].0 { return marks[k - 1].1 + 0.5 * (t - marks[k - 1].0) / (marks[k].0 - marks[k - 1].0) } }
+    let last = marks[marks.len() - 1]
+    last.1 + 0.5 * (t - last.0) / half
+}
+
+priv fn animation.Clip.row_at(clip: animation.Clip, phase: f32) -> Vec<f32> {
+    let whole = clip.count - 1
+    let at = std.f32.rem_euclid(phase, 1.0) * whole.to_f32()
+    let f = std.num.min(std.f32.floor(at).to_u64(), whole - 1)
+    [std.f32.lerp(clip.angles[f * clip.width + i], clip.angles[(f + 1) * clip.width + i], at - f.to_f32()) for i in 0..clip.width]
+}
+
+priv fn standing_angles(kit: Kit, posture: Posture) -> Vec<f32> fails { data_tables.DataError } {
+    let out = kit.rig.rest_angles()
+    for a in posture.angles { out[kit.rig.dof(a.dof)?.to_u64()] = a.degrees * DEGREE }
+    for h in 0..kit.rig.hands.len() {
+        let pose = grip.gesture_pose(kit.rig, h, kit.gestures.all[kit.gestures.find("relaxed")?])
+        for k in 0..pose.dofs.len() { out[pose.dofs[k].to_u64()] = pose.angles[k] }
+    }
+    out[1] -= posture.crouch
+    out
+}
+
+priv fn arms_plan(kit: Kit, posture: [f32], crouch: f32, length: f32, loose_first: bool, loose_last: bool) -> Plan fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let key = KeyState {
+        time: 0.0, leaves: 0.0, pass: true, airborne: false, lag: 1.0, feet: [FootPose.STILL for _ in rig.feet], steps: [(0.0, 1.0) for _ in rig.feet], hands: [Option<HandGoal>.None for _ in rig.hands]
+        loose: [loose_first for _ in rig.hands], gestures: ["relaxed" for _ in rig.hands], body: BodyState {}, look: LookKey {}, angles: [x for x in posture], named: Vec.filled(part_count(rig), true)
+    }
+    let last = KeyState { time: length, leaves: length, loose: [loose_last for _ in rig.hands], ..key.clone() }
+    Plan { keys: [move key, move last], held: [], taken: [], length, posture: [x for x in posture], crouch, parts: dof_parts(rig)? }
+}
+
+priv fn smoothed(frames: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+    let out = [f.clone() for f in frames]
+    for _ in 0..SMOOTHING {
+        let before = [f.clone() for f in out]
+        for f in 1..out.len() - 1 { for i in 0..out[f].len() { out[f][i] = 0.25 * before[f - 1][i] + 0.5 * before[f][i] + 0.25 * before[f + 1][i] } }
+    }
+    out
+}
+
+pub fn StepMotion.compile(motion: StepMotion, kit: Kit) -> Compiled fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let source: view StepSource = motion.source
+    let gait = motion.gait.with_ground_time(rig)?
+    for speed in [source.speed_at_start, source.speed_at_end] { if speed != 0.0 && std.f32.abs(speed - gait.speed) > SAME_SPEED { fail data_tables.make_error("${source.name}: ${gait.name} goes ${gait.speed} m/s, not $speed m/s") } }
+    let cycle = walk(kit, motion.gait)?
+    let (walker, _, ride_height) = Walker.ready(rig, gait, cycle.clip.count, cycle.clip.step)?
+    let entry = moment_of(rig, cycle.clip, walker.toward, gait.speed, 0.0)
+    let body = Body.new(kit, walker, entry.center)?
+    let stops = source.speed_at_start > 0.0
+    let starts = source.speed_at_end > 0.0
+    if stops && (starts || source.turn != 0.0) || !stops && !starts && source.turn == 0.0 { fail data_tables.make_error("${source.name}: a motion of steps starts, stops, or turns on the spot") }
+    let plan = if stops { body.plan_stop(rig, source.name, entry.center)? } else if starts { body.plan_start(rig, source.name, source.turn * DEGREE)? } else { body.plan_turn(rig, source.name, source.turn * DEGREE)? }
+    let posture: view Posture = kit.style.postures[find_posture(kit, gait.posture)?]
+    let standing = standing_angles(kit, posture)?
+    let pose = rig.rest_pose()
+    rig.apply(standing, mut pose)
+    let still = Moment { center: rig.center_of_mass(pose), speed: math.Vec3.ZERO, hips: pose.root, climb: 0.0 }
+    let weight = standing_center(rig, body.stand)
+    let shift = weight.sub(math.Vec3.new(still.center.x, 0.0, still.center.z))
+    still.center = still.center.add(shift)
+    still.hips = still.hips.add(shift)
+    let end = plan.root_at_end
+    let last_foot = plan.falls[plan.falls.len() - 1].foot
+    let first = if stops { entry } else { still }
+    let last = if starts { moment_of(rig, cycle.clip, walker.toward, gait.speed, walker.lands[last_foot]).moved(end) } else { still.moved(end) }
+    let count = std.f32.round(plan.length * gait.rate).to_u64() + 1
+    let step = plan.length / (count - 1).to_f32()
+    let course = Course { plan: move plan, gait: gait.clone(), first, last, stand_height: still.hips.y, ride_height, step, count, heights: [], path: [], hips_off: [first.hips.sub(first.center).lerp(last.hips.sub(last.center), f.to_f32() / (count - 1).to_f32()) for f in 0..count] }
+    course.heights = [std.f32.lerp(first.hips.y, last.hips.y, f.to_f32() / (count - 1).to_f32()) for f in 0..count]
+    let half = std.f32.round(gait.cycle * 0.25 / step).to_i64()
+    course.travel(rig)
+    let legs = legs_of(rig)
+    course.ride(rig, legs, half, false)
+    course.roll_off(rig, legs)
+    course.ride(rig, legs, half, true)
+    let chest = rig.sites[rig.site("chest")?.to_u64()].bone
+    let arms_and_plan = arms_plan(kit, standing, posture.crouch, course.plan.length, !stops, !starts)?
+    let arms = [arms_and_plan.is_upper(d) && arms_and_plan.parts[d] != HEAD_PART for d in 0..rig.dofs.len()]
+    let prior: Vec<f32> = [if arms_and_plan.parts[d] >= LIMB_PARTS + rig.hands.len() { 0.4 } else { 6.0 } for d in 0..rig.dofs.len()]
+    let solver = ik.Solver.new(rig, ik.body_dofs(rig))
+    let level = eye_level(rig) - rig.bones[0].rest.y
+    let twist = rig.bones[0].dofs[2].to_u64()
+    let problems: Vec<ik.Problem> = []
+    let smooth: Vec<Vec<f32>> = []
+    for _ in 0..MASS_ROUNDS {
+        for _ in 0..PATH_ROUNDS {
+            course.travel(rig)
+            course.ride(rig, legs, half, true)
+        }
+        let frames: Vec<Vec<f32>> = []
+        problems = []
+        let now = [x for x in standing]
+        for f in 0..count {
+            let t = course.time(f)
+            let share = course.share(t)
+            let moving = cycle.clip.row_at(course.phase(walker.lands, t))
+            let reference = [std.f32.lerp(standing[d], moving[d], share) for d in 0..standing.len()]
+            rig.apply(reference, mut pose)
+            let push = course.push_at(f, half)
+            let along = std.f32.hypot(push.x, push.z)
+            let lean = if along > 1.0e-4 { armature.from_rotation_vector(math.Vec3.new(push.z, 0.0, -push.x).scale(std.f32.atan(along / G) / along)) } else { math.Quat.IDENTITY }
+            let turn = lean.mul(math.Quat.from_rotation_y(course.plan.heading(t)))
+            let hips = turn.mul(pose.global[0].q).normalize_or_identity()
+            let trunk = turn.mul(pose.global[chest.to_u64()].q).normalize_or_identity()
+            rig.bones[0].angles(hips, mut reference)
+            let before = if f == 0 { 0.0 } else { problems[f - 1].reference[twist] }
+            reference[twist] += std.f32.TAU * std.f32.round((before - reference[twist]) / std.f32.TAU)
+            let at = course.path[f].add(course.hips_off[f])
+            reference[0] = at.x
+            reference[1] = course.heights[f]
+            reference[2] = at.z
+            let problem = ik.Problem { reference: move reference, prior: [x for x in prior], balance: 0.0, coupling: 0.15, shoulders: 0.3, ease: 0.0 }
+            problem.goals.push(ik.Goal { from: ik.Anchor { bone: 0, local: armature.Transform.IDENTITY }, to: ik.Anchor.world(armature.Transform { p: math.Vec3.new(at.x, course.heights[f], at.z), q: hips }), position: PATH_HOLD, rotation: math.Vec3.splat(HIPS_TURN) })
+            problem.goals.push(ik.Goal { from: ik.Anchor { bone: chest, local: armature.Transform.IDENTITY }, to: ik.Anchor.world(armature.Transform { p: math.Vec3.ZERO, q: trunk }), position: math.Vec3.ZERO, rotation: math.Vec3.splat(CHEST_TURN) })
+            for foot in 0..2 {
+                let own = course.plan.foot_at(rig, gait, foot, t)
+                add_foot(rig, foot, own.pose, mut problem, if own.planted { 4.0 } else { 0.5 })
+                if own.planted { support_of(rig, foot, own.pose, mut problem.support) }
+            }
+            problem.center_at = course.plan.pressure(rig, gait, t)
+            let ahead = course.plan.heading(t + kit.style.look_lead)
+            problem.looks.push(look_of(rig, LookKey { at: [at.x - FAR * std.f32.sin(ahead), level + course.heights[f], at.z - FAR * std.f32.cos(ahead)] }, gait.look)?)
+            for d in 0..now.len() { if d < 3 || d == twist || arms[d] || solver.column[d] == ik.NONE { now[d] = problem.reference[d] } }
+            let _ = solver.solve(rig, problem, mut now, mut pose, if f == 0 { 160 } else { 40 })
+            for d in 0..now.len() { if arms[d] { now[d] = problem.reference[d] } }
+            frames.push([x for x in now])
+            problems.push(move problem)
+        }
+        smooth = smoothed(frames)
+        let off: Vec<Vec<f32>> = []
+        for f in 0..count {
+            for i in 0..3 { smooth[f][i] = problems[f].reference[i] }
+            rig.apply(smooth[f], mut pose)
+            let miss = course.path[f].sub(rig.center_of_mass(pose))
+            off.push([miss.x, miss.z])
+        }
+        off = smoothed(off)
+        for f in 0..count { course.hips_off[f] = course.hips_off[f].add(math.Vec3.new(off[f][0], 0.0, off[f][1])) }
+    }
+    for f in 0..count {
+        problems[f].reference = [x for x in smooth[f]]
+        problems[f].prior = Vec.filled(rig.dofs.len(), 1.0)
+        problems[f].locked = [x for x in arms]
+    }
+    for f in [0u64, count - 1] { problems[f].centering = 0.0 }
+    let lower = ik.Trajectory { problems: move problems, step, least_load: gait.least_load, travel: 80.0 }
+    let result = lower.solve(mut solver, rig, mut smooth, gait.rounds)
+    let times = [course.time(f) for f in 0..count]
+    let upper: Vec<ik.Problem> = [ik.Problem { reference: [x for x in smooth[f]], prior: Vec.filled(rig.dofs.len(), 8.0), balance: 0.0, coupling: 0.15, shoulders: 0.3, ease: 0.0 } for f in 0..count]
+    arms_and_plan.hang_arms(kit, [], times, step, mut upper, mut smooth)?
+    let free = ik.body_dofs(rig)
+    for d in 0..free.len() { free[d] = free[d] && arms[d] }
+    let hands = ik.Solver.new(rig, free)
+    let after = ik.Trajectory { problems: move upper, step, balance: 0.0 }.solve(mut hands, rig, mut smooth)
+    let clip = course.written(rig, source.name, smooth, course.roots(half), stops)
+    Compiled { plan: move arms_and_plan, clip: move clip, rounds: result.rounds + after.rounds, cost: result.cost + after.cost, problems: move lower.problems, frames: move smooth }
+}
+
+priv fn Course.written(course: Course, rig: armature.Skeleton, name: str, frames: Vec<Vec<f32>>, roots: Vec<animation.Root>, stops: bool) -> animation.Clip {
+    let width = rig.dofs.len()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false, step: course.step, width, count: course.count, angles: Vec.with_capacity(width * course.count)
+        roots: [own for own in roots], events: [], contacts: [], held: [], reaches: [], effort: course.gait.effort, hips_move: true
+    }
+    for f in 0..course.count {
+        let own = [x for x in frames[f]]
+        roots[f].inverse().place(rig, mut own)
+        for x in own { clip.angles.push(x) }
+    }
+    for foot in 0..2 {
+        let bone: view str = rig.bones[rig.feet[foot].bone.to_u64()].name
+        let side = bone[(bone.find("_") catch { _ => 0 }) + 1..bone.len()].clone()
+        let from: f32 = 0.0
+        for fall in course.plan.falls {
+            if fall.foot != foot { continue }
+            if fall.lifts > from { clip.contacts.push(animation.Contact { foot: foot.to_u32(), from, to: fall.lifts }) }
+            from = fall.lands
+            if fall.lands < course.plan.length - course.step { clip.events.push(animation.Event { time: fall.lands, name: "step_$side" }) }
+        }
+        if from < course.plan.length - course.step { clip.contacts.push(animation.Contact { foot: foot.to_u32(), from, to: course.plan.length }) }
+    }
+    if stops { clip.events.push(animation.Event { time: course.plan.falls[course.plan.falls.len() - 1].lands, name: "stands" }) }
+    clip.events.sort_by { a, b => if a.time < b.time { .Less } else if a.time > b.time { .Greater } else { .Equal } }
+    clip
+}

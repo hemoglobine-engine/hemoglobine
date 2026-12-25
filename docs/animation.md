@@ -84,6 +84,16 @@ The time that a foot stays on the ground is the length of its sweep divided by t
 
 In a gait with a flight, the height of the body follows from the time when each foot lands and lifts. `pitch` rocks the trunk about the centre of mass once in each cycle: `middle` and `degrees` lean it forward, and `at` is the phase at which the chest is lowest. A gallop needs it: the chest is up when the hind legs push, and down when the fore legs carry. `rounds` (60) is the most rounds that the solver may take. The studio prints how many it took: at the limit the solve was cut off, so give a gallop more.
 
+A stop, a start and a turn on the spot have no keys either. Add a line to `assets/animation/steps.json` with a name, a gait, `speed_at_start` or `speed_at_end`, and `turn` in degrees to the left. The speed is that of the gait. No other field exists. The planner (`step_plan.blood`) computes the number of steps, the place and the time of each footfall and the distance:
+
+- The body is a pendulum over the foot that carries it. A foot ahead of the body brakes it, and a foot behind it drives it. The mean push of a step is at most 0.35 g for a walk and 0.6 g for a gait with flight.
+- A foot lands no farther than the leg reaches (`ground_time.blood`). A body that leans against its push carries its hips lower, by the cosine of the angle, so a hard stop has a longer reach.
+- The planner takes the smallest number of steps that does the change, and then the gentlest push with that number.
+- The last foot of a stop closes to the stance of the posture. The last foot of a start lands exactly in the gait.
+- In a turn each foot lands with the heading of the middle of its stance. When the hip and the foot cannot turn that far, the planner takes more steps.
+
+The compiler (`step_clip.blood`) solves the path of the centre of mass and the height of the hips over these feet. The swing of a foot, its roll and the arms come from the gait. A clip whose name ends in `_l` is mirrored to `_r`.
+
 A gait also makes the motions that repeat without a step. `swings` moves a joint by a cosine: `middle` and `degrees` give its range, `times` how often it goes in one cycle, and `at` the phase of its highest value.
 
 - `"speed": 0` without a flight keeps all feet on the ground, for an animal that stands, grazes or beats its wings on the spot.

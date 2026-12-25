@@ -1,0 +1,426 @@
+namespace authoring
+
+@derive(std.Json) pub struct StepSource { pub name: str, pub gait: str, pub speed_at_start: f32 = 0.0, pub speed_at_end: f32 = 0.0, pub turn: f32 = 0.0 }
+@derive(std.Json) pub struct StepsData { pub steps: Vec<StepSource> }
+
+priv const WALK_PUSH: f32 = 0.35
+priv const RUN_PUSH: f32 = 0.6
+priv const RUN_FROUDE: f32 = 0.5
+priv const JOINT_SHARE: f32 = 0.85
+priv const MOST_STEPS: u64 = 16
+priv const HALVINGS: u64 = 24
+priv const LOW_CLEARANCE: f32 = 0.05
+
+@derive(Copy) struct Fall { foot: u64, lifts: f32, lands: f32, to: FootPose, speed: math.Vec3, strike: f32, push: f32, pace: f32 }
+
+@derive(Copy) struct Carry { foot: u64, both: bool, from: f32, to: f32, overlap: f32, speed: f32 }
+
+struct StepPlan {
+    start: Vec<FootPose>
+    landed: Vec<f32>
+    falls: Vec<Fall>
+    carries: Vec<Carry>
+    length: f32
+    turn_from: f32 = 0.0
+    turn_to: f32 = 1.0
+    turn: f32 = 0.0
+    root_at_end: animation.Root = animation.Root {}
+}
+
+struct Body {
+    gait: GaitSource
+    swing_time: f32
+    rate: f32
+    most_push: f32
+    most_ahead: f32
+    most_behind: f32
+    half_foot: f32
+    ahead: f32
+    run_speed: f32
+    yaw_room: f32
+    stand: Vec<FootPose>
+    landing: Vec<FootPose>
+    trailing: Vec<FootPose>
+    left: u64
+}
+
+@derive(Copy) struct Push { begins: f32, stands: f32, period: f32, x: f32, speed: f32, lead: f32, overlap: f32, trail: f32 }
+
+priv fn way(yaw: f32) -> math.Vec3 { math.Vec3.new(-std.f32.sin(yaw), 0.0, -std.f32.cos(yaw)) }
+
+priv fn FootPose.place(pose: FootPose) -> math.Vec3 { math.Vec3.new(pose.x, 0.0, pose.z) }
+
+priv fn FootPose.moved(pose: FootPose, root: animation.Root) -> FootPose {
+    let at = root.point(pose.place())
+    FootPose { x: at.x, z: at.z, yaw: pose.yaw + root.yaw, ..pose }
+}
+
+priv fn FootPose.root_for(at: FootPose, own: FootPose, yaw: f32) -> animation.Root {
+    let turned = animation.Root { yaw }.point(own.place())
+    animation.Root { x: at.x - turned.x, z: at.z - turned.z, yaw }
+}
+
+fn lowered(push: f32) -> f32 { 1.0 / std.f32.hypot(1.0, push / G) }
+
+priv fn yaw_room(rig: armature.Skeleton) -> f32 {
+    let least = std.f32.INFINITY
+    for limb in rig.limbs { for foot in rig.feet { if limb.end == foot.bone {
+        let lo: f32 = 0.0
+        let hi: f32 = 0.0
+        for bone in [limb.root, limb.end] {
+            let dof = rig.bones[bone.to_u64()].dofs[2]
+            if dof == armature.NONE { continue }
+            lo -= rig.dofs[dof.to_u64()].lo
+            hi += rig.dofs[dof.to_u64()].hi
+        }
+        least = std.f32.min(least, std.f32.min(lo, hi))
+    } } }
+    least * JOINT_SHARE
+}
+
+fn Body.new(kit: Kit, walker: Walker, center: math.Vec3) -> Body fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let source: GaitSource = walker.source.clone()
+    if rig.feet.len() != 2 || several_pairs(rig) { fail data_tables.make_error("${source.name}: only a body with two feet has planned steps") }
+    let left: u64 = if rig.bones[rig.feet[0].bone.to_u64()].rest.x < 0.0 { 0 } else { 1 }
+    let posture: view Posture = kit.style.postures[find_posture(kit, source.posture)?]
+    let still: Vec<FootPose> = [FootPose.STILL, FootPose.STILL]
+    for own in posture.feet { still[kit.foot(own.foot)?] = FootPose { x: own.at[0], z: own.at[1], yaw: own.yaw * DEGREE, pitch: own.pitch * DEGREE, ..FootPose.STILL } }
+    let half = walker.toward.scale(-source.speed * source.cycle * 0.5)
+    let landing = [FootPose { pitch: 0.0, ..walker.foot(rig, f, walker.lands[f] * source.cycle).pose } for f in 0..2]
+    let trailing = [FootPose { x: own.x + half.x, z: own.z + half.z, ..own } for own in landing]
+    let flat = sole(rig, left, FootPose.STILL)
+    let most_push = G * if source.flight { RUN_PUSH } else { WALK_PUSH }
+    let sweep = source.sweep_of(rig, "", 1.0 - lowered(most_push))
+    let hip = rig.bones[0].rest.y
+    let body = Body {
+        gait: source.clone(), swing_time: sweep.swing_time, rate: std.f32.sqrt(G / center.y), most_push, most_ahead: 0.0, most_behind: 0.0, half_foot: 0.5 * std.f32.abs(flat.point(rig, left, 0).z - flat.toe.p.z)
+        ahead: 0.0, run_speed: std.f32.sqrt(RUN_FROUDE * G * hip), yaw_room: yaw_room(rig), stand: move still, landing, trailing, left
+    }
+    let lead = body.landing[left].place().sub(math.Vec3.new(center.x, 0.0, center.z)).dot(walker.toward) - source.speed * std.f32.max(body.overlap(source.speed), 0.0) * 0.5
+    body.ahead = lead - body.steady(source.speed)
+    body.most_ahead = sweep.ahead - body.ahead
+    body.most_behind = sweep.behind + body.ahead
+    body
+}
+
+fn Body.slow_overlap(body: Body) -> f32 { (MOST_WALK_DUTY - 0.5) * body.swing_time / (1.0 - MOST_WALK_DUTY) }
+
+fn Body.overlap(body: Body, speed: f32) -> f32 {
+    let own = (body.gait.duty - 0.5) * body.gait.cycle
+    if own >= 0.0 { return own }
+    if speed >= body.run_speed { return own * std.f32.min((speed - body.run_speed) / std.f32.max(body.gait.speed - body.run_speed, 0.01), 1.0) }
+    body.slow_overlap() * (1.0 - std.f32.max(speed, 0.0) / body.run_speed)
+}
+
+fn Body.period(body: Body, speed: f32) -> f32 { std.f32.max(body.gait.cycle * 0.5, body.swing_time + body.overlap(speed)) }
+
+priv fn Body.stance(body: Body, speed: f32) -> (f32, f32) {
+    let period = body.period(speed)
+    let long = period + std.f32.min(body.overlap(speed), 0.0)
+    (long, body.rate * std.f32.sqrt(period / long))
+}
+
+priv fn hyperbolic(x: f32) -> (f32, f32) {
+    let e = std.f32.exp(x)
+    ((e + 1.0 / e) * 0.5, (e - 1.0 / e) * 0.5)
+}
+
+priv fn Body.lead_to(body: Body, from: f32, to: f32) -> f32 {
+    let (long, rate) = body.stance(from)
+    let (c, s) = hyperbolic(rate * long)
+    (from * c - to) / (rate * s)
+}
+
+priv fn Body.steady(body: Body, speed: f32) -> f32 {
+    let (long, rate) = body.stance(speed)
+    let (c, s) = hyperbolic(rate * long)
+    speed / rate * (c - 1.0) / s
+}
+
+priv fn Body.passed(body: Body, own: Push) -> Push {
+    let speed = own.speed
+    let out = own
+    for _ in 0..4 {
+        let (long, rate) = body.stance(speed)
+        let period = body.period(speed)
+        let (c, s) = hyperbolic(rate * long)
+        speed = own.speed * c - own.lead * rate * s
+        let gone = own.lead - own.lead * c + own.speed / rate * s
+        out = Push { begins: own.begins + period, stands: long, period, x: own.x + gone + speed * (period - long), speed, lead: 0.0, overlap: body.overlap(speed), trail: gone - own.lead }
+    }
+    out
+}
+
+priv fn Body.stop(body: Body, share: f32) -> Option<Vec<Push>> {
+    let speed = body.gait.speed
+    let overlap = body.overlap(speed)
+    let begins = std.f32.max(overlap, 0.0) * 0.5
+    let period = body.period(speed)
+    let now = Push { begins, stands: period, period, x: speed * begins, speed, lead: 0.0, overlap, trail: body.steady(speed) }
+    let out: Vec<Push> = []
+    while out.len() < MOST_STEPS {
+        let steady = body.steady(now.speed)
+        let long = body.period(now.speed)
+        let hardest = body.lead_to(now.speed, std.f32.max(now.speed - body.most_push * long, 0.0))
+        let most = std.f32.min(std.f32.max(if out.len() == 0 { std.f32.min(body.most_ahead, steady + body.half_foot) } else { body.most_ahead }, steady), hardest)
+        now.lead = now.speed / body.rate
+        if now.lead <= most && now.speed * (1.0 - std.f32.exp(-body.rate * long)) <= body.most_push * long {
+            now.stands = body.period(0.0)
+            now.period = now.stands
+            out.push(now)
+            return .Some(out)
+        }
+        now.lead = steady + share * std.f32.max(most - steady, 0.0)
+        let next = body.passed(now)
+        now.stands = next.stands
+        now.period = next.period
+        out.push(now)
+        now = next
+    }
+    .None
+}
+
+priv fn Body.gentlest_stop(body: Body) -> Option<Vec<Push>> {
+    let best = body.stop(1.0) ?? return .None
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _ in 0..HALVINGS {
+        let middle = (lo + hi) * 0.5
+        let fits = false
+        if body.stop(middle) is .Some(own) { if own.len() == best.len() {
+            fits = true
+            best = own.clone()
+        } }
+        if fits { hi = middle } else { lo = middle }
+    }
+    .Some(best)
+}
+
+priv fn Body.start(body: Body, share: f32, count: u64) -> Vec<Push> {
+    let period = body.period(0.0)
+    let (c, s) = hyperbolic(body.rate * period)
+    let own = body.half_foot * std.f32.min(share, body.most_behind / (body.half_foot * ((c - 1.0) * c + s * s)))
+    let now = Push { begins: 0.0, stands: period, period, x: 0.0, speed: 0.0, lead: -own, overlap: 0.0, trail: 0.0 }
+    let out = [now]
+    now = Push { begins: period, x: own * (c - 1.0), speed: own * body.rate * s, lead: -own * (c - 1.0), overlap: body.slow_overlap(), ..now }
+    for _ in 0..count {
+        let next = body.passed(now)
+        now.stands = next.stands
+        now.period = next.period
+        out.push(now)
+        let (long, rate) = body.stance(next.speed)
+        let (c, s) = hyperbolic(rate * long)
+        let fastest = std.f32.min((body.most_behind * rate * s + next.speed) / c, next.speed + body.most_push * body.period(next.speed))
+        let to = next.speed + share * std.f32.max(fastest - next.speed, 0.0)
+        next.lead = (next.speed * c - to) / (rate * s)
+        now = next
+    }
+    out.push(now)
+    out
+}
+
+priv fn Body.gentlest_start(body: Body, speed: f32, count: u64) -> Option<Vec<Push>> {
+    if body.start(1.0, count)[count + 1].speed < speed { return .None }
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _ in 0..HALVINGS {
+        let middle = (lo + hi) * 0.5
+        if body.start(middle, count)[count + 1].speed < speed { lo = middle } else { hi = middle }
+    }
+    .Some(body.start(hi, count))
+}
+
+fn StepPlan.heading(plan: StepPlan, t: f32) -> f32 { plan.turn * minimum_jerk((t - plan.turn_from) / std.f32.max(plan.turn_to - plan.turn_from, 0.01)) }
+
+fn StepPlan.speed_at(plan: StepPlan, t: f32) -> f32 {
+    let list: view Vec<Carry> = plan.carries
+    for k in 1..list.len() { if t < list[k].from { return std.f32.lerp(list[k - 1].speed, list[k].speed, std.f32.clamp((t - list[k - 1].from) / (list[k].from - list[k - 1].from), 0.0, 1.0)) } }
+    list[list.len() - 1].speed
+}
+
+fn standing_center(rig: armature.Skeleton, feet: [FootPose]) -> math.Vec3 { weight_at(rig, feet, 0.5) }
+
+priv fn Body.fall(body: Body, foot: u64, lifts: f32, lands: f32, to: FootPose, heading: f32, own: Push, trail: f32) -> Fall {
+    let steady = body.steady(body.gait.speed)
+    Fall {
+        foot, lifts, lands, to, speed: way(heading).scale(own.speed * (1.0 - body.gait.retraction)), strike: std.f32.clamp(own.lead / steady, 0.0, 1.0)
+        push: std.f32.clamp(trail / steady, 0.0, 1.0), pace: std.f32.clamp(own.speed / body.gait.speed, 0.0, 1.0)
+    }
+}
+
+priv fn Push.carry(own: Push, foot: u64) -> Carry { Carry { foot, both: false, from: own.begins, to: own.begins + own.stands, overlap: std.f32.max(own.overlap, 0.0), speed: own.speed } }
+
+priv fn Push.lands(own: Push) -> f32 { own.begins - std.f32.max(own.overlap, 0.0) * 0.5 }
+
+priv fn Body.line_place(body: Body, foot: u64, at: math.Vec3, heading: f32, own: Push) -> FootPose {
+    let share = std.f32.clamp(own.speed / body.gait.speed, 0.0, 1.0)
+    let side = math.Quat.from_rotation_y(heading).mul_vec3(math.Vec3.X.scale(std.f32.lerp(body.stand[foot].x, body.landing[foot].x, share)))
+    let to = at.add(way(heading).scale(own.lead + body.ahead)).add(side)
+    FootPose { x: to.x, z: to.z, yaw: heading + std.f32.lerp(body.stand[foot].yaw, body.landing[foot].yaw, share), ..FootPose.STILL }
+}
+
+fn Body.plan_stop(body: Body, rig: armature.Skeleton, name: str, center: math.Vec3) -> StepPlan fails { data_tables.DataError } {
+    let pushes = body.gentlest_stop() ?? fail data_tables.make_error("$name: the body cannot stop within $MOST_STEPS steps")
+    let count = pushes.len()
+    let foot = body.left
+    let start = [own for own in body.trailing]
+    start[foot] = body.landing[foot]
+    let landed: Vec<f32> = [-body.gait.cycle * 0.5, -body.gait.cycle * 0.5]
+    landed[foot] = 0.0
+    let falls: Vec<Fall> = []
+    let carries: Vec<Carry> = [Carry { foot: 1 - foot, both: false, from: pushes[0].begins - body.gait.cycle * 0.5, to: std.f32.min(pushes[0].overlap, 0.0), overlap: 0.0, speed: body.gait.speed }]
+    let last = start[foot]
+    let line = math.Vec3.new(0.0, 0.0, center.z)
+    for k in 0..count {
+        let own = pushes[k]
+        if k > 0 {
+            foot = 1 - foot
+            let before = pushes[k - 1]
+            let at = line.add(math.Vec3.NEG_Z.scale(own.x))
+            last = body.line_place(foot, at, 0.0, own)
+            if k + 1 == count {
+                let middle = at.add(math.Vec3.NEG_Z.scale(own.lead)).sub(standing_center(rig, body.stand))
+                last = body.stand[foot].moved(animation.Root { x: middle.x, z: middle.z })
+            }
+            falls.push(body.fall(foot, before.lands() + before.overlap, own.lands(), last, 0.0, own, before.trail))
+        }
+        carries.push(own.carry(foot))
+    }
+    let end = pushes[count - 1]
+    let root = last.root_for(body.stand[foot], last.yaw - body.stand[foot].yaw)
+    let still = Push { begins: end.begins + end.period, x: end.x + end.lead, speed: 0.0, lead: 0.0, trail: 0.0, overlap: body.slow_overlap(), ..end }
+    let lands = still.lands()
+    let close = 1 - foot
+    falls.push(body.fall(close, end.lands() + end.overlap, lands, body.stand[close].moved(root), 0.0, still, end.trail))
+    carries.push(Carry { both: true, ..still.carry(close) })
+    StepPlan { start: move start, landed: move landed, falls: move falls, carries: move carries, length: lands + end.period, root_at_end: root }
+}
+
+fn Body.plan_start(body: Body, rig: armature.Skeleton, name: str, turn: f32) -> StepPlan fails { data_tables.DataError } {
+    for count in 1..MOST_STEPS {
+        let pushes = body.gentlest_start(body.gait.speed, count) ?? continue
+        let plan = body.laid_out(rig, pushes, turn, false)
+        if body.keeps_joints(plan) { return plan }
+    }
+    fail data_tables.make_error("$name: the body cannot reach ${body.gait.speed} m/s within $MOST_STEPS steps")
+}
+
+fn Body.plan_turn(body: Body, rig: armature.Skeleton, name: str, turn: f32) -> StepPlan fails { data_tables.DataError } {
+    let period = body.period(0.0)
+    for count in 2..MOST_STEPS {
+        let pushes = [Push { begins: period * k.to_f32(), stands: period, period, x: 0.0, speed: 0.0, lead: 0.0, overlap: if k == 0 { 0.0 } else { body.slow_overlap() }, trail: 0.0 } for k in 0..count + 2]
+        let plan = body.laid_out(rig, pushes, turn, true)
+        if body.keeps_joints(plan) { return plan }
+    }
+    fail data_tables.make_error("$name: the joints do not allow this turn within $MOST_STEPS steps")
+}
+
+priv fn Body.laid_out(body: Body, rig: armature.Skeleton, pushes: Vec<Push>, turn: f32, stands: bool) -> StepPlan {
+    let last = pushes.len() - 1
+    let before = pushes[last - 1]
+    let plan = StepPlan {
+        start: [own for own in body.stand], landed: [-1.0e3, -1.0e3], falls: [], carries: [], length: pushes[last].lands() + if stands { pushes[last].period } else { 0.0 }
+        turn_from: pushes[0].period * 0.5, turn_to: before.begins + before.period * 0.5, turn
+    }
+    let foot = if turn < 0.0 { body.left } else { 1 - body.left }
+    let at = standing_center(rig, body.stand)
+    plan.carries.push(Carry { both: true, ..pushes[0].carry(foot) })
+    plan.carries.push(pushes[1].carry(foot))
+    for k in 2..=last {
+        let own = pushes[k]
+        foot = 1 - foot
+        at = at.add(way(plan.heading(own.begins - pushes[k - 1].period * 0.5)).scale(own.x - if k == 2 { 0.0 } else { pushes[k - 1].x }))
+        let heading = if k == last { turn } else { plan.heading(own.begins + own.period * 0.5) }
+        let standing = standing_center(rig, body.stand)
+        let turned = animation.Root { yaw: heading }.point(standing)
+        let to = if stands { body.stand[foot].moved(animation.Root { x: standing.x - turned.x, z: standing.z - turned.z, yaw: heading }) } else { body.line_place(foot, at, heading, own) }
+        if k == last && !stands {
+            let other = 1 - foot
+            let rear = plan.start[other]
+            for fall in plan.falls { if fall.foot == other { rear = fall.to } }
+            plan.root_at_end = rear.root_for(body.trailing[other], turn)
+            to = body.landing[foot].moved(plan.root_at_end)
+        }
+        if stands { plan.root_at_end = to.root_for(body.stand[foot], heading) }
+        plan.falls.push(body.fall(foot, pushes[k - 1].lands() + pushes[k - 1].overlap, own.lands(), to, heading, own, if k == 2 { 0.0 } else { pushes[k - 1].trail }))
+        plan.carries.push(Carry { both: stands && k == last, ..own.carry(foot) })
+    }
+    if !stands { plan.falls[plan.falls.len() - 1].strike = 1.0 }
+    plan
+}
+
+priv fn Body.keeps_joints(body: Body, plan: StepPlan) -> bool {
+    for foot in 0..2 {
+        let yaw = plan.start[foot].yaw
+        for fall in plan.falls {
+            if fall.foot != foot { continue }
+            if std.f32.abs(yaw - plan.heading(fall.lifts)) > body.yaw_room || std.f32.abs(fall.to.yaw - plan.heading(fall.lands)) > body.yaw_room { return false }
+            yaw = fall.to.yaw
+        }
+    }
+    true
+}
+
+fn StepPlan.stance_share(plan: StepPlan, contact: f32, foot: u64, t: f32) -> f32 {
+    let landed = plan.landed[foot]
+    for fall in plan.falls {
+        if fall.foot != foot { continue }
+        if t <= fall.lifts {
+            let held = fall.lifts - landed
+            return if held <= contact { (t - landed) / std.f32.max(held, 1.0e-3) } else { std.f32.max(std.f32.min((t - landed) / contact, 0.5), 1.0 - (fall.lifts - t) / contact) }
+        }
+        landed = fall.lands
+    }
+    std.f32.clamp((t - landed) / contact, 0.0, 0.5)
+}
+
+fn StepPlan.foot_at(plan: StepPlan, rig: armature.Skeleton, gait: GaitSource, foot: u64, t: f32) -> FootAt {
+    let at = plan.start[foot]
+    let strike: f32 = if plan.landed[foot] < -100.0 { 0.0 } else { 1.0 }
+    let s = plan.stance_share(gait.duty * gait.cycle, foot, t)
+    for fall in plan.falls {
+        if fall.foot != foot { continue }
+        let own = GaitSource { push: gait.push * fall.push, strike: gait.strike * strike, ..gait.clone() }
+        if t <= fall.lifts { return FootAt { pose: FootPose { pitch: at.pitch + own.roll(s) * DEGREE, ..at }, planted: true } }
+        if t < fall.lands {
+            let long = fall.lands - fall.lifts
+            let w = (t - fall.lifts) / long
+            let out = FootPose.STILL
+            let swing = GaitSource { strike: gait.strike * fall.strike, clearance: std.f32.lerp(std.f32.min(gait.clearance, LOW_CLEARANCE), gait.clearance, fall.pace), recovery: gait.recovery * std.f32.max(fall.pace, fall.push), ..own }
+            let out_by = swing.swing(rig, foot, w, mut out) * if rig.bones[rig.feet[foot].bone.to_u64()].rest.x < 0.0 { -1.0f32 } else { 1.0f32 }
+            let heading = plan.heading(t)
+            out.pitch = out.pitch * DEGREE + std.f32.lerp(at.pitch, fall.to.pitch, std.f32.smoothstep(0.0, 1.0, w))
+            out.x = quintic(at.x, fall.to.x, 0.0, fall.speed.x, long, w) + out_by * std.f32.cos(heading)
+            out.z = quintic(at.z, fall.to.z, 0.0, fall.speed.z, long, w) - out_by * std.f32.sin(heading)
+            out.yaw = std.f32.lerp(at.yaw, fall.to.yaw, minimum_jerk(w))
+            return FootAt { pose: out, planted: false }
+        }
+        at = fall.to
+        strike = fall.strike
+    }
+    let own = GaitSource { strike: gait.strike * strike, push: 0.0, ..gait.clone() }
+    FootAt { pose: FootPose { pitch: at.pitch + own.roll(s) * DEGREE, ..at }, planted: true }
+}
+
+fn StepPlan.pressure(plan: StepPlan, rig: armature.Skeleton, gait: GaitSource, t: f32) -> Option<math.Vec3> {
+    let sum = math.Vec3.ZERO
+    let shares: f32 = 0.0
+    let feet = [FootPose { pitch: 0.0, ..plan.foot_at(rig, gait, f, t).pose } for f in 0..2]
+    for k in 0..plan.carries.len() {
+        let own = plan.carries[k]
+        let share: f32 = if own.overlap > 0.0 { std.f32.smoothstep(own.from - own.overlap * 0.5, own.from + own.overlap * 0.5, t) } else if t >= own.from - 1.0e-4 { 1.0 } else { 0.0 }
+        if k + 1 < plan.carries.len() {
+            let next = plan.carries[k + 1]
+            if next.overlap > 0.0 { share *= 1.0 - std.f32.smoothstep(next.from - next.overlap * 0.5, next.from + next.overlap * 0.5, t) } else if t > own.to || t >= next.from - 1.0e-4 { share = 0.0 }
+        }
+        if share <= 0.0 { continue }
+        let s = sole(rig, own.foot, feet[own.foot])
+        let u = std.f32.clamp((t - own.from) / std.f32.max(own.to - own.from, 0.01), 0.0, 1.0)
+        let at = if own.both { standing_center(rig, feet) } else { s.point(rig, own.foot, 0).lerp(s.toe.p, 0.12 + 0.80 * u) }
+        sum = sum.add(at.scale(share))
+        shares += share
+    }
+    if shares < 1.0e-3 { return .None }
+    .Some(math.Vec3.new(sum.x / shares, 0.0, sum.z / shares))
+}
