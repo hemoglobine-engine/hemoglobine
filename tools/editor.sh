@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Opens the editor of the engine: tools/editor.sh [WORKSPACE] [--open GAME] [--headless] | --build | --app
+# Opens the editor of the engine: tools/editor.sh [WORKSPACE] [--open GAME] [--headless] [--order TEXT]... [--model NAME] | --build | --app
 # WORKSPACE is the folder with workspace.blood, and the current folder without it. --open starts with that game.
 # --headless draws into memory, for agents. --build only builds the program.
+# --order starts an agent with this order, as the page Agents does, and each further --order follows its answer. --model names its model.
 # --app makes "out/Hemoglobine Editor.app" in the engine, which opens with a double click.
 # It needs Blood 0.0.22 ($BLOOD, blood on the PATH, or ~/.blood/bin/blood).
 set -euo pipefail
@@ -16,6 +17,8 @@ while [ $# -gt 0 ]; do
 	--app) makes_app=true ;;
 	--open) options+=(--open "${2:?--open needs the name of a game}"); shift ;;
 	--headless) options+=(--headless) ;;
+	--order) options+=(--order "${2:?--order needs the words for the agent}"); shift ;;
+	--model) options+=(--model "${2:?--model needs a name}"); shift ;;
 	-*) echo "editor.sh: error: there is no option $1" >&2; exit 1 ;;
 	*) root=$(cd "$1" && pwd) ;;
 	esac

@@ -1,6 +1,6 @@
 # Agents and the running game
 
-Everything that a person can do with the engine, an agent can do too. Three parts make this work:
+A person and an agent work on the same game at the same time. The person sets the goals and may type any number. An agent says what must be true, and the engine computes the number. Three parts make this work:
 
 - The harness inside of each game (`application`, `harness`, `inspection`). Other programs send it commands while the game runs.
 - The MCP server `apps/agent_server`. Agents reach the harness, the compiler and the documents through it.
@@ -54,13 +54,28 @@ The window is made with the `ui` package of Blood. The picture in its middle com
 | Right | The values of the object, the light and the weather, and a form for each command |
 | Below | The log, the problems of the last build, the published values, what agents ask and get, and the time of each part of a frame |
 
-The start screen (⇧⌘O) has the recent projects, the samples, and the games that run now, also those of agents. `editor` opens it with `start_screen`, and `open_folder` with the folder of a project opens that project.
+The start screen (⇧⌘O) has the recent projects, the samples, and the games that run now, also those of agents. `editor` opens it with `start_screen`, and only the person opens a project there. The MCP tool `open_folder` follows them to it.
 
 ⌘K finds everything: buttons, projects, and each command that an agent has. A change of a level item goes into the level, with undo and a file. A change of another object only holds that object in the picture (`set_object`), until `free` gives it back to the game.
 
 Changes of a level live in the running game until Save writes the file. Start, Stop and opening another folder refuse while there are such changes; the same order once more throws them away. When a person closes the window, the changes go into the file of the level.
 
-Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press its buttons, click and type. With `own` an agent gets an editor without a window for itself.
+Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. None of them drags, types or clicks at a place. With `own` an agent gets an editor without a window for itself.
+
+## An agent of the editor
+
+On the page Agents a person writes an order. The editor starts `claude` with the tools of this server and nothing else: no shell, no files, no settings and no other server. The first message of the program lists its tools. If it lists a foreign one, the editor ends it at once and names the tool. It does the same when the program calls a foreign tool later, or speaks before it has listed any. The page shows what the agent says, calls and gets back. The person can write again, or stop it, and it ends when they open another project.
+
+From a shell the same goes with `tools/editor.sh --order TEXT`, once for each order, and `--model NAME`. With `--headless` no window opens, the words of the agent go to the shell, and the editor ends after the last answer. `CLAUDE` names the program if it does not lie on the `PATH`.
+
+What an agent cannot do, whichever program it runs in:
+
+| It cannot | Because |
+|---|---|
+| choose a folder, or name a path outside of the project | `open_folder` follows the window of the person, and tasks refuse such a path |
+| pass options to a program or to the compiler | tasks refuse a word that begins with `-` |
+| move an object of a level by hand | `level_add` and `level_change` are for the window of the person, and a game that edits its level takes no keys and no mouse from an agent |
+| write to the agent of the page, or press a button that is for the person | the session of the editor has no command for it |
 
 ## A game for agents
 
