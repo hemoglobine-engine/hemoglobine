@@ -558,6 +558,21 @@ if hits_spring { hero.body.launch(math.Vec3.new(0.0, 14.0, 0.0)) }
 
 A body with `turn_rate` gains speed on a path, rounds the corners and slows for a sharp turn and for the end. It stays on the path where the inside of a corner is not free. `corner_radius` is how far before a corner the turn starts. `MoveEvent.distance` always counts the length of the path.
 
+A person of the game with an own position and an own path takes the same motion from `PathMotion`, without a `CharacterBody`:
+
+```blood
+let pose = character_controller.PathPose { position: person.position, facing: person.facing, next_index: person.next_index }
+let config = character_controller.PathMoveConfig { speed: 1.4, turn_rate: 12.0, corner_radius: 0.3 }
+let step = person.motion.follow(corridor, path, mut pose, config, dt)
+```
+
+- The game implements `PathCorridor`. `is_corner_free` says whether the person can cut a corner, and `PathCorner.is_free` answers it from an `Environment`. `is_crossing` marks a part of the path that he jumps or climbs: `follow` ends exactly on its first point.
+- `PathCenterLine` never cuts a corner.
+- `PathStep.length` is the length along the path.
+- `PathMotion.update` changes only the speed and the facing. Use it when the game moves the person itself.
+- Call `PathMotion.stop` when the person stands still or the game moves him.
+- A lower `turn_rate` makes a heavy body: it also gains and loses speed more slowly.
+
 ### Platforms, belts and volumes
 
 ```blood

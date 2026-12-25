@@ -84,6 +84,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `destruction` | Hit points of objects, their damage stages, falling trees and bridges, a pool of destructible objects | `copy_on_write`, `interfaces` |
 | `collision` | Colliders, a compact store for thousands of upright cylinders with foliage, structures made of floors, walls, openings and a centre line, line of sight past them, and moving a point out of a collider | `asset_cache`, `copy_on_write`, `destruction`, `interfaces` |
 | `character_controller` | One body that walks, runs, follows a path with round corners, slides, falls, jumps, vaults and climbs over any ground that the game describes. Momentum, jump height by key, air jumps, launches, ledges, and floors that move | `interfaces` |
+| `character_controller` | One body that walks, runs, follows a path with round corners, slides, falls, jumps, vaults and climbs over any ground that the game describes. Momentum, jump height by key, air jumps, launches, ledges, and floors that move. `PathMotion` gives the smooth motion on a path to people without a body | |
 | `easing` | Values that follow a target smoothly, and curves from 0 to 1 | |
 | `interaction` | Things to use: ray test, distance, mouse hover, and `find_best_target` for the key. The game gives each thing a rank: 0 wins over 1, up to 15, and the nearest one wins in a rank. `None` as the rank means that the thing cannot be used now. The answer is the index in the list of targets, or `None`. Timed tasks with progress, a pause and a result. `BoxSelection` selects targets with a click or a box | `camera`, `ui` |
 | `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way, a free camera without a target, a zoom to a point, a chase camera with speed | `camera`, `easing`, `geometry`, `interfaces` |
@@ -272,6 +273,8 @@ These traits ask a game about its ground. `static_world` answers all of them but
 | `vehicles.Environment.find_person` | Each step of a vehicle | The person in the circle of the probe, or `.None` |
 | `vehicles.Environment.wetness` | Each step of a vehicle | Ready: 0, dry. 1 is wet |
 | `vehicles.Environment.water_depth` | Each step of a vehicle | Ready: 0 |
+| `character_controller.PathCorridor.is_corner_free` | Before a corner of a path | True where the person can cut the corner |
+| `character_controller.PathCorridor.is_crossing` | At each point of a path | True where the person must jump or climb |
 
 ## Screens
 

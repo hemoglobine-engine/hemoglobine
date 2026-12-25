@@ -1,8 +1,37 @@
 namespace character_controller
 
-@derive(Copy) struct PathCorner { index: u64, start: math.Vec2, middle: math.Vec2, end: math.Vec2, reach: f32, progress: f32 = 0.0 }
+@derive(Copy) pub struct PathCorner { pub index: u64, path_point: math.Vec2, start: math.Vec2, pub middle: math.Vec2, end: math.Vec2, reach: f32, progress: f32 = 0.0 }
 
-@derive(Copy) struct PathStep { length: f32 = 0.0, corner_saving: f32 = 0.0 }
+@derive(Copy) pub struct PathStep { pub length: f32 = 0.0, pub corner_saving: f32 = 0.0 }
+
+@derive(Copy) pub struct PathMoveConfig { pub speed: f32, pub turn_rate: f32, pub corner_radius: f32 = 0.0 }
+
+@derive(Copy) pub struct PathPose { pub position: math.Vec2, pub facing: math.Vec2, pub next_index: u64 }
+
+@derive(Copy) pub struct PathMotion {
+    pub speed: f32 = 0.0
+    turn_velocity: f32 = 0.0
+    corner: Option<PathCorner> = .None
+}
+
+pub trait PathCorridor {
+    fn is_corner_free(corridor: Self, corner: PathCorner) -> bool
+    fn is_crossing(corridor: Self, from: math.Vec2, to: math.Vec2) -> bool
+}
+
+@derive(Copy) pub struct PathCenterLine {}
+
+impl PathCorridor for PathCenterLine {
+    fn is_corner_free(corridor: PathCenterLine, corner: PathCorner) -> bool { false }
+    fn is_crossing(corridor: PathCenterLine, from: math.Vec2, to: math.Vec2) -> bool { false }
+}
+
+struct BodyCorridor<P: Environment> { place: view P, foot_height: f32, radius: f32, step_height: f32 }
+
+impl<P: Environment> PathCorridor for BodyCorridor<P> {
+    fn is_corner_free(corridor: BodyCorridor<P>, corner: PathCorner) -> bool { PathCorner.is_free<P>(corner, corridor.place, corridor.foot_height, corridor.radius, corridor.step_height) }
+    fn is_crossing(corridor: BodyCorridor<P>, from: math.Vec2, to: math.Vec2) -> bool { false }
+}
 
 priv const PATH_ACCELERATION_SHARE: f32 = 0.33
 priv const MIN_PATH_SPEED: f32 = 0.2
@@ -14,8 +43,21 @@ priv const CORNER_SIZES: u64 = 3
 priv const FULL_SPEED_ANGLE: f32 = 0.3
 priv const STANDING_TURN_ANGLE: f32 = 1.2
 
-fn PathCorner.point_at(corner: PathCorner, progress: f32) -> math.Vec2 {
+pub fn PathCorner.point_at(corner: PathCorner, progress: f32) -> math.Vec2 {
     corner.start.lerp(corner.middle, progress).lerp(corner.middle.lerp(corner.end, progress), progress)
+}
+
+pub fn PathCorner.is_free<P: Environment>(corner: PathCorner, place: P, foot_height: f32, radius: f32, step_height: f32) -> bool {
+    let floor = place.floor_at(corner.middle, foot_height)
+    let is_steep = place.slope_excess(corner.middle).is_some()
+    let is_deep = place.is_deep_water(corner.middle)
+    for progress in [0.25f32, 0.5, 0.75] {
+        let point = corner.point_at(progress)
+        if (place.floor_at(point, foot_height).height - floor.height).abs() > step_height { return false }
+        if place.push_out(point, floor, radius).distance_sq(point) > 1.0e-6 { return false }
+        if !is_steep && place.slope_excess(point).is_some() || !is_deep && place.is_deep_water(point) { return false }
+    }
+    true
 }
 
 fn PathCorner.direction(corner: PathCorner) -> math.Vec2 {
@@ -34,140 +76,168 @@ priv fn turning_speed_share(angle: f32) -> f32 {
     1.0 - back * back * (3.0 - 2.0 * back)
 }
 
-fn CharacterBody.follow_path_smoothly<P: Environment>(mut body: CharacterBody, place: P, by: MoveConfig, turn_rate: f32, dt: f32) -> PathStep {
-    body.drop_stale_corner()
-    while body.has_path() && body.path_corner.is_none() && body.path[body.path_index].distance_sq(body.position) < 1.0e-8 {
-        body.position = body.path[body.path_index]
-        body.path_index += 1
+fn PathMoveConfig.acceleration(by: PathMoveConfig) -> f32 { std.f32.max(by.speed, MIN_PATH_SPEED) * by.turn_rate * PATH_ACCELERATION_SHARE }
+
+pub fn PathMoveConfig.braking_speed(by: PathMoveConfig, distance: f32) -> f32 { std.f32.min(by.speed, std.f32.sqrt(2.0 * by.acceleration() * std.f32.max(distance, 0.0))) }
+
+pub fn PathMotion.new() -> PathMotion { PathMotion {} }
+
+pub fn PathMotion.stop(mut motion: PathMotion) {
+    motion.speed = 0.0
+    motion.turn_velocity = 0.0
+    motion.corner = .None
+}
+
+pub fn PathMotion.follow<C: PathCorridor>(mut motion: PathMotion, corridor: C, path: [math.Vec2], mut pose: PathPose, by: PathMoveConfig, dt: f32) -> PathStep {
+    motion.drop_stale_corner(path, pose.next_index)
+    while pose.next_index < path.len() && motion.corner.is_none() && path[pose.next_index].distance_sq(pose.position) < 1.0e-8 {
+        pose.position = path[pose.next_index]
+        pose.next_index += 1
     }
-    if !body.has_path() || body.is_waiting { return PathStep {} }
-    let way = body.path_direction()
-    let angle = signed_angle(body.facing, way)
-    let look = body.turn_by_spring(turn_rate, angle, dt)
-    body.facing = look
-    let acceleration = std.f32.max(body.speed, MIN_PATH_SPEED) * turn_rate * PATH_ACCELERATION_SHARE
-    let limit = body.path_speed_limit(place, by, turn_rate, acceleration)
-    let target = std.f32.min(body.speed, limit) * turning_speed_share(signed_angle(look, way))
-    body.move_along_path(place, by, std.f32.min(body.travel_speed + acceleration * dt, target) * dt)
+    if pose.next_index >= path.len() { return PathStep {} }
+    pose.facing = motion.update(corridor, path, pose, by, dt)
+    motion.advance(corridor, path, mut pose, by.corner_radius, motion.speed * dt)
 }
 
-priv fn CharacterBody.drop_stale_corner(mut body: CharacterBody) {
-    let .Some(corner) = body.path_corner else { return }
-    let expected_index = if corner.progress < 0.5 { corner.index } else { corner.index + 1 }
-    if body.path_index != expected_index || !body.has_path() { body.path_corner = .None }
+pub fn PathMotion.update<C: PathCorridor>(mut motion: PathMotion, corridor: C, path: [math.Vec2], pose: PathPose, by: PathMoveConfig, dt: f32) -> math.Vec2 {
+    motion.drop_stale_corner(path, pose.next_index)
+    if pose.next_index >= path.len() { return pose.facing }
+    let way = if motion.corner is .Some(corner) { corner.direction() } else { path[pose.next_index].sub(pose.position).normalize_or_zero() }
+    let look = motion.turn_by_spring(pose.facing, by.turn_rate, signed_angle(pose.facing, way), dt)
+    let target = std.f32.min(by.speed, motion.speed_limit(corridor, path, pose, by)) * turning_speed_share(signed_angle(look, way))
+    motion.speed = std.f32.min(motion.speed + by.acceleration() * dt, target)
+    look
 }
 
-priv fn CharacterBody.path_direction(body: CharacterBody) -> math.Vec2 {
-    if body.path_corner is .Some(corner) { return corner.direction() }
-    body.path[body.path_index].sub(body.position).normalize_or_zero()
-}
-
-priv fn CharacterBody.move_along_path<P: Environment>(mut body: CharacterBody, place: P, by: MoveConfig, length: f32) -> PathStep {
+pub fn PathMotion.advance<C: PathCorridor>(mut motion: PathMotion, corridor: C, path: [math.Vec2], mut pose: PathPose, corner_radius: f32, length: f32) -> PathStep {
     let left = length
     let path_step = PathStep {}
-    while left > 0.0 && body.has_path() {
-        if body.path_corner is .Some(active) {
+    while left > 0.0 && pose.next_index < path.len() {
+        if motion.corner is .Some(active) {
             let part = std.f32.min(left, active.length_left())
-            let saving = body.move_round_corner(active, part)
+            let saving = motion.move_round_corner(active, mut pose, part)
             path_step.corner_saving += saving
             path_step.length += part
             left -= part
             continue
         }
-        let index = body.path_index
-        let from = body.position
-        let point = body.path[index]
+        let index = pose.next_index
+        let from = pose.position
+        let point = path[index]
         let offset = point.sub(from)
         let distance = offset.length()
-        let reach = if distance - left < by.corner_radius { body.corner_reach(place, by, from, index) } else { 0.0 }
+        let reach = if distance - left < corner_radius { corner_reach(corridor, path, from, index, corner_radius) } else { 0.0 }
         if reach > 0.0 && distance <= reach + 1.0e-4 {
-            let end = point.add(body.path[index + 1].sub(point).normalize_or_zero().scale(reach))
-            body.path_corner = .Some(PathCorner { index, start: from, middle: point, end, reach })
+            let end = point.add(path[index + 1].sub(point).normalize_or_zero().scale(reach))
+            motion.corner = .Some(PathCorner { index, path_point: point, start: from, middle: point, end, reach })
             continue
         }
         let part = std.f32.min(left, distance - reach)
         path_step.length += part
         left -= part
         if reach == 0.0 && part >= distance {
-            body.position = point
-            body.path_index += 1
-        } else { body.position = from.add(offset.scale(part / distance)) }
+            pose.position = point
+            pose.next_index += 1
+            if pose.next_index < path.len() && corridor.is_crossing(point, path[pose.next_index]) { break }
+        } else { pose.position = from.add(offset.scale(part / distance)) }
     }
     path_step
 }
 
-priv fn CharacterBody.move_round_corner(mut body: CharacterBody, active: PathCorner, length: f32) -> f32 {
+fn PathMotion.shift_corner(mut motion: PathMotion, next_index: u64, by: math.Vec2) {
+    let .Some(corner) = motion.corner else { return }
+    if corner.index < next_index { return }
+    corner.path_point = corner.path_point.add(by)
+    motion.corner = .Some(corner)
+}
+
+fn PathMotion.turn_by_spring(mut motion: PathMotion, facing: math.Vec2, rate: f32, left: f32, dt: f32) -> math.Vec2 {
+    let decay = std.f32.exp(-rate * dt)
+    let pull = (motion.turn_velocity - rate * left) * dt
+    let turn = left - (left - pull) * decay
+    motion.turn_velocity = (motion.turn_velocity - rate * pull) * decay
+    rotated(facing, turn).normalize_or_zero()
+}
+
+priv fn PathMotion.drop_stale_corner(mut motion: PathMotion, path: [math.Vec2], next_index: u64) {
+    let .Some(corner) = motion.corner else { return }
+    let expected_index = if corner.progress < 0.5 { corner.index } else { corner.index + 1 }
+    if next_index != expected_index || next_index >= path.len() || path[corner.index] != corner.path_point { motion.corner = .None }
+}
+
+priv fn PathMotion.move_round_corner(mut motion: PathMotion, active: PathCorner, mut pose: PathPose, length: f32) -> f32 {
     let corner = active
     let from = corner.point_at(corner.progress)
     let way = corner.direction()
     let is_done = length >= corner.length_left()
     corner.progress = if is_done { 1.0 } else { corner.progress + length / (2.0 * corner.reach) }
     let offset = corner.point_at(corner.progress).sub(from)
-    body.position = body.position.add(offset)
-    body.facing = rotated(body.facing, signed_angle(way, corner.direction())).normalize_or_zero()
-    if corner.progress >= 0.5 && body.path_index == corner.index { body.path_index += 1 }
-    body.path_corner = if is_done { .None } else { .Some(corner) }
+    pose.position = pose.position.add(offset)
+    pose.facing = rotated(pose.facing, signed_angle(way, corner.direction())).normalize_or_zero()
+    if corner.progress >= 0.5 && pose.next_index == corner.index { pose.next_index += 1 }
+    motion.corner = if is_done { .None } else { .Some(corner) }
     length - offset.length()
 }
 
-priv fn CharacterBody.path_speed_limit<P: Environment>(body: CharacterBody, place: P, by: MoveConfig, turn_rate: f32, acceleration: f32) -> f32 {
+priv fn PathMotion.speed_limit<C: PathCorridor>(motion: PathMotion, corridor: C, path: [math.Vec2], pose: PathPose, by: PathMoveConfig) -> f32 {
     let limit = std.f32.INFINITY
-    let from = body.position
-    let first = body.path_index
+    let from = pose.position
+    let first = pose.next_index
     let distance: f32 = 0.0
-    if body.path_corner is .Some(corner) {
-        limit = corner.max_speed(turn_rate)
-        from = body.position.add(corner.end.sub(corner.point_at(corner.progress)))
+    if motion.corner is .Some(corner) {
+        limit = corner.max_speed(by.turn_rate)
+        from = pose.position.add(corner.end.sub(corner.point_at(corner.progress)))
         first = corner.index + 1
         distance = corner.length_left()
     }
-    let braking_distance = body.speed * body.speed / (2.0 * acceleration) + by.corner_radius
-    for index in first..body.path.len() {
-        let point = body.path[index]
+    let acceleration = by.acceleration()
+    let braking_distance = by.speed * by.speed / (2.0 * acceleration) + by.corner_radius
+    for index in first..path.len() {
+        let point = path[index]
         distance += point.distance(from)
         if distance > braking_distance { break }
-        if index + 1 == body.path.len() {
+        if index + 1 == path.len() {
             limit = std.f32.min(limit, std.f32.sqrt(2.0 * acceleration * distance))
             break
         }
-        let next = body.path[index + 1]
-        let reach = if index == first { body.corner_reach(place, by, from, index) } else { std.f32.min(by.corner_radius, std.f32.min(point.distance(from), next.distance(point) * 0.5)) }
-        let corner = PathCorner { index, start: from, middle: point, end: next, reach }
-        let corner_speed = if reach > MIN_CORNER_REACH { corner.max_speed(turn_rate) } else { body.speed * turning_speed_share(signed_angle(point.sub(from), next.sub(point))) }
+        let next = path[index + 1]
+        let reach = if index == first { corner_reach(corridor, path, from, index, by.corner_radius) } else { std.f32.min(by.corner_radius, std.f32.min(point.distance(from), next.distance(point) * 0.5)) }
+        let corner = PathCorner { index, path_point: point, start: from, middle: point, end: next, reach }
+        let corner_speed = if reach > MIN_CORNER_REACH { corner.max_speed(by.turn_rate) } else { by.speed * turning_speed_share(signed_angle(point.sub(from), next.sub(point))) }
         limit = std.f32.min(limit, std.f32.sqrt(corner_speed * corner_speed + 2.0 * acceleration * std.f32.max(distance - reach, 0.0)))
         from = point
     }
     limit
 }
 
-priv fn CharacterBody.corner_reach<P: Environment>(body: CharacterBody, place: P, by: MoveConfig, from: math.Vec2, index: u64) -> f32 {
-    if index + 1 >= body.path.len() { return 0.0 }
-    let middle = body.path[index]
+priv fn corner_reach<C: PathCorridor>(corridor: C, path: [math.Vec2], from: math.Vec2, index: u64, corner_radius: f32) -> f32 {
+    if corner_radius <= 0.0 || index + 1 >= path.len() { return 0.0 }
+    let middle = path[index]
     let inward = middle.sub(from)
-    let outward = body.path[index + 1].sub(middle)
+    let outward = path[index + 1].sub(middle)
     let angle = signed_angle(inward, outward).abs()
     if angle < MIN_CORNER_ANGLE || angle > MAX_CORNER_ANGLE { return 0.0 }
-    let reach = std.f32.min(by.corner_radius, std.f32.min(inward.length(), outward.length() * 0.5))
+    if corridor.is_crossing(middle, path[index + 1]) { return 0.0 }
+    let reach = std.f32.min(corner_radius, std.f32.min(inward.length(), outward.length() * 0.5))
     for _ in 0..CORNER_SIZES {
         if reach <= MIN_CORNER_REACH { return 0.0 }
         let start = middle.sub(inward.normalize_or_zero().scale(reach))
         let end = middle.add(outward.normalize_or_zero().scale(reach))
-        let corner = PathCorner { index, start, middle, end, reach }
-        if body.is_corner_free(place, by, corner) { return reach }
+        if corridor.is_corner_free(PathCorner { index, path_point: middle, start, middle, end, reach }) { return reach }
         reach *= 0.5
     }
     0.0
 }
 
-priv fn CharacterBody.is_corner_free<P: Environment>(body: CharacterBody, place: P, by: MoveConfig, corner: PathCorner) -> bool {
-    let floor = place.floor_at(corner.middle, body.foot_height)
-    let is_steep = place.slope_excess(corner.middle).is_some()
-    let is_deep = place.is_deep_water(corner.middle)
-    for progress in [0.25f32, 0.5, 0.75] {
-        let point = corner.point_at(progress)
-        if (place.floor_at(point, body.foot_height).height - floor.height).abs() > by.step_height { return false }
-        if place.push_out(point, floor, by.radius).distance_sq(point) > 1.0e-6 { return false }
-        if !is_steep && place.slope_excess(point).is_some() || !is_deep && place.is_deep_water(point) { return false }
-    }
-    true
+fn CharacterBody.follow_path_smoothly<P: Environment>(mut body: CharacterBody, place: P, by: MoveConfig, turn_rate: f32, dt: f32) -> PathStep {
+    if body.is_waiting || !body.has_path() { return PathStep {} }
+    let motion = body.motion
+    let pose = PathPose { position: body.position, facing: body.facing, next_index: body.path_index }
+    let corridor = BodyCorridor { place, foot_height: body.foot_height, radius: by.radius, step_height: by.step_height }
+    let path_step = motion.follow(corridor, body.path, mut pose, PathMoveConfig { speed: body.speed, turn_rate, corner_radius: by.corner_radius }, dt)
+    body.motion = motion
+    body.position = pose.position
+    body.facing = pose.facing
+    body.path_index = pose.next_index
+    path_step
 }
