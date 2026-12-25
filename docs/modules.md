@@ -138,7 +138,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `scope_view` | The picture of the scope around the view, with a reticle and glare | `platform`, `scope`, `shader_library` |
 | `dialogue_screen` | A dialogue panel: history, choices, scrolling, keys and mouse, the position of each row. `Screen` is a ready screen, `DialoguePanel` is the same without a look | `dialogue`, `platform`, `ui` |
 | `inventory_screen` | Items on the screen that move, lift, shake and follow the mouse over grids and slots. It reports what the player wants | `geometry`, `platform`, `ui` |
-| `stats_screen` | Stats and perks on the screen: hover, a second press to buy, a perk tree that opens and fills. `DefaultPainter` is a ready look | `platform`, `stats`, `ui` |
+| `stats_screen` | Stats and perks on the screen: hover, a second press to buy, a perk tree that opens and fills. `Screen` is a ready screen, `StatList` and `PerkTree` are the same without a look | `stats`, `ui` |
 | `turns_screen` | The screen of a turn-based fight: turn order bar, action points, the end turn button, target selection. `DefaultPainter` is a ready look | `controls`, `hud`, `platform`, `turns`, `ui` |
 | `journal_screen` | Journal pages that turn, text input, crossed out entries and a pile of offers. It reports what the player did. `DefaultPainter` is a ready look | `controls`, `journal`, `platform`, `ui` |
 | `map_screen` | A map view that pans and zooms, hover, labels that do not overlap, a legend and a scale bar. `DefaultPainter` is a ready look | `controls`, `geometry`, `map`, `platform`, `ui` |
@@ -219,7 +219,7 @@ A game paints the items from `ItemView.pose` and the panels from `SlotPanel.high
 
 `ui.CachedMesh` and `ui.CachedImage` keep shapes that do not change, but no text. Draw the text again in each frame.
 
-`stats_screen.DefaultPainter` takes its words from the game in `stats_screen.Texts`. No screen of the engine holds a word of its own.
+`stats_screen.Screen` takes its words from the game in `stats_screen.Texts`. No screen of the engine holds a word of its own.
 
 ## Buffers of a frame
 
