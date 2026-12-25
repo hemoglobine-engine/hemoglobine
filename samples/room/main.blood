@@ -6,7 +6,9 @@ room                    a room and its yard, in a window
   E, F, V               the door, the lamp, first or third person
   1 to 4                morning, noon, evening, night
   R, P                  the resolution, the frame counter
-  Escape                lets the mouse go. Command Q ends
+  I, J, M, C            the pack, the notes, the map, the values
+  T, N, Y, G, Z         a talk, the tapes, the radio, a water fight with turns, the sofa
+  Escape                closes a screen, or opens the menu. Command Q ends
   --hour H              the time of the day, 0 to 24
   --share P             draws at P percent of the resolution
   --goal MS             lowers the resolution when a frame takes longer than MS on the graphics card
@@ -15,12 +17,21 @@ room                    a room and its yard, in a window
   --seconds N           ends after N seconds
   --shot FILE           writes one picture as PNG and opens no window
     --at X,Z --yaw D --pitch D --third --open --dark --w W --h H
+    --screen NAME       opens pack, notes, map, values, talk, tapes, radio, turns, rest or menu
+    --points X,Y        holds the pointer at this place of the picture
+    --click left|right  clicks there after half a second
+    --press A,B,C       presses these keys, one each half second. The keys are the numbers of macOS
+    --scale K           the pixels of one unit of the screens, 2 if you do not give it
     --frames N          draws N frames first and prints their time on the graphics card
 """
 
 priv const TITLE: str = "Hemoglobine: a room"
 priv const HOURS: [f64; 4] = [8.5, 12.5, 17.6, 22.5]
 priv const KEYS: [u64; 4] = [18, 19, 20, 21]
+priv const SETTLES: f64 = 90.0
+priv const EACH: u64 = 30
+priv const ARROWS: [u64; 4] = [UP, DOWN, LEFT, RIGHT]
+priv const SIGNS: [str; 4] = ["\u{f700}", "\u{f701}", "\u{f702}", "\u{f703}"]
 
 fn option(name: str) -> Option<str> needs { std.sys.Env } {
     let a = std.os.args()
@@ -40,7 +51,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
     }
     provide { plat.Rt, std.tasks.PoolTasks } {
         try { run()? } catch {
-            plat.GpuError { what } | plat.AudioError { what } | text.BadFont { what } | man.BadRig { what } | BadStage { what } => {
+            plat.GpuError { what } | plat.AudioError { what } | text.BadFont { what } | man.BadRig { what } | records.BadRecord { what } | BadStage { what } => {
                 std.sys.Stdio.eprintln("room: $what")
                 return 1
             }
@@ -62,7 +73,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
 }
 
 fn run() needs { plat.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks }
-        fails { plat.GpuError, plat.AudioError, text.BadFont, std.sys.IoError, scene.BadScene, man.BadRig, BadStage, image.Error } {
+        fails { plat.GpuError, plat.AudioError, text.BadFont, std.sys.IoError, scene.BadScene, man.BadRig, records.BadRecord, BadStage, image.Error } {
     let home = std.sys.Env.var("ROOM") ?? "."
     let assets = "$home/assets"
     let page = scene.parse(std.sys.Fs.read("$assets/room.tscn")?)?
@@ -74,12 +85,23 @@ fn run() needs { plat.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock,
         models.push(solids.model(name, file) ?? fail BadStage { what: "$name.body is not a model" })
     }
     let plan = start.Plan { title: TITLE, shaders: ["$home/../../shaders"], font: "$assets/fonts/IBMPlexSans.ttf", front: !flag("--behind"), fps: flag("--fps") }
+    let man_file = std.sys.Fs.read("$assets/models/figure.body")?
+    let man_model = solids.model("figure", man_file) ?? fail BadStage { what: "figure.body is not a model" }
     let core = start.Core.new(plan, move models)?
+    let likeness = Likeness.new(core.world.gpu, color.shaders(plan.shaders)?, man_model)?
     core.world.resolution = resolution.Resolution.new(number("--share", 100.0).to_f32() / 100.0, if option("--goal") is .Some(_) { .Some(number("--goal", 8.0) / 1000.0) } else { .None })
     let stage = Stage.put(page, mut core.world)?
     let game = Game.new(stage, mut core.world, assets)?
+    let screens = Screens.new(mut core.canvas, move likeness, assets, game.stood())?
     let day = daylight.Day { month: 6, date: 12, hour: number("--hour", HOURS[0]), latitude: 47.0 }
-    if option("--shot") is .Some(path) { shot(mut core, mut game, stage, day, path)? } else { window(plan, mut core, mut game, stage, mut day) }
+    if option("--shot") is .Some(path) { shot(mut core, mut game, mut screens, stage, mut day, path)? } else { window(plan, mut core, mut game, mut screens, stage, mut day) }
+}
+
+fn around(game: Game, stage: Stage, day: daylight.Day, dt: f32, now: f64) -> Moment {
+    let stood = game.stood()
+    Moment {
+        stood, heading: hud.turned(-game.rig.heading()), day, inside: stage.inside(stood.at.add(math.Vec3.new(0.0, 1.0, 0.0))), lamp: game.lamp_on, rest: game.rest, dt, now
+    }
 }
 
 fn seen(mut core: start.Core, mut game: Game, stage: Stage, day: daylight.Day, size: (f32, f32), t: f32, dt: f32) -> start.Scene {
@@ -92,16 +114,21 @@ fn day_out(day: daylight.Day) -> bool {
     el > -3.0
 }
 
-fn shot(mut core: start.Core, mut game: Game, stage: Stage, day: daylight.Day, path: str)
-        needs { plat.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, image.Error } {
+fn pair(name: str) -> Option<(f64, f64)> needs { std.sys.Env } {
+    let given = option(name)?
+    let parts = given.split(",")
+    if parts.len() != 2 { return .None }
+    .Some((std.num.parse_f64(parts[0]) ?? 0.0, std.num.parse_f64(parts[1]) ?? 0.0))
+}
+
+fn shot(mut core: start.Core, mut game: Game, mut screens: Screens, stage: Stage, mut day: daylight.Day, path: str)
+        needs { plat.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, image.Error } {
     let w = number("--w", 1600.0).to_u64()
     let h = number("--h", 1000.0).to_u64()
-    if option("--at") is .Some(at) {
-        let parts = at.split(",")
-        if parts.len() == 2 {
-            game.now.at.x = (std.num.parse_f64(parts[0]) ?? 0.0).to_f32()
-            game.now.at.z = (std.num.parse_f64(parts[1]) ?? 0.0).to_f32()
-        }
+    let scale = number("--scale", 2.0).to_f32()
+    if pair("--at") is .Some(at) {
+        game.now.at.x = at.0.to_f32()
+        game.now.at.z = at.1.to_f32()
     }
     game.rig.turn_to(number("--yaw", game.rig.heading().to_f64()).to_f32(), -number("--pitch", -4.0).to_f32())
     game.rig.through_eyes(!flag("--third"))
@@ -110,12 +137,41 @@ fn shot(mut core: start.Core, mut game: Game, stage: Stage, day: daylight.Day, p
     if flag("--dark") { game.use_lamp(mut core.world) }
     game.settle(stage, 240)
     let to = core.world.gpu.tex(.Bgra8, w, h, true, false)
+    if pair("--points") is .Some(at) {
+        core.input.inside = true
+        core.input.moved = true
+        core.input.mouse_x = at.0
+        core.input.mouse_y = at.1
+    }
+    let named = option("--screen") ?? "walk"
+    let leaf = Leaf.named(named) ?? Leaf.Walk
+    let click = option("--click") ?? ""
+    let press = [std.num.parse_u64(key) ?? 0 for key in (option("--press") ?? "").split(",") if key != ""]
+    let least = if option("--screen").is_some() { SETTLES + EACH.to_f64() * press.len().to_f64() } else { 1.0 }
     let times: Vec<f64> = []
-    for _ in 0..number("--frames", 1.0).to_u64() {
+    for k in 0..std.num.max(number("--frames", least), 1.0).to_u64() {
         let frame = core.world.gpu.begin()
-        core.canvas.begin(w, h, 2.0)
+        core.canvas.begin(w, h, scale)
         let scene = seen(mut core, mut game, stage, day, (w.to_f32(), h.to_f32()), 1.0, 0.0)
-        core.draw(frame, to, 2.0, game.now.seconds, scene)
+        if option("--screen").is_some() {
+            let now = around(game, stage, day, 1.0 / 60.0, 1.0 + k.to_f64() / 60.0)
+            core.input.pressed.clear()
+            core.input.typed = ""
+            if k > 0 && k % EACH == 0 && k / EACH <= press.len() {
+                let key = press[k / EACH - 1]
+                core.input.pressed.push(key)
+                if ARROWS.find_index({ own => own == key }) is .Some(i) { core.input.typed = SIGNS[i].clone() }
+            }
+            core.input.left_down = click == "left" && k == EACH
+            core.input.right_down = click == "right" && k == EACH
+            if k == 0 { screens.open(mut core.canvas, leaf, now) } else {
+                let deed = screens.event(mut core.canvas, core.input, now)
+                does(mut core, mut game, mut screens, deed, now.now)
+            }
+            show(mut core, game, mut screens, frame, now)
+            day.pass(screens.passes.to_f64())
+        }
+        core.draw(frame, to, scale, game.now.seconds, scene)
         times.push(frame.commit_timed())
     }
     if times.len() > 4 {
@@ -125,32 +181,70 @@ fn shot(mut core: start.Core, mut game: Game, stage: Stage, day: daylight.Day, p
     std.sys.Fs.write(path, image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: to.read_rgba() })?)?
 }
 
-fn window(plan: start.Plan, mut core: start.Core, mut game: Game, stage: Stage, mut day: daylight.Day) needs { plat.Rt, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+fn show(mut core: start.Core, game: Game, mut screens: Screens, frame: plat.Frame, around: Moment) needs { plat.Rt } {
+    screens.step(mut core.canvas, core.world.view, around)
+    let back = core.canvas.s.look.card
+    screens.paint(core.world.gpu, frame, core.world.things[game.figure].pose, back)
+    screens.draw(mut core.canvas, around.now)
+}
+
+fn does(mut core: start.Core, mut game: Game, mut screens: Screens, deed: Deed, now: f64) {
+    match deed {
+        .Nothing | .Quit => ()
+        .Door => {
+            let was = game.door_open
+            game.use_door(core.world)
+            if game.door_open != was { screens.say(mut core.canvas, if was { "The door falls shut." } else { "The door creaks open." }, now) }
+        }
+        .Lamp => game.use_lamp(mut core.world)
+        .View => game.rig.through_eyes(!game.rig.sees_by_eye())
+        .Start => { if screens.kept[0] is .Some(stood) { game.put(stood) } }
+        .Goes(i) => { if screens.kept[i] is .Some(stood) { game.put(stood) } }
+        .Set => {
+            core.world.resolution = resolution.Resolution.new(SHARES[screens.choices.whole(PICTURE)], .None)
+            if core.counter.on != screens.choices.on(COUNTER) { core.counter.turn() }
+        }
+    }
+}
+
+fn window(plan: start.Plan, mut core: start.Core, mut game: Game, mut screens: Screens, stage: Stage, mut day: daylight.Day)
+        needs { plat.Rt, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     let run = core.open(plan)
     let seconds = number("--seconds", 0.0)
     run.always = seconds > 0.0
     while !core.input.quit {
         let .Some(turn) = core.next(mut run) else { continue }
-        if core.input.lost { run.hold(false) } else if core.input.left_down { run.hold(true) }
-        for key in core.input.pressed {
+        let walks = screens.leaf == .Walk
+        if core.input.lost || !walks { run.hold(false) } else if core.input.left_down { run.hold(true) }
+        let now = around(game, stage, day, turn.dt, turn.seconds)
+        let deed = screens.event(mut core.canvas, core.input, now)
+        if deed == .Quit { break }
+        does(mut core, mut game, mut screens, deed, turn.seconds)
+        if walks { for key in core.input.pressed {
             match key {
-                53 => run.hold(false)
-                14 => game.use_door(core.world)
-                3 => game.use_lamp(mut core.world)
-                9 => game.rig.through_eyes(!game.rig.sees_by_eye())
-                15 => {
-                    let share = core.world.resolution.share
-                    core.world.resolution = resolution.Resolution.new(if share > 0.9 { 0.75 } else if share > 0.6 { 0.5 } else { 1.0 }, .None)
+                E => does(mut core, mut game, mut screens, .Door, turn.seconds)
+                F => does(mut core, mut game, mut screens, .Lamp, turn.seconds)
+                V => does(mut core, mut game, mut screens, .View, turn.seconds)
+                R => {
+                    let share = screens.choices.whole(PICTURE)
+                    let _ = screens.choices.set(PICTURE, ((share + 2) % 3).to_f32())
+                    does(mut core, mut game, mut screens, .Set, turn.seconds)
                 }
-                35 => core.counter.turn()
+                P => {
+                    let _ = screens.choices.switch(COUNTER, !core.counter.on)
+                    core.counter.turn()
+                }
                 _ => { for k in 0..KEYS.len() { if KEYS[k] == key { day.hour = HOURS[k] } } }
             }
-        }
+        } }
         if run.holds() { game.rig.look(core.input.drag_x.to_f32() * 0.0011, core.input.drag_y.to_f32() * 0.0011) }
-        let orders = Orders { ahead: axis(core.input, 13, 1), aside: axis(core.input, 2, 0), fast: core.input.shift }
+        let orders = if screens.takes() { Orders {} } else { Orders { ahead: axis(core.input, W, S), aside: axis(core.input, D, A), fast: core.input.shift } }
         for _ in 0..core.due(turn) { game.step(orders, stage) }
         let between = core.between
         let scene = seen(mut core, mut game, stage, day, (run.win.w.to_f32(), run.win.h.to_f32()), between, turn.dt)
+        show(mut core, game, mut screens, turn.frame, around(game, stage, day, turn.dt, turn.seconds))
+        day.pass(screens.passes.to_f64())
+        game.rest = std.f32.min(game.rest + screens.passes * 12.0, 100.0)
         core.show(mut run, turn, scene)
         if seconds > 0.0 && turn.seconds > seconds {
             std.sys.Stdio.eprintln("${run.n} frames in $seconds s, ${core.counter.told()}, ${(core.world.resolution.share * 100.0).round().to_u64()} % of the resolution")

@@ -15,13 +15,13 @@ A game chooses one of two ways:
 
 ## Samples
 
-`samples/room` is a small house with a garden. It uses `start` and `color`. Its models are placeholders.
+`samples/room` is a small house with a garden. It uses `start` and `color`. Its models are placeholders. It also opens each screen of the engine in the ready look `Plain`: pack, notes, map, values, talk, tapes, radio, turns, rest and menu.
 
 ```zsh
 samples/room/run.sh
 ```
 
-`run.sh --help` lists the options. `--shot FILE` writes a picture and opens no window.
+`run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
 
 `samples/bags` shows four kinds of inventory in the terminal: a case with cells, a belt with slots, a heap, and places on a body.
 

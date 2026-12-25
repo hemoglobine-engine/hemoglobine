@@ -139,6 +139,14 @@ A module is one folder with one concern. The folder name is its namespace.
 
 A game paints the things from `View.pose` and the places from `Place.mark`. `Board.draw` is a ready painter. `Menu` is a short list beside a thing. `Jobs` is a list of what the player can make.
 
+`ui.Print` and `ui.Plate` keep shapes that do not change, but no letters. Write the letters again in each frame.
+
+`stats_screen.Plain` takes its words from the game in `stats_screen.Words`. No screen of the engine holds a word of its own.
+
+## Buffers of a frame
+
+`plat.Ring` holds three buffers, one for each frame that the graphics card can still read. `Ring.next` takes the size that the frame needs and makes the buffer wider if it is too small. So no list to draw needs a fixed limit.
+
 ## Shaders
 
 A shader text belongs to the module of the same name. `body.metal` and `sky.metal` hold what other shaders share about models and the sky. A game names the texts that it shares in `shading.Shaders.open`.
