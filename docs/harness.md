@@ -73,7 +73,7 @@ From a shell the same goes with `tools/editor.sh --order TEXT`, once for each or
 | Work | The agent says | The engine |
 |---|---|---|
 | Level, `place` | what a thing stands on, against, beside, between or in, or a row, ring, grid or scatter with a count | computes each place from the sizes in `kinds.json` and the walker in `rules.json`, proves it with the checks of the levels, and saves the relation. The thing follows its wall. `position` in a level means that a person put it there |
-| Rules, `read_rules` and `write_rules` | the whole text of the rules, and names for numbers | checks the source, compiles a copy, plays a round, and replaces the files only when all of it passed |
+| Rules, `read_rules` and `write_rules` | the whole text of the rules, and names for numbers | checks the source, compiles a copy without the tests of the person, then runs those tests and checks the level. It replaces the files only when all of it passed, and starts no game |
 | Numbers, `solve_number` | a name of `numbers.json` and a goal | finds the value with a formula or by playing the rules, so that all goals hold, or names the goals that conflict |
 | Goals, `goals` and `propose_goal` | an offer | measures each goal of the person from what the player sees. Only a click on the page Goals writes one |
 | A missing system, `request_system` | what is missing and what for | names a module that does it already, or shows the request on the page Requests, where a person approves or declines |
