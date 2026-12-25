@@ -4,8 +4,11 @@ const GRAVITY: f64 = 9.81
 priv const CENTERING: f32 = 0.12
 priv const PASSES: u64 = 4
 priv const LIGHTEST: f32 = 0.1
+priv const LEAD: f64 = 1.0e5
+priv const STAYS: f32 = 1.0e9
+priv const NEAR_TURNS: u64 = 4
 
-pub struct Trajectory { pub problems: Vec<Problem>, pub step: f32, pub smooth: f32 = 0.004, pub balance: f32 = 25.0, pub least_load: f32 = 0.45, pub travel: f32 = 6.0, pub loops: bool = false, pub cyclic: bool = false }
+pub struct Trajectory { pub problems: Vec<Problem>, pub step: f32, pub smooth: f32 = 0.004, pub balance: f32 = 25.0, pub least_load: f32 = 0.45, pub travel: f32 = 6.0, pub loops: bool = false, pub cyclic: bool = false, pub leads: bool = false, pub path: Vec<math.Vec3> = [] }
 
 struct Band { n: u64, frames: u64, wide: u64, cyclic: bool, h: Vec<f64>, g: Vec<f64> }
 
@@ -22,28 +25,69 @@ fn Band.new(n: u64, frames: u64, cyclic: bool) -> Band {
     row * band.wide + col - row / band.n * band.n
 }
 
+// Takes four rows at a time, because almost all the time of a solve goes into the last loop.
 fn Band.factor(mut band: Band) -> bool {
     let n = band.n
     let total = n * band.frames
     let wide = band.wide
-    for k in 0..total {
-        let frame = k / n
-        let row = k * wide
-        let first = k - frame * n
+    for frame in 0..band.frames {
         let end = std.num.min(wide, total - frame * n)
-        let pivot = band.h[row + first]
-        if pivot <= 1.0e-12 { return false }
-        let s = 1.0 / std.f64.sqrt(pivot)
-        for j in first..end { band.h[row + j] *= s }
-        for i in first + 1..end {
-            let f = band.h[row + i]
-            if f == 0.0 { continue }
-            let skip = i / n * n
-            let to = (frame * n + i) * wide
-            for j in i..end { band.h[to + j - skip] -= f * band.h[row + j] }
+        let first: u64 = 0
+        while first < n {
+            let group = std.num.min(n - first, 4)
+            for own in first..first + group {
+                let row = (frame * n + own) * wide
+                let pivot = band.h[row + own]
+                if pivot <= 1.0e-12 { return false }
+                let s = 1.0 / std.f64.sqrt(pivot)
+                for j in own..end { band.h[row + j] *= s }
+                for i in own + 1..first + group {
+                    let f = band.h[row + i]
+                    if f == 0.0 { continue }
+                    let to = (frame * n + i) * wide
+                    for j in i..end { band.h[to + j] -= f * band.h[row + j] }
+                }
+            }
+            if group == 4 { band.take_four(frame, first, end) } else { for own in first..first + group { band.take_one(frame, own, first + group, end) } }
+            first += group
         }
     }
     true
+}
+
+priv fn Band.take_one(mut band: Band, frame: u64, own: u64, from: u64, end: u64) {
+    let row = (frame * band.n + own) * band.wide
+    for i in from..end {
+        let f = band.h[row + i]
+        if f == 0.0 { continue }
+        let to = (frame * band.n + i) * band.wide - i / band.n * band.n
+        for j in i..end { band.h[to + j] -= f * band.h[row + j] }
+    }
+}
+
+priv fn Band.take_four(mut band: Band, frame: u64, first: u64, end: u64) {
+    let rows = [(frame * band.n + first + r) * band.wide for r in 0..4]
+    let (r0, r1, r2, r3) = (rows[0], rows[1], rows[2], rows[3])
+    for i in first + 4..end {
+        let (f0, f1, f2, f3) = (-band.h[r0 + i], -band.h[r1 + i], -band.h[r2 + i], -band.h[r3 + i])
+        if f0 == 0.0 && f1 == 0.0 && f2 == 0.0 && f3 == 0.0 { continue }
+        let (v0, v1, v2, v3) = (std.simd.f64x4.splat(f0), std.simd.f64x4.splat(f1), std.simd.f64x4.splat(f2), std.simd.f64x4.splat(f3))
+        let to = (frame * band.n + i) * band.wide - i / band.n * band.n
+        let j = i
+        while j + 4 <= end {
+            let sum = std.simd.f64x4.load_slice(band.h, to + j)
+            sum = std.simd.f64x4.fma(v0, std.simd.f64x4.load_slice(band.h, r0 + j), sum)
+            sum = std.simd.f64x4.fma(v1, std.simd.f64x4.load_slice(band.h, r1 + j), sum)
+            sum = std.simd.f64x4.fma(v2, std.simd.f64x4.load_slice(band.h, r2 + j), sum)
+            sum = std.simd.f64x4.fma(v3, std.simd.f64x4.load_slice(band.h, r3 + j), sum)
+            std.simd.f64x4.store_slice(sum, mut band.h, to + j)
+            j += 4
+        }
+        while j < end {
+            band.h[to + j] += f0 * band.h[r0 + j] + f1 * band.h[r1 + j] + f2 * band.h[r2 + j] + f3 * band.h[r3 + j]
+            j += 1
+        }
+    }
 }
 
 fn Band.solve(band: Band, mut x: [f64]) {
@@ -74,7 +118,76 @@ priv fn Trajectory.inner(trajectory: Trajectory, count: u64) -> (u64, u64) { if 
 
 @inline priv fn beside(t: u64, a: u64, count: u64) -> u64 { (t + count + a - 1) % count }
 
-priv struct Seen { com: Vec<f64>, swing: Vec<f64>, masses: Vec<math.Vec3> }
+// The planned path of the centre of mass. The body follows it in each frame, and each turn bends it until the real pressure lies in the feet.
+priv struct Lead { to: Vec<math.Vec3>, push: Vec<math.Vec3> }
+
+priv fn center(rig: armature.Skeleton, masses: [math.Vec3]) -> math.Vec3 {
+    let (x, y, z) = (0.0f64, 0.0f64, 0.0f64)
+    for b in 0..rig.bones.len() {
+        let mass = rig.bones[b].mass.to_f64()
+        x += mass * masses[b].x.to_f64()
+        y += mass * masses[b].y.to_f64()
+        z += mass * masses[b].z.to_f64()
+    }
+    math.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32())
+}
+
+priv fn Trajectory.bend(trajectory: Trajectory, rig: armature.Skeleton, frames: Vec<Vec<f32>>, mut lead: Lead) {
+    let count = frames.len()
+    let pose = rig.rest_pose()
+    let masses: Vec<Vec<math.Vec3>> = []
+    for angles in frames {
+        rig.apply(angles, mut pose)
+        masses.push(rig.mass_points(pose))
+    }
+    let (first, end) = trajectory.inner(count)
+    let moments: Vec<MassMoment> = []
+    for t in 0..count {
+        let problem: view Problem = trajectory.problems[t]
+        let at = center(rig, masses[t])
+        let flat = math.Vec3.new(at.x, 0.0, at.z)
+        let stay = if problem.locked.len() > 0 && !problem.locked.contains(false) { STAYS } else { 1.0e-6f32 }
+        if t < first || t >= end {
+            moments.push(MassMoment { pressure: flat, wanted: flat, height: at.y / GRAVITY.to_f32(), support: [p for p in problem.support], stay })
+            continue
+        }
+        let now = pressure(rig, masses[beside(t, 0, count)], masses[t], masses[beside(t, 2, count)], trajectory.step)
+        let load = std.f32.max(now.load, LIGHTEST)
+        moments.push(MassMoment { pressure: now.at, wanted: problem.center_at ?? center_of(problem.support.view_of()), height: at.y / (GRAVITY.to_f32() * load), support: [p for p in problem.support], load, stay })
+    }
+    let shift = MassPath { moments: move moments, step: trajectory.step, loops: trajectory.cyclic }.solve()
+    let new = lead.to.len() == 0
+    for t in 0..count {
+        let at = center(rig, masses[t])
+        let to = math.Vec3.new(at.x + shift[t].x, 0.0, at.z + shift[t].z)
+        if new {
+            lead.push.push(math.Vec3.ZERO)
+            lead.to.push(to)
+            continue
+        }
+        lead.push[t] = lead.push[t].add(math.Vec3.new(lead.to[t].x - at.x, 0.0, lead.to[t].z - at.z))
+        lead.to[t] = to
+    }
+}
+
+priv fn Trajectory.follow(trajectory: Trajectory, rig: armature.Skeleton, n: u64, seen: Seen, lead: Lead, t: u64, mut band: Band) -> f64 {
+    let at = center(rig, seen.masses)
+    let sum = 0.0
+    let row = band.row(t)
+    for r in 0..2 {
+        let off = LEAD * (part(at, r * 2) - part(lead.to[t], r * 2) - part(lead.push[t], r * 2)).to_f64()
+        sum += off * off
+        for i in 0..n {
+            let v = LEAD * seen.com[i * 3 + r * 2]
+            band.g[row + i] += v * off
+            let to = band.at(row + i, row)
+            for j in i..n { band.h[to + j] += v * LEAD * seen.com[j * 3 + r * 2] }
+        }
+    }
+    sum
+}
+
+priv struct Seen { com: Vec<f64>, moves: Vec<math.Vec3>, masses: Vec<math.Vec3> }
 
 pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armature.Skeleton, mut frames: Vec<Vec<f32>>, most: u64 = 60) -> Result {
     let n = solver.free.len()
@@ -97,7 +210,10 @@ pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armatur
     let whole = if exact { most * HOLD_TURNS } else { most }
     let progress = [Progress {} for _ in 0..count]
     let gaps: Vec<f32> = Vec.filled(count, 0.0)
-    let seen: Vec<Seen> = [Seen { com: Vec.filled(n * 3, 0.0), swing: Vec.filled(n * 2, 0.0), masses: [] } for _ in 0..count]
+    let seen: Vec<Seen> = [Seen { com: Vec.filled(n * 3, 0.0), moves: Vec.filled(n * rig.bones.len(), math.Vec3.ZERO), masses: [] } for _ in 0..count]
+    let leads = trajectory.leads && trajectory.balance > 0.0 && count > 2
+    let lead = Lead { to: [p for p in trajectory.path], push: Vec.filled(trajectory.path.len(), math.Vec3.ZERO) }
+    if leads && lead.to.len() != count { trajectory.bend(rig, frames, mut lead) }
     for round in 0..whole {
         rounds = round + 1
         for i in 0..band.h.len() { band.h[i] = 0.0 }
@@ -114,13 +230,14 @@ pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armatur
                 for j in i..n { band.h[row + j] += system.h[i * n + j] }
             }
             for i in 0..n * 3 { seen[t].com[i] = solver.com[i] }
-            for i in 0..n * 2 { seen[t].swing[i] = solver.swing[i] }
             seen[t].masses = rig.mass_points(pose)
+            if !leads || turns >= NEAR_TURNS { solver.move_masses(seen[t].masses, mut seen[t].moves) }
+            if leads { sum += trajectory.follow(rig, n, seen[t], lead, t, mut band) }
         }
         let (first, end) = trajectory.inner(count)
         for t in first..end {
             sum += trajectory.smoothness(solver, rig, frames, t, mut band)
-            sum += trajectory.support(rig, n, seen, t, debts[t], mut band)
+            sum += trajectory.support(rig, n, seen, t, if leads { math.Vec3.ZERO } else { debts[t] }, leads && turns < NEAR_TURNS, mut band)
         }
         if !trajectory.loops && !trajectory.cyclic { for t in [0u64, count - 1] { sum += trajectory.rest(rig, solver, frames, t, seen, mut band) } }
         if sum <= cost {
@@ -130,7 +247,7 @@ pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armatur
             for i in 0..band.h.len() { kept.h[i] = band.h[i] }
             for i in 0..band.g.len() { kept.g[i] = band.g[i] }
             damp = std.f64.max(damp * 0.3, 1.0e-7)
-            flat = if gain < 1.0e-5 * (1.0 + cost) { flat + 1 } else { 0 }
+            flat = if gain < std.f64.max(1.0e-5, 1.0e-3 * std.f64.pow(0.5, turns.to_f64())) * (1.0 + cost) { flat + 1 } else { 0 }
         } else {
             damp *= 8.0
         }
@@ -145,6 +262,7 @@ pub fn Trajectory.solve(trajectory: Trajectory, mut solver: Solver, rig: armatur
                 gaps[t] = holds[t].tighten()
             } }
             if trajectory.balance > 0.0 { let _ = trajectory.stand(rig, best, mut debts, mut off) }
+            if leads { trajectory.bend(rig, best, mut lead) }
             // One frame that cannot be met does not stop the others.
             let ends = true
             for t in 0..count {
@@ -287,7 +405,7 @@ priv fn Trajectory.stand(trajectory: Trajectory, rig: armature.Skeleton, frames:
     worst
 }
 
-priv fn Trajectory.support(trajectory: Trajectory, rig: armature.Skeleton, n: u64, seen: [Seen], t: u64, debt: math.Vec3, mut band: Band) -> f64 {
+priv fn Trajectory.support(trajectory: Trajectory, rig: armature.Skeleton, n: u64, seen: [Seen], t: u64, debt: math.Vec3, only_load: bool, mut band: Band) -> f64 {
     let points: view Vec<math.Vec3> = trajectory.problems[t].support
     if trajectory.balance <= 0.0 || points.len() == 0 { return 0.0 }
     let count = seen.len()
@@ -302,18 +420,21 @@ priv fn Trajectory.support(trajectory: Trajectory, rig: armature.Skeleton, n: u6
         band.add_row(rows, t, r)
         sum += r * r
     }
+    if only_load { return sum }
     let share = std.f32.max(now.load, LIGHTEST)
-    let load = share.to_f64() * GRAVITY
     let push = support_push(points.view_of(), now.at.add(debt))
     let long = push.length()
     let center = trajectory.problems[t].center_at ?? center_of(points.view_of())
     let away = now.at.sub(center)
     let firm = trajectory.balance
-    let pull = firm * CENTERING * trajectory.problems[t].centering
+    let pull = if trajectory.leads { 0.0 } else { firm * CENTERING * trajectory.problems[t].centering }
     let lines = [
         (math.Vec3.X, pull * away.x * share, pull, center), (math.Vec3.Z, pull * away.z * share, pull, center),
         (push.scale(1.0 / std.f32.max(long, 1.0e-6)), firm * long * share, if long > 1.0e-5 { firm } else { 0.0 }, now.at.sub(push))
     ]
+    let bones = rig.bones.len()
+    let middle: view Seen = seen[t]
+    let pulls = [seen[beside(t, 0, count)].masses[b].add(seen[beside(t, 2, count)].masses[b]).sub(middle.masses[b].scale(2.0)).scale(k.to_f32()) for b in 0..bones]
     for line in lines {
         if line.2 <= 0.0 { continue }
         let x = line.0.x.to_f64()
@@ -325,8 +446,16 @@ priv fn Trajectory.support(trajectory: Trajectory, rig: armature.Skeleton, n: u6
             let own: view Seen = seen[beside(t, a, count)]
             let row: Vec<f64> = Vec.with_capacity(n)
             for i in 0..n {
-                let v = part[a] * (x * own.swing[i * 2 + 1] - z * own.swing[i * 2] - up * own.com[i * 3 + 1])
-                if a == 1 { v += load * (x * own.com[i * 3] + z * own.com[i * 3 + 2]) }
+                let v = -part[a] * up * own.com[i * 3 + 1]
+                for b in 0..bones {
+                    let mass = rig.bones[b].mass.to_f64()
+                    let d = own.moves[i * bones + b]
+                    if mass <= 0.0 || d == math.Vec3.ZERO { continue }
+                    let p = middle.masses[b]
+                    let along = x * d.x.to_f64() + z * d.z.to_f64()
+                    v += mass * part[a] * (d.y.to_f64() * (x * p.x.to_f64() + z * p.z.to_f64()) - along * p.y.to_f64())
+                    if a == 1 { v += mass * ((GRAVITY + pulls[b].y.to_f64()) * along - (x * pulls[b].x.to_f64() + z * pulls[b].z.to_f64()) * d.y.to_f64()) }
+                }
                 row.push(w * v)
             }
             rows.push(move row)
