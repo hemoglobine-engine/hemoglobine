@@ -26,9 +26,10 @@ namespace authoring
     pub posture: str = "stand"
     pub rate: f32 = 60.0
     pub effort: f32 = 1.0
-    pub speed: f32
+    pub speeds: Vec<f32> = []
+    pub speed: f32 = 0.0
     pub direction: f32 = 0.0
-    pub cycle: f32
+    pub cycle: f32 = 0.0
     pub duty: f32 = 0.0
     pub flight: bool = false
     pub width: f32 = 0.09
@@ -84,6 +85,7 @@ priv const TRAVEL: math.Vec3 = math.Vec3 { x: 0.8, y: 40.0, z: 0.8 }
 priv const HIP_TRAVEL: math.Vec3 = math.Vec3 { x: 0.8, y: 90.0, z: 0.8 }
 priv const HIP_HOLD: f32 = 40.0
 priv const MIDDLE_HOLD: f32 = 400.0
+priv const HEAD_STEADY: math.Vec3 = math.Vec3 { x: 0.0, y: 40.0, z: 40.0 }
 priv const CHEST_LAG: f32 = 0.88
 priv const WAIST_SHARE: f32 = 0.8
 const G: f32 = 9.81
@@ -158,6 +160,9 @@ priv fn Walker.add_feet(mut walker: Walker, rig: armature.Skeleton) fails { data
             let given: view FootGait = walker.source.feet[i]
             let pair = name.ends_with("_${given.foot}_l") || name.ends_with("_${given.foot}_r")
             if !pair && !name.ends_with("_${given.foot}") { continue }
+            if swings_by_weight(rig) && (given.recovery.is_some() || given.recovery_pace.is_some() || given.toe_curl.is_some()) {
+                fail data_tables.make_error("${walker.source.name}: the legs of ${rig.name} fold by their weight. Take recovery, recovery_pace and toe_curl out of the foot ${given.foot}")
+            }
             used[i] = true
             own = walker.source.for_foot(given)
             lands = given.lands + if pair { half } else { 0.0 }
@@ -486,7 +491,9 @@ pub fn walk(kit: Kit, source: GaitSource) -> Compiled fails { data_tables.DataEr
     let chest_yaw = source.hips - std.f32.clamp(source.hips * CHEST_LAG, -waist, waist)
     let girdle: Option<u64> = .None
     for foot in 0..rig.feet.len() { if girdle.is_none() && carries_feet(rig, chest) && rig.under(rig.feet[foot].bone, chest) { girdle = .Some(foot) } }
-    if girdle.is_some() { for i in 0..rig.dofs.len() { if source.is_in_middle(rig, rig.dofs[i], chest) {
+    let neck: Vec<u32> = []
+    if girdle.is_some() { for bone in rig.chain(chest, rig.sites[rig.eye.to_u64()].bone) { if bone != chest { neck.push(bone) } } }
+    if girdle.is_some() { for i in 0..rig.dofs.len() { if !neck.contains(rig.dofs[i].bone) && source.is_in_middle(rig, rig.dofs[i], chest) {
         locked[i] = true
         prior[i] = MIDDLE_HOLD
     } } }
@@ -540,6 +547,7 @@ pub fn walk(kit: Kit, source: GaitSource) -> Compiled fails { data_tables.DataEr
         for i in 0..3 { problem.reference[i] = [hip.x, hip.y, hip.z][i] }
         problem.goals.push(ik.Goal { from: ik.Anchor { bone: 0, local: armature.Transform.IDENTITY }, to: ik.Anchor.world(armature.Transform { p: hip, q: hips }), position: HIP_TRAVEL, rotation: math.Vec3.splat(HIP_HOLD) })
         problem.goals.push(ik.Goal { from: ik.Anchor { bone: chest, local: armature.Transform.IDENTITY }, to: ik.Anchor.world(armature.Transform { p: trunk, q: up }), position: if girdle.is_some() { TRAVEL } else { math.Vec3.ZERO }, rotation: math.Vec3.splat(3.0) })
+        for bone in neck { problem.goals.push(ik.Goal { from: ik.Anchor { bone, local: armature.Transform.IDENTITY }, to: ik.Anchor.world(armature.Transform.IDENTITY), position: math.Vec3.ZERO, rotation: HEAD_STEADY }) }
         if source.look > 0.0 { problem.looks.push(look_of(rig, LookKey { at: [0.0, level - crouch, -12.0] }, source.look)?) }
         for i in 0..swings.len() {
             let own: view SwingData = source.swings[i]
@@ -563,6 +571,7 @@ pub fn walk(kit: Kit, source: GaitSource) -> Compiled fails { data_tables.DataEr
         problems.push(move problem)
     }
     let smooth = looped_smooth(frames, 5)
+    if swings_by_weight(rig) && !source.airborne { walker.let_legs_swing(rig, step, mut problems, mut smooth) }
     let pad = std.num.min(PAD, count - 1)
     let looped: Vec<Vec<f32>> = []
     let padded: Vec<ik.Problem> = []
@@ -576,12 +585,27 @@ pub fn walk(kit: Kit, source: GaitSource) -> Compiled fails { data_tables.DataEr
         looped.push([x for x in smooth[own]])
         padded.push(move problem)
     }
-    let trajectory = ik.Trajectory { problems: move padded, step, loops: true, least_load: source.least_load, travel: 80.0 }
+    let trajectory = ik.Trajectory { problems: move padded, step, smooth: source.smoothness(), loops: true, least_load: source.least_load, travel: 80.0 }
     let result = trajectory.solve(mut solver, rig, mut looped, source.rounds)
-    let own: Vec<Vec<f32>> = [looped[pad + f].clone() for f in 0..count]
+    let own: Vec<Vec<f32>> = if swings_by_weight(rig) { joined_loop(looped, pad, count) } else { [looped[pad + f].clone() for f in 0..count] }
     close_loop(rig, mut own)
     let clip = walker.written(rig, own, step)
     Compiled { plan: Plan { keys: [], held: [], taken: [], length: source.cycle, posture: move base, crouch }, clip: move clip, rounds: result.rounds, cost: result.cost, problems: move trajectory.problems, frames: move looped }
+}
+
+priv fn Walker.let_legs_swing(walker: Walker, rig: armature.Skeleton, step: f32, mut problems: Vec<ik.Problem>, mut frames: Vec<Vec<f32>>) {
+    let count = frames.len()
+    let down = [[walker.foot(rig, foot, f.to_f32() * step).planted for f in 0..count] for foot in 0..rig.feet.len()]
+    let planted = [[down[foot][(f + count - 1) % count] || down[foot][f] || down[foot][(f + 1) % count] for f in 0..count] for foot in 0..rig.feet.len()]
+    swing_legs(rig, planted, mut frames, step)
+    for foot in 0..rig.feet.len() { for f in 0..count {
+        if planted[foot][f] { continue }
+        let own: view armature.Foot = rig.feet[foot]
+        problems[f].goals.retain({ goal => goal.from.bone != own.bone && goal.from.bone != own.toe })
+        let g: view GaitSource = walker.feet[foot]
+        let w = (walker.phase(foot, f.to_f32() * step) - g.duty) / (1.0 - g.duty)
+        problems[f].lifts.push((foot.to_u32(), g.clearance * hump(std.f32.pow(w, g.clearance_pace))))
+    } }
 }
 
 priv fn looped_smooth(frames: Vec<Vec<f32>>, passes: u64) -> Vec<Vec<f32>> {
@@ -590,6 +614,20 @@ priv fn looped_smooth(frames: Vec<Vec<f32>>, passes: u64) -> Vec<Vec<f32>> {
     for _ in 0..passes {
         let before = [f.clone() for f in out]
         for f in 0..n { for i in 0..out[f].len() { out[f][i] = 0.25 * before[(f + n - 1) % n][i] + 0.5 * before[f][i] + 0.25 * before[(f + 1) % n][i] } }
+    }
+    out
+}
+
+priv fn joined_loop(frames: Vec<Vec<f32>>, pad: u64, count: u64) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    for f in 0..count {
+        let own: view Vec<f32> = frames[pad + f]
+        let seam = std.num.min(f, count - 1 - f)
+        if seam >= pad { out.push(own.to_owned()) } else {
+            let other: view Vec<f32> = frames[if f < pad { pad + f + count - 1 } else { pad + f + 1 - count }]
+            let share = 0.5 * (1.0 - std.f32.smoothstep(0.0, pad.to_f32(), seam.to_f32()))
+            out.push([std.f32.lerp(own[i], other[i], share) for i in 0..own.len()])
+        }
     }
     out
 }
