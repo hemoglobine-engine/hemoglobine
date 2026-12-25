@@ -125,6 +125,29 @@ let _ = body.step(place, move_config, input, app.steps.seconds)
 - A walking body stops at deep water by itself. `static_world.Config.max_wading_depth` sets the depth.
 - `samples/hills` is a small program with all of this. `docs/modules.md` lists each question about the ground.
 
+## Roads
+
+```blood
+let network = roads.RoadNetwork.new()
+let farm = network.add_node(math.Vec2.new(-80.0, 0.0))
+let bridge = network.add_node(math.Vec2.new(20.0, 10.0))
+let village = network.add_node(math.Vec2.new(90.0, -30.0))
+let highway = roads.RoadConfig { kind: PAVED, half_width: 3.5, speed_limit: 20.0, priority: 1 }
+let _ = network.add_road(farm, bridge, [math.Vec2.new(-30.0, 18.0)], highway)
+let _ = network.add_road(bridge, village, [], highway)
+
+let route = network.find_route_between(player_position, village_position, .Fastest)
+if route is .Some(found) { show_distance(found.remaining_distance()) }
+```
+
+- `roads.RoadNetwork.load(path, ["dirt", "paved"])` reads the same from a JSON file with `nodes` and `roads`. The place of a name in the list is the `kind` of the road.
+- `roads.RoadNetwork.from_lines(lines, join_distance)` makes a network from loose lines. It joins ends that lie close together. It cuts a line where another line ends on it. It does not cut two lines that only cross.
+- `find_nearest(position, max_distance)` returns the edge, the distance along it and the offset from its middle.
+- Call `route.follow(position)` as the player moves. It sets `progress`, and `offset` is the distance from the route. Find a new route when `offset` grows too large.
+- `route.lane_line(network)` is the line of the lane along the route. Give it to `vehicles.Driver`.
+- A road with a higher `priority` has the right of way.
+- A road with `is_on_ground: false` is a bridge or a tunnel. It has routes and lanes, but it gets no surface on the ground.
+
 ## Crates, balls and barrels
 
 ```blood
