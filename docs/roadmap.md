@@ -42,8 +42,8 @@ These files must compile without an edit. So every public call that they use kee
 
 - `flat_renderer` grows. There is no second renderer. A model without maps looks as it did.
 - People are drawn first into the surface targets, in a pass with the two old targets only: normal `Rgba16F` and tint `Rgba8`. Everything else follows with the new targets for material and motion. Their cleared value means "as before".
-- `flat_renderer_antialiasing.slang` joins the finished light with that of the frames before it, and brings it to the size of the window. It stands behind the scene pass, so glass, water and effects go through it too, and before the exposure, the lens and the film. The material target has a flag for what moves (`SURFACE_HAS_MOTION`) and one for what stands still (`SURFACE_STANDS_STILL`). Without both a pixel shows a person, and there the shader takes more of the new frame. The light pass leaves the alpha of the light at 0, and what is drawn over it adds its cover, so the shader finds that as well. Nothing else may write this alpha.
-- What comes after the scene is one chain of pictures, in `finishing.blood`: the antialiasing, the exposure, the depth of field, the motion blur, the bloom, the table of the film and the output. Each pass takes the picture that the last one gave, and a part that is off has no pass and no textures. The exposure measures the picture before the lens.
+- `flat_renderer_antialiasing.slang` joins the finished light with that of the frames before it, and brings it to the size of the window. It stands behind the scene pass, so glass, water and effects go through it too, and before the exposure, the lens and the film. The material target has a flag for what moves (`SURFACE_HAS_MOTION`) and one for what stands still (`SURFACE_STANDS_STILL`). Without both a pixel shows a person. There the shader looks at two places of the last picture, one for a person who stands still and one for a camera that follows, and takes more of the new frame. The light pass leaves the alpha of the light at 0, and what is drawn over it adds its cover. Light that is only added leaves no alpha, so the shader also compares the light with a copy from before the scene pass. Where something was drawn over the light, a pixel takes up to nine tenths of the new frame. Nothing else may write this alpha. Shining models have a pass of their own before the copy, because their motion is known.
+- What comes after the scene is one chain of pictures, in `finishing.blood`: the antialiasing, the exposure, the depth of field, the motion blur, the halo or the bloom, the table of the film and the output. Each pass takes the picture that the last one gave, and a part that is off has no pass and no textures. The exposure and the halo read the picture before the lens. The halo is on unless a game turns it off, and it keeps its look. A bloom takes its place when a game asks for one.
 - A slot of a shader has one owner. The table of slots stands here, and a new slot is added to it in the same commit.
 - The light has one file for each concern, so that several people can change it side by side. A new input is declared once, in its own file or in the header of its module, and no shader that lights a surface has to change.
 - The renderer is written in Slang. A file with a star has a twin in Metal for the shaders of other modules that are still in Metal. Both change together, until the last of these shaders has moved. A new concern gets no twin.
@@ -62,7 +62,7 @@ These files must compile without an edit. So every public call that they use kee
 | The light and the flash of an instance | `flat_renderer_instance_light.slang` | `instance_light`, `with_instance_light` |
 | The sum | `flat_renderer_lighting.slang`* | `lit_color` |
 | How far a pixel has moved | `flat_renderer_motion.slang` | `place_in_last_view`, `distance_of` |
-| The lens and the shutter | `flat_renderer_depth_of_field.slang`, `flat_renderer_motion_blur.slang`, `flat_renderer_bloom.slang` | the passes of `DepthOfFieldPasses`, `MotionBlurPasses` and `Bloom` |
+| The lens and the shutter | `flat_renderer_depth_of_field.slang`, `flat_renderer_motion_blur.slang`, `flat_renderer_halo.slang`, `flat_renderer_bloom.slang` | the passes of `DepthOfFieldPasses`, `MotionBlurPasses`, `HaloPass` and `BloomPasses` |
 | The film | `flat_renderer_film.slang`, `flat_renderer_tone_curves.slang` | the passes of `FilmPasses`, `fits`, `agx`, `aces` |
 | The exposure | `flat_renderer_exposure.slang`, `flat_renderer_histogram.slang` | the passes of `AutoExposure`, `exposure_for` |
 
@@ -141,7 +141,8 @@ Fragment textures:
 | 3 | Light of the sky | `flat_renderer` | `flat_renderer_ambient`, for the light pass |
 | 0, 1, 2 | Depth, normal, picture of a decal | `flat_renderer` | `flat_renderer`, for decals |
 | 0, 1, 2 | Depth, normal, depth maps of the sky | `skylight` | `skylight` |
-| 0 to 3 | Light, bloom, exposure, table of the film | `flat_renderer` | `flat_renderer_film` |
+| 0 to 3 | Light, halo or bloom, exposure, table of the film | `flat_renderer` | `flat_renderer_film` |
+| 0 | Light with its mip levels | `flat_renderer` | `flat_renderer_halo` |
 | 0, 1 | Light or the size itself, the next smaller size | `flat_renderer` | `flat_renderer_bloom` |
 | 0 to 3 | Depth, picture, far and near blur | `flat_renderer` | `flat_renderer_depth_of_field`, for the first and the last pass |
 | 0, 1 | Half picture or tiles, tiles around the pixel | `flat_renderer` | `flat_renderer_depth_of_field`, for the passes between them |
@@ -149,7 +150,7 @@ Fragment textures:
 | 0, 2, 4 | Depth, motion, material | `flat_renderer` | `flat_renderer_motion_blur`, for the ways |
 | 0, 1, 2 | Ways, longest ways of the tiles, picture | `flat_renderer` | `flat_renderer_motion_blur` |
 | 0, 1 | Light, last exposure | `flat_renderer` | `flat_renderer_exposure`, `flat_renderer_histogram` |
-| 0 to 4 | Depth, light, motion, last picture, material | `flat_renderer` | `flat_renderer_antialiasing` |
+| 0 to 5 | Depth, light, motion, last picture, material, light before the effects | `flat_renderer` | `flat_renderer_antialiasing` |
 | 0, 1, 2 | Mask, depth of the mask, depth of the scene | `flat_renderer` | `flat_renderer_outlines` |
 | 0 | Colour texture of a model | `model_renderer` | `model_renderer`, `model_pictures`, `flat_renderer` |
 | 0 | Large picture of a model | `flat_renderer` | `model_pictures` |

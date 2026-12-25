@@ -9,7 +9,7 @@
 
 // The numbers follow `FilmPasses.draw` in modules/rendering/flat_renderer/film.blood.
 [[vk::binding(0, 1)]] Texture2D<float4> lit_picture : register(t0);
-[[vk::binding(1, 1)]] Texture2D<float4> bloom_picture : register(t1);
+[[vk::binding(1, 1)]] Texture2D<float4> spread_picture : register(t1);
 [[vk::binding(2, 1)]] Texture2D<float4> measured_exposure : register(t2);
 // The layers of the table stand side by side: red goes to the right inside of a layer, green goes down, and each layer has more blue than the one before it.
 [[vk::binding(3, 1)]] Texture2D<float4> film_table : register(t3);
@@ -74,7 +74,7 @@ float4 film_table_fs(Full in) : SV_Target {
     // After the antialiasing the picture can be larger than the targets of the surfaces.
     lit_picture.GetDimensions(width, height);
     float3 c = all(output_size.xy == float2(width, height)) ? lit_picture[uint2(pixel)].rgb : grown(lit_picture, uv);
-    c = lerp(c, sample_linear(bloom_picture, uv).rgb, settings.halo_strength) * settings.exposure * measured_exposure[uint2(0)].r;
+    c = lerp(c, sample_linear(spread_picture, uv).rgb, settings.spread_share) * settings.exposure * measured_exposure[uint2(0)].r;
     if (film.vignette > 0) {
         // The light falls with the fourth power of the cosine of its angle. A corner lies at the square root of 2, for each shape of the picture (Epic Games, "Unreal Engine" 4, PostProcessCommon.ush, `ComputeVignetteMask`).
         float2 place = (uv * 2 - 1) * float2(output_size.x * output_size.w, 1) * film.vignette;

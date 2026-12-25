@@ -5,13 +5,14 @@ namespace flat_renderer
 struct Finishing {
     depth_of_field: DepthOfFieldPasses
     motion_blur: MotionBlurPasses
-    bloom: Bloom
+    halo: HaloPass
+    bloom: BloomPasses
     film: FilmPasses
     color_tables: ColorTables = ColorTables {}
 }
 
 fn Finishing.new(gpu: platform.Gpu, library: platform.ShaderLibrary) -> Finishing needs { platform.Rt } fails { platform.GpuError } {
-    Finishing { depth_of_field: DepthOfFieldPasses.new(gpu, library)?, motion_blur: MotionBlurPasses.new(gpu, library)?, bloom: Bloom.new(gpu, library)?, film: FilmPasses.new(gpu, library)? }
+    Finishing { depth_of_field: DepthOfFieldPasses.new(gpu, library)?, motion_blur: MotionBlurPasses.new(gpu, library)?, halo: HaloPass.new(gpu, library)?, bloom: BloomPasses.new(gpu, library)?, film: FilmPasses.new(gpu, library)? }
 }
 
 fn fullscreen_pipeline(gpu: platform.Gpu, library: platform.ShaderLibrary, fragment_function: str, color_formats: [platform.PixelFormat]) -> platform.Pipeline needs { platform.Rt } fails { platform.GpuError } {
@@ -28,7 +29,8 @@ fn tiles_along(pixels: u64, tile_size: u64) -> u64 { (pixels + tile_size - 1) / 
 fn Finishing.prepare(mut finishing: Finishing, gpu: platform.Gpu, settings: RenderSettings, width: u64, height: u64) needs { platform.Rt } {
     if settings.depth_of_field.is_some() { finishing.depth_of_field.resize(gpu, width, height) } else { finishing.depth_of_field.free_textures() }
     if settings.motion_blur.is_some() { finishing.motion_blur.resize(gpu, width, height) } else { finishing.motion_blur.free_textures() }
-    if settings.halo_strength > 0.0 { finishing.bloom.resize(gpu, width, height) } else { finishing.bloom.free_textures() }
+    if settings.has_halo() { finishing.halo.resize(gpu, width, height) } else { finishing.halo.free_texture() }
+    if settings.has_bloom() { finishing.bloom.resize(gpu, width, height) } else { finishing.bloom.free_textures() }
     finishing.film.prepare(gpu, settings.film)
 }
 
@@ -41,6 +43,9 @@ priv fn Finishing.film_light(finishing: Finishing, light: platform.TextureRef, i
     if is_blurred { finishing.motion_blur.picture() ?? focused } else { focused }
 }
 
+// What the halo or the bloom gives. Without both the film takes the light itself, and nothing of it spreads.
+priv fn Finishing.spread_light(finishing: Finishing) -> Option<platform.TextureRef> { if finishing.bloom.picture() is .Some(picture) { .Some(picture) } else { finishing.halo.picture() } }
+
 // `light` is what the antialiasing gives. The exposure measures it before the lens.
 fn Renderer.add_finishing_passes(renderer: Renderer, mut graph: render_graph.Graph<EnginePass>, data: FrameData, light: platform.TextureRef, to: platform.TextureRef) {
     let finishing: view Finishing = renderer.finishing
@@ -50,16 +55,16 @@ fn Renderer.add_finishing_passes(renderer: Renderer, mut graph: render_graph.Gra
     let shown = finishing.film_light(light, data.shutter.is_some()).resource_id()
     if finishing.depth_of_field.picture().is_some() { graph.add_commands(.DepthOfField, "depth of field", [depth, light.resource_id()], [focused], render_graph.PassSize { draws: 7 }) }
     if data.shutter.is_some() { graph.add_commands(.MotionBlur, "motion blur", [depth, targets.material.as_ref().resource_id(), targets.motion.as_ref().resource_id(), focused], [shown], render_graph.PassSize { draws: 4 }) }
-    let bloom = if finishing.bloom.picture() is .Some(picture) {
-        graph.add_commands(.Bloom, "bloom", [shown], [picture.resource_id()], render_graph.PassSize { draws: finishing.bloom.pass_count() })
-        picture.resource_id()
-    } else { shown }
+    // The halo reads the light before the lens, because only that picture has mip levels.
+    if finishing.halo.picture() is .Some(picture) { graph.add_commands(.Halo, "halo", [light.resource_id()], [picture.resource_id()]) }
+    if finishing.bloom.picture() is .Some(picture) { graph.add_commands(.Bloom, "bloom", [shown], [picture.resource_id()], render_graph.PassSize { draws: finishing.bloom.pass_count() }) }
+    let spread = if finishing.spread_light() is .Some(picture) { picture.resource_id() } else { shown }
     let exposure = renderer.auto_exposure.current_exposure().resource_id()
     let table = if finishing.film.table() is .Some(baked) {
         graph.add_commands(.FilmTable, "film table", [], [baked.resource_id()])
         baked.resource_id()
     } else { exposure }
-    graph.add_commands(.Output, "output", [shown, bloom, exposure, table], [to.resource_id()])
+    graph.add_commands(.Output, "output", [shown, spread, exposure, table], [to.resource_id()])
 }
 
 fn Renderer.record_finishing_pass(renderer: Renderer, frame: platform.Frame, engine_pass: EnginePass, data: FrameData, light: platform.TextureRef, to: platform.TextureRef) needs { platform.Rt } {
@@ -68,9 +73,10 @@ fn Renderer.record_finishing_pass(renderer: Renderer, frame: platform.Frame, eng
     match engine_pass {
         .DepthOfField => { if data.settings.depth_of_field is .Some(settings) { finishing.depth_of_field.draw(frame, renderer.view, settings, renderer.targets.depth.as_ref(), light) } }
         .MotionBlur => { if data.shutter is .Some(shutter) { finishing.motion_blur.draw(frame, renderer.view, shutter, renderer.targets, finishing.focused_light(light)) } }
+        .Halo => finishing.halo.draw(frame, light)
         .Bloom => finishing.bloom.draw(frame, shown)
         .FilmTable => finishing.film.draw_table(frame, data.settings.film, finishing.color_tables)
-        .Output => finishing.film.draw(frame, renderer.view, data.settings, shown, finishing.bloom.picture() ?? shown, renderer.auto_exposure.current_exposure(), to)
+        .Output => finishing.film.draw(frame, renderer.view, data.settings, shown, finishing.spread_light() ?? shown, renderer.auto_exposure.current_exposure(), to)
         _ => {}
     }
 }

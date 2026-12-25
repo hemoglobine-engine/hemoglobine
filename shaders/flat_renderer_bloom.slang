@@ -10,7 +10,7 @@
 
 // The largest blue that a target of `Rg11B10F` holds.
 static const float BRIGHTEST_STORED = 64512;
-// No size gives more light than this, so the disc of the sun does not fill the picture. The halo before the bloom had the same limit. No source.
+// No size gives more light than this, so the disc of the sun does not fill the picture. The halo has the same limit. No source.
 static const float BRIGHTEST_BLOOM = 8;
 
 [ForceInline] float brightness_of(float3 color) { return dot(color, float3(0.2126, 0.7152, 0.0722)); }

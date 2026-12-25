@@ -10,7 +10,8 @@ vertex LineFragment line_vs(uint vertex_id [[vertex_id]], uint instance_id [[ins
     float margin = line.half_width + 1;
     bool at_end = (vertex_id & 1) != 0;
     float overhang = (line.flags & (at_end ? FLAT_CAP_END : FLAT_CAP_START)) != 0 ? 0.0 : (at_end ? margin : -margin);
-    float2 pixel = (at_end ? line.end : line.start) + direction * overhang + normal * ((vertex_id & 2) != 0 ? margin : -margin);
+    // The processor computes the ends of a line without the jitter, and everything else in the pass has it.
+    float2 pixel = (at_end ? line.end : line.start) + direction * overhang + normal * ((vertex_id & 2) != 0 ? margin : -margin) + view.jitter;
     float depth = at_end ? line.end_depth : line.start_depth;
     LineFragment out;
     out.position = float4((pixel.x * view.size.z * 2 - 1) * depth, (1 - pixel.y * view.size.w * 2) * depth, line_depth(view, view.near_distance, depth), depth);
@@ -30,15 +31,16 @@ static inline float4 line_color(constant View& view, constant LineStyle& style, 
 }
 
 fragment float4 line_fs(LineFragment in [[stage_in]], constant View& view [[buffer(VIEW_SLOT)]], LINE_LIST, LINE_STYLE) {
-    float4 color = line_color(view, style, colors, lines[in.index], in.position.xy);
+    float4 color = line_color(view, style, colors, lines[in.index], in.position.xy - view.jitter);
     if (color.a <= 0) discard_fragment();
     return color;
 }
 
 fragment float4 line_xray_fs(LineFragment in [[stage_in]], constant View& view [[buffer(VIEW_SLOT)]], LINE_LIST, LINE_STYLE) {
     if ((lines[in.index].flags & XRAY) == 0) discard_fragment();
-    if (style.xray_hatch_spacing > 0 && fract((in.position.x + in.position.y) / style.xray_hatch_spacing) >= 0.5) discard_fragment();
-    float4 color = line_color(view, style, colors, lines[in.index], in.position.xy);
+    float2 pixel = in.position.xy - view.jitter;
+    if (style.xray_hatch_spacing > 0 && fract((pixel.x + pixel.y) / style.xray_hatch_spacing) >= 0.5) discard_fragment();
+    float4 color = line_color(view, style, colors, lines[in.index], pixel);
     if (color.a <= 0) discard_fragment();
     return float4(color.rgb, color.a * style.xray_opacity);
 }

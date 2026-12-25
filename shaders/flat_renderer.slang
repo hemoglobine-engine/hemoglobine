@@ -165,5 +165,6 @@ float4 glass_fs(GlassV in) : SV_Target {
 #include "flat_renderer_antialiasing.slang"
 #include "flat_renderer_motion_blur.slang"
 #include "flat_renderer_depth_of_field.slang"
+#include "flat_renderer_halo.slang"
 #include "flat_renderer_bloom.slang"
 #include "flat_renderer_film.slang"

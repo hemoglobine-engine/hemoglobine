@@ -221,6 +221,7 @@ let render_settings = flat_renderer.RenderSettings {
 ```
 
 - `halo_strength` is the share of the light that spreads around bright places. 0 turns it off.
+- `bloom` takes the place of the halo. It spreads the light of bright places over a larger part of the picture, and a small light that moves does not flicker. `strength` is the share of the light: `bloom: .Some(flat_renderer.Bloom {})` gives the usual 0.04.
 - `depth_of_field` blurs what does not lie at `focus_distance`, in meters from the eye along the view. It computes the blur as a lens does: a smaller `f_stop`, a longer `focal_length` and a nearer focus blur more. Without a `focal_length` the lens fits the angle of the camera. A game that follows a person sets the distance to that person in each frame.
 - `motion_blur` blurs what moves over the picture, and everything while the camera turns. `shutter_angle` is the part of a frame in which the shutter is open: 360 is the whole frame. Only the frames of a window have it. People stay sharp, because the engine does not know how they move.
 - What `App.begin_scene_pass` draws, such as glass, water and smoke, has no depth and no motion of its own. It gets the blur of what stands behind it.
@@ -245,7 +246,7 @@ The frames of a window are joined with the ones before them (temporal antialiasi
 - It begins anew when the size of the window changes and when the middle of the picture was not in the last one. Call `app.renderer.antialiasing.reset()` when the camera jumps to a place that looks to the same side. `auto_exposure.reset()` does it too.
 - `App.draw`, `Renderer.draw`, the pictures of `look` and the order `shot` of a script draw one complete picture without it. The order `film` shows it as a window does.
 - A thing that `App.begin_surface_pass` draws needs `surface_output` or `moving_surface_output`. Without them it counts as a person: its edges flicker a little, because nobody knows how it moves.
-- What `App.begin_scene_pass` draws has no motion either. The alpha that it writes says how much it covers, and there the picture takes more of the new frame.
+- What `App.begin_scene_pass` draws has no motion either. The alpha that it writes says how much it covers, and light that is only added shows by itself. There the picture takes up to nine tenths of the new frame. So a spark keeps its light, and an edge that somebody sees through smoke or water flickers a little.
 
 ## Decals
 
