@@ -1,0 +1,87 @@
+namespace mixer
+
+@derive(Copy, Eq) pub struct StreamId { index: u64 }
+
+// FMOD keeps 400 ms of a stream (FMOD Core API 2.03, `FMOD_ADVANCEDSETTINGS::defaultDecodeBufferSize`). So much is in here even for a
+// file with 96000 Hz that plays 1.7 times as fast.
+pub const STREAM_FRAMES: u64 = 65536
+
+// A ring of frames between the thread that reads a file and the thread of the sound. Each word holds left and right.
+// One thread writes and one thread reads, and neither ever waits.
+struct Stream {
+    priv frames: Vec<std.sync.Atomic<u64>>
+    priv written: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv read: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv ended: std.sync.Atomic<u64>
+}
+
+fn Stream.new(frame_count: u64) -> Stream {
+    Stream {
+        frames: std.Vec.zeroed_atomic_u64(frame_count), written: std.sync.CachePadded.new(std.sync.Atomic.new<u64>(0)), read: std.sync.CachePadded.new(std.sync.Atomic.new<u64>(0))
+        ended: std.sync.Atomic.new<u64>(0)
+    }
+}
+
+// How many frames the voice may read, and if no more will come.
+fn Stream.supply(stream: Stream) -> (u64, bool) {
+    let has_ended = stream.ended.load(.Acquire) == 1
+    (stream.written.value.load(.Acquire), has_ended)
+}
+
+fn Stream.publish_place(stream: Stream, position: f64) { stream.read.value.store(position.to_u64(), .Release) }
+
+// A voice looks back into the frames before its place, so a whole window of them stays.
+priv fn Stream.room(stream: Stream) -> u64 {
+    let read = stream.read.value.load(.Acquire)
+    let oldest = if read > WINDOW_FRAMES { read - WINDOW_FRAMES } else { 0 }
+    let held = stream.written.value.load(.Relaxed) - std.num.min(oldest, stream.written.value.load(.Relaxed))
+    stream.frames.len() - held
+}
+
+fn Stream.fill_window(stream: Stream, mut window: Vec<f32>, is_right: bool, written: u64, first: i64, count: u64) {
+    let frames = stream.frames.view_of()
+    let capacity = frames.len().to_i64()
+    let at = ((first % capacity + capacity) % capacity).to_u64()
+    for i in 0..count {
+        let frame = first + i.to_i64()
+        window[i] = if frame < 0 || frame >= written.to_i64() { 0.0 } else {
+            let word = frames[at].load(.Relaxed)
+            if is_right { high_half(word) } else { low_half(word) }
+        }
+        at += 1
+        if at == frames.len() { at = 0 }
+    }
+}
+
+priv fn Stream.begin(stream: Stream) {
+    stream.ended.store(0, .Relaxed)
+    stream.read.value.store(0, .Relaxed)
+    stream.written.value.store(0, .Release)
+}
+
+priv fn Stream.write(stream: Stream, left: [f32], right: [f32]) -> u64 {
+    assert right.len() == left.len()
+    let frames = stream.frames.view_of()
+    let count = std.num.min(left.len(), stream.room())
+    let written = stream.written.value.load(.Relaxed)
+    for i in 0..count { frames[(written + i) % frames.len()].store(join(clean_sample(left[i]), clean_sample(right[i])), .Relaxed) }
+    stream.written.value.store(written + count, .Release)
+    count
+}
+
+priv fn Stream.end(stream: Stream) { stream.ended.store(1, .Release) }
+priv fn Stream.played_frames(stream: Stream) -> u64 { stream.read.value.load(.Acquire) }
+
+// The clip that a voice names to play the stream. It cannot be looped, and `Desk.seek` does nothing for it.
+pub fn Desk.stream_clip(desk: Desk, stream: StreamId) -> ClipId { ClipId { index: desk.clips.len() + stream.index } }
+
+// The next four calls belong to the one thread that fills the stream. It empties the stream only when no voice plays it any more.
+pub fn Desk.begin_stream(desk: Desk, stream: StreamId) { desk.streams[stream.index].begin() }
+pub fn Desk.stream_room(desk: Desk, stream: StreamId) -> u64 { desk.streams[stream.index].room() }
+// It takes as many frames as there is room for and answers how many. A voice without enough frames fades out and waits for more.
+pub fn Desk.write_stream(desk: Desk, stream: StreamId, left: [f32], right: [f32]) -> u64 { desk.streams[stream.index].write(left, right) }
+// No more frames come, so the voice ends after the last one.
+pub fn Desk.end_stream(desk: Desk, stream: StreamId) { desk.streams[stream.index].end() }
+
+// How many frames the voice has played, as of the last block.
+pub fn Desk.played_frames(desk: Desk, stream: StreamId) -> u64 { desk.streams[stream.index].played_frames() }

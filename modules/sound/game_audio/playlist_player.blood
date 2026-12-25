@@ -1,104 +1,113 @@
 namespace game_audio
 
+// No source: so long the music waits before it asks again for a file that has gone.
+priv const MISSING_FILE_PAUSE: f64 = 1.0
+
 struct PlaylistPlayer {
-    voice: platform.AudioVoice
-    tracks: Vec<platform.AudioFile>
-    loop_clip: Option<platform.AudioClip>
-    volume: f32
-    pause_range: (f64, f64)
-    fade_in_duration: f32
-    fade_out_duration: f32
+    priv voice_index: u64
+    priv bus: mixer.BusId
+    priv tracks: Vec<str>
+    priv file: FileVoice
+    priv loop_clip: Option<mixer.ClipId>
+    priv loop_voice: Option<mixer.VoiceId> = .None
+    priv volume: f32
+    priv pause_range: (f64, f64)
+    priv fade_in_duration: f32
+    priv fade_out_duration: f32
     current_track: Option<u64> = .None
-    last_track: u64
-    position: f64 = 0.0
-    pause_remaining: f64 = 0.0
-    gain: f32 = 0.0
-    playing: bool = false
+    priv next_track: Option<u64> = .None
+    priv last_track: u64
+    priv pause_remaining: f64 = 0.0
+    priv is_file_missing: bool = false
+    priv gain: f32 = 0.0
+    priv applied_volume: f32 = 0.0
+    priv is_paused: bool = false
+    priv was_on: bool = false
 }
 
-fn PlaylistPlayer.new(audio: platform.AudioEngine, to: platform.AudioBus, playlist: Playlist, move round: Option<platform.AudioClip>) -> PlaylistPlayer needs { platform.Rt } fails { platform.AudioError } {
-    let pieces: Vec<platform.AudioFile> = []
-    if playlist.source is .Tracks(paths) { for path in paths { pieces.push(platform.AudioFile.open(path)?) } }
-    for piece in pieces { if !piece.has_same_format(pieces[0]) { fail platform.AudioError { message: "the pieces of one tune differ in rate or channels" } } }
-    let voice = if pieces.len() > 0 { audio.create_file_voice(to, pieces[0]) } else { audio.create_voice(to) }
-    let has_loop = round.is_some()
-    if has_loop { voice.set_volume(0.0) }
-    let last = pieces.len()
+fn PlaylistPlayer.new(playlist: Playlist, slot: u64, voice_index: u64, bus: mixer.BusId, loop_clip: Option<mixer.ClipId>) -> PlaylistPlayer {
+    let tracks: Vec<str> = []
+    if playlist.source is .Tracks(paths) { for path in paths { tracks.push(path.clone()) } }
     PlaylistPlayer {
-        voice, loop_clip: move round, volume: if has_loop { 1.0 } else { db_to_gain(playlist.volume_db) }, pause_range: (playlist.min_pause, playlist.max_pause), fade_in_duration: playlist.fade_in_duration
-        fade_out_duration: playlist.fade_out_duration, last_track: last, tracks: move pieces
+        voice_index, bus, file: FileVoice.new(slot, voice_index, bus), loop_clip, volume: db_to_gain(playlist.volume_db), pause_range: (playlist.min_pause, playlist.max_pause), fade_in_duration: playlist.fade_in_duration
+        fade_out_duration: playlist.fade_out_duration, last_track: tracks.len(), tracks: move tracks
     }
 }
 
-priv fn PlaylistPlayer.is_track_finished(player: PlaylistPlayer) -> bool {
-    let .Some(k) = player.current_track else { return false }
-    player.position > player.tracks[k].frame_count.to_f64() / player.tracks[k].sample_rate + 0.5
+fn PlaylistPlayer.position(player: PlaylistPlayer) -> f64 { player.file.position }
+
+priv fn PlaylistPlayer.wanted_volume(player: PlaylistPlayer) -> f32 { player.gain * player.gain * player.volume }
+
+priv fn PlaylistPlayer.apply_volume(mut player: PlaylistPlayer, board: SoundBoard, time: f32) {
+    let volume = player.wanted_volume()
+    player.file.set_gain(board, volume, time)
+    if player.loop_voice is .Some(voice) && volume != player.applied_volume && board.desk.set_gains(voice, volume, volume, time) { player.applied_volume = volume }
 }
 
-priv fn PlaylistPlayer.start_loop(mut player: PlaylistPlayer, audio: platform.AudioEngine) needs { platform.Rt } {
-    if player.loop_clip is .Some(clip) { player.voice.schedule_clip(clip, true) }
-    audio.start_voice(player.voice)
-    player.playing = true
+// A loop without a seam need not begin with silence, so it would click when the music is not at 0 yet.
+priv fn PlaylistPlayer.start_loop(mut player: PlaylistPlayer, board: SoundBoard, clip: mixer.ClipId) {
+    let volume = player.wanted_volume()
+    player.loop_voice = board.desk.start(player.voice_index, mixer.VoiceStart { clip, bus: player.bus, left_gain: volume, right_gain: volume, looped: true, fade_time: STOP_FADE_DURATION })
+    player.applied_volume = volume
 }
 
-priv fn PlaylistPlayer.advance(mut player: PlaylistPlayer, audio: platform.AudioEngine, mut rng: rand.Pcg, dt: f32) needs { platform.Rt } {
+// The next file opens at the beginning of the pause, so the disk does not make the pause longer. After a file that has gone it waits.
+priv fn PlaylistPlayer.advance(mut player: PlaylistPlayer, board: SoundBoard, mut rng: rand.Pcg, time: f64) {
     let n = player.tracks.len()
     if n == 0 { return }
-    if player.is_track_finished() {
-        player.current_track = .None
-        let (least, most) = player.pause_range
-        player.pause_remaining = if most > least { least + (most - least) * rng.next() } else { least }
-    }
-    if player.current_track.is_some() { return }
-    player.pause_remaining -= dt.to_f64()
-    if player.pause_remaining > 0.0 { return }
-    let k = if n == 1 {
-        0u64
-    } else if player.last_track >= n {
-        (rng.next() * n.to_f64()).to_u64()
-    } else {
-        (player.last_track + 1 + (rng.next() * (n - 1).to_f64()).to_u64()) % n
-    }
-    audio.schedule_file(player.voice, player.tracks[k], 0)
-    player.current_track = .Some(k)
-    player.position = 0.0
-    player.last_track = k
-}
-
-fn PlaylistPlayer.step(mut player: PlaylistPlayer, audio: platform.AudioEngine, mut rng: rand.Pcg, now: bool, fresh: bool, hushed: Option<f32>, dt: f32) needs { platform.Rt } {
-    let on = now && hushed.is_none()
-    if player.loop_clip.is_some() { if now && fresh { player.start_loop(audio) } } else if on { player.advance(audio, mut rng, dt) }
-    let gain = if on { std.f32.min(1.0, player.gain + dt / player.fade_in_duration) } else { std.f32.max(0.0, player.gain - dt / (hushed ?? player.fade_out_duration)) }
-    if gain != player.gain {
-        player.gain = gain
-        player.voice.set_volume(gain * gain * player.volume)
-    }
-    if player.loop_clip.is_none() {
-        if player.current_track.is_none() { return }
-        if on && !player.playing {
-            audio.start_voice(player.voice)
-            player.playing = true
+    if player.current_track.is_some() || player.next_track.is_some() {
+        player.is_file_missing = player.file.state == .Failed
+        if player.is_file_missing || player.current_track.is_some() && player.file.state == .Finished {
+            player.current_track = .None
+            player.next_track = .None
+            let (least, most) = player.pause_range
+            let pause = if most > least { least + (most - least) * rng.next() } else { least }
+            player.pause_remaining = if player.is_file_missing { std.f64.max(pause, MISSING_FILE_PAUSE) } else { pause }
         }
     }
-    if player.playing && gain == 0.0 && !on && !(now && player.loop_clip.is_some()) {
-        audio.pause_voice(player.voice)
-        player.playing = false
+    if player.current_track.is_some() { return }
+    player.pause_remaining -= time
+    if player.next_track.is_none() {
+        if player.is_file_missing && player.pause_remaining > 0.0 { return }
+        let k = if n == 1 {
+            0u64
+        } else if player.last_track >= n {
+            (rng.next() * n.to_f64()).to_u64()
+        } else {
+            (player.last_track + 1 + (rng.next() * (n - 1).to_f64()).to_u64()) % n
+        }
+        player.file.open(player.tracks[k], 0.0)
+        player.next_track = .Some(k)
+        player.last_track = k
     }
-    if player.playing { player.position += dt.to_f64() }
+    if player.pause_remaining > 0.0 || !player.file.is_ready() { return }
+    player.file.start(board, player.wanted_volume())
+    player.is_paused = false
+    if player.file.state == .Playing { player.current_track = player.next_track.take() }
 }
 
-fn PlaylistPlayer.skip_fade(mut player: PlaylistPlayer) needs { platform.Rt } {
-    player.gain = 1.0
-    player.voice.set_volume(player.volume)
-}
-
-fn PlaylistPlayer.restart(mut player: PlaylistPlayer, audio: platform.AudioEngine) needs { platform.Rt } {
-    player.voice.set_volume(player.gain * player.gain * player.volume)
+// `time` is the time that the sound itself has played since the last step, so pauses and fades keep their length when the frames do not.
+// A fade begins with the step after its order, because the time of the first step was mostly before it.
+// It says if the worker has to read files.
+fn PlaylistPlayer.step(mut player: PlaylistPlayer, board: SoundBoard, mut rng: rand.Pcg, now: bool, fresh: bool, hushed: Option<f32>, time: f32) -> bool {
+    let on = now && hushed.is_none()
+    let has_turned = on != player.was_on
+    player.was_on = on
+    let fade_time = std.f32.min(time, LONGEST_FADE_STEP)
+    if player.loop_clip is .Some(clip) { if now && (fresh || player.loop_voice.is_none()) { player.start_loop(board, clip) } } else if on { player.advance(board, mut rng, time.to_f64()) }
+    let needs_reading = player.file.step(board)
+    if fade_time > 0.0 && !has_turned { player.gain = if on { std.f32.min(1.0, player.gain + fade_time / player.fade_in_duration) } else { std.f32.max(0.0, player.gain - fade_time / (hushed ?? player.fade_out_duration)) } }
+    player.apply_volume(board, fade_time)
     if player.loop_clip.is_some() {
-        if player.playing { player.start_loop(audio) }
-        return
+        if player.loop_voice is .Some(voice) && player.gain == 0.0 && !now && board.desk.stop(voice, fade_time) { player.loop_voice = .None }
+        return needs_reading
     }
-    let .Some(k) = player.current_track else { return }
-    audio.schedule_file(player.voice, player.tracks[k], (player.position * player.tracks[k].sample_rate).to_u64())
-    if player.playing { audio.start_voice(player.voice) }
+    if player.current_track.is_none() { return needs_reading }
+    if on && player.is_paused { player.is_paused = !player.file.resume(board) } else if !on && player.gain == 0.0 && !player.is_paused { player.is_paused = player.file.pause(board, fade_time) }
+    needs_reading
+}
+
+fn PlaylistPlayer.skip_fade(mut player: PlaylistPlayer, board: SoundBoard) {
+    player.gain = 1.0
+    player.apply_volume(board, 0.0)
 }

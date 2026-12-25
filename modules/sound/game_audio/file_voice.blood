@@ -1,0 +1,105 @@
+namespace game_audio
+
+priv const STOP_FADE_DURATION: f32 = 0.05
+
+// The side of the game of one file that plays from the disk. The worker reads the file into a stream, and one voice plays the stream.
+// A new file waits until the voice of the old one has faded out, because both use the same stream.
+struct FileVoice {
+    priv slot: u64
+    priv voice_index: u64
+    priv bus: mixer.BusId
+    priv voice: Option<mixer.VoiceId> = .None
+    priv is_closing: bool = false
+    priv must_stop: bool = false
+    priv number: u64 = 0
+    priv request: Option<FileRequest> = .None
+    priv answer: Option<FileAnswer> = .None
+    priv gain: f32 = 0.0
+    priv speed: f32 = 1.0
+    state: interfaces.StreamState = .Idle
+    position: f64 = 0.0
+    duration: f64 = 0.0
+}
+
+fn FileVoice.new(slot: u64, voice_index: u64, bus: mixer.BusId) -> FileVoice { FileVoice { slot, voice_index, bus } }
+
+fn FileVoice.open(mut file_voice: FileVoice, path: str, position: f64) {
+    file_voice.close()
+    file_voice.request = .Some(FileRequest { number: file_voice.number, path: path.clone(), position })
+    file_voice.state = .Opening
+}
+
+fn FileVoice.close(mut file_voice: FileVoice) {
+    file_voice.number += 1
+    file_voice.must_stop = true
+    file_voice.request = .None
+    file_voice.answer = .None
+    file_voice.state = .Idle
+    file_voice.duration = 0.0
+}
+
+// The file is open, and `start` lets it be heard.
+fn FileVoice.is_ready(file_voice: FileVoice) -> bool { file_voice.state == .Opening && file_voice.answer.is_some() }
+
+// It says if the worker has to come.
+fn FileVoice.step(mut file_voice: FileVoice, board: SoundBoard) -> bool {
+    if file_voice.voice is .Some(voice) && !board.desk.is_playing(voice) {
+        file_voice.voice = .None
+        file_voice.is_closing = false
+        if file_voice.state == .Playing {
+            file_voice.state = .Finished
+            file_voice.position = file_voice.duration
+        }
+    }
+    if file_voice.must_stop {
+        if file_voice.voice is .Some(voice) && !file_voice.is_closing { file_voice.is_closing = board.desk.stop(voice, STOP_FADE_DURATION) }
+        if file_voice.voice.is_some() && !file_voice.is_closing { return false }
+        board.files[file_voice.slot].want(file_voice.number)
+        file_voice.must_stop = false
+    }
+    if file_voice.voice.is_none() && file_voice.request.take() is .Some(request) {
+        if board.files[file_voice.slot].ask(move request) { return true }
+        file_voice.state = .Failed
+    }
+    if file_voice.state == .Opening && file_voice.request.is_none() && file_voice.answer.is_none() {
+        file_voice.answer = board.files[file_voice.slot].answer(file_voice.number)
+        if file_voice.answer is .Some(answer) {
+            file_voice.duration = answer.frame_count.to_f64() / answer.sample_rate
+            file_voice.position = answer.first_frame.to_f64() / answer.sample_rate
+            if answer.frame_count == 0 { file_voice.state = .Failed }
+        }
+    }
+    if file_voice.state == .Playing && file_voice.answer is .Some(answer) {
+        file_voice.position = (answer.first_frame + board.desk.played_frames(board.files[file_voice.slot].stream)).to_f64() / answer.sample_rate
+    }
+    false
+}
+
+fn FileVoice.start(mut file_voice: FileVoice, board: SoundBoard, gain: f32, speed: f32 = 1.0) {
+    let .Some(answer) = file_voice.answer else { return }
+    let rate = (answer.sample_rate / SAMPLE_RATE.to_f64()).to_f32() * speed
+    let clip = board.desk.stream_clip(board.files[file_voice.slot].stream)
+    // In the middle of a file a wave has no quiet beginning.
+    let fade_time = if answer.first_frame > 0 { STOP_FADE_DURATION } else { 0.0 }
+    let .Some(voice) = board.desk.start(file_voice.voice_index, mixer.VoiceStart { clip, bus: file_voice.bus, left_gain: gain, right_gain: gain, rate, fade_time }) else { return }
+    file_voice.voice = .Some(voice)
+    file_voice.gain = gain
+    file_voice.speed = speed
+    file_voice.state = .Playing
+}
+
+// The change takes `time` seconds, so it goes on until the next step.
+fn FileVoice.set_gain(mut file_voice: FileVoice, board: SoundBoard, gain: f32, time: f32) {
+    if gain == file_voice.gain || file_voice.is_closing { return }
+    if file_voice.voice is .Some(voice) && board.desk.set_gains(voice, gain, gain, time) { file_voice.gain = gain }
+}
+
+fn FileVoice.set_speed(mut file_voice: FileVoice, board: SoundBoard, speed: f32, time: f32) {
+    let .Some(answer) = file_voice.answer else { return }
+    if speed == file_voice.speed || file_voice.is_closing { return }
+    if file_voice.voice is .Some(voice) && board.desk.set_rate(voice, (answer.sample_rate / SAMPLE_RATE.to_f64()).to_f32() * speed, time) { file_voice.speed = speed }
+}
+
+// They answer false when the order found no room, and the next step tries again.
+fn FileVoice.pause(file_voice: FileVoice, board: SoundBoard, time: f32) -> bool { if file_voice.voice is .Some(voice) { board.desk.pause(voice, time) } else { true } }
+fn FileVoice.resume(file_voice: FileVoice, board: SoundBoard) -> bool { if file_voice.voice is .Some(voice) { board.desk.resume(voice) } else { true } }

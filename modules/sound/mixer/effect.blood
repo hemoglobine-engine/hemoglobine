@@ -1,0 +1,223 @@
+namespace mixer
+
+priv const DB_PER_OCTAVE_OF_GAIN: f32 = 6.0205999
+fn db_to_gain(db: f32) -> f32 { std.f32.exp2(db / DB_PER_OCTAVE_OF_GAIN) }
+
+// Freeverb of Jezar at Dreampoint, which is in the public domain. Its numbers (tuning.h) are frames at 44100 Hz.
+priv const REVERB_RATE: f32 = 44100.0
+priv const COMB_FRAMES: [u64; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617]
+priv const ALL_PASS_FRAMES: [u64; 4] = [556, 441, 341, 225]
+priv const STEREO_SPREAD: u64 = 23
+priv const ALL_PASS_FEEDBACK: f32 = 0.5
+priv const DAMPING_SCALE: f32 = 0.4
+// `fixedgain` 0.015 times `scalewet` 3.
+priv const REVERB_GAIN: f32 = 0.045
+// No source: they keep the numbers of the filters and of the reverb finite.
+priv const LOWEST_FREQUENCY: f32 = 1.0
+priv const HIGHEST_FREQUENCY: f32 = 23500.0
+priv const LOWEST_RESONANCE: f32 = 0.05
+priv const SHORTEST_DECAY: f32 = 0.001
+
+struct DelayLine { samples: Vec<f32>, at: u64 = 0, memory: f32 = 0.0, feedback: f32 }
+
+@derive(Copy) struct FilterMemory { first: f32 = 0.0, second: f32 = 0.0 }
+
+struct EffectState {
+    bus: u64
+    effect: Effect
+    mix: Ramp
+    frequency: Ramp
+    priv lines: Vec<DelayLine>
+    priv left_memory: FilterMemory = FilterMemory {}
+    priv right_memory: FilterMemory = FilterMemory {}
+    priv gain_db: f32 = 0.0
+    priv is_clean: bool = true
+}
+
+priv fn DelayLine.new(frames: u64, feedback: f32) -> DelayLine { DelayLine { samples: Vec.filled(std.num.max(1, frames), 0.0f32), feedback } }
+
+fn EffectState.new(setup: EffectSetup) -> EffectState {
+    let lines: Vec<DelayLine> = []
+    if setup.effect is .Echo { delay_time, feedback } { for _ in 0..2u64 { lines.push(DelayLine.new((clean_gain(delay_time) * SAMPLE_RATE + 0.5).to_u64(), clean_share(feedback))) } }
+    if setup.effect is .Reverb { decay_time, damping: _ } {
+        for side in 0..2u64 {
+            for base in COMB_FRAMES {
+                let time = (base + side * STEREO_SPREAD).to_f32() / REVERB_RATE
+                // The sound falls by 60 dB in the decay time.
+                let feedback = std.f32.exp2(-time / std.f32.max(clean_gain(decay_time), SHORTEST_DECAY) * 60.0 / DB_PER_OCTAVE_OF_GAIN)
+                lines.push(DelayLine.new((time * SAMPLE_RATE + 0.5).to_u64(), feedback))
+            }
+            for base in ALL_PASS_FRAMES { lines.push(DelayLine.new(((base + side * STEREO_SPREAD).to_f32() / REVERB_RATE * SAMPLE_RATE + 0.5).to_u64(), ALL_PASS_FEEDBACK)) }
+        }
+    }
+    EffectState { bus: setup.bus, effect: setup.effect, mix: Ramp.new(setup.mix), frequency: Ramp.new(clean_gain(setup.effect.frequency())), lines }
+}
+
+fn EffectState.held_frames(state: EffectState) -> u64 {
+    let frames = 0u64
+    for line in state.lines { frames += line.samples.len() }
+    frames
+}
+
+fn EffectState.reset(mut state: EffectState) {
+    if state.is_clean { return }
+    for line in mut state.lines {
+        for i in 0..line.samples.len() { line.samples[i] = 0.0 }
+        line.memory = 0.0
+    }
+    state.left_memory = FilterMemory {}
+    state.right_memory = FilterMemory {}
+    state.gain_db = 0.0
+    state.is_clean = true
+}
+
+// The settings go on while the bus sleeps.
+fn EffectState.advance(mut state: EffectState) {
+    let _ = state.mix.advance()
+    let _ = state.frequency.advance()
+}
+
+fn EffectState.render(mut state: EffectState, mut left: Vec<f32>, mut right: Vec<f32>, mut wet_left: Vec<f32>, mut wet_right: Vec<f32>) {
+    if state.mix.is_off() {
+        let _ = state.frequency.advance()
+        state.reset()
+        return
+    }
+    state.is_clean = false
+    let (first_mix, last_mix) = state.mix.advance()
+    let (first_frequency, last_frequency) = state.frequency.advance()
+    for k in 0..BLOCK_FRAMES {
+        wet_left[k] = left[k]
+        wet_right[k] = right[k]
+    }
+    match state.effect {
+        .LowPass { frequency: _, resonance } => {
+            let filter = FilterBlock.new(first_frequency, last_frequency, resonance, 0.0, 0.0, 1.0)
+            state.left_memory = filter.render(mut wet_left, state.left_memory)
+            state.right_memory = filter.render(mut wet_right, state.right_memory)
+        }
+        .HighPass { frequency: _, resonance } => {
+            let filter = FilterBlock.new(first_frequency, last_frequency, resonance, 1.0, -1.0 / std.f32.max(resonance, LOWEST_RESONANCE), -1.0)
+            state.left_memory = filter.render(mut wet_left, state.left_memory)
+            state.right_memory = filter.render(mut wet_right, state.right_memory)
+        }
+        .BandPass { frequency: _, resonance } => {
+            let filter = FilterBlock.new(first_frequency, last_frequency, resonance, 0.0, 1.0 / std.f32.max(resonance, LOWEST_RESONANCE), 0.0)
+            state.left_memory = filter.render(mut wet_left, state.left_memory)
+            state.right_memory = filter.render(mut wet_right, state.right_memory)
+        }
+        .Compressor { threshold_db, ratio, attack_time, release_time, makeup_db } => state.gain_db = compress(mut wet_left, mut wet_right, state.gain_db, threshold_db, ratio, attack_time, release_time, makeup_db)
+        .Reverb { decay_time: _, damping } => reverberate(mut state.lines, mut wet_left, mut wet_right, clean_share(damping) * DAMPING_SCALE)
+        .Echo { .. } => {
+            state.lines[0].repeat(mut wet_left)
+            state.lines[1].repeat(mut wet_right)
+        }
+    }
+    let growth = (last_mix - first_mix) / BLOCK_FRAMES.to_f32()
+    for k in 0..BLOCK_FRAMES {
+        let mix = first_mix + growth * k.to_f32()
+        left[k] += (wet_left[k] - left[k]) * mix
+        right[k] += (wet_right[k] - right[k]) * mix
+    }
+}
+
+// The state variable filter of A. Simper (Cytomic, SvfLinearTrapOptimised2, 2013). It stays stable while its frequency moves.
+// The band pass is scaled, so its middle keeps the level of the sound.
+@derive(Copy) struct FilterBlock { first_pull: f32, growth: f32, damping: f32, dry: f32, band: f32, low: f32 }
+
+priv fn pull_of(frequency: f32) -> f32 { std.f32.tan(std.f32.PI * std.f32.clamp(frequency, LOWEST_FREQUENCY, HIGHEST_FREQUENCY) / SAMPLE_RATE) }
+
+priv fn FilterBlock.new(first_frequency: f32, last_frequency: f32, resonance: f32, dry: f32, band: f32, low: f32) -> FilterBlock {
+    let (first_pull, last_pull) = (pull_of(first_frequency), pull_of(last_frequency))
+    FilterBlock { first_pull, growth: (last_pull - first_pull) / BLOCK_FRAMES.to_f32(), damping: 1.0 / std.f32.max(resonance, LOWEST_RESONANCE), dry, band, low }
+}
+
+priv fn FilterBlock.render(filter: FilterBlock, mut samples: Vec<f32>, memory: FilterMemory) -> FilterMemory {
+    let (first, second) = (memory.first, memory.second)
+    for k in 0..BLOCK_FRAMES {
+        let pull = filter.first_pull + filter.growth * k.to_f32()
+        let a1 = 1.0 / (1.0 + pull * (pull + filter.damping))
+        let a2 = pull * a1
+        let sample = samples[k]
+        let rest = sample - second
+        let band = a1 * first + a2 * rest
+        let low = second + a2 * first + pull * a2 * rest
+        first = 2.0 * band - first
+        second = 2.0 * low - second
+        samples[k] = filter.dry * sample + filter.band * band + filter.low * low
+    }
+    FilterMemory { first, second }
+}
+
+// D. Giannoulis, M. Massberg and J. D. Reiss, Digital Dynamic Range Compressor Design (JAES 60, 2012): forward, in dB, with a hard knee.
+priv fn compress(mut left: Vec<f32>, mut right: Vec<f32>, gain_db: f32, threshold_db: f32, ratio: f32, attack_time: f32, release_time: f32, makeup_db: f32) -> f32 {
+    let (attack, release) = (share_kept(attack_time), share_kept(release_time))
+    let slope = 1.0 / std.f32.max(ratio, 1.0) - 1.0
+    let smoothed = gain_db
+    for k in 0..BLOCK_FRAMES {
+        let level = std.f32.max(std.f32.max(left[k].abs(), right[k].abs()), QUIETEST_LEVEL)
+        let wanted = std.f32.max(DB_PER_OCTAVE_OF_GAIN * std.f32.log2(level) - threshold_db, 0.0) * slope
+        smoothed = wanted + (smoothed - wanted) * if wanted < smoothed { attack } else { release }
+        let gain = db_to_gain(smoothed + makeup_db)
+        left[k] *= gain
+        right[k] *= gain
+    }
+    smoothed
+}
+
+// The logarithm needs a number above 0. This one is -120 dB, far below a sound with 16 bits.
+priv const QUIETEST_LEVEL: f32 = 0.000001
+
+priv fn share_kept(time: f32) -> f32 { if time > 0.0 { std.f32.exp(-1.0 / (time * SAMPLE_RATE)) } else { 0.0 } }
+
+priv fn DelayLine.repeat(mut line: DelayLine, mut samples: Vec<f32>) {
+    let at = line.at
+    for k in 0..BLOCK_FRAMES {
+        let old = line.samples[at]
+        line.samples[at] = samples[k] + old * line.feedback
+        samples[k] = old
+        at += 1
+        if at == line.samples.len() { at = 0 }
+    }
+    line.at = at
+}
+
+priv fn DelayLine.comb(mut line: DelayLine, input: [f32], mut sum: Vec<f32>, damping: f32, is_first: bool) {
+    let (at, memory) = (line.at, line.memory)
+    for k in 0..BLOCK_FRAMES {
+        let old = line.samples[at]
+        memory = old + (memory - old) * damping
+        line.samples[at] = input[k] + memory * line.feedback
+        sum[k] = if is_first { old } else { sum[k] + old }
+        at += 1
+        if at == line.samples.len() { at = 0 }
+    }
+    line.at = at
+    line.memory = memory
+}
+
+priv fn DelayLine.all_pass(mut line: DelayLine, mut samples: Vec<f32>) {
+    let at = line.at
+    for k in 0..BLOCK_FRAMES {
+        let old = line.samples[at]
+        line.samples[at] = samples[k] + old * line.feedback
+        samples[k] = old - samples[k]
+        at += 1
+        if at == line.samples.len() { at = 0 }
+    }
+    line.at = at
+}
+
+priv fn reverberate(mut lines: Vec<DelayLine>, mut left: Vec<f32>, mut right: Vec<f32>, damping: f32) {
+    let input: [f32; 128] = [0.0; 128]
+    for k in 0..BLOCK_FRAMES { input[k] = (left[k] + right[k]) * REVERB_GAIN }
+    let (combs, all_passes) = (COMB_FRAMES.len(), ALL_PASS_FRAMES.len())
+    for i in 0..combs {
+        lines[i].comb(input, mut left, damping, i == 0)
+        lines[combs + all_passes + i].comb(input, mut right, damping, i == 0)
+    }
+    for i in 0..all_passes {
+        lines[combs + i].all_pass(mut left)
+        lines[2 * combs + all_passes + i].all_pass(mut right)
+    }
+}

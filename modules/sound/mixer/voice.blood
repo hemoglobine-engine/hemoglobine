@@ -1,0 +1,162 @@
+namespace mixer
+
+// At this frequency a low pass takes nothing away, because it is the end of the band.
+pub const NO_LOW_PASS: f32 = 24000.0
+
+// `rate` 2 plays twice as fast and an octave higher. `low_pass` is the frequency in hertz above which a wall takes the sound away.
+// Only voices with a `priority` count for `Setup.peak_limit`: a new one makes the voices of a lower priority quieter that started just before it.
+@derive(Copy) pub struct VoiceStart {
+    pub clip: ClipId
+    pub bus: BusId = MASTER
+    pub left_gain: f32 = 1.0
+    pub right_gain: f32 = 1.0
+    pub rate: f32 = 1.0
+    pub low_pass: f32 = NO_LOW_PASS
+    pub looped: bool = false
+    pub first_frame: u64 = 0
+    pub fade_time: f32 = 0.0
+    pub priority: Option<u64> = .None
+}
+
+@derive(Copy, Eq) enum VoiceState { Idle, Playing, Pausing, Paused, Stopping }
+
+@derive(Copy) struct Voice {
+    state: VoiceState = .Idle
+    number: u64 = 0
+    clip: u64 = 0
+    bus: u64 = 0
+    position: f64 = 0.0
+    looped: bool = false
+    left_gain: Ramp = Ramp { value: 0.0, target: 0.0 }
+    right_gain: Ramp = Ramp { value: 0.0, target: 0.0 }
+    ducking: Ramp = Ramp { value: 1.0, target: 1.0 }
+    fade: Ramp = Ramp { value: 1.0, target: 1.0 }
+    rate: Ramp = Ramp { value: 1.0, target: 1.0 }
+    low_pass: Ramp = Ramp { value: NO_LOW_PASS, target: NO_LOW_PASS }
+    left_memory: f32 = 0.0
+    right_memory: f32 = 0.0
+    priority: Option<u64> = .None
+    peak: f32 = 0.0
+    start_frame: u64 = 0
+    // It goes to 0 while a stream has no frames for the voice.
+    supply: Ramp = Ramp { value: 1.0, target: 1.0 }
+}
+
+fn Voice.new(number: u64, start: VoiceStart, ducking: f32, peak: f32, frame: u64) -> Voice {
+    // A clip that begins at its first frame keeps its attack, and one that begins inside of a wave would click.
+    let fades = start.fade_time > 0.0 || start.first_frame > 0
+    let fade = Ramp.new(if fades { 0.0 } else { 1.0 })
+    if fades { fade.approach(1.0, start.fade_time) }
+    Voice {
+        state: .Playing, number, clip: start.clip.index, bus: start.bus.index, position: start.first_frame.to_f64(), looped: start.looped, left_gain: Ramp.new(start.left_gain), right_gain: Ramp.new(start.right_gain)
+        ducking: Ramp.new(ducking), fade, rate: Ramp.new(start.rate), low_pass: Ramp.new(start.low_pass), priority: start.priority, peak, start_frame: frame
+    }
+}
+
+fn Voice.is_heard(voice: Voice) -> bool { voice.state != .Idle && voice.state != .Paused }
+
+fn Voice.pause(mut voice: Voice, time: f32) {
+    if voice.state != .Playing { return }
+    voice.state = .Pausing
+    voice.fade.approach(0.0, time)
+}
+
+fn Voice.resume(mut voice: Voice, time: f32) {
+    if voice.state != .Pausing && voice.state != .Paused { return }
+    voice.state = .Playing
+    voice.fade.approach(1.0, time)
+}
+
+fn Voice.stop(mut voice: Voice, time: f32) {
+    if voice.state == .Idle { return }
+    if voice.state == .Paused {
+        voice.state = .Idle
+        return
+    }
+    voice.state = .Stopping
+    voice.fade.approach(0.0, time)
+}
+
+// A one-pole filter. Its coefficient goes in a straight line through the block.
+priv fn low_pass_share(frequency: f32) -> f32 { if frequency >= NO_LOW_PASS { 1.0 } else { 1.0 - std.f32.exp(-std.f32.TAU * frequency / SAMPLE_RATE) } }
+
+priv fn soften(mut samples: Vec<f32>, memory: f32, from: f32, to: f32) -> f32 {
+    let (share, growth, kept) = (from, (to - from) / BLOCK_FRAMES.to_f32(), memory)
+    for k in 0..BLOCK_FRAMES {
+        kept += (samples[k] - kept) * share
+        samples[k] = kept
+        share += growth
+    }
+    kept
+}
+
+fn add_with_gain(mut sum: Vec<f32>, samples: [f32], from: f32, to: f32) {
+    let growth = (to - from) / BLOCK_FRAMES.to_f32()
+    for k in 0..BLOCK_FRAMES { sum[k] += samples[k] * (from + growth * k.to_f32()) }
+}
+
+priv fn Voice.advance_step(mut voice: Voice, sample_rate: f32) -> (f64, f64) {
+    let (first_rate, last_rate) = voice.rate.advance()
+    let speed = sample_rate.to_f64() / SAMPLE_RATE.to_f64()
+    (std.f64.min(first_rate.to_f64() * speed, MAX_STEP), std.f64.min(last_rate.to_f64() * speed, MAX_STEP))
+}
+
+fn Voice.render(mut voice: Voice, clip: Clip, mut resampler: Resampler, mut left: Vec<f32>, mut right: Vec<f32>, mut bus: Bus) {
+    let (first_step, last_step) = voice.advance_step(clip.sample_rate)
+    let is_stereo = clip.right.len() > 0
+    resampler.read(clip.left, voice.looped, voice.position, first_step, last_step, mut left)
+    if is_stereo { resampler.read(clip.right, voice.looped, voice.position, first_step, last_step, mut right) }
+    voice.add_to_bus(is_stereo, 1.0, 1.0, mut left, mut right, mut bus)
+    voice.position = end_of_block(voice.position, first_step, last_step)
+    let length = clip.left.len().to_f64()
+    if voice.looped { voice.position = voice.position % length } else if voice.position >= length + margin_for(last_step).to_f64() { voice.state = .Idle }
+    voice.finish_fade()
+}
+
+// A voice without enough frames goes to silence in its last whole block and waits there, so a slow disk makes a gap but no click.
+fn Voice.render_stream(mut voice: Voice, stream: Stream, mut resampler: Resampler, mut left: Vec<f32>, mut right: Vec<f32>, mut bus: Bus) {
+    let (written, has_ended) = stream.supply()
+    let (first_step, last_step) = voice.advance_step(SAMPLE_RATE)
+    let next = end_of_block(voice.position, first_step, last_step)
+    let needed = end_of_block(next, last_step, last_step) + margin_for(last_step).to_f64() + 2.0
+    let is_supplied = has_ended || needed <= written.to_f64()
+    if is_supplied != (voice.supply.target > 0.0) { voice.supply.approach(if is_supplied { 1.0 } else { 0.0 }, 0.0) }
+    if voice.supply.is_off() {
+        let _ = voice.fade.advance()
+        voice.finish_fade()
+        return
+    }
+    let (first_supply, last_supply) = voice.supply.advance()
+    resampler.read_stream(stream, false, written, voice.position, first_step, last_step, mut left)
+    resampler.read_stream(stream, true, written, voice.position, first_step, last_step, mut right)
+    voice.add_to_bus(true, first_supply, last_supply, mut left, mut right, mut bus)
+    voice.position = next
+    if has_ended && next >= written.to_f64() + margin_for(last_step).to_f64() { voice.state = .Idle }
+    voice.finish_fade()
+}
+
+priv fn Voice.finish_fade(mut voice: Voice) {
+    if !voice.fade.is_off() { return }
+    if voice.state == .Pausing { voice.state = .Paused }
+    if voice.state == .Stopping { voice.state = .Idle }
+}
+
+priv fn Voice.add_to_bus(mut voice: Voice, is_stereo: bool, first_supply: f32, last_supply: f32, mut left: Vec<f32>, mut right: Vec<f32>, mut bus: Bus) {
+    let (first_frequency, last_frequency) = voice.low_pass.advance()
+    let (first_share, last_share) = (low_pass_share(first_frequency), low_pass_share(last_frequency))
+    if first_share < 1.0 || last_share < 1.0 {
+        voice.left_memory = soften(mut left, voice.left_memory, first_share, last_share)
+        if is_stereo { voice.right_memory = soften(mut right, voice.right_memory, first_share, last_share) }
+    } else {
+        voice.left_memory = left[BLOCK_FRAMES - 1]
+        if is_stereo { voice.right_memory = right[BLOCK_FRAMES - 1] }
+    }
+    let (first_fade, last_fade) = voice.fade.advance()
+    let (first_ducking, last_ducking) = voice.ducking.advance()
+    let (first_left, last_left) = voice.left_gain.advance()
+    let (first_right, last_right) = voice.right_gain.advance()
+    let (first_gain, last_gain) = (first_fade * first_ducking * first_supply, last_fade * last_ducking * last_supply)
+    add_with_gain(mut bus.left, left, first_left * first_gain, last_left * last_gain)
+    add_with_gain(mut bus.right, if is_stereo { right.view_of() } else { left.view_of() }, first_right * first_gain, last_right * last_gain)
+    bus.has_input = true
+}
