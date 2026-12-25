@@ -1,0 +1,240 @@
+namespace scene_checks
+
+priv const SMALLEST_SCALE: f32 = 0.001
+priv const LARGEST_SCALE: f32 = 1000.0
+priv const TWIN_DISTANCE: f32 = 0.01
+priv const TWIN_TURN: f32 = 0.9999
+// Rounding in a file moves a side by less than this.
+priv const FIELD_TOLERANCE: f32 = 0.01
+priv const NUMBER_KEYS: [str; 7] = ["position", "rotation", "scale", "size", "radius", "height", "heading"]
+
+// A level file that is being checked, with its text as JSON.
+struct Subject { path: str, name: str, value: std.json.Value, level: levels.Level<str, std.json.Value>, problems: Vec<levels.LevelProblem> }
+
+struct ModelFile { mesh: Option<ModelMesh>, problem: str }
+
+fn Subject.new(path: str, move value: std.json.Value) -> Subject {
+    let problems: Vec<levels.LevelProblem> = []
+    let level: levels.Level<str, std.json.Value> = levels.Level.read(value, path, mut problems)
+    Subject { path: path.clone(), name: last_part(path), value: move value, level: move level, problems: move problems }
+}
+
+fn last_part(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+// The shortest form of the path. In the current folder it keeps its "./", as the paths of the levels have it.
+fn join_path(folder: str, file: str) -> str {
+    let path = std.path.normalize("$folder/$file")
+    if folder.starts_with(".") && !path.starts_with(".") { "./$path" } else { path }
+}
+
+fn Subject.begin(subject: Subject, rule: str, what: str) -> RuleRun { RuleRun { rule: rule.clone(), file: subject.path.clone(), level: subject.path.clone(), what: what.clone() } }
+
+// The rows that the game would refuse, and the numbers that no level can mean.
+fn Subject.check_numbers(subject: Subject, mut findings: Vec<Finding>) {
+    let run = subject.begin("number", "rows with usable numbers")
+    let rows = subject.begin("file", "rows that a game can read")
+    for problem in subject.problems {
+        let (name, id) = subject.row_name(problem)
+        if subject.raw_row(problem) is .Some(row) { if broken_number(row) is .Some((key, measure)) {
+            run.fail_with(name, id, "", .Some(measure), "$name has the $key ${rounded(measure.measured)}, and ${limit_words(measure)}")
+            continue
+        } }
+        rows.fail_with(name, id, "", .None, "$name: ${without_path(problem.message, subject.path)}")
+    }
+    let level: view levels.Level<str, std.json.Value> = subject.level
+    for object in level.objects {
+        run.count += 1
+        let name = object_name(object)
+        for (key, value, least, most) in [("position", object.position, -LARGEST_NUMBER, LARGEST_NUMBER), ("scale", object.scale, SMALLEST_SCALE, LARGEST_SCALE)] {
+            let .Some(measure) = find_bad_number(value, least, most) else { continue }
+            run.fail_with(name, .Some(object.id.number), "", .Some(measure), "$name has the $key ${rounded(measure.measured)}, and ${limit_words(measure)}")
+        }
+    }
+    rows.count = level.objects.len() + level.points.len() + level.areas.len() + level.paths.len()
+    rows.finish(mut findings)
+    run.finish(mut findings)
+}
+
+priv fn limit_words(measure: Measure) -> str { if measure.limit == .AtLeast { "it needs at least ${rounded(measure.allowed)}" } else { "it can be at most ${rounded(measure.allowed)}" } }
+
+priv fn Subject.raw_row(subject: Subject, problem: levels.LevelProblem) -> Option<view std.json.Value> {
+    if problem.row == 0 { return .None }
+    let section = subject.value.get_view(problem.section)?
+    section.at_view(problem.row - 1)
+}
+
+priv fn Subject.row_name(subject: Subject, problem: levels.LevelProblem) -> (str, Option<u64>) {
+    let .Some(row) = subject.raw_row(problem) else { return (subject.name.clone(), .None) }
+    let id: Option<u64> = if row.get_view("id") is .Some(number) { number.as_u64() } else { .None }
+    let kind = data_tables.text_or(row, "kind", data_tables.text_or(row, "name", "Row ${problem.row} of ${problem.section}"))
+    (if id is .Some(number) { "$kind $number" } else { move kind }, id)
+}
+
+// The first number of a row that no level can mean, with the key that it stands under.
+priv fn broken_number(row: std.json.Value) -> Option<(str, Measure)> {
+    for key in NUMBER_KEYS {
+        let .Some(value) = row.get_view(key) else { continue }
+        let is_size = key == "scale" || key == "size" || key == "radius" || key == "height"
+        for i in 0..if value.is_array() { value.len() } else { 1 } {
+            let number = if value.is_array() { (value.at_view(i)?).as_f64() } else { value.as_f64() }
+            let .Some(found) = number else { continue }
+            let measured = found.to_f32()
+            let measure = if is_size && measured < SMALLEST_SCALE { at_least(measured, SMALLEST_SCALE) } else { at_most(measured.abs(), LARGEST_NUMBER) }
+            if !measure.passes() { return .Some(("$key", measure)) }
+        }
+    }
+    .None
+}
+
+priv fn find_bad_number(value: math.Vec3, least: f32, most: f32) -> Option<Measure> {
+    for number in [value.x, value.y, value.z] {
+        if !(number >= least) { return .Some(at_least(number, least)) }
+        if !(number <= most) { return .Some(at_most(number, most)) }
+    }
+    .None
+}
+
+// Makes the boxes and triangles of all objects whose kind and model exist.
+fn Subject.build_scene(subject: Subject, table: levels.KindTable, model_files: Map<str, ModelFile>, folder: str, mut findings: Vec<Finding>) -> Scene {
+    let kinds = subject.begin("kind", "objects with a known kind")
+    let meshes = subject.begin("model", "objects with a model")
+    let data = subject.begin("data", "objects with known data")
+    let scene = Scene {}
+    if table.field is .Some(field) { scene.ground_height = field.height }
+    for object in subject.level.objects {
+        let name = object_name(object)
+        let id: Option<u64> = .Some(object.id.number)
+        let .Some(index) = table.find(object.kind) else {
+            kinds.fail_with(name, id, "", .None, "$name has the kind ${object.kind}, which ${levels.KINDS_FILE} does not have")
+            continue
+        }
+        kinds.count += 1
+        let look: view levels.KindLook = table.looks[index]
+        if look.data != "{}" { data.count += 1 }
+        if find_data_problem(look, object.data) is .Some(problem) { data.fail_with(name, id, "", .None, "$name: $problem") }
+        if !is_usable(object.position) || !is_usable(object.scale) { continue }
+        match look.body {
+            .Shape { shape, size } => scene.things.push(new_shape_thing(object, index, shape, size))
+            .Model { file } => {
+                let path = join_path(folder, file)
+                let .Some(model) = model_files.get_view(path) else { continue }
+                if model.mesh is .Some(mesh) {
+                    meshes.count += 1
+                    scene.things.push(new_model_thing(object, index, mesh))
+                } else {
+                    meshes.file = path.clone()
+                    meshes.fail_with(name, id, "", .None, "$name needs the model $file: ${model.problem}")
+                }
+            }
+        }
+    }
+    kinds.finish(mut findings)
+    if meshes.count + meshes.faults.len() > 0 { meshes.finish(mut findings) }
+    if data.count + data.faults.len() > 0 { data.finish(mut findings) }
+    scene
+}
+
+// A kind that names its data knows each key and its type.
+priv fn find_data_problem(look: levels.KindLook, data: std.json.Value) -> Option<str> {
+    if look.data == "{}" { return .None }
+    let .Some(known) = (try { std.json.Value.parse(look.data)? }).ok() else { return .None }
+    for key in data_tables.object_keys(data) {
+        let .Some(value) = data.get_view(key) else { continue }
+        let .Some(example) = known.get_view(key) else { return .Some("its data has the key $key, which the kind ${look.name} does not have") }
+        if !value.is_null() && !example.is_null() && value.kind() != example.kind() { return .Some("its data has $key ${value.encode()}, which should be like ${example.encode()}") }
+    }
+    .None
+}
+
+fn Subject.check_places(subject: Subject, scene: Scene, table: levels.KindTable, rules: RuleSet, mut findings: Vec<Finding>) {
+    let twins = subject.begin("twin", "objects")
+    let overlaps = subject.begin("overlap", "objects")
+    twins.count = scene.things.len()
+    overlaps.count = scene.things.len()
+    let falls: Vec<(f32, str)> = [(thing.bounds.min.y - scene.ground_height, "the ground") for thing in scene.things]
+    for (i, k) in scene.near_pairs() {
+        // Of two unlike objects the smaller is at fault, and of two like ones the later.
+        let (first, second) = if scene.things[i].is_smaller(scene.things[k]) { (k, i) } else { (i, k) }
+        let large: view Thing = scene.things[first]
+        let small: view Thing = scene.things[second]
+        if is_twin(large, small) {
+            let distance = large.position.distance(small.position)
+            twins.fail_with(small.name, .Some(small.id), large.name, .Some(at_least(distance, TWIN_DISTANCE)), "${small.name} stands at the same place as ${large.name}: ${meters(distance)} apart, and at least ${meters(TWIN_DISTANCE)} is needed")
+        } else { check_overlap(large, small, table, rules, mut overlaps) }
+        if table.field.is_none() { continue }
+        for (upper, lower) in [(first, second), (second, first)] {
+            let best = scene.things[upper].fall_onto(scene.things[lower], falls[upper].0, rules.overlap_tolerance)
+            if best < falls[upper].0 { falls[upper] = (best, scene.things[lower].name.clone()) }
+        }
+    }
+    twins.finish(mut findings)
+    overlaps.finish(mut findings)
+    if table.field is .Some(field) {
+        subject.check_ground(scene, table, rules, falls, mut findings)
+        subject.check_field(scene, field, mut findings)
+    }
+}
+
+priv fn Thing.is_smaller(thing: Thing, other: Thing) -> bool {
+    let (own, others) = (thing.size.x * thing.size.y * thing.size.z, other.size.x * other.size.y * other.size.z)
+    own < others * 0.999 || own < others * 1.001 && thing.id > other.id
+}
+
+priv fn is_twin(first: Thing, second: Thing) -> bool {
+    first.look == second.look && first.position.distance(second.position) < TWIN_DISTANCE && first.scale.distance(second.scale) < TWIN_DISTANCE && first.turn.dot(second.turn).abs() > TWIN_TURN
+}
+
+priv fn check_overlap(large: Thing, small: Thing, table: levels.KindTable, rules: RuleSet, mut run: RuleRun) {
+    let found = large.overlap_with(small)
+    if found.depth <= 0.0 { return }
+    let measure = at_most(found.depth, rules.overlap_tolerance)
+    if measure.passes() {
+        run.pass(small.name, small.id, large.name, measure)
+        return
+    }
+    if can_join(table.looks[large.look], table.looks[small.look]) {
+        // Walls meet at corners. Two in one line that run into each other are a fault.
+        let joint = at_most(shared_length(large, small), std.f32.max(large.thickness(), small.thickness()) + rules.overlap_tolerance)
+        if !joint.passes() { run.fail_with(small.name, .Some(small.id), large.name, .Some(joint), "${small.name} runs ${meters(joint.measured)} along inside of ${large.name}, and a joint can have ${meters(joint.allowed)}") }
+        return
+    }
+    run.fail_with(small.name, .Some(small.id), large.name, .Some(measure), "${small.name} stands ${meters(measure.measured)} deep in ${large.name}, and ${meters(measure.allowed)} is allowed")
+}
+
+priv fn can_join(look: levels.KindLook, other: levels.KindLook) -> bool { look.may_join.any({ name => name == other.name }) || other.may_join.any({ name => name == look.name }) }
+
+priv fn Subject.check_ground(subject: Subject, scene: Scene, table: levels.KindTable, rules: RuleSet, falls: [(f32, str)], mut findings: Vec<Finding>) {
+    let floats = subject.begin("float", "objects")
+    let sinks = subject.begin("sink", "objects")
+    for i in 0..scene.things.len() {
+        let thing: view Thing = scene.things[i]
+        let look: view levels.KindLook = table.looks[thing.look]
+        let below = falls[i].1.clone()
+        floats.count += 1
+        sinks.count += 1
+        let gap = at_most(std.f32.max(falls[i].0, 0.0), look.may_hover + rules.gap_tolerance)
+        if !gap.passes() { floats.fail_with(thing.name, .Some(thing.id), below, .Some(gap), "${thing.name} hangs ${meters(gap.measured)} above $below, and ${meters(gap.allowed)} is allowed") } else if gap.measured > 0.001 { floats.pass(thing.name, thing.id, "", gap) }
+        let depth = at_most(std.f32.max(scene.ground_height - thing.bounds.min.y, 0.0), look.may_sink + rules.gap_tolerance)
+        if !depth.passes() { sinks.fail_with(thing.name, .Some(thing.id), "the ground", .Some(depth), "${thing.name} stands ${meters(depth.measured)} deep in the ground, and ${meters(depth.allowed)} is allowed") } else if depth.measured > 0.001 { sinks.pass(thing.name, thing.id, "", depth) }
+    }
+    floats.finish(mut findings)
+    sinks.finish(mut findings)
+}
+
+priv fn Subject.check_field(subject: Subject, scene: Scene, field: levels.Field, mut findings: Vec<Finding>) {
+    let run = subject.begin("field", "items")
+    let items: Vec<(str, u64, math.Vec3, math.Vec3)> = [(thing.name.clone(), thing.id, thing.bounds.min, thing.bounds.max) for thing in scene.things]
+    for point in subject.level.points { items.push((point.name.clone(), point.id.number, point.position, point.position)) }
+    for area in subject.level.areas { items.push((area.name.clone(), area.id.number, area.position, area.position)) }
+    for path in subject.level.paths { for point in path.points { items.push((path.name.clone(), path.id.number, point, point)) } }
+    for (name, id, min, max) in items {
+        run.count += 1
+        let outside = std.f32.max(std.f32.max(field.min.x - min.x, max.x - field.max.x), std.f32.max(field.min.y - min.z, max.z - field.max.y))
+        let measure = at_most(std.f32.max(outside, 0.0), FIELD_TOLERANCE)
+        if !measure.passes() { run.fail_with(name, .Some(id), "", .Some(measure), "$name reaches ${meters(outside)} out of the field, and ${meters(FIELD_TOLERANCE)} is allowed") }
+    }
+    run.finish(mut findings)
+}

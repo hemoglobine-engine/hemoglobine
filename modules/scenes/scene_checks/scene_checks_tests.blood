@@ -1,0 +1,371 @@
+namespace scene_checks
+
+priv const KINDS: str = """
+{"field": {"min": [-20, -20], "max": [20, 20]}, "kinds": {
+  "Wall": {"shape": "Box", "size": [4, 2, 0.4], "may_join": ["Wall"]},
+  "Crate": {"shape": "Box", "size": [1, 1, 1], "data": {"points": 0}},
+  "Pillar": {"shape": "Cylinder", "size": [0.8, 3, 0.8]},
+  "Rock": {"shape": "Sphere", "size": [1.6, 1, 1.6], "may_sink": 0.2},
+  "Gem": {"shape": "Sphere", "size": [0.5, 0.5, 0.5], "is_solid": false, "may_hover": 0.5}
+}}
+"""
+
+// Two walls that meet at a corner, a crate on a crate, a crate that touches a wall, a pillar, a rock and a gem.
+priv const GOOD: [str; 8] = [
+    "{\"id\": 1, \"kind\": \"Wall\", \"position\": [0, 0, -5]}"
+    "{\"id\": 2, \"kind\": \"Wall\", \"position\": [2, 0, -3], \"rotation\": [0, 90, 0]}"
+    "{\"id\": 3, \"kind\": \"Crate\", \"position\": [-5, 0, 0]}"
+    "{\"id\": 4, \"kind\": \"Crate\", \"position\": [-5.2, 1, 0.1], \"rotation\": [0, 30, 0]}"
+    "{\"id\": 5, \"kind\": \"Crate\", \"position\": [0, 0, -4.3]}"
+    "{\"id\": 6, \"kind\": \"Pillar\", \"position\": [5, 0, 5]}"
+    "{\"id\": 7, \"kind\": \"Rock\", \"position\": [8, -0.1, 0], \"scale\": [1.5, 1, 1.2]}"
+    "{\"id\": 8, \"kind\": \"Gem\", \"position\": [-8, 0.4, 0]}"
+]
+
+priv struct Place { folder: str }
+
+priv fn Place.new(name: str) -> Place needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = Place { folder: "/checks/$name" }
+    std.sys.Fs.make_dir_all(place.folder)?
+    place.write("kinds.json", KINDS)?
+    place.write("level.json", level_text(GOOD))?
+    place
+}
+
+priv fn Place.write(place: Place, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write("${place.folder}/$name", std.bytes.of_str(text))? }
+
+priv fn level_text(objects: [str]) -> str {
+    "{\"next_id\": 100, \"objects\": [${std.text.join(objects.to_vec(), ", ")}], \"points\": [{\"id\": 50, \"name\": \"Start\", \"position\": [0, 0, 8]}]}"
+}
+
+// The good level with one more object.
+priv fn level_with(object: str) -> str {
+    let objects = GOOD.to_vec()
+    objects.push(object.clone())
+    level_text(objects)
+}
+
+priv fn faults_of(text: str) -> Vec<Finding> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let place = Place.new("faults")?
+    place.write("level.json", text)?
+    let checker = Checker.new(place.folder)
+    checker.check_all().faults()
+}
+
+// One fault in a line: the rule, the object, the other one, the measured and the allowed number.
+priv fn short(fault: Finding) -> str {
+    let numbers = if fault.measured is .Some(measured) { ", ${std.f64.round(measured * 100.0) / 100.0} of ${fault.allowed ?? 0.0}" } else { "" }
+    "${fault.rule}: ${fault.object}, ${fault.other}$numbers"
+}
+
+priv fn short_lines(faults: [Finding]) -> str { std.text.join([short(fault) for fault in faults], "\n") }
+
+test "a correct level has no fault" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let place = Place.new("good")?
+        let checker = Checker.new(place.folder)
+        let report = checker.check_all()
+        assert report.levels.len() == 1
+        assert short_lines(report.faults()) == ""
+        assert !report.fails()
+        for rule in ["file", "number", "kind", "data", "twin", "overlap", "float", "sink", "field"] { assert report.findings.any({ finding => finding.rule == rule && finding.passed }) }
+    }
+}
+
+test "each broken object is found with its name and the number" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let cases: Vec<(str, str)> = [
+            // The side of the pillar is at 4.6 and the crate ends at 4.9.
+            ("{\"id\": 9, \"kind\": \"Crate\", \"position\": [4.4, 0, 5]}", "overlap: Crate 9, Pillar 6, 0.3 of 0.05")
+            ("{\"id\": 9, \"kind\": \"Crate\", \"position\": [-5, 0.8, 3]}", "float: Crate 9, the ground, 0.8 of 0.02")
+            // The upper crate ends at 2.
+            ("{\"id\": 9, \"kind\": \"Crate\", \"position\": [-5.1, 2.25, 0]}", "float: Crate 9, Crate 4, 0.25 of 0.02")
+            ("{\"id\": 9, \"kind\": \"Gem\", \"position\": [-8, 0.9, 3]}", "float: Gem 9, the ground, 0.9 of 0.52")
+            ("{\"id\": 9, \"kind\": \"Crate\", \"position\": [-5, -0.3, 3]}", "sink: Crate 9, the ground, 0.3 of 0.02")
+            ("{\"id\": 9, \"kind\": \"Rock\", \"position\": [-5, -0.5, 5]}", "sink: Rock 9, the ground, 0.5 of 0.22")
+            ("{\"id\": 9, \"kind\": \"Crate\", \"position\": [20, 0, 3]}", "field: Crate 9, , 0.5 of 0.01")
+            ("{\"id\": 9, \"kind\": \"Pillar\", \"position\": [5, 0, 5]}", "twin: Pillar 9, Pillar 6, 0.0 of 0.01")
+            // Two walls in one line, of which one covers 1.5 m of the other.
+            ("{\"id\": 9, \"kind\": \"Wall\", \"position\": [-2.5, 0, -5]}", "overlap: Wall 9, Wall 1, 1.5 of 0.45")
+            // A wall that hangs is no neighbour of the wall at its end.
+            ("{\"id\": 9, \"kind\": \"Wall\", \"position\": [-4, 0.5, -5]}", "float: Wall 9, the ground, 0.5 of 0.02")
+            ("{\"id\": 9, \"kind\": \"Crate\", \"position\": [-5, 0, 3], \"scale\": [1, 0, 1]}", "number: Crate 9, , 0.0 of 0.001")
+            ("{\"id\": 9, \"kind\": \"Crate\", \"position\": [-5, 0, 3], \"scale\": [1, -2, 1]}", "number: Crate 9, , -2.0 of 0.001")
+            ("{\"id\": 9, \"kind\": \"Crate\", \"position\": [-5, 0, 3000000]}", "number: Crate 9, , 3000000.0 of 100000.0")
+        ]
+        for (object, wanted) in cases {
+            let faults = faults_of(level_with(object))?
+            assert short_lines(faults) == wanted
+            assert faults[0].id == .Some(9)
+            assert faults[0].file == "/checks/faults/level.json"
+        }
+    }
+}
+
+test "a kind, data and a row that nobody can read are found by name" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let cases: Vec<(str, str, str)> = [
+            ("{\"id\": 9, \"kind\": \"Tree\", \"position\": [-5, 0, 3]}", "kind: Tree 9, ", "Tree")
+            ("{\"id\": 9, \"kind\": \"Crate\", \"position\": [-5, 0, 3], \"data\": {\"pints\": 2}}", "data: Crate 9, ", "pints")
+            ("{\"id\": 9, \"kind\": \"Crate\", \"position\": [-5, 0, 3], \"data\": {\"points\": \"two\"}}", "data: Crate 9, ", "points")
+            ("{\"id\": 9, \"kind\": \"Crate\", \"position\": [-5, 0]}", "file: Crate 9, ", "three numbers")
+            ("{\"id\": 3, \"kind\": \"Crate\", \"position\": [-5, 0, 3]}", "file: Crate 3, ", "used twice")
+        ]
+        for (object, wanted, word) in cases {
+            let faults = faults_of(level_with(object))?
+            assert short_lines(faults) == wanted
+            assert faults[0].text.contains(word)
+        }
+        assert short_lines(faults_of("{\"next_id\": 100, \"objects\": [")?) == "file: level.json, "
+    }
+}
+
+// A model file with a box that stands on its origin, in the format that `models` reads.
+priv fn box_model(size: math.Vec3) -> Vec<u8> {
+    let corners: [u32; 36] = [0, 1, 2, 1, 3, 2, 4, 6, 5, 5, 6, 7, 0, 4, 1, 1, 4, 5, 2, 3, 6, 3, 7, 6, 0, 2, 4, 2, 6, 4, 1, 5, 3, 3, 5, 7]
+    let content = std.bytes.Bytes.new()
+    for number in [-size.x * 0.5, 0.0, -size.z * 0.5, size.x * 0.5, size.y, size.z * 0.5] { push_u32(mut content, number.to_bits()) }
+    // Eight corners, one level of detail with 36 indices, and no lines.
+    for number in [8u32, 1, 0, 0, 0, 36] { push_u32(mut content, number) }
+    for axis in 0..3 { for i in 0..8 {
+        let place: u8 = if i >> axis & 1 == 1 { 255 } else { 0 }
+        content.push_byte(place)
+        content.push_byte(place)
+    } }
+    for _ in 0u64..184 { content.push_byte(0) }
+    for corner in corners {
+        content.push_byte(corner.to_u8())
+        content.push_byte(0)
+    }
+    let file = std.bytes.of_str("BOD2").clone()
+    for _ in 0u64..64 { file.push(48) }
+    let size_bytes = content.len().to_u32()
+    for shift in [0u32, 8, 16, 24] { file.push((size_bytes >> shift & 255).to_u8()) }
+    for byte in std.compress.deflate.deflate_zlib(content.view_of()) { file.push(byte) }
+    file
+}
+
+priv fn push_u32(mut bytes: std.bytes.Bytes, number: u32) { for shift in [0u32, 8, 16, 24] { bytes.push_byte((number >> shift & 255).to_u8()) } }
+
+priv const MODEL_KINDS: str = """
+{"field": {"min": [-20, -20], "max": [20, 20]}, "kinds": {
+  "Crate": {"shape": "Box", "size": [1, 1, 1]},
+  "Table": {"model": "../models/table"}
+}}
+"""
+
+test "a model counts with its triangles" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let place = Place.new("models/levels")?
+        std.sys.Fs.make_dir_all("/checks/models/models")?
+        std.sys.Fs.write("/checks/models/models/table.body", box_model(math.Vec3.new(2.0, 1.0, 2.0)))?
+        place.write("kinds.json", MODEL_KINDS)?
+        // A table, a crate on it, a crate that stands in its side, and one that hangs above it.
+        place.write("level.json", level_text([
+            "{\"id\": 1, \"kind\": \"Table\", \"position\": [0, 0, 0]}"
+            "{\"id\": 2, \"kind\": \"Crate\", \"position\": [0.2, 1, 0.1]}"
+            "{\"id\": 3, \"kind\": \"Crate\", \"position\": [1.3, 0, 0]}"
+            "{\"id\": 4, \"kind\": \"Table\", \"position\": [6, 0, 0], \"rotation\": [0, 45, 0], \"scale\": [2, 1, 1]}"
+            "{\"id\": 5, \"kind\": \"Crate\", \"position\": [6, 1.7, 0]}"
+        ]))?
+        let checker = Checker.new("/checks/models")
+        assert short_lines(checker.check_all().faults()) == "overlap: Crate 3, Table 1, 0.2 of 0.05\nfloat: Crate 5, Table 4, 0.7 of 0.02"
+        // The model grows, so the crate on it stands in it now.
+        std.sys.Fs.write("/checks/models/models/table.body", box_model(math.Vec3.new(2.0, 1.1, 2.0)))?
+        let report = checker.check_file("models/table.body")
+        assert report.levels.len() == 1
+        assert short_lines(report.new_faults()) == "overlap: Crate 2, Table 1, 0.1 of 0.05"
+        std.sys.Fs.write("/checks/models/models/table.body", std.bytes.of_str("BOD2 and nothing more"))?
+        assert short_lines(checker.check_file("models/table.body").faults()) == "model: Table 1, \nmodel: Table 4, \nfloat: Crate 2, the ground, 1.0 of 0.02\nfloat: Crate 5, the ground, 1.7 of 0.02"
+        std.sys.Fs.remove("/checks/models/models/table.body")?
+        let missing = checker.check_file("models/table.body").faults()
+        assert missing[0].file == "/checks/models/models/table.body"
+        assert missing[0].text.contains("missing")
+    }
+}
+
+// The good level with a crate that hangs in the air.
+priv fn level_with_fault() -> str { level_with("{\"id\": 9, \"kind\": \"Crate\", \"position\": [-5, 0.8, 3]}") }
+
+priv const HANGS: str = "float: Crate 9, the ground, 0.8 of 0.02"
+
+// The files in memory have folders whose time does not change, so this one takes real files.
+test "a file or a folder is read again only when it has changed" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Test } {
+        let place = Place { folder: "/tmp/hemoglobine-scene-checks-${std.sys.Process.pid()}/levels" }
+        let root = parent_folder(place.folder)
+        defer { try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => () } }
+        std.sys.Fs.make_dir_all("$root/empty")?
+        std.sys.Fs.make_dir_all(place.folder)?
+        place.write("kinds.json", KINDS)?
+        place.write("level.json", level_text(GOOD))?
+        let checker = Checker.new(root)
+        assert !checker.check_all().fails()
+        // Three folders and two files.
+        assert checker.read_count == 5
+        assert !checker.check_all().fails()
+        assert checker.read_count == 5
+        place.write("level.json", level_with_fault())?
+        assert short_lines(checker.check_all().new_faults()) == HANGS
+        // The level, and its folder, in which the write replaces the file.
+        assert checker.read_count == 7
+        // The new file, and its folder.
+        place.write("second.json", level_text(GOOD))?
+        assert checker.check_all().levels.len() == 2
+        assert checker.read_count == 9
+        std.sys.Fs.remove("${place.folder}/second.json")?
+        assert checker.check_all().levels.len() == 1
+        assert checker.read_count == 10
+    }
+}
+
+test "a changed file gives the levels that it has a part in" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let place = Place.new("changed")?
+        place.write("second.json", level_text(GOOD))?
+        place.write("settings.json", "{\"sound\": 1}")?
+        let checker = Checker.new(place.folder)
+        assert checker.check_file("level.json").levels == ["/checks/changed/level.json"]
+        assert checker.check_file("/checks/changed/kinds.json").levels.len() == 2
+        assert checker.check_file("settings.json").levels.len() == 0
+        assert checker.check_file("main.blood").levels.len() == 0
+        // Larger crates stand in the wall and in each other.
+        place.write("kinds.json", KINDS.replace("[1, 1, 1]", "[1.2, 1.2, 1.2]"))?
+        assert checker.check_file("kinds.json").new_faults().any({ fault => fault.object == "Crate 4" && fault.level == "/checks/changed/second.json" })
+        std.sys.Fs.remove("/checks/changed/kinds.json")?
+        assert short_lines(checker.check_file("second.json").faults()) == "kinds_file: kinds.json, "
+    }
+}
+
+test "new faults and those that were there are told apart" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let place = Place.new("new")?
+        place.write("level.json", level_with_fault())?
+        let checker = Checker.new(place.folder)
+        // The file on disk is what was there before.
+        let worse = level_text([GOOD[2], "{\"id\": 9, \"kind\": \"Crate\", \"position\": [-5, 0.8, 3]}", "{\"id\": 10, \"kind\": \"Crate\", \"position\": [3, -0.4, 3]}"])
+        let report = checker.check_text("level.json", worse)
+        assert short_lines(report.faults()) == "float: Crate 9, the ground, 0.8 of 0.02\nsink: Crate 10, the ground, 0.4 of 0.02"
+        assert short_lines(report.new_faults()) == "sink: Crate 10, the ground, 0.4 of 0.02"
+        assert checker.check_text("level.json", worse).new_faults().len() == 0
+        // A fault that grows counts as new.
+        assert short_lines(checker.check_text("level.json", worse.replace("0.8", "1.2")).new_faults()) == "float: Crate 9, the ground, 1.2 of 0.02"
+    }
+}
+
+test "an accepted fault counts again when it grows" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let place = Place.new("accepted")?
+        place.write("level.json", level_with_fault())?
+        let checker = Checker.new(place.folder)
+        let report = checker.check_all()
+        assert report.fails()
+        checker.accept(report)?
+        let accepted = checker.check_all()
+        assert !accepted.fails()
+        assert accepted.lines().any({ line => line.starts_with("known float: Crate 9") })
+        // Another checker, such as the one of a hook, reads the same file.
+        let other = Checker.new(place.folder)
+        assert !other.check_file("level.json").fails()
+        place.write("level.json", level_with_fault().replace("0.8", "1.2"))?
+        assert short_lines(checker.check_all().faults()) == "float: Crate 9, the ground, 1.2 of 0.02"
+        place.write("level.json", level_with_fault())?
+        place.write("known_faults.json", "{\"faults\": 3}")?
+        let broken = checker.check_all()
+        assert short_lines(broken.faults()) == HANGS
+        assert broken.notes.len() == 1
+        assert broken.notes[0].contains("known_faults.json")
+    }
+}
+
+test "a level that is damaged or gone does not leave without a word" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let place = Place.new("gone")?
+        let checker = Checker.new(place.folder)
+        assert !checker.check_all().fails()
+        place.write("level.json", level_text(GOOD).replace("next_id", "next"))?
+        assert short_lines(checker.check_all().faults()) == "file: level.json, "
+        place.write("level.json", "")?
+        assert short_lines(checker.check_all().faults()) == "file: level.json, "
+        // A checker that has never seen the level finds it beside the kinds.
+        let other = Checker.new(place.folder)
+        assert short_lines(other.check_all().faults()) == "file: level.json, "
+        std.sys.Fs.remove("/checks/gone/level.json")?
+        let report = checker.check_all()
+        assert report.levels.len() == 0
+        assert report.notes[0].contains("level.json is gone")
+        assert !checker.check_all().notes[0].contains("is gone")
+    }
+}
+
+// A room of four walls around the origin, with a start in it and a gem on each side of the wall at x = 4.
+priv fn room_text(east: str) -> str {
+    let objects: Vec<str> = [
+        "{\"id\": 1, \"kind\": \"Wall\", \"position\": [0, 0, -4], \"scale\": [2, 1, 1]}"
+        "{\"id\": 2, \"kind\": \"Wall\", \"position\": [0, 0, 4], \"scale\": [2, 1, 1]}"
+        "{\"id\": 3, \"kind\": \"Wall\", \"position\": [-4, 0, 0], \"rotation\": [0, 90, 0], \"scale\": [2, 1, 1]}"
+        east.clone()
+    ]
+    objects.push("{\"id\": 10, \"kind\": \"Gem\", \"position\": [2, 0.4, 2]}")
+    objects.push("{\"id\": 11, \"kind\": \"Gem\", \"position\": [7, 0.4, 0]}")
+    level_text(objects).replace("[0, 0, 8]", "[0, 0, 0]").replace("}]}", "}], \"areas\": [{\"id\": 51, \"name\": \"Exit\", \"position\": [8, 0, 2], \"height\": 3, \"size\": [2, 2]}]}")
+}
+
+priv const REACH: str = "{\"rules\": [{\"rule\": \"reach\", \"from\": \"Start\", \"to\": \"Gem\", \"within\": 0.8}, {\"rule\": \"reach\", \"from\": \"Start\", \"to\": \"Exit\"}, {\"rule\": \"count\", \"of\": \"Gem\", \"at_least\": 2, \"at_most\": 2}]}"
+
+test "a walker has to reach what the rules name" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let place = Place.new("reach")?
+        place.write("rules.json", REACH)?
+        let checker = Checker.new(place.folder)
+        // The wall in the east has a door between its two halves.
+        place.write("level.json", room_text("{\"id\": 4, \"kind\": \"Wall\", \"position\": [4, 0, -2.5], \"rotation\": [0, 90, 0]}"))?
+        let open_room = checker.check_all()
+        assert short_lines(open_room.faults()) == ""
+        assert open_room.findings.any({ finding => finding.rule == "reach" && finding.passed && finding.text.contains("2 ways from Start to Gem") })
+        // Without a door the walker ends at the wall, 0.2 m thick on this side, with a radius of 0.25 m.
+        place.write("level.json", room_text("{\"id\": 4, \"kind\": \"Wall\", \"position\": [4, 0, 0], \"rotation\": [0, 90, 0], \"scale\": [2, 1, 1]}"))?
+        let faults = checker.check_all().new_faults()
+        assert [fault.object.clone() for fault in faults] == ["Gem 11", "Exit"]
+        for fault in faults { if fault.measured is .Some(distance) { assert distance > 3.3 && distance < 3.8 } else { assert false } }
+        // A low step stops nobody.
+        place.write("level.json", room_text("{\"id\": 4, \"kind\": \"Wall\", \"position\": [4, 0, 0], \"rotation\": [0, 90, 0], \"scale\": [2, 0.15, 1]}"))?
+        assert short_lines(checker.check_all().faults()) == ""
+    }
+}
+
+test "a wall of triangles stops a walker, and a hollow model does not" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let place = Place.new("reach_model")?
+        place.write("rules.json", REACH)?
+        place.write("kinds.json", KINDS.replace("\n}}", ", \"Gate\": {\"model\": \"gate\", \"may_join\": [\"Wall\"], \"may_hover\": 3}}}"))?
+        std.sys.Fs.write("/checks/reach_model/gate.body", box_model(math.Vec3.new(0.4, 2.0, 7.4)))?
+        let checker = Checker.new(place.folder)
+        place.write("level.json", room_text("{\"id\": 4, \"kind\": \"Gate\", \"position\": [4, 0, 0]}"))?
+        assert short_lines(checker.check_all().faults()) == "reach: Gem 11, Start, 3.47 of 0.8\nreach: Exit, Start, 3.45 of 0.5"
+        // The same gate over the head of the walker.
+        place.write("level.json", room_text("{\"id\": 4, \"kind\": \"Gate\", \"position\": [4, 2.1, 0]}"))?
+        assert short_lines(checker.check_all().faults()) == ""
+    }
+}
+
+test "rules count, and a wrong rule is a fault" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let place = Place.new("rules")?
+        let checker = Checker.new(place.folder)
+        let cases: Vec<(str, str)> = [
+            ("{\"rule\": \"count\", \"of\": \"Crate\", \"at_least\": 4}", "count: Crate, , 3.0 of 4.0")
+            ("{\"rule\": \"count\", \"of\": \"Crate\", \"at_most\": 2}", "count: Crate, , 3.0 of 2.0")
+            ("{\"rule\": \"count\", \"of\": \"Crate\", \"at_least\": 3, \"at_most\": 3}", "")
+            ("{\"rule\": \"count\", \"of\": \"Tree\", \"at_least\": 1}", "count: Tree, ")
+            ("{\"rule\": \"count\", \"of\": \"Crate\"}", "rules_file: rules.json, ")
+            ("{\"rule\": \"reach\", \"from\": \"Start\", \"to\": \"Door\"}", "reach: Door, ")
+            ("{\"rule\": \"sees\", \"from\": \"Start\", \"to\": \"Gem\"}", "rules_file: rules.json, ")
+            ("{\"rule\": \"count\", \"of\": \"Crate\", \"at_least\": 9, \"levels\": [\"other.json\"]}", "")
+        ]
+        for (rule, wanted) in cases {
+            place.write("rules.json", "{\"rules\": [$rule]}")?
+            assert short_lines(checker.check_all().faults()) == wanted
+        }
+    }
+}

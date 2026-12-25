@@ -1,0 +1,354 @@
+namespace game_editor
+
+priv const PIECES: [str; 3] = ["position", "turn", "scale"]
+priv const NOTICE_TICKS: u64 = 50
+
+fn Editor.receive(mut editor: Editor, mut bench: workbench.Workbench, move msg: Msg, mut commands: ui.Cmds<Msg>) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    // A tip ends with the first thing that the person does.
+    if !(msg is .Wake | .Tick | .Pointer(_) | .PointAt { .. } | .PointAway) { editor.tip = Tip {} }
+    match move msg {
+        .PointAt { text, area } => editor.tip.point_at(text, area)
+        .PointAway => editor.tip.state.on_leave(TIP_TIMING)
+        .TitleDoubleClick => if !editor.is_headless { platform.act_on_title_double_click() }
+        .Wake => editor.update(mut bench)
+        .Tick => editor.tick(mut bench)
+        .Resized(info) => { editor.window = info }
+        .Pointer(event) => editor.handle_pointer(event)
+        .OpenProject(index) => editor.open_project(mut bench, index)
+        .OpenStartScreen => editor.open_start_screen(bench)
+        .CloseStartScreen => editor.close_start_screen()
+        .OpenFile(path) => editor.open_file(mut bench, path)
+        .OpenGame(number) => editor.open_game(mut bench, number)
+        .Start => editor.start(mut bench, false)
+        .StartInWindow => editor.start(mut bench, true)
+        .Stop => editor.stop(mut bench)
+        .Hold => {
+            editor.is_held = !editor.is_held
+            editor.ask("hold", "{\"on\":${editor.is_held}}", .Quiet)
+        }
+        .Step => {
+            editor.is_held = true
+            editor.ask("step", "{\"steps\":1}", .Quiet)
+        }
+        .Speed(factor) => {
+            editor.speed = factor
+            editor.ask("speed", "{\"factor\":$factor}", .Quiet)
+        }
+        .SetMode(mode) => editor.set_mode(mode)
+        .SetHandle(handle) => { editor.handle = handle }
+        .ShowShelf(shelf) => {
+            editor.shelf = shelf
+            editor.ticks = 0
+            editor.poll()
+        }
+        .ShowSide(side) => { editor.side = side }
+        .ShowPage(page) => { editor.page = page }
+        .DragEdge { edge, by, is_start } => editor.drag_edge(edge, by, is_start)
+        .Search(text) => {
+            editor.search = move text
+            editor.list_revision += 1
+            editor.ask("find", "{\"name\":${std.json.encode(editor.search)},\"limit\":300}", .Objects)
+        }
+        .Select(name) => editor.select(name)
+        .Frame => {
+            editor.set_mode(.Inspect)
+            editor.frame_object()
+        }
+        .EditObject { field, text } => editor.edit_object(field, text)
+        .ToggleObject => if editor.object is .Some(object) { editor.change_object("\"visible\":${!object.is_shown}") }
+        .FreeObject => {
+            editor.change_object("\"free\":true")
+            editor.held.retain({ name => name != editor.selected })
+        }
+        .SetLight { name, value } => editor.set_light(name, value)
+        .ResetLight => {
+            editor.light.clear()
+            editor.ask("set_rendering", "{}", .Quiet)
+        }
+        .PickCommand(name) => editor.open_form(name)
+        .EditArgument { name, text } => editor.edit_argument(name, text)
+        .RunCommand => editor.run_form(mut bench)
+        .OpenPalette => {
+            editor.is_palette_open = !editor.is_palette_open
+            editor.palette_text = ""
+            editor.palette_index = 0
+            if editor.is_palette_open { commands.focus(palette_field()) }
+        }
+        .ClosePalette => { editor.is_palette_open = false }
+        .PaletteText(text) => {
+            editor.palette_text = move text
+            editor.palette_index = 0
+        }
+        .PaletteMove(by) => {
+            let count = editor.palette_entries().len()
+            if count > 0 { editor.palette_index = ((editor.palette_index.to_i64() + by + count.to_i64()) % count.to_i64()).to_u64() }
+        }
+        .PaletteRun(index) => editor.run_palette(index, mut commands)
+        .PaletteEnter => editor.run_palette(editor.palette_index, mut commands)
+        .SelectItem(id) => editor.select_item(id)
+        .AddItem(name) => editor.add_item(name)
+        .EditItem { name, text } => {
+            set_draft(mut editor.item_drafts, name, text)
+            // A switch has nothing to finish, so its change goes out at once.
+            if editor.item is .Some(item) { if item.properties.any({ property => property.name == name && property.kind == "flag" }) { editor.commit_item(name) } }
+        }
+        .CommitItem { name } => editor.commit_item(name)
+        .LevelCommand(name) => editor.run_level_command(name)
+        .CopyItem => if editor.level_item() is .Some(id) {
+            editor.ask("level_change", "{\"ids\":[$id],\"copy\":true,\"move_by\":[1,0,1]}", .Quiet)
+            editor.ask_for_level()
+        }
+        .Delete => if editor.level_item() is .Some(id) {
+            editor.ask("level_delete", "{\"ids\":[$id]}", .Quiet)
+            editor.select("")
+            editor.ask_for_level()
+        }
+        .Undo => editor.run_level_command("level_undo")
+        .Redo => editor.run_level_command("level_redo")
+        .Save => editor.run_level_command("level_save")
+        .ToggleAdd => { editor.is_adding = !editor.is_adding }
+        .Profile => if !editor.has_asked({ purpose => purpose is .Profile }) { editor.ask("profile", "{\"seconds\":1}", .Profile) }
+        .OpenPlace(place) => editor.open_place(mut bench, place)
+        .DropNotice => { editor.notice = "" }
+        .OpenNewGame => {
+            editor.open_new_game(bench)
+            commands.focus(title_field())
+        }
+        .CloseNewGame => editor.close_new_game(mut bench)
+        .NewGameTitle(text) => editor.edit_new_game({ mut page => page.title = text.clone() })
+        .NewGameFolder(text) => editor.edit_new_game({ mut page => page.parent = text.clone() })
+        .CreateGame => editor.create_game(mut bench)
+        .ChooseFolder(wish) => { editor.wanted_folder = .Some(wish) }
+        .OpenFolder(path) => { let _ = editor.open_folder(mut bench, path) }
+    }
+    editor.look_at_games(bench)
+    editor.send_requests(mut bench)
+}
+
+priv fn Editor.tick(mut editor: Editor, mut bench: workbench.Workbench) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    editor.ticks += 1
+    let _ = editor.tip.state.tick(TICK_MILLISECONDS, TIP_TIMING)
+    if editor.ticks % 10 == 1 { bench.find_other_games() }
+    editor.update(mut bench)
+    if editor.ticks % 10 == 1 {
+        editor.look_at_files()
+        editor.check_levels()
+    }
+    editor.fit_picture()
+    editor.poll()
+    for draft in mut editor.drafts { draft.age += 1 }
+    editor.drafts.retain({ draft => draft.age < 20 })
+    editor.notice_age += 1
+    if editor.notice_age > NOTICE_TICKS { editor.notice = "" }
+}
+
+fn Editor.open_project(mut editor: Editor, mut bench: workbench.Workbench, index: u64) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    editor.turn_to(index)
+    let name = editor.projects[index].name.clone()
+    let running = editor.games.find_index({ game => game.name == name && game.state != .Ended })
+    if running is .Some(at) { editor.open_game(mut bench, editor.games[at].number) } else {
+        editor.show_game(0)
+        editor.select("")
+    }
+}
+
+// Shows the scene and the files of a project instead of the start screen.
+priv fn Editor.turn_to(mut editor: Editor, index: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    editor.start_screen = .None
+    if editor.project != .Some(index) || editor.checks.is_none() {
+        editor.open_folders.clear()
+        editor.checks = .Some(LevelChecks.new(editor.projects[index].folder))
+    }
+    editor.project = .Some(index)
+    editor.look_at_files()
+    editor.check_levels()
+    editor.note_recent(editor.projects[index].folder.clone())
+}
+
+priv fn Editor.open_game(mut editor: Editor, mut bench: workbench.Workbench, number: u64) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let .Some(index) = editor.find_game(number) else { return }
+    let name = editor.games[index].name.clone()
+    if editor.find_project(name) is .Some(found) { editor.turn_to(found) }
+    bench.connect_game(number)
+    editor.select("")
+    // The game must send its events once more to a view that comes back.
+    editor.greeted.retain({ other => other != number })
+    editor.show_game(number)
+}
+
+fn Editor.start(mut editor: Editor, mut bench: workbench.Workbench, has_window: bool) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let .Some(index) = editor.project else {
+        editor.refuse("Open a project first")
+        return
+    }
+    if editor.ticks < editor.agent_input_until && editor.has_fault_now() {
+        editor.page = .Problems
+        editor.refuse("The levels have faults, so an agent cannot start the game. The page Problems names them.")
+        return
+    }
+    if !editor.projects[index].is_game {
+        editor.open_form("run_program")
+        editor.edit_argument("program", editor.projects[index].name.clone())
+        editor.run_form(mut bench)
+        return
+    }
+    if editor.next_game != 0 && !has_window {
+        editor.refuse("The new build is on its way already")
+        return
+    }
+    let is_own = if editor.current() is .Some(at) { editor.games[at].is_own } else { false }
+    if !has_window && is_own && editor.has_unsaved(editor.game) {
+        if editor.wants_order_again("start") { return }
+        editor.discarded = editor.game
+    }
+    // A second press while the game still starts begins again. Two copies must not run.
+    if editor.current() is .Some(at) { if !has_window && editor.games[at].is_own && (editor.games[at].state == .Building || editor.games[at].state == .Starting) { editor.end_game(mut bench, editor.game, false) } }
+    editor.problems = ""
+    if editor.fault_lines().len() > 0 { editor.page = .Problems }
+    let stage = editor.stage_area()
+    let scale = std.f32.max(editor.window.scale, 1.0)
+    let number = bench.start_game(index, workbench.StartOptions { has_window, width: (stage.w * scale).to_u64(), height: (stage.h * scale).to_u64(), scale })
+    if has_window { return }
+    if editor.is_running() {
+        editor.next_game = number
+        editor.replaced_game = editor.game
+    } else { editor.show_game(number) }
+}
+
+priv fn Editor.stop(mut editor: Editor, mut bench: workbench.Workbench) needs { platform.Rt, std.sys.Process } {
+    let discards = editor.has_unsaved(editor.game)
+    if discards && editor.wants_order_again("stop") { return }
+    if editor.next_game != 0 {
+        editor.end_game(mut bench, editor.next_game, false)
+        editor.next_game = 0
+    }
+    editor.end_game(mut bench, editor.game, discards)
+}
+
+priv fn Editor.set_mode(mut editor: Editor, mode: Mode) {
+    if editor.mode == mode { return }
+    editor.mode = mode
+    editor.drag = .None
+    if mode == .Inspect { editor.take_camera() } else { editor.ask("set_camera", "{\"free\":true}", .Quiet) }
+}
+
+priv fn Editor.drag_edge(mut editor: Editor, edge: Edge, by: f32, is_start: bool) {
+    if is_start { editor.edge_start = match edge { .Left => editor.left_width, .Right => editor.right_width, .Bottom => editor.bottom_height } }
+    match edge {
+        .Left => { editor.left_width = std.f32.clamp(editor.edge_start + by, 180.0, 460.0) }
+        .Right => { editor.right_width = std.f32.clamp(editor.edge_start - by, 220.0, 520.0) }
+        .Bottom => { editor.bottom_height = std.f32.clamp(editor.edge_start - by, 34.0, std.f32.max(editor.window.h - TOP_HEIGHT - 160.0, 34.0)) }
+    }
+}
+
+fn Editor.select(mut editor: Editor, name: str) {
+    if editor.selected == name { return }
+    editor.selected = "$name"
+    editor.object = .None
+    editor.drag = .None
+    editor.wants_frame = false
+    editor.drafts.clear()
+    editor.item = .None
+    editor.item_drafts.clear()
+    editor.list_revision += 1
+    editor.level_revision += 1
+    if name == "" { return }
+    editor.side = .Object
+    editor.ask("find", "{\"name\":${std.json.encode(name)},\"limit\":40}", .Selected)
+    editor.ask_for_level()
+}
+
+fn set_draft(mut drafts: Vec<Draft>, name: str, text: str) {
+    if drafts.find_index({ draft => draft.name == name }) is .Some(index) {
+        drafts[index].text = "$text"
+        drafts[index].age = 0
+    } else { drafts.push(Draft { name: "$name", text: "$text" }) }
+}
+
+fn draft_or(drafts: [Draft], name: str, value: str) -> str { if drafts.find_index({ draft => draft.name == name }) is .Some(index) { drafts[index].text.clone() } else { "$value" } }
+
+fn object_numbers(object: inspection.ObjectReport) -> Vec<f32> {
+    let turn = object_turn(object)
+    let place = if object.position is .Some(position) { inspection.to_point(position) } else { inspection.to_point(object.center) }
+    [place.x, place.y, place.z, turn.x, turn.y, turn.z, object.scale ?? 1.0]
+}
+
+// `field` counts through place, turn and scale. A text that is no number stays in the field until it is one.
+priv fn Editor.edit_object(mut editor: Editor, field: u64, text: str) {
+    set_draft(mut editor.drafts, "$field", text)
+    let .Some(number) = (try { std.num.parse_f64(text.trim())? }).ok() else { return }
+    let .Some(object) = editor.object else { return }
+    let numbers = object_numbers(object)
+    numbers[field] = number.to_f32()
+    let start = field / 3 * 3
+    let value = if field == 6 { "${numbers[6]}" } else { "[${numbers[start]},${numbers[start + 1]},${numbers[start + 2]}]" }
+    editor.change_object("\"${PIECES[field / 3]}\":$value")
+}
+
+// `change` is the inside of a JSON object. The game holds the object there until it gets it back.
+fn Editor.change_object(mut editor: Editor, change: str) {
+    if !editor.held.any({ name => name == editor.selected }) { editor.held.push(editor.selected.clone()) }
+    editor.ask("set_object", "{\"object\":${std.json.encode(editor.selected)},$change}", .Selected)
+}
+
+priv fn Editor.set_light(mut editor: Editor, name: str, value: f32) {
+    if editor.light.find_index({ entry => entry.0 == name }) is .Some(index) { editor.light[index] = ("$name", value) } else { editor.light.push(("$name", value)) }
+    let parts: Vec<str> = ["\"$known\":$number" for (known, number) in editor.light]
+    editor.ask("set_rendering", "{${std.text.join(parts, ",")}}", .Quiet)
+}
+
+// The item of the level behind the selected object. A game labels it with its name and its number.
+fn Editor.level_item(editor: Editor) -> Option<u64> {
+    let .Some(level) = editor.level else { return .None }
+    if editor.selected == "" { return .None }
+    for item in level.items { if item_label(item) == editor.selected || (item.name == editor.selected && !level.items.any({ other => other.name == item.name && other.id != item.id })) { return .Some(item.id) } }
+    .None
+}
+
+fn item_label(item: LevelRow) -> str { if item.section == "object" { "${item.name} ${item.id}" } else { item.name.clone() } }
+
+priv fn Editor.select_item(mut editor: Editor, id: u64) {
+    let name = ""
+    if editor.level is .Some(level) { for item in level.items { if item.id == id { name = item_label(item) } } }
+    editor.select(name)
+    editor.ask("level_select", "{\"ids\":[$id]}", .Quiet)
+}
+
+// The new item stands in the middle of the picture.
+priv fn Editor.add_item(mut editor: Editor, name: str) {
+    editor.is_adding = false
+    let area = editor.picture_area()
+    let at = editor.view.ground_point(area.w * 0.5, area.h * 0.5) ?? math.Vec2.ZERO
+    editor.ask("level_add", "{\"item\":${std.json.encode(name)},\"at\":[${at.x},${at.y}]}", .Quiet)
+    editor.ask_for_level()
+}
+
+priv fn Editor.commit_item(mut editor: Editor, name: str) {
+    let .Some(id) = editor.level_item() else { return }
+    let .Some(at) = editor.item_drafts.find_index({ draft => draft.name == name }) else { return }
+    let text = editor.item_drafts[at].text.clone()
+    let kind = if editor.item is .Some(item) { if item.properties.find_index({ property => property.name == name }) is .Some(index) { item.properties[index].kind.clone() } else { "text" } } else { "text" }
+    let value = if kind == "text" { std.json.encode(text) } else { text.clone() }
+    if (try { std.json.decode<std.json.Value>(value)? }).ok().is_none() {
+        editor.say("$name does not take $text")
+        return
+    }
+    editor.item_drafts.retain({ draft => draft.name != name })
+    editor.ask("level_change", "{\"ids\":[$id],\"values\":{${std.json.encode(name)}:$value}}", .Quiet)
+    editor.ask_for_level()
+}
+
+priv fn Editor.run_level_command(mut editor: Editor, name: str) {
+    if !editor.has_command(name) {
+        editor.refuse("This game has no level to change")
+        return
+    }
+    editor.ask(name, "{}", .Quiet)
+    editor.ask_for_level()
+}
+
+// `place` is FILE:LINE:COLUMN from the compiler.
+priv fn Editor.open_place(mut editor: Editor, mut bench: workbench.Workbench, place: str) needs { std.sys.Process, std.sys.Clock } {
+    let parts = std.text.split(place, ":")
+    let _ = bench.start_job("open ${parts[0]}", ["/usr/bin/open", "-t", "${parts[0]}"])
+}

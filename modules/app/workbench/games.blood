@@ -1,0 +1,182 @@
+namespace workbench
+
+// A game that is silent for longer than this at its start is late.
+priv const LATE_NANOSECONDS: u64 = 60_000_000_000
+priv const LAST_LINES: u64 = 25
+
+pub struct StartOptions { pub has_window: bool = false, pub width: u64 = 1600, pub height: u64 = 1000, pub scale: f32 = 2.0, pub arguments: Vec<str> = [] }
+
+@derive(Copy, Eq) pub enum GameState { Building, Starting, Running, Ended }
+
+// One game from its build to its end. `number` stays the same all the time, and `process` is 0 until the game runs.
+pub struct Game {
+    pub number: u64
+    pub name: str
+    pub state: GameState
+    pub process: u64 = 0
+    pub is_offscreen: bool
+    // True for a game that this workbench started. Another agent or a person may have started the others.
+    pub is_own: bool
+    pub commands: Vec<harness.CommandInfo> = []
+    // Why the game ended or did not start, or what `is_late` means for it.
+    pub problem: str = ""
+    // False for a game that a person closed or that ended by itself without a fault.
+    pub has_failed: bool = false
+    pub build_seconds: f64 = 0.0
+    // The changes after this moment are not in the game.
+    pub built_from: Option<std.time.Timestamp> = .None
+    priv project: Option<u64> = .None
+    priv job: Option<u64> = .None
+    priv options: StartOptions = StartOptions {}
+    priv started: u64 = 0
+    priv log_path: str = ""
+    priv child: Vec<std.sys.IoChild> = []
+    priv client: Vec<harness.Client> = []
+    priv commands_request: u64 = 0
+    priv is_quitting: bool = false
+    // The last moment at which the game said something.
+    pub heard_at: u64 = 0
+}
+
+pub enum Reply {
+    Result { pub game: u64, pub request: u64, pub value: str }
+    Failure { pub game: u64, pub request: u64, pub text: str }
+    Event { pub game: u64, pub name: str, pub value: str }
+}
+
+fn Game.launch(mut game: Game, project: Project, log_folder: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    game.log_path = "$log_folder/${project.package}-${game.number}-${std.sys.Process.pid()}.txt"
+    let command = std.sys.command("/usr/bin/env")
+    let mode = if game.is_offscreen { "offscreen" } else { "window" }
+    for word in ["HEMOGLOBINE_HARNESS=$mode", "HEMOGLOBINE_PICTURE=${game.options.width}x${game.options.height}@${game.options.scale}", project.program.clone()] { std.sys.arg(mut command, word) }
+    for argument in game.options.arguments { std.sys.arg(mut command, argument) }
+    std.sys.in_dir(mut command, project.folder)
+    // The game goes on when this program ends, so its words go into a file and not into a pipe.
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: game.log_path.clone() }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true }
+    game.started = std.sys.Clock.now()
+    game.state = .Starting
+    try {
+        std.sys.Fs.make_dir_all(log_folder)?
+        let child = std.sys.spawn_io(command, options)?
+        game.process = child.pid().to_u64()
+        game.child.push(move child)
+    } catch { std.sys.IoError { kind, path } => game.end("$path did not start: ${kind.message()}") }
+}
+
+fn Game.end(mut game: Game, problem: str, has_failed: bool = true) {
+    game.state = .Ended
+    game.has_failed = has_failed
+    game.problem = "$problem"
+}
+
+fn Game.connect(mut game: Game, session: harness.Session, own_name: str) needs { platform.Rt, std.sys.Clock } {
+    let .Some(client) = harness.Client.open(session) else { return }
+    game.heard_at = std.sys.Clock.now()
+    if own_name != "" { let _ = client.send("introduce", "{\"name\":${std.json.encode(own_name)}}") }
+    game.commands_request = client.send("commands")
+    game.client.push(move client)
+}
+
+pub fn Game.is_connected(game: Game) -> bool { game.client.len() > 0 }
+
+// True for a game that runs for a minute and has not answered yet. Its words are in `problem`. It becomes Running when it answers.
+pub fn Game.is_late(game: Game) -> bool { game.state == .Starting && game.problem != "" }
+
+fn Game.last_words(game: Game) -> str needs { std.sys.Fs } {
+    let .Some(text) = (try { std.text.from_utf8_lossy(std.sys.Fs.read(game.log_path)?) }).ok() else { return "" }
+    let lines = std.text.split(text.trim(), "\n")
+    let first = if lines.len() > LAST_LINES { lines.len() - LAST_LINES } else { 0 }
+    std.text.join(["${lines[i]}" for i in first..lines.len()], "\n")
+}
+
+priv fn Game.quoted_words(game: Game) -> str needs { std.sys.Fs } {
+    let words = game.last_words()
+    if words == "" { "" } else { " Its last words:\n$words" }
+}
+
+// Reads what the game says, and notices its end. The answers go into `replies`.
+fn Game.update(mut game: Game, sessions: [harness.Session], own_name: str, mut replies: Vec<Reply>) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if game.state == .Starting && game.is_own {
+        if game.client.len() == 0 { if sessions.find_index({ session => session.process == game.process }) is .Some(index) { game.connect(sessions[index], own_name) } }
+        if game.problem == "" && std.sys.Clock.now() - game.started > LATE_NANOSECONDS { game.problem = "${game.name} has not answered for a minute. It still loads, or it hangs. Does its loop call `app.next_frame`?${game.quoted_words()}" }
+    }
+    let messages: Vec<harness.Message> = []
+    let is_there = game.client.len() == 0 || game.client[0].receive(mut messages)
+    if messages.len() > 0 { game.heard_at = std.sys.Clock.now() }
+    for message in messages {
+        match message {
+            .Result { request, value } => if request == game.commands_request {
+                game.commands = (try { std.json.decode<Vec<harness.CommandInfo>>(value)? }).ok() ?? []
+                game.state = .Running
+                game.problem = ""
+            } else { replies.push(.Result { game: game.number, request, value: value.clone() }) }
+            .Failure { request, text } => replies.push(.Failure { game: game.number, request, text: text.clone() })
+            .Event { name, value } => replies.push(.Event { game: game.number, name: name.clone(), value: value.clone() })
+        }
+    }
+    if !is_there {
+        let clients = std.mem.take(mut game.client)
+        for client in move clients { client.close() }
+    }
+    game.notice_end(is_there)
+}
+
+priv fn Game.notice_end(mut game: Game, is_there: bool) needs { std.sys.Process, std.sys.Fs, platform.Rt } {
+    if game.state == .Ended { return }
+    if game.child.len() == 0 {
+        if !is_there { game.end("${game.name} has ended", false) }
+        return
+    }
+    let exit = game.child[0].try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+    let .Some(end) = exit else { return }
+    let children = std.mem.take(mut game.child)
+    for child in move children { let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown } }
+    let is_clean = if end is .Code { code } { code == 0 } else { false }
+    if is_clean && (game.is_quitting || game.state == .Running) {
+        game.end("${game.name} has ended", false)
+        return
+    }
+    game.end("${game.name} ${end_words(end)}.${game.quoted_words()}")
+}
+
+fn Game.send(mut game: Game, command: str, arguments: str) -> Option<u64> needs { platform.Rt } {
+    if game.client.len() == 0 { return .None }
+    .Some(game.client[0].send(command, arguments))
+}
+
+// Asks the game to end like a player who closes the window. One of this workbench that does not listen yet ends at once.
+// A game with changes that no file has refuses, unless `discards` throws them away. The answer comes under the number.
+fn Game.quit(mut game: Game, discards: bool = false) -> Option<u64> needs { std.sys.Process, platform.Rt } {
+    if game.is_connected() && !game.is_late() {
+        game.is_quitting = true
+        return game.send("quit", "{\"discard_changes\":$discards}")
+    }
+    if game.is_own { game.kill() }
+    .None
+}
+
+// Ends a game of this workbench that does not listen any more.
+fn Game.kill(mut game: Game) needs { std.sys.Process, platform.Rt } {
+    let children = std.mem.take(mut game.child)
+    for child in move children { child.abort() }
+    let clients = std.mem.take(mut game.client)
+    for client in move clients { client.close() }
+    game.end("${game.name} was stopped", false)
+}
+
+fn Game.wait_file(game: Game) -> Option<i32> { if game.client.len() == 0 { .None } else { .Some(game.client[0].file_number()) } }
+
+// Lets the game run on without this workbench. A game without a window ends by itself when nobody asks it anything for ten minutes.
+fn Game.leave(move game: Game) needs { std.sys.Process, platform.Rt } {
+    let Game { child, client, .. } = move game
+    for open_client in move client { open_client.close() }
+    for running in move child {
+        match move running.detach() {
+            .Ok(_) => ()
+            .Err(refused) => {
+                let std.sys.IoDetachError { child, .. } = move refused
+                child.abort()
+            }
+        }
+    }
+}

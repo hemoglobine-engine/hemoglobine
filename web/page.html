@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#090707">
+<title>TITLE</title>
+<style>
+  html,body { margin:0; height:100%; background:#090707; color:#ff190e; font:16px/1.4 system-ui,sans-serif; overflow:hidden }
+  canvas { position:fixed; inset:0; width:100%; height:100%; touch-action:none; user-select:none; -webkit-user-select:none; outline:none }
+  p { position:fixed; inset:auto 20px 20px; margin:0 }
+</style>
+<canvas id="surface" tabindex="0" role="application" aria-label="TITLE"></canvas>
+<p role="alert" hidden></p>
+<script type="module">
+// The game computes its picture as rectangles. This page only draws them, and hands over keys and fingers. web/frame.blood.txt is the other side.
+const FRAME = 0, KEY = 1, DOWN = 2, MOVE = 3, UP = 4, STROKE_BYTES = 20
+const canvas = document.querySelector('canvas'), note = document.querySelector('p')
+const stop = text => { note.textContent = text; note.hidden = false; isStopped = true }
+let isStopped = false, isVisible = true
+
+const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false })
+if (!gl) stop('This game needs WebGL 2.')
+const { instance } = await WebAssembly.instantiateStreaming(fetch('game.wasm'))
+const game = instance.exports
+game.__wasm_call_ctors?.()
+const handle = game.open_game(matchMedia('(prefers-reduced-motion: reduce)').matches)
+const send = (event, a, b = 0, c = 0) => {
+  if (isStopped) return 0
+  try { return game.step_game(handle, event, a, b, c) >>> 0 } catch (error) { stop('The game stopped. Load the page again.'); throw error }
+}
+
+// The colors go to the shader as light, so that covered shares mix as light does.
+const inkAt = game.blood_alloc(256, 16) >>> 0
+const inks = Array.from({ length: game.read_inks(inkAt, 64) }, (_, i) => {
+  const ink = new DataView(game.memory.buffer).getUint32(inkAt + i * 4, true), opacity = (ink >>> 24) / 255
+  return [...[16, 8, 0].map(shift => (ink >>> shift & 255) / 255).map(c => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4) * opacity), opacity]
+}).flat()
+const program = (vertex, fragment) => {
+  const made = gl.createProgram()
+  for (const [kind, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+    const shader = gl.createShader(kind)
+    gl.shaderSource(shader, '#version 300 es\nprecision highp float;' + source)
+    gl.compileShader(shader)
+    gl.attachShader(made, shader)
+  }
+  gl.linkProgram(made)
+  if (!gl.getProgramParameter(made, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(made))
+  return made
+}
+// A rectangle covers the pixels at its edges by the share that lies in it.
+const strokes = program(`
+  layout(location=0) in vec4 box; layout(location=1) in uint ink;
+  uniform vec2 size; uniform float scale; uniform vec4 inks[${inks.length / 4}];
+  flat out vec4 edges; flat out vec4 color; out vec2 place;
+  void main() {
+    edges = vec4(box.xy, box.xy + box.zw) * scale;
+    color = inks[ink];
+    place = mix(floor(edges.xy), ceil(edges.zw), vec2(gl_VertexID & 1, gl_VertexID >> 1));
+    gl_Position = vec4(place / size * 2. - 1., 0, 1);
+  }`, `
+  flat in vec4 edges; flat in vec4 color; in vec2 place; out vec4 paint;
+  void main() {
+    vec2 share = clamp(min(edges.zw, place + .5) - max(edges.xy, place - .5), 0., 1.);
+    paint = color * share.x * share.y;
+  }`)
+const screen = program(`
+  void main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4. - 1., 0, 1); }`, `
+  uniform sampler2D picture; out vec4 paint;
+  void main() {
+    ivec2 at = ivec2(gl_FragCoord.xy);
+    vec3 light = texelFetch(picture, ivec2(at.x, textureSize(picture, 0).y - 1 - at.y), 0).rgb;
+    paint = vec4(mix(light * 12.92, 1.055 * pow(light, vec3(1. / 2.4)) - .055, step(.0031308, light)), 1);
+  }`)
+const [size, scaling] = ['size', 'scale'].map(name => gl.getUniformLocation(strokes, name))
+gl.useProgram(strokes)
+gl.uniform4fv(gl.getUniformLocation(strokes, 'inks'), inks)
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer())
+const layout = gl.createVertexArray(), empty = gl.createVertexArray(), target = gl.createFramebuffer()
+gl.bindVertexArray(layout)
+for (const at of [0, 1]) { gl.enableVertexAttribArray(at); gl.vertexAttribDivisor(at, 1) }
+gl.vertexAttribPointer(0, 4, gl.FLOAT, false, STROKE_BYTES, 0)
+gl.vertexAttribIPointer(1, 1, gl.UNSIGNED_INT, STROKE_BYTES, 16)
+gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+
+let picture = null, previous = 0, at = 0, room = 0
+const draw = now => {
+  if (isStopped) return
+  requestAnimationFrame(draw)
+  if (!isVisible || !innerWidth || !innerHeight) return
+  const [w, h] = [innerWidth, innerHeight].map(x => Math.max(Math.round(x * devicePixelRatio), 1))
+  if (!picture || canvas.width !== w || canvas.height !== h) {
+    canvas.width = w
+    canvas.height = h
+    gl.deleteTexture(picture)
+    gl.bindTexture(gl.TEXTURE_2D, picture = gl.createTexture())
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.SRGB8_ALPHA8, w, h)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, picture, 0)
+    gl.viewport(0, 0, w, h)
+  }
+  const count = send(FRAME, innerWidth, innerHeight, previous ? Math.min((now - previous) / 1000, 0.1) : 0)
+  previous = now
+  if (count > room) {
+    if (room) game.blood_free(at, room * STROKE_BYTES)
+    room = count * 2
+    at = game.blood_alloc(room * STROKE_BYTES, 16) >>> 0
+  }
+  game.read_strokes(handle, at, room)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target)
+  gl.clearColor(...inks.slice(0, 4))
+  gl.clear(gl.COLOR_BUFFER_BIT)
+  gl.enable(gl.BLEND)
+  gl.useProgram(strokes)
+  gl.uniform2f(size, w, h)
+  gl.uniform1f(scaling, w / innerWidth)
+  gl.bindVertexArray(layout)
+  gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(game.memory.buffer, at, count * STROKE_BYTES), gl.STREAM_DRAW)
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+  gl.disable(gl.BLEND)
+  gl.useProgram(screen)
+  gl.bindVertexArray(empty)
+  gl.drawArrays(gl.TRIANGLES, 0, 3)
+}
+
+const letters = { ArrowUp: 'w', ArrowLeft: 'a', ArrowDown: 's', ArrowRight: 'd', Enter: ' ' }
+addEventListener('keydown', event => {
+  if (event.metaKey || event.ctrlKey || event.altKey) return
+  const key = letters[event.key] ?? event.key
+  if (key.length !== 1) return
+  event.preventDefault()
+  if (!event.repeat) send(KEY, key.codePointAt(0))
+})
+canvas.addEventListener('pointerdown', event => { canvas.setPointerCapture(event.pointerId); send(DOWN, event.clientX, event.clientY) })
+canvas.addEventListener('pointermove', event => { if (event.buttons) send(MOVE, event.clientX, event.clientY) })
+for (const kind of ['pointerup', 'pointercancel']) canvas.addEventListener(kind, event => send(UP, event.clientX, event.clientY))
+canvas.addEventListener('webglcontextlost', () => location.reload())
+new IntersectionObserver(([entry]) => { isVisible = entry.isIntersecting }).observe(canvas)
+canvas.focus({ preventScroll: true })
+requestAnimationFrame(draw)
+</script>
+</html>

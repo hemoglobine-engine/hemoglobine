@@ -1,0 +1,269 @@
+namespace agent_server
+
+priv const QUIT_NANOSECONDS: u64 = 3_000_000_000
+const ANSWER_NANOSECONDS: u64 = 15_000_000_000
+// For work that goes on after its call was taken back. An answer to it goes nowhere.
+const NOBODY: agent_protocol.Call = agent_protocol.Call { number: 0 }
+
+// What a game or an editor said to one request.
+enum Heard { Waits, Says(str), Refuses(str) }
+
+// What `start_game` wants. `is_plain` means that the call names no size and no arguments.
+struct StartOrder { project: u64, options: workbench.StartOptions, is_plain: bool, discards: bool }
+
+// The new build of a game that takes the place of the running one when it is ready. `is_swapping` while the old one is asked to end.
+@derive(Copy) struct Replacement { game: u64, old: u64, discards: bool, is_swapping: bool = false }
+
+@derive(Copy) struct AskedGame { game: u64, request: u64 }
+
+// A folder to which this server turns at the end of the turn, when no other call is on its way any more.
+struct Departure { call: agent_protocol.Call, root: str }
+
+fn hear(replies: [workbench.Reply], game: u64, request: u64) -> Heard {
+    for reply in replies {
+        match reply {
+            .Result { game: sender, request: answered, value } => if sender == game && answered == request { return .Says(value.clone()) }
+            .Failure { game: sender, request: answered, text } => if sender == game && answered == request { return .Refuses(text.clone()) }
+            .Event { .. } => ()
+        }
+    }
+    .Waits
+}
+
+priv fn quit_arguments(discards: bool) -> str { "{\"discard_changes\":$discards}" }
+
+// What the answer of `describe` says about changes that no file has. An older build says nothing.
+priv fn unsaved_changes_in(description: str) -> str { if (try { std.json.Value.parse(description)? }).ok() is .Some(value) { data_tables.text_or(value, "unsaved_changes", "") } else { "" } }
+
+priv fn silent_words(name: str) -> str { "$name does not answer, so nobody can say if it holds changes that no file has. With `discard_changes` it ends all the same." }
+
+// Words for a game that still has to give its first answer after a minute. Two builds of it may run, so the number of the process names it.
+fn late_words(game: workbench.Game) -> str { "${game.problem}\nIt goes on, and a later call works when it has answered. `stop_game` with `game` ${game.process} ends it." }
+
+fn Server.name_of(server: Server, game: u64) -> str { if server.bench.find_game(game) is .Some(at) { server.bench.games[at].name.clone() } else { "the game" } }
+
+fn Server.has_ended(server: Server, game: u64) -> bool { if server.bench.find_game(game) is .Some(at) { server.bench.games[at].state == .Ended } else { true } }
+
+fn Server.stop_game(mut server: Server, call: agent_protocol.Call, arguments: std.json.Value) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    match server.find_target(arguments) {
+        .Ok(target) => match target {
+            .Project(index) => server.say(call, "${server.bench.workspace.projects[index].name} does not run.")
+            .Game(number) => {
+                let discards = data_flag(arguments, "discard_changes")
+                server.bench.connect_game(number)
+                let request = server.ask_to_quit(number, discards)
+                let time = if request == 0 || discards { QUIT_NANOSECONDS } else { ANSWER_NANOSECONDS }
+                server.wait_for(call, .End { game: number, request, discards, until: std.sys.Clock.now() + time })
+            }
+        }
+        .Err(problem) => server.refuse(call, problem)
+    }
+}
+
+// Gives the number of the request. It is 0 for a game of this server that has never answered: that one holds nothing, and ends at once.
+priv fn Server.ask_to_quit(mut server: Server, game: u64, discards: bool) -> u64 needs { platform.Rt, std.sys.Process } {
+    let .Some(at) = server.bench.find_game(game) else { return 0 }
+    if server.bench.games[at].state == .Running || !server.bench.games[at].is_own { return server.bench.send(game, "quit", quit_arguments(discards)) ?? 0 }
+    let _ = server.bench.quit_game(game)
+    0
+}
+
+fn Server.advance_end(mut server: Server, call: agent_protocol.Call, replies: [workbench.Reply], now: u64, game: u64, request: u64, discards: bool, until: u64) -> Option<Wait> needs { platform.Rt, std.sys.Process } {
+    let .Some(at) = server.bench.find_game(game) else { return .None }
+    let (open_request, end) = (request, until)
+    match hear(replies, game, request) {
+        .Refuses(reason) => {
+            server.refuse(call, "${server.name_of(game)} goes on. $reason")
+            return .None
+        }
+        .Says(_) => {
+            open_request = 0
+            end = now + QUIT_NANOSECONDS
+        }
+        .Waits => ()
+    }
+    if server.bench.games[at].state == .Ended {
+        server.say(call, server.bench.games[at].problem)
+        return .None
+    }
+    if now < end { return .Some(.End { game, request: open_request, discards, until: end }) }
+    if open_request != 0 && !discards { server.refuse(call, "${silent_words(server.name_of(game))} Without it the game still decides when it wakes: it ends if it holds nothing.") } else if server.bench.kill_game(game) {
+        server.say(call, "The game did not end by itself, so it was ended by force.")
+    } else { server.refuse(call, "the game does not end, and somebody else started it") }
+    .None
+}
+
+// Starts the game, or its new build beside the running one. The running one says first if it holds something that no file has.
+fn Server.order_start(mut server: Server, call: agent_protocol.Call, order: StartOrder, old: Option<u64>) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if old is .Some(number) && !order.discards { if server.bench.send(number, "describe", "{}") is .Some(request) {
+        server.wait_for(call, .Ask { old: number, request, order: order.clone(), until: std.sys.Clock.now() + ANSWER_NANOSECONDS })
+        return
+    } }
+    server.start_build(call, order, old)
+}
+
+fn Server.advance_ask(mut server: Server, call: agent_protocol.Call, replies: [workbench.Reply], now: u64, old: u64, request: u64, order: StartOrder, until: u64) -> Option<Wait> needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    match hear(replies, old, request) {
+        .Says(value) => {
+            let changes = unsaved_changes_in(value)
+            if changes == "" { server.start_build(call, order, .Some(old)) } else { server.refuse(call, "The running build of ${server.name_of(old)} goes on, and no new one was started. $changes `discard_changes` throws them away.") }
+            return .None
+        }
+        .Refuses(reason) => {
+            server.refuse(call, reason)
+            return .None
+        }
+        .Waits => ()
+    }
+    if server.has_ended(old) {
+        server.start_build(call, order, .None)
+        return .None
+    }
+    if now < until { return .Some(.Ask { old, request, order: order.clone(), until }) }
+    server.refuse(call, silent_words(server.name_of(old)))
+    .None
+}
+
+priv fn Server.start_build(mut server: Server, call: agent_protocol.Call, order: StartOrder, old: Option<u64>) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if server.join_start(call, order) { return }
+    let number = server.bench.start_game(order.project, order.options.clone())
+    if old is .Some(running) { server.replacements.push(Replacement { game: number, old: running, discards: order.discards }) } else { server.last_game = number }
+    server.wait_for(call, .Start { game: number, words: "" })
+}
+
+// True when another call has begun to start the same game, and this one now waits for it too.
+fn Server.join_start(mut server: Server, call: agent_protocol.Call, order: StartOrder) -> bool needs { std.sys.Clock } {
+    let name = server.bench.workspace.projects[order.project].name.clone()
+    let coming = server.bench.games.find_index({ game => game.is_own && game.name == name && (game.state == .Building || game.state == .Starting) })
+    let .Some(at) = coming else { return false }
+    let is_same = order.is_plain && server.bench.games[at].is_offscreen != order.options.has_window
+    let words = if is_same { "Another call had begun to start it.\n" } else { "Another call had begun to start it, so the window, the size and the arguments of this call did not count. The same call with `fresh` starts it again with them.\n" }
+    server.wait_for(call, .Start { game: server.bench.games[at].number, words })
+    true
+}
+
+fn Server.advance_start(mut server: Server, call: agent_protocol.Call, now: u64, game: u64, words: str) -> Option<Wait> needs { platform.Rt } {
+    let .Some(at) = server.bench.find_game(game) else { return .None }
+    let replacement = server.replacements.find_index({ one => one.game == game })
+    let state = server.bench.games[at].state
+    if state == .Ended || server.bench.games[at].is_late() {
+        let tail = if replacement.is_some() { "\nThe build from before still runs and answers." } else { "" }
+        if replacement is .Some(index) { server.last_game = server.replacements[index].old }
+        server.refuse(call, "${if state == .Ended { shorten(server.bench.games[at].problem) } else { late_words(server.bench.games[at]) }}$tail")
+        return .None
+    }
+    if state != .Running { return .Some(.Start { game, words: "$words" }) }
+    let .Some(index) = replacement else { return server.finish_start(call, game, words, false) }
+    let Replacement { old, discards, is_swapping, .. } = server.replacements[index]
+    // Another call that waits for the same game ends the old one.
+    if is_swapping { return .Some(.Start { game, words: "$words" }) }
+    server.replacements[index].is_swapping = true
+    let .Some(request) = server.bench.send(old, "quit", quit_arguments(discards)) else { return server.finish_start(call, game, words, true) }
+    .Some(.Swap { game, old, request, discards, until: now + (if discards { QUIT_NANOSECONDS } else { ANSWER_NANOSECONDS }), words: "$words" })
+}
+
+// The new build runs. The old one may have got changes during the build, and then it stays and the new one goes.
+fn Server.advance_swap(mut server: Server, call: agent_protocol.Call, replies: [workbench.Reply], now: u64, swap: Replacement, request: u64, until: u64, words: str) -> Option<Wait> needs { platform.Rt, std.sys.Process } {
+    let heard = hear(replies, swap.old, request)
+    if heard is .Says(_) || server.has_ended(swap.old) { return server.finish_start(call, swap.game, words, true) }
+    if heard is .Waits && now < until { return .Some(.Swap { game: swap.game, old: swap.old, request, discards: swap.discards, until, words: "$words" }) }
+    if heard is .Waits && swap.discards {
+        let _ = server.bench.kill_game(swap.old)
+        return server.finish_start(call, swap.game, words, true)
+    }
+    server.replacements.retain({ one => one.game != swap.game })
+    let name = server.name_of(swap.old)
+    let reason = if heard is .Refuses(text) { "It got changes while the new build was made. $text" } else { silent_words(name) }
+    let _ = server.bench.kill_game(swap.game)
+    server.last_game = swap.old
+    server.refuse(call, "$name goes on in its older build. $reason")
+    .None
+}
+
+priv fn Server.finish_start(mut server: Server, call: agent_protocol.Call, game: u64, words: str, is_replaced: bool) -> Option<Wait> needs { platform.Rt } {
+    let .Some(at) = server.bench.find_game(game) else { return .None }
+    server.last_game = game
+    server.replacements.retain({ one => one.game != game })
+    let place = if server.bench.games[at].is_offscreen { "without a window" } else { "in a window" }
+    let build = if server.bench.games[at].build_seconds > 0.0 { "It was built in ${seconds_text(server.bench.games[at].build_seconds)}. " } else { "" }
+    let replaced = if is_replaced { "It took the place of the older build.\n" } else { "" }
+    let text = "${server.bench.games[at].name} runs $place as process ${server.bench.games[at].process}. $build$words$replaced\n${show_commands(server.bench.games[at].commands)}\n"
+    let .Some(request) = server.bench.send(game, "describe", "{}") else {
+        server.say(call, text, .Game(game))
+        return .None
+    }
+    .Some(.Reply { game, request, command: "describe", look: LookWish {}, words: text })
+}
+
+// A new build may be ready after its call has gone, because it was late or because the client took the call back. It takes its place all the same.
+fn Server.finish_lost_starts(mut server: Server) needs { std.sys.Clock } {
+    let ended: Vec<u64> = [one.game for one in server.replacements if server.has_ended(one.game)]
+    server.replacements.retain({ one => !ended.contains(one.game) })
+    let ready: Vec<u64> = []
+    for one in server.replacements {
+        if one.is_swapping { continue }
+        let is_running = if server.bench.find_game(one.game) is .Some(at) { server.bench.games[at].state == .Running } else { false }
+        let is_awaited = server.waiting.any({ item => if item.wait is .Start { game, .. } { game == one.game } else { false } })
+        if is_running && !is_awaited { ready.push(one.game) }
+    }
+    for game in ready { server.wait_for(NOBODY, .Start { game, words: "" }) }
+}
+
+fn Server.open_folder(mut server: Server, call: agent_protocol.Call, arguments: std.json.Value) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    // Editors and games are found by the path of their folder, so it must be the short one.
+    let root = std.path.normalize(workbench.whole_path(data_tables.text_or(arguments, "folder", ""), server.bench.workspace.root))
+    let discards = data_flag(arguments, "discard_changes")
+    let asked: Vec<AskedGame> = []
+    // No game ends for a folder that does not open.
+    if can_open(root) {
+        let ending: Vec<u64> = [game.number for game in server.bench.games if game.is_own && game.is_offscreen && game.state == .Running]
+        for game in ending {
+            let request = if discards { server.bench.send(game, "quit", quit_arguments(true)) } else { server.bench.send(game, "describe", "{}") }
+            if request is .Some(number) { asked.push(AskedGame { game, request: number }) }
+        }
+    }
+    if asked.len() == 0 {
+        server.turn_to(call, root)
+        return
+    }
+    server.wait_for(call, .Leave { root, asked, held: [], discards, until: std.sys.Clock.now() + (if discards { QUIT_NANOSECONDS } else { ANSWER_NANOSECONDS }) })
+}
+
+priv fn can_open(root: str) -> bool needs { std.sys.Fs } { if workbench.Workspace.open(root) is .Some(workspace) { (try { std.sys.Fs.exists("${workspace.engine}/modules")? }).ok() ?? false } else { false } }
+
+// Waits until each game has said what it holds, or has ended. `held` collects what would be lost.
+fn Server.advance_leave(mut server: Server, call: agent_protocol.Call, replies: [workbench.Reply], now: u64, root: str, asked: [AskedGame], held: [str], discards: bool, until: u64) -> Option<Wait> needs { platform.Rt, std.sys.Process } {
+    let open: Vec<AskedGame> = []
+    let all_held: Vec<str> = [text.clone() for text in held]
+    for one in asked {
+        if server.has_ended(one.game) { continue }
+        let name = server.name_of(one.game)
+        match hear(replies, one.game, one.request) {
+            .Says(value) => {
+                let changes = if discards { "" } else { unsaved_changes_in(value) }
+                if changes != "" { all_held.push("$name: $changes") }
+                // It has heard the order, and is gone in a moment.
+                if discards { open.push(one) }
+            }
+            .Refuses(reason) => all_held.push("$name: $reason")
+            .Waits => if now < until { open.push(one) } else if discards { let _ = server.bench.kill_game(one.game) } else { all_held.push(silent_words(name)) }
+        }
+    }
+    if open.len() > 0 { return .Some(.Leave { root: "$root", asked: move open, held: move all_held, discards, until }) }
+    if all_held.len() > 0 {
+        server.refuse(call, "This server stays in ${server.bench.workspace.root}, and its games go on.\n${std.text.join(all_held, "\n")}\n`discard_changes` throws the changes away and opens the folder.")
+        return .None
+    }
+    server.departures.push(Departure { call, root: "$root" })
+    .None
+}
+
+fn Server.turn_to(mut server: Server, call: agent_protocol.Call, root: str) needs { platform.Rt, std.sys.Process, std.sys.Fs } {
+    if server.bench.open_workspace(root) is .Some(reason) {
+        server.refuse(call, reason)
+        return
+    }
+    server.leave_folder()
+    let games = server.list_games()
+    server.say(call, "This server works in $root now.\n$games")
+}

@@ -1,0 +1,88 @@
+namespace agent_protocol
+
+priv const MODERN: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"progressToken\":\"p1\"}"
+
+priv fn new_connection() -> Connection {
+    let parameters = [
+        harness.Parameter { name: "game", kind: .Text, about: "Its name.", is_required: true }, harness.Parameter { name: "at", kind: .Point, about: "Meters." }
+        harness.Parameter { name: "from", kind: .Text, about: "The side.", choices: ["Front", "Back"] }, harness.Parameter { name: "count", kind: .Integer, about: "How many." }
+    ]
+    Connection.new(Catalog {
+        name: "test", version: "1", instructions: "Say \"hello\".", tools: [Tool { name: "look", title: "Look", about: "Takes a picture.", parameters: parameters.to_vec() }]
+        prompts: [Prompt { name: "verify", about: "Checks a change." }], resources: [Resource { uri: "test://guide", name: "guide", about: "A page." }]
+    })
+}
+
+// Hands one line to the connection. The lines that come back stand in `answers`.
+priv fn tell(mut connection: Connection, line: str, mut answers: Vec<str>) -> Vec<Event> {
+    let events = connection.receive(std.bytes.of_str("$line\n"))
+    let output = connection.take_output()
+    for answer in std.text.split(std.text.from_utf8_lossy(output), "\n") { if answer != "" { answers.push("$answer") } }
+    events
+}
+
+test "a client with the handshake gets the version that both know" {
+    let connection = new_connection()
+    let answers: Vec<str> = []
+    let _ = tell(mut connection, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}}", mut answers)
+    assert answers[0].starts_with("{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":\"2025-06-18\",\"serverInfo\":{\"name\":\"test\",\"version\":\"1\"}")
+    assert answers[0].contains("\"instructions\":\"Say \\\"hello\\\".\"") && !answers[0].contains("resultType")
+    let _ = tell(mut connection, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}", mut answers)
+    assert answers[1].contains("\"protocolVersion\":\"2025-11-25\"")
+    let _ = tell(mut connection, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", mut answers)
+    assert answers.len() == 2
+    for answer in answers { let _ = std.json.Value.parse(answer)? }
+}
+
+test "a client without a handshake names the version in each request" {
+    let connection = new_connection()
+    let answers: Vec<str> = []
+    let _ = tell(mut connection, "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"server/discover\",\"params\":{$MODERN}}", mut answers)
+    assert answers[0].contains("\"resultType\":\"complete\"") && answers[0].contains("\"supportedVersions\":[\"2026-07-28\",\"2025-11-25\"") && answers[0].contains("\"ttlMs\"")
+    let _ = tell(mut connection, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{$MODERN}}", mut answers)
+    assert answers[1].contains("\"required\":[\"game\"]") && answers[1].contains("\"enum\":[\"Front\",\"Back\"]") && answers[1].contains("\"cacheScope\":\"private\"")
+    let _ = tell(mut connection, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"1900-01-01\"}}}", mut answers)
+    assert answers[2].contains("-32022") && answers[2].contains("\"requested\":\"1900-01-01\"")
+    let _ = tell(mut connection, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"subscriptions/listen\",\"params\":{$MODERN,\"notifications\":{\"toolsListChanged\":true}}}", mut answers)
+    assert answers[3].contains("subscriptions/acknowledged") && answers[3].contains("\"io.modelcontextprotocol/subscriptionId\":4") && answers[3].contains("\"notifications\":{}")
+    for answer in answers { let _ = std.json.Value.parse(answer)? }
+}
+
+test "calls overlap, and their answers come in any order" {
+    let connection = new_connection()
+    let answers: Vec<str> = []
+    let first = tell(mut connection, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"look\",\"arguments\":{\"game\":\"a\"},$MODERN}}", mut answers)
+    let second = tell(mut connection, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"look\",\"arguments\":{\"game\":\"b\",\"at\":[1,2,3]}}}", mut answers)
+    let third = tell(mut connection, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"look\",\"arguments\":{\"game\":\"c\"}}}", mut answers)
+    assert answers.len() == 0
+    let .ToolCall { call: call_a, .. } = first[0] else { std.test.fail_msg("no call"); return }
+    let .ToolCall { call: call_b, arguments, .. } = second[0] else { std.test.fail_msg("no call"); return }
+    let .ToolCall { call: call_c, .. } = third[0] else { std.test.fail_msg("no call"); return }
+    assert arguments.contains("\"game\":\"b\"")
+    let cancelled = tell(mut connection, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":3}}", mut answers)
+    assert cancelled[0] is .Cancelled(call) && call == call_c
+    connection.report_progress(call_a, 1.0, "building")
+    connection.report_progress(call_b, 1.0, "building")
+    connection.answer(call_c, [.Text("nobody waits for this")])
+    connection.answer(call_b, [.Text("two\nlines"), .Png([1, 2, 3])])
+    connection.answer(call_a, [.Text("one")], true)
+    connection.answer(call_a, [.Text("one again")])
+    let lines = std.text.split(std.text.from_utf8_lossy(connection.take_output()), "\n")
+    assert lines.len() == 4 && lines[0].contains("notifications/progress") && lines[0].contains("\"progressToken\":\"p1\"")
+    assert lines[1] == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"two\\nlines\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AQID\"}],\"isError\":false}}"
+    assert lines[2].contains("\"id\":1") && lines[2].contains("\"isError\":true") && lines[2].contains("\"resultType\":\"complete\"")
+}
+
+test "a wrong argument gets a sentence that says what is right" {
+    let connection = new_connection()
+    let answers: Vec<str> = []
+    for arguments in ["{}", "{\"game\":3}", "{\"game\":\"a\",\"form\":\"Front\"}", "{\"game\":\"a\",\"from\":\"Left\"}", "{\"game\":\"a\",\"count\":1.5}"] {
+        assert tell(mut connection, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"look\",\"arguments\":$arguments}}", mut answers).len() == 0
+    }
+    assert answers[0].contains("look: it needs `game`") && answers[1].contains("`game` must be a text, not 3")
+    assert answers[2].contains("it takes no `form`. It takes: game, at, from, count") && answers[3].contains("must be one of Front, Back, not Left") && answers[4].contains("whole number")
+    let _ = tell(mut connection, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"lok\"}}", mut answers)
+    let _ = tell(mut connection, "no json", mut answers)
+    let _ = tell(mut connection, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"nothing\"}", mut answers)
+    assert answers[5].contains("There is no tool lok") && answers[6].contains("-32700") && answers[7].contains("-32601")
+}

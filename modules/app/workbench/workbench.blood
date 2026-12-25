@@ -1,0 +1,202 @@
+namespace workbench
+
+priv const BUSY_MILLISECONDS: u64 = 4
+priv const QUIET_MILLISECONDS: u64 = 500
+
+// Builds games, starts them and talks to them, any number at once. No call waits: `update` moves everything on.
+pub struct Workbench {
+    pub workspace: Workspace
+    pub jobs: Vec<Job> = []
+    pub games: Vec<Game> = []
+    // The name that games show for what this program asks of them.
+    pub own_name: str = ""
+    priv blood: str
+    priv session_folder: str
+    priv log_folder: str
+    priv replies: Vec<Reply> = []
+    priv next_number: u64 = 1
+}
+
+pub fn Workbench.open(root: str) -> Option<Workbench> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(workspace) = Workspace.open(root) else { return .None }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    // An agent often starts its servers without the PATH of the shell.
+    let blood = std.sys.Env.var("BLOOD") ?? std.sys.which("blood", .AllowScripts) ?? "$home/.blood/bin/blood"
+    let sessions = harness.session_folder()
+    .Some(Workbench { workspace: move workspace, blood, log_folder: "$home/Library/Caches/hemoglobine/logs", session_folder: sessions })
+}
+
+// Turns to another folder of games. The games without a window that this workbench started end, and all others go on.
+// It says why the folder cannot be opened, or nothing.
+pub fn Workbench.open_workspace(mut bench: Workbench, root: str) -> Option<str> needs { platform.Rt, std.sys.Process, std.sys.Fs } {
+    let .Some(workspace) = Workspace.open(root) else { return .Some("$root is no folder of a game: it has no workspace.blood.") }
+    if !exists("${workspace.engine}/modules") { return .Some("The engine is missing in ${workspace.engine}. `git submodule update --init` in $root brings it.") }
+    let games = std.mem.take(mut bench.games)
+    for running in move games {
+        let game = move running
+        if game.is_own && game.is_offscreen { let _ = game.quit() }
+        game.leave()
+    }
+    bench.replies.clear()
+    bench.workspace = move workspace
+    .None
+}
+
+fn Workbench.take_number(mut bench: Workbench) -> u64 {
+    let number = bench.next_number
+    bench.next_number += 1
+    number
+}
+
+pub fn Workbench.start_job(mut bench: Workbench, title: str, words: [str]) -> u64 needs { std.sys.Process, std.sys.Clock } {
+    let number = bench.take_number()
+    bench.jobs.push(Job.start(number, title, words, bench.workspace.root, bench.blood))
+    number
+}
+
+pub fn Workbench.blood_path(bench: Workbench) -> str { bench.blood.clone() }
+
+// Runs the Blood compiler in the root of the workspace.
+pub fn Workbench.start_blood(mut bench: Workbench, title: str, arguments: [str]) -> u64 needs { std.sys.Process, std.sys.Clock } {
+    let words: Vec<str> = [bench.blood.clone()]
+    for argument in arguments { words.push(argument.clone()) }
+    bench.start_job(title, words)
+}
+
+pub fn Workbench.stop_job(mut bench: Workbench, number: u64) needs { std.sys.Process, std.sys.Fs } { if bench.find_job(number) is .Some(index) { bench.jobs[index].stop() } }
+
+pub fn Workbench.find_job(bench: Workbench, number: u64) -> Option<u64> { bench.jobs.find_index({ job => job.number == number }) }
+
+pub fn Workbench.find_game(bench: Workbench, number: u64) -> Option<u64> { bench.games.find_index({ game => game.number == number }) }
+
+priv fn build_title(project: Project) -> str { "build ${project.name}" }
+
+// Two starts of the same project share one build, unless its source has changed since that build began.
+pub fn Workbench.build(mut bench: Workbench, index: u64) -> u64 needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let title = build_title(bench.workspace.projects[index])
+    if bench.jobs.find_index({ job => job.is_running() && job.title == title }) is .Some(running) { if bench.workspace.changed_files(bench.workspace.projects[index], bench.jobs[running].began).len() == 0 { return bench.jobs[running].number } }
+    let number = bench.take_number()
+    let program = bench.workspace.projects[index].program.clone()
+    let build = Build { blood: bench.blood.clone(), entry: bench.workspace.projects[index].entry.clone(), work: work_folder(parent_folder(program), number), program }
+    bench.jobs.push(Job.start_steps(number, title, build.steps(), bench.workspace.root, "", bench.blood))
+    number
+}
+
+// A name for a folder that no other job and no other workbench uses.
+fn work_folder(place: str, number: u64) -> str needs { std.sys.Process } { "$place/.work-${std.sys.Process.pid()}-$number" }
+
+// Builds the project if its program is older than its source, and starts it. `Workbench.update` moves the game on until its state is Running or Ended.
+pub fn Workbench.start_game(mut bench: Workbench, project: u64, move options: StartOptions) -> u64 needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let number = bench.take_number()
+    let built_at = bench.workspace.projects[project].built_at()
+    let is_fresh = if built_at is .Some(moment) { bench.workspace.changed_files(bench.workspace.projects[project], moment).len() == 0 } else { false }
+    let name = bench.workspace.projects[project].name.clone()
+    let game = Game { number, name, state: .Building, is_offscreen: !options.has_window, is_own: true, project: .Some(project), options: move options, built_from: if is_fresh { built_at } else { .Some(std.sys.Clock.wall()) } }
+    if is_fresh { game.launch(bench.workspace.projects[project], bench.log_folder) } else {
+        let job = bench.build(project)
+        if bench.find_job(job) is .Some(at) { game.built_from = .Some(bench.jobs[at].began) }
+        game.job = .Some(job)
+    }
+    bench.games.push(move game)
+    number
+}
+
+// The source files that changed after the build of a game.
+pub fn Workbench.missing_changes(bench: Workbench, index: u64) -> Vec<str> needs { std.sys.Fs } {
+    let (Some(project), Some(moment)) = (bench.games[index].project, bench.games[index].built_from) else { return [] }
+    bench.workspace.changed_files(bench.workspace.projects[project], moment)
+}
+
+// Sends a command to a game. The number comes back in the reply. `.None` when nobody listens.
+pub fn Workbench.send(mut bench: Workbench, game: u64, command: str, arguments: str) -> Option<u64> needs { platform.Rt } {
+    let .Some(index) = bench.find_game(game) else { return .None }
+    bench.games[index].send(command, arguments)
+}
+
+// Asks a game to end. One with changes that no file has refuses in a reply with the number that this returns, unless `discards` is true.
+pub fn Workbench.quit_game(mut bench: Workbench, game: u64, discards: bool = false) -> Option<u64> needs { platform.Rt, std.sys.Process } {
+    let .Some(index) = bench.find_game(game) else { return .None }
+    bench.games[index].quit(discards)
+}
+
+// Ends a game that does not answer. It returns false for a game that somebody else started.
+pub fn Workbench.kill_game(mut bench: Workbench, game: u64) -> bool needs { std.sys.Process, platform.Rt } {
+    let .Some(index) = bench.find_game(game) else { return false }
+    if !bench.games[index].is_own { return false }
+    bench.games[index].kill()
+    true
+}
+
+// Adds the games that somebody else has started. `connect_game` begins to talk to one.
+pub fn Workbench.find_other_games(mut bench: Workbench) needs { platform.Rt, std.sys.Fs } {
+    let sessions = harness.running_sessions(bench.session_folder)
+    for i in 0..bench.games.len() {
+        let process = bench.games[i].process
+        if !bench.games[i].is_own && !bench.games[i].is_connected() && bench.games[i].state != .Ended && !sessions.any({ session => session.process == process }) { bench.games[i].end("it has ended", false) }
+    }
+    for session in sessions {
+        if bench.games.find_index({ game => game.process == session.process }).is_some() { continue }
+        let project = bench.workspace.projects.find_index({ project => project.folder == session.working_folder })
+        let name = if project is .Some(index) { bench.workspace.projects[index].name.clone() } else { session.title.clone() }
+        let built_from = if project is .Some(index) { bench.workspace.projects[index].built_at() } else { Option<std.time.Timestamp>.None }
+        let number = bench.take_number()
+        bench.games.push(Game { number, name, state: .Starting, process: session.process, is_offscreen: session.is_offscreen, is_own: false, project, built_from })
+    }
+}
+
+// A game that somebody else has started answers only after this. Its state becomes Running when it does.
+pub fn Workbench.connect_game(mut bench: Workbench, game: u64) needs { platform.Rt, std.sys.Fs, std.sys.Clock } {
+    let .Some(index) = bench.find_game(game) else { return }
+    if bench.games[index].is_connected() || bench.games[index].state == .Ended { return }
+    let process = bench.games[index].process
+    for session in harness.running_sessions(bench.session_folder) { if session.process == process { bench.games[index].connect(session, bench.own_name) } }
+}
+
+pub fn Workbench.take_replies(mut bench: Workbench) -> Vec<Reply> { std.mem.take(mut bench.replies) }
+
+pub fn Workbench.update(mut bench: Workbench) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    for job in mut bench.jobs { job.update() }
+    let needs_sessions = bench.games.any({ game => game.state == .Starting && game.is_own })
+    let sessions = if needs_sessions { harness.running_sessions(bench.session_folder) } else { [] }
+    for i in 0..bench.games.len() {
+        if bench.games[i].state == .Building { bench.launch_when_built(i) }
+        bench.games[i].update(sessions, bench.own_name, mut bench.replies)
+    }
+}
+
+priv fn Workbench.launch_when_built(mut bench: Workbench, index: u64) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let (Some(number), Some(project)) = (bench.games[index].job, bench.games[index].project) else { return }
+    let .Some(at) = bench.find_job(number) else { return }
+    if bench.jobs[at].is_running() { return }
+    bench.games[index].build_seconds = bench.jobs[at].seconds
+    if bench.jobs[at].state == .Passed {
+        bench.games[index].built_from = bench.workspace.projects[project].built_at()
+        bench.games[index].launch(bench.workspace.projects[project], bench.log_folder)
+    } else {
+        let output = bench.jobs[at].output.clone()
+        bench.games[index].end("${bench.workspace.projects[project].name} does not build:\n$output")
+    }
+}
+
+// True while something moves by itself, so the owner must call `update` soon again.
+pub fn Workbench.is_busy(bench: Workbench) -> bool { bench.jobs.any({ job => job.is_running() }) || bench.games.any({ game => game.state == .Building || game.state == .Starting && (game.is_own || game.is_connected()) && !game.is_late() }) }
+
+// The files that have something to read when a game says something.
+pub fn Workbench.wait_files(bench: Workbench) -> Vec<i32> {
+    let files: Vec<i32> = []
+    for game in bench.games { if game.wait_file() is .Some(file) { files.push(file) } }
+    files
+}
+
+// Returns when a game or one of `files` has something to say, and soon while something moves.
+pub fn Workbench.wait(bench: Workbench, files: [i32]) needs { platform.Rt } {
+    let all = bench.wait_files()
+    for file in files { all.push(file) }
+    let _ = platform.wait_for_input(all, if bench.is_busy() { BUSY_MILLISECONDS } else { QUIET_MILLISECONDS })
+}
+
+pub fn Workbench.close(move bench: Workbench) needs { platform.Rt, std.sys.Process, std.sys.Fs } {
+    let Workbench { jobs, games, .. } = move bench
+    for job in move jobs { job.drop() }
+    for game in move games { game.leave() }
+}

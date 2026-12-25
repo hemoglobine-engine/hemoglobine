@@ -1,0 +1,439 @@
+namespace game_ui
+
+@derive(Copy, Eq) pub enum Align { Left, Center, Right }
+
+pub struct CachedMesh { vertices: platform.Buffer, pub vertex_count: u64, texture: Option<platform.TextureRef> }
+
+@derive(Copy) pub struct ClipRect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+priv fn ClipRect.intersect(clip: ClipRect, other: ClipRect) -> ClipRect {
+    let shared = Rect { x: clip.x, y: clip.y, w: clip.w, h: clip.h }.intersect(Rect { x: other.x, y: other.y, w: other.w, h: other.h })
+    ClipRect { x: shared.x, y: shared.y, w: shared.w, h: shared.h }
+}
+
+@derive(Copy) pub struct CanvasState { layer: u32, clip_rect: Option<ClipRect> }
+
+priv struct DrawCommand {
+    mesh: Option<platform.BufferRef>
+    first_vertex: u64
+    vertex_count: u64
+    clip: Option<ClipRect>
+    texture: Option<platform.TextureRef>
+    transform: Transform
+    alpha: f32
+    layer: u32
+}
+
+pub const MIN_CANVAS_WIDTH: f32 = 900.0
+pub const MIN_CANVAS_HEIGHT: f32 = 600.0
+priv const VERTEX_BUFFER_COUNT: u64 = 3
+
+pub struct Canvas {
+    pub draw_list: DrawList
+    pub atlas: fonts.Atlas
+    pub sdf_font: SdfFont
+    pub w: f32
+    pub h: f32
+    pub scale: f32
+    pub window_scale: f32 = 1.0
+    pub user_scale: f32 = 1.0
+    pub grows_with_window: bool = true
+    priv layer: u32 = 0
+    priv commands: Vec<DrawCommand>
+    priv lower_layer_end: u64 = 0
+    priv flushed_count: u64 = 0
+    priv batch_start: u64
+    priv clip_rect: Option<ClipRect>
+    priv texture: Option<platform.TextureRef>
+    priv glyphs: Vec<f32>
+    priv truncated_text: str = ""
+    priv is_truncating: bool = false
+    text_recorder: Option<TextRecorder> = .None
+    priv pipeline: platform.Pipeline
+    priv atlas_texture: platform.Texture
+    priv sdf_texture: platform.Texture
+    priv grain_texture: platform.TextureRef
+    priv white_texture: platform.Texture
+    priv vertex_buffers: Vec<platform.Buffer>
+    priv buffer_index: u64
+}
+
+fn face_index(weight: u32) -> u64 { if weight >= 700 { 3 } else if weight >= 600 { 2 } else if weight >= 500 { 1 } else { 0 } }
+
+pub fn Canvas.new(gpu: platform.Gpu, shaders: shader_library.Shaders, font: str, theme: Theme, grain: Option<platform.TextureRef> = .None, fallback_fonts: Vec<str> = []) -> Canvas needs { platform.Rt, std.sys.Fs }
+        fails { std.sys.IoError, platform.GpuError, fonts.FontError } {
+    let faces: Vec<fonts.Face> = [
+        fonts.Face.load(font, fallback_fonts, 400.0)?, fonts.Face.load(font, fallback_fonts, 500.0)?, fonts.Face.load(font, fallback_fonts, 600.0)?,
+        fonts.Face.load(font, fallback_fonts, 700.0)?
+    ]
+    let white = gpu.create_texture(.Rgba8, 1, 1, false, false)
+    white.write_level(0, 1, 1, [255, 255, 255, 255])
+    let grain_texture = grain ?? white.as_ref()
+    let ring: Vec<platform.Buffer> = []
+    for _ in 0..VERTEX_BUFFER_COUNT { ring.push(gpu.create_buffer(1 << 21)) }
+    let library = shaders.library("ui")?
+    Canvas {
+        draw_list: DrawList.new(theme), atlas: fonts.Atlas.new(move faces), sdf_font: SdfFont.new(), w: 0.0, h: 0.0, scale: 1.0, commands: [], batch_start: 0,
+        clip_rect: .None, texture: .None, glyphs: []
+        pipeline: gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "ui_vs", fragment_function: "ui_fs", color_formats: [.Bgra8], blend: .Alpha })?
+        atlas_texture: gpu.create_texture(.R8, fonts.ATLAS_SIZE, fonts.ATLAS_SIZE, false, false), sdf_texture: gpu.create_texture(.R8, SDF_ATLAS_WIDTH, SDF_ATLAS_HEIGHT, false, false), grain_texture, white_texture: white,
+        vertex_buffers: move ring, buffer_index: 0
+    }
+}
+
+pub fn Canvas.begin(mut canvas: Canvas, w: u64, h: u64, retina: f32) {
+    let pw = w.to_f32() / retina
+    let ph = h.to_f32() / retina
+    let largest_scale = std.f32.max(std.f32.min(pw / MIN_CANVAS_WIDTH, ph / MIN_CANVAS_HEIGHT), 0.3)
+    let window_growth = if canvas.grows_with_window { std.f32.max(std.f32.min(pw / 1280.0, ph / 800.0), 1.0) } else { 1.0 }
+    canvas.scale = retina * std.f32.min(window_growth * canvas.user_scale, largest_scale)
+    canvas.window_scale = retina
+    canvas.w = w.to_f32() / canvas.scale
+    canvas.h = h.to_f32() / canvas.scale
+    canvas.atlas.begin_frame()
+    canvas.sdf_font.reset_if_full()
+    canvas.draw_list.clear()
+    canvas.draw_list.transform = Transform.from_scale(0.0, 0.0, canvas.scale)
+    canvas.draw_list.alpha = 1.0
+    canvas.commands.clear()
+    canvas.lower_layer_end = 0
+    canvas.flushed_count = 0
+    canvas.batch_start = 0
+    canvas.clip_rect = .None
+    canvas.texture = .None
+    canvas.layer = 0
+    canvas.clear_text_records()
+}
+
+priv fn Canvas.end_batch(mut canvas: Canvas) {
+    let n = canvas.draw_list.vertex_count()
+    if n > canvas.batch_start {
+        canvas.commands.push(
+            DrawCommand {
+                mesh: .None, first_vertex: canvas.batch_start, vertex_count: n - canvas.batch_start, clip: canvas.clip_rect, texture: canvas.texture, transform: Transform.from_scale(0.0, 0.0, 1.0), alpha: 1.0, layer: canvas.layer
+            }
+        )
+    }
+    canvas.batch_start = n
+}
+
+pub fn Canvas.set_clip(mut canvas: Canvas, x: f32, y: f32, w: f32, h: f32) {
+    canvas.end_batch()
+    let (x0, y0) = canvas.draw_list.transform.to_pixels(x, y)
+    canvas.clip_rect = .Some(ClipRect { x: x0, y: y0, w: w * canvas.draw_list.transform.scale, h: h * canvas.draw_list.transform.scale })
+}
+
+pub fn Canvas.clear_clip(mut canvas: Canvas) {
+    canvas.end_batch()
+    canvas.clip_rect = .None
+}
+
+pub fn Canvas.begin_layer(mut canvas: Canvas, layer: u32) -> CanvasState {
+    canvas.end_batch()
+    let outer = CanvasState { layer: canvas.layer, clip_rect: canvas.clip_rect }
+    canvas.layer = layer
+    canvas.clip_rect = .None
+    outer
+}
+
+pub fn Canvas.begin_clip(mut canvas: Canvas, rect: Rect) -> CanvasState {
+    let outer = CanvasState { layer: canvas.layer, clip_rect: canvas.clip_rect }
+    canvas.set_clip(rect.x, rect.y, rect.w, rect.h)
+    if outer.clip_rect is .Some(limit) { if canvas.clip_rect is .Some(clip) { canvas.clip_rect = .Some(clip.intersect(limit)) } }
+    outer
+}
+
+pub fn Canvas.restore(mut canvas: Canvas, outer: CanvasState) {
+    canvas.end_batch()
+    canvas.layer = outer.layer
+    canvas.clip_rect = outer.clip_rect
+}
+
+pub fn Canvas.draw_image(mut canvas: Canvas, texture: platform.TextureRef, rect: Rect, tint: Color = Color { r: 1.0, g: 1.0, b: 1.0 }, uv: [f32; 4] = [0.0, 0.0, 1.0, 1.0]) {
+    canvas.end_batch()
+    canvas.texture = .Some(texture)
+    let (x0, y0) = canvas.draw_list.transform.to_pixels(rect.x, rect.y)
+    let k = canvas.draw_list.transform.scale
+    canvas.draw_list.push_quad([x0, y0, x0 + rect.w * k, y0 + rect.h * k], uv, tint.fade(canvas.draw_list.alpha).pack(), KIND_IMAGE)
+    canvas.end_batch()
+    canvas.texture = .None
+}
+
+pub fn Canvas.set_texture(mut canvas: Canvas, texture: platform.TextureRef) {
+    canvas.end_batch()
+    canvas.texture = .Some(texture)
+}
+
+pub fn Canvas.clear_texture(mut canvas: Canvas) {
+    canvas.end_batch()
+    canvas.texture = .None
+}
+
+pub fn Canvas.draw_mesh(mut canvas: Canvas, cached_mesh: CachedMesh, x: f32, y: f32, turn: f32, size: f32, fade: f32) {
+    if cached_mesh.vertex_count == 0 { return }
+    canvas.end_batch()
+    let frame = canvas.draw_list.transform.child(x, y, turn, size)
+    let k = 1.0 / CACHED_MESH_SCALE
+    canvas.commands.push(DrawCommand {
+        mesh: .Some(cached_mesh.vertices.as_ref()), first_vertex: 0, vertex_count: cached_mesh.vertex_count, clip: canvas.clip_rect, texture: cached_mesh.texture,
+        transform: Transform { a: frame.a * k, b: frame.b * k, c: frame.c * k, d: frame.d * k, x: frame.x, y: frame.y, scale: 1.0 }, alpha: fade * canvas.draw_list.alpha, layer: canvas.layer
+    })
+}
+
+pub const CACHED_MESH_SCALE: f32 = 2.0
+
+pub fn CachedMesh.new(gpu: platform.Gpu, draw_list: DrawList) -> CachedMesh needs { platform.Rt } {
+    if draw_list.vertices.len() == 0 { return CachedMesh { vertices: gpu.create_buffer(16), vertex_count: 0, texture: .None } }
+    CachedMesh { vertices: gpu.create_buffer_of(draw_list.vertices), vertex_count: draw_list.vertex_count(), texture: .None }
+}
+
+pub fn CachedMesh.with_texture(move cached_mesh: CachedMesh, texture: platform.TextureRef) -> CachedMesh {
+    cached_mesh.texture = .Some(texture)
+    cached_mesh
+}
+
+pub fn CachedMesh.free(move cached_mesh: CachedMesh) needs { platform.Rt } {
+    let CachedMesh { vertices, .. } = move cached_mesh
+    vertices.free()
+}
+
+pub fn CachedMesh.replace(mut cached_mesh: CachedMesh, move replacement: CachedMesh) needs { platform.Rt } { std.mem.replace(mut cached_mesh, move replacement).free() }
+
+pub struct CachedImage { texture: Option<platform.Texture>, left: f32, top: f32, scale: f32, subpixel_x: f32, subpixel_y: f32 }
+
+pub fn CachedImage.empty() -> CachedImage { CachedImage { texture: .None, left: 0.0, top: 0.0, scale: 1.0, subpixel_x: 0.0, subpixel_y: 0.0 } }
+
+pub fn CachedImage.free(move cached_image: CachedImage) needs { platform.Rt } {
+    let CachedImage { texture, .. } = move cached_image
+    if move texture is .Some(tex) { tex.free() }
+}
+
+pub fn CachedImage.replace(mut cached_image: CachedImage, move replacement: CachedImage) needs { platform.Rt } { std.mem.replace(mut cached_image, move replacement).free() }
+
+pub fn Canvas.render_cached_image(canvas: Canvas, gpu: platform.Gpu, draw_list: DrawList, skin: platform.Texture, k: f32, at: (f32, f32)) -> CachedImage needs { platform.Rt } {
+    let n = draw_list.vertex_count()
+    if n == 0 { return CachedImage.empty() }
+    let m = k / CACHED_MESH_SCALE
+    let x0: f32 = 1.0e9
+    let y0: f32 = 1.0e9
+    let x1: f32 = -1.0e9
+    let y1: f32 = -1.0e9
+    for i in 0..n {
+        let x = draw_list.vertices[i].x
+        let y = draw_list.vertices[i].y
+        x0 = std.f32.min(x0, x)
+        x1 = std.f32.max(x1, x)
+        y0 = std.f32.min(y0, y)
+        y1 = std.f32.max(y1, y)
+    }
+    let off_x = at.0 - std.f32.floor(at.0)
+    let off_y = at.1 - std.f32.floor(at.1)
+    let left = std.f32.floor(x0 * m + off_x) - 1.0
+    let top = std.f32.floor(y0 * m + off_y) - 1.0
+    let w = (std.f32.ceil(x1 * m + off_x) + 1.0 - left).to_u64()
+    let h = (std.f32.ceil(y1 * m + off_y) + 1.0 - top).to_u64()
+    let texture = gpu.create_texture(.Bgra8, w, h, true, false, .Private)
+    let corners = gpu.create_buffer_of(draw_list.vertices)
+    let frame = gpu.begin_frame()
+    let pass = frame.begin_pass([platform.ColorTarget { texture: texture.as_ref(), clear_color: .Some(platform.ClearColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }], .None, .None)
+    pass.set_pipeline(canvas.pipeline)
+    pass.set_fragment_texture(GLYPH_SLOT, canvas.atlas_texture)
+    pass.set_fragment_texture(GRAIN_SLOT, canvas.grain_texture)
+    pass.set_fragment_texture(PICTURE_SLOT, skin)
+    pass.set_fragment_texture(SDF_GLYPH_SLOT, canvas.sdf_texture)
+    pass.set_vertex_buffer(VERTEX_SLOT, corners, 0)
+    pass.set_vertex_value(PLACEMENT_SLOT, Placement {
+        matrix: platform.float4(m, 0.0, 0.0, m), offset: platform.float2(off_x - left, off_y - top), target_size: platform.float2(w.to_f32(), h.to_f32()), tint: platform.float4(1.0, 1.0, 1.0, 1.0)
+    })
+    pass.draw(.Triangles, 0, n, 1, 0)
+    pass.end()
+    frame.commit(false)
+    corners.free()
+    CachedImage { texture: .Some(move texture), left: left - off_x, top: top - off_y, scale: k, subpixel_x: off_x, subpixel_y: off_y }
+}
+
+pub fn Canvas.draw_cached_image(mut canvas: Canvas, cached_image: CachedImage, x: f32, y: f32) {
+    let t = if cached_image.texture is .Some(texture) { texture.as_ref() } else { return }
+    canvas.set_texture(t)
+    let at = canvas.draw_list.transform
+    let (ox, oy) = at.to_pixels(x, y)
+    if (at.a - cached_image.scale).abs() < 0.001 && (at.d - cached_image.scale).abs() < 0.001 && at.b == 0.0 && at.c == 0.0 {
+        ox = std.f32.round(ox - cached_image.subpixel_x) + cached_image.subpixel_x
+        oy = std.f32.round(oy - cached_image.subpixel_y) + cached_image.subpixel_y
+    }
+    let ink = Color { r: 1.0, g: 1.0, b: 1.0, a: canvas.draw_list.alpha }.pack()
+    for q in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+        let px = (cached_image.left + q.0 * t.w.to_f32()) / cached_image.scale
+        let py = (cached_image.top + q.1 * t.h.to_f32()) / cached_image.scale
+        canvas.draw_list.push_vertex(ox + at.a * px + at.b * py, oy + at.c * px + at.d * py, q.0, q.1, ink, KIND_CACHED_IMAGE, 0.0, 0.0)
+    }
+    canvas.clear_texture()
+}
+
+pub fn Canvas.text_width(mut canvas: Canvas, s: str, text_style: TextStyle) -> f32 {
+    if s.len() == 0 { return 0.0 }
+    let k = canvas.draw_list.transform.scale
+    canvas.atlas.letter_spacing = text_style.letter_spacing * k
+    canvas.atlas.text_width(face_index(text_style.weight), text_style.size * k, s) / k - text_style.letter_spacing
+}
+
+pub fn Canvas.truncate_text(mut canvas: Canvas, s: str, text_style: TextStyle, room: f32) -> str {
+    if canvas.text_width(s, text_style) <= room { return s.clone() }
+    let out = ""
+    canvas.truncate_into(mut out, s, text_style, room)
+    out
+}
+
+priv fn write_truncated(mut out: str, s: str, end: u64) {
+    let part: view str = s[0..end]
+    std.text.clear(mut out)
+    out.push(part.trim_view())
+    out.push("…")
+}
+
+priv fn Canvas.truncate_into(mut canvas: Canvas, mut out: str, s: str, text_style: TextStyle, room: f32) {
+    let end: u64 = 0
+    while end < s.len() {
+        let next = end + std.text.scalar_len(std.text.byte(s, end))
+        write_truncated(mut out, s, next)
+        if canvas.text_width(out, text_style) > room { break }
+        end = next
+    }
+    write_truncated(mut out, s, end)
+}
+
+pub fn Canvas.draw_text_truncated(mut canvas: Canvas, x: f32, y: f32, s: str, text_style: TextStyle, room: f32, color: Color, align: Align) -> f32 {
+    if canvas.text_width(s, text_style) <= room { return canvas.draw_text(x, y, s, text_style, color, align) }
+    let short = std.mem.replace(mut canvas.truncated_text, "")
+    canvas.truncate_into(mut short, s, text_style, room)
+    canvas.is_truncating = true
+    let end = canvas.draw_text(x, y, short, text_style, color, align)
+    canvas.is_truncating = false
+    canvas.truncated_text = move short
+    end
+}
+
+pub fn Canvas.draw_text(mut canvas: Canvas, x: f32, y: f32, s: str, text_style: TextStyle, color: Color, align: Align) -> f32 {
+    let left = if align == .Left { x } else { x - canvas.text_width(s, text_style) * (if align == .Center { 0.5 } else { 1.0 }) }
+    canvas.record_text(left, y, s, text_style, color)
+    let k = canvas.draw_list.transform.scale
+    let (px, py) = canvas.draw_list.transform.to_pixels(left, y)
+    canvas.atlas.letter_spacing = text_style.letter_spacing * k
+    canvas.glyphs.clear()
+    let end = canvas.atlas.draw(mut canvas.glyphs, face_index(text_style.weight), text_style.size * k, px, py, fonts.Color { r: 0.0, g: 0.0, b: 0.0 }, s)
+    let n = fonts.ATLAS_SIZE.to_f32()
+    let i = color.fade(canvas.draw_list.alpha).pack()
+    let at: u64 = 0
+    while at < canvas.glyphs.len() {
+        let x0 = canvas.glyphs[at]
+        let y0 = canvas.glyphs[at + 1]
+        let glyph = canvas.glyphs[at + 2]
+        let h = canvas.glyphs[at + 3]
+        let u = canvas.glyphs[at + 4] * n
+        let v = canvas.glyphs[at + 5] * n
+        canvas.draw_list.push_quad([x0, y0, x0 + glyph, y0 + h], [u, v, u + glyph, v + h], i, KIND_GLYPH)
+        at += fonts.FLOATS_PER_GLYPH
+    }
+    left + (end - px) / k
+}
+
+pub fn Canvas.draw_caps(mut canvas: Canvas, x: f32, y: f32, s: str, size: f32, color: Color, align: Align) -> f32 {
+    canvas.draw_text(x, y, s, semibold(size).spaced(std.f32.round(size * 0.2)), color, align)
+}
+
+fn Canvas.current_clip(canvas: Canvas) -> Option<Rect> { if canvas.clip_rect is .Some(clip) { .Some(Rect { x: clip.x, y: clip.y, w: clip.w, h: clip.h }) } else { .None } }
+fn Canvas.current_layer(canvas: Canvas) -> u32 { canvas.layer }
+fn Canvas.is_shortening(canvas: Canvas) -> bool { canvas.is_truncating }
+
+pub fn Canvas.break_batch(mut canvas: Canvas) { canvas.end_batch() }
+
+pub fn Canvas.end_lower_layer(mut canvas: Canvas) {
+    canvas.end_batch()
+    canvas.lower_layer_end = canvas.commands.len()
+}
+
+pub fn Canvas.flush(mut canvas: Canvas, gpu: platform.Gpu, pass: platform.RenderPass, w: u64, h: u64) needs { platform.Rt } {
+    canvas.end_batch()
+    if canvas.flushed_count == 0 { canvas.upload(gpu) }
+    canvas.submit(pass, canvas.flushed_count, canvas.commands.len(), w, h)
+}
+pub fn Canvas.flush_lower_layer(mut canvas: Canvas, gpu: platform.Gpu, pass: platform.RenderPass, w: u64, h: u64) needs { platform.Rt } {
+    canvas.end_batch()
+    if canvas.lower_layer_end == 0 { return }
+    canvas.upload(gpu)
+    canvas.submit(pass, 0, canvas.lower_layer_end, w, h)
+    canvas.flushed_count = canvas.lower_layer_end
+}
+
+priv fn Canvas.upload(mut canvas: Canvas, gpu: platform.Gpu) needs { platform.Rt } {
+    if canvas.atlas.take_dirty_rows() is .Some((from, to)) {
+        canvas.atlas_texture.write_region(0, from, fonts.ATLAS_SIZE, to - from, canvas.atlas.pixels.view_of()[from * fonts.ATLAS_SIZE..to * fonts.ATLAS_SIZE], fonts.ATLAS_SIZE)
+    }
+    if canvas.sdf_font.dirty {
+        canvas.sdf_texture.write_level(0, SDF_ATLAS_WIDTH, SDF_ATLAS_HEIGHT, canvas.sdf_font.pixels)
+        canvas.sdf_font.dirty = false
+    }
+    canvas.buffer_index = (canvas.buffer_index + 1) % VERTEX_BUFFER_COUNT
+    let bytes = canvas.draw_list.vertices.len() * platform.shader_size<Vertex>()
+    if bytes > canvas.vertex_buffers[canvas.buffer_index].bytes {
+        canvas.vertex_buffers[canvas.buffer_index].replace(gpu.create_buffer(bytes + bytes / 2))
+    }
+    if bytes > 0 { canvas.vertex_buffers[canvas.buffer_index].write_values(0, canvas.draw_list.vertices) }
+}
+
+priv fn Canvas.next_layer(canvas: Canvas, from: u64, to: u64, below: Option<u32>) -> Option<u32> {
+    let next: Option<u32> = .None
+    for n in from..to {
+        let layer = canvas.commands[n].layer
+        if below is .Some(limit) { if layer <= limit { continue } }
+        if next is .Some(lowest) { if layer >= lowest { continue } }
+        next = .Some(layer)
+    }
+    next
+}
+
+priv fn Canvas.submit(canvas: Canvas, pass: platform.RenderPass, from: u64, to: u64, w: u64, h: u64) needs { platform.Rt } {
+    pass.set_pipeline(canvas.pipeline)
+    pass.set_fragment_texture(GLYPH_SLOT, canvas.atlas_texture)
+    pass.set_fragment_texture(GRAIN_SLOT, canvas.grain_texture)
+    pass.set_fragment_texture(PICTURE_SLOT, canvas.white_texture)
+    pass.set_fragment_texture(SDF_GLYPH_SLOT, canvas.sdf_texture)
+    let clipped = false
+    let pictured = false
+    let layer = canvas.next_layer(from, to, .None)
+    while layer is .Some(current) {
+        for n in from..to {
+            let step: view DrawCommand = canvas.commands[n]
+            if step.layer != current { continue }
+            if step.clip is .Some(clip) {
+                let x0 = std.f32.clamp(std.f32.round(clip.x), 0.0, w.to_f32()).to_u64()
+                let y0 = std.f32.clamp(std.f32.round(clip.y), 0.0, h.to_f32()).to_u64()
+                let x1 = std.f32.clamp(std.f32.round(clip.x + clip.w), 0.0, w.to_f32()).to_u64()
+                let y1 = std.f32.clamp(std.f32.round(clip.y + clip.h), 0.0, h.to_f32()).to_u64()
+                if x1 <= x0 || y1 <= y0 { continue }
+                pass.set_scissor(x0, y0, x1 - x0, y1 - y0)
+                clipped = true
+            } else if clipped {
+                pass.set_scissor(0, 0, w, h)
+                clipped = false
+            }
+            if step.texture is .Some(picture) {
+                pass.set_fragment_texture(PICTURE_SLOT, picture)
+                pictured = true
+            } else if pictured {
+                pass.set_fragment_texture(PICTURE_SLOT, canvas.white_texture)
+                pictured = false
+            }
+            if step.mesh is .Some(vertices) { pass.set_vertex_buffer(VERTEX_SLOT, vertices, 0) } else { pass.set_vertex_buffer(VERTEX_SLOT, canvas.vertex_buffers[canvas.buffer_index], 0) }
+            pass.set_vertex_value(PLACEMENT_SLOT, Placement {
+                matrix: platform.float4(step.transform.a, step.transform.b, step.transform.c, step.transform.d), offset: platform.float2(step.transform.x, step.transform.y)
+                target_size: platform.float2(w.to_f32(), h.to_f32()), tint: platform.float4(1.0, 1.0, 1.0, step.alpha)
+            })
+            pass.draw(.Triangles, step.first_vertex, step.vertex_count, 1, 0)
+        }
+        layer = canvas.next_layer(from, to, .Some(current))
+    }
+    if clipped { pass.set_scissor(0, 0, w, h) }
+}
+
+pub fn Canvas.stats_text(canvas: Canvas) -> str { "${canvas.commands.len()} draws, ${canvas.draw_list.vertex_count()} corners" }

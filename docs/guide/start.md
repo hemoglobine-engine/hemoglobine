@@ -2,13 +2,36 @@
 
 ## Start
 
+A person makes a game in the editor:
+
 ```zsh
-tools/new_game.sh my_game ../my_game "My Game"
-../my_game/run.sh
-../my_game/app.sh
+tools/editor.sh
 ```
 
-The first line makes the folder `../my_game` with its own Git repository, the engine in `engine/`, a font and the code. It does not touch a folder that exists. `run.sh` builds and starts the game. `app.sh` makes `out/My Game.app`.
+`tools/editor.sh --app` makes `out/Hemoglobine Editor.app`, which opens from Finder. The app begins with the start screen: the recent projects, the samples of the engine, "Open…" (⌘O) and "New project" (⌘N). "New project" asks for a name and a location. "Choose…" opens a folder dialog. "Create" makes the game, opens it and starts it. The button with four squares beside the name of the project, or ⇧⌘O, goes back to the start screen.
+
+An agent makes a game with the MCP server of the engine:
+
+1. `new_game` with `title`. `folder` is the path of the game. Without it, the game gets a folder beside the current one. `name` is the package. Without it, the package is made from the title.
+2. `open_folder` with `folder` turns the server to the new game.
+3. `start_game` starts it.
+
+The new game has its own Git repository with the engine at its last commit as a submodule in `engine/`, the starter code, a font in `assets/fonts`, a `package.lock` that Blood makes, `.mcp.json` and the skills of the engine. Changes of the engine that are not committed are not in the game, and the editor says so. If the last commit of the engine has no editor and no agent tools yet, no game is made: commit the engine first.
+
+Start the game in the editor, or in its folder:
+
+```zsh
+blood run my_game.main
+blood run my_game.main -- --script "wait 1"      # arguments for the game follow after --
+```
+
+The editor command "Make app" (palette, ⌘K) and the MCP tool `make_app` make the macOS app.
+
+"Make web page" and the tool `make_web` build the game for a browser, into its folder `out/web`. The game needs two things: a struct `Game` with the calls that `web/frame.blood.txt` names, which draws rectangles, and a file `web.json`:
+
+```json
+{ "title": "snake", "files": ["assets/models/cell.body"] }
+```
 
 The new game is a copy of `samples/starter`: a ball that rolls, jumps and collects coins, with a main menu, a pause menu, settings and a save slot.
 
@@ -20,7 +43,15 @@ The new game is a copy of `samples/starter`: a ball that rolls, jumps and collec
 | `game.blood` | One frame: saves, input, menu, steps, scene |
 | `main.blood` | The window, a script without a window, and the save worker |
 
-`tools/app.sh` makes the app for any game. Its first lines list the options.
+`tools/app.sh` of the engine packs the app, for any game. Its first lines list the options.
+
+## The editor
+
+```zsh
+engine/tools/editor.sh .
+```
+
+It shows the running game with its objects, its light and its level, and builds it again with ⌘R. [`docs/harness.md`](../harness.md) lists what it has.
 
 ## The calls of a module
 
@@ -92,7 +123,7 @@ let app = application.App.new(config)?
 let runner = app.start(config)   // A window, or the script without a window
 ```
 
-Now `run.sh --script "wait 1; key SPACE; wait 0.5; shot jump"` plays the game and writes `out/jump.png`.
+Now `blood run my_game.main -- --script "wait 1; key SPACE; wait 0.5; shot jump"` plays the game and writes `out/jump.png`.
 
 - Each frame of a script is as long as one step, so each run gives the same result.
 - `app.frame_time` holds the length of the frame and the time since the start, with and without a window.
@@ -129,7 +160,7 @@ Now `run.sh --script "wait 1; key SPACE; wait 0.5; shot jump"` plays the game an
 | One state for a save, and how to restore it | `samples/room/rules.blood`, `samples/room/session.blood` |
 | Settings in a file, and what each setting does | `samples/room/menu.blood` |
 | Sounds | `samples/room/sounds.blood`, `Session.play_sounds` in `samples/room/session.blood` |
-| Each ready screen of the engine with one `ui.ScreenStack` | `samples/room/screens.blood` |
+| Each ready screen of the engine with one `game_ui.ScreenStack` | `samples/room/screens.blood` |
 | An inventory with a pack and a belt | `samples/room/backpack.blood` |
 | A picture of a character in a screen | `samples/room/player_portrait.blood` |
 | Particles and decals | `samples/room/sparks.blood`, `samples/room/decals.blood` |
