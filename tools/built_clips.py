@@ -8,12 +8,18 @@ ASSETS = ROOT / "assets"
 HUMAN = "humanoid"
 
 
+def names_in(file, kind):
+    return {own["name"] for own in json.loads(file.read_text())[kind]} if file.exists() else set()
+
+
 # Must match source_files in samples/studio/clip_sources.blood.
 def source_files(creature, name):
     folder = "animation" if creature == HUMAN else f"animation/{creature}"
     keyed = f"{folder}/clips/{name}.json"
     is_keyed = (ASSETS / keyed).exists()
-    files = [keyed if is_keyed else f"{folder}/gaits.json", f"{folder}/style.json", "gestures.json", f"skeletons/{creature}.json"]
+    has_steps = not is_keyed and name in names_in(ASSETS / folder / "steps.json", "steps")
+    files = [f"{folder}/steps.json"] if has_steps else []
+    files += [keyed if is_keyed else f"{folder}/gaits.json", f"{folder}/style.json", "gestures.json", f"skeletons/{creature}.json"]
     if body := json.loads((ASSETS / f"skeletons/{creature}.json").read_text()).get("body"):
         files.append(f"skeletons/{body}")
     if creature != HUMAN or not is_keyed:
@@ -66,10 +72,11 @@ def faults():
         if creature in unknown:
             continue
         folder = folder_of(creature)
-        gaits = folder / "gaits.json"
         sources = {path.stem for path in (folder / "clips").glob("*.json")}
+        gaits = folder / "gaits.json"
         if gaits.exists():
             sources |= {name for gait in json.loads(gaits.read_text())["gaits"] for name in gait_clips(gait)}
+        sources |= names_in(folder / "steps.json", "steps")
         built = {path.stem for path in (folder / "built").glob("*.clip")}
         option = "" if creature == HUMAN else f" --creature {creature}"
         for name in sorted(sources | built):

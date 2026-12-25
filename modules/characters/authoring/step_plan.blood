@@ -1,0 +1,323 @@
+namespace authoring
+
+@derive(std.Json) pub struct StepSource { pub name: str, pub gait: str, pub does: str, pub turn: f32 = 0.0, pub free: str = "" }
+@derive(std.Json) pub struct StepsData { pub steps: Vec<StepSource> }
+
+@derive(Copy, Eq) enum StepKind { Start, Stop, Turn }
+
+priv const WALK_TO_RUN: f32 = 0.5
+priv const PACES: u64 = 16
+priv const TIMING_ROUNDS: u64 = 8
+priv const TRACK_STEP: f32 = 0.005
+priv const ON_TIME: f32 = 1.0e-4
+priv const NEVER: f32 = 1.0e3
+
+fn StepSource.kind(source: StepSource) -> StepKind fails { data_tables.DataError } {
+    if source.does == "start" { return StepKind.Start }
+    if source.does == "turn" && source.turn != 0.0 { return StepKind.Turn }
+    if source.does == "stop" && source.turn == 0.0 { return StepKind.Stop }
+    fail data_tables.make_error("${source.name}: does is start, stop or turn. A turn needs an angle, and a stop has none")
+}
+
+fn FootPose.place(pose: FootPose) -> math.Vec3 { math.Vec3.new(pose.x, 0.0, pose.z) }
+
+fn FootPose.shifted(pose: FootPose, by: math.Vec3) -> FootPose { FootPose { x: pose.x + by.x, z: pose.z + by.z, ..pose } }
+
+fn FootPose.moved(pose: FootPose, root: animation.Root) -> FootPose {
+    let at = root.point(pose.place())
+    FootPose { x: at.x, z: at.z, yaw: pose.yaw + root.yaw, ..pose }
+}
+
+priv fn foot_in(rig: armature.Skeleton, foot: u64, pose: armature.Pose) -> FootPose {
+    let f: view armature.Foot = rig.feet[foot]
+    let ankle = pose.global[f.bone.to_u64()]
+    let nose = ankle.q.mul_vec3(math.Vec3.NEG_Z)
+    let tip = if f.toe == armature.NONE { nose } else { pose.global[f.toe.to_u64()].q.mul_vec3(math.Vec3.NEG_Z) }
+    let yaw = std.f32.atan2(-tip.x, -tip.z)
+    let own = math.Quat.from_rotation_y(-yaw).mul_vec3(nose)
+    let out = FootPose { x: 0.0, z: 0.0, yaw, pitch: -std.f32.atan2(own.y, -own.z), lift: 0.0 }
+    let now = sole(rig, foot, out).foot.p
+    FootPose { x: ankle.p.x - now.x, z: ankle.p.z - now.z, ..out }
+}
+
+struct StrideCycle { gait: GaitSource, toward: math.Vec3, clip: animation.Clip, lands: Vec<f32>, landing: Vec<FootPose>, strike: Vec<f32>, push: Vec<f32> }
+
+fn StrideCycle.new(kit: Kit, source: GaitSource) -> StrideCycle fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    if rig.feet.len() != 2 || several_pairs(rig) { fail data_tables.make_error("${source.name}: only a body with two feet has planned steps") }
+    if source.airborne || source.speed <= 0.0 || source.feet.len() > 0 { fail data_tables.make_error("${source.name}: only a gait with a speed and two equal feet has planned steps") }
+    let (gait, made) = timed_walk(kit, source)?
+    let clip = made.clip.clone()
+    let toward = math.Quat.from_rotation_y(gait.direction * DEGREE).mul_vec3(math.Vec3.NEG_Z)
+    let whole = clip.count - 1
+    let lands: Vec<f32> = [if rig.bones[own.bone.to_u64()].name.ends_with("_l") { 0.0f32 } else { 0.5f32 } for own in rig.feet]
+    let landing: Vec<FootPose> = []
+    let strike: Vec<f32> = []
+    let push: Vec<f32> = []
+    let pose = rig.rest_pose()
+    for foot in 0..rig.feet.len() {
+        let first = std.f32.round(lands[foot] * whole.to_f32()).to_u64()
+        let flat = std.f32.round((gait.flat_from + gait.flat_to) * 0.5 * gait.duty * whole.to_f32()).to_u64()
+        let last = std.f32.ceil(gait.duty * whole.to_f32() - 1.0e-3).to_u64() - 1
+        let own: Vec<FootPose> = []
+        for f in [first, first + flat, first + last] {
+            let row = (f % whole) * clip.width
+            rig.apply(clip.angles[row..row + clip.width], mut pose)
+            own.push(foot_in(rig, foot, pose))
+        }
+        let stands = FootPose { pitch: 0.0, ..own[1] }
+        landing.push(stands.shifted(toward.scale(gait.speed * flat.to_f32() * clip.step)))
+        strike.push(own[0].pitch)
+        push.push(own[2].pitch / std.f32.max(heel_off(gait, last.to_f32() / (gait.duty * whole.to_f32())), 0.1))
+    }
+    StrideCycle { gait: move gait, toward, clip: move clip, lands: move lands, landing: move landing, strike: move strike, push: move push }
+}
+
+// Must match the roll of a planted foot in Walker.foot in gait.blood.
+priv fn heel_off(gait: GaitSource, s: f32) -> f32 { std.f32.pow(std.f32.clamp((s - gait.flat_to) / (1.0 - gait.flat_to), 0.0, 1.0), 1.7) }
+
+priv fn StrideCycle.pitch(cycle: StrideCycle, fall: Footfall, s: f32) -> f32 {
+    let g: view GaitSource = cycle.gait
+    if s < g.flat_from { return cycle.strike[fall.foot] * fall.strike * (1.0 - std.f32.smoothstep(0.0, g.flat_from, s)) }
+    if s > g.flat_to { cycle.push[fall.foot] * fall.push * heel_off(g, s) } else { 0.0 }
+}
+
+fn StrideCycle.contact(cycle: StrideCycle) -> f32 { cycle.gait.duty * cycle.gait.cycle }
+
+fn StrideCycle.row(cycle: StrideCycle, phase: f32) -> Vec<f32> {
+    let clip: view animation.Clip = cycle.clip
+    let whole = clip.count - 1
+    let at = std.f32.rem_euclid(phase, 1.0) * whole.to_f32()
+    let f = std.num.min(std.f32.floor(at).to_u64(), whole - 1)
+    [std.f32.lerp(clip.angles[f * clip.width + i], clip.angles[(f + 1) * clip.width + i], at - f.to_f32()) for i in 0..clip.width]
+}
+
+struct StepTrack { from: f32, to: f32, speed_from: f32, speed_to: f32, turn: f32, turned: f32, toward: math.Vec3, places: Vec<math.Vec3> }
+
+fn StepTrack.speed(track: StepTrack, t: f32) -> f32 { std.f32.lerp(track.speed_from, track.speed_to, std.f32.smoothstep(track.from, track.to, t)) }
+
+fn StepTrack.heading(track: StepTrack, t: f32) -> f32 { track.turn * minimum_jerk(t / track.turned) }
+
+priv fn StepTrack.way(track: StepTrack, t: f32) -> math.Vec3 { math.Quat.from_rotation_y(track.heading(t)).mul_vec3(track.toward) }
+
+priv fn StepTrack.velocity(track: StepTrack, t: f32) -> math.Vec3 { track.way(t).scale(track.speed(t)) }
+
+fn StepTrack.push(track: StepTrack, t: f32) -> math.Vec3 { track.velocity(t + TRACK_STEP).sub(track.velocity(t - TRACK_STEP)).scale(0.5 / TRACK_STEP) }
+
+priv fn StepTrack.travel(mut track: StepTrack, length: f32) {
+    let count = std.f32.ceil(length / TRACK_STEP).to_u64()
+    let at = math.Vec3.ZERO
+    track.places.clear()
+    track.places.push(at)
+    for k in 0..count {
+        at = at.add(track.velocity((k.to_f32() + 0.5) * TRACK_STEP).scale(TRACK_STEP))
+        track.places.push(at)
+    }
+}
+
+fn StepTrack.root(track: StepTrack, t: f32) -> animation.Root {
+    let last = track.places.len() - 1
+    let end = last.to_f32() * TRACK_STEP
+    let at = if t <= 0.0 { track.velocity(0.0).scale(t) } else if t >= end { track.places[last].add(track.velocity(end).scale(t - end)) } else {
+        let f = std.num.min(std.f32.floor(t / TRACK_STEP).to_u64(), last - 1)
+        track.places[f].lerp(track.places[f + 1], t / TRACK_STEP - f.to_f32())
+    }
+    animation.Root { x: at.x, z: at.z, yaw: track.heading(t) }
+}
+
+@derive(Copy) struct Footfall { foot: u64, lands: f32, lifts: f32, to: FootPose, strike: f32 = 0.0, push: f32 = 0.0 }
+
+priv fn Footfall.stood_before(fall: Footfall) -> bool { fall.lands <= -NEVER }
+
+priv fn Footfall.stays(fall: Footfall) -> bool { fall.lifts >= NEVER }
+
+struct StepPlan { track: StepTrack, falls: Vec<Footfall>, length: f32 }
+
+@derive(Copy) struct StepPace { period: f32, overlap: f32, swing: f32 }
+
+struct Stepper { kind: StepKind, cycle: StrideCycle, stand: Vec<FootPose>, paces: Vec<StepPace>, free: u64, turn: f32, height: f32, most_yaw: f32 }
+
+priv fn most_foot_yaw(rig: armature.Skeleton) -> f32 {
+    let out = std.f32.PI
+    for foot in 0..rig.feet.len() { if leg_of(rig, foot) is .Some(leg) {
+        let dof = rig.bones[leg.root.to_u64()].dofs[2]
+        if dof == armature.NONE { continue }
+        out = std.f32.min(out, std.f32.min(-rig.dofs[dof.to_u64()].lo, rig.dofs[dof.to_u64()].hi))
+    } }
+    out
+}
+
+fn Stepper.new(kit: Kit, source: StepSource, move cycle: StrideCycle, feet: [FootPose], height: f32) -> Stepper fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let kind = source.kind()?
+    let gait = cycle.gait.clone()
+    let runs_from = std.f32.sqrt(WALK_TO_RUN * G * rig.bones[0].rest.y)
+    let paces: Vec<StepPace> = []
+    for k in 0..PACES {
+        let speed = gait.speed * k.to_f32() / PACES.to_f32()
+        let stride = stride_of(GaitSource { speed, speeds: [], flight: gait.flight && speed > runs_from, ..gait.clone() }, rig)
+        let duty = stride.feet[0].duty
+        paces.push(StepPace { period: stride.cycle * 0.5, overlap: (duty - 0.5) * stride.cycle, swing: (1.0 - duty) * stride.cycle })
+    }
+    paces.push(StepPace { period: gait.cycle * 0.5, overlap: (gait.duty - 0.5) * gait.cycle, swing: (1.0 - gait.duty) * gait.cycle })
+    let side = if source.free != "" { source.free.clone() } else if source.turn > 0.0 { "l" } else { "r" }
+    Stepper { kind, cycle: move cycle, stand: [FootPose { pitch: 0.0, lift: 0.0, ..own } for own in feet], paces: move paces, free: kit.foot(side)?, turn: source.turn * DEGREE, height, most_yaw: most_foot_yaw(rig) }
+}
+
+fn Stepper.share(stepper: Stepper, speed: f32) -> f32 { std.f32.clamp(speed / stepper.cycle.gait.speed, 0.0, 1.0) }
+
+priv fn Stepper.pace(stepper: Stepper, speed: f32) -> StepPace { stepper.paces[std.f32.round(stepper.share(speed) * PACES.to_f32()).to_u64()] }
+
+priv fn Stepper.under(stepper: Stepper, foot: u64, share: f32) -> FootPose {
+    let cycle: view StrideCycle = stepper.cycle
+    stepper.stand[foot].lerp(cycle.landing[foot].shifted(cycle.toward.scale(-cycle.gait.speed * cycle.contact() * 0.5)), share)
+}
+
+priv fn Stepper.place(stepper: Stepper, track: StepTrack, foot: u64, lands: f32, lifts: f32, length: f32) -> FootPose {
+    if lifts >= NEVER { return stepper.stand[foot].moved(track.root(length)) }
+    let middle = (lands + lifts) * 0.5
+    let own = stepper.under(foot, stepper.share(track.speed(middle))).moved(track.root(middle))
+    own.shifted(track.velocity(lands).sub(track.velocity(lifts)).scale(stepper.height / (G * (lifts - lands))))
+}
+
+priv fn Stepper.ahead(stepper: Stepper, track: StepTrack, fall: Footfall, t: f32) -> f32 {
+    let own = stepper.under(fall.foot, stepper.share(track.speed(t))).moved(track.root(t))
+    fall.to.place().sub(own.place()).dot(track.way(t)) / (stepper.cycle.gait.speed * stepper.cycle.contact() * 0.5)
+}
+
+fn Stepper.lay_out(stepper: Stepper, count: u64) -> StepPlan {
+    let cycle: view StrideCycle = stepper.cycle
+    let speed = cycle.gait.speed
+    let step = cycle.clip.step
+    let starts = stepper.kind == .Start
+    let stops = stepper.kind == .Stop
+    let full = stepper.pace(speed)
+    let still = stepper.pace(0.0)
+    let settle = 2.0 * std.f32.sqrt(stepper.height / G)
+    let last = if starts { count + 1 } else { count }
+    let lands = [full.period * k.to_f32() for k in 0..last + 1]
+    let track = StepTrack { from: 0.0, to: lands[count], speed_from: if stops { speed } else { 0.0 }, speed_to: if starts { speed } else { 0.0 }, turn: stepper.turn, turned: lands[count], toward: cycle.toward, places: [] }
+    if !stops { lands[1] = still.period + still.swing }
+    for _ in 0..TIMING_ROUNDS {
+        for k in 2..last + 1 {
+            let before = stepper.pace(track.speed(lands[k - 1])).overlap
+            let own = stepper.pace(track.speed((lands[k - 1] + lands[k]) * 0.5))
+            lands[k] = lands[k - 1] + std.f32.max(own.period, before + own.swing)
+        }
+        if starts { track.to = lands[count - 1] }
+        if stops {
+            track.from = lands[1]
+            track.to = lands[count - 1] + settle
+        }
+        track.turned = if starts { lands[count - 1] } else { lands[count] }
+    }
+    let ends = if starts { lands[count] } else { lands[count] + settle }
+    let length = std.f32.ceil(ends / step - 1.0e-3) * step
+    let waits = if starts { length - ends } else { 0.0 }
+    for k in 1..last + 1 { lands[k] += waits }
+    if starts {
+        track.to += waits
+        track.turned += waits
+    }
+    track.travel(length)
+    let over = [stepper.pace(track.speed(t)).overlap for t in lands]
+    let free = stepper.free
+    let other = 1 - free
+    let falls: Vec<Footfall> = []
+    if stops {
+        falls.push(Footfall { foot: free, lands: -full.period, lifts: over[0], to: cycle.landing[free].shifted(track.toward.scale(-speed * full.period)) })
+        falls.push(Footfall { foot: other, lands: 0.0, lifts: lands[1] + over[1], to: cycle.landing[other] })
+    } else {
+        falls.push(Footfall { foot: free, lands: -NEVER, lifts: still.period + waits, to: stepper.stand[free] })
+        falls.push(Footfall { foot: other, lands: -NEVER, lifts: lands[1] + over[1], to: stepper.stand[other] })
+    }
+    for k in 1..last + 1 {
+        let foot = if k % 2 == 1 { free } else { other }
+        let lifts = if !starts && k + 2 > last { NEVER } else if k < last { lands[k + 1] + over[k + 1] } else { lands[k] + full.period + full.overlap }
+        falls.push(Footfall { foot, lands: lands[k], lifts, to: stepper.place(track, foot, lands[k], lifts, length) })
+    }
+    for i in 0..falls.len() {
+        let own = falls[i]
+        let strike = if own.stood_before() { 0.0 } else { std.f32.clamp(stepper.ahead(track, own, own.lands), 0.0, 1.0) }
+        let push = if own.stays() { 0.0 } else { std.f32.clamp(-stepper.ahead(track, own, own.lifts), 0.0, 1.0) }
+        falls[i] = Footfall { strike, push, ..own }
+    }
+    StepPlan { track: move track, falls: move falls, length }
+}
+
+fn Stepper.keeps_joints(stepper: Stepper, plan: StepPlan) -> bool {
+    for own in plan.falls {
+        if !own.stood_before() && own.lands >= 0.0 && std.f32.abs(own.to.yaw - plan.track.heading(own.lands)) > stepper.most_yaw { return false }
+        if !own.stays() && std.f32.abs(own.to.yaw - plan.track.heading(own.lifts)) > stepper.most_yaw { return false }
+    }
+    true
+}
+
+priv fn Footfall.stance_share(fall: Footfall, cycle: StrideCycle, t: f32) -> f32 {
+    let contact = cycle.contact()
+    let held = fall.lifts - fall.lands
+    if held <= contact + 1.0e-3 { return std.f32.clamp((t - fall.lands) / held, 0.0, 1.0) }
+    let flat = (cycle.gait.flat_from + cycle.gait.flat_to) * 0.5
+    std.f32.clamp(std.f32.max(std.f32.min((t - fall.lands) / contact, flat), 1.0 - (fall.lifts - t) / contact), 0.0, 1.0)
+}
+
+fn StepPlan.foot_at(plan: StepPlan, cycle: StrideCycle, foot: u64, t: f32) -> FootAt {
+    let i: u64 = if plan.falls[0].foot == foot { 0 } else { 1 }
+    while i + 2 < plan.falls.len() && t >= plan.falls[i + 2].lands - ON_TIME { i += 2 }
+    let own = plan.falls[i]
+    if t < own.lands - ON_TIME { return FootAt { pose: FootPose { pitch: cycle.strike[foot] * own.strike, ..own.to }, planted: false } }
+    if t < own.lifts - ON_TIME || i + 2 >= plan.falls.len() { return FootAt { pose: FootPose { pitch: cycle.pitch(own, own.stance_share(cycle, t)), ..own.to }, planted: t < own.lifts - ON_TIME } }
+    let next = plan.falls[i + 2]
+    let from = FootPose { pitch: cycle.push[foot] * own.push, ..own.to }
+    let to = FootPose { pitch: cycle.strike[foot] * next.strike, ..next.to }
+    FootAt { pose: from.lerp(to, minimum_jerk((t - own.lifts) / (next.lands - own.lifts))), planted: false }
+}
+
+fn StepPlan.phase(plan: StepPlan, cycle: StrideCycle, t: f32) -> f32 {
+    for i in 1..plan.falls.len() {
+        let from = plan.falls[i - 1]
+        let next = plan.falls[i]
+        if t >= next.lands { continue }
+        let long = if from.stood_before() { cycle.gait.cycle } else { 2.0 * (next.lands - from.lands) }
+        return cycle.lands[next.foot] - (next.lands - t) / long
+    }
+    cycle.lands[plan.falls[plan.falls.len() - 1].foot]
+}
+
+priv fn StepPlan.handed_on(plan: StepPlan, i: u64, t: f32) -> f32 {
+    if i + 1 >= plan.falls.len() { return 0.0 }
+    let from = plan.falls[i]
+    let next = plan.falls[i + 1]
+    if next.stood_before() { return 0.5 + 0.5 * std.f32.smoothstep(0.0, from.lifts, t) }
+    if from.stays() { return 0.5 * std.f32.smoothstep(next.lands, plan.length, t) }
+    if from.lifts > next.lands + 1.0e-3 { return std.f32.smoothstep(next.lands, from.lifts, t) }
+    if t >= next.lands { 1.0 } else { 0.0 }
+}
+
+priv fn StepPlan.rolled(plan: StepPlan, i: u64, t: f32) -> f32 {
+    let own = plan.falls[i]
+    let first = plan.falls[0].lifts
+    if own.stood_before() && t < first { return 0.5 * (1.0 - std.f32.smoothstep(0.0, first, t)) }
+    if own.stays() && i + 1 == plan.falls.len() { return 0.5 }
+    let from = if i == 0 { own.lands } else { plan.falls[i - 1].lifts }
+    let to = if i + 1 < plan.falls.len() { plan.falls[i + 1].lands } else { own.lifts }
+    let share = std.f32.clamp((t - from) / std.f32.max(to - from, 0.01), 0.0, 1.0)
+    if own.stays() { share * 0.5 } else { share }
+}
+
+// Must match the way of the pressure from the heel to the toes in Walker.pressure in gait.blood.
+fn StepPlan.pressure(plan: StepPlan, rig: armature.Skeleton, t: f32) -> Option<math.Vec3> {
+    let sum = math.Vec3.ZERO
+    let shares: f32 = 0.0
+    for i in 0..plan.falls.len() {
+        let own = plan.falls[i]
+        if t < own.lands || t > own.lifts { continue }
+        let given = if i == 0 { 1.0f32 } else { plan.handed_on(i - 1, t) }
+        let share = given * (1.0 - plan.handed_on(i, t))
+        let s = sole(rig, own.foot, own.to)
+        sum = sum.add(s.point(rig, own.foot, 0).lerp(s.toe.p, 0.12 + 0.80 * plan.rolled(i, t)).scale(share))
+        shares += share
+    }
+    if shares < 1.0e-3 { return .None }
+    .Some(math.Vec3.new(sum.x / shares, 0.0, sum.z / shares))
+}

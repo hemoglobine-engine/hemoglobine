@@ -1,0 +1,396 @@
+namespace authoring
+
+pub struct StepMotion { pub source: StepSource, pub gait: GaitSource }
+
+priv const MOST_STEPS: u64 = 16
+priv const GRIP: f32 = 0.6
+priv const PATH_MISS: f32 = 0.01
+priv const PATH_TURNS: u64 = 3
+priv const EDGE: u64 = 2
+priv const LEG_EASE: u64 = 6
+priv const SMOOTHING: u64 = 5
+priv const HEIGHT_EASE: f64 = 2.0e-6
+priv const BALLISTIC: f64 = 100.0
+priv const LOOSE: f64 = 0.01
+priv const FIXED: f64 = 1.0e10
+priv const HIPS_HOLD: math.Vec3 = math.Vec3 { x: 0.8, y: 90.0, z: 0.8 }
+priv const HIPS_TURN: f32 = 40.0
+priv const CHEST_TURN: f32 = 3.0
+priv const LEG_PRIOR: f32 = 0.4
+priv const BODY_PRIOR: f32 = 6.0
+priv const LOOKS_AT: f32 = 12.0
+
+pub fn StepsData.motion(data: StepsData, name: str, gaits: GaitsData) -> Option<StepMotion> fails { data_tables.DataError } {
+    let i = data.steps.find_index({ own => own.name == name }) ?? return .None
+    let source = data.steps[i].clone()
+    let list = gaits.clips()?
+    let g = list.find_index({ own => own.name == source.gait }) ?? fail data_tables.make_error("$name: there is no gait ${source.gait}")
+    .Some(StepMotion { source: move source, gait: list[g].clone() })
+}
+
+priv struct Rows { count: u64, part: Vec<[f64; 3]>, to: Vec<f64> }
+
+priv fn Rows.new(count: u64) -> Rows { Rows { count, part: Vec.filled(count, [0.0, 0.0, 0.0]), to: Vec.filled(count, 0.0) } }
+
+priv fn Rows.add(mut rows: Rows, first: u64, part: [f64; 3], to: f64, weight: f64) {
+    for a in 0..3 { if part[a] != 0.0 {
+        rows.to[first + a] += weight * part[a] * to
+        for b in a..3 { rows.part[first + a][b - a] += weight * part[a] * part[b] }
+    } }
+}
+
+priv fn Rows.solved(rows: Rows) -> Vec<f32> {
+    let n = rows.count
+    let part = rows.part.clone()
+    let x = rows.to.clone()
+    for k in 0..n { for a in 1..3 {
+        if k + a >= n { continue }
+        let f = part[k][a] / part[k][0]
+        for b in a..3 { part[k + a][b - a] -= f * part[k][b] }
+        x[k + a] -= f * x[k]
+    } }
+    for turn in 0..n {
+        let k = n - 1 - turn
+        for a in 1..3 { if k + a < n { x[k] -= part[k][a] * x[k + a] } }
+        x[k] /= part[k][0]
+    }
+    [v.to_f32() for v in x]
+}
+
+priv struct StepPath {
+    step: f32
+    times: Vec<f32>
+    roots: Vec<animation.Root>
+    feet: Vec<Vec<FootAt>>
+    supports: Vec<Vec<math.Vec3>>
+    rows: Vec<Vec<f32>>
+    centers: Vec<math.Vec3>
+    path: Vec<math.Vec3>
+    heights: Vec<f32>
+}
+
+priv fn placed(rig: armature.Skeleton, row: [f32], root: animation.Root, lean: math.Quat) -> Vec<f32> {
+    let out = [x for x in row]
+    root.place(rig, mut out)
+    let turn = lean.mul(rig.bones[0].turn(out)).normalize_or_identity()
+    rig.bones[0].angles(turn, mut out)
+    let twist = rig.bones[0].dofs[2]
+    if twist != armature.NONE { out[twist.to_u64()] += std.f32.TAU * std.f32.round((root.yaw - out[twist.to_u64()]) / std.f32.TAU) }
+    out
+}
+
+priv fn lean_of(push: math.Vec3) -> math.Quat {
+    let along = std.f32.hypot(push.x, push.z)
+    if along < 1.0e-3 { return math.Quat.IDENTITY }
+    armature.from_rotation_vector(math.Vec3.new(push.z, 0.0, -push.x).scale(std.f32.atan(along / G) / along))
+}
+
+priv fn StepPath.is_fixed(path: StepPath, f: u64) -> bool { f <= EDGE || f + EDGE + 1 >= path.times.len() }
+
+priv fn StepPath.new(rig: armature.Skeleton, stepper: Stepper, plan: StepPlan, standing: [f32]) -> StepPath {
+    let cycle: view StrideCycle = stepper.cycle
+    let step = cycle.clip.step
+    let count = std.f32.round(plan.length / step).to_u64() + 1
+    let out = StepPath { step, times: [(f.to_f32() - EDGE.to_f32()) * step for f in 0..count + EDGE * 2], roots: [], feet: [], supports: [], rows: [], centers: [], path: [], heights: [] }
+    let pose = rig.rest_pose()
+    for f in 0..out.times.len() {
+        let t = out.times[f]
+        let share = stepper.share(plan.track.speed(t))
+        let moving = cycle.row(plan.phase(cycle, t))
+        let root = plan.track.root(t)
+        let row = placed(rig, [std.f32.lerp(standing[d], moving[d], share) for d in 0..standing.len()], root, if out.is_fixed(f) { math.Quat.IDENTITY } else { lean_of(plan.track.push(t)) })
+        rig.apply(row, mut pose)
+        let feet: Vec<FootAt> = [plan.foot_at(cycle, 0, t), plan.foot_at(cycle, 1, t)]
+        let support: Vec<math.Vec3> = []
+        for foot in 0..2 { if feet[foot].planted { support_of(rig, foot, feet[foot].pose, mut support) } }
+        let center = rig.center_of_mass(pose)
+        out.roots.push(root)
+        out.feet.push(move feet)
+        out.supports.push(move support)
+        out.centers.push(center)
+        out.path.push(math.Vec3.new(center.x, 0.0, center.z))
+        out.heights.push(row[1])
+        out.rows.push(move row)
+    }
+    for _ in 0..PATH_TURNS {
+        out.move_mass(rig, plan)
+        out.set_heights(rig)
+    }
+    out
+}
+
+priv fn StepPath.center_height(path: StepPath, f: u64) -> f32 { path.centers[f].y + path.heights[f] - path.rows[f][1] }
+
+priv fn StepPath.climb(path: StepPath, f: u64) -> f32 { (path.heights[f - 1] + path.heights[f + 1] - 2.0 * path.heights[f]) / (path.step * path.step) }
+
+priv fn StepPath.pull(path: StepPath, f: u64) -> math.Vec3 { path.path[f - 1].add(path.path[f + 1]).sub(path.path[f].scale(2.0)).scale(1.0 / (path.step * path.step)) }
+
+priv fn StepPath.load(path: StepPath, f: u64) -> f32 { std.f32.max(1.0 + path.climb(f) / G, 0.1) }
+
+priv fn StepPath.pressure(path: StepPath, f: u64) -> math.Vec3 { path.path[f].sub(path.pull(f).scale(path.center_height(f) / (G * path.load(f)))) }
+
+priv fn StepPath.move_mass(mut path: StepPath, rig: armature.Skeleton, plan: StepPlan) {
+    let count = path.times.len()
+    let k = 1.0 / (path.step * path.step).to_f64()
+    let sides = [Rows.new(count), Rows.new(count)]
+    let wanted: Vec<math.Vec3> = []
+    for f in 0..count {
+        let home = math.Vec3.new(path.centers[f].x, 0.0, path.centers[f].z)
+        let own = plan.pressure(rig, path.times[f])
+        wanted.push(own ?? home)
+        let first = std.num.clamp(f, 1, count - 2) - 1
+        let here: [f64; 3] = if f == 0 { [1.0, 0.0, 0.0] } else if f + 1 == count { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] }
+        let hold = if path.is_fixed(f) { FIXED } else { LOOSE }
+        sides[0].add(first, here, home.x.to_f64(), hold)
+        sides[1].add(first, here, home.z.to_f64(), hold)
+        if path.is_fixed(f) { continue }
+        let flies = path.supports[f].len() == 0
+        let bend = if flies { 0.0 } else { (G * path.load(f) / path.center_height(f)).to_f64() }
+        let weight = if flies { BALLISTIC } else { 1.0 }
+        sides[0].add(f - 1, [k, -2.0 * k - bend, k], -bend * wanted[f].x.to_f64(), weight)
+        sides[1].add(f - 1, [k, -2.0 * k - bend, k], -bend * wanted[f].z.to_f64(), weight)
+    }
+    let x = sides[0].solved()
+    let z = sides[1].solved()
+    path.path = [math.Vec3.new(x[f], 0.0, z[f]) for f in 0..count]
+    let moments: Vec<ik.MassMoment> = []
+    for f in 0..count {
+        if path.is_fixed(f) {
+            moments.push(ik.MassMoment { pressure: path.path[f], wanted: path.path[f], height: 0.0, stay: 1.0e9 })
+            continue
+        }
+        let load = path.load(f)
+        moments.push(ik.MassMoment { pressure: path.pressure(f), wanted: wanted[f], height: path.center_height(f) / (G * load), support: [p for p in path.supports[f]], load })
+    }
+    let shift = ik.MassPath { moments: move moments, step: path.step }.solve()
+    for f in 0..count { path.path[f] = path.path[f].add(shift[f]) }
+}
+
+priv fn StepPath.hips(path: StepPath, f: u64) -> math.Vec3 {
+    math.Vec3.new(path.path[f].x + path.rows[f][0] - path.centers[f].x, path.heights[f], path.path[f].z + path.rows[f][2] - path.centers[f].z)
+}
+
+priv fn StepPath.leg_limit(path: StepPath, rig: armature.Skeleton, f: u64) -> f32 {
+    let out = std.f32.INFINITY
+    let hips = path.hips(f)
+    let turn = rig.bones[0].turn(path.rows[f])
+    for foot in 0..2 { if path.feet[f][foot].planted { if leg_of(rig, foot) is .Some(leg) {
+        let off = turn.mul_vec3(rig.bones[leg.root.to_u64()].rest.sub(rig.bones[0].rest))
+        let ankle = sole(rig, foot, path.feet[f][foot].pose).foot.p
+        out = std.f32.min(out, ankle.y + drop_of(leg.straight, std.f32.hypot(hips.x + off.x - ankle.x, hips.z + off.z - ankle.z)) - off.y)
+    } } }
+    out
+}
+
+priv fn StepPath.set_heights(mut path: StepPath, rig: armature.Skeleton) {
+    let count = path.times.len()
+    let k = 1.0 / (path.step * path.step).to_f64()
+    let rows = Rows.new(count)
+    for f in 0..count {
+        let own = path.rows[f][1].to_f64()
+        let first = std.num.clamp(f, 1, count - 2) - 1
+        let here: [f64; 3] = if f == 0 { [1.0, 0.0, 0.0] } else if f + 1 == count { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] }
+        let flies = path.supports[f].len() == 0
+        rows.add(first, here, own, if path.is_fixed(f) { FIXED } else if flies { LOOSE } else { 1.0 })
+        if path.is_fixed(f) { continue }
+        let climb = if flies { -G.to_f64() } else { k * (path.rows[f - 1][1] + path.rows[f + 1][1] - 2.0 * path.rows[f][1]).to_f64() }
+        rows.add(f - 1, [k, -2.0 * k, k], climb, HEIGHT_EASE * if flies { BALLISTIC } else { 1.0 })
+    }
+    path.heights = rows.solved()
+    let over = [if path.is_fixed(f) { 0.0f32 } else { std.f32.max(path.heights[f] - path.leg_limit(rig, f), 0.0) } for f in 0..count]
+    let wide: Vec<f32> = Vec.filled(count, 0.0)
+    for f in 0..count { for j in f - std.num.min(f, LEG_EASE)..std.num.min(f + LEG_EASE + 1, count) { wide[f] = std.f32.max(wide[f], over[j]) } }
+    for f in 0..count {
+        if path.is_fixed(f) { continue }
+        let sum: f32 = 0.0
+        let parts: f32 = 0.0
+        for j in f - std.num.min(f, LEG_EASE)..std.num.min(f + LEG_EASE + 1, count) {
+            let far = if j > f { j - f } else { f - j }
+            let part = 1.0 + std.f32.cos(std.f32.PI * far.to_f32() / (LEG_EASE + 1).to_f32())
+            sum += part * wide[j]
+            parts += part
+        }
+        path.heights[f] -= sum / parts
+    }
+}
+
+priv fn StepPath.fault(path: StepPath, lowest: f32) -> Option<str> {
+    for f in EDGE + 1..path.times.len() - EDGE - 1 {
+        let push = path.pull(f)
+        let along = std.f32.hypot(push.x, push.z)
+        let load = path.load(f)
+        let at = "at ${std.f32.round(path.times[f] * 100.0) / 100.0} s"
+        if path.supports[f].len() > 0 && along > GRIP * G * load { return .Some("the feet would slide $at") }
+        if path.heights[f] < lowest * std.f32.cos(std.f32.atan(along / G)) - PATH_MISS { return .Some("a foot stands farther away than the leg is long $at") }
+        if path.supports[f].len() > 0 && ik.support_push(path.supports[f].view_of(), path.pressure(f)).length() * load > PATH_MISS { return .Some("the weight falls outside the feet $at") }
+    }
+    .None
+}
+
+priv struct Steps { plan: StepPlan, path: StepPath }
+
+priv fn Stepper.find_steps(stepper: Stepper, rig: armature.Skeleton, name: str, standing: [f32]) -> Steps fails { data_tables.DataError } {
+    let clip: view animation.Clip = stepper.cycle.clip
+    let lowest = standing[1]
+    for f in 0..clip.count { lowest = std.f32.min(lowest, clip.angles[f * clip.width + 1]) }
+    let why = ""
+    for count in 2..MOST_STEPS + 1 {
+        let plan = stepper.lay_out(count)
+        if !stepper.keeps_joints(plan) {
+            why = "a foot would turn farther than the hip lets it"
+            continue
+        }
+        let path = StepPath.new(rig, stepper, plan, standing)
+        if path.fault(lowest) is .Some(fault) {
+            why = fault.clone()
+            continue
+        }
+        return Steps { plan: move plan, path: move path }
+    }
+    fail data_tables.make_error("$name: no plan with up to $MOST_STEPS steps holds, $why")
+}
+
+priv fn StepPath.let_legs_swing(path: StepPath, rig: armature.Skeleton, mut frames: Vec<Vec<f32>>) {
+    let count = frames.len()
+    let own: Vec<Vec<f32>> = []
+    let at = math.Vec3.ZERO
+    let speed = math.Vec3.ZERO
+    for f in 0..count {
+        let row = [x for x in frames[f]]
+        path.roots[f].inverse().place(rig, mut row)
+        row[0] = at.x
+        row[2] = at.z
+        own.push(move row)
+        if f > 0 && f + 1 < count {
+            let push = path.hips(f - 1).add(path.hips(f + 1)).sub(path.hips(f).scale(2.0))
+            speed = speed.add(math.Quat.from_rotation_y(-path.roots[f].yaw).mul_vec3(push))
+        }
+        at = at.add(speed)
+    }
+    let last = count - EDGE - 1
+    let planted = [[f <= EDGE || f >= last || path.feet[f][foot].planted for f in 0..count] for foot in 0..2]
+    swing_legs(rig, planted, mut own, path.step)
+    for foot in 0..2 { if leg_of(rig, foot) is .Some(leg) {
+        for f in 0..count { if !planted[foot][f] { for d in 0..rig.dofs.len() { if rig.under(rig.dofs[d].bone, leg.root) { frames[f][d] = own[f][d] } } } }
+    } }
+}
+
+priv fn StepPath.smooth(path: StepPath, mut frames: Vec<Vec<f32>>) {
+    let soft = [f.clone() for f in frames]
+    for _ in 0..SMOOTHING {
+        let before = [f.clone() for f in soft]
+        for f in 1..soft.len() - 1 { for d in 0..soft[f].len() { soft[f][d] = 0.25 * before[f - 1][d] + 0.5 * before[f][d] + 0.25 * before[f + 1][d] } }
+    }
+    for f in EDGE + 1..frames.len() - EDGE - 1 {
+        let near = std.num.min(f - EDGE, frames.len() - EDGE - 1 - f).to_f32()
+        let share = std.f32.smoothstep(0.0, (SMOOTHING * 2).to_f32(), near)
+        for d in 3..frames[f].len() { frames[f][d] = std.f32.lerp(frames[f][d], soft[f][d], share) }
+    }
+}
+
+priv fn arm_dofs(rig: armature.Skeleton) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(rig.dofs.len(), false)
+    for hand in rig.hands { for limb in rig.limbs { if limb.end == hand.bone { for d in 0..out.len() { if rig.under(rig.dofs[d].bone, limb.root) { out[d] = true } } } } }
+    out
+}
+
+priv fn StepPath.problem(path: StepPath, kit: Kit, plan: StepPlan, look: f32, chest: u32, f: u64) -> ik.Problem fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let hips = path.hips(f)
+    let pose = rig.rest_pose()
+    rig.apply(path.rows[f], mut pose)
+    let reference = path.rows[f].clone()
+    reference[0] = hips.x
+    reference[1] = hips.y
+    reference[2] = hips.z
+    let prior: Vec<f32> = Vec.filled(rig.dofs.len(), BODY_PRIOR)
+    for foot in 0..2 { if leg_of(rig, foot) is .Some(leg) { for d in 0..prior.len() { if rig.under(rig.dofs[d].bone, leg.root) { prior[d] = LEG_PRIOR } } } }
+    let out = ik.Problem { reference: move reference, prior: move prior, balance: 0.0, coupling: 0.15, shoulders: 0.3, ease: 0.0, support: [p for p in path.supports[f]], center_at: plan.pressure(rig, path.times[f]), exact: true }
+    if path.is_fixed(f) {
+        out.centering = 0.0
+        return out
+    }
+    for foot in 0..2 { if path.feet[f][foot].planted { stand_on_ground(rig, foot, path.feet[f][foot].pose, mut out) } }
+    out.goals.push(ik.Goal { from: ik.Anchor { bone: 0, local: armature.Transform.IDENTITY }, to: ik.Anchor.world(armature.Transform { p: hips, q: pose.global[0].q }), position: HIPS_HOLD, rotation: math.Vec3.splat(HIPS_TURN) })
+    out.goals.push(ik.Goal { from: ik.Anchor { bone: chest, local: armature.Transform.IDENTITY }, to: ik.Anchor.world(pose.global[chest.to_u64()]), position: math.Vec3.ZERO, rotation: math.Vec3.splat(CHEST_TURN) })
+    let ahead = plan.track.heading(path.times[f] + kit.style.look_lead)
+    let level = eye_level(rig) - rig.bones[0].rest.y + hips.y
+    if look > 0.0 { out.looks.push(look_of(rig, LookKey { at: [hips.x - LOOKS_AT * std.f32.sin(ahead), level, hips.z - LOOKS_AT * std.f32.cos(ahead)] }, look)?) }
+    out
+}
+
+pub fn StepMotion.compile(motion: StepMotion, kit: Kit) -> Compiled fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let source: view StepSource = motion.source
+    let cycle = StrideCycle.new(kit, motion.gait)?
+    let gait = cycle.gait.clone()
+    let stood = Plan.new(kit, ClipSource { name: source.name.clone(), posture: gait.posture.clone(), keys: [Key { time: 0.0 }] })?
+    let standing = [x for x in stood.keys[0].angles]
+    let pose = rig.rest_pose()
+    rig.apply(standing, mut pose)
+    let stepper = Stepper.new(kit, source, move cycle, stood.keys[0].feet, rig.center_of_mass(pose).y)?
+    let steps = stepper.find_steps(rig, source.name, standing)?
+    let path: view StepPath = steps.path
+    let chest = rig.sites[rig.site("chest")?.to_u64()].bone
+    let arms = arm_dofs(rig)
+    let solver = ik.Solver.new(rig, ik.body_dofs(rig))
+    let total = path.times.len()
+    let problems: Vec<ik.Problem> = []
+    let frames: Vec<Vec<f32>> = []
+    let now = path.rows[0].clone()
+    for f in 0..total {
+        let problem = path.problem(kit, steps.plan, gait.look, chest, f)?
+        if path.is_fixed(f) { now = path.rows[f].clone() } else {
+            let whole = problem.clone()
+            for foot in 0..2 { if !path.feet[f][foot].planted { add_foot(rig, foot, path.feet[f][foot].pose, mut whole, 0.5) } }
+            for d in 0..now.len() { if d < 3 || arms[d] || solver.column[d] == ik.NONE { now[d] = problem.reference[d] } }
+            let _ = solver.solve(rig, whole, mut now, mut pose, if f == EDGE + 1 { 160 } else { 40 })
+            for d in 0..now.len() { if arms[d] { now[d] = problem.reference[d] } }
+        }
+        frames.push([x for x in now])
+        problems.push(move problem)
+    }
+    path.let_legs_swing(rig, mut frames)
+    path.smooth(mut frames)
+    for f in 0..total {
+        problems[f].reference = [x for x in frames[f]]
+        problems[f].prior = Vec.filled(rig.dofs.len(), 1.0)
+        problems[f].locked = if path.is_fixed(f) { Vec.filled(rig.dofs.len(), true) } else { [x for x in arms] }
+    }
+    let trajectory = ik.Trajectory { problems: move problems, step: path.step, smooth: gait.smoothness(), least_load: gait.least_load, travel: 80.0 }
+    let result = trajectory.solve(mut solver, rig, mut frames, gait.rounds)
+    let own = [frames[EDGE + f].clone() for f in 0..total - EDGE * 2]
+    let open = trajectory.still_open(mut solver, rig, own, EDGE)
+    let clip = steps.written(rig, source.name, own, stepper.kind == .Stop)
+    let plan = Plan { keys: [], held: [], taken: [], length: steps.plan.length, posture: move standing, crouch: stood.crouch }
+    Compiled { plan: move plan, clip: move clip, rounds: result.rounds, cost: result.cost, open: move open, problems: move trajectory.problems, frames: move frames }
+}
+
+priv fn Steps.written(steps: Steps, rig: armature.Skeleton, name: str, frames: Vec<Vec<f32>>, stops: bool) -> animation.Clip {
+    let path: view StepPath = steps.path
+    let count = frames.len()
+    let width = rig.dofs.len()
+    let clip = animation.Clip { name: name.clone(), skeleton: rig.name.clone(), loops: false, step: path.step, width, count, angles: Vec.with_capacity(width * count), roots: [path.roots[EDGE + f] for f in 0..count], events: [], contacts: [], held: [] }
+    for f in 0..count {
+        let own = [x for x in frames[f]]
+        path.roots[EDGE + f].inverse().place(rig, mut own)
+        for x in own { clip.angles.push(x) }
+    }
+    for foot in 0..2 {
+        let from: Option<u64> = .None
+        for f in 0..=count {
+            let planted = f < count && path.feet[EDGE + f][foot].planted
+            if planted && from.is_none() { from = .Some(f) }
+            if !planted { if from is .Some(start) {
+                if f > start + 1 { clip.contacts.push(animation.Contact { foot: foot.to_u32(), from: start.to_f32() * path.step, to: (f - 1).to_f32() * path.step }) }
+                from = .None
+            } }
+        }
+        let bone: view str = rig.bones[rig.feet[foot].bone.to_u64()].name
+        let side = if bone.ends_with("_l") { "l" } else { "r" }
+        for fall in steps.plan.falls { if fall.foot == foot && fall.lands > 0.0 && fall.lands < steps.plan.length - path.step * 0.5 { clip.events.push(animation.Event { time: fall.lands, name: "step_$side" }) } }
+    }
+    if stops { clip.events.push(animation.Event { time: steps.plan.falls[steps.plan.falls.len() - 1].lands, name: "stands" }) }
+    clip.events.sort_by { a, b => if a.time < b.time { .Less } else if a.time > b.time { .Greater } else { .Equal } }
+    clip
+}
