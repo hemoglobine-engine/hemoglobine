@@ -1,7 +1,7 @@
 namespace mixer
 
 @derive(Copy) enum Order {
-    Start { voice: u64, number: u64, start: VoiceStart }
+    Start { voice: u64, number: u64, start: VoiceStart, space: Option<u64> }
     Stop { voice: u64, number: u64, time: f32 }
     Pause { voice: u64, number: u64, time: f32 }
     Resume { voice: u64, number: u64, time: f32 }
@@ -15,6 +15,10 @@ namespace mixer
     SetSendLevel { send: u64, level: f32, time: f32 }
     SetEffectMix { effect: u64, mix: f32, time: f32 }
     SetEffectFrequency { effect: u64, frequency: f32, time: f32 }
+    // The place of the voice that starts with the next order.
+    Prepare { place: Place }
+    SetPlace { voice: u64, number: u64, place: Place, time: f32 }
+    SetEar { ear: Ear, time: f32 }
 }
 
 priv const WORDS_PER_ORDER: u64 = 8
@@ -23,12 +27,38 @@ priv fn join(low: f32, high: f32) -> u64 { low.to_bits().to_u64() | high.to_bits
 priv fn low_half(word: u64) -> f32 { std.f32.from_bits((word & 0xFFFFFFFF).to_u32()) }
 priv fn high_half(word: u64) -> f32 { std.f32.from_bits((word >> 32).to_u32()) }
 
+priv fn encode_place(kind: u64, number: u64, place: Place, time: f32) -> [u64; 8] {
+    let (position, velocity, forward) = (place.position, place.velocity, place.forward)
+    [kind, number, join(position.x, position.y), join(position.z, velocity.x), join(velocity.y, velocity.z), join(forward.x, forward.y), join(forward.z, time), 0]
+}
+
+priv fn decode_place(words: [u64; 8]) -> Place {
+    Place {
+        position: math.Vec3.new(low_half(words[2]), high_half(words[2]), low_half(words[3])), velocity: math.Vec3.new(high_half(words[3]), low_half(words[4]), high_half(words[4]))
+        forward: math.Vec3.new(low_half(words[5]), high_half(words[5]), low_half(words[6]))
+    }
+}
+
+priv fn encode_ear(ear: Ear, time: f32) -> [u64; 8] {
+    let headphones = if ear.listening == .Headphones { 1u64 << 8 } else { 0 }
+    let (position, velocity, right, up) = (ear.position, ear.velocity, ear.right, ear.up)
+    [16 | headphones, join(time, ear.stereo_width), join(position.x, position.y), join(position.z, velocity.x), join(velocity.y, velocity.z), join(right.x, right.y), join(right.z, up.x), join(up.y, up.z)]
+}
+
+priv fn decode_ear(words: [u64; 8]) -> Ear {
+    Ear {
+        position: math.Vec3.new(low_half(words[2]), high_half(words[2]), low_half(words[3])), velocity: math.Vec3.new(high_half(words[3]), low_half(words[4]), high_half(words[4]))
+        right: math.Vec3.new(low_half(words[5]), high_half(words[5]), low_half(words[6])), up: math.Vec3.new(high_half(words[6]), low_half(words[7]), high_half(words[7]))
+        listening: if words[0] >> 8 & 1 == 1 { .Headphones } else { .Loudspeakers }, stereo_width: high_half(words[1])
+    }
+}
+
 priv fn encode(order: Order) -> [u64; 8] {
     match order {
-        .Start { voice, number, start } => {
+        .Start { voice, number, start, space } => {
             let looped = if start.looped { 1u64 << 8 } else { 0 }
             let ranked = if start.priority.is_some() { 1u64 << 9 } else { 0 }
-            [looped | ranked | start.bus.index << 16 | voice << 32, number, join(start.left_gain, start.right_gain), join(start.rate, start.low_pass), join(start.fade_time, 0.0), start.clip.index, start.first_frame, start.priority ?? 0]
+            [looped | ranked | start.bus.index << 16 | voice << 32, number, join(start.left_gain, start.right_gain), join(start.rate, start.low_pass), join(start.fade_time, 0.0) | (if space is .Some(index) { index + 1 } else { 0 }) << 32, start.clip.index, start.first_frame, start.priority ?? 0]
         }
         .Stop { voice, number, time } => [1 | voice << 32, number, join(time, 0.0), 0, 0, 0, 0, 0]
         .Pause { voice, number, time } => [2 | voice << 32, number, join(time, 0.0), 0, 0, 0, 0, 0]
@@ -43,6 +73,9 @@ priv fn encode(order: Order) -> [u64; 8] {
         .SetSendLevel { send, level, time } => [11 | send << 32, 0, join(time, level), 0, 0, 0, 0, 0]
         .SetEffectMix { effect, mix, time } => [12 | effect << 32, 0, join(time, mix), 0, 0, 0, 0, 0]
         .SetEffectFrequency { effect, frequency, time } => [13 | effect << 32, 0, join(time, frequency), 0, 0, 0, 0, 0]
+        .Prepare { place } => encode_place(14, 0, place, 0.0)
+        .SetPlace { voice, number, place, time } => encode_place(15 | voice << 32, number, place, time)
+        .SetEar { ear, time } => encode_ear(ear, time)
     }
 }
 
@@ -62,7 +95,8 @@ priv fn decode(words: [u64; 8]) -> Order {
                 fade_time: low_half(words[4])
                 priority: if words[0] >> 9 & 1 == 1 { .Some(words[7]) } else { .None }
             }
-            .Start { voice: index, number, start }
+            let space = words[4] >> 32
+            .Start { voice: index, number, start, space: if space > 0 { .Some(space - 1) } else { .None } }
         }
         1 => .Stop { voice: index, number, time }
         2 => .Pause { voice: index, number, time }
@@ -76,7 +110,10 @@ priv fn decode(words: [u64; 8]) -> Order {
         10 => .SetMuted { bus: index, muted: number == 1, time }
         11 => .SetSendLevel { send: index, level: value, time }
         12 => .SetEffectMix { effect: index, mix: value, time }
-        _ => .SetEffectFrequency { effect: index, frequency: value, time }
+        13 => .SetEffectFrequency { effect: index, frequency: value, time }
+        14 => .Prepare { place: decode_place(words) }
+        15 => .SetPlace { voice: index, number, place: decode_place(words), time: high_half(words[6]) }
+        _ => .SetEar { ear: decode_ear(words), time: low_half(words[1]) }
     }
 }
 
@@ -98,14 +135,28 @@ fn OrderQueue.capacity(queue: OrderQueue) -> u64 { queue.capacity }
 
 fn OrderQueue.room(queue: OrderQueue) -> u64 { queue.capacity - (queue.written.value.load(.Relaxed) - queue.read.value.load(.Acquire)) }
 
-fn OrderQueue.push(queue: OrderQueue, order: Order) -> bool {
-    if queue.room() == 0 { return false }
-    let written = queue.written.value.load(.Relaxed)
-    let first = written % queue.capacity * WORDS_PER_ORDER
+priv fn OrderQueue.write(queue: OrderQueue, at: u64, order: Order) {
+    let first = at % queue.capacity * WORDS_PER_ORDER
     let encoded = encode(order)
     let words = queue.words.view_of()
     for i in 0..WORDS_PER_ORDER { words[first + i].store(encoded[i], .Relaxed) }
+}
+
+fn OrderQueue.push(queue: OrderQueue, order: Order) -> bool {
+    if queue.room() == 0 { return false }
+    let written = queue.written.value.load(.Relaxed)
+    queue.write(written, order)
     queue.written.value.store(written + 1, .Release)
+    true
+}
+
+// Both orders or none, and the mixer finds them one after the other.
+fn OrderQueue.push_pair(queue: OrderQueue, first: Order, second: Order) -> bool {
+    if queue.room() < 2 { return false }
+    let written = queue.written.value.load(.Relaxed)
+    queue.write(written, first)
+    queue.write(written + 1, second)
+    queue.written.value.store(written + 2, .Release)
     true
 }
 

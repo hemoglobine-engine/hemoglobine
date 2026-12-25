@@ -9,10 +9,21 @@ priv const LOSS_TIME: f32 = 1.0
 // No source: so many sounds can come with `Player.load_sound`. An unused place takes 24 bytes and an empty clip.
 priv const LATER_CLIPS: u64 = 1024
 // No source: `frame_loop` has the same bound for the time of a frame (`MAX_DELTA_TIME`). After a longer stall a fade goes on where it was.
-priv const LONGEST_FADE_STEP: f32 = 0.1
+const LONGEST_FADE_STEP: f32 = 0.1
 
-@derive(Copy) priv struct ClipSet { first_clip: u64, variant_count: u64, pitch_count: u64, pitch_spread: f32, last_variant: u64 }
-@derive(Copy) priv struct OneShotVoice { voice: Option<mixer.VoiceId> = .None, start_time: f64 = -1.0, end_time: f64 = 0.0, volume: f32 = 0.0, priority: u64 = 0, sound_effect: Option<SoundId> = .None }
+@derive(Copy) priv struct ClipSet { first_clip: u64, variant_count: u64, pitch_count: u64, pitch_spread: f32, last_variant: u64, space: Option<SpaceId> }
+// `volume` is how loud the sound is for the listener. In a space it is `gain` at its place of this moment.
+@derive(Copy) priv struct OneShotVoice {
+    voice: Option<mixer.VoiceId> = .None
+    start_time: f64 = -1.0
+    end_time: f64 = 0.0
+    volume: f32 = 0.0
+    priority: u64 = 0
+    sound_effect: Option<SoundId> = .None
+    space: Option<SpaceId> = .None
+    gain: f32 = 0.0
+    follower: Follower = Follower {}
+}
 // A stereo loop has its own gain for each side, and a mono loop has one gain and a pan.
 @derive(Copy) priv struct LoopState {
     clip: mixer.ClipId
@@ -28,9 +39,12 @@ priv const LONGEST_FADE_STEP: f32 = 0.1
     pan: f32 = 0.0
     applied_left: f32 = 0.0
     applied_right: f32 = 0.0
+    space: Option<mixer.SpaceId>
+    follower: Follower = Follower {}
 }
 @derive(Copy) priv struct EngineVoice {
     bus: mixer.BusId
+    group: GroupId
     voice: Option<mixer.VoiceId> = .None
     engine_sound: Option<EngineSoundId> = .None
     vehicle: Option<u64> = .None
@@ -41,10 +55,10 @@ priv const LONGEST_FADE_STEP: f32 = 0.1
     volume: f32 = 1.0
     gain: f32 = 0.0
     pan: f32 = 0.0
-    position: math.Vec3 = math.Vec3.ZERO
     range: f32 = 1.0
+    follower: Follower = Follower {}
 }
-@derive(Copy) priv struct EngineClip { clip: mixer.ClipId, volume_db: f32, min_pitch: f32, max_pitch: f32, idle_volume: f32 }
+@derive(Copy) priv struct EngineClip { clip: mixer.ClipId, volume_db: f32, min_pitch: f32, max_pitch: f32, idle_volume: f32, space: Option<SpaceId> }
 @derive(Copy) priv struct VoiceRange { group: GroupId, start: u64, end: u64 }
 
 // The voices of the mixer lie in this order: one-shots, loops, engines, playlists, streams.
@@ -73,6 +87,13 @@ pub struct Player {
     priv streams: Vec<StreamPlayer>
     priv music_mute_duration: f32
     priv listener: Listener
+    priv spaces: Vec<mixer.Space>
+    priv mixer_spaces: Vec<mixer.SpaceId>
+    priv group_spaces: Vec<Option<SpaceId>>
+    priv sound_speed: f32
+    priv listening: mixer.Listening
+    priv ear_motion: Motion = Motion {}
+    priv applied_ear: Option<mixer.Ear> = .None
     priv random: rand.Pcg
     priv time: f64 = 0.0
     priv running: bool = false
@@ -105,7 +126,7 @@ priv fn add_variants(effect: SoundEffect, mut sources: Vec<Source>) -> ClipSet f
     if effect.variants.len() == 0 || effect.pitch_count == 0 { fail platform.AudioError { message: "a sound effect has ${effect.variants.len()} variants and ${effect.pitch_count} pitch steps, but it needs at least one of each" } }
     let first_clip = sources.len()
     for variant in effect.variants { sources.push(variant.clone()) }
-    ClipSet { first_clip, variant_count: effect.variants.len(), pitch_count: effect.pitch_count, pitch_spread: effect.pitch_spread, last_variant: effect.variants.len() }
+    ClipSet { first_clip, variant_count: effect.variants.len(), pitch_count: effect.pitch_count, pitch_spread: effect.pitch_spread, last_variant: effect.variants.len(), space: effect.space }
 }
 
 priv fn load_waves(sources: Vec<Source>) -> Vec<Wave> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.AudioError } {
@@ -149,6 +170,12 @@ pub fn Player.open(audio_startup: platform.AudioStartup, setup: Setup) -> Player
     mix.peak_limit = setup.peak_limit
     mix.clip_count = waves.len() + LATER_CLIPS
     let buses: Vec<mixer.BusId> = []
+    let mixer_spaces = [mix.add_space(space.clone()) for space in setup.spaces]
+    mix.air = setup.air
+    if setup.head_filters is .Some(path) && setup.spaces.len() > 0 {
+        mix.head = mixer.HeadFilters.decode(std.sys.Fs.read(path)?)
+        if mix.head.is_none() { fail platform.AudioError { message: "$path holds no filters of a head" } }
+    }
     for volume_db in setup.group_volumes_db { buses.push(mix.add_bus(mixer.MASTER, db_to_gain(volume_db))) }
     let voice_pools: Vec<(VoiceRange, StealPolicy)> = []
     let voice_count = 0u64
@@ -162,7 +189,7 @@ pub fn Player.open(audio_startup: platform.AudioStartup, setup: Setup) -> Player
     let engine_voices: Vec<EngineVoice> = []
     for engine_pool in setup.engine_pools {
         engine_voice_ranges.push(VoiceRange { group: engine_pool.group, start: engine_voices.len(), end: engine_voices.len() + engine_pool.voice_count })
-        for _ in 0..engine_pool.voice_count { engine_voices.push(EngineVoice { bus: buses[engine_pool.group.index] }) }
+        for _ in 0..engine_pool.voice_count { engine_voices.push(EngineVoice { bus: buses[engine_pool.group.index], group: engine_pool.group }) }
     }
     voice_count += engine_voices.len()
     let file_streams: Vec<mixer.StreamId> = []
@@ -195,18 +222,21 @@ pub fn Player.open(audio_startup: platform.AudioStartup, setup: Setup) -> Player
     let worker = if audio_startup.is_live() { Option<platform.AudioWorker>.Some(platform.AudioWorker.new()) } else { Option<platform.AudioWorker>.None }
     let link = BoardLink.open(mix, file_streams, worker)?
     let wide = Vec.filled(first_loop, false)
-    for looped_sound in setup.loops { wide.push(looped_sound.stereo) }
+    let loop_spaces = [choose_space(looped_sound.space, setup.group_spaces[looped_sound.group.index]) for looped_sound in setup.loops]
+    // A loop in a space has one place, so it needs no second side.
+    for i in 0..setup.loops.len() { wide.push(setup.loops[i].stereo && loop_spaces[i].is_none()) }
     let clips = link.add_clips(mut waves, wide)?
     let audio_engine = platform.AudioEngine.open(audio_startup, link.sound_side)?
     let loops: Vec<LoopState> = []
     for i in 0..setup.loops.len() {
         let looped_sound: view LoopedSound = setup.loops[i]
-        loops.push(LoopState { clip: clips[first_loop + i], bus: buses[looped_sound.group.index], stereo: looped_sound.stereo, playback: looped_sound.playback })
+        let space: Option<mixer.SpaceId> = if loop_spaces[i] is .Some(id) { .Some(mixer_spaces[id.index]) } else { .None }
+        loops.push(LoopState { clip: clips[first_loop + i], bus: buses[looped_sound.group.index], stereo: looped_sound.stereo && space.is_none(), playback: looped_sound.playback, space })
     }
     let engine_clips: Vec<EngineClip> = []
     for i in 0..setup.engine_sounds.len() {
         let engine_sound: view EngineSound = setup.engine_sounds[i]
-        engine_clips.push(EngineClip { clip: clips[first_engine_sound + i], volume_db: engine_sound.volume_db, min_pitch: engine_sound.min_pitch, max_pitch: engine_sound.max_pitch, idle_volume: engine_sound.idle_volume })
+        engine_clips.push(EngineClip { clip: clips[first_engine_sound + i], volume_db: engine_sound.volume_db, min_pitch: engine_sound.min_pitch, max_pitch: engine_sound.max_pitch, idle_volume: engine_sound.idle_volume, space: engine_sound.space })
     }
     let playlists: Vec<PlaylistPlayer> = []
     let next_music_loop = first_engine_sound + setup.engine_sounds.len()
@@ -230,7 +260,8 @@ pub fn Player.open(audio_startup: platform.AudioStartup, setup: Setup) -> Player
     Player {
         audio_engine, worker, link, buses: move buses, base_volumes_db: setup.group_volumes_db.clone(), group_volumes: Vec.filled(group_count, 1.0), applied_group_volumes: Vec.filled(group_count, 1.0), clips: move clips
         clip_sets: move clip_sets, voice_pools: move voice_pools, one_shot_voices: move one_shot_voices, loops: move loops, engine_clips: move engine_clips, engine_voice_ranges: move engine_voice_ranges
-        engine_voices: move engine_voices, playlists: move playlists, streams: move streams, music_mute_duration: setup.music_mute_duration, listener: Listener {}, random: rand.Pcg.new(setup.seed)
+        engine_voices: move engine_voices, playlists: move playlists, streams: move streams, music_mute_duration: setup.music_mute_duration, listener: Listener {}, spaces: setup.spaces.clone(), mixer_spaces: move mixer_spaces
+        group_spaces: setup.group_spaces.clone(), sound_speed: setup.air.sound_speed(), listening: setup.listening, random: rand.Pcg.new(setup.seed)
     }
 }
 
@@ -341,14 +372,25 @@ pub fn Player.set_listener(mut player: Player, listener: Listener) { player.list
 
 pub fn Player.play(mut player: Player, cue: Cue, extra_volume_db: f32 = 0.0) -> Option<f32> needs { platform.Rt } {
     let volume_db = player.jittered_volume_db(cue) + extra_volume_db
-    player.play_one_shot(cue, db_to_gain(volume_db), 0.0, 0.0)
+    let (_, duration) = player.play_one_shot(cue, db_to_gain(volume_db), 0.0, 0.0, .None)?
+    .Some(duration)
 }
 
 pub fn Player.play_at(mut player: Player, cue: Cue, position: math.Vec3, extra_volume_db: f32 = 0.0, occlusion_db: f32 = 0.0) -> Option<f32> needs { platform.Rt } {
-    let volume_db = player.jittered_volume_db(cue) + extra_volume_db
-    let (attenuation, pan) = player.listener.attenuation_and_pan(position, cue.range)
-    player.play_one_shot(cue, player.listener.gain * attenuation * db_to_gain(volume_db - occlusion_db), pan, occlusion_db)
+    let (_, duration) = player.play_placed(cue, SoundPlace { position }, extra_volume_db, occlusion_db)?
+    .Some(duration)
 }
+
+// The index of the voice and the seconds that the sound takes.
+fn Player.play_placed(mut player: Player, cue: Cue, place: SoundPlace, extra_volume_db: f32, occlusion_db: f32) -> Option<(u64, f32)> needs { platform.Rt } {
+    let volume_db = player.jittered_volume_db(cue) + extra_volume_db
+    if player.space_of(cue) is .Some(space) { return player.play_one_shot(cue, player.listener.gain * db_to_gain(volume_db - occlusion_db), 0.0, occlusion_db, .Some((space, place))) }
+    let (attenuation, pan) = player.listener.attenuation_and_pan(place.position, cue.range)
+    player.play_one_shot(cue, player.listener.gain * attenuation * db_to_gain(volume_db - occlusion_db), pan, occlusion_db, .None)
+}
+
+priv fn Player.space_of(player: Player, cue: Cue) -> Option<SpaceId> { choose_space(player.clip_sets[cue.sound_effect.index].space, player.group_spaces[player.voice_pools[cue.pool.index].0.group.index]) }
+priv fn choose_space(own: Option<SpaceId>, of_group: Option<SpaceId>) -> Option<SpaceId> { if own.is_some() { own } else { of_group } }
 
 priv fn Player.jittered_volume_db(mut player: Player, cue: Cue) -> f32 {
     if cue.volume_jitter > 0.0 { cue.volume_db + 2.0 * cue.volume_jitter * player.random.next().to_f32() - cue.volume_jitter } else { cue.volume_db }
@@ -403,19 +445,29 @@ priv fn Player.pick_clip(mut player: Player, sound_effect: SoundId) -> (mixer.Cl
 // The gains of both sides for a pan between -1 and 1. The power stays the same, and in the middle each side has the whole gain.
 priv fn pan_gains(gain: f32, pan: f32) -> (f32, f32) { (gain / CENTER_PAN_GAIN * std.f32.sqrt(0.5 - 0.5 * pan), gain / CENTER_PAN_GAIN * std.f32.sqrt(0.5 + 0.5 * pan)) }
 
-// The mixer shares the peak limit between the sounds that start together, by their priority.
-priv fn Player.play_one_shot(mut player: Player, cue: Cue, gain: f32, pan: f32, occlusion_db: f32) -> Option<f32> {
+// The mixer shares the peak limit between the sounds that start together, by their priority. A sound in a space starts even when nobody
+// can hear it there, because it or the listener can come nearer.
+priv fn Player.play_one_shot(mut player: Player, cue: Cue, gain: f32, pan: f32, occlusion_db: f32, spot: Option<(SpaceId, SoundPlace)>) -> Option<(u64, f32)> {
     if !player.running || gain < 0.002 || !player.can_start(cue) { return .None }
-    let index = player.find_one_shot_voice(cue.pool, cue.priority, gain)?
+    let follower = if spot is .Some((_, place)) { Follower.at(place) } else { Follower {} }
+    let volume = if spot is .Some((space, _)) { gain * player.spaces[space.index].loudness(player.listener.ear(player.ear_motion.velocity, player.listening), follower.applied) } else { gain }
+    let index = player.find_one_shot_voice(cue.pool, cue.priority, volume)?
     let (clip, pitch) = player.pick_clip(cue.sound_effect)
     let (left_gain, right_gain) = pan_gains(gain, pan)
     let low_pass = if occlusion_db > 0.0 { 18000.0 * std.f32.exp2(-occlusion_db / 5.0) } else { mixer.NO_LOW_PASS }
     let start = mixer.VoiceStart { clip, bus: player.buses[player.voice_pools[cue.pool.index].0.group.index], left_gain, right_gain, rate: pitch, low_pass, priority: .Some(cue.priority) }
-    let (voice, clip_duration) = player.link.with({ board => (board.desk.start(index, start), board.desk.clip_duration(clip)) })
+    let mixer_space: Option<mixer.SpaceId> = if spot is .Some((space, _)) { .Some(player.mixer_spaces[space.index]) } else { .None }
+    let (voice, clip_duration) = player.link.with({ board => (start_voice(board, index, start, mixer_space, follower), board.desk.clip_duration(clip)) })
     if voice.is_none() { return .None }
     let duration = clip_duration / pitch
-    player.one_shot_voices[index] = OneShotVoice { voice, start_time: player.time, end_time: player.time + duration.to_f64() + 0.06, volume: gain, priority: cue.priority, sound_effect: .Some(cue.sound_effect) }
-    .Some(duration)
+    player.one_shot_voices[index] = OneShotVoice {
+        voice, start_time: player.time, end_time: player.time + duration.to_f64() + 0.06, volume, priority: cue.priority, sound_effect: .Some(cue.sound_effect), space: if spot is .Some((space, _)) { .Some(space) } else { .None }, gain, follower
+    }
+    .Some((index, duration))
+}
+
+priv fn start_voice(board: SoundBoard, voice_index: u64, start: mixer.VoiceStart, space: Option<mixer.SpaceId>, follower: Follower) -> Option<mixer.VoiceId> {
+    if space is .Some(id) { board.desk.start_in_space(voice_index, start, id, follower.applied) } else { board.desk.start(voice_index, start) }
 }
 
 pub fn Player.set_loop(mut player: Player, loop_id: LoopId, gain: f32, pan: f32 = 0.0, fade_rate: f32 = DEFAULT_FADE_RATE) {
@@ -447,7 +499,8 @@ priv fn LoopState.apply_gains(mut looped: LoopState, board: SoundBoard, time: f3
 }
 
 priv fn LoopState.start(mut looped: LoopState, board: SoundBoard, voice_index: u64) {
-    looped.voice = board.desk.start(voice_index, mixer.VoiceStart { clip: looped.clip, bus: looped.bus, left_gain: 0.0, right_gain: 0.0, looped: true })
+    looped.follower = Follower.at(looped.follower.place)
+    looped.voice = start_voice(board, voice_index, mixer.VoiceStart { clip: looped.clip, bus: looped.bus, left_gain: 0.0, right_gain: 0.0, looped: true }, looped.space, looped.follower)
     looped.applied_left = 0.0
     looped.applied_right = 0.0
 }
@@ -499,7 +552,7 @@ pub fn Player.set_engines(mut player: Player, pool: EnginePoolId, states: [Engin
         player.engine_voices[voice].active = true
         player.engine_voices[voice].target_load = std.f32.clamp(state.load, 0.0, 1.0)
         player.engine_voices[voice].volume = state.volume
-        player.engine_voices[voice].position = state.position
+        player.engine_voices[voice].follower.place = SoundPlace { position: state.position, velocity: state.velocity, forward: state.forward }
         player.engine_voices[voice].range = state.range
         if is_new {
             player.engine_voices[voice].vehicle = .Some(state.vehicle)
@@ -516,14 +569,20 @@ priv fn Player.update_engines(mut player: Player, board: SoundBoard, dt: f32) {
     let first_voice = player.one_shot_voices.len() + player.loops.len()
     for i in 0..player.engine_voices.len() {
         let engine_voice = player.engine_voices[i]
-        let (attenuation, pan) = player.listener.attenuation_and_pan(engine_voice.position, engine_voice.range)
-        if engine_voice.active { engine_voice.pan = pan }
-        if engine_voice.engine_sound is .Some(sound) { engine_voice.update(board, first_voice + i, player.engine_clips[sound.index], dt, attenuation) }
+        if engine_voice.engine_sound is .Some(sound) {
+            let engine_clip = player.engine_clips[sound.index]
+            let space = choose_space(engine_clip.space, player.group_spaces[engine_voice.group.index])
+            let mixer_space: Option<mixer.SpaceId> = if space is .Some(id) { .Some(player.mixer_spaces[id.index]) } else { .None }
+            let (attenuation, pan) = if space.is_some() { (1.0f32, 0.0f32) } else { player.listener.attenuation_and_pan(engine_voice.follower.place.position, engine_voice.range) }
+            if engine_voice.active { engine_voice.pan = pan }
+            engine_voice.update(board, first_voice + i, engine_clip, mixer_space, dt, attenuation)
+            if space.is_some() { engine_voice.follower.step(board, engine_voice.voice, dt, player.sound_speed) }
+        }
         player.engine_voices[i] = engine_voice
     }
 }
 
-priv fn EngineVoice.update(mut engine_voice: EngineVoice, board: SoundBoard, voice_index: u64, engine_clip: EngineClip, dt: f32, attenuation: f32) {
+priv fn EngineVoice.update(mut engine_voice: EngineVoice, board: SoundBoard, voice_index: u64, engine_clip: EngineClip, space: Option<mixer.SpaceId>, dt: f32, attenuation: f32) {
     let on = engine_voice.active && engine_voice.volume > 0.0
     if !on && engine_voice.gain == 0.0 {
         if engine_voice.voice is .Some(voice) && board.desk.stop(voice) { engine_voice.voice = .None }
@@ -532,7 +591,8 @@ priv fn EngineVoice.update(mut engine_voice: EngineVoice, board: SoundBoard, voi
     engine_voice.load += (engine_voice.target_load - engine_voice.load) * (1.0 - std.f32.exp(-4.0 * dt))
     let rate = engine_clip.min_pitch + (engine_clip.max_pitch - engine_clip.min_pitch) * engine_voice.load
     if engine_voice.needs_start || engine_voice.voice.is_none() {
-        engine_voice.voice = board.desk.start(voice_index, mixer.VoiceStart { clip: engine_clip.clip, bus: engine_voice.bus, left_gain: 0.0, right_gain: 0.0, rate, looped: true })
+        engine_voice.follower = Follower.at(engine_voice.follower.place)
+        engine_voice.voice = start_voice(board, voice_index, mixer.VoiceStart { clip: engine_clip.clip, bus: engine_voice.bus, left_gain: 0.0, right_gain: 0.0, rate, looped: true }, space, engine_voice.follower)
         engine_voice.needs_start = engine_voice.voice.is_none()
     }
     let goal = if on { engine_voice.volume * (engine_clip.idle_volume + (1.0 - engine_clip.idle_volume) * engine_voice.load) } else { 0.0f32 }
@@ -577,7 +637,12 @@ priv fn Player.give_orders(mut player: Player, board: SoundBoard) -> bool {
     let sound_time = (rendered_frames - player.rendered_frames).to_f32() / SAMPLE_RATE
     player.rendered_frames = rendered_frames
     player.apply_volumes(board, dt)
-    for i in 0..player.loops.len() { player.loops[i].update(board, player.one_shot_voices.len() + i, dt) }
+    player.place_ear(board, dt)
+    player.follow_shots(board, dt)
+    for i in 0..player.loops.len() {
+        player.loops[i].update(board, player.one_shot_voices.len() + i, dt)
+        if player.loops[i].space.is_some() { player.loops[i].follower.step(board, player.loops[i].voice, dt, player.sound_speed) }
+    }
     let has_changed = player.current_playlist != player.previous_playlist
     player.previous_playlist = player.current_playlist
     let needs_reading = false

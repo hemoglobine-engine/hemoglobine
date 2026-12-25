@@ -1,0 +1,141 @@
+namespace mixer
+
+// 1.5 ms are enough that nobody hears the missing end of the filter of a head (Hoffmann and Møller, Journal of the AES 56, 2008).
+// `make_kemar.py` has the same number.
+const HEAD_TAPS: u64 = 72
+priv const HEAD_MARK: [u8] = b"HEAD0001"
+// So many frames of a sound are kept for the ear that hears it later. A cubic curve between the samples needs one of them before its
+// place and two after it.
+const LINE_FRAMES: u64 = 64
+const SHORTEST_DELAY: f32 = 2.0
+priv const LONGEST_DELAY: f32 = 60.0
+
+// The average radius of a head (Brown and Duda, A Structural Model for Binaural Sound Synthesis, IEEE Transactions on Speech and Audio
+// Processing 6, 1998), and the smallest gain of the high tones with its angle in degrees from the same paper.
+priv const HEAD_RADIUS: f32 = 0.0875
+priv const DARKEST_GAIN: f32 = 0.1
+priv const DARKEST_ANGLE: f32 = 150.0
+
+@derive(Copy) priv struct HeadCircle { elevation: f32, count: u64, first: u64 }
+
+// What a head does to a sound from each direction, as a delay and a filter of minimum phase for each ear, so that directions blend
+// without a comb (Kistler and Wightman, JASA 91, 1992). `assets/sound/kemar.head` of the engine holds the ones of KEMAR.
+// The weights of a filter stand from its last one to its first one, the left ear before the right one.
+pub struct HeadFilters { priv circles: Vec<HeadCircle>, priv delays: Vec<f32>, priv weights: Vec<f32> }
+
+// It gives `.None` for bytes that are no such file.
+pub fn HeadFilters.decode(bytes: [u8]) -> Option<HeadFilters> {
+    if bytes.len() < 20 || bytes[0..8] != HEAD_MARK || std.bytes.load_u32_le(bytes, 8).to_u64() != HEAD_TAPS { return .None }
+    let circle_count = std.bytes.load_u32_le(bytes, 12).to_u64()
+    let scale = std.f32.from_bits(std.bytes.load_u32_le(bytes, 16))
+    if circle_count == 0 || circle_count > (bytes.len() - 20) / 8 || !scale.is_finite() { return .None }
+    let circles: Vec<HeadCircle> = []
+    let response_count = 0u64
+    for i in 0..circle_count {
+        let at = 20 + 8 * i
+        let (elevation, count) = (std.f32.from_bits(std.bytes.load_u32_le(bytes, at)), std.bytes.load_u32_le(bytes, at + 4).to_u64())
+        if count == 0 || !elevation.is_finite() || i > 0 && elevation <= circles[i - 1].elevation { return .None }
+        circles.push(HeadCircle { elevation, count, first: response_count })
+        response_count += count / 2 + 1
+    }
+    let first = 20 + 8 * circle_count
+    let size = 8 + 4 * HEAD_TAPS
+    if bytes.len() != first + response_count * size { return .None }
+    let delays: Vec<f32> = Vec.with_capacity(2 * response_count)
+    let weights: Vec<f32> = Vec.with_capacity(2 * HEAD_TAPS * response_count)
+    for i in 0..response_count {
+        let at = first + i * size
+        for ear in 0..2u64 {
+            let delay = std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 4 * ear))
+            if !(delay >= 0.0 && delay <= LONGEST_DELAY) { return .None }
+            delays.push(delay)
+            for tap in 0..HEAD_TAPS { weights.push(scale * std.bytes.load_i16_le(bytes, at + 8 + 2 * (ear * HEAD_TAPS + HEAD_TAPS - 1 - tap)).to_f32()) }
+        }
+    }
+    .Some(HeadFilters { circles, delays, weights })
+}
+
+// It writes the weights of both ears for one direction and gives their delays in frames. The four measured directions around it share the
+// result by their distance. What a wide source has from all sides keeps its colour, because the mean of all directions has none.
+fn HeadFilters.blend(head: HeadFilters, direction: math.Vec3, focus: f32, mut left: Vec<f32>, mut right: Vec<f32>) -> (f32, f32) {
+    for i in 0..HEAD_TAPS {
+        left[i] = 0.0
+        right[i] = 0.0
+    }
+    let degrees = 180.0 / std.f32.PI
+    let elevation = std.f32.asin(std.f32.clamp(direction.y, -1.0, 1.0)) * degrees
+    let azimuth = std.f32.atan2(direction.x, direction.z) * degrees
+    let turn = if azimuth < 0.0 { azimuth / 360.0 + 1.0 } else { azimuth / 360.0 }
+    let last = head.circles.len() - 1
+    let high = 0u64
+    while high < last && head.circles[high].elevation < elevation { high += 1 }
+    let low = if high > 0 { high - 1 } else { 0 }
+    let (below, above) = (head.circles[low].elevation, head.circles[high].elevation)
+    let part = if above > below { std.f32.clamp((elevation - below) / (above - below), 0.0, 1.0) } else { 0.0 }
+    let (first_left, first_right) = head.add_circle(low, turn, focus * (1.0 - part), mut left, mut right)
+    let (last_left, last_right) = head.add_circle(high, turn, focus * part, mut left, mut right)
+    left[HEAD_TAPS - 1] += 1.0 - focus
+    right[HEAD_TAPS - 1] += 1.0 - focus
+    spread_delays(std.f32.lerp(first_left, last_left, part), std.f32.lerp(first_right, last_right, part), focus)
+}
+
+// The two directions of a circle that are nearest. It gives the delays between them.
+priv fn HeadFilters.add_circle(head: HeadFilters, index: u64, turn: f32, share: f32, mut left: Vec<f32>, mut right: Vec<f32>) -> (f32, f32) {
+    let circle = head.circles[index]
+    let place = turn * circle.count.to_f32()
+    let whole = std.f32.floor(place)
+    let part = place - whole
+    let (first_left, first_right) = head.add_response(circle, whole.to_u64() % circle.count, share * (1.0 - part), mut left, mut right)
+    let (last_left, last_right) = head.add_response(circle, (whole.to_u64() + 1) % circle.count, share * part, mut left, mut right)
+    (std.f32.lerp(first_left, last_left, part), std.f32.lerp(first_right, last_right, part))
+}
+
+// The set holds only the half to the right. On the left side the two ears change their places.
+priv fn HeadFilters.add_response(head: HeadFilters, circle: HeadCircle, step: u64, share: f32, mut left: Vec<f32>, mut right: Vec<f32>) -> (f32, f32) {
+    let is_mirrored = step > circle.count / 2
+    let response = circle.first + if is_mirrored { circle.count - step } else { step }
+    let (left_ear, right_ear) = if is_mirrored { (2 * response + 1, 2 * response) } else { (2 * response, 2 * response + 1) }
+    if share > 0.0 {
+        add_weights(mut left, head.weights, left_ear * HEAD_TAPS, share)
+        add_weights(mut right, head.weights, right_ear * HEAD_TAPS, share)
+    }
+    (head.delays[left_ear], head.delays[right_ear])
+}
+
+priv fn add_weights(mut sum: Vec<f32>, weights: [f32], first: u64, share: f32) {
+    let shares = std.simd.f32x8.splat(share)
+    for group in 0..HEAD_TAPS / 8 {
+        let more = std.simd.f32x8.fma(std.simd.f32x8.load_slice(weights, first + 8 * group), shares, std.simd.f32x8.load_slice(sum, 8 * group))
+        std.simd.f32x8.store_slice(more, mut sum, 8 * group)
+    }
+}
+
+priv fn spread_delays(left: f32, right: f32, focus: f32) -> (f32, f32) {
+    let middle = 0.5 * (left + right)
+    (std.f32.lerp(middle, left, focus), std.f32.lerp(middle, right, focus))
+}
+
+// A head as a hard ball, for the voices that get no filter: how many frames later each ear hears the sound than the nearest point of the
+// ball (Woodworth, in the form of Brown and Duda).
+fn ball_delays(direction: math.Vec3, focus: f32, sound_speed: f32) -> (f32, f32) {
+    let radius = HEAD_RADIUS / sound_speed * SAMPLE_RATE
+    spread_delays(ball_delay(-direction.x, radius), ball_delay(direction.x, radius), focus)
+}
+
+priv fn ball_delay(toward_ear: f32, radius: f32) -> f32 {
+    let way = if toward_ear >= 0.0 { 1.0 - toward_ear } else { 1.0 + std.f32.acos(std.f32.max(toward_ear, -1.0)) - std.f32.HALF_PI }
+    std.f32.min(radius * way, LONGEST_DELAY)
+}
+
+// The gain of the highest tones at the left and at the right ear. The low ones go around the head.
+fn ball_shadows(direction: math.Vec3, focus: f32) -> (f32, f32) {
+    (std.f32.lerp(1.0, ball_shadow(-direction.x), focus), std.f32.lerp(1.0, ball_shadow(direction.x), focus))
+}
+
+priv fn ball_shadow(toward_ear: f32) -> f32 {
+    let angle = std.f32.acos(std.f32.clamp(toward_ear, -1.0, 1.0)) * 180.0 / std.f32.PI
+    1.0 + 0.5 * DARKEST_GAIN + (1.0 - 0.5 * DARKEST_GAIN) * std.f32.cos(angle / DARKEST_ANGLE * std.f32.PI)
+}
+
+// The share of the low pass inside of the filter of the shadow. Its pole lies at twice the speed of sound over the radius.
+fn shadow_share(sound_speed: f32) -> f32 { 1.0 - std.f32.exp(-2.0 * sound_speed / (HEAD_RADIUS * SAMPLE_RATE)) }

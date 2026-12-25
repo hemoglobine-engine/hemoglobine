@@ -40,9 +40,12 @@ pub const NO_LOW_PASS: f32 = 24000.0
     start_frame: u64 = 0
     // It goes to 0 while a stream has no frames for the voice.
     supply: Ramp = Ramp { value: 1.0, target: 1.0 }
+    // Without a space the gains of both sides are all that a voice has.
+    space: Option<u64> = .None
+    spot: Spot = Spot {}
 }
 
-fn Voice.new(number: u64, start: VoiceStart, ducking: f32, peak: f32, frame: u64) -> Voice {
+fn Voice.new(number: u64, start: VoiceStart, ducking: f32, peak: f32, frame: u64, space: Option<u64>, place: Place) -> Voice {
     // A clip that begins at its first frame keeps its attack, and one that begins inside of a wave would click.
     let fades = start.fade_time > 0.0 || start.first_frame > 0
     let fade = Ramp.new(if fades { 0.0 } else { 1.0 })
@@ -50,10 +53,13 @@ fn Voice.new(number: u64, start: VoiceStart, ducking: f32, peak: f32, frame: u64
     Voice {
         state: .Playing, number, clip: start.clip.index, bus: start.bus.index, position: start.first_frame.to_f64(), looped: start.looped, left_gain: Ramp.new(start.left_gain), right_gain: Ramp.new(start.right_gain)
         ducking: Ramp.new(ducking), fade, rate: Ramp.new(start.rate), low_pass: Ramp.new(start.low_pass), priority: start.priority, peak, start_frame: frame
+        space, spot: Spot { place: PlaceRamp.new(place) }
     }
 }
 
 fn Voice.is_heard(voice: Voice) -> bool { voice.state != .Idle && voice.state != .Paused }
+
+fn Voice.highest_gain(voice: Voice) -> f32 { std.f32.max(std.f32.max(voice.left_gain.value, voice.left_gain.target), std.f32.max(voice.right_gain.value, voice.right_gain.target)) }
 
 fn Voice.pause(mut voice: Voice, time: f32) {
     if voice.state != .Playing { return }
@@ -80,7 +86,7 @@ fn Voice.stop(mut voice: Voice, time: f32) {
 // A one-pole filter. Its coefficient goes in a straight line through the block.
 priv fn low_pass_share(frequency: f32) -> f32 { if frequency >= NO_LOW_PASS { 1.0 } else { 1.0 - std.f32.exp(-std.f32.TAU * frequency / SAMPLE_RATE) } }
 
-priv fn soften(mut samples: Vec<f32>, memory: f32, from: f32, to: f32) -> f32 {
+fn soften(mut samples: Vec<f32>, memory: f32, from: f32, to: f32) -> f32 {
     let (share, growth, kept) = (from, (to - from) / BLOCK_FRAMES.to_f32(), memory)
     for k in 0..BLOCK_FRAMES {
         kept += (samples[k] - kept) * share
@@ -95,7 +101,7 @@ fn add_with_gain(mut sum: Vec<f32>, samples: [f32], from: f32, to: f32) {
     for k in 0..BLOCK_FRAMES { sum[k] += samples[k] * (from + growth * k.to_f32()) }
 }
 
-priv fn Voice.advance_step(mut voice: Voice, sample_rate: f32) -> (f64, f64) {
+fn Voice.advance_step(mut voice: Voice, sample_rate: f32) -> (f64, f64) {
     let (first_rate, last_rate) = voice.rate.advance()
     let speed = sample_rate.to_f64() / SAMPLE_RATE.to_f64()
     (std.f64.min(first_rate.to_f64() * speed, MAX_STEP), std.f64.min(last_rate.to_f64() * speed, MAX_STEP))
@@ -107,9 +113,14 @@ fn Voice.render(mut voice: Voice, clip: Clip, mut resampler: Resampler, mut left
     resampler.read(clip.left, voice.looped, voice.position, first_step, last_step, mut left)
     if is_stereo { resampler.read(clip.right, voice.looped, voice.position, first_step, last_step, mut right) }
     voice.add_to_bus(is_stereo, 1.0, 1.0, mut left, mut right, mut bus)
+    voice.finish_clip(clip, first_step, last_step, 0.0)
+}
+
+// `tail` is what a voice still has to say after its last frame.
+fn Voice.finish_clip(mut voice: Voice, clip: Clip, first_step: f64, last_step: f64, tail: f64) {
     voice.position = end_of_block(voice.position, first_step, last_step)
     let length = clip.left.len().to_f64()
-    if voice.looped { voice.position = voice.position % length } else if voice.position >= length + margin_for(last_step).to_f64() { voice.state = .Idle }
+    if voice.looped { voice.position = voice.position % length } else if voice.position >= length + margin_for(last_step).to_f64() + tail { voice.state = .Idle }
     voice.finish_fade()
 }
 
@@ -141,8 +152,7 @@ priv fn Voice.finish_fade(mut voice: Voice) {
     if voice.state == .Stopping { voice.state = .Idle }
 }
 
-priv fn Voice.add_to_bus(mut voice: Voice, is_stereo: bool, first_supply: f32, last_supply: f32, mut left: Vec<f32>, mut right: Vec<f32>, mut bus: Bus) {
-    let (first_frequency, last_frequency) = voice.low_pass.advance()
+fn Voice.muffle(mut voice: Voice, is_stereo: bool, first_frequency: f32, last_frequency: f32, mut left: Vec<f32>, mut right: Vec<f32>) {
     let (first_share, last_share) = (low_pass_share(first_frequency), low_pass_share(last_frequency))
     if first_share < 1.0 || last_share < 1.0 {
         voice.left_memory = soften(mut left, voice.left_memory, first_share, last_share)
@@ -151,12 +161,24 @@ priv fn Voice.add_to_bus(mut voice: Voice, is_stereo: bool, first_supply: f32, l
         voice.left_memory = left[BLOCK_FRAMES - 1]
         if is_stereo { voice.right_memory = right[BLOCK_FRAMES - 1] }
     }
+}
+
+@derive(Copy) struct GainLine { first: f32, last: f32 }
+
+fn Voice.advance_gains(mut voice: Voice, first_supply: f32, last_supply: f32) -> (GainLine, GainLine) {
     let (first_fade, last_fade) = voice.fade.advance()
     let (first_ducking, last_ducking) = voice.ducking.advance()
     let (first_left, last_left) = voice.left_gain.advance()
     let (first_right, last_right) = voice.right_gain.advance()
     let (first_gain, last_gain) = (first_fade * first_ducking * first_supply, last_fade * last_ducking * last_supply)
-    add_with_gain(mut bus.left, left, first_left * first_gain, last_left * last_gain)
-    add_with_gain(mut bus.right, if is_stereo { right.view_of() } else { left.view_of() }, first_right * first_gain, last_right * last_gain)
+    (GainLine { first: first_left * first_gain, last: last_left * last_gain }, GainLine { first: first_right * first_gain, last: last_right * last_gain })
+}
+
+priv fn Voice.add_to_bus(mut voice: Voice, is_stereo: bool, first_supply: f32, last_supply: f32, mut left: Vec<f32>, mut right: Vec<f32>, mut bus: Bus) {
+    let (first_frequency, last_frequency) = voice.low_pass.advance()
+    voice.muffle(is_stereo, first_frequency, last_frequency, mut left, mut right)
+    let (left_gain, right_gain) = voice.advance_gains(first_supply, last_supply)
+    add_with_gain(mut bus.left, left, left_gain.first, left_gain.last)
+    add_with_gain(mut bus.right, if is_stereo { right.view_of() } else { left.view_of() }, right_gain.first, right_gain.last)
     bus.has_input = true
 }

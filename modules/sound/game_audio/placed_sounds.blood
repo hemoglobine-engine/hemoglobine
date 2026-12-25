@@ -1,0 +1,104 @@
+namespace game_audio
+
+// Where a sound is in the world. Without a `velocity` the player takes it from the way between two steps, so give one if the game knows it.
+// `forward` counts only for a space with a cone.
+@derive(Copy) pub struct SoundPlace { pub position: math.Vec3 = math.Vec3.ZERO, pub velocity: Option<math.Vec3> = .None, pub forward: math.Vec3 = math.Vec3.NEG_Z }
+
+// It names one start of a sound. After the sound has ended, calls with it do nothing.
+@derive(Copy, Eq) pub struct PlayingSound { priv index: u64, priv voice: mixer.VoiceId }
+
+// No source: a game can move its things in fixed steps between the frames, and without this time the pitch would shake.
+priv const VELOCITY_TIME: f32 = 0.1
+
+// The velocity of a thing that only tells its place.
+@derive(Copy) struct Motion { position: math.Vec3 = math.Vec3.ZERO, velocity: math.Vec3 = math.Vec3.ZERO, is_known: bool = false }
+
+fn Motion.at(position: math.Vec3) -> Motion { Motion { position, is_known: true } }
+
+// What is faster than sound was put to another place and did not move there. After a stall nobody knows the way.
+fn Motion.follow(mut motion: Motion, position: math.Vec3, given: Option<math.Vec3>, dt: f32, sound_speed: f32) -> math.Vec3 {
+    let way = position.sub(motion.position)
+    motion.position = position
+    if given is .Some(velocity) { motion.velocity = velocity } else if motion.is_known && dt > 0.0 && dt < LONGEST_FADE_STEP && way.length() < sound_speed * dt {
+        motion.velocity = motion.velocity.lerp(way.scale(1.0 / dt), 1.0 - std.f32.exp(-dt / VELOCITY_TIME))
+    }
+    motion.is_known = true
+    motion.velocity
+}
+
+// A voice in space that follows its thing. An order goes out only when something has changed.
+@derive(Copy) struct Follower { place: SoundPlace = SoundPlace {}, motion: Motion = Motion {}, applied: mixer.Place = mixer.Place {} }
+
+fn Follower.at(place: SoundPlace) -> Follower {
+    let motion = Motion { velocity: place.velocity ?? math.Vec3.ZERO, ..Motion.at(place.position) }
+    Follower { place, motion, applied: mixer.Place { position: place.position, velocity: motion.velocity, forward: place.forward } }
+}
+
+fn Follower.step(mut follower: Follower, board: SoundBoard, voice: Option<mixer.VoiceId>, dt: f32, sound_speed: f32) {
+    let velocity = follower.motion.follow(follower.place.position, follower.place.velocity, dt, sound_speed)
+    let .Some(playing) = voice else { return }
+    let place = mixer.Place { position: follower.place.position, velocity, forward: follower.place.forward }
+    if place != follower.applied && board.desk.set_place(playing, place, dt) { follower.applied = place }
+}
+
+fn Listener.ear(listener: Listener, velocity: math.Vec3, listening: mixer.Listening) -> mixer.Ear {
+    mixer.Ear { position: listener.position, velocity, right: listener.right_direction, up: listener.up_direction, listening, stereo_width: listener.stereo_width }
+}
+
+// What the player hears with. Only headphones give each ear its own sound. It changes nothing for sounds without a space.
+pub fn Player.set_listening(mut player: Player, listening: mixer.Listening) { player.listening = listening }
+pub fn Player.listening(player: Player) -> mixer.Listening { player.listening }
+
+// It plays a sound that moves. The space of the sound or of its group decides about its loudness, and `Cue.range` counts for nothing.
+// A sound without a space plays as with `Player.play_at` and stays where it began.
+pub fn Player.play_moving(mut player: Player, cue: Cue, place: SoundPlace, extra_volume_db: f32 = 0.0, occlusion_db: f32 = 0.0) -> Option<PlayingSound> needs { platform.Rt } {
+    let (index, _) = player.play_placed(cue, place, extra_volume_db, occlusion_db)?
+    let voice = player.one_shot_voices[index].voice?
+    .Some(PlayingSound { index, voice })
+}
+
+pub fn Player.is_sound_playing(player: Player, sound: PlayingSound) -> bool { player.one_shot_voices[sound.index].voice == .Some(sound.voice) && player.link.with({ board => board.desk.is_playing(sound.voice) }) }
+
+// It says if the sound still plays. The sound goes to its new place during the next step.
+pub fn Player.move_sound(mut player: Player, sound: PlayingSound, place: SoundPlace) -> bool {
+    if !player.is_sound_playing(sound) { return false }
+    player.one_shot_voices[sound.index].follower.place = place
+    true
+}
+
+pub fn Player.stop_sound(mut player: Player, sound: PlayingSound, fade_time: f32 = 0.0) {
+    if !player.is_sound_playing(sound) || !player.link.with({ board => board.desk.stop(sound.voice, fade_time) }) { return }
+    player.one_shot_voices[sound.index].end_time = player.time + fade_time.to_f64()
+}
+
+// The loop goes on at a place of the world, if it or its group has a space. Without one it goes on without a place.
+pub fn Player.place_loop(mut player: Player, loop_id: LoopId, gain: f32, place: SoundPlace, fade_rate: f32 = DEFAULT_FADE_RATE) {
+    player.set_loop(loop_id, gain, 0.0, fade_rate)
+    player.loops[loop_id.index].follower.place = place
+}
+
+// The ear stands still in the mixer until the first space needs it.
+fn Player.place_ear(mut player: Player, board: SoundBoard, dt: f32) {
+    if player.spaces.len() == 0 { return }
+    let velocity = player.ear_motion.follow(player.listener.position, player.listener.velocity, dt, player.sound_speed)
+    let ear = player.listener.ear(velocity, player.listening)
+    if player.applied_ear != .Some(ear) && board.desk.set_ear(ear, dt) { player.applied_ear = .Some(ear) }
+}
+
+// The mixer knows when a shot in space ends, because the shift of its pitch changes its length. Its loudness decides who gives a voice to a new sound.
+fn Player.follow_shots(mut player: Player, board: SoundBoard, dt: f32) {
+    let ear = player.listener.ear(player.ear_motion.velocity, player.listening)
+    for shot in mut player.one_shot_voices {
+        let .Some(space) = shot.space else { continue }
+        let .Some(voice) = shot.voice else { continue }
+        if shot.end_time == 0.0 { continue }
+        if !board.desk.is_playing(voice) {
+            shot.end_time = std.f64.min(shot.end_time, player.time)
+            shot.space = .None
+            continue
+        }
+        shot.follower.step(board, shot.voice, dt, player.sound_speed)
+        shot.volume = shot.gain * player.spaces[space.index].loudness(ear, shot.follower.applied)
+        shot.end_time = std.f64.max(shot.end_time, player.time + LONGEST_FADE_STEP.to_f64())
+    }
+}

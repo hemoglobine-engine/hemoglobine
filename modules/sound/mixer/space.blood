@@ -1,0 +1,189 @@
+namespace mixer
+
+@derive(Copy, Eq) pub struct SpaceId { index: u64 }
+
+@derive(Copy) pub struct FalloffPoint { pub distance: f32, pub gain: f32 }
+
+// How loud a sound still is at a distance in meters. Up to `reference` it has its whole loudness, and from `greatest` on it is silent.
+pub enum Falloff {
+    // As in nature, each doubling of the distance takes 6 dB. Near the greatest distance it goes to 0 with the square of what is left,
+    // as `FMOD_3D_INVERSETAPEREDROLLOFF` does.
+    Inverse { reference: f32, greatest: f32 }
+    Linear { reference: f32, greatest: f32 }
+    // Points with rising distances and straight lines between them. The gain of the last one stays from there on.
+    Points(Vec<FalloffPoint>)
+}
+
+// Whole angles in degrees around the direction in which the source faces, as in the Web Audio API 1.1 (`PannerNode`): all of the sound
+// inside of the inner cone, `outer_gain` outside of the outer one, and a straight line between them.
+@derive(Copy) pub struct Cone { pub inner_angle: f32 = 360.0, pub outer_angle: f32 = 360.0, pub outer_gain: f32 = 0.0 }
+
+// How a kind of sound fills the world. The greatest distance of the default is the one of `game_audio.Cue.range`, and the reference is
+// the one of the Web Audio API and of FMOD.
+pub struct Space {
+    pub falloff: Falloff = .Inverse { reference: 1.0, greatest: 100.0 }
+    pub cone: Option<Cone> = .None
+    // The radius of the source in meters. The falloff begins at the surface. A near source sounds wide, and inside of it the sound comes from all sides.
+    pub size: f32 = 0.0
+    // It scales the speeds for the shift of the pitch, as the Doppler factor of OpenAL 1.1. 0 has none.
+    pub doppler: f32 = 1.0
+    // If the air takes the high tones on the way.
+    pub is_dampened: bool = true
+}
+
+// Meters and meters per second. `forward` counts only for a space with a cone.
+@derive(Copy, Eq) pub struct Place { pub position: math.Vec3 = math.Vec3.ZERO, pub velocity: math.Vec3 = math.Vec3.ZERO, pub forward: math.Vec3 = math.Vec3.NEG_Z }
+
+// Headphones need differences in time and colour between the ears. From loudspeakers each ear hears both sides, so they get only differences in level.
+@derive(Copy, Eq) pub enum Listening { Loudspeakers, Headphones }
+
+// The one who hears. `stereo_width` counts only for loudspeakers: at 1 a sound at the side comes from one of them alone.
+@derive(Copy, Eq) pub struct Ear {
+    pub position: math.Vec3 = math.Vec3.ZERO
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub right: math.Vec3 = math.Vec3.X
+    pub up: math.Vec3 = math.Vec3.Y
+    pub listening: Listening = .Loudspeakers
+    pub stereo_width: f32 = 1.0
+}
+
+// The bounds of the pitch in Unreal Engine (Audio.h, `MIN_PITCH` and `MAX_PITCH`).
+priv const LOWEST_DOPPLER: f32 = 0.4
+priv const HIGHEST_DOPPLER: f32 = 2.0
+
+// What the ear gets of a source in one block.
+@derive(Copy) struct Hearing {
+    distance: f32 = 0.0
+    gain: f32 = 0.0
+    doppler: f32 = 1.0
+    // The share of the filters of the air (see `AirTable`).
+    air: f32 = 1.0
+    // From the ear to the source: x to the right, y up and z ahead.
+    direction: math.Vec3 = math.Vec3.Z
+    // 1 for a point, and 0 for a source that is all around.
+    focus: f32 = 1.0
+}
+
+pub fn Setup.add_space(mut setup: Setup, move space: Space) -> SpaceId {
+    match space.falloff {
+        .Inverse { reference, greatest } => assert reference > 0.0 && greatest > reference
+        .Linear { reference, greatest } => assert reference >= 0.0 && greatest > reference
+        .Points(points) => {
+            assert points.len() > 0
+            for i in 1..points.len() { assert points[i].distance > points[i - 1].distance }
+        }
+    }
+    setup.spaces.push(move space)
+    SpaceId { index: setup.spaces.len() - 1 }
+}
+
+fn Falloff.gain(falloff: Falloff, distance: f32) -> f32 {
+    match falloff {
+        .Inverse { reference, greatest } => {
+            if distance <= reference { return 1.0 }
+            let rest = std.f32.max((greatest - distance) / (greatest - reference), 0.0)
+            std.f32.min(reference / distance, rest * rest)
+        }
+        .Linear { reference, greatest } => std.f32.clamp((greatest - distance) / (greatest - reference), 0.0, 1.0)
+        .Points(points) => gain_between(points, distance)
+    }
+}
+
+priv fn gain_between(points: [FalloffPoint], distance: f32) -> f32 {
+    if distance <= points[0].distance { return clean_gain(points[0].gain) }
+    for i in 1..points.len() {
+        let (from, to) = (points[i - 1], points[i])
+        if distance < to.distance { return clean_gain(std.f32.lerp(from.gain, to.gain, (distance - from.distance) / (to.distance - from.distance))) }
+    }
+    clean_gain(points[points.len() - 1].gain)
+}
+
+priv fn Cone.gain(cone: Cone, forward: math.Vec3, to_ear: math.Vec3) -> f32 {
+    let angle = std.f32.acos(std.f32.clamp(forward.normalize_or_zero().dot(to_ear), -1.0, 1.0)) * 180.0 / std.f32.PI
+    let (inner, outer) = (0.5 * cone.inner_angle, 0.5 * cone.outer_angle)
+    if angle <= inner { return 1.0 }
+    if angle >= outer { return clean_gain(cone.outer_gain) }
+    std.f32.lerp(1.0, clean_gain(cone.outer_gain), (angle - inner) / (outer - inner))
+}
+
+priv fn Space.gain(space: Space, place: Place, distance: f32, toward: math.Vec3) -> f32 {
+    let gain = space.falloff.gain(std.f32.max(distance - space.size, 0.0))
+    if space.cone is .Some(cone) && distance > space.size { gain * cone.gain(place.forward, toward.neg()) } else { gain }
+}
+
+// The gain of a sound at a place, for a game that has to choose between sounds.
+pub fn Space.loudness(space: Space, ear: Ear, place: Place) -> f32 {
+    let offset = place.position.sub(ear.position)
+    space.gain(place, offset.length(), offset.normalize_or_zero())
+}
+
+// The mean length of all directions into the source: a cap of the sphere with the half angle a has (1 + cos a) / 2
+// (Mardia and Jupp, Directional Statistics), and inside of the source it goes on to 0 in the middle.
+priv fn focus_at(size: f32, distance: f32) -> f32 {
+    if size <= 0.0 { return 1.0 }
+    if distance <= size { return 0.5 * distance / size }
+    let part = size / distance
+    0.5 + 0.5 * std.f32.sqrt(1.0 - part * part)
+}
+
+// The pitch that the ear hears, when both move on the line between them (OpenAL 1.1, Doppler shift).
+priv fn doppler_shift(ear_speed: f32, source_speed: f32, sound_speed: f32) -> f32 {
+    let (heard, sent) = (sound_speed + ear_speed, sound_speed + source_speed)
+    if sent <= 0.0 { return HIGHEST_DOPPLER }
+    std.f32.clamp(heard / sent, LOWEST_DOPPLER, HIGHEST_DOPPLER)
+}
+
+fn Space.hear(space: Space, air: AirTable, ear: Ear, place: Place) -> Hearing {
+    let offset = place.position.sub(ear.position)
+    let distance = offset.length()
+    let toward = offset.normalize_or_zero()
+    let right = ear.right.try_normalize() ?? math.Vec3.X
+    let ahead = ear.up.cross(right).try_normalize() ?? math.Vec3.NEG_Z
+    let up = right.cross(ahead)
+    let factor = clean_gain(space.doppler)
+    Hearing {
+        distance, gain: space.gain(place, distance, toward), doppler: doppler_shift(factor * ear.velocity.dot(toward), factor * place.velocity.dot(toward), air.sound_speed)
+        air: if space.is_dampened { air.share(std.f32.max(distance - space.size, 0.0)) } else { 1.0 }
+        direction: math.Vec3.new(toward.dot(right), toward.dot(up), toward.dot(ahead)).try_normalize() ?? math.Vec3.Z, focus: focus_at(space.size, distance)
+    }
+}
+
+// A place that goes in straight lines from block to block, as a `Ramp` does. A new order bends the line, and nothing jumps.
+@derive(Copy) struct PlaceRamp { value: Place, target: Place, blocks: u64 = 0 }
+
+fn PlaceRamp.new(value: Place) -> PlaceRamp { PlaceRamp { value, target: value } }
+
+fn PlaceRamp.approach(mut ramp: PlaceRamp, target: Place, time: f32) {
+    ramp.target = target
+    ramp.blocks = blocks_in(time)
+}
+
+fn PlaceRamp.advance(mut ramp: PlaceRamp) {
+    if ramp.blocks == 0 { return }
+    let (from, to, part) = (ramp.value, ramp.target, 1.0 / ramp.blocks.to_f32())
+    ramp.blocks -= 1
+    ramp.value = if ramp.blocks == 0 { to } else { Place { position: from.position.lerp(to.position, part), velocity: from.velocity.lerp(to.velocity, part), forward: from.forward.lerp(to.forward, part) } }
+}
+
+// The first order puts the ear in its place at once.
+@derive(Copy) struct EarRamp { value: Ear = Ear {}, target: Ear = Ear {}, blocks: u64 = 0, is_known: bool = false }
+
+fn EarRamp.approach(mut ramp: EarRamp, target: Ear, time: f32) {
+    ramp.target = target
+    ramp.blocks = if ramp.is_known { blocks_in(time) } else { 1 }
+    ramp.is_known = true
+}
+
+fn EarRamp.advance(mut ramp: EarRamp) {
+    if ramp.blocks == 0 { return }
+    let (from, to, part) = (ramp.value, ramp.target, 1.0 / ramp.blocks.to_f32())
+    ramp.blocks -= 1
+    ramp.value = if ramp.blocks == 0 { to } else { Ear { position: from.position.lerp(to.position, part), velocity: from.velocity.lerp(to.velocity, part), right: from.right.lerp(to.right, part), up: from.up.lerp(to.up, part), ..to } }
+}
+
+// A number that is not finite would reach the filters and the limiter, and stay there.
+priv fn clean_vector(vector: math.Vec3) -> math.Vec3 { if vector.is_finite() { vector } else { math.Vec3.ZERO } }
+fn clean_place(place: Place) -> Place { Place { position: clean_vector(place.position), velocity: clean_vector(place.velocity), forward: clean_vector(place.forward) } }
+fn clean_ear(ear: Ear) -> Ear {
+    Ear { position: clean_vector(ear.position), velocity: clean_vector(ear.velocity), right: clean_vector(ear.right), up: clean_vector(ear.up), stereo_width: clean_share(ear.stereo_width), ..ear }
+}

@@ -11,9 +11,11 @@ pub const LATENCY_FRAMES: u64 = 208
 // The side of the sound. `render` allocates nothing, takes no lock and never waits.
 pub struct Mixer {
     // The voices of the desk come first, and the spare voices after them.
-    priv voices: Vec<Voice>
+    voices: Vec<Voice>
     priv voice_count: u64
-    priv clips: Vec<Clip>
+    clips: Vec<Clip>
+    room: Surroundings
+    priv lines: Vec<SpotLines>
     priv buses: Vec<Bus>
     priv sends: Vec<Send>
     priv effects: Vec<EffectState>
@@ -36,7 +38,7 @@ pub fn Mixer.new(setup: Setup) -> Mixer {
         buses.push(Bus.new(setup.buses[i], held / BLOCK_FRAMES + 1))
     }
     Mixer {
-        voices: Vec.filled(setup.voice_count + setup.spare_voice_count, Voice {}), voice_count: setup.voice_count, clips: Vec.from_fn(setup.clip_count, { _ => Clip.empty() }), buses, sends: [Send { from: send.from, to: send.to, level: Ramp.new(send.level) } for send in setup.sends], effects
+        voices: Vec.filled(setup.voice_count + setup.spare_voice_count, Voice {}), voice_count: setup.voice_count, clips: Vec.from_fn(setup.clip_count, { _ => Clip.empty() }), room: Surroundings.new(setup), lines: SpotLines.for_all(setup), buses, sends: [Send { from: send.from, to: send.to, level: Ramp.new(send.level) } for send in setup.sends], effects
         resampler: Resampler.new(), limiter: Limiter.new(), peak_limit: setup.peak_limit, left: Vec.filled(BLOCK_FRAMES, 0.0f32), right: Vec.filled(BLOCK_FRAMES, 0.0f32), block: Vec.filled(2 * BLOCK_FRAMES, 0.0f32), block_at: 2 * BLOCK_FRAMES
     }
 }
@@ -59,6 +61,7 @@ priv fn Mixer.render_block(mut mixer: Mixer, desk: Desk) {
         let .Some(order) = desk.orders.pop() else { break }
         mixer.obey(desk, order)
     }
+    mixer.move_spots()
     let positions = desk.positions.view_of()
     for i in 0..mixer.voices.len() {
         if !mixer.voices[i].is_heard() { continue }
@@ -66,7 +69,9 @@ priv fn Mixer.render_block(mut mixer: Mixer, desk: Desk) {
         let sample_rate = SAMPLE_RATE
         if clip < mixer.clips.len() {
             sample_rate = mixer.clips[clip].sample_rate
-            mixer.voices[i].render(mixer.clips[clip], mut mixer.resampler, mut mixer.left, mut mixer.right, mut mixer.buses[bus])
+            if mixer.voices[i].space.is_some() {
+                mixer.voices[i].render_spot(mixer.clips[clip], mut mixer.resampler, mut mixer.room, mut mixer.lines[i], mut mixer.left, mut mixer.right, mut mixer.buses[bus])
+            } else { mixer.voices[i].render(mixer.clips[clip], mut mixer.resampler, mut mixer.left, mut mixer.right, mut mixer.buses[bus]) }
         } else {
             mixer.voices[i].render_stream(desk.streams[clip - mixer.clips.len()], mut mixer.resampler, mut mixer.left, mut mixer.right, mut mixer.buses[bus])
             if i < mixer.voice_count { desk.streams[clip - mixer.clips.len()].publish_place(mixer.voices[i].position) }
@@ -118,7 +123,10 @@ priv fn Mixer.has_started(mixer: Mixer, voice: u64, number: u64) -> bool { mixer
 
 priv fn Mixer.obey(mut mixer: Mixer, desk: Desk, order: Order) {
     match order {
-        .Start { voice, number, start } => if mixer.fetch_clip(desk, start.clip.index) { mixer.start(voice, number, start) }
+        .Start { voice, number, start, space } => if mixer.fetch_clip(desk, start.clip.index) { mixer.start(voice, number, start, space) }
+        .Prepare { place } => mixer.room.prepared = place
+        .SetPlace { voice, number, place, time } => if mixer.has_started(voice, number) { mixer.voices[voice].spot.place.approach(place, time) }
+        .SetEar { ear, time } => mixer.room.ear.approach(ear, time)
         .Stop { voice, number, time } => if mixer.has_started(voice, number) {
             mixer.voices[voice].stop(time)
             if mixer.voices[voice].state == .Idle { mixer.report_end(desk, voice) }
@@ -160,6 +168,10 @@ priv fn Mixer.fade_out_copy(mut mixer: Mixer, voice: u64) {
     let .Some(spare) = best else { return }
     mixer.voices[spare] = mixer.voices[voice]
     mixer.voices[spare].stop(0.0)
+    if mixer.voices[voice].space.is_none() { return }
+    // The copy goes on with what the ears have heard, and the voice begins anew.
+    mixer.lines.swap(voice, spare)
+    mixer.voices[voice].spot.is_new = true
 }
 
 priv fn Mixer.seek(mut mixer: Mixer, voice: u64, frame: u64) {
@@ -180,13 +192,15 @@ priv fn Mixer.fetch_clip(mut mixer: Mixer, desk: Desk, index: u64) -> bool {
 }
 
 // Nobody knows the peak of a stream before its end, so it counts as full.
-priv fn Mixer.start(mut mixer: Mixer, voice: u64, number: u64, start: VoiceStart) {
+priv fn Mixer.start(mut mixer: Mixer, voice: u64, number: u64, start: VoiceStart, space: Option<u64>) {
     mixer.fade_out_copy(voice)
     let (length, clip_peak) = if start.clip.index < mixer.clips.len() { (mixer.clips[start.clip.index].left.len(), mixer.clips[start.clip.index].peak) } else { (std.u64.MAX, 1.0f32) }
-    let peak = std.f32.max(start.left_gain, start.right_gain) * clip_peak
+    let place = mixer.room.prepared
+    let loudness = if space is .Some(index) { mixer.room.spaces[index].loudness(mixer.room.ear.value, place) } else { 1.0f32 }
+    let peak = std.f32.max(start.left_gain, start.right_gain) * clip_peak * loudness
     let limiter_gain = if start.priority is .Some(priority) { mixer.make_room(priority, peak) } else { 1.0 }
     let first_frame = std.num.min(start.first_frame, length)
-    mixer.voices[voice] = Voice.new(number, VoiceStart { first_frame, ..start }, limiter_gain, limiter_gain * peak, mixer.frame)
+    mixer.voices[voice] = Voice.new(number, VoiceStart { first_frame, ..start }, limiter_gain, limiter_gain * peak, mixer.frame, space, place)
 }
 
 // The new sound gets what the sounds of its priority and above leave,

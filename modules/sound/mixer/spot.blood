@@ -1,0 +1,264 @@
+namespace mixer
+
+// After the last frame of a clip the ears still hear what is on its way to them.
+priv const TAIL_FRAMES: f64 = 136.0
+
+// How one ear hears a voice at the end of a block. `delay` is in frames, and `shadow` is the gain of the highest tones.
+@derive(Copy) struct EarPath { delay: f32 = 0.0, shadow: f32 = 1.0, gain: f32 = 1.0 }
+
+// The place of a voice in the world. A voice that nobody can hear is virtual: its time goes on, and nothing else is done for it.
+@derive(Copy) struct Spot {
+    place: PlaceRamp = PlaceRamp { value: Place {}, target: Place {} }
+    // At the start and at the end of the block.
+    first: Hearing = Hearing {}
+    last: Hearing = Hearing {}
+    left: EarPath = EarPath {}
+    right: EarPath = EarPath {}
+    is_new: bool = true
+    is_virtual: bool = false
+    // The block before has left nothing that this one could go on with.
+    is_fresh: bool = true
+    // If the filters of the head were in use, and if they are now.
+    had_head: bool = false
+    has_head: bool = false
+}
+
+// What a voice in space needs from the block before. `line` holds the sound, and each ear holds what it has received.
+struct SpotLines {
+    priv line: Vec<f32>
+    priv left: Vec<f32>
+    priv right: Vec<f32>
+    priv left_weights: Vec<f32>
+    priv right_weights: Vec<f32>
+    priv left_memory: f32 = 0.0
+    priv right_memory: f32 = 0.0
+    priv near_memory: f32 = 0.0
+    priv far_memory: f32 = 0.0
+}
+
+@derive(Copy) priv struct Near { voice: u64, distance: f32 }
+
+// All that the voices in space share.
+struct Surroundings {
+    spaces: Vec<Space>
+    air: AirTable
+    ear: EarRamp = EarRamp {}
+    // The place of the next voice that starts. Its order comes right before the start.
+    prepared: Place = Place {}
+    priv head: Option<HeadFilters>
+    priv head_voice_count: u64
+    priv nearest: Vec<Near>
+    priv left_weights: Vec<f32>
+    priv right_weights: Vec<f32>
+}
+
+fn SpotLines.new() -> SpotLines {
+    SpotLines {
+        line: Vec.filled(LINE_FRAMES + BLOCK_FRAMES, 0.0f32), left: Vec.filled(HEAD_TAPS + BLOCK_FRAMES, 0.0f32), right: Vec.filled(HEAD_TAPS + BLOCK_FRAMES, 0.0f32)
+        left_weights: Vec.filled(HEAD_TAPS, 0.0f32), right_weights: Vec.filled(HEAD_TAPS, 0.0f32)
+    }
+}
+
+// A game without a space gets no lines.
+fn SpotLines.for_all(setup: Setup) -> Vec<SpotLines> {
+    Vec.from_fn(if setup.spaces.len() > 0 { setup.voice_count + setup.spare_voice_count } else { 0 }, { _ => SpotLines.new() })
+}
+
+fn Surroundings.new(setup: Setup) -> Surroundings {
+    Surroundings {
+        spaces: setup.spaces.clone(), air: AirTable.new(setup.air), head: setup.head.clone(), head_voice_count: setup.head_voice_count, nearest: Vec.with_capacity(setup.head_voice_count + 1)
+        left_weights: Vec.filled(HEAD_TAPS, 0.0f32), right_weights: Vec.filled(HEAD_TAPS, 0.0f32)
+    }
+}
+
+priv fn SpotLines.clear(mut lines: SpotLines) {
+    for i in 0..lines.line.len() { lines.line[i] = 0.0 }
+    for i in 0..lines.left.len() {
+        lines.left[i] = 0.0
+        lines.right[i] = 0.0
+    }
+    lines.left_memory = 0.0
+    lines.right_memory = 0.0
+    lines.near_memory = 0.0
+    lines.far_memory = 0.0
+}
+
+// The weights change their owner, so nothing is copied.
+priv fn SpotLines.take_weights(mut lines: SpotLines, mut room: Surroundings) {
+    std.mem.swap(mut lines.left_weights, mut room.left_weights)
+    std.mem.swap(mut lines.right_weights, mut room.right_weights)
+}
+
+// Where the voice is in this block. `loudness` is the peak that it would have at the reference distance.
+fn Voice.move_spot(mut voice: Voice, room: Surroundings, space: u64, loudness: f32) {
+    voice.spot.place.advance()
+    let hearing = room.spaces[space].hear(room.air, room.ear.value, voice.spot.place.value)
+    if hearing.gain * loudness < QUIETEST { hearing = Hearing { gain: 0.0, ..hearing } }
+    voice.spot.is_fresh = voice.spot.is_new || voice.spot.is_virtual
+    voice.spot.first = if voice.spot.is_new { hearing } else if voice.spot.is_virtual { Hearing { gain: 0.0, ..hearing } } else { voice.spot.last }
+    voice.spot.last = hearing
+    voice.spot.is_new = false
+    voice.spot.is_virtual = voice.spot.first.gain == 0.0 && hearing.gain == 0.0
+    voice.spot.had_head = voice.spot.has_head
+    voice.spot.has_head = false
+}
+
+// All voices in space move before the first one is rendered, because only the nearest ones get the filters of the head.
+fn Mixer.move_spots(mut mixer: Mixer) {
+    if mixer.room.spaces.len() == 0 { return }
+    mixer.room.ear.advance()
+    mixer.room.nearest.clear()
+    let uses_head = mixer.room.ear.value.listening == .Headphones && mixer.room.head.is_some()
+    for i in 0..mixer.voices.len() {
+        if !mixer.voices[i].is_heard() { continue }
+        let .Some(space) = mixer.voices[i].space else { continue }
+        let loudness = mixer.voices[i].highest_gain() * mixer.clips[mixer.voices[i].clip].peak
+        mixer.voices[i].move_spot(mixer.room, space, loudness)
+        if uses_head && !mixer.voices[i].spot.is_virtual { mixer.room.offer_head(i, mixer.voices[i].spot.last.distance) }
+    }
+    for near in mixer.room.nearest { mixer.voices[near.voice].spot.has_head = true }
+}
+
+priv fn Surroundings.offer_head(mut room: Surroundings, voice: u64, distance: f32) {
+    room.nearest.push(Near { voice, distance })
+    let at = room.nearest.len() - 1
+    while at > 0 && room.nearest[at - 1].distance > distance {
+        room.nearest.swap(at - 1, at)
+        at -= 1
+    }
+    room.nearest.truncate(room.head_voice_count)
+}
+
+// The delays, shadows and gains that belong to a direction. With the filters of the head it leaves their weights in the room.
+priv fn Surroundings.find_paths(mut room: Surroundings, hearing: Hearing, has_head: bool) -> (EarPath, EarPath) {
+    let ear = room.ear.value
+    if ear.listening == .Loudspeakers {
+        // The power stays the same, and in the middle each side has the whole gain, as with the panning of `game_audio`.
+        let pan = std.f32.clamp(ear.stereo_width * hearing.focus * hearing.direction.x, -1.0, 1.0)
+        return (EarPath { gain: std.f32.sqrt(1.0 - pan) }, EarPath { gain: std.f32.sqrt(1.0 + pan) })
+    }
+    let (left_shadow, right_shadow) = ball_shadows(hearing.direction, hearing.focus)
+    let (left_delay, right_delay) = if has_head && room.head is .Some(head) { head.blend(hearing.direction, hearing.focus, mut room.left_weights, mut room.right_weights) } else { ball_delays(hearing.direction, hearing.focus, room.air.sound_speed) }
+    (EarPath { delay: left_delay, shadow: left_shadow }, EarPath { delay: right_delay, shadow: right_shadow })
+}
+
+// `samples` holds one block of the voice as one channel, and `scratch` is free. The gains are the ones of the voice without its place.
+priv fn Voice.send_to_ears(mut voice: Voice, mut room: Surroundings, mut lines: SpotLines, mut samples: Vec<f32>, mut scratch: Vec<f32>, left: GainLine, right: GainLine, mut bus: Bus) {
+    let spot = voice.spot
+    if spot.is_fresh { lines.clear() }
+    if spot.first.air < 1.0 || spot.last.air < 1.0 {
+        lines.near_memory = soften(mut samples, lines.near_memory, spot.first.air, spot.last.air)
+        lines.far_memory = soften(mut samples, lines.far_memory, spot.first.air, spot.last.air)
+    } else {
+        lines.near_memory = samples[BLOCK_FRAMES - 1]
+        lines.far_memory = samples[BLOCK_FRAMES - 1]
+    }
+    lines.line.copy_within(0, BLOCK_FRAMES, LINE_FRAMES)
+    for k in 0..BLOCK_FRAMES { lines.line[LINE_FRAMES + k] = samples[k] }
+
+    let is_still = !spot.is_fresh && spot.had_head && spot.has_head && spot.first.direction == spot.last.direction && spot.first.focus == spot.last.focus
+    let (left_path, right_path) = if is_still { (spot.left, spot.right) } else { room.find_paths(spot.last, spot.has_head) }
+    if spot.is_fresh {
+        voice.spot.left = left_path
+        voice.spot.right = right_path
+        if spot.has_head { lines.take_weights(mut room) }
+    }
+    let use = HeadUse { before: if spot.is_fresh { spot.has_head } else { spot.had_head }, now: spot.has_head, has_turned: !spot.is_fresh && !is_still }
+    let share = shadow_share(room.air.sound_speed)
+    receive(lines.line, mut lines.left, voice.spot.left.delay, left_path.delay)
+    lines.left_memory = use.color(lines.left, lines.left_weights, room.left_weights, lines.left_memory, share, voice.spot.left.shadow, left_path.shadow, mut scratch)
+    add_with_gain(mut bus.left, scratch, left.first * spot.first.gain * voice.spot.left.gain, left.last * spot.last.gain * left_path.gain)
+    receive(lines.line, mut lines.right, voice.spot.right.delay, right_path.delay)
+    lines.right_memory = use.color(lines.right, lines.right_weights, room.right_weights, lines.right_memory, share, voice.spot.right.shadow, right_path.shadow, mut scratch)
+    add_with_gain(mut bus.right, scratch, right.first * spot.first.gain * voice.spot.right.gain, right.last * spot.last.gain * right_path.gain)
+    if spot.has_head && use.has_turned { lines.take_weights(mut room) }
+    voice.spot.left = left_path
+    voice.spot.right = right_path
+    bus.has_input = true
+}
+
+// The sound as it arrives at one ear, after the frames that it had before. The delay goes in a straight line, so a voice that moves
+// around the head bends its pitch and does not click. The curve is the cubic one of Lagrange (Laakso and others, Splitting the Unit
+// Delay, IEEE Signal Processing Magazine 13, 1996).
+priv fn receive(line: [f32], mut ear: Vec<f32>, from: f32, to: f32) {
+    ear.copy_within(0, BLOCK_FRAMES, HEAD_TAPS)
+    let growth = (to - from) / BLOCK_FRAMES.to_f32()
+    let first = LINE_FRAMES.to_f32() - SHORTEST_DELAY - from
+    if growth == 0.0 && first == std.f32.floor(first) {
+        let start = first.to_u64()
+        for k in 0..BLOCK_FRAMES { ear[HEAD_TAPS + k] = line[start + k] }
+        return
+    }
+    for k in 0..BLOCK_FRAMES {
+        let place = first + (1.0 - growth) * k.to_f32()
+        let whole = std.f32.floor(place)
+        let (at, t) = (whole.to_u64(), place - whole)
+        let (before, after, beyond) = (t + 1.0, t - 1.0, t - 2.0)
+        ear[HEAD_TAPS + k] = -t * after * beyond / 6.0 * line[at - 1] + before * after * beyond * 0.5 * line[at] - before * t * beyond * 0.5 * line[at + 1] + before * t * after / 6.0 * line[at + 2]
+    }
+}
+
+@derive(Copy) priv struct HeadUse { before: bool, now: bool, has_turned: bool }
+
+// The colour that the head gives to the sound at one ear. The old filter goes and the new one comes in one block, so nothing clicks.
+// It answers the memory of the shadow.
+priv fn HeadUse.color(use: HeadUse, ear: [f32], old_weights: [f32], new_weights: [f32], memory: f32, share: f32, first_shadow: f32, last_shadow: f32, mut out: Vec<f32>) -> f32 {
+    if use.before && use.now {
+        for k in 0..BLOCK_FRAMES { out[k] = 0.0 }
+        add_filtered(mut out, ear, old_weights, 1.0, if use.has_turned { 0.0 } else { 1.0 })
+        if use.has_turned { add_filtered(mut out, ear, new_weights, 0.0, 1.0) }
+        return ear[HEAD_TAPS + BLOCK_FRAMES - 1]
+    }
+    let kept = shade(ear, mut out, memory, share, first_shadow, last_shadow)
+    if use.before == use.now { return kept }
+    for k in 0..BLOCK_FRAMES {
+        let part = k.to_f32() / BLOCK_FRAMES.to_f32()
+        out[k] *= if use.now { 1.0 - part } else { part }
+    }
+    if use.now { add_filtered(mut out, ear, new_weights, 0.0, 1.0) } else { add_filtered(mut out, ear, old_weights, 1.0, 0.0) }
+    kept
+}
+
+// The head shadow of Brown and Duda, with one pole and one zero: the low tones pass, and the high ones get the gain of the shadow.
+priv fn shade(ear: [f32], mut out: Vec<f32>, memory: f32, share: f32, from: f32, to: f32) -> f32 {
+    if from == 1.0 && to == 1.0 {
+        for k in 0..BLOCK_FRAMES { out[k] = ear[HEAD_TAPS + k] }
+        return out[BLOCK_FRAMES - 1]
+    }
+    let growth = (to - from) / BLOCK_FRAMES.to_f32()
+    let low = memory
+    for k in 0..BLOCK_FRAMES {
+        let sample = ear[HEAD_TAPS + k]
+        low += (sample - low) * share
+        out[k] = low + (sample - low) * (from + growth * k.to_f32())
+    }
+    low
+}
+
+priv fn add_filtered(mut sum: Vec<f32>, ear: [f32], weights: [f32], from: f32, to: f32) {
+    let growth = (to - from) / BLOCK_FRAMES.to_f32()
+    for k in 0..BLOCK_FRAMES {
+        let sample = std.simd.f32x8.splat(0.0)
+        for group in 0..HEAD_TAPS / 8 { sample = std.simd.f32x8.fma(std.simd.f32x8.load_slice(weights, 8 * group), std.simd.f32x8.load_slice(ear, k + 1 + 8 * group), sample) }
+        sum[k] += std.simd.f32x8.reduce_add(sample) * (from + growth * k.to_f32())
+    }
+}
+
+fn Voice.render_spot(mut voice: Voice, clip: Clip, mut resampler: Resampler, mut room: Surroundings, mut lines: SpotLines, mut left: Vec<f32>, mut right: Vec<f32>, mut bus: Bus) {
+    let (first_rate, last_rate) = voice.advance_step(clip.sample_rate)
+    let first_step = std.f64.min(first_rate * voice.spot.first.doppler.to_f64(), MAX_STEP)
+    let last_step = std.f64.min(last_rate * voice.spot.last.doppler.to_f64(), MAX_STEP)
+    let (first_frequency, last_frequency) = voice.low_pass.advance()
+    let (left_gain, right_gain) = voice.advance_gains(1.0, 1.0)
+    if !voice.spot.is_virtual {
+        resampler.read(clip.left, voice.looped, voice.position, first_step, last_step, mut left)
+        if clip.right.len() > 0 {
+            resampler.read(clip.right, voice.looped, voice.position, first_step, last_step, mut right)
+            // Two sides become one as in the Web Audio API 1.1 (down-mixing from stereo to mono).
+            for k in 0..BLOCK_FRAMES { left[k] = 0.5 * (left[k] + right[k]) }
+        }
+        voice.muffle(false, first_frequency, last_frequency, mut left, mut right)
+        voice.send_to_ears(mut room, mut lines, mut left, mut right, left_gain, right_gain, mut bus)
+    }
+    voice.finish_clip(clip, first_step, last_step, TAIL_FRAMES * last_step)
+}
