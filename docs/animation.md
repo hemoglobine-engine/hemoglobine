@@ -172,6 +172,8 @@ The next faults come from `animation_check.motion_faults`. It needs only a list 
 | `prop in the ground` | The depth of the muzzle or the butt | 0.5 cm |
 | `wrong gait` | How far a hand swings along the travel with the foot of its own side | 3 cm |
 | | How much lower the hips of a walk are over one foot than over both feet | 0.4 cm |
+| | How much lower the hips of an upright walk forward are as the legs pass than an eighth of the cycle before | 0.4 cm |
+| | The bend of the carrying knee in that walk, as the legs pass and as the heel lands | 20 degrees |
 
 - `hand off the grip` leaves out a hand that holds another prop, such as a magazine: `BodyMoment.holds_other_prop`. With `PropMoment.support_rear` the hand may rest anywhere between `support` and that point.
 - `sway` and `crooked stance` leave out 0.4 s before a foot lifts and after it lands. The weight must move there.
