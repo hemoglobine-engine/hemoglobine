@@ -198,6 +198,8 @@ The next faults come from `animation_check.motion_faults`. It needs only a list 
 | | A knee that bends 15 degrees or more, against the hips | 55 degrees |
 | | A foot against its knee, as a turn about the shin | 45 degrees |
 | | The foot of a straight leg against the hips, as a turn about the leg | 75 degrees |
+| `joint limit` | How far each joint of a character is past its range (`BodyMoment.joint_excesses`). The game gives the angles. A clip of the engine has its own check of the joints | 2 degrees |
+| `stretched bone` | The change of the length of a thigh or a shin from the first moment, and how much longer the trunk is than `BodyMoment.trunk_length` | 1 cm |
 | `floating prop` | The distance from the nearest palm to a grip | 6 cm |
 | `hand off the grip` | A palm that rests on a long prop for 0.2 s, away from its grips | 6 cm |
 | `eye off the sights` | The distance from the eye to the line of the sights for 0.2 s, in moments with a `sight_line` | 1.5 cm |
@@ -209,6 +211,18 @@ The next faults come from `animation_check.motion_faults`. It needs only a list 
 | | How far the hips turn and tilt from side to side. The two limits are for the turn and for the tilt (`MotionLimits.walk_hips_turn`, `walk_hips_tilt`, `run_hips_turn`, `run_hips_tilt`) | walk: 6 and 4 degrees, run: 10 and 6 degrees |
 | | The angle between the line from foot to foot and the way the hips face, at the longest point of a step of 35 cm or more. The feet of a walk, a run or a walk with fast turns must step along the hips (`MotionLimits.diagonal_step`, `GaitKind.Weave`) | 25 degrees |
 | | The angle between a leg with its foot down and the trunk, seen along the front of the hips, in a walk, a run or a walk with fast turns. The two limits are for one leg and for both legs that slant to the same side (`MotionLimits.leg_slant`, `both_legs_slant`) | 12 and 6 degrees |
+
+A crawl (`GaitKind.Crawl`) has its own faults in place of those of the other gaits. `animation_check.lying_faults` measures a person who lies still. Heights count from `BodyMoment.ground`.
+
+| Fault | What it measures | Limit |
+|---|---|---|
+| `wrong gait` in a crawl | The height of the hips | 22 cm (`crawl_hips`) |
+| | The bend of the straighter leg at the best moment for each side. The drawn leg must bend 45 degrees more than the other (`crawl_draw`) | 30 degrees (`crawl_straight_knee`) |
+| | The median height of each elbow, and of each knee while its leg is drawn up, over its height at rest (`elbow_rest`, `knee_rest`) | 5 cm (`off_ground`) |
+| | The height of the lower ankle | 13 cm (`crawl_boots`) |
+| `wrong lying pose` | The height of the hips | 20 cm (`lying_hips`) |
+| | The median height of each elbow and each knee over its height at rest | 5 cm (`off_ground`) |
+| | The bend of each knee | 25 degrees (`lying_knee`) |
 
 `animation_check.strap_faults` needs a list of `StrapMoment`: the points of a strap, the limbs near it with their radius, other surfaces that can hold it up, the shape of the prop and the way down, all in the space of the prop. A moment without `surfaces` and `prop_shape` is allowed.
 
@@ -227,7 +241,7 @@ The free depth is the depth at which a strap of that length hangs between those 
 - `twisted body` counts for a body that lies or falls too.
 - The bend of a knee starts at the hip joint of the measured body: `BodyMoment.thighs`.
 - `wrong gait` counts only for a clip that loops, travels and holds no prop. `motion_faults` does not measure it.
-- A game measures the gait of its own characters with `GaitKind.faults`. `GaitKind` says which faults count: the swing of the hips in `Walk`, `Crouch` and `Run`, and the carrying knee only in `Walk`. A built clip on the body of a game has passed the check of the swing before: give `is_checked_clip`. `BodyMoment.feet_down` says which foot is on the ground, and `BodyMoment.planted` which foot stays on its place in the whole motion.
+- A game measures the gait of its own characters with `GaitKind.faults`. `GaitKind` says which faults count: the swing of the hips in `Walk`, `Crouch` and `Run`, and the carrying knee only in `Walk`. `Crawl` has only its own faults. A built clip on the body of a game has passed the check of the swing before: give `is_checked_clip`. `BodyMoment.feet_down` says which foot is on the ground, and `BodyMoment.planted` which foot stays on its place in the whole motion.
 - `GaitKind.carrying_knee` gives the bend of the knee as the legs pass and as the heel lands, and `animation_check.hip_move` gives how far the hips move and turn from the first moment. Use them for a report without a limit.
 - A shoulder at the butt holds a prop alone for 0.25 s, no longer.
 - A prop needs the points `muzzle` and `butt` for the last two faults.
