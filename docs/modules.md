@@ -56,9 +56,9 @@ A module is one folder with one concern. The folder name is its namespace.
 | `breaks` | Wear of things by number, their broken forms, the fall of a tree or a bridge, a ready stock that takes hits | `overlay`, `roles` |
 | `space` | Solids, rooms, towers and tunnels with floors, doors, lines past them, a place out of a solid | `breaks`, `depot`, `overlay`, `roles` |
 | `walker` | One body that walks, runs, follows a way, slides, falls, leaps, vaults and climbs over any ground that the game describes | |
-| `vehicles` | Kinds of vehicles with numbers, driving over a road, springs, jumps, knocks, seats and doors, fuel, damage, keys, a driver that follows a way | `roles` |
-| `vehicles_view` | The rig of a vehicle in motion: wheels, doors, steering, lamps, and where the hands and feet of each rider rest | `man`, `motion`, `vehicles` |
 | `easing` | Values that follow others smoothly, and angles that wrap | |
+| `vehicles` | Kinds of vehicles with numbers, driving over a road, springs, jumps, knocks, seats and doors, fuel, damage, keys, a driver that follows a way | `easing`, `roles` |
+| `vehicles_view` | The rig of a vehicle in motion: wheels, doors, steering, lamps, and where the hands and feet of each rider rest | `man`, `motion`, `vehicles` |
 | `animals` | Herds that graze, rest, take fright and come back, beasts that guard a den, young that follow, the steering round what is shut, flocks that rise, circle and land, and yard birds with a leader | `easing`, `rand`, `roles`, `save` |
 | `inventory` | Things in cells, in slots or in a heap: room, piles, moves, weight | |
 | `rooms` | A house from its kind and a seed: rooms, inner walls, doorways and furniture, with a free way to each of them | `rand` |
