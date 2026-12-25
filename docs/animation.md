@@ -180,6 +180,19 @@ The dog is the example. Its files are `assets/skeletons/dog.json`, `assets/anima
 4. Make a body mesh with the same bone names. `assets/bodies/source/make.sh WORK dog` makes the one of the dog.
 5. Look at it: `samples/animation/run.sh --creature dog --do trot --view side --picture FILE`.
 
+### Where the joint ranges of the human come from
+
+These ranges are the averages of men from 20 to 44 years in the CDC study of the normal joint range of motion (Soucie and others, Haemophilia, 2010, https://archive.cdc.gov/www_cdc_gov/ncbddd/jointrom/index.html):
+
+| Joint | Range in degrees |
+|---|---|
+| Hip, back and forward | 17.4 and 130.4 |
+| Knee, bend | 137.7 |
+| Ankle, down | 54.6 |
+| Elbow, bend | 144.6 |
+
+All other ranges of the human have no source yet. When a move does not fit into a range, change the request of the move. Never widen the range for a move.
+
 ## Put a limb on the ground in a game
 
 These functions place a limb each frame, before `locomotion.solve_limb`:
