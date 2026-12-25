@@ -26,7 +26,7 @@ while !app.input.quit_requested {
     // 3. Draw the HUD on app.canvas and pick with the mouse. app.renderer.view is the view of this frame.
     app.present(mut runner, context, application.Scene { focus_point, sky })
 }
-runner.stop()
+app.stop(mut runner)
 ```
 
 - `next_frame` answers `.None` while the window is hidden. Skip the frame then.
@@ -36,6 +36,16 @@ runner.stop()
 - `context.dt` and `context.total_time` go on during a pause. Use them for the camera and the screens.
 - `begin_scene` must come before `present` in each frame.
 - For a picture without a window, call `begin_frame` with the size, then `begin_scene`, then `draw`.
+
+## Tools for development
+
+- Set `AppConfig.log_folder`, and `App.log` writes a file there with the name of the program. The log of the run before lies beside it as `.previous.log`. In an app bundle take `platform.data_folder("My Game")`, because the folder must be writable.
+- In an app bundle the log also gets each line that the program prints as an error, and the message of a trap.
+- `App.log.last_run` says if the last run crashed, and where the crash report of macOS lies.
+- End the game with `app.stop(mut runner)`. Without it the next start takes the run for a crash.
+- `app.show_profiler(mut runner, true)` shows the time of each part of a frame on the CPU, and of each render pass on the GPU. Put `app.profiler.begin("Rules")` and `app.profiler.end()` around a part of your own.
+- With `AppConfig.is_development` the game loads each shader again when its file changes. `App.changed_files` then names the files of `AppConfig.watched_files` that changed since the last frame. The game loads those itself.
+- `samples/room/run.sh --develop` shows all of this.
 
 ## Units and axes
 

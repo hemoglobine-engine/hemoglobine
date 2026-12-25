@@ -1,0 +1,123 @@
+namespace debug
+
+priv const UPDATE_INTERVAL: f64 = 0.5
+priv const NANOSECONDS: f64 = 1.0e-9
+
+priv struct Span {
+    name: str
+    parent: Option<u64>
+    depth: u64
+    start_time: u64 = 0
+    frame_time: f64 = 0.0
+    total_time: f64 = 0.0
+    worst_time: f64 = 0.0
+    has_run: bool = false
+}
+
+struct ProfilerRow { name: str, depth: u64, mean: str, worst: str }
+
+/// Measures named parts of a frame on the CPU, and takes the GPU time of each render pass. It costs nothing while it is off.
+pub struct Profiler {
+    priv enabled: bool = false
+    priv spans: Vec<Span> = []
+    priv gpu_spans: Vec<Span> = []
+    priv open_spans: Vec<u64> = []
+    priv frame: Span = Span { name: "Frame", parent: .None, depth: 0 }
+    priv gpu_frame: Span = Span { name: "GPU", parent: .None, depth: 0 }
+    priv frame_count: u64 = 0
+    priv last_update: f64 = 0.0
+    cpu_rows: Vec<ProfilerRow> = []
+    gpu_rows: Vec<ProfilerRow> = []
+}
+
+pub fn Profiler.new() -> Profiler { Profiler {} }
+
+pub fn Profiler.is_enabled(profiler: Profiler) -> bool { profiler.enabled }
+
+pub fn Profiler.set_enabled(mut profiler: Profiler, on: bool) { if on != profiler.enabled { profiler = Profiler { enabled: on } } }
+
+/// Each `begin` needs one `end` in the same frame. Spans may lie in each other.
+pub fn Profiler.begin(mut profiler: Profiler, name: str) needs { std.sys.Clock } {
+    if !profiler.enabled { return }
+    let count = profiler.open_spans.len()
+    let parent: Option<u64> = if count > 0 { .Some(profiler.open_spans[count - 1]) } else { .None }
+    let index = find_or_add_span(mut profiler.spans, name, parent, count)
+    profiler.spans[index].start_time = std.sys.Clock.now()
+    profiler.open_spans.push(index)
+}
+
+pub fn Profiler.end(mut profiler: Profiler) needs { std.sys.Clock } {
+    let count = profiler.open_spans.len()
+    if count == 0 { return }
+    let index = profiler.open_spans[count - 1]
+    profiler.open_spans.truncate(count - 1)
+    profiler.spans[index].add((std.sys.Clock.now() - profiler.spans[index].start_time).to_f64() * NANOSECONDS)
+}
+
+priv fn find_or_add_span(mut spans: Vec<Span>, name: str, parent: Option<u64>, depth: u64) -> u64 {
+    for i in 0..spans.len() { if spans[i].parent == parent && spans[i].name == name { return i } }
+    spans.push(Span { name: name.clone(), parent, depth })
+    spans.len() - 1
+}
+
+/// Call it once at the start of each frame. The times are seconds, and `pass_times` belongs to the last frame that the GPU finished.
+pub fn Profiler.begin_frame(mut profiler: Profiler, now: f64, frame_time: f64, gpu_time: f64, pass_times: [platform.PassTime]) {
+    if !profiler.enabled { return }
+    profiler.open_spans.clear()
+    profiler.frame.add(frame_time)
+    profiler.gpu_frame.add(gpu_time)
+    for i in 0..pass_times.len() {
+        let index = find_or_add_span(mut profiler.gpu_spans, pass_times[i].name, .None, 0)
+        profiler.gpu_spans[index].add(pass_times[i].vertex_seconds + pass_times[i].fragment_seconds)
+    }
+    profiler.frame.finish_frame()
+    profiler.gpu_frame.finish_frame()
+    for i in 0..profiler.spans.len() { profiler.spans[i].finish_frame() }
+    for i in 0..profiler.gpu_spans.len() { profiler.gpu_spans[i].finish_frame() }
+    profiler.frame_count += 1
+    if now - profiler.last_update < UPDATE_INTERVAL { return }
+    profiler.last_update = now
+    profiler.update_rows()
+}
+
+priv fn Span.add(mut span: Span, seconds: f64) {
+    span.frame_time += seconds
+    span.has_run = true
+}
+
+priv fn Span.finish_frame(mut span: Span) {
+    span.total_time += span.frame_time
+    span.worst_time = std.f64.max(span.worst_time, span.frame_time)
+    span.frame_time = 0.0
+}
+
+priv fn Profiler.update_rows(mut profiler: Profiler) {
+    let frame_count = profiler.frame_count
+    profiler.frame_count = 0
+    profiler.cpu_rows = [profiler.frame.take_row(frame_count)]
+    append_child_rows(mut profiler.spans, .None, frame_count, mut profiler.cpu_rows)
+    profiler.gpu_rows = [profiler.gpu_frame.take_row(frame_count)]
+    append_child_rows(mut profiler.gpu_spans, .None, frame_count, mut profiler.gpu_rows)
+}
+
+priv fn append_child_rows(mut spans: Vec<Span>, parent: Option<u64>, frame_count: u64, mut rows: Vec<ProfilerRow>) {
+    for i in 0..spans.len() {
+        if spans[i].parent != parent || !spans[i].has_run { continue }
+        rows.push(spans[i].take_row(frame_count))
+        append_child_rows(mut spans, .Some(i), frame_count, mut rows)
+    }
+}
+
+priv fn Span.take_row(mut span: Span, frame_count: u64) -> ProfilerRow {
+    let row = ProfilerRow { name: span.name.clone(), depth: span.depth, mean: milliseconds_text(span.total_time / frame_count.to_f64()), worst: milliseconds_text(span.worst_time) }
+    span.total_time = 0.0
+    span.worst_time = 0.0
+    span.has_run = false
+    row
+}
+
+priv fn milliseconds_text(seconds: f64) -> str {
+    let hundredths = (std.f64.max(seconds, 0.0) * 1.0e5).round().to_u64()
+    let rest = hundredths % 100
+    "${hundredths / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}

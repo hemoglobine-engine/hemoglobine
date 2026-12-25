@@ -18,6 +18,9 @@ pub struct AppConfig {
     pub show_fps: bool = false
     pub audio_setup: Option<audio.Setup> = .None
     pub seed: u64 = 1
+    pub log_folder: Option<str> = .None
+    pub is_development: bool = false
+    pub watched_files: Vec<str> = []
 }
 
 @derive(Copy) pub struct FixedSteps { pub count: u64 = 0, pub seconds: f32, pub fraction: f32 = 1.0 }
@@ -33,6 +36,10 @@ pub struct App {
     pub input: platform.Input
     pub random: rand.Pcg
     pub steps: FixedSteps
+    pub log: log.Log
+    pub profiler: debug.Profiler = debug.Profiler.new()
+    pub changed_files: Vec<str> = []
+    priv watcher: file_watch.FileWatcher
     priv step_clock: timing.FixedClock
     priv paused: bool = false
     priv skips_elapsed_time: bool = true
@@ -42,9 +49,10 @@ pub struct App {
 
 pub struct Scene { pub focus_point: math.Vec3, pub sky: skylight.Sky, pub render_settings: flat_renderer.RenderSettings = flat_renderer.RenderSettings {} }
 
-pub fn App.new(config: AppConfig) -> App needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+pub fn App.new(config: AppConfig) -> App needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
         fails { std.sys.IoError, platform.GpuError, platform.AudioError, fonts.FontError } {
-    let _ = platform.enter_bundle_resources()
+    let is_bundled = platform.enter_bundle_resources()
+    let run_log = if config.log_folder is .Some(folder) { log.Log.open(folder, platform.process_name(), is_bundled)? } else { log.Log.new_console() }
     let gpu = platform.Gpu.open()
     let shader_headers: Vec<platform.ShaderHeader> = [ui.shader_header()]
     for header in config.shader_headers { shader_headers.push(platform.ShaderHeader { shader: header.shader.clone(), text: header.text.clone() }) }
@@ -52,6 +60,11 @@ pub fn App.new(config: AppConfig) -> App needs { platform.Rt, std.sys.Fs, std.sy
     let shader_files: Vec<str> = [name.clone() for name in SHADER_FILES]
     for name in config.shader_files { shader_files.push(name.clone()) }
     shaders.precompile(gpu, shader_files)?
+    let watcher = file_watch.FileWatcher.new()
+    if config.is_development {
+        shaders.enable_reload()?
+        for path in config.watched_files { watcher.add_file(path)? }
+    }
     let canvas = ui.Canvas.new(gpu, shaders, config.font, config.ui_theme)?
     let models: Vec<models.Model> = []
     for name in config.models { models.push(model_renderer.load_model(config.model_folder, name)?) }
@@ -60,7 +73,7 @@ pub fn App.new(config: AppConfig) -> App needs { platform.Rt, std.sys.Fs, std.sy
     let step_clock = timing.FixedClock.new(std.sys.Clock.now(), config.steps_per_second)
     App {
         renderer: move world, shaders: move shaders, canvas: move canvas, audio: move audio_player, fps_counter: fps.Counter.new(config.show_fps), input: platform.Input.new()
-        random: rand.Pcg.new(config.seed), steps: FixedSteps { seconds: step_clock.step_seconds() }, step_clock: move step_clock
+        random: rand.Pcg.new(config.seed), steps: FixedSteps { seconds: step_clock.step_seconds() }, log: move run_log, watcher: move watcher, step_clock: move step_clock
     }
 }
 
@@ -68,8 +81,9 @@ pub fn App.open_window(app: App, config: AppConfig) -> frame_loop.Runner needs {
     frame_loop.Runner.new(platform.Window.open(app.renderer.gpu, config.title, config.width, config.height, config.bring_to_front))
 }
 
-pub fn App.next_frame(mut app: App, mut runner: frame_loop.Runner) -> Option<frame_loop.FrameContext> needs { platform.Rt, std.sys.Clock } {
+pub fn App.next_frame(mut app: App, mut runner: frame_loop.Runner) -> Option<frame_loop.FrameContext> needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let turn = runner.begin_frame(app.renderer.gpu, mut app.input)
+    if runner.take_gpu_error() is .Some(message) { app.log.write(.Error, "GPU: $message") }
     if app.audio.take() is .Some(taken) {
         let player = move taken
         if runner.suspended { player.pause() } else { player.resume() }
@@ -79,9 +93,24 @@ pub fn App.next_frame(mut app: App, mut runner: frame_loop.Runner) -> Option<fra
     let turn = turn?
     let _ = app.renderer.dynamic_resolution.add_frame_time(turn.gpu_time)
     let _ = app.fps_counter.add_frame(turn.total_time)
+    app.profiler.begin_frame(turn.total_time, turn.elapsed.to_f64() * 1.0e-9, turn.gpu_time, runner.pass_times)
+    app.reload_shaders(turn.total_time)
+    app.changed_files = app.watcher.take_changed_files(turn.total_time)
     app.update_steps(turn.display_time)
     app.begin_frame(turn.drawable.texture.w, turn.drawable.texture.h, runner.window.scale.to_f32(), turn.total_time.to_f32())
     .Some(turn)
+}
+
+priv fn App.reload_shaders(mut app: App, now: f64) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let report = app.shaders.reload_changed(app.renderer.gpu, now)
+    for name in report.reloaded { app.log.write(.Info, "Reloaded $name.metal") }
+    for message in report.errors { app.log.write(.Error, message) }
+}
+
+/// The profiler shows a table over the picture: the CPU spans that the game and `App` measure, and the GPU time of each pass.
+pub fn App.show_profiler(mut app: App, mut runner: frame_loop.Runner, on: bool) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    app.profiler.set_enabled(on)
+    try { runner.set_pass_timing(app.renderer.gpu, on)? } catch { platform.GpuError { message } => app.log.write(.Warning, message) }
 }
 
 priv fn App.update_steps(mut app: App, now: u64) {
@@ -120,16 +149,21 @@ pub fn App.begin_scene(mut app: App, camera: camera.Camera) -> view camera.View 
     app.renderer.view
 }
 
-pub fn App.draw(mut app: App, frame: platform.Frame, to: platform.Texture, scene: Scene) needs { platform.Rt } {
+pub fn App.draw(mut app: App, frame: platform.Frame, to: platform.Texture, scene: Scene) needs { platform.Rt, std.sys.Clock } {
     assert app.has_view
+    app.profiler.begin("Render")
     app.renderer.draw(frame, scene.sky, scene.render_settings, scene.focus_point, to)
+    app.profiler.end()
+    app.profiler.begin("Overlay")
+    app.profiler.draw(mut app.canvas)
     if app.fps_counter.enabled { let _ = app.canvas.draw_text(app.canvas.w - 12.0, 22.0, app.fps_counter.label(), 12.0, 600, 0.0, app.canvas.draw_list.theme.text, .Right) }
-    let pass = frame.begin_pass([platform.ColorTarget { texture: to }], .None, .None)
+    let pass = frame.begin_pass([platform.ColorTarget { texture: to }], .None, .None, "overlay")
     app.canvas.flush(app.renderer.gpu, pass, to.w, to.h)
     pass.end()
+    app.profiler.end()
 }
 
-pub fn App.present(mut app: App, mut runner: frame_loop.Runner, context: frame_loop.FrameContext, scene: Scene) needs { platform.Rt } {
+pub fn App.present(mut app: App, mut runner: frame_loop.Runner, context: frame_loop.FrameContext, scene: Scene) needs { platform.Rt, std.sys.Clock } {
     app.draw(context.frame, context.drawable.texture, scene)
     if app.audio.take() is .Some(taken) {
         let player = move taken
@@ -137,6 +171,13 @@ pub fn App.present(mut app: App, mut runner: frame_loop.Runner, context: frame_l
         app.audio = .Some(move player)
     }
     runner.end_frame(context)
+}
+
+/// Call it last, in place of `Runner.stop`. The log then says that the program ended normally.
+pub fn App.stop(mut app: App, mut runner: frame_loop.Runner) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    runner.stop()
+    if runner.take_gpu_error() is .Some(message) { app.log.write(.Error, "GPU: $message") }
+    app.log.close()
 }
 
 pub fn App.play_sound(mut app: App, cue: audio.Cue, extra_volume_db: f32 = 0.0) needs { platform.Rt } {

@@ -1,0 +1,142 @@
+namespace log
+
+priv const MAX_LOG_BYTES: u64 = 8_000_000
+priv const END_LINE: str = "The program ended normally"
+priv const CRASH_REPORT_EXTENSION: str = ".ips"
+
+@derive(Copy, Eq) pub enum Level { Info, Warning, Error }
+
+pub struct LastRun { pub log_path: str, pub ended_normally: bool, pub crash_report: Option<str> }
+
+pub struct Log {
+    pub last_run: Option<LastRun> = .None
+    priv path: Option<str> = .None
+    priv has_file: bool = false
+    priv prints: bool = true
+    priv is_full: bool = false
+    priv byte_count: u64 = 0
+    priv last_message: str = ""
+    priv repeat_count: u64 = 0
+}
+
+/// Prints to the standard error stream and keeps no file.
+pub fn Log.new_console() -> Log { Log {} }
+
+/// With `captures_stderr` the file also gets each line that other code prints as an error, and the message of a trap.
+pub fn Log.open(folder: str, name: str, captures_stderr: bool) -> Log needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let path = "$folder/$name.log"
+    let opened = Log { has_file: true }
+    if std.sys.Fs.exists(path)? {
+        let previous_path = "$folder/$name.previous.log"
+        opened.last_run = .Some(read_last_run(path, previous_path)?)
+        std.sys.Fs.rename(path, previous_path)?
+    }
+    let empty: Vec<u8> = []
+    std.sys.Fs.write(path, empty)?
+    let is_captured = captures_stderr && platform.redirect_stderr(path)
+    if !is_captured { opened.path = .Some(path) }
+    let notice = ""
+    if opened.last_run is .Some(last_run) { if !last_run.ended_normally { notice = last_run.describe() } }
+    opened.write(.Info, "$name started")
+    if notice != "" { opened.write(.Warning, notice) }
+    opened
+}
+
+priv fn read_last_run(path: str, kept_path: str) -> LastRun needs { platform.Rt, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+    let ended_normally = text.contains(END_LINE)
+    let last_write = std.sys.Fs.stat(path)?.modified.ns
+    LastRun { log_path: kept_path.clone(), ended_normally, crash_report: if ended_normally { .None } else { find_crash_report(last_write) } }
+}
+
+priv fn find_crash_report(since: i64) -> Option<str> needs { platform.Rt, std.sys.Fs, std.sys.Env } {
+    let .Some(folder) = platform.crash_report_folder() else { return .None }
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return .None }
+    let prefix = "${platform.process_name()}-"
+    let newest: Option<str> = .None
+    let newest_time = since
+    for entry in entries {
+        if !entry.name.starts_with(prefix) || !entry.name.ends_with(CRASH_REPORT_EXTENSION) { continue }
+        let path = "$folder/${entry.name}"
+        let .Some(modified) = modified_time(path) else { continue }
+        if modified < newest_time { continue }
+        newest_time = modified
+        newest = .Some(path)
+    }
+    newest
+}
+
+priv fn modified_time(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(stat.modified.ns)
+}
+
+pub fn LastRun.describe(last_run: LastRun) -> str {
+    if last_run.ended_normally { return "The last run ended normally. Its log: ${last_run.log_path}" }
+    let report = if last_run.crash_report is .Some(path) { "Crash report: $path" } else { "macOS wrote no crash report" }
+    "The last run did not end normally. Its log: ${last_run.log_path}. $report"
+}
+
+pub fn Log.write(mut log: Log, level: Level, message: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if message == log.last_message {
+        log.repeat_count += 1
+        return
+    }
+    log.append_repeat_count()
+    log.last_message = message.clone()
+    log.append(level, message)
+}
+
+priv fn Log.append_repeat_count(mut log: Log) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if log.repeat_count == 0 { return }
+    let count = std.mem.replace(mut log.repeat_count, 0)
+    log.append(.Info, "The last message came $count more times")
+}
+
+priv fn Log.append(mut log: Log, level: Level, message: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if log.is_full { return }
+    let line = "${time_of_day_text()} ${level.label()} $message"
+    log.byte_count += line.len() + 1
+    if log.byte_count > MAX_LOG_BYTES {
+        log.is_full = true
+        line = "The log is full. It holds at most $MAX_LOG_BYTES bytes"
+    }
+    if log.prints { std.sys.Stdio.eprintln(line) }
+    let failed = if log.path is .Some(path) { !append_line(path, line) } else { false }
+    if failed {
+        log.path = .None
+        std.sys.Stdio.eprintln("The log file cannot be written any more")
+    }
+}
+
+priv fn append_line(path: str, line: str) -> bool needs { std.sys.Fs } {
+    try {
+        let file = std.sys.Fs.open(path, .Append)?
+        let is_written = try {
+            std.sys.Fs.write_all(file, std.bytes.of_str("$line\n"))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close(move file)?
+        is_written
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// If a program ends without this call, the next start says that the run did not end normally.
+pub fn Log.close(mut log: Log) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    log.append_repeat_count()
+    if !log.has_file { return }
+    log.is_full = false
+    log.byte_count = 0
+    log.append(.Info, END_LINE)
+}
+
+priv fn Level.label(level: Level) -> str { match level { .Info => "INFO", .Warning => "WARNING", .Error => "ERROR" } }
+
+priv fn time_of_day_text() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let local = std.time.local(now) catch { std.sys.IoError { .. } => std.time.utc(now) }
+    "${two_digits(local.time.hour.to_u64())}:${two_digits(local.time.minute.to_u64())}:${two_digits((now.ns / 1_000_000_000 % 60).to_u64())}"
+}
+
+priv fn two_digits(value: u64) -> str { if value < 10 { "0$value" } else { "$value" } }
