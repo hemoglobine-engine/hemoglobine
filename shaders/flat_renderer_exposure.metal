@@ -9,6 +9,6 @@ fragment float4 exposure_fs(Full in [[stage_in]], EXPOSURE_ARGS, texture2d<float
     }
     float average = exp2(sum / (EXPOSURE_COLUMNS * EXPOSURE_ROWS));
     float wanted = clamp(exposure_data.middle_brightness / average, exposure_data.min_exposure, exposure_data.max_exposure);
-    if (exposure_data.blend >= 1) return wanted;
-    return exp2(mix(log2(previous.read(uint2(0)).r), log2(wanted), exposure_data.blend));
+    if (exposure_data.blend >= 1) return float4(wanted);
+    return float4(exp2(mix(log2(previous.read(uint2(0)).r), log2(wanted), exposure_data.blend)));
 }
