@@ -99,7 +99,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `minimap` | A small map, round or square, that turns with the player or has north at the top: areas, roads, a route, markers that stay at the edge, arrows, a frame. It cuts all of that at its own edge | `polygons`, `ui` |
 | `level_editor_view` | The picture of `level_editor` with mouse and keys: palette, tools, properties, handles, grid, names and the camera of the editor | `camera`, `indicators`, `interfaces`, `level_editor`, `levels`, `line_renderer`, `platform`, `polygons`, `ui`, `world_markers` |
 | `effects_view` | Turns `effects` into instance lists for one view, and draws them as soft streaks and rings in the colours of the game | `camera`, `effects`, `platform`, `shader_library` |
-| `menus` | Menus around a game: main menu, pause menu, a page to save and to load, a page of rows that can be locked, options, a page that changes the keys, loading screen, confirm dialog, end screen, and transitions. `Screen` is a ready main menu and pause menu | `controls`, `geometry`, `platform`, `save`, `settings`, `ui` |
+| `menus` | Menus around a game: main menu, pause menu, a page to save and to load, a page of rows that can be locked, a list screen for a shop or a job board, options, a page that changes the keys, loading screen, confirm dialog, end screen, and transitions. `Screen` is a ready main menu and pause menu | `controls`, `geometry`, `platform`, `save`, `settings`, `ui`, `widgets` |
 | `tile_streaming` | Sparse textures, masks and buffers that follow the camera | `platform` |
 | `landscape` | Terrain from heights or from terraces: height, slope and ground type at a point, a water level, cliffs, roads, tunnels, trenches, pits, backdrop hills. It takes the roads of `roads` and fills the ground types under them. It builds all that on all cores and caches it | `asset_cache`, `copy_on_write`, `interfaces`, `polygons`, `roads` |
 | `landscape_view` | Terrain rendering: height tiles that follow the camera, patches with a level of detail, sun and lamps, holes. Also a ready ground for `flat_renderer` | `asset_cache`, `camera`, `copy_on_write`, `flat_renderer`, `landscape`, `platform`, `polygons`, `shader_library`, `tile_streaming` |
@@ -330,7 +330,8 @@ A game without saves leaves `slot_names` out, has no `Save` and `Load` row, and 
 - `Save` and `Load` open a page with the slots. `MenuEvent.Save(slot)` and `MenuEvent.Load(slot)` name the slot. The save page stays open and shows the new save as soon as the `save.SlotList` holds it. The menu asks before it saves over an old save.
 - The load page also shows the autosave slots of the `save.SlotList`. The save page does not.
 - `set_row_enabled(item, false)` turns a row off, and `set_row_text(item, text)` changes its text.
-- `menus.ListPage` is a page of your own rows, for example levels or a shop. A row has a name, a detail, a value on the right, and `is_enabled`.
+- `menus.ListPage` is a page of your own rows, for example levels. A row has a name, a detail, a value on the right, `is_enabled`, and `disabled_reason`.
+- `menus.ListScreen` shows the same rows in a panel over the game, for a shop or a job board. Its controls come from `widgets`, so one call, `update_and_draw`, reads the input and draws.
 - `main_menu.saving_locked` turns `Save` off, for example during a fight.
 - After `NewGame` and `Load` the menu shows a loading page. The game calls `main_menu.set_load_progress`, and then `close`. If `main_menu.has_loading_page` is false, the menu closes at once, for a game that loads in one frame.
 - If a save does not load, call `main_menu.show_load_failure`. It opens the main page again with the text `load_failed`.

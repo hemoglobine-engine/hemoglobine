@@ -703,7 +703,7 @@ A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`
 
 ## A page of levels, best scores and counters
 
-`menus.ListPage` shows rows that the player can pick. A row with `is_enabled: false` is dim and gives no event. The same page is a shop or a job board: put the price in `value`.
+`menus.ListPage` shows rows that the player can pick. A row with `is_enabled: false` is dim and gives no event, and shows its `disabled_reason` in place of the detail.
 
 ```blood
 @derive(std.Json) struct Progress { finished_levels: u64 = 0, scores: save.ScoreTable = save.ScoreTable {} }
@@ -726,6 +726,25 @@ levels.draw(mut app.canvas, now)
 - Without a file `value` is the default value. If the file does not read, `load_error` names the file and the field, and the next `save` keeps the old file as `progress.json.damaged`.
 - A field that you add later needs `@std.Json(default: true)`. Without it an old file does not read.
 - `scores.add(save.ScoreRow { name, value })` returns the place in the table, from 0, or `.None` if the score is too low. For a race pass `.LowestFirst`, both to `add` and to `find_place`.
+
+`menus.ListScreen` is a panel over the game with the same rows, for a shop or a job board. It works by mouse, keys and gamepad, and scrolls:
+
+```blood
+let shop = menus.ListScreen.new<ItemKind>(menus.ListTexts { title: "Shop", empty: "Sold out" })
+let rows = [menus.ListRow { id: item.kind, name: item.name.clone(), detail: item.text.clone(), value: "${item.price} coins", is_enabled: item.price <= money, disabled_reason: "Not enough money" } for item in items]
+shop.open(move rows, now)
+
+shop.balance = "$money coins"
+match shop.update_and_draw(mut app.canvas, app.canvas.area().place(460.0, 400.0), context) {
+    .Picked(kind) => buy(kind)
+    .Back | .Nothing => ()
+}
+```
+
+- Call `update_and_draw` once in each frame. It draws nothing after the screen has closed.
+- `Picked` leaves the screen open. Set `rows` and `balance` again after a purchase. `open` starts at the first enabled row.
+- `Back` closes the screen, and so does `Cancel`. While `is_open` is true, give the input to no other screen and not to the player.
+- `samples/widget_gallery` has a shop.
 
 The ready HUD takes plain values. Each part shows when its value is set:
 
