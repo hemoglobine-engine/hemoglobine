@@ -391,3 +391,9 @@ To drag a thing with the mouse in window pixels, multiply the movement by `Canva
 - Forma makes the models: <https://github.com/wrong-nebula/forma>, version 0.4.6. Give its path in `FORMA`.
 - BoneDry makes the rigs: <https://github.com/wrong-nebula/bonedry>. The engine reads version 2 of `.bdc`. Commit `a2cc208` of BoneDry does not write that version without changes. Give the path of a BoneDry that writes it in `BONEDRY`.
 - `uv` runs the Python scripts.
+
+## Compile the engine shaders offline
+
+Run `tools/pack_shaders.sh` at the root of the engine. It builds the shader packer, reads the same headers as the renderer, and writes both Metal and SPIR-V to a new folder under `out/`. Give the script a new directory name to choose where the files go. It does not open a GPU or start a sample.
+
+The `compiled_shaders` folder holds the entries that `Shaders.use_packed` reads. The `libraries` folder holds the complete Metal libraries with layout checks. The script compiles those with the Metal compiler and validates each SPIR-V file. A game with extra shader files must still pack its own headers and sources. When a module adds a library, include it in `tools/shader_pack/main.blood` as well.
