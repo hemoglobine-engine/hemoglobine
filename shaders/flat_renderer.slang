@@ -92,6 +92,7 @@ static const uint DECAL_BOX_CORNERS[36] = { 4, 5, 7, 4, 7, 6, 1, 0, 2, 1, 2, 3, 
 static const float DECAL_MIN_FACING = 0.4;
 
 // The tint that the target holds already. Metal takes the number of the target from `input_attachment_index`.
+// Decals that overlap must blend in the order of their rows. Metal keeps this order, and Vulkan has to be told: docs/roadmap.md says how.
 [[vk::input_attachment_index(0)]] [[vk::binding(0, 3)]] SubpassInput<float4> tint_below;
 
 struct DecalVertex { float4 at : SV_Position; nointerpolation uint index : INDEX; };

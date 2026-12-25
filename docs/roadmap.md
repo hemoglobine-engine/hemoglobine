@@ -66,7 +66,7 @@ These tables hold every slot of `shaders/`. There is no compute shader yet, so n
 
 One function can have 31 buffers, 128 textures and 16 samplers, and a `constexpr sampler` counts too (Apple, Metal Feature Set Tables, October 2026, page 6). The light pass has 2 of them, and the textured transparent models have 3.
 
-A number below 10 belongs to the shader file, so two files use it for different things. From 10 on a number means the same in each file, but for vertex buffer 10. A slot stays bound until the pass ends. So `line_renderer`, which takes the fragment buffers 1 to 3, hides the sky and the settings from a lake or rain that is drawn after it in the same pass. Draw lines last. Who holds the `PreparedFrame` can also call `flat_renderer.Renderer.bind_lighting` after them.
+A number below 10 belongs to the shader file, so two files use it for different things. From 10 on a number means the same in each file, but for vertex buffer 10. A slot stays bound until the pass ends. So `line_renderer`, which takes the fragment buffers 1 to 3, hides the sky from a lake or rain that is drawn after it in the same pass. Draw lines last. Who holds the `PreparedFrame` can also call `flat_renderer.Renderer.bind_lighting` after them.
 
 Vertex buffers:
 
@@ -86,9 +86,9 @@ Vertex buffers:
 | 2 | Patches of the ground | `landscape_view` | `landscape_ground` |
 | 2 to 8 | Corners, instances, visible instances, tints, bones, panes, texture coordinates | `model_renderer` | `model_renderer`, `model_pictures`, `flat_renderer`, `flat_renderer_outlines` |
 | 2 to 6 | Corners, characters, visible characters, colours, bones | `character_renderer` | `character_renderer` |
-| 3 | Size of the output | `flat_renderer` | `flat_renderer_outlines` |
 | 9, 10 | Outlines, the outline of each instance | `model_renderer` | `flat_renderer_outlines` |
 | 10 | The ground | `landscape_view` | `landscape_ground` |
+| 29 | Size of the output | `flat_renderer` | `flat_renderer_outlines` |
 
 Vertex textures:
 
@@ -107,18 +107,18 @@ Fragment buffers:
 | 1 | Colours of the sky | `skylight` | `flat_renderer`, `skylight`, `lake`, `falling_weather` |
 | 1 | Decals | `flat_renderer` | `flat_renderer` |
 | 1, 2, 3 | Lines, style, colours | `line_renderer` | `line_renderer` |
-| 2 | Settings of the picture | `flat_renderer` | `flat_renderer`, `lake`, `falling_weather` |
 | 2 | Views of the sky light | `skylight` | `skylight` |
-| 3 | Size of the output | `flat_renderer` | `flat_renderer`, `flat_renderer_outlines` |
 | 3 | The lake | `water_view` | `lake` |
 | 3 | Colour of rain or snow | `weather_view` | `falling_weather` |
 | 3 | Light and colours | `portrait` | `portrait` |
 | 4 | Exposure | `flat_renderer` | `flat_renderer_exposure` |
 | 9 | Outlines | `model_renderer` | `flat_renderer_outlines` |
 | 10 | The ground | `landscape_view` | `landscape_ground` |
+| 11 | Settings of the picture | `flat_renderer` | `flat_renderer`, `lake`, `falling_weather` |
 | 12 | Shadow of the sun | `shadows` | `flat_renderer`, `lake` |
 | 13 | Lamps | `lighting` | `flat_renderer` |
 | 14, 15 | Fog of war, its levels | `flat_renderer` | `flat_renderer`, `lake`, `falling_weather` |
+| 29 | Size of the output | `flat_renderer` | `flat_renderer`, `flat_renderer_outlines` |
 
 Fragment textures:
 
@@ -140,11 +140,12 @@ Fragment textures:
 | 19 | Shadows of the lamps | `lighting` | `flat_renderer` |
 | 20 | Exposure of the last frame | `flat_renderer` | `flat_renderer` |
 
-Targets of the pass that a fragment shader reads. The number is that of the target:
+Targets of the pass that a fragment shader reads. The number is that of the target. What overlaps in such a pass needs an order, which Vulkan does not keep by itself. See "What works on one target only".
 
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
 | 0 | Tint of the surfaces | `flat_renderer` | `flat_renderer`, for decals |
+| 0 | The picture behind the interface | `game_ui` | `ui` |
 
 Samplers of `samplers.slang`. They have a slot on Vulkan only, where the pipeline holds each as an immutable sampler. All clamp to the edge, but for the last one:
 
@@ -171,7 +172,7 @@ These ranges are reserved, with the same numbers for vertex, fragment and comput
 | Fog volumes | 26, 27 | 52 to 55 | 6 |
 | Ambient occlusion | 28 | 56, 57 | 7 |
 
-Buffers 11, 29 and 30 and the textures 21 to 23 and from 58 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
+Buffer 30 and the textures 21 to 23 and from 58 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
 
 ## The editor
 
@@ -223,6 +224,9 @@ A slot is declared at the level of the file, never on a parameter of an entry po
 - Without `register` Metal takes any free number and nothing says so. Without `vk::binding` the compiler stops with an error.
 - A storage texture (`RWTexture2D`, `WTexture2D`) ignores every number on Metal. It takes the first free texture number in the order of the declarations. Look at the Metal text in the cache before you bind one.
 - Two things in one slot of one entry point stop the compiler of Metal. Nothing finds them for Vulkan.
+- Metal counts the slots of the vertex shader and those of the fragment shader apart, and Vulkan does not. So in one pipeline a number of a buffer, or of a texture, means the same thing in both shaders. If the vertex shader has its corners in buffer 2, the fragment shader cannot have constants there: Vulkan could not make the pipeline. Nothing finds this, because `spirv-val` sees one entry point at a time.
+- The pipelines of `flat_renderer` that draw models also keep this rule for their buffers among each other, so one layout can serve them all.
+- Two shaders that are still in Metal break the rule, and need another number for the vertex buffer when they move to Slang: `lake` has its corners in buffer 1, and `falling_weather` its rain or snow. In both the fragment shader has the colours of the sky there.
 
 ### Layouts
 
@@ -248,7 +252,16 @@ These come from trials with Slang 2026.24.2 on an M5. SPIR-V was checked with `s
 | `WaveMatch`, `WaveMultiPrefixSum`, `WaveActiveAllEqual`, `WaveClusteredSum`, `[WaveSize]` | Missing | Other wave calls work |
 | `AllMemoryBarrier`, `DeviceMemoryBarrier` | Each thread of the group must reach it | Never inside of a branch |
 | `SubpassInput<uint>` | Works, but its SPIR-V is not valid | `SubpassInput<uint4>`, at the level of the file |
+| Reading a target where fragments overlap | Each fragment sees what the one before it wrote, also inside of one draw | On Vulkan one of the three ways below |
 | `[SpecializationConstant]` | `platform` cannot load such a function yet | |
+
+Vulkan promises no order between fragments that read their own target. Two decals that overlap can both read the old tint, so one of them is missing there and can flicker. The backend needs one of these:
+
+- `VK_EXT_rasterization_order_attachment_access`, with `VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT` in the pipeline. Then each fragment sees what the earlier ones wrote, and no barrier is needed (Khronos, proposal of this extension). It is optional, so the device has to be asked.
+- `VK_EXT_fragment_shader_interlock`. It orders only what the shader does between its two calls, and the target is written after the shader. So the target must become a storage texture that the shader reads and writes itself.
+- A barrier for the target in front of each draw that overlaps an earlier one. No barrier can stand inside of a draw, and `Decals.draw` puts all decals with the same picture into one, so it would have to split them.
+
+Fixed blending keeps the order by itself, but it changes the picture: the decals blend in linear light, and the target holds sRGB.
 
 A storage texture that a shader only writes is a `WTexture2D` with `.Store` and a `[format("rgba16f")]`. An `RWTexture2D` costs a fence at each write on Metal.
 
