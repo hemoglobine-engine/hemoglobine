@@ -4,7 +4,11 @@ namespace animation
     pub lock: bool = true
     pub unlock_distance: f32 = 0.18
     pub unlock_turn: f32 = 40.0
-    pub release: f32 = 0.2
+    pub release: f32 = 0.28
+    pub lock_speed: f32 = 0.5
+    pub step_lift: f32 = 0.055
+    pub clearance: f32 = 0.022
+    pub wait_distance: f32 = 0.42
     pub ground_halflife: f32 = 0.05
     pub pelvis_halflife: f32 = 0.08
     pub most_drop: f32 = 0.45
@@ -18,6 +22,11 @@ namespace animation
 
 pub struct FootLock {
     pub locked: bool = false
+    pub steps: bool = false
+    pub lift: Spring = Spring {}
+    pub speed: f32 = 0.0
+    velocity: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    shown: Root = Root {}
     pub at: Root = Root {}
     refused: bool = false
     limb: Option<u64>
@@ -36,6 +45,10 @@ pub struct FootLock {
 
 pub struct FootIk { pub data: FootIkData, pub feet: Vec<FootLock>, pelvis: Spring = Spring {}, share: Spring = Spring {}, root_y: f32 = 0.0, fresh: bool = true }
 
+// Two probes for a foot: the ground under it, and the ground where a swinging foot will be a moment later.
+pub const PROBES: u64 = 2
+priv const AHEAD: f32 = 0.13
+priv const FARTHEST: f32 = 0.55
 priv const TELEPORT: f32 = 1.0
 priv const RADIANS: f32 = 0.017_453_293
 
@@ -51,11 +64,15 @@ pub fn FootIk.probes(feet_ik: FootIk, pose: skeleton.Pose, root: skeleton.Transf
     out.clear()
     for foot in feet_ik.feet {
         let at = root.point(pose.global[foot.pivot].p)
-        out.push(math.Vec3.new(at.x + foot.offset.x, root.p.y, at.z + foot.offset.z))
+        let x = at.x + foot.offset.x
+        let z = at.z + foot.offset.z
+        let far = std.f32.min(AHEAD, FARTHEST / std.f32.max(foot.velocity.length(), 1.0e-3))
+        out.push(math.Vec3.new(x, root.p.y, z))
+        out.push(math.Vec3.new(x + foot.velocity.x * far, root.p.y, z + foot.velocity.y * far))
     }
 }
 
-priv fn FootLock.track(mut foot: FootLock, data: FootIkData, pose: skeleton.Pose, root: skeleton.Transform, wanted: bool, fresh: bool, dt: f32) {
+priv fn FootLock.track(mut foot: FootLock, data: FootIkData, pose: skeleton.Pose, root: skeleton.Transform, wanted: bool, waits: bool, fresh: bool, dt: f32) {
     let p = root.point(pose.global[foot.pivot].p)
     let (yaw, _) = facing(root.q.mul(pose.global[foot.bone].q))
     let now = Root { x: p.x, z: p.z, yaw }
@@ -66,13 +83,17 @@ priv fn FootLock.track(mut foot: FootLock, data: FootIkData, pose: skeleton.Pose
         foot.z = Decay {}
         foot.yaw = Decay {}
         foot.was = now
+        foot.shown = now
+        foot.lift = Spring {}
     }
     let free = Root { x: foot.x.step(dt), z: foot.z.step(dt), yaw: foot.yaw.step(dt) }
+    let speed = std.f32.hypot(now.x + free.x - foot.shown.x, now.z + free.z - foot.shown.z) / std.f32.max(dt, 1.0e-4)
     if foot.locked {
         let off = Root { x: foot.at.x - now.x, z: foot.at.z - now.z, yaw: wrap(foot.at.yaw - yaw) }
         let far = std.f32.hypot(off.x, off.z)
         free = off
-        if !wanted || far > data.unlock_distance || std.f32.abs(off.yaw) > data.unlock_turn * RADIANS {
+        let most: f32 = if waits { data.wait_distance / data.unlock_distance } else { 1.0 }
+        if !wanted || far > data.unlock_distance * most || std.f32.abs(off.yaw) > data.unlock_turn * most * RADIANS {
             foot.locked = false
             foot.refused = wanted
             if far > TELEPORT { free = Root {} } else {
@@ -82,7 +103,7 @@ priv fn FootLock.track(mut foot: FootLock, data: FootIkData, pose: skeleton.Pose
                 foot.yaw = Decay.start(off.yaw, wrap(foot.was.yaw - yaw) * per, data.release)
             }
         }
-    } else if wanted && (!foot.refused || foot.x.is_over() && foot.z.is_over() && foot.yaw.is_over()) {
+    } else if wanted && speed < data.lock_speed && (!foot.refused || foot.x.is_over() && foot.z.is_over() && foot.yaw.is_over()) {
         foot.locked = true
         foot.refused = false
         foot.at = Root { x: now.x + free.x, z: now.z + free.z, yaw: now.yaw + free.yaw }
@@ -90,6 +111,11 @@ priv fn FootLock.track(mut foot: FootLock, data: FootIkData, pose: skeleton.Pose
     if !wanted { foot.refused = false }
     foot.offset = free
     foot.was = now
+    let before = foot.shown
+    foot.shown = Root { x: now.x + free.x, z: now.z + free.z, yaw: now.yaw + free.yaw }
+    foot.steps = wanted && !foot.locked
+    foot.velocity = if foot.locked || fresh { math.Vec2.ZERO } else { math.Vec2.new(foot.shown.x - before.x, foot.shown.z - before.z).scale(1.0 / std.f32.max(dt, 1.0e-4)) }
+    foot.speed = speed
 }
 
 priv fn limited_normal(normal: math.Vec3, slope: f32) -> math.Vec3 {
@@ -101,13 +127,17 @@ priv fn limited_normal(normal: math.Vec3, slope: f32) -> math.Vec3 {
     math.Vec3.new(n.x * s / flat, c, n.z * s / flat)
 }
 
-priv fn FootLock.aim(mut foot: FootLock, data: FootIkData, rig: skeleton.Skeleton, pose: skeleton.Pose, root: skeleton.Transform, points: [u32], ground: FootGround, fresh: bool, dt: f32) {
-    foot.height.follow(if std.f32.is_finite(ground.height) { ground.height } else { root.p.y }, if fresh { 0.0 } else { data.ground_halflife }, dt)
+priv fn FootLock.aim(mut foot: FootLock, data: FootIkData, rig: skeleton.Skeleton, pose: skeleton.Pose, root: skeleton.Transform, points: [u32], ground: FootGround, ahead: FootGround, fresh: bool, dt: f32) {
+    let height = if std.f32.is_finite(ground.height) { ground.height } else { root.p.y }
+    if std.f32.is_finite(ahead.height) { height = std.f32.max(height, ahead.height) }
+    foot.height.follow(height, if fresh { 0.0 } else { data.ground_halflife }, dt)
     let normal = limited_normal(ground.normal, data.slope)
     let ease = if fresh || data.ground_halflife < 1.0e-4 { 1.0 } else { 1.0 - std.f32.exp2(-dt / data.ground_halflife) }
     foot.normal = foot.normal.lerp(normal, ease).normalize_or_zero()
     let low = if points.len() == 0 { 0.0 } else { std.f32.INFINITY }
     for p in points { low = std.f32.min(low, rig.site_at(pose, p).p.y) }
+    let needed = if foot.locked { 0.0 } else { (if foot.steps { data.step_lift } else { data.clearance }) * std.f32.smoothstep(0.05, 0.8, foot.speed) }
+    foot.lift.follow(std.f32.max(needed - std.f32.max(low, 0.0), 0.0), if fresh { 0.0 } else { 0.02 }, dt)
     let flat = 1.0 - std.f32.smoothstep(0.04, 0.24, low)
     let tilt = math.Quat.IDENTITY.slerp(math.Quat.from_rotation_arc(math.Vec3.Y, foot.normal), flat).normalize_or_identity()
     let own = root.mul(pose.global[foot.bone])
@@ -115,7 +145,7 @@ priv fn FootLock.aim(mut foot: FootLock, data: FootIkData, rig: skeleton.Skeleto
     let turn = math.Quat.from_rotation_y(foot.offset.yaw)
     let under = math.Vec3.new(pivot.x, root.p.y, pivot.z)
     let arm = tilt.mul_vec3(turn.mul_vec3(own.p.sub(under)))
-    let at = math.Vec3.new(under.x + foot.offset.x + arm.x, foot.height.at + arm.y, under.z + foot.offset.z + arm.z)
+    let at = math.Vec3.new(under.x + foot.offset.x + arm.x, foot.height.at + arm.y + foot.lift.at + std.f32.max(-low, 0.0), under.z + foot.offset.z + arm.z)
     foot.goal = root.inverse().mul(skeleton.Transform { p: at, q: tilt.mul(turn).mul(own.q).normalize_or_identity() })
 }
 
@@ -131,8 +161,10 @@ pub fn FootIk.step(mut feet_ik: FootIk, rig: skeleton.Skeleton, mut pose: skelet
     for i in 0..feet_ik.feet.len() {
         let enough: f32 = if feet_ik.feet[i].locked { 0.4 } else { 0.6 }
         let wanted = feet_ik.data.lock && stands && planted[i] > enough
-        feet_ik.feet[i].track(feet_ik.data, pose, root, wanted, fresh, dt)
-        feet_ik.feet[i].aim(feet_ik.data, rig, pose, root, rig.feet[i].points, grounds[i], fresh || !stands, dt)
+        let waits = false
+        for k in 0..feet_ik.feet.len() { waits = waits || k != i && feet_ik.feet[k].steps }
+        feet_ik.feet[i].track(feet_ik.data, pose, root, wanted, waits, fresh, dt)
+        feet_ik.feet[i].aim(feet_ik.data, rig, pose, root, rig.feet[i].points, grounds[i * PROBES], grounds[i * PROBES + 1], fresh || !stands, dt)
         if stands && planted[i] > 0.3 { drop = std.f32.min(drop, feet_ik.feet[i].height.at - root.p.y) }
     }
     let known = drop < std.f32.INFINITY
