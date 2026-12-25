@@ -3,7 +3,14 @@ namespace fonts
 pub const ATLAS_SIZE: u64 = 2048
 pub const FLOATS_PER_GLYPH: u64 = 12
 
-@derive(Copy) priv struct AtlasSlot { x: u64, y: u64, w: u64, h: u64, left: i64, top: i64 }
+priv const SHELF_HEIGHT_STEP: u64 = 4
+priv const FRAMES_IN_FLIGHT: u64 = 3
+
+@derive(Copy) priv struct AtlasSlot { x: u64, y: u64, w: u64, h: u64, left: i64, top: i64, shelf: u64 }
+
+priv struct Shelf { y: u64, height: u64, next_x: u64, last_used_frame: u64, keys: Vec<u64> }
+
+priv fn Shelf.empty(y: u64, height: u64) -> Shelf { Shelf { y, height, next_x: 1, last_used_frame: 0, keys: [] } }
 
 @derive(Copy) priv struct Glyph { id: u64, advance: f32 }
 
@@ -15,10 +22,8 @@ pub struct Atlas {
     pub pixels: Vec<u8>
     priv dirty_from: u64 = 0
     priv dirty_to: u64 = ATLAS_SIZE
-    priv full: bool = false
-    priv shelf_x: u64
-    priv shelf_y: u64
-    priv shelf_height: u64
+    priv shelves: Vec<Shelf> = []
+    priv frame: u64 = 0
     pub letter_spacing: f32 = 0.0
     pub extra_weight: f32 = 0.0
 }
@@ -27,8 +32,7 @@ pub struct Atlas {
 
 pub fn Atlas.new(move faces: Vec<Face>) -> Atlas {
     Atlas {
-        faces: move faces, slots: Map.new(), glyphs: Map.new(), kerning_cache: Map.new(), pixels: Vec.filled(ATLAS_SIZE * ATLAS_SIZE, 0),
-        shelf_x: 1, shelf_y: 1, shelf_height: 0
+        faces: move faces, slots: Map.new(), glyphs: Map.new(), kerning_cache: Map.new(), pixels: Vec.filled(ATLAS_SIZE * ATLAS_SIZE, 0)
     }
 }
 
@@ -40,16 +44,78 @@ pub fn Atlas.take_dirty_rows(mut atlas: Atlas) -> Option<(u64, u64)> {
     .Some(rows)
 }
 
-pub fn Atlas.reset_if_full(mut atlas: Atlas) {
-    if !atlas.full { return }
-    atlas.full = false
-    atlas.slots.clear()
-    std.slice.fill(mut atlas.pixels, 0)
-    atlas.shelf_x = 1
-    atlas.shelf_y = 1
-    atlas.shelf_height = 0
-    atlas.dirty_from = 0
-    atlas.dirty_to = ATLAS_SIZE
+pub fn Atlas.begin_frame(mut atlas: Atlas) { atlas.frame += 1 }
+
+priv fn Atlas.mark_dirty(mut atlas: Atlas, from: u64, to: u64) {
+    atlas.dirty_from = std.num.min(atlas.dirty_from, from)
+    atlas.dirty_to = std.num.max(atlas.dirty_to, to)
+}
+
+priv fn Atlas.find_shelf(mut atlas: Atlas, w: u64, h: u64) -> Option<u64> {
+    if w + 2 > ATLAS_SIZE { return .None }
+    let best: Option<u64> = .None
+    let best_height = 2 * h + 2 * SHELF_HEIGHT_STEP
+    for i in 0..atlas.shelves.len() {
+        let height = atlas.shelves[i].height
+        if height < h || height >= best_height || atlas.shelves[i].next_x + w + 1 > ATLAS_SIZE { continue }
+        best = .Some(i)
+        best_height = height
+    }
+    if best.is_some() { return best }
+    let height = (h + SHELF_HEIGHT_STEP - 1) / SHELF_HEIGHT_STEP * SHELF_HEIGHT_STEP
+    let count = atlas.shelves.len()
+    let y = if count == 0 { 1u64 } else { atlas.shelves[count - 1].y + atlas.shelves[count - 1].height + 1 }
+    if y + height + 1 <= ATLAS_SIZE {
+        atlas.shelves.push(Shelf.empty(y, height))
+        return .Some(count)
+    }
+    atlas.evict_shelves(height)
+}
+
+priv fn Atlas.oldest_shelves(atlas: Atlas, height: u64) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    let best_use = atlas.frame
+    for first in 0..atlas.shelves.len() {
+        let last_use: u64 = 0
+        for i in first..atlas.shelves.len() {
+            last_use = std.num.max(last_use, atlas.shelves[i].last_used_frame)
+            if last_use + FRAMES_IN_FLIGHT >= atlas.frame || last_use >= best_use { break }
+            if atlas.shelves[i].y + atlas.shelves[i].height - atlas.shelves[first].y < height { continue }
+            best = .Some((first, i + 1))
+            best_use = last_use
+            break
+        }
+    }
+    best
+}
+
+priv fn Atlas.evict_shelves(mut atlas: Atlas, height: u64) -> Option<u64> {
+    let .Some((first, end)) = atlas.oldest_shelves(height) else { return .None }
+    let top = atlas.shelves[first].y
+    let bottom = atlas.shelves[end - 1].y + atlas.shelves[end - 1].height
+    for i in first..end { for k in 0..atlas.shelves[i].keys.len() {
+        let key = atlas.shelves[i].keys[k]
+        let _ = atlas.slots.remove(key)
+    } }
+    for i in top * ATLAS_SIZE..bottom * ATLAS_SIZE { atlas.pixels[i] = 0 }
+    atlas.mark_dirty(top, bottom)
+    let has_rest = bottom - top >= height + 1 + SHELF_HEIGHT_STEP
+    let kept: Vec<Shelf> = Vec.with_capacity(atlas.shelves.len() + 1)
+    let i: u64 = 0
+    for shelf in move std.mem.take(mut atlas.shelves) {
+        if i == first {
+            kept.push(Shelf.empty(top, if has_rest { height } else { bottom - top }))
+            if has_rest { kept.push(Shelf.empty(top + height + 1, bottom - top - height - 1)) }
+        }
+        if i < first || i >= end { kept.push(move shelf) }
+        i += 1
+    }
+    atlas.shelves = move kept
+    for n in first + 1..atlas.shelves.len() { for k in 0..atlas.shelves[n].keys.len() {
+        let key = atlas.shelves[n].keys[k]
+        if atlas.slots.lookup(key) is .Some(slot) { atlas.slots.insert(key, AtlasSlot { shelf: n, ..slot }) }
+    } }
+    .Some(first)
 }
 
 priv fn Atlas.glyph(mut atlas: Atlas, face: u64, ch: u32) -> Glyph {
@@ -73,27 +139,27 @@ priv fn Atlas.glyph_slot(mut atlas: Atlas, face: u64, g: u64, size: f32, bin: u6
     let q = (size * 4.0 + 0.5).to_u64()
     let fat = std.num.min((atlas.extra_weight * 2.0 + 0.5).to_u64(), 31)
     let key = (fat << 56) | (face << 48) | (g << 24) | (q << 4) | bin
-    if atlas.slots.lookup(key) is .Some(s) { return s }
+    if atlas.slots.lookup(key) is .Some(slot) {
+        if slot.w > 0 { atlas.shelves[slot.shelf].last_used_frame = atlas.frame }
+        return slot
+    }
     let scale = q.to_f32() * 0.25 / atlas.faces[face].units_per_em
     let b = rasterize(atlas.faces[face].outline(g), scale, bin.to_f32() * 0.25)
     if fat > 0 && b.w > 0 { b = b.dilated(fat.to_f32() * 0.5) }
-    if atlas.shelf_x + b.w + 1 > ATLAS_SIZE {
-        atlas.shelf_x = 1
-        atlas.shelf_y += atlas.shelf_height + 1
-        atlas.shelf_height = 0
+    let blank = AtlasSlot { x: 0, y: 0, w: 0, h: 0, left: 0, top: 0, shelf: 0 }
+    if b.w == 0 || b.h == 0 {
+        atlas.slots.insert(key, blank)
+        return blank
     }
-    if atlas.shelf_y + b.h + 1 > ATLAS_SIZE {
-        atlas.full = true
-        return AtlasSlot { x: 0, y: 0, w: 0, h: 0, left: 0, top: 0 }
-    }
-    let slot = AtlasSlot { x: atlas.shelf_x, y: atlas.shelf_y, w: b.w, h: b.h, left: b.left, top: b.top }
+    let .Some(shelf) = atlas.find_shelf(b.w, b.h) else { return blank }
+    let slot = AtlasSlot { x: atlas.shelves[shelf].next_x, y: atlas.shelves[shelf].y, w: b.w, h: b.h, left: b.left, top: b.top, shelf }
     for row in 0..b.h {
         for col in 0..b.w { atlas.pixels[(slot.y + row) * ATLAS_SIZE + slot.x + col] = b.coverage[row * b.w + col] }
     }
-    atlas.shelf_x += b.w + 1
-    atlas.shelf_height = std.num.max(atlas.shelf_height, b.h)
-    atlas.dirty_from = std.num.min(atlas.dirty_from, slot.y)
-    atlas.dirty_to = std.num.max(atlas.dirty_to, slot.y + b.h)
+    atlas.shelves[shelf].next_x += b.w + 1
+    atlas.shelves[shelf].last_used_frame = atlas.frame
+    atlas.shelves[shelf].keys.push(key)
+    atlas.mark_dirty(slot.y, slot.y + b.h)
     atlas.slots.insert(key, slot)
     slot
 }

@@ -39,7 +39,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `geometry` | Small maths that all modules share: angles and directions, interpolation, smooth steps | |
 | `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error. A saved row carries the id of its table row | |
 | `audio` | Loads and synthesises sounds, plays them by group and in 3D, loops, engine sounds, music with crossfades, streamed files, loudness. `Setup` gives a typed handle for each sound, and `Player.load_sound` adds one later | `interfaces`, `platform`, `rand` |
-| `fonts` | Font reader, rasteriser, glyph atlas | |
+| `fonts` | Font reader, rasteriser, glyph atlas that drops the rows of glyphs which no frame has used for the longest time | |
 | `models` | `.body` models and their levels of detail | |
 | `skeleton` | `.bdc` rigs, clips, and poses for jointed models | |
 | `fps` | Frame counter: frames per second and the longest frame | |
