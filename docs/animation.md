@@ -399,3 +399,12 @@ The free depth is the depth at which a strap of that length hangs between those 
 - A shoulder at the butt holds a prop alone for 0.25 s, no longer.
 - A prop needs the points `muzzle` and `butt` for the last two faults.
 - These faults need a skeleton with two hands, two feet and the site `chest`.
+
+## The animation compendium
+
+`assets/animation/compendium/` holds the recorded tables of the compendium, unchanged, and one small file for each clip that is made from them. `run_compendium.json` says only the kind and the speed.
+
+- `samples/studio/run.sh build run_compendium --out FOLDER` computes the clip. The solver, the style and the gaits of the engine take no part in it.
+- `samples/studio/run.sh motion CLIP FILE` writes the joints of any built human clip as `motion.json` for `code/check.py` of the compendium. `CLIP` is a name in `assets/animation/built/` or the path of a `.clip` file. A relative path counts from `samples/studio/`.
+- `samples/studio/run.sh questions CLIP FOLDER` draws the two pictures for its questions: ten moments of one loop with their times.
+- `samples/studio/run.sh rig` prints the rig sheet.

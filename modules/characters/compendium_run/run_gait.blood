@@ -1,0 +1,229 @@
+namespace compendium_run
+
+const G: f64 = 9.81 // JUMP-1
+const RUN_SPEEDS: [f64; 3] = [2.5, 3.5, 4.5] // RUN-6, table 7-2
+const STRIDE_RATES: [f64; 3] = [2.693, 2.857, 3.057] // RUN-3, code/run.py STEPS_PER_S
+const PRINT_WIDTHS: [f64; 3] = [0.10, 0.09, 0.08] // RUN-3
+const PELVIS_YAW: f64 = 8.25 // RUN-8, code/run.py PELVIS_YAW: the middle of 5 to 28 degrees of range
+const CLEARANCE: f64 = 0.0141 // FEET-10, table 6-1, from the walk. No source for a run
+const TOE_LENGTH_ML: f64 = 101.8 // code/walk.py TOE_LENGTH_mL
+const WALK_FLAT_FROM: u64 = 12 // code/run.py WALK_FLAT, percent of the stride
+const WALK_FLAT_TO: u64 = 30 // code/run.py WALK_FLAT
+const RUN_FLAT_TO: u64 = 20 // code/run.py RunGait.flat
+const LIFT_FROM: f64 = 0.3 // code/run.py walk_foot: the ball lifts only after this share of the walking stride
+
+pub struct Angles { pub hip: Vec<f64>, pub knee: Vec<f64>, pub ankle: Vec<f64> }
+
+// The rows of tables/human.json that the run uses (RUN-6 and code/run.py).
+pub struct Tables {
+    pub runs: Vec<Angles>
+    pub stance_end: Vec<f64>
+    pub walk: Angles
+    pub walk_pitch: Vec<f64>
+    pub walk_ball_up: Vec<f64>
+    pub walk_toe_up: Vec<f64>
+    pub walk_duty: f64
+}
+
+priv fn curve_of(file: std.json.Value, row: str, name: str, path: str) -> Vec<f64> fails { data_tables.DataError } {
+    let curve = data_tables.require_numbers(file, "$row.curves.$name.mean", path)?
+    if curve.len() != 101 { fail data_tables.make_error("$path: $row.curves.$name needs 101 numbers") }
+    curve
+}
+
+priv fn angles_in(file: std.json.Value, row: str, path: str) -> Angles fails { data_tables.DataError } {
+    Angles { hip: curve_of(file, row, "hip_flexion", path)?, knee: curve_of(file, row, "knee_flexion", path)?, ankle: curve_of(file, row, "ankle_dorsiflexion", path)? }
+}
+
+pub fn Tables.load(path: str) -> Tables needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let file = data_tables.read_json(path)?
+    let runs: Vec<Angles> = []
+    let stance_end: Vec<f64> = []
+    for row in ["run_25", "run_35", "run_45"] {
+        runs.push(angles_in(file, row, path)?)
+        stance_end.push(data_tables.require_number(file, "$row.scalars.stance_end_percent.mean", path)? / 100.0)
+    }
+    Tables {
+        runs: move runs, stance_end: move stance_end, walk: angles_in(file, "walk_5", path)?
+        walk_pitch: curve_of(file, "walk_5", "foot_pitch", path)?, walk_ball_up: curve_of(file, "walk_5", "ball_up_mL", path)?, walk_toe_up: curve_of(file, "walk_5", "toe_up_mL", path)?
+        walk_duty: data_tables.require_number(file, "walk_5.scalars.duty_factor.mean", path)?
+    }
+}
+
+fn row(curve: [f64], phase: f64) -> f64 {
+    let q = std.f64.rem_euclid(phase, 1.0) * 100.0
+    let i = std.num.min(std.f64.floor(q).to_u64(), 99)
+    lerp(curve[i], curve[i + 1], q - i.to_f64())
+}
+
+// The angle of the foot from the three joint angles.
+fn Angles.sole(angles: Angles, phase: f64) -> f64 { row(angles.hip, phase) - row(angles.knee, phase) + row(angles.ankle, phase) }
+
+@derive(Copy) struct WalkFoot { error: f64, up: f64, bend: f64 }
+
+// code/run.py walk_foot: how the ball lifts and the toes bend, from the fastest recorded walk. No source for a run.
+fn Tables.walk_foot(tables: Tables, w: f64, walk_flat: f64) -> WalkFoot {
+    let pitch = row(tables.walk_pitch, w)
+    let up = row(tables.walk_ball_up, w)
+    let toe = std.f64.asin(std.f64.clamp((row(tables.walk_toe_up, w) - up) / TOE_LENGTH_ML, -0.99, 0.99)) / DEGREE
+    WalkFoot { error: tables.walk.sole(w) - walk_flat - pitch, up: if w > LIFT_FROM && w <= tables.walk_duty { std.f64.max(0.0, up) / TOE_LENGTH_ML } else { 0.0 }, bend: toe - pitch }
+}
+
+// The foot in the plane of its travel. The hinge is the joint of the toes, forward of the heel print and up. Pitch and toe are degrees, + is up.
+@derive(Copy) pub struct FootState { pub hinge_fwd: f64, pub hinge_up: f64, pub pitch: f64, pub toe: f64 }
+@derive(Copy) struct SwingLeg { ahead: f64, up: f64, tip_up: f64, pitch: f64, toe: f64 }
+
+// Port of RunGait in code/run.py. All lengths in metres, all times in seconds, all angles in degrees.
+pub struct RunGait {
+    pub speed: f64
+    pub sheet: RigSheet
+    pub width: f64 = 0.0
+    pub period: f64 = 0.0
+    pub stride: f64 = 0.0
+    pub duty: f64 = 0.0
+    pub contact: f64 = 0.0
+    pub flight: f64 = 0.0
+    pub ahead: f64 = 0.0
+    pub height0: f64 = 0.0
+    pub lift: f64 = 0.0
+    pub hip_error_at_lift: f64 = 0.0
+    pub hip_error_at_contact: f64 = 0.0
+    priv flat: f64 = 0.0
+    priv walk_flat: f64 = 0.0
+    priv from: u64 = 0
+    priv share: f64 = 0.0
+    priv tables: Tables
+}
+
+// code/run.py hip_yaw: the hip of the landing leg is in front.
+fn hip_yaw(phase: f64) -> f64 { -PELVIS_YAW * std.f64.cos(std.f64.TAU * phase) }
+
+priv fn RunGait.mix(gait: RunGait, list: [f64]) -> f64 { lerp(list[gait.from], list[gait.from + 1], gait.share) }
+priv fn RunGait.hip(gait: RunGait, p: f64) -> f64 { lerp(row(gait.tables.runs[gait.from].hip, p), row(gait.tables.runs[gait.from + 1].hip, p), gait.share) }
+priv fn RunGait.knee(gait: RunGait, p: f64) -> f64 { std.f64.max(MIN_KNEE, lerp(row(gait.tables.runs[gait.from].knee, p), row(gait.tables.runs[gait.from + 1].knee, p), gait.share)) }
+priv fn RunGait.sole(gait: RunGait, p: f64) -> f64 { lerp(gait.tables.runs[gait.from].sole(p), gait.tables.runs[gait.from + 1].sole(p), gait.share) }
+
+pub fn RunGait.new(speed: f64, sheet: RigSheet, tables: Tables) -> RunGait fails { data_tables.DataError } {
+    if speed < 2.2 || speed > 5.0 { fail data_tables.make_error("RUN-3: no recording for a run at $speed m/s, only for 2.2 to 5 m/s") }
+    let from: u64 = if speed < 3.5 { 0 } else { 1 }
+    let gait = RunGait { speed, sheet, from, share: speed - RUN_SPEEDS[from], tables: tables.clone() }
+    gait.width = gait.mix(PRINT_WIDTHS)
+    gait.period = 2.0 / gait.mix(STRIDE_RATES)
+    gait.stride = speed * gait.period // FEET-15
+    gait.duty = gait.mix(tables.stance_end)
+    gait.contact = gait.duty * gait.period
+    gait.flight = gait.period / 2.0 - gait.contact
+    let flat: f64 = 1000.0
+    for p in WALK_FLAT_FROM..=WALK_FLAT_TO { flat = std.f64.min(flat, tables.walk.sole(p.to_f64() / 100.0)) }
+    gait.walk_flat = flat
+    flat = 1000.0
+    for p in WALK_FLAT_FROM..=RUN_FLAT_TO { flat = std.f64.min(flat, gait.sole(p.to_f64() / 100.0)) }
+    gait.flat = flat
+    gait.find_hip_point()
+    gait.lift = gait.missing_clearance()
+    gait
+}
+
+// The hip point at both ends of the contact: both knees are recorded, the travel between them is speed times time, and the height is the same (RUN-4).
+priv fn RunGait.find_hip_point(mut gait: RunGait) {
+    let (l0, l1) = (gait.leg(0.0), gait.leg(gait.duty))
+    let (f0, u0) = gait.ankle(0.0)
+    let (f1, u1) = gait.ankle(gait.duty)
+    let y0 = -std.f64.sin(hip_yaw(0.0) * DEGREE) * gait.sheet.hip_half
+    let y1 = -std.f64.sin(hip_yaw(gait.duty) * DEGREE) * gait.sheet.hip_half
+    let back = f1 - f0 - gait.speed * gait.contact
+    let (lo, hi): (f64, f64) = (0.0, l0)
+    for _ in 0..50 {
+        let m = (lo + hi) / 2.0
+        let gap = u0 + side_of(l0, m - y0) - u1 - side_of(l1, m + back - y1)
+        if gap > 0.0 { lo = m } else { hi = m }
+    }
+    gait.ahead = lo
+    gait.height0 = u0 + side_of(l0, lo - y0)
+    gait.hip_error_at_lift = gait.thigh(gait.duty, lo + back - y1) - gait.hip(gait.duty)
+    gait.hip_error_at_contact = gait.thigh(0.0, lo - y0) - gait.hip(0.0)
+}
+
+priv fn side_of(long: f64, side: f64) -> f64 { std.f64.sqrt(std.f64.max(0.0, long * long - side * side)) }
+
+// FEET-10: in the middle of the swing the toe clears the ground by CLEARANCE.
+priv fn RunGait.missing_clearance(gait: RunGait) -> f64 {
+    let out: f64 = 0.0
+    for s in 12..35 {
+        let u = s.to_f64() / 40.0
+        let arch = std.f64.sin(std.f64.PI * u)
+        out = std.f64.max(out, (CLEARANCE - gait.swing_leg(gait.duty + (1.0 - gait.duty) * u).tip_up) / (arch * arch))
+    }
+    out
+}
+
+// FEET-7: from the hip joint to the ankle joint with the recorded knee.
+priv fn RunGait.leg(gait: RunGait, p: f64) -> f64 {
+    let (a, b) = (gait.sheet.thigh, gait.sheet.shank)
+    std.f64.sqrt(a * a + b * b + 2.0 * a * b * std.f64.cos(gait.knee(p) * DEGREE))
+}
+
+// The angle of the thigh from the vertical when the ankle is this far in front of the hip.
+priv fn RunGait.thigh(gait: RunGait, p: f64, ahead: f64) -> f64 {
+    let long = gait.leg(p)
+    (std.f64.asin(std.f64.clamp(ahead / long, -1.0, 1.0)) + std.f64.asin(gait.sheet.shank * std.f64.sin(gait.knee(p) * DEGREE) / long)) / DEGREE
+}
+
+priv fn RunGait.foot(gait: RunGait, p: f64) -> WalkFoot {
+    let (duty, walk_duty) = (gait.duty, gait.tables.walk_duty)
+    let w = if p <= duty { p / duty * walk_duty } else { walk_duty + (p - duty) / (1.0 - duty) * (1.0 - walk_duty) * 0.999999 }
+    let walk = gait.tables.walk_foot(w, gait.walk_flat)
+    WalkFoot { error: gait.sole(p) - gait.flat - walk.error, up: walk.up, bend: walk.bend }
+}
+
+// FEET-6: the foot turns over the heel, the hinge of the toes, then the tip of the toe.
+// The compendium has the hinge on the sole. Here it lies hinge_up above it. With hinge_up 0 this is stance() of code/run.py.
+pub fn RunGait.stance(gait: RunGait, p: f64) -> FootState {
+    let own = gait.sheet
+    let foot = gait.foot(p)
+    let pitch = foot.error
+    if pitch > 0.0 {
+        let (s, c) = std.f64.sin_cos(pitch * DEGREE)
+        return FootState { hinge_fwd: own.ball_fwd * c - own.hinge_up * s, hinge_up: own.ball_fwd * s + own.hinge_up * c, pitch, toe: std.f64.max(0.0, pitch + foot.bend) }
+    }
+    let t = std.f64.asin(std.f64.min(0.99, foot.up))
+    let long = own.toe_fwd - own.ball_fwd
+    let (s, c) = std.f64.sin_cos(t)
+    FootState { hinge_fwd: own.toe_fwd - long * c + own.hinge_up * s, hinge_up: long * s + own.hinge_up * c, pitch, toe: -t / DEGREE }
+}
+
+// The ankle joint of the standing foot, forward of the heel print and up.
+pub fn RunGait.ankle(gait: RunGait, p: f64) -> (f64, f64) {
+    let at = gait.stance(p)
+    let (s, c) = std.f64.sin_cos(at.pitch * DEGREE)
+    let (b, h) = (gait.sheet.ball_fwd - gait.sheet.ankle_fwd, gait.sheet.ankle_up - gait.sheet.hinge_up)
+    (at.hinge_fwd - b * c - h * s, at.hinge_up - b * s + h * c)
+}
+
+// RUN-6 and FEET-10: the recorded joint angles of a swinging leg, seen from the hip.
+fn RunGait.swing_leg(gait: RunGait, p: f64) -> SwingLeg {
+    let own = gait.sheet
+    let s = (p - gait.duty) / (1.0 - gait.duty)
+    let k = smooth(s)
+    let thigh = (gait.hip(p) + lerp(gait.hip_error_at_lift, gait.hip_error_at_contact, k)) * DEGREE
+    let shank = thigh - gait.knee(p) * DEGREE
+    let arch = std.f64.sin(std.f64.PI * s)
+    let ahead = std.f64.sin(thigh) * own.thigh + std.f64.sin(shank) * own.shank
+    let up = gait.height(p * 2.0) - std.f64.cos(thigh) * own.thigh - std.f64.cos(shank) * own.shank + gait.lift * arch * arch
+    let foot = gait.foot(p)
+    let off = gait.foot(gait.duty + 1.0e-6)
+    let toe = foot.error + foot.bend + lerp(gait.stance(gait.duty).toe - off.error - off.bend, 0.0, k)
+    let (sw, cw) = std.f64.sin_cos(foot.error * DEGREE)
+    let (st, ct) = std.f64.sin_cos(toe * DEGREE)
+    let hinge = up + (own.ball_fwd - own.ankle_fwd) * sw - (own.ankle_up - own.hinge_up) * cw
+    SwingLeg { ahead, up, tip_up: hinge + (own.toe_fwd - own.ball_fwd) * st - own.hinge_up * ct, pitch: foot.error, toe }
+}
+
+// RUN-4: the height of the hips in one step, first the contact with a force of one half sine, then free fall.
+pub fn RunGait.height(gait: RunGait, step_phase: f64) -> f64 {
+    let t = std.f64.rem_euclid(step_phase, 1.0) * gait.period / 2.0
+    let (c, f) = (gait.contact, gait.flight)
+    if t < c { return gait.height0 - G * f / 2.0 * t - G * t * t / 2.0 + G * (c + f) / 2.0 * (t - c / std.f64.PI * std.f64.sin(std.f64.PI * t / c)) }
+    let t = t - c
+    gait.height0 + G * f / 2.0 * t - G * t * t / 2.0
+}

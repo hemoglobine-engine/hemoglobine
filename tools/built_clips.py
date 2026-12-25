@@ -15,6 +15,9 @@ def names_in(file, kind):
 # Must match source_files in samples/studio/clip_sources.blood.
 def source_files(creature, name):
     folder = "animation" if creature == HUMAN else f"animation/{creature}"
+    if creature == HUMAN and (ASSETS / f"{folder}/compendium/{name}.json").exists():
+        body = json.loads((ASSETS / f"skeletons/{creature}.json").read_text())["body"]
+        return [f"{folder}/compendium/{name}.json", f"{folder}/compendium/human.json", f"skeletons/{creature}.json", f"skeletons/{body}"]
     keyed = f"{folder}/clips/{name}.json"
     is_keyed = (ASSETS / keyed).exists()
     has_steps = not is_keyed and name in names_in(ASSETS / folder / "steps.json", "steps")
