@@ -26,7 +26,7 @@ vertex StarVertex star_vs(uint vertex_id [[vertex_id]], constant View& view [[bu
     out.at = NOWHERE;
     out.place = 0;
     out.light = 0;
-    if (direction.y < -0.01 || length(direction - air_data.moon.xyz) < air_data.moon.w || magnitude > night.star_limit) return out;
+    if (length(direction - air_data.moon.xyz) < air_data.moon.w || magnitude > night.star_limit) return out;
     // The faintest star that the eye can see is as bright as the sky behind it. The eye sees nothing of a star that is fainter.
     float3 through = light_through_sky(view, air_data, transmittance_table, cloud_view, direction);
     float strength = pow(10.0, 0.4 * (night.star_limit - magnitude)) * dot(through, float3(0.2126, 0.7152, 0.0722)) - 1;
