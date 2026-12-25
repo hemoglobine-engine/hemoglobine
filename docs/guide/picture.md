@@ -332,7 +332,7 @@ A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`
 
 1. In Blender, export the model as glTF Binary (`.glb`) with normals and texture coordinates, with images and without compression. A `.glb` or a `.gltf` of a model pack needs no change. A `.gltf` reads its other files from its own folder.
 2. Put it into a folder with your model sources, for example `models/crate.glb`. The file name is the name of the model.
-3. Run `engine/tools/models.sh models assets/models`. It writes `assets/models/crate.body`, and the textures as `.dds` files into `assets/models/textures`. For them it needs `basisu`: `brew install basis_universal`.
+3. Run `engine/tools/models.sh models assets/models`. It writes `assets/models/crate.body`, and the textures as `.dds` files into `assets/models/textures`. Install `basisu` with `brew install basis_universal`. To keep only mip levels that fit in 1024 by 1024 pixels, run `engine/tools/models.sh --max-texture-size 1024 models assets/models`. This applies to glTF imports.
 4. Load it like each other model: `app.load_models("start", "assets/models", ["crate"])`.
 
 The model file takes over these parts of the glTF file:

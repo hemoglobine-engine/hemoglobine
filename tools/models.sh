@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
 # Makes TO/<name>.body, a model with its colours or materials and its levels of detail, from FROM/<name>.forma, FROM/<name>.glb or FROM/<name>.gltf: every file there, or the names given.
-#   tools/models.sh FROM TO [name ...]
+#   tools/models.sh [--max-texture-size PIXELS] FROM TO [name ...]
+# The texture limit discards the largest mip levels of the glTF textures before compression.
 # All named parts of a text make its model. A name that starts with _ is a help and makes nothing by itself.
 # An error or a warning of Forma stops the work.
 # A .glb or a .gltf comes from Blender or from a model pack. Its textures go into TO/textures, compressed as .dds. docs/guide/picture.md says what the engine reads of it.
 # It needs uv, for a .forma also Forma ($FORMA, or forma on the PATH), and for textures basisu (brew install basis_universal). A model is made again only when its file, a file that a .gltf names, Forma, tools/levels.py or what that imports changed.
 set -euo pipefail
 fail() { echo "models.sh: error: $1" >&2; exit 1; }
-[ $# -ge 2 ] || fail "FROM TO [name ...]"
+limit=0
+if [ "${1:-}" = --max-texture-size ]; then
+    [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || fail "expected a positive number of pixels"
+    limit=$2
+    shift 2
+fi
+[ $# -ge 2 ] || fail "[--max-texture-size PIXELS] FROM TO [name ...]"
 from=$1 to=$2; shift 2
 here=$(cd "$(dirname "$0")" && pwd)
 forma=${FORMA:-forma}
@@ -26,8 +33,8 @@ for n in "${names[@]}"; do
 	[ ${#sources[@]} -eq 1 ] || fail "$from has both ${sources[0]} and ${sources[1]}"
 	if [ "${sources[0]}" != "$n.forma" ]; then
 		file="$from/${sources[0]}"
-		hash=$( (echo "$levels"; uv run -q --script "$here/levels.py" --hash "$file") | shasum -a 256 | cut -c1-64)
-		is_made "$n" "$hash" || uv run -q --script "$here/levels.py" "$file" "$to/$n.body" "$hash" gltf
+		hash=$( (echo "$levels"; echo "$limit"; uv run -q --script "$here/levels.py" --hash "$file") | shasum -a 256 | cut -c1-64)
+		is_made "$n" "$hash" || uv run -q --script "$here/levels.py" "$file" "$to/$n.body" "$hash" gltf "$limit"
 		continue
 	fi
 	if [ -z "$forma_tool" ]; then

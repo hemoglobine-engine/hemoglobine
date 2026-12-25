@@ -287,7 +287,7 @@ def with_materials(m):
     return b"BOD3", b, counts
 
 
-def main(source, out, made_of, kind="forma"):
+def main(source, out, made_of, kind="forma", max_texture_size=0):
     model = Path(out).stem
     is_forma = kind == "forma"
     m = gltf_model.read(source, model, is_plain=True, missing_normals=normals) if is_forma else gltf_model.read(source, model)
@@ -296,7 +296,7 @@ def main(source, out, made_of, kind="forma"):
         if is_forma:
             sys.exit(1)
     if not is_forma:
-        m.pictures = textures.compress(m, Path(out).parent / "textures", model)
+        m.pictures = textures.compress(m, Path(out).parent / "textures", model, int(max_texture_size))
     version, b, counts = with_colours(m) if is_forma else with_materials(m)
     if m.left_out:
         print(f"levels.py: {model}: left out: {', '.join(sorted(m.left_out))}", file=sys.stderr)

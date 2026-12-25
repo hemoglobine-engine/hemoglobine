@@ -144,7 +144,8 @@ def lie_equally(a, b):
 class Folder:
     """The textures that the materials of a model share. The name of a file has a hash of all that made it, so a file that is there already is right, also when another model made it."""
 
-    def __init__(self, path, pictures, model):
+    def __init__(self, path, pictures, model, max_size):
+        self.max_size = max_size
         self.path, self.pictures, self.model, self.files = path, list(pictures.items()), model, []
         self.basisu = shutil.which("basisu")
         if self.basisu is None:
@@ -159,7 +160,7 @@ class Folder:
         sources = [self.pictures[x.picture] if isinstance(x, gltf_model.Map) else x for x in arguments]
         key = [hashlib.sha256(x[1]).hexdigest() if isinstance(x, tuple) else x for x in sources]
         name = next(x[0] for x in sources if isinstance(x, tuple)).rsplit("_", 1)[0]
-        file = f"{name}_{hashlib.sha256(repr((self.made_by, form, make.__name__, key)).encode()).hexdigest()[:8]}.dds"
+        file = f"{name}_{hashlib.sha256(repr((self.made_by, self.max_size, form, make.__name__, key)).encode()).hexdigest()[:8]}.dds"
         if file not in self.files:
             self.files.append(file)
             if not (self.path / file).is_file():
@@ -167,6 +168,9 @@ class Folder:
                     levels = make(*[x[1] if isinstance(x, tuple) else x for x in sources])
                 except (OSError, Image.DecompressionBombError) as error:
                     gltf_model.stop(self.model, f"cannot read the texture {name}: {error}")
+                # Choose from the finished mip chain so normals, roughness and mask coverage keep their filtering.
+                if self.max_size:
+                    levels = [level for level in levels if max(level.shape[:2]) <= self.max_size]
                 self.write(file, form, levels)
         return replace(map, picture=self.files.index(file))
 
@@ -198,11 +202,11 @@ class Folder:
         return blocks
 
 
-def compress(m, path, model):
+def compress(m, path, model, max_size=0):
     """Writes the textures of all materials and points the maps at them. It returns the names of the files."""
     if not m.pictures:
         return []
-    folder = Folder(path, m.pictures, model)
+    folder = Folder(path, m.pictures, model, max_size)
     for material in m.materials:
         base, metal_roughness, bumps, occlusion, emission, transmission = material.maps
         if base:
