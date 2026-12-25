@@ -1,0 +1,303 @@
+namespace locomotion
+
+@derive(Copy) pub struct FlightConfig {
+    pub follow_gain: f32 = 1.5
+    pub max_follow_speed: f32 = 7.0
+    pub landing_speed: f32 = 11.0
+    pub landing_deceleration: f32 = 5.5
+    pub steering_gain: [f32; 2] = [3.2, 7.0]
+    pub max_acceleration: [f32; 2] = [17.0, 26.0]
+    pub takeoff_velocity: math.Vec2 = math.Vec2 { x: 1.9, y: 2.5 }
+    pub flap_rate: [f32; 2] = [5.2, 4.0]
+    pub hop_distance: f32 = 0.16
+    pub hop_turn: f32 = 1.6
+    pub hop_interval: f32 = 3.7
+    pub hop_chance: f32 = 0.55
+    pub landing_tolerance: f32 = 0.05
+}
+
+pub struct BirdConfig { pub sit_clip: str, pub fly_clip: str, pub glide_clip: str, pub flap_clip: str, pub wing_bones: Vec<str>, pub flight: FlightConfig = FlightConfig {} }
+
+pub struct BirdRig { pub rig: skeleton.Rig, sit_clip: skeleton.Clip, fly_clip: skeleton.Clip, glide_clip: skeleton.Clip, flap_clip: skeleton.Clip, is_wing_bone: Vec<bool>, flight: FlightConfig }
+
+pub fn BirdRig.new(move rig: skeleton.Rig, plan: BirdConfig) -> BirdRig fails { skeleton.RigError } {
+    let flaps: Vec<bool> = Vec.filled(rig.bone_names.len(), false)
+    for name in plan.wing_bones { flaps[rig.get_bone(name)?] = true }
+    BirdRig {
+        sit_clip: rig.get_clip(plan.sit_clip)?, fly_clip: rig.get_clip(plan.fly_clip)?, glide_clip: rig.get_clip(plan.glide_clip)?, flap_clip: rig.get_clip(plan.flap_clip)?, is_wing_bone: flaps, flight: plan.flight,
+        rig: move rig
+    }
+}
+
+@derive(Copy, Eq) priv enum FlightState { Perched, TakingOff, Flying, Landing }
+
+@derive(Copy) pub struct BirdAnimator {
+    pub is_first_update: bool = true
+    pub clock: f32
+    pub position: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    accumulator: f32 = 0.0
+    state: FlightState = .Perched
+    state_time: f32 = 0.0
+    takeoff_delay: f32 = 0.0
+    velocity: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    yaw: skeleton.Spring = skeleton.Spring {}
+    pitch: skeleton.Spring = skeleton.Spring {}
+    roll: skeleton.Spring = skeleton.Spring {}
+    flap_amplitude: skeleton.Spring = skeleton.Spring {}
+    wing_open: skeleton.Spring = skeleton.Spring {}
+    leg_extension: skeleton.Spring = skeleton.Spring {}
+    body_dip: skeleton.Spring = skeleton.Spring {}
+    tail_pitch: skeleton.Spring = skeleton.Spring {}
+    tail_fan: skeleton.Spring = skeleton.Spring {}
+    flap_phase: f32 = 0.0
+    flap_rate: f32 = 0.0
+    hop_index: f32 = -1.0
+    hop_offset: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    hop_start: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    hop_start_time: f32 = -100.0
+    hop_turn: f32 = 0.0
+}
+
+@derive(Copy) pub struct WingPose {
+    pub wing_open: f32
+    pub perched_weight: f32
+    pub flap_amplitude: f32
+    pub leg_extension: f32
+    pub body_dip: f32
+    pub pitch: f32
+    pub roll: f32
+    pub tail_pitch: f32
+    pub tail_fan: f32
+    pub flap_phase: f32
+    pub time_since_hop: Option<f32>
+    pub rotation: math.Quat
+}
+
+priv const MAX_STEPS: f32 = 12.0
+
+priv fn clamp_length(v: math.Vec3, most: f32) -> math.Vec3 {
+    let length = v.length()
+    if length > most { v.scale(most / length) } else { v }
+}
+
+pub fn extrapolate(spring: skeleton.Spring, t: f32) -> f32 { spring.value + spring.velocity * t }
+
+pub fn BirdAnimator.new(own: f32) -> BirdAnimator { BirdAnimator { clock: own } }
+
+pub fn BirdAnimator.is_airborne(flier: BirdAnimator) -> bool { flier.state == .Flying || flier.state == .Landing }
+
+priv fn BirdAnimator.start_hop(mut flier: BirdAnimator, flight: FlightConfig, n: f32, along: math.Vec3) {
+    flier.hop_index = n
+    flier.hop_offset = along.scale((hash_noise(n, 3.0) - 0.5) * flight.hop_distance)
+    flier.hop_turn = (hash_noise(n, 9.0) - 0.5) * flight.hop_turn
+}
+
+pub fn BirdAnimator.update_perched(mut flier: BirdAnimator, wings: BirdRig, spot: math.Vec3, face: f32, along: math.Vec3, dt: f32) {
+    let flight = wings.flight
+    flier.clock += dt
+    flier.state_time += dt
+    let (h, n) = IdleClock { clock: flier.clock }.random_event(flight.hop_interval, flight.hop_chance, 0.3)
+    if flier.is_first_update {
+        flier.is_first_update = false
+        flier.state = .Perched
+        flier.start_hop(flight, n, along)
+        flier.hop_start = flier.hop_offset
+        flier.hop_start_time = -100.0
+        flier.position = spot.add(flier.hop_offset)
+        flier.reset_springs(face + flier.hop_turn)
+        return
+    }
+    if flier.state == .Flying || flier.state == .TakingOff {
+        flier.state = if flier.state == .Flying { .Landing } else { .Perched }
+        flier.state_time = 0.0
+        flier.hop_offset = math.Vec3.ZERO
+        flier.hop_start = flier.hop_offset
+        flier.hop_index = n
+    }
+    if flier.state == .Landing {
+        flier.run_steps(flight, dt, spot, math.Vec3.ZERO, face)
+        if flier.position.distance(spot) < flight.landing_tolerance || flier.state_time > 7.0 {
+            flier.state = .Perched
+            flier.state_time = 0.0
+            flier.body_dip.velocity += 0.55
+            flier.tail_pitch.velocity += 5.0
+            flier.velocity = math.Vec3.ZERO
+            flier.hop_start = flier.position.sub(spot)
+            flier.hop_start_time = flier.clock
+        }
+        return
+    }
+    if h >= 0.0 && n != flier.hop_index {
+        flier.hop_start = flier.hop_offset
+        flier.start_hop(flight, n, along)
+        flier.hop_start_time = flier.clock
+        flier.body_dip.velocity += 0.30
+    }
+    let k = (flier.clock - flier.hop_start_time) / 0.20
+    flier.position = spot.add(if k < 1.3 { flier.hop_start.lerp(flier.hop_offset, skeleton.saturate(k - 0.3)) } else { flier.hop_offset })
+    let (here, look) = (flier.position, face + flier.hop_turn)
+    flier.run_steps(flight, dt, here, math.Vec3.ZERO, look)
+}
+
+pub fn BirdAnimator.update_flying(mut flier: BirdAnimator, wings: BirdRig, mid: math.Vec3, pace: math.Vec3, own: math.Vec3, startle: f32, dt: f32) {
+    let flight = wings.flight
+    flier.clock += dt
+    flier.state_time += dt
+    let time = IdleClock { clock: flier.clock }
+    let to = mid.add(own).add(skeleton.vec3(time.drift(0.5, 1.0), 0.5 * time.drift(0.7, 4.0), time.drift(0.45, 7.0)))
+    if flier.is_first_update {
+        flier.is_first_update = false
+        flier.state = .Flying
+        flier.state_time = 0.0
+        flier.position = to
+        flier.velocity = pace
+        flier.reset_springs(std.f32.atan2(pace.z, pace.x))
+        flier.wing_open = skeleton.Spring { value: 1.0 }
+        flier.flap_amplitude = skeleton.Spring { value: 0.5 }
+        flier.leg_extension = skeleton.Spring {}
+        return
+    }
+    if flier.state == .Perched {
+        flier.state = .TakingOff
+        flier.state_time = 0.0
+        flier.takeoff_delay = startle
+    } else if flier.state == .Landing {
+        flier.state = .Flying
+        flier.state_time = 0.0
+    }
+    if flier.state == .TakingOff {
+        if flier.state_time > flier.takeoff_delay && flier.state_time - dt <= flier.takeoff_delay { flier.body_dip.velocity += 1.1 }
+        if flier.state_time > flier.takeoff_delay + 0.09 {
+            flier.state = .Flying
+            flier.state_time = 0.0
+            let flat = skeleton.vec3(pace.x, 0.0, pace.z)
+            let (s, k) = std.f32.sin_cos(flier.yaw.value)
+            flier.velocity = (
+                if flat.length_sq() > 0.01 { flat.normalize_or_zero() } else { skeleton.vec3(k, 0.0, s) }
+            ).scale(flight.takeoff_velocity.x).add(skeleton.vec3(0.0, flight.takeoff_velocity.y, 0.0))
+        }
+    }
+    flier.run_steps(flight, dt, to, pace, flier.yaw.value)
+}
+
+priv fn BirdAnimator.reset_springs(mut flier: BirdAnimator, face: f32) {
+    flier.accumulator = 0.0
+    flier.yaw = skeleton.Spring { value: face }
+    flier.pitch = skeleton.Spring {}
+    flier.roll = skeleton.Spring {}
+    flier.flap_amplitude = skeleton.Spring {}
+    flier.wing_open = skeleton.Spring {}
+    flier.leg_extension = skeleton.Spring { value: 1.0 }
+    flier.body_dip = skeleton.Spring {}
+    flier.tail_pitch = skeleton.Spring {}
+    flier.tail_fan = skeleton.Spring {}
+    flier.flap_rate = 0.0
+}
+
+priv fn BirdAnimator.run_steps(mut flier: BirdAnimator, flight: FlightConfig, dt: f32, to: math.Vec3, pace: math.Vec3, face: f32) {
+    let long = dt
+    if long > MAX_STEPS * skeleton.SPRING_TIME_STEP {
+        if flier.is_airborne() { flier.position = to }
+        long = MAX_STEPS * skeleton.SPRING_TIME_STEP
+    }
+    flier.accumulator += long
+    while flier.accumulator >= skeleton.SPRING_TIME_STEP {
+        flier.accumulator -= skeleton.SPRING_TIME_STEP
+        flier.step(flight, to, pace, face)
+    }
+}
+
+priv fn BirdAnimator.step(mut flier: BirdAnimator, flight: FlightConfig, to: math.Vec3, pace: math.Vec3, face: f32) {
+    let air = flier.is_airborne()
+    let flies = flier.state == .Flying
+    let leaves: f32 = if flies { 1.0 } else { 0.0 }
+    let flare: f32 = 0.0
+    let work: f32 = 0.0
+    if air {
+        let d = to.sub(flier.position)
+        let far = d.length()
+        let want = pace.add(clamp_length(d.scale(flight.follow_gain), flight.max_follow_speed))
+        if !flies {
+            let aim = d.add(skeleton.vec3(0.0, 0.10 * skeleton.smoothstep(0.1, 1.0, far), 0.0))
+            want = aim.normalize_or_zero().scale(std.f32.min(flight.landing_speed, std.f32.sqrt(2.0 * flight.landing_deceleration * far) + 0.25))
+            flare = skeleton.smoothstep(1.7, 0.5, far)
+        }
+        let how: u64 = if flies { 0 } else { 1 }
+        let push = clamp_length(want.sub(flier.velocity).scale(flight.steering_gain[how]), flight.max_acceleration[how])
+        flier.velocity = flier.velocity.add(push.scale(skeleton.SPRING_TIME_STEP))
+        flier.position = flier.position.add(flier.velocity.scale(skeleton.SPRING_TIME_STEP))
+        let speed = std.f32.sqrt(flier.velocity.x * flier.velocity.x + flier.velocity.z * flier.velocity.z)
+        let yaw = if flare > 0.6 { face } else if speed > 0.5 { std.f32.atan2(flier.velocity.z, flier.velocity.x) } else { flier.yaw.value }
+        let across = if speed > 0.5 { (push.z * flier.velocity.x - push.x * flier.velocity.z) / speed } else { 0.0 }
+        flier.yaw.step(flier.yaw.value + skeleton.wrap_angle(yaw - flier.yaw.value), 9.0)
+        flier.pitch.step(
+            std.f32.atan2(flier.velocity.y, std.f32.max(speed, 2.5)) * 0.75 * (1.0 - flare) + 0.85 * flare
+                + 0.35 * skeleton.smoothstep(0.5, 0.0, flier.state_time) * leaves,
+            10.0
+        )
+        flier.roll.step(std.f32.clamp(std.f32.atan2(across, 9.8) * 1.1, -1.0, 1.0) * (1.0 - flare), 9.0)
+        work = skeleton.saturate(flier.velocity.y * 0.16 + push.length() * 0.055 + 1.2 * skeleton.smoothstep(0.9, 0.1, flier.state_time) * leaves)
+        let (g, _) = IdleClock { clock: flier.clock }.random_event(2.1, 0.55, 0.5)
+        let glides = work < 0.5 && flare < 0.2 && (flier.velocity.y < -1.2 || g > 0.4 && g < 1.7)
+        flier.flap_amplitude.step(if glides { 0.0 } else { std.f32.max(0.55 + 0.45 * work, 0.95 * flare) }, 13.0)
+        flier.flap_rate = flight.flap_rate[0] + flight.flap_rate[1] * std.f32.max(work, flare)
+        flier.flap_phase += flier.flap_rate * skeleton.SPRING_TIME_STEP
+        if flier.flap_phase > 1024.0 { flier.flap_phase -= 1024.0 }
+        flier.wing_open.step(1.0, 34.0)
+    } else {
+        flier.yaw.step(flier.yaw.value + skeleton.wrap_angle(face - flier.yaw.value), 22.0)
+        flier.pitch.step(0.0, 14.0)
+        flier.roll.step(0.0, 14.0)
+        flier.flap_amplitude.step(0.0, 18.0)
+        flier.wing_open.step(0.0, if flier.state_time < 0.16 { 2.0 } else { 20.0 })
+        flier.velocity = math.Vec3.ZERO
+        flier.flap_rate = 0.0
+    }
+    flier.leg_extension.step(if air { std.f32.max(flare, skeleton.smoothstep(0.35, 0.12, flier.state_time) * leaves) } else { 1.0 }, 16.0)
+    flier.body_dip.step(0.0, 24.0, 0.55)
+    flier.tail_pitch.step(0.5 * flare - 0.1 * work, 17.0, 0.4)
+    flier.tail_fan.step(if air { 0.5 + 1.4 * flare } else { 0.0 }, 16.0)
+}
+
+pub fn BirdAnimator.position(flier: BirdAnimator) -> math.Vec3 { flier.position.add(flier.velocity.scale(flier.accumulator)) }
+pub fn BirdAnimator.heading(flier: BirdAnimator) -> f32 { extrapolate(flier.yaw, flier.accumulator) }
+
+pub fn BirdAnimator.wing_pose(flier: BirdAnimator) -> WingPose {
+    let left = flier.accumulator
+    let open = std.f32.clamp(extrapolate(flier.wing_open, left), 0.0, 1.05)
+    let climb = extrapolate(flier.pitch, left)
+    let roll = extrapolate(flier.roll, left)
+    WingPose {
+        wing_open: open, perched_weight: 1.0 - skeleton.smoothstep(0.2, 0.9, open), flap_amplitude: std.f32.clamp(extrapolate(flier.flap_amplitude, left), 0.0, 1.1),
+        leg_extension: std.f32.clamp(extrapolate(flier.leg_extension, left), 0.0, 1.0), body_dip: extrapolate(flier.body_dip, left), pitch: climb, roll, tail_pitch: extrapolate(flier.tail_pitch, left),
+        tail_fan: extrapolate(flier.tail_fan, left), flap_phase: flier.flap_phase + flier.flap_rate * left,
+        time_since_hop: if flier.state == .Perched { .Some(flier.clock - flier.hop_start_time) } else { .None },
+        rotation: math.Quat.from_rotation_y(-flier.heading() - std.f32.PI / 2.0).mul(math.Quat.from_rotation_x(climb)).mul(math.Quat.from_rotation_z(-roll))
+    }
+}
+
+pub fn BirdRig.bone_pose(wings: BirdRig, spread: WingPose, bone: u64) -> skeleton.BoneTransform {
+    let sum = skeleton.BoneBlend {}
+    if wings.is_wing_bone[bone] {
+        sum.add(wings.rig.sample(wings.glide_clip, 0.0, bone), 1.0 - std.f32.min(1.0, spread.flap_amplitude))
+        sum.add(wings.rig.sample(wings.flap_clip, spread.flap_phase, bone), std.f32.min(1.0, spread.flap_amplitude))
+    } else {
+        sum.add(wings.rig.sample(wings.sit_clip, 0.0, bone), spread.perched_weight)
+        sum.add(wings.rig.sample(wings.fly_clip, 0.0, bone), 1.0 - spread.perched_weight)
+    }
+    sum.mean(wings.rig.rest_pose[bone])
+}
+
+pub fn BirdAnimator.write_bones(flier: BirdAnimator, wings: BirdRig, size: f32, foot: math.Vec3, mut out: Vec<f32>) {
+    let spread = flier.wing_pose()
+    let from = flier.position().sub(foot)
+    let model: [skeleton.BoneTransform; 64] = [skeleton.BoneTransform.REST; 64]
+    for i in 0..std.num.min(wings.rig.bone_names.len(), MAX_BONES) {
+        let own = wings.bone_pose(spread, i)
+        let up = wings.rig.parents[i]
+        model[i] = if up < 0 { own } else { model[up.to_u64()].compose(own) }
+        skeleton.write_bone_matrix(
+            spread.rotation.mul(model[i].rotation), spread.rotation.mul_vec3(model[i].position).scale(size).add(from), math.Vec3.splat(size), wings.rig.model_rest_pose[i].position, mut out
+        )
+    }
+}

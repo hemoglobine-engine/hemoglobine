@@ -1,0 +1,128 @@
+namespace camera
+
+@derive(Copy) pub struct Camera {
+    pub eye: math.Vec3
+    pub right: math.Vec3
+    pub up: math.Vec3
+    pub back: math.Vec3
+    pub tan_half_fov: f32
+    pub near: f32 = 0.05
+}
+
+pub fn Camera.orbit(target: math.Vec3, heading: f32, pitch: f32, dist: f32, fov: f32) -> Camera {
+    let rad = std.f32.PI / 180.0
+    let (sh, ch) = std.f32.sin_cos(heading * rad)
+    let (sp, cp) = std.f32.sin_cos(pitch * rad)
+    let back = math.Vec3.new(sh * cp, sp, ch * cp)
+    Camera {
+        eye: target.add(back.scale(dist)), right: math.Vec3.new(ch, 0.0, -sh), up: math.Vec3.new(-sh * sp, cp, -ch * sp), back,
+        tan_half_fov: std.f32.tan(fov * 0.5 * rad)
+    }
+}
+
+pub struct View {
+    pub cam: Camera
+    pub w: f32
+    pub h: f32
+    pub pixel_scale: f32
+    pub render_scale: f32 = 1.0
+    pub time: f32
+    pub data: ViewData = EMPTY_VIEW_DATA
+    /// `data`, and after it the fields of the game.
+    pub constants: Vec<f32>
+    pub frustum_override: Option<Frustum> = .None
+}
+
+pub fn View.new() -> View {
+    let o = math.Vec3.ZERO
+    View { cam: Camera { eye: o, right: math.Vec3.X, up: math.Vec3.Y, back: math.Vec3.Z, tan_half_fov: 0.27 }, w: 1.0, h: 1.0, pixel_scale: 1.0, time: 0.0, constants: [] }
+}
+
+pub fn View.set(mut view: View, camera: Camera, sun: math.Vec3, shadow: f32, w: u64, h: u64, scale: f32, seconds: f32) {
+    view.cam = camera
+    view.w = std.f32.max(std.f32.round(w.to_f32() * view.render_scale), 16.0)
+    view.h = std.f32.max(std.f32.round(h.to_f32() * view.render_scale), 16.0)
+    view.pixel_scale = scale * view.render_scale
+    view.time = seconds
+    let py = 1.0 / camera.tan_half_fov
+    let px = py * view.h / view.w
+    let ex = -camera.right.dot(camera.eye)
+    let ey = -camera.up.dot(camera.eye)
+    let ez = -camera.back.dot(camera.eye)
+    view.data = ViewData {
+        clip: [
+            platform.float4(camera.right.x * px, camera.up.x * py, 0.0, -camera.back.x), platform.float4(camera.right.y * px, camera.up.y * py, 0.0, -camera.back.y)
+            platform.float4(camera.right.z * px, camera.up.z * py, 0.0, -camera.back.z), platform.float4(ex * px, ey * py, camera.near, -ez)
+        ]
+        eye: platform.float4_from(camera.eye, seconds), right: platform.float4_from(camera.right, px), up: platform.float4_from(camera.up, py), back: platform.float4_from(camera.back, camera.near)
+        size: platform.float4(view.w, view.h, 1.0 / view.w, 1.0 / view.h), unit: platform.float4(scale, py * view.h * 0.5, 0.0, 0.0), sun: platform.float4_from(sun, shadow)
+    }
+    view.constants.clear()
+    platform.push_shader_data(mut view.constants, view.data)
+}
+
+/// Takes the constants of `view`, with the fields of the game, and puts its own data in front.
+priv fn View.copy_constants(mut out: View, view: View, data: ViewData) {
+    out.data = data
+    out.constants.clear()
+    for x in view.constants { out.constants.push(x) }
+    let _ = data.write_floats(0, mut out.constants)
+}
+
+pub fn View.set_sun(mut view: View, direction: math.Vec3, shadow_strength: f32) {
+    for (offset, value) in [(40u64, direction.x), (41, direction.y), (42, direction.z), (43, shadow_strength)] { view.constants[offset] = value }
+}
+
+pub fn View.set_shadow_camera(mut out: View, camera: Camera, view: View, px: u64) {
+    out.cam = camera
+    out.w = px.to_f32()
+    out.h = px.to_f32()
+    out.pixel_scale = view.pixel_scale
+    let p = 1.0 / camera.tan_half_fov
+    let axes = [camera.right.scale(p), camera.up.scale(p), math.Vec3.ZERO, camera.back.scale(-1.0)]
+    let time = std.simd.f32x4.to_array(view.data.eye)[3]
+    let unit = std.simd.f32x4.to_array(view.data.unit)
+    let sun = std.simd.f32x4.to_array(view.data.sun)
+    out.copy_constants(view, ViewData {
+        clip: [
+            platform.float4(axes[0].x, axes[1].x, axes[2].x, axes[3].x), platform.float4(axes[0].y, axes[1].y, axes[2].y, axes[3].y), platform.float4(axes[0].z, axes[1].z, axes[2].z, axes[3].z)
+            platform.float4(-axes[0].dot(camera.eye), -axes[1].dot(camera.eye), camera.near, -axes[3].dot(camera.eye))
+        ]
+        eye: platform.float4_from(camera.eye, time), right: platform.float4_from(camera.right, p), up: platform.float4_from(camera.up, p), back: platform.float4_from(camera.back, camera.near)
+        size: platform.float4(out.w, out.h, 1.0 / out.w, 1.0 / out.h), unit: platform.float4(unit[0], p * out.h * 0.5, unit[2], unit[3]), sun: platform.float4(sun[0], sun[1], sun[2], -1.0)
+    })
+}
+
+pub fn View.window_scale(view: View) -> f32 { view.pixel_scale / view.render_scale }
+
+pub fn View.pixels_per_meter(view: View, depth: f32) -> f32 { view.h * 0.5 / (view.cam.tan_half_fov * std.f32.max(depth, 1.0e-4)) }
+
+pub fn View.screen_to_ray(view: View, x: f32, y: f32) -> math.Ray {
+    let nx = (x / view.w * 2.0 - 1.0) * view.cam.tan_half_fov * view.w / view.h
+    let ny = (1.0 - y / view.h * 2.0) * view.cam.tan_half_fov
+    let d = view.cam.right.scale(nx).add(view.cam.up.scale(ny)).sub(view.cam.back)
+    math.Ray { origin: view.cam.eye, dir: d.normalize_or_zero() }
+}
+
+pub fn View.world_to_screen(view: View, p: math.Vec3) -> math.Vec3 {
+    let d = p.sub(view.cam.eye)
+    let z = -d.dot(view.cam.back)
+    let k = view.pixels_per_meter(z)
+    math.Vec3.new(view.w * 0.5 + d.dot(view.cam.right) * k, view.h * 0.5 - d.dot(view.cam.up) * k, z)
+}
+
+pub fn View.set_orthographic(
+    mut out: View, view: View, right: math.Vec3, up: math.Vec3, back: math.Vec3, x: f32, y: f32, half: f32, depth: f32, lift: f32
+) -> [[f32; 4]; 4] {
+    let rows = [
+        [right.x / half, right.y / half, right.z / half, -x / half],
+        [up.x / half, up.y / half, up.z / half, -y / half],
+        [back.x / depth, back.y / depth, back.z / depth, lift],
+        [0.0, 0.0, 0.0, 1.0f32],
+    ]
+    let clip = [ZERO; 4]
+    for c in 0..4 { clip[c] = platform.float4(rows[0][c], rows[1][c], rows[2][c], rows[3][c]) }
+    out.copy_constants(view, ViewData { clip, ..view.data })
+    out.frustum_override = .Some(Frustum.orthographic(right, up, x, y, half))
+    rows
+}

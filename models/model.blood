@@ -1,0 +1,200 @@
+namespace models
+
+// Must match `body_point` in `shaders/models.metal`.
+
+pub const VERTEX_STRIDE: u64 = 9
+
+@derive(Copy) pub struct Lod { pub start: f32, pub first_index: u64, pub index_count: u64 }
+
+pub struct Piece { pub group: u32, pub visibility_rule: u32, pub role: u32, pub walls: Vec<u32> }
+
+@derive(Copy) pub struct LodLine { pub start: math.Vec3, pub end: math.Vec3, pub width: f32, pub lod_start: f32, pub lod_end: f32, pub group: u8 = 0 }
+
+@derive(Copy) pub struct GlassTriangle { pub a: math.Vec3, pub b: math.Vec3, pub c: math.Vec3, pub lod_end: f32, pub group: u8 = 0 }
+
+pub struct Model {
+    pub name: str
+    pub bounds_min: math.Vec3
+    pub bounds_max: math.Vec3
+    pub center: math.Vec3
+    pub lod_end: f32
+    pub vertices: Vec<u32>
+    pub indices: Vec<u32>
+    pub lods: Vec<Lod>
+    pub shadow_lod: Option<Lod>
+    pub lines: Vec<LodLine>
+    pub panes: Vec<GlassTriangle>
+    pub pieces: Vec<Piece>
+    pub tints: Vec<u32>
+    pub part_names: Vec<str>
+}
+
+pub fn Model.vertex_count(solid: Model) -> u64 { solid.vertices.len() / VERTEX_STRIDE }
+pub fn Model.longest_side(solid: Model) -> f32 { std.f32.max(solid.bounds_max.x - solid.bounds_min.x, std.f32.max(solid.bounds_max.y - solid.bounds_min.y, solid.bounds_max.z - solid.bounds_min.z)) }
+
+pub fn find_lod(levels: [Lod], f: f32) -> u64 {
+    let at: u64 = 0
+    for k in 1..levels.len() { if levels[k].start <= f { at = k } }
+    at
+}
+
+pub fn vertex_position(verts: [u32], i: u32) -> math.Vec3 {
+    let o = i.to_u64() * VERTEX_STRIDE
+    math.Vec3.new(std.f32.from_bits(verts[o]), std.f32.from_bits(verts[o + 1]), std.f32.from_bits(verts[o + 2]))
+}
+
+priv struct ByteReader { data: Vec<u8>, offset: u64 }
+priv fn ByteReader.read_i32(mut bytes: ByteReader) -> i32 {
+    bytes.offset += 4
+    std.bytes.load_i32_le(bytes.data, bytes.offset - 4)
+}
+priv fn ByteReader.read_count(mut bytes: ByteReader) -> u64 { std.num.max(bytes.read_i32(), 0).to_u64() }
+priv fn ByteReader.read_f32(mut bytes: ByteReader) -> f32 {
+    bytes.offset += 4
+    std.f32.from_bits(std.bytes.load_u32_le(bytes.data, bytes.offset - 4))
+}
+priv fn ByteReader.read_vec3(mut bytes: ByteReader) -> math.Vec3 {
+    let x = bytes.read_f32()
+    let y = bytes.read_f32()
+    math.Vec3.new(x, y, bytes.read_f32())
+}
+
+pub fn pack_half2x16(a: f32, b: f32) -> u32 { a.to_f16().to_bits().to_u32() | b.to_f16().to_bits().to_u32() << 16 }
+
+priv fn read_index(d: [u8], at: u64, wide: bool) -> u32 { if wide { std.bytes.load_u32_le(d, at) } else { std.bytes.load_u16_le(d, at).to_u32() } }
+
+priv fn resolve_lod_end(x: f32, gone: f32) -> f32 { if x <= 0.0 || x > gone { gone } else { x } }
+
+priv fn has_tag(d: [u8], at: u64, tag: [u8; 4]) -> bool { at + 8 <= d.len() && d[at] == tag[0] && d[at + 1] == tag[1] && d[at + 2] == tag[2] && d[at + 3] == tag[3] }
+
+priv fn decompress(file: [u8]) -> Option<Vec<u8>> {
+    if file.len() < 80 || file[0] != 66 || file[1] != 79 || file[2] != 68 || file[3] != 50 { return .None }
+    let size = std.bytes.load_u32_le(file, 68).to_u64()
+    let options = std.compress.deflate.Options { max_out: size + 64, size_hint: size }
+    let .Some(raw) = (try std.compress.deflate.inflate_zlib(file[72..], options)).ok() else { return .None }
+    if raw.len() != size || size < 40 { .None } else { .Some(raw) }
+}
+
+pub fn Model.decode(name: str, file: [u8], share: f32) -> Option<Model> {
+    let .Some(raw) = decompress(file) else { return .None }
+    let size = raw.len()
+    let bytes = ByteReader { data: raw, offset: 0 }
+    let lo = bytes.read_vec3()
+    let hi = bytes.read_vec3()
+    let nv = bytes.read_count()
+    let nl = bytes.read_count()
+    let ns = bytes.read_count()
+    let nw = bytes.read_count()
+    let from: Vec<f32> = []
+    for _ in 0..nl { from.push(bytes.read_f32()) }
+    let counts: Vec<u64> = []
+    for _ in 0..nl { counts.push(bytes.read_count()) }
+
+    let mid = lo.add(hi).scale(0.5)
+    let span = hi.sub(lo)
+    let longest = std.f32.max(span.x, std.f32.max(span.y, span.z))
+    let gone = longest / share
+    let step = [span.x / 65535.0, span.y / 65535.0, span.z / 65535.0]
+    let half = [span.x * 0.5, span.y * 0.5, span.z * 0.5]
+    let foot = [pack_half2x16(-mid.x, -mid.y), pack_half2x16(-mid.z, gone)]
+
+    let p_pos = bytes.offset
+    let p_nrm = p_pos + nv * 6
+    let p_rise = p_nrm + nv * 3
+    let p_sink = p_rise + nv * 8
+    let p_way = p_sink + nv * 8
+    let p_index = p_way + nv * 4
+    if p_index > size { return .None }
+    let d = bytes.data
+    let verts: Vec<u32> = Vec.with_capacity(nv * VERTEX_STRIDE)
+    for i in 0..nv {
+        for a in 0..3 {
+            let u = std.bytes.load_u16_le(d, p_pos + (a * nv + i) * 2).to_f32()
+            verts.push((u * step[a] - half[a]).to_bits())
+        }
+        verts.push(d[p_nrm + i].to_u32() | d[p_nrm + nv + i].to_u32() << 8 | d[p_nrm + nv * 2 + i].to_u32() << 16)
+        let q = d[p_way + nv * 3 + i].to_u32()
+        let group = if q > 127 { 127 + (256 - q) } else { q }
+        verts.push(d[p_way + i].to_u32() | d[p_way + nv + i].to_u32() << 8 | d[p_way + nv * 2 + i].to_u32() << 16 | (group & 255) << 24)
+        for plane in [p_rise, p_sink] {
+            let w: [u32; 4] = [0; 4]
+            for a in 0..4 { w[a] = std.bytes.load_u16_le(d, plane + (a * nv + i) * 2).to_u32() }
+            let s = std.f16.from_bits(w[3].to_u16()).to_f32()
+            if plane == p_sink && (s <= 0.0 || s >= gone) {
+                verts.push(foot[0])
+                verts.push(foot[1])
+            } else {
+                verts.push(w[0] | w[1] << 16)
+                verts.push(w[2] | w[3] << 16)
+            }
+        }
+    }
+
+    let wide = nv >= 65536
+    let each: u64 = if wide { 4 } else { 2 }
+    let index: Vec<u32> = []
+    let levels: Vec<Lod> = []
+    bytes.offset = p_index
+    for l in 0..nl {
+        levels.push(Lod { start: from[l], first_index: index.len(), index_count: counts[l] })
+        for k in 0..counts[l] { index.push(read_index(bytes.data, bytes.offset + k * each, wide)) }
+        bytes.offset += counts[l] * each
+    }
+
+    let lines: Vec<LodLine> = Vec.with_capacity(ns)
+    for _ in 0..ns {
+        let a = bytes.read_vec3().sub(mid)
+        let b = bytes.read_vec3().sub(mid)
+        let width = bytes.read_f32()
+        let comes = bytes.read_f32()
+        lines.push(LodLine { start: a, end: b, width, lod_start: comes, lod_end: resolve_lod_end(bytes.read_f32(), gone) })
+    }
+    let panes: Vec<GlassTriangle> = Vec.with_capacity(nw)
+    for _ in 0..nw {
+        let a = bytes.read_vec3().sub(mid)
+        let b = bytes.read_vec3().sub(mid)
+        let c = bytes.read_vec3().sub(mid)
+        panes.push(GlassTriangle { a, b, c, lod_end: resolve_lod_end(bytes.read_f32(), gone) })
+    }
+    let pieces: Vec<Piece> = []
+    let cast: Option<Lod> = .None
+    let tints: Vec<u32> = []
+    let parts: Vec<str> = []
+    if bytes.offset + 4 <= size {
+        let groups = bytes.read_count()
+        for _ in 0..groups {
+            let number = bytes.read_count().to_u32()
+            let rule = bytes.read_count().to_u32()
+            let walls: Vec<u32> = []
+            for _ in 0..bytes.read_count() { walls.push(bytes.read_count().to_u32()) }
+            pieces.push(Piece { group: number, visibility_rule: rule & 3, role: rule >> 2, walls })
+        }
+        if groups > 0 {
+            for k in 0..ns { lines[k].group = bytes.data[bytes.offset + k] }
+            for k in 0..nw { panes[k].group = bytes.data[bytes.offset + ns + k] }
+            bytes.offset += ns + nw
+        }
+        if has_tag(bytes.data, bytes.offset, [67, 65, 83, 84]) {
+            bytes.offset += 4
+            let count = bytes.read_count()
+            cast = .Some(Lod { start: 0.0, first_index: index.len(), index_count: count })
+            for k in 0..count { index.push(read_index(bytes.data, bytes.offset + k * each, wide)) }
+            bytes.offset += count * each
+        }
+        if has_tag(bytes.data, bytes.offset, [84, 73, 78, 84]) {
+            bytes.offset += 4
+            let count = bytes.read_count()
+            for k in 0..count { tints.push(std.bytes.load_u32_le(bytes.data, bytes.offset + k * 4)) }
+            bytes.offset += count * 4
+        }
+        if has_tag(bytes.data, bytes.offset, [80, 65, 82, 84]) {
+            bytes.offset += 4
+            for _ in 0..bytes.read_count() {
+                let long = bytes.read_count()
+                parts.push(std.text.from_utf8_lossy(bytes.data.view_of()[bytes.offset..bytes.offset + long]))
+                bytes.offset += long
+            }
+        }
+    }
+    .Some(Model { name: name.clone(), bounds_min: lo, bounds_max: hi, center: mid, lod_end: gone, vertices: verts, indices: index, lods: levels, shadow_lod: cast, lines, panes, pieces, tints, part_names: parts })
+}

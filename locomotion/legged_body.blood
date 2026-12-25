@@ -1,0 +1,301 @@
+namespace locomotion
+
+@derive(Copy) pub struct ActivePose { pub pose_index: u64, pub weight: f32 = 1.0, pub time: f32 = 0.0 }
+
+@derive(Copy) pub struct GaitInput {
+    pub position: math.Vec2
+    pub heading: f32
+    pub gait_speeds: Option<[f32; 4]> = .None
+    pub lying_weight: f32 = 0.0
+    pub final_pose: Option<u64> = .None
+}
+
+@derive(Copy) pub struct FootTarget { pub position: math.Vec3, pub phase: FootPhase, pub is_unlocked: bool = false }
+
+@derive(Copy) pub struct PlantedFoot {
+    pub position: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub is_grounded: bool = true
+    pub step_count: u32 = 0
+    offset: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    start_progress: f32 = 0.0
+    duration: f32 = 0.0
+    elapsed: f32 = 0.0
+}
+
+pub struct LeggedBody {
+    pub position: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub heading: f32 = 0.0
+    pub height: f32 = 0.0
+    pub speed: f32 = 0.0
+    pub phase: f32 = 0.0
+    pub clock: f32 = 0.0
+    pub is_first_update: bool = true
+    pub feet: Vec<PlantedFoot> = []
+    pub pose: Vec<skeleton.BoneTransform> = []
+    weights: Vec<skeleton.Spring> = []
+    pose_times: Vec<f32> = []
+    blends: Vec<skeleton.BoneBlend> = []
+    final_pose_time: f32 = 0.0
+    hip_drop: skeleton.Spring = skeleton.Spring {}
+}
+
+priv const MIN_MOVE_SPEED: f32 = 0.05
+priv const MAX_CYCLE_RATE: f32 = 4.5
+priv const AIRBORNE_SPEED_RATIO: f32 = 1.6
+priv const FINAL_POSE_BLEND_TIME: f32 = 0.2
+priv const GAIT_BLEND_HALF_LIFE: f32 = 0.18
+priv const POSE_BLEND_HALF_LIFE: f32 = 0.12
+
+pub fn rate_from_half_life(s: f32) -> f32 { 1.3862944 / s }
+
+pub fn LeggedBody.new(own: f32) -> LeggedBody { LeggedBody { clock: own, phase: skeleton.fract(own * 0.37) } }
+
+pub fn LeggedBody.origin(body: LeggedBody) -> math.Vec3 { skeleton.vec3(body.position.x, body.height, body.position.y) }
+
+pub fn LeggedBody.rotation(body: LeggedBody, build: BodyRig) -> math.Quat { math.Quat.from_rotation_y(build.forward_angle - body.heading) }
+
+pub fn LeggedBody.move_to(mut body: LeggedBody, build: BodyRig, at: math.Vec2, face: f32, dt: f32) -> bool {
+    let fresh = body.is_first_update
+    body.is_first_update = false
+    while body.feet.len() < build.legs.len() { body.feet.push(PlantedFoot {}) }
+    while body.weights.len() < build.gaits.len() + build.pose_clips.len() { body.weights.push(skeleton.Spring {}) }
+    while body.pose_times.len() < build.pose_clips.len() { body.pose_times.push(0.0) }
+    let speed = if fresh || dt <= 0.0 { 0.0 } else { at.distance(body.position) / dt }
+    body.speed = if fresh { 0.0 } else { std.f32.lerp(speed, body.speed, std.f32.exp(-dt * 25.0)) }
+    body.position = at
+    body.heading = face
+    body.clock += std.f32.min(dt, 0.1)
+    fresh
+}
+
+pub fn LeggedBody.is_airborne(body: LeggedBody, fastest: f32) -> bool { body.speed > fastest * AIRBORNE_SPEED_RATIO }
+
+pub fn LeggedBody.step<L: interfaces.Terrain>(mut body: LeggedBody, build: BodyRig, ask: GaitInput, poses: [ActivePose], land: L, dt: f32) {
+    if dt <= 0.0 && !body.is_first_update { return }
+    let fresh = body.move_to(build, ask.position, ask.heading, dt)
+    let paces: [f32; 4] = [0.0; 4]
+    for i in 0..build.gaits.len() { paces[i] = if ask.gait_speeds is .Some(own) { own[i] } else { build.gaits[i].speed } }
+    let flies = body.is_airborne(paces[build.gaits.len() - 1])
+    let lies = ask.lying_weight
+    let ends: f32 = 0.0
+    if ask.final_pose is .Some(k) {
+        let long = build.rig.duration(build.pose_clips[k])
+        body.final_pose_time = if fresh { long } else { std.f32.min(body.final_pose_time + dt, long) }
+        ends = if fresh { 1.0 } else { skeleton.smoothstep(0.0, FINAL_POSE_BLEND_TIME, body.final_pose_time) }
+        lies = skeleton.smoothstep(0.05, 0.5, body.final_pose_time / long)
+    } else { body.final_pose_time = 0.0 }
+    body.blend_pose(build, ask, paces, poses, ends, fresh, dt)
+    body.place_feet(build, land, lies, flies, fresh, dt)
+}
+
+priv fn gait_weights(speed: f32, paces: [f32; 4], count: u64) -> [f32; 4] {
+    let out: [f32; 4] = [0.0; 4]
+    let band = std.f32.max(0.15 * paces[std.num.min(1, count - 1)], 0.2)
+    let left: f32 = 1.0
+    for i in 0..count {
+        let on = if i + 1 < count { skeleton.saturate((speed - (paces[i] + paces[i + 1]) * 0.5 + band) / (2.0 * band)) } else { 0.0 }
+        out[i] = left * (1.0 - on)
+        left *= on
+    }
+    out
+}
+
+priv fn LeggedBody.blend_pose(mut body: LeggedBody, build: BodyRig, ask: GaitInput, paces: [f32; 4], poses: [ActivePose], ends: f32, fresh: bool, dt: f32) {
+    let gaits = build.gaits.len()
+    let going = ask.lying_weight <= 0.0 && body.speed > MIN_MOVE_SPEED
+    for held in poses { body.pose_times[held.pose_index] = held.time }
+    if ask.final_pose is .None || fresh {
+        let to = gait_weights(body.speed, paces, gaits)
+        for i in 0..body.weights.len() {
+            let want: f32 = 0.0
+            if i < gaits { if going { want = to[i] } } else if !going { for held in poses { if held.pose_index + gaits == i { want = held.weight } } }
+            let ease = if i < gaits { GAIT_BLEND_HALF_LIFE } else { POSE_BLEND_HALF_LIFE }
+            if fresh { body.weights[i] = skeleton.Spring { value: want } } else { body.weights[i].follow(want, rate_from_half_life(ease), dt) }
+        }
+    }
+    let rate: f32 = 0.0
+    let sum: f32 = 0.0
+    let fast: f32 = 0.0
+    for i in 0..gaits {
+        let w = std.f32.max(body.weights[i].value, 0.0)
+        rate += w * body.speed / (build.gaits[i].speed * build.gaits[i].duration)
+        sum += w
+        if i > 0 { fast += body.weights[i].value }
+    }
+    if sum > 1.0e-4 { body.phase = skeleton.fract(body.phase + std.f32.min(rate / sum, MAX_CYCLE_RATE) * dt) }
+    let breath = (1.0 - skeleton.saturate(fast)) * (1.0 - ends)
+    let bones = build.rest_positions.len()
+    body.blends.clear()
+    for _ in 0..bones { body.blends.push(skeleton.BoneBlend {}) }
+    if ends < 1.0 {
+        for c in 0..body.weights.len() {
+            let share = body.weights[c].value
+            if share <= 1.0e-3 { continue }
+            let moment = if c < gaits {
+                build.rig.sample_time(build.gaits[c].clip, body.phase * build.gaits[c].duration)
+            } else {
+                build.rig.sample_time(build.pose_clips[c - gaits], body.pose_times[c - gaits])
+            }
+            for i in 0..bones { body.blends[i].add(build.rig.sample_at(moment, i), share * (1.0 - ends)) }
+        }
+    }
+    if ends > 0.0 { if ask.final_pose is .Some(k) {
+        let moment = build.rig.sample_time(build.pose_clips[k], body.final_pose_time)
+        for i in 0..bones { body.blends[i].add(build.rig.sample_at(moment, i), ends) }
+    } }
+    let breathes: Option<skeleton.SampleTime> = .None
+    if breath > 0.0 { if build.breath_clip is .Some(clip) { breathes = .Some(build.rig.sample_time(clip, body.clock)) } }
+    body.pose.clear()
+    for i in 0..bones {
+        let bone = body.blends[i].mean(build.rig.rest_pose[i])
+        if breathes is .Some(moment) { build.rig.apply_additive_at(mut bone, i, moment, breath) }
+        bone.position = bone.position.scale(build.scale)
+        let under = build.rig.parents[i]
+        body.pose.push(if under < 0 { bone } else { body.pose[under.to_u64()].compose(bone) })
+    }
+}
+
+pub fn LeggedBody.align_to_ground<L: interfaces.Terrain>(mut body: LeggedBody, build: BodyRig, land: L, lies: f32) -> math.Quat {
+    let (sn, cs) = std.f32.sin_cos(body.heading)
+    let ahead = math.Vec2.new(cs, sn)
+    let right = math.Vec2.new(-sn, cs)
+    let reach = build.leg_length()
+    let fore = average_height(land, body.position.add(ahead.scale(build.front_leg_offset)), 0.3 * reach)
+    let hind = average_height(land, body.position.add(ahead.scale(build.rear_leg_offset)), 0.3 * reach)
+    let long = build.front_leg_offset - build.rear_leg_offset
+    body.height = hind - (fore - hind) * build.rear_leg_offset / long
+    let side = right.scale(0.35 * reach)
+    let climb = std.f32.clamp((fore - hind) / long, -1.0, 1.0)
+    let roll = std.f32.clamp((land.height(body.position.sub(side)) - land.height(body.position.add(side))) / (0.7 * reach), -0.6, 0.6)
+    math.Quat.from_axis_angle(build.forward.cross(math.Vec3.Y), std.f32.atan(climb)).mul(
+        math.Quat.from_axis_angle(build.forward, std.f32.atan(roll) * std.f32.lerp(0.45, 1.0, skeleton.saturate(lies)))
+    )
+}
+
+priv fn LeggedBody.place_feet<L: interfaces.Terrain>(mut body: LeggedBody, build: BodyRig, land: L, lies: f32, flies: bool, fresh: bool, dt: f32) {
+    let legs = build.legs.len()
+    let reach = build.leg_length()
+    let tilt = body.align_to_ground(build, land, lies)
+    let own = body.rotation(build)
+    let foot = body.origin()
+    let gait: u64 = 0
+    for i in 1..build.gaits.len() { if body.weights[i].value > body.weights[gait].value { gait = i } }
+    let wish: [FootTarget; 8] = [FootTarget { position: math.Vec3.ZERO, phase: FootPhase { is_grounded: true, progress: 0.0 } }; 8]
+    for n in 0..legs {
+        let leg = build.legs[n]
+        let p = body.pose[leg.foot_bone ?? leg.lower_bone].position
+        let w = own.mul_vec3(p)
+        let at = skeleton.vec3(foot.x + w.x, land.height(math.Vec2.new(foot.x + w.x, foot.z + w.z)) + p.y, foot.z + w.z)
+        if lies > 0.0 { at = at.lerp(foot.add(own.mul_vec3(tilt.mul_vec3(p))), skeleton.saturate(lies * 3.0)) }
+        wish[n] = FootTarget { position: at, phase: build.gaits[gait].foot_phase(n, body.phase) }
+    }
+    body.update_feet(build, land, wish[0..legs], body.speed / (build.gaits[gait].speed * build.gaits[gait].duration), lies, flies, fresh, dt)
+
+    let need: f32 = 0.0
+    let ends: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+    let back = own.conjugate()
+    for n in 0..legs {
+        let leg = build.legs[n]
+        ends[n] = back.mul_vec3(body.feet[n].position.sub(foot))
+        if !body.feet[n].is_grounded { continue }
+        let to = ends[n].sub(tilt.mul_vec3(body.pose[leg.upper_bone].position))
+        let far = to.length()
+        let most = (leg.upper_length + leg.lower_length) * 0.985
+        if far > most { need = std.f32.max(need, (far - most) / std.f32.max(-to.y / far, 0.5)) }
+    }
+    need = std.f32.min(need, 0.35 * reach)
+    if fresh { body.hip_drop = skeleton.Spring { value: need } } else { body.hip_drop.follow(need, rate_from_half_life(0.06), dt) }
+    let low = skeleton.vec3(0.0, -std.f32.max(body.hip_drop.value, 0.0), 0.0)
+    for bone in mut body.pose {
+        bone.position = tilt.mul_vec3(bone.position).add(low)
+        bone.rotation = tilt.mul(bone.rotation)
+    }
+    for n in 0..legs { body.solve_leg(build, n, ends[n]) }
+}
+
+priv fn rotation_between(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) -> math.Quat {
+    let u = b.sub(a)
+    let v = d.sub(c)
+    if u.length_sq() < 1.0e-10 || v.length_sq() < 1.0e-10 { return math.Quat.IDENTITY }
+    math.Quat.from_rotation_arc(u.normalize_or_zero(), v.normalize_or_zero()).normalize_or_identity()
+}
+
+pub fn LeggedBody.solve_leg(mut body: LeggedBody, build: BodyRig, n: u64, end: math.Vec3) {
+    let leg = build.legs[n]
+    let up = body.pose[leg.upper_bone]
+    let low = body.pose[leg.lower_bone]
+    let knee = up.position.add(up.rotation.mul_vec3(leg.knee.sub(leg.hip)))
+    let was = if leg.foot_bone is .Some(sole) { body.pose[sole].position } else { low.position }
+    let (joint, at) = skeleton.solve_two_bone_ik(up.position, leg.upper_length, leg.lower_length, end, knee)
+    let second = rotation_between(knee, was, joint, at)
+    body.pose[leg.upper_bone].rotation = rotation_between(up.position, knee, up.position, joint).mul(up.rotation).normalize_or_identity()
+    body.pose[leg.lower_bone] = skeleton.BoneTransform { position: if leg.foot_bone is .Some(_) { joint } else { at }, rotation: second.mul(low.rotation).normalize_or_identity() }
+    let .Some(sole) = leg.foot_bone else { return }
+    let moved = at.sub(body.pose[sole].position)
+    let bones = body.pose.len()
+    for i in sole..bones { if build.is_below_foot[n * bones + i] { body.pose[i].position = body.pose[i].position.add(moved) } }
+}
+
+pub fn LeggedBody.update_feet<L: interfaces.Terrain>(mut body: LeggedBody, build: BodyRig, land: L, wish: [FootTarget], round: f32, lies: f32, flies: bool, fresh: bool, dt: f32) {
+    let going = body.speed > MIN_MOVE_SPEED && lies <= 0.0
+    let far = build.leg_length() * if going { 0.55 + 0.05 * body.speed } else { 0.16 }
+    for n in 0..wish.len() {
+        let to = wish[n].position
+        let foot = body.feet[n]
+        if fresh || flies || lies > 0.5 || wish[n].is_unlocked {
+            body.feet[n] = PlantedFoot { position: to, is_grounded: !flies, step_count: foot.step_count }
+            continue
+        }
+        let (stands, u) = (wish[n].phase.is_grounded, wish[n].phase.progress)
+        if foot.is_grounded {
+            let off = foot.position.sub(to)
+            if going && !stands {
+                foot.is_grounded = false
+                foot.offset = off
+                foot.start_progress = std.f32.min(u, 0.9)
+                foot.duration = 0.0
+            } else if std.f32.hypot(off.x, off.z) > far && (going || body.can_lift_foot(n)) {
+                foot.is_grounded = false
+                foot.offset = off
+                foot.elapsed = 0.0
+                foot.duration = if going { std.f32.clamp(0.35 / std.f32.max(round, 0.4), 0.08, 0.3) } else { 0.32 }
+            }
+        } else if !going && foot.duration <= 0.0 {
+            foot.offset = foot.position.sub(to)
+            foot.duration = 0.24
+            foot.elapsed = 0.0
+        }
+        if !foot.is_grounded {
+            let t = if foot.duration > 0.0 {
+                foot.elapsed += dt
+                foot.elapsed / foot.duration
+            } else if stands { 1.0 } else { (u - foot.start_progress) / (1.0 - foot.start_progress) }
+            if t >= 1.0 {
+                foot.is_grounded = true
+                foot.position = to
+                foot.step_count = foot.step_count.wrapping_add(1)
+            } else if foot.duration > 0.0 {
+                let s = build.swing_point(n, t)
+                foot.position = to.add(foot.offset.scale(1.0 - s.x)).add(skeleton.vec3(0.0, s.y * 0.7, 0.0))
+            } else {
+                foot.position = to.add(foot.offset.scale(1.0 - skeleton.smoothstep(0.0, 1.0, t)))
+            }
+        }
+        if foot.is_grounded {
+            let on = land.height(math.Vec2.new(foot.position.x, foot.position.z)) + build.legs[n].foot.y
+            foot.position.y = std.f32.lerp(foot.position.y, on, 1.0 - std.f32.exp(-dt * 40.0))
+        }
+        body.feet[n] = foot
+    }
+}
+
+priv fn LeggedBody.can_lift_foot(body: LeggedBody, n: u64) -> bool {
+    let legs = body.feet.len()
+    for i in 0..legs { if i != n && !body.feet[i].is_grounded && (legs < 4 || i + n != legs - 1) { return false } }
+    true
+}
+
+pub fn LeggedBody.write_bones(body: LeggedBody, build: BodyRig, mut out: Vec<f32>) {
+    let own = body.rotation(build)
+    for i in 0..body.pose.len() { skeleton.write_bone_matrix(own.mul(body.pose[i].rotation), own.mul_vec3(body.pose[i].position), math.Vec3.ONE, build.rest_positions[i], mut out) }
+}

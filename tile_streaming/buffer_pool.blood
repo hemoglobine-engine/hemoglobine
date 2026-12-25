@@ -1,0 +1,122 @@
+namespace tile_streaming
+
+@derive(Copy) priv struct Allocation { key: u32, offset: u32, count: u32, last_used_frame: u32 }
+@derive(Copy) priv struct FreeRange { offset: u32, count: u32 }
+
+pub struct BufferPool {
+    pub buffer: platform.Buffer
+    priv element_size: u64
+    priv capacity: u32
+    priv allocations: Vec<Allocation>
+    priv allocation_by_key: Vec<u32>
+    priv free_ranges: Vec<FreeRange>
+    priv frame: u32 = 1
+}
+
+priv const FRAMES_IN_FLIGHT: u32 = 3
+priv const EVICT_AFTER_FRAMES: u32 = 120
+
+pub fn BufferPool.new(gpu: platform.Gpu, size: u64, squares: u64, room: u64) -> BufferPool needs { platform.Rt } {
+    let n = std.num.max(room, 64).to_u32()
+    BufferPool { buffer: gpu.create_buffer(n.to_u64() * size), element_size: size, capacity: n, allocations: Vec.with_capacity(256), allocation_by_key: Vec.filled(squares, 0), free_ranges: [FreeRange { offset: 0, count: n }] }
+}
+
+pub fn BufferPool.next_frame(mut pool: BufferPool) { pool.frame += 1 }
+
+@inline pub fn BufferPool.find(mut buffer_pool: BufferPool, square: u64) -> Option<u32> {
+    let k = buffer_pool.allocation_by_key[square]
+    if k == 0 { return .None }
+    buffer_pool.allocations[k.to_u64() - 1].last_used_frame = buffer_pool.frame
+    .Some(buffer_pool.allocations[k.to_u64() - 1].offset)
+}
+
+pub fn BufferPool.allocate(mut pool: BufferPool, gpu: platform.Gpu, square: u64, n: u32) -> u32 needs { platform.Rt } {
+    let at = pool.take_free_range(n) ?? pool.evict_or_grow(gpu, n)
+    pool.allocations.push(Allocation { key: square.to_u32(), offset: at, count: n, last_used_frame: pool.frame })
+    pool.allocation_by_key[square] = pool.allocations.len().to_u32()
+    at
+}
+
+priv fn BufferPool.take_free_range(mut pool: BufferPool, n: u32) -> Option<u32> {
+    for i in 0..pool.free_ranges.len() {
+        if pool.free_ranges[i].count < n { continue }
+        let at = pool.free_ranges[i].offset
+        if pool.free_ranges[i].count == n { let _ = pool.free_ranges.try_remove(i) } else { pool.free_ranges[i] = FreeRange { offset: at + n, count: pool.free_ranges[i].count - n } }
+        return .Some(at)
+    }
+    .None
+}
+
+priv fn BufferPool.evict_or_grow(mut pool: BufferPool, gpu: platform.Gpu, n: u32) -> u32 needs { platform.Rt } {
+    for wait in [EVICT_AFTER_FRAMES, FRAMES_IN_FLIGHT] {
+        if !pool.evict_unused(wait) { continue }
+        if pool.take_free_range(n) is .Some(at) { return at }
+    }
+    let room = std.num.max(pool.capacity + pool.capacity / 2, pool.capacity + n)
+    let more = gpu.create_buffer(room.to_u64() * pool.element_size)
+    more.copy_from(pool.buffer)
+    pool.buffer.free()
+    pool.buffer = more
+    pool.release(pool.capacity, room - pool.capacity)
+    pool.capacity = room
+    pool.take_free_range(n) ?? 0
+}
+
+priv fn BufferPool.evict_unused(mut pool: BufferPool, wait: u32) -> bool {
+    let any = false
+    let k: u64 = 0
+    while k < pool.allocations.len() {
+        let held = pool.allocations[k]
+        if held.last_used_frame + wait >= pool.frame {
+            k += 1
+            continue
+        }
+        any = true
+        pool.allocation_by_key[held.key.to_u64()] = 0
+        pool.release(held.offset, held.count)
+        let last = pool.allocations.len() - 1
+        if k < last {
+            pool.allocations[k] = pool.allocations[last]
+            pool.allocation_by_key[pool.allocations[k].key.to_u64()] = (k + 1).to_u32()
+        }
+        pool.allocations.truncate(last)
+    }
+    any
+}
+
+priv fn insert_at(mut v: Vec<FreeRange>, i: u64, free_range: FreeRange) {
+    v.push(free_range)
+    let k = v.len() - 1
+    while k > i {
+        v[k] = v[k - 1]
+        k -= 1
+    }
+    v[i] = free_range
+}
+
+priv fn BufferPool.release(mut pool: BufferPool, at: u32, n: u32) {
+    let lo: u64 = 0
+    let hi = pool.free_ranges.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if pool.free_ranges[mid].offset < at { lo = mid + 1 } else { hi = mid }
+    }
+    let before = lo > 0 && pool.free_ranges[lo - 1].offset + pool.free_ranges[lo - 1].count == at
+    let after = lo < pool.free_ranges.len() && at + n == pool.free_ranges[lo].offset
+    if before && after {
+        pool.free_ranges[lo - 1].count += n + pool.free_ranges[lo].count
+        let _ = pool.free_ranges.try_remove(lo)
+    } else if before {
+        pool.free_ranges[lo - 1].count += n
+    } else if after {
+        pool.free_ranges[lo] = FreeRange { offset: at, count: n + pool.free_ranges[lo].count }
+    } else {
+        insert_at(mut pool.free_ranges, lo, FreeRange { offset: at, count: n })
+    }
+}
+
+pub fn BufferPool.usage(pool: BufferPool) -> (u64, u64) {
+    let free: u64 = 0
+    for gap in pool.free_ranges { free += gap.count.to_u64() }
+    (pool.capacity.to_u64() - free, pool.capacity.to_u64())
+}

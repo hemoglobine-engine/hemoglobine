@@ -1,0 +1,100 @@
+namespace vehicles_view
+
+priv const FULL_PITCH_ACCELERATION: f32 = 6.0
+priv const FULL_ROLL_ACCELERATION: f32 = 7.0
+priv const LEAN_CLIP_ANGLE: f32 = 0.66322512
+priv const SETTLE_STEPS: u64 = 20
+
+pub struct VehicleBody {
+    pub position: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub rotation: math.Quat = math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub scale: f32 = 1.0
+    chassis: locomotion.Chassis = locomotion.Chassis {}
+    landing_count: u32 = 0
+    bones: Vec<skeleton.BoneTransform> = []
+}
+
+pub fn VehicleBody.step<R: vehicles.Environment>(
+    mut body: VehicleBody, rig: VehicleRig, kind: vehicles.Kind, vehicle: vehicles.Vehicle, pose: vehicles.Pose, road: R, dt: f32
+) {
+    let ahead = skeleton.direction_from_angle(pose.angle)
+    let right = skeleton.right_of(ahead)
+    let length = std.f32.max(kind.hull.length * vehicle.scale, 0.1)
+    let width = std.f32.max(kind.hull.width * vehicle.scale, 0.1)
+    let hf = ahead.scale(length * 0.5)
+    let hs = right.scale(width * 0.5)
+    let level = vehicle.level
+    let bed = locomotion.fit_ground_plane([
+        road.ground_height(level, pose.position.add(hf).add(hs)), road.ground_height(level, pose.position.add(hf).sub(hs)), road.ground_height(level, pose.position.sub(hf).add(hs)),
+        road.ground_height(level, pose.position.sub(hf).sub(hs))
+    ], ahead, length, width)
+    let landed: Option<f32> = if vehicle.landing_count != body.landing_count { .Some(vehicle.landing_speed) } else { .None }
+    body.landing_count = vehicle.landing_count
+    body.chassis.step(rig.wheels, locomotion.ChassisInput {
+        acceleration: pose.acceleration / FULL_PITCH_ACCELERATION, cornering: -pose.speed * pose.yaw_rate / FULL_ROLL_ACCELERATION, in_air: vehicle.in_air, engine_running: vehicle.engine_running && pose.speed.abs() > 0.5
+        landing_speed: landed, scale: vehicle.scale
+    }, dt)
+    let sprung = body.chassis.pose()
+
+    body.scale = vehicle.scale
+    body.rotation = bed.rotation.mul(skeleton.rotation_y(-pose.angle)).mul(math.Quat.from_axis_angle(math.Vec3.Z, pose.pitch)).normalize_or_identity()
+    body.position = skeleton.vec3(pose.position.x, bed.height + pose.height_above_ground + sprung.heave, pose.position.y)
+
+    let count = rig.rig.bone_names.len()
+    body.bones.clear()
+    body.bones.append_copy(rig.rig.rest_pose)
+    for i in 0..kind.wheels.len() {
+        let wheel = kind.wheels[i]
+        rig.apply_clip(mut body.bones, rig.wheel_spin_clips[i], pose.wheel_distance / (skeleton.TAU * wheel.radius))
+        if rig.suspension_clips[i] is .Some(clip) {
+            if i < locomotion.MAX_WHEELS { rig.apply_clip(mut body.bones, clip, (sprung.wheel_offsets[i] + wheel.travel_down) / std.f32.max(wheel.travel_down + wheel.travel_up, 1.0e-3)) }
+        }
+    }
+    for i in 0..rig.door_clips.len() { rig.apply_clip(mut body.bones, rig.door_clips[i], pose.door_progress[i]) }
+    rig.apply_clip(mut body.bones, rig.pitch_clip, 1.0 + std.f32.clamp(sprung.pitch, -1.0, 1.0))
+    if rig.fork_bone is .None { rig.apply_clip(mut body.bones, rig.roll_clip, 1.0 + std.f32.clamp(sprung.roll, -1.0, 1.0)) }
+    if rig.steer_clip is .Some(steer) { rig.apply_clip(mut body.bones, steer, 1.0 + std.f32.clamp(pose.steer_amount, -1.0, 1.0)) }
+    if rig.lean_clip is .Some(lean) { rig.apply_clip(mut body.bones, lean, 1.0 + std.f32.clamp(pose.lean_angle / LEAN_CLIP_ANGLE, -1.0, 1.0)) }
+    if rig.hitch_clip is .Some(hitch) { rig.apply_clip(mut body.bones, hitch, sprung.engine_weight) }
+    for i in 0..count { if rig.rig.parents[i] >= 0 { body.bones[i] = body.bones[rig.rig.parents[i].to_u64()].compose(body.bones[i]) } }
+
+    for i in 0..rig.wheels.len() {
+        let hub = body.to_world(body.bones[rig.hub_bones[i]].position)
+        let gap = hub.y - rig.wheels[i].radius * vehicle.scale - road.ground_height(level, skeleton.vec2(hub.x, hub.z))
+        body.chassis.set_wheel_contact(i, rig.wheels[i], gap / vehicle.scale)
+    }
+}
+
+pub fn new_settled<R: vehicles.Environment>(rig: VehicleRig, kind: vehicles.Kind, vehicle: vehicles.Vehicle, road: R) -> VehicleBody {
+    let body = VehicleBody {}
+    for _ in 0..SETTLE_STEPS { body.step(rig, kind, vehicle, vehicle.current, road, 0.1) }
+    body
+}
+
+pub fn VehicleBody.to_world(body: VehicleBody, p: math.Vec3) -> math.Vec3 { body.position.add(body.rotation.mul_vec3(p.scale(body.scale))) }
+
+fn VehicleBody.bone_rotation(body: VehicleBody, rig: VehicleRig, bone: u64) -> math.Quat { body.bones[bone].rotation.mul(rig.rig.model_rest_pose[bone].rotation.conjugate()) }
+
+fn VehicleBody.bone_point(body: VehicleBody, rig: VehicleRig, bone: u64, p: math.Vec3) -> math.Vec3 {
+    body.to_world(body.bones[bone].position.add(body.bone_rotation(rig, bone).mul_vec3(p.sub(rig.rig.model_rest_pose[bone].position))))
+}
+
+pub fn VehicleBody.piece_transform(body: VehicleBody, rig: VehicleRig, i: u64) -> (math.Vec3, math.Mat3) {
+    let piece = rig.pieces[i]
+    let q = if piece.is_model_space { body.bone_rotation(rig, piece.bone) } else { body.bones[piece.bone].rotation }
+    let at = if piece.is_model_space { body.bone_point(rig, piece.bone, math.Vec3.ZERO) } else { body.to_world(body.bones[piece.bone].position) }
+    let m = math.Mat3.from_quat(body.rotation.mul(q))
+    (at, math.Mat3.from_cols(m.x_axis.scale(body.scale), m.y_axis.scale(body.scale), m.z_axis.scale(body.scale)))
+}
+
+@derive(Copy) pub struct LampBeam { pub lamp_kind: vehicles.LampKind, pub origin: math.Vec3, pub direction: math.Vec3 }
+
+pub fn VehicleBody.lamp_beam(body: VehicleBody, rig: VehicleRig, kind: vehicles.Kind, i: u64) -> Option<LampBeam> {
+    let lamp: view vehicles.Lamp = kind.lamps[i]
+    if lamp.positions.len() == 0 { return .None }
+    let (at, turn) = body.piece_transform(rig, rig.lamp_piece(i))
+    let mid = math.Vec3.ZERO
+    for p in lamp.positions { mid = mid.add(p.scale(1.0 / lamp.positions.len().to_f32())) }
+    let ahead = turn.mul_vec3(math.Vec3.X)
+    .Some(LampBeam { lamp_kind: lamp.kind, origin: at.add(turn.mul_vec3(mid)), direction: if lamp.kind == .Head { ahead } else { ahead.scale(-1.0) } })
+}

@@ -2,20 +2,60 @@
 
 Hemoglobine is a game engine in the Blood language. It runs on macOS on Apple silicon and draws with Metal. It has no C, C++ or Objective-C source.
 
+## Start
+
+`samples/hello` opens a window with a model, a camera and a key. Its file has less than 60 lines. This is the main part:
+
+```blood
+fn run() needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError } {
+    let config = application.AppConfig { title: TITLE, shader_dirs: [SHADERS], font: "assets/fonts/IBMPlexSans.ttf", model_folder: "assets/models", models: ["barrel"] }
+    let app = application.App.new(config)?
+    app.renderer.instances.push(model_renderer.ModelInstance { model: 0, position: math.Vec3.ZERO, is_moving: true })
+    let sky = skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour: 9.0, latitude: 47.0 })
+    let orbit = camera.Camera.orbit(math.Vec3.new(0.0, 0.5, 0.0), 30.0, 15.0, 4.0, 40.0)
+    let runner = app.open_window(config)
+    let previous_angle: f32 = 0.0
+    let angle: f32 = 0.0
+    while !app.input.quit_requested {
+        let .Some(context) = app.next_frame(mut runner) else { continue }
+        let paused = app.is_paused() != app.input.pressed.contains(SPACE)
+        app.set_paused(paused)
+        for _ in 0..app.steps.count {
+            previous_angle = angle
+            angle += TURN_SPEED * app.steps.seconds
+        }
+        app.renderer.instances[0].rotation = math.Quat.from_rotation_y(std.f32.lerp(previous_angle, angle, app.steps.fraction))
+        let top = app.begin_scene(orbit).world_to_screen(math.Vec3.new(0.0, 1.1, 0.0))
+        let x = top.x / app.renderer.view.w * app.canvas.w
+        let y = top.y / app.renderer.view.h * app.canvas.h
+        let _ = app.canvas.draw_text(x, y, if paused { "Paused" } else { "Press Space to pause" }, 16.0, 600, 0.0, app.canvas.draw_list.theme.text, .Center)
+        app.present(mut runner, context, application.Scene { focus_point: math.Vec3.ZERO, sky })
+    }
+    runner.stop()
+}
+```
+
+```zsh
+samples/hello/run.sh                                  # shows it
+tools/new_game.sh my_game ../my_game "My Game"        # starts a game of your own from it
+```
+
+[`docs/new_game.md`](docs/new_game.md) explains the frame, the units and axes, the pixels, the files, and which renderer each module needs.
+
 ## Modules
 
-Each folder is one module with one concern. [`docs/modules.md`](docs/modules.md) lists them, with what each one uses, and holds the rules that they follow.
+Each folder is one module with one concern. [`docs/modules.md`](docs/modules.md) lists them in three tables: core, common and genre. It says what each one uses, and holds the rules that they follow.
 
 ## Look
 
 A game chooses one of two ways:
 
-- It uses `color.Renderer`. It gives models and a list of things, and gets a finished picture.
-- It writes its own passes on `optics`, `shadows`, `lighting`, `shading` and `tiling`. It can add its own numbers to `View` in the macro `VIEW_OF_GAME`.
+- It uses `flat_renderer.Renderer`. It gives models and a list of instances, and gets a finished picture.
+- It writes its own passes on `camera`, `shadows`, `lighting`, `shader_library` and `tile_streaming`. It can add its own fields to `View` with `camera.shader_header(fields)`.
 
 ## Samples
 
-`samples/room` is a small house with a garden. It uses `start` and `color`. Its models are placeholders. It also opens each screen of the engine in the ready look `Plain`: pack, notes, map, values, talk, tapes, radio, turns, rest and menu.
+`samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. Its models are placeholders. `static_world` holds its walls, floors and door. It also opens each screen of the engine in the ready look `DefaultPainter`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
 
 ```zsh
 samples/room/run.sh
@@ -23,103 +63,51 @@ samples/room/run.sh
 
 `run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
 
-`samples/animation` is one person in a yard with a ramp, steps and crates, in first and third person. It walks, runs, crouches, jumps, smokes, throws a stone, holds and reloads a rifle and gets up from the ground, in four bodies. `--creature dog --picture FILE` shows a dog. It needs the clips that `samples/studio` writes to `assets/animation/built`. `samples/animation/models.sh` makes its models, also one for each prop of `assets/props`. `--picture FILE` writes one picture and opens no window.
+`samples/animation` is one person in a yard with a ramp, steps and crates, in first and third person. It walks, runs, crouches, jumps, smokes, throws a stone, holds and reloads a rifle and gets up from the ground, in four bodies. `--creature dog --picture FILE` shows a dog. It needs the clips that `samples/studio` writes to `assets/animation/built`. `samples/animation/models.sh` makes its models, also one for each prop of `assets/props`.
 
 ```zsh
 samples/animation/run.sh
 ```
 
-`samples/studio/run.sh live [NAME]` opens the animation studio. It plays each clip, shows its keys, foot contacts and faults, and changes the source with the mouse. A clip, a prop or a style that changes on disk is loaded again at once. `samples/studio/run.sh --help` lists the options.
+`samples/studio/run.sh live [NAME]` opens the animation studio. It plays each clip, shows its keys, foot contacts and faults, and changes the source with the mouse. A clip, a prop or a style that changes on disk is loaded again at once. [`docs/animation.md`](docs/animation.md) explains how to add an animation, a creature or a piece of clothing.
 
-`samples/bags` shows four kinds of inventory in the terminal: a case with cells, a belt with slots, a heap, and places on a body.
-
-```zsh
-mkdir -p samples/bags/out && blood build bags.main -o samples/bags/out/bags && samples/bags/out/bags
-```
-
-`samples/talk` plays a talk of `samples/talk/talk.json` in the terminal. The game writes only the talk file. The numbers after the name pick the answers.
+The other samples run in the terminal. This command builds and runs one of them. Put its name in the first line, and arguments at the end of the second line.
 
 ```zsh
-mkdir -p samples/talk/out && blood build talk.main -o samples/talk/out/talk && samples/talk/out/talk 0,1
+sample=inventory_containers
+mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/$sample && samples/$sample/out/$sample
 ```
 
-`samples/drill` drills through ice in the terminal. A script presses the keys, saves and loads. Then a hand plays by chance and looks for faults.
-
-```zsh
-mkdir -p samples/drill/out && blood build drill.main -o samples/drill/out/drill && samples/drill/out/drill "keys D 5; tell"
-```
-
-`samples/island` prints an island with a river, two woods and a hut in the terminal. Then a day of weather passes. Storms fell trees, and snow may stay on the ground.
-
-```zsh
-mkdir -p samples/island/out && blood build island.main -o samples/island/out/island && samples/island/out/island
-```
-
-`samples/strider` walks a machine with six legs over a moon. The terminal shows each footfall, the prints and two portraits.
-
-```zsh
-mkdir -p samples/strider/out && blood build strider.main -o samples/strider/out/strider && samples/strider/out/strider
-```
-
-`samples/station` runs a space station for four days in the terminal: needs, trays that grow again, recipes, wear, levels, a valve to weld, a night of sleep, a crew with a day of its own, a cat that follows, and a cable in a shaft.
-
-```zsh
-mkdir -p samples/station/out && blood build station.main -o samples/station/out/station && samples/station/out/station
-```
-
-`samples/town` is a small town in the terminal. People walk to work and home, lamps hang on a generator, and a grass fire spreads with the wind.
-
-```zsh
-mkdir -p samples/town/out && blood build town.main -o samples/town/out/town && samples/town/out/town
-```
-
-`samples/tunes` is a night in a taxi, in the terminal: a radio with three stations, a dial, a tunnel, and two tapes. A folder after the name adds the music files in it.
-
-```zsh
-mkdir -p samples/tunes/out && blood build tunes.main -o samples/tunes/out/tunes && samples/tunes/out/tunes
-```
-
-`samples/duel` plays a fight of five space ships in turns in the terminal. It shows the strip of the turns, the log and the choice of a target. The keys come from a list in the code.
-
-```zsh
-mkdir -p samples/duel/out && blood build duel.main -o samples/duel/out/duel && samples/duel/out/duel
-```
-
-`samples/rover` sends a rover over a crater in the terminal. It finds the places that its power can pay, weighs three sites, and plans what it does at the best one.
-
-```zsh
-mkdir -p samples/rover/out && blood build rover.main -o samples/rover/out/rover && samples/rover/out/rover
-```
-
-`samples/pasture` is a farm in the terminal: sheep that run from a child, a goose that guards her goslings, a night, and a step back to a kept state.
-
-```zsh
-mkdir -p samples/pasture/out && blood build pasture.main -o samples/pasture/out/pasture && samples/pasture/out/pasture
-```
-
-`samples/papers` keeps the papers of a ship in the terminal: a log with entries, corrections and lines crossed out, and a sea chart with a route, places, dangers and marks in pencil. A wave takes the papers, and the kept copy brings them back.
-
-```zsh
-mkdir -p samples/papers/out && blood build papers.main -o samples/papers/out/papers && samples/papers/out/papers
-```
-
-`samples/harbour` is a harbour in the terminal. A crane moves a box, a boat lays its three buoys, and the game hears what changed. Then it keeps the state and brings it back.
-
-```zsh
-mkdir -p samples/harbour/out && blood build harbour.main -o samples/harbour/out/harbour && samples/harbour/out/harbour
-```
+| Sample | What it shows | Modules |
+|---|---|---|
+| `inventory_containers` | Puts the same items into a backpack with cells, a belt with slots and an unlimited chest. Then it equips a helmet and a rifle, and shrinks the backpack | `format`, `inventory` |
+| `dialogue_tree` | Plays two conversations with a guard from `dialogue.json`: conditions, a skill check, and flags that the second conversation remembers. `0,1` as argument picks the answers | `data_tables`, `dialogue` |
+| `save_and_replay` | Drills through ice. A script presses the keys, saves and loads a slot. Then an input bot plays at random and looks for faults. Script commands as argument replace the script, for example `"keys D 5; status"` | `format`, `menus`, `platform`, `replay`, `save`, `settings` |
+| `turn_based_combat` | Five ships fight in turns by initiative, with two actions in each turn. It shows the turn order bar, target selection by keys, action points and the combat log | `hud`, `interfaces`, `platform`, `turns`, `turns_screen` |
+| `journal_and_map` | A ship sails along a route. The journal gets game entries and player notes, the map reveals places and markers near the ship, and a saved game brings both back | `format`, `interfaces`, `journal`, `map` |
+| `scene_objects` | Reads crates from a scene file, moves them, changes a skin and places buoys from a pool. It prints which instances changed, then resets and restores them | `format`, `geometry`, `placed_objects`, `scene_files` |
+| `landscape_and_weather` | Generates an island with a hill, a river, two groves and a hut, and prints it as a map. Then a day of weather passes: storms fell trees, and snow covers the ground | `copy_on_write`, `format`, `geometry`, `landscape`, `plants`, `polygons`, `rand`, `water`, `weather` |
+| `town_simulation` | A small town for 90 seconds: a generated house, two people who walk to work and home, street lamps on a generator, and a grass fire that spreads with the wind and burns a barn | `destruction`, `dropped_items`, `fire`, `fog_of_war`, `format`, `geometry`, `house_generator`, `interfaces`, `pathfinding`, `power_grid` |
+| `survival_systems` | Four days on a space station: loot, algae tanks that regrow, crafting, a worn air filter, needs, experience, a welding task, a crew with a schedule, a cat that follows, a climbing rope, and a night of sleep | `companions`, `crafting`, `format`, `gathering`, `interaction`, `interfaces`, `item_condition`, `loot`, `needs`, `npc_schedule`, `rand`, `rest`, `ropes`, `stats` |
+| `animal_behavior` | Sheep flee from a running child, and a goose guards its goslings and charges. Then night comes, and a saved state brings the animals back | `animals`, `format`, `interfaces` |
+| `ai_planning` | A rover finds all cells that its power can reach, picks the best of three sites, and plans its actions there | `format`, `interfaces`, `pathfinding`, `utility_ai` |
+| `legged_locomotion` | A robot with six legs walks over the moon. Its rig and walk clip are built in code. It prints each footstep with dust or cracks, two portraits before and after a tank is unequipped, and a map of the footprints | `appearance`, `camera`, `effects`, `format`, `geometry`, `interfaces`, `locomotion`, `portrait`, `rand`, `skeleton` |
+| `gait` | Runs one body through quick changes of direction and prints how far its legs lean, cross and slip. Look at these numbers after each change of `locomotion` or `character_controller` | `character_controller`, `interfaces`, `locomotion`, `skeleton` |
+| `tunes` | A radio with three stations, a dial, a tunnel, and two tapes. A folder as argument adds the music files in it. With `--sound` it runs in real time, and you hear the tapes, the rain and the keys | `music`, `radio`, `rand` |
 
 ## Models and rigs
 
 - `tools/models.sh FROM TO` makes `.body` files from Forma texts. Each file holds all levels of detail. Two colours in one plane would flicker, so the tool refuses such a model.
 - `tools/rigs.sh FROM TO` makes `.bdc` files from BoneDry texts.
+- [`docs/new_game.md`](docs/new_game.md) says where to get Forma and BoneDry.
 
 ## Rules
 
-- The engine never names a game, or a thing, a place or a file of a game.
+- The engine never names a game, or an object, a place or a file of a game.
 - The engine holds no look of a game. The game gives its colours, fonts, shaders and paths.
-- The game owns the main loop and calls the engine. `start.Core.next` gives it one picture at a time.
-- A module uses only modules above it in the table.
+- The game owns the main loop and calls the engine. `application.App.next_frame` gives it one frame at a time.
+- A module uses only modules above it in the tables.
+- A name says what the thing is, in the usual words of game development.
 - Nothing depends on the frame rate.
 
 ## Check
@@ -132,6 +120,8 @@ tools/modules.py
 ```
 
 ## Use it in a game
+
+`tools/new_game.sh` does all of this for a new game. For a game that exists:
 
 1. Add this repository to the game as a Git submodule in `engine/`.
 2. Write `workspace.blood` in the top folder of the game:

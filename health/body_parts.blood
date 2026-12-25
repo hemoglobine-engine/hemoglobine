@@ -1,0 +1,161 @@
+namespace health
+
+pub const ALL: u64 = std.u64.MAX
+
+pub struct Layer {
+    pub id: str = ""
+    pub max: f32 = 100.0
+    pub covered_parts: u64 = ALL
+    pub blocked_kinds: u64 = ALL
+    pub regeneration_delay: f32 = std.f32.INFINITY
+    pub regeneration_rate: f32 = std.f32.INFINITY
+}
+
+pub struct Part {
+    pub id: str = ""
+    pub position: math.Vec3 = math.Vec3.ZERO
+    pub radius: f32 = 0.5
+    pub damage_multiplier: f32 = 1.0
+    pub wound_duration: f32 = 0.0
+    pub causes_bleeding: bool = false
+    pub causes_knockdown: bool = false
+    pub layer_limit: Option<(u64, f32)> = .None
+}
+
+@derive(Copy) pub struct Bleeding { pub damage: f32 = 1.0, pub interval: f32 = 1.0, pub downed_interval: f32 = 1.0 }
+
+pub struct Config {
+    pub layers: Vec<Layer>
+    pub parts: Vec<Part> = []
+    pub treatments: Vec<Treatment> = []
+    pub bleeding: Bleeding = Bleeding {}
+    pub down_fraction: f32 = 0.0
+    pub cost_layer: Option<u64> = .None
+}
+
+pub struct Body {
+    pub bars: Vec<Bar>
+    pub wounds: Vec<Wound>
+    pub bleeding: bool = false
+    pub bleed_time: f32 = 0.0
+    pub knocked_down: bool = false
+    pub downed: bool = false
+}
+
+@derive(Copy) pub struct Damage { pub amount: f32, pub part: u64 = 0, pub kind: u64 = 0 }
+@derive(Copy) pub struct DamageResult { pub layer_damage: [f32; 8] = [0.0; 8], pub core_damage: f32 = 0.0 }
+@derive(Copy, Eq) pub enum DownedChange { Downed, Recovered }
+
+pub fn Config.create_body(rules: Config) -> Body { Body { bars: [full_bar(layer.max) for layer in rules.layers], wounds: [Wound {} for _ in rules.parts] } }
+
+@derive(std.Json) pub struct SaveState {
+    pub bars: Vec<save.SavedRow<Bar>>
+    pub wounds: Vec<save.SavedRow<Wound>>
+    pub bleeding: bool
+    pub bleed_time: f32
+    pub knocked_down: bool
+    pub downed: bool
+}
+
+pub fn Config.save_body(rules: Config, body: Body) -> SaveState {
+    SaveState {
+        bars: [save.SavedRow { id: rules.layers[i].id.clone(), value: body.bars[i] } for i in 0..rules.layers.len()]
+        wounds: [save.SavedRow { id: rules.parts[i].id.clone(), value: body.wounds[i] } for i in 0..rules.parts.len()]
+        bleeding: body.bleeding, bleed_time: body.bleed_time, knocked_down: body.knocked_down, downed: body.downed
+    }
+}
+
+pub fn Config.restore_body(rules: Config, saved: SaveState) -> Body {
+    let body = rules.create_body()
+    for i in 0..rules.layers.len() { if save.find_row(saved.bars, rules.layers[i].id) is .Some(row) { body.bars[i] = saved.bars[row].value } }
+    for i in 0..rules.parts.len() { if save.find_row(saved.wounds, rules.parts[i].id) is .Some(row) { body.wounds[i] = saved.wounds[row].value } }
+    body.bleeding = saved.bleeding
+    body.bleed_time = saved.bleed_time
+    body.knocked_down = saved.knocked_down
+    body.downed = saved.downed
+    body
+}
+
+pub fn Body.core_bar(body: Body) -> Bar { body.bars[body.bars.len() - 1] }
+pub fn Body.is_dead(body: Body) -> bool { body.core_bar().current <= 0.0 }
+
+pub fn Config.layer_max(rules: Config, body: Body, layer: u64) -> f32 {
+    let most = body.bars[layer].max
+    for i in 0..rules.parts.len() {
+        if rules.parts[i].layer_limit is .Some((on, share)) { if on == layer && body.wounds[i].is_painful(rules.treatments) { most *= share } }
+    }
+    most
+}
+
+pub fn Config.absorb_damage(rules: Config, mut body: Body, damage: Damage) -> DamageResult {
+    let harm = DamageResult {}
+    let left = damage.amount
+    for i in 0..body.bars.len() - 1 {
+        if left <= 0.0 { return harm }
+        if rules.layers[i].covered_parts >> damage.part & 1 == 0 || rules.layers[i].blocked_kinds >> damage.kind & 1 == 0 || body.bars[i].current <= 0.0 { continue }
+        harm.layer_damage[i] = body.bars[i].decrease(left)
+        left -= harm.layer_damage[i]
+    }
+    if left <= 0.0 { return harm }
+    if damage.part >= rules.parts.len() {
+        harm.core_damage = left
+        return harm
+    }
+    let part: view Part = rules.parts[damage.part]
+    harm.core_damage = left * part.damage_multiplier
+    if part.wound_duration > 0.0 { body.wounds[damage.part].inflict(part.wound_duration, 0) }
+    if part.causes_knockdown { body.knocked_down = true }
+    if part.causes_bleeding { body.bleeding = true }
+    if part.layer_limit is .Some((on, _)) { body.bars[on].current = std.f32.min(body.bars[on].current, rules.layer_max(body, on)) }
+    harm
+}
+
+pub fn Config.apply_damage(rules: Config, mut body: Body, damage: Damage) -> interfaces.HitResult {
+    if body.is_dead() || damage.amount <= 0.0 { return .NoEffect }
+    let harm = rules.absorb_damage(mut body, damage)
+    let core = body.bars.len() - 1
+    body.bars[core].decrease(harm.core_damage)
+    if body.is_dead() { return .Destroyed }
+    if rules.update_downed(mut body, body.core_bar().max * rules.down_fraction, false) == .Some(.Downed) { .Downed } else { .Damaged }
+}
+
+pub fn Config.update_downed(rules: Config, mut body: Body, line: f32, held: bool) -> Option<DownedChange> {
+    let down = body.knocked_down || body.core_bar().current <= line && !held
+    if down == body.downed { return .None }
+    body.downed = down
+    .Some(if down { .Downed } else { .Recovered })
+}
+
+pub fn Config.regenerate(rules: Config, mut body: Body, time: f32, by: f32) {
+    for i in 0..body.bars.len() {
+        body.bars[i].time_since_loss += time
+        if body.bars[i].time_since_loss >= rules.layers[i].regeneration_delay / by { body.bars[i].increase(rules.layers[i].regeneration_rate * time, rules.layer_max(body, i)) }
+    }
+}
+
+pub fn Config.update_bleeding(rules: Config, mut body: Body, time: f32) -> bool {
+    let every = if body.downed { rules.bleeding.downed_interval } else { rules.bleeding.interval }
+    body.bleed_time += time
+    if body.bleed_time < every { return false }
+    body.bleed_time -= every
+    true
+}
+
+pub fn Config.heal_wounds(rules: Config, mut body: Body, time: f32) {
+    let closed = heal_all(mut body.wounds, rules.treatments, time)
+    for i in 0..rules.parts.len() { if closed & bit_mask(i) != 0 && rules.parts[i].causes_bleeding { body.bleeding = false } }
+}
+
+pub fn Body.stop_bleeding(mut body: Body) {
+    body.bleeding = false
+    body.bleed_time = 0.0
+}
+
+pub fn Body.heal(mut body: Body, amount: f32, line: f32) -> f32 {
+    let core = body.bars.len() - 1
+    let n = std.f32.min(amount, body.bars[core].max - body.bars[core].current)
+    body.bars[core].current += n
+    body.stop_bleeding()
+    if body.bars[core].current > line { body.knocked_down = false }
+    n
+}

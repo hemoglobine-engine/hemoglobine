@@ -1,0 +1,198 @@
+namespace camera_rig
+
+priv const FOLLOW_TELEPORT_DISTANCE: f32 = 8.0
+priv const PAN_FADE_START: f32 = 8.0
+priv const PAN_FADE_END: f32 = 20.0
+
+@derive(Copy) priv struct OverheadOrbit { pivot: math.Vec3, pitch: f32, distance: f32 }
+
+priv fn terrain_height<L: interfaces.Terrain>(land: L, x: f32, z: f32) -> f32 { land.height(math.Vec2.new(x, z)) }
+
+priv fn required_pitch<L: interfaces.Terrain>(land: L, pivot: math.Vec3, sin: f32, cos: f32, dist: f32, room: f32, p: f32) -> f32 {
+    let reach = dist * std.f32.cos(p)
+    let most: f32 = -1.0
+    for k in 1..7 {
+        let f = k.to_f32() / 6.0
+        let y = terrain_height(land, pivot.x + sin * reach * f, pivot.z + cos * reach * f) + room * (0.3 + 0.7 * f)
+        most = std.f32.max(most, (y - pivot.y) / (dist * f))
+    }
+    std.f32.asin(std.f32.clamp(most, -1.0, 1.0))
+}
+
+priv fn find_clear_pitch<L: interfaces.Terrain>(land: L, pivot: math.Vec3, sin: f32, cos: f32, dist: f32, room: f32, low: f32, max_value: f32) -> f32 {
+    let lo = low
+    let hi = std.f32.min(required_pitch(land, pivot, sin, cos, dist, room, low), max_value)
+    if hi <= lo { return low }
+    for _ in 0..5 {
+        let mid = (lo + hi) * 0.5
+        if required_pitch(land, pivot, sin, cos, dist, room, mid) <= mid { hi = mid } else { lo = mid }
+    }
+    hi
+}
+
+priv fn clamp_to_interval(at: f32, lo: f32, hi: f32, from: f32, to: f32) -> f32 {
+    if hi - lo > to - from { return (from + to) * 0.5 - (lo + hi) * 0.5 }
+    std.f32.clamp(at, from - lo, to - hi)
+}
+
+priv fn Rig.view_footprint(rig: Rig, w: f32, h: f32) -> (math.Vec2, math.Vec2) {
+    let (sh, ch) = std.f32.sin_cos(rig.yaw)
+    let (sp, cp) = std.f32.sin_cos(rig.pitch())
+    let dist = rig.distance(h)
+    let half = tan_half_fov(rig.config.fov)
+    let middle = rig.config.pivot_height
+    let up = middle.min + (middle.max - middle.min) * rig.closeness()
+    let lo = math.Vec2.new(std.f32.INFINITY, std.f32.INFINITY)
+    let hi = math.Vec2.new(std.f32.NEG_INFINITY, std.f32.NEG_INFINITY)
+    for k in 0..4 {
+        let x = (if k % 2 == 0 { -half } else { half }) * w / h
+        let y = if k < 2 { -half } else { half }
+        let far = cp - y * sp
+        let down = sp + y * -cp
+        let along = std.f32.sqrt(x * x + far * far)
+        let t = if down > 1.0e-4 { (up + dist * sp) / down } else { std.f32.INFINITY }
+        if along * t > dist * 3.0 { t = dist * 3.0 / std.f32.max(along, 1.0e-4) }
+        let right = x * t
+        let back = dist * cp - far * t
+        let p = math.Vec2.new(ch * right + sh * back, -sh * right + ch * back)
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    (lo, hi)
+}
+
+priv fn Rig.clamp_to_bounds<L: ViewBounds>(rig: Rig, land: L, p: math.Vec2, w: f32, h: f32) -> math.Vec2 {
+    let .Some((from, to)) = land.bounds() else { return p }
+    let (lo, hi) = rig.view_footprint(w, h)
+    math.Vec2.new(clamp_to_interval(p.x, lo.x, hi.x, from.x, to.x), clamp_to_interval(p.y, lo.y, hi.y, from.y, to.y))
+}
+
+priv fn Rig.follow_target<L: ViewBounds>(mut rig: Rig, land: L, target: FollowTarget, w: f32, h: f32, dt: f32) {
+    if rig.closeness() > 0.0 { rig.pan_offset = math.Vec2.ZERO }
+    if rig.pan_offset.length_sq() > 0.0 { rig.pan_offset = rig.pan_offset.sub(target.position.sub(rig.last_target_position)) }
+    rig.moves_with_target = target.carried_by_vehicle && !rig.framing_group && rig.pan_offset.length_sq() == 0.0
+    if rig.moves_with_target && target.position.distance_sq(rig.last_target_position) < FOLLOW_TELEPORT_DISTANCE * FOLLOW_TELEPORT_DISTANCE { rig.position = rig.position.add(target.position.sub(rig.last_target_position)) }
+    rig.last_target_position = target.position
+    if !rig.panned && rig.pan_offset.length() * rig.zoom < rig.config.min_pan_distance { rig.pan_offset = math.Vec2.ZERO }
+    let to = if rig.closeness() > 0.5 && !rig.framing_group { target.position } else { target.position.add(rig.follow_offset) }
+    if rig.pan_offset.length_sq() > 0.0 {
+        to = rig.clamp_to_bounds(land, target.position.add(rig.pan_offset), w, h)
+        rig.pan_offset = to.sub(target.position)
+    }
+    rig.position = rig.position.lerp(to, easing.smoothing_factor(if rig.dragging { 30.0 } else if rig.slow_follow && rig.pan_offset.length_sq() == 0.0 { 3.0 } else { 8.0 }, dt))
+    rig.panned = false
+    rig.dragging = false
+}
+
+priv fn Rig.update_overhead_orbit<L: interfaces.Terrain>(mut rig: Rig, land: L, at: math.Vec2, h: f32, dt: f32) -> OverheadOrbit {
+    let c = rig.closeness()
+    let dist = rig.distance(h)
+    let pitch = rig.pitch()
+    let mid = rig.config.pivot_height
+    let middle = land.height(at) + rig.floor_offset + mid.min + (mid.max - mid.min) * c
+    let (sh, ch) = std.f32.sin_cos(rig.yaw)
+    let p = at
+    let low = geometry.lerp(rig.config.look_ahead * c, rig.two_shot.vertical_offset, std.f32.smoothstep(0.0, 1.0, rig.two_shot_blend))
+    if low != 0.0 {
+        let a = low * tan_half_fov(rig.config.fov)
+        let (sp, cp) = std.f32.sin_cos(pitch)
+        let shift = a * dist / (sp + a * cp)
+        p = math.Vec2.new(p.x - sh * shift, p.y - ch * shift)
+    }
+    if rig.pivot_height.is_nan() { rig.pivot_height = middle }
+    rig.pivot_height += (middle - rig.pivot_height) * easing.smoothing_factor(if rig.target_falling { 25.0 } else if rig.moves_with_target { 14.0 } else { 6.0 }, dt)
+    rig.pivot_height = std.f32.max(rig.pivot_height, middle - dist * geometry.lerp(0.5, 0.05, c))
+    let pivot = math.Vec3.new(p.x, rig.pivot_height, p.y)
+    let steepest = rig.config.max_clearance_pitch * DEG_TO_RAD
+    let room = rig.config.ground_clearance
+    let target = if rig.under_roof { 0.0 } else { find_clear_pitch(land, pivot, sh, ch, dist, room, pitch, steepest) - pitch }
+    rig.clearance_pitch = if dt <= 0.0 { target } else { rig.clearance_pitch + (target - rig.clearance_pitch) * easing.smoothing_factor(if target > rig.clearance_pitch { 10.0 } else { 3.0 }, dt) }
+    if rig.clearance_pitch < target { rig.clearance_pitch = std.f32.max(rig.clearance_pitch, find_clear_pitch(land, pivot, sh, ch, dist, room * 0.4, pitch, steepest) - pitch) }
+    OverheadOrbit { pivot, pitch: if rig.clearance_pitch < 1.0e-4 { pitch } else { std.f32.max(std.f32.min(pitch + rig.clearance_pitch, steepest), pitch) }, distance: dist }
+}
+
+pub fn Rig.update_overhead<L: interfaces.Terrain>(mut rig: Rig, land: L, h: f32, dt: f32) -> camera.Camera {
+    rig.view_center = rig.position
+    let above = rig.update_overhead_orbit(land, rig.position, h, dt)
+    let back = backward_direction(rig.yaw, above.pitch)
+    let eye = above.pivot.add(back.scale(above.distance))
+    eye.y = std.f32.max(eye.y, terrain_height(land, eye.x, eye.z) + rig.config.ground_clearance * 0.4)
+    camera_from_yaw(eye, back, rig.yaw, tan_half_fov(rig.config.fov), rig.config.near)
+}
+
+pub fn Rig.update<P: interfaces.Terrain + interfaces.RayTest + ViewBounds + CollisionQuery>(mut rig: Rig, place: P, target: FollowTarget, w: f32, h: f32, dt: f32) -> camera.Camera {
+    let camera = rig.update_follow_camera(place, target, w, h, dt)
+    if rig.first_person || rig.first_person_blend > 0.0 { camera = rig.apply_first_person(camera, target, dt) }
+    if rig.shake_remaining <= 0.0 { return camera }
+    rig.shake_remaining = std.f32.max(rig.shake_remaining - dt, 0.0)
+    let by = rig.shake_remaining / rig.shake_duration * rig.shake_amplitude / rig.zoom
+    camera.eye = camera.eye.add(camera.right.scale(std.f32.sin(rig.shake_remaining * 90.0) * by)).add(camera.up.scale(std.f32.cos(rig.shake_remaining * 70.0) * by * 0.6))
+    camera
+}
+
+priv fn Rig.update_follow_camera<P: interfaces.Terrain + interfaces.RayTest + ViewBounds + CollisionQuery>(mut rig: Rig, place: P, target: FollowTarget, w: f32, h: f32, dt: f32) -> camera.Camera {
+    rig.zoom_spring.ease(std.f32.ln(rig.target_zoom), if rig.slow_follow { 5.0 } else { 20.0 }, dt)
+    rig.zoom = std.f32.exp(rig.zoom_spring.value)
+    if (rig.zoom - rig.target_zoom).abs() < rig.config.min_zoom * 0.0002 {
+        rig.zoom = rig.target_zoom
+        if rig.follow_offset.length_sq() == 0.0 { rig.slow_follow = false }
+    }
+    if !rig.can_tilt() { rig.pitch_offset = 0.0 }
+    rig.follow_target(place, target, w, h, dt)
+    if rig.panel_focus is .Some(p) { rig.panel_position = p }
+    rig.panel_blend += ((if rig.panel_focus.is_some() { 1.0 } else { 0.0 }) - rig.panel_blend) * easing.smoothing_factor(5.0, dt)
+    let to = rig.position
+    let share_of = rig.config.panel_offset
+    if rig.panel_blend > 1.0e-3 {
+        let by = rig.rotate_to_world(math.Vec2.new(std.f32.min(share_of.y * h, share_of.x * w) / rig.zoom, 0.0))
+        to = to.lerp(rig.panel_position.add(by), rig.panel_blend * (1.0 - rig.third_person.blend_weight()))
+    }
+    let at = rig.clamp_to_bounds(place, to, w, h)
+    rig.view_center = at
+    let behind = rig.config.third_person
+    rig.third_person.update_blend(
+        behind, rig.is_third_person(), rig.framing_group || rig.first_person, rig.closeness(), h / (rig.config.max_zoom * 2.0), rig.config.close_pitch * DEG_TO_RAD, target.size, dt
+    )
+    rig.floor_offset = 0.0
+    rig.target_falling = target.falling
+    if target.surface != .Terrain {
+        let below = if target.surface == .Air { at } else { target.position }
+        rig.floor_offset = (target.foot_height - place.height(below)) * (1.0 - std.f32.smoothstep(PAN_FADE_START, PAN_FADE_END, rig.pan_offset.length()))
+    }
+    rig.under_roof = target.indoors && rig.pan_offset.length() < PAN_FADE_END
+    let above = rig.update_overhead_orbit(place, at, h, dt)
+    let back = backward_direction(rig.yaw, above.pitch)
+    let eye = above.pivot.add(back.scale(above.distance))
+    if !rig.under_roof { eye.y = std.f32.max(eye.y, terrain_height(place, eye.x, eye.z) + rig.config.ground_clearance * 0.4) }
+    let weight = rig.third_person.blend_weight()
+    rig.third_person.track_target(target, if rig.first_person { 0.0 } else { behind.min_eye_height }, if weight > 0.0 || rig.first_person { dt } else { 0.0 })
+    if weight <= 0.0 || rig.first_person && rig.first_person_blend >= 1.0 { return camera_from_yaw(eye, back, rig.yaw, tan_half_fov(rig.config.fov), rig.config.near) }
+    rig.third_person.panel_blend = rig.panel_blend * std.f32.min(1.0, w / h * share_of.x / share_of.y)
+    let from = OverheadView { pivot: above.pivot, backward: back, distance: above.distance, fov: rig.config.fov }
+    let (stand, look, tan_half) = rig.third_person.compute_pose(place, behind, target, from, rig.yaw, dt)
+    camera_from_yaw(stand, look, rig.yaw, tan_half, geometry.lerp(rig.config.near, behind.near, weight))
+}
+
+priv fn Rig.apply_first_person(mut rig: Rig, from: camera.Camera, target: FollowTarget, dt: f32) -> camera.Camera {
+    let eyes = rig.config.first_person
+    let by = if dt <= 0.0 { 1.0 } else { dt / eyes.blend_duration }
+    rig.first_person_blend = std.f32.clamp(rig.first_person_blend + (if rig.first_person { by } else { -by }), 0.0, 1.0)
+    let e = std.f32.smoothstep(0.0, 1.0, rig.first_person_blend)
+    if !rig.first_person {
+        let behind = rig.config.third_person
+        let pitch = std.f32.clamp(rig.third_person.pitch, behind.min_pitch * DEG_TO_RAD, behind.max_pitch * DEG_TO_RAD)
+        rig.third_person.pitch = pitch + (rig.third_person.pitch - pitch) * std.f32.exp(-10.0 * dt)
+    }
+    if e <= 0.0 { return from }
+    let eye = math.Vec3.new(rig.third_person.body_position.x, rig.third_person.eye_height, rig.third_person.body_position.y)
+    let back = from.back.lerp(backward_direction(rig.yaw, rig.third_person.pitch), e).normalize_or_zero()
+    let tan_half = std.f32.exp(geometry.lerp(std.f32.ln(from.tan_half_fov), std.f32.ln(tan_half_fov(eyes.fov)), e))
+    camera_from_yaw(from.eye.lerp(eye, e), back, rig.yaw, tan_half, geometry.lerp(from.near, eyes.near, e))
+}
+
+pub fn Rig.focus_point(rig: Rig) -> math.Vec3 {
+    let e = if rig.first_person_blend > 0.0 { std.f32.max(rig.third_person.blend_weight(), rig.first_person_blend) } else { rig.third_person.blend_weight() }
+    if e <= 0.0 { return math.Vec3.new(rig.view_center.x, rig.pivot_height, rig.view_center.y) }
+    let p = rig.view_center.lerp(rig.third_person.body_position, e)
+    math.Vec3.new(p.x, geometry.lerp(rig.pivot_height, rig.third_person.eye_height, e), p.y)
+}

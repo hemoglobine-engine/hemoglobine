@@ -6,9 +6,10 @@
 
 A model has levels of detail. A level misses at most half a pixel at the distance where the engine begins to draw it, so no
 change of level shows. Two colours in one plane would flicker, so such a model is an error. Each point has a colour, and either a shine or a glow. The points of each named part of the scene have
-its number, so that a rig can move the parts apart. body/solid.blood reads the file.
+its number, so that a rig can move the parts apart. models/model.blood reads the file.
 """
 import json
+import re
 import struct
 import sys
 import zlib
@@ -19,8 +20,8 @@ import numpy as np
 from shapely import STRtree
 from shapely.geometry import Polygon
 
-# Must match DETAIL_PX in draw/view.blood.
-DETAIL_PX = 12
+SHADER_DATA = Path(__file__).resolve().parent.parent / "model_renderer/shader_data.blood"
+DETAIL_PIXELS = float(re.search(r"DETAIL_PIXELS: f32 = ([\d.]+)", SHADER_DATA.read_text())[1])
 MISS_PX = 0.5
 SHARP = np.cos(np.radians(35))
 FIRST, MOST_LEVELS, SAVES = 0.02, 12, 0.12
@@ -153,8 +154,8 @@ def main(glb, out, made_of):
     lo, hi = p.min(0), p.max(0)
     levels = [(0.0, (p, n, c, g))]
     f, longest = FIRST, (hi - lo).max()
-    while f < longest * DETAIL_PX and len(levels) < MOST_LEVELS:
-        q = coarser(p, c, g, f * MISS_PX / DETAIL_PX)
+    while f < longest * DETAIL_PIXELS and len(levels) < MOST_LEVELS:
+        q = coarser(p, c, g, f * MISS_PX / DETAIL_PIXELS)
         if 0 < len(q[0]) < (1 - SAVES) * len(levels[-1][1][0]):
             levels.append((f, q))
         f *= 2 ** 0.5

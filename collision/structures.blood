@@ -1,0 +1,422 @@
+namespace collision
+
+@derive(Copy, Eq) pub enum StructureKind { House, Tower, Dugout, Tunnel }
+
+@derive(Copy) pub struct FloorPlate { pub min: math.Vec2, pub max: math.Vec2, pub height: f32, pub slope: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 } }
+
+@derive(Copy) pub struct WallOpening { pub start: math.Vec2, pub end: math.Vec2, pub bottom: f32, pub top: f32, pub is_door: bool }
+
+@derive(Copy) pub struct Passage { pub inside: math.Vec2, pub outside: math.Vec2 }
+
+@derive(Copy) pub struct Window { pub inside: math.Vec2, pub outside: math.Vec2, pub opening_index: u64 }
+
+@derive(Copy) pub struct WallFace { pub start: math.Vec2, pub end: math.Vec2, pub normal: math.Vec2 }
+
+@derive(Copy) pub struct TunnelProfile { pub wall_height: f32 = 3.0, pub crown_height: f32 = 4.0, pub head_room: f32 = 2.5, pub mouth_length: f32 = 1.5 }
+
+pub struct Structure {
+    pub id: str
+    pub kind: StructureKind
+    pub center: math.Vec2
+    pub x_axis: math.Vec2
+    pub radius: f32
+    pub half_size: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub min: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub max: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub floor_height: f32 = 0.0
+    pub floor_plates: Vec<FloorPlate> = []
+    pub apron: Option<FloorPlate> = .None
+    pub openings: Vec<WallOpening> = []
+    pub walls: Vec<(math.Vec2, math.Vec2)> = []
+    pub wall_faces: Vec<WallFace> = []
+    breached_faces: copy_on_write.ByteArray
+    fallen_walls: copy_on_write.ByteArray
+    broken_windows: copy_on_write.ByteArray
+    damage_flags: copy_on_write.ByteArray
+    pub passages: Vec<Passage> = []
+    pub windows: Vec<Window> = []
+    pub door: Option<Doorway> = .None
+    pub center_line: Vec<math.Vec3> = []
+    pub half_width: f32 = 0.0
+    pub tunnel_profile: TunnelProfile = TunnelProfile {}
+    pub height: f32 = 2.4
+    pub floor_grid: FloorGrid
+}
+
+pub struct Structures { pub list: Vec<Structure>, priv grid: interfaces.Grid, priv buckets: Vec<Vec<u32>> }
+
+@derive(Copy) pub struct FloorHit { pub height: f32, pub structure_index: u64, pub slope: math.Vec2, pub is_underground: bool }
+
+@derive(Copy) pub struct ViewOpening { pub distance: f32, pub min_slope: f32, pub max_slope: f32 }
+
+const NO_FLOOR: f32 = -1.0e9
+const WALL_CLEARANCE: f32 = 0.3
+pub const MAX_STEP_UP: f32 = 0.5
+priv const EDGE_RAMP_WIDTH: f32 = 0.3
+pub const DOORSTEP_LENGTH: f32 = 0.75
+priv const STRUCTURE_BUCKET_SIZE: f32 = 32.0
+
+priv fn vec2(x: f32, y: f32) -> math.Vec2 { math.Vec2.new(x, y) }
+priv fn cross(a: math.Vec2, b: math.Vec2) -> f32 { a.x * b.y - a.y * b.x }
+
+pub fn Structure.new(id: str, kind: StructureKind, at: math.Vec2, x: math.Vec2, radius: f32) -> Structure {
+    Structure {
+        id: id.clone(), kind, center: at, x_axis: x, radius, breached_faces: copy_on_write.ByteArray.new([]), fallen_walls: copy_on_write.ByteArray.new([]), broken_windows: copy_on_write.ByteArray.new([]), damage_flags: copy_on_write.ByteArray.zeroed(2)
+        floor_grid: FloorGrid.empty()
+    }
+}
+
+pub fn Structures.new(move list: Vec<Structure>, min: math.Vec2, max: math.Vec2) -> Structures {
+    let grid = interfaces.Grid.covering(min, max, STRUCTURE_BUCKET_SIZE)
+    let out = Structures { list, grid, buckets: [] }
+    for room in mut out.list {
+        room.breached_faces = copy_on_write.ByteArray.zeroed(room.wall_faces.len())
+        room.fallen_walls = copy_on_write.ByteArray.zeroed(room.walls.len())
+        room.broken_windows = copy_on_write.ByteArray.zeroed(room.openings.len())
+    }
+    for r in 0..grid.rows { for c in 0..grid.cols {
+        let corner = min.add(vec2(c.to_f32(), r.to_f32()).scale(STRUCTURE_BUCKET_SIZE))
+        let here: Vec<u32> = []
+        for k in 0..out.list.len() {
+            let room: view Structure = out.list[k]
+            let x = std.f32.clamp(room.center.x, corner.x, corner.x + STRUCTURE_BUCKET_SIZE)
+            let y = std.f32.clamp(room.center.y, corner.y, corner.y + STRUCTURE_BUCKET_SIZE)
+            if room.center.distance(vec2(x, y)) <= room.radius { here.push(k.to_u32()) }
+        }
+        out.buckets.push(here)
+    } }
+    out
+}
+
+pub fn Structures.build_floor_grids(mut structures: Structures, colliders: Colliders) needs { std.tasks.Tasks } {
+    let grids = std.tasks.par_map_dynamic(structures.list, 1, { s => s.build_floor_grid(colliders) })
+    let k: u64 = 0
+    for g in move grids {
+        structures.list[k].floor_grid = g
+        k += 1
+    }
+}
+
+pub fn Structure.to_local(structure: Structure, p: math.Vec2) -> math.Vec2 {
+    let d = p.sub(structure.center)
+    vec2(d.dot(structure.x_axis), d.y * structure.x_axis.x - d.x * structure.x_axis.y)
+}
+pub fn Structure.to_world(structure: Structure, q: math.Vec2) -> math.Vec2 { structure.center.add(structure.x_axis.scale(q.x)).add(geometry.perpendicular(structure.x_axis).scale(q.y)) }
+
+pub fn FloorPlate.height_at(plate: FloorPlate, q: math.Vec2) -> f32 { plate.height + plate.slope.dot(q.sub(plate.min.add(plate.max).scale(0.5))) }
+pub fn FloorPlate.distance_to(plate: FloorPlate, q: math.Vec2) -> f32 {
+    let x = std.f32.max(std.f32.max(plate.min.x - q.x, q.x - plate.max.x), 0.0)
+    let y = std.f32.max(std.f32.max(plate.min.y - q.y, q.y - plate.max.y), 0.0)
+    std.f32.sqrt(x * x + y * y)
+}
+
+pub fn Structure.project_on_center_line(structure: Structure, p: math.Vec2) -> (f32, f32, f32, math.Vec2) {
+    let best = (1.0e9f32, 0.0f32, 0.0f32, math.Vec2.X)
+    let gone: f32 = 0.0
+    for i in 0..structure.center_line.len() - 1 {
+        let a = vec2(structure.center_line[i].x, structure.center_line[i].z)
+        let d = vec2(structure.center_line[i + 1].x, structure.center_line[i + 1].z).sub(a)
+        let length = std.f32.max(d.length(), 1.0e-4)
+        let t = std.f32.clamp(p.sub(a).dot(d) / (length * length), 0.0, 1.0)
+        let off = p.distance(a.add(d.scale(t)))
+        if off < best.0 { best = (off, gone + length * t, structure.center_line[i].y + (structure.center_line[i + 1].y - structure.center_line[i].y) * t, d.scale(1.0 / length)) }
+        gone += length
+    }
+    best
+}
+pub fn Structure.tunnel_length(structure: Structure) -> f32 {
+    let n: f32 = 0.0
+    for i in 0..structure.center_line.len() - 1 { n += vec2(structure.center_line[i].x, structure.center_line[i].z).distance(vec2(structure.center_line[i + 1].x, structure.center_line[i + 1].z)) }
+    n
+}
+
+pub fn Structures.structures_near(structures: Structures, p: math.Vec2) -> [u32] { structures.buckets[structures.grid.cell_index(p)] }
+
+priv fn Structure.tunnel_slope(structure: Structure) -> f32 { (structure.center_line[structure.center_line.len() - 1].y - structure.center_line[0].y) / structure.tunnel_length() }
+
+pub fn Structures.find_floor(structures: Structures, p: math.Vec2, y: f32, ground: f32) -> Option<FloorHit> {
+    let best = ground
+    let on: Option<u64> = .None
+    let rise = math.Vec2.ZERO
+    for n in structures.structures_near(p) {
+        let k = n.to_u64()
+        let space = structures.list[k]
+        let dx = p.x - space.center.x
+        let dy = p.y - space.center.y
+        if dx * dx + dy * dy > space.radius * space.radius { continue }
+        match space.kind {
+            .House => {
+                let q = space.to_local(p)
+                for plate in space.floor_plates {
+                    let gap = plate.distance_to(q)
+                    if gap >= EDGE_RAMP_WIDTH || plate.height <= ground { continue }
+                    let h = plate.height + (ground - plate.height) * gap / EDGE_RAMP_WIDTH
+                    if h > best {
+                        best = h
+                        on = .Some(k)
+                    }
+                }
+            }
+            .Tower => {
+                let q = space.to_local(p)
+                for plate in space.floor_plates {
+                    if plate.distance_to(q) > 0.0 { continue }
+                    let height = plate.height_at(q)
+                    if height <= y + MAX_STEP_UP && height > best {
+                        best = height
+                        on = .Some(k)
+                        rise = space.x_axis.scale(plate.slope.x).add(geometry.perpendicular(space.x_axis).scale(plate.slope.y))
+                    }
+                }
+            }
+            .Tunnel => {
+                let (off, _, h, u) = space.project_on_center_line(p)
+                if off <= space.half_width + 0.1 && y < h + space.tunnel_profile.head_room { return .Some(FloorHit { height: h, structure_index: k, slope: u.scale(space.tunnel_slope()), is_underground: true }) }
+            }
+            .Dugout => ()
+        }
+    }
+    if on is .Some(k) { .Some(FloorHit { height: best, structure_index: k, slope: rise, is_underground: false }) } else { .None }
+}
+
+pub fn Structures.find_containing(structures: Structures, p: math.Vec2, y: f32) -> Option<u64> {
+    for n in structures.structures_near(p) {
+        let k = n.to_u64()
+        let space = structures.list[k]
+        if p.sub(space.center).length_sq() > space.radius * space.radius { continue }
+        let q = space.to_local(p)
+        let is = match space.kind {
+            .House => q.x.abs() <= space.half_size.x && q.y.abs() <= space.half_size.y
+            .Tower => {
+                let on = false
+                for plate in space.floor_plates { if plate.distance_to(q) <= 0.0 && (plate.height_at(q) - y).abs() < 0.8 { on = true } }
+                on
+            }
+            .Dugout => q.x.abs() <= space.half_size.x && q.y.abs() <= space.half_size.y && y < space.floor_height + 1.2
+            .Tunnel => {
+                let (off, d, h, _) = space.project_on_center_line(p)
+                off <= space.half_width && y < h + space.tunnel_profile.head_room && d > space.tunnel_profile.mouth_length && d < space.tunnel_length() - space.tunnel_profile.mouth_length
+            }
+        }
+        if is { return .Some(k) }
+    }
+    .None
+}
+
+pub fn Structure.distance_to_railing(structure: Structure, at: math.Vec2, foot: f32, way: math.Vec2) -> Option<f32> {
+    if structure.kind != .Tower || structure.floor_plates.len() == 0 || foot < structure.floor_height - 0.1 { return .None }
+    let deck = structure.floor_plates[structure.floor_plates.len() - 1]
+    let p = structure.to_local(at)
+    let d = structure.to_local(at.add(way)).sub(p)
+    let x = if d.x.abs() < 1.0e-4 { std.f32.MAX } else { (if d.x > 0.0 { deck.max.x - p.x } else { p.x - deck.min.x }) / d.x.abs() }
+    let y = if d.y.abs() < 1.0e-4 { std.f32.MAX } else { (if d.y > 0.0 { deck.max.y - p.y } else { p.y - deck.min.y }) / d.y.abs() }
+    .Some(std.f32.min(x, y))
+}
+
+pub fn Structure.breaches(structure: Structure) -> Vec<Passage> {
+    let out: Vec<Passage> = []
+    if !structure.is_damaged() { return out }
+    let i: u64 = 0
+    while i < structure.wall_faces.len() {
+        if structure.breached_faces.get(i) == 0 {
+            i += 1
+            continue
+        }
+        let n = i
+        while n + 1 < structure.wall_faces.len() && structure.breached_faces.get(n + 1) != 0 && structure.wall_faces[n + 1].normal == structure.wall_faces[i].normal { n += 1 }
+        let face = structure.wall_faces[i]
+        let mid = face.start.add(structure.wall_faces[n].end).scale(0.5)
+        out.push(Passage { inside: structure.to_world(mid.sub(face.normal.scale(0.6))), outside: structure.to_world(mid.add(face.normal.scale(DOORSTEP_LENGTH))) })
+        i = n + 1
+    }
+    out
+}
+
+pub fn Structure.is_in_passage(structure: Structure, p: math.Vec2) -> bool {
+    if structure.kind != .Tunnel { return false }
+    let (off, _, _, _) = structure.project_on_center_line(p)
+    off < 1.0
+}
+
+pub fn Structure.is_wall_between(structure: Structure, a: math.Vec2, b: math.Vec2) -> bool {
+    let p = structure.to_local(a)
+    let d = structure.to_local(b).sub(p)
+    for k in 0..structure.walls.len() {
+        if structure.fallen_walls.get(k) != 0 { continue }
+        let wall = structure.walls[k]
+        let e = wall.1.sub(wall.0)
+        let n = cross(d, e)
+        if n.abs() < 1.0e-6 { continue }
+        let t = cross(wall.0.sub(p), e) / n
+        let u = cross(wall.0.sub(p), d) / n
+        if t > 0.0 && t < 1.0 && u >= 0.0 && u <= 1.0 { return true }
+    }
+    false
+}
+
+pub fn Structure.view_opening(structure: Structure, at: math.Vec2, eye: f32, way: math.Vec2, open: bool) -> Option<ViewOpening> {
+    if structure.kind == .Tunnel {
+        let d: f32 = 0.0
+        loop {
+            let (off, gone, y, _) = structure.project_on_center_line(at.add(way.scale(d)))
+            if gone <= structure.tunnel_profile.mouth_length || gone >= structure.tunnel_length() - structure.tunnel_profile.mouth_length { return .Some(ViewOpening { distance: d, min_slope: -1.0e9, max_slope: (y + structure.tunnel_profile.wall_height - eye) / std.f32.max(d, 0.1) }) }
+            if off > structure.half_width { return .None }
+            d += 0.375
+        }
+    }
+    let q = structure.to_local(at)
+    let v = vec2(way.dot(structure.x_axis), cross(structure.x_axis, way))
+    let far = std.f32.min(
+        if v.x.abs() > 1.0e-6 { ((if v.x > 0.0 { structure.half_size.x } else { -structure.half_size.x }) - q.x) / v.x } else { 1.0e9 },
+        if v.y.abs() > 1.0e-6 { ((if v.y > 0.0 { structure.half_size.y } else { -structure.half_size.y }) - q.y) / v.y } else { 1.0e9 }
+    )
+    far = std.f32.max(far, 0.05)
+    for k in 0..structure.walls.len() {
+        if structure.fallen_walls.get(k) != 0 { continue }
+        let wall = structure.walls[k]
+        let e = wall.1.sub(wall.0)
+        let n = cross(v, e)
+        if n.abs() < 1.0e-6 { continue }
+        let t = cross(wall.0.sub(q), e) / n
+        let u = cross(wall.0.sub(q), v) / n
+        if t > 0.0 && t < far && u >= 0.0 && u <= 1.0 { return .None }
+    }
+    let p = q.add(v.scale(far))
+    if structure.is_damaged() {
+        for i in 0..structure.wall_faces.len() {
+            if structure.breached_faces.get(i) != 0 && structure.wall_faces[i].is_in_front(p, 0.1, 0.1) {
+                return .Some(ViewOpening { distance: far, min_slope: (structure.floor_height - eye) / far, max_slope: (structure.floor_height + structure.height - eye) / far })
+            }
+        }
+    }
+    for slot in structure.openings {
+        if slot.is_door && !open && !structure.is_door_gone() { continue }
+        let e = slot.end.sub(slot.start)
+        let length = e.length()
+        let u = p.sub(slot.start).dot(e) / length
+        if u >= 0.0 && u <= length && (cross(e, p.sub(slot.start)) / length).abs() < 0.05 {
+            return .Some(ViewOpening { distance: far, min_slope: (slot.bottom - eye) / far, max_slope: (slot.top - eye) / far })
+        }
+    }
+    .None
+}
+
+priv fn Structure.contains_camera(structure: Structure, p: math.Vec3, room: f32) -> bool {
+    let (off, gone, y, _) = structure.project_on_center_line(vec2(p.x, p.z))
+    if gone <= structure.tunnel_profile.mouth_length || gone >= structure.tunnel_length() - structure.tunnel_profile.mouth_length { return true }
+    if off > structure.half_width - room { return false }
+    let rise = structure.tunnel_profile.crown_height - structure.tunnel_profile.wall_height
+    let r = (structure.half_width * structure.half_width + rise * rise) / (2.0 * rise)
+    let arch = structure.tunnel_profile.wall_height + std.f32.sqrt(std.f32.max(r * r - off * off, 0.0)) - (r - rise)
+    p.y - y >= room && p.y - y <= arch - room
+}
+
+pub fn Structure.camera_clear_distance(structure: Structure, from: math.Vec3, dir: math.Vec3, max_value: f32, room: f32) -> f32 {
+    if !structure.contains_camera(from, room) { return max_value }
+    let clear: f32 = 0.0
+    for k in 1..17 {
+        let d = max_value * k.to_f32() / 16.0
+        if structure.contains_camera(from.add(dir.scale(d)), room) {
+            clear = d
+            continue
+        }
+        let hit = d
+        for _ in 0..6 {
+            let mid = (clear + hit) * 0.5
+            if structure.contains_camera(from.add(dir.scale(mid)), room) { clear = mid } else { hit = mid }
+        }
+        return clear
+    }
+    max_value
+}
+
+pub fn Structures.find_tunnel(structures: Structures, p: math.Vec2, y: f32, by: f32) -> Option<u64> {
+    for k in 0..structures.list.len() {
+        if structures.list[k].kind != .Tunnel { continue }
+        let (off, gone, h, _) = structures.list[k].project_on_center_line(p)
+        let ends = gone <= structures.list[k].tunnel_profile.mouth_length || gone >= structures.list[k].tunnel_length() - structures.list[k].tunnel_profile.mouth_length
+        if off < (if ends { by } else { structures.list[k].half_width + 0.5 }) && (y - h).abs() < structures.list[k].tunnel_profile.head_room { return .Some(k) }
+    }
+    .None
+}
+
+pub fn Structures.find_tunnel_at_height(structures: Structures, p: math.Vec2, y: f32) -> Option<u64> {
+    if structures.find_floor(p, y, -1.0e6) is .Some(stood) { if structures.list[stood.structure_index].kind == .Tunnel { return .Some(stood.structure_index) } }
+    .None
+}
+
+pub fn Structures.find_tunnel_at(structures: Structures, p: math.Vec2) -> Option<u64> {
+    for k in 0..structures.list.len() { if structures.list[k].kind == .Tunnel && structures.list[k].project_on_center_line(p).0 < structures.list[k].half_width + 0.5 { return .Some(k) } }
+    .None
+}
+
+pub fn Structure.tunnel_floor(structure: Structure, p: math.Vec2) -> Option<f32> {
+    let (_, gone, h, _) = structure.project_on_center_line(p)
+    if gone <= structure.tunnel_profile.mouth_length || gone >= structure.tunnel_length() - structure.tunnel_profile.mouth_length { .None } else { .Some(h) }
+}
+
+pub fn Structures.raycast_floor(structures: Structures, ray: math.Ray, best: f32, within: Option<u64>) -> Option<f32> {
+    if ray.dir.y > -1.0e-5 { return .None }
+    let out: Option<f32> = .None
+    let least = best
+    for k in 0..structures.list.len() {
+        let space = structures.list[k]
+        let here = if within is .Some(w) { w == k } else { false }
+        match space.kind {
+            .House => {
+                let t = (space.floor_height - ray.origin.y) / ray.dir.y
+                if t <= 0.0 || t >= least { continue }
+                let p = ray.at(t)
+                let q = space.to_local(vec2(p.x, p.z))
+                if q.x < space.min.x || q.x > space.max.x || q.y < space.min.y || q.y > space.max.y { continue }
+                least = t
+                out = .Some(t)
+            }
+            .Tower => {
+                for plate in space.floor_plates {
+                    let o = space.to_local(vec2(ray.origin.x, ray.origin.z))
+                    let d = vec2(vec2(ray.dir.x, ray.dir.z).dot(space.x_axis), cross(space.x_axis, vec2(ray.dir.x, ray.dir.z)))
+                    let n = ray.dir.y - plate.slope.dot(d)
+                    if n.abs() < 1.0e-6 { continue }
+                    let t = (plate.height_at(o) - ray.origin.y) / n
+                    if t <= 0.0 || t >= least || plate.distance_to(o.add(d.scale(t))) > 0.0 { continue }
+                    least = t
+                    out = .Some(t)
+                }
+            }
+            .Tunnel => {
+                let t = (space.center_line[1].y - ray.origin.y) / ray.dir.y
+                for _ in 0..3 {
+                    let p = ray.at(t)
+                    let (_, _, h, _) = space.project_on_center_line(vec2(p.x, p.z))
+                    t = (h - ray.origin.y) / ray.dir.y
+                }
+                if t <= 0.0 { continue }
+                let p = ray.at(t)
+                let (off, gone, _, _) = space.project_on_center_line(vec2(p.x, p.z))
+                if off > space.half_width || gone <= space.tunnel_profile.mouth_length || gone >= space.tunnel_length() - space.tunnel_profile.mouth_length { continue }
+                if !here {
+                    let into = false
+                    for e in 0..2 {
+                        let inside = space.passages[e].inside
+                        let out = space.passages[e].outside.sub(inside).normalize_or_zero()
+                        let run = vec2(ray.dir.x, ray.dir.z).dot(out)
+                        if run >= -1.0e-5 { continue }
+                        let tm = inside.sub(vec2(ray.origin.x, ray.origin.z)).dot(out) / run
+                        let q = ray.at(tm)
+                        let y = if e == 0 { space.center_line[0].y } else { space.center_line[space.center_line.len() - 1].y }
+                        if tm > 0.0 && tm < best + 4.0 && tm < t && cross(out, vec2(q.x, q.z).sub(inside)).abs() < space.half_width && q.y - y > 0.0
+                                && q.y - y < space.tunnel_profile.crown_height {
+                            into = true
+                        }
+                    }
+                    if !into { continue }
+                }
+                least = if here { t } else { std.f32.min(least, t) }
+                out = .Some(t)
+            }
+            .Dugout => ()
+        }
+    }
+    out
+}

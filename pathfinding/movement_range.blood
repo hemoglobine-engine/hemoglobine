@@ -1,0 +1,403 @@
+namespace pathfinding
+
+@derive(Copy) pub struct MovementRangeConfig {
+    pub size: u64 = 192
+    pub layer_count: u64 = 1
+    pub start_search_radius: f32 = 3.2
+    pub level_tolerance: f32 = 0.3
+    pub cost_slack: f32 = 0.8
+    pub storey_height: f32 = 1.5
+    pub height_weight: f32 = 0.25
+}
+
+@derive(Copy) pub struct LayerLink {
+    pub from: math.Vec2
+    pub to: math.Vec2
+    pub from_layer: u64 = 0
+    pub to_layer: u64 = 0
+    pub cost: f32
+    pub extra_cost: Option<f32> = .None
+    pub kind: u8 = 0
+}
+
+priv const UNREACHED: f32 = 1.0e9
+priv const UNKNOWN: f32 = 2.0e9
+priv const NO_FLOOR: f32 = 1.0e9
+priv const SETTLED_FLAG: u8 = 0x80
+priv const LINK_ARRIVAL_FLAG: u8 = 0x40
+priv const START_FLAG: u8 = 0x20
+priv const ONCE_FLAG: u8 = 0x10
+priv const GRID_LINK_BIT: u32 = 0x80000000
+
+@derive(Copy) priv struct LinkedCells { from_cell: u64, to_cell: u64, link: LayerLink }
+@derive(Copy) priv struct LinkStep { cell: u64, link_index: u32, extra_cost: Option<f32> }
+
+pub struct MovementRange {
+    pub done: bool
+    pub max_cost: f32
+    pub cells: Vec<u32>
+    priv config: MovementRangeConfig
+    priv grid: interfaces.Grid
+    priv layer_size: u64
+    priv col_count: u64
+    priv row_count: u64
+    priv origin: math.Vec2
+    priv first_col: u64
+    priv first_row: u64
+    priv costs: Vec<f32>
+    priv came_from: Vec<u8>
+    priv heap: Heap
+    priv layer_links: Vec<LinkedCells>
+    priv has_layer_link: Vec<bool>
+    priv link_steps: Vec<LinkStep>
+    priv floor_heights: Vec<f32>
+}
+
+pub fn MovementRange.new(config: MovementRangeConfig) -> MovementRange {
+    let sheet = config.size * config.size
+    MovementRange {
+        done: true, max_cost: 0.0, cells: Vec.with_capacity(sheet * config.layer_count), config: config, grid: interfaces.Grid { cols: 1, rows: 1, cell_size: 1.0 }, layer_size: sheet, col_count: 0, row_count: 0
+        origin: math.Vec2.ZERO, first_col: 0, first_row: 0, costs: Vec.filled(sheet * config.layer_count, UNREACHED), came_from: Vec.filled(sheet * config.layer_count, 0)
+        heap: Heap.new(sheet / 4), layer_links: [], has_layer_link: Vec.filled(sheet * config.layer_count, false), link_steps: []
+        floor_heights: Vec.filled(sheet * (config.layer_count - 1), UNKNOWN)
+    }
+}
+
+@inline priv fn to_2d(p: math.Vec3) -> math.Vec2 { math.Vec2.new(p.x, p.z) }
+
+pub fn MovementRange.begin<F: interfaces.BlockedCells + LayeredNavGrid>(mut range: MovementRange, floors: F, from: math.Vec3, max_value: f32, joints: [LayerLink]) {
+    let at = to_2d(from)
+    let grid = floors.grid()
+    let (side, sheet) = (range.config.size, range.layer_size)
+    range.grid = grid
+    range.origin = at
+    range.max_cost = max_value
+    range.done = false
+    range.col_count = std.num.min(side, grid.cols)
+    range.row_count = std.num.min(side, grid.rows)
+    range.first_col = std.num.min(grid.col(at.x).saturating_sub(side / 2), grid.cols.saturating_sub(side))
+    range.first_row = std.num.min(grid.row(at.y).saturating_sub(side / 2), grid.rows.saturating_sub(side))
+    std.slice.fill(mut range.costs, UNREACHED)
+    std.slice.fill(mut range.came_from, 0)
+    std.slice.fill(mut range.floor_heights, UNKNOWN)
+    range.heap.clear()
+    for joined in range.layer_links {
+        range.has_layer_link[joined.from_cell] = false
+        range.has_layer_link[joined.to_cell] = false
+    }
+    range.layer_links.clear()
+    range.link_steps.clear()
+    range.cells.clear()
+    for joint in joints {
+        let .Some(a) = range.cell_index(joint.from) else { continue }
+        let .Some(b) = range.cell_index(joint.to) else { continue }
+        let joined = LinkedCells { from_cell: a + joint.from_layer * sheet, to_cell: b + joint.to_layer * sheet, link: joint }
+        if joined.from_cell >= range.has_layer_link.len() || joined.to_cell >= range.has_layer_link.len() { continue }
+        range.has_layer_link[joined.from_cell] = true
+        range.has_layer_link[joined.to_cell] = true
+        range.layer_links.push(joined)
+    }
+    let best: Option<u64> = .None
+    let least = range.config.start_search_radius * grid.cell_size
+    let n = range.config.start_search_radius.to_u64()
+    for z in 0..n * 2 + 1 { for x in 0..n * 2 + 1 {
+        let p = at.add(math.Vec2.new((x.to_f32() - n.to_f32()) * grid.cell_size, (z.to_f32() - n.to_f32()) * grid.cell_size))
+        let .Some(q) = range.cell_index(p) else { continue }
+        for layer in 0..range.config.layer_count {
+            let i = q + layer * sheet
+            if !range.load_walkable(floors, i, range.grid_index(i)) { continue }
+            let off = (range.cell_height(floors, i, range.grid_index(i)) - from.y).abs()
+            let d = range.cell_center(i).distance(at) + std.f32.max(off - range.config.level_tolerance, 0.0)
+            if d < least {
+                least = d
+                best = .Some(i)
+            }
+        }
+    } }
+    let .Some(i) = best else {
+        range.done = true
+        return
+    }
+    range.costs[i] = 0.0
+    range.came_from[i] = START_FLAG
+    range.heap.push(0.0, i)
+}
+
+priv fn MovementRange.cell_index(range: MovementRange, p: math.Vec2) -> Option<u64> {
+    let c = range.grid.col(p.x)
+    let r = range.grid.row(p.y)
+    if !range.grid.contains(p) || c < range.first_col || r < range.first_row || c >= range.first_col + range.col_count || r >= range.first_row + range.row_count { return .None }
+    .Some((r - range.first_row) * range.config.size + c - range.first_col)
+}
+
+@inline priv fn MovementRange.grid_index(range: MovementRange, i: u64) -> u64 { (i % range.layer_size / range.config.size + range.first_row) * range.grid.cols + i % range.config.size + range.first_col }
+
+pub fn MovementRange.cell_center(range: MovementRange, i: u64) -> math.Vec2 {
+    range.grid.cell_center(range.grid_index(i))
+}
+
+pub fn MovementRange.layer_of(range: MovementRange, i: u64) -> u64 { i / range.layer_size }
+
+pub fn MovementRange.cell_position<F: interfaces.BlockedCells + LayeredNavGrid>(range: MovementRange, floors: F, i: u64) -> math.Vec3 {
+    let p = range.cell_center(i)
+    math.Vec3.new(p.x, range.cell_height(floors, i, range.grid_index(i)), p.y)
+}
+
+priv fn MovementRange.load_walkable<F: interfaces.BlockedCells + LayeredNavGrid>(mut range: MovementRange, floors: F, i: u64, page: u64) -> bool {
+    if i < range.layer_size { return floors.is_walkable(page) }
+    let k = i - range.layer_size
+    if range.floor_heights[k] == UNKNOWN { range.floor_heights[k] = floors.floor_height(i / range.layer_size, page) ?? NO_FLOOR }
+    range.floor_heights[k] != NO_FLOOR
+}
+
+priv fn MovementRange.cell_height<F: interfaces.BlockedCells + LayeredNavGrid>(range: MovementRange, floors: F, i: u64, page: u64) -> f32 {
+    if i < range.layer_size { return floors.ground_height(page) }
+    let floor = range.floor_heights[i - range.layer_size]
+    if floor == UNKNOWN { floors.floor_height(i / range.layer_size, page) ?? NO_FLOOR } else { floor }
+}
+
+priv fn MovementRange.is_walkable<F: interfaces.BlockedCells + LayeredNavGrid>(range: MovementRange, floors: F, i: u64, page: u64) -> bool {
+    if i < range.layer_size { floors.is_walkable(page) } else { range.cell_height(floors, i, page) != NO_FLOOR }
+}
+
+pub fn MovementRange.expand<F: interfaces.BlockedCells + LayeredNavGrid>(mut range: MovementRange, floors: F, pieces: u64) {
+    let side = range.config.size.to_i64()
+    let cols = range.grid.cols.to_i64()
+    let near: [i64; 8] = [0 - side, 1 - side, 1, side + 1, side, side - 1, -1, -1 - side]
+    let beside: [i64; 8] = [0 - cols, 1 - cols, 1, cols + 1, cols, cols - 1, -1, -1 - cols]
+    let left = pieces
+    while left > 0 {
+        if range.heap.len() == 0 {
+            range.done = true
+            return
+        }
+        let i = range.heap.pop()
+        if (range.came_from[i] & SETTLED_FLAG) != 0 { continue }
+        range.came_from[i] = range.came_from[i] | SETTLED_FLAG
+        range.cells.push(i.to_u32())
+        left -= 1
+        let layer = i / range.layer_size
+        let c = i % range.config.size
+        let r = i % range.layer_size / range.config.size
+        let page = range.grid_index(i)
+        let here = range.costs[i]
+        let once = range.came_from[i] & ONCE_FLAG
+        if c > 0 && r > 0 && c + 1 < range.col_count && r + 1 < range.row_count {
+            let height = range.cell_height(floors, i, page)
+            let most = floors.max_step_height(layer)
+            let open: [bool; 8] = [false; 8]
+            for k in 0..8 { open[k] = range.load_walkable(floors, (i.to_i64() + near[k]).to_u64(), (page.to_i64() + beside[k]).to_u64()) }
+            for k in 0..8 {
+                if !open[k] || (k & 1) == 1 && (!open[k - 1] || !open[(k + 1) & 7]) { continue }
+                let j = (i.to_i64() + near[k]).to_u64()
+                if (range.came_from[j] & SETTLED_FLAG) != 0 { continue }
+                let to = (page.to_i64() + beside[k]).to_u64()
+                let long: f32 = if (k & 1) == 1 { 1.41421356 } else { 1.0 }
+                let rise = range.cell_height(floors, j, to) - height
+                if rise.abs() > most { continue }
+                let more = floors.slope_cost(layer, page, to, rise) + floors.danger_cost(layer, page, to)
+                range.relax(j, here + (long * floors.terrain_cost(layer, to) + more) * range.grid.cell_size, k.to_u8() | once, 0, .None)
+            }
+        }
+        if range.has_layer_link[i] { for n in 0..range.layer_links.len() {
+            let joined = range.layer_links[n]
+            if joined.from_cell == i { range.relax(joined.to_cell, here + joined.link.cost, LINK_ARRIVAL_FLAG | once, n.to_u32(), joined.link.extra_cost) }
+            if joined.to_cell == i { range.relax(joined.from_cell, here + joined.link.cost, LINK_ARRIVAL_FLAG | once, n.to_u32(), joined.link.extra_cost) }
+        } }
+        if layer > 0 { continue }
+        let links: view Links = floors.links()
+        if !links.has_any(page) || floors.is_blocked(page) { continue }
+        let n = links.first_index(page)
+        while n < links.list.len() && links.list[n].from_cell.to_u64() == page {
+            let link = links.list[n]
+            let k = n
+            n += 1
+            let .Some(hop) = floors.link_cost(k) else { continue }
+            if hop.once_per_path && once != 0 { continue }
+            let .Some(j) = range.cell_index(link.to) else { continue }
+            range.relax(j, here + link.from.distance(link.to) + hop.extra_cost, LINK_ARRIVAL_FLAG | (if hop.once_per_path { ONCE_FLAG } else { once }), GRID_LINK_BIT | k.to_u32(), .Some(hop.extra_cost))
+        }
+    }
+}
+
+priv fn MovementRange.relax(mut range: MovementRange, j: u64, cost: f32, by: u8, link: u32, more: Option<f32>) {
+    if cost >= range.costs[j] || cost > range.max_cost || (range.came_from[j] & SETTLED_FLAG) != 0 { return }
+    range.costs[j] = cost
+    range.came_from[j] = by
+    if (by & LINK_ARRIVAL_FLAG) != 0 { range.link_steps.push(LinkStep { cell: j, link_index: link, extra_cost: more }) }
+    range.heap.push(cost, j)
+}
+
+priv fn MovementRange.find_cell<F: interfaces.BlockedCells + LayeredNavGrid>(range: MovementRange, floors: F, p: math.Vec3) -> Option<u64> {
+    let .Some(i) = range.cell_index(to_2d(p)) else { return .None }
+    if range.config.layer_count == 1 { return .Some(i) }
+    let page = range.grid_index(i)
+    let best = i
+    let least = if floors.is_blocked(page) { std.f32.INFINITY } else { (floors.ground_height(page) - p.y).abs() }
+    for layer in 1..range.config.layer_count {
+        let k = i + layer * range.layer_size
+        let height = range.cell_height(floors, k, page)
+        if height == NO_FLOOR || (height - p.y).abs() > least { continue }
+        least = (height - p.y).abs()
+        best = k
+    }
+    .Some(best)
+}
+
+pub fn MovementRange.cost_to<F: interfaces.BlockedCells + LayeredNavGrid>(range: MovementRange, floors: F, p: math.Vec3) -> Option<f32> {
+    let .Some(i) = range.find_cell(floors, p) else { return .None }
+    if (range.came_from[i] & SETTLED_FLAG) != 0 { .Some(range.costs[i]) } else { .None }
+}
+
+pub fn MovementRange.find_nearest<F: interfaces.BlockedCells + LayeredNavGrid>(range: MovementRange, floors: F, p: math.Vec3, off: f32) -> Option<math.Vec3> {
+    if range.find_cell(floors, p) is .Some(i) { if (range.came_from[i] & SETTLED_FLAG) != 0 {
+        return .Some(math.Vec3.new(p.x, range.cell_height(floors, i, range.grid_index(i)), p.z))
+    } }
+    let best: Option<u64> = .None
+    let lowest: f32 = 1.0e9
+    let at = to_2d(p)
+    for cell in range.cells {
+        let i = cell.to_u64()
+        let distance = range.cell_center(i).distance(at)
+        if distance >= off || distance >= lowest { continue }
+        distance += std.f32.max((range.cell_height(floors, i, range.grid_index(i)) - p.y).abs() - range.config.storey_height, 0.0) * range.config.height_weight
+        if distance < lowest {
+            lowest = distance
+            best = .Some(i)
+        }
+    }
+    if best is .Some(i) { .Some(range.cell_position(floors, i)) } else { .None }
+}
+
+pub fn MovementRange.find_path<F: interfaces.BlockedCells + LayeredNavGrid>(range: MovementRange, floors: F, goal: math.Vec3) -> Option<PlannedPath> {
+    let .Some(end) = range.find_cell(floors, goal) else { return .None }
+    if (range.came_from[end] & SETTLED_FLAG) == 0 { return .None }
+    let side = range.config.size.to_i64()
+    let back: [i64; 8] = [side, side - 1, -1, -1 - side, 0 - side, 1 - side, 1, side + 1]
+    let tip = to_2d(goal)
+    let out: Vec<math.Vec2> = [tip]
+    let layers: Vec<u64> = [range.layer_of(end)]
+    let run: Vec<u64> = [end]
+    let i = end
+    let ends: Vec<(math.Vec2, SegmentKind, Option<f32>)> = []
+    loop {
+        let came = range.came_from[i] & ~SETTLED_FLAG
+        if (came & LINK_ARRIVAL_FLAG) != 0 {
+            let count = range.link_steps.len()
+            while count > 0 && range.link_steps[count - 1].cell != i { count -= 1 }
+            if count == 0 { return .None }
+            let taken = range.link_steps[count - 1]
+            let (a, b, cell, kind) = if (taken.link_index & GRID_LINK_BIT) != 0 {
+                let link = floors.links().list[(taken.link_index & ~GRID_LINK_BIT).to_u64()]
+                (link.from, link.to, range.cell_index(link.from) ?? i, link.kind)
+            } else {
+                let joined = range.layer_links[taken.link_index.to_u64()]
+                let joint = joined.link
+                if joined.to_cell == i { (joint.from, joint.to, joined.from_cell, joint.kind) } else { (joint.to, joint.from, joined.to_cell, joint.kind) }
+            }
+            range.string_pull(floors, run, tip, b, mut out)
+            while layers.len() < out.len() { layers.push(range.layer_of(i)) }
+            tip = a
+            ends.push((b, SegmentKind.Link(kind), taken.extra_cost))
+            out.push(tip)
+            i = cell
+            layers.push(range.layer_of(i))
+            run.clear()
+            run.push(i)
+            continue
+        }
+        if (came & START_FLAG) != 0 { break }
+        i = (i.to_i64() + back[(came & 7).to_u64()]).to_u64()
+        run.push(i)
+    }
+    range.string_pull(floors, run, tip, range.origin, mut out)
+    while layers.len() < out.len() { layers.push(range.layer_of(i)) }
+    out.reverse()
+    layers.reverse()
+    let costs: Vec<f32> = [0.0]
+    let legs: Vec<SegmentKind> = [.Walk]
+    for k in 1..out.len() {
+        let leg = SegmentKind.Walk
+        let more: Option<f32> = .None
+        for e in ends { if e.0 == out[k] && out[k - 1] != e.0 {
+            leg = e.1
+            more = e.2
+        } }
+        legs.push(leg)
+        let length = out[k - 1].distance(out[k])
+        let known = std.f32.max(range.cost_at(out[k], layers[k]) - range.cost_at(out[k - 1], layers[k - 1]), length)
+        costs.push(costs[k - 1] + (if more is .Some(m) { length + m } else if leg != .Walk { known } else {
+            range.line_cost(floors, out[k - 1], out[k], layers[k]) ?? known
+        }))
+    }
+    .Some(PlannedPath { points: out, costs, segments: legs })
+}
+
+priv fn MovementRange.cost_at(range: MovementRange, p: math.Vec2, layer: u64) -> f32 {
+    let .Some(i) = range.cell_index(p) else { return 0.0 }
+    if (range.came_from[i + layer * range.layer_size] & SETTLED_FLAG) != 0 { range.costs[i + layer * range.layer_size] } else { 0.0 }
+}
+
+priv fn MovementRange.string_pull<F: interfaces.BlockedCells + LayeredNavGrid>(range: MovementRange, floors: F, run: [u64], a: math.Vec2, b: math.Vec2, mut out: Vec<math.Vec2>) {
+    let at: u64 = 0
+    let here = a
+    let count = run.len()
+    let layer = range.layer_of(run[0])
+    while at + 1 < count {
+        let good = at + 1
+        let jump: u64 = 2
+        let bad = count
+        while good < count - 1 {
+            let k = std.num.min(at + jump, count - 1)
+            let p = if k == count - 1 { b } else { range.cell_center(run[k]) }
+            if range.is_straight(floors, here, p, layer, (range.costs[run[at]] - range.costs[run[k]]).abs()) { good = k } else {
+                bad = k
+                break
+            }
+            jump *= 2
+        }
+        while bad > good + 1 && bad < count {
+            let m = (good + bad) / 2
+            if range.is_straight(floors, here, range.cell_center(run[m]), layer, (range.costs[run[at]] - range.costs[run[m]]).abs()) { good = m } else { bad = m }
+        }
+        let next = if good == count - 1 { b } else { range.cell_center(run[good]) }
+        out.push(next)
+        here = next
+        at = good
+    }
+    if count <= 1 && a.distance(b) > 0.02 { out.push(b) }
+}
+
+priv fn MovementRange.is_straight<F: interfaces.BlockedCells + LayeredNavGrid>(range: MovementRange, floors: F, a: math.Vec2, b: math.Vec2, layer: u64, cost: f32) -> bool {
+    if range.line_cost(floors, b, a, layer) is .Some(c) { return c <= cost + range.config.cost_slack * range.grid.cell_size }
+    false
+}
+
+priv fn MovementRange.line_cost<F: interfaces.BlockedCells + LayeredNavGrid>(range: MovementRange, floors: F, a: math.Vec2, b: math.Vec2, layer: u64) -> Option<f32> {
+    let cell = range.grid.cell_size
+    let n = (a.distance(b) / (cell * 0.5)).ceil().to_u64() + 1
+    let cost: f32 = 0.0
+    let last: Option<f32> = .None
+    let was: Option<u64> = .None
+    let came: u64 = 0
+    let length = a.distance(b) / n.to_f32()
+    let most = floors.max_step_height(layer)
+    for k in 0..n + 1 {
+        let .Some(c) = range.cell_index(a.lerp(b, k.to_f32() / n.to_f32())) else { return .None }
+        let i = c + layer * range.layer_size
+        let page = range.grid_index(c)
+        if !range.is_walkable(floors, i, page) { return .None }
+        cost += if k == 0 { 0.0 } else { length * floors.terrain_cost(layer, page) }
+        if was is .Some(q) { cost += floors.danger_cost(layer, q, page) * cell }
+        was = .Some(page)
+        if k % 2 == 1 && k != n { continue }
+        let height = range.cell_height(floors, i, page)
+        if last is .Some(h) {
+            if (height - h).abs() > most { return .None }
+            cost += floors.slope_cost(layer, came, page, height - h) * cell
+        }
+        last = .Some(height)
+        came = page
+    }
+    .Some(cost)
+}

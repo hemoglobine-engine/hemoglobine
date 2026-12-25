@@ -1,0 +1,539 @@
+namespace fonts
+
+pub struct FontError { pub message: str }
+
+@derive(Copy) priv struct Table { offset: u64, length: u64 }
+
+pub struct Face {
+    priv data: Vec<u8>
+    priv glyf: Table
+    priv loca: Table
+    priv hmtx: Table
+    priv cmap: Table
+    priv gvar: Table
+    priv gpos: Table
+    priv long_loca: bool
+    priv horizontal_metric_count: u64
+    pub glyph_count: u64
+    pub units_per_em: f32
+    pub ascent: f32
+    pub descent: f32
+    pub line_gap: f32
+    priv axis_coordinates: Vec<f32>
+    priv kerning_lookups: Vec<u64>
+}
+
+pub struct Outline {
+    pub x: Vec<f32>
+    pub y: Vec<f32>
+    pub on_curve: Vec<bool>
+    pub contour_ends: Vec<u64>
+    pub advance: f32
+}
+
+priv fn read_u16(d: Vec<u8>, at: u64) -> u64 { (d[at].to_u64() << 8) | d[at + 1].to_u64() }
+priv fn read_i16(d: Vec<u8>, at: u64) -> i64 { read_u16(d, at).to_i16().to_i64() }
+priv fn read_u32(d: Vec<u8>, at: u64) -> u64 { (read_u16(d, at) << 16) | read_u16(d, at + 2) }
+priv fn read_f2dot14(d: Vec<u8>, at: u64) -> f32 { read_i16(d, at).to_f32() / 16384.0 }
+
+priv fn find_table(d: Vec<u8>, tag: str) -> Option<Table> {
+    let t = std.bytes.of_str(tag)
+    let n = read_u16(d, 4)
+    for i in 0..n {
+        let r = 12 + 16 * i
+        if d[r] == t[0] && d[r + 1] == t[1] && d[r + 2] == t[2] && d[r + 3] == t[3] {
+            return .Some(Table { offset: read_u32(d, r + 8), length: read_u32(d, r + 12) })
+        }
+    }
+    .None
+}
+
+priv fn require_table(d: Vec<u8>, tag: str) -> Table fails { FontError } {
+    let .Some(t) = find_table(d, tag) else { fail FontError { message: "no table $tag" } }
+    t
+}
+
+pub fn Face.new(move d: Vec<u8>, weight: f32) -> Face fails { FontError } {
+    if d.len() < 12 || 12 + 16 * read_u16(d, 4) > d.len() { fail FontError { message: "too short" } }
+    for i in 0..read_u16(d, 4) { if read_u32(d, 20 + 16 * i) + read_u32(d, 24 + 16 * i) > d.len() { fail FontError { message: "cut off" } } }
+    let head = require_table(d, "head")?
+    let hhea = require_table(d, "hhea")?
+    let maxp = require_table(d, "maxp")?
+    let none = Table { offset: 0, length: 0 }
+    let gpos = find_table(d, "GPOS") ?? none
+    Face {
+        glyf: require_table(d, "glyf")?,
+        loca: require_table(d, "loca")?,
+        hmtx: require_table(d, "hmtx")?,
+        cmap: require_table(d, "cmap")?,
+        gvar: find_table(d, "gvar") ?? none,
+        gpos,
+        long_loca: read_u16(d, head.offset + 50) != 0,
+        horizontal_metric_count: read_u16(d, hhea.offset + 34),
+        glyph_count: read_u16(d, maxp.offset + 4),
+        units_per_em: read_u16(d, head.offset + 18).to_f32(),
+        ascent: read_i16(d, hhea.offset + 4).to_f32(),
+        descent: read_i16(d, hhea.offset + 6).to_f32(),
+        line_gap: read_i16(d, hhea.offset + 8).to_f32(),
+        axis_coordinates: normalized_axis_coordinates(d, weight),
+        kerning_lookups: find_kerning_lookups(d, gpos),
+        data: move d,
+    }
+}
+
+priv fn normalized_axis_coordinates(d: Vec<u8>, weight: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let .Some(fvar) = find_table(d, "fvar") else { return out }
+    let first = fvar.offset + read_u16(d, fvar.offset + 4)
+    let count = read_u16(d, fvar.offset + 8)
+    let size = read_u16(d, fvar.offset + 10)
+    for a in 0..count {
+        let r = first + a * size
+        let lo = read_u32(d, r + 4).to_i32().to_f32() / 65536.0
+        let mid = read_u32(d, r + 8).to_i32().to_f32() / 65536.0
+        let hi = read_u32(d, r + 12).to_i32().to_f32() / 65536.0
+        let is_weight = d[r] == 'w' && d[r + 1] == 'g' && d[r + 2] == 'h' && d[r + 3] == 't'
+        let v = if is_weight { std.f32.clamp(weight, lo, hi) } else { mid }
+        let c: f32 = if v < mid { (v - mid) / (mid - lo) } else if v > mid { (v - mid) / (hi - mid) } else { 0.0 }
+        out.push(c)
+    }
+    if find_table(d, "avar") is .Some(av) {
+        let at = av.offset + 8
+        for a in 0..count {
+            let n = read_u16(d, at)
+            let c = out[a]
+            for i in 1..n {
+                let f0 = read_f2dot14(d, at + 2 + (i - 1) * 4)
+                let t0 = read_f2dot14(d, at + 4 + (i - 1) * 4)
+                let f1 = read_f2dot14(d, at + 2 + i * 4)
+                let t1 = read_f2dot14(d, at + 4 + i * 4)
+                if c >= f0 && c <= f1 && f1 > f0 {
+                    out[a] = t0 + (t1 - t0) * (c - f0) / (f1 - f0)
+                    break
+                }
+            }
+            at += 2 + n * 4
+        }
+    }
+    out
+}
+
+pub fn Face.glyph_index(face: Face, ch: u32) -> u64 {
+    let c = ch.to_u64()
+    let n = read_u16(face.data, face.cmap.offset + 2)
+    for i in 0..n {
+        let sub = face.cmap.offset + read_u32(face.data, face.cmap.offset + 8 + i * 8)
+        let kind = read_u16(face.data, sub)
+        if kind == 12 {
+            let groups = read_u32(face.data, sub + 12)
+            for g in 0..groups {
+                let r = sub + 16 + g * 12
+                let from = read_u32(face.data, r)
+                if c >= from && c <= read_u32(face.data, r + 4) { return read_u32(face.data, r + 8) + c - from }
+            }
+        } else if kind == 4 && c < 65536 {
+            let segs = read_u16(face.data, sub + 6) / 2
+            for s in 0..segs {
+                let end = read_u16(face.data, sub + 14 + s * 2)
+                if c > end { continue }
+                let from = read_u16(face.data, sub + 16 + segs * 2 + s * 2)
+                if c < from { break }
+                let delta = read_u16(face.data, sub + 16 + segs * 4 + s * 2)
+                let slot = sub + 16 + segs * 6 + s * 2
+                let off = read_u16(face.data, slot)
+                if off == 0 { return (c + delta) & 0xffff }
+                let g = read_u16(face.data, slot + off + (c - from) * 2)
+                if g != 0 { return (g + delta) & 0xffff }
+                break
+            }
+        }
+    }
+    0
+}
+
+priv fn Face.default_advance(face: Face, g: u64) -> f32 {
+    let i = if g < face.horizontal_metric_count { g } else { face.horizontal_metric_count - 1 }
+    read_u16(face.data, face.hmtx.offset + i * 4).to_f32()
+}
+
+priv fn Face.glyph_location(face: Face, g: u64) -> Table {
+    let (a, b) = if face.long_loca {
+        (read_u32(face.data, face.loca.offset + g * 4), read_u32(face.data, face.loca.offset + g * 4 + 4))
+    } else {
+        (read_u16(face.data, face.loca.offset + g * 2) * 2, read_u16(face.data, face.loca.offset + g * 2 + 2) * 2)
+    }
+    Table { offset: face.glyf.offset + a, length: b - a }
+}
+
+pub fn Face.outline(face: Face, g: u64) -> Outline { face.outline_at_depth(g, 0) }
+
+priv fn Face.outline_at_depth(face: Face, g: u64, depth: u64) -> Outline {
+    let outline = Outline { x: [], y: [], on_curve: [], contour_ends: [], advance: face.default_advance(g) }
+    let place = face.glyph_location(g)
+    let contours: i64 = if place.length == 0 { 0 } else { read_i16(face.data, place.offset) }
+    if contours < 0 {
+        if depth < 6 { face.read_composite_glyph(place.offset + 10, g, depth, mut outline) }
+        return outline
+    }
+    if contours > 0 { read_simple_glyph(face.data, place.offset + 10, contours.to_u64(), mut outline) }
+    let count = outline.x.len()
+    let dx: Vec<f32> = Vec.filled(count + 4, 0.0)
+    let dy: Vec<f32> = Vec.filled(count + 4, 0.0)
+    face.apply_variations(g, outline, mut dx, mut dy)
+    for i in 0..count {
+        outline.x[i] += dx[i]
+        outline.y[i] += dy[i]
+    }
+    outline.advance += dx[count + 1] - dx[count]
+    outline
+}
+
+priv fn read_simple_glyph(d: Vec<u8>, from: u64, contours: u64, mut outline: Outline) {
+    let at = from
+    for i in 0..contours { outline.contour_ends.push(read_u16(d, at + i * 2)) }
+    at += contours * 2
+    at += 2 + read_u16(d, at)
+    let n = outline.contour_ends[contours - 1] + 1
+    let flags: Vec<u8> = Vec.with_capacity(n)
+    while flags.len() < n {
+        let b = d[at]
+        at += 1
+        flags.push(b)
+        if (b & 8) != 0 {
+            let more = d[at].to_u64()
+            at += 1
+            for _ in 0..more { flags.push(b) }
+        }
+    }
+    let v: i64 = 0
+    for i in 0..n {
+        let flag = flags[i]
+        if (flag & 2) != 0 {
+            let step = d[at].to_i64()
+            at += 1
+            v += if (flag & 16) != 0 { step } else { -step }
+        } else if (flag & 16) == 0 {
+            v += read_i16(d, at)
+            at += 2
+        }
+        outline.x.push(v.to_f32())
+        outline.on_curve.push((flag & 1) != 0)
+    }
+    v = 0
+    for i in 0..n {
+        let flag = flags[i]
+        if (flag & 4) != 0 {
+            let step = d[at].to_i64()
+            at += 1
+            v += if (flag & 32) != 0 { step } else { -step }
+        } else if (flag & 32) == 0 {
+            v += read_i16(d, at)
+            at += 2
+        }
+        outline.y.push(v.to_f32())
+    }
+}
+
+priv fn Face.read_composite_glyph(face: Face, from: u64, g: u64, depth: u64, mut outline: Outline) {
+    let at = from
+    let parts: Vec<u64> = []
+    let mats: Vec<f32> = []
+    loop {
+        let flags = read_u16(face.data, at)
+        parts.push(read_u16(face.data, at + 2))
+        at += 4
+        let (x, y): (f32, f32) = if (flags & 1) != 0 {
+            (read_i16(face.data, at).to_f32(), read_i16(face.data, at + 2).to_f32())
+        } else {
+            (face.data[at].to_i8().to_f32(), face.data[at + 1].to_i8().to_f32())
+        }
+        at += if (flags & 1) != 0 { 4 } else { 2 }
+        let a: f32 = 1.0
+        let b: f32 = 0.0
+        let c: f32 = 0.0
+        let e: f32 = 1.0
+        if (flags & 8) != 0 {
+            a = read_f2dot14(face.data, at)
+            e = a
+            at += 2
+        } else if (flags & 0x40) != 0 {
+            a = read_f2dot14(face.data, at)
+            e = read_f2dot14(face.data, at + 2)
+            at += 4
+        } else if (flags & 0x80) != 0 {
+            a = read_f2dot14(face.data, at)
+            b = read_f2dot14(face.data, at + 2)
+            c = read_f2dot14(face.data, at + 4)
+            e = read_f2dot14(face.data, at + 6)
+            at += 8
+        }
+        for m in [a, b, c, e, x, y] { mats.push(m) }
+        if (flags & 0x20) == 0 { break }
+    }
+    let count = parts.len()
+    let dx: Vec<f32> = Vec.filled(count + 4, 0.0)
+    let dy: Vec<f32> = Vec.filled(count + 4, 0.0)
+    let bare = Outline { x: Vec.filled(count, 0.0), y: Vec.filled(count, 0.0), on_curve: [], contour_ends: [], advance: 0.0 }
+    face.apply_variations(g, bare, mut dx, mut dy)
+    for p in 0..count {
+        let q = face.outline_at_depth(parts[p], depth + 1)
+        let m = p * 6
+        let base = outline.x.len()
+        for i in 0..q.x.len() {
+            outline.x.push(q.x[i] * mats[m] + q.y[i] * mats[m + 2] + mats[m + 4] + dx[p])
+            outline.y.push(q.x[i] * mats[m + 1] + q.y[i] * mats[m + 3] + mats[m + 5] + dy[p])
+            outline.on_curve.push(q.on_curve[i])
+        }
+        for end in q.contour_ends { outline.contour_ends.push(base + end) }
+    }
+    outline.advance += dx[count + 1] - dx[count]
+}
+
+priv fn read_packed_points(d: Vec<u8>, mut at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = d[at].to_u64()
+    at += 1
+    if n == 0 { return out }
+    if (n & 0x80) != 0 {
+        n = ((n & 0x7f) << 8) | d[at].to_u64()
+        at += 1
+    }
+    let last: u64 = 0
+    while out.len() < n {
+        let c = d[at].to_u64()
+        at += 1
+        for _ in 0..(c & 0x7f) + 1 {
+            if (c & 0x80) != 0 {
+                last += read_u16(d, at)
+                at += 2
+            } else {
+                last += d[at].to_u64()
+                at += 1
+            }
+            out.push(last)
+        }
+    }
+    out
+}
+
+priv fn read_packed_deltas(d: Vec<u8>, mut at: u64, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    while out.len() < n {
+        let c = d[at].to_u64()
+        at += 1
+        for _ in 0..(c & 0x3f) + 1 {
+            if (c & 0x80) != 0 {
+                out.push(0.0)
+            } else if (c & 0x40) != 0 {
+                out.push(read_i16(d, at).to_f32())
+                at += 2
+            } else {
+                out.push(d[at].to_i8().to_f32())
+                at += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn Face.apply_variations(face: Face, g: u64, outline: Outline, mut dx: Vec<f32>, mut dy: Vec<f32>) {
+    if face.gvar.length == 0 || face.axis_coordinates.len() == 0 { return }
+    let moved = face.axis_coordinates.any { coord => coord != 0.0 }
+    if !moved { return }
+    let v = face.gvar.offset
+    let axes = read_u16(face.data, v + 4)
+    let shared_at = v + read_u32(face.data, v + 8)
+    let long = (read_u16(face.data, v + 14) & 1) != 0
+    let array = v + read_u32(face.data, v + 16)
+    let (a, b) = if long {
+        (read_u32(face.data, v + 20 + g * 4), read_u32(face.data, v + 24 + g * 4))
+    } else {
+        (read_u16(face.data, v + 20 + g * 2) * 2, read_u16(face.data, v + 22 + g * 2) * 2)
+    }
+    if a == b || face.data.len() < array + b { return }
+    let from = array + a
+    let count = read_u16(face.data, from)
+    let data = from + read_u16(face.data, from + 2)
+    let shared: Vec<u64> = []
+    if (count & 0x8000) != 0 { shared = read_packed_points(face.data, mut data) }
+    let head = from + 4
+    let points = dx.len()
+    for _ in 0..count & 0x0fff {
+        let size = read_u16(face.data, head)
+        let index = read_u16(face.data, head + 2)
+        head += 4
+        let peak = shared_at + (index & 0x0fff) * axes * 2
+        if (index & 0x8000) != 0 {
+            peak = head
+            head += axes * 2
+        }
+        let mid = (index & 0x4000) != 0
+        let range = head
+        if mid { head += axes * 4 }
+        let share: f32 = 1.0
+        for x in 0..axes {
+            let p = read_f2dot14(face.data, peak + x * 2)
+            let coord = face.axis_coordinates[x]
+            if p == 0.0 || coord == p { continue }
+            if mid {
+                let lo = read_f2dot14(face.data, range + x * 2)
+                let hi = read_f2dot14(face.data, range + (axes + x) * 2)
+                if coord <= lo || coord >= hi { share = 0.0 } else if coord < p { share *= (coord - lo) / (p - lo) } else { share *= (hi - coord) / (hi - p) }
+            } else if coord == 0.0 || coord < std.f32.min(0.0, p) || coord > std.f32.max(0.0, p) {
+                share = 0.0
+            } else {
+                share *= coord / p
+            }
+        }
+        let at = data
+        data += size
+        if share == 0.0 { continue }
+        let own: Vec<u64> = []
+        let private = (index & 0x2000) != 0
+        if private { own = read_packed_points(face.data, mut at) }
+        let some = if private { own.len() } else { shared.len() }
+        let n = if some == 0 { points } else { some }
+        let ex = read_packed_deltas(face.data, mut at, n)
+        let ey = read_packed_deltas(face.data, mut at, n)
+        if some == 0 {
+            for i in 0..points {
+                dx[i] += ex[i] * share
+                dy[i] += ey[i] * share
+            }
+            continue
+        }
+        let tx: Vec<f32> = Vec.filled(points, 0.0)
+        let ty: Vec<f32> = Vec.filled(points, 0.0)
+        let hit: Vec<bool> = Vec.filled(points, false)
+        for i in 0..n {
+            let p = if private { own[i] } else { shared[i] }
+            if p < points {
+                tx[p] = ex[i]
+                ty[p] = ey[i]
+                hit[p] = true
+            }
+        }
+        let start: u64 = 0
+        for end in outline.contour_ends {
+            interpolate_untouched_points(outline.x, hit, start, end, mut tx)
+            interpolate_untouched_points(outline.y, hit, start, end, mut ty)
+            start = end + 1
+        }
+        for i in 0..points {
+            dx[i] += tx[i] * share
+            dy[i] += ty[i] * share
+        }
+    }
+}
+
+priv fn interpolate_untouched_points(at: Vec<f32>, hit: Vec<bool>, first: u64, last: u64, mut out: Vec<f32>) {
+    let n = last + 1 - first
+    let any: Option<u64> = .None
+    for i in 0..n { if hit[first + i] && any.is_none() { any = .Some(i) } }
+    let .Some(s) = any else { return }
+    let prev = s
+    for k in 1..n + 1 {
+        let i = (s + k) % n
+        if !hit[first + i] { continue }
+        let steps = (i + n - prev) % n
+        let gap = if steps == 0 { n } else { steps }
+        for m in 1..gap {
+            let j = first + (prev + m) % n
+            let a = first + prev
+            let b = first + i
+            let (lo, hi) = if at[a] <= at[b] { (a, b) } else { (b, a) }
+            out[j] = if at[j] <= at[lo] {
+                out[lo]
+            } else if at[j] >= at[hi] {
+                out[hi]
+            } else {
+                out[lo] + (out[hi] - out[lo]) * (at[j] - at[lo]) / (at[hi] - at[lo])
+            }
+        }
+        prev = i
+    }
+}
+
+priv fn find_kerning_lookups(d: Vec<u8>, table: Table) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if table.length == 0 { return out }
+    let feats = table.offset + read_u16(d, table.offset + 6)
+    let looks = table.offset + read_u16(d, table.offset + 8)
+    for i in 0..read_u16(d, feats) {
+        let r = feats + 2 + i * 6
+        if !(d[r] == 'k' && d[r + 1] == 'e' && d[r + 2] == 'r' && d[r + 3] == 'n') { continue }
+        let feat = feats + read_u16(d, r + 4)
+        for l in 0..read_u16(d, feat + 2) {
+            let at = looks + read_u16(d, looks + 2 + read_u16(d, feat + 4 + l * 2) * 2)
+            if !out.contains(at) { out.push(at) }
+        }
+    }
+    out
+}
+
+priv fn coverage_index(d: Vec<u8>, at: u64, g: u64) -> Option<u64> {
+    let n = read_u16(d, at + 2)
+    if read_u16(d, at) == 1 {
+        for i in 0..n { if read_u16(d, at + 4 + i * 2) == g { return .Some(i) } }
+    } else {
+        for i in 0..n {
+            let r = at + 4 + i * 6
+            let from = read_u16(d, r)
+            if g >= from && g <= read_u16(d, r + 2) { return .Some(read_u16(d, r + 4) + g - from) }
+        }
+    }
+    .None
+}
+
+priv fn glyph_class(d: Vec<u8>, at: u64, g: u64) -> u64 {
+    if read_u16(d, at) == 1 {
+        let from = read_u16(d, at + 2)
+        if g >= from && g < from + read_u16(d, at + 4) { return read_u16(d, at + 6 + (g - from) * 2) }
+    } else {
+        for i in 0..read_u16(d, at + 2) {
+            let r = at + 4 + i * 6
+            if g >= read_u16(d, r) && g <= read_u16(d, r + 2) { return read_u16(d, r + 4) }
+        }
+    }
+    0
+}
+
+priv fn value_record_size(kind: u64) -> u64 { kind.popcount() * 2 }
+
+pub fn Face.kerning(face: Face, a: u64, b: u64) -> f32 {
+    let total: i64 = 0
+    for look in face.kerning_lookups {
+        for s in 0..read_u16(face.data, look + 4) {
+            let at = look + read_u16(face.data, look + 6 + s * 2)
+            let kind = read_u16(face.data, look)
+            if kind == 9 {
+                kind = read_u16(face.data, at + 2)
+                at += read_u32(face.data, at + 4)
+            }
+            if kind != 2 { continue }
+            let .Some(c) = coverage_index(face.data, at + read_u16(face.data, at + 2), a) else { continue }
+            let v1 = read_u16(face.data, at + 4)
+            let v2 = read_u16(face.data, at + 6)
+            let step = value_record_size(v1) + value_record_size(v2)
+            if (v1 & 4) == 0 { continue }
+            let adv = value_record_size(v1 & 3)
+            if read_u16(face.data, at) == 1 {
+                let set = at + read_u16(face.data, at + 10 + c * 2)
+                let hit = for i in 0..read_u16(face.data, set) {
+                    let r = set + 2 + i * (2 + step)
+                    if read_u16(face.data, r) == b {
+                        total += read_i16(face.data, r + 2 + adv)
+                        break true
+                    }
+                } else { false }
+                if hit { break }
+            } else {
+                let ca = glyph_class(face.data, at + read_u16(face.data, at + 8), a)
+                let cb = glyph_class(face.data, at + read_u16(face.data, at + 10), b)
+                total += read_i16(face.data, at + 16 + (ca * read_u16(face.data, at + 14) + cb) * step + adv)
+                break
+            }
+        }
+    }
+    total.to_f32()
+}

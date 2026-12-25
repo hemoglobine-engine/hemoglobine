@@ -1,0 +1,98 @@
+namespace audio
+
+@derive(Copy) pub struct Emitter { pub position: math.Vec2, pub loudness: f32 }
+
+pub enum FieldLayer {
+    Falloff { all: Vec<Emitter>, reach: f32, near: f32 }
+    Density { all: Vec<Emitter>, blur: u64, dense: f32 }
+}
+
+@derive(Copy) pub struct FieldSample { pub loudness: f32, pub direction: math.Vec2 }
+
+pub struct AmbientField { priv cols: u64, priv rows: u64, priv cell_size: f32, priv floats_per_cell: u64, priv values: Vec<f32> }
+
+priv fn sum_emitters(all: [Emitter], at: math.Vec2, reach: f32, near: f32) -> FieldSample {
+    let sum: f32 = 0.0
+    let from = math.Vec2.ZERO
+    for emitter in all {
+        let offset = emitter.position.sub(at)
+        let d2 = offset.x * offset.x + offset.y * offset.y
+        if d2 >= reach * reach { continue }
+        let fraction = 1.0 - d2 / (reach * reach)
+        let got = emitter.loudness * fraction * fraction / (d2 + near * near)
+        sum += got
+        from = from.add(offset.scale(got / std.f32.sqrt(d2 + near * near)))
+    }
+    if sum <= 0.0 { FieldSample { loudness: 0.0, direction: math.Vec2.ZERO } } else { FieldSample { loudness: std.f32.sqrt(sum), direction: from.scale(1.0 / sum) } }
+}
+
+priv fn box_blur(mut v: [f32], cols: u64, rows: u64, far: u64) {
+    let line: Vec<f32> = Vec.filled(std.num.max(cols, rows), 0.0)
+    for way in 0..2 {
+        let (lines, n, next, apart) = if way == 0 { (rows, cols, cols, 1u64) } else { (cols, rows, 1u64, cols) }
+        for l in 0..lines {
+            for i in 0..n { line[i] = v[l * next + i * apart] }
+            for i in 0..n {
+                let from = if i < far { 0u64 } else { i - far }
+                let to = std.num.min(i + far, n - 1)
+                let sum: f32 = 0.0
+                for k in from..to + 1 { sum += line[k] }
+                v[l * next + i * apart] = sum / (2 * far + 1).to_f32()
+            }
+        }
+    }
+}
+
+priv fn AmbientField.fill_layer(mut field: AmbientField, layer: FieldLayer, k: u64) needs { std.tasks.Tasks } {
+    let (cols, rows, cell, parts) = (field.cols, field.rows, field.cell_size, field.floats_per_cell)
+    match layer {
+        .Falloff { all, reach, near } => std.tasks.par_for_chunks_mut(mut field.values, cols * parts, { r, mut out =>
+            let y = r.to_f32() * cell
+            let row: Vec<Emitter> = []
+            for emitter in all { if (emitter.position.y - y).abs() < reach { row.push(emitter) } }
+            for c in 0..cols {
+                let got = sum_emitters(row, math.Vec2.new(c.to_f32() * cell, y), reach, near)
+                out[c * parts + k * 3] = got.loudness
+                out[c * parts + k * 3 + 1] = got.direction.x
+                out[c * parts + k * 3 + 2] = got.direction.y
+            }
+        })
+        .Density { all, blur, dense } => {
+            let sum: Vec<f32> = Vec.filled(cols * rows, 0.0)
+            for emitter in all {
+                if emitter.position.x < 0.0 || emitter.position.y < 0.0 { continue }
+                let c = std.num.min((emitter.position.x / cell + 0.5).to_u64(), cols - 1)
+                let r = std.num.min((emitter.position.y / cell + 0.5).to_u64(), rows - 1)
+                sum[r * cols + c] += emitter.loudness
+            }
+            for _ in 0..2 { box_blur(mut sum, cols, rows, blur) }
+            let full = 1.0 / (cell * cell * dense)
+            for i in 0..cols * rows { field.values[i * parts + k * 3] = 1.0 - std.f32.exp(-1.2 * sum[i] * full) }
+        }
+    }
+}
+
+pub fn AmbientField.new(width: f32, depth: f32, layers: [FieldLayer], cell: f32 = 4.0) -> AmbientField needs { std.tasks.Tasks } {
+    let cols = std.num.max(std.f32.ceil(width / cell).to_u64(), 1) + 1
+    let rows = std.num.max(std.f32.ceil(depth / cell).to_u64(), 1) + 1
+    let parts = layers.len() * 3
+    let field = AmbientField { cols, rows, cell_size: cell, floats_per_cell: parts, values: Vec.filled(cols * rows * parts, 0.0) }
+    for k in 0..layers.len() { field.fill_layer(layers[k], k) }
+    field
+}
+
+pub fn AmbientField.sample(field: AmbientField, layer: u64, at: math.Vec2) -> FieldSample {
+    let x = std.f32.clamp(at.x / field.cell_size, 0.0, (field.cols - 1).to_f32() - 0.001)
+    let y = std.f32.clamp(at.y / field.cell_size, 0.0, (field.rows - 1).to_f32() - 0.001)
+    let c = x.to_u64()
+    let r = y.to_u64()
+    let i = (r * field.cols + c) * field.floats_per_cell + layer * 3
+    let down = field.cols * field.floats_per_cell
+    let q: [f32; 3] = [0.0; 3]
+    for k in 0..3 {
+        let top = std.f32.lerp(field.values[i + k], field.values[i + field.floats_per_cell + k], x - c.to_f32())
+        let low = std.f32.lerp(field.values[i + down + k], field.values[i + down + field.floats_per_cell + k], x - c.to_f32())
+        q[k] = std.f32.lerp(top, low, y - r.to_f32())
+    }
+    FieldSample { loudness: q[0], direction: math.Vec2.new(q[1], q[2]) }
+}

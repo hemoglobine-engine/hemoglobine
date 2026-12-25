@@ -1,0 +1,144 @@
+namespace fonts
+
+pub const ATLAS_SIZE: u64 = 2048
+pub const FLOATS_PER_GLYPH: u64 = 12
+
+@derive(Copy) priv struct AtlasSlot { x: u64, y: u64, w: u64, h: u64, left: i64, top: i64 }
+
+@derive(Copy) priv struct Glyph { id: u64, advance: f32 }
+
+pub struct Atlas {
+    priv faces: Vec<Face>
+    priv slots: Map<u64, AtlasSlot>
+    priv glyphs: Map<u64, Glyph>
+    priv kerning_cache: Map<u64, f32>
+    pub pixels: Vec<u8>
+    priv dirty_from: u64 = 0
+    priv dirty_to: u64 = ATLAS_SIZE
+    priv full: bool = false
+    priv shelf_x: u64
+    priv shelf_y: u64
+    priv shelf_height: u64
+    pub letter_spacing: f32 = 0.0
+    pub extra_weight: f32 = 0.0
+}
+
+@derive(Copy) pub struct Color { pub r: f32, pub g: f32, pub b: f32, pub a: f32 = 1.0 }
+
+pub fn Atlas.new(move faces: Vec<Face>) -> Atlas {
+    Atlas {
+        faces: move faces, slots: Map.new(), glyphs: Map.new(), kerning_cache: Map.new(), pixels: Vec.filled(ATLAS_SIZE * ATLAS_SIZE, 0),
+        shelf_x: 1, shelf_y: 1, shelf_height: 0
+    }
+}
+
+pub fn Atlas.take_dirty_rows(mut atlas: Atlas) -> Option<(u64, u64)> {
+    if atlas.dirty_from >= atlas.dirty_to { return .None }
+    let rows = (atlas.dirty_from, atlas.dirty_to)
+    atlas.dirty_from = ATLAS_SIZE
+    atlas.dirty_to = 0
+    .Some(rows)
+}
+
+pub fn Atlas.reset_if_full(mut atlas: Atlas) {
+    if !atlas.full { return }
+    atlas.full = false
+    atlas.slots.clear()
+    std.slice.fill(mut atlas.pixels, 0)
+    atlas.shelf_x = 1
+    atlas.shelf_y = 1
+    atlas.shelf_height = 0
+    atlas.dirty_from = 0
+    atlas.dirty_to = ATLAS_SIZE
+}
+
+priv fn Atlas.glyph(mut atlas: Atlas, face: u64, ch: u32) -> Glyph {
+    let key = (face << 32) | ch.to_u64()
+    if atlas.glyphs.lookup(key) is .Some(g) { return g }
+    let id = atlas.faces[face].glyph_index(ch)
+    let glyph = Glyph { id, advance: atlas.faces[face].outline(id).advance }
+    atlas.glyphs.insert(key, glyph)
+    glyph
+}
+
+priv fn Atlas.kerning(mut atlas: Atlas, face: u64, l: u64, r: u64) -> f32 {
+    let key = (face << 40) | (l << 20) | r
+    if atlas.kerning_cache.lookup(key) is .Some(v) { return v }
+    let v = atlas.faces[face].kerning(l, r)
+    atlas.kerning_cache.insert(key, v)
+    v
+}
+
+priv fn Atlas.glyph_slot(mut atlas: Atlas, face: u64, g: u64, size: f32, bin: u64) -> AtlasSlot {
+    let q = (size * 4.0 + 0.5).to_u64()
+    let fat = std.num.min((atlas.extra_weight * 2.0 + 0.5).to_u64(), 31)
+    let key = (fat << 56) | (face << 48) | (g << 24) | (q << 4) | bin
+    if atlas.slots.lookup(key) is .Some(s) { return s }
+    let scale = q.to_f32() * 0.25 / atlas.faces[face].units_per_em
+    let b = rasterize(atlas.faces[face].outline(g), scale, bin.to_f32() * 0.25)
+    if fat > 0 && b.w > 0 { b = b.dilated(fat.to_f32() * 0.5) }
+    if atlas.shelf_x + b.w + 1 > ATLAS_SIZE {
+        atlas.shelf_x = 1
+        atlas.shelf_y += atlas.shelf_height + 1
+        atlas.shelf_height = 0
+    }
+    if atlas.shelf_y + b.h + 1 > ATLAS_SIZE {
+        atlas.full = true
+        return AtlasSlot { x: 0, y: 0, w: 0, h: 0, left: 0, top: 0 }
+    }
+    let slot = AtlasSlot { x: atlas.shelf_x, y: atlas.shelf_y, w: b.w, h: b.h, left: b.left, top: b.top }
+    for row in 0..b.h {
+        for col in 0..b.w { atlas.pixels[(slot.y + row) * ATLAS_SIZE + slot.x + col] = b.coverage[row * b.w + col] }
+    }
+    atlas.shelf_x += b.w + 1
+    atlas.shelf_height = std.num.max(atlas.shelf_height, b.h)
+    atlas.dirty_from = std.num.min(atlas.dirty_from, slot.y)
+    atlas.dirty_to = std.num.max(atlas.dirty_to, slot.y + b.h)
+    atlas.slots.insert(key, slot)
+    slot
+}
+
+pub fn Atlas.text_width(mut atlas: Atlas, face: u64, size: f32, s: str) -> f32 {
+    let scale = size / atlas.faces[face].units_per_em
+    let x: f32 = 0.0
+    let last: u64 = 0
+    for ch in s.chars() {
+        let g = atlas.glyph(face, ch)
+        if last != 0 { x += atlas.kerning(face, last, g.id) * scale }
+        x += g.advance * scale + atlas.letter_spacing
+        last = g.id
+    }
+    x
+}
+
+pub fn Atlas.ascent(atlas: Atlas, face: u64, size: f32) -> f32 { atlas.faces[face].ascent * size / atlas.faces[face].units_per_em }
+pub fn Atlas.line_height(atlas: Atlas, face: u64, size: f32) -> f32 {
+    let f: view Face = atlas.faces[face]
+    (f.ascent - f.descent + f.line_gap) * size / f.units_per_em
+}
+
+pub fn Atlas.draw(mut atlas: Atlas, mut out: Vec<f32>, face: u64, size: f32, x: f32, y: f32, color: Color, s: str) -> f32 {
+    let scale = size / atlas.faces[face].units_per_em
+    let pen = x
+    let base = std.f32.round(y)
+    let last: u64 = 0
+    let n = ATLAS_SIZE.to_f32()
+    for ch in s.chars() {
+        let g = atlas.glyph(face, ch)
+        if last != 0 { pen += atlas.kerning(face, last, g.id) * scale }
+        let whole = std.f32.floor(pen)
+        let bin = if atlas.extra_weight > 0.0 { 2u64 } else { std.num.min(((pen - whole) * 4.0).to_u64(), 3) }
+        let slot = atlas.glyph_slot(face, g.id, size, bin)
+        if slot.w > 0 {
+            for v in [
+                whole + slot.left.to_f32(), base - slot.top.to_f32(), slot.w.to_f32(), slot.h.to_f32(), slot.x.to_f32() / n, slot.y.to_f32() / n,
+                slot.w.to_f32() / n, slot.h.to_f32() / n, color.r, color.g, color.b, color.a
+            ] {
+                out.push(v)
+            }
+        }
+        pen += g.advance * scale + atlas.letter_spacing
+        last = g.id
+    }
+    pen
+}

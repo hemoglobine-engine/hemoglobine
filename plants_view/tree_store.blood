@@ -1,0 +1,78 @@
+namespace plants_view
+
+priv const SLOPE_SAMPLE_DISTANCE: f32 = 1.2
+
+@derive(Copy) pub struct TreeInstance { pub position: math.Vec3, pub scale: f32, pub variant: u32, pub slope: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 } }
+
+pub fn TreeInstance.on_ground(terrain: landscape.Terrain, x: f32, z: f32, scale: f32, look: u32) -> TreeInstance {
+    let east = (terrain.height(x + SLOPE_SAMPLE_DISTANCE, z) - terrain.height(x - SLOPE_SAMPLE_DISTANCE, z)) / (2.0 * SLOPE_SAMPLE_DISTANCE)
+    let south = (terrain.height(x, z + SLOPE_SAMPLE_DISTANCE) - terrain.height(x, z - SLOPE_SAMPLE_DISTANCE)) / (2.0 * SLOPE_SAMPLE_DISTANCE)
+    TreeInstance { position: math.Vec3.new(x, terrain.height(x, z) + 0.02, z), scale, variant: look, slope: math.Vec2.new(east, south) }
+}
+
+pub struct TreeStore { trees: Vec<f32>, offsets: Vec<u32>, bounds: Vec<f32>, origin: math.Vec2, chunk_size: f32, cols: u64, rows: u64, min_height: f32, max_height: f32 }
+
+priv fn TreeStore.chunk_coordinate(trees: TreeStore, v: f32, max_count: u64) -> u64 { std.f32.clamp(v / trees.chunk_size, 0.0, max_count.to_f32()).to_u64() }
+
+fn TreeStore.chunk_range(trees: TreeStore, lo: math.Vec2, hi: math.Vec2) -> (u64, u64, u64, u64) {
+    let (a, b) = (lo.sub(trees.origin), hi.sub(trees.origin))
+    (trees.chunk_coordinate(a.x, trees.cols), trees.chunk_coordinate(b.x + trees.chunk_size, trees.cols), trees.chunk_coordinate(a.y, trees.rows), trees.chunk_coordinate(b.y + trees.chunk_size, trees.rows))
+}
+fn TreeStore.foot(trees: TreeStore, i: u64) -> [f32; 4] { std.simd.f32x4.to_array(TreeData.read_floats(trees.trees, i * FLOATS_PER_TREE).foot) }
+fn TreeStore.chunk_bounds(trees: TreeStore, q: u64) -> (math.Vec3, math.Vec3) {
+    let b: view Vec<f32> = trees.bounds
+    (math.Vec3.new(b[q * 6], b[q * 6 + 1], b[q * 6 + 2]), math.Vec3.new(b[q * 6 + 3], b[q * 6 + 4], b[q * 6 + 5]))
+}
+fn TreeStore.block_bounds(trees: TreeStore, c: u64, r: u64, n: u64) -> (math.Vec3, math.Vec3) {
+    let (x, z) = (c.to_f32() * trees.chunk_size + trees.origin.x, r.to_f32() * trees.chunk_size + trees.origin.y)
+    (math.Vec3.new(x, trees.min_height, z), math.Vec3.new(x + n.to_f32() * trees.chunk_size, trees.max_height, z + n.to_f32() * trees.chunk_size))
+}
+fn TreeStore.chunk_at(trees: TreeStore, x: f32, z: f32) -> u64 {
+    let c = std.num.min(std.f32.max((x - trees.origin.x) / trees.chunk_size, 0.0).to_u64(), trees.cols - 1)
+    let r = std.num.min(std.f32.max((z - trees.origin.y) / trees.chunk_size, 0.0).to_u64(), trees.rows - 1)
+    r * trees.cols + c
+}
+
+pub fn save_trees(mut cache: asset_cache.CacheFile, name: str, all: [TreeInstance], lo: math.Vec2, hi: math.Vec2, side: f32) needs { asset_cache.Pages, std.tasks.Tasks } {
+    let places: Vec<math.Vec2> = [math.Vec2.new(tree.position.x, tree.position.z) for tree in all]
+    let squares = polygons.PointGrid.new(places, lo, hi, side)
+    let n = all.len() * FLOATS_PER_TREE
+    let trees = cache.create_f32("$name.trees", n)
+    if all.len() > 0 {
+        std.tasks.par_for_chunks_mut(mut trees, FLOATS_PER_TREE * 1024, { c, mut out =>
+            for k in 0..out.len() / FLOATS_PER_TREE {
+                let tree = all[squares.point_indices[c * 1024 + k].to_u64()]
+                let data = TreeData { foot: platform.float4_from(tree.position, tree.scale), variant: tree.variant.to_f32(), slope_x: tree.slope.x, slope_z: tree.slope.y, spare: 0.0 }
+                let _ = data.write_floats(k * FLOATS_PER_TREE, mut out)
+            }
+        })
+    }
+    let boxes: Vec<f32> = Vec.filled(squares.cols * squares.rows * 6, 0.0)
+    let low = std.f32.INFINITY
+    let high = std.f32.NEG_INFINITY
+    for q in 0..squares.cols * squares.rows {
+        let first = squares.cell_starts[q].to_u64()
+        for i in first..squares.cell_starts[q + 1].to_u64() {
+            let foot = std.simd.f32x4.to_array(TreeData.read_floats(trees, i * FLOATS_PER_TREE).foot)
+            for k in 0..3 {
+                let v = foot[k]
+                boxes[q * 6 + k] = if i == first { v } else { std.f32.min(boxes[q * 6 + k], v) }
+                boxes[q * 6 + 3 + k] = if i == first { v } else { std.f32.max(boxes[q * 6 + 3 + k], v) }
+            }
+            low = std.f32.min(low, foot[1])
+            high = std.f32.max(high, foot[1])
+        }
+    }
+    cache.finish_f32("$name.trees", move trees, n)
+    cache.store_u32("$name.first", squares.cell_starts)
+    cache.store_f32("$name.boxes", boxes)
+    cache.store_f32("$name.size", [squares.cols.to_f32(), squares.rows.to_f32(), low, high, lo.x, lo.y, side])
+}
+
+pub fn TreeStore.load(cache: asset_cache.CacheFile, name: str) -> TreeStore needs { asset_cache.Pages } {
+    let v = cache.load_f32("$name.size")
+    TreeStore {
+        trees: cache.load_f32("$name.trees"), offsets: cache.load_u32("$name.first"), bounds: cache.load_f32("$name.boxes"), cols: v[0].to_u64(), rows: v[1].to_u64(),
+        min_height: v[2], max_height: v[3], origin: math.Vec2.new(v[4], v[5]), chunk_size: v[6]
+    }
+}

@@ -1,0 +1,410 @@
+namespace landscape
+
+pub struct Stream { pub line: Vec<math.Vec2>, pub half_width: f32, pub level: f32, pub depth: f32 = 1.2 }
+pub struct BackdropRoad { pub line: Vec<math.Vec2>, pub half_width: f32 }
+
+pub struct Backdrop {
+    pub cols: u64
+    pub rows: u64
+    pub spacing: f32
+    pub origin_x: f32
+    pub origin_z: f32
+    pub extent: f32
+    pub blend_width: f32
+    pub curvature_radius: f32
+    pub heights: Vec<f32>
+    pub height_bounds: Vec<f32>
+    pub block_cols: u64
+    pub block_rows: u64
+    pub streams: Vec<Stream>
+}
+
+pub struct BackdropSource {
+    pub cols: u64
+    pub rows: u64
+    pub cell_size: f32
+    pub margin: f32
+    pub heights: Vec<f32>
+    pub extent: f32 = 1000.0
+    pub spacing: f32 = 2.0
+    pub blend_width: f32 = 2.5
+    pub curvature_radius: f32 = 1.0e9
+}
+
+priv const EDGE_SAMPLE_SPACING: f32 = 0.4
+priv const EDGE_OFFSET_FADE: f32 = 150.0
+priv const EDGE_SLOPE_FADE: f32 = 45.0
+priv const STREAM_BANK_WIDTH: f32 = 3.0
+
+pub fn Backdrop.empty() -> Backdrop {
+    Backdrop { cols: 0, rows: 0, spacing: 1.0, origin_x: 0.0, origin_z: 0.0, extent: 0.0, blend_width: 1.0, curvature_radius: 1.0e9, heights: [], height_bounds: [], block_cols: 0, block_rows: 0, streams: [] }
+}
+
+pub fn Backdrop.new(cols: u64, rows: u64, backdrop_source: BackdropSource, move h: Vec<f32>, move boxes: Vec<f32>, move streams: Vec<Stream>) -> Backdrop {
+    Backdrop {
+        cols, rows, spacing: backdrop_source.spacing, origin_x: -backdrop_source.extent, origin_z: -backdrop_source.extent, extent: backdrop_source.extent, blend_width: backdrop_source.blend_width, curvature_radius: backdrop_source.curvature_radius, heights: h, height_bounds: boxes
+        block_cols: (cols + BLOCK_SIZE - 2) / BLOCK_SIZE, block_rows: (rows + BLOCK_SIZE - 2) / BLOCK_SIZE, streams
+    }
+}
+pub fn Backdrop.width(far: Backdrop) -> f32 { (far.cols - 1).to_f32() * far.spacing }
+pub fn Backdrop.depth(far: Backdrop) -> f32 { (far.rows - 1).to_f32() * far.spacing }
+fn Backdrop.height_range(far: Backdrop, x: f32, z: f32, side: f32) -> (f32, f32) {
+    let box = far.spacing * BLOCK_SIZE.to_f32()
+    let lo = std.f32.INFINITY
+    let hi = std.f32.NEG_INFINITY
+    let c1 = std.num.min((std.f32.max(x + side - far.origin_x, 0.0) / box).to_u64(), far.block_cols - 1)
+    let r1 = std.num.min((std.f32.max(z + side - far.origin_z, 0.0) / box).to_u64(), far.block_rows - 1)
+    for r in (std.f32.max(z - far.origin_z, 0.0) / box).to_u64()..r1 + 1 {
+        for c in (std.f32.max(x - far.origin_x, 0.0) / box).to_u64()..c1 + 1 {
+            lo = std.f32.min(lo, far.height_bounds[(r * far.block_cols + c) * 2])
+            hi = std.f32.max(hi, far.height_bounds[(r * far.block_cols + c) * 2 + 1])
+        }
+    }
+    (lo, hi)
+}
+pub fn Backdrop.curvature_drop(far: Backdrop, d: f32) -> f32 { drop_for_radius(far.curvature_radius, d) }
+
+pub fn drop_for_radius(round: f32, d: f32) -> f32 { d * d / (2.0 * round) }
+
+pub fn Terrain.outside_distance(ground: Terrain, x: f32, z: f32) -> f32 {
+    let ex = x - std.f32.clamp(x, 0.0, ground.width())
+    let ez = z - std.f32.clamp(z, 0.0, ground.depth())
+    std.f32.sqrt(ex * ex + ez * ez)
+}
+
+priv fn Backdrop.sample(far: Backdrop, x: f32, z: f32) -> Slope {
+    let gx = std.f32.clamp((x - far.origin_x) / far.spacing, 0.0, (far.cols - 1).to_f32() - 0.001)
+    let gz = std.f32.clamp((z - far.origin_z) / far.spacing, 0.0, (far.rows - 1).to_f32() - 0.001)
+    let cx = gx.to_u64()
+    let cz = gz.to_u64()
+    let fx = gx - cx.to_f32()
+    let c0 = if cx == 0 { 0u64 } else { cx - 1 }
+    let c3 = std.num.min(cx + 2, far.cols - 1)
+    let val: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let dx: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for k in 0..4 {
+        let r = std.num.min(if cz + k == 0 { 0u64 } else { cz + k - 1 }, far.rows - 1) * far.cols
+        let (a, b) = clamped_cubic(far.heights[r + c0], far.heights[r + cx], far.heights[r + cx + 1], far.heights[r + c3], fx)
+        val[k] = a
+        dx[k] = b
+    }
+    let fz = gz - cz.to_f32()
+    let (h, dz) = clamped_cubic(val[0], val[1], val[2], val[3], fz)
+    Slope { height: h, slope_x: (dx[1] + (dx[2] - dx[1]) * fz) / far.spacing, slope_z: dz / far.spacing }
+}
+
+pub fn Terrain.backdrop_slope(ground: Terrain, x: f32, z: f32) -> Slope {
+    let ex = std.f32.clamp(x, 0.0, ground.width())
+    let ez = std.f32.clamp(z, 0.0, ground.depth())
+    let join = ground.backdrop.blend_width
+    let slope = ground.backdrop.sample(x, z)
+    let ox = x - ex
+    let oz = z - ez
+    let d = std.f32.sqrt(ox * ox + oz * oz)
+    if d >= join || d <= 0.0 { return slope }
+    let a = ground.slope(ex, ez)
+    let b = ground.backdrop.sample(ex, ez)
+    let u = d / join
+    let w = 1.0 - u * u * (3.0 - 2.0 * u)
+    let off = (a.height - b.height) * -6.0 * u * (1.0 - u) / (join * d)
+    slope.height += (a.height - b.height) * w
+    slope.slope_x += (if ox == 0.0 { (a.slope_x - b.slope_x) * w } else { 0.0f32 }) + off * ox
+    slope.slope_z += (if oz == 0.0 { (a.slope_z - b.slope_z) * w } else { 0.0f32 }) + off * oz
+    slope
+}
+
+priv struct MapEdge {
+    cols: u64
+    rows: u64
+    cell_size: f32
+    margin: f32
+    coarse_heights: Vec<f32>
+    width: f32
+    depth: f32
+    sample_count: u64
+    offset_sums: Vec<f64>
+    slope_sums: Vec<f64>
+}
+
+priv fn MapEdge.height_at_cell(edge: MapEdge, c: i64, z: i64) -> f32 {
+    let i = std.num.clamp(z, 0, edge.rows.to_i64() - 1).to_u64() * edge.cols + std.num.clamp(c, 0, edge.cols.to_i64() - 1).to_u64()
+    edge.coarse_heights[i]
+}
+
+priv fn interpolate_cubic(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+}
+
+priv fn MapEdge.coarse_height(edge: MapEdge, x: f32, z: f32) -> f32 {
+    let fx = (x + edge.margin) / edge.cell_size
+    let fz = (z + edge.margin) / edge.cell_size
+    let c = fx.floor().to_i64()
+    let k = fz.floor().to_i64()
+    let v: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4 {
+        let row = k + i.to_i64() - 1
+        v[i] = interpolate_cubic(edge.height_at_cell(c - 1, row), edge.height_at_cell(c, row), edge.height_at_cell(c + 1, row), edge.height_at_cell(c + 2, row), fx - c.to_f32())
+    }
+    interpolate_cubic(v[0], v[1], v[2], v[3], fz - k.to_f32())
+}
+
+pub fn edge_point(w: f32, h: f32, s: f32) -> (math.Vec2, math.Vec2) {
+    if s < w { return (math.Vec2.new(s, 0.0), math.Vec2.new(0.0, -1.0)) }
+    if s < w + h { return (math.Vec2.new(w, s - w), math.Vec2.new(1.0, 0.0)) }
+    if s < 2.0 * w + h { return (math.Vec2.new(2.0 * w + h - s, h), math.Vec2.new(0.0, 1.0)) }
+    (math.Vec2.new(0.0, std.f32.max(2.0 * (w + h) - s, 0.0)), math.Vec2.new(-1.0, 0.0))
+}
+
+priv fn MapEdge.edge_point(edge: MapEdge, s: f32) -> (math.Vec2, math.Vec2) { edge_point(edge.width, edge.depth, s) }
+
+pub fn edge_distance(w: f32, h: f32, x: f32, z: f32) -> (f32, f32) {
+    let cx = std.f32.clamp(x, 0.0, w)
+    let cz = std.f32.clamp(z, 0.0, h)
+    let s = if cz <= 0.0 { cx } else if cx >= w { w + cz } else if cz >= h { 2.0 * w + h - cx } else { 2.0 * (w + h) - cz }
+    (std.f32.sqrt((x - cx) * (x - cx) + (z - cz) * (z - cz)), s)
+}
+
+priv fn MapEdge.edge_distance(edge: MapEdge, x: f32, z: f32) -> (f32, f32) { edge_distance(edge.width, edge.depth, x, z) }
+
+priv fn interpolate_sum(sum: [f64], p: f64) -> f64 {
+    let i = p.to_u64()
+    sum[i] + (sum[i + 1] - sum[i]) * (p - i.to_f64())
+}
+
+priv fn MapEdge.average_near(edge: MapEdge, sum: [f64], s: f32, reach: f32) -> f32 {
+    let n = edge.sample_count.to_f64()
+    let at = (s / (2.0 * (edge.width + edge.depth))).to_f64() * n + n + 0.5
+    let half = std.f64.min((reach / EDGE_SAMPLE_SPACING).to_f64() + 0.5, n * 0.4)
+    ((interpolate_sum(sum, at + half) - interpolate_sum(sum, at - half)) / (2.0 * half)).to_f32()
+}
+
+priv fn MapEdge.height(edge: MapEdge, x: f32, z: f32) -> f32 {
+    let (d, s) = edge.edge_distance(x, z)
+    let h = edge.coarse_height(x, z)
+    let reach = d * 0.25
+    if d < EDGE_OFFSET_FADE {
+        let fade = 1.0 - geometry.smoothstep(0.0, EDGE_OFFSET_FADE, d)
+        h += fade * (edge.average_near(edge.offset_sums, s, reach) * 0.5 + edge.average_near(edge.offset_sums, s - reach, reach) * 0.25 + edge.average_near(edge.offset_sums, s + reach, reach) * 0.25)
+    }
+    if d > 0.0 && d < EDGE_SLOPE_FADE && edge.slope_sums.len() > 0 { h += d * (1.0 - geometry.smoothstep(0.0, EDGE_SLOPE_FADE, d)) * edge.average_near(edge.slope_sums, s, 1.5 + reach) }
+    h
+}
+
+priv fn prefix_sums(mut v: Vec<f32>) -> Vec<f64> {
+    let count = v.len()
+    let first: u64 = 0
+    while first < count && v[first].is_nan() { first += 1 }
+    if first == count { v = Vec.filled(count, 0.0) }
+    let k: u64 = 1
+    while k <= count && first < count {
+        let i = (first + k) % count
+        if !v[i].is_nan() {
+            k += 1
+            continue
+        }
+        let run: u64 = 1
+        while v[(i + run) % count].is_nan() { run += 1 }
+        let a = v[(i + count - 1) % count]
+        let b = v[(i + run) % count]
+        for j in 0..run { v[(i + j) % count] = a + (b - a) * (j + 1).to_f32() / (run + 1).to_f32() }
+        k += run
+    }
+    let out: Vec<f64> = Vec.with_capacity(3 * count + 1)
+    let sum: f64 = 0.0
+    out.push(0.0)
+    for i in 0..3 * count {
+        sum += v[i % count].to_f64()
+        out.push(sum)
+    }
+    out
+}
+
+priv struct Corridor { line: Vec<math.Vec2>, distances: Vec<f32>, profile: Vec<f32>, half_width: f32, level: f32, depth: f32, is_stream: bool, range: f32 }
+
+priv fn Corridor.apply_to_height(b: Corridor, h: f32, q: f32, a: f32, bed: f32) -> f32 {
+    if b.is_stream {
+        let half = b.half_width + bed
+        let land = std.f32.max(h, b.level + 0.5)
+        land += (h - land) * geometry.smoothstep(half + 3.0, half + 10.0, q)
+        let t = 1.0 - std.f32.clamp(std.f32.abs(q - half) / STREAM_BANK_WIDTH, 0.0, 1.0)
+        return b.level + (if q < half { -b.depth } else { land - b.level }) * (1.0 - t * t)
+    }
+    let reach = 4.0 + 5.0 * geometry.smoothstep(5.0, 60.0, a)
+    bed + (h - bed) * geometry.smoothstep(b.half_width + 0.8, b.half_width + 0.8 + reach, q)
+}
+
+priv struct BackdropBuilder { edge: MapEdge, corridors: Vec<Corridor>, cols: u64, spacing: f32, curvature_radius: f32, origin_x: f32, origin_z: f32 }
+
+priv fn BackdropBuilder.build_row(backdrop_builder: BackdropBuilder, ground: Terrain, r: u64, mut out: [f32]) {
+    let z = backdrop_builder.origin_z + r.to_f32() * backdrop_builder.spacing
+    for c in 0..backdrop_builder.cols {
+        let x = backdrop_builder.origin_x + c.to_f32() * backdrop_builder.spacing
+        out[c] = if x >= 0.0 && x <= backdrop_builder.edge.width && z >= 0.0 && z <= backdrop_builder.edge.depth { ground.height(x, z) } else { backdrop_builder.edge.height(x, z) }
+    }
+    let best: Vec<f32> = Vec.filled(backdrop_builder.cols, std.f32.INFINITY)
+    let along: Vec<f32> = Vec.filled(backdrop_builder.cols, 0.0)
+    let bed: Vec<f32> = Vec.filled(backdrop_builder.cols, 0.0)
+    for b in backdrop_builder.corridors {
+        let any = false
+        for i in 0..b.line.len() - 1 {
+            let p = b.line[i]
+            let q = b.line[i + 1]
+            if z < std.f32.min(p.y, q.y) - b.range || z > std.f32.max(p.y, q.y) + b.range { continue }
+            let c0 = std.f32.max((std.f32.min(p.x, q.x) - b.range - backdrop_builder.origin_x) / backdrop_builder.spacing, 0.0).to_u64()
+            let c1 = std.num.min(std.f32.max((std.f32.max(p.x, q.x) + b.range - backdrop_builder.origin_x) / backdrop_builder.spacing, 0.0).to_u64() + 1, backdrop_builder.cols)
+            let ex = q.x - p.x
+            let ez = q.y - p.y
+            let l2 = std.f32.max(ex * ex + ez * ez, 1.0e-12)
+            for c in c0..c1 {
+                let x = backdrop_builder.origin_x + c.to_f32() * backdrop_builder.spacing
+                let t = std.f32.clamp(((x - p.x) * ex + (z - p.y) * ez) / l2, 0.0, 1.0)
+                let dx = p.x + ex * t - x
+                let dz = p.y + ez * t - z
+                let d = dx * dx + dz * dz
+                if d < best[c] {
+                    best[c] = d
+                    along[c] = b.distances[i] + t * (b.distances[i + 1] - b.distances[i])
+                    bed[c] = b.profile[i] + t * (b.profile[i + 1] - b.profile[i])
+                    any = true
+                }
+            }
+        }
+        if !any { continue }
+        for c in 0..backdrop_builder.cols {
+            if best[c] == std.f32.INFINITY { continue }
+            let x = backdrop_builder.origin_x + c.to_f32() * backdrop_builder.spacing
+            if x < 0.0 || x > backdrop_builder.edge.width || z < 0.0 || z > backdrop_builder.edge.depth { out[c] = b.apply_to_height(out[c], std.f32.sqrt(best[c]), along[c], bed[c]) }
+            best[c] = std.f32.INFINITY
+        }
+    }
+    for c in 0..backdrop_builder.cols {
+        let (d, _) = backdrop_builder.edge.edge_distance(backdrop_builder.origin_x + c.to_f32() * backdrop_builder.spacing, z)
+        out[c] -= drop_for_radius(backdrop_builder.curvature_radius, d)
+    }
+}
+
+priv fn Backdrop.compute_block_row(far: Backdrop, r: u64, mut out: [f32]) {
+    for c in 0..far.block_cols {
+        let lo = std.f32.INFINITY
+        let hi = std.f32.NEG_INFINITY
+        for z in r * BLOCK_SIZE..std.num.min((r + 1) * BLOCK_SIZE + 2, far.rows) {
+            for x in c * BLOCK_SIZE..std.num.min((c + 1) * BLOCK_SIZE + 2, far.cols) {
+                lo = std.f32.min(lo, far.heights[z * far.cols + x])
+                hi = std.f32.max(hi, far.heights[z * far.cols + x])
+            }
+        }
+        out[c * 2] = lo - 3.0
+        out[c * 2 + 1] = hi + 3.0
+    }
+}
+
+priv fn is_in_stream(beds: [Corridor], p: math.Vec2) -> bool {
+    for bed in beds { if polygons.polyline_distance(bed.line, p) < bed.half_width + 4.0 { return true } }
+    false
+}
+
+priv fn road_bed_heights(ground: Terrain, edge: MapEdge, line: [math.Vec2], along: [f32]) -> Vec<f32> {
+    let count = line.len()
+    let raw: Vec<f32> = []
+    for p in line { raw.push(edge.coarse_height(p.x, p.y)) }
+    let out: Vec<f32> = []
+    for i in 0..count {
+        let sum: f32 = 0.0
+        for j in 0..9 { sum += raw[std.num.clamp(i.to_i64() + j.to_i64() - 4, 0, count.to_i64() - 1).to_u64()] }
+        out.push(sum / 9.0)
+    }
+    let back = line[1].sub(line[0]).normalize_or_zero()
+    let page: [f32; 3] = [0.0, 0.0, 0.0]
+    let backs: [f32; 3] = [0.0, 1.0, 13.0]
+    for k in 0..3 {
+        page[k] = ground.height(
+            std.f32.clamp(line[0].x - back.x * backs[k], 0.0, ground.width()), std.f32.clamp(line[0].y - back.y * backs[k], 0.0, ground.depth())
+        )
+    }
+    let near = std.num.min(5u64, count - 1)
+    let start = page[0] - out[0]
+    let slope = std.f32.clamp((page[1] - page[2]) / 12.0, -0.12, 0.12) - (out[near] - out[0]) / along[near]
+    for i in 0..count { out[i] += start * (1.0 - geometry.smoothstep(0.0, 300.0, along[i])) + slope * along[i] * std.f32.exp(-along[i] / 50.0) }
+    out
+}
+
+priv fn widen_stream_mouth(ground: Terrain, mut line: Vec<math.Vec2>, half: f32, level: f32) -> Vec<f32> {
+    let cumulative_lengths = polygons.cumulative_lengths(line)
+    let wider: Vec<f32> = Vec.filled(line.len(), 0.0)
+    let from = line[0]
+    let d = line[1].sub(from).normalize_or_zero()
+    let e = if std.f32.min(from.x, ground.width() - from.x) < std.f32.min(from.y, ground.depth() - from.y) {
+        math.Vec2.new(0.0, 1.0)
+    } else {
+        math.Vec2.new(1.0, 0.0)
+    }
+    let ends: [f32; 2] = [0.0, 0.0]
+    for k in 0..2 {
+        let by: f32 = if k == 0 { -0.05 } else { 0.05 }
+        while std.f32.abs(ends[k]) < half * 3.0 && ground.height(from.x + e.x * ends[k], from.y + e.y * ends[k]) < level { ends[k] += by }
+        if std.f32.abs(ends[k]) < half * 0.4 || std.f32.abs(ends[k]) >= half * 3.0 { return wider }
+    }
+    let mid = (ends[0] + ends[1]) * 0.5
+    let more = (ends[1] - ends[0]) * 0.5 * std.f32.abs(d.x * e.y - d.y * e.x) - half
+    for i in 0..line.len() {
+        let k = 1.0 - geometry.smoothstep(0.0, MOUTH_BLEND_LENGTH, cumulative_lengths[i])
+        line[i] = line[i].add(e.scale(mid * k))
+        wider[i] = more * k
+    }
+    wider
+}
+priv const MOUTH_BLEND_LENGTH: f32 = 60.0
+
+pub fn Terrain.build_backdrop(mut ground: Terrain, backdrop_source: BackdropSource, move streams: Vec<Stream>, roads: [BackdropRoad]) needs { std.tasks.Tasks } {
+    let beds: Vec<Corridor> = []
+    let own: Vec<Stream> = []
+    for stream in streams {
+        let line = stream.line.clone()
+        let bed = widen_stream_mouth(ground, mut line, stream.half_width, stream.level)
+        beds.push(Corridor {
+            line: line.clone(), profile: bed, distances: polygons.cumulative_lengths(line), half_width: stream.half_width, level: stream.level, depth: stream.depth, is_stream: true
+            range: stream.half_width + 12.0
+        })
+        own.push(Stream { line, half_width: stream.half_width, level: stream.level, depth: stream.depth })
+    }
+    let (wide, deep) = (ground.width(), ground.depth())
+    let edge = 2.0 * (wide + deep)
+    let count = (edge / EDGE_SAMPLE_SPACING).round().to_u64()
+    let rim = MapEdge { cols: backdrop_source.cols, rows: backdrop_source.rows, cell_size: backdrop_source.cell_size, margin: backdrop_source.margin, coarse_heights: backdrop_source.heights.clone(), width: wide, depth: deep, sample_count: count, offset_sums: [], slope_sums: [] }
+    let near: view Terrain = ground
+    let more: Vec<f32> = Vec.filled(count, 0.0)
+    std.tasks.par_for_chunks_mut(mut more, 500, { c, mut out =>
+        for i in 0..out.len() {
+            let (p, _) = rim.edge_point((c * 500 + i).to_f32() * edge / count.to_f32())
+            out[i] = if is_in_stream(beds, p) { std.f32.NAN } else { near.height(p.x, p.y) - rim.coarse_height(p.x, p.y) }
+        }
+    })
+    rim.offset_sums = prefix_sums(mut more)
+    let rise: Vec<f32> = Vec.filled(count, 0.0)
+    std.tasks.par_for_chunks_mut(mut rise, 500, { c, mut out =>
+        for i in 0..out.len() {
+            let (p, o) = rim.edge_point((c * 500 + i).to_f32() * edge / count.to_f32())
+            let within = near.height(p.x, p.y) - near.height(p.x - o.x * 2.0, p.y - o.y * 2.0)
+            let past = rim.height(p.x + o.x * 2.0, p.y + o.y * 2.0) - rim.height(p.x, p.y)
+            out[i] = if is_in_stream(beds, p) { std.f32.NAN } else { std.f32.clamp((within - past) * 0.5, -0.8, 0.8) }
+        }
+    })
+    rim.slope_sums = prefix_sums(mut rise)
+    for road in roads {
+        let cumulative_lengths = polygons.cumulative_lengths(road.line)
+        beds.push(Corridor {
+            profile: road_bed_heights(near, rim, road.line, cumulative_lengths), line: road.line.clone(), distances: cumulative_lengths, half_width: road.half_width, level: 0.0, depth: 0.0, is_stream: false
+            range: road.half_width + 12.0
+        })
+    }
+    let cols = ((wide + 2.0 * backdrop_source.extent) / backdrop_source.spacing + 0.5).to_u64() + 1
+    let rows = ((deep + 2.0 * backdrop_source.extent) / backdrop_source.spacing + 0.5).to_u64() + 1
+    let making = BackdropBuilder { edge: rim, corridors: beds, cols, spacing: backdrop_source.spacing, curvature_radius: backdrop_source.curvature_radius, origin_x: -backdrop_source.extent, origin_z: -backdrop_source.extent }
+    let h: Vec<f32> = Vec.filled(cols * rows, 0.0)
+    std.tasks.par_for_chunks_mut(mut h, cols, { k, mut out => making.build_row(near, k, mut out) })
+    let far = Backdrop.new(cols, rows, backdrop_source, move h, [], move own)
+    let boxes: Vec<f32> = Vec.filled(far.block_cols * far.block_rows * 2, 0.0)
+    std.tasks.par_for_chunks_mut(mut boxes, far.block_cols * 2, { k, mut out => far.compute_block_row(k, mut out) })
+    far.height_bounds = boxes
+    ground.backdrop = far
+}

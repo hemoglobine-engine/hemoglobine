@@ -1,0 +1,280 @@
+namespace camera_rig
+
+pub struct Rig {
+    pub config: Config
+    pub zoom: f32
+    pub target_zoom: f32
+    zoom_spring: easing.SmoothedValue
+    pub yaw: f32
+    yaw_speed: f32 = 0.0
+    turning_north: bool = false
+    pub position: math.Vec2
+    pub pan_offset: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    last_target_position: math.Vec2
+    dragging: bool = false
+    panned: bool = false
+    edge_time: f32 = 0.0
+    pub pivot_height: f32
+    pub pitch_offset: f32 = 0.0
+    pub clearance_pitch: f32 = 0.0
+    notch_accumulator: f32 = 0.0
+    resting_at_stop: bool = false
+    last_wheel_time: f32 = -1.0
+    pub third_person: ThirdPersonCamera
+    floor_offset: f32 = 0.0
+    under_roof: bool = false
+    pub follow_offset: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub slow_follow: bool = false
+    framing_group: bool = false
+    moves_with_target: bool = false
+    target_falling: bool = false
+    pub panel_focus: Option<math.Vec2> = .None
+    panel_position: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    panel_blend: f32 = 0.0
+    pub two_shot_active: bool = false
+    two_shot: TwoShotConfig = TwoShotConfig {}
+    two_shot_blend: f32 = 0.0
+    two_shot_yaw: f32 = 0.0
+    saved_zoom: f32 = 0.0
+    saved_yaw: f32 = 0.0
+    restoring_yaw: bool = false
+    view_center: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    shake_remaining: f32 = 0.0
+    shake_duration: f32 = 1.0
+    shake_amplitude: f32 = 0.0
+    first_person: bool = false
+    first_person_blend: f32 = 0.0
+    sorted_offsets: Vec<(f32, math.Vec2)> = []
+}
+
+@derive(Copy, std.Json) pub struct SaveState { pub heading: f32, pub zoom: f32, pub pitch_offset: f32, pub pitch: Option<f32>, pub distance: Option<f32>, pub first_person: bool }
+
+pub fn Rig.new(config: Config, at: math.Vec2, heading: f32, zoom: f32) -> Rig {
+    Rig {
+        config: config.clone(), zoom, target_zoom: zoom, zoom_spring: easing.SmoothedValue.new(std.f32.ln(zoom)), yaw: heading * DEG_TO_RAD, position: at, last_target_position: at
+        pivot_height: std.f32.NAN, third_person: ThirdPersonCamera.new(at)
+    }
+}
+
+pub fn Rig.new_third_person(config: Config, at: math.Vec2, heading: f32) -> Rig {
+    let rig = Rig.new(config, at, heading, config.max_zoom)
+    rig.third_person.pitch = config.close_pitch * DEG_TO_RAD
+    rig.third_person.finish_blend()
+    rig
+}
+
+pub fn Rig.save_state(rig: Rig) -> SaveState {
+    let (down, away) = if rig.is_third_person() || rig.first_person { rig.third_person.save_state() } else { (Option<f32>.None, Option<f32>.None) }
+    SaveState {
+        heading: if rig.two_shot_active || rig.restoring_yaw { rig.saved_yaw / DEG_TO_RAD } else { rig.heading() }, zoom: if rig.two_shot_active { rig.saved_zoom } else { rig.target_zoom }
+        pitch_offset: rig.pitch_offset, pitch: down, distance: away, first_person: rig.first_person
+    }
+}
+
+pub fn Rig.restore(mut rig: Rig, at: math.Vec2, saved: SaveState) {
+    rig = Rig.new(rig.config, at, saved.heading % 360.0, std.f32.clamp(saved.zoom, rig.config.min_zoom, rig.config.max_zoom))
+    rig.pitch_offset = std.f32.clamp(saved.pitch_offset, -90.0 * DEG_TO_RAD, 90.0 * DEG_TO_RAD)
+    if rig.is_third_person() { rig.third_person.restore(rig.config.third_person, saved.pitch, saved.distance) }
+    if saved.first_person {
+        rig.first_person = true
+        rig.first_person_blend = 1.0
+        rig.third_person.pitch = saved.pitch ?? 0.0
+    }
+}
+
+pub fn Rig.heading(rig: Rig) -> f32 { rig.yaw / DEG_TO_RAD }
+
+pub fn Rig.closeness(rig: Rig) -> f32 { std.f32.smoothstep(std.f32.ln(rig.config.close_zoom), std.f32.ln(rig.config.max_zoom), std.f32.ln(rig.zoom)) }
+
+pub fn Rig.can_tilt(rig: Rig) -> bool { rig.target_zoom >= rig.config.tilt_zoom && !rig.framing_group }
+pub fn Rig.is_third_person(rig: Rig) -> bool { rig.target_zoom >= rig.config.max_zoom && !rig.framing_group }
+pub fn Rig.should_hide_target(rig: Rig) -> bool { rig.third_person.too_near || rig.first_person_blend > 0.5 }
+
+fn Rig.pitch(rig: Rig) -> f32 {
+    let most = rig.config.pitch_range
+    geometry.lerp(
+        std.f32.clamp(geometry.lerp(rig.config.pitch, rig.config.close_pitch, rig.closeness()) * DEG_TO_RAD + rig.pitch_offset, most.min * DEG_TO_RAD, most.max * DEG_TO_RAD), rig.two_shot.pitch * DEG_TO_RAD
+        std.f32.smoothstep(0.0, 1.0, rig.two_shot_blend)
+    )
+}
+
+fn Rig.distance(rig: Rig, h: f32) -> f32 { h / (rig.zoom * 2.0 * tan_half_fov(rig.config.fov)) }
+
+pub fn Rig.rotate_to_world(rig: Rig, v: math.Vec2) -> math.Vec2 {
+    let (sin, cos) = std.f32.sin_cos(rig.yaw)
+    math.Vec2.new(cos * v.x + sin * v.y, -sin * v.x + cos * v.y)
+}
+
+pub fn Rig.screen_to_ground(rig: Rig, v: math.Vec2) -> math.Vec2 {
+    let k = 1.0 / rig.zoom
+    rig.rotate_to_world(math.Vec2.new(v.x * k, v.y * k / std.f32.sin(rig.pitch())))
+}
+
+pub fn Rig.apply_wheel(mut rig: Rig, n: f32, fine: bool, now: f32) {
+    if rig.two_shot_active || rig.first_person { return }
+    rig.slow_follow = false
+    let notch = rig.config.zoom_step
+    let left = n
+    if rig.is_third_person() {
+        left = rig.third_person.dolly(n, notch, rig.config.third_person.min_distance)
+        if left <= 0.0 { return }
+    }
+    if now - rig.last_wheel_time > 0.3 { rig.resting_at_stop = false }
+    rig.last_wheel_time = now
+    if fine {
+        rig.notch_accumulator = 0.0
+        rig.set_zoom(rig.target_zoom * std.f32.exp(-left * notch * 0.5))
+        return
+    }
+    let first = if rig.config.zoom_stops.len() > 0 { rig.config.zoom_stops[0] } else { rig.config.max_zoom }
+    let zoom_to = rig.target_zoom
+    if zoom_to < first - first * 0.0005 {
+        rig.notch_accumulator = 0.0
+        let to = zoom_to * std.f32.exp(-left * notch)
+        rig.set_zoom(if left < 0.0 { std.f32.min(to, first) } else { to })
+        return
+    }
+    if rig.notch_accumulator * left < 0.0 { rig.notch_accumulator = 0.0 }
+    rig.notch_accumulator += left
+    let slack = first * 0.0005
+    while rig.notch_accumulator.abs() >= 1.0 {
+        if rig.notch_accumulator > 0.0 {
+            rig.notch_accumulator -= 1.0
+            if zoom_to <= first + slack {
+                rig.notch_accumulator = 0.0
+                if !rig.resting_at_stop { zoom_to *= std.f32.exp(-notch) }
+                break
+            }
+            let below = first
+            for stop in rig.config.zoom_stops { if stop < zoom_to - slack { below = std.f32.max(below, stop) } }
+            zoom_to = below
+            if zoom_to <= first + slack {
+                rig.resting_at_stop = true
+                rig.notch_accumulator = 0.0
+                break
+            }
+        } else {
+            rig.notch_accumulator += 1.0
+            let above = rig.config.max_zoom
+            for stop in rig.config.zoom_stops { if stop > zoom_to + slack { above = std.f32.min(above, stop) } }
+            zoom_to = above
+        }
+    }
+    rig.set_zoom(zoom_to)
+}
+
+pub fn Rig.set_zoom(mut rig: Rig, zoom: f32) { rig.target_zoom = std.f32.clamp(zoom, rig.config.min_zoom, rig.config.max_zoom) }
+
+pub fn Rig.rotate(mut rig: Rig, right: f32, down: f32) {
+    if rig.two_shot_active { return }
+    rig.restoring_yaw = false
+    rig.yaw_speed = 0.0
+    rig.turning_north = false
+    rig.yaw -= right
+    if rig.first_person {
+        rig.third_person.rotate(down, rig.config.first_person.min_pitch, rig.config.first_person.max_pitch)
+        return
+    }
+    rig.third_person.rotate(down, rig.config.third_person.min_pitch, rig.config.third_person.max_pitch)
+    if rig.third_person.blend_weight() < 1.0 {
+        let own = rig.pitch() - rig.pitch_offset
+        rig.pitch_offset = std.f32.clamp(rig.pitch_offset + down, rig.config.pitch_range.min * DEG_TO_RAD - own, rig.config.pitch_range.max * DEG_TO_RAD - own)
+    }
+}
+
+pub fn Rig.set_rotation(mut rig: Rig, heading: f32, down: f32) {
+    rig.rotate(rig.yaw - heading * DEG_TO_RAD, 0.0)
+    rig.third_person.pitch = down * DEG_TO_RAD
+}
+
+pub fn Rig.is_first_person(rig: Rig) -> bool { rig.first_person }
+
+pub fn Rig.set_first_person(mut rig: Rig, on: bool) {
+    if on && !rig.first_person && rig.third_person.blend_weight() <= 0.0 { rig.third_person.pitch = 0.0 }
+    rig.first_person = on
+}
+
+pub fn Rig.reset_view(mut rig: Rig) {
+    if rig.two_shot_active { return }
+    rig.restoring_yaw = false
+    rig.set_zoom(rig.config.default_zoom)
+    rig.turning_north = true
+}
+
+pub fn Rig.teleport(mut rig: Rig, at: math.Vec2) {
+    rig.position = at
+    rig.last_target_position = at
+    rig.pan_offset = math.Vec2.ZERO
+    rig.pivot_height = std.f32.NAN
+}
+
+pub fn Rig.clear_pan(mut rig: Rig) { rig.pan_offset = math.Vec2.ZERO }
+
+pub fn Rig.pan_by(mut rig: Rig, v: math.Vec2, drag: bool) {
+    if rig.closeness() > 0.0 || rig.two_shot_active { return }
+    rig.pan_offset = rig.pan_offset.add(rig.screen_to_ground(v))
+    rig.panned = true
+    rig.dragging = drag
+}
+
+pub fn Rig.set_pan(mut rig: Rig, v: math.Vec2) {
+    rig.pan_offset = v
+    rig.panned = true
+}
+
+priv fn edge_scroll_strength(at: f32, size: f32, band: f32) -> f32 {
+    if at < band { return -(0.25 + 0.75 * std.f32.min((band - at) / band, 1.0)) }
+    if at > size - band { return 0.25 + 0.75 * std.f32.min((at - size + band) / band, 1.0) }
+    0.0
+}
+
+pub fn Rig.apply_edge_scroll(mut rig: Rig, p: math.Vec2, w: f32, h: f32, dt: f32) {
+    let v = math.Vec2.new(edge_scroll_strength(p.x, w, rig.config.edge_scroll_width), edge_scroll_strength(p.y, h, rig.config.edge_scroll_width))
+    if v.length_sq() == 0.0 {
+        rig.edge_time = 0.0
+        return
+    }
+    rig.edge_time += dt
+    if rig.edge_time >= rig.config.edge_scroll_delay { rig.pan_by(v.scale(rig.config.pan_speed * dt), false) }
+}
+
+pub fn Rig.reset_edge_scroll(mut rig: Rig) { rig.edge_time = 0.0 }
+
+pub fn Rig.pan_with_keys(mut rig: Rig, v: math.Vec2, dt: f32) { if v.length_sq() > 0.0 { rig.pan_by(v.normalize_or_zero().scale(rig.config.pan_speed * dt), false) } }
+
+priv fn Rig.turn_toward(mut rig: Rig, to: f32, dt: f32) -> bool {
+    let d = geometry.wrap_angle(to - rig.yaw)
+    let target = (if d < 0.0 { -1.0f32 } else { 1.0 }) * std.f32.min(rig.config.turn_speed, d.abs() * 5.0)
+    rig.yaw_speed += (target - rig.yaw_speed) * easing.smoothing_factor(10.0, dt)
+    let step = rig.yaw_speed * dt
+    if d.abs() < 0.001 || (step * d > 0.0 && step.abs() >= d.abs()) {
+        rig.yaw = to
+        rig.yaw_speed = 0.0
+        return true
+    }
+    rig.yaw = geometry.wrap_angle(rig.yaw + step)
+    false
+}
+
+pub fn Rig.update_yaw(mut rig: Rig, dir: i32, busy: bool, follows: bool, target: FollowTarget, dt: f32) {
+    if rig.two_shot_active || rig.restoring_yaw && dir == 0 {
+        if rig.turn_toward(if rig.two_shot_active { rig.two_shot_yaw } else { rig.saved_yaw }, dt) && !rig.two_shot_active { rig.restoring_yaw = false }
+        return
+    }
+    rig.restoring_yaw = false
+    if rig.turning_north && dir == 0 {
+        if rig.turn_toward(0.0, dt) { rig.turning_north = false }
+        return
+    }
+    rig.turning_north = false
+    rig.yaw_speed += (dir.to_f32() * rig.config.turn_speed - rig.yaw_speed) * easing.smoothing_factor(10.0, dt)
+    if dir == 0 && rig.yaw_speed.abs() < 0.001 { rig.yaw_speed = 0.0 }
+    let swing = rig.third_person.auto_rotate(rig.yaw, target, busy || dir != 0, rig.is_third_person() && follows && !rig.first_person, rig.config.third_person.auto_follow_delay, dt)
+    rig.yaw = geometry.wrap_angle(rig.yaw + rig.yaw_speed * dt + swing)
+}
+
+pub fn Rig.shake(mut rig: Rig, seconds: f32, points: f32) {
+    rig.shake_remaining = seconds
+    rig.shake_duration = seconds
+    rig.shake_amplitude = points
+}

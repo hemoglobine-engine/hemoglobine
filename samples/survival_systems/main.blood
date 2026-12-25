@@ -1,0 +1,294 @@
+namespace survival_systems
+
+@derive(Copy, Eq, Hash) enum Item { Algae, Metal, AirFilter, Ration }
+@derive(Copy, Eq) enum Activity { Sleep, Eat, Repair, Patrol }
+@derive(Copy, Eq) enum Interactable { Hatch, Locker, Valve }
+
+struct Storage { counts: Map<Item, u64> }
+
+priv fn Storage.count(storage: Storage, item: Item) -> u64 { storage.counts.lookup(item) ?? 0 }
+
+impl interfaces.ItemOwner<Item> for Storage {
+    fn item_count(storage: Storage, who: u64, item: Item) -> u64 { storage.count(item) }
+    fn remove_items(mut storage: Storage, who: u64, item: Item, count: u64) -> u64 {
+        let owned = storage.count(item)
+        let removed = std.num.min(count, owned)
+        storage.counts.insert(item, owned - removed)
+        removed
+    }
+    fn add_items(mut storage: Storage, who: u64, item: Item, count: u64) -> u64 {
+        storage.counts.insert(item, storage.count(item) + count)
+        count
+    }
+}
+
+@derive(Copy) struct OpenFloor {}
+
+impl interfaces.Navigator for OpenFloor {
+    fn next_step(mut floor: OpenFloor, who: u64, from: math.Vec2, to: math.Vec2) -> interfaces.NavigationStep { if from.distance(to) < 0.1 { .Arrived } else { .MoveTo(to) } }
+}
+
+@derive(Copy) struct ElevatorShaft {}
+
+impl interfaces.Terrain for ElevatorShaft {
+    fn height(shaft: ElevatorShaft, position: math.Vec2) -> f32 { std.f32.clamp((position.x - 10.0) * 8.0, 0.0, 6.0) }
+    fn slope(shaft: ElevatorShaft, position: math.Vec2) -> math.Vec2 { math.Vec2.new(if position.x > 10.0 && position.x < 10.75 { 8.0 } else { 0.0 }, 0.0) }
+}
+
+impl ropes.RopeSurface for ElevatorShaft {
+    fn flags_at(shaft: ElevatorShaft, position: math.Vec2) -> u32 {
+        if position.x < 0.0 || position.x > 40.0 { ropes.OFF_MAP } else if position.x > 10.0 && position.x < 10.75 { ropes.CLIFF } else { 0 }
+    }
+    fn find_standing_spot(shaft: ElevatorShaft, position: math.Vec2) -> Option<math.Vec2> { .None }
+}
+
+priv const DT: f32 = 1.0 / 30.0
+priv const CREW_DT: f32 = 0.5
+priv const WALK_SPEED: f32 = 1.5
+priv const DAY_COUNT: u64 = 4
+
+priv const PLAYER_ID: u64 = 0
+priv const CAT_ID: u64 = 9
+priv const AIR: u64 = 0
+priv const FOOD: u64 = 1
+priv const STAGE_NAMES: [[str; 3]; 3] = [["good", "low", "critical"], ["full", "hungry", ""], ["rested", "tired", ""]]
+priv const BOTANY: u64 = 0
+priv const ALGAE_TANK_COUNT: u32 = 6
+priv const ALGAE_REGROW_HOURS: f32 = 20.0
+
+priv const WRECK_POSITION: math.Vec2 = math.Vec2 { x: 30.0, y: 4.0 }
+priv const WORKSHOP_POSITION: math.Vec2 = math.Vec2 { x: 6.0, y: 18.0 }
+priv const BED_POSITION: math.Vec2 = math.Vec2 { x: 2.0, y: 10.0 }
+
+struct Station {
+    storage: Storage
+    recipes: Vec<crafting.Recipe<Item, stats.ValueId>>
+    wreck_loot: loot.Table<Item>
+    needs: needs.Needs
+    need_changes: Vec<needs.StageChange> = []
+    stats: stats.Stats
+    algae_tanks: gathering.Regrowth = gathering.Regrowth {}
+    air_filter: item_condition.Condition = item_condition.Condition {}
+    crew: npc_schedule.Npcs<Activity>
+    party: companions.Party
+    rng: rand.Pcg
+    player_position: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    hour: f32 = 6.0
+}
+
+priv fn print(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+priv fn Item.name(item: Item) -> str { match item { .Algae => "algae", .Metal => "metal", .AirFilter => "air filter", .Ration => "ration" } }
+
+priv fn new_recipes() -> Vec<crafting.Recipe<Item, stats.ValueId>> {
+    [
+        crafting.Recipe { id: "ration", ingredients: [[crafting.Ingredient { item: Item.Algae, count: 3 }]], results: [crafting.Ingredient { item: Item.Ration }] },
+        crafting.Recipe {
+            id: "air filter", requirements: [(stats.ValueId.Stat(BOTANY), 2.0)], ingredients: [[crafting.Ingredient { item: Item.Metal, count: 2 }], [crafting.Ingredient { item: Item.Algae, count: 2 }]]
+            results: [crafting.Ingredient { item: Item.AirFilter }]
+        }
+    ]
+}
+
+priv fn new_needs() -> needs.Needs {
+    needs.Needs { list: [
+        needs.Need { id: "air", drain_rate: 0.01, stages: [.Below(0.5), .Below(0.2)] }, needs.Need { id: "food", drain_rate: 0.05, stages: [.Below(0.4)] },
+        needs.Need { id: "sleep", drain_rate: 0.05, stages: [.Below(0.3)] }
+    ] }
+}
+
+priv fn new_stats() -> stats.Stats {
+    let botany = stats.Stat { id: "botany", initial: 1, max: 5 }
+    let harvest_bonus = stats.Effect { name: "harvest_bonus", source: .Stat(BOTANY), values: [0.0, 1.0, 2.0, 3.0] }
+    let experience = stats.experience_curve(6, { level => 40 * (level - 1) })
+    stats.Stats { config: stats.Config.new([botany], [], [harvest_bonus], experience, [stats.LevelReward {}]) }
+}
+
+priv fn new_schedule(bed: math.Vec2, wake_minute: f32, work: Activity, patrol: Option<u64>) -> Vec<npc_schedule.ScheduleStop<Activity>> {
+    [
+        npc_schedule.ScheduleStop { start_minute: 0.0, position: bed, activity: Activity.Sleep }
+        npc_schedule.ScheduleStop { start_minute: wake_minute, position: math.Vec2.new(12.0, 4.0), activity: Activity.Eat }
+        npc_schedule.ScheduleStop { start_minute: wake_minute + 60.0, position: math.Vec2.new(20.0, 8.0), activity: work, patrol }
+        npc_schedule.ScheduleStop { start_minute: 1320.0, position: bed, activity: Activity.Sleep }
+    ]
+}
+
+priv fn Station.new() -> Station {
+    let station = Station {
+        storage: Storage { counts: Map.new() }, recipes: new_recipes(), needs: new_needs(), stats: new_stats(), rng: rand.Pcg.new(7)
+        wreck_loot: loot.Table { entries: [
+            loot.Entry { options: [Item.Metal], min_count: 2, max_count: 5 }, loot.Entry { options: [Item.AirFilter, Item.Ration], chance: 0.4 }
+        ] }
+        crew: npc_schedule.Npcs.new(), party: companions.Party.new(companions.Config {}, companions.Approval { action_changes: [("fed", 5.0), ("not_fed", -12.0)] })
+    }
+    station.needs.add(PLAYER_ID)
+    station.stats.characters.push(station.stats.config.new_character(PLAYER_ID))
+    station.crew.patrols.push(npc_schedule.Patrol.new("halls", [math.Vec2.new(20.0, 8.0), math.Vec2.new(34.0, 8.0), math.Vec2.new(34.0, 20.0)], false))
+    station.crew.add(1, math.Vec2.new(2.0, 2.0), new_schedule(math.Vec2.new(2.0, 2.0), 420.0, .Repair, .None))
+    station.crew.add(2, math.Vec2.new(2.0, 6.0), new_schedule(math.Vec2.new(2.0, 6.0), 480.0, .Patrol, .Some(0)))
+    let _ = station.party.add(CAT_ID, math.Vec2.new(1.0, 0.0))
+    station
+}
+
+priv fn Station.advance_time(mut station: Station, hours: f32, is_asleep: bool) {
+    let air_rate: f32 = if station.air_filter.is_working() { -4.0 } else { 6.0 }
+    let food_rate: f32 = if is_asleep { 0.4 } else { 1.0 }
+    let sleep_rate: f32 = if is_asleep { -2.5 } else { 1.0 }
+    station.needs.update(PLAYER_ID, hours, [air_rate, food_rate, sleep_rate], mut station.need_changes)
+    station.air_filter.reduce(hours * 3.0)
+    station.algae_tanks.advance(hours)
+    station.hour = (station.hour + hours) % 24.0
+    // The crew needs short steps. One step of several minutes throws a patrol off its route.
+    let step_count = std.f32.ceil(hours * 3600.0 / CREW_DT)
+    let floor = OpenFloor {}
+    for _ in 0..step_count.to_u64() {
+        let player = npc_schedule.Neighbor { position: station.player_position, yield_to: true }
+        station.crew.update(mut floor, mut station.rng, [player], station.hour * 60.0, hours * 3600.0 / step_count)
+    }
+}
+
+priv fn Station.walk_to(mut station: Station, destination: math.Vec2) {
+    let floor = OpenFloor {}
+    while station.player_position.distance(destination) > 0.05 {
+        let offset = destination.sub(station.player_position)
+        let direction = offset.normalize_or_zero()
+        station.player_position = station.player_position.add(direction.scale(std.f32.min(offset.length(), WALK_SPEED * DT)))
+        station.party.update(mut floor, station.player_position, direction, false, DT)
+    }
+}
+
+priv fn Station.loot_wreck(mut station: Station) needs { std.sys.Stdio } {
+    for drop in station.wreck_loot.give_to(mut station.rng, mut station.storage, PLAYER_ID) {
+        print("  Loot from the wreck: ${drop.count} x ${station.wreck_loot.entries[drop.entry].options[drop.option].name()}")
+    }
+}
+
+priv fn Station.harvest_algae(mut station: Station) needs { std.sys.Stdio } {
+    let bonus = station.stats.config.value(station.stats.characters[0], "harvest_bonus") ?? 0.0
+    let count: u64 = 0
+    for tank in 0..ALGAE_TANK_COUNT { count += station.algae_tanks.gather(mut station.storage, PLAYER_ID, tank, Item.Algae, 1 + bonus.to_u64(), .Some(ALGAE_REGROW_HOURS)) }
+    print("  Harvested $count algae. The tanks regrow in ${format.decimal(ALGAE_REGROW_HOURS, 0)} hours")
+    station.stats.characters[0].experience += count * 4
+    if station.stats.config.level_up(mut station.stats.characters[0]) == 0 { return }
+    if station.stats.config.raise(mut station.stats.characters[0], BOTANY) {
+        print("  Level ${station.stats.characters[0].level}: botany is now ${station.stats.characters[0].ranks[BOTANY]}, so each tank gives more algae")
+    }
+}
+
+priv fn Station.weld_valve(station: Station) needs { std.sys.Stdio } {
+    let targets: Vec<interaction.Target<Interactable>> = [
+        interaction.Target { kind: Interactable.Hatch, position: math.Vec3.new(6.0, 0.0, 18.6), height: 2.0 },
+        interaction.Target { kind: Interactable.Locker, position: math.Vec3.new(6.5, 0.0, 18.0), height: 1.8 },
+        interaction.Target { kind: Interactable.Valve, position: math.Vec3.new(7.2, 0.0, 18.0) }
+    ]
+    let interactor = interaction.Interactor { position: station.player_position, foot_height: 0.0, look_direction: math.Vec2.X }
+    let best = interaction.find_best_target(interactor, targets, .None, 1.5, { i => match targets[i].kind { .Hatch => .None, .Locker => .Some(1), .Valve => .Some(0) } })
+    let .Some(target) = best else { return }
+    if targets[target].kind != .Valve { return }
+    let weld = interaction.Task.new(12.0, 9.0)
+    let step: u64 = 0
+    while weld.status() == .Running {
+        step += 1
+        if step > 100 && step <= 200 {
+            weld.pause()
+            continue
+        }
+        weld.tick(DT)
+        if weld.try_trigger() { print("  Welding the valve: it is sealed after ${format.decimal(weld.time, 0)} s of ${format.decimal(weld.duration, 0)} s") }
+    }
+}
+
+priv fn Station.craft_items(mut station: Station) needs { std.sys.Stdio } {
+    for status in crafting.available_recipes(station.recipes, station.stats, station.storage, PLAYER_ID, 0) {
+        let recipe: view crafting.Recipe<Item, stats.ValueId> = station.recipes[status.recipe_index]
+        match status.missing {
+            .Nothing => { if recipe.craft(mut station.storage, PLAYER_ID, 0) { print("  Crafted: ${recipe.id}") } }
+            .Ingredient(row) => print("  Cannot craft ${recipe.id}: not enough ${recipe.ingredients[row][0].item.name()}")
+            .Tool | .Station => print("  Cannot craft ${recipe.id}: a tool or a station is missing")
+        }
+    }
+}
+
+priv fn Station.replace_air_filter(mut station: Station) needs { std.sys.Stdio } {
+    let limits = item_condition.Config {}
+    if limits.level(station.air_filter) == .Good { return }
+    if interfaces.ItemOwner.remove_items(mut station.storage, PLAYER_ID, Item.AirFilter, 1) == 0 { return }
+    limits.repair(mut station.air_filter, .Rebuild(100.0))
+    print("  Replaced the worn air filter")
+}
+
+priv fn Station.eat_ration(mut station: Station) needs { std.sys.Stdio } {
+    let has_eaten = interfaces.ItemOwner.remove_items(mut station.storage, PLAYER_ID, Item.Ration, 1) > 0
+    if has_eaten { station.needs.fill(PLAYER_ID, FOOD, 0.8) }
+    print(if has_eaten { "  Ate a ration and shared it with the cat" } else { "  No ration left to eat" })
+    for companion in station.party.judge_action(if has_eaten { "fed" } else { "not_fed" }) {
+        station.party.remove(companion)
+        print("  The cat leaves the party")
+    }
+}
+
+priv fn Station.sleep(mut station: Station) needs { std.sys.Stdio } {
+    let sleep = rest.Rest.new(8.0, 0)
+    // The speeds in rest.Config are in minutes, but this rest counts hours.
+    let config = rest.Config { unit_scale: 60.0 }
+    let step_count: u64 = 0
+    let outcome: rest.Outcome = .Ongoing
+    while outcome == .Ongoing {
+        let remaining = sleep.remaining
+        outcome = sleep.update(config, DT, .None, if station.needs.characters[0].stages[AIR] > 0 { 1 } else { 0 })
+        station.advance_time(remaining - sleep.remaining, true)
+        step_count += 1
+    }
+    let ending = if outcome == .Finished { "without interruption" } else { "until the bad air woke the player" }
+    print("  Slept ${format.decimal(sleep.elapsed(), 0)} hours in ${format.decimal(step_count.to_f32() * DT, 0)} s of real time, $ending")
+}
+
+priv fn Station.print_crew(station: Station) needs { std.sys.Stdio } {
+    for npc in station.crew.list {
+        let activity = match npc.activity() { .Sleep => "sleeping", .Eat => "eating", .Repair => "repairing", .Patrol => "on patrol" }
+        print("  Crew member ${npc.id} at ${format.decimal(station.hour, 0)}:00: $activity at ${format.position(npc.position, 1.0)}")
+    }
+}
+
+priv fn Station.print_companions(station: Station) needs { std.sys.Stdio } {
+    for companion in station.party.list {
+        print("  The cat follows ${format.decimal(companion.position.distance(station.player_position), 1)} m behind, approval ${companion.approval}")
+    }
+}
+
+priv fn Station.print_needs(mut station: Station) needs { std.sys.Stdio } {
+    for change in station.need_changes { print("  Need ${station.needs.list[change.need].id} changed: ${STAGE_NAMES[change.need][change.stage]}") }
+    station.need_changes.clear()
+    let meters: view Vec<needs.Meter> = station.needs.characters[0].meters
+    print("  Morning: air ${format.decimal(meters[AIR].level, 2)}, food ${format.decimal(meters[FOOD].level, 2)}, air filter ${format.decimal(station.air_filter.remaining, 0)}%")
+}
+
+priv fn plan_climbing_rope() needs { std.sys.Stdio } {
+    let plan = ropes.plan_rope(ElevatorShaft {}, ropes.Config {}, math.Vec2.new(14.0, 5.0), math.Vec2.new(11.0, 5.0), 12.0)
+    if plan.error is .Some(error) { return print("The rope cannot hang in the elevator shaft: $error") }
+    print("A 12 m rope hangs in the elevator shaft, ${format.decimal(plan.rope.climb_length(), 1)} m of it ${if plan.rope.is_climbable() { "can" } else { "cannot" }} be climbed")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    plan_climbing_rope()
+    let station = Station.new()
+    for day in 1..=DAY_COUNT {
+        print("Day $day")
+        station.walk_to(WRECK_POSITION)
+        station.loot_wreck()
+        station.walk_to(WORKSHOP_POSITION)
+        station.harvest_algae()
+        station.weld_valve()
+        station.craft_items()
+        station.replace_air_filter()
+        for _ in 0..60 { station.advance_time(0.1, false) }
+        station.print_crew()
+        for _ in 0..100 { station.advance_time(0.1, false) }
+        station.eat_ration()
+        station.print_companions()
+        station.walk_to(BED_POSITION)
+        station.sleep()
+        station.print_needs()
+    }
+    0
+}

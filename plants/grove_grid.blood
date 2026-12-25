@@ -1,0 +1,167 @@
+/// The place of a tree in the list is its seed: never change the order.
+namespace plants
+
+priv const ROW_HEIGHT_RATIO: f64 = 0.866
+priv const ROWS_PER_TASK: u64 = 16
+priv const DRAWS_PER_SLOT: u64 = 5
+
+pub struct Grove {
+    pub ring: Vec<math.Vec2>
+    pub spacing: f64
+    pub density: f64 = 1.0
+    pub min_size: f64 = 0.8
+    pub max_size: f64 = 1.2
+    pub seed: i64 = 1
+    pub kind_thresholds: Vec<(u32, f64)> = []
+}
+
+@derive(Copy) pub struct Bounds { pub width: f64, pub depth: f64, pub cell_size: f64 = 4.0, pub margin: f64 = 0.625 }
+
+pub struct GrovePattern {
+    pub spacing_ratio: f64 = 0.8
+    pub jitter: f64 = 0.9
+    pub clump_scale: f64 = 3.2
+    pub patch_scale: f64 = 5.0
+    pub stand_scale: f64 = 2.6
+    pub edge_width: f64 = 0.4
+    pub edge_width_variation: f64 = 1.1
+    pub gap_threshold: f64 = 0.27
+    pub young_fraction: f64 = 0.14
+}
+
+@overflow(wrap)
+priv fn hash_noise(x: i32, y: i32, seed: i32) -> f64 {
+    let h = ((x.to_i64() * 374761393 + y.to_i64() * 668265263 + seed.to_i64() * 1442695041) & 0xFFFF_FFFF).to_u32()
+    h = (h ^ (h >> 13)) * 1274126177
+    h = h ^ (h >> 16)
+    (h & 0xFFFFFF).to_f64() / 16777216.0
+}
+
+priv fn value_noise(x: f64, y: f64, seed: i32) -> f64 {
+    let fx = x.floor()
+    let fy = y.floor()
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let tx = x - fx
+    let ty = y - fy
+    tx = tx * tx * (3.0 - 2.0 * tx)
+    ty = ty * ty * (3.0 - 2.0 * ty)
+    let a = hash_noise(ix, iy, seed)
+    let b = hash_noise(ix + 1, iy, seed)
+    let c = hash_noise(ix, iy + 1, seed)
+    let d = hash_noise(ix + 1, iy + 1, seed)
+    (a + (b - a) * tx) * (1.0 - ty) + (c + (d - c) * tx) * ty
+}
+
+priv struct GroveGrid { grove: Grove, shape: polygons.Polygon, edge_tiles: polygons.BoxGrid, col_spacing: f64, min_x: f64, max_x: f64, row_positions: Vec<f64>, slots_before_row: Vec<u64> }
+
+@derive(Copy) priv struct GroveRows { grove_index: u64, first_row: u64, end_row: u64 }
+
+priv fn GroveGrid.new(grove: Grove, grove_pattern: GrovePattern, cell: f64) -> GroveGrid {
+    let shape = polygons.Polygon.new(grove.ring.clone(), cell / 4.0)
+    let sx = grove.spacing * grove_pattern.spacing_ratio
+    let sy = sx * ROW_HEIGHT_RATIO
+    let y: Vec<f64> = []
+    let before: Vec<u64> = []
+    let count: [u64; 2] = [0, 0]
+    for k in 0..2 {
+        let x = shape.min_x + (if k == 0 { sx / 2.0 } else { sx })
+        while x < shape.max_x {
+            count[k] += 1
+            x += sx
+        }
+    }
+    let v = shape.min_y + sy / 2.0
+    let n: u64 = 0
+    while v < shape.max_y {
+        before.push(n)
+        n += count[y.len() % 2]
+        y.push(v)
+        v += sy
+    }
+    let boxes: Vec<polygons.Box> = []
+    let m = grove.ring.len()
+    for i in 0..m { boxes.push(polygons.Box.around_segment(grove.ring[i], grove.ring[(i + 1) % m], grove.spacing * (grove_pattern.edge_width + grove_pattern.edge_width_variation))) }
+    let edges = polygons.BoxGrid.new(polygons.Box { min_x: shape.min_x, min_y: shape.min_y, max_x: shape.max_x, max_y: shape.max_y }, cell, boxes)
+    GroveGrid { grove: grove.clone(), edge_tiles: edges, col_spacing: sx, min_x: shape.min_x, max_x: shape.max_x, row_positions: y, slots_before_row: before, shape }
+}
+
+priv fn GroveGrid.edge_distance(grove_grid: GroveGrid, x: f64, y: f64) -> f64 {
+    let best = std.f64.INFINITY
+    let (from, to) = grove_grid.edge_tiles.index_range_at(x, y)
+    let count = grove_grid.grove.ring.len()
+    for e in from..to {
+        let i = grove_grid.edge_tiles.box_indices[e].to_u64()
+        best = std.f64.min(best, polygons.segment_distance_squared(x, y, grove_grid.grove.ring[i], grove_grid.grove.ring[(i + 1) % count]))
+    }
+    std.f64.sqrt(best)
+}
+
+priv fn GroveGrid.plant_rows(grove_grid: GroveGrid, clear_zones: ClearZones, bounds: Bounds, grove_pattern: GrovePattern, from: u64, to: u64) -> Vec<Plant> {
+    let out: Vec<Plant> = []
+    let grove: view Grove = grove_grid.grove
+    let sy = grove_grid.col_spacing * ROW_HEIGHT_RATIO
+    let dice = rand.Pcg.new((grove.seed.to_f64() * 7919.0 + 17.0).to_u64())
+    dice.skip(grove_grid.slots_before_row[from] * DRAWS_PER_SLOT)
+    let clump = grove.spacing * grove_pattern.clump_scale
+    let patch = grove.spacing * grove_pattern.patch_scale
+    let stand = grove.spacing * grove_pattern.stand_scale
+    let seed = (grove.seed * 4 + 1).to_i32()
+    for row in from..to {
+        let y = grove_grid.row_positions[row]
+        let x = grove_grid.min_x + (if row % 2 == 0 { grove_grid.col_spacing / 2.0 } else { grove_grid.col_spacing })
+        while x < grove_grid.max_x {
+            let px = x + (dice.next() - 0.5) * grove_grid.col_spacing * grove_pattern.jitter
+            let py = y + (dice.next() - 0.5) * sy * grove_pattern.jitter
+            let planted = dice.next()
+            let sort = dice.next()
+            let roll = dice.next()
+            x += grove_grid.col_spacing
+            if px < bounds.margin || py < bounds.margin || px > bounds.width - bounds.margin || py > bounds.depth - bounds.margin || !grove_grid.shape.contains(px, py) {
+                continue
+            }
+            let field = value_noise(px / clump, py / clump, seed) * 0.7 + value_noise(px / clump * 2.3, py / clump * 2.3, seed + 1) * 0.3
+            let fraction = std.f64.clamp((field - grove_pattern.gap_threshold) * 3.0, 0.0, 1.0) * std.f64.min(1.0, grove.density * 1.3)
+            let band = grove.spacing * (grove_pattern.edge_width + grove_pattern.edge_width_variation * value_noise(px / stand, py / stand, seed + 2))
+            let edge = grove_grid.edge_distance(px, py)
+            if edge < band { fraction *= edge / band }
+            if planted >= fraction { continue }
+            let age = value_noise(px / stand, py / stand, seed + 3)
+            let t = std.f64.clamp(age * 0.65 + roll * 0.35 + (if edge < band { -0.2 } else { 0.0 }), 0.0, 1.0)
+            let size = grove.min_size + t * (grove.max_size - grove.min_size)
+            if roll < grove_pattern.young_fraction || (fraction < 0.35 && roll < 0.4) { size *= 0.6 + roll * 0.6 }
+            size = (size * 100.0).round_ties_even() / 100.0
+            if !clear_zones.is_free(px, py, size) { continue }
+            let of = std.f64.clamp(0.5 + (value_noise(px / patch, py / patch, seed + 4) - 0.5) * 2.6 + (sort - 0.5) * 0.3, 0.0, 1.0)
+            out.push(Plant { x: px.to_f32(), z: py.to_f32(), kind: grove.kind_for_value(of), size: size.to_f32(), seed: 0 })
+        }
+    }
+    out
+}
+
+priv fn Grove.kind_for_value(grove: Grove, of: f64) -> u32 {
+    for (kind, upto) in grove.kind_thresholds { if of < upto { return kind } }
+    0
+}
+
+pub fn plant_groves(groves: [Grove], clear_zones: ClearZones, bounds: Bounds, grove_pattern: GrovePattern) -> Vec<Plant> needs { std.tasks.Tasks } {
+    let woods = std.tasks.par_map_dynamic(groves, 1, { grove => GroveGrid.new(grove, grove_pattern, bounds.cell_size) })
+    let work: Vec<GroveRows> = []
+    for i in 0..woods.len() {
+        let r: u64 = 0
+        while r < woods[i].row_positions.len() {
+            work.push(GroveRows { grove_index: i, first_row: r, end_row: std.num.min(r + ROWS_PER_TASK, woods[i].row_positions.len()) })
+            r += ROWS_PER_TASK
+        }
+    }
+    let parts = std.tasks.par_map_dynamic(work, 1, { part => woods[part.grove_index].plant_rows(clear_zones, bounds, grove_pattern, part.first_row, part.end_row) })
+    let out: Vec<Plant> = []
+    for part in parts {
+        for one in part {
+            let tree = one
+            tree.seed = out.len().to_u32() + 1
+            out.push(tree)
+        }
+    }
+    out
+}

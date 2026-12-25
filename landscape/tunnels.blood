@@ -1,0 +1,244 @@
+namespace landscape
+
+@derive(Copy) pub struct PortalShape {
+    pub approach_length: f32 = 1.5
+    pub face_thickness: f32 = 1.5
+    pub lining_thickness: f32 = 0.5
+    pub wing_width: f32 = 1.0
+    pub portal_depth: f32 = 4.0
+    pub side_wall_width: f32 = 1.0
+    pub floor_margin: f32 = 1.5
+    pub splay: f32 = 0.25
+}
+
+pub struct Tunnel {
+    pub width: f32
+    pub cutting_length: f32
+    pub height: f32
+    pub portal_shape: PortalShape
+    pub line: Vec<math.Vec2>
+    distances: Vec<f64>
+    end_levels: [f64; 2]
+}
+
+priv const CUT_END_LENGTH: f32 = 4.0
+priv const FLOOR_CLEARANCE: f32 = 0.03
+priv const APRON_LENGTH: f32 = 1.2
+priv const FLOOR_OVERLAP: f32 = 0.12
+priv const WALL_BACK_WIDTH: f32 = 1.6
+priv const MIN_COVER: f32 = 0.25
+
+struct TunnelOpenings { holes: Vec<Vec<math.Vec2>>, floors: Vec<Floor> }
+
+@derive(Copy) priv struct Portal { position: math.Vec2, outward: math.Vec2, side: math.Vec2, floor_height: f32 }
+
+pub fn Tunnel.from_points(points: [math.Vec2], width: f32, cut: f32, height: f32, portal_shape: PortalShape, level: math.Vec2 -> f64) -> Tunnel {
+    let count = points.len()
+    let a = points[0]
+    let b = points[count - 1]
+    let line: Vec<math.Vec2> = [a.add(a.sub(points[1]).normalize_or_zero().scale(portal_shape.approach_length))]
+    for q in points { line.push(q) }
+    line.push(b.add(b.sub(points[count - 2]).normalize_or_zero().scale(portal_shape.approach_length)))
+    let along: Vec<f64> = [0.0]
+    for i in 1..line.len() {
+        along.push(along[i - 1] + std.f64.hypot(line[i].x.to_f64() - line[i - 1].x.to_f64(), line[i].y.to_f64() - line[i - 1].y.to_f64()))
+    }
+    let ends = [level(line[0]), level(line[line.len() - 1])]
+    Tunnel { width, cutting_length: cut, height: height, portal_shape: portal_shape, line, distances: along, end_levels: ends }
+}
+
+pub fn Tunnel.length(tunnel: Tunnel) -> f64 { tunnel.distances[tunnel.distances.len() - 1] }
+priv fn Tunnel.level_at(tunnel: Tunnel, s: f64) -> f64 { tunnel.end_levels[0] + (tunnel.end_levels[1] - tunnel.end_levels[0]) * std.f64.clamp(s / tunnel.length(), 0.0, 1.0) }
+
+priv fn Tunnel.project(tunnel: Tunnel, x: f64, y: f64) -> (f64, f64) {
+    let best = std.f64.INFINITY
+    let at: f64 = 0.0
+    for i in 0..tunnel.line.len() - 1 {
+        let ax = tunnel.line[i].x.to_f64()
+        let ay = tunnel.line[i].y.to_f64()
+        let ex = tunnel.line[i + 1].x.to_f64() - ax
+        let ey = tunnel.line[i + 1].y.to_f64() - ay
+        let l2 = ex * ex + ey * ey
+        let k = if l2 > 0.0 { std.f64.clamp(((x - ax) * ex + (y - ay) * ey) / l2, 0.0, 1.0) } else { 0.0 }
+        let cx = ax + ex * k - x
+        let cy = ay + ey * k - y
+        let d = cx * cx + cy * cy
+        if d >= best { continue }
+        best = d
+        at = tunnel.distances[i] + (tunnel.distances[i + 1] - tunnel.distances[i]) * k
+    }
+    (at, std.f64.sqrt(best))
+}
+
+priv fn Tunnel.portal_at(tunnel: Tunnel, end: u64) -> (math.Vec2, math.Vec2) {
+    let count = tunnel.line.len()
+    let m = if end == 0 { tunnel.line[1] } else { tunnel.line[count - 2] }
+    let o = if end == 0 { tunnel.line[0] } else { tunnel.line[count - 1] }
+    (m, o.sub(m).normalize_or_zero())
+}
+
+priv fn smooth_ramp(x: f32, r: f32) -> f32 { if x <= -r { 0.0 } else if x >= r { x } else { (x + r) * (x + r) / (4.0 * r) } }
+
+priv fn smooth_max(a: f32, b: f32, k: f32) -> f32 {
+    if k <= 1.0e-6 { return std.f32.max(a, b) }
+    let t = std.f32.max(k - (a - b).abs(), 0.0) / k
+    std.f32.max(a, b) + t * t * k / 4.0
+}
+
+priv fn Portal.cells_around(portal: Portal, grid: Grid, back: f32, out: f32, side: f32) -> CellRange {
+    let (lo, hi) = polygons.bounds([
+        portal.position, portal.position.add(portal.side.scale(side)).add(portal.outward.scale(out)), portal.position.sub(portal.side.scale(side)).add(portal.outward.scale(out))
+        portal.position.sub(portal.outward.scale(back)).add(portal.side.scale(side)), portal.position.sub(portal.outward.scale(back)).sub(portal.side.scale(side))
+    ])
+    grid.cells_in(lo, hi)
+}
+
+fn carve_tunnels(grid: Grid, rise: f64, tunnels: [Tunnel], mut h: Vec<f32>, mut f: Vec<f32>) -> TunnelOpenings {
+    let out = TunnelOpenings { holes: [], floors: [] }
+    for tunnel in tunnels { for end in 0..2 { carve_portal(grid, rise, tunnel, end, mut h, mut f, mut out) } }
+    for tunnel in tunnels { cover_tunnel(grid, rise, tunnel, mut h) }
+    out
+}
+
+priv fn carve_portal(grid: Grid, rise: f64, tunnel: Tunnel, end: u64, mut h: Vec<f32>, mut f: Vec<f32>, mut out: TunnelOpenings) {
+    let (m, u) = tunnel.portal_at(end)
+    let mouth = Portal {
+        position: m, outward: u, side: math.Vec2.new(-u.y, u.x), floor_height: (tunnel.end_levels[end] * rise).to_f32()
+    }
+    let step = grid.spacing.to_f32()
+    let bore = tunnel.portal_shape
+    let half = tunnel.width / 2.0
+    let reach = std.f32.max(half + bore.lining_thickness + bore.wing_width, if tunnel.cutting_length > 0.0 { half + bore.floor_margin + bore.side_wall_width } else { 0.0 })
+    let thick = bore.face_thickness
+    let depth = bore.face_thickness + bore.portal_depth + 1.0
+    let cut = tunnel.cutting_length
+    let flat = reach + (if cut > 0.0 { WALL_BACK_WIDTH } else { 0.0 }) + 1.0
+    let hill: f32 = 0.0
+    let s = -flat
+    while s <= flat + 1.0e-3 {
+        let side = mouth.side.scale(s)
+        for back in [thick + 0.25, thick + 0.75] { hill = std.f32.max(hill, grid.sample(h, mouth.position.sub(u.scale(back)).add(side)) - mouth.floor_height) }
+        if cut > 0.0 && s.abs() >= reach { hill = std.f32.max(hill, grid.sample(h, mouth.position.add(u.scale(0.25)).add(side)) - mouth.floor_height) }
+        s += step / 2.0
+    }
+    let top = mouth.floor_height + std.f32.max(tunnel.height + bore.lining_thickness + MIN_COVER, hill)
+    let front = if cut > 0.0 { std.f32.min(8.0, cut - CUT_END_LENGTH) } else { 0.0 }
+    let far = flat + (top - mouth.floor_height) + 2.0
+    let cells = mouth.cells_around(grid, depth + far, far, far)
+    for r in cells.first_row..cells.last_row + 1 {
+        for c in cells.first_col..cells.last_col + 1 {
+            let p = grid.point(c, r).sub(mouth.position)
+            let s = p.dot(mouth.side).abs()
+            let e = -p.dot(u)
+            let k = r * grid.cols + c
+            if cut <= 0.0 && e > 0.0 && e <= thick / 2.0 && s <= reach - 0.6 {
+                h[k] = mouth.floor_height - FLOOR_CLEARANCE
+                continue
+            }
+            if e < -front { continue }
+            let axis = if e > depth { math.Vec2.new(s, e - depth).length() } else { s }
+            let ridge = smooth_max(h[k], top - smooth_ramp(axis - flat, 1.0), geometry.smoothstep(flat - 1.0, flat + 1.0, axis))
+            let w = if cut > 0.0 { if front > 0.0 { 1.0 - geometry.smoothstep(0.0, front, -e) } else { 1.0 } } else { geometry.smoothstep(0.0, thick, e) }
+            h[k] = geometry.lerp(h[k], ridge, w)
+        }
+    }
+    let hs = reach - 0.15
+    let near_face = mouth.position.sub(u.scale(0.02))
+    let far_face = mouth.position.sub(u.scale(thick - 0.02))
+    out.holes.push([near_face.sub(mouth.side.scale(hs)), near_face.add(mouth.side.scale(hs)), far_face.add(mouth.side.scale(hs)), far_face.sub(mouth.side.scale(hs))])
+    if cut <= 0.0 { return }
+    for r in cells.first_row..cells.last_row + 1 {
+        for c in cells.first_col..cells.last_col + 1 {
+            let p = grid.point(c, r).sub(mouth.position)
+            let e = -p.dot(u)
+            if e > thick || e < -APRON_LENGTH || p.dot(mouth.side).abs() > reach { continue }
+            let k = r * grid.cols + c
+            f[k] = geometry.lerp(f[k], mouth.floor_height - FLOOR_CLEARANCE, 1.0 - geometry.smoothstep(0.0, APRON_LENGTH, -e))
+        }
+    }
+    let h0 = half + bore.floor_margin
+    let face = -thick / 2.0
+    let near = h0 + face * bore.splay + FLOOR_OVERLAP
+    let width = h0 + cut * bore.splay + FLOOR_OVERLAP
+    let a = mouth.position.add(u.scale(face))
+    let z = mouth.position.add(u.scale(cut))
+    out.floors.push(Floor.from_corners(
+        [a.sub(mouth.side.scale(near)), a.add(mouth.side.scale(near)), z.add(mouth.side.scale(width)), z.sub(mouth.side.scale(width))], mouth.position.add(u.scale(cut - CUT_END_LENGTH)),
+        z
+    ))
+    raise_wall_tops(grid, bore, mouth, h0, cut, mut h)
+}
+
+priv fn raise_wall_tops(grid: Grid, portal_shape: PortalShape, portal: Portal, h0: f32, cut: f32, mut h: Vec<f32>) {
+    let step = grid.spacing.to_f32()
+    let wall = portal_shape.side_wall_width
+    let steps = std.num.max((cut / (step / 2.0)).ceil().to_u64(), 1)
+    let tops: Vec<f32> = []
+    for side in 0..2 {
+        let sign: f32 = if side == 0 { 1.0 } else { -1.0 }
+        for k in 0..steps + 1 {
+            let d = cut * k.to_f32() / steps.to_f32()
+            let outer = h0 + d * portal_shape.splay + wall
+            let top = std.f32.NEG_INFINITY
+            let b: f32 = 0.0
+            while b <= WALL_BACK_WIDTH + 1.0e-3 {
+                top = std.f32.max(top, grid.sample(h, portal.position.add(portal.outward.scale(d)).add(portal.side.scale(sign * (outer + b)))))
+                b += step
+            }
+            tops.push(top)
+        }
+    }
+    let cells = portal.cells_around(grid, 0.0, cut, h0 + cut * portal_shape.splay + wall + 1.0)
+    for r in cells.first_row..cells.last_row + 1 {
+        for c in cells.first_col..cells.last_col + 1 {
+            let p = grid.point(c, r).sub(portal.position)
+            let d = p.dot(portal.outward)
+            let across = p.dot(portal.side)
+            let s = across.abs()
+            if d < 0.0 || d > cut { continue }
+            let inner = h0 + d * portal_shape.splay
+            let outer = inner + wall
+            if s < inner - 2.0 * step || s > outer + 1.0 { continue }
+            if s < inner && d > cut - CUT_END_LENGTH { continue }
+            let at = d / cut * steps.to_f32()
+            let i = std.num.min(at.to_u64(), steps - 1)
+            let from = (if across >= 0.0 { 0u64 } else { steps + 1 }) + i
+            let top = geometry.lerp(tops[from], tops[from + 1], std.f32.clamp(at - i.to_f32(), 0.0, 1.0))
+            let keep = (1.0 - geometry.smoothstep(cut - CUT_END_LENGTH, cut, d)) * (if s <= outer { 1.0 } else { 1.0 - geometry.smoothstep(outer, outer + 1.0, s) })
+            let k = r * grid.cols + c
+            h[k] = geometry.lerp(h[k], top, keep)
+        }
+    }
+}
+
+priv fn cover_tunnel(grid: Grid, rise: f64, tunnel: Tunnel, mut h: Vec<f32>) {
+    let bore = tunnel.portal_shape
+    let s0 = (bore.approach_length + bore.face_thickness).to_f64()
+    let s1 = tunnel.length() - s0
+    if s1 <= s0 { return }
+    let half = tunnel.width / 2.0
+    let over = tunnel.height + bore.lining_thickness + MIN_COVER
+    let flat = half + 1.0
+    let far = flat + over + 2.0
+    let (lo, hi) = polygons.bounds(tunnel.line[1..tunnel.line.len() - 1])
+    let cells = grid.cells_in(lo.sub(math.Vec2.splat(far)), hi.add(math.Vec2.splat(far)))
+    for r in cells.first_row..cells.last_row + 1 {
+        for c in cells.first_col..cells.last_col + 1 {
+            let p = grid.point(c, r)
+            let (s, d) = tunnel.project(p.x.to_f64(), p.y.to_f64())
+            if s < s0 || s > s1 { continue }
+            let axis = d.to_f32()
+            if axis > far { continue }
+            let k = r * grid.cols + c
+            h[k] = smooth_max(h[k], (tunnel.level_at(s) * rise).to_f32() + over - smooth_ramp(axis - flat, 1.0), 1.0)
+        }
+    }
+}
+
+pub fn Tunnel.is_under(tunnel: Tunnel, x: f64, y: f64, gap: f64) -> bool {
+    let (s, d) = tunnel.project(x, y)
+    if d > tunnel.width.to_f64() / 2.0 { return false }
+    let end: u64 = if s < tunnel.length() / 2.0 { 0 } else { 1 }
+    let (m, u) = tunnel.portal_at(end)
+    (x - m.x.to_f64()) * u.x.to_f64() + (y - m.y.to_f64()) * u.y.to_f64() < gap
+}

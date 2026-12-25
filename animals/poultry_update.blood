@@ -1,0 +1,260 @@
+namespace animals
+
+priv const FAN_OUT_SEED: f32 = 4111.0
+
+fn PoultryFlock.emit_sound(mut flock: PoultryFlock, i: u64, poultry_sound: PoultrySound) {
+    flock.birds[i].time_since_sound = 0.0
+    flock.sounds.push((poultry_sound, flock.birds[i].position))
+}
+
+priv fn PoultryFlock.reveal_actor(mut flock: PoultryFlock, who: Option<u64>, at: math.Vec2, hides: bool) {
+    let .Some(k) = who else { return }
+    if flock.reveal_cooldown > 0.0 || hides { return }
+    flock.reveal_cooldown = 3.0
+    flock.revealed_actors.push((k, at))
+}
+
+priv fn PoultryFlock.scare(mut flock: PoultryFlock, who: Option<u64>, at: math.Vec2, hides: bool) {
+    let fresh = flock.fear_time < 1.5
+    flock.fear_time = 4.5
+    flock.fear_position = at
+    flock.alarm_level = 8.0
+    if !fresh { return }
+    let is_inside = flock.is_all_inside()
+    for i in 0..flock.birds.len() {
+        flock.birds[i].action = if flock.birds[i].is_inside { .Awake } else { .Flee }
+        flock.birds[i].action_time = if flock.birds[i].is_inside { 0.0 } else { -0.05 * i.to_f32() }
+    }
+    let m = flock.center()
+    flock.sounds.push((.Alarm, m))
+    if !is_inside { flock.sounds.push((.Flap, m)) }
+    flock.reveal_actor(who, m, hides)
+}
+
+pub fn PoultryFlock.step(mut flock: PoultryFlock, visitors: [Visitor], frights: [Disturbance], day: f32, hour: f32, hides: bool, dt: f32) {
+    if flock.birds.len() == 0 { return }
+    for fowl in mut flock.birds {
+        fowl.previous_position = fowl.position
+        fowl.previous_heading = fowl.heading
+        fowl.action_time += dt
+        fowl.time_since_sound += dt
+    }
+    let dark = day <= if flock.is_night { flock.config.wake_daylight } else { flock.config.sleep_daylight }
+    if dark != flock.is_night {
+        flock.is_night = dark
+        flock.walk_timer = 0.0
+    }
+    let mid = flock.center()
+    for fright in frights { if fright.position.distance_sq(mid) <= fright.radius * fright.radius { flock.scare(fright.cause_id, fright.position, hides) } }
+    flock.update_visitors(visitors, mid, hides, dt)
+    flock.fear_time = std.f32.max(flock.fear_time - dt, 0.0)
+    flock.charge_cooldown = std.f32.max(flock.charge_cooldown - dt, 0.0)
+    flock.reveal_cooldown = std.f32.max(flock.reveal_cooldown - dt, 0.0)
+    flock.alarm_level = if flock.watched_visitor.is_some() || flock.fear_time > 0.0 { std.f32.min(flock.alarm_level + dt, 6.0) } else { std.f32.max(flock.alarm_level - 0.5 * dt, 0.0) }
+    let is_inside = flock.is_all_inside()
+    if flock.is_night && is_inside {
+        flock.update_sleeping(dt)
+    } else if flock.fear_time > 0.0 && !is_inside {
+        flock.update_fleeing(dt)
+    } else if hides && !is_inside {
+        flock.update_hiding(visitors, dt)
+    } else if flock.watched_visitor is .Some(watched) {
+        flock.update_watching(watched.0, watched.1, mid, dt)
+    } else {
+        flock.update_daily_life(hour, mid, dt)
+    }
+    for i in 0..flock.birds.len() { flock.move_bird(i, visitors, dt) }
+}
+
+priv fn PoultryFlock.find_trust(flock: PoultryFlock, who: u64) -> Option<u64> { flock.visitor_trust.find_index { met => met.actor_id == who } }
+
+priv fn PoultryFlock.reduce_trust(mut flock: PoultryFlock, who: u64, by: f32) {
+    let .Some(k) = flock.find_trust(who) else { return }
+    flock.visitor_trust[k].trust_time = std.f32.max(flock.visitor_trust[k].trust_time - by, 0.0)
+    if flock.visitor_trust[k].trust_time <= 0.0 { flock.visitor_trust.retain { met => met.actor_id != who } }
+}
+
+priv fn PoultryFlock.add_trust(mut flock: PoultryFlock, who: u64, more: f32) -> bool {
+    let k = flock.find_trust(who) ?? flock.visitor_trust.len()
+    if k == flock.visitor_trust.len() { flock.visitor_trust.push(VisitorTrust { actor_id: who }) }
+    flock.visitor_trust[k].trust_time += more
+    if more > 0.0 && flock.visitor_trust[k].trust_time >= flock.config.required_trust_time { flock.visitor_trust[k].is_trusted = true }
+    flock.visitor_trust[k].is_trusted
+}
+
+priv fn PoultryFlock.update_visitors(mut flock: PoultryFlock, visitors: [Visitor], mid: math.Vec2, hides: bool, dt: f32) {
+    flock.watched_visitor = .None
+    if flock.is_all_inside() { return }
+    let keeping = flock.config
+    let lowest: f32 = 1.0e9
+    for visitor in visitors {
+        let d = std.f32.min(visitor.position.distance(mid), visitor.position.distance(flock.yard.center))
+        if d > keeping.notice_range * 1.6 {
+            flock.reduce_trust(visitor.actor_id, 0.05 * dt)
+            continue
+        }
+        if visitor.is_moving && visitor.speed > keeping.min_scare_speed && visitor.speed < keeping.max_scare_speed && d < keeping.scare_range {
+            flock.visitor_trust.retain { met => met.actor_id != visitor.actor_id }
+            if !hides { flock.scare(.Some(visitor.actor_id), visitor.position, hides) }
+            continue
+        }
+        if hides || d >= if visitor.is_moving { keeping.notice_range } else { keeping.notice_range * 0.5 } { continue }
+        let more: f32 = if flock.fear_time > 0.0 { 0.0 } else if visitor.is_moving { dt * 0.6 } else { dt }
+        if flock.add_trust(visitor.actor_id, more) || d >= lowest { continue }
+        lowest = d
+        flock.watched_visitor = .Some((visitor.actor_id, visitor.position))
+    }
+}
+
+priv fn PoultryFlock.update_sleeping(mut flock: PoultryFlock, dt: f32) {
+    for i in 0..flock.birds.len() {
+        if flock.birds[i].action == .Awake {
+            if flock.birds[i].action_time > 20.0 {
+                flock.birds[i].set_action(.Sleep)
+            } else if flock.birds[i].action_time < 6.0 && flock.rng.next_fraction() < 0.5 * dt { flock.emit_sound(i, .Cry) }
+        }
+        flock.birds[i].goal = flock.birds[i].position
+    }
+}
+
+priv fn PoultryFlock.update_fleeing(mut flock: PoultryFlock, dt: f32) {
+    for i in 0..flock.birds.len() {
+        if flock.birds[i].is_inside { continue }
+        if flock.birds[i].action != .Flee && flock.birds[i].action != .Alert { flock.birds[i].set_action(.Flee) }
+        let d = flock.birds[i].position.sub(flock.fear_position)
+        let (n, c) = std.f32.sin_cos(std.f32.sin((FAN_OUT_SEED + i.to_f32() * 53.0) * 1.7) * 0.8)
+        let u = if d.length_sq() > 1.0e-4 { d.normalize_or_zero() } else { math.Vec2.X }
+        flock.birds[i].goal = flock.clamp_to_yard(flock.birds[i].position.add(math.Vec2.new(u.x * c - u.y * n, u.x * n + u.y * c).scale(10.0)), 0.1875)
+        if flock.birds[i].action != .Flee { continue }
+        if flock.birds[i].action_time > 2.6 {
+            flock.birds[i].set_action(.Alert)
+        } else if flock.birds[i].action_time >= 0.0 && flock.rng.next_fraction() < 3.5 * dt { flock.emit_sound(i, .Cry) }
+    }
+}
+
+priv fn PoultryFlock.update_watching(mut flock: PoultryFlock, who: u64, p: math.Vec2, mid: math.Vec2, dt: f32) {
+    let keeping = flock.config
+    let home = flock.yard.center
+    let distance = p.distance(home)
+    for i in 0..flock.birds.len() {
+        if flock.birds[i].is_inside || i == 0 && (flock.birds[0].action == .Charge || flock.birds[0].action == .Return) { continue }
+        if flock.birds[i].action != .Alert {
+            flock.birds[i].action = .Alert
+            flock.birds[i].action_time = 0.4 * flock.rng.next_fraction()
+        }
+        flock.birds[i].goal = if distance < keeping.warn_range {
+            flock.clamp_to_yard(home.add(flock.birds[i].position.sub(p).normalize_or_zero().scale(1.875 * keeping.scale)).add(flock.birds[i].group_offset.scale(0.5)), 0.125)
+        } else {
+            flock.birds[i].position
+        }
+        let rate = (if i == 0 { 1.0f32 } else { 0.5 }) * if flock.birds[i].action_time < 5.0 { 1.0 } else { 0.12 }
+        if distance < keeping.warn_range && flock.birds[i].action_time > 1.2 && flock.rng.next_fraction() < rate * dt { flock.emit_sound(i, .Cry) }
+    }
+    if distance < keeping.warn_range && flock.alarm_level > 1.4 { flock.reveal_actor(.Some(who), mid, false) }
+    if !flock.birds[0].is_inside { flock.update_defending(p, distance, mid, dt) }
+}
+
+priv fn PoultryFlock.update_defending(mut flock: PoultryFlock, p: math.Vec2, distance: f32, mid: math.Vec2, dt: f32) {
+    let keeping = flock.config
+    let home = flock.yard.center
+    let in_pen = flock.yard.contains(p)
+    match flock.birds[0].action {
+        .Charge => {
+            flock.charge_time_left -= dt
+            let g = p.sub(flock.birds[0].position).normalize_or_zero()
+            let to = flock.clamp_to_yard(p.sub(g.scale(1.25 * keeping.scale)), 0.0625)
+            if to.distance(home) > keeping.max_chase_distance { to = home.add(to.sub(home).normalize_or_zero().scale(keeping.max_chase_distance)) }
+            flock.birds[0].goal = to
+            if flock.rng.next_fraction() < 2.2 * dt { flock.emit_sound(0, .Hiss) }
+            if flock.charge_time_left <= 0.0 || distance > keeping.charge_range * 1.5 && !in_pen {
+                flock.birds[0].set_action(.Return)
+                flock.charge_cooldown = 5.0
+            }
+        }
+        .Return => {
+            flock.birds[0].goal = mid
+            if flock.birds[0].action_time > 2.5 && flock.birds[0].position.distance(mid) < 2.5 { flock.birds[0].set_action(.Alert) }
+        }
+        _ => {
+            if flock.charge_cooldown > 0.0 || flock.birds[0].action_time <= 2.2 || distance >= keeping.charge_range && !in_pen { return }
+            flock.birds[0].set_action(.Charge)
+            flock.charge_time_left = keeping.chase_duration
+            flock.emit_sound(0, .Hiss)
+            flock.sounds.push((.Flap, flock.birds[0].position))
+        }
+    }
+}
+
+priv fn PoultryFlock.update_hiding(mut flock: PoultryFlock, visitors: [Visitor], dt: f32) {
+    let far = flock.yard.center
+    let best: f32 = -1.0
+    for c in flock.yard.outline {
+        let near: f32 = 1.0e18
+        for visitor in visitors { near = std.f32.min(near, visitor.position.distance_sq(c)) }
+        if near > best {
+            best = near
+            far = c
+        }
+    }
+    far = flock.clamp_to_yard(far.lerp(flock.yard.center, 0.2), 0.125)
+    for i in 0..flock.birds.len() {
+        if flock.birds[i].is_inside { continue }
+        if flock.birds[i].action != .Alert && flock.birds[i].action != .Walk { flock.birds[i].set_action(.Walk) }
+        flock.birds[i].goal = flock.clamp_to_yard(far.add(flock.birds[i].group_offset.scale(0.6)), 0.125)
+        if flock.birds[i].action == .Walk && flock.birds[i].position.distance(flock.birds[i].goal) < 0.375 * flock.config.scale { flock.birds[i].set_action(.Alert) }
+        if flock.rng.next_fraction() < 0.4 * dt { flock.emit_sound(i, .Call) }
+    }
+}
+
+priv fn PoultryFlock.move_bird(mut flock: PoultryFlock, i: u64, visitors: [Visitor], dt: f32) {
+    let fowl = flock.birds[i]
+    if fowl.is_inside { return }
+    let keeping = flock.config
+    let size = keeping.scale
+    let pace: f32 = match fowl.action {
+        .Flee => keeping.flee_speed
+        .Charge => keeping.attack_speed
+        .Walk => if flock.is_night || i == 0 { keeping.lead_speed } else { keeping.walk_speed }
+        .Return => keeping.walk_speed
+        .Alert => 0.5 * size
+        .Graze | .Bathe => 0.375 * size
+        _ => 0.0
+    }
+    let d = fowl.goal.sub(fowl.position)
+    let distance = d.length()
+    let v = if distance > 0.09375 * size && fowl.action_time >= 0.0 { d.scale(std.f32.min(pace, distance * 2.2) / distance) } else { math.Vec2.ZERO }
+    let room = 0.5625 * size
+    for k in 0..flock.birds.len() {
+        let o = fowl.position.sub(flock.birds[k].position)
+        let length = o.length()
+        if k != i && !flock.birds[k].is_inside && length < room && length > 1.0e-4 { v = v.add(o.scale((room - length) * 3.0 / length)) }
+    }
+    if fowl.action != .Charge {
+        for visitor in visitors {
+            let o = fowl.position.sub(visitor.position)
+            let length = o.length()
+            if length < 1.125 * size && length > 1.0e-4 { v = v.add(o.scale((1.125 * size - length) * 4.0 / length)) }
+        }
+    }
+    let to = flock.clamp_to_yard(fowl.position.add(v.scale(dt)), 0.03125)
+    let speed = to.distance(fowl.position) / dt
+    let target = fowl.heading
+    if speed > 0.09375 * size {
+        target = geometry.angle_from_direction(v)
+    } else if fowl.action == .Bathe {
+        if flock.yard.pond is .Some(pond) { target = geometry.angle_from_direction(pond.center.sub(to)) }
+    } else if fowl.action == .Alert {
+        if flock.watched_visitor is .Some(watched) { target = geometry.angle_from_direction(watched.1.sub(to)) }
+    }
+    let most = (if fowl.action == .Flee || fowl.action == .Charge { 7.0f32 } else { 3.0 }) * dt
+    let wings: f32 = match fowl.action {
+        .Flee => 1.0
+        .Charge => 0.55
+        .Bathe => if fowl.action_time - 6.0 * std.f32.floor(fowl.action_time / 6.0) < 1.2 { 1.0 } else { 0.0 }
+        _ => 0.0
+    }
+    flock.birds[i].position = to
+    flock.birds[i].speed = speed
+    flock.birds[i].heading = fowl.heading + std.f32.clamp(geometry.wrap_angle(target - fowl.heading), -most, most)
+    flock.birds[i].wing_spread = fowl.wing_spread + std.f32.clamp(wings - fowl.wing_spread, -3.0 * dt, 3.0 * dt)
+}

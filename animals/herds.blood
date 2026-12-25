@@ -1,0 +1,190 @@
+namespace animals
+
+@derive(Copy) pub struct Herd {
+    pub kind: u64
+    pub home: math.Vec2
+    pub range: f32
+    pub count: u32
+    pub grazing_center: math.Vec2
+    drift_time_left: f32 = 0.0
+    alarm_count: u32 = 0
+    alarm_position: math.Vec2
+    threat_position: math.Vec2
+    rng: rand.XorShift
+}
+
+priv const MEMBER_ANGLE_STEP: f32 = 2.4
+priv const OPEN_POSITION_SEARCH_RADIUS: f32 = 12.0
+priv const FLEE_RESTART_TIME: f32 = 2.0
+priv const FLEE_STUCK_TIME: f32 = 2.5
+
+priv fn member_position(at: math.Vec2, i: u64, length: f32) -> math.Vec2 {
+    if i == 0 { at } else { at.add(geometry.direction_from_angle(i.to_f32() * MEMBER_ANGLE_STEP).scale(length * (1.0 + 0.5 * i.to_f32()))) }
+}
+
+pub fn Wildlife.add_herd<C: interfaces.BlockedCells + WaterCells>(mut wildlife: Wildlife, country: C, kind: u64, home: math.Vec2, range: f32, count: u32) -> u64 {
+    let h = wildlife.herds.len()
+    let herd = Herd { kind, home, range, count, grazing_center: home, alarm_position: home, threat_position: home, rng: rand.XorShift.new(wildlife.seed + HERD_SEED + h * 17) }
+    herd.drift_time_left = 30.0 + 60.0 * herd.rng.next_fraction()
+    wildlife.herds.push(herd)
+    for i in 0..count.to_u64() {
+        let animal = Animal.new(
+            kind, h, i, find_open_position(country, member_position(home, i, wildlife.kinds[kind].length), OPEN_POSITION_SEARCH_RADIUS), i.to_f32() * MEMBER_ANGLE_STEP + 1.3, .Graze,
+            rand.XorShift.new(wildlife.seed + GRAZER_SEED + wildlife.all.len() * 13)
+        )
+        animal.reset_timers()
+        let _ = wildlife.add(animal)
+    }
+    h
+}
+
+fn Wildlife.update_herd_drift<C: interfaces.BlockedCells + WaterCells>(mut wildlife: Wildlife, country: C, dt: f32) {
+    for h in 0..wildlife.herds.len() {
+        wildlife.herds[h].drift_time_left -= dt
+        if wildlife.herds[h].drift_time_left > 0.0 { continue }
+        let herd = wildlife.herds[h]
+        let dice = herd.rng
+        let a = dice.next_fraction() * std.f32.TAU
+        let to = herd.home.add(geometry.direction_from_angle(a).scale(herd.range * std.f32.sqrt(dice.next_fraction())))
+        wildlife.herds[h].grazing_center = find_open_position(country, clamp_to_bounds(country, to), OPEN_POSITION_SEARCH_RADIUS)
+        wildlife.herds[h].drift_time_left = 60.0 + 120.0 * dice.next_fraction()
+        wildlife.herds[h].rng = dice
+    }
+}
+
+priv fn Wildlife.start_fleeing<C: interfaces.BlockedCells + WaterCells>(mut wildlife: Wildlife, i: u64, config: HerdConfig, country: C, from: math.Vec2) {
+    let animal = wildlife.all[i]
+    let off = animal.position.sub(from)
+    let a = if off.length_sq() > 1.0e-4 { geometry.angle_from_direction(off) } else { animal.heading }
+    a += (wildlife.all[i].rng.next_fraction() - 0.5) * 0.5
+    let length = config.flight_distance * (0.85 + 0.3 * wildlife.all[i].rng.next_fraction())
+    let to = find_escape_position(country, animal.position, a, length)
+    wildlife.all[i].set_action(.Flee)
+    wildlife.all[i].set_goal(to)
+    wildlife.update_steering(i, country, wildlife.kinds[animal.kind].run_speed, true)
+}
+
+pub fn Wildlife.alarm_herd<C: interfaces.BlockedCells + WaterCells>(mut wildlife: Wildlife, i: u64, country: C, from: math.Vec2) {
+    let animal = wildlife.all[i]
+    let .Grazer(rule) = wildlife.kinds[animal.kind].role else { return }
+    if animal.action == .Dead { return }
+    wildlife.start_fleeing(i, rule, country, from)
+    let h = animal.group
+    wildlife.herds[h].alarm_count += 1
+    wildlife.herds[h].alarm_position = animal.position
+    wildlife.herds[h].threat_position = from
+    wildlife.all[i].seen_alarm_count = wildlife.herds[h].alarm_count
+    wildlife.sounds.push((i, .Alarm))
+}
+
+fn Wildlife.update_grazer_decision<C: interfaces.BlockedCells + WaterCells>(mut wildlife: Wildlife, i: u64, config: HerdConfig, country: C, night: bool, dt: f32) {
+    let animal = wildlife.all[i]
+    let kind = wildlife.kinds[animal.kind]
+    let knows = wildlife.nearest_contact(i)
+    let h = animal.group
+    let far = if knows.awareness == .Unaware { 1.0e9 } else { animal.position.distance(knows.position) }
+    wildlife.all[i].calm_time = if far <= config.notice_range { 0.0 } else { animal.calm_time + dt }
+    if wildlife.herds[h].alarm_count != animal.seen_alarm_count {
+        wildlife.all[i].seen_alarm_count = wildlife.herds[h].alarm_count
+        if animal.action != .Flee && animal.position.distance(wildlife.herds[h].alarm_position) <= std.f32.max(wildlife.herds[h].range, config.notice_range) {
+            return wildlife.start_fleeing(i, config, country, wildlife.herds[h].threat_position)
+        }
+    }
+    if animal.action == .Flee {
+        if far <= config.flee_range && animal.action_time > FLEE_RESTART_TIME { return wildlife.alarm_herd(i, country, knows.position) }
+        if !animal.has_goal || animal.stuck_time > FLEE_STUCK_TIME && far > config.flee_range || animal.action_time > config.flight_distance / kind.run_speed * 3.0 + 6.0 {
+            if far <= config.flee_range { return wildlife.alarm_herd(i, country, knows.position) }
+            if far <= config.notice_range { return wildlife.all[i].watch(knows.position) }
+            wildlife.herds[h].grazing_center = animal.position
+            wildlife.herds[h].drift_time_left = 120.0 + 120.0 * wildlife.herds[h].rng.next_fraction()
+            return wildlife.all[i].set_action(.Graze)
+        }
+        return wildlife.update_steering(i, country, std.f32.max(animal.speed, kind.trot_speed), true)
+    }
+    if far <= config.notice_range {
+        if config.freeze_range > 0.0 {
+            if far <= config.flee_range || animal.action == .Freeze && far < animal.freeze_distance - config.flee_range * 0.25 { return wildlife.alarm_herd(i, country, knows.position) }
+            if far <= config.freeze_range {
+                if animal.action != .Freeze {
+                    wildlife.all[i].set_action(.Freeze)
+                    wildlife.all[i].freeze_distance = far
+                }
+                wildlife.all[i].look_target = .Some(knows.position)
+                return
+            }
+        } else if far <= config.flee_range { return wildlife.alarm_herd(i, country, knows.position) }
+        return wildlife.all[i].watch(knows.position)
+    }
+    match animal.action {
+        .Alert | .Freeze => if wildlife.all[i].calm_time >= config.calm_duration { wildlife.all[i].set_action(if night { .Rest } else { .Graze }) }
+        .Rest => if !night { wildlife.all[i].set_action(.Graze) }
+        _ => {
+            if night { wildlife.all[i].set_action(.Rest) } else if animal.action == .Walk { wildlife.update_steering(i, country, kind.walk_speed, false) }
+        }
+    }
+}
+
+priv fn Animal.watch(mut animal: Animal, at: math.Vec2) {
+    if animal.action != .Alert && animal.action != .Freeze { animal.set_action(.Alert) }
+    animal.look_target = .Some(at)
+}
+
+fn Wildlife.update_grazer_movement<C: interfaces.BlockedCells + WaterCells>(mut wildlife: Wildlife, i: u64, config: HerdConfig, country: C, dt: f32) {
+    let animal = wildlife.all[i]
+    let kind = wildlife.kinds[animal.kind]
+    let bed = if animal.action == .Rest && animal.speed <= 0.0 { dt / kind.lie_down_duration } else if animal.action == .Flee { -dt * 3.0 / kind.lie_down_duration } else { -dt / kind.lie_down_duration }
+    wildlife.all[i].lying_weight = std.f32.clamp(animal.lying_weight + bed, 0.0, 1.0)
+    if wildlife.all[i].lying_weight > 0.0 && animal.action != .Rest && animal.action != .Flee { return }
+    match animal.action {
+        .Graze => {
+            wildlife.all[i].brake(country, dt)
+            wildlife.all[i].action_timer -= dt
+            wildlife.all[i].is_head_up = wildlife.all[i].action_timer < animal.head_lift_time
+            if wildlife.all[i].action_timer > 0.0 { return }
+            let herd = wildlife.herds[animal.group]
+            for _ in 0..4 {
+                let a = wildlife.all[i].rng.next_fraction() * std.f32.TAU
+                let r = kind.length * (1.0 + herd.count.to_f32() * wildlife.all[i].rng.next_fraction())
+                let to = clamp_to_bounds(country, herd.grazing_center.add(geometry.direction_from_angle(a).scale(r)))
+                if is_impassable(country, country.grid().cell_index(to), false) || to.distance(animal.position) < kind.length * 0.5 { continue }
+                wildlife.all[i].set_action(.Walk)
+                wildlife.all[i].set_goal(to)
+                return wildlife.update_steering(i, country, kind.walk_speed, false)
+            }
+            wildlife.all[i].set_action(.Graze)
+        }
+        .Walk => { if wildlife.all[i].move_to_goal(country, kind.walk_speed, 0.3, false, dt) { wildlife.all[i].set_action(.Graze) } }
+        .Flee => {
+            let pace = if animal.position.distance(animal.goal) < config.flight_distance * 0.2 { kind.trot_speed } else { kind.run_speed }
+            let _ = wildlife.all[i].move_to_goal(country, pace, kind.length * 3.0, true, dt)
+        }
+        .Alert => {
+            wildlife.all[i].brake(country, dt)
+            if animal.look_target is .Some(eyes_on) { wildlife.all[i].turn_toward(eyes_on, 1.3, 0.55, dt) }
+        }
+        _ => wildlife.all[i].brake(country, dt)
+    }
+}
+
+pub fn Wildlife.respawn_dead<C: interfaces.BlockedCells + WaterCells>(mut wildlife: Wildlife, country: C, now: f64, may: (u64, math.Vec2, math.Vec2) -> bool) -> Vec<u64> {
+    let back: Vec<u64> = []
+    for i in 0..wildlife.all.len() {
+        let animal = wildlife.all[i]
+        let kind = wildlife.kinds[animal.kind]
+        let .Grazer(rule) = kind.role else { continue }
+        if !animal.is_dead() || now - animal.death_time < rule.respawn_delay.to_f64() { continue }
+        let home = wildlife.herds[animal.group].home
+        if !may(i, home, animal.position) { continue }
+        let new = Animal.new(
+            animal.kind, animal.group, animal.member_index, find_open_position(country, member_position(home, animal.member_index, kind.length), OPEN_POSITION_SEARCH_RADIUS), animal.heading, .Graze,
+            rand.XorShift.new(wildlife.seed + RESPAWN_SEED + i + now.to_u64())
+        )
+        new.reset_timers()
+        new.seen_alarm_count = wildlife.herds[animal.group].alarm_count
+        new.step_count = animal.step_count
+        wildlife.all[i] = new
+        wildlife.tracked_actors[i].clear()
+        back.push(i)
+    }
+    back
+}

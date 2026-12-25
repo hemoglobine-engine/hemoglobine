@@ -1,0 +1,99 @@
+namespace tile_streaming
+
+priv const MASK_LOAD_DISTANCE: f32 = 1700.0
+
+pub struct StreamedMask {
+    pub tiles: SparseTexture
+    priv cell_size: f32
+    priv cell_bytes: u64
+    priv tile_has_data: Vec<bool>
+    priv dirty_tiles: Vec<u32> = []
+    priv is_dirty: Vec<bool>
+    priv last_region: TileRegion
+}
+
+pub fn StreamedMask.new(gpu: platform.Gpu, pixel_format: platform.PixelFormat, cols: u64, rows: u64, cell: f32, max_count: u64) -> StreamedMask needs { platform.Rt } {
+    let (w, h) = pixel_format.tile_size()
+    let n = ((cols + w - 1) / w) * ((rows + h - 1) / h)
+    StreamedMask { tiles: SparseTexture.new(gpu, pixel_format, cols, rows, 1, max_count), cell_size: cell, cell_bytes: pixel_format.bytes_per_pixel(), tile_has_data: Vec.filled(n, false), is_dirty: Vec.filled(n, false), last_region: EMPTY_REGION }
+}
+
+pub fn mask_tile_capacity(pixel_format: platform.PixelFormat, cell: f32) -> u64 {
+    let (w, h) = pixel_format.tile_size()
+    max_tile_count(2.0 * MASK_LOAD_DISTANCE, 2.0 * MASK_LOAD_DISTANCE, w.to_f32() * cell, h.to_f32() * cell)
+}
+
+pub fn StreamedMask.texture(mask: StreamedMask) -> platform.Texture { mask.tiles.texture }
+
+pub fn StreamedMask.mark_dirty(mut mask: StreamedMask, c0: u64, r0: u64, c1: u64, r1: u64) {
+    let across = (mask.tiles.texture.w + mask.tiles.tile_width - 1) / mask.tiles.tile_width
+    for y in r0 / mask.tiles.tile_height..r1 / mask.tiles.tile_height + 1 { for x in c0 / mask.tiles.tile_width..c1 / mask.tiles.tile_width + 1 {
+        let i = y * across + x
+        if mask.is_dirty[i] { continue }
+        mask.is_dirty[i] = true
+        mask.dirty_tiles.push(i.to_u32())
+    } }
+}
+
+priv fn cell_index(v: f32, n: u64) -> u64 { std.f32.clamp(v, 0.0, n.to_f32() - 1.0).to_u64() }
+
+pub fn StreamedMask.is_empty(mask: StreamedMask, x0: f32, z0: f32, x1: f32, z1: f32) -> bool {
+    let tex = mask.tiles.texture
+    let across = (tex.w + mask.tiles.tile_width - 1) / mask.tiles.tile_width
+    let (r0, r1) = (cell_index(z0 / mask.cell_size - 1.0, tex.h) / mask.tiles.tile_height, cell_index(z1 / mask.cell_size + 1.0, tex.h) / mask.tiles.tile_height)
+    let (c0, c1) = (cell_index(x0 / mask.cell_size - 1.0, tex.w) / mask.tiles.tile_width, cell_index(x1 / mask.cell_size + 1.0, tex.w) / mask.tiles.tile_width)
+    for y in r0..r1 + 1 {
+        for x in c0..c1 + 1 { if mask.tile_has_data[y * across + x] { return false } }
+    }
+    true
+}
+
+priv fn StreamedMask.tile_row_range(mask: StreamedMask, tile: platform.Tile, y: u64) -> (u64, u64) {
+    let tex = mask.tiles.texture
+    if tile.y * mask.tiles.tile_height + y >= tex.h { return (0, 0) }
+    (
+        ((tile.y * mask.tiles.tile_height + y) * tex.w + tile.x * mask.tiles.tile_width) * mask.cell_bytes,
+        std.num.min(mask.tiles.tile_width, tex.w - tile.x * mask.tiles.tile_width) * mask.cell_bytes
+    )
+}
+
+pub fn StreamedMask.update(mut streamed_mask: StreamedMask, gpu: platform.Gpu, frame: platform.Frame, mask: [u8], eye: math.Vec2) needs { platform.Rt, std.tasks.Tasks } {
+    if mask.len() < streamed_mask.tiles.texture.w * streamed_mask.tiles.texture.h * streamed_mask.cell_bytes { return }
+    let far = streamed_mask.tiles.region_for(0, (eye.x - MASK_LOAD_DISTANCE) / streamed_mask.cell_size, (eye.y - MASK_LOAD_DISTANCE) / streamed_mask.cell_size, (eye.x + MASK_LOAD_DISTANCE) / streamed_mask.cell_size, (eye.y + MASK_LOAD_DISTANCE) / streamed_mask.cell_size)
+    if streamed_mask.dirty_tiles.len() == 0 && far == streamed_mask.last_region { return }
+    streamed_mask.last_region = far
+    let across = (streamed_mask.tiles.texture.w + streamed_mask.tiles.tile_width - 1) / streamed_mask.tiles.tile_width
+    let news = std.mem.take(mut streamed_mask.dirty_tiles)
+    for i in news {
+        let tile = platform.Tile { level: 0, x: i.to_u64() % across, y: i.to_u64() / across }
+        let any = for y in 0..streamed_mask.tiles.tile_height {
+            let (at, n) = streamed_mask.tile_row_range(tile, y)
+            let k: u64 = 0
+            while k + 8 <= n && std.bytes.load_u64_le(mask, at + k) == 0 { k += 8 }
+            while k < n && mask[at + k] == 0 { k += 1 }
+            if k < n { break true }
+        } else { false }
+        streamed_mask.tile_has_data[i.to_u64()] = any
+        streamed_mask.is_dirty[i.to_u64()] = false
+    }
+    let some = std.mem.take(mut streamed_mask.tile_has_data)
+    let has_changed = streamed_mask.tiles.update_residency(frame, [far], { q => some[q.y * across + q.x] })
+    streamed_mask.tile_has_data = move some
+    for i in news {
+        let tile = platform.Tile { level: 0, x: i.to_u64() % across, y: i.to_u64() / across }
+        if streamed_mask.tiles.is_resident(tile) && !has_changed.contains(tile) { has_changed.push(tile) }
+    }
+    let data: Vec<u8> = Vec.filled(has_changed.len() * platform.TILE_BYTES, 0)
+    let me: view StreamedMask = streamed_mask
+    std.tasks.par_for_chunks_mut(mut data, platform.TILE_BYTES, { i, mut out =>
+        for y in 0..me.tiles.tile_height {
+            let (at, n) = me.tile_row_range(has_changed[i], y)
+            for k in 0..n { out[y * me.tiles.tile_width * me.cell_bytes + k] = mask[at + k] }
+        }
+    })
+    streamed_mask.tiles.upload_u8(gpu, frame, has_changed, data)
+    news.clear()
+    streamed_mask.dirty_tiles = move news
+}
+
+pub fn max_tile_count(x: f32, y: f32, width: f32, height: f32) -> u64 { ((x / width).ceil().to_u64() + 3) * ((y / height).ceil().to_u64() + 3) }

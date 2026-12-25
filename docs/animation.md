@@ -22,7 +22,7 @@ An author never writes the angle of a joint. The author writes goals: which hand
 | `authoring` | Goals to clips, style, gaits for walk and run, learning |
 | `animation_check` | Measures a clip, refuses it, draws the contact sheet |
 | `character_mesh` | Body, proportions and features, skin weights, clothes, hidden skin |
-| `character_view` | Draws characters, for the eye and for shadows |
+| `character_renderer` | Draws characters, for the eye and for shadows |
 
 `samples/animation` shows it in the first and in the third person. `samples/studio` is the tool.
 

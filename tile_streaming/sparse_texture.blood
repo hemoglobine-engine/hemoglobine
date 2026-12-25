@@ -1,0 +1,148 @@
+namespace tile_streaming
+
+@derive(Copy, Eq) pub struct TileRegion { pub level: u64, pub x0: i64, pub y0: i64, pub x1: i64, pub y1: i64 }
+pub const EMPTY_REGION: TileRegion = TileRegion { level: 0, x0: 0, y0: 0, x1: -1, y1: -1 }
+
+pub struct SparseTexture {
+    pub texture: platform.Texture
+    priv heap: platform.SparseHeap
+    priv mip_count: u64
+    pub tail_mip: u64
+    pub tile_width: u64
+    pub tile_height: u64
+    priv tile_counts: Vec<(u64, u64)>
+    priv resident: Vec<Vec<bool>>
+    pub resident_tiles: Vec<platform.Tile>
+    pub max_tiles: u64
+    pub peak_tiles: u64
+}
+
+pub fn SparseTexture.new(gpu: platform.Gpu, pixel_format: platform.PixelFormat, w: u64, h: u64, levels: u64, max_count: u64) -> SparseTexture needs { platform.Rt } {
+    let (wide, high) = pixel_format.tile_size()
+    let across: Vec<(u64, u64)> = []
+    let has: Vec<Vec<bool>> = []
+    let all: u64 = 0
+    for k in 0..levels {
+        let n = (std.num.max(w >> k.to_u32(), 1) + wide - 1) / wide
+        let m = (std.num.max(h >> k.to_u32(), 1) + high - 1) / high
+        across.push((n, m))
+        has.push(Vec.filled(n * m, false))
+        all += n * m
+    }
+    let room = std.num.max(std.num.min(all, max_count), 1)
+    let heap = gpu.create_sparse_heap(room + 2)
+    let (tex, tail) = heap.create_texture(pixel_format, w, h, levels)
+    SparseTexture { texture: tex, heap, mip_count: levels, tail_mip: tail, tile_width: wide, tile_height: high, tile_counts: move across, resident: move has, resident_tiles: [], max_tiles: room, peak_tiles: 0 }
+}
+
+pub fn SparseTexture.free(texture: SparseTexture) needs { platform.Rt } {
+    texture.texture.free()
+    texture.heap.free()
+}
+
+pub fn SparseTexture.mip_size(texture: SparseTexture, level: u64) -> (u64, u64) { (std.num.max(texture.texture.w >> level.to_u32(), 1), std.num.max(texture.texture.h >> level.to_u32(), 1)) }
+pub fn SparseTexture.is_resident(texture: SparseTexture, tile: platform.Tile) -> bool { texture.resident[tile.level][tile.y * texture.tile_counts[tile.level].0 + tile.x] }
+
+pub fn SparseTexture.region_for(texture: SparseTexture, level: u64, x0: f32, y0: f32, x1: f32, y1: f32) -> TileRegion {
+    let (n, m) = texture.tile_counts[level]
+    let (w, h) = (texture.tile_width.to_f32(), texture.tile_height.to_f32())
+    TileRegion {
+        level, x0: std.f32.max((x0 / w).floor(), 0.0).to_i64(), y0: std.f32.max((y0 / h).floor(), 0.0).to_i64()
+        x1: std.f32.clamp((x1 / w).floor(), -1.0, n.to_f32() - 1.0).to_i64(), y1: std.f32.clamp((y1 / h).floor(), -1.0, m.to_f32() - 1.0).to_i64()
+    }
+}
+
+pub fn SparseTexture.update_residency(mut texture: SparseTexture, frame: platform.Frame, boxes: [TileRegion], holds: platform.Tile -> bool) -> Vec<platform.Tile> needs { platform.Rt } {
+    let gone: Vec<platform.Tile> = []
+    let kept: u64 = 0
+    for i in 0..texture.resident_tiles.len() {
+        let tile = texture.resident_tiles[i]
+        let near = for box in boxes {
+            if box.level == tile.level && tile.x.to_i64() + 1 >= box.x0 && tile.x.to_i64() <= box.x1 + 1 && tile.y.to_i64() + 1 >= box.y0
+                    && tile.y.to_i64() <= box.y1 + 1 {
+                break true
+            }
+        } else { false }
+        if near {
+            texture.resident_tiles[kept] = tile
+            kept += 1
+        } else {
+            texture.resident[tile.level][tile.y * texture.tile_counts[tile.level].0 + tile.x] = false
+            gone.push(tile)
+        }
+    }
+    texture.resident_tiles.truncate(kept)
+    let fresh: Vec<platform.Tile> = []
+    for box in boxes {
+        if box.level >= texture.tail_mip { continue }
+        for y in box.y0..box.y1 + 1 { for x in box.x0..box.x1 + 1 {
+            let tile = platform.Tile { level: box.level, x: x.to_u64(), y: y.to_u64() }
+            if texture.is_resident(tile) || !holds(tile) || texture.resident_tiles.len() >= texture.max_tiles { continue }
+            texture.resident[tile.level][tile.y * texture.tile_counts[tile.level].0 + tile.x] = true
+            texture.resident_tiles.push(tile)
+            fresh.push(tile)
+        } }
+    }
+    frame.set_tiles_mapped(texture.texture, gone, false)
+    frame.set_tiles_mapped(texture.texture, fresh, true)
+    texture.peak_tiles = std.num.max(texture.peak_tiles, texture.resident_tiles.len())
+    fresh
+}
+
+pub fn SparseTexture.resident_in(texture: SparseTexture, boxes: [TileRegion]) -> Vec<platform.Tile> {
+    let out: Vec<platform.Tile> = []
+    for box in boxes {
+        if box.level >= texture.tail_mip { continue }
+        for y in box.y0..box.y1 + 1 {
+            for x in box.x0..box.x1 + 1 {
+                if texture.is_resident(platform.Tile { level: box.level, x: x.to_u64(), y: y.to_u64() }) {
+                    out.push(platform.Tile { level: box.level, x: x.to_u64(), y: y.to_u64() })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn SparseTexture.copy_regions(texture: SparseTexture, tiles: [platform.Tile]) -> Vec<platform.TileUpload> {
+    let parts: Vec<platform.TileUpload> = Vec.with_capacity(tiles.len())
+    for i in 0..tiles.len() {
+        let tile = tiles[i]
+        let (w, h) = texture.mip_size(tile.level)
+        parts.push(platform.TileUpload {
+            source_offset: i * texture.tile_width * texture.tile_height, source_row_length: texture.tile_width, level: tile.level, x: tile.x * texture.tile_width, y: tile.y * texture.tile_height,
+            w: std.num.min(texture.tile_width, w - tile.x * texture.tile_width), h: std.num.min(texture.tile_height, h - tile.y * texture.tile_height)
+        })
+    }
+    parts
+}
+
+pub fn SparseTexture.upload_f32(texture: SparseTexture, gpu: platform.Gpu, frame: platform.Frame, tiles: [platform.Tile], data: [f32]) needs { platform.Rt } {
+    if tiles.len() == 0 { return }
+    let buf = gpu.create_buffer_f32(data)
+    frame.upload_tiles(texture.texture, buf, texture.copy_regions(tiles))
+    buf.free()
+}
+pub fn SparseTexture.upload_u8(texture: SparseTexture, gpu: platform.Gpu, frame: platform.Frame, tiles: [platform.Tile], data: [u8]) needs { platform.Rt } {
+    if tiles.len() == 0 { return }
+    let buf = gpu.create_buffer_u8(data)
+    frame.upload_tiles(texture.texture, buf, texture.copy_regions(tiles))
+    buf.free()
+}
+
+pub fn SparseTexture.upload_tail_f32(texture: SparseTexture, gpu: platform.Gpu, frame: platform.Frame, data: [f32], first: bool) needs { platform.Rt } {
+    if texture.tail_mip >= texture.mip_count { return }
+    if first { frame.set_tiles_mapped(texture.texture, [platform.Tile { level: texture.tail_mip, x: 0, y: 0 }], true) }
+    let parts: Vec<platform.TileUpload> = []
+    let from: u64 = 0
+    for k in texture.tail_mip..texture.mip_count {
+        let (w, h) = texture.mip_size(k)
+        parts.push(platform.TileUpload { source_offset: from, source_row_length: w, level: k, x: 0, y: 0, w, h })
+        from += w * h
+    }
+    let buf = gpu.create_buffer_f32(data)
+    frame.upload_tiles(texture.texture, buf, parts)
+    buf.free()
+}
+
+pub fn SparseTexture.usage(texture: SparseTexture) -> (u64, u64) { (texture.resident_tiles.len(), texture.max_tiles) }

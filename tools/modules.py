@@ -2,10 +2,10 @@
 # /// script
 # requires-python = ">=3.11"
 # ///
-"""Checks the modules against the table in docs/modules.md: tools/modules.py
+"""Checks the modules against the tables in docs/modules.md: tools/modules.py
 
 It refuses a module without a row, a use that the row does not name, a name in the row that the code does not use,
-and a use of a module that stands lower in the table.
+and a use of a module that stands lower. The three tables count as one, in the order of the file.
 """
 import pathlib
 import re

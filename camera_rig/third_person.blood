@@ -1,0 +1,247 @@
+namespace camera_rig
+
+priv const WHISKER_COUNT: u64 = 6
+priv const WHISKER_ANGLE_STEP: f32 = 0.09
+priv const WHISKER_SLACK: f32 = 9.0
+priv const LIFT_SAMPLE_COUNT: u64 = 8
+priv const LIFT_SMOOTHNESS: f32 = 0.12
+priv const MAX_LOOK_UP: f32 = 0.94
+priv const MAX_DISTANCE_PER_SIZE: f32 = 1.3
+priv const MIN_DISTANCE_PER_SIZE: f32 = 0.8
+priv const COLLISION_DISTANCE_PER_SIZE: f32 = 0.75
+priv const EYE_TELEPORT_DISTANCE: f32 = 5.0
+
+pub struct ThirdPersonCamera {
+    priv blend: f32
+    pub pitch: f32
+    priv target_distance: f32
+    priv distance: f32
+    priv max_distance: f32
+    priv clear_fraction: easing.SmoothedValue
+    priv side_offset: f32
+    panel_blend: f32
+    priv auto_yaw_speed: easing.SmoothedValue
+    priv slope_pitch: easing.SmoothedValue
+    priv lift_height: easing.SmoothedValue
+    priv fall_blend: easing.SmoothedValue
+    pub body_position: math.Vec2
+    pub eye_height: f32
+    priv eye_offset: easing.SmoothedValue
+    priv last_foot_height: f32
+    priv climb_speed: f32
+    priv step_offset: f32
+    priv step_offset_speed: f32
+    priv time_since_look: f32
+    priv walk_time: f32
+    pub too_near: bool
+}
+
+@derive(Copy) struct OverheadView { pivot: math.Vec3, backward: math.Vec3, distance: f32, fov: f32 }
+
+fn ThirdPersonCamera.new(at: math.Vec2) -> ThirdPersonCamera {
+    let still = easing.SmoothedValue.new(0.0)
+    ThirdPersonCamera {
+        blend: 0.0, pitch: std.f32.NAN, target_distance: std.f32.NAN, distance: std.f32.NAN, max_distance: 6.0, clear_fraction: easing.SmoothedValue.new(1.0), side_offset: 0.0, panel_blend: 0.0
+        auto_yaw_speed: still, slope_pitch: still, lift_height: still, fall_blend: still, body_position: at, eye_height: std.f32.NAN, eye_offset: easing.SmoothedValue.new(1.6), last_foot_height: std.f32.NAN
+        climb_speed: 0.0, step_offset: 0.0, step_offset_speed: 0.0, time_since_look: 0.0, walk_time: 0.0, too_near: false
+    }
+}
+
+pub fn ThirdPersonCamera.blend_weight(camera: ThirdPersonCamera) -> f32 { camera.blend * camera.blend * (3.0 - 2.0 * camera.blend) }
+
+pub fn ThirdPersonCamera.finish_blend(mut camera: ThirdPersonCamera) { camera.blend = 1.0 }
+
+fn ThirdPersonCamera.dolly(mut camera: ThirdPersonCamera, n: f32, notch: f32, nearest: f32) -> f32 {
+    if camera.target_distance.is_nan() { camera.target_distance = camera.max_distance }
+    let to = std.f32.ln(camera.target_distance) + n * notch
+    let far = std.f32.ln(camera.max_distance)
+    let past: f32 = if to > far + 0.001 { if camera.target_distance >= camera.max_distance - 0.01 { n } else { (to - far) / notch } } else { 0.0 }
+    camera.target_distance = std.f32.clamp(std.f32.exp(to), nearest, camera.max_distance)
+    past
+}
+
+fn ThirdPersonCamera.rotate(mut camera: ThirdPersonCamera, down: f32, up_most: f32, down_most: f32) {
+    camera.auto_yaw_speed = easing.SmoothedValue.new(0.0)
+    camera.time_since_look = 0.0
+    if !camera.pitch.is_nan() { camera.pitch = std.f32.clamp(camera.pitch + down, up_most * DEG_TO_RAD, down_most * DEG_TO_RAD) }
+}
+
+fn ThirdPersonCamera.auto_rotate(mut camera: ThirdPersonCamera, yaw: f32, target: FollowTarget, looking: bool, behind: bool, after: f32, dt: f32) -> f32 {
+    let walks = target.move_direction.length_sq() > 1.0e-8
+    camera.time_since_look = if looking { 0.0 } else { camera.time_since_look + dt }
+    camera.walk_time = if walks { camera.walk_time + dt } else { 0.0 }
+    let on = behind && camera.time_since_look > after && (camera.walk_time > 0.5 || target.steering == .Vehicle)
+    let want: f32 = 0.0
+    if on {
+        let off = geometry.wrap_angle(std.f32.atan2(-target.move_direction.x, -target.move_direction.y) - yaw)
+        want = match target.steering {
+            .Vehicle => std.f32.clamp(off * 4.0, -3.0, 3.0)
+            .Keys => std.f32.sin(off) * 0.6
+            .Path => std.f32.clamp(off * 1.3, -1.5, 1.5)
+        }
+        let level = 6.0 * DEG_TO_RAD
+        if camera.pitch < level { camera.pitch = level + (camera.pitch - level) * std.f32.exp(-1.2 * dt) }
+    }
+    camera.auto_yaw_speed.ease(want, if target.steering == .Vehicle { 12.0 } else { 6.0 }, dt)
+    if !on && camera.auto_yaw_speed.value.abs() < 0.001 && camera.auto_yaw_speed.intermediate.abs() < 0.001 { camera.auto_yaw_speed = easing.SmoothedValue.new(0.0) }
+    camera.auto_yaw_speed.value * dt
+}
+
+fn ThirdPersonCamera.update_blend(mut camera: ThirdPersonCamera, config: ThirdPersonConfig, on: bool, keeps: bool, close: f32, span: f32, pitch: f32, size: f32, dt: f32) {
+    camera.max_distance = std.f32.max(std.f32.clamp(span / tan_half_fov(config.fov), config.max_distance.min, config.max_distance.max), size * MAX_DISTANCE_PER_SIZE)
+    camera.blend = if on {
+        std.f32.min(1.0, std.f32.min(camera.blend + dt / config.blend_duration, std.f32.max(camera.blend, close * 1.05)))
+    } else {
+        std.f32.max(0.0, camera.blend - dt / config.blend_duration)
+    }
+    if camera.blend <= 0.0 {
+        camera.clear_fraction = easing.SmoothedValue.new(1.0)
+        camera.side_offset = 0.0
+        camera.slope_pitch = easing.SmoothedValue.new(0.0)
+        camera.lift_height = easing.SmoothedValue.new(0.0)
+        camera.too_near = false
+        if !on && !keeps {
+            camera.target_distance = std.f32.NAN
+            camera.pitch = std.f32.NAN
+        }
+        camera.distance = std.f32.NAN
+    }
+    if camera.target_distance.is_nan() { camera.target_distance = camera.max_distance }
+    if camera.pitch.is_nan() { camera.pitch = pitch }
+    camera.target_distance = std.f32.clamp(camera.target_distance, std.f32.max(config.min_distance, size * MIN_DISTANCE_PER_SIZE), camera.max_distance)
+    camera.distance = if camera.distance.is_nan() {
+        camera.target_distance
+    } else {
+        camera.target_distance + (camera.distance - camera.target_distance) * std.f32.exp(-10.0 * dt)
+    }
+}
+
+fn ThirdPersonCamera.save_state(camera: ThirdPersonCamera) -> (Option<f32>, Option<f32>) {
+    (if camera.pitch.is_nan() { .None } else { .Some(camera.pitch) }, if camera.target_distance.is_nan() { .None } else { .Some(camera.target_distance) })
+}
+
+fn ThirdPersonCamera.restore(mut camera: ThirdPersonCamera, config: ThirdPersonConfig, down: Option<f32>, away: Option<f32>) {
+    if down is .Some(d) { camera.pitch = std.f32.clamp(d, config.min_pitch * DEG_TO_RAD, config.max_pitch * DEG_TO_RAD) }
+    if away is .Some(a) { camera.target_distance = std.f32.max(a, config.min_distance) }
+    camera.finish_blend()
+}
+
+fn ThirdPersonCamera.track_target(mut camera: ThirdPersonCamera, target: FollowTarget, lowest: f32, dt: f32) {
+    let foot = target.step_height ?? target.foot_height
+    let eyes = std.f32.max(target.eye_height, lowest)
+    let far = target.position.distance_sq(camera.body_position) > EYE_TELEPORT_DISTANCE * EYE_TELEPORT_DISTANCE || camera.eye_height.is_nan()
+    if far || dt <= 0.0 { camera.eye_offset = easing.SmoothedValue.new(eyes) } else { camera.eye_offset.ease(eyes, 9.0, dt) }
+    if far || dt <= 0.0 || (foot - camera.last_foot_height).abs() > 4.0 || camera.last_foot_height.is_nan() {
+        camera.climb_speed = 0.0
+        camera.step_offset = 0.0
+        camera.step_offset_speed = 0.0
+    } else {
+        let rate = (foot - camera.last_foot_height) / dt
+        let n = std.f32.clamp(std.f32.ceil(dt * 120.0), 1.0, 60.0).to_u64()
+        let h = dt / n.to_f32()
+        for _ in 0..n {
+            camera.climb_speed += std.f32.clamp(rate - camera.climb_speed, -10.0 * h, 10.0 * h)
+            camera.step_offset -= (rate - camera.climb_speed) * h
+            camera.step_offset_speed -= (36.0 * camera.step_offset + 12.0 * camera.step_offset_speed) * h
+            camera.step_offset += camera.step_offset_speed * h
+        }
+    }
+    camera.last_foot_height = foot
+    camera.eye_height = foot + camera.step_offset + camera.eye_offset.value
+    camera.body_position = target.position
+}
+
+priv fn clear_floor_distance<W: CollisionQuery>(walls: W, from: math.Vec3, way: math.Vec3, max_value: f32, room: f32) -> f32 {
+    let last: f32 = 0.0
+    let over = std.f32.INFINITY
+    for k in 1..13 {
+        let at = max_value * k.to_f32() / 12.0
+        let p = from.add(way.scale(at))
+        let now = p.y - floor_height(walls, p, false) - room * std.f32.min(1.0, 0.3 + at * 0.4)
+        if now < 0.0 {
+            return if last == 0.0 { std.f32.min(at, 0.3) } else if over == std.f32.INFINITY { last } else { last + (at - last) * over / (over - now) }
+        }
+        last = at
+        over = now
+    }
+    max_value
+}
+
+priv fn floor_height<W: CollisionQuery>(walls: W, p: math.Vec3, soft: bool) -> f32 { walls.floor_height(math.Vec2.new(p.x, p.z), soft) ?? std.f32.NEG_INFINITY }
+
+fn ThirdPersonCamera.compute_pose<W: interfaces.RayTest + CollisionQuery>(mut camera: ThirdPersonCamera, walls: W, config: ThirdPersonConfig, target: FollowTarget, from: OverheadView, yaw: f32, dt: f32) -> (math.Vec3, math.Vec3, f32) {
+    let e = camera.blend_weight()
+    let tan_far = tan_half_fov(from.fov)
+    let tan_near = tan_half_fov(config.fov)
+    let tan_now = tan_half_fov(geometry.lerp(from.fov, config.fov, e))
+    let away = std.f32.exp(geometry.lerp(std.f32.ln(from.distance * tan_far), std.f32.ln(camera.distance * tan_near), e)) / tan_now
+    camera.fall_blend.ease(if target.falling { 1.0 } else { 0.0 }, if target.falling { 5.0 } else { 2.0 }, dt)
+    away *= 1.0 - 0.35 * camera.fall_blend.value * e
+    let span = std.f32.min(camera.distance * (1.0 - 0.35 * camera.fall_blend.value), away)
+    let quick = 1.0 + 1.6 * camera.fall_blend.value
+    let (sh, ch) = std.f32.sin_cos(yaw)
+    let hill: f32 = 0.0
+    let feet = walls.floor_height(camera.body_position, true) ?? target.foot_height
+    for k in 1..5 {
+        let d = camera.distance * k.to_f32() / 4.0
+        let y = walls.floor_height(math.Vec2.new(camera.body_position.x + sh * d, camera.body_position.y + ch * d), true) ?? feet
+        hill = std.f32.max(hill, std.f32.atan2(y - feet, d))
+    }
+    hill = std.f32.clamp(hill - 5.0 * DEG_TO_RAD, 0.0, 38.0 * DEG_TO_RAD) * (1.0 - std.f32.smoothstep(0.5, 1.5, target.foot_height - feet))
+    if dt <= 0.0 { camera.slope_pitch = easing.SmoothedValue.new(hill) } else { camera.slope_pitch.ease(hill, 1.8 * quick, dt) }
+    let angle = geometry.lerp(
+        std.f32.asin(std.f32.clamp(from.backward.y, -1.0, 1.0)),
+        std.f32.min(camera.pitch + camera.slope_pitch.value, std.f32.max(config.max_pitch * DEG_TO_RAD, camera.pitch)), e
+    )
+    let way = backward_direction(yaw, angle)
+    let eye = math.Vec3.new(camera.body_position.x, camera.eye_height, camera.body_position.y)
+    let right = math.Vec3.new(ch, 0.0, -sh)
+    let side = config.shoulder_offset * (1.0 - std.f32.smoothstep(2.0, 4.5, away * camera.clear_fraction.value))
+    side = std.f32.max(side, config.panel_offset * tan_near * away * camera.clear_fraction.value * camera.panel_blend)
+    if side > 0.0 { side = std.f32.min(side, walls.free_distance(eye, right, side, config.collision_radius)) }
+    camera.side_offset = if dt <= 0.0 { side } else { side + (camera.side_offset - side) * std.f32.exp(-8.0 * dt) }
+    let mid = from.pivot.lerp(eye.add(right.scale(camera.side_offset)), e)
+    let rises = std.f32.smoothstep(-0.05, 0.12, angle)
+    let over = if rises >= 1.0 { span } else { geometry.lerp(clear_floor_distance(walls, mid, way, span, config.floor_clearance), span, rises) }
+    let hard = walls.free_distance(mid, way, span, config.collision_radius)
+    let soft = std.f32.min(over, hard)
+    for k in 1..WHISKER_COUNT + 1 {
+        let turn = k.to_f32() * WHISKER_ANGLE_STEP
+        let give = turn * WHISKER_SLACK
+        if give >= soft { break }
+        soft = std.f32.min(soft, give + walls.free_distance(mid, backward_direction(yaw + turn, angle), span, config.collision_radius))
+        soft = std.f32.min(soft, give + walls.free_distance(mid, backward_direction(yaw - turn, angle), span, config.collision_radius))
+    }
+    if target.size > 0.0 { soft = std.f32.max(soft, std.f32.min(hard, target.size * COLLISION_DISTANCE_PER_SIZE)) }
+    let to = soft / span
+    if dt <= 0.0 { camera.clear_fraction = easing.SmoothedValue.new(to) } else { camera.clear_fraction.ease(to, if to < camera.clear_fraction.intermediate { 12.0 } else { 3.0 }, dt) }
+    let out = span * camera.clear_fraction.value
+    camera.clear_fraction.value = std.f32.min(
+        camera.clear_fraction.value, std.f32.min(walls.free_distance_outside(mid, way, out, config.collision_radius * 0.6), walls.free_distance(mid, way, out, config.collision_radius * 0.6)) / span
+    )
+    camera.clear_fraction.intermediate = std.f32.min(camera.clear_fraction.intermediate, std.f32.max(camera.clear_fraction.value, to))
+    let far = away * geometry.lerp(1.0, camera.clear_fraction.value, e)
+    let at = mid.add(way.scale(far))
+    let least = floor_height(walls, at, false) + config.floor_clearance * 0.7 - at.y
+    let sum: f32 = 1.0
+    for k in 2..LIFT_SAMPLE_COUNT + 1 {
+        let q = k.to_f32() / LIFT_SAMPLE_COUNT.to_f32()
+        let need = (floor_height(walls, mid.lerp(at, q), true) + config.hill_clearance * q - mid.y) / q + mid.y - at.y
+        sum += std.f32.exp(std.f32.min(need / LIFT_SMOOTHNESS, 60.0))
+    }
+    let want = std.f32.min(LIFT_SMOOTHNESS * std.f32.ln(sum), far * (1.0 + camera.fall_blend.value)) * rises * e
+    if dt <= 0.0 { camera.lift_height = easing.SmoothedValue.new(want) } else { camera.lift_height.ease(want, 9.0 * quick, dt) }
+    camera.lift_height.value += std.f32.max(least - camera.lift_height.value, 0.0)
+    let look = way
+    if camera.lift_height.value > 1.0e-4 {
+        at.y += camera.lift_height.value
+        look = at.sub(mid).normalize_or_zero()
+        if look.y > MAX_LOOK_UP {
+            let flat = std.f32.sqrt(1.0 - MAX_LOOK_UP * MAX_LOOK_UP)
+            look = math.Vec3.new(sh * flat, MAX_LOOK_UP, ch * flat)
+        }
+    }
+    at.y = std.f32.max(at.y, floor_height(walls, at, false) + config.floor_clearance * 0.5)
+    camera.too_near = e > 0.5 && at.distance(eye) < (if camera.too_near { 0.95f32 } else { 0.8 })
+    (at, look, tan_now)
+}

@@ -1,0 +1,161 @@
+namespace companions
+
+pub struct Companion {
+    pub id: u64
+    pub position: math.Vec2
+    pub previous_position: math.Vec2
+    pub facing: f32 = 0.0
+    pub walk_speed: f32 = 1.4
+    pub run_speed: f32 = 4.0
+    pub order: Order = .Follow
+    pub approval: f64 = 50.0
+    pub moving: bool = false
+    pub pace: Pace = Pace {}
+    pub follower: TrailFollower = TrailFollower {}
+    priv path: pathfinding.Path = pathfinding.Path {}
+}
+
+pub struct Party {
+    pub config: Config = Config {}
+    pub approval: Approval = Approval {}
+    pub list: Vec<Companion> = []
+    pub trail: pathfinding.Trail<bool> = pathfinding.Trail {}
+    pub teleport_distance: f32 = 5.0
+    priv formation: Formation = Formation {}
+    priv leader_position: Option<math.Vec2> = .None
+}
+
+pub fn Party.new(rules: Config = Config {}, move approval: Approval = Approval {}) -> Party { Party { config: rules, approval: approval } }
+
+@derive(Copy) priv struct DefaultTrailRules {}
+
+impl TrailRules<bool> for DefaultTrailRules {
+    fn is_same_level(default_trail_rules: DefaultTrailRules, step: bool, far: f32) -> bool { true }
+    fn can_cut(default_trail_rules: DefaultTrailRules, step: bool) -> bool { false }
+    fn is_path_clear(default_trail_rules: DefaultTrailRules, to: math.Vec2) -> bool { true }
+}
+
+pub fn Party.index_of(party: Party, who: u64) -> Option<u64> {
+    for n in 0..party.list.len() { if party.list[n].id == who { return .Some(n) } }
+    .None
+}
+
+pub fn Party.add(mut party: Party, who: u64, at: math.Vec2) -> bool {
+    if party.index_of(who).is_some() || party.list.len() + 1 >= party.approval.max_party_size { return false }
+    party.list.push(Companion { id: who, position: at, previous_position: at, approval: party.approval.initial })
+    party.formation.reset(party.list.len())
+    true
+}
+
+pub fn Party.remove(mut party: Party, who: u64) {
+    let .Some(n) = party.index_of(who) else { return }
+    let _ = (try { party.list.remove(n)? }).ok()
+    party.formation.reset(party.list.len())
+}
+
+pub fn Party.give_order(mut party: Party, who: u64, order: Order) {
+    let .Some(n) = party.index_of(who) else { return }
+    party.list[n].order = order
+    party.list[n].follower.is_moving = false
+}
+
+pub fn Party.judge_action(mut party: Party, deed: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(by) = party.approval.change_for(deed) else { return out }
+    for fellow in mut party.list {
+        let (now, leaves) = party.approval.apply_change(fellow.approval, by)
+        fellow.approval = now
+        if leaves { out.push(fellow.id) }
+    }
+    out
+}
+
+pub fn Party.update<G: interfaces.Navigator>(mut party: Party, mut guide: G, at: math.Vec2, look: math.Vec2, runs: bool, dt: f32) {
+    if party.leader_position is .Some(was) { if at.distance(was) > party.teleport_distance { party.teleport_to_leader(at, look) } }
+    party.leader_position = .Some(at)
+    party.trail.extend_to(at, false)
+    let line = std.mem.replace(mut party.formation, Formation {})
+    line.sort_by_distance(1.0) { n => if party.list[n].order == .Hold { 1.0e6 } else { party.list[n].follower.distance_behind(party.trail, party.list[n].position.distance(at)) } }
+    party.formation = move line
+    let file = FollowQueue.new(party.trail.last().distance + party.trail.last().position.distance(at))
+    for i in 0..party.formation.order.len() {
+        let n = party.formation.order[i]
+        party.list[n].previous_position = party.list[n].position
+        party.list[n].moving = false
+        if party.list[n].order == .Follow {
+            file.slot += 1.0
+            party.follow_leader(mut guide, n, file, at, runs, dt)
+            if party.list[n].follower.footprint.is_some() { file.ahead_distance = party.list[n].follower.distance }
+        }
+        if !party.list[n].moving { party.list[n].pace.slow_down(dt) }
+    }
+}
+
+priv fn Party.teleport_to_leader(mut party: Party, at: math.Vec2, look: math.Vec2) {
+    party.trail.clear()
+    for n in 0..party.list.len() {
+        party.list[n].follower.reset()
+        if party.list[n].order == .Hold { continue }
+        party.list[n].position = position_behind(at, look, n)
+        party.list[n].path.clear()
+    }
+}
+
+priv fn Party.follow_leader<G: interfaces.Navigator>(mut party: Party, mut guide: G, n: u64, follow_queue: FollowQueue, him: math.Vec2, runs: bool, dt: f32) {
+    let goal = follow_queue.goal_distance(party.config)
+    let at = party.list[n].position
+    let off = at.distance(him)
+    if party.list[n].follower.is_stale(party.trail) { party.list[n].follower.reset() }
+    if party.list[n].follower.footprint.is_none() {
+        let found = party.list[n].follower.find_print(party.config, party.trail, at, goal, DefaultTrailRules {})
+        let .Some(spot) = found else {
+            let late = off - party.config.spacing * follow_queue.slot
+            if late < party.config.start_distance { return }
+            let to = party.trail.at(find_target_print(party.trail, goal, 0, { over => over })).position
+            party.list[n].pace.update(late, off > party.config.catch_up, runs, true, true, dt)
+            if guide.next_step(party.list[n].id, at, to) is .MoveTo(next) { party.list[n].move_to(next, late, dt) }
+            return
+        }
+        party.list[n].follower.join(spot)
+        party.list[n].path.clear()
+    }
+    let place = party.list[n].follower
+    let late = place.update_lag(party.trail, party.list[n].path.remaining_length(at), goal)
+    let goes = place.start_moving(late, party.config.start_distance)
+    if goes { let _ = place.extend_path(mut party.list[n].path, party.trail, party.config, at, goal, { _ => false }) }
+    party.list[n].follower = place
+    if !goes { return }
+    if !party.list[n].path.is_active() {
+        party.list[n].follower.is_moving = false
+        return
+    }
+    party.list[n].pace.update(late, off > party.config.catch_up, runs, true, true, dt)
+    let next = party.list[n].path.next_point()
+    party.list[n].move_to(next, late, dt)
+    if party.list[n].position == next { party.list[n].path.next_index += 1 }
+}
+
+priv fn Companion.move_to(mut companion: Companion, to: math.Vec2, late: f32, dt: f32) {
+    let d = to.sub(companion.position)
+    let distance = d.length()
+    let step = companion.pace.speed(late, companion.walk_speed, companion.run_speed) * dt
+    companion.moving = true
+    if distance > 1.0e-4 { companion.facing = std.f32.atan2(d.y, d.x) }
+    companion.position = if distance <= step { to } else { companion.position.add(d.scale(step / distance)) }
+}
+
+@derive(Copy, std.Json) pub struct SaveState { pub id: u64, pub x: f32, pub y: f32, pub facing: f32, pub order: Order, pub approval: f64 }
+
+pub fn Party.save_state(party: Party) -> Vec<SaveState> {
+    [SaveState { id: f.id, x: f.position.x, y: f.position.y, facing: f.facing, order: f.order, approval: f.approval } for f in party.list]
+}
+
+pub fn Party.restore(mut party: Party, saved: [SaveState]) {
+    party.list.clear()
+    party.trail.clear()
+    for was in saved {
+        let at = math.Vec2.new(was.x, was.y)
+        party.list.push(Companion { id: was.id, position: at, previous_position: at, facing: was.facing, order: was.order, approval: was.approval })
+    }
+    party.formation.reset(party.list.len())
+}

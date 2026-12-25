@@ -1,0 +1,199 @@
+namespace journal_and_map
+
+@derive(Copy, Eq, std.Json) enum Topic { Weather, Land, Danger, Ship }
+@derive(Copy, Eq, std.Json) enum MarkerKind { Reef, Wreck, Whales, PlayerCross }
+@derive(Copy, Eq) enum PlaceKind { Port, Island, Lighthouse }
+
+priv const DANGER_LAYER: u64 = 0
+priv const PLAYER_LAYER: u64 = 1
+priv const LAYER_IDS: [str; 2] = ["dangers", "player"]
+priv const MAP_ZOOM: f32 = 1.0
+priv const PICK_RADIUS: f32 = 3.0
+priv const SIGHT_RANGE: f32 = 9.0
+priv const SAIL_STEP: f32 = 1.0
+priv const MAP_CELL_SIZE: f32 = 2.0
+
+priv const WEATHER_ENTRY: u64 = 1
+priv const PUMP_NOTE: u64 = 2
+priv const ROPE_NOTE: u64 = 3
+
+struct Voyage {
+    journal: journal.Journal<Topic>
+    chart: map.WorldMap<MarkerKind, PlaceKind>
+    distance: f32 = 0.0
+    reported_markers: Vec<u64> = []
+}
+
+@derive(std.Json) struct SaveState { journal: journal.SaveState<Topic>, chart: map.SaveState<MarkerKind>, distance: f32, reported_markers: Vec<u64> }
+
+priv fn print(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+priv fn undiscovered_place(name: str, kind: PlaceKind, x: f32, y: f32) -> map.Place<PlaceKind> {
+    map.Place { name: name.clone(), data: kind, position: math.Vec2.new(x, y), world_radius: 3.0, pick_radius: 3.0, visit_radius: 5.0, discovered: false }
+}
+
+priv fn Voyage.new() -> Voyage {
+    let chart: map.WorldMap<MarkerKind, PlaceKind> = map.WorldMap.new(math.Vec2.new(80.0, 32.0), LAYER_IDS, PICK_RADIUS)
+    chart.layers[PLAYER_LAYER].player_owned = true
+    chart.places.list = [
+        undiscovered_place("Saltmouth", .Port, 6.0, 26.0), undiscovered_place("Gull Rock", .Lighthouse, 30.0, 14.0),
+        undiscovered_place("Long Island", .Island, 52.0, 20.0), undiscovered_place("Port Amber", .Port, 74.0, 6.0)
+    ]
+    for (kind, x, y) in [(MarkerKind.Reef, 20.0f32, 13.0f32), (.Wreck, 41.0, 23.0), (.Whales, 63.0, 9.0)] {
+        let _ = chart.layers[DANGER_LAYER].add(map.Marker.new(kind, math.Vec2.new(x, y)))
+    }
+    let points = [math.Vec2.new(x, y) for (x, y) in [(6.0f32, 26.0f32), (18.0, 20.0), (30.0, 17.0), (50.0, 24.0), (62.0, 14.0), (74.0, 6.0)]]
+    let _ = chart.places.update_visit(points[0])
+    chart.routes.push(map.Route { points })
+    Voyage { journal: journal.Journal.new(), chart }
+}
+
+priv fn Voyage.position(voyage: Voyage) -> math.Vec2 { voyage.chart.routes[0].position_at(voyage.distance) }
+
+priv fn Voyage.sailed_path(voyage: Voyage) -> Vec<math.Vec2> {
+    let path = [voyage.chart.routes[0].position_at(i.to_f32() * SAIL_STEP) for i in 0..=(voyage.distance / SAIL_STEP).to_u64()]
+    path.push(voyage.position())
+    path
+}
+
+priv fn is_near_path(path: [math.Vec2], position: math.Vec2) -> bool {
+    for point in path { if point.distance(position) <= SIGHT_RANGE { return true } }
+    false
+}
+
+priv fn Voyage.sail(mut voyage: Voyage, miles: f32) needs { std.sys.Stdio } {
+    let end = std.f32.min(voyage.distance + miles, voyage.chart.routes[0].length())
+    while voyage.distance < end {
+        voyage.distance = std.f32.min(voyage.distance + SAIL_STEP, end)
+        let path = voyage.sailed_path()
+        voyage.chart.reveal({ position => is_near_path(path, position) })
+        match voyage.chart.places.update_visit(voyage.position()) {
+            .Entered(place, is_first_visit) => {
+                let name = voyage.chart.places.list[place].name.clone()
+                print("Arrived at $name")
+                if is_first_visit { let _ = voyage.journal.add(.Land, "Reached $name after ${format.decimal(voyage.distance, 0)} miles.") }
+            }
+            .Left(place) => print("Left ${voyage.chart.places.list[place].name}")
+            .Nothing => ()
+        }
+        voyage.report_new_markers()
+    }
+}
+
+priv fn MarkerKind.label(kind: MarkerKind) -> str { match kind { .Reef => "reef", .Wreck => "wreck", .Whales => "whales", .PlayerCross => "player marker" } }
+priv fn MarkerKind.symbol(kind: MarkerKind) -> str { match kind { .Reef => "^", .Wreck => "%", .Whales => "w", .PlayerCross => "x" } }
+priv fn PlaceKind.symbol(kind: PlaceKind) -> str { match kind { .Port => "P", .Island => "I", .Lighthouse => "L" } }
+
+priv fn Voyage.report_new_markers(mut voyage: Voyage) needs { std.sys.Stdio } {
+    for marker in voyage.chart.layers[DANGER_LAYER].markers {
+        if !marker.discovered || voyage.reported_markers.contains(marker.id) { continue }
+        voyage.reported_markers.push(marker.id)
+        print("New map marker: ${marker.data.label()}")
+        let _ = voyage.journal.add(.Danger, "Sighted: ${marker.data.label()}.")
+    }
+}
+
+priv fn Voyage.toggle_player_marker(mut voyage: Voyage, x: f32, y: f32) needs { std.sys.Stdio } {
+    match voyage.chart.layers[PLAYER_LAYER].toggle_marker(.PlayerCross, math.Vec2.new(x, y), MAP_ZOOM) {
+        .Added(id) => print("Click at $x, $y: player marker $id added")
+        .Removed(id) => print("Click at $x, $y: player marker $id removed")
+    }
+}
+
+priv fn Voyage.print_hovered(voyage: Voyage, x: f32, y: f32) needs { std.sys.Stdio } {
+    let label = match voyage.chart.pick(math.Vec2.new(x, y), MAP_ZOOM) {
+        .Marker(layer, hit) => voyage.chart.layers[layer].markers[hit.index].data.label()
+        .Place(hit) => voyage.chart.places.list[hit.index].name.clone()
+        .Nothing => "nothing"
+    }
+    print("Mouse over $x, $y: $label")
+}
+
+priv fn Voyage.print_journal(voyage: Voyage) needs { std.sys.Stdio } {
+    print("Journal:")
+    for entry in voyage.journal.entries {
+        let topic = match entry.data { .Weather => "weather", .Land => "land", .Danger => "danger", .Ship => "ship" }
+        let author = if entry.is_player_note { "player note" } else { "game entry" }
+        print("  ${if entry.crossed_off { "[x]" } else { "[ ]" }} ${entry.id}. ${entry.text} ($topic, $author)")
+    }
+}
+
+priv fn Voyage.print_map(voyage: Voyage) needs { std.sys.Stdio } {
+    let chart: view map.WorldMap<MarkerKind, PlaceKind> = voyage.chart
+    let grid = interfaces.Grid { cols: (chart.size.x / MAP_CELL_SIZE).to_u64(), rows: (chart.size.y / MAP_CELL_SIZE).to_u64(), cell_size: MAP_CELL_SIZE }
+    let cells: Vec<str> = Vec.filled(grid.cols * grid.rows, "~")
+    let route_length = chart.routes[0].length()
+    for i in 0..=(route_length / MAP_CELL_SIZE).to_u64() {
+        let distance = i.to_f32() * MAP_CELL_SIZE
+        cells[grid.cell_index(chart.routes[0].position_at(distance))] = if distance < voyage.distance { "+" } else { "." }
+    }
+    for layer in chart.layers { for i in 0..layer.markers.len() {
+        if layer.is_visible(i, MAP_ZOOM) { cells[grid.cell_index(layer.markers[i].position)] = layer.markers[i].data.symbol() }
+    } }
+    for place in chart.places.list { if place.discovered { cells[grid.cell_index(place.position)] = place.data.symbol() } }
+    cells[grid.cell_index(voyage.position())] = "@"
+    print("Map (@ ship, + sailed, . route ahead, P port, L lighthouse, I island, ^ reef, % wreck, w whales, x player marker):")
+    for row in 0..grid.rows { print("  ${std.text.join(cells.slice(row * grid.cols, (row + 1) * grid.cols), "")}") }
+    print("  ${format.decimal(voyage.distance, 0)} miles sailed, ${format.decimal(route_length - voyage.distance, 0)} miles left")
+}
+
+priv fn Voyage.save_state(voyage: Voyage) -> SaveState {
+    SaveState { journal: voyage.journal.save_state(), chart: voyage.chart.save_state(), distance: voyage.distance, reported_markers: voyage.reported_markers.clone() }
+}
+
+priv fn Voyage.restore(mut voyage: Voyage, saved: SaveState) {
+    voyage.journal.restore(saved.journal)
+    voyage.chart.restore(saved.chart)
+    voyage.distance = saved.distance
+    voyage.reported_markers = saved.reported_markers.clone()
+}
+
+priv fn Voyage.edit_journal(mut voyage: Voyage) needs { std.sys.Stdio } {
+    let version = voyage.journal.version
+    if voyage.journal.toggle_crossed_off(PUMP_NOTE) is .CrossedOff(id) { print("Entry $id crossed off") }
+    let _ = voyage.journal.edit_note(ROPE_NOTE, "Buy rope and lamp oil at Port Amber")
+    let _ = voyage.journal.set_text(WEATHER_ENTRY, "Strong wind from the west, clouds.")
+    if voyage.journal.edit_note(WEATHER_ENTRY, "Sunny") == .Nothing { print("Entry $WEATHER_ENTRY not edited: the player can only edit player notes") }
+    print("Entries changed since version $version: ${voyage.journal.changed_since(version).len()}")
+}
+
+priv fn run() needs { std.sys.Stdio } fails { std.json.Bad } {
+    let voyage = Voyage.new()
+    let _ = voyage.journal.add(.Weather, "Fresh wind from the west, clear sky.")
+    let _ = voyage.journal.write_note(.Ship, "Repair the pump before Gull Rock")
+    let _ = voyage.journal.write_note(.Ship, "Buy rope")
+    voyage.sail(28.0)
+    voyage.print_map()
+
+    voyage.edit_journal()
+    voyage.toggle_player_marker(24.0, 12.0)
+    voyage.toggle_player_marker(14.0, 27.0)
+    voyage.toggle_player_marker(24.0, 12.0)
+    voyage.print_hovered(14.0, 26.0)
+    voyage.print_hovered(30.0, 14.0)
+    voyage.print_hovered(70.0, 28.0)
+
+    let save_file = std.json.encode(voyage.save_state())
+    print("Game saved: ${save_file.len()} bytes of JSON")
+    voyage.sail(20.0)
+    let _ = voyage.journal.remove(ROPE_NOTE)
+    voyage.print_journal()
+
+    print("Game loaded: the entries after the save are gone, and the removed note is back")
+    let saved: SaveState = std.json.decode(save_file)?
+    voyage.restore(saved)
+    voyage.print_journal()
+    voyage.sail(1000.0)
+    voyage.print_map()
+    voyage.print_journal()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try { run()? } catch {
+        std.json.Bad { .. } => {
+            print("The saved game is not valid JSON")
+            return 1
+        }
+    }
+    0
+}

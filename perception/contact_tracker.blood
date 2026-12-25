@@ -1,0 +1,100 @@
+namespace perception
+
+@derive(Copy, Eq) pub enum Sense { None, Sight, Motion, Sound, Smell, Reported }
+
+@derive(Copy) pub struct Watcher {
+    pub id: u64
+    pub position: math.Vec3
+    pub facing: math.Vec2
+    pub sight_range: f32 = 30.0
+    pub half_fov: f32 = 1.0
+    pub identify_fraction: f32 = 0.4
+    pub close_range: f32 = 1.5
+    pub hearing: f32 = 1.0
+    pub smell: f32 = 0.0
+    pub error_fraction: f32 = 0.2
+}
+
+@derive(Copy) pub struct ContactEntry { pub observer_id: u64, pub target_id: u64, pub contact: Contact<Sense> }
+
+@derive(Copy) pub enum Event { Suspected { who: u64, of: u64, by: Sense }, Seen { who: u64, of: u64 }, Lost { who: u64, of: u64 }, Forgotten { who: u64, of: u64 } }
+
+pub struct ContactTracker { pub config: Config = Config {}, pub smell: SmellConfig = SmellConfig {}, pub wind: Option<math.Vec2> = .None, pub contacts: Vec<ContactEntry> = [] }
+
+pub fn ContactTracker.contact(tracker: ContactTracker, who: u64, of: u64) -> Contact<Sense> {
+    let i = tracker.search_index(who, of)
+    if tracker.has_entry_at(i, who, of) { tracker.contacts[i].contact } else { Contact { source: .None } }
+}
+
+// `known` stays in order of `who` and then `of`, because this search halves it.
+priv fn ContactTracker.search_index(tracker: ContactTracker, who: u64, of: u64) -> u64 {
+    let from: u64 = 0
+    let to = tracker.contacts.len()
+    while from < to {
+        let mid = (from + to) / 2
+        if tracker.contacts[mid].observer_id < who || tracker.contacts[mid].observer_id == who && tracker.contacts[mid].target_id < of { from = mid + 1 } else { to = mid }
+    }
+    from
+}
+
+priv fn ContactTracker.has_entry_at(tracker: ContactTracker, i: u64, who: u64, of: u64) -> bool {
+    i < tracker.contacts.len() && tracker.contacts[i].observer_id == who && tracker.contacts[i].target_id == of
+}
+
+priv fn ContactTracker.store_contact(mut tracker: ContactTracker, who: u64, of: u64, contact: Contact<Sense>) {
+    let i = tracker.search_index(who, of)
+    if tracker.has_entry_at(i, who, of) {
+        tracker.contacts[i].contact = contact
+    } else if contact.state != .Unaware || contact.notice > 0.0 {
+        let _ = (try { tracker.contacts.insert(i, ContactEntry { observer_id: who, target_id: of, contact })? }).ok()
+    }
+}
+
+pub fn ContactTracker.remove(mut tracker: ContactTracker, who: u64) { tracker.contacts.retain({ known => known.observer_id != who && known.target_id != who }) }
+
+pub fn ContactTracker.step<S: interfaces.StimulusSource, R: rand.Generator>(
+    mut tracker: ContactTracker, watcher: Watcher, signs: S, others: [u64], free: (math.Vec3, math.Vec3) -> bool, mut dice: R, dt: f32, mut told: Vec<Event>
+) {
+    for of in others {
+        if of == watcher.id { continue }
+        let contact = tracker.contact(watcher.id, of)
+        let was = contact.state
+        if signs.find_stimulus(of) is .Some(sign) { tracker.update_contact(watcher, sign, free, mut contact, mut dice, dt) } else {
+            let _ = contact.update_memory(tracker.config, dt)
+        }
+        tracker.store_contact(watcher.id, of, contact)
+        if contact.state == was { continue }
+        told.push(match contact.state {
+            .Suspected => .Suspected { who: watcher.id, of, by: contact.source }
+            .Seen => .Seen { who: watcher.id, of }
+            .Lost => .Lost { who: watcher.id, of }
+            .Unaware => .Forgotten { who: watcher.id, of }
+        })
+    }
+}
+
+priv fn ContactTracker.update_contact<R: rand.Generator>(
+    tracker: ContactTracker, watcher: Watcher, stimulus: interfaces.Stimulus, free: (math.Vec3, math.Vec3) -> bool, mut contact: Contact<Sense>, mut dice: R, dt: f32
+) {
+    let to = math.Vec2.new(stimulus.position.x - watcher.position.x, stimulus.position.z - watcher.position.z)
+    let distance = watcher.position.distance(stimulus.position)
+    let reach = watcher.sight_range * stimulus.visibility
+    let before = to.dot(watcher.facing) >= to.length() * watcher.facing.length() * std.f32.cos(watcher.half_fov)
+    let open = (distance <= watcher.close_range || before) && distance <= reach && free(watcher.position, stimulus.position)
+    let seen = open && (contact.state == .Seen || distance <= std.f32.max(reach * watcher.identify_fraction, watcher.close_range))
+    let cue = if open { tracker.config.min_cue + (1.0 - tracker.config.min_cue) * (1.0 - distance / reach) } else { 0.0 }
+    let by: Sense = match contact.update_sight(tracker.config, SightSample { position: stimulus.position, identified: seen, cue_strength: cue }, .Sight, dt) {
+        .Spotted | .StillSeen => return
+        .Noticed => .Motion
+        .None => if contact.update_sound_timer(tracker.config, stimulus.sound_range > 0.0, dt) && distance <= stimulus.sound_range * watcher.hearing {
+            .Sound
+        } else if watcher.smell > 0.0 && stimulus.smell_range > 0.0 && tracker.smell.can_smell(stimulus.smell_range * watcher.smell, to.scale(-1.0), tracker.wind) {
+            .Smell
+        } else { .None }
+    }
+    if by == .None || contact.is_repeat(tracker.config, stimulus.position, distance * watcher.error_fraction) {
+        let _ = contact.update_memory(tracker.config, dt)
+        return
+    }
+    let _ = contact.mark_suspected(stimulus.position, distance * watcher.error_fraction, by, mut dice)
+}

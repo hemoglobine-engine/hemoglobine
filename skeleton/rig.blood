@@ -1,0 +1,290 @@
+namespace skeleton
+
+pub struct RigError { pub message: str }
+
+@derive(Copy) pub struct BoneTransform { pub position: math.Vec3, pub rotation: math.Quat }
+
+pub const BoneTransform.REST: BoneTransform = BoneTransform { position: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rotation: math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+
+@derive(Copy) pub struct Clip { priv index: u32 }
+
+priv struct ClipHeader { name: str, duration: f32, loops: bool, frame_count: u32 }
+
+pub struct Rig {
+    pub bone_names: Vec<str>
+    pub parents: Vec<i64>
+    pub rest_pose: Vec<BoneTransform>
+    pub model_rest_pose: Vec<BoneTransform>
+    priv clips: Vec<ClipHeader>
+    priv track_offsets: Vec<u32>
+    priv animated: Vec<bool>
+    priv rotated: Vec<bool>
+    priv key_data: Vec<f32>
+}
+
+@derive(std.Json) priv struct BoneData { name: str, parent: i64, rest_pos: Vec<f32>, rest_rot: Vec<f32> }
+@derive(std.Json) priv struct ClipData { name: str, duration: f32, @std.Json(rename: "loop") loops: bool, frames: u32, moving: Vec<u64> }
+@derive(std.Json) priv struct RigData { version: u32, bones: Vec<BoneData>, clips: Vec<ClipData> }
+
+pub fn Rig.load(path: str) -> Rig needs { std.sys.Fs } fails { std.sys.IoError, RigError } {
+    let file = std.sys.Fs.read(path)?
+    if file.len() < 8 || file[0] != 66 || file[1] != 68 || file[2] != 67 || file[3] != 50 { fail RigError { message: "$path is not a rig" } }
+    let n = std.bytes.load_u32_le(file, 4).to_u64()
+    if 8 + n > file.len() { fail RigError { message: "$path is cut short" } }
+    let rig_text: RigData = std.json.decode_bytes(file.view_of()[8..8 + n]) catch { _ => fail RigError { message: "$path has a bad head" } }
+    let at = (8 + n + 3) / 4 * 4
+    let floats = (file.len() - at) / 4
+    let data: Vec<f32> = Vec.with_capacity(floats)
+    for i in 0..floats { data.push(std.f32.from_bits(std.bytes.load_u32_le(file, at + i * 4))) }
+
+    let rig = Rig { bone_names: [], parents: [], rest_pose: [], model_rest_pose: [], clips: [], track_offsets: [], animated: [], rotated: [], key_data: move data }
+    for bone in rig_text.bones {
+        rig.add_joint(bone.name, bone.parent, BoneTransform {
+            position: vec3(bone.rest_pos[0], bone.rest_pos[1], bone.rest_pos[2]),
+            rotation: math.Quat { x: bone.rest_rot[0], y: bone.rest_rot[1], z: bone.rest_rot[2], w: bone.rest_rot[3] }
+        })
+    }
+    let next: u64 = 0
+    for clip in rig_text.clips {
+        next = rig.add_clip(ClipHeader { name: clip.name.clone(), duration: clip.duration, loops: clip.loops, frame_count: clip.frames }, clip.moving, next)
+    }
+    if next > rig.key_data.len() { fail RigError { message: "$path has too few poses" } }
+    rig
+}
+
+pub struct Joint { pub name: str, pub parent: Option<u64> = .None, pub rest_transform: BoneTransform }
+pub struct JointTrack { pub joint: u64, pub keys: Vec<BoneTransform> }
+pub struct ClipDefinition { pub name: str, pub duration: f32, pub loops: bool = true, pub tracks: Vec<JointTrack> }
+
+pub fn Rig.from_joints(joints: [Joint], clips: [ClipDefinition]) -> Rig fails { RigError } {
+    let rig = Rig { bone_names: [], parents: [], rest_pose: [], model_rest_pose: [], clips: [], track_offsets: [], animated: [], rotated: [], key_data: [] }
+    for i in 0..joints.len() {
+        let under = joints[i].parent
+        if (under ?? 0) >= i && under is .Some(_) { fail RigError { message: "the joint ${joints[i].name} hangs on a later one" } }
+        rig.add_joint(joints[i].name, if under is .Some(up) { up.to_i64() } else { -1 }, joints[i].rest_transform)
+    }
+    let next: u64 = 0
+    for made in clips {
+        let frames = if made.tracks.len() > 0 { made.tracks[0].keys.len() } else { 1 }
+        let moving: Vec<u64> = []
+        for b in 0..joints.len() {
+            let own: Option<u64> = .None
+            for k in 0..made.tracks.len() { if made.tracks[k].joint == b { own = .Some(k) } }
+            let .Some(k) = own else {
+                rig.push_key(rig.rest_pose[b])
+                continue
+            }
+            if made.tracks[k].keys.len() != frames || frames == 0 { fail RigError { message: "the joints of ${made.name} have not the same count of keys" } }
+            moving.push(b)
+            for key in made.tracks[k].keys { rig.push_key(key) }
+        }
+        next = rig.add_clip(ClipHeader { name: made.name.clone(), duration: made.duration, loops: made.loops, frame_count: frames.to_u32() }, moving, next)
+    }
+    rig
+}
+
+priv fn Rig.add_joint(mut rig: Rig, name: str, parent: i64, own: BoneTransform) {
+    rig.bone_names.push(name.clone())
+    rig.parents.push(parent)
+    rig.rest_pose.push(own)
+    rig.model_rest_pose.push(if parent < 0 { own } else { rig.model_rest_pose[parent.to_u64()].compose(own) })
+}
+
+priv fn Rig.push_key(mut rig: Rig, key: BoneTransform) { for x in [key.position.x, key.position.y, key.position.z, key.rotation.x, key.rotation.y, key.rotation.z, key.rotation.w] { rig.key_data.push(x) } }
+
+priv fn Rig.add_clip(mut rig: Rig, move head: ClipHeader, moving: [u64], from: u64) -> u64 {
+    let next = from
+    for b in 0..rig.bone_names.len() {
+        let moves = false
+        for own in moving { if own == b { moves = true } }
+        rig.track_offsets.push(next.to_u32())
+        rig.animated.push(moves)
+        let keys = if moves { head.frame_count.to_u64() } else { 1 }
+        let turned = false
+        for k in 0..keys {
+            let at_key = next + k * 7
+            if at_key + 7 <= rig.key_data.len() && rig.read_key(at_key).rotation.dot(rig.rest_pose[b].rotation).abs() < 0.999999 { turned = true }
+        }
+        rig.rotated.push(turned)
+        next += keys * 7
+    }
+    rig.clips.push(move head)
+    next
+}
+
+pub fn Rig.get_clip(rig: Rig, name: str) -> Clip fails { RigError } {
+    for i in 0..rig.clips.len() { if rig.clips[i].name == name { return Clip { index: i.to_u32() } } }
+    fail RigError { message: "the rig has no clip $name" }
+}
+
+pub fn Rig.get_bone(rig: Rig, name: str) -> u64 fails { RigError } {
+    for i in 0..rig.bone_names.len() { if rig.bone_names[i] == name { return i } }
+    fail RigError { message: "the rig has no bone $name" }
+}
+
+pub fn Rig.find_clip(rig: Rig, name: str) -> Option<Clip> {
+    for i in 0..rig.clips.len() { if rig.clips[i].name == name { return .Some(Clip { index: i.to_u32() }) } }
+    .None
+}
+pub fn Rig.find_bone(rig: Rig, name: str) -> Option<u64> {
+    for i in 0..rig.bone_names.len() { if rig.bone_names[i] == name { return .Some(i) } }
+    .None
+}
+
+pub fn Rig.is_bone_animated(rig: Rig, clip: Clip, bone: u64) -> bool { rig.animated[clip.index.to_u64() * rig.bone_names.len() + bone] }
+
+pub fn Rig.is_bone_rotated(rig: Rig, clip: Clip, bone: u64) -> bool { rig.rotated[clip.index.to_u64() * rig.bone_names.len() + bone] }
+
+pub fn Rig.duration(rig: Rig, clip: Clip) -> f32 { rig.clips[clip.index.to_u64()].duration }
+
+@inline pub fn BoneTransform.compose(under: BoneTransform, b: BoneTransform) -> BoneTransform { BoneTransform { position: under.position.add(under.rotation.mul_vec3(b.position)), rotation: under.rotation.mul(b.rotation).normalize_or_identity() } }
+
+@inline priv fn Rig.read_key(r: Rig, at: u64) -> BoneTransform {
+    let d = r.key_data.view_of()[at..at + 7]
+    BoneTransform { position: vec3(d[0], d[1], d[2]), rotation: math.Quat { x: d[3], y: d[4], z: d[5], w: d[6] } }
+}
+
+@derive(Copy) pub struct SampleTime { first_track: u64, frame: u64 = 0, next_frame: u64 = 0, fraction: f32 = 0.0 }
+
+pub fn Rig.sample_time(rig: Rig, clip: Clip, time: f32) -> SampleTime {
+    let h = rig.clips.view_of()[clip.index.to_u64()]
+    let first = clip.index.to_u64() * rig.bone_names.len()
+    if h.duration <= 0.0 { return SampleTime { first_track: first } }
+    let t = if h.loops { std.f32.rem_euclid(time, h.duration) } else { std.f32.clamp(time, 0.0, h.duration) }
+    let last = h.frame_count.to_u64() - 1
+    let x = t / h.duration * last.to_f32()
+    let i = std.num.min(x.to_u64(), last)
+    SampleTime { first_track: first, frame: i, next_frame: std.num.min(i + 1, last), fraction: saturate(x - i.to_f32()) }
+}
+
+pub fn Rig.sample_at(rig: Rig, moment: SampleTime, bone: u64) -> BoneTransform {
+    let k = moment.first_track + bone
+    let from = rig.track_offsets[k].to_u64()
+    if !rig.animated[k] { return rig.read_key(from) }
+    let a = rig.read_key(from + moment.frame * 7)
+    if moment.frame == moment.next_frame { return a }
+    let b = rig.read_key(from + moment.next_frame * 7)
+    BoneTransform { position: a.position.lerp(b.position, moment.fraction), rotation: a.rotation.slerp(b.rotation, moment.fraction) }
+}
+
+pub fn Rig.sample(rig: Rig, clip: Clip, time: f32, bone: u64) -> BoneTransform {
+    let k = clip.index.to_u64() * rig.bone_names.len() + bone
+    if rig.animated[k] { rig.sample_at(rig.sample_time(clip, time), bone) } else { rig.read_key(rig.track_offsets[k].to_u64()) }
+}
+
+@derive(Copy) pub struct BoneBlend { position: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rotation: math.Quat = math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, weight: f32 = 0.0 }
+
+pub fn BoneBlend.add(mut sum: BoneBlend, bone: BoneTransform, w: f32) {
+    if w <= 0.0 { return }
+    let k = if sum.weight > 0.0 && sum.rotation.dot(bone.rotation) < 0.0 { -w } else { w }
+    sum.position = sum.position.add(bone.position.scale(w))
+    sum.rotation = math.Quat { x: sum.rotation.x + bone.rotation.x * k, y: sum.rotation.y + bone.rotation.y * k, z: sum.rotation.z + bone.rotation.z * k, w: sum.rotation.w + bone.rotation.w * k }
+    sum.weight += w
+}
+
+pub fn BoneBlend.mean(sum: BoneBlend, rest: BoneTransform) -> BoneTransform {
+    if sum.weight <= 1e-6 { return rest }
+    BoneTransform { position: sum.position.scale(1.0 / sum.weight), rotation: sum.rotation.normalize_or_identity() }
+}
+
+pub fn scale_rotation(q: math.Quat, w: f32) -> math.Quat {
+    let v = std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z)
+    if v < 1e-9 { return math.Quat.IDENTITY }
+    let (s, c) = std.f32.sin_cos(std.f32.atan2(v, q.w) * w)
+    math.Quat { x: q.x * s / v, y: q.y * s / v, z: q.z * s / v, w: c }
+}
+
+pub fn Rig.apply_additive(rig: Rig, mut b: BoneTransform, bone: u64, clip: Clip, w: f32, time: f32) {
+    if w != 0.0 { b.apply_additive(rig.rest_pose[bone], rig.sample(clip, time, bone), w) }
+}
+
+pub fn Rig.apply_additive_at(rig: Rig, mut b: BoneTransform, bone: u64, moment: SampleTime, w: f32) {
+    if w != 0.0 { b.apply_additive(rig.rest_pose[bone], rig.sample_at(moment, bone), w) }
+}
+
+priv fn BoneTransform.apply_additive(mut b: BoneTransform, rest: BoneTransform, to: BoneTransform, w: f32) {
+    b.position = b.position.add(to.position.sub(rest.position).scale(w))
+    let d = rest.rotation.conjugate().mul(to.rotation)
+    b.rotation = b.rotation.mul(scale_rotation(if d.w < 0.0 { d.neg() } else { d }, w)).normalize_or_identity()
+}
+
+pub fn solve_two_bone_ik(root: math.Vec3, l1: f32, l2: f32, target: math.Vec3, pole: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let eps = 1e-6 * (l1 + l2)
+    let to = target.sub(root)
+    let far = to.length()
+    let d = std.f32.clamp(far, (l1 - l2).abs() + eps, l1 + l2 - eps)
+    let way = if far < 1e-9 { math.Vec3.X } else { to.scale(1.0 / far) }
+    let bend = orthonormalize(pole.sub(root), way, math.Vec3.Y)
+    let c = std.f32.clamp((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d), -1.0, 1.0)
+    let s = std.f32.sqrt(1.0 - c * c)
+    (root.add(way.scale(l1 * c)).add(bend.scale(l1 * s)), root.add(way.scale(d)))
+}
+
+@derive(Copy) pub struct Spring { pub value: f32 = 0.0, pub velocity: f32 = 0.0 }
+
+pub const SPRING_TIME_STEP: f32 = 0.008333333
+
+pub fn Spring.step(mut spring: Spring, to: f32, w: f32, z: f32 = 1.0, push: f32 = 0.0, most: f32 = -1.0) {
+    spring.velocity += (w * w * (to - spring.value) - 2.0 * z * w * spring.velocity - push) * SPRING_TIME_STEP
+    spring.value += spring.velocity * SPRING_TIME_STEP
+    if most >= 0.0 { spring.value = std.f32.clamp(spring.value, -most, most) }
+}
+
+pub fn Spring.clamp_to(mut spring: Spring, under: Spring, most: f32) {
+    let d = spring.value - under.value
+    if d.abs() <= most { return }
+    spring.value = under.value + std.f32.copysign(most, d)
+    spring.velocity = under.velocity
+}
+
+pub fn Spring.follow(mut spring: Spring, to: f32, rate: f32, dt: f32) {
+    let y = 1.3862944 / (1.3862944 / rate + 1e-5)
+    let x = spring.value - to
+    let j = spring.velocity + y * x
+    let e = std.f32.exp(-y * dt)
+    spring.value = to + e * (x + j * dt)
+    spring.velocity = e * (spring.velocity - j * y * dt)
+}
+
+@inline pub fn Spring.lerp(a: Spring, b: Spring, t: f32) -> Spring { Spring { value: lerp(a.value, b.value, t), velocity: lerp(a.velocity, b.velocity, t) } }
+
+@derive(Copy) pub struct BlendWeight { pub value: f32 = 0.0, velocity: f32 = 0.0, active: bool = false, start_offset: f32 = 0.0, start_velocity: f32 = 0.0, elapsed: f32 = 0.0, duration: f32 = 0.0 }
+
+pub fn BlendWeight.new(x: f32) -> BlendWeight { BlendWeight { value: x, active: x > 0.5 } }
+
+pub fn BlendWeight.update(mut share: BlendWeight, on: bool, up: f32, down: f32, dt: f32) {
+    let end = if on { 1.0f32 } else { 0.0 }
+    if on != share.active {
+        share.active = on
+        share.start_offset = share.value - end
+        share.start_velocity = share.velocity
+        share.elapsed = 0.0
+        share.duration = if on { up } else { down }
+    }
+    if share.start_offset == 0.0 {
+        share.value = end
+        share.velocity = 0.0
+        return
+    }
+    share.elapsed += dt
+    let (x, v) = inertialize(share.start_offset, share.start_velocity, share.duration, share.elapsed)
+    share.value = saturate(end + x)
+    share.velocity = v
+    if x == 0.0 && v == 0.0 { share.start_offset = 0.0 }
+}
+
+priv fn inertialize(x0: f32, v0: f32, seconds: f32, t: f32) -> (f32, f32) {
+    let sign = if x0 < 0.0 { -1.0f32 } else { 1.0 }
+    let x = x0 * sign
+    let v = v0 * sign
+    if x < 1e-12 || seconds <= 1e-6 { return (0.0, 0.0) }
+    let end = if v < -1e-9 { std.f32.min(seconds, -2.5 * x / v) } else { seconds }
+    let t1 = std.f32.max(end, 1e-5)
+    if t >= t1 { return (0.0, 0.0) }
+    let t3 = t1 * t1 * t1
+    let a = -(6.0 * v * t1 + 12.0 * x) / (2.0 * t3 * t1 * t1)
+    let b = (16.0 * v * t1 + 30.0 * x) / (2.0 * t3 * t1)
+    let c = -(12.0 * v * t1 + 20.0 * x) / (2.0 * t3)
+    let at = x + t * (v + t * t * (c + t * (b + t * a)))
+    (at * sign, (v + t * t * (3.0 * c + t * (4.0 * b + t * 5.0 * a))) * sign)
+}

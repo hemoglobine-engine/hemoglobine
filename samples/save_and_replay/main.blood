@@ -1,0 +1,213 @@
+namespace save_and_replay
+
+@derive(Copy, std.Json) pub struct DrillState { pub depth: f32, pub temperature: f32, pub samples: u64 }
+
+@derive(Copy) enum BotAction { SetCooling(f32), ToggleSafetyStop }
+
+struct Game {
+    drill: DrillState = DrillState { depth: 0.0, temperature: 0.0, samples: 0 }
+    settings: settings.Settings
+    saves: save.Manager<DrillState>
+    pause_menu: menus.SaveList
+    is_paused: bool = false
+    has_quit: bool = false
+    time: f64 = 0.0
+}
+
+priv const DT: f32 = 1.0 / 60.0
+priv const MAX_TEMPERATURE: f32 = 100.0
+priv const SAFETY_STOP_TEMPERATURE: f32 = 90.0
+
+priv const COOLING: u64 = 0
+priv const SAFETY_STOP: u64 = 1
+
+priv const DRILL_KEY: u64 = 2
+priv const ENTER_KEY: u64 = 36
+priv const SPACE_KEY: u64 = 49
+priv const ESCAPE_KEY: u64 = 53
+priv const MENU_KEYS: menus.Keys = menus.Keys { confirm: [ENTER_KEY, SPACE_KEY], cancel: ESCAPE_KEY }
+
+priv const SAVE_FOLDER: str = "samples/save_and_replay/out"
+priv const SETTINGS_FILE: str = "samples/save_and_replay/out/settings.json"
+priv const SLOT_COUNT: u64 = 3
+priv const RESUME_BUTTON: u64 = 0
+priv const PAUSE_BUTTON_COUNT: u64 = 2
+
+priv const BOT_SEED: u64 = 7
+priv const BOT_DURATION: f64 = 120.0
+priv const DEFAULT_SCRIPT: str = "cooling 0.2; safety_stop 1; keys D 5; status; key PAUSE; key UP; key LEFT; key ENTER; status; safety_stop 0; keys D 9; status; key PAUSE; key UP; key RIGHT; key ENTER; status"
+
+priv fn print(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+priv fn Game.new() -> Game {
+    Game {
+        settings: settings.Settings.new([
+            settings.Definition { key: "cooling", kind: .Fraction, default_value: 0.4 }, settings.Definition { key: "safety_stop", kind: .Toggle, default_value: 1.0 }
+        ])
+        saves: save.Manager.new<DrillState>(SLOT_COUNT), pause_menu: menus.SaveList.new(SLOT_COUNT, PAUSE_BUTTON_COUNT)
+    }
+}
+
+priv fn Game.update_drill(mut game: Game, is_drilling: bool) {
+    let limit = if game.settings.is_enabled(SAFETY_STOP) { SAFETY_STOP_TEMPERATURE } else { MAX_TEMPERATURE }
+    if is_drilling && game.drill.temperature < limit {
+        game.drill.depth += 0.8 * DT
+        game.drill.temperature = std.f32.min(game.drill.temperature + 22.0 * DT, MAX_TEMPERATURE)
+        game.drill.samples = (game.drill.depth / 3.0).to_u64()
+    }
+    let cooling_rate = std.f32.lerp(4.0, 20.0, game.settings.fraction(COOLING))
+    game.drill.temperature = std.f32.max(game.drill.temperature - cooling_rate * DT, 0.0)
+}
+
+priv fn Game.update_pause_menu(mut game: Game, worker: save.Worker<DrillState>, input: platform.Input) -> str {
+    for direction in menus.pressed_directions(input) { game.pause_menu.move_selection(direction, game.time) }
+    if MENU_KEYS.is_cancel_pressed(input) { game.is_paused = false }
+    if !MENU_KEYS.is_confirm_pressed(input) { return "" }
+    game.is_paused = false
+    match game.pause_menu.selected {
+        .Save(slot) => game.saves.save(worker, slot, "Depth ${format.decimal(game.drill.depth, 1)} m", game.drill)
+        .Load(slot) => if game.saves.request_load(worker, slot) is .Some(_) { return "Slot ${slot + 1} cannot be loaded" }
+        .Button(button) => { game.has_quit = button != RESUME_BUTTON }
+    }
+    ""
+}
+
+priv fn Game.finish_save_or_load(mut game: Game, worker: save.Worker<DrillState>) -> str {
+    // Pass false in a real game. Waiting for the disk stops the frame, but here it makes each run the same.
+    let .Some(response) = game.saves.receive_response(worker, true) else { return "" }
+    let errors = std.text.join(response.errors, ", ")
+    match move response.outcome {
+        .Scanned => ""
+        .Written(slot) => "Saved to slot ${slot + 1}"
+        .Loaded(slot, state) => {
+            game.drill = move state
+            game.saves.mark_saved()
+            "Loaded slot ${slot + 1}"
+        }
+        .WriteFailed(slot) => "Cannot write slot ${slot + 1}: $errors"
+        .ReadFailed(slot) => "Cannot read slot ${slot + 1}: $errors"
+    }
+}
+
+priv fn Game.update(mut game: Game, worker: save.Worker<DrillState>, input: platform.Input) -> str {
+    game.time += DT.to_f64()
+    if game.is_paused {
+        let message = game.update_pause_menu(worker, input)
+        return if message == "" { game.finish_save_or_load(worker) } else { message }
+    }
+    if MENU_KEYS.is_cancel_pressed(input) {
+        game.is_paused = true
+        game.pause_menu.refresh(game.saves.slot_list, game.time)
+        game.pause_menu.open()
+        return ""
+    }
+    game.update_drill(input.is_down(DRILL_KEY))
+    game.saves.add_play_time(DT)
+    ""
+}
+
+priv fn Game.print_status(game: Game) needs { std.sys.Stdio } {
+    let progress = if game.saves.has_unsaved_progress() { "unsaved progress" } else { "progress saved" }
+    print("  Depth ${format.decimal(game.drill.depth, 1)} m, ${format.decimal(game.drill.temperature, 0)} degrees, samples: ${game.drill.samples}, $progress")
+}
+
+priv fn run_script(mut game: Game, worker: save.Worker<DrillState>, text: str) needs { std.sys.Stdio } {
+    let script = replay.Script.parse(text)
+    let input = platform.Input.new()
+    let key_aliases: [(str, u64); 1] = [("PAUSE", ESCAPE_KEY)]
+    while !script.is_done() && !game.has_quit {
+        input.begin_frame()
+        script.begin_frame(DT)
+        while script.current_command() is .Some(command) {
+            match script.play_command(command, mut input, key_aliases, replay.ScreenMapping {}) {
+                .Running => continue
+                .Unknown => {
+                    match command[0] {
+                        "cooling" => { let _ = game.settings.set(COOLING, replay.number_argument(command, 1)) }
+                        "safety_stop" => { let _ = game.settings.set_enabled(SAFETY_STOP, replay.number_argument(command, 1) > 0.0) }
+                        "status" => game.print_status()
+                        _ => print("Unknown command ${command[0]}")
+                    }
+                    let _ = script.advance_unless(false)
+                }
+                _ => break
+            }
+        }
+        let message = game.update(worker, input)
+        if message != "" { print(message) }
+    }
+}
+
+priv fn queue_random_action(mut bot: replay.InputBot<BotAction>) {
+    match bot.rng.next_below(6) {
+        0 => bot.queue_key("ESC")
+        1 => bot.queue_key(if bot.rng.chance(0.5) { "UP" } else { "ENTER" })
+        2 => bot.queue(.Custom(.SetCooling(bot.rng.next_fraction())))
+        3 => bot.queue(.Custom(.ToggleSafetyStop))
+        4 => bot.queue(.Wait(bot.rng.range(0.1, 2.0)))
+        _ => bot.queue(.Hold([DRILL_KEY], false, bot.rng.range(0.5, 8.0)))
+    }
+}
+
+priv fn run_bot(mut game: Game, worker: save.Worker<DrillState>) needs { std.sys.Stdio, std.sys.Clock } {
+    let bot = replay.InputBot.new<BotAction>(BOT_SEED, [])
+    let input = platform.Input.new()
+    let (events, faults, step_times) = (replay.EventLog {}, replay.FaultLog {}, replay.Samples {})
+    let end_time = game.time + BOT_DURATION
+    while game.time < end_time {
+        if bot.is_idle() { queue_random_action(mut bot) }
+        if bot.update(mut input, 80, 24, DT) is .Some(action) {
+            match action {
+                .SetCooling(fraction) => { let _ = game.settings.set(COOLING, fraction) }
+                .ToggleSafetyStop => { let _ = game.settings.set_enabled(SAFETY_STOP, !game.settings.is_enabled(SAFETY_STOP)) }
+            }
+            events.add("${game.time} setting changed")
+        }
+        let start = std.sys.Clock.now()
+        let message = game.update(worker, input)
+        step_times.add(std.sys.Clock.now() - start)
+        if message != "" { events.add("${game.time} $message") }
+        game.has_quit = false
+        if replay.is_invalid(game.drill.depth) || replay.is_invalid(game.drill.temperature) { let _ = faults.report("invalid number", "depth ${game.drill.depth}", game.time) }
+        if game.drill.temperature > MAX_TEMPERATURE { let _ = faults.report("too hot", "${game.drill.temperature} degrees", game.time) }
+    }
+    let summary = step_times.summary()
+    print("  ${summary.count} steps, ${events.count} events, ${faults.list.len()} kinds of faults, median step time ${summary.median} ns")
+    for fault in faults.list { print("  Fault \"${fault.kind}\", ${fault.count} times: ${fault.message}") }
+}
+
+priv fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let arguments = std.os.args()
+    let game = Game.new()
+    try { game.settings.load(SETTINGS_FILE)? } catch {
+        std.sys.IoError { .. } => print("Cannot read $SETTINGS_FILE, the default settings stay")
+        std.json.Bad { .. } => print("$SETTINGS_FILE is not valid JSON, the default settings stay")
+    }
+    let worker = save.Worker.new<DrillState>()
+    scope {
+        let worker_task = fork { worker.run(save.SlotFiles { folder: .Some(SAVE_FOLDER), slot_names: ["slot_1", "slot_2", "slot_3"] }) }
+        game.saves.request_scan(worker)
+        let _ = game.finish_save_or_load(worker)
+        print("A script holds the drill key, saves, drills on and loads the save:")
+        run_script(mut game, worker, if arguments.len() > 0 { arguments[0] } else { DEFAULT_SCRIPT })
+        print("A bot presses random keys for ${format.decimal(BOT_DURATION.to_f32(), 0)} s of game time and looks for faults:")
+        run_bot(mut game, worker)
+        worker.stop()
+        let _ = std.tasks.Task.join(move worker_task)
+    }
+    save.Worker.release(move worker)
+    game.print_status()
+    game.settings.save(SETTINGS_FILE)?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    provide { std.tasks.PoolTasks } {
+        try { run()? } catch {
+            std.sys.IoError { .. } => {
+                print("Cannot write $SETTINGS_FILE. Run the sample in the top folder of the engine")
+                return 1
+            }
+        }
+    }
+    0
+}

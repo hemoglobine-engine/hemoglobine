@@ -1,0 +1,92 @@
+namespace landscape_view
+
+priv const LOD_COUNT: u64 = 9
+priv const LIGHT_PATCH_CELL_SIZE: f32 = 0.4
+const PATCH_INDEX_COUNT: u64 = PATCH_CELLS * PATCH_CELLS * 6
+
+@derive(Copy) pub struct PatchDetail { pub min_cell_size: f32 = 0.05, pub pixels_per_cell: f32 = 5.0, pub max_patches: u64 = 6000 }
+
+@derive(Copy) priv struct LandscapeBounds { min_x: f32, min_z: f32, max_x: f32, max_z: f32 }
+
+pub struct PatchList { detail: PatchDetail, buffer: platform.RingBuffer, patches: Vec<LandscapePatch> }
+
+pub fn PatchList.new(gpu: platform.Gpu, detail: PatchDetail) -> PatchList needs { platform.Rt } {
+    PatchList { detail, buffer: gpu.create_ring_buffer(detail.max_patches * platform.shader_size<LandscapePatch>()), patches: Vec.with_capacity(detail.max_patches) }
+}
+
+pub fn PatchList.count(patch_list: PatchList) -> u64 { patch_list.patches.len() }
+
+priv fn PatchList.is_full(patch_list: PatchList) -> bool { patch_list.count() >= patch_list.detail.max_patches }
+
+fn build_patch_indices() -> Vec<u32> {
+    let ix: Vec<u32> = []
+    for z in 0..PATCH_CELLS {
+        for x in 0..PATCH_CELLS {
+            let a = (z * (PATCH_CELLS + 1) + x).to_u32()
+            let b = a + (PATCH_CELLS + 1).to_u32()
+            if (x + z) % 2 == 0 {
+                for i in [a, b, b + 1, a, b + 1, a + 1] { ix.push(i) }
+            } else {
+                for i in [a, b, a + 1, a + 1, b, b + 1] { ix.push(i) }
+            }
+        }
+    }
+    ix
+}
+
+priv fn landscape_bounds(terrain: landscape.Terrain) -> LandscapeBounds {
+    if terrain.backdrop.cols == 0 { return LandscapeBounds { min_x: 0.0, min_z: 0.0, max_x: terrain.width(), max_z: terrain.depth() } }
+    let far = terrain.backdrop
+    LandscapeBounds { min_x: far.origin_x, min_z: far.origin_z, max_x: far.origin_x + far.width(), max_z: far.origin_z + far.depth() }
+}
+
+priv fn PatchList.add_or_split(mut patch_list: PatchList, view: camera.View, frustum: camera.Frustum, terrain: landscape.Terrain, landscape_bounds: LandscapeBounds, unit: f32, x: f32, z: f32, level: u64) {
+    let cell = patch_list.detail.min_cell_size * (1u64 << level).to_f32()
+    let side = cell * PATCH_CELLS.to_f32()
+    if x >= landscape_bounds.max_x || z >= landscape_bounds.max_z || x + side <= landscape_bounds.min_x || z + side <= landscape_bounds.min_z || patch_list.is_full() { return }
+    let (low, high) = terrain.height_range(x, z, side)
+    let lo = math.Vec3.new(x, low - cell, z)
+    let hi = math.Vec3.new(x + side, high, z + side)
+    if !frustum.intersects_box(lo, hi) { return }
+    let reach = cell * unit / patch_list.detail.pixels_per_cell
+    if level > 0 && camera.distance_to_box(view.cam.eye, lo, hi) < reach * 0.5 {
+        let half = side * 0.5
+        patch_list.add_or_split(view, frustum, terrain, landscape_bounds, unit, x, z, level - 1)
+        patch_list.add_or_split(view, frustum, terrain, landscape_bounds, unit, x + half, z, level - 1)
+        patch_list.add_or_split(view, frustum, terrain, landscape_bounds, unit, x, z + half, level - 1)
+        patch_list.add_or_split(view, frustum, terrain, landscape_bounds, unit, x + half, z + half, level - 1)
+        return
+    }
+    patch_list.patches.push(LandscapePatch { origin: platform.float2(x, z), cell_size: cell, range: reach })
+}
+
+pub fn PatchList.select_visible(mut patch_list: PatchList, view: camera.View, unit: f32, terrain: landscape.Terrain) needs { platform.Rt } {
+    patch_list.patches.clear()
+    let sight = view.frustum()
+    let side = patch_list.detail.min_cell_size * (1u64 << (LOD_COUNT - 1)).to_f32() * PATCH_CELLS.to_f32()
+    let frame = landscape_bounds(terrain)
+    for r in (frame.min_z / side).floor().to_i64()..(frame.max_z / side).ceil().to_i64() {
+        for c in (frame.min_x / side).floor().to_i64()..(frame.max_x / side).ceil().to_i64() {
+            patch_list.add_or_split(view, sight, terrain, frame, unit, c.to_f32() * side, r.to_f32() * side, LOD_COUNT - 1)
+        }
+    }
+    patch_list.upload()
+}
+
+pub fn PatchList.clear(mut patch_list: PatchList) { patch_list.patches.clear() }
+
+pub fn PatchList.add_around(mut patch_list: PatchList, terrain: landscape.Terrain, at: math.Vec2, reach: f32) {
+    let side = LIGHT_PATCH_CELL_SIZE * PATCH_CELLS.to_f32()
+    let frame = landscape_bounds(terrain)
+    for row in ((at.y - reach) / side).floor().to_i64()..((at.y + reach) / side).ceil().to_i64() {
+        for col in ((at.x - reach) / side).floor().to_i64()..((at.x + reach) / side).ceil().to_i64() {
+            let x = col.to_f32() * side
+            let z = row.to_f32() * side
+            if x + side <= frame.min_x || z + side <= frame.min_z || x >= frame.max_x || z >= frame.max_z || patch_list.is_full() { continue }
+            let off = math.Vec2.new(at.x - std.f32.clamp(at.x, x, x + side), at.y - std.f32.clamp(at.y, z, z + side))
+            if off.length_sq() < reach * reach { patch_list.patches.push(LandscapePatch { origin: platform.float2(x, z), cell_size: LIGHT_PATCH_CELL_SIZE, range: 1.0e6 }) }
+        }
+    }
+}
+
+pub fn PatchList.upload(mut patch_list: PatchList) needs { platform.Rt } { patch_list.buffer.next_buffer(patch_list.patches.len() * platform.shader_size<LandscapePatch>()).write_values(0, patch_list.patches) }

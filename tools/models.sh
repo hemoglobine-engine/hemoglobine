@@ -10,7 +10,7 @@ from=$1 to=$2; shift 2
 here=$(cd "$(dirname "$0")" && pwd)
 forma=${FORMA:-forma}
 command -v "$forma" >/dev/null || { echo "models.sh: error: Forma is not there. Give its path in FORMA" >&2; exit 1; }
-tool=$( ("$forma" --version; cat "$here/levels.py") | shasum -a 256)
+tool=$( ("$forma" --version; cat "$here/levels.py"; grep "DETAIL_PIXELS:" "$here/../model_renderer/shader_data.blood") | shasum -a 256)
 names=("$@")
 [ ${#names[@]} -gt 0 ] || names=($(cd "$from" && ls *.forma | sed 's/\.forma$//'))
 mkdir -p "$to"

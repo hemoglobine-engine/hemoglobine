@@ -1,0 +1,136 @@
+namespace water_view
+
+priv const JITTER: f32 = 0.7
+priv const MAX_HALF_WIDTH: f32 = 200.0
+
+@derive(Copy) pub struct FlowStyle {
+    pub spacing: f32 = 1.0
+    pub travel_length: f32 = 1.25
+    pub half_length: f32 = 0.4
+    pub min_depth: f32 = 0.5
+    pub tile_size: f32 = 32.0
+    pub seed: u64 = 1
+    pub backdrop_seed: u64 = 1001
+    pub backdrop_range: f32 = 90.0
+    pub backdrop_rate: f32 = 0.6
+}
+
+@derive(Copy) priv struct MarkTile { first: u64, count: u64, min: math.Vec3, max: math.Vec3 }
+
+pub struct FlowMarks { priv tiles: Vec<MarkTile>, priv buffer: Option<platform.Buffer>, priv margin: math.Vec3 }
+
+priv fn point_on_line(line: [math.Vec2], along: [f32], from: u64, at: f32) -> (math.Vec2, math.Vec2) {
+    let i = std.num.max(from, 1)
+    while i + 1 < line.len() && along[i] < at { i += 1 }
+    let d = line[i].sub(line[i - 1]).normalize_or_zero()
+    (line[i - 1].add(d.scale(std.f32.clamp(at - along[i - 1], 0.0, along[i] - along[i - 1]))), d)
+}
+
+priv fn distance_to_line(line: [math.Vec2], p: math.Vec2) -> f32 {
+    let best = std.f32.INFINITY
+    for i in 1..line.len() { best = std.f32.min(best, polygons.segment_distance(p, line[i - 1], line[i])) }
+    best
+}
+
+priv fn build_water_marks(terrain: landscape.Terrain, waters: [water.Body], shores: [Option<polygons.Polygon>], n: u64, flow_style: FlowStyle) -> Vec<FlowMarkData> {
+    let out: Vec<FlowMarkData> = []
+    let body = waters[n]
+    let .Some(shore) = shores[n] else { return out }
+    let cumulative_lengths = polygons.cumulative_lengths(body.course)
+    let across: f32 = 0.0
+    for p in body.shore { across = std.f32.max(across, distance_to_line(body.course, p)) }
+    across = std.f32.min(across, MAX_HALF_WIDTH)
+    let dice = rand.Pcg.new(flow_style.seed + n)
+    let half = flow_style.travel_length * 0.5 + flow_style.half_length
+    let from: u64 = 1
+    let a: f32 = 0.0
+    while a < cumulative_lengths[cumulative_lengths.len() - 1] {
+        while from + 1 < cumulative_lengths.len() && cumulative_lengths[from] < a - 0.5 { from += 1 }
+        let o = -across
+        while o <= across {
+            let (mid, d) = point_on_line(body.course, cumulative_lengths, from, a + (dice.next().to_f32() - 0.5) * JITTER)
+            let c = mid.add(math.Vec2.new(-d.y, d.x).scale(o + (dice.next().to_f32() - 0.5) * JITTER))
+            let phase = dice.next().to_f32()
+            o += flow_style.spacing
+            if terrain.outside_distance(c.x, c.y) >= 1.0 { continue }
+            let far = d.scale(half)
+            let whole = for q in [c, c.sub(far), c.add(far)] {
+                if body.level - terrain.height(q.x, q.y) < flow_style.min_depth || !shore.contains(q.x.to_f64(), q.y.to_f64()) { break false }
+            } else { true }
+            if !whole { continue }
+            let taken = for k in 0..n { if shores[k] is .Some(other) { if other.contains(c.x.to_f64(), c.y.to_f64()) { break true } } } else { false }
+            if taken { continue }
+            out.push(FlowMarkData { x: c.x, y: body.level + 0.01, z: c.y, phase, direction: platform.float2_from(d), turns_per_second: body.flow_speed / flow_style.travel_length, spare: 0.0 })
+        }
+        a += flow_style.spacing
+    }
+    out
+}
+
+priv fn build_backdrop_marks(terrain: landscape.Terrain, stream: landscape.Stream, n: u64, flow_style: FlowStyle, mut out: Vec<FlowMarkData>) {
+    if stream.line.len() < 2 { return }
+    let cumulative_lengths = polygons.cumulative_lengths(stream.line)
+    let dice = rand.Pcg.new(flow_style.backdrop_seed + n)
+    let a: f32 = 1.0
+    while a < std.f32.min(flow_style.backdrop_range, cumulative_lengths[cumulative_lengths.len() - 1]) {
+        let o = 1.2 - stream.half_width
+        while o <= stream.half_width - 1.2 {
+            let (mid, d) = point_on_line(stream.line, cumulative_lengths, 1, a + (dice.next().to_f32() - 0.5) * JITTER)
+            let c = mid.add(math.Vec2.new(-d.y, d.x).scale(o + (dice.next().to_f32() - 0.5) * JITTER))
+            let phase = dice.next().to_f32()
+            o += flow_style.spacing
+            let far = terrain.outside_distance(c.x, c.y)
+            if far < 1.0 { continue }
+            out.push(FlowMarkData {
+                x: c.x, y: stream.level + 0.02 - terrain.backdrop.curvature_drop(far), z: c.y, phase, direction: platform.float2_from(d), turns_per_second: flow_style.backdrop_rate, spare: 0.0
+            })
+        }
+        a += flow_style.spacing
+    }
+}
+
+pub fn FlowMarks.new(gpu: platform.Gpu, terrain: landscape.Terrain, waters: [water.Body], flow_style: FlowStyle) -> FlowMarks needs { platform.Rt, std.tasks.Tasks } {
+    let who: Vec<u64> = []
+    let shores: Vec<Option<polygons.Polygon>> = []
+    for n in 0..waters.len() {
+        who.push(n)
+        shores.push(if waters[n].is_flowing() { .Some(polygons.Polygon.new(waters[n].shore.clone(), 2.0)) } else { .None })
+    }
+    let all: Vec<FlowMarkData> = []
+    for m in std.tasks.par_map_dynamic(who, 1, { n => build_water_marks(terrain, waters, shores, n, flow_style) }) { all.append_copy(m) }
+    for n in 0..terrain.backdrop.streams.len() { build_backdrop_marks(terrain, terrain.backdrop.streams[n], n, flow_style, mut all) }
+
+    let order: Vec<(i64, u64)> = []
+    for i in 0..all.len() {
+        let c = std.f32.floor(all[i].x / flow_style.tile_size).to_i64()
+        let r = std.f32.floor(all[i].z / flow_style.tile_size).to_i64()
+        order.push((r * 65536 + c, i))
+    }
+    order.sort_by({ a, b => if a.0 < b.0 || a.0 == b.0 && a.1 < b.1 { .Less } else if a.0 == b.0 && a.1 == b.1 { .Equal } else { .Greater } })
+    let sorted: Vec<FlowMarkData> = Vec.with_capacity(all.len())
+    let tiles: Vec<MarkTile> = []
+    for k in 0..order.len() {
+        let mark = all[order[k].1]
+        sorted.push(mark)
+        let p = math.Vec3.new(mark.x, mark.y, mark.z)
+        if k == 0 || order[k].0 != order[k - 1].0 { tiles.push(MarkTile { first: k, count: 0, min: p, max: p }) }
+        let t = tiles.len() - 1
+        tiles[t].count += 1
+        tiles[t].min = tiles[t].min.min(p)
+        tiles[t].max = tiles[t].max.max(p)
+    }
+    let side = flow_style.travel_length * 0.5 + flow_style.half_length + 0.175
+    FlowMarks { tiles, buffer: if sorted.len() > 0 { .Some(gpu.create_buffer_of(sorted)) } else { .None }, margin: math.Vec3.new(side, 0.1, side) }
+}
+
+pub fn FlowMarks.draw(flow_marks: FlowMarks, pass: platform.RenderPass, slot: u64, view: camera.View, reach: f32) needs { platform.Rt } {
+    let .Some(buf) = flow_marks.buffer else { return }
+    let sight = view.frustum()
+    for tile in flow_marks.tiles {
+        let lo = tile.min.sub(flow_marks.margin)
+        let hi = tile.max.add(flow_marks.margin)
+        if camera.distance_to_box(view.cam.eye, lo, hi) > reach || !sight.intersects_box(lo, hi) { continue }
+        pass.set_vertex_buffer(slot, buf, tile.first * platform.shader_size<FlowMarkData>())
+        pass.draw(.TriangleStrip, 0, 4, tile.count, 0)
+    }
+}

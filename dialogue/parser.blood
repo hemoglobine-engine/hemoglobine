@@ -1,0 +1,128 @@
+namespace dialogue
+
+@derive(Copy, Eq) pub enum RecordKind { Node, Choice, Interjection }
+
+pub struct ParsedLine<F, L> { pub line: L, pub tags: Vec<str> = [], pub conditions: Vec<Condition<F>> = [] }
+
+pub trait Parser<F, D, L, P> {
+    fn allowed_keys(tongue: Self, record_kind: RecordKind) -> Vec<str>
+    fn parse_fact(tongue: Self, name: str, at: str) -> F fails { data_tables.DataError }
+    fn parse_action(tongue: Self, value: std.json.Value, at: str) -> D fails { data_tables.DataError }
+    fn parse_node(tongue: Self, value: std.json.Value, at: str) -> ParsedLine<F, L> fails { data_tables.DataError }
+    fn parse_choice(tongue: Self, value: std.json.Value, at: str) -> P fails { data_tables.DataError }
+    fn parse_interjection(tongue: Self, value: std.json.Value, at: str) -> ParsedLine<F, L> fails { data_tables.DataError }
+}
+
+pub fn parse_comparison(s: str, at: str) -> Comparison fails { data_tables.DataError } {
+    match s {
+        "<" => .Less
+        "<=" => .AtMost
+        "==" => .Equal
+        "!=" => .NotEqual
+        ">=" => .AtLeast
+        ">" => .Greater
+        _ => fail data_tables.make_error("$at: no sign $s")
+    }
+}
+
+pub fn parse_condition<F, D, L, P, T: Parser<F, D, L, P>>(tongue: T, s: str, at: str) -> Condition<F> fails { data_tables.DataError } {
+    let part: Vec<str> = []
+    for w in s.split(" ") { if w != "" { part.push(w.clone()) } }
+    if part.len() != 3 { fail data_tables.make_error("$at: a condition is a name, a sign and a number, not \"$s\"") }
+    let value = std.num.parse_f64(part[2]) catch { _ => fail data_tables.make_error("$at: \"$s\" has no number") }
+    Condition { fact: tongue.parse_fact(part[0], at)?, op: parse_comparison(part[1], "$at: \"$s\"")?, value }
+}
+
+pub fn parse_conditions<F, D, L, P, T: Parser<F, D, L, P>>(tongue: T, value: std.json.Value, key: str, at: str) -> Vec<Condition<F>> fails { data_tables.DataError } {
+    let .Some(x) = value.get_view(key) else { return [] }
+    if x.as_str() is .Some(s) { return [parse_condition(tongue, s, at)?] }
+    let out: Vec<Condition<F>> = []
+    for s in data_tables.parse_text_list(x, "$at: $key")? { out.push(parse_condition(tongue, s, at)?) }
+    out
+}
+
+pub fn parse_actions<F, D, L, P, T: Parser<F, D, L, P>>(tongue: T, value: std.json.Value, at: str) -> Vec<D> fails { data_tables.DataError } {
+    let .Some(x) = value.get_view("do") else { return [] }
+    if !x.is_array() { fail data_tables.make_error("$at: do must be a list") }
+    let out: Vec<D> = []
+    for i in 0..x.len() { if x.at_view(i) is .Some(a) { out.push(tongue.parse_action(a, "$at: do ${i + 1}")?) } }
+    out
+}
+
+priv fn find_node(id: str, ids: [str], at: str) -> u64 fails { data_tables.DataError } {
+    for i in 0..ids.len() { if ids[i] == id { return i } }
+    fail data_tables.make_error("$at: no node $id")
+}
+
+priv fn parse_transition<F, D, L, P, T: Parser<F, D, L, P>>(tongue: T, value: std.json.Value, key: str, ids: [str], at: str) -> Transition<F> fails { data_tables.DataError } {
+    let .Some(x) = value.get_view(key) else { return Transition { branches: [] } }
+    if x.as_str() is .Some(id) { return Transition { branches: [Branch { node: find_node(id, ids, at)?, conditions: [] }] } }
+    if !x.is_array() || x.len() == 0 { fail data_tables.make_error("$at: $key must be a node or a list of branches") }
+    let out: Transition<F> = Transition { branches: [] }
+    for i in 0..x.len() {
+        let .Some(b) = x.at_view(i) else { continue }
+        let where = "$at: $key ${i + 1}"
+        data_tables.check_known_keys(b, ["to", "if"], where)?
+        let g: Vec<Condition<F>> = parse_conditions(tongue, b, "if", where)?
+        if (i + 1 == x.len()) != (g.len() == 0) { fail data_tables.make_error("$where: the last branch and only it has no condition") }
+        out.branches.push(Branch { node: find_node(data_tables.require_text(b, "to", where)?, ids, where)?, conditions: move g })
+    }
+    out
+}
+
+priv fn parse_choice<F, D, L, P, T: Parser<F, D, L, P>>(tongue: T, value: std.json.Value, ids: [str], at: str) -> Choice<F, D, P> fails { data_tables.DataError } {
+    let names = tongue.allowed_keys(.Choice)
+    for name in ["next", "if", "do", "fail"] { names.push(name.clone()) }
+    data_tables.check_known_keys(value, names, at)?
+    let loss: Option<FailOutcome<F, D>> = .None
+    if value.get_view("fail") is .Some(f) {
+        data_tables.check_known_keys(f, ["next", "do"], "$at: fail")?
+        loss = .Some(FailOutcome { next: parse_transition(tongue, f, "next", ids, "$at: fail")?, actions: parse_actions(tongue, f, "$at: fail")? })
+    }
+    Choice {
+        content: tongue.parse_choice(value, at)?, conditions: parse_conditions(tongue, value, "if", at)?, actions: parse_actions(tongue, value, at)?,
+        next: parse_transition(tongue, value, "next", ids, at)?, on_fail: move loss
+    }
+}
+
+priv fn parse_node<F, D, L, P, T: Parser<F, D, L, P>>(tongue: T, value: std.json.Value, id: str, ids: [str], at: str) -> Node<F, D, L, P> fails { data_tables.DataError } {
+    let names = tongue.allowed_keys(.Node)
+    for name in ["choices", "next", "do", "if"] { names.push(name.clone()) }
+    data_tables.check_known_keys(value, names, at)?
+    let ParsedLine { line, tags, conditions: own } = tongue.parse_node(value, at)?
+    let all: Vec<Condition<F>> = parse_conditions(tongue, value, "if", at)?
+    for guard in move own { all.push(move guard) }
+    let choices: Vec<Choice<F, D, P>> = []
+    if value.get_view("choices") is .Some(c) {
+        if !c.is_array() || c.len() == 0 { fail data_tables.make_error("$at: choices must be a list") }
+        if value.get_view("next").is_some() != (all.len() > 0) {
+            fail data_tables.make_error("$at: a node with choices and a condition needs next for when it stays silent, and no other node may have both")
+        }
+        for i in 0..c.len() { if c.at_view(i) is .Some(x) { choices.push(parse_choice(tongue, x, ids, "$at: choice ${i + 1}")?) } }
+    }
+    Node {
+        id: id.clone(), line: move line, tags: move tags, conditions: move all, actions: parse_actions(tongue, value, at)?, choices: move choices,
+        next: parse_transition(tongue, value, "next", ids, at)?
+    }
+}
+
+pub fn Conversation.parse<F, D, L, P, T: Parser<F, D, L, P>>(tongue: T, value: std.json.Value, id: str) -> Conversation<F, D, L, P> fails { data_tables.DataError } {
+    let .Some(list) = value.get_view("nodes") else { fail data_tables.make_error("$id has no nodes") }
+    let ids = data_tables.object_keys(list)
+    let talk: Conversation<F, D, L, P> = Conversation { id: id.clone(), start: parse_transition(tongue, value, "start", ids, id)?, nodes: [] }
+    if talk.start.branches.len() == 0 { fail data_tables.make_error("$id has no start") }
+    for n in ids { if list.get_view(n) is .Some(q) { talk.nodes.push(parse_node(tongue, q, n, ids, "$id: node $n")?) } }
+    if talk.find_dead_end() is .Some(i) { fail data_tables.make_error("$id: node ${talk.nodes[i].id} has no way to an end") }
+    talk
+}
+
+pub fn Interjection.parse<F, D, L, P, T: Parser<F, D, L, P>>(tongue: T, value: std.json.Value, id: str) -> Interjection<F, D, L> fails { data_tables.DataError } {
+    let names = tongue.allowed_keys(.Interjection)
+    for name in ["if", "do"] { names.push(name.clone()) }
+    data_tables.check_known_keys(value, names, id)?
+    let ParsedLine { line, tags, conditions: own } = tongue.parse_interjection(value, id)?
+    if tags.len() == 0 { fail data_tables.make_error("$id: an aside needs a tag that calls it") }
+    let all: Vec<Condition<F>> = parse_conditions(tongue, value, "if", id)?
+    for guard in move own { all.push(move guard) }
+    Interjection { id: id.clone(), line: move line, trigger_tags: move tags, conditions: move all, actions: parse_actions(tongue, value, id)? }
+}

@@ -1,0 +1,353 @@
+namespace animals
+
+pub trait Perches {
+    fn count(perches: Self) -> u64
+    fn is_available(perches: Self, perch: u64) -> bool
+    fn position(perches: Self, perch: u64) -> math.Vec3
+    fn ground_position(perches: Self, perch: u64) -> math.Vec2
+}
+
+@derive(Copy) pub struct Disturbance { pub position: math.Vec2, pub radius: f32, pub cause_id: Option<u64> = .None }
+
+@derive(Copy, Eq, std.Json) pub enum FlockState { Inactive, Perched, Circling, Landing, PassingBy }
+
+@derive(Copy, Eq) pub enum FlockEvent { TookOff, Called, Landed, PassedBy }
+
+@derive(Copy) pub struct FlockConfig {
+    pub flight: FlightConfig = FlightConfig {}
+    pub min_count: u32 = 4
+    pub max_count: u32 = 10
+    pub settle_delay: f32 = 25.0
+    pub min_new_perch_distance: f32 = 30.0
+    pub blame_duration: f32 = 2.5
+    pub call_interval: f32 = 14.0
+    pub passer_interval: f32 = 40.0
+    pub passer_distance: f32 = 30.0
+    pub passer_wind_influence: f32 = 0.35
+    pub single_passer_chance: f32 = 0.6
+}
+
+pub struct Flock {
+    pub state: FlockState = .Inactive
+    pub flyer: Flyer
+    pub count: u32 = 0
+    pub perch_index: Option<u64> = .None
+    pub is_passer: bool = false
+    pub cause_id: Option<u64> = .None
+    pub takeoff_position: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub blame_time_left: f32 = 0.0
+    pub takeoff_count: u32 = 0
+    pub landing_count: u32 = 0
+    settle_time: f32 = 0.0
+    call_timer: f32 = 0.0
+    cruise_height: f32
+}
+
+pub struct Flocks {
+    pub config: FlockConfig
+    pub all: Vec<Flock> = []
+    pub events: Vec<(u64, FlockEvent)> = []
+    next_passer_timer: f32 = 0.0
+    rng: rand.XorShift
+}
+
+priv const SPAWN_PERCH_TRIES: u64 = 12
+priv const PERCH_TRIES: u64 = 24
+priv const PERCH_RETRY_DELAY: f32 = 5.0
+priv const SWAY_PHASE_STEP: f32 = 2.31
+priv const MIN_WIND_SPEED: f32 = 0.05
+
+pub fn Flock.is_flying(flock: Flock) -> bool { flock.state == .Circling || flock.state == .Landing || flock.state == .PassingBy }
+
+pub fn Flocks.new(config: FlockConfig, xor_shift: rand.XorShift) -> Flocks { Flocks { config: config, rng: xor_shift } }
+
+priv fn Flocks.push_flock(mut flocks: Flocks, passer: bool) -> u64 {
+    let i = flocks.all.len()
+    flocks.all.push(Flock { flyer: Flyer.new(math.Vec3.ZERO, i.to_f32() * SWAY_PHASE_STEP), is_passer: passer, cruise_height: flocks.config.flight.cruise_height * 1.5 })
+    i
+}
+
+pub fn Flocks.add<P: Perches>(mut flocks: Flocks, perches: P, from: u64) -> u64 {
+    let i = flocks.push_flock(false)
+    let rules = flocks.config
+    flocks.all[i].count = rules.min_count + (flocks.rng.next_fraction() * (rules.max_count - rules.min_count + 1).to_f32()).to_u32()
+    let best: Option<u64> = .None
+    let far: f32 = -1.0
+    for _ in 0..SPAWN_PERCH_TRIES {
+        let .Some(q) = flocks.random_perch(perches, from) else { break }
+        if !flocks.is_perch_free(perches, q, i) { continue }
+        let p = to_2d(perches.position(q))
+        let d: f32 = 1.0e18
+        for k in 0..i { if flocks.all[k].perch_index.is_some() { d = std.f32.min(d, to_2d(flocks.all[k].flyer.position).distance_sq(p)) } }
+        if d > far {
+            far = d
+            best = .Some(q)
+        }
+    }
+    if best is .Some(q) { flocks.perch_at(i, q, perches.position(q)) }
+    flocks.all[i].call_timer = rules.call_interval * (0.3 + 1.4 * flocks.rng.next_fraction())
+    i
+}
+
+pub fn Flocks.add_passers(mut flocks: Flocks, count: u64) {
+    for _ in 0..count { let _ = flocks.push_flock(true) }
+    flocks.next_passer_timer = flocks.config.passer_interval * (0.3 + flocks.rng.next_fraction())
+}
+
+priv fn Flocks.random_perch<P: Perches>(mut flocks: Flocks, perches: P, from: u64) -> Option<u64> {
+    let n = perches.count()
+    if n == 0 { return .None }
+    let first = if from < n { from } else { 0 }
+    .Some(first + std.num.min((flocks.rng.next_fraction() * (n - first).to_f32()).to_u64(), n - first - 1))
+}
+
+priv fn Flocks.is_perch_free<P: Perches>(flocks: Flocks, perches: P, q: u64, but: u64) -> bool {
+    if !perches.is_available(q) { return false }
+    for i in 0..flocks.all.len() {
+        if i != but && flocks.all[i].perch_index == .Some(q) && (flocks.all[i].state == .Perched || flocks.all[i].state == .Landing) { return false }
+    }
+    true
+}
+
+priv fn Flocks.perch_at(mut flocks: Flocks, i: u64, perch: u64, at: math.Vec3) {
+    flocks.all[i].perch_index = .Some(perch)
+    flocks.all[i].state = .Perched
+    flocks.all[i].flyer.land_at(at)
+    flocks.all[i].landing_count += 1
+    flocks.all[i].call_timer = flocks.config.call_interval * (0.5 + flocks.rng.next_fraction())
+    flocks.events.push((i, .Landed))
+}
+
+pub fn Flocks.settle_near<P: Perches>(mut flocks: Flocks, i: u64, perches: P, at: math.Vec2, from: u64, to: u64) {
+    let best: Option<u64> = .None
+    let lowest: f32 = 1.0e18
+    for q in from..to {
+        let d = perches.ground_position(q).distance_sq(at)
+        if d < lowest && flocks.is_perch_free(perches, q, i) {
+            lowest = d
+            best = .Some(q)
+        }
+    }
+    if best is .Some(q) { flocks.perch_at(i, q, perches.position(q)) }
+}
+
+pub fn Flocks.flush(mut flocks: Flocks, i: u64, cause: Option<u64>, from: math.Vec2) {
+    if flocks.all[i].state != .Perched { return }
+    let rules = flocks.config
+    let d = to_2d(flocks.all[i].flyer.position).sub(from)
+    let a = if d.length_sq() > 0.004 { geometry.angle_from_direction(d) } else { flocks.rng.next_fraction() * std.f32.TAU }
+    let k = flocks.rng.next_fraction()
+    flocks.all[i].state = .Circling
+    flocks.all[i].cause_id = cause
+    flocks.all[i].takeoff_position = flocks.all[i].flyer.position
+    flocks.all[i].flyer.take_off(rules.flight, a + k - 0.5)
+    flocks.all[i].settle_time = rules.settle_delay * (0.7 + 0.6 * flocks.rng.next_fraction())
+    flocks.all[i].blame_time_left = if cause.is_some() { rules.blame_duration } else { 0.0 }
+    flocks.all[i].takeoff_count += 1
+    flocks.events.push((i, .TookOff))
+}
+
+pub fn Flocks.step<A: interfaces.Terrain + Airspace, P: Perches>(mut flocks: Flocks, air: A, perches: P, frights: [Disturbance], near: math.Vec2, dt: f32) {
+    for fright in frights {
+        for i in 0..flocks.all.len() {
+            if flocks.all[i].state == .Perched && to_2d(flocks.all[i].flyer.position).distance_sq(fright.position) <= fright.radius * fright.radius {
+                flocks.flush(i, fright.cause_id, fright.position)
+            }
+        }
+    }
+    let rules = flocks.config
+    for i in 0..flocks.all.len() {
+        if flocks.all[i].state == .Inactive { continue }
+        flocks.all[i].flyer.begin_step(dt)
+        flocks.all[i].blame_time_left = std.f32.max(flocks.all[i].blame_time_left - dt, 0.0)
+        match flocks.all[i].state {
+            .Perched => flocks.update_perched(i, perches, dt)
+            .Circling => {
+                flocks.all[i].flyer.circle(rules.flight, air, dt)
+                if flocks.all[i].flyer.state_time < flocks.all[i].settle_time { continue }
+                if flocks.pick_perch(i, perches) {
+                    flocks.all[i].state = .Landing
+                    flocks.all[i].flyer.state_time = 0.0
+                } else { flocks.all[i].settle_time += PERCH_RETRY_DELAY }
+            }
+            .Landing => flocks.update_landing(i, air, perches, dt)
+            .PassingBy => {
+                flocks.all[i].flyer.fly_forward(rules.flight, air, rules.passer_wind_influence, dt)
+                flocks.all[i].flyer.hold_height(rules.flight, air, flocks.all[i].cruise_height, dt)
+                if flocks.all[i].flyer.has_left_area(air, 2.0 * rules.flight.edge_margin) { flocks.all[i].state = .Inactive }
+            }
+            .Inactive => ()
+        }
+    }
+    if rules.passer_interval <= 0.0 { return }
+    flocks.next_passer_timer -= dt
+    if flocks.next_passer_timer <= 0.0 { flocks.send_passer(air, near) }
+}
+
+priv fn Flocks.update_perched<P: Perches>(mut flocks: Flocks, i: u64, perches: P, dt: f32) {
+    if flocks.all[i].perch_index is .Some(perch) { if !perches.is_available(perch) { return flocks.flush(i, .None, to_2d(flocks.all[i].flyer.position)) } }
+    flocks.all[i].call_timer -= dt
+    if flocks.all[i].call_timer > 0.0 { return }
+    flocks.all[i].call_timer = flocks.config.call_interval * (0.5 + flocks.rng.next_fraction())
+    flocks.events.push((i, .Called))
+}
+
+priv fn Flocks.update_landing<A: interfaces.Terrain + Airspace, P: Perches>(mut flocks: Flocks, i: u64, air: A, perches: P, dt: f32) {
+    let ok = if flocks.all[i].perch_index is .Some(perch) { flocks.is_perch_free(perches, perch, i) } else { false }
+    if !ok && !flocks.pick_perch(i, perches) {
+        flocks.all[i].state = .Circling
+        flocks.all[i].flyer.state_time = 0.0
+        flocks.all[i].settle_time = PERCH_RETRY_DELAY
+        return
+    }
+    let .Some(q) = flocks.all[i].perch_index else { return }
+    let goal = perches.position(q)
+    if flocks.all[i].flyer.approach(flocks.config.flight, air, goal, dt) { flocks.perch_at(i, q, goal) }
+}
+
+priv fn Flocks.pick_perch<P: Perches>(mut flocks: Flocks, i: u64, perches: P) -> bool {
+    let best: Option<u64> = .None
+    let lowest: f32 = 1.0e18
+    let here = to_2d(flocks.all[i].flyer.position)
+    let from = to_2d(flocks.all[i].takeoff_position)
+    let away = flocks.config.min_new_perch_distance
+    for _ in 0..PERCH_TRIES {
+        let .Some(q) = flocks.random_perch(perches, 0) else { break }
+        if !flocks.is_perch_free(perches, q, i) { continue }
+        let p = perches.ground_position(q)
+        if p.distance_sq(from) < away * away { continue }
+        let d = p.distance_sq(here)
+        if d < lowest {
+            lowest = d
+            best = .Some(q)
+        }
+    }
+    if best.is_none() { return false }
+    flocks.all[i].perch_index = best
+    true
+}
+
+priv fn Flocks.send_passer<A: interfaces.Terrain + Airspace>(mut flocks: Flocks, air: A, near: math.Vec2) {
+    let rules = flocks.config
+    flocks.next_passer_timer = rules.passer_interval * (0.5 + flocks.rng.next_fraction())
+    let free: Option<u64> = .None
+    for i in 0..flocks.all.len() { if flocks.all[i].is_passer && flocks.all[i].state == .Inactive { free = .Some(i) } }
+    let .Some(i) = free else { return }
+    let breeze = air.wind()
+    let a = if breeze.length() > MIN_WIND_SPEED { geometry.angle_from_direction(breeze) + (flocks.rng.next_fraction() - 0.5) * 0.5 } else { flocks.rng.next_fraction() * std.f32.TAU }
+    let d = geometry.direction_from_angle(a)
+    let round = flocks.rng.next_fraction() * std.f32.TAU
+    let (min, max) = air.bounds()
+    let p = near.add(geometry.direction_from_angle(round).scale(rules.passer_distance * std.f32.sqrt(flocks.rng.next_fraction())))
+    p = math.Vec2.new(std.f32.clamp(p.x, min.x, max.x), std.f32.clamp(p.y, min.y, max.y))
+    let from = p.sub(d.scale(distance_back_to_edge(min, max, rules.flight.edge_margin, p, d)))
+    let height = rules.flight.cruise_height * (1.2 + 0.6 * flocks.rng.next_fraction())
+    let body = flocks.all[i].flyer
+    body.land_at(math.Vec3.new(from.x, clamped_ground_height(air, from) + height, from.y))
+    body.heading = a
+    body.velocity = d.scale(rules.flight.speed)
+    flocks.all[i].state = .PassingBy
+    flocks.all[i].count = if flocks.rng.next_fraction() < rules.single_passer_chance { 1 } else { 2 }
+    flocks.all[i].flyer = body
+    flocks.all[i].cause_id = .None
+    flocks.all[i].blame_time_left = 0.0
+    flocks.all[i].perch_index = .None
+    flocks.all[i].takeoff_count += 1
+    flocks.all[i].cruise_height = height
+    flocks.events.push((i, .PassedBy))
+}
+
+@derive(Copy) pub enum Formation { Loose { first: f32, grows: f32 }, Wedge { behind: f32, aside: f32 } }
+
+pub fn Formation.member_offset(formation: Formation, n: u64, count: u64, heading: f32, turned: f32) -> math.Vec2 {
+    if count < 2 { return math.Vec2.ZERO }
+    match formation {
+        .Loose { first, grows } => geometry.direction_from_angle(n.to_f32() * GOLDEN_ANGLE + turned).scale(first + grows * std.f32.sqrt(n.to_f32()))
+        .Wedge { behind, aside } => {
+            let row = ((n + 1) / 2).to_f32()
+            let d = geometry.direction_from_angle(heading)
+            let side: f32 = if n % 2 == 0 { 1.0 } else { -1.0 }
+            math.Vec2.new(-d.y, d.x).scale(aside * row * side).sub(d.scale(behind * row))
+        }
+    }
+}
+
+@derive(Copy, std.Json) pub struct FlockSaveState {
+    pub state: FlockState
+    pub perch_index: Option<u64>
+    pub count: u32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub heading: f32
+    pub state_time: f32
+    pub settle_time: f32
+    pub takeoff_x: f32
+    pub takeoff_z: f32
+    pub cruise_height: f32
+}
+@derive(std.Json) pub struct FlocksSaveState { pub all: Vec<FlockSaveState>, pub perch_count: u64 }
+
+priv const MAX_SAVED_DISTANCE_SQUARED: f32 = 1.0e8
+priv const MAX_HEIGHT: f32 = 200.0
+priv const MAX_SETTLE_TIME: f32 = 60.0
+
+pub fn Flocks.save_state<P: Perches>(flocks: Flocks, perches: P) -> FlocksSaveState {
+    let all: Vec<FlockSaveState> = []
+    for flock in flocks.all {
+        all.push(FlockSaveState {
+            state: flock.state, perch_index: flock.perch_index, count: flock.count, x: flock.flyer.position.x, y: flock.flyer.position.y, z: flock.flyer.position.z,
+            heading: geometry.wrap_angle(flock.flyer.heading), state_time: flock.flyer.state_time, settle_time: flock.settle_time, takeoff_x: flock.takeoff_position.x, takeoff_z: flock.takeoff_position.z, cruise_height: flock.cruise_height
+        })
+    }
+    FlocksSaveState { all, perch_count: perches.count() }
+}
+
+pub fn Flocks.restore<A: interfaces.Terrain + Airspace, P: Perches>(mut flocks: Flocks, air: A, perches: P, flocks_save_state: FlocksSaveState) {
+    if flocks_save_state.perch_count != perches.count() {
+        flocks.events.clear()
+        return
+    }
+    for i in 0..std.num.min(flocks.all.len(), flocks_save_state.all.len()) { flocks.restore_flock(i, air, perches, flocks_save_state.all[i]) }
+    flocks.events.clear()
+}
+
+priv fn Flocks.restore_flock<A: interfaces.Terrain + Airspace, P: Perches>(mut flocks: Flocks, i: u64, air: A, perches: P, flock_save_state: FlockSaveState) {
+    let wings = flocks.config.flight
+    let most = std.num.max(flocks.config.max_count, 2)
+    let perch: Option<u64> = if flock_save_state.perch_index is .Some(q) && q < perches.count() { .Some(q) } else { .None }
+    let does = flock_save_state.state
+    if !flocks.all[i].is_passer {
+        if (does == .Perched || does == .Landing) && perch.is_none() || does == .Inactive || does == .PassingBy { does = .Circling }
+    } else if does != .PassingBy { does = .Inactive }
+    flocks.all[i].state = does
+    flocks.all[i].count = std.num.clamp(flock_save_state.count, if does == .Inactive { 0u32 } else { 1 }, most)
+    flocks.all[i].cause_id = .None
+    flocks.all[i].blame_time_left = 0.0
+    flocks.all[i].perch_index = perch
+    flocks.all[i].settle_time = std.f32.clamp(flock_save_state.settle_time, 0.0, MAX_SETTLE_TIME)
+    flocks.all[i].cruise_height = std.f32.clamp(flock_save_state.cruise_height, wings.min_clearance, MAX_HEIGHT)
+    flocks.all[i].takeoff_position = math.Vec3.new(flock_save_state.takeoff_x, 0.0, flock_save_state.takeoff_z)
+    flocks.all[i].flyer.heading = geometry.wrap_angle(flock_save_state.heading)
+    let age = std.f32.max(flock_save_state.state_time, 0.0)
+    let at = math.Vec3.new(flock_save_state.x, flock_save_state.y, flock_save_state.z)
+    if does == .Inactive {
+        flocks.all[i].flyer.position = if at.length_sq() < MAX_SAVED_DISTANCE_SQUARED { at } else { math.Vec3.ZERO }
+        flocks.all[i].flyer.previous_position = flocks.all[i].flyer.position
+        flocks.all[i].flyer.state_time = age
+        return
+    }
+    if does == .Perched {
+        if perch is .Some(q) { flocks.perch_at(i, q, perches.position(q)) }
+        flocks.all[i].flyer.state_time = age
+        return
+    }
+    let room = 2.0 * wings.edge_margin
+    let (min, max) = air.bounds()
+    let p = math.Vec2.new(std.f32.clamp(at.x, min.x - room, max.x + room), std.f32.clamp(at.z, min.y - room, max.y + room))
+    let low = air.height(p)
+    flocks.all[i].flyer.position = math.Vec3.new(p.x, std.f32.clamp(at.y, low + wings.min_clearance, low + MAX_HEIGHT), p.y)
+    flocks.all[i].flyer.previous_position = flocks.all[i].flyer.position
+    flocks.all[i].flyer.velocity = geometry.direction_from_angle(flocks.all[i].flyer.heading).scale(wings.speed)
+    flocks.all[i].flyer.state_time = age
+}

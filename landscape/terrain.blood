@@ -1,0 +1,289 @@
+namespace landscape
+
+pub struct Terrain {
+    pub cols: u64
+    pub rows: u64
+    pub spacing: f32
+    pub heights: copy_on_write.FloatArray
+    pub floor_heights: copy_on_write.FloatArray
+    pub cliffs: Vec<f32>
+    pub floors: Vec<Floor>
+    pub min_height: f32
+    pub max_height: f32
+    pub height_bounds: copy_on_write.FloatArray
+    pub block_cols: u64
+    pub block_rows: u64
+    pub backdrop: Backdrop
+    pub kinds: KindGrid
+    pub trenches: Vec<TrenchSegment>
+    pub trenches_min: math.Vec2
+    pub trenches_max: math.Vec2
+    floor_index: SpatialIndex
+    trench_index: SpatialIndex
+}
+
+pub const BLOCK_SIZE: u64 = 32
+priv const CLIFF_HALF_WIDTH: f32 = 1.0
+priv const CLIFF_SOFT_HALF_WIDTH: f32 = 3.0
+
+@derive(Copy) pub struct Slope { pub height: f32, pub slope_x: f32, pub slope_z: f32 }
+
+fn cliff_profile(d: f32) -> (f32, f32) {
+    let a = std.f32.clamp(0.5 + 0.5 * d / CLIFF_HALF_WIDTH, 0.0, 1.0)
+    let b = std.f32.clamp(0.5 + 0.5 * d / CLIFF_SOFT_HALF_WIDTH, 0.0, 1.0)
+    (a * a * (3.0 - 2.0 * a) - b * b * (3.0 - 2.0 * b), 3.0 * a * (1.0 - a) / CLIFF_HALF_WIDTH - 3.0 * b * (1.0 - b) / CLIFF_SOFT_HALF_WIDTH)
+}
+
+@inline fn clamped_cubic(a: f32, b: f32, c: f32, d: f32, t: f32) -> (f32, f32) {
+    let v = b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+    let top = std.f32.max(b, c) + 0.5 * std.f32.max(0.0, std.f32.min(b - a, c - d))
+    if v > top { return (top, 0.0) }
+    let low = std.f32.min(b, c) - 0.5 * std.f32.max(0.0, std.f32.min(a - b, d - c))
+    if v < low { return (low, 0.0) }
+    (v, 0.5 * (c - a + 2.0 * t * (2.0 * a - 5.0 * b + 4.0 * c - d) + 3.0 * t * t * (3.0 * (b - c) + d - a)))
+}
+
+@inline pub fn Terrain.floor_height_at(terrain: Terrain, i: u64) -> f32 {
+    let y = terrain.floor_heights.get(i)
+    if y != 0.0 { y } else { terrain.heights.get(i) }
+}
+
+priv fn Terrain.sample_layer(ground: Terrain, low: bool, x: f32, z: f32) -> Slope {
+    let gx = std.f32.clamp(x / ground.spacing, 0.0, (ground.cols - 1).to_f32())
+    let gz = std.f32.clamp(z / ground.spacing, 0.0, (ground.rows - 1).to_f32())
+    let cx = std.num.min(gx.to_u64(), ground.cols - 2)
+    let cz = std.num.min(gz.to_u64(), ground.rows - 2)
+    let fx = gx - cx.to_f32()
+    let fz = gz - cz.to_f32()
+    let c0 = if cx == 0 { 0u64 } else { cx - 1 }
+    let c3 = std.num.min(cx + 2, ground.cols - 1)
+    let val: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let dx: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for k in 0..4 {
+        let r = std.num.min(if cz + k == 0 { 0u64 } else { cz + k - 1 }, ground.rows - 1) * ground.cols
+        let (a, b) = if low {
+            clamped_cubic(ground.floor_height_at(r + c0), ground.floor_height_at(r + cx), ground.floor_height_at(r + cx + 1), ground.floor_height_at(r + c3), fx)
+        } else {
+            clamped_cubic(ground.heights.get(r + c0), ground.heights.get(r + cx), ground.heights.get(r + cx + 1), ground.heights.get(r + c3), fx)
+        }
+        val[k] = a
+        dx[k] = b
+    }
+    let (h, dz) = clamped_cubic(val[0], val[1], val[2], val[3], fz)
+    Slope { height: h, slope_x: (dx[1] + (dx[2] - dx[1]) * fz) / ground.spacing, slope_z: dz / ground.spacing }
+}
+
+pub fn Terrain.floor_weight(ground: Terrain, x: f32, z: f32) -> f32 {
+    let out: f32 = 0.0
+    for n in ground.floor_index.at(x, z) {
+        let floor: view Floor = ground.floors[n.to_u64()]
+        if x < floor.min.x || z < floor.min.y || x > floor.max.x || z > floor.max.y || !is_in_floor(floor, x, z) { continue }
+        let ex = floor.fade_end.x - floor.fade_start.x
+        let ez = floor.fade_end.y - floor.fade_start.y
+        let e2 = ex * ex + ez * ez
+        let t = if e2 > 0.0 { std.f32.clamp(((x - floor.fade_start.x) * ex + (z - floor.fade_start.y) * ez) / e2, 0.0, 1.0) } else { 0.0 }
+        out = std.f32.max(out, 1.0 - t * t * (3.0 - 2.0 * t))
+    }
+    out
+}
+
+pub fn Terrain.slope(ground: Terrain, x: f32, z: f32) -> Slope {
+    if ground.backdrop.cols > 0 && (x < 0.0 || z < 0.0 || x > ground.width() || z > ground.depth()) { return ground.backdrop_slope(x, z) }
+    let slope = ground.sample_layer(false, x, z)
+    let gx = std.f32.clamp(x / ground.spacing, 0.0, (ground.cols - 1).to_f32())
+    let gz = std.f32.clamp(z / ground.spacing, 0.0, (ground.rows - 1).to_f32())
+    let cx = std.num.min(gx.to_u64(), ground.cols - 2)
+    let cz = std.num.min(gz.to_u64(), ground.rows - 2)
+    let i = (cz * ground.cols + cx) * 2
+    let j = i + ground.cols * 2
+    let cliff = ground.cliffs
+    if cliff[i] > 0.0 && cliff[i + 2] > 0.0 && cliff[j] > 0.0 && cliff[j + 2] > 0.0 {
+        let fx = gx - cx.to_f32()
+        let fz = gz - cz.to_f32()
+        let r0 = cliff[i] + (cliff[i + 2] - cliff[i]) * fx
+        let r1 = cliff[j] + (cliff[j + 2] - cliff[j]) * fx
+        let d0 = cliff[i + 1] + (cliff[i + 3] - cliff[i + 1]) * fx
+        let d1 = cliff[j + 1] + (cliff[j + 3] - cliff[j + 1]) * fx
+        let rise = r0 + (r1 - r0) * fz
+        let d = d0 + (d1 - d0) * fz
+        let (p, along) = cliff_profile(d)
+        slope.height += rise * p
+        let ddx = ((cliff[i + 3] - cliff[i + 1]) * (1.0 - fz) + (cliff[j + 3] - cliff[j + 1]) * fz) / ground.spacing
+        slope.slope_x += rise * along * ddx
+        slope.slope_z += rise * along * (d1 - d0) / ground.spacing
+    }
+    if ground.floors.len() > 0 {
+        let w = ground.floor_weight(x, z)
+        if w > 0.0 {
+            let f = ground.sample_layer(true, x, z)
+            slope.height += (f.height - slope.height) * w
+            slope.slope_x += (f.slope_x - slope.slope_x) * w
+            slope.slope_z += (f.slope_z - slope.slope_z) * w
+        }
+    }
+    if ground.trenches.len() > 0 && x > ground.trenches_min.x && z > ground.trenches_min.y && x < ground.trenches_max.x && z < ground.trenches_max.y {
+        slope.height += ground.trench_offset(x, z)
+        slope.slope_x += (ground.trench_offset(x + 0.04, z) - ground.trench_offset(x - 0.04, z)) / 0.08
+        slope.slope_z += (ground.trench_offset(x, z + 0.04) - ground.trench_offset(x, z - 0.04)) / 0.08
+    }
+    slope
+}
+
+impl interfaces.Terrain for Terrain {
+    fn height(terrain: Terrain, at: math.Vec2) -> f32 { terrain.slope(at.x, at.y).height }
+    fn slope(terrain: Terrain, at: math.Vec2) -> math.Vec2 {
+        let slope = terrain.slope(at.x, at.y)
+        math.Vec2.new(slope.slope_x, slope.slope_z)
+    }
+}
+
+impl interfaces.SurfaceKinds for Terrain {
+    fn kind(terrain: Terrain, at: math.Vec2) -> u64 { terrain.kinds.at(at.x.to_f64(), at.y.to_f64()).to_u64() }
+}
+
+pub fn Terrain.height(ground: Terrain, x: f32, z: f32) -> f32 { ground.slope(x, z).height }
+
+pub fn Terrain.normal(ground: Terrain, x: f32, z: f32) -> math.Vec3 {
+    let slope = ground.slope(x, z)
+    math.Vec3.new(-slope.slope_x, 1.0, -slope.slope_z).normalize_or_zero()
+}
+
+pub fn Terrain.width(ground: Terrain) -> f32 { (ground.cols - 1).to_f32() * ground.spacing }
+pub fn Terrain.depth(ground: Terrain) -> f32 { (ground.rows - 1).to_f32() * ground.spacing }
+
+pub fn Terrain.block_width(ground: Terrain) -> f32 { ground.spacing * BLOCK_SIZE.to_f32() }
+
+pub fn Terrain.block_at(ground: Terrain, x: f32, z: f32) -> Option<u64> {
+    if x < 0.0 || z < 0.0 || x >= ground.width() || z >= ground.depth() { return .None }
+    let side = ground.block_width()
+    .Some(std.num.min((z / side).to_u64(), ground.block_rows - 1) * ground.block_cols + std.num.min((x / side).to_u64(), ground.block_cols - 1))
+}
+
+pub fn Terrain.height_range(ground: Terrain, x: f32, z: f32, side: f32) -> (f32, f32) {
+    let box = ground.block_width()
+    if side > box * 4.0 || x < 0.0 || z < 0.0 || x + side > ground.width() || z + side > ground.depth() {
+        return if ground.backdrop.cols == 0 { (ground.min_height, ground.max_height) } else { ground.backdrop.height_range(x, z, side) }
+    }
+    let lo = std.f32.INFINITY
+    let hi = std.f32.NEG_INFINITY
+    let c1 = std.num.min(((x + side) / box).to_u64(), ground.block_cols - 1)
+    let r1 = std.num.min(((z + side) / box).to_u64(), ground.block_rows - 1)
+    for r in (z / box).to_u64()..r1 + 1 {
+        for c in (x / box).to_u64()..c1 + 1 {
+            lo = std.f32.min(lo, ground.height_bounds.get((r * ground.block_cols + c) * 2))
+            hi = std.f32.max(hi, ground.height_bounds.get((r * ground.block_cols + c) * 2 + 1))
+        }
+    }
+    if lo > hi { (ground.min_height, ground.max_height) } else { (lo, hi) }
+}
+
+pub fn Terrain.raycast(ground: Terrain, ray: math.Ray, max_value: f32) -> Option<f32> {
+    let side = ground.spacing * BLOCK_SIZE.to_f32()
+    let flat = std.f32.sqrt(ray.dir.x * ray.dir.x + ray.dir.z * ray.dir.z)
+    let t: f32 = 0.0
+    if ray.origin.y > ground.max_height {
+        if ray.dir.y >= -1.0e-6 { return .None }
+        t = (ground.max_height - ray.origin.y) / ray.dir.y
+    }
+    let last = t
+    while t < max_value {
+        let x = ray.origin.x + ray.dir.x * t
+        let y = ray.origin.y + ray.dir.y * t
+        let z = ray.origin.z + ray.dir.z * t
+        if y > ground.max_height && ray.dir.y >= 0.0 { return .None }
+        let step = if flat > 1.0e-4 { 0.2 / flat } else { 0.2f32 }
+        if x < 0.0 || z < 0.0 || x > ground.width() || z > ground.depth() {
+            if ground.backdrop.cols == 0 || ground.outside_distance(x, z) > ground.backdrop.extent {
+                if y < ground.min_height { return .None }
+                last = t
+                t += step * 4.0
+                continue
+            }
+            let over = y - ground.height(x, z)
+            if over > 0.0 {
+                last = t
+                t += std.f32.max(step, over * 0.4)
+                continue
+            }
+        } else {
+            let b = (std.num.min((z / side).to_u64(), ground.block_rows - 1) * ground.block_cols + std.num.min((x / side).to_u64(), ground.block_cols - 1)) * 2
+            if y > ground.height_bounds.get(b + 1) {
+                let out = max_value
+                if ray.dir.x > 1.0e-6 { out = std.f32.min(out, ((x / side).floor() * side + side - x) / ray.dir.x) }
+                if ray.dir.x < -1.0e-6 { out = std.f32.min(out, ((x / side).floor() * side - x) / ray.dir.x) }
+                if ray.dir.z > 1.0e-6 { out = std.f32.min(out, ((z / side).floor() * side + side - z) / ray.dir.z) }
+                if ray.dir.z < -1.0e-6 { out = std.f32.min(out, ((z / side).floor() * side - z) / ray.dir.z) }
+                if ray.dir.y < -1.0e-6 { out = std.f32.min(out, (ground.height_bounds.get(b + 1) - y) / ray.dir.y) }
+                last = t
+                t += std.f32.max(out, 0.0) + 0.002
+                continue
+            }
+        }
+        if y <= ground.height(x, z) {
+            let lo = last
+            let hi = t
+            while hi - lo > 0.0005 {
+                let mid = (lo + hi) * 0.5
+                let p = ray.origin.add(ray.dir.scale(mid))
+                if p.y <= ground.height(p.x, p.z) { hi = mid } else { lo = mid }
+                if mid == lo && mid == hi { break }
+            }
+            return .Some(hi)
+        }
+        last = t
+        t += step
+    }
+    .None
+}
+
+pub fn Terrain.flat(cols: u64, rows: u64, step: f32) -> Terrain {
+    let n = cols * rows
+    let ground = Terrain.new(
+        cols, rows, step, copy_on_write.FloatArray.new(Vec.filled(n, 0.0)), copy_on_write.FloatArray.new(Vec.filled(n, 0.0)), Vec.filled(n * 2, 0.0), []
+    )
+    ground.height_bounds = copy_on_write.FloatArray.new(Vec.filled(ground.block_cols * ground.block_rows * 2, 0.0))
+    ground
+}
+
+pub fn Terrain.new(
+    cols: u64, rows: u64, step: f32, move h: copy_on_write.FloatArray, move floats: copy_on_write.FloatArray, move cliff: Vec<f32>, move floors: Vec<Floor>
+) -> Terrain {
+    let reach = Vec.from_fn(floors.len(), { i => (floors[i].min, floors[i].max) })
+    let lots = SpatialIndex.build((cols - 1).to_f32() * step, (rows - 1).to_f32() * step, reach)
+    Terrain {
+        cols, rows, spacing: step, heights: h, floor_heights: floats, cliffs: cliff, floors, min_height: 0.0, max_height: 0.0, height_bounds: copy_on_write.FloatArray.new([]), block_cols: (cols + BLOCK_SIZE - 2) / BLOCK_SIZE
+        block_rows: (rows + BLOCK_SIZE - 2) / BLOCK_SIZE, backdrop: Backdrop.empty(), kinds: KindGrid.empty(), trenches: [], trenches_min: math.Vec2.ZERO, trenches_max: math.Vec2.ZERO
+        floor_index: lots, trench_index: SpatialIndex.empty()
+    }
+}
+
+priv fn Terrain.compute_block_row(ground: Terrain, r: u64, mut out: [f32]) {
+    for c in 0..ground.block_cols {
+        let lo = std.f32.INFINITY
+        let hi = std.f32.NEG_INFINITY
+        for z in r * BLOCK_SIZE..std.num.min((r + 1) * BLOCK_SIZE + 2, ground.rows) {
+            for x in c * BLOCK_SIZE..std.num.min((c + 1) * BLOCK_SIZE + 2, ground.cols) {
+                let i = z * ground.cols + x
+                let k = ground.cliffs[i * 2] * 0.5
+                lo = std.f32.min(lo, std.f32.min(ground.heights.get(i), ground.floor_height_at(i)) - k)
+                hi = std.f32.max(hi, std.f32.max(ground.heights.get(i), ground.floor_height_at(i)) + k)
+            }
+        }
+        out[c * 2] = lo - 0.1
+        out[c * 2 + 1] = hi + 0.1
+    }
+}
+
+pub fn Terrain.update_height_bounds(mut ground: Terrain) needs { std.tasks.Tasks } {
+    let boxes: Vec<f32> = Vec.filled(ground.block_cols * ground.block_rows * 2, 0.0)
+    std.tasks.par_for_chunks_mut(mut boxes, ground.block_cols * 2, { r, mut out => ground.compute_block_row(r, mut out) })
+    let low = std.f32.INFINITY
+    let high = std.f32.NEG_INFINITY
+    for i in 0..ground.block_cols * ground.block_rows {
+        low = std.f32.min(low, boxes[i * 2])
+        high = std.f32.max(high, boxes[i * 2 + 1])
+    }
+    ground.height_bounds = copy_on_write.FloatArray.new(boxes)
+    ground.min_height = low
+    ground.max_height = high
+}

@@ -1,0 +1,159 @@
+namespace squads
+
+@derive(Copy, Eq) pub enum MissionPhase { None, Waiting, Outbound, Holding, Returning }
+
+pub struct Mission<T> {
+    pub phase: MissionPhase = .None
+    pub team: Option<u64> = .None
+    pub members: Vec<u64> = []
+    pub target_position: math.Vec2 = math.Vec2.ZERO
+    pub route: Route = Route {}
+    pub bounding_overwatch: bool = false
+    pub start_delay: f32 = 0.0
+    pub hold_time: f32 = 0.0
+    pub payload: T
+}
+
+@derive(Copy) pub struct Order { pub member_id: u64, pub action: Action }
+@derive(Copy) pub enum Action { MoveTo(math.Vec2), Cover(math.Vec2), Face(f32) }
+
+@derive(Copy, Eq) pub enum MissionEvent { Ready, Arrived, MemberLost, HoldFinished, Returned }
+
+pub trait MemberQuery {
+    fn position(crew: Self, who: u64) -> math.Vec2
+    fn is_able(crew: Self, who: u64) -> bool
+    fn is_busy(crew: Self, who: u64) -> bool
+    fn is_moving(crew: Self, who: u64) -> bool
+}
+
+@derive(Copy) pub struct MovementConfig {
+    pub spacing: f32 = 3.0
+    pub hold_radius: f32 = 4.0
+    pub arrival_distance: f32 = 2.0
+    pub bound_length: f32 = 12.0
+    pub max_attempts: u64 = 2
+    pub min_position: math.Vec2 = math.Vec2 { x: -1.0e6, y: -1.0e6 }
+    pub max_position: math.Vec2 = math.Vec2 { x: 1.0e6, y: 1.0e6 }
+}
+
+priv fn MovementConfig.clamp_to_bounds(config: MovementConfig, p: math.Vec2) -> math.Vec2 {
+    math.Vec2.new(std.f32.clamp(p.x, config.min_position.x, config.max_position.x), std.f32.clamp(p.y, config.min_position.y, config.max_position.y))
+}
+
+pub fn Mission.is_active<T>(mission: Mission<T>) -> bool { mission.phase == .Outbound || mission.phase == .Holding || mission.phase == .Returning }
+
+pub fn Mission.depart<T>(mut mission: Mission<T>, team: u64, move men: Vec<u64>, move spots: Vec<math.Vec2>) {
+    mission.phase = .Outbound
+    mission.team = .Some(team)
+    mission.members = men
+    mission.route = Route { waypoints: spots }
+}
+
+pub fn Mission.return_home<T, C: MemberQuery>(mut mission: Mission<T>, crew: C, post: u64 -> math.Vec2, mut orders: Vec<Order>) {
+    mission.phase = .Returning
+    for who in mission.members { if crew.is_able(who) { orders.push(Order { member_id: who, action: .MoveTo(post(who)) }) } }
+}
+
+pub fn Mission.step<T, C: MemberQuery>(mut mission: Mission<T>, crew: C, config: MovementConfig, dt: f32, mut orders: Vec<Order>) -> Option<MissionEvent> {
+    match mission.phase {
+        .None => .None
+        .Waiting => {
+            mission.start_delay -= dt
+            if mission.start_delay <= 0.0 { .Some(.Ready) } else { .None }
+        }
+        .Outbound => mission.update_outbound(crew, config, mut orders)
+        .Holding => {
+            mission.hold_time -= dt
+            if mission.has_lost_member(crew) { return .Some(.MemberLost) }
+            if mission.hold_time <= 0.0 { return .Some(.HoldFinished) }
+            for k in 0..mission.members.len() {
+                let who = mission.members[k]
+                if !crew.is_able(who) || crew.is_busy(who) || crew.is_moving(who) { continue }
+                orders.push(Order { member_id: who, action: .Face(std.f32.TAU * k.to_f32() / mission.members.len().to_f32()) })
+            }
+            .None
+        }
+        .Returning => {
+            for who in mission.members { if crew.is_able(who) && !crew.is_busy(who) && crew.is_moving(who) { return .None } }
+            .Some(.Returned)
+        }
+    }
+}
+
+priv fn Mission.has_lost_member<T, C: MemberQuery>(mission: Mission<T>, crew: C) -> bool {
+    for who in mission.members { if !crew.is_able(who) { return true } }
+    false
+}
+
+priv fn Mission.update_outbound<T, C: MemberQuery>(mut mission: Mission<T>, crew: C, config: MovementConfig, mut orders: Vec<Order>) -> Option<MissionEvent> {
+    if mission.has_lost_member(crew) { return .Some(.MemberLost) }
+    for who in mission.members { if crew.is_busy(who) { return .None } }
+    let bounds = mission.bounding_overwatch && mission.members.len() > 1
+    if mission.route.leg_start is .Some(_) {
+        for k in 0..mission.members.len() { if (!bounds || k % 2 == mission.route.moving_element) && crew.is_moving(mission.members[k]) { return .None } }
+        let lead = mission.members[if bounds { mission.route.moving_element } else { 0 }]
+        let came = mission.route.update_progress(crew.position(lead), config.arrival_distance + mission.members.len().to_f32() * config.spacing * 0.5, config.max_attempts)
+        if came == .Progressed && !bounds { mission.route.next_index += 1 }
+        if bounds && (came == .Arrived || came == .Progressed) { mission.route.swap_moving_element() }
+    }
+    if mission.route.is_finished() {
+        mission.phase = .Holding
+        let mid = mission.route.last_waypoint() ?? mission.target_position
+        for k in 0..mission.members.len() {
+            orders.push(Order { member_id: mission.members[k], action: .MoveTo(point_on_ring(mid, k, mission.members.len(), config.hold_radius)) })
+        }
+        return .Some(.Arrived)
+    }
+    mission.order_next_leg(crew, config, bounds, mut orders)
+    .None
+}
+
+priv fn Mission.order_next_leg<T, C: MemberQuery>(mut mission: Mission<T>, crew: C, config: MovementConfig, bounds: bool, mut orders: Vec<Order>) {
+    let spot = mission.route.waypoints[mission.route.next_index]
+    let mover = mission.route.moving_element
+    let count = mission.members.len()
+    let from = crew.position(mission.members[if bounds { mover } else { 0 }])
+    let direction = spot.sub(from).normalize_or_zero()
+    let beside = math.Vec2.new(-direction.y, direction.x)
+    let movers = if bounds { (count + 1 - mover) / 2 } else { count }
+    let place: f32 = 0.0
+    mission.route.leg_start = .Some(from)
+    for k in 0..count {
+        let who = mission.members[k]
+        if bounds && k % 2 != mover {
+            orders.push(Order { member_id: who, action: .Cover(spot) })
+            continue
+        }
+        let to = if mission.route.failed_attempts > 0 {
+            spot
+        } else {
+            config.clamp_to_bounds(spot.add(beside.scale((place - (movers.to_f32() - 1.0) * 0.5) * config.spacing)))
+        }
+        place += 1.0
+        let here = crew.position(who)
+        let distance = here.distance(to)
+        if bounds && mission.route.failed_attempts == 0 && distance > config.bound_length { to = here.add(to.sub(here).scale(config.bound_length / distance)) }
+        orders.push(Order { member_id: who, action: .MoveTo(to) })
+    }
+}
+
+pub struct MissionList<T> { pub all: Vec<Mission<T>> = [] }
+
+pub fn MissionList.add<T>(mut mission_list: MissionList<T>, move mission: Mission<T>) -> u64 {
+    for i in 0..mission_list.all.len() { if mission_list.all[i].phase == .None {
+        mission_list.all[i] = move mission
+        return i
+    } }
+    mission_list.all.push(move mission)
+    mission_list.all.len() - 1
+}
+
+pub fn MissionList.is_on_mission<T>(mission_list: MissionList<T>, who: u64) -> bool {
+    for errand in mission_list.all { if errand.is_active() && errand.members.contains(who) { return true } }
+    false
+}
+
+pub fn MissionList.is_team_on_mission<T>(mission_list: MissionList<T>, team: u64) -> bool {
+    for errand in mission_list.all { if errand.is_active() && errand.team == .Some(team) { return true } }
+    false
+}
