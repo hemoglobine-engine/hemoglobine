@@ -1,0 +1,204 @@
+namespace platform
+
+// A frame owns its lists until both the caller and every upload arena drop their
+// references. Its recorders return separately, as soon as the queue has run them.
+// The queue lock protects the lists. Recording commands never takes that lock.
+@repr(C) @derive(VulkanData, Copy) struct VulkanFrame {
+    references: u64 = 1
+    next: u64 = 0
+    work: u64 = 0
+    submission: u64 = 0
+    primary: WordList = WordList {}
+    secondary: WordList = WordList {}
+    submit: WordList = WordList {}
+    drawables: WordList = WordList {}
+    queries: u64 = 0
+}
+
+// The device address in front of a frame stays the same for its whole life.
+priv fn frame_device(id: Id) -> VulkanDevice needs { Rt } { load_struct(word_at(id.memory_address() - 8)) }
+
+fn open_vulkan_frame(gpu: Gpu, pass_timer: Option<PassTimer>) -> Frame needs { Rt } {
+    let device = VulkanDevice.of(gpu.device)
+    let work = device.begin_work()
+    let state = device.lock_queue()
+    let address = state.first_frame
+    let frame = VulkanFrame {}
+    if address != 0 {
+        frame = load_struct<VulkanFrame>(address)
+        if frame.submission > device.done_submission(state) {
+            address = 0
+            frame = VulkanFrame {}
+        } else {
+            state.first_frame = frame.next
+            if frame.next == 0 { state.last_frame = 0 }
+        }
+    }
+    if address == 0 {
+        address = allocate_memory(8 + std.mem.size_of<VulkanFrame>()) + 8
+        set_word_at(address - 8, device.address)
+    }
+    frame.references = 1
+    frame.next = 0
+    frame.work = work
+    frame.submission = 0
+    frame.primary.count = 0
+    frame.secondary.count = 0
+    frame.submit.count = 0
+    frame.drawables.count = 0
+    frame.primary.push(device.take_recorder(mut state, address))
+    store_struct(address, frame)
+    device.unlock_queue(state)
+    let commands = FrameCommands { queue: gpu.queue, command_buffers: vulkan_id(address), drawables: vulkan_id(address) }
+    Frame { commands, part: .None, has_commands: std.sync.Atomic.new(false), autorelease_pool: 0, pass_timer }
+}
+
+fn VulkanDevice.take_recorder(device: VulkanDevice, mut state: QueueState, frame: u64) -> u64 needs { Rt } {
+    let recorder = state.first_recorder
+    if recorder != 0 && word_at(recorder + SUBMISSION_AT) <= device.done_submission(state) {
+        state.first_recorder = word_at(recorder + NEXT_RECORDER_AT)
+        if state.first_recorder == 0 { state.last_recorder = 0 }
+    } else {
+        recorder = device.create_recorder()
+    }
+    set_word_at(recorder + STATE_AT, IS_IDLE)
+    set_word_at(recorder + FRAME_AT, frame)
+    set_word_at(recorder + WHOLE_PASS_AT, 0)
+    set_word_at(recorder + FIRST_PART_AT, 0)
+    set_word_at(recorder + NEXT_RECORDER_AT, 0)
+    set_word_at(recorder + QUERY_POOL_AT, 0)
+    recorder
+}
+
+priv fn QueueState.recycle(mut state: QueueState, recorders: WordList, submission: u64) needs { Rt } {
+    for i in 0..recorders.count {
+        let recorder = recorders.at(i)
+        set_word_at(recorder + NEXT_RECORDER_AT, 0)
+        set_word_at(recorder + SUBMISSION_AT, submission)
+        if state.last_recorder == 0 { state.first_recorder = recorder } else { set_word_at(state.last_recorder + NEXT_RECORDER_AT, recorder) }
+        state.last_recorder = recorder
+    }
+}
+
+fn Frame.vulkan_recorder(frame: Frame) -> u64 needs { Rt } {
+    let recorder: u64 = 0
+    if frame.part is .Some(part) {
+        recorder = part.command_buffer.memory_address()
+    } else {
+        let device = VulkanDevice.of(frame.commands.queue)
+        let state = device.lock_queue()
+        let list = load_struct<VulkanFrame>(frame.commands.command_buffers.memory_address()).primary
+        recorder = list.at(list.count - 1)
+        device.unlock_queue(state)
+        frame.has_commands.store(true, .Relaxed)
+    }
+    start_recorder(recorder, .None)
+    recorder
+}
+
+// The root always writes the last primary. Keep its place if open, then the
+// places of the workers and finally another place for the root. Empty places
+// need no command buffer reset and disappear at submission.
+fn Frame.reserve_vulkan(frame: Frame, count: u64, mut parts: Vec<FramePart>) needs { Rt } {
+    parts.clear()
+    if count == 0 && !frame.has_commands.load(.Relaxed) { return }
+    let device = VulkanDevice.of(frame.commands.queue)
+    let address = frame.commands.command_buffers.memory_address()
+    let state = device.lock_queue()
+    let current = load_struct<VulkanFrame>(address)
+    if !frame.has_commands.load(.Relaxed) && count > 0 {
+        let last = current.primary.at(current.primary.count - 1)
+        parts.push(FramePart { command_buffer: vulkan_id(last), commands: frame.commands, timer_section: .None })
+    }
+    while parts.len() < count {
+        let recorder = device.take_recorder(mut state, address)
+        current.primary.push(recorder)
+        parts.push(FramePart { command_buffer: vulkan_id(recorder), commands: frame.commands, timer_section: .None })
+    }
+    current.primary.push(device.take_recorder(mut state, address))
+    store_struct(address, current)
+    device.unlock_queue(state)
+    frame.has_commands.store(false, .Relaxed)
+}
+
+fn Frame.present_vulkan(frame: Frame, drawable: Drawable) needs { Rt } {
+    let device = VulkanDevice.of(frame.commands.queue)
+    let address = frame.commands.command_buffers.memory_address()
+    let state = device.lock_queue()
+    let current = load_struct<VulkanFrame>(address)
+    current.drawables.push(drawable.id.raw)
+    store_struct(address, current)
+    device.unlock_queue(state)
+}
+
+// All workers have returned. End anything still open on the root, submit in
+// reservation order and give the exact timeline value to every recorder.
+fn submit_vulkan_frame(move frame: Frame) -> PendingFrame needs { Rt } {
+    let Frame { commands, .. } = move frame
+    let device = VulkanDevice.of(commands.queue)
+    let address = commands.command_buffers.memory_address()
+    let state = device.lock_queue()
+    let current = load_struct<VulkanFrame>(address)
+    for i in 0..current.primary.count {
+        let recorder = current.primary.at(i)
+        if word_at(recorder + STATE_AT) == IS_IDLE { continue }
+        end_recorder(recorder)
+        current.submit.push(command_buffer_of(recorder))
+    }
+    current.submission = device.submit_with_lock(mut state, current.submit, current.drawables)
+    state.recycle(current.primary, current.submission)
+    state.recycle(current.secondary, current.submission)
+    store_struct(address, current)
+    device.unlock_queue(state)
+    device.end_work(current.work)
+    PendingFrame { command_buffers: commands.command_buffers }
+}
+
+fn keep_vulkan_commands(id: Id) -> Id needs { Rt } {
+    let device = frame_device(id)
+    let state = device.lock_queue()
+    let current = load_struct<VulkanFrame>(id.memory_address())
+    current.references += 1
+    store_struct(id.memory_address(), current)
+    device.unlock_queue(state)
+    id
+}
+
+fn drop_vulkan_commands(id: Id) needs { Rt } {
+    let device = frame_device(id)
+    let state = device.lock_queue()
+    let current = load_struct<VulkanFrame>(id.memory_address())
+    assert current.references > 0
+    current.references -= 1
+    if current.references == 0 {
+        assert current.submission != 0
+        if state.last_frame == 0 {
+            state.first_frame = id.memory_address()
+        } else {
+            let tail = load_struct<VulkanFrame>(state.last_frame)
+            tail.next = id.memory_address()
+            store_struct(state.last_frame, tail)
+        }
+        state.last_frame = id.memory_address()
+    }
+    store_struct(id.memory_address(), current)
+    device.unlock_queue(state)
+}
+
+fn vulkan_completed(id: Id) -> bool needs { Rt } {
+    let device = frame_device(id)
+    let state = device.lock_queue()
+    let submission = load_struct<VulkanFrame>(id.memory_address()).submission
+    let done = submission != 0 && submission <= device.done_submission(state)
+    device.unlock_queue(state)
+    done
+}
+
+fn wait_for_vulkan_frame(id: Id) -> FrameResult needs { Rt } {
+    let device = frame_device(id)
+    let state = device.lock_queue()
+    let frame = load_struct<VulkanFrame>(id.memory_address())
+    device.unlock_queue(state)
+    device.wait_for(frame.submission)
+    FrameResult { gpu_time: 0.0, error: .None }
+}

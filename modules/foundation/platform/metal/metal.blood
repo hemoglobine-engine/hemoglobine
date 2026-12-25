@@ -378,6 +378,7 @@ pub fn Gpu.begin_frame(gpu: Gpu) -> Frame needs { Rt } { gpu.open_frame(.None) }
 
 // Opens an autorelease pool that `commit` closes.
 fn Gpu.open_frame(gpu: Gpu, pass_timer: Option<PassTimer>) -> Frame needs { Rt } {
+    if std.os.target() is .Windows || gpu.device.is_vulkan() { return open_vulkan_frame(gpu, pass_timer) }
     let autorelease_pool = Rt.pool_push()
     let commands = FrameCommands { queue: gpu.queue, command_buffers: Rt.o(Rt.cls(c"NSMutableArray"), Rt.sel(c"new")), drawables: Rt.o(Rt.cls(c"NSMutableArray"), Rt.sel(c"new")) }
     commands.add_command_buffer()
@@ -403,6 +404,7 @@ priv fn Frame.timer_section(frame: Frame) -> Option<TimerSection> needs { Rt } {
 // The queue stands still at the first place that nobody has committed. So nobody waits for another frame of this `Gpu` before this frame is committed, and another frame that is committed in between runs after the parts.
 pub fn Frame.reserve(frame: Frame, count: u64, mut parts: Vec<FramePart>) needs { Rt } {
     assert frame.part.is_none()
+    if std.os.target() is .Windows || frame.commands.queue.is_vulkan() { frame.reserve_vulkan(count, mut parts); return }
     parts.clear()
     let all = frame.commands.command_buffers
     if frame.has_commands.load(.Relaxed) {
@@ -421,7 +423,7 @@ pub fn Frame.reserve(frame: Frame, count: u64, mut parts: Vec<FramePart>) needs 
 }
 
 // Call it on the worker that records the part. It gives a frame that holds only this part, for everything that takes a frame. The same worker ends it with `commit(false)`.
-pub fn FramePart.begin(part: FramePart) -> Frame needs { Rt } { Frame { commands: part.commands, part: .Some(part), has_commands: std.sync.Atomic.new(false), autorelease_pool: Rt.pool_push(), pass_timer: .None } }
+pub fn FramePart.begin(part: FramePart) -> Frame needs { Rt } { Frame { commands: part.commands, part: .Some(part), has_commands: std.sync.Atomic.new(false), autorelease_pool: if std.os.target() is .Windows || part.command_buffer.is_vulkan() { 0 } else { Rt.pool_push() }, pass_timer: .None } }
 
 priv fn StoreAction.code(store_action: StoreAction) -> u64 { match store_action { .Discard => 0, .Store => 1 } }
 
@@ -559,6 +561,7 @@ pub fn Frame.commit(move frame: Frame, wait: bool) needs { Rt } {
     if frame.part is .Some(part) {
         assert !wait
         let Frame { autorelease_pool, .. } = move frame
+        if std.os.target() is .Windows || part.command_buffer.is_vulkan() { end_recorder(part.command_buffer.memory_address()); return }
         Rt.v(part.command_buffer, Rt.sel(c"commit"))
         Rt.pool_pop(autorelease_pool)
         return
@@ -566,11 +569,12 @@ pub fn Frame.commit(move frame: Frame, wait: bool) needs { Rt } {
     let pending_frame = frame.commit_async()
     if wait { pending_frame.wait_until_completed() }
     let PendingFrame { command_buffers } = move pending_frame
-    Rt.v(command_buffers, Rt.sel(c"release"))
+    drop_commands(command_buffers)
 }
 
 pub fn Frame.commit_async(move frame: Frame) -> PendingFrame needs { Rt } {
     assert frame.part.is_none()
+    if std.os.target() is .Windows || frame.commands.queue.is_vulkan() { return submit_vulkan_frame(move frame) }
     let Frame { commands, autorelease_pool, .. } = move frame
     let FrameCommands { command_buffers, drawables, .. } = commands
     // Metal shows a drawable when the work that it knows of is done (Apple, `MTLDrawable.present`), and it knows of all work only at the last command buffer.
@@ -587,6 +591,11 @@ pub fn Frame.commit_async(move frame: Frame) -> PendingFrame needs { Rt } {
 
 pub fn PendingFrame.wait(move pending_frame: PendingFrame) -> FrameResult needs { Rt } {
     let PendingFrame { command_buffers } = move pending_frame
+    if std.os.target() is .Windows || command_buffers.is_vulkan() {
+        let result = wait_for_vulkan_frame(command_buffers)
+        drop_commands(command_buffers)
+        return result
+    }
     let first_start = std.f64.MAX
     let last_end = 0.0
     let first_error: Option<str> = .None
@@ -602,7 +611,7 @@ pub fn PendingFrame.wait(move pending_frame: PendingFrame) -> FrameResult needs 
         let error = Rt.u(command_buffer, Rt.sel(c"error"))
         if error != 0 && first_error.is_none() { first_error = .Some(error_text(error)) }
     }
-    Rt.v(command_buffers, Rt.sel(c"release"))
+    drop_commands(command_buffers)
     FrameResult { gpu_time: std.f64.max(last_end - first_start, 0.0), error: first_error }
 }
 
@@ -611,17 +620,25 @@ pub fn PendingFrame.is_completed(pending_frame: PendingFrame) -> bool needs { Rt
 
 // The last command buffer of a frame is not committed before the frame is. So it comes first, and a frame that is still recorded is never taken for a finished one.
 fn are_completed(command_buffers: Id) -> bool needs { Rt } {
+    if std.os.target() is .Windows || command_buffers.is_vulkan() { return vulkan_completed(command_buffers) }
     let count = Rt.u(command_buffers, Rt.sel(c"count"))
     for i in 0..count { if Rt.u(Rt.o_u(command_buffers, Rt.sel(c"objectAtIndex:"), count - 1 - i), Rt.sel(c"status")) < COMPLETED_STATUS { return false } }
     true
 }
 
 // Whoever wants to ask later if a frame is done keeps its command buffers, and drops them after that.
-fn keep_commands(command_buffers: Id) -> Id needs { Rt } { Rt.o(command_buffers, Rt.sel(c"retain")) }
-fn drop_commands(command_buffers: Id) needs { Rt } { Rt.v(command_buffers, Rt.sel(c"release")) }
+fn keep_commands(command_buffers: Id) -> Id needs { Rt } {
+    if std.os.target() is .Windows || command_buffers.is_vulkan() { return keep_vulkan_commands(command_buffers) }
+    Rt.o(command_buffers, Rt.sel(c"retain"))
+}
+fn drop_commands(command_buffers: Id) needs { Rt } {
+    if std.os.target() is .Windows || command_buffers.is_vulkan() { drop_vulkan_commands(command_buffers); return }
+    Rt.v(command_buffers, Rt.sel(c"release"))
+}
 
 fn PendingFrame.wait_until_completed(pending_frame: PendingFrame) needs { Rt } {
     let command_buffers = pending_frame.command_buffers
+    if std.os.target() is .Windows || command_buffers.is_vulkan() { let _ = wait_for_vulkan_frame(command_buffers); return }
     for i in 0..Rt.u(command_buffers, Rt.sel(c"count")) { Rt.v(Rt.o_u(command_buffers, Rt.sel(c"objectAtIndex:"), i), Rt.sel(c"waitUntilCompleted")) }
 }
 
