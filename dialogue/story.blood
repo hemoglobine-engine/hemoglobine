@@ -5,14 +5,22 @@ pub struct ChoiceText { pub text: str, pub skill: str = "", pub difficulty: u64 
 pub enum FlagChange { Set(str, f64), Add(str, f64) }
 pub struct ChoiceOption { pub choice_index: u64, pub text: str, pub skill: str, pub difficulty: u64 }
 @derive(Copy) pub struct CheckResult { pub roll: u64, pub bonus: i64, pub difficulty: u64, pub succeeded: bool }
-pub enum StoryEvent { Line(SpokenLine), Choices(Vec<ChoiceOption>), Ended }
+pub struct ValueChange { pub name: str, pub old_value: f64, pub new_value: f64 }
+pub enum StoryEvent { Line(SpokenLine), ValueChanged(ValueChange), Choices(Vec<ChoiceOption>), Ended }
+
+@derive(Copy) pub struct NoGameValues {}
+
+impl interfaces.ValueSource<str> for NoGameValues { fn find_value(values: NoGameValues, who: u64, what: str) -> Option<f64> { .None } }
 
 pub struct Story {
     pub conversations: Vec<Conversation<str, FlagChange, SpokenLine, ChoiceText>>
     pub interjections: Vec<Interjection<str, FlagChange, SpokenLine>>
     pub memory: Memory
+    pub player: u64 = 0
     priv conversation_index: u64 = 0
     priv session: Option<Session> = .None
+    priv pending_changes: Vec<FlagChange> = []
+    priv pending_line: Option<SpokenLine> = .None
 }
 
 @derive(Copy) priv struct DefaultParser {}
@@ -52,47 +60,54 @@ pub fn Story.load(path: str, seed: u64) -> Story needs { std.sys.Fs } fails { st
     story
 }
 
-pub fn Story.start(mut story: Story, id: str) -> bool {
+priv fn Memory.current_value<V: interfaces.ValueSource<str>>(memory: Memory, name: str, player: u64, game_values: V) -> f64 { game_values.find_value(player, name) ?? memory.flag(name) }
+
+pub fn Story.start<V: interfaces.ValueSource<str>>(mut story: Story, id: str, game_values: V) -> bool {
     for i in 0..story.conversations.len() {
         if story.conversations[i].id != id { continue }
         story.conversation_index = i
-        story.session = .Some(story.conversations[i].start { name => story.memory.flag(name) })
+        story.pending_line = .None
+        story.session = .Some(story.conversations[i].start { name => story.memory.current_value(name, story.player, game_values) })
         story.memory.record_start(id)
         return true
     }
     false
 }
 
-priv fn apply_changes(all: [FlagChange], mut memory: Memory) {
-    for one in all { match one {
-        .Set(name, n) => memory.set_flag(name, n)
-        .Add(name, n) => memory.set_flag(name, memory.flag(name) + n)
-    } }
+priv fn Story.apply_pending_change<V: interfaces.ValueSource<str>>(mut story: Story, game_values: V) -> Option<ValueChange> {
+    while story.pending_changes.len() > 0 {
+        let change = story.pending_changes.remove(0) catch { std.NotFound { .. } => return .None }
+        let (name, amount, is_added) = match move change { .Set(name, value) => (name, value, false), .Add(name, value) => (name, value, true) }
+        let game_value = game_values.find_value(story.player, name)
+        let old_value = game_value ?? story.memory.flag(name)
+        let new_value = if is_added { old_value + amount } else { amount }
+        if game_value.is_none() { story.memory.set_flag(name, new_value) }
+        if new_value != old_value { return .Some(ValueChange { name: move name, old_value, new_value }) }
+    }
+    .None
 }
 
-pub fn Story.next_event(mut story: Story) -> StoryEvent {
-    let .Some(run) = story.session.take() else { return .Ended }
+pub fn Story.next_event<V: interfaces.ValueSource<str>>(mut story: Story, game_values: V) -> StoryEvent {
     loop {
-        let turn = run.advance(story.conversations[story.conversation_index], story.interjections, { name => story.memory.flag(name) })
+        if story.apply_pending_change(game_values) is .Some(change) { return .ValueChanged(move change) }
+        if story.pending_line.take() is .Some(line) { return .Line(move line) }
+        let .Some(run) = story.session.take() else { return .Ended }
+        let turn = run.advance(story.conversations[story.conversation_index], story.interjections, { name => story.memory.current_value(name, story.player, game_values) })
         match turn {
             .Line(i) => {
-                let said = story.conversations[story.conversation_index].nodes[i].line.clone()
-                apply_changes(story.conversations[story.conversation_index].nodes[i].actions, mut story.memory)
-                story.session = .Some(move run)
-                return .Line(move said)
+                story.pending_line = .Some(story.conversations[story.conversation_index].nodes[i].line.clone())
+                story.pending_changes = story.conversations[story.conversation_index].nodes[i].actions.clone()
             }
             .Interjection(k) => {
-                let said = story.interjections[k].line.clone()
-                apply_changes(story.interjections[k].actions, mut story.memory)
-                story.session = .Some(move run)
-                return .Line(move said)
+                story.pending_line = .Some(story.interjections[k].line.clone())
+                story.pending_changes = story.interjections[k].actions.clone()
             }
             .Advanced => ()
             .Ended => return .Ended
             .AwaitingChoice => {
                 let offers: Vec<ChoiceOption> = []
                 for i in 0..story.conversations[story.conversation_index].nodes[run.node].choices.len() {
-                    if !run.is_available(story.conversations[story.conversation_index], i, { name => story.memory.flag(name) }) { continue }
+                    if !run.is_available(story.conversations[story.conversation_index], i, { name => story.memory.current_value(name, story.player, game_values) }) { continue }
                     let pick = story.conversations[story.conversation_index].nodes[run.node].choices[i].content.clone()
                     offers.push(ChoiceOption { choice_index: i, text: pick.text, skill: pick.skill, difficulty: pick.difficulty })
                 }
@@ -100,14 +115,15 @@ pub fn Story.next_event(mut story: Story) -> StoryEvent {
                     story.session = .Some(move run)
                     return .Choices(move offers)
                 }
-                run.skip_choices(story.conversations[story.conversation_index]) { name => story.memory.flag(name) }
+                run.skip_choices(story.conversations[story.conversation_index]) { name => story.memory.current_value(name, story.player, game_values) }
             }
         }
+        story.session = .Some(move run)
     }
     .Ended
 }
 
-pub fn Story.choose(mut story: Story, i: u64) -> Option<CheckResult> {
+pub fn Story.choose<V: interfaces.ValueSource<str>>(mut story: Story, i: u64, game_values: V) -> Option<CheckResult> {
     let .Some(run) = story.session.take() else { return .None }
     let out: Option<CheckResult> = .None
     let won = true
@@ -116,13 +132,13 @@ pub fn Story.choose(mut story: Story, i: u64) -> Option<CheckResult> {
         let check = "${story.conversations[story.conversation_index].id}/${story.conversations[story.conversation_index].nodes[run.node].id}/$i"
         let stream = story.memory.check_rng(check)
         let dice = 2 + (stream.next() * 6.0).to_u64() + (stream.next() * 6.0).to_u64()
-        let bonus = story.memory.flag(says.skill).to_i64()
+        let bonus = story.memory.current_value(says.skill, story.player, game_values).to_i64()
         won = dice.to_i64() + bonus >= says.difficulty.to_i64()
         story.memory.record_check(check, won)
         out = .Some(CheckResult { roll: dice, bonus, difficulty: says.difficulty, succeeded: won })
     }
-    if won { apply_changes(story.conversations[story.conversation_index].nodes[run.node].choices[i].actions, mut story.memory) }
-    else if story.conversations[story.conversation_index].nodes[run.node].choices[i].on_fail is .Some(loss) { apply_changes(loss.actions, mut story.memory) }
+    if won { story.pending_changes = story.conversations[story.conversation_index].nodes[run.node].choices[i].actions.clone() }
+    else if story.conversations[story.conversation_index].nodes[run.node].choices[i].on_fail is .Some(loss) { story.pending_changes = loss.actions.clone() }
     run.choose(story.conversations[story.conversation_index], i, won)
     story.session = .Some(move run)
     out

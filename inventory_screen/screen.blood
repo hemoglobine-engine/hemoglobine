@@ -1,49 +1,215 @@
 namespace inventory_screen
 
-pub trait ItemLabel {
-    fn lines(named: Self) -> view Vec<str>
-    fn count(named: Self) -> Option<u64>
+pub trait ItemInfo<T> {
+    fn name(info: Self, item: T) -> str
+    fn can_use(info: Self, item: T) -> bool
+    fn can_drop(info: Self, item: T) -> bool
 }
 
-pub enum Event<H> { Nothing, DragStarted(u64), Dropped, ItemClicked { id: u64, from: H, twice: bool }, MenuRequested { id: u64, from: H }, OptionPicked { id: u64, option: u64 }, Closed }
+pub enum Event<T> { Nothing, Moved { id: u64, from: u64, to: u64 }, Dropped { item: T, from: u64 }, Used { id: u64, container: u64 }, Split { id: u64, container: u64, count: u32 }, Closed }
 
-pub struct Screen<H, P> {
-    pub board: Board<H, P>
+pub struct ContainerTexts { pub name: str, pub move_to: str }
+pub struct Texts { pub containers: Vec<ContainerTexts>, pub use_item: str, pub split: str, pub drop_item: str, pub close: str }
+
+@derive(Copy) pub struct Style {
+    pub containers_per_row: u64 = 2
+    pub container_gap: f32 = 32.0
+    pub title_height: f32 = 20.0
+    pub cell_spacing: f32 = 56.0
+    pub cell_gap: f32 = 4.0
+    pub slot_width: f32 = 72.0
+    pub slot_height: f32 = 56.0
+    pub slot_gap: f32 = 8.0
+    pub pile_columns: u64 = 6
+    pub pile_rows: u64 = 4
+    pub margin: f32 = 24.0
+    pub background_opacity: f32 = 0.6
+}
+
+@derive(Copy, Eq) pub struct PanelKey { pub container: u64, pub slot: u64 = 0 }
+
+@derive(Copy, Eq) priv enum ItemAction { Use, Split, MoveTo(u64), Drop }
+
+pub struct Screen {
+    pub style: Style
+    pub texts: Texts
     pub menu: ContextMenu
     pub cursor: ui.Cursor = ui.Cursor {}
-    pub panel_names: Vec<str>
+    board: Board<PanelKey, ItemText>
+    panel_names: Vec<str> = []
+    menu_actions: Vec<ItemAction> = []
     cursor_targets: Vec<ui.Rect> = []
     area: ui.Rect = ui.EMPTY_RECT
+    content_rect: ui.Rect = ui.EMPTY_RECT
+    scale: f32 = 1.0
+    shown_hash: u64 = 0
     fade: ui.ScreenFade = ui.ScreenFade {}
 }
 
-priv const MARGIN_X: f32 = 24.0
-priv const MARGIN_TOP: f32 = 30.0
-priv const MARGIN_BOTTOM: f32 = 24.0
+priv const MIN_SCALE: f32 = 0.25
+priv const DROP_FALL_DISTANCE: f32 = 60.0
+priv const DROP_FALL_TIME: f32 = 0.25
 
-pub fn Screen.new<H, P>(move panel_names: Vec<str>, move menu: ContextMenu) -> Screen<H, P> { Screen { board: Board.new(), menu: move menu, panel_names: move panel_names } }
+pub fn Screen.new(move texts: Texts, select_key: str, close_key: str, style: Style = Style {}) -> Screen {
+    let menu = ContextMenu.new(select_key, close_key, texts.close)
+    Screen { style, texts: move texts, menu: move menu, board: Board.new() }
+}
 
-pub fn Screen.open<H, P>(mut screen: Screen<H, P>, now: f64) {
+pub fn Screen.open(mut screen: Screen, now: f64) {
     screen.fade.open(now)
     screen.board.reset_layout()
     screen.cursor = ui.Cursor {}
 }
 
-pub fn Screen.close<H: Eq + std.Clone + std.Storable, P: std.Storable>(mut screen: Screen<H, P>, now: f64) {
+pub fn Screen.close(mut screen: Screen, now: f64) {
     screen.fade.close(now)
     screen.menu.close(now)
     let _ = screen.board.end_drag(false, false, now)
 }
 
-pub fn Screen.is_open<H, P>(screen: Screen<H, P>) -> bool { screen.fade.is_open }
-pub fn Screen.is_visible<H, P>(screen: Screen<H, P>, now: f64) -> bool { screen.fade.is_visible(now) }
-pub fn Screen.opacity<H, P>(screen: Screen<H, P>, now: f64) -> f32 { screen.fade.opacity(now) }
+pub fn Screen.is_open(screen: Screen) -> bool { screen.fade.is_open }
+pub fn Screen.is_visible(screen: Screen, now: f64) -> bool { screen.fade.is_visible(now) }
+pub fn Screen.opacity(screen: Screen, now: f64) -> f32 { screen.fade.opacity(now) }
+pub fn Screen.shake_item(mut screen: Screen, id: u64, now: f64) { screen.board.shake_item(id, now) }
 
-pub fn Screen.handle_input<H: Eq + std.Clone + std.Storable, P: std.Storable>(mut screen: Screen<H, P>, context: ui.ScreenContext) -> Event<H> {
+priv fn Style.grid_layout<T>(style: Style, container: inventory.Container<T>, scale: f32) -> GridLayout {
+    let is_pile = container.shape == .Unlimited
+    let pile_rows = (container.contents.len() + style.pile_columns - 1) / style.pile_columns
+    GridLayout {
+        columns: if is_pile { style.pile_columns } else { container.columns() }, rows: if is_pile { std.num.max(style.pile_rows, pile_rows) } else { container.rows() }
+        spacing: style.cell_spacing * scale, gap: style.cell_gap * scale
+    }
+}
+
+priv fn Style.container_size<T>(style: Style, container: inventory.Container<T>) -> math.Vec2 {
+    if container.shape is .Slots(count) { return math.Vec2.new(count.to_f32() * (style.slot_width + style.slot_gap) - style.slot_gap, style.slot_height) }
+    let bounds = style.grid_layout(container, 1.0).bounds(math.Vec2.ZERO)
+    math.Vec2.new(bounds.w, bounds.h)
+}
+
+priv fn Style.container_rect<T>(style: Style, containers: [inventory.Container<T>], index: u64) -> ui.Rect {
+    let row_start = index - index % style.containers_per_row
+    let y = style.title_height
+    let row_height: f32 = 0.0
+    for k in 0..row_start {
+        row_height = std.f32.max(row_height, style.container_size(containers[k]).y)
+        if (k + 1) % style.containers_per_row == 0 {
+            y += row_height + style.container_gap + style.title_height
+            row_height = 0.0
+        }
+    }
+    let x: f32 = 0.0
+    for k in row_start..index { x += style.container_size(containers[k]).x + style.container_gap }
+    let size = style.container_size(containers[index])
+    ui.Rect { x, y, w: size.x, h: size.y }
+}
+
+pub fn Screen.size<T>(screen: Screen, containers: [inventory.Container<T>]) -> math.Vec2 {
+    let size = math.Vec2.ZERO
+    for k in 0..containers.len() {
+        let rect = screen.style.container_rect(containers, k)
+        size = math.Vec2.new(std.f32.max(size.x, rect.x + rect.w), std.f32.max(size.y, rect.y + rect.h))
+    }
+    size
+}
+
+@overflow(wrap)
+priv fn add_to_hash(hash: u64, value: u64) -> u64 { (hash ^ value) * 0x100000001b3 }
+
+priv fn hash_contents<T: inventory.Item>(containers: [inventory.Container<T>]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325
+    for container in containers {
+        hash = add_to_hash(add_to_hash(add_to_hash(hash, container.columns()), container.rows()), container.contents.len())
+        for item in container.contents {
+            let placement = item.placement()
+            hash = add_to_hash(add_to_hash(hash, placement.id), placement.count.to_u64())
+            hash = add_to_hash(add_to_hash(hash, placement.cell.0), placement.cell.1)
+        }
+    }
+    hash
+}
+
+priv fn item_text<T: inventory.Item, R: ItemInfo<T>>(info: R, item: T) -> ItemText {
+    let count = item.placement().count
+    let name = info.name(item)
+    ItemText { lines: [word.clone() for word in name.split(" ")], count: if count > 1 { .Some(count.to_u64()) } else { .None } }
+}
+
+priv fn Screen.place_panels<T>(mut screen: Screen, containers: [inventory.Container<T>]) {
+    let style = screen.style
+    let size = screen.size(containers)
+    let room = screen.area.expand(-style.margin)
+    let scale = std.f32.clamp(std.f32.min(room.w / std.f32.max(size.x, 1.0), room.h / std.f32.max(size.y, 1.0)), MIN_SCALE, 1.0)
+    let content = screen.area.place(size.x * scale, size.y * scale)
+    let reach = 0.5 * style.container_gap * scale
+    screen.scale = scale
+    screen.content_rect = content
+    for panel in mut screen.board.panels { panel.enabled = false }
+    for k in 0..containers.len() {
+        let rect = style.container_rect(containers, k)
+        let corner = math.Vec2.new(content.x + rect.x * scale, content.y + rect.y * scale)
+        if containers[k].shape is .Slots(count) {
+            for i in 0..count {
+                let slot = ui.Rect { x: corner.x + i.to_f32() * (style.slot_width + style.slot_gap) * scale, y: corner.y, w: style.slot_width * scale, h: style.slot_height * scale }
+                screen.board.set_panel(PanelKey { container: k, slot: i }, slot, slot.expand(-4.0 * scale), .None, true, reach)
+            }
+            continue
+        }
+        let grid = style.grid_layout(containers[k], scale)
+        let bounds = grid.bounds(corner)
+        screen.board.set_panel(PanelKey { container: k }, bounds, bounds, .Some(grid), true, reach)
+    }
+    screen.panel_names.clear()
+    for i in 0..screen.board.panels.len() {
+        let key = screen.board.panels[i].key
+        screen.panel_names.push(if key.slot == 0 && key.container < screen.texts.containers.len() { screen.texts.containers[key.container].name.clone() } else { "" })
+    }
+}
+
+priv fn Screen.show_items<T: inventory.Item, R: inventory.ItemRules<T> + ItemInfo<T>>(mut screen: Screen, containers: [inventory.Container<T>], rules: R, now: f64) {
+    screen.place_panels(containers)
+    screen.board.begin_update()
+    for k in 0..containers.len() { for i in 0..containers[k].contents.len() {
+        let placement = containers[k].contents[i].placement()
+        let label = item_text(rules, containers[k].contents[i])
+        match containers[k].shape {
+            .Cells(_, _) => screen.board.update_item(placement.id, PanelKey { container: k }, placement.cell, rules.size(containers[k].contents[i]), move label, 0.0, now)
+            .Slots(_) => screen.board.update_item(placement.id, PanelKey { container: k, slot: placement.cell.0 }, (0, 0), (1, 1), move label, 0.0, now)
+            .Unlimited => screen.board.update_item(placement.id, PanelKey { container: k }, (i % screen.style.pile_columns, i / screen.style.pile_columns), (1, 1), move label, 0.0, now)
+        }
+    } }
+    screen.board.end_update(now)
+    screen.shown_hash = hash_contents(containers)
+}
+
+priv fn can_receive<T: inventory.Item, R: inventory.ItemRules<T>>(containers: [inventory.Container<T>], rules: R, from: u64, index: u64, to: u64, cell: (u64, u64)) -> bool {
+    if containers[to].shape == .Unlimited { return from != to }
+    containers[to].accepts(rules, containers[from].contents[index], cell)
+}
+
+priv fn drop_hint<T: inventory.Item, R: inventory.ItemRules<T>>(containers: [inventory.Container<T>], rules: R, dragged: Option<(u64, u64)>, key: PanelKey) -> DropHint {
+    let .Some((from, index)) = dragged else { return .Nothing }
+    if can_receive(containers, rules, from, index, key.container, (key.slot, 0)) { .Accepts } else { .Rejects }
+}
+
+priv fn target_cell(drop_target: DropTarget<PanelKey>) -> Option<(u64, (u64, u64))> {
+    match drop_target { .Cell(key, x, y) => .Some((key.container, (x, y))), .Slot(key) => .Some((key.container, (key.slot, 0))), _ => .None }
+}
+
+priv fn Screen.fits_target<T: inventory.Item, R: inventory.ItemRules<T>>(screen: Screen, containers: [inventory.Container<T>], rules: R) -> bool {
+    let .Some(drag) = screen.board.drag else { return false }
+    let .Some((from, index)) = inventory.find_item(containers, drag.id) else { return false }
+    let .Some((to, cell)) = target_cell(drag.target) else { return false }
+    can_receive(containers, rules, from, index, to, cell)
+}
+
+pub fn Screen.handle_input<T: inventory.Item + std.Storable, R: inventory.ItemRules<T> + ItemInfo<T>>(
+    mut screen: Screen, context: ui.ScreenContext, mut containers: Vec<inventory.Container<T>>, rules: R
+) -> Event<T> {
     if !screen.fade.is_open { return .Nothing }
     let now = context.now
     match screen.menu.handle_input(context) {
-        .Selected(option) => return .OptionPicked { id: screen.menu.id, option }
+        .Selected(option) => return screen.run_menu_action(option, mut containers, rules, now)
         .Inside | .Closed => return .Nothing
         .Nothing => ()
     }
@@ -58,98 +224,170 @@ pub fn Screen.handle_input<H: Eq + std.Clone + std.Storable, P: std.Storable>(mu
     screen.cursor_targets.clear()
     if context.is_direction_pressed() { screen.board.add_cursor_targets(mut screen.cursor_targets, { _ => true }) }
     screen.cursor.update(context, screen.cursor_targets)
-    let hot = screen.board.item_at(screen.cursor.position)
-    match screen.board.handle_input(screen.cursor, hot, now) {
+    let hovered_id = screen.board.item_at(screen.cursor.position)
+    match screen.board.handle_input(screen.cursor, hovered_id, now) {
         .Nothing => .Nothing
-        .DragStarted => if screen.board.drag is .Some(drag) { .DragStarted(drag.id) } else { .Nothing }
-        .Clicked { id, from, twice } => .ItemClicked { id, from, twice }
-        .RightClicked { id, from } => .MenuRequested { id, from }
-        .Dropped => .Dropped
+        .DragStarted => {
+            screen.begin_drag(containers, rules, now)
+            .Nothing
+        }
+        .Clicked { id, twice, .. } => if twice { screen.activate_item(id, mut containers, rules, now) } else { .Nothing }
+        .RightClicked { id, .. } => {
+            screen.open_menu(id, containers, rules, now)
+            .Nothing
+        }
+        .Dropped => screen.finish_drag(mut containers, rules, now)
     }
 }
 
-pub fn Screen.start_drag<H: Eq + std.Clone + std.Storable, P: std.Storable>(mut screen: Screen<H, P>, size: (u64, u64), cells: GridLayout, move label: P, now: f64) {
-    screen.board.start_drag(size, cells.span(size.0), cells.span(size.1), cells.spacing, move label, screen.cursor.position, now)
+priv fn Screen.begin_drag<T: inventory.Item, R: inventory.ItemRules<T> + ItemInfo<T>>(mut screen: Screen, containers: [inventory.Container<T>], rules: R, now: f64) {
+    let id = if screen.board.drag is .Some(drag) { drag.id } else { return }
+    let .Some((from, index)) = inventory.find_item(containers, id) else {
+        let _ = screen.board.end_drag(false, false, now)
+        return
+    }
+    let grid = GridLayout { columns: 1, rows: 1, spacing: screen.style.cell_spacing * screen.scale, gap: screen.style.cell_gap * screen.scale }
+    let size = rules.size(containers[from].contents[index])
+    let label = item_text(rules, containers[from].contents[index])
+    screen.board.start_drag(size, grid.span(size.0), grid.span(size.1), grid.spacing, move label, screen.cursor.position, now)
 }
 
-pub fn Screen.update_drag<H: Eq + std.Clone + std.Storable, P: std.Storable>(mut screen: Screen<H, P>, dt: f32) -> bool {
-    if !screen.board.is_dragging() { return false }
-    let aim = screen.board.find_drop_target(screen.cursor.position, { _ => true })
-    screen.board.update_drag(screen.cursor.position, move aim, dt)
+priv fn Screen.finish_drag<T: inventory.Item + std.Storable, R: inventory.ItemRules<T> + ItemInfo<T>>(
+    mut screen: Screen, mut containers: Vec<inventory.Container<T>>, rules: R, now: f64
+) -> Event<T> {
+    let (id, drop_target) = if screen.board.drag is .Some(drag) { (drag.id, drag.target.clone()) } else { return .Nothing }
+    let .Some((from, index)) = inventory.find_item(containers, id) else {
+        let _ = screen.board.end_drag(false, false, now)
+        return .Nothing
+    }
+    if drop_target == .Outside && rules.can_drop(containers[from].contents[index]) { return screen.drop_dragged_item(mut containers, rules, id, from, now) }
+    let .Some((to, cell)) = target_cell(drop_target) else {
+        let _ = screen.board.end_drag(false, drop_target == .Outside, now)
+        return .Nothing
+    }
+    let at: Option<(u64, u64)> = if containers[to].shape == .Unlimited { .None } else { .Some(cell) }
+    let is_moved = can_receive(containers, rules, from, index, to, cell) && inventory.move_between(mut containers, rules, id, from, to, at) != .Nothing
+    if is_moved { screen.show_items(containers, rules, now) }
+    let _ = screen.board.end_drag(is_moved, true, now)
+    if is_moved { .Moved { id, from, to } } else { .Nothing }
 }
 
-pub fn Screen.open_menu<H, P>(mut screen: Screen<H, P>, id: u64, title: str, move options: Vec<str>, window: ui.Rect, now: f64) {
-    let .Some(i) = screen.board.view_index(id) else { return }
-    let beside = screen.board.item_views[i].rect()
-    screen.menu.open(id, title, move options, beside, screen.cursor.position, window, now, screen.cursor.is_by_key)
+priv fn Screen.drop_dragged_item<T: inventory.Item + std.Storable, R: inventory.ItemRules<T> + ItemInfo<T>>(
+    mut screen: Screen, mut containers: Vec<inventory.Container<T>>, rules: R, id: u64, from: u64, now: f64
+) -> Event<T> {
+    let .Some(item) = containers[from].remove(id) else { return .Nothing }
+    screen.show_items(containers, rules, now)
+    if screen.board.end_drag(true, false, now) is .Some(drag) {
+        let start_position = drag.center(now)
+        if drag.visual is .Some(label) {
+            screen.board.flights.push(ItemFlight {
+                visual: label.clone(), start_position, end_position: start_position.add(math.Vec2.new(0.0, DROP_FALL_DISTANCE)), start_time: now, duration: DROP_FALL_TIME, end_scale: 0.7, fades_out: true
+            })
+        }
+    }
+    .Dropped { item: move item, from }
 }
 
-pub fn Screen.update<H: Eq + std.Clone + std.Storable, P>(mut screen: Screen<H, P>, area: ui.Rect, tells: H -> DropHint, now: f64) {
+priv fn Screen.move_to_next_container<T: inventory.Item + std.Storable, R: inventory.ItemRules<T>>(
+    mut screen: Screen, mut containers: Vec<inventory.Container<T>>, rules: R, id: u64, from: u64, now: f64
+) -> Event<T> {
+    for step in 1..containers.len() {
+        let to = (from + step) % containers.len()
+        if inventory.move_between(mut containers, rules, id, from, to, .None) != .Nothing { return .Moved { id, from, to } }
+    }
+    screen.board.shake_item(id, now)
+    .Nothing
+}
+
+priv fn Screen.activate_item<T: inventory.Item + std.Storable, R: inventory.ItemRules<T> + ItemInfo<T>>(
+    mut screen: Screen, id: u64, mut containers: Vec<inventory.Container<T>>, rules: R, now: f64
+) -> Event<T> {
+    let .Some((from, index)) = inventory.find_item(containers, id) else { return .Nothing }
+    if containers.len() > 1 { return screen.move_to_next_container(mut containers, rules, id, from, now) }
+    if rules.can_use(containers[from].contents[index]) { return .Used { id, container: from } }
+    screen.board.shake_item(id, now)
+    .Nothing
+}
+
+priv fn Screen.open_menu<T: inventory.Item, R: inventory.ItemRules<T> + ItemInfo<T>>(mut screen: Screen, id: u64, containers: [inventory.Container<T>], rules: R, now: f64) {
+    let .Some((from, index)) = inventory.find_item(containers, id) else { return }
+    let .Some(view_index) = screen.board.view_index(id) else { return }
+    let words: Vec<str> = []
+    screen.menu_actions.clear()
+    if rules.can_use(containers[from].contents[index]) {
+        words.push(screen.texts.use_item.clone())
+        screen.menu_actions.push(.Use)
+    }
+    if containers[from].contents[index].placement().count > 1 && rules.stack_rule(containers[from].contents[index]) is .Max(_) {
+        words.push(screen.texts.split.clone())
+        screen.menu_actions.push(.Split)
+    }
+    for to in 0..containers.len() {
+        if to == from { continue }
+        if containers[to].find_stack(rules, containers[from].contents[index]).is_none() && containers[to].find_free_cell(rules, containers[from].contents[index]).is_none() { continue }
+        words.push(screen.texts.containers[to].move_to.clone())
+        screen.menu_actions.push(.MoveTo(to))
+    }
+    if rules.can_drop(containers[from].contents[index]) {
+        words.push(screen.texts.drop_item.clone())
+        screen.menu_actions.push(.Drop)
+    }
+    if words.len() == 0 { return screen.board.shake_item(id, now) }
+    let title = rules.name(containers[from].contents[index])
+    let beside = screen.board.item_views[view_index].rect()
+    screen.menu.open(id, title, move words, beside, screen.cursor.position, screen.area, now, screen.cursor.is_by_key)
+}
+
+priv fn Screen.run_menu_action<T: inventory.Item + std.Storable, R: inventory.ItemRules<T> + ItemInfo<T>>(
+    mut screen: Screen, option: u64, mut containers: Vec<inventory.Container<T>>, rules: R, now: f64
+) -> Event<T> {
+    let id = screen.menu.id
+    let .Some((from, index)) = inventory.find_item(containers, id) else { return .Nothing }
+    match screen.menu_actions[option] {
+        .Use => .Used { id, container: from }
+        .Split => .Split { id, container: from, count: containers[from].contents[index].placement().count / 2 }
+        .MoveTo(to) => {
+            if inventory.move_between(mut containers, rules, id, from, to, .None) != .Nothing { return .Moved { id, from, to } }
+            screen.board.shake_item(id, now)
+            .Nothing
+        }
+        .Drop => {
+            let .Some(item) = containers[from].remove(id) else { return .Nothing }
+            .Dropped { item: move item, from }
+        }
+    }
+}
+
+pub fn Screen.update<T: inventory.Item, R: inventory.ItemRules<T> + ItemInfo<T>>(mut screen: Screen, area: ui.Rect, containers: [inventory.Container<T>], rules: R, now: f64, dt: f32) {
     if !screen.is_visible(now) { return }
-    screen.area = area
-    let hot: Option<u64> = if screen.menu.is_open { .Some(screen.menu.id) } else { screen.board.item_at(screen.cursor.position) }
-    let over: Option<H> = if screen.board.panel_at(screen.cursor.position) is .Some(i) { .Some(screen.board.panels[i].key.clone()) } else { .None }
-    screen.board.update(over, now, { id => hot == .Some(id) }, tells)
+    if area.x != screen.area.x || area.y != screen.area.y || area.w != screen.area.w || area.h != screen.area.h {
+        screen.area = area
+        screen.board.reset_layout()
+    }
+    if !screen.board.is_initialized() || screen.shown_hash != hash_contents(containers) { screen.show_items(containers, rules, now) }
+    let dragged: Option<(u64, u64)> = .None
+    if screen.board.is_dragging() {
+        let drop_target = screen.board.find_drop_target(screen.cursor.position, { _ => true })
+        if screen.board.update_drag(screen.cursor.position, move drop_target, dt) {
+            let fits = screen.fits_target(containers, rules)
+            screen.board.set_can_drop(fits)
+        }
+        if screen.board.drag is .Some(drag) { dragged = inventory.find_item(containers, drag.id) }
+    }
+    let lifted_id: Option<u64> = if screen.menu.is_open { .Some(screen.menu.id) } else { screen.board.item_at(screen.cursor.position) }
+    let hovered_panel: Option<PanelKey> = if screen.board.panel_at(screen.cursor.position) is .Some(i) { .Some(screen.board.panels[i].key) } else { .None }
+    screen.board.update(hovered_panel, now, { id => lifted_id == .Some(id) }, { key => drop_hint(containers, rules, dragged, key) })
 }
 
-pub fn Screen.draw<H: Eq, P: ItemLabel>(screen: Screen<H, P>, mut canvas: ui.Canvas, now: f64) {
+pub fn Screen.draw(screen: Screen, mut canvas: ui.Canvas, now: f64) {
     if !screen.is_visible(now) { return }
     let theme = canvas.draw_list.theme
     let outer_alpha = canvas.draw_list.alpha
-    let area = screen.area
+    let background = screen.content_rect.expand(screen.style.margin)
     canvas.draw_list.alpha = outer_alpha * screen.fade.opacity(now)
-    canvas.draw_list.draw_rect(area.x - MARGIN_X, area.y - MARGIN_TOP, area.w + 2.0 * MARGIN_X, area.h + MARGIN_TOP + MARGIN_BOTTOM, theme.shadow.with_alpha(0.6))
+    canvas.draw_list.draw_rect(background.x, background.y, background.w, background.h, theme.shadow.with_alpha(screen.style.background_opacity))
     screen.board.draw(mut canvas, screen.panel_names, now)
     if screen.cursor.is_by_key && !screen.menu.is_open { canvas.draw_list.draw_focus_corners(screen.cursor.target, 1.0) }
     screen.menu.draw(mut canvas, now)
     canvas.draw_list.alpha = outer_alpha
-}
-
-pub fn Board.draw<H: Eq, P: ItemLabel>(board: Board<H, P>, mut canvas: ui.Canvas, words: [str], now: f64) {
-    let theme = canvas.draw_list.theme
-    let tint = HighlightColors { valid: theme.text.with_alpha(0.08), invalid: theme.error.with_alpha(0.2), valid_border: theme.text.with_alpha(0.5), invalid_border: theme.error }
-    for k in 0..board.panels.len() {
-        let place: view SlotPanel<H> = board.panels[k]
-        if !place.enabled { continue }
-        if place.grid is .Some(cells) {
-            for i in 0..cells.columns * cells.rows {
-                let cell = place.cell_rect(i % cells.columns, i / cells.columns, 1, 1)
-                canvas.draw_list.draw_rect(cell.x, cell.y, cell.w, cell.h, theme.surface)
-            }
-            place.draw_highlight(mut canvas, tint, now)
-        } else {
-            let mark = place.highlight(now)
-            canvas.draw_list.draw_rect(place.rect.x, place.rect.y, place.rect.w, place.rect.h, theme.surface)
-            canvas.draw_list.draw_raised_rect(place.rect, std.f32.max(mark.hover, mark.targeted))
-            canvas.draw_list.draw_rect_outline(place.rect.x, place.rect.y, place.rect.w, place.rect.h, 1.0, theme.text.with_alpha(0.2 + 0.5 * mark.accepts).mix(theme.error, mark.rejected))
-        }
-        if k < words.len() { let _ = canvas.draw_text(place.rect.x, place.rect.y - 6.0, words[k], 9.0, 600, 1.0, theme.muted_text, .Left) }
-    }
-    for view in board.item_views { if view.is_at_rest(now) && !view.is_dragged { draw_item(mut canvas, view.visual, view.pose(now), view.width, view.height) } }
-    for view in board.item_views { if !view.is_at_rest(now) && !view.is_dragged { draw_item(mut canvas, view.visual, view.pose(now), view.width, view.height) } }
-    for flight in board.flights { draw_item(mut canvas, flight.visual, flight.pose(now), 60.0, 40.0) }
-    if board.drag is .Some(drag) && drag.active && drag.visual is .Some(own) {
-        let up = drag.lift(now)
-        draw_item(mut canvas, own, ItemPose { position: drag.center(now), angle: drag.tilt, scale: 1.0 + 0.04 * up, opacity: 1.0, lift: up, grid_blend: 1.0, dimming: 0.0 }, drag.width, drag.height)
-    }
-}
-
-priv fn draw_item<P: ItemLabel>(mut canvas: ui.Canvas, named: P, pose: ItemPose, w: f32, h: f32) {
-    let theme = canvas.draw_list.theme
-    let frame = canvas.draw_list.transform
-    let was = canvas.draw_list.alpha
-    canvas.draw_list.transform = frame.child(pose.position.x, pose.position.y, pose.angle, pose.scale)
-    canvas.draw_list.alpha = was * pose.opacity * (1.0 - 0.6 * pose.dimming)
-    canvas.draw_list.draw_rect(-w * 0.5, -h * 0.5, w, h, theme.raised_surface)
-    if pose.angle.abs() < 0.001 { canvas.draw_list.draw_raised_rect(ui.Rect { x: -w * 0.5, y: -h * 0.5, w, h }, pose.lift) }
-    let y = -h * 0.5 + 14.0
-    let lines: view Vec<str> = named.lines()
-    for k in 0..lines.len() {
-        if y > h * 0.5 - 4.0 { break }
-        let _ = canvas.draw_text(-w * 0.5 + 5.0, y, lines[k], 10.0, 500, 0.0, theme.text, .Left)
-        y += 12.0
-    }
-    if named.count() is .Some(n) { let _ = canvas.draw_text(w * 0.5 - 5.0, h * 0.5 - 5.0, "$n", 10.0, 700, 0.0, theme.text, .Right) }
-    canvas.draw_list.transform = frame
-    canvas.draw_list.alpha = was
 }
