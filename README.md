@@ -23,6 +23,12 @@ samples/room/run.sh
 
 `run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
 
+`samples/animation` is one person in a yard with a ramp, steps and crates, in first and third person. It walks, runs, crouches, jumps, smokes, throws a stone and holds a rifle, in four bodies. It needs the clips that `samples/studio` writes to `assets/animation/built`. `samples/animation/models.sh` makes its models, also one for each prop of `assets/props`. `--picture FILE` writes one picture and opens no window.
+
+```zsh
+samples/animation/run.sh
+```
+
 `samples/bags` shows four kinds of inventory in the terminal: a case with cells, a belt with slots, a heap, and places on a body.
 
 ```zsh
