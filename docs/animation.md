@@ -48,6 +48,8 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
 1. Write `assets/animation/clips/NAME.json`. Copy `smoke.json` for one hand, `rifle_ready.json` for two hands, `throw_stone.json` for the whole body, `rifle_reload.json` for a thing that changes its place, `get_up.json` for a body on the ground, `death_forward.json` for a body that falls.
 2. Write keys, not poses. A key has a `time` in seconds and only what changes at that time:
    - `hands`: which `point` of the hand or of the held prop goes `to` which site (`mouth`, `chest`, `world`), and `at` which place.
+   - A hand with `free` has no place. Its arm hangs from the shoulder by its weight, and swings with the motion of the body like a damped pendulum (`hanging_arms.blood`). It stays free until a key gives the hand a goal.
+   - A palm with `contact` and without `out` lies flat on its surface, with the fingers forward. When the shoulder stands too high above the hand for the wrist, the hand rolls over its knuckles.
    - `out` and `up` of a hand turn it. `out` is where the point looks. For the `palm`, `out` is where the palm looks, and `up` is the side of the thumb, not the fingers.
      A wrist bends back by 68 degrees at most, so a flat palm cannot stay on the ground when the shoulder passes over it. Let the hand roll over its fingers: turn `out` back by the angle of the roll (25 degrees in `get_up.json`), raise `at` so that the knuckles stay in place, and name the gesture `push`, which bends the fingers back by 20 degrees at the knuckles.
      A hand on the ground carries weight only from a key to the next one with the same goal and the same gesture.
