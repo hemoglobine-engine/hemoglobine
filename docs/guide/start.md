@@ -45,7 +45,7 @@ The new game is a copy of `samples/starter`: a ball that rolls, jumps and collec
 | `game.blood` | One frame: saves, input, menu, steps, scene |
 | `main.blood` | The window, a script without a window, and the save worker |
 
-`tools/app.sh` of the engine packs the app, for any game. Its first lines list the options.
+`tools/app.sh` of the engine packs the app, for any game. Its first lines list the options. If the app holds a shader in Slang, packing starts the new program once with `--pack-shaders`. It opens no window, compiles the shaders into the app and ends, so a player needs no `slangc`. The game names each shader file of its own in `AppConfig.shader_files`.
 
 ## The editor
 

@@ -2,7 +2,8 @@
 # Makes a macOS app from a built program and its files.
 #   tools/app.sh --app "out/My Game.app" --program out/my_game --id local.my_game [--icon PICTURE.png] [--version 0.1] [--category CATEGORY] FILE ...
 # Start it in the folder of the game. Each FILE is a file or a folder with a path inside that folder. The app holds it under the same
-# path, and application.App reads it there. CATEGORY is a type of Apple, for example public.app-category.puzzle-games.
+# path, and application.App reads it there. If a FILE holds a Slang shader, the program compiles the shaders into the app, so another Mac needs no slangc.
+# CATEGORY is a type of Apple, for example public.app-category.puzzle-games.
 # The script does not overwrite an app. Remove the old one first.
 set -euo pipefail
 fail() { echo "app.sh: error: $1" >&2; exit 1; }
@@ -62,6 +63,10 @@ if [ -n "$icon" ]; then
 	done
 	iconutil -c icns "$iconset" -o "$resources/icon.icns"
 	set_key CFBundleIconFile string icon
+fi
+if [ -n "$(find "$resources" -name '*.slang' -print -quit)" ]; then
+	# Only the program knows the whole source of its shaders. With this word it starts no game: it compiles them into its own app and ends.
+	"$app/Contents/MacOS/$(basename "$program")" --pack-shaders || { rm -r "$app"; fail 'the program cannot compile its shaders'; }
 fi
 codesign --force --sign - "$app"
 du -sh "$app"
