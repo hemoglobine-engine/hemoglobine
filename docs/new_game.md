@@ -278,6 +278,67 @@ All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.
 - `hud.Screen.reserve(rect)` keeps the HUD out of an area, for example out of `turns_screen.Screen.areas`. Call it in each frame before `update`.
 - `samples/tactics` does all of this.
 
+## Crowds, projectiles and waves
+
+An action game with hundreds of enemies uses these parts. Make each of them once, and update them in the fixed step.
+
+```blood
+let flow = pathfinding.FlowField.new(tiles)
+let crowd = crowds.Crowd.new(tiles.grid, 512)
+let projectiles = combat.Projectiles.new(512)
+let spawner = waves.WaveSpawner.new([waves.SpawnKind { weight: 8.0 }, waves.SpawnKind { cost: 5.0, first_wave: 3 }])
+crowd.add(PLAYER_ID, player_position, crowds.AgentConfig { weight: std.f32.INFINITY, layers: PLAYER_LAYER })
+crowd.add(enemy_id, position, crowds.AgentConfig { radius: 0.4, weight: 1.0, layers: ENEMY_LAYER })
+```
+
+One step of the game:
+
+```blood
+flow.update(tiles, [player_position])
+crowd.set_position(PLAYER_ID, player_position)
+for enemy in enemies { crowd.set_wanted_velocity(enemy.id, flow.direction_at(enemy.position).scale(enemy.speed)) }
+crowd.update(seconds, { position, radius => place.push_out_of_solids(position, 0.0, radius) })
+events.clear()
+projectiles.update(world, crowd.index, mut targets, seconds, mut events)
+```
+
+- `FlowField` makes one search for all followers, so it is right for many units with the same target. `PathFollowers` is right for people with different goals. A flow field does not use links such as jumps.
+- `FlowField.update` searches again when a target enters another cell or when a cell changes. A large map takes several steps, and the old field stays in use until then. `max_cells_per_update` limits one step.
+- `NavAgent.half_width` is the clearance of a wide unit in cells. Make one field for each width.
+- `FlowField.direction_at` is zero where no way leads to a target. `path_length` gives the way in metres, or `.None`.
+- An agent moves towards its wanted velocity. `crowd.push(id, impulse)` knocks it back, and a heavy agent moves less. The push fades with `push_decay_rate`.
+- An agent with infinite weight stands where `set_position` puts it, and the others give way.
+- `crowd.index` holds the agents with their ids after each update. For pickups or other points, make a `spatial_index.PointIndex`: `clear`, `add` for each point, then `build`. A search without `build` gives the old points.
+- `find_in_circle`, `find_in_box` and `find_along_segment` replace the list that you give them. The radius of a point counts. The last argument picks layers, one bit for each side.
+- Fire with `projectiles.fire(start, velocity, combat.ProjectileConfig { damage: 14.0, target_layers: ENEMY_LAYER }, .Some(PLAYER_ID))`. The owner and the targets share one kind of id, and a projectile never hits its owner. When the pool is full, `fire` returns `.None`.
+- The world of the projectiles is any `interfaces.RayTest`. The targets are your `interfaces.Damageable`, and the ids of the index go into it. Give a dead target no parts, because it stays in the index until the next update. The radius of a point in the index must cover all parts of the target.
+- `Projectiles.update` applies the damage. The events are `HitTarget`, `HitWall` and `Expired`. With `pierce_count: 2` a projectile goes through two targets and stops at the third.
+- For aiming with a stick, call `aim_assist.apply(crowd.index, from, direction, { id => can_see(id) })`. It turns the direction towards the target that is nearest to the aim. Multiply the turn speed of the aim by `turn_speed_factor`. `max_angle` is in radians.
+
+Spawn like this:
+
+```blood
+spawner.advance(seconds)
+while spawner.next_spawn(alive_count, area, mut random, { position, kind => is_free(position, kind) }) is .Some(spawn) {
+    add_enemy(spawn.kind, spawn.position)
+    alive_count += 1
+}
+if spawner.is_wave_over(alive_count) { spawner.begin_wave(waves.WaveConfig { budget: 40.0 }) }
+```
+
+- Call `begin_wave` once at the start. It counts `wave` up. Each spawn takes the cost of its kind from the budget.
+- `waves.SpawnArea` is a box with a distance from `center`, mostly the player. With no free place, the spawner tries again in the next step.
+
+## People on paths
+
+`pathfinding.PathFollowers` is the `Navigator` for people with an own goal each.
+
+- Call `next_step` for each person, and `find_paths` once after them. `find_paths` drops each path that a new wall blocks, and tries goals again that nobody could reach before.
+- With a search on a second task, use `create_request` and `accept_result`, and call `update_changes(ground)` once in each step.
+- `Arrived` means that the person stands at the goal. `ArrivedNear(distance)` means that the way ends that many metres before it, for example at a wall. Then do not start the work at the goal.
+- Call `remove(id)` when a person dies or leaves.
+- For your own paths, `pathfinding.PathChanges` answers the same question: `update(ground)` tells whether the world changed, and `blocks_path` whether a path is cut.
+
 ## Quests
 
 The game has an enum for its quests, one for the stages and one for what counts. All three derive `Copy, Eq, std.Json`. The JSON file uses the same names.

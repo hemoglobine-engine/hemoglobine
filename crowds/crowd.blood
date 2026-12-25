@@ -1,0 +1,158 @@
+namespace crowds
+
+@derive(Copy) pub struct CrowdConfig { pub spacing: f32 = 0.0, pub separation_rate: f32 = 40.0 }
+
+@derive(Copy) pub struct AgentConfig {
+    pub radius: f32 = 0.4
+    pub weight: f32 = 1.0
+    pub acceleration: f32 = 20.0
+    pub push_decay_rate: f32 = 6.0
+    pub layers: u32 = 1
+}
+
+@derive(Copy) pub struct Agent {
+    pub id: u64
+    pub config: AgentConfig
+    pub position: math.Vec2
+    pub previous_position: math.Vec2
+    pub velocity: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub wanted_velocity: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub push_velocity: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+}
+
+pub struct Crowd {
+    pub config: CrowdConfig
+    pub agents: Vec<Agent>
+    pub index: spatial_index.PointIndex
+    priv slots: Map<u64, u64>
+    priv offsets: Vec<math.Vec2>
+    priv nearby: Vec<spatial_index.IndexedPoint>
+}
+
+priv const GOLDEN_ANGLE: f32 = 2.3999632
+priv const MAX_OFFSET_IN_RADII: f32 = 0.5
+
+pub fn Crowd.new(grid: interfaces.Grid, capacity: u64 = 256, config: CrowdConfig = CrowdConfig {}) -> Crowd {
+    Crowd {
+        config, agents: Vec.with_capacity(capacity), index: spatial_index.PointIndex.new(grid, capacity), slots: Map.new(), offsets: Vec.with_capacity(capacity), nearby: Vec.with_capacity(capacity)
+    }
+}
+
+pub fn Crowd.add(mut crowd: Crowd, id: u64, position: math.Vec2, config: AgentConfig = AgentConfig {}) {
+    assert config.radius > 0.0 && config.weight > 0.0
+    let agent = Agent { id, config, position, previous_position: position }
+    if crowd.slots.lookup(id) is .Some(slot) {
+        crowd.agents[slot] = agent
+        return
+    }
+    crowd.slots.insert(id, crowd.agents.len())
+    crowd.agents.push(agent)
+}
+
+pub fn Crowd.remove(mut crowd: Crowd, id: u64) {
+    let .Some(slot) = crowd.slots.remove(id) else { return }
+    let last = crowd.agents.len() - 1
+    if slot != last {
+        crowd.agents[slot] = crowd.agents[last]
+        crowd.slots.insert(crowd.agents[slot].id, slot)
+    }
+    crowd.agents.truncate(last)
+}
+
+pub fn Crowd.clear(mut crowd: Crowd) {
+    crowd.agents.clear()
+    crowd.slots.clear()
+    crowd.index.clear()
+    crowd.index.build()
+}
+
+pub fn Crowd.agent(crowd: Crowd, id: u64) -> Option<Agent> { if crowd.slots.lookup(id) is .Some(slot) { .Some(crowd.agents[slot]) } else { .None } }
+
+pub fn Crowd.set_wanted_velocity(mut crowd: Crowd, id: u64, velocity: math.Vec2) { if crowd.slots.lookup(id) is .Some(slot) { crowd.agents[slot].wanted_velocity = velocity } }
+
+pub fn Crowd.set_position(mut crowd: Crowd, id: u64, position: math.Vec2) {
+    let .Some(slot) = crowd.slots.lookup(id) else { return }
+    crowd.agents[slot].position = position
+    crowd.agents[slot].previous_position = position
+}
+
+pub fn Crowd.push(mut crowd: Crowd, id: u64, impulse: math.Vec2) {
+    let .Some(slot) = crowd.slots.lookup(id) else { return }
+    crowd.agents[slot].push_velocity = crowd.agents[slot].push_velocity.add(impulse.scale(1.0 / crowd.agents[slot].config.weight))
+}
+
+pub fn Crowd.update(mut crowd: Crowd, seconds: f32, push_out: (math.Vec2, f32) -> math.Vec2) {
+    for slot in 0..crowd.agents.len() {
+        let agent = crowd.agents[slot]
+        if agent.is_fixed() { continue }
+        agent.previous_position = agent.position
+        agent.velocity = velocity_toward(agent.velocity, agent.wanted_velocity, agent.config.acceleration * seconds)
+        let movement = agent.velocity.add(agent.push_velocity).scale(seconds)
+        agent.move_by(movement, push_out)
+        agent.push_velocity = agent.push_velocity.scale(std.f32.exp(-agent.config.push_decay_rate * seconds))
+        crowd.agents[slot] = agent
+    }
+    crowd.index.clear()
+    for slot in 0..crowd.agents.len() { crowd.index.add(slot, crowd.agents[slot].position, crowd.agents[slot].config.radius) }
+    crowd.index.build()
+    let share = 1.0 - std.f32.exp(-crowd.config.separation_rate * seconds)
+    crowd.find_offsets(share)
+    for slot in 0..crowd.agents.len() {
+        if crowd.offsets[slot] == math.Vec2.ZERO { continue }
+        let agent = crowd.agents[slot]
+        agent.move_by(crowd.offsets[slot], push_out)
+        crowd.agents[slot] = agent
+    }
+    crowd.rebuild_index()
+}
+
+pub fn Crowd.rebuild_index(mut crowd: Crowd) {
+    crowd.index.clear()
+    for agent in crowd.agents { crowd.index.add(agent.id, agent.position, agent.config.radius, agent.config.layers) }
+    crowd.index.build()
+}
+
+priv fn Crowd.find_offsets(mut crowd: Crowd, share: f32) {
+    let nearby = std.mem.take(mut crowd.nearby)
+    crowd.offsets.clear()
+    for slot in 0..crowd.agents.len() {
+        let agent = crowd.agents[slot]
+        let offset = math.Vec2.ZERO
+        if !agent.is_fixed() {
+            crowd.index.find_in_circle(agent.position, agent.config.radius + crowd.config.spacing, mut nearby)
+            for other in nearby {
+                if other.id == slot { continue }
+                let away = agent.position.sub(other.position)
+                let distance = away.length()
+                let overlap = agent.config.radius + other.radius + crowd.config.spacing - distance
+                if overlap <= 0.0 { continue }
+                let direction = if distance > 1.0e-4 { away.scale(1.0 / distance) } else { geometry.direction_from_angle(slot.to_f32() * GOLDEN_ANGLE) }
+                offset = offset.add(direction.scale(overlap * yield_share(agent.config.weight, crowd.agents[other.id].config.weight)))
+            }
+            offset = offset.scale(share)
+            let max_offset = agent.config.radius * MAX_OFFSET_IN_RADII
+            let length = offset.length()
+            if length > max_offset { offset = offset.scale(max_offset / length) }
+        }
+        crowd.offsets.push(offset)
+    }
+    crowd.nearby = move nearby
+}
+
+pub fn Agent.is_fixed(agent: Agent) -> bool { agent.config.weight == std.f32.INFINITY }
+
+pub fn Agent.interpolated_position(agent: Agent, fraction: f32) -> math.Vec2 { agent.previous_position.lerp(agent.position, fraction) }
+
+priv fn Agent.move_by(mut agent: Agent, movement: math.Vec2, push_out: (math.Vec2, f32) -> math.Vec2) {
+    let step_count = std.num.max(std.f32.ceil(movement.length() / agent.config.radius).to_u64(), 1)
+    let step = movement.scale(1.0 / step_count.to_f32())
+    for _ in 0..step_count { agent.position = push_out(agent.position.add(step), agent.config.radius) }
+}
+
+priv fn yield_share(own_weight: f32, other_weight: f32) -> f32 { if other_weight == std.f32.INFINITY { 1.0 } else { other_weight / (own_weight + other_weight) } }
+
+priv fn velocity_toward(velocity: math.Vec2, target: math.Vec2, max_change: f32) -> math.Vec2 {
+    let change = target.sub(velocity)
+    let length = change.length()
+    if length <= max_change { target } else { velocity.add(change.scale(max_change / length)) }
+}
