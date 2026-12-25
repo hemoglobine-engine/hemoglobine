@@ -1,1 +1,1 @@
-static inline float stroke_depth(constant View& v, float z, float w) { return z; }
+static inline float line_depth(constant View& view, float clip_z, float clip_w) { return clip_z; }

@@ -1,57 +1,60 @@
-#define SUN_SHADOW_MAPS (SunShadowMaps{ sun_static_map, sun_dynamic_map })
+#define SUN_TEX (SunTex{ sun_static_map, sun_tree_map, sun_dynamic_map })
 
-struct SunShadowMaps { depth2d<float> static_map, dynamic_map; };
+struct Lit { float common; float trees; };
 
-static inline float3 shadow_map_point(constant float4 (&matrix)[4], float3 p) { return (matrix[0] * p.x + matrix[1] * p.y + matrix[2] * p.z + matrix[3]).xyz; }
+struct SunTex { depth2d<float> common, trees, movers; };
 
-static inline float sample_shadow(depth2d<float> t, float3 q, float px) {
-    constexpr sampler s(filter::linear, address::clamp_to_edge, compare_func::greater_equal);
-    float2 p = q.xy / px - 0.5, i = floor(p), f = p - i, u = 1 - f;
-    float2 w0 = u * u * u / 6, w1 = (3 * f * f * f - 6 * f * f + 4) / 6, w3 = f * f * f / 6, g0 = w0 + w1, g1 = 1 - g0;
-    float2 a = (i - 0.5 + w1 / g0) * px, b = (i + 1.5 + w3 / g1) * px;
-    return g0.y * (g0.x * t.sample_compare(s, a, q.z) + g1.x * t.sample_compare(s, float2(b.x, a.y), q.z))
-         + g1.y * (g0.x * t.sample_compare(s, float2(a.x, b.y), q.z) + g1.x * t.sample_compare(s, b, q.z));
+static inline float3 shadow_map_point(constant float4 (&matrix)[4], float3 position) { return (matrix[0] * position.x + matrix[1] * position.y + matrix[2] * position.z + matrix[3]).xyz; }
+
+static inline float sample_shadow(depth2d<float> shadow_map, float3 point, float texel_size) {
+    constexpr sampler shadow_sampler(filter::linear, address::clamp_to_edge, compare_func::greater_equal);
+    float2 texel = point.xy / texel_size - 0.5, cell = floor(texel), fraction = texel - cell, inverse = 1 - fraction;
+    float2 w0 = inverse * inverse * inverse / 6, w1 = (3 * fraction * fraction * fraction - 6 * fraction * fraction + 4) / 6, w3 = fraction * fraction * fraction / 6, low_weight = w0 + w1, high_weight = 1 - low_weight;
+    float2 low_uv = (cell - 0.5 + w1 / low_weight) * texel_size, high_uv = (cell + 1.5 + w3 / high_weight) * texel_size;
+    return low_weight.y * (low_weight.x * shadow_map.sample_compare(shadow_sampler, low_uv, point.z) + high_weight.x * shadow_map.sample_compare(shadow_sampler, float2(high_uv.x, low_uv.y), point.z))
+         + high_weight.y * (low_weight.x * shadow_map.sample_compare(shadow_sampler, float2(low_uv.x, high_uv.y), point.z) + high_weight.x * shadow_map.sample_compare(shadow_sampler, high_uv, point.z));
 }
 
 constant float SUN_ANGULAR_SIZE = 0.0093;
-[[gnu::noinline]] static float sample_dynamic_shadow(constant SunShadowData& sun, depth2d<float> t, float3 p, float px) {
-    float3 q = shadow_map_point(sun.dynamic_matrix, p);
-    if (any(q.xy <= 0.004) || any(q.xy >= 0.996) || q.z >= 1) return 1;
-    constexpr sampler near(filter::nearest, address::clamp_to_edge);
-    constexpr sampler s(filter::linear, address::clamp_to_edge, compare_func::greater_equal);
-    float texel = sun.dynamic_texel, step = sun.uv_texel, here = q.z + sun.dynamic_bias / sun.dynamic_depth;
-    float wide = clamp(SUN_ANGULAR_SIZE * (1 - q.z) * sun.dynamic_depth, px, 0.3), reach = max(0.5 * wide / texel, 1.5), sum = 0, count = 0;
-    for (int k = 0; k < 5; k++) {
-        float2 o = k == 4 ? float2(0) : float2(k & 1 ? 0.7 : -0.7, k & 2 ? 0.7 : -0.7);
-        float4 d = t.gather(near, q.xy + o * reach * step), hit = select(float4(0), float4(1), d > max(here, 0.0));
-        sum += dot(d, hit);
-        count += hit.x + hit.y + hit.z + hit.w;
+[[gnu::noinline]] static float sample_dynamic_shadow(constant SunShadowData& sun, depth2d<float> shadow_map, float3 position, float pixel_size) {
+    float3 point = shadow_map_point(sun.dynamic_matrix, position);
+    if (any(point.xy <= 0.004) || any(point.xy >= 0.996) || point.z >= 1) return 1;
+    constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
+    constexpr sampler shadow_sampler(filter::linear, address::clamp_to_edge, compare_func::greater_equal);
+    float texel = sun.dynamic_texel, step = sun.uv_texel, receiver_depth = point.z + sun.dynamic_bias / sun.dynamic_depth;
+    float penumbra = clamp(SUN_ANGULAR_SIZE * (1 - point.z) * sun.dynamic_depth, pixel_size, 0.3), radius = max(0.5 * penumbra / texel, 1.5), blocker_sum = 0, blocker_count = 0;
+    for (int i = 0; i < 5; i++) {
+        float2 corner = i == 4 ? float2(0) : float2(i & 1 ? 0.7 : -0.7, i & 2 ? 0.7 : -0.7);
+        float4 depths = shadow_map.gather(nearest_sampler, point.xy + corner * radius * step), is_blocker = select(float4(0), float4(1), depths > max(receiver_depth, 0.0));
+        blocker_sum += dot(depths, is_blocker);
+        blocker_count += is_blocker.x + is_blocker.y + is_blocker.z + is_blocker.w;
     }
-    if (count == 0) return 1;
-    wide = clamp(SUN_ANGULAR_SIZE * (sum / count - q.z) * sun.dynamic_depth, px, 0.3);
-    reach = 0.5 * wide / texel;
-    float z = max(here, 0.0);
-    if (reach < 2) return sample_shadow(t, float3(q.xy, z), step);
-    float lit = 0, all = 0;
+    if (blocker_count == 0) return 1;
+    penumbra = clamp(SUN_ANGULAR_SIZE * (blocker_sum / blocker_count - point.z) * sun.dynamic_depth, pixel_size, 0.3);
+    radius = 0.5 * penumbra / texel;
+    float compare_depth = max(receiver_depth, 0.0);
+    if (radius < 2) return sample_shadow(shadow_map, float3(point.xy, compare_depth), step);
+    float light_sum = 0, weight_sum = 0;
     for (int y = 0; y < 6; y++) for (int x = 0; x < 6; x++) {
-        float2 o = (float2(x, y) - 2.5) / 3;
-        float w = (1.1 - abs(o.x)) * (1.1 - abs(o.y));
-        lit += w * t.sample_compare(s, q.xy + o * reach * step, z);
-        all += w;
+        float2 sample_offset = (float2(x, y) - 2.5) / 3;
+        float weight = (1.1 - abs(sample_offset.x)) * (1.1 - abs(sample_offset.y));
+        light_sum += weight * shadow_map.sample_compare(shadow_sampler, point.xy + sample_offset * radius * step, compare_depth);
+        weight_sum += weight;
     }
-    return lit / all;
+    return light_sum / weight_sum;
 }
 
-static inline float static_sunlight(constant View& v, constant SunShadowData& sun, depth2d<float> static_map, float3 p, float3 n, float depth) {
-    if (v.sun.w <= 0 || depth >= sun.static_range) return 1;
-    float3 map_point = shadow_map_point(sun.static_matrix, p + n * (sun.static_texel * (1 - saturate(dot(n, v.sun.xyz)))));
-    if (any(map_point.xy <= 0) || any(map_point.xy >= 1)) return 1;
-    map_point.z += sun.static_bias;
-    return mix(sample_shadow(static_map, map_point, sun.uv_texel), 1.0, smoothstep(0.9, 1.0, depth / sun.static_range));
-}
-
-static inline float sunlight(constant View& v, constant SunShadowData& sun, SunShadowMaps maps, float3 p, float3 n, float depth) {
-    if (v.sun.w <= 0) return 1;
-    float dynamic_light = sun.has_dynamic > 0 ? sample_dynamic_shadow(sun, maps.dynamic_map, p, 1 / px_per_m(v, depth)) : 1;
-    return min(dynamic_light, static_sunlight(v, sun, maps.static_map, p, n, depth));
+static inline Lit sun_at(constant View& view, constant SunShadowData& sun, SunTex shadow_maps, float3 position, float3 normal, float depth) {
+    Lit out = { 1, 1 };
+    if (view.shadow_strength <= 0) return out;
+    float dynamic_light = sun.has_dynamic > 0 ? sample_dynamic_shadow(sun, shadow_maps.movers, position, 1 / pixels_per_meter_at(view, depth)) : 1;
+    out.common = dynamic_light;
+    if (depth >= sun.static_range) return out;
+    float3 point = shadow_map_point(sun.static_matrix, position + normal * (sun.static_texel * (1 - saturate(dot(normal, view.sun.xyz)))));
+    if (any(point.xy <= 0) || any(point.xy >= 1)) return out;
+    point.z += sun.static_bias;
+    float fade = smoothstep(0.9, 1.0, depth / sun.static_range);
+    out.common = min(dynamic_light, mix(sample_shadow(shadow_maps.common, point, sun.uv_texel), 1.0, fade));
+    out.trees = mix(sample_shadow(shadow_maps.trees, point, sun.uv_texel), 1.0, fade);
+    return out;
 }
