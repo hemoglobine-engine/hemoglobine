@@ -1,0 +1,45 @@
+# Saves and sound
+
+## Saves
+
+A game derives `std.Json` for a struct with its state, and names its slots in `AppConfig.saves`:
+
+```blood
+let saves = application.SaveConfig { folder_name: "My Game", slot_names: ["slot_1", "slot_2"] }
+let save_files = saves.files()
+let save_worker = application.new_save_worker()
+scope {
+    let save_task = fork { save_worker.run(save_files) }
+    play(mut app, save_worker)   // At its end it calls app.finish_saves(save_worker), and then app.stop.
+    save_worker.stop()
+    let _ = std.tasks.Task.join(move save_task)
+}
+save.Worker.release(move save_worker)
+```
+
+- The game starts the worker, because a task in Blood cannot outlive the `scope` that starts it.
+- Call `app.update_saves(save_worker)` once in each frame. The worker reads and writes the files, so the frame never waits for the disk.
+- To know the slots before the first menu, call `update_saves` and then `finish_saves` once.
+- `app.save(slot, title, state)` saves the state as it is at that moment. `app.load(slot)` asks for a saved state.
+- `app.finish_saves(save_worker)` waits until the last save is on the disk. Call it before `app.stop`.
+- `app.take_save_events()` tells what is done: `Saved`, `Loaded` with the state, or `SaveFailed` and `LoadFailed` with the reason. Read the state with `state.decode<GameState>()`. The log also gets each error.
+- A number of the state must be below 100 million, because a larger one is mostly a fault of the game. Save a full u64, such as a seed or a time in milliseconds, as `save.JsonU64`. `rand.Pcg` and `rand.GameRandom` save themselves.
+- `app.saves.slot_list` is the list of slots for `menus.Screen`. `app.saves.has_unsaved_progress()` tells whether steps ran since the last save.
+- `save.SlotFiles.add_autosave_slots(count)` and `save.Manager.new(slot_count, autosave_count)` add slots for autosaves after the slots of the player. `Manager.is_autosave_due(interval_seconds)` tells when to save, and `slot_list.next_autosave_slot()` gives the unused slot or the oldest one.
+
+- `SaveConfig.autosave` adds slots after the slots of the player. Call `app.autosave(title, state)` once in each frame. It saves when `interval_seconds` of play are over since the last save, first into an unused slot and then over the oldest one. It is off without that field.
+- `samples/starter` shows all of it with a small state. `samples/room` shows it with the save states of the journal, the map, the stats, the dialogue, the music, the radio and the camera.
+- `app.save` makes the text of the state in the frame. A game with a state of many megabytes uses `save.Manager` with its own type, as `samples/save_and_replay` does. Then the worker makes the text.
+
+## Sound
+
+- `AppConfig.audio_setup` lists the sounds. `audio.Setup` gives a handle for each group, sound, loop and playlist.
+- `app.play_sound(cue)` plays a sound, and `app.play_sound_at(cue, position)` plays it at a place in the world.
+- `app.set_sound_loop`, `app.set_engine_sounds` and `app.set_music` set what goes on. `app.set_volume` and `app.set_group_volume` take a volume from 0 to 1.
+- `Cue.priority` protects a sound. When many sounds play, one of a higher priority keeps its loudness, and the others go down. It also keeps its voice.
+- `Cue.min_interval` and `Cue.max_voices` limit one sound, for example the hits of a shotgun or the steps of a crowd. Without them a sound has no limit of its own.
+- `audio.PrototypeSound` has made sounds for a first version: click, step, shot, hit, alarm, jump, bounce, pickup, success and fail. `audio.ToneSynth` makes others from a list of notes.
+- `audio.PrototypeLoop` has loops for an engine, a skid and rain. Give the engine to `Setup.add_engine_sound` with `PrototypeLoop.engine_sound()`, and the others to `Setup.add_loop` as `audio.LoopedSound { source: audio.PrototypeLoop.source(.Rain) }`.
+- `audio.Gearbox` makes an engine sound like a car. Call `gearbox.step(speed, throttle, seconds)` in each step, and pass `gearbox.engine_state(vehicle, sound, position)` to `app.set_engine_sounds`.
+- The player hears from the camera of `begin_scene`. `app.set_listener` sets another place, for example the head of the hero.
+- Without an audio setup these calls do nothing. So the rules can call them in a run without sound.

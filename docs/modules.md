@@ -196,7 +196,7 @@ tracker.update(exits, 0, static_world.Body { position: math.Vec3.new(body.positi
 - `place.build_tiles(grid)` makes a `pathfinding.TileGrid`. Deep water, steep ground and solids block a tile. After a change such as a closed door, `place.update_tiles(tiles, min, max)` looks at one area again. `Pathfinder`, `PathFollowers` and `FlowField` see the change by themselves.
 - The tiles hold one layer: the ground and what a body can step on from it. They do not lead to an upper storey.
 - A body walks into water up to `Config.max_wading_depth` and stops there. A floor or a ramp over the water carries it.
-- `move_solids` moves platforms, lifts and sliding doors. `docs/new_game.md` has an example.
+- `move_solids` moves platforms, lifts and sliding doors. `docs/guide/movement.md` has an example.
 - A body slides down ground and solids that are steeper than `Config.max_slope`, in metres of rise for each metre of way.
 - Each solid takes a material as its last argument. `SurfaceKinds.kind` answers it for steps on that solid.
 - `samples/room` builds its level on flat ground, and `samples/hills` on hills with water.
@@ -214,7 +214,7 @@ Three modules read or hold what stands in a level:
 - `levels` keeps the data. `static_world`, `placed_objects` and the renderer keep what the game makes of it.
 - An id belongs to one item for ever. A deleted id never comes back, because the file keeps `next_id`.
 - `level_editor` has no window. A game with another look of the editor writes its own view on it.
-- `docs/new_game.md` shows how a game loads a level and turns the editor on.
+- `docs/guide/world.md` shows how a game loads a level and turns the editor on.
 
 ## Loose things
 

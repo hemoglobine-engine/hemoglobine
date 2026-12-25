@@ -3,7 +3,7 @@
 #   tools/models.sh FROM TO [name ...]
 # All named parts of a text make its model. A name that starts with _ is a help and makes nothing by itself.
 # An error or a warning of Forma stops the work.
-# A .glb comes from Blender or from a model pack. Its textures go into TO/textures. docs/new_game.md says what the engine reads of it.
+# A .glb comes from Blender or from a model pack. Its textures go into TO/textures. docs/guide/picture.md says what the engine reads of it.
 # It needs uv, and for a .forma also Forma ($FORMA, or forma on the PATH). A model is made again only when its file, Forma or tools/levels.py changed.
 set -euo pipefail
 fail() { echo "models.sh: error: $1" >&2; exit 1; }

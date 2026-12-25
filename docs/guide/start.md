@@ -1,0 +1,158 @@
+# Start a game
+
+## Start
+
+```zsh
+tools/new_game.sh my_game ../my_game "My Game"
+../my_game/run.sh
+../my_game/app.sh
+```
+
+The first line makes the folder `../my_game` with its own Git repository, the engine in `engine/`, a font and the code. It does not touch a folder that exists. `run.sh` builds and starts the game. `app.sh` makes `out/My Game.app`.
+
+The new game is a copy of `samples/starter`: a ball that rolls, jumps and collects coins, with a main menu, a pause menu, settings and a save slot.
+
+| File | What it holds |
+|---|---|
+| `rules.blood` | The state that a save holds, and one fixed step |
+| `commands.blood` | The actions and their keys |
+| `menu.blood` | The texts of the menus, the settings and the page with the keys |
+| `game.blood` | One frame: saves, input, menu, steps, scene |
+| `main.blood` | The window, a script without a window, and the save worker |
+
+`tools/app.sh` makes the app for any game. Its first lines list the options.
+
+## The calls of a module
+
+```zsh
+engine/tools/reference.py interaction save   # Public structs with fields and defaults, enums, traits, functions, and lines of the samples
+engine/tools/reference.py --find formation   # Which module has a name like this
+```
+
+`docs/modules.md` tells what each module is for and which traits a game answers. The reference comes from the source at that moment, so it is never old.
+
+## The frame
+
+A game on `application.App` calls these in each frame, in this order:
+
+```blood
+while !app.input.quit_requested {
+    let .Some(context) = app.next_frame(mut runner) else { continue }
+    // 1. Read app.input.
+    for _ in 0..app.steps.count { game.step(app.steps.seconds) }
+    // 2. Place the model instances between the last two steps with app.steps.fraction.
+    let _ = app.begin_scene(camera)
+    // 3. Draw the HUD on app.canvas and pick with the mouse. app.renderer.view is the view of this frame.
+    app.present(mut runner, move context, application.Scene { focus_point, sky })
+}
+app.stop(move runner)?
+```
+
+- `next_frame` answers `.None` while the window is hidden. Skip the frame then.
+- Each `context` must go to `present`. The compiler refuses a loop that leaves with `break` before that. Set `app.input.quit_requested` to end the game.
+- `steps` holds the number of rule steps that are due, the length of one step in seconds, and how far the picture lies between the last two steps.
+- `set_paused(true)` stops the steps. `set_time_scale(0.5)` gives slow motion, and `slow_down(0.3, 0.5)` gives it for half a second.
+- At most `AppConfig.max_steps_per_frame` steps run in one frame, eight without a change. `is_running_slow` is true when the frame dropped time.
+- `freeze(0.05)` stops the steps for a moment, for example at a hit. The camera and the screens go on.
+- No step runs between `load` and the event that `take_save_events` gives for it. `is_loading` is true in that time.
+- Time that passes while the game is paused or hidden is dropped.
+- `context.dt` and `context.total_time` go on during a pause. Use them for the camera and the screens.
+- `begin_scene` must come before `present` in each frame. Before it, `last_view` gives the view of the last frame, for example to find the ground under the mouse. It is `.None` before the first frame.
+- `has_lost_input` is true in one frame when the window lost the focus or the gamepad in use went away. Open the pause menu then.
+- `set_fullscreen(true)` or `AppConfig.is_fullscreen` fills the screen. `set_cursor(.Hand)` changes the cursor until the next call, and `.Hidden` hides it. `AppConfig.cursor_styles` gives the cursors your own colours.
+
+A value that changes in a step needs its last two states. `timing.Stepped` keeps them:
+
+```blood
+let position = timing.Stepped.new(start)
+for _ in 0..app.steps.count { position.step(new_position) }
+let drawn = position.at(app.steps.fraction)
+```
+
+- `teleport` sets both states, so that nothing slides across the level. `timing.Angle` takes the short way around the circle.
+- `timing.Cooldown` counts the time between two shots. `try_use(0.13)` answers true when the time is over. It keeps the rest of the step, so a gun with any interval keeps its rate.
+
+## Starting again
+
+A jump back to a checkpoint and the start of a level reset these parts:
+
+1. The body and its last state: `Stepped.teleport`, or both positions of the `character_controller` body.
+2. The camera: `rig.teleport(position, .Some(heading))`. The heading is in degrees. The height comes with the next `FollowTarget`.
+3. The trigger volumes that the player stood in, so that they send no leave event.
+4. The springs of the animation.
+5. The light: `app.renderer.auto_exposure.reset()`.
+
+## A run without a window
+
+A script can play the game and make pictures. The game needs one more field in its config, and its loop stays the same:
+
+```blood
+let config = application.AppConfig { title, shader_dirs, font, script: application.ScriptConfig.from_arguments() }
+let app = application.App.new(config)?
+let runner = app.start(config)   // A window, or the script without a window
+```
+
+Now `run.sh --script "wait 1; key SPACE; wait 0.5; shot jump"` plays the game and writes `out/jump.png`.
+
+- Each frame of a script is as long as one step, so each run gives the same result.
+- `app.frame_time` holds the length of the frame and the time since the start, with and without a window.
+- `shot jump` writes `jump.png` in `ScriptConfig.picture_folder`. `application.save_picture` writes any texture as PNG.
+- `key` takes a label from `platform.Key.label`: a letter, a digit, or a name such as `ESC`, `ENTER`, `SPACE`, `TAB`, `UP`, `DOWN`, `LEFT` and `RIGHT`. In code the same keys are `platform.Key.Escape` and `platform.Key.Enter`. `ScriptConfig.key_aliases` adds names of the game.
+- A place of the mouse is in points: the pixels of the picture, divided by `ScriptConfig.scale`.
+- `pad A` presses a button of the gamepad for one frame, and `pad A 0.5` holds it. The names are `A`, `B`, `X`, `Y`, `UP`, `DOWN`, `LEFT`, `RIGHT`, `LEFT_SHOULDER`, `RIGHT_SHOULDER`, `LEFT_STICK`, `RIGHT_STICK`, `MENU` and `OPTIONS`.
+- `stick LEFT 1 0` tilts a stick until the next `stick LEFT`. Up and right are positive. `trigger RIGHT 0.7` does the same for a trigger.
+- An unknown command ends the run, and `stop` fails with an error that names it.
+- A script opens no audio, and `update_saves` waits for the disk.
+- `samples/starter/run.sh --script "key ENTER; wait 1; shot start"` shows this. A script has its own folder for saves, so it does not touch the saves of the player.
+
+## Tools for development
+
+- Set `AppConfig.log_folder`, and `App.log` writes a file there with the name of the program. The log of the run before lies beside it as `.previous.log`. In an app bundle take `platform.data_folder("My Game")`, because the folder must be writable.
+- In an app bundle the log also gets each line that the program prints as an error, and the message of a trap.
+- `App.log.last_run` says if the last run crashed, and where the crash report of macOS lies.
+- End the game with `app.stop(move runner)?`. The compiler demands it, because it waits for the last frames. It also writes the normal end into the log.
+- `app.show_profiler(mut runner, true)` shows the time and the memory allocations of each part of a frame on the CPU, and the time of each render pass on the GPU. A part that allocates in each frame costs time: keep its buffers. `app.profiler.report()` gives the table as text, also in a script. Put `app.profiler.begin("Rules")` and `app.profiler.end()` around a part of your own.
+- With `AppConfig.is_development` the game loads each shader again when its file changes. `App.changed_files` then names the files of `AppConfig.watched_files` that changed since the last frame. The game loads those itself.
+- `samples/room/run.sh --develop` shows all of this.
+
+## Where to look
+
+| You want | File |
+|---|---|
+| The smallest whole game: menu, settings, one save slot, fixed steps | `samples/starter/game.blood` |
+| A loop that runs in a window and in a script | `samples/starter/main.blood` |
+| Things to use, their ranks and the ray of the mouse | `samples/room/interactions.blood` |
+| A level from a Godot scene, with walls and things to use | `samples/room/level.blood` |
+| A person who walks, runs and has a camera | `samples/room/game.blood`, `samples/room/rules.blood` |
+| Buttons, windows, a table, a graph | `samples/widget_gallery/gallery.blood` |
+| Keys, mouse and gamepad with contexts | `samples/room/commands.blood` |
+| One state for a save, and how to restore it | `samples/room/rules.blood`, `samples/room/session.blood` |
+| Settings in a file, and what each setting does | `samples/room/menu.blood` |
+| Sounds | `samples/room/sounds.blood`, `Session.play_sounds` in `samples/room/session.blood` |
+| Each ready screen of the engine with one `ui.ScreenStack` | `samples/room/screens.blood` |
+| An inventory with a pack and a belt | `samples/room/backpack.blood` |
+| A picture of a character in a screen | `samples/room/player_portrait.blood` |
+| Particles and decals | `samples/room/sparks.blood`, `samples/room/decals.blood` |
+| A fight with turns, without a grid | `samples/room/water_fight.blood` |
+| A fight on a grid, with cover and fog of war | `samples/tactics/game.blood` |
+| Workers with jobs, and buildings that the player places | `samples/outpost` |
+| Hills and water | `samples/hills` |
+| A car, a loose load and a chase camera | `samples/driving` |
+| Roads, traffic, a minimap, and a ground that loads behind a loading page | `samples/country_roads` |
+
+## Units and axes
+
+- One unit is one metre. Time is in seconds.
+- x points east, y up and z south. The axes are right-handed.
+- A camera looks against its `back`. With heading 0, `Camera.orbit` looks north.
+- `Camera.orbit` and the field of view take degrees. `Quat.from_rotation_y` and the yaw of a `camera_rig.Rig` take radians.
+
+## Files
+
+- `App.new` goes into the resources of the app bundle, if the program runs from one. So a path such as `assets/models` works from the shell and from Finder.
+- A game that reads files before `App.new` calls `platform.enter_bundle_resources` first.
+- `platform.data_folder("My Game")` gives the folder for saves and settings.
+- `Settings.save` makes the folder of its file. `Settings.load` fails with `NotFound` on the first start, and the default values stay.
+- `format.clock(day.hour)` gives the time as `07:05`.
+- `format.duration(seconds)` gives `2:05` or `1:02:05`, and `format.duration(seconds, 2)` gives `1:05.30` for a race. Round a countdown up first, so that it shows `0:00` only at its end.
+- `format.grouped(12400)` gives `12,400`, `format.short(12400.0)` gives `12.4k`, and `format.signed(3.0)` gives `+3`.

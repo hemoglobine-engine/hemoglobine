@@ -42,7 +42,7 @@ samples/hello/run.sh                                  # shows it
 tools/new_game.sh my_game ../my_game "My Game"        # starts a game of your own from samples/starter
 ```
 
-[`docs/new_game.md`](docs/new_game.md) explains the frame, the units and axes, the pixels, the files, and which renderer each module needs.
+[`docs/new_game.md`](docs/new_game.md) leads to the pages of the guide. The first page explains the frame, the units and axes and the files.
 
 ## Modules
 
@@ -123,7 +123,7 @@ mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/
 
 - `tools/models.sh FROM TO` makes `.body` files from Forma texts and from `.glb` files of Blender or of a model pack. Each file holds all levels of detail. The base colour textures of a `.glb` go into `TO/textures`. Two colours in one plane would flicker, so the tool refuses such a Forma text and warns about such a `.glb`.
 - `tools/rigs.sh FROM TO` makes `.bdc` files from BoneDry texts.
-- [`docs/new_game.md`](docs/new_game.md) says where to get Forma and BoneDry.
+- [`docs/guide/picture.md`](docs/guide/picture.md) says where to get Forma and BoneDry.
 
 ## Rules
 
