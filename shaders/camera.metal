@@ -2,8 +2,20 @@ static inline float4 to_clip(constant View& view, float3 position) { return view
 
 static inline float3 point_at(constant View& view, float2 pixel, float depth) {
     float distance = view.near_distance / depth;
+    pixel -= view.jitter;
     float2 ndc = float2(pixel.x * view.size.z * 2 - 1, 1 - pixel.y * view.size.w * 2);
     return view.eye.xyz + view.right.xyz * (ndc.x * distance / view.projection_scale.x) + view.up.xyz * (ndc.y * distance / view.projection_scale.y) - view.back.xyz * distance;
+}
+
+// Where a point stands in the picture, for `screen_motion`. The jitter is no movement of the point, so it is taken out.
+static inline float3 place_now(constant View& view, float4 clip) { return float3(clip.xy - float2(2, -2) * view.jitter * view.size.zw * clip.w, clip.w); }
+// `last_position` is where the point was in the world in the last frame.
+static inline float3 place_before(constant View& view, float3 last_position) { return (view.last_clip[0] * last_position.x + view.last_clip[1] * last_position.y + view.last_clip[2] * last_position.z + view.last_clip[3]).xyw; }
+// The way from the last frame to this one, to the right and down, where 1 is the whole width or height of the picture.
+static inline float2 screen_motion(float3 now, float3 before) {
+    // The point was behind the camera. This puts its old place outside of the picture.
+    if (before.z <= 0) return 2;
+    return (now.xy / now.z - before.xy / before.z) * float2(0.5, -0.5);
 }
 
 static inline float view_depth(constant View& view, float3 position) { return dot(view.eye.xyz - position, view.back.xyz); }
