@@ -64,9 +64,9 @@ fn Eye.orbit(mut eye: Eye, x: f32, y: f32) {
 fn Eye.zoom(mut eye: Eye, by: f32) { eye.far_to = std.f32.clamp(eye.far_to * std.f32.exp(-by), NEAREST, FARTHEST) }
 
 fn Eye.step(mut eye: Eye, dt: f32) {
-    eye.heading = ui.smooth_toward(eye.heading, eye.heading_to, TURN_TIME, dt)
-    eye.pitch = ui.smooth_toward(eye.pitch, eye.pitch_to, TURN_TIME, dt)
-    eye.far = ui.smooth_toward(eye.far, eye.far_to, TURN_TIME, dt)
+    eye.heading = geometry.smooth_toward(eye.heading, eye.heading_to, TURN_TIME, dt)
+    eye.pitch = geometry.smooth_toward(eye.pitch, eye.pitch_to, TURN_TIME, dt)
+    eye.far = geometry.smooth_toward(eye.far, eye.far_to, TURN_TIME, dt)
 }
 
 // The middle of the free part of the window lies beside the middle of the window by `off`, a share of its height.
@@ -83,7 +83,9 @@ fn Eye.camera(eye: Eye, from: armature.Transform, at: math.Vec3, off: math.Vec2,
     seen
 }
 
-struct PropModel { name: str, model: Option<u64>, thing: u64 }
+const MODEL_GROUP: str = "studio"
+
+struct PropModel { name: str, instance: model_renderer.InstanceHandle, preview_instance: model_renderer.InstanceHandle }
 
 struct Stage {
     dressed: Vec<u64>
@@ -98,7 +100,7 @@ struct Stage {
 struct Preview {
     model_draws: model_renderer.Renderer
     character_draws: character_renderer.Renderer
-    instances: Vec<model_renderer.ModelInstance>
+    instances: model_renderer.Instances
     dynamic_casters: shadows.DynamicCasters
     pipe: platform.Pipeline
     views: Vec<camera.View>
@@ -129,24 +131,22 @@ fn Stage.new(home: str, assets: str, kit: authoring.Kit, mut renderer: flat_rend
     let grid = renderer.gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "grid_fs", color_formats: [.Bgra8], blend: .Alpha })?
     let pipe = renderer.gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "preview_fs", color_formats: [.Bgra8] })?
     let preview = Preview {
-        model_draws: model_renderer.Renderer.new(renderer.gpu, shaders, stage_models(home, kit)?)?, character_draws: character_renderer.Renderer.new(renderer.gpu, shaders)?, instances: [], dynamic_casters: shadows.DynamicCasters.new(), pipe
+        model_draws: model_renderer.Renderer.new(renderer.gpu, shaders)?, character_draws: character_renderer.Renderer.new(renderer.gpu, shaders)?, instances: model_renderer.Instances.new(), dynamic_casters: shadows.DynamicCasters.new(), pipe
         views: [camera.View.new() for _ in PREVIEWS]
     }
+    let _ = preview.model_draws.load_models(renderer.gpu, MODEL_GROUP, stage_models(home, kit)?)?
     let dressed: Vec<u64> = []
     dressed.push(renderer.character_draws.add(renderer.gpu, bare))
     dressed.push(renderer.character_draws.add(renderer.gpu, clothed))
     let _ = preview.character_draws.add(renderer.gpu, bare)
     let _ = preview.character_draws.add(renderer.gpu, clothed)
     renderer.characters.push(character_renderer.CharacterInstance { model: dressed[1], matrices: [] })
-    let floor = renderer.model_draws.find_model("floor") ?? fail data_tables.make_error("there is no floor")
-    renderer.instances.push(model_renderer.ModelInstance { model: floor, position: math.Vec3.ZERO, casts_shadow: false })
+    let floor = renderer.model_draws.find_model(MODEL_GROUP, "floor") ?? fail data_tables.make_error("there is no floor")
+    let _ = renderer.instances.add(model_renderer.ModelInstance { model: floor, position: math.Vec3.ZERO, casts_shadow: false })
     let props: Vec<PropModel> = []
     for p in kit.props {
-        let model = renderer.model_draws.find_model(p.name)
-        props.push(PropModel { name: p.name.clone(), model, thing: renderer.instances.len() })
-        let thing = model_renderer.ModelInstance { model: model ?? floor, position: math.Vec3.ZERO, is_moving: true, is_visible: false, casts_shadow: false }
-        renderer.instances.push(thing.clone())
-        preview.instances.push(move thing)
+        let (.Some(model), .Some(preview_model)) = (renderer.model_draws.find_model(MODEL_GROUP, p.name), preview.model_draws.find_model(MODEL_GROUP, p.name)) else { continue }
+        props.push(PropModel { name: p.name.clone(), instance: renderer.instances.add(hidden_prop(model)), preview_instance: preview.instances.add(hidden_prop(preview_model)) })
     }
     let head = clothed.head
     Stage { dressed: move dressed, head, person: move clothed, props: move props, grid, preview: move preview, view: camera.View.new() }
@@ -157,21 +157,31 @@ fn Stage.place(mut stage: Stage, mut renderer: flat_renderer.Renderer, rig: arma
     renderer.characters[0].hidden_parts = if first_person { stage.head } else { 0 }
     stage.person.matrices(pose, mut renderer.characters[0].matrices)
     for prop in stage.props {
-        renderer.instances[prop.thing].is_visible = false
-        renderer.instances[prop.thing].casts_shadow = false
+        place_prop(mut renderer.instances, prop.instance, .None)
+        place_prop(mut stage.preview.instances, prop.preview_instance, .None)
     }
     for own in held {
         if time < own.from - 1.0e-4 || time > own.to + 1.0e-4 { continue }
         let .Some(k) = stage.props.find_index({ p => p.name == own.prop }) else { continue }
-        if stage.props[k].model.is_none() { continue }
         let at = pose.global[rig.hands[own.hand.to_u64()].bone.to_u64()].mul(own.transform())
-        let i = stage.props[k].thing
-        renderer.instances[i].position = at.p
-        renderer.instances[i].rotation = at.q
-        renderer.instances[i].is_visible = true
-        renderer.instances[i].casts_shadow = true
+        place_prop(mut renderer.instances, stage.props[k].instance, .Some(at))
+        place_prop(mut stage.preview.instances, stage.props[k].preview_instance, .Some(at))
     }
-    for k in 0..stage.props.len() { stage.preview.instances[k] = renderer.instances[stage.props[k].thing].clone() }
+}
+
+priv fn hidden_prop(model: model_renderer.ModelHandle) -> model_renderer.ModelInstance {
+    model_renderer.ModelInstance { model, position: math.Vec3.ZERO, is_moving: true, is_visible: false, casts_shadow: false }
+}
+
+priv fn place_prop(mut instances: model_renderer.Instances, handle: model_renderer.InstanceHandle, at: Option<armature.Transform>) {
+    instances.update(handle) { mut instance =>
+        instance.is_visible = at.is_some()
+        instance.casts_shadow = at.is_some()
+        if at is .Some(placed) {
+            instance.position = placed.p
+            instance.rotation = placed.q
+        }
+    }
 }
 
 fn Stage.draw_grid(stage: Stage, frame: platform.Frame, renderer: flat_renderer.Renderer, to: platform.Texture, scale: f32) needs { platform.Rt } {
