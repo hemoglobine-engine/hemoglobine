@@ -42,11 +42,39 @@ namespace platform
     get_swapchain_images: u64
     acquire_image: u64
     present: u64
+    create_shader_module: u64
+    destroy_shader_module: u64
+    create_set_layout: u64
+    destroy_set_layout: u64
+    create_update_template: u64
+    destroy_update_template: u64
+    create_pipeline_layout: u64
+    destroy_pipeline_layout: u64
+    create_graphics_pipelines: u64
+    create_compute_pipelines: u64
+    destroy_pipeline: u64
+    create_pipeline_cache: u64
+    get_pipeline_cache_data: u64
+    create_descriptor_pool: u64
+    create_query_pool: u64
+    get_query_results: u64
 }
 
 // What the `device` of a `Gpu` stands for. It is written once and read by every thread. What changes lies at the addresses at its end.
 @repr(C) @derive(VulkanData, Copy) struct VulkanDevice {
     calls: VulkanCalls
+    // The offset of a constant buffer is a multiple of it, and that of a storage buffer too unless its shader adds the first element by itself. It has a fixed place, for `buffer_alignment_of`.
+    buffer_alignment: u64
+    // The most bytes that a descriptor can show of a constant buffer and of a storage buffer.
+    uniform_range: u64
+    storage_range: u64
+    // The list of `commands.blood`, its barriers, and the state of `pipeline_cache.blood`.
+    commands: u64
+    barriers: u64
+    pipelines: u64
+    // The nanoseconds between two numbers of a timestamp, and how many of its bits count. 0 bits stand for a card without timestamps.
+    timestamp_period: f32
+    timestamp_bits: u32
     // Where this struct itself lies.
     address: u64
     // `vkGetInstanceProcAddr`, for what only one system has.
@@ -78,10 +106,14 @@ fn Id.memory_address(id: Id) -> u64 { id.raw & ~1 }
 
 fn VulkanDevice.of(id: Id) -> VulkanDevice needs { Rt } { load_struct(id.memory_address()) }
 
-// The start of every buffer and texture. After `free` it waits in a list of `queue.blood` until the graphics card has done all work that can use it.
+fn buffer_alignment_of(device: Id) -> u64 needs { Rt } { word_at(device.memory_address() + std.mem.size_of<VulkanCalls>()) }
+
+// The start of every buffer, texture, shader function and pipeline. After `free` it waits in a list of `queue.blood` until the graphics card has done all work that can use it.
 @repr(C) @derive(VulkanData, Copy) struct VulkanObject { device: u64, kind: u32 = 0, next: u64 = 0, retired_at: u64 = 0 }
 const BUFFER_OBJECT: u32 = 1
 const TEXTURE_OBJECT: u32 = 2
+const FUNCTION_OBJECT: u32 = 3
+const PIPELINE_OBJECT: u32 = 4
 
 // Both the driver and the device must know this version: it holds dynamic rendering and `vkCmdPipelineBarrier2`.
 priv const NEEDED_VERSION: u32 = VK_API_VERSION_1_3
@@ -126,7 +158,7 @@ priv const WANTED_FEATURES_13: [FeatureBit; 2] = [FeatureBit { at: 36, name: "sh
 // What MoltenVK can leave out. Without the first one no pass draws into a depth of a `Volume`.
 priv const WANTED_FEATURES_PORTABILITY: [FeatureBit; 3] = [FeatureBit { at: 32, name: "imageView2DOn3DImage" }, FeatureBit { at: 36, name: "multisampleArrayImage" }, FeatureBit { at: 40, name: "mutableComparisonSamplers" }]
 
-fn open_vulkan_gpu() -> Gpu needs { Rt } fails { GpuError } {
+fn open_vulkan_gpu() -> Gpu needs { Rt, std.sys.Fs } fails { GpuError } {
     assert LAYOUTS_FIT
     let .Some(library) = VulkanLibrary.open() else { fail GpuError { message: missing_vulkan_message() } }
     let is_debugging = environment_value(DEBUG_SWITCH) == .Some("1")
@@ -214,7 +246,7 @@ priv fn call_for_names(address: u64, physical_device: u64, are_layers: bool, cou
     if physical_device == 0 { call_vulkan_once(address, 0, count_at, rows) } else { call_vulkan_once(address, physical_device, 0, count_at, rows) }
 }
 
-priv struct ChosenDevice { physical_device: u64, queue_family: u32, name: str }
+priv struct ChosenDevice { physical_device: u64, queue_family: u32, timestamp_bits: u32, name: str }
 
 // Where the feature structs of one device lie.
 @derive(Copy) priv struct FeatureChain { core: u64, version_12: u64, version_13: u64, portability: u64 }
@@ -266,15 +298,16 @@ priv fn choose_device(library: VulkanLibrary, instance: u64) -> ChosenDevice nee
         let _ = call_vulkan_once(get_properties, physical_device, properties)
         let name = c_text_at(properties + DEVICE_NAME_AT)
         let rank = rank_of_kind(half_word_at(properties + DEVICE_TYPE_AT))
-        let queue_family = find_queue_family(library, instance, physical_device)
+        let timestamp_bits: u32 = 0
+        let queue_family = find_queue_family(library, instance, physical_device, mut timestamp_bits)
         if find_fault(library, instance, physical_device, half_word_at(properties + API_VERSION_AT), queue_family) is .Some(fault) {
             faults.push("$name: $fault")
         } else if rank > best_rank {
-            best = .Some(ChosenDevice { physical_device, queue_family: queue_family ?? 0, name })
+            best = .Some(ChosenDevice { physical_device, queue_family: queue_family ?? 0, timestamp_bits, name })
             best_rank = rank
         }
     }
-    if best is .Some(chosen) { return ChosenDevice { physical_device: chosen.physical_device, queue_family: chosen.queue_family, name: chosen.name.clone() } }
+    if best is .Some(chosen) { return ChosenDevice { physical_device: chosen.physical_device, queue_family: chosen.queue_family, timestamp_bits: chosen.timestamp_bits, name: chosen.name.clone() } }
     if faults.is_empty() { fail GpuError { message: missing_vulkan_message() } }
     fail GpuError { message: "No graphics card of this computer can draw the game. ${newer_driver_hint()}\n${std.text.join(faults, "\n")}" }
 }
@@ -294,7 +327,7 @@ priv fn find_fault(library: VulkanLibrary, instance: u64, physical_device: u64, 
 }
 
 // One queue draws, computes, copies and presents, as the one queue of the Metal part does. A family that draws and computes can always copy (Vulkan specification, `VkQueueFlagBits`).
-priv fn find_queue_family(library: VulkanLibrary, instance: u64, physical_device: u64) -> Option<u32> needs { Rt } {
+priv fn find_queue_family(library: VulkanLibrary, instance: u64, physical_device: u64, mut timestamp_bits: u32) -> Option<u32> needs { Rt } {
     let list_families = library.find(instance, c"vkGetPhysicalDeviceQueueFamilyProperties")
     let arguments = Arguments.open()
     defer arguments.close()
@@ -305,7 +338,10 @@ priv fn find_queue_family(library: VulkanLibrary, instance: u64, physical_device
     let needed = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT
     for i in 0..half_word_at(count_at) {
         let family = load_struct<VkQueueFamilyProperties>(families + i.to_u64() * std.mem.size_of<VkQueueFamilyProperties>())
-        if family.queue_flags & needed == needed && can_present(library, instance, physical_device, i) { return .Some(i) }
+        if family.queue_flags & needed == needed && can_present(library, instance, physical_device, i) {
+            timestamp_bits = family.timestamp_valid_bits
+            return .Some(i)
+        }
     }
     .None
 }
@@ -317,7 +353,7 @@ priv fn can_present(library: VulkanLibrary, instance: u64, physical_device: u64,
 }
 
 // Gives the address of a `VulkanDevice`, which lives as long as the program.
-priv fn create_device(library: VulkanLibrary, instance: u64, chosen: ChosenDevice) -> u64 needs { Rt } fails { GpuError } {
+priv fn create_device(library: VulkanLibrary, instance: u64, chosen: ChosenDevice) -> u64 needs { Rt, std.sys.Fs } fails { GpuError } {
     let arguments = Arguments.open()
     defer arguments.close()
     let ChosenDevice { physical_device, queue_family, .. } = chosen
@@ -345,7 +381,7 @@ priv fn create_device(library: VulkanLibrary, instance: u64, chosen: ChosenDevic
     let result = call_vulkan_once(library.find(instance, c"vkCreateDevice"), physical_device, info, 0, made_at)
     if result != VK_SUCCESS { fail GpuError { message: "${chosen.name} does not start: ${vulkan_result_name(result)}" } }
     let device = word_at(made_at)
-    let calls = find_calls(library, instance, device)?
+    let (calls, commands) = find_calls(library, instance, device)?
 
     let _ = call_vulkan_once(library.find(instance, c"vkGetDeviceQueue"), device, queue_family.to_u64(), 0, made_at)
     let queue = word_at(made_at)
@@ -356,6 +392,10 @@ priv fn create_device(library: VulkanLibrary, instance: u64, chosen: ChosenDevic
     let address = allocate_memory(std.mem.size_of<VulkanDevice>())
     let made = VulkanDevice {
         calls, address, find_address: library.find_address, instance, physical_device, device, queue, queue_family
+        commands, barriers: create_barriers(), pipelines: allocate_memory(PIPELINE_STATE_BYTES)
+        uniform_range: half_word_at(properties + MAX_UNIFORM_RANGE_AT).to_u64(), storage_range: half_word_at(properties + MAX_STORAGE_RANGE_AT).to_u64()
+        buffer_alignment: std.num.max(word_at(properties + UNIFORM_ALIGNMENT_AT), word_at(properties + STORAGE_ALIGNMENT_AT))
+        timestamp_bits: chosen.timestamp_bits, timestamp_period: std.f32.from_bits(half_word_at(properties + TIMESTAMP_PERIOD_AT))
         has_bc_formats: feature_of(used.core, WANTED_FEATURES_CORE, "textureCompressionBC")
         has_mirror_clamp: feature_of(used.version_12, WANTED_FEATURES_12, "samplerMirrorClampToEdge")
         has_volume_targets: if has_portability { feature_of(used.portability, WANTED_FEATURES_PORTABILITY, "imageView2DOn3DImage") } else { 1 }
@@ -364,6 +404,7 @@ priv fn create_device(library: VulkanLibrary, instance: u64, chosen: ChosenDevic
         sample_counts: half_word_at(properties + COLOR_SAMPLE_COUNTS_AT) & half_word_at(properties + DEPTH_SAMPLE_COUNTS_AT)
         copy_alignment: word_at(properties + COPY_ALIGNMENT_AT), memory_properties, memory: allocate_memory(MEMORY_STATE_BYTES), work: allocate_memory(WORK_STATE_BYTES)
     }
+    made.open_pipeline_cache(mut arguments, properties)
     made.start_queue()
     store_struct(address, made)
     address
@@ -375,15 +416,15 @@ priv fn feature_of(used: u64, features: [FeatureBit], name: str) -> u32 needs { 
 }
 
 // Remembers the first name that the driver does not know.
-priv struct CallFinder { get_address: VulkanLibrary, owner: u64, missing: str = "" }
+struct CallFinder { get_address: VulkanLibrary, owner: u64, missing: str = "" }
 
-priv fn CallFinder.find(mut finder: CallFinder, name: std.ffi.CStr) -> u64 needs { Rt } {
+fn CallFinder.find(mut finder: CallFinder, name: std.ffi.CStr) -> u64 needs { Rt } {
     let address = finder.get_address.find(finder.owner, name)
     if address == 0 && finder.missing.is_empty() { finder.missing = name.to_str() ?? "?" }
     address
 }
 
-priv fn find_calls(library: VulkanLibrary, instance: u64, device: u64) -> VulkanCalls needs { Rt } fails { GpuError } {
+priv fn find_calls(library: VulkanLibrary, instance: u64, device: u64) -> (VulkanCalls, u64) needs { Rt } fails { GpuError } {
     let of_instance = CallFinder { get_address: library, owner: instance }
     // `vkGetDeviceProcAddr` takes a device and a name, as `vkGetInstanceProcAddr` takes an instance and a name.
     let of_device = CallFinder { get_address: VulkanLibrary { find_address: of_instance.find(c"vkGetDeviceProcAddr") }, owner: device }
@@ -428,8 +469,25 @@ priv fn find_calls(library: VulkanLibrary, instance: u64, device: u64) -> Vulkan
         get_swapchain_images: of_device.find(c"vkGetSwapchainImagesKHR")
         acquire_image: of_device.find(c"vkAcquireNextImageKHR")
         present: of_device.find(c"vkQueuePresentKHR")
+        create_shader_module: of_device.find(c"vkCreateShaderModule")
+        destroy_shader_module: of_device.find(c"vkDestroyShaderModule")
+        create_set_layout: of_device.find(c"vkCreateDescriptorSetLayout")
+        destroy_set_layout: of_device.find(c"vkDestroyDescriptorSetLayout")
+        create_update_template: of_device.find(c"vkCreateDescriptorUpdateTemplate")
+        destroy_update_template: of_device.find(c"vkDestroyDescriptorUpdateTemplate")
+        create_pipeline_layout: of_device.find(c"vkCreatePipelineLayout")
+        destroy_pipeline_layout: of_device.find(c"vkDestroyPipelineLayout")
+        create_graphics_pipelines: of_device.find(c"vkCreateGraphicsPipelines")
+        create_compute_pipelines: of_device.find(c"vkCreateComputePipelines")
+        destroy_pipeline: of_device.find(c"vkDestroyPipeline")
+        create_pipeline_cache: of_device.find(c"vkCreatePipelineCache")
+        get_pipeline_cache_data: of_device.find(c"vkGetPipelineCacheData")
+        create_descriptor_pool: of_device.find(c"vkCreateDescriptorPool")
+        create_query_pool: of_device.find(c"vkCreateQueryPool")
+        get_query_results: of_device.find(c"vkGetQueryPoolResults")
     }
+    let commands = of_device.find_commands()
     let missing = if of_instance.missing.is_empty() { of_device.missing.clone() } else { of_instance.missing.clone() }
     if !missing.is_empty() { fail GpuError { message: "The driver of the graphics card lacks $missing. ${newer_driver_hint()}" } }
-    calls
+    (calls, commands)
 }

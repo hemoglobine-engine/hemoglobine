@@ -1,0 +1,190 @@
+namespace platform
+
+// The functions of a shader library, each with all that a draw needs to bind what it takes.
+
+// What a recorder reads of a function for each new set of descriptors. It comes right after the `VulkanObject`.
+@repr(C) @derive(VulkanData, Copy) struct FunctionBinding {
+    set_layout: u64 = 0
+    // Writes a whole set from rows of `DESCRIPTOR_ROW_BYTES`. It is 0 for a function without rows.
+    template: u64 = 0
+    // Fixed samplers have a binding but no row.
+    binding_count: u64 = 0
+    row_count: u64 = 0
+    // How many of the rows are constant buffers whose offset comes with the bind.
+    dynamic_count: u64 = 0
+    base_count: u64 = 0
+    // The address of a list of `InputRow`.
+    rows: u64 = 0
+}
+
+@repr(C) @derive(VulkanData, Copy) struct VulkanFunction {
+    object: VulkanObject
+    binding: FunctionBinding
+    group_w: u64 = 1
+    group_h: u64 = 1
+    group_d: u64 = 1
+    module: u64 = 0
+    // Texts of C.
+    name: u64
+    entry_point: u64 = 0
+    stage: u32 = 0
+    written_targets: u32 = 0
+    // Why nobody can make a pipeline with it, as a text of C, or 0. A library holds more functions than a game uses.
+    fault: u64 = 0
+}
+const FUNCTION_BINDING_AT: u64 = std.mem.size_of<VulkanObject>()
+const FUNCTION_BINDING_WORDS: u64 = 7
+const FUNCTION_GROUP_AT: u64 = std.mem.size_of<VulkanObject>() + std.mem.size_of<FunctionBinding>()
+
+// How a recorder fills one row of the set. The last three words are the row for a slot where the pass has nothing, because Vulkan takes no empty descriptor.
+@repr(C) @derive(VulkanData, Copy) struct InputRow { kind: u64, slot: u64, stride: u64 = 0, place: u64 = 0, empty_first: u64, empty_second: u64 = 0, empty_third: u64 = 0 }
+const INPUT_ROW_WORDS: u64 = 7
+const ROW_UNIFORM: u64 = 0
+const ROW_MOVING_UNIFORM: u64 = 1
+const ROW_STORAGE: u64 = 2
+const ROW_TEXTURE: u64 = 3
+const ROW_SAMPLER: u64 = 4
+
+// No source. The function of the engine that takes the most has 17.
+const MAX_ROWS: u64 = 64
+// Vulkan specification, "Required Limits", `maxDescriptorSetUniformBuffersDynamic` is 8 for both stages together.
+const MAX_MOVING_UNIFORMS: u64 = 4
+
+// What the `id` of a `ShaderLibrary` stands for.
+@repr(C) @derive(VulkanData, Copy) struct VulkanLibraryObject {
+    device: u64
+    // A word that is a lock for `slots`.
+    lock: u64 = 0
+    // The addresses of the functions, and of the slots of the pipelines that were made from them.
+    functions: WordList = WordList {}
+    slots: WordList = WordList {}
+}
+const LIBRARY_LOCK_AT: u64 = 8
+
+// SPIR-V of Slang for one entry point, with the name that a `PipelineDescriptor` gives it.
+pub struct ShaderFunction { pub name: str, pub spirv: Vec<u8> }
+
+// A sampler that no pass sets, because the shaders name it by its slot alone, as a `constexpr sampler` in Metal.
+@derive(Copy) pub struct FixedSampler { pub slot: u64, pub sampler: Sampler }
+
+// Says if this graphics card takes `create_spirv_library`. Otherwise it takes `compile_library`.
+pub fn Gpu.takes_spirv(gpu: Gpu) -> bool { std.os.target() is .Windows || gpu.device.is_vulkan() }
+
+// A library of all functions that pipelines will name. A function that Vulkan cannot take yet fails only when a pipeline asks for it.
+pub fn Gpu.create_spirv_library(gpu: Gpu, functions: [ShaderFunction], samplers: [FixedSampler] = []) -> ShaderLibrary needs { Rt } fails { GpuError } {
+    if !gpu.takes_spirv() { fail GpuError { message: "${gpu.name} runs with Metal, which takes no SPIR-V." } }
+    let device = VulkanDevice.of(gpu.device)
+    let made = VulkanLibraryObject { device: device.address }
+    for function in functions { made.functions.push(device.create_function(function, samplers)) }
+    let address = allocate_memory(std.mem.size_of<VulkanLibraryObject>())
+    store_struct(address, made)
+    ShaderLibrary { id: vulkan_id(address), pipelines: vulkan_id(address) }
+}
+
+// Gives the address of a `VulkanFunction`.
+priv fn VulkanDevice.create_function(device: VulkanDevice, source: ShaderFunction, samplers: [FixedSampler]) -> u64 needs { Rt } {
+    let address = allocate_memory(std.mem.size_of<VulkanFunction>())
+    let made = VulkanFunction { object: VulkanObject { device: device.address, kind: FUNCTION_OBJECT }, binding: FunctionBinding {}, name: c_copy_of(source.name) }
+    try {
+        let function = read_spirv(source.name, source.spirv)?
+        made.entry_point = c_copy_of(function.entry_point)
+        made.stage = function.stage
+        made.written_targets = function.written_targets
+        made.group_w = function.group.w
+        made.group_h = function.group.h
+        made.group_d = function.group.d
+        made.module = device.create_shader_module(function, source.name)?
+        made.binding = device.create_binding(function, source.name, samplers)?
+    } catch {
+        GpuError { message } => { made.fault = c_copy_of(message) }
+    }
+    store_struct(address, made)
+    address
+}
+
+priv fn VulkanDevice.create_shader_module(device: VulkanDevice, function: SpirvFunction, name: str) -> u64 needs { Rt } fails { GpuError } {
+    let bytes = function.words.len() * 4
+    let arguments = Arguments.open(bytes + ARGUMENT_BYTES)
+    defer arguments.close()
+    let code = arguments.reserve(bytes)
+    let _ = Rt.copy_u32s(code, function.words, bytes)
+    let made_at = arguments.reserve(8)
+    let result = call_vulkan_once(device.calls.create_shader_module, device.device, arguments.put(VkShaderModuleCreateInfo { code_size: bytes, p_code: code }), 0, made_at)
+    if result != VK_SUCCESS { fail GpuError { message: "The driver does not take the shader $name: ${vulkan_result_name(result)}" } }
+    word_at(made_at)
+}
+
+priv fn VulkanDevice.create_binding(device: VulkanDevice, function: SpirvFunction, name: str, samplers: [FixedSampler]) -> FunctionBinding needs { Rt } fails { GpuError } {
+    let arguments = Arguments.open()
+    defer arguments.close()
+    let uniform_count: u64 = 0
+    for input in function.inputs { if input.kind is .Uniform { uniform_count += 1 } }
+    let can_move = uniform_count <= MAX_MOVING_UNIFORMS
+    let bindings: Vec<VkDescriptorSetLayoutBinding> = []
+    let entries: Vec<VkDescriptorUpdateTemplateEntry> = []
+    let rows: Vec<InputRow> = []
+    let dynamic_count: u64 = 0
+    for i in 0..function.inputs.len() {
+        let input = function.inputs[i]
+        let fixed: Option<Sampler> = if input.kind is .Sampler { fixed_sampler(samplers, input.slot) } else { .None }
+        let descriptor_type = match input.kind {
+            .Uniform => if can_move { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC } else { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER }
+            .Storage => VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+            .Texture => VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+            .StorageTexture => VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+            .Sampler => VK_DESCRIPTOR_TYPE_SAMPLER
+        }
+        bindings.push(VkDescriptorSetLayoutBinding {
+            binding: i.to_u32(), descriptor_type, descriptor_count: 1, stage_flags: function.stage, p_immutable_samplers: if fixed is .Some(sampler) { arguments.put(sampler.vulkan_sampler()) } else { 0 }
+        })
+        if fixed.is_some() { continue }
+        entries.push(VkDescriptorUpdateTemplateEntry { dst_binding: i.to_u32(), descriptor_count: 1, descriptor_type, offset: rows.len() * DESCRIPTOR_ROW_BYTES, stride: DESCRIPTOR_ROW_BYTES })
+        rows.push(match input.kind {
+            .Uniform => InputRow { kind: if can_move { ROW_MOVING_UNIFORM } else { ROW_UNIFORM }, slot: input.slot, place: dynamic_count, empty_first: device.empty_buffer(), empty_third: device.uniform_range }
+            .Storage => InputRow { kind: ROW_STORAGE, slot: input.slot, stride: input.stride, place: input.base, empty_first: device.empty_buffer(), empty_third: EMPTY_BUFFER_BYTES }
+            .Texture | .StorageTexture => InputRow { kind: ROW_TEXTURE, slot: input.slot, empty_first: 0, empty_second: device.empty_view(input), empty_third: VK_IMAGE_LAYOUT_GENERAL.to_u64() }
+            .Sampler => InputRow { kind: ROW_SAMPLER, slot: input.slot, empty_first: device.empty_sampler() }
+        })
+        if input.kind is .Uniform { dynamic_count += 1 }
+    }
+    if rows.len() > MAX_ROWS { fail GpuError { message: "The shader $name takes ${rows.len()} buffers, textures and samplers, and the engine binds at most $MAX_ROWS." } }
+    let made_at = arguments.reserve(8)
+    let layout_info = arguments.put(VkDescriptorSetLayoutCreateInfo { binding_count: bindings.len().to_u32(), p_bindings: arguments.put_all(bindings) })
+    check_vulkan(call_vulkan_once(device.calls.create_set_layout, device.device, layout_info, 0, made_at), "vkCreateDescriptorSetLayout")
+    let made = FunctionBinding { set_layout: word_at(made_at), binding_count: bindings.len(), row_count: rows.len(), dynamic_count: if can_move { dynamic_count } else { 0 }, base_count: function.base_count }
+    if rows.is_empty() { return made }
+    let template_info = arguments.put(VkDescriptorUpdateTemplateCreateInfo {
+        descriptor_update_entry_count: entries.len().to_u32(), p_descriptor_update_entries: arguments.put_all(entries), template_type: VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET
+        descriptor_set_layout: made.set_layout
+    })
+    check_vulkan(call_vulkan_once(device.calls.create_update_template, device.device, template_info, 0, made_at), "vkCreateDescriptorUpdateTemplate")
+    made.template = word_at(made_at)
+    made.rows = allocate_memory(rows.len() * std.mem.size_of<InputRow>())
+    for i in 0..rows.len() { store_struct(made.rows + i * std.mem.size_of<InputRow>(), rows[i]) }
+    made
+}
+
+priv fn fixed_sampler(samplers: [FixedSampler], slot: u64) -> Option<Sampler> {
+    for fixed in samplers { if fixed.slot == slot { return .Some(fixed.sampler) } }
+    .None
+}
+
+fn find_vulkan_function(library: Id, name: str) -> u64 needs { Rt } fails { GpuError } {
+    let functions = load_struct<VulkanLibraryObject>(library.memory_address()).functions
+    for i in 0..functions.count {
+        let function = load_struct<VulkanFunction>(functions.at(i))
+        if c_text_at(function.name) != name { continue }
+        if function.fault != 0 { fail GpuError { message: c_text_at(function.fault) } }
+        return functions.at(i)
+    }
+    fail GpuError { message: "no shader function $name" }
+}
+
+fn VulkanDevice.destroy_function(device: VulkanDevice, address: u64) needs { Rt } {
+    let function = load_struct<VulkanFunction>(address)
+    // Vulkan does nothing for a handle that is 0.
+    let _ = call_vulkan_once(device.calls.destroy_shader_module, device.device, function.module, 0)
+    let _ = call_vulkan_once(device.calls.destroy_update_template, device.device, function.binding.template, 0)
+    let _ = call_vulkan_once(device.calls.destroy_set_layout, device.device, function.binding.set_layout, 0)
+    for part in [function.binding.rows, function.name, function.entry_point, function.fault, address] { Rt.free_memory(part) }
+}

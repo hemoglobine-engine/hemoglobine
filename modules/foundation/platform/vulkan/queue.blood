@@ -26,6 +26,11 @@ namespace platform
     argument_bytes: u64 = 0
     // Pieces of memory of `ARGUMENT_BYTES` that wait for a call without the lock. The first word of each is the address of the next.
     free_arguments: u64 = 0
+    // Recorders and frames that wait until their submission is done, in the order in which they were given back. Then another frame takes them.
+    first_recorder: u64 = 0
+    last_recorder: u64 = 0
+    first_frame: u64 = 0
+    last_frame: u64 = 0
 }
 
 // No source. Each frame and each upload of a worker is one, and a program that has more of them open at once has forgotten to end them.
@@ -182,14 +187,19 @@ priv fn VulkanDevice.destroy_what_is_done(device: VulkanDevice, mut state: Queue
         if object.retired_at > done { return }
         state.first_waiting = object.next
         if object.next == 0 { state.last_waiting = 0 }
-        if object.kind == TEXTURE_OBJECT { device.destroy_texture(address) } else { device.destroy_buffer(address) }
+        match object.kind {
+            TEXTURE_OBJECT => device.destroy_texture(address)
+            FUNCTION_OBJECT => device.destroy_function(address)
+            PIPELINE_OBJECT => device.destroy_pipeline(address)
+            _ => device.destroy_buffer(address)
+        }
     }
 }
 
 // Waits for the graphics card and then frees all that no open work can use.
 fn VulkanDevice.free_what_waits(device: VulkanDevice) needs { Rt } {
     let state = device.lock_queue()
-    if state.open_batch != 0 { let _ = device.submit_with_lock(mut state, [], []) }
+    if state.open_batch != 0 { let _ = device.submit_with_lock(mut state, WordList {}, WordList {}) }
     device.pass_on_retired(mut state)
     device.wait_with_lock(mut state, state.submitted)
     device.destroy_what_is_done(mut state)
@@ -197,7 +207,7 @@ fn VulkanDevice.free_what_waits(device: VulkanDevice) needs { Rt } {
 }
 
 // The newest submission that is done.
-priv fn VulkanDevice.done_submission(device: VulkanDevice, state: QueueState) -> u64 needs { Rt } {
+fn VulkanDevice.done_submission(device: VulkanDevice, state: QueueState) -> u64 needs { Rt } {
     check_vulkan(call_vulkan_once(device.calls.get_semaphore_value, device.device, state.timeline, device.work + ANSWER_AT), "vkGetSemaphoreCounterValue")
     word_at(device.work + ANSWER_AT)
 }
@@ -231,44 +241,40 @@ priv fn VulkanDevice.wait_with(device: VulkanDevice, mut arguments: Arguments, t
 }
 
 // Hands command buffers over in their order, behind all uploads that anybody has asked for so far, and gives the number to wait for. A drawable goes to the screen after them. It is one that a command buffer of this call has drawn into.
-fn VulkanDevice.submit(device: VulkanDevice, command_buffers: [u64], drawables: [Id]) -> u64 needs { Rt } {
-    let state = device.lock_queue()
-    let submission = device.submit_with_lock(mut state, command_buffers, drawables)
-    device.unlock_queue(state)
-    submission
-}
-
-fn VulkanDevice.submit_with_lock(device: VulkanDevice, mut state: QueueState, command_buffers: [u64], drawables: [Id]) -> u64 needs { Rt } {
+fn VulkanDevice.submit_with_lock(device: VulkanDevice, mut state: QueueState, command_buffers: WordList, drawables: WordList) -> u64 needs { Rt } {
     let submission = state.submitted + 1
     let uploads = device.close_upload_batch(mut state, submission)
     // Each drawable brings two command buffers and two semaphores.
-    let list_bytes = (command_buffers.len() + drawables.len() * 2 + 1) * std.mem.size_of<VkCommandBufferSubmitInfo>() + (drawables.len() * 2 + 1) * std.mem.size_of<VkSemaphoreSubmitInfo>()
+    let list_bytes = (command_buffers.count + drawables.count * 2 + 1) * std.mem.size_of<VkCommandBufferSubmitInfo>() + (drawables.count * 2 + 1) * std.mem.size_of<VkSemaphoreSubmitInfo>()
     let arguments = state.arguments_for(list_bytes + ARGUMENT_BYTES)
 
-    let buffer_count = (if uploads == 0 { 0u64 } else { 1 }) + command_buffers.len() + drawables.len() * 2
+    let buffer_count = (if uploads == 0 { 0u64 } else { 1 }) + command_buffers.count + drawables.count * 2
     let buffers_at = arguments.reserve(buffer_count * std.mem.size_of<VkCommandBufferSubmitInfo>())
     let next_at = buffers_at
     if uploads != 0 { next_at = put_command_buffer(next_at, uploads) }
-    for drawable in drawables { next_at = put_command_buffer(next_at, SwapchainImage.current(drawable).to_general) }
-    for command_buffer in command_buffers { next_at = put_command_buffer(next_at, command_buffer) }
-    for drawable in drawables { next_at = put_command_buffer(next_at, SwapchainImage.current(drawable).to_screen) }
+    for i in 0..drawables.count { next_at = put_command_buffer(next_at, SwapchainImage.current(drawables.id_at(i)).to_general) }
+    for i in 0..command_buffers.count { next_at = put_command_buffer(next_at, command_buffers.at(i)) }
+    for i in 0..drawables.count { next_at = put_command_buffer(next_at, SwapchainImage.current(drawables.id_at(i)).to_screen) }
 
-    let waits_at = arguments.reserve(drawables.len() * std.mem.size_of<VkSemaphoreSubmitInfo>())
-    for i in 0..drawables.len() { put_semaphore(waits_at, i, use_acquired_semaphore(drawables[i], submission), 0) }
-    let signals_at = arguments.reserve((drawables.len() + 1) * std.mem.size_of<VkSemaphoreSubmitInfo>())
+    let waits_at = arguments.reserve(drawables.count * std.mem.size_of<VkSemaphoreSubmitInfo>())
+    for i in 0..drawables.count { put_semaphore(waits_at, i, use_acquired_semaphore(drawables.id_at(i), submission), 0) }
+    let signals_at = arguments.reserve((drawables.count + 1) * std.mem.size_of<VkSemaphoreSubmitInfo>())
     put_semaphore(signals_at, 0, state.timeline, submission)
-    for i in 0..drawables.len() { put_semaphore(signals_at, i + 1, SwapchainImage.current(drawables[i]).is_drawn, 0) }
+    for i in 0..drawables.count { put_semaphore(signals_at, i + 1, SwapchainImage.current(drawables.id_at(i)).is_drawn, 0) }
 
     let info = arguments.put(VkSubmitInfo2 {
-        wait_semaphore_info_count: drawables.len().to_u32(), p_wait_semaphore_infos: waits_at, command_buffer_info_count: buffer_count.to_u32(), p_command_buffer_infos: buffers_at
-        signal_semaphore_info_count: drawables.len().to_u32() + 1, p_signal_semaphore_infos: signals_at
+        wait_semaphore_info_count: drawables.count.to_u32(), p_wait_semaphore_infos: waits_at, command_buffer_info_count: buffer_count.to_u32(), p_command_buffer_infos: buffers_at
+        signal_semaphore_info_count: drawables.count.to_u32() + 1, p_signal_semaphore_infos: signals_at
     })
     check_vulkan(call_vulkan_once(device.calls.submit, device.queue, 1, info, 0), "vkQueueSubmit2")
     state.submitted = submission
-    for drawable in drawables { device.present(mut arguments, drawable) }
+    for i in 0..drawables.count { device.present(mut arguments, drawables.id_at(i)) }
     device.destroy_what_is_done(mut state)
     submission
 }
+
+// An `Id` is a word, so a list of words holds drawables too.
+priv fn WordList.id_at(list: WordList, i: u64) -> Id needs { Rt } { Id { raw: list.at(i) } }
 
 // Gives the place for the next one.
 priv fn put_command_buffer(at: u64, command_buffer: u64) -> u64 needs { Rt } {
@@ -304,8 +310,8 @@ fn VulkanDevice.create_command_pool(device: VulkanDevice, mut arguments: Argumen
     word_at(made_at)
 }
 
-fn VulkanDevice.create_command_buffer(device: VulkanDevice, mut arguments: Arguments, command_pool: u64) -> u64 needs { Rt } {
-    let info = arguments.put(VkCommandBufferAllocateInfo { command_pool, level: VK_COMMAND_BUFFER_LEVEL_PRIMARY, command_buffer_count: 1 })
+fn VulkanDevice.create_command_buffer(device: VulkanDevice, mut arguments: Arguments, command_pool: u64, level: u32 = VK_COMMAND_BUFFER_LEVEL_PRIMARY) -> u64 needs { Rt } {
+    let info = arguments.put(VkCommandBufferAllocateInfo { command_pool, level, command_buffer_count: 1 })
     let made_at = arguments.reserve(8)
     check_vulkan(call_vulkan_once(device.calls.allocate_command_buffers, device.device, info, made_at), "vkAllocateCommandBuffers")
     word_at(made_at)

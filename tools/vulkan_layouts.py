@@ -40,8 +40,8 @@ def without_comments(name):
 
 def structs():
     found = {}
-    for name, body in re.findall(r"struct (Vk\w+) \{ (.*) \}\n", without_comments("structs.blood")):
-        found[name] = [(field, kind) for field, kind in re.findall(r"(\w+): (\w+) = (?:Vk\w+ \{\}|[^,]+)", body)]
+    for name, body in re.findall(r"struct (\w+) \{ (.*) \}\n", without_comments("structs.blood")):
+        found[name] = [(field, kind) for field, kind in re.findall(r"(\w+): (\w+) = (?:\w+ \{\}|[^,]+)", body)]
     return found
 
 
@@ -112,8 +112,8 @@ def main():
             sys.exit(f"{folder}:\n{result.stderr}")
         print(f"{folder}: {len(lines)} places and values are right")
     unknown = sorted(seen - checked)
-    # A struct that no folder has does not even reach `seen`.
-    unknown += [struct for struct in structs() if struct not in seen]
+    # A struct that no folder has does not even reach `seen`. One without `Vk` stands for an array of the headers.
+    unknown += [struct for struct in structs() if struct.startswith("Vk") and struct not in seen]
     if unknown:
         sys.exit(f"No header has these: {', '.join(unknown)}")
 

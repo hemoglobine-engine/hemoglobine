@@ -1,0 +1,356 @@
+namespace platform
+
+// Reads from the SPIR-V of a shader what it takes, and changes a few of its words so that the rest of this folder can bind it. All numbers are from the SPIR-V specification 1.6, "Binary Form" and "Instructions".
+//
+// Slang gives a buffer, a texture or a sampler the set 0, 1 or 2, and the slot of Metal as its binding (`docs/roadmap.md`, "Shaders"). Metal counts the slots of a vertex function and of a fragment function apart, and Vulkan has only one count for both. So here each function gets a set of its own, and its bindings have no gaps.
+
+const VERTEX_SET: u32 = 0
+const FRAGMENT_SET: u32 = 1
+
+@derive(Copy, Eq) enum InputKind { Uniform, Storage, Texture, StorageTexture, Sampler }
+
+// What a shader takes. Its binding is its place in the list.
+@derive(Copy) struct ShaderInput {
+    kind: InputKind
+    // The slot of Metal.
+    slot: u64
+    // The bytes of one element of a storage buffer, if the shader adds the number of its first element by itself. Otherwise 0.
+    stride: u64 = 0
+    // The place of that number among the push constants of the function.
+    base: u64 = 0
+    // A texture that the shader could read here.
+    shape: TextureShape = .Flat
+    format: PixelFormat = .Rgba8
+    samples: u64 = 1
+}
+
+struct SpirvFunction {
+    words: Vec<u32>
+    // One bit of `VkShaderStageFlagBits`.
+    stage: u32
+    // The name in the module. Slang can keep the one of the source or write "main".
+    entry_point: str
+    inputs: Vec<ShaderInput>
+    // How many storage buffers have the number of their first element among the push constants.
+    base_count: u64
+    // A bit for each color target that a fragment function writes.
+    written_targets: u32
+    group: Extent
+}
+
+// Metal binds a buffer at any multiple of 4, and Vulkan only at a multiple of up to 256 (Vulkan specification, "Required Limits", `minStorageBufferOffsetAlignment`). So the shader gets the number of the first element, and a draw that only changes an offset needs no new descriptor.
+// 16 numbers for each of the two stages fill the 128 bytes of push constants that every graphics card has (same table, `maxPushConstantsSize`).
+const MAX_BASES: u64 = 16
+
+priv const MAGIC: u32 = 0x07230203
+priv const VERSION_1_4: u32 = 0x00010400
+priv const HEADER_WORDS: u64 = 5
+// "Universal Limits": the bound of the ids.
+priv const MAX_IDS: u32 = 4194303
+
+priv const OP_ENTRY_POINT: u32 = 15
+priv const OP_EXECUTION_MODE: u32 = 16
+priv const OP_CAPABILITY: u32 = 17
+priv const OP_TYPE_INT: u32 = 21
+priv const OP_TYPE_IMAGE: u32 = 25
+priv const OP_TYPE_SAMPLER: u32 = 26
+priv const OP_TYPE_RUNTIME_ARRAY: u32 = 29
+priv const OP_TYPE_STRUCT: u32 = 30
+priv const OP_TYPE_POINTER: u32 = 32
+priv const OP_CONSTANT: u32 = 43
+priv const OP_FUNCTION: u32 = 54
+priv const OP_FUNCTION_CALL: u32 = 57
+priv const OP_VARIABLE: u32 = 59
+priv const OP_LOAD: u32 = 61
+priv const OP_ACCESS_CHAIN: u32 = 65
+priv const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66
+priv const OP_POINTER_ACCESS_CHAIN: u32 = 67
+priv const OP_ARRAY_LENGTH: u32 = 68
+priv const OP_DECORATE: u32 = 71
+priv const OP_MEMBER_DECORATE: u32 = 72
+priv const OP_COPY_OBJECT: u32 = 83
+priv const OP_INTEGER_ADD: u32 = 128
+
+priv const DECORATION_BLOCK: u32 = 2
+priv const DECORATION_ARRAY_STRIDE: u32 = 6
+priv const DECORATION_LOCATION: u32 = 30
+priv const DECORATION_BINDING: u32 = 33
+priv const DECORATION_SET: u32 = 34
+priv const DECORATION_OFFSET: u32 = 35
+
+priv const CLASS_UNIFORM_CONSTANT: u32 = 0
+priv const CLASS_UNIFORM: u32 = 2
+priv const CLASS_OUTPUT: u32 = 3
+priv const CLASS_PUSH_CONSTANT: u32 = 9
+priv const CLASS_STORAGE_BUFFER: u32 = 12
+
+priv const MODEL_VERTEX: u32 = 0
+priv const MODEL_FRAGMENT: u32 = 4
+priv const MODEL_COMPUTE: u32 = 5
+
+priv const CAPABILITY_64_BIT_INTEGERS: u32 = 11
+priv const MODE_LOCAL_SIZE: u32 = 17
+
+priv const DIMENSION_2D: u32 = 1
+priv const DIMENSION_3D: u32 = 2
+priv const DIMENSION_CUBE: u32 = 3
+priv const DIMENSION_SUBPASS: u32 = 6
+priv const IMAGE_FOR_STORAGE: u32 = 2
+
+// What the ids of a module stand for. Each list has a place for each id, and 0 says that there is nothing.
+priv struct SpirvModule {
+    name: str
+    words: Vec<u32>
+    // Where the instruction stands that makes a type, a constant or a variable.
+    definitions: Vec<u64>
+    strides: Vec<u32>
+    // 1 more than the location.
+    locations: Vec<u32>
+    // Where the number of the set and of the binding stands.
+    set_places: Vec<u64>
+    binding_places: Vec<u64>
+    variables: Vec<u32>
+    entry_point: u64 = 0
+    // Where the first decoration stands, and the first function.
+    decorations: u64 = 0
+    functions: u64 = 0
+    group: Extent = Extent { w: 1 }
+    has_64_bit_integers: bool = false
+}
+
+// The number of words of an instruction, and what it does.
+priv fn SpirvModule.length_at(module: SpirvModule, at: u64) -> u64 { (module.words[at] >> 16).to_u64() }
+priv fn SpirvModule.opcode_at(module: SpirvModule, at: u64) -> u32 { module.words[at] & 0xffff }
+priv fn SpirvModule.fault(module: SpirvModule, what: str) -> GpuError { GpuError { message: "The shader ${module.name} $what" } }
+
+fn read_spirv(name: str, bytes: [u8]) -> SpirvFunction fails { GpuError } {
+    let module = open_spirv(name, bytes)?
+    module.find_definitions()?
+    if module.entry_point == 0 || module.functions == 0 { fail module.fault("has no entry point.") }
+    let (stage, set): (u32, u32) = match module.words[module.entry_point + 1] {
+        MODEL_VERTEX => (VK_SHADER_STAGE_VERTEX_BIT, VERTEX_SET)
+        MODEL_FRAGMENT => (VK_SHADER_STAGE_FRAGMENT_BIT, FRAGMENT_SET)
+        MODEL_COMPUTE => (VK_SHADER_STAGE_COMPUTE_BIT, VERTEX_SET)
+        _ => fail module.fault("is neither a vertex function nor a fragment function nor a compute function.")
+    }
+    let inputs: Vec<ShaderInput> = []
+    let written_targets: u32 = 0
+    // The variables with a base, in the order of their numbers.
+    let with_base: Vec<u32> = []
+    for variable in module.variables {
+        let class = module.words[module.definitions[variable.to_u64()] + 3]
+        let location = module.locations[variable.to_u64()]
+        if class == CLASS_OUTPUT && location > 0 && location <= 32 { written_targets |= 1u32 << (location - 1) }
+        if class == CLASS_PUSH_CONSTANT { fail module.fault("has push constants of its own, and the engine needs them all.") }
+        if class != CLASS_UNIFORM && class != CLASS_STORAGE_BUFFER && class != CLASS_UNIFORM_CONSTANT { continue }
+        let input = module.read_input(variable, class)?
+        if input.stride > 0 && (with_base.len() == MAX_BASES || !module.can_add_base(variable)) { input.stride = 0 }
+        if input.stride > 0 {
+            input.base = with_base.len()
+            with_base.push(variable)
+        }
+        module.words[module.set_places[variable.to_u64()]] = set
+        module.words[module.binding_places[variable.to_u64()]] = inputs.len().to_u32()
+        inputs.push(input)
+    }
+    let entry_point = module.entry_point_name()
+    let base_count = with_base.len()
+    let words = if base_count == 0 { module.words.clone() } else { module.add_bases(with_base, if set == FRAGMENT_SET { FRAGMENT_BASES_AT } else { 0 }) }
+    SpirvFunction { words, stage, entry_point, inputs, base_count, written_targets, group: module.group }
+}
+
+// Where the numbers of the fragment function begin among the push constants, in bytes.
+const FRAGMENT_BASES_AT: u32 = 64
+
+priv fn open_spirv(name: str, bytes: [u8]) -> SpirvModule fails { GpuError } {
+    if bytes.len() < HEADER_WORDS * 4 || bytes.len() % 4 != 0 { fail GpuError { message: "The shader $name is no SPIR-V." } }
+    let words: Vec<u32> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 { words.push(bytes[i * 4].to_u32() | bytes[i * 4 + 1].to_u32() << 8 | bytes[i * 4 + 2].to_u32() << 16 | bytes[i * 4 + 3].to_u32() << 24) }
+    if words[0] != MAGIC || words[3] > MAX_IDS { fail GpuError { message: "The shader $name is no SPIR-V." } }
+    let ids = words[3].to_u64()
+    SpirvModule {
+        name: name.clone(), words, definitions: Vec.filled(ids, 0), strides: Vec.filled(ids, 0), locations: Vec.filled(ids, 0), set_places: Vec.filled(ids, 0), binding_places: Vec.filled(ids, 0), variables: []
+    }
+}
+
+priv fn SpirvModule.find_definitions(mut module: SpirvModule) fails { GpuError } {
+    let ids = module.definitions.len()
+    let at = HEADER_WORDS
+    while at < module.words.len() {
+        let (length, opcode) = (module.length_at(at), module.opcode_at(at))
+        if length == 0 || at + length > module.words.len() { fail module.fault("ends in the middle of an instruction.") }
+        match opcode {
+            OP_CAPABILITY => { if module.words[at + 1] == CAPABILITY_64_BIT_INTEGERS { module.has_64_bit_integers = true } }
+            OP_ENTRY_POINT => { if module.entry_point == 0 { module.entry_point = at } }
+            OP_EXECUTION_MODE => {
+                if length == 6 && module.words[at + 2] == MODE_LOCAL_SIZE { module.group = Extent { w: module.words[at + 3].to_u64(), h: module.words[at + 4].to_u64(), d: module.words[at + 5].to_u64() } }
+            }
+            OP_DECORATE => {
+                let target = module.words[at + 1].to_u64()
+                if module.decorations == 0 { module.decorations = at }
+                if length == 4 && target < ids {
+                    match module.words[at + 2] {
+                        DECORATION_ARRAY_STRIDE => { module.strides[target] = module.words[at + 3] }
+                        DECORATION_LOCATION => { module.locations[target] = module.words[at + 3] + 1 }
+                        DECORATION_SET => { module.set_places[target] = at + 3 }
+                        DECORATION_BINDING => { module.binding_places[target] = at + 3 }
+                        _ => {}
+                    }
+                }
+            }
+            // The types from `OpTypeVoid` to `OpTypePointer` name themselves first, and a constant or a variable its type.
+            op if op >= 19 && op <= 32 => { if module.words[at + 1].to_u64() < ids { module.definitions[module.words[at + 1].to_u64()] = at } }
+            OP_CONSTANT => { if module.words[at + 2].to_u64() < ids { module.definitions[module.words[at + 2].to_u64()] = at } }
+            OP_VARIABLE => {
+                let variable = module.words[at + 2]
+                // The ones inside of a function are its own.
+                if module.functions == 0 && variable.to_u64() < ids {
+                    module.definitions[variable.to_u64()] = at
+                    module.variables.push(variable)
+                }
+            }
+            OP_FUNCTION => { if module.functions == 0 { module.functions = at } }
+            _ => {}
+        }
+        at += length
+    }
+}
+
+// Where the type stands that a pointer or an array leads to.
+priv fn SpirvModule.definition_of(module: SpirvModule, id: u32) -> u64 fails { GpuError } {
+    if id.to_u64() >= module.definitions.len() || module.definitions[id.to_u64()] == 0 { fail module.fault("uses a type that it does not have.") }
+    module.definitions[id.to_u64()]
+}
+
+priv fn SpirvModule.read_input(module: SpirvModule, variable: u32, class: u32) -> ShaderInput fails { GpuError } {
+    let (set_at, binding_at) = (module.set_places[variable.to_u64()], module.binding_places[variable.to_u64()])
+    if set_at == 0 || binding_at == 0 { fail module.fault("takes something without a set or a binding.") }
+    let slot = module.words[binding_at].to_u64()
+    let pointer = module.definition_of(module.words[module.definitions[variable.to_u64()] + 1])?
+    let kind = module.definition_of(module.words[pointer + 3])?
+    let opcode = module.opcode_at(kind)
+    if class == CLASS_UNIFORM || class == CLASS_STORAGE_BUFFER {
+        if opcode != OP_TYPE_STRUCT { fail module.fault("takes a list of buffers. The engine cannot bind that with Vulkan yet.") }
+        if slot >= MAX_BUFFERS { fail module.fault("takes a buffer in slot $slot, and Metal has $MAX_BUFFERS.") }
+        if class == CLASS_UNIFORM { return ShaderInput { kind: .Uniform, slot } }
+        // A `StructuredBuffer` is a struct with a single array without an end.
+        let elements = if module.length_at(kind) == 3 { module.definition_of(module.words[kind + 2])? } else { 0 }
+        let stride = if elements != 0 && module.opcode_at(elements) == OP_TYPE_RUNTIME_ARRAY { module.strides[module.words[elements + 1].to_u64()] } else { 0 }
+        return ShaderInput { kind: .Storage, slot, stride: stride.to_u64() }
+    }
+    if opcode == OP_TYPE_SAMPLER {
+        if slot >= MAX_SAMPLERS { fail module.fault("takes a sampler in slot $slot, and Metal has $MAX_SAMPLERS.") }
+        return ShaderInput { kind: .Sampler, slot }
+    }
+    if opcode != OP_TYPE_IMAGE { fail module.fault("takes a list of textures or something else that the engine cannot bind with Vulkan yet.") }
+    let (dimension, depth, is_array, is_multisampled) = (module.words[kind + 3], module.words[kind + 4], module.words[kind + 5] != 0, module.words[kind + 6] != 0)
+    if dimension == DIMENSION_SUBPASS { fail module.fault("reads the target that it draws into. The engine cannot do that with Vulkan yet.") }
+    if slot >= MAX_TEXTURES { fail module.fault("takes a texture in slot $slot, and Metal has $MAX_TEXTURES.") }
+    let shape: TextureShape = match dimension {
+        DIMENSION_2D => if is_array { .Array(1) } else { .Flat }
+        DIMENSION_CUBE => if is_array { .CubeArray(1) } else { .Cube }
+        DIMENSION_3D => .Volume(1)
+        _ => fail module.fault("takes a texture that is neither flat nor a cube nor a volume.")
+    }
+    let number = module.definition_of(module.words[kind + 2])?
+    let format: PixelFormat = if module.opcode_at(number) == OP_TYPE_INT { .R32U } else if depth == 1 { .Depth32F } else { .Rgba8 }
+    // Every graphics card has 4 samples (Vulkan specification, "Required Limits", `sampledImageColorSampleCounts`).
+    ShaderInput { kind: if module.words[kind + 7] == IMAGE_FOR_STORAGE { .StorageTexture } else { .Texture }, slot, shape, format, samples: if is_multisampled { 4 } else { 1 } }
+}
+
+// Each use of the buffer has to name an element at once. Slang writes it like that. An index with 64 bits would need another addition.
+priv fn SpirvModule.can_add_base(module: SpirvModule, variable: u32) -> bool {
+    if module.has_64_bit_integers { return false }
+    let at = module.functions
+    while at < module.words.len() {
+        let length = module.length_at(at)
+        match module.opcode_at(at) {
+            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN => { if module.words[at + 3] == variable && length < 6 { return false } }
+            OP_LOAD | OP_COPY_OBJECT | OP_ARRAY_LENGTH | OP_POINTER_ACCESS_CHAIN => { if module.words[at + 3] == variable { return false } }
+            OP_FUNCTION_CALL => { for i in 4..length { if module.words[at + i] == variable { return false } } }
+            _ => {}
+        }
+        at += length
+    }
+    true
+}
+
+priv fn SpirvModule.entry_point_name(module: SpirvModule) -> str {
+    let bytes: Vec<u8> = []
+    for i in module.entry_point + 3..module.entry_point + module.length_at(module.entry_point) {
+        for part in 0..4 {
+            let byte = ((module.words[i] >> (part * 8).to_u32()) & 0xff).to_u8()
+            if byte == 0 { return std.text.from_utf8_lossy(bytes) }
+            bytes.push(byte)
+        }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn push_instruction(mut words: Vec<u32>, opcode: u32, operands: [u32]) {
+    words.push((operands.len().to_u32() + 1) << 16 | opcode)
+    for word in operands { words.push(word) }
+}
+
+// Writes the module again, with a block of push constants, and adds the right one of them to the index of each element.
+priv fn SpirvModule.add_bases(module: SpirvModule, variables: [u32], first_byte: u32) -> Vec<u32> {
+    let new = Vec.with_capacity<u32>(module.words.len() * 2)
+    for word in module.words[0..HEADER_WORDS] { new.push(word) }
+    let next_id = module.words[3]
+    let (block, block_pointer, number_pointer, constants) = (next_id, next_id + 1, next_id + 2, next_id + 3)
+    // A type of numbers must not be there twice ("Universal Validation Rules").
+    let number = module.find_unsigned_type() ?? next_id + 4
+    let first_place = next_id + 5
+    let next_result = first_place + variables.len().to_u32()
+    let at = HEADER_WORDS
+    while at < module.words.len() {
+        let length = module.length_at(at)
+        let instruction = module.words[at..at + length]
+        if at == module.decorations {
+            push_instruction(mut new, OP_DECORATE, [block, DECORATION_BLOCK])
+            for i in 0..variables.len().to_u32() { push_instruction(mut new, OP_MEMBER_DECORATE, [block, i, DECORATION_OFFSET, first_byte + i * 4]) }
+        }
+        if at == module.functions {
+            if number == next_id + 4 { push_instruction(mut new, OP_TYPE_INT, [number, 32, 0]) }
+            for i in 0..variables.len().to_u32() { push_instruction(mut new, OP_CONSTANT, [number, first_place + i, i]) }
+            new.push((variables.len().to_u32() + 2) << 16 | OP_TYPE_STRUCT)
+            new.push(block)
+            for _ in 0..variables.len() { new.push(number) }
+            push_instruction(mut new, OP_TYPE_POINTER, [block_pointer, CLASS_PUSH_CONSTANT, block])
+            push_instruction(mut new, OP_TYPE_POINTER, [number_pointer, CLASS_PUSH_CONSTANT, number])
+            push_instruction(mut new, OP_VARIABLE, [block_pointer, constants, CLASS_PUSH_CONSTANT])
+        }
+        let opcode = module.opcode_at(at)
+        let place: Option<u64> = if opcode == OP_ACCESS_CHAIN || opcode == OP_IN_BOUNDS_ACCESS_CHAIN { place_in(variables, instruction[3]) } else { .None }
+        if place is .Some(i) {
+            // The first index picks the array in the struct of the buffer, and the second one the element.
+            push_instruction(mut new, OP_ACCESS_CHAIN, [number_pointer, next_result, constants, first_place + i.to_u32()])
+            push_instruction(mut new, OP_LOAD, [number, next_result + 1, next_result])
+            push_instruction(mut new, OP_INTEGER_ADD, [number, next_result + 2, instruction[5], next_result + 1])
+            for word in instruction[0..5] { new.push(word) }
+            new.push(next_result + 2)
+            for word in instruction[6..length] { new.push(word) }
+            next_result += 3
+        } else if at == module.entry_point && module.words[1] >= VERSION_1_4 {
+            // From this version on it names every variable that it uses.
+            new.push((length.to_u32() + 1) << 16 | OP_ENTRY_POINT)
+            for word in instruction[1..length] { new.push(word) }
+            new.push(constants)
+        } else {
+            for word in instruction { new.push(word) }
+        }
+        at += length
+    }
+    new[3] = next_result
+    new
+}
+
+priv fn SpirvModule.find_unsigned_type(module: SpirvModule) -> Option<u32> {
+    for at in module.definitions { if at != 0 && module.opcode_at(at) == OP_TYPE_INT && module.words[at + 2] == 32 && module.words[at + 3] == 0 { return .Some(module.words[at + 1]) } }
+    .None
+}
+
+priv fn place_in(ids: [u32], id: u32) -> Option<u64> {
+    for i in 0..ids.len() { if ids[i] == id { return .Some(i) } }
+    .None
+}

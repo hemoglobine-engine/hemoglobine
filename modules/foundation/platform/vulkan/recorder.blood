@@ -1,0 +1,607 @@
+namespace platform
+
+// Writes the commands of one thread down. An encoder of Metal and a command buffer are both a recorder here: its address is the `Id` of a pass, of the part of a pass and of the part of a frame.
+//
+// What a pass sets is only remembered. A draw then binds what its functions take and what has changed since the last one:
+// - Another buffer, texture or sampler costs a new set: `vkAllocateDescriptorSets` and `vkUpdateDescriptorSetWithTemplate` at once, and `vkCmdBindDescriptorSets` in the list.
+// - Another offset of a constant buffer, or new values with `set_vertex_data` and the like, cost one `vkCmdBindDescriptorSets`. Near the end of a buffer it is a new set, because the descriptor also says how much is left.
+// - Another offset of a storage buffer costs one `vkCmdPushConstants`.
+// - A draw that changes nothing costs only itself.
+// The sets come from pools of the recorder itself, so no worker waits for another one. `vkCmdPushDescriptorSet` would need no pools, but a card may take only 32 descriptors with it (Vulkan specification, "Required Limits", `maxPushDescriptors`), for both stages together.
+//
+// All of it lies in memory of C, because whoever draws only borrows the pass, and another thread can go on with it.
+
+// "Metal Feature Set Tables", entries in the argument tables of each function.
+const MAX_BUFFERS: u64 = 31
+const MAX_TEXTURES: u64 = 128
+const MAX_SAMPLERS: u64 = 16
+
+// The places in a recorder, in bytes. The first five are what each command needs.
+priv const DEVICE_AT: u64 = 0
+priv const COMMANDS_AT: u64 = 8
+priv const COMMAND_BUFFER_AT: u64 = 16
+priv const CALL_COUNT_AT: u64 = 24
+priv const DATA_USED_AT: u64 = 32
+// The address of the `VulkanDevice`.
+const OWNER_AT: u64 = 40
+priv const COMMAND_POOL_AT: u64 = 48
+priv const PRIMARY_AT: u64 = 56
+priv const SECONDARY_AT: u64 = 64
+const STATE_AT: u64 = 72
+// The next recorder that waits for work, and the submission that it waits for.
+const NEXT_RECORDER_AT: u64 = 80
+const SUBMISSION_AT: u64 = 88
+priv const BARRIERS_AT: u64 = 96
+priv const ALIGNMENT_AT: u64 = 104
+// The pool that gives the sets now, and what the pass has written with `set_vertex_data` and the like.
+priv const POOL_AT: u64 = 112
+priv const CHUNK_AT: u64 = 120
+priv const CHUNK_BUFFER_AT: u64 = 128
+priv const CHUNK_ADDRESS_AT: u64 = 136
+priv const CHUNK_BYTES_AT: u64 = 144
+priv const CHUNK_USED_AT: u64 = 152
+// The frame, and for the part of a pass the recorder of the whole pass.
+const FRAME_AT: u64 = 160
+const WHOLE_PASS_AT: u64 = 168
+const FIRST_PART_AT: u64 = 176
+const PART_COUNT_AT: u64 = 184
+// The query for the end of the pass that is open, and its pool, or 0.
+const END_QUERY_AT: u64 = 192
+const QUERY_POOL_AT: u64 = 200
+// What is bound now.
+priv const PIPELINE_AT: u64 = 208
+priv const LAYOUT_AT: u64 = 216
+priv const INDEX_BUFFER_AT: u64 = 224
+priv const TOPOLOGY_AT: u64 = 232
+// 0 before the first dispatch of a pass whose dispatches run one after the other, then 1. 2 if they run at the same time.
+priv const DISPATCHES_AT: u64 = 240
+// `PassTargets` of the pass that is open. A compute pass has none, and its first word is 0.
+const TARGETS_AT: u64 = 248
+// The most bytes that a descriptor of a constant buffer and of a storage buffer can show.
+priv const UNIFORM_RANGE_AT: u64 = 312
+priv const STORAGE_RANGE_AT: u64 = 376
+priv const SET_INFO_AT: u64 = 320
+priv const SET_LAYOUT_AT: u64 = 360
+priv const SET_ANSWER_AT: u64 = 368
+priv const DESCRIPTOR_POOLS_AT: u64 = 384
+priv const CHUNKS_AT: u64 = 512
+priv const VERTEX_STAGE_AT: u64 = 640
+priv const FRAGMENT_STAGE_AT: u64 = 640 + 3584
+priv const CALLS_AT: u64 = 640 + 2 * 3584
+priv const DATA_AT: u64 = 640 + 2 * 3584 + 64 * 80
+priv const RECORDER_BYTES: u64 = 640 + 2 * 3584 + 64 * 80 + 16384
+
+// What one stage has, in bytes from its beginning. The function of a compute pipeline has the place of the vertex function.
+priv const FUNCTION_AT: u64 = 0
+priv const HAS_CHANGED_AT: u64 = 8
+// The set with the rows of `ROWS_AT`, or 0.
+priv const SET_AT: u64 = 16
+priv const MUST_BIND_AT: u64 = 24
+priv const OFFSETS_AT: u64 = 32
+priv const BASES_AT: u64 = 64
+priv const ROWS_AT: u64 = 128
+// Three words for each buffer: its handle, the offset, and its bytes.
+priv const BUFFERS_AT: u64 = 128 + 64 * 24
+priv const TEXTURES_AT: u64 = 128 + 64 * 24 + 32 * 24
+priv const SAMPLERS_AT: u64 = 128 + 64 * 24 + 32 * 24 + 128 * 8
+priv const STAGE_BYTES: u64 = 3584
+
+// No source for any of these numbers. A list of calls that is full is handed over in the middle of the pass.
+priv const MAX_CALLS: u64 = 64
+priv const DATA_BYTES: u64 = 16384
+priv const LIST_LENGTH: u64 = 16
+// Each pool and each chunk is twice as large as the one before it, so a frame needs few of them.
+priv const FIRST_POOL_SETS: u64 = 128
+priv const FIRST_CHUNK_BYTES: u64 = 65536
+
+const IS_IDLE: u64 = 0
+const IS_RECORDING: u64 = 1
+const IS_ENDED: u64 = 2
+
+fn VulkanDevice.create_recorder(device: VulkanDevice) -> u64 needs { Rt } {
+    let recorder = allocate_memory(RECORDER_BYTES)
+    let arguments = Arguments.open()
+    defer arguments.close()
+    let command_pool = device.create_command_pool(mut arguments, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT)
+    set_word_at(recorder + DEVICE_AT, device.device)
+    set_word_at(recorder + COMMANDS_AT, device.commands)
+    set_word_at(recorder + OWNER_AT, device.address)
+    set_word_at(recorder + COMMAND_POOL_AT, command_pool)
+    set_word_at(recorder + PRIMARY_AT, device.create_command_buffer(mut arguments, command_pool))
+    set_word_at(recorder + SECONDARY_AT, device.create_command_buffer(mut arguments, command_pool, VK_COMMAND_BUFFER_LEVEL_SECONDARY))
+    set_word_at(recorder + BARRIERS_AT, device.barriers)
+    set_word_at(recorder + ALIGNMENT_AT, device.buffer_alignment)
+    set_word_at(recorder + UNIFORM_RANGE_AT, device.uniform_range)
+    set_word_at(recorder + STORAGE_RANGE_AT, device.storage_range)
+    store_struct(recorder + SET_INFO_AT, VkDescriptorSetAllocateInfo { descriptor_set_count: 1, p_set_layouts: recorder + SET_LAYOUT_AT })
+    recorder
+}
+
+// A frame takes a recorder for each part, but resets it only here, on the thread that uses it. `targets` is there for a part of a pass.
+fn start_recorder(recorder: u64, targets: Option<PassTargets>) needs { Rt } {
+    if word_at(recorder + STATE_AT) != IS_IDLE { return }
+    check_vulkan(call_now(recorder, RESET_COMMAND_POOL, word_at(recorder + COMMAND_POOL_AT)), "vkResetCommandPool")
+    for i in 0..word_at(recorder + POOL_AT) + 1 {
+        let pool = word_at(recorder + DESCRIPTOR_POOLS_AT + i * 8)
+        if pool != 0 { check_vulkan(call_now(recorder, RESET_DESCRIPTOR_POOL, pool), "vkResetDescriptorPool") }
+    }
+    set_word_at(recorder + POOL_AT, 0)
+    if word_at(recorder + CHUNK_AT) != 0 { use_chunk(recorder, 0) }
+    set_word_at(recorder + CHUNK_USED_AT, 0)
+    set_word_at(recorder + CALL_COUNT_AT, 0)
+    set_word_at(recorder + DATA_USED_AT, 0)
+    set_word_at(recorder + STATE_AT, IS_RECORDING)
+    let command_buffer = word_at(recorder + if targets.is_some() { SECONDARY_AT } else { PRIMARY_AT })
+    set_word_at(recorder + COMMAND_BUFFER_AT, command_buffer)
+    let info = VkCommandBufferBeginInfo { flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }
+    if targets is .Some(pass) {
+        let formats_at = reserve_data(recorder, 32)
+        store_struct(formats_at, pass.first_formats)
+        store_struct(formats_at + 16, pass.last_formats)
+        let rendering_at = put_data(recorder, VkCommandBufferInheritanceRenderingInfo {
+            color_attachment_count: pass.color_count, p_color_attachment_formats: formats_at, depth_attachment_format: pass.depth_format, rasterization_samples: pass.samples
+        })
+        info.flags |= VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT
+        info.p_inheritance_info = put_data(recorder, VkCommandBufferInheritanceInfo { p_next: rendering_at })
+    }
+    check_vulkan(call_vulkan_once(command_address(recorder, BEGIN_COMMANDS), command_buffer, put_data(recorder, info)), "vkBeginCommandBuffer")
+}
+
+fn end_recorder(recorder: u64) needs { Rt } {
+    if word_at(recorder + STATE_AT) != IS_RECORDING { return }
+    flush_calls(recorder)
+    check_vulkan(call_vulkan_once(command_address(recorder, END_COMMANDS), word_at(recorder + COMMAND_BUFFER_AT)), "vkEndCommandBuffer")
+    set_word_at(recorder + STATE_AT, IS_ENDED)
+}
+
+fn command_buffer_of(recorder: u64) -> u64 needs { Rt } { word_at(recorder + COMMAND_BUFFER_AT) }
+
+@inline priv fn command_address(recorder: u64, command: u64) -> u64 needs { Rt } { word_at(word_at(recorder + COMMANDS_AT) + command * 8) }
+
+// A function that takes the device first and answers at once.
+priv fn call_now(recorder: u64, command: u64, a: u64, b: u64 = 0, c: u64 = 0) -> i32 needs { Rt } { call_vulkan_once(command_address(recorder, command), word_at(recorder + DEVICE_AT), a, b, c) }
+
+// Adds a command. The words come after the command buffer.
+fn record(recorder: u64, command: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0, g: u64 = 0) needs { Rt } { add_call(recorder, TAKES_WORDS, command, [a, b, c, d, e, f, g]) }
+
+priv fn add_call(recorder: u64, kind: u64, command: u64, words: [u64]) needs { Rt } {
+    let head: [u64; 3] = [0; 3]
+    let _ = Rt.words_at(mut head, recorder + COMMANDS_AT, 24)
+    let count = head[2]
+    let call: [u64; 10] = [kind, word_at(head[0] + command * 8), head[1], words[0], words[1], words[2], words[3], words[4], words[5], words[6]]
+    let _ = Rt.copy_words(recorder + CALLS_AT + count * WORDS_PER_VULKAN_CALL * 8, call, WORDS_PER_VULKAN_CALL * 8)
+    set_word_at(recorder + CALL_COUNT_AT, count + 1)
+    if count + 1 == MAX_CALLS { flush_calls(recorder) }
+}
+
+fn flush_calls(recorder: u64) needs { Rt } {
+    let count = word_at(recorder + CALL_COUNT_AT)
+    if count > 0 {
+        let calls: [u64; 640] = [0; 640]
+        let words = count * WORDS_PER_VULKAN_CALL
+        assert words <= calls.len()
+        let _ = Rt.words_at(mut calls, recorder + CALLS_AT, words * 8)
+        let _ = call_vulkan(calls[0..words])
+    }
+    set_word_at(recorder + CALL_COUNT_AT, 0)
+    set_word_at(recorder + DATA_USED_AT, 0)
+}
+
+// Memory for what a command takes by address. It is good until the next command, so reserve all that a command needs right before it. The driver reads it when the list is handed over.
+fn reserve_data(recorder: u64, bytes: u64) -> u64 needs { Rt } {
+    let used = word_at(recorder + DATA_USED_AT)
+    let size = round_up(bytes, 8)
+    assert size <= DATA_BYTES
+    if used + size > DATA_BYTES {
+        flush_calls(recorder)
+        used = 0
+    }
+    set_word_at(recorder + DATA_USED_AT, used + size)
+    recorder + DATA_AT + used
+}
+
+// Only for a command that takes one struct, or at the start of a recorder, where nothing can be full.
+fn put_data<T: VulkanData>(recorder: u64, value: T) -> u64 needs { Rt } {
+    let address = reserve_data(recorder, std.mem.size_of<T>())
+    store_struct(address, value)
+    address
+}
+
+// All that comes later waits for all that came before, and sees its results. `kind` is `BARRIER_OF_ALL_WORK` or `BARRIER_OF_COPIES`.
+fn record_ready_barrier(recorder: u64, kind: u64) needs { Rt } { record(recorder, PIPELINE_BARRIER, word_at(recorder + BARRIERS_AT) + kind) }
+
+fn record_timestamp(recorder: u64, query_pool: u64, query: u64) needs { Rt } { record(recorder, WRITE_TIMESTAMP, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, query_pool, query) }
+
+// As a new encoder of Metal: no pipeline, no buffers, no textures. A clear depth bias, and a depth test that lets everything through.
+fn begin_draws(recorder: u64) needs { Rt } {
+    clear_bindings(recorder)
+    let targets = load_struct<PassTargets>(recorder + TARGETS_AT)
+    set_vulkan_viewport(recorder, 0, 0, targets.w, targets.h)
+    set_vulkan_scissor(recorder, 0, 0, targets.w, targets.h)
+    record(recorder, SET_CULL_MODE, VK_CULL_MODE_NONE.to_u64())
+    record(recorder, SET_FRONT_FACE, VK_FRONT_FACE_CLOCKWISE.to_u64())
+    record(recorder, SET_TOPOLOGY, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST.to_u64())
+    record(recorder, SET_DEPTH_WRITE, VK_FALSE.to_u64())
+    record(recorder, SET_DEPTH_COMPARE, VK_COMPARE_OP_ALWAYS.to_u64())
+    set_vulkan_depth_bias(recorder, 0.0, 0.0)
+    set_word_at(recorder + TOPOLOGY_AT, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST.to_u64())
+}
+
+fn begin_dispatches(recorder: u64, order: DispatchOrder) needs { Rt } {
+    clear_bindings(recorder)
+    set_word_at(recorder + DISPATCHES_AT, match order { .Serial => 0, .Concurrent => 2 })
+}
+
+priv fn clear_bindings(recorder: u64) needs { Rt } {
+    let _ = Rt.clear_memory(recorder + VERTEX_STAGE_AT, 0, 2 * STAGE_BYTES)
+    // No buffer starts at so many elements, so the first draw sets the push constants.
+    let _ = Rt.clear_memory(recorder + VERTEX_STAGE_AT + BASES_AT, 0xff, MAX_BASES * 4)
+    let _ = Rt.clear_memory(recorder + FRAGMENT_STAGE_AT + BASES_AT, 0xff, MAX_BASES * 4)
+    set_word_at(recorder + PIPELINE_AT, 0)
+    set_word_at(recorder + INDEX_BUFFER_AT, 0)
+}
+
+// Vulkan counts the pixels from the top as Metal does, but its clip space points down (Vulkan specification, "Controlling the Viewport"). A viewport of a negative height turns it, so both systems take the same shaders.
+fn set_vulkan_viewport(recorder: u64, x: u64, y: u64, w: u64, h: u64) needs { Rt } {
+    let viewport: [f32; 6] = [x.to_f32(), (y + h).to_f32(), w.to_f32(), 0.0 - h.to_f32(), 0.0, 1.0]
+    let address = reserve_data(recorder, std.mem.size_of<VkViewport>())
+    let _ = Rt.copy_f32s(address, viewport, std.mem.size_of<VkViewport>())
+    record(recorder, SET_VIEWPORT, 0, 1, address)
+}
+
+fn set_vulkan_scissor(recorder: u64, x: u64, y: u64, w: u64, h: u64) needs { Rt } {
+    let area: [u32; 4] = [x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32()]
+    let address = reserve_data(recorder, std.mem.size_of<VkRect2D>())
+    let _ = Rt.copy_u32s(address, area, std.mem.size_of<VkRect2D>())
+    record(recorder, SET_SCISSOR, 0, 1, address)
+}
+
+fn set_vulkan_cull_mode(recorder: u64, cull_mode: CullMode) needs { Rt } {
+    // The viewport turns the picture as Metal shows it, so the winding has the same name.
+    record(recorder, SET_FRONT_FACE, VK_FRONT_FACE_COUNTER_CLOCKWISE.to_u64())
+    record(recorder, SET_CULL_MODE, match cull_mode { .None => VK_CULL_MODE_NONE.to_u64(), .Front => VK_CULL_MODE_FRONT_BIT.to_u64(), .Back => VK_CULL_MODE_BACK_BIT.to_u64() })
+}
+
+fn set_vulkan_depth_state(recorder: u64, state: Id) needs { Rt } {
+    record(recorder, SET_DEPTH_COMPARE, state.address() >> 2)
+    record(recorder, SET_DEPTH_WRITE, (state.address() >> 1) & 1)
+}
+
+// `vkCmdSetDepthBias` takes the clamp before the slope. Both systems count the bias in the smallest step of the depth.
+fn set_vulkan_depth_bias(recorder: u64, bias: f32, slope: f32) needs { Rt } { add_call(recorder, TAKES_FLOATS, SET_DEPTH_BIAS, [bias.to_bits().to_u64(), 0, slope.to_bits().to_u64(), 0, 0, 0, 0]) }
+
+fn set_vulkan_pipeline(recorder: u64, slot: Id, bind_point: u32) needs { Rt } {
+    let state = word_at(slot.memory_address())
+    if word_at(recorder + PIPELINE_AT) == state { return }
+    let handles: [u64; 4] = [0; 4]
+    let _ = Rt.words_at(mut handles, state + PIPELINE_HANDLES_AT, PIPELINE_HANDLE_WORDS * 8)
+    record(recorder, BIND_PIPELINE, bind_point.to_u64(), handles[0])
+    set_word_at(recorder + PIPELINE_AT, state)
+    set_word_at(recorder + LAYOUT_AT, handles[1])
+    if set_function(recorder + VERTEX_STAGE_AT, handles[2]) {
+        // A set stays bound only while the ones before it have the same layout ("Pipeline Layout Compatibility").
+        set_word_at(recorder + FRAGMENT_STAGE_AT + MUST_BIND_AT, 1)
+    }
+    let _ = set_function(recorder + FRAGMENT_STAGE_AT, handles[3])
+}
+
+// Says if it is another function than before.
+priv fn set_function(stage: u64, function: u64) -> bool needs { Rt } {
+    if word_at(stage + FUNCTION_AT) == function { return false }
+    set_word_at(stage + FUNCTION_AT, function)
+    set_word_at(stage + HAS_CHANGED_AT, 1)
+    set_word_at(stage + SET_AT, 0)
+    true
+}
+
+// The stage that a pass sets something for. A compute pass has only the first one.
+fn vertex_stage(recorder: u64) -> u64 { recorder + VERTEX_STAGE_AT }
+fn fragment_stage(recorder: u64) -> u64 { recorder + FRAGMENT_STAGE_AT }
+
+fn set_stage_buffer(stage: u64, at: u64, buffer: Id, offset: u64) needs { Rt } {
+    let handles: [u64; 3] = [0; 3]
+    let _ = Rt.words_at(mut handles, buffer.memory_address() + BUFFER_HANDLE_AT, 24)
+    set_buffer_row(stage, at, handles[0], offset, handles[2])
+}
+
+priv fn set_buffer_row(stage: u64, at: u64, buffer: u64, offset: u64, bytes: u64) needs { Rt } {
+    assert at < MAX_BUFFERS
+    let row: [u64; 3] = [buffer, offset, bytes]
+    let _ = Rt.copy_words(stage + BUFFERS_AT + at * 24, row, 24)
+    set_word_at(stage + HAS_CHANGED_AT, 1)
+}
+
+fn set_stage_buffer_offset(stage: u64, at: u64, offset: u64) needs { Rt } {
+    assert at < MAX_BUFFERS
+    set_word_at(stage + BUFFERS_AT + at * 24 + 8, offset)
+    set_word_at(stage + HAS_CHANGED_AT, 1)
+}
+
+fn set_stage_texture(stage: u64, at: u64, texture: Id) needs { Rt } {
+    assert at < MAX_TEXTURES
+    set_word_at(stage + TEXTURES_AT + at * 8, word_at(texture.memory_address() + TEXTURE_VIEW_AT))
+    set_word_at(stage + HAS_CHANGED_AT, 1)
+}
+
+fn set_stage_sampler(stage: u64, at: u64, sampler: Sampler) needs { Rt } {
+    assert at < MAX_SAMPLERS
+    set_word_at(stage + SAMPLERS_AT + at * 8, sampler.vulkan_sampler())
+    set_word_at(stage + HAS_CHANGED_AT, 1)
+}
+
+// Copies the numbers into memory of the recorder, as Metal does with `setBytes`.
+fn set_stage_data(recorder: u64, stage: u64, at: u64, data: [f32]) needs { Rt } {
+    let bytes = data.len() * 4
+    let alignment = word_at(recorder + ALIGNMENT_AT)
+    let offset = round_up(word_at(recorder + CHUNK_USED_AT), alignment)
+    while offset + bytes > word_at(recorder + CHUNK_BYTES_AT) {
+        use_chunk(recorder, if word_at(recorder + CHUNK_BYTES_AT) == 0 { 0 } else { word_at(recorder + CHUNK_AT) + 1 })
+        offset = 0
+    }
+    set_word_at(recorder + CHUNK_USED_AT, offset + bytes)
+    if bytes > 0 { let _ = Rt.copy_f32s(word_at(recorder + CHUNK_ADDRESS_AT) + offset, data, bytes) }
+    set_buffer_row(stage, at, word_at(recorder + CHUNK_BUFFER_AT), offset, offset + bytes)
+}
+
+priv fn use_chunk(recorder: u64, index: u64) needs { Rt } {
+    if index >= LIST_LENGTH { stop_vulkan("One pass sets more than a gigabyte of values.") }
+    let place = recorder + CHUNKS_AT + index * 8
+    if word_at(place) == 0 { set_word_at(place, load_struct<VulkanDevice>(word_at(recorder + OWNER_AT)).create_buffer_object(FIRST_CHUNK_BYTES << index.to_u32(), .Shared, false)) }
+    let buffer = load_struct<VulkanBuffer>(word_at(place))
+    set_word_at(recorder + CHUNK_AT, index)
+    set_word_at(recorder + CHUNK_BUFFER_AT, buffer.buffer)
+    set_word_at(recorder + CHUNK_ADDRESS_AT, buffer.memory.address)
+    set_word_at(recorder + CHUNK_BYTES_AT, buffer.bytes)
+}
+
+// What has changed in the pass since the last draw.
+priv fn bind_stage(recorder: u64, stage: u64, set_number: u64) needs { Rt } {
+    let head: [u64; 4] = [0; 4]
+    let _ = Rt.words_at(mut head, stage, 32)
+    let (function, has_changed, set, must_bind) = (head[0], head[1], head[2], head[3])
+    if function == 0 || has_changed == 0 && must_bind == 0 { return }
+    let binding: [u64; 7] = [0; 7]
+    let _ = Rt.words_at(mut binding, function + FUNCTION_BINDING_AT, FUNCTION_BINDING_WORDS * 8)
+    let (set_layout, template, binding_count, row_count) = (binding[0], binding[1], binding[2], binding[3])
+    let (dynamic_count, base_count, rows_at) = (binding[4], binding[5], binding[6])
+    let is_new = false
+    if has_changed != 0 {
+        set_word_at(stage + HAS_CHANGED_AT, 0)
+        if row_count > 0 {
+            let wanted = read_rows(recorder, stage, function, rows_at, row_count)
+            if set == 0 || !wanted.has_rows_of(stage, row_count) {
+                let _ = Rt.copy_words(stage + ROWS_AT, wanted.rows, row_count * DESCRIPTOR_ROW_BYTES)
+                set = take_set(recorder, set_layout)
+                let _ = call_now(recorder, UPDATE_SET, set, template, stage + ROWS_AT)
+                is_new = true
+            }
+            if dynamic_count > 0 && replace_halves(stage + OFFSETS_AT, wanted.offsets, dynamic_count) { is_new = true }
+            if base_count > 0 && replace_halves(stage + BASES_AT, wanted.bases, base_count) { push_bases(recorder, stage, set_number, base_count) }
+        } else if set == 0 && binding_count > 0 {
+            set = take_set(recorder, set_layout)
+            is_new = true
+        }
+        set_word_at(stage + SET_AT, set)
+    }
+    set_word_at(stage + MUST_BIND_AT, 0)
+    if set == 0 || !is_new && must_bind == 0 { return }
+    let data = reserve_data(recorder, 8 + MAX_MOVING_UNIFORMS * 4)
+    set_word_at(data, set)
+    if dynamic_count > 0 { let _ = Rt.copy_bufs(data + 8, stage + OFFSETS_AT, dynamic_count * 4) }
+    record(recorder, BIND_SETS, bind_point_of(recorder), word_at(recorder + LAYOUT_AT), set_number, 1, data, dynamic_count, data + 8)
+}
+
+priv fn bind_point_of(recorder: u64) -> u64 needs { Rt } { if word_at(recorder + TARGETS_AT) == 0 { VK_PIPELINE_BIND_POINT_COMPUTE.to_u64() } else { VK_PIPELINE_BIND_POINT_GRAPHICS.to_u64() } }
+
+priv fn push_bases(recorder: u64, stage: u64, set_number: u64, count: u64) needs { Rt } {
+    let data = reserve_data(recorder, count * 4)
+    let _ = Rt.copy_bufs(data, stage + BASES_AT, count * 4)
+    let (flag, first): (u32, u32) = if set_number == FRAGMENT_SET.to_u64() { (VK_SHADER_STAGE_FRAGMENT_BIT, FRAGMENT_BASES_AT) } else if word_at(recorder + TARGETS_AT) == 0 { (VK_SHADER_STAGE_COMPUTE_BIT, 0) } else { (VK_SHADER_STAGE_VERTEX_BIT, 0) }
+    record(recorder, PUSH_CONSTANTS, word_at(recorder + LAYOUT_AT), flag.to_u64(), first.to_u64(), count * 4, data)
+}
+
+// Says if any of the numbers there was another one.
+priv fn replace_halves(address: u64, wanted: [u32], count: u64) -> bool needs { Rt } {
+    let before: [u32; 16] = [0; 16]
+    let _ = Rt.u32s_at(mut before, address, count * 4)
+    let is_same = true
+    for i in 0..count { if before[i] != wanted[i] { is_same = false } }
+    if is_same { return false }
+    let _ = Rt.copy_u32s(address, wanted, count * 4)
+    true
+}
+
+// The descriptors that the function takes now, with the offsets that need no new ones.
+priv struct WantedRows { rows: [u64; 192], offsets: [u32; 16], bases: [u32; 16] }
+
+priv fn WantedRows.has_rows_of(wanted: WantedRows, stage: u64, count: u64) -> bool needs { Rt } {
+    let before: [u64; 192] = [0; 192]
+    let _ = Rt.words_at(mut before, stage + ROWS_AT, count * DESCRIPTOR_ROW_BYTES)
+    for i in 0..count * 3 { if before[i] != wanted.rows[i] { return false } }
+    true
+}
+
+priv fn read_rows(recorder: u64, stage: u64, function: u64, rows_at: u64, count: u64) -> WantedRows needs { Rt } {
+    let wanted = WantedRows { rows: [0; 192], offsets: [0; 16], bases: [0; 16] }
+    let inputs: [u64; 448] = [0; 448]
+    let _ = Rt.words_at(mut inputs, rows_at, count * INPUT_ROW_WORDS * 8)
+    let buffers: [u64; 96] = [0; 96]
+    let _ = Rt.words_at(mut buffers, stage + BUFFERS_AT, 96 * 8)
+    let (alignment, uniform_range, storage_range) = (word_at(recorder + ALIGNMENT_AT), word_at(recorder + UNIFORM_RANGE_AT), word_at(recorder + STORAGE_RANGE_AT))
+    for i in 0..count {
+        let input = i * INPUT_ROW_WORDS
+        let (kind, slot, stride, place) = (inputs[input], inputs[input + 1], inputs[input + 2], inputs[input + 3])
+        let row = i * 3
+        for part in 0..3 { wanted.rows[row + part] = inputs[input + 4 + part] }
+        if kind == ROW_TEXTURE {
+            let view = word_at(stage + TEXTURES_AT + slot * 8)
+            if view != 0 { wanted.rows[row + 1] = view }
+            continue
+        }
+        if kind == ROW_SAMPLER {
+            let sampler = word_at(stage + SAMPLERS_AT + slot * 8)
+            if sampler != 0 { wanted.rows[row] = sampler }
+            continue
+        }
+        let (buffer, offset, bytes) = (buffers[slot * 3], buffers[slot * 3 + 1], buffers[slot * 3 + 2])
+        if buffer == 0 || offset >= bytes { continue }
+        wanted.rows[row] = buffer
+        if kind == ROW_STORAGE {
+            let .Some(start) = first_byte(offset, stride, alignment) else {
+                stop_with_offset(function, slot, offset, alignment)
+                continue
+            }
+            wanted.rows[row + 1] = start
+            wanted.rows[row + 2] = std.num.min(bytes - start, storage_range)
+            if stride > 0 { wanted.bases[place] = ((offset - start) / stride).to_u32() }
+            continue
+        }
+        if offset % alignment != 0 { stop_with_offset(function, slot, offset, alignment) }
+        wanted.rows[row + 2] = std.num.min(bytes - offset, uniform_range)
+        if kind == ROW_MOVING_UNIFORM { wanted.offsets[place] = offset.to_u32() } else { wanted.rows[row + 1] = offset }
+    }
+    wanted
+}
+
+// Where the descriptor of a storage buffer begins, so that the rest of the offset is a whole number of elements. It is the first byte of the buffer whenever that is possible, because then another offset needs no other descriptor.
+priv fn first_byte(offset: u64, stride: u64, alignment: u64) -> Option<u64> {
+    if stride > 0 && offset % stride == 0 { return .Some(0) }
+    if offset % alignment == 0 { return .Some(offset) }
+    if stride == 0 { return .None }
+    let start = offset % stride
+    while start < offset {
+        if start % alignment == 0 { return .Some(start) }
+        start += stride
+    }
+    .None
+}
+
+priv fn stop_with_offset(function: u64, slot: u64, offset: u64, alignment: u64) needs { Rt } {
+    stop_vulkan("The buffer in slot $slot of ${c_text_at(load_struct<VulkanFunction>(function).name)} begins at byte $offset. This graphics card needs a multiple of $alignment there.")
+}
+
+priv fn take_set(recorder: u64, layout: u64) -> u64 needs { Rt } {
+    set_word_at(recorder + SET_LAYOUT_AT, layout)
+    loop {
+        let index = word_at(recorder + POOL_AT)
+        if index == LIST_LENGTH { stop_vulkan("One part of a frame needs more than ${FIRST_POOL_SETS << LIST_LENGTH.to_u32()} sets of descriptors.") }
+        let place = recorder + DESCRIPTOR_POOLS_AT + index * 8
+        if word_at(place) == 0 { set_word_at(place, load_struct<VulkanDevice>(word_at(recorder + OWNER_AT)).create_descriptor_pool(FIRST_POOL_SETS << index.to_u32())) }
+        set_word_at(recorder + SET_INFO_AT + SET_POOL_AT, word_at(place))
+        let result = call_now(recorder, ALLOCATE_SETS, recorder + SET_INFO_AT, recorder + SET_ANSWER_AT)
+        if result == VK_SUCCESS { return word_at(recorder + SET_ANSWER_AT) }
+        if result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL { check_vulkan(result, "vkAllocateDescriptorSets") }
+        set_word_at(recorder + POOL_AT, index + 1)
+    }
+}
+
+// How many descriptors of each kind a pool has for each of its sets. No source. A pool that runs out of one kind only makes the next one start sooner, but each pool has room for the largest set.
+priv const DESCRIPTORS_PER_SET: [VkDescriptorPoolSize; 6] = [
+    VkDescriptorPoolSize { type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, descriptor_count: 2 }
+    VkDescriptorPoolSize { type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: 1 }
+    VkDescriptorPoolSize { type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 4 }
+    VkDescriptorPoolSize { type: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, descriptor_count: 6 }
+    VkDescriptorPoolSize { type: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, descriptor_count: 1 }
+    VkDescriptorPoolSize { type: VK_DESCRIPTOR_TYPE_SAMPLER, descriptor_count: 4 }
+]
+
+priv fn VulkanDevice.create_descriptor_pool(device: VulkanDevice, sets: u64) -> u64 needs { Rt } {
+    let arguments = Arguments.open()
+    defer arguments.close()
+    let sizes: Vec<VkDescriptorPoolSize> = [VkDescriptorPoolSize { type: size.type, descriptor_count: size.descriptor_count * sets.to_u32() } for size in DESCRIPTORS_PER_SET]
+    let info = arguments.put(VkDescriptorPoolCreateInfo { max_sets: sets.to_u32(), pool_size_count: sizes.len().to_u32(), p_pool_sizes: arguments.put_all(sizes) })
+    let made_at = arguments.reserve(8)
+    check_vulkan(call_vulkan_once(device.calls.create_descriptor_pool, device.device, info, 0, made_at), "vkCreateDescriptorPool")
+    word_at(made_at)
+}
+
+priv fn prepare_draw(recorder: u64, primitive: PrimitiveType) needs { Rt } {
+    let topology = match primitive {
+        .Triangles => VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST.to_u64()
+        .TriangleStrip => VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP.to_u64()
+        // The class of the shape belongs to the pipeline in Vulkan, and nobody in the engine draws anything but triangles.
+        _ => 0
+    }
+    if topology == 0 { stop_vulkan("The engine draws only triangles with Vulkan, no points and no lines.") }
+    assert word_at(recorder + PIPELINE_AT) != 0
+    if word_at(recorder + TOPOLOGY_AT) != topology {
+        record(recorder, SET_TOPOLOGY, topology)
+        set_word_at(recorder + TOPOLOGY_AT, topology)
+    }
+    bind_stage(recorder, recorder + VERTEX_STAGE_AT, VERTEX_SET.to_u64())
+    bind_stage(recorder, recorder + FRAGMENT_STAGE_AT, FRAGMENT_SET.to_u64())
+}
+
+fn draw_vulkan(recorder: u64, primitive: PrimitiveType, first: u64, count: u64, instances: u64, base: u64) needs { Rt } {
+    prepare_draw(recorder, primitive)
+    record(recorder, DRAW, count, instances, first, base)
+}
+
+priv fn bind_indexes(recorder: u64, indexes: Id) needs { Rt } {
+    let buffer = word_at(indexes.memory_address() + BUFFER_HANDLE_AT)
+    if word_at(recorder + INDEX_BUFFER_AT) == buffer { return }
+    record(recorder, BIND_INDEX_BUFFER, buffer, 0, VK_INDEX_TYPE_UINT32.to_u64())
+    set_word_at(recorder + INDEX_BUFFER_AT, buffer)
+}
+
+fn draw_vulkan_indexed(recorder: u64, indexes: Id, first: u64, count: u64, instances: u64, base_vertex: i64, base_instance: u64) needs { Rt } {
+    prepare_draw(recorder, .Triangles)
+    bind_indexes(recorder, indexes)
+    record(recorder, DRAW_INDEXED, count, instances, first, base_vertex.cast_unsigned() & 0xffffffff, base_instance)
+}
+
+fn draw_vulkan_indirect(recorder: u64, primitive: PrimitiveType, arguments: Id, offset: u64) needs { Rt } {
+    prepare_draw(recorder, primitive)
+    record(recorder, DRAW_INDIRECT, word_at(arguments.memory_address() + BUFFER_HANDLE_AT), offset, 1, std.mem.size_of<DrawArguments>())
+}
+
+fn draw_vulkan_indexed_indirect(recorder: u64, indexes: Id, arguments: Id, offset: u64) needs { Rt } {
+    prepare_draw(recorder, .Triangles)
+    bind_indexes(recorder, indexes)
+    record(recorder, DRAW_INDEXED_INDIRECT, word_at(arguments.memory_address() + BUFFER_HANDLE_AT), offset, 1, std.mem.size_of<IndexedDrawArguments>())
+}
+
+priv fn prepare_dispatch(recorder: u64) -> Extent needs { Rt } {
+    let state = word_at(recorder + PIPELINE_AT)
+    assert state != 0
+    if word_at(recorder + DISPATCHES_AT) == 1 { record_ready_barrier(recorder, BARRIER_OF_ALL_WORK) }
+    if word_at(recorder + DISPATCHES_AT) == 0 { set_word_at(recorder + DISPATCHES_AT, 1) }
+    bind_stage(recorder, recorder + VERTEX_STAGE_AT, VERTEX_SET.to_u64())
+    let group: [u64; 3] = [0; 3]
+    let _ = Rt.words_at(mut group, word_at(recorder + VERTEX_STAGE_AT) + FUNCTION_GROUP_AT, 24)
+    Extent { w: group[0], h: group[1], d: group[2] }
+}
+
+// The size of a group stands in the shader itself, and Vulkan starts only whole ones. So the last group of a row can lie partly outside of the grid, and the shader has to look at its place before it writes.
+fn dispatch_vulkan_threads(recorder: u64, threads: Extent) needs { Rt } {
+    let group = prepare_dispatch(recorder)
+    record(recorder, DISPATCH, (threads.w + group.w - 1) / group.w, (threads.h + group.h - 1) / group.h, (threads.d + group.d - 1) / group.d)
+}
+
+priv fn check_group(recorder: u64, group: Extent, wanted: Extent) needs { Rt } {
+    if group.w == wanted.w && group.h == wanted.h && group.d == wanted.d { return }
+    let name = c_text_at(load_struct<VulkanFunction>(word_at(recorder + VERTEX_STAGE_AT)).name)
+    stop_vulkan("$name has groups of ${group.w} x ${group.h} x ${group.d} threads, and the pass asks for ${wanted.w} x ${wanted.h} x ${wanted.d}.")
+}
+
+fn dispatch_vulkan_groups(recorder: u64, groups: Extent, threads_per_group: Extent) needs { Rt } {
+    check_group(recorder, prepare_dispatch(recorder), threads_per_group)
+    record(recorder, DISPATCH, groups.w, groups.h, groups.d)
+}
+
+fn dispatch_vulkan_indirect(recorder: u64, arguments: Id, offset: u64, threads_per_group: Extent) needs { Rt } {
+    check_group(recorder, prepare_dispatch(recorder), threads_per_group)
+    record(recorder, DISPATCH_INDIRECT, word_at(arguments.memory_address() + BUFFER_HANDLE_AT), offset)
+}
+
+// The first word is zero outside rendering. This occupies the 64 bytes starting at TARGETS_AT.
+@repr(C) @derive(VulkanData, Copy) struct PassTargets {
+    w: u64
+    h: u64
+    first_formats: FourWords = FourWords {}
+    last_formats: FourWords = FourWords {}
+    color_count: u32
+    depth_format: u32 = VK_FORMAT_UNDEFINED
+    samples: u32
+    padding: u32 = 0
+}
