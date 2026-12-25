@@ -1,0 +1,158 @@
+namespace game_audio
+
+// The order goes out before the boundary. No source for the allowance of two blocks.
+priv const ORDER_LEAD: u64 = 2 * mixer.BLOCK_FRAMES
+
+priv fn ScoreLayer.level(layer: ScoreLayer, value: f32) -> f32 {
+    let gain = layer.gain
+    if layer.rise is .Some(edge) { gain *= std.f32.smoothstep(edge.low, edge.high, value) }
+    if layer.fall is .Some(edge) { gain *= 1.0 - std.f32.smoothstep(edge.low, edge.high, value) }
+    gain
+}
+
+priv fn Score.transition(score: Score, from: u64, to: u64) -> Option<u64> {
+    for i in 0..score.changes.len() { if score.changes[i].source == from && score.changes[i].target == to { return .Some(i) } }
+    .None
+}
+
+// The first request may name any section. Later requests must follow an allowed transition.
+// A bank in a crossfade still belongs to its old voices until the end of their fade.
+pub fn Player.request_section(mut player: Player, mut score: Score, name: str) -> bool {
+    let .Some(target) = section_index(score.sections, name) else { return false }
+    if score.wanted.is_some() || player.sound_frame() < score.ready_after { return false }
+    if score.section is .Some(source) {
+        let .Some(change) = score.transition(source, target) else { return false }
+        score.change = .Some(change)
+    }
+    let bank = 1 - score.bank
+    for i in 0..score.sections[target].layers.len() {
+        let layer: view ScoreLayer = score.sections[target].layers[i]
+        player.prepare_stream(score.banks[bank][i], layer.path, layer.looped.first_frame, .Some(layer.looped))
+    }
+    score.wanted = .Some(target)
+    true
+}
+
+// One pending request per stinger. The player keeps its file ready between uses.
+pub fn Score.trigger_stinger(mut score: Score, name: str) -> bool {
+    if score.section.is_none() && score.wanted.is_none() { return false }
+    for i in 0..score.stingers.len() {
+        if score.stingers[i].name != name || score.requested[i] { continue }
+        score.requested[i] = true
+        return true
+    }
+    false
+}
+
+// All beat numbers of the score count from one origin. The allowed exits count from the start of the repeating section.
+priv fn Score.exit_beat(score: Score, clock: BeatClock, change: ScoreChange, earliest: u64) -> u64 {
+    let beat = clock.beat_at_or_after(earliest)
+    let relative = beat - score.first_beat
+    let count = score.sections[change.source].beats
+    if change.exits.len() > 0 {
+        let in_loop = relative % count
+        for exit in change.exits { if exit >= in_loop { return beat - in_loop + exit } }
+        return beat - in_loop + count + change.exits[0]
+    }
+    if change.boundary == .Beat { return beat }
+    let bar = score.meter.beats_per_bar
+    score.first_beat + (relative + bar - 1) / bar * bar
+}
+
+priv fn Player.set_layers(mut player: Player, score: Score, section: u64, bank: u64, value: f32) {
+    for i in 0..score.sections[section].layers.len() {
+        let layer: view ScoreLayer = score.sections[section].layers[i]
+        player.set_stream(score.banks[bank][i], layer.level(value), layer.speed, false)
+    }
+}
+
+// Hold every layer until its first samples are buffered. With a single producer the free space in the queue cannot shrink
+// between this check and the orders below. A timed start uses two orders and a timed stop one.
+priv fn Player.start_section(mut player: Player, mut score: Score, target: u64, value: f32) -> bool {
+    let bank = 1 - score.bank
+    let count = score.sections[target].layers.len()
+    for i in 0..count {
+        let id = score.banks[bank][i]
+        if player.stream_status(id).state == .Failed { return false }
+        if !player.is_stream_ready(id) { return true }
+    }
+    let old_count = if score.section is .Some(section) { score.sections[section].layers.len() } else { 0 }
+    if player.link.with({ board => board.desk.order_room() }) < 2 * count + old_count { return true }
+    player.set_layers(score, target, bank, value)
+    let start = player.sound_frame() + ORDER_LEAD
+    let fade = 0.0f32
+    let beat = 0u64
+    if score.change is .Some(index) && score.clock is .Some(clock) {
+        beat = score.exit_beat(clock, score.changes[index], start)
+        start = clock.frame_of(beat)
+        // Both sides of the crossfade take at least one mixer block.
+        fade = std.f32.max(score.changes[index].fade_time, mixer.BLOCK_FRAMES.to_f32() / mixer.SAMPLE_RATE)
+    }
+    for i in 0..count {
+        if !player.start_stream_at(score.banks[bank][i], start, fade) { return false }
+    }
+    for i in 0..old_count {
+        if !player.stop_stream_at(score.banks[score.bank][i], start, fade) { return false }
+    }
+    if score.clock.is_none() { score.clock = BeatClock.new(score.meter, start) }
+    score.bank = bank
+    score.section = .Some(target)
+    score.first_beat = beat
+    score.ready_after = start + mixer.frames_in(fade)
+    score.wanted = .None
+    score.change = .None
+    true
+}
+
+priv fn Player.step_stingers(mut player: Player, mut score: Score) -> bool {
+    for i in 0..score.stingers.len() {
+        let id = score.accents[i]
+        let state = player.stream_status(id).state
+        if state == .Failed { return false }
+        if state == .Idle || state == .Finished {
+            player.prepare_stream(id, score.stingers[i].path)
+            player.set_stream(id, score.stingers[i].gain, 1.0, false)
+        }
+        if !score.requested[i] || !player.is_stream_ready(id) { continue }
+        let .Some(clock) = score.clock else { continue }
+        let at = clock.next(player.sound_frame() + ORDER_LEAD, score.stingers[i].boundary)
+        if player.start_stream_at(id, at) { score.requested[i] = false }
+    }
+    true
+}
+
+// Call once per game frame. Silent layers keep running, so changing the game value never changes their place.
+// False means that a file has become unavailable or an order failed. A full queue merely delays the next boundary.
+pub fn Player.step_score(mut player: Player, mut score: Score, value: f32, mut events: Vec<BeatEvent>) -> bool needs { platform.Rt } {
+    if score.section.is_none() && score.wanted.is_none() { return true }
+    if player.paused { return true }
+    let level = if value.is_finite() { std.f32.clamp(value, 0.0, 1.0) } else { 0.0f32 }
+    if score.section is .Some(section) { player.set_layers(score, section, score.bank, level) }
+    if score.wanted is .Some(target) && !player.start_section(mut score, target, level) {
+        player.stop_score(mut score)
+        return false
+    }
+    if !player.step_stingers(mut score) {
+        player.stop_score(mut score)
+        return false
+    }
+    if score.clock is .Some(clock) {
+        let current = clock
+        player.read_beats(mut current, mut events)
+        score.clock = .Some(current)
+    }
+    true
+}
+
+pub fn Player.stop_score(mut player: Player, mut score: Score) {
+    for bank in score.banks { for stream in bank { player.stop_stream(stream) } }
+    for i in 0..score.accents.len() {
+        player.stop_stream(score.accents[i])
+        score.requested[i] = false
+    }
+    score.wanted = .None
+    score.change = .None
+    score.section = .None
+    score.clock = .None
+    score.ready_after = 0
+}
