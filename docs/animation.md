@@ -52,7 +52,7 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
      The spine and the hips take these numbers and nothing more. `bend`, `side` and `twist` are the angle of the chest against the hips, added to the posture. To lean the hips too, give `pitch`.
    - `airborne`: no foot carries the body at this key. Between two airborne keys the body stays in the air, so a long fall needs no key in the middle.
    - `rests`: the parts of the body that lie on the ground and carry weight, such as `chest`, `hip_l` or `knee_r`, each with a place `at: [x, z]`. A part that rests in two keys at two places slides from one to the other.
-   - `look`: where the eyes go.
+   - `look`: where the eyes go. With `sight` the eye stands on the line of that point of a prop. `eye_side` picks the eye: 0.032 is the right one, 0 is the middle of the head.
    - `pass`: the motion goes through this key without a stop.
 3. Name the held props in `held`, with a grip of the prop. Never write an angle of a finger. A hand comes to a prop along the normal of its palm, opens before the grip and closes at the grip. No key has to say that.
 4. Build and check it: `samples/studio/run.sh build NAME`. The command names each fault with its time and its limit. Below the faults it prints the rules at that time with their costs. The rule with the largest cost is the one to change.
