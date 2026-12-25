@@ -42,9 +42,7 @@ namespace authoring
     pub recovery_pace: f32 = 1.7
     pub circumduction: f32 = 0.0
     pub toe_out: f32 = 6.0
-    pub crouch: f32 = 0.03
-    pub stance_knee: Option<f32> = .None
-    pub bounce: f32 = 0.022
+    pub stance_knee: f32 = 8.0
     pub lean: f32 = 2.0
     pub pitch: Option<TrunkPitch> = .None
     pub hips: f32 = 0.0
@@ -70,16 +68,60 @@ namespace authoring
 }
 @derive(std.Json) pub struct GaitsData { pub gaits: Vec<GaitSource> }
 
-priv const STAND: f32 = 0.012
+pub fn GaitsData.load(path: str) -> GaitsData needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let every = GaitSource { name: "", speed: 0.0, cycle: 1.0, duty: 1.0, pitch: .Some(TrunkPitch { degrees: 0.0 }) }
+    let fields = std.json.Value.parse_bytes(std.bytes.of_str(std.json.encode(every))) catch { std.json.Bad { .. } => fail data_tables.make_error("the fields of a gait do not read") }
+    let known = data_tables.object_keys(fields)
+    let whole = data_tables.read_json(path)?
+    let gaits = data_tables.require_path(whole, "gaits", path)?
+    for i in 0..gaits.len() { if gaits.at_view(i) is .Some(own) { data_tables.check_known_keys(own, known, "$path: gait ${data_tables.text_or(own, "name", "without a name")}")? } }
+    data_tables.load(path)?
+}
+
 priv const TRAVEL: math.Vec3 = math.Vec3 { x: 0.8, y: 40.0, z: 0.8 }
+priv const HIP_TRAVEL: math.Vec3 = math.Vec3 { x: 0.8, y: 90.0, z: 0.8 }
 priv const HIP_HOLD: f32 = 40.0
 priv const CHEST_LAG: f32 = 0.88
 priv const WAIST_SHARE: f32 = 0.8
 priv const G: f32 = 9.81
+priv const LEAST_KNEE: f32 = 2.0
+priv const STRETCH: f32 = 0.5
+priv const LANDING_KNEE: f32 = 5.0
+priv const LOADED_KNEE: f32 = 15.0
+priv const LOADED_AT: f32 = 0.2
+priv const HEEL_OFF: f32 = 0.75
+priv const HIP_EASE: f32 = 0.038
+priv const RIDE_SWEEPS: u64 = 4000
+priv const MOST_ROLL_OFF: f32 = 45.0
 
 priv const STUCK: f64 = 0.5
 
 priv struct Walker { source: GaitSource, toward: math.Vec3, left: math.Vec3, heights: Vec<f32>, feet: Vec<GaitSource>, lands: Vec<f32>, loads: Vec<f32> }
+
+priv struct Leg { foot: u64, hip: math.Vec3, upper: f32, lower: f32, rest_bend: f32 }
+@derive(Copy) priv struct LegReach { s: f32, across: f32, rise: f32 }
+
+priv fn legs_of(rig: armature.Skeleton) -> Vec<Leg> {
+    let out: Vec<Leg> = []
+    for limb in rig.limbs { for foot in 0..rig.feet.len() { if rig.feet[foot].bone == limb.end {
+        let (hip, joint, ankle) = (rig.bones[limb.root.to_u64()].rest, rig.bones[limb.joint.to_u64()].rest, rig.bones[limb.end.to_u64()].rest)
+        let (upper, lower) = (joint.distance(hip), ankle.distance(joint))
+        let bend = std.f32.acos(std.f32.clamp(joint.sub(hip).dot(ankle.sub(joint)) / (upper * lower), -1.0, 1.0)) / DEGREE
+        out.push(Leg { foot, hip: hip.sub(rig.bones[0].rest), upper, lower, rest_bend: bend })
+    } } }
+    out
+}
+
+priv fn Leg.hips_height(leg: Leg, at: LegReach, bend: f32) -> f32 {
+    let square = leg.upper * leg.upper + leg.lower * leg.lower + 2.0 * leg.upper * leg.lower * std.f32.cos(bend * DEGREE)
+    at.rise + std.f32.sqrt(std.f32.max(square - at.across * at.across, 0.0))
+}
+
+priv fn Leg.stretched(leg: Leg, at: LegReach, flex: f32) -> f32 { leg.hips_height(at, leg.rest_bend * STRETCH + flex) }
+
+priv fn knee_under_load(s: f32) -> f32 {
+    if s < LOADED_AT { std.f32.lerp(LANDING_KNEE, LOADED_KNEE, std.f32.smoothstep(0.0, LOADED_AT, s)) } else { std.f32.lerp(LOADED_KNEE, LANDING_KNEE, std.f32.smoothstep(LOADED_AT, 0.5, s)) }
+}
 
 priv fn GaitSource.for_foot(source: GaitSource, own: FootGait) -> GaitSource {
     GaitSource {
@@ -145,11 +187,9 @@ priv fn Walker.lands_by_halves(walker: Walker) -> bool {
     first * 2 == walker.feet.len()
 }
 
-priv fn Walker.heights_of(walker: Walker, rig: armature.Skeleton, count: u64) -> Vec<f32> {
+priv fn Walker.flight_heights(walker: Walker, rig: armature.Skeleton, count: u64) -> Vec<f32> {
     let g: view GaitSource = walker.source
     let half = std.num.max(count / 2, 2)
-    if g.airborne { return [-g.bounce * std.f32.cos(std.f32.TAU * i.to_f32() / count.to_f32()) for i in 0..count] }
-    if g.duty >= 0.5 { return [-g.bounce * std.f32.cos(std.f32.TAU * (i.to_f32() / half.to_f32() - (g.duty - 0.5))) for i in 0..half] }
     if walker.lands_by_halves() {
         let push = G * std.f32.PI / (4.0 * g.duty)
         let pushes: Vec<f32> = []
@@ -248,7 +288,8 @@ priv fn Walker.pressure(walker: Walker, rig: armature.Skeleton, t: f32) -> Optio
         let s = sole(rig, foot, FootPose { pitch: 0.0, ..walker.foot(rig, foot, t).pose })
         let heel = s.point(rig, foot, 0)
         let u = if g.duty >= 1.0 { 0.5 } else { std.f32.clamp((p - both) / (g.duty - both * 2.0), 0.0, 1.0) }
-        sum = sum.add(heel.lerp(s.toe.p, 0.12 + 0.80 * u).scale(share))
+        let rolled = 0.5 + (u - 0.5) * std.f32.cos((walker.source.direction - g.hips) * DEGREE)
+        sum = sum.add(heel.lerp(s.toe.p, 0.12 + 0.80 * rolled).scale(share))
         shares += share
     }
     if shares < 1.0e-3 { return .None }
@@ -274,15 +315,100 @@ priv fn Walker.sway(walker: Walker, rig: armature.Skeleton, count: u64, step: f3
     out
 }
 
-priv fn GaitSource.crouch_for_knee(source: GaitSource, rig: armature.Skeleton, knee: f32) -> f32 {
-    for limb in rig.limbs { for foot in rig.feet { if foot.bone == limb.end {
-        let (hip, joint, ankle) = (rig.bones[limb.root.to_u64()].rest, rig.bones[limb.joint.to_u64()].rest, rig.bones[limb.end.to_u64()].rest)
-        let (upper, lower) = (joint.distance(hip), ankle.distance(joint))
-        let reach = std.f32.sqrt(upper * upper + lower * lower + 2.0 * upper * lower * std.f32.cos(knee * DEGREE))
-        let raised = std.f32.abs(hip.x) * std.f32.sin(source.hip_drop * DEGREE)
-        return hip.y - ankle.y - reach + raised + source.bounce - STAND
-    } } }
-    source.crouch
+priv fn Walker.lean_at(walker: Walker, t: f32) -> math.Vec3 {
+    let g: view GaitSource = walker.source
+    let pitch = if g.pitch is .Some(own) { own.middle + own.degrees * std.f32.cos(std.f32.TAU * (t / g.cycle - own.at)) } else { 0.0 }
+    math.Quat.from_rotation_y(g.direction * DEGREE).mul_vec3(math.Vec3.X).scale(-(g.lean + pitch) * DEGREE)
+}
+
+priv fn Walker.hips_at(walker: Walker, t: f32) -> math.Quat {
+    let g: view GaitSource = walker.source
+    let lead = if std.f32.cos((g.direction - g.hips) * DEGREE) < 0.0 { -1.0f32 } else { 1.0 }
+    let angle = std.f32.TAU * (t / g.cycle - g.duty * 0.5 + 0.25)
+    armature.from_rotation_vector(walker.lean_at(t)).mul(math.Quat.from_rotation_y((g.hips - g.hip_turn * std.f32.cos(angle) * lead) * DEGREE)).mul(math.Quat.from_rotation_z(-g.hip_drop * std.f32.sin(angle) * DEGREE))
+}
+
+priv fn Walker.pelvis_at(walker: Walker, rig: armature.Skeleton, sway: math.Vec3, height: f32, t: f32) -> armature.Transform {
+    let g: view GaitSource = walker.source
+    let base = rig.bones[0].rest
+    let level = math.Vec3.new(sway.x + base.x, height, sway.z + base.z)
+    let q = walker.hips_at(t)
+    if g.pitch is .Some(own) {
+        let center = rig.center_of_mass(rig.rest_pose())
+        let pitch = own.middle + own.degrees * std.f32.cos(std.f32.TAU * (t / g.cycle - own.at))
+        let rock = armature.from_rotation_vector(math.Quat.from_rotation_y(g.direction * DEGREE).mul_vec3(math.Vec3.X).scale(-pitch * DEGREE))
+        return armature.Transform { p: level.sub(base).add(center).add(rock.mul_vec3(base.sub(center))), q }
+    }
+    armature.Transform { p: level, q }
+}
+
+priv fn Walker.reach(walker: Walker, rig: armature.Skeleton, leg: Leg, sway: math.Vec3, t: f32) -> Option<LegReach> {
+    let at = walker.foot(rig, leg.foot, t)
+    if !at.planted { return .None }
+    let ankle = sole(rig, leg.foot, at.pose).foot.p
+    let hip = walker.pelvis_at(rig, sway, 0.0, t).point(leg.hip)
+    .Some(LegReach { s: walker.phase(leg.foot, t) / walker.feet[leg.foot].duty, across: std.f32.hypot(hip.x - ankle.x, hip.z - ankle.z), rise: ankle.y - hip.y })
+}
+
+priv fn Walker.stance_height(walker: Walker, rig: armature.Skeleton, legs: [Leg], sway: [math.Vec3], step: f32) -> f32 {
+    let out = std.f32.INFINITY
+    for leg in legs {
+        let nearest: f32 = 1.0
+        let height = std.f32.INFINITY
+        for f in 0..sway.len() { if walker.reach(rig, leg, sway[f], f.to_f32() * step) is .Some(at) {
+            let away = std.f32.abs(at.s - 0.5)
+            if away >= nearest { continue }
+            nearest = away
+            height = leg.hips_height(at, leg.rest_bend + walker.source.stance_knee)
+        } }
+        out = std.f32.min(out, height)
+    }
+    out
+}
+
+priv fn Walker.flight_level(walker: Walker, rig: armature.Skeleton, legs: [Leg], sway: [math.Vec3], step: f32, top: f32) -> f32 {
+    let out = top
+    for f in 0..sway.len() { for leg in legs {
+        if walker.reach(rig, leg, sway[f], f.to_f32() * step) is .Some(at) { out = std.f32.min(out, leg.hips_height(at, leg.rest_bend + LANDING_KNEE) - walker.heights[f % walker.heights.len()]) }
+    } }
+    out
+}
+
+priv fn Walker.ride(walker: Walker, rig: armature.Skeleton, legs: [Leg], sway: [math.Vec3], step: f32, top: f32, leaving_limits: bool) -> Vec<f32> {
+    let count = sway.len()
+    let wanted: Vec<f32> = Vec.filled(count, 0.0)
+    let weights: Vec<f32> = Vec.filled(count, 0.0)
+    let limits: Vec<f32> = Vec.filled(count, top)
+    for f in 0..count { for leg in legs {
+        if walker.reach(rig, leg, sway[f], f.to_f32() * step) is .Some(at) {
+            let weight = 1.0 - std.f32.smoothstep(HEEL_OFF - 0.1, HEEL_OFF, at.s)
+            wanted[f] += weight * std.f32.min(top, leg.stretched(at, knee_under_load(at.s)))
+            weights[f] += weight
+            if leaving_limits || at.s < 0.5 { limits[f] = std.f32.min(limits[f], leg.stretched(at, LEAST_KNEE)) }
+        }
+    } }
+    let ease = std.f32.pow(HIP_EASE / step, 4.0)
+    let out = [x for x in limits]
+    for _ in 0..RIDE_SWEEPS { for f in 0..count {
+        let near = out[(f + count - 1) % count] + out[(f + 1) % count]
+        let far = out[(f + count - 2) % count] + out[(f + 2) % count]
+        out[f] = std.f32.min((wanted[f] + ease * (4.0 * near - far)) / (weights[f] + 6.0 * ease), limits[f])
+    } }
+    out
+}
+
+priv fn Walker.roll_off(mut walker: Walker, rig: armature.Skeleton, legs: [Leg], sway: [math.Vec3], step: f32, heights: [f32]) {
+    for leg in legs {
+        let toward: f32 = if walker.feet[leg.foot].push < 0.0 { -1.0 } else { 1.0 }
+        while std.f32.abs(walker.feet[leg.foot].push) < MOST_ROLL_OFF {
+            let short = false
+            for f in 0..sway.len() { if walker.reach(rig, leg, sway[f], f.to_f32() * step) is .Some(at) {
+                if at.s > 0.5 && leg.stretched(at, LEAST_KNEE) < heights[f] { short = true }
+            } }
+            if !short { break }
+            walker.feet[leg.foot].push += toward
+        }
+    }
 }
 
 priv fn waist_twist(rig: armature.Skeleton, chest: u32) -> f32 {
@@ -301,15 +427,12 @@ priv fn waist_twist(rig: armature.Skeleton, chest: u32) -> f32 {
 
 pub fn walk(kit: Kit, source: GaitSource) -> Compiled fails { data_tables.DataError } {
     let rig: view armature.Skeleton = kit.rig
-    let crouch = if source.stance_knee is .Some(knee) { source.crouch_for_knee(rig, knee) } else { source.crouch }
-    let source = GaitSource { crouch, ..source.clone() }
     let count = std.f32.round(source.cycle * source.rate * 0.5).to_u64() * 2 + 1
     let step = source.cycle / (count - 1).to_f32()
     let turn = math.Quat.from_rotation_y(source.direction * DEGREE)
     let lead = if std.f32.cos((source.direction - source.hips) * DEGREE) < 0.0 { -1.0f32 } else { 1.0 }
     let walker = Walker { source: source.clone(), toward: turn.mul_vec3(math.Vec3.NEG_Z), left: turn.mul_vec3(math.Vec3.NEG_X), heights: [], feet: [], lands: [], loads: loads(rig) }
     walker.add_feet(rig)?
-    walker.heights = walker.heights_of(rig, count - 1)
     let posture: view Posture = kit.style.postures[find_posture(kit, source.posture)?]
     let base = rig.rest_angles()
     for a in posture.angles { base[rig.dof(a.dof)?.to_u64()] = a.degrees * DEGREE }
@@ -340,7 +463,21 @@ pub fn walk(kit: Kit, source: GaitSource) -> Compiled fails { data_tables.DataEr
     let base_at = rig.bones[0].rest
     let chest_at = rig.bones[chest.to_u64()].rest
     let center = rig.center_of_mass(rig.rest_pose())
-    let sway = walker.sway(rig, count - 1, step, center.y - source.crouch)
+    let legs = if source.airborne { [] } else { legs_of(rig) }
+    let height = base_at.y
+    walker.heights = if source.duty >= 0.5 || legs.len() == 0 { [0.0] } else { walker.flight_heights(rig, count - 1) }
+    let sway = walker.sway(rig, count - 1, step, center.y)
+    if legs.len() > 0 {
+        let top = walker.stance_height(rig, legs, sway, step)
+        sway = walker.sway(rig, count - 1, step, center.y + top - base_at.y)
+        if source.duty >= 0.5 {
+            let free = walker.ride(rig, legs, sway, step, top, false)
+            walker.roll_off(rig, legs, sway, step, free)
+            walker.heights = [y - top for y in walker.ride(rig, legs, sway, step, top, true)]
+            height = top
+        } else { height = walker.flight_level(rig, legs, sway, step, top) }
+    }
+    let crouch = base_at.y - height
     let level = eye_level(rig)
     let solver = ik.Solver.new(rig, ik.body_dofs(rig))
     let pose = rig.rest_pose()
@@ -362,22 +499,18 @@ pub fn walk(kit: Kit, source: GaitSource) -> Compiled fails { data_tables.DataEr
         let ahead = std.f32.cos(angle - most_ahead) * lead
         let chest_ahead = if girdle is .Some(own) { -std.f32.cos(angle - std.f32.TAU * walker.lands[own] - most_ahead) * lead } else { ahead }
         let over = std.f32.sin(angle - most_ahead)
-        let high = base[1] - STAND - source.crouch + walker.heights[f % walker.heights.len()]
+        let high = height + walker.heights[f % walker.heights.len()]
         let pitch = if source.pitch is .Some(own) { own.middle + own.degrees * std.f32.cos(angle - std.f32.TAU * own.at) } else { 0.0 }
-        let lean = turn.mul_vec3(math.Vec3.X).scale(-(source.lean + pitch) * DEGREE)
-        let tilt = armature.from_rotation_vector(lean)
-        let hips = tilt.mul(math.Quat.from_rotation_y((source.hips - source.hip_turn * ahead) * DEGREE)).mul(math.Quat.from_rotation_z(-source.hip_drop * over * DEGREE))
+        let lean = walker.lean_at(t)
         let up = armature.from_rotation_vector(lean.scale(1.15)).mul(math.Quat.from_rotation_y((chest_yaw + source.chest_turn * chest_ahead) * DEGREE)).mul(math.Quat.from_rotation_z((source.chest_side + source.chest_sway * over) * DEGREE))
-        let level_hip = math.Vec3.new(sway[f].x + base_at.x, high, sway[f].z + base_at.z)
-        let (hip, trunk) = if source.pitch.is_some() {
-            let rock = armature.from_rotation_vector(turn.mul_vec3(math.Vec3.X).scale(-pitch * DEGREE))
-            let middle = level_hip.sub(base_at).add(center)
-            (middle.add(rock.mul_vec3(base_at.sub(center))), middle.add(rock.mul_vec3(chest_at.sub(center))))
-        } else { (level_hip, level_hip.sub(base_at).add(chest_at)) }
+        let pelvis = walker.pelvis_at(rig, sway[f], high, t)
+        let (hip, hips) = (pelvis.p, pelvis.q)
+        let rock = armature.from_rotation_vector(turn.mul_vec3(math.Vec3.X).scale(-pitch * DEGREE))
+        let trunk = hip.add(rock.mul_vec3(chest_at.sub(base_at)))
         for i in 0..3 { problem.reference[i] = [hip.x, hip.y, hip.z][i] }
-        problem.goals.push(ik.Goal { from: ik.Anchor { bone: 0, local: armature.Transform.IDENTITY }, to: ik.Anchor.world(armature.Transform { p: hip, q: hips }), position: TRAVEL, rotation: math.Vec3.splat(HIP_HOLD) })
+        problem.goals.push(ik.Goal { from: ik.Anchor { bone: 0, local: armature.Transform.IDENTITY }, to: ik.Anchor.world(armature.Transform { p: hip, q: hips }), position: HIP_TRAVEL, rotation: math.Vec3.splat(HIP_HOLD) })
         problem.goals.push(ik.Goal { from: ik.Anchor { bone: chest, local: armature.Transform.IDENTITY }, to: ik.Anchor.world(armature.Transform { p: trunk, q: up }), position: if girdle.is_some() { TRAVEL } else { math.Vec3.ZERO }, rotation: math.Vec3.splat(3.0) })
-        if source.look > 0.0 { problem.looks.push(look_of(rig, LookKey { at: [0.0, level - source.crouch, -12.0] }, source.look)?) }
+        if source.look > 0.0 { problem.looks.push(look_of(rig, LookKey { at: [0.0, level - crouch, -12.0] }, source.look)?) }
         for i in 0..swings.len() {
             let own: view SwingData = source.swings[i]
             problem.reference[swings[i]] += (own.middle + own.degrees * std.f32.cos(own.times * angle - std.f32.TAU * own.at)) * DEGREE
@@ -418,7 +551,7 @@ pub fn walk(kit: Kit, source: GaitSource) -> Compiled fails { data_tables.DataEr
     let own: Vec<Vec<f32>> = [looped[pad + f].clone() for f in 0..count]
     close_loop(rig, mut own)
     let clip = walker.written(rig, own, step)
-    Compiled { plan: Plan { keys: [], held: [], taken: [], length: source.cycle, posture: move base, crouch: source.crouch }, clip: move clip, rounds: result.rounds, cost: result.cost, problems: move trajectory.problems, frames: move looped }
+    Compiled { plan: Plan { keys: [], held: [], taken: [], length: source.cycle, posture: move base, crouch }, clip: move clip, rounds: result.rounds, cost: result.cost, problems: move trajectory.problems, frames: move looped }
 }
 
 priv fn looped_smooth(frames: Vec<Vec<f32>>, passes: u64) -> Vec<Vec<f32>> {
