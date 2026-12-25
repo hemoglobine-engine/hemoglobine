@@ -81,7 +81,7 @@ samples/hills/run.sh
 
 `samples/mountains` is a mountain range of two kilometres. You fly over it, and T passes the time, so the shadows of the ridges move. It uses `landscape`, `landscape_view` and `asset_cache`. `samples/mountains/run.sh` starts it.
 
-`samples/country_roads` is a road network with crossings, 40 cars, a route and a round minimap. The ground loads behind the splash screen of the engine and a loading page. It uses `brand`, `roads`, `traffic`, `minimap`, `ground_view` and `menus`. The roads are in `roads.json`. `samples/country_roads/run.sh` starts it.
+`samples/country_roads` is a road network with crossings, 40 cars, a route and a round minimap. The ground loads behind the loading screen of `brand`. It uses `brand`, `roads`, `traffic`, `minimap` and `ground_view`. The roads are in `roads.json`. `samples/country_roads/run.sh` starts it.
 
 `samples/room/run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
 
