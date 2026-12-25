@@ -1,0 +1,411 @@
+namespace studio
+
+@derive(Copy, Eq) enum StudioAction {
+    PlayPause, PreviousFrame, NextFrame, PreviousClip, NextClip, FullSpeed, QuarterSpeed, TenthSpeed, PreviousKey, NextKey, InsertKey, DeleteKey, ClearSelection, Approve, Undo
+    ToggleClothes, ToggleControls, ToggleShortcuts, SetView(ViewDirection), NextView, OrbitLeft, OrbitRight, OrbitUp, OrbitDown, ZoomIn, ZoomOut
+}
+
+@derive(Copy, Eq) enum InputContext { Studio }
+
+const FRAMES_PER_SECOND: f32 = 60.0
+priv const SUN_DIRECTION: math.Vec3 = math.Vec3 { x: 0.75, y: 1.15, z: -0.8 }
+priv const MAX_SOLVE_SECONDS: f64 = 60.0
+priv const STICK_ORBIT_SPEED: f32 = 380.0
+priv const TRIGGER_ZOOM_SPEED: f32 = 1.4
+
+priv fn action(id: StudioAction, name: str, move bindings: Vec<controls.Binding>) -> controls.Action<StudioAction, InputContext> {
+    controls.Action { id, name: name.clone(), contexts: [.Studio], bindings: move bindings }
+}
+
+priv fn stick(axis: platform.GamepadAxis, positive: bool) -> controls.Binding { .PadAxis(controls.AxisDirection { axis, positive }) }
+
+priv fn create_action_map() -> controls.ActionMap<StudioAction, InputContext> {
+    controls.ActionMap.new([
+        action(.PlayPause, "play or pause", [.Key(.Space), .PadButton(.A)])
+        action(.PreviousFrame, "previous frame", [.Key(.Left), .PadButton(.DpadLeft)]), action(.NextFrame, "next frame", [.Key(.Right), .PadButton(.DpadRight)])
+        action(.PreviousClip, "previous clip", [.Key(.Up), .PadButton(.DpadUp)]), action(.NextClip, "next clip", [.Key(.Down), .PadButton(.DpadDown)])
+        action(.FullSpeed, "speed 100%", [.Key(.Q)]), action(.QuarterSpeed, "speed 25%", [.Key(.W)]), action(.TenthSpeed, "speed 10%", [.Key(.E)])
+        action(.PreviousKey, "previous keyframe", [.Key(.Comma), .PadButton(.LeftShoulder)]), action(.NextKey, "next keyframe", [.Key(.Period), .PadButton(.RightShoulder)])
+        action(.InsertKey, "insert keyframe", [.Key(.K)]), action(.DeleteKey, "delete keyframe", [.Key(.Backspace), .Key(.Delete)]), action(.ClearSelection, "clear selection", [.Key(.Escape), .PadButton(.B)])
+        action(.Approve, "approve", [.Key(.A)]), action(.Undo, "undo", [.Key(.Z)])
+        action(.ToggleClothes, "clothes", [.Key(.B), .PadButton(.X)]), action(.ToggleControls, "controls", [.Key(.H)]), action(.ToggleShortcuts, "shortcuts", [.Key(.Slash), .PadButton(.Options)])
+        action(.SetView(.Front), "front view", [.Key(.Digit1)]), action(.SetView(.Side), "side view", [.Key(.Digit2)]), action(.SetView(.Back), "back view", [.Key(.Digit3)])
+        action(.SetView(.ThreeQuarter), "three-quarter view", [.Key(.Digit4)]), action(.SetView(.FirstPerson), "first-person view", [.Key(.Digit5)]), action(.NextView, "next view", [.PadButton(.Y)])
+        action(.OrbitLeft, "orbit left", [stick(.RightX, false)]), action(.OrbitRight, "orbit right", [stick(.RightX, true)])
+        action(.OrbitUp, "orbit up", [stick(.RightY, true)]), action(.OrbitDown, "orbit down", [stick(.RightY, false)])
+        action(.ZoomIn, "zoom in", [stick(.RightTrigger, true)]), action(.ZoomOut, "zoom out", [stick(.LeftTrigger, true)])
+    ])
+}
+
+struct StudioWindow {
+    editor: Editor
+    scene: StudioScene
+    action_map: controls.ActionMap<StudioAction, InputContext>
+    actions: controls.Actions<StudioAction>
+    message_toast: hud.Toast
+    sky: skylight.Sky
+    shows_shortcuts: bool = true
+}
+
+fn run_studio(clip_name: str) needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks }
+        fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError, data_tables.DataError, image.Error } {
+    let studio_folder = std.sys.Env.var("STUDIO") ?? "."
+    let assets = option("--assets") ?? "$studio_folder/../../assets"
+    let editor = Editor.load(assets)?
+    editor.always_solves = flag("--whole")
+    if clip_name != "" { editor.selected_clip = editor.clips.find_index({ entry => entry.name == clip_name }) ?? fail data_tables.make_error("there is no clip $clip_name") }
+    let config = application.AppConfig { title: "Hemoglobine: animation studio", shader_dirs: ["$studio_folder/../../shaders"], font: "$studio_folder/../room/assets/fonts/IBMPlexSans.ttf", width: 1440.0, height: 900.0, bring_to_front: flag("--front") }
+    let app = application.App.new(config)?
+    let _ = app.renderer.load_models(MODEL_GROUP, load_scene_models(studio_folder, editor.kit)?)?
+    let scene = StudioScene.new(studio_folder, assets, editor.kit, mut app.renderer)?
+    let sky = skylight.Sky { sun_direction: SUN_DIRECTION.normalize_or_zero(), ..skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour: 15.0, latitude: 47.0 }) }
+    let window = StudioWindow { editor: move editor, scene: move scene, action_map: create_action_map(), actions: controls.Actions.new<StudioAction>(), message_toast: hud.Toast.new(hud.SUBTITLE_STYLE, 3.0), sky }
+    let picture_path = option("--picture")
+    let queue = JobQueue.new()
+    scope {
+        let draft_worker = fork { queue.run_newest_jobs(queue.drafts) }
+        let solve_worker = fork { queue.run_newest_jobs(queue.solves) }
+        let background_worker_1 = fork { queue.run_background_jobs() }
+        let background_worker_2 = fork { queue.run_background_jobs() }
+        let background_worker_3 = fork { queue.run_background_jobs() }
+        let file_watcher = fork { queue.watch_files(assets) }
+        if picture_path is .Some(path) {
+            try {
+                window.load_clips()
+                window.apply_options()?
+                window.render_picture(mut app, queue, path)?
+            } catch {
+                data_tables.DataError { message } => std.sys.Stdio.eprintln("studio: $message")
+                std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("studio: could not write $path")
+                _ => std.sys.Stdio.eprintln("studio: could not encode the picture")
+            }
+        } else {
+            window.editor.request_all(queue)
+            window.run(config, mut app, queue)
+        }
+        queue.close()
+        let _ = std.tasks.Task.join(move draft_worker)
+        let _ = std.tasks.Task.join(move solve_worker)
+        let _ = std.tasks.Task.join(move background_worker_1)
+        let _ = std.tasks.Task.join(move background_worker_2)
+        let _ = std.tasks.Task.join(move background_worker_3)
+        let _ = std.tasks.Task.join(move file_watcher)
+    }
+    queue.release()
+}
+
+fn StudioWindow.run(mut window: StudioWindow, config: application.AppConfig, mut app: application.App, queue: JobQueue) needs { platform.Rt, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let runner = app.open_window(config)
+    while !app.input.quit_requested {
+        let .Some(context) = app.next_frame(mut runner) else { continue }
+        window.editor.now = context.total_time
+        window.editor.receive_results(queue)
+        window.editor.finish_approvals()
+        window.apply_actions(app.input, context.dt, queue)
+        window.handle_pointer(app.input, app.canvas.scale, Layout { width: app.canvas.w, height: app.canvas.h }, queue)
+        window.editor.advance_time(context.dt)
+        window.editor.studio_camera.update(context.dt)
+        window.editor.save(queue, false)
+        window.draw(mut app, context.frame, context.drawable.texture, runner.window.scale.to_f32(), context.total_time)
+        runner.end_frame(context)
+    }
+    window.editor.save(queue, true)
+    runner.stop()
+    // The solver cannot stop in the middle of a clip, and the window must not wait for it.
+    runner.window.terminate()
+}
+
+priv fn StudioWindow.apply_actions(mut window: StudioWindow, input: platform.Input, dt: f32, queue: JobQueue) needs { std.sys.Fs } {
+    window.actions.update(window.action_map, input, [.Studio], dt)
+    if input.cmd {
+        if window.actions.is_pressed(.Undo) { if input.shift { window.editor.redo(queue) } else { window.editor.undo(queue) } }
+        return
+    }
+    let orbit_x = window.actions.axis(.OrbitLeft, .OrbitRight)
+    let orbit_y = window.actions.axis(.OrbitUp, .OrbitDown)
+    if orbit_x != 0.0 || orbit_y != 0.0 { window.editor.studio_camera.orbit(orbit_x * STICK_ORBIT_SPEED * dt, orbit_y * STICK_ORBIT_SPEED * dt) }
+    window.editor.studio_camera.zoom(window.actions.axis(.ZoomOut, .ZoomIn) * TRIGGER_ZOOM_SPEED * dt)
+    for i in 0..window.actions.repeated.len() { window.apply_repeated_action(window.actions.repeated[i]) }
+    for i in 0..window.actions.pressed.len() { window.apply_pressed_action(window.actions.pressed[i], queue) }
+}
+
+priv fn StudioWindow.apply_pressed_action(mut window: StudioWindow, pressed: StudioAction, queue: JobQueue) needs { std.sys.Fs } {
+    match pressed {
+        .PlayPause => window.editor.toggle_playback()
+        .FullSpeed => { window.editor.playback_speed = 1.0 }
+        .QuarterSpeed => { window.editor.playback_speed = 0.25 }
+        .TenthSpeed => { window.editor.playback_speed = 0.1 }
+        .PreviousKey => window.editor.select_neighbor_key(-1)
+        .NextKey => window.editor.select_neighbor_key(1)
+        .InsertKey => window.editor.insert_key(queue)
+        .DeleteKey => window.editor.delete_key(queue)
+        .ClearSelection => { window.editor.selected_key = .None }
+        .Approve => window.editor.approve_clip(queue)
+        .ToggleClothes => { window.editor.is_clothed = !window.editor.is_clothed }
+        .ToggleControls => { window.editor.shows_controls = !window.editor.shows_controls }
+        .ToggleShortcuts => { window.shows_shortcuts = !window.shows_shortcuts }
+        .SetView(direction) => window.editor.studio_camera.set_direction(direction)
+        .NextView => window.editor.studio_camera.set_direction(window.editor.studio_camera.direction.next())
+        _ => ()
+    }
+}
+
+priv fn StudioWindow.apply_repeated_action(mut window: StudioWindow, repeated: StudioAction) {
+    let frame = std.f32.round(window.editor.visible_time() * FRAMES_PER_SECOND)
+    match repeated {
+        .PreviousFrame => window.editor.go_to_time((frame - 1.0) / FRAMES_PER_SECOND)
+        .NextFrame => window.editor.go_to_time((frame + 1.0) / FRAMES_PER_SECOND)
+        .PreviousClip => if window.editor.selected_clip > 0 { window.editor.select_clip(window.editor.selected_clip - 1) }
+        .NextClip => window.editor.select_clip(window.editor.selected_clip + 1)
+        _ => ()
+    }
+}
+
+priv fn StudioWindow.handle_pointer(mut window: StudioWindow, input: platform.Input, pixel_scale: f32, layout: Layout, queue: JobQueue) {
+    let x = input.mouse_x.to_f32() / pixel_scale
+    let y = input.mouse_y.to_f32() / pixel_scale
+    if input.focus_lost { window.editor.end_drag() }
+    if input.wheel_y != 0.0 {
+        let scroll = input.wheel_y.to_f32() * if input.precise_scrolling { 1.0f32 } else { 24.0 }
+        if layout.clip_list().contains(x, y) { window.editor.list_scroll = std.f32.clamp(window.editor.list_scroll - scroll, 0.0, window.editor.max_list_scroll(layout)) } else { window.editor.studio_camera.zoom(scroll * 0.006) }
+    }
+    if input.pinch_delta != 0.0 { window.editor.studio_camera.zoom(input.pinch_delta.to_f32()) }
+    if input.right_held { window.orbit(input, pixel_scale) }
+    if input.middle_held { window.pan(input, layout) }
+    if input.left_pressed && input.mouse_inside { window.begin_drag(layout, pixel_scale, x, y, queue) }
+    if input.left_held { window.continue_drag(input, layout, pixel_scale, x, y, queue) }
+    if input.left_released || !input.left_held { window.editor.end_drag() }
+}
+
+priv fn StudioWindow.orbit(mut window: StudioWindow, input: platform.Input, pixel_scale: f32) { window.editor.studio_camera.orbit(input.mouse_delta_x.to_f32() / pixel_scale, input.mouse_delta_y.to_f32() / pixel_scale) }
+
+priv fn StudioWindow.pan(mut window: StudioWindow, input: platform.Input, layout: Layout) {
+    let scene_camera = window.scene.view.cam
+    let pixels_per_meter = window.scene.view.pixels_per_meter(window.editor.studio_camera.distance * layout.distance_scale())
+    let right = scene_camera.right.scale(input.mouse_delta_x.to_f32() / pixels_per_meter)
+    let up = scene_camera.up.scale(input.mouse_delta_y.to_f32() / pixels_per_meter)
+    window.editor.studio_camera.pan = window.editor.studio_camera.pan.sub(right).add(up)
+}
+
+priv fn StudioWindow.begin_drag(mut window: StudioWindow, layout: Layout, pixel_scale: f32, x: f32, y: f32, queue: JobQueue) {
+    if window.editor.clip_at(layout, x, y) is .Some(i) {
+        window.editor.select_clip(i)
+        return
+    }
+    if window.editor.selected_key is .Some(selected_key) {
+        if window.editor.value_field_at(layout, x, y) is .Some(i) {
+            let number = key_value(i)
+            let value = if window.editor.clips[window.editor.selected_clip].source is .Some(source) { source.number(selected_key, number) } else { 0.0 }
+            window.editor.begin_value_drag(.Value(number), selected_key, value, x, y)
+            return
+        }
+        if layout.pass_through_checkbox().contains(x, y) {
+            window.editor.toggle_pass_through(queue)
+            return
+        }
+    }
+    if x < LEFT_PANEL_WIDTH { return }
+    if window.editor.key_at(layout, x, y) is .Some(key) {
+        let time = if window.editor.clips[window.editor.selected_clip].source is .Some(source) { source.keys[key].time } else { 0.0 }
+        window.editor.begin_value_drag(.Keyframe(key), key, time, x, y)
+        window.editor.go_to_time(time)
+        return
+    }
+    if layout.timeline().contains(x, y) {
+        window.editor.drag = Drag { target: .Timeline, start_x: x, start_y: y }
+        return
+    }
+    for i in 0..PREVIEWS.len() { if layout.preview(i).contains(x, y) {
+        window.editor.studio_camera.set_direction(PREVIEWS[i].0)
+        return
+    } }
+    if window.editor.control_at(window.scene.view, pixel_scale, x, y) is .Some((control, position)) {
+        window.editor.begin_control_drag(control, position, x, y)
+        return
+    }
+    window.editor.drag = Drag { target: .Orbit, start_x: x, start_y: y }
+}
+
+priv fn StudioWindow.continue_drag(mut window: StudioWindow, input: platform.Input, layout: Layout, pixel_scale: f32, x: f32, y: f32, queue: JobQueue) {
+    let duration = window.editor.clips[window.editor.selected_clip].duration()
+    let moves_target = input.mouse_moved && window.editor.drag.is_active(x, y)
+    let moved_x = x - window.editor.drag.start_x
+    let moved_y = y - window.editor.drag.start_y
+    match window.editor.drag.target {
+        .Nothing => ()
+        .Orbit => if input.shift { window.pan(input, layout) } else { window.orbit(input, pixel_scale) }
+        .Timeline => window.editor.go_to_time(layout.time_at_x(x, duration))
+        .Keyframe(key) => if moves_target {
+            let (range_start, range_end) = layout.time_range()
+            window.editor.drag_value(queue, .Time, window.editor.drag.start_value + moved_x / (range_end - range_start) * duration)
+            if window.editor.clips[window.editor.selected_clip].source is .Some(source) { window.editor.time = source.keys[key].time }
+        }
+        .Value(number) => if moves_target { window.editor.drag_value(queue, number, window.editor.drag.start_value + moved_x * value_drag_speed(number)) }
+        .Control(control) => if moves_target {
+            let camera_view: view camera.View = window.scene.view
+            let depth = camera_view.world_to_screen(window.editor.drag.start_point).z
+            let points_per_meter = camera_view.pixels_per_meter(depth) / pixel_scale
+            let offset = camera_view.cam.right.scale(moved_x / points_per_meter).sub(camera_view.cam.up.scale(moved_y / points_per_meter))
+            window.editor.drag_control(queue, control, offset)
+        }
+    }
+}
+
+priv fn StudioWindow.update_view(mut window: StudioWindow, layout: Layout, width: u64, height: u64, pixel_scale: f32) -> math.Vec3 {
+    let target = window.editor.update_pose()
+    let scene_camera = window.editor.studio_camera.scene_camera(window.editor.eye_transform(), target, layout.view_offset(), layout.distance_scale())
+    window.scene.view.set(scene_camera, math.Vec3.Y, 0.0, width, height, pixel_scale, 0.0)
+    target
+}
+
+fn StudioWindow.draw(mut window: StudioWindow, mut app: application.App, frame: platform.Frame, target_texture: platform.Texture, pixel_scale: f32, now: f64, pointer: Option<math.Vec2> = .None) needs { platform.Rt } {
+    let layout = Layout { width: app.canvas.w, height: app.canvas.h }
+    let target = window.update_view(layout, target_texture.w, target_texture.h, pixel_scale)
+    let is_first_person = window.editor.studio_camera.is_first_person()
+    window.scene.update(mut app.renderer, window.editor.kit.rig, window.editor.pose, window.editor.held_props(), window.editor.visible_time(), window.editor.is_clothed, is_first_person)
+    let _ = app.begin_scene(window.scene.view.cam)
+    app.renderer.draw(frame, window.sky, flat_renderer.RenderSettings { exposure: 0.85, fill_light: 0.08 }, target, target_texture)
+    window.scene.draw_grid(frame, app.renderer, target_texture, pixel_scale)
+    let canvas_scale = app.canvas.scale
+    let preview_area = layout.preview(0)
+    window.scene.previews.draw(app.renderer.gpu, frame, app.renderer.characters[0], target, (preview_area.w * canvas_scale).to_u64(), (preview_area.h * canvas_scale).to_u64(), pixel_scale)
+    let pointer_position = pointer ?? math.Vec2.new(app.input.mouse_x.to_f32() / canvas_scale, app.input.mouse_y.to_f32() / canvas_scale)
+    if window.shows_shortcuts { draw_shortcuts(mut app.canvas, layout, window.action_map, app.input.last_device) }
+    window.editor.draw(mut app.canvas, layout, window.scene.view, window.scene.previews.pictures, pointer_position.x, pointer_position.y)
+    if window.editor.message != "" {
+        window.message_toast.show(mut app.canvas, window.editor.message, window.editor.is_error_message, now)
+        window.editor.message = ""
+    }
+    window.message_toast.update(layout.height - TIMELINE_HEIGHT - 100.0, now)
+    window.message_toast.draw(mut app.canvas, layout.viewport_center(), now)
+    let pass = frame.begin_pass([platform.ColorTarget { texture: target_texture }], .None, .None)
+    app.canvas.flush(app.renderer.gpu, pass, target_texture.w, target_texture.h)
+    pass.end()
+}
+
+priv fn StudioWindow.process_jobs(mut window: StudioWindow, queue: JobQueue, seconds: f64) needs { std.sys.Fs, std.sys.Stdio } {
+    let end = window.editor.now + seconds
+    while window.editor.now < end {
+        let _ = queue.stop.wait_timeout(10_000_000)
+        window.editor.now += 0.01
+        window.editor.receive_results(queue)
+        window.editor.save(queue, false)
+        if window.editor.message != "" { std.sys.Stdio.eprintln(window.editor.message) }
+        window.editor.message = ""
+    }
+}
+
+priv fn StudioWindow.wait_for_clip(mut window: StudioWindow, queue: JobQueue, waits_for_draft_only: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let end = window.editor.now + MAX_SOLVE_SECONDS
+    while window.editor.now < end {
+        let entry: view ClipEntry = window.editor.clips[window.editor.selected_clip]
+        let is_pending = if waits_for_draft_only { entry.is_draft_pending() } else { entry.is_checking() || entry.needs_solve }
+        if !is_pending { return }
+        window.process_jobs(queue, 0.05)
+    }
+}
+
+priv fn parse_point(text: str) -> math.Vec2 fails { data_tables.DataError } {
+    let parts = text.split(",")
+    if parts.len() != 2 { fail data_tables.make_error("--do: a position is X,Y, not $text") }
+    let x = std.num.parse_f64(parts[0]) ?? fail data_tables.make_error("--do: $text is not a position")
+    let y = std.num.parse_f64(parts[1]) ?? fail data_tables.make_error("--do: $text is not a position")
+    math.Vec2.new(x.to_f32(), y.to_f32())
+}
+
+priv struct ScriptedInput { input: platform.Input, pixel_scale: f32, layout: Layout, width: u64, height: u64 }
+
+priv fn StudioWindow.apply_scripted_input(mut window: StudioWindow, mut scripted: ScriptedInput, queue: JobQueue) needs { std.sys.Fs } {
+    window.editor.finish_approvals()
+    let _ = window.update_view(scripted.layout, scripted.width, scripted.height, 2.0)
+    window.apply_actions(scripted.input, 1.0 / FRAMES_PER_SECOND, queue)
+    window.handle_pointer(scripted.input, scripted.pixel_scale, scripted.layout, queue)
+    scripted.input.pressed.clear()
+    scripted.input.left_pressed = false
+    scripted.input.left_released = false
+}
+
+priv fn StudioWindow.run_script(mut window: StudioWindow, mut scripted: ScriptedInput, queue: JobQueue, script: str) needs { std.sys.Fs, std.sys.Stdio } fails { data_tables.DataError } {
+    scripted.input.mouse_inside = true
+    for part in script.split(";") {
+        let command = part.trim()
+        let words = command.split(" ")
+        match words[0] {
+            "click" | "drag" => {
+                if words.len() < 2 { fail data_tables.make_error("--do: $command needs a position") }
+                for i in 1..words.len() {
+                    let position = parse_point(words[i])?
+                    scripted.input.mouse_x = (position.x * scripted.pixel_scale).to_f64()
+                    scripted.input.mouse_y = (position.y * scripted.pixel_scale).to_f64()
+                    scripted.input.mouse_moved = i > 1
+                    scripted.input.left_held = true
+                    scripted.input.left_pressed = i == 1
+                    window.apply_scripted_input(mut scripted, queue)
+                    window.process_jobs(queue, 0.1)
+                }
+                scripted.input.left_held = false
+                scripted.input.left_released = true
+                window.apply_scripted_input(mut scripted, queue)
+            }
+            "key" => {
+                if words.len() < 2 { fail data_tables.make_error("--do: key needs the name of an action") }
+                let name = command["key ".len()..command.len()]
+                let is_redo = name == "redo"
+                let entry = window.action_map.find_name(if is_redo { "undo" } else { name }) ?? fail data_tables.make_error("--do: there is no action $name")
+                let id = window.action_map.actions[entry].id
+                window.actions.queue(id)
+                scripted.input.cmd = id == .Undo
+                scripted.input.shift = is_redo
+                window.apply_scripted_input(mut scripted, queue)
+                scripted.input.cmd = false
+                scripted.input.shift = false
+            }
+            _ => fail data_tables.make_error("--do: $command must start with click, drag or key")
+        }
+        window.wait_for_clip(queue, true)
+    }
+}
+
+priv fn StudioWindow.load_clips(mut window: StudioWindow) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let jobs: Vec<Job> = []
+    for i in 0..window.editor.clips.len() { if i == window.editor.selected_clip || !flag("--only") {
+        let kind = window.editor.job_kind(i)
+        if window.editor.create_job(i, kind) is .Some(job) { jobs.push(job.clone()) }
+    } }
+    for result in std.tasks.par_map_dynamic(jobs, 1, { job => job.run() }) { window.editor.apply_result(result.clone()) }
+}
+
+priv fn StudioWindow.apply_options(mut window: StudioWindow) needs { std.sys.Env } fails { data_tables.DataError } {
+    window.editor.is_playing = false
+    window.editor.time = number_option("--at", 0.0).to_f32()
+    if option("--select") is .Some(text) {
+        let key_number = std.num.parse_u64(text) ?? 0
+        let key_count = if window.editor.clips[window.editor.selected_clip].source is .Some(source) { source.keys.len() } else { 0 }
+        if key_number == 0 || key_number > key_count { fail data_tables.make_error("--select needs a keyframe from 1 to $key_count") }
+        window.editor.selected_key = .Some(key_number - 1)
+        if option("--at").is_none() { if window.editor.clips[window.editor.selected_clip].source is .Some(source) { window.editor.time = source.keys[key_number - 1].time } }
+    }
+    if option("--view") is .Some(name) {
+        window.editor.studio_camera.set_direction(ViewDirection.from_name(name) ?? fail data_tables.make_error("--view $name: the views are front, side, back, quarter and first"))
+        window.editor.studio_camera.update(10.0)
+    }
+    if flag("--bare") { window.editor.is_clothed = false }
+}
+
+priv fn StudioWindow.render_picture(mut window: StudioWindow, mut app: application.App, queue: JobQueue, path: str) needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, data_tables.DataError, image.Error } {
+    let width = number_option("--w", 2560.0).to_u64()
+    let height = number_option("--h", 1600.0).to_u64()
+    app.begin_frame(width, height, 2.0, 0.0)
+    if option("--do") is .Some(script) {
+        let scripted = ScriptedInput { input: app.input.clone(), pixel_scale: app.canvas.scale, layout: Layout { width: app.canvas.w, height: app.canvas.h }, width, height }
+        window.run_script(mut scripted, queue, script)?
+        window.wait_for_clip(queue, flag("--draft"))
+        window.editor.finish_approvals()
+    }
+    window.process_jobs(queue, number_option("--wait", 0.0))
+    let target = app.renderer.gpu.create_texture(.Bgra8, width, height, true, false)
+    let frame = app.renderer.gpu.begin_frame()
+    window.draw(mut app, frame, target, 2.0, 10.0, .Some(math.Vec2.new(number_option("--x", 0.0).to_f32(), number_option("--y", 0.0).to_f32())))
+    let _ = frame.commit_and_measure()
+    std.sys.Fs.write(path, image.png_encode(image.Image { w: width.to_u32(), h: height.to_u32(), pixels: target.read_rgba() })?)?
+}
