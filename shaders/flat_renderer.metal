@@ -105,7 +105,7 @@ fragment float4 textured_transparent_fs(TexturedTransparentVertex in [[stage_in]
     float3 normal = normalize(in.normal);
     Open sky = { mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.5 + 0.5 * normal.y), 1 };
     SurfacePoint surface = surface_point(in.position, normal, textured_tint(model_texture, in.uv, in.tint));
-    return float4(lit_color(view, sky_colors, settings, sun, SUN_TEX, lamps, lamp_map, surface, sky), 1) * in.opacity;
+    return float4(lit_color(view, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface, sky), 1) * in.opacity;
 }
 
 // Each face must turn counterclockwise seen from outside, or a pixel gets the decal twice.
