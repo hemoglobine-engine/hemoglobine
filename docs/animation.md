@@ -76,7 +76,7 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
 
 Never call a clip good before steps 4, 6 and 9. Never loosen a limit to pass the check.
 
-A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with its speed and its cycle. The legs give the time on the ground, and `duty` in the file is an error. The arms follow the legs: a hand is most ahead when the foot of the other side is. `clearance` is the height of the foot in the air, and `clearance_pace` moves its highest point: below 0.8 it comes earlier. The height of the hips has no field: the generator computes it from the legs, for each body. In a walk the hips ride as high as the carrying leg allows. The knee is almost straight at the landing, gives way under the load, and has the bend `stance_knee` in the middle of the stance. The foot that leaves rolls further off the ground when its leg is too short for that height. `stance_knee` counts in degrees from the leg at rest (8). Only a crouched gait needs its own. Then add it to a blend space in `humanoid.states.json`.
+A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with its `speeds`, or with one `speed` and its `cycle`. The legs give the time on the ground, and `duty` in the file is an error. The arms follow the legs: a hand is most ahead when the foot of the other side is. `clearance` is the height of the foot in the air, and `clearance_pace` moves its highest point: below 0.8 it comes earlier. The height of the hips has no field: the generator computes it from the legs, for each body. In a walk the hips ride as high as the carrying leg allows. The knee is almost straight at the landing, gives way under the load, and has the bend `stance_knee` in the middle of the stance. The foot that leaves rolls further off the ground when its leg is too short for that height. `stance_knee` counts in degrees from the leg at rest (8). Only a crouched gait needs its own. Then add it to a blend space in `humanoid.states.json`.
 
 The time that a foot stays on the ground is the length of its sweep divided by the speed (`ground_time.blood`). The sweep is the farthest that the ankle reaches ahead at the landing (`strike`) and behind at the lift (`push`), inside the limits of the hip and the knee. The leg must stay out of the trunk. A fore leg and a hind leg on the same line meet at most in the middle between them. The rest of the cycle must be enough to swing the leg forward: 1.2 times the root of its length over gravity.
 
@@ -84,7 +84,15 @@ The time that a foot stays on the ground is the length of its sweep divided by t
 - When the cycle does not fit, the generator changes it. When no cycle fits, it refuses the speed and names the highest one.
 - `load_share` of a foot makes its time shorter, for a limp.
 - `forward` moves the middle of the sweep, as far as the reach allows.
-- `samples/studio/run.sh strides --creature NAME` prints the sweep, the time, the cycle and the highest speed of each gait.
+- `samples/studio/run.sh strides --creature NAME` prints the sweep, the time, the cycle, the natural cycle and the highest speed of each gait.
+
+`"speeds": [1.6, 3, 6, 12]` makes one clip for each speed from the same line (`gait_speeds.blood`). The first clip has the name of the gait. The others have the speed after it: `trot_f`, `trot_f_3`, `trot_f_6`, `trot_f_12`, and `gallop_f_9_4` for 9.4 m/s. The order is free, so the first speed can be the one that other code plays by name. Such a gait has no `speed` and no `cycle`:
+
+- The cycle follows from the speed and the legs by the dynamic similarity of Alexander: the stride is 2.3 times the height of the hind hip, times the Froude number to the power 0.3. The Froude number is the square of the speed over gravity and that height. The limits above still hold.
+- A foot is on the ground for four frames or more, so a fast clip has up to 240 frames a second. `rate` is then the lowest rate.
+- The solver weighs an acceleration against the cycle. The weight is that of a stride of 0.64 s, the run of a person, and it falls with the square of a shorter cycle. Otherwise the short stride of a small animal costs too much, and its feet slide.
+
+A sample of a blend space is one clip with a typed `x` (and `y`), or a gait: `"samples": [{"gait": "trot_f"}]`. A gait brings all its built clips, and each clip stands at the speed that its own root covers. The mirrored clips have the same names with the other side: `walk_r_3` comes from `walk_l_3`. Between two speeds the space blends the two clips at the same phase of the stride, so the play rate stays near 1. The loader refuses a space with `match_speed` that has a gap: two neighbouring samples between which the play rate would leave `least_rate` to `most_rate`.
 
 In a gait with a flight, the height of the body follows from the time when each foot lands and lifts. `pitch` rocks the trunk about the centre of mass once in each cycle: `middle` and `degrees` lean it forward, and `at` is the phase at which the chest is lowest. A gallop needs it: the chest is up when the hind legs push, and down when the fore legs carry. `rounds` (60) is the most rounds that the solver may take. The studio prints how many it took: at the limit the solve was cut off, so give a gallop more.
 
@@ -223,6 +231,12 @@ warping.step(skeleton, mut limbs, mut angles, mut pose, animation.WarpMotion { c
 - The blend space picks the clips first, then the play rate follows the speed. The stride takes what is left, 20 percent at most (`most_stride`). So it works at speeds that are too slow or too fast for the clips. Between two clips it changes nothing.
 - A longer stride lowers the hips, by 7 percent of the leg at most (`most_drop`).
 - Call `reset` after a teleport.
+
+### The speeds that a creature covers
+
+`CharacterAnimations.speeds(direction)` gives the lowest and the highest speed at which no foot slides, for a direction to the right (x) and forward (y). It counts the clips, the play rates and the stride warping of all states whose space has `match_speed`. `CharacterAnimations.state_speeds(state, direction)` gives them for one state. Both are for a body of scale 1, so multiply them by the scale. A game calls `speeds` once at load and refuses a creature that it moves faster than that.
+
+`CharacterAnimations.new` fails when a transition between two such states has only conditions on the speed, and one of the two states does not cover the speed at which it switches. `samples/studio/run.sh speeds --creature NAME` prints the speeds of each state.
 
 ### Turn the legs to the way of travel (orientation warping)
 
