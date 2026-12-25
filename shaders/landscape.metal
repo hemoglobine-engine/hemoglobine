@@ -1,16 +1,3 @@
-struct Land {
-    float4 grid;
-    float4 pts[16];
-    float4 fade[8];
-    float4 box[8];
-    float4 far;
-    float4 far_at;
-    float4 cut_box;
-    float4 cuts;
-    float4 cut[96];
-    uint4 cut_near[64];
-};
-
 struct LandTex {
     texture2d<float> h;
     texture2d<float> cliff;
@@ -18,9 +5,7 @@ struct LandTex {
     texture2d<float> far;
 };
 
-constant uint NEAR_CLIFF = 1, NEAR_FLOOR = 2;
 constant float CLIFF_HALF = 1.0, CLIFF_SOFT = 3.0;
-constant float LAND_NEAR = 200.0;
 
 struct Rise { float h; float2 g; float2 lit; bool sharp; };
 
@@ -83,27 +68,27 @@ static inline Rise land_held(float4x4 m, float2 f, bool soft) {
     return o;
 }
 
-static inline float floor_share(constant Land& l, float2 p) {
+static inline float floor_share(constant LandscapeData& data, float2 p) {
     float w = 0;
-    for (int f = 0; f < int(l.grid.w); f++) {
-        if (any(p < l.box[f].xy) || any(p > l.box[f].zw)) continue;
-        float2 c[4] = { l.pts[f * 2].xy, l.pts[f * 2].zw, l.pts[f * 2 + 1].xy, l.pts[f * 2 + 1].zw };
+    for (int f = 0; f < int(data.floor_count); f++) {
+        if (any(p < data.floors[f].min) || any(p > data.floors[f].max)) continue;
+        constant float2* c = data.floors[f].corners;
         bool in = true;
         for (int k = 0; k < 4; k++) {
             float2 e = c[(k + 1) & 3] - c[k];
             if (e.x * (p.y - c[k].y) - e.y * (p.x - c[k].x) < 0) in = false;
         }
         if (!in) continue;
-        float2 e = l.fade[f].zw - l.fade[f].xy;
-        float e2 = dot(e, e), t = e2 > 0 ? saturate(dot(p - l.fade[f].xy, e) / e2) : 0;
+        float2 e = data.floors[f].fade_end - data.floors[f].fade_start;
+        float e2 = dot(e, e), t = e2 > 0 ? saturate(dot(p - data.floors[f].fade_start, e) / e2) : 0;
         w = max(w, 1 - t * t * (3 - 2 * t));
     }
     return w;
 }
 
-static inline Rise land_at(constant Land& l, LandTex t, float2 p, int s, bool soft) {
-    int2 size = int2(l.grid.xy);
-    float st = l.grid.z * s;
+static inline Rise land_at(constant LandscapeData& data, LandTex t, float2 p, int s, bool soft) {
+    int2 size = int2(data.size);
+    float st = data.spacing * s;
     float2 g = clamp(p / st, float2(0), float2(size - 1) / s - 0.001), fl = floor(g);
     int2 i = int2(fl);
     float4x4 m = land_16(t.h, i, s, size);
@@ -113,21 +98,21 @@ static inline Rise land_at(constant Land& l, LandTex t, float2 p, int s, bool so
     o.lit /= st;
     o.sharp = false;
     if (near & NEAR_CLIFF) {
-        float2 g1 = clamp(p / l.grid.z, float2(0), float2(size) - 1.001);
+        float2 g1 = clamp(p / data.spacing, float2(0), float2(size) - 1.001);
         uint2 c = uint2(g1);
         float2 c00 = t.cliff.read(c).rg, c10 = t.cliff.read(c + uint2(1, 0)).rg, c01 = t.cliff.read(c + uint2(0, 1)).rg, c11 = t.cliff.read(c + 1).rg;
         if (min(c00.x, min3(c10.x, c01.x, c11.x)) > 0) {
             float2 f = g1 - float2(c), q = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
             float a = saturate(0.5 + 0.5 * q.y / CLIFF_HALF), b = saturate(0.5 + 0.5 * q.y / CLIFF_SOFT);
             float along = 3 * a * (1 - a) / CLIFF_HALF - 3 * b * (1 - b) / CLIFF_SOFT;
-            float2 slope = q.x * along * float2(mix(c10.y - c00.y, c11.y - c01.y, f.y), mix(c01.y - c00.y, c11.y - c10.y, f.x)) / l.grid.z;
+            float2 slope = q.x * along * float2(mix(c10.y - c00.y, c11.y - c01.y, f.y), mix(c01.y - c00.y, c11.y - c10.y, f.x)) / data.spacing;
             o.sharp = true;
             o.h += q.x * (a * a * (3 - 2 * a) - b * b * (3 - 2 * b));
             o.g += slope;
             o.lit += slope;
         }
     }
-    float w = near & NEAR_FLOOR ? floor_share(l, p) : 0;
+    float w = near & NEAR_FLOOR ? floor_share(data, p) : 0;
     if (w > 0) {
         Rise f = land_held(land_16(t.floors, i, s, size), g - fl, false);
         o.h = mix(o.h, f.h, w);
@@ -137,13 +122,13 @@ static inline Rise land_at(constant Land& l, LandTex t, float2 p, int s, bool so
     return o;
 }
 
-__attribute__((noinline)) static Rise land_at_call(constant Land& l, LandTex t, float2 p, int s) { return land_at(l, t, p, s, false); }
+__attribute__((noinline)) static Rise land_at_call(constant LandscapeData& data, LandTex t, float2 p, int s) { return land_at(data, t, p, s, false); }
 
-static inline float land_rough(constant Land& l, LandTex t, float2 p, int s) {
-    bool far = l.far.x > 0 && (any(p < 0) || any(p > l.far_at.zw));
-    float st = far ? l.far.z : l.grid.z;
+static inline float land_rough(constant LandscapeData& data, LandTex t, float2 p, int s) {
+    bool far = data.backdrop_size.x > 0 && (any(p < 0) || any(p > data.extent));
+    float st = far ? data.backdrop_spacing : data.spacing;
     int k = far ? max(1, s / 4) : s;
-    float2 size = far ? l.far.xy : l.grid.xy, g = clamp((far ? p - l.far_at.xy : p) / st, float2(0), size - 1.001) / k, f = fract(g);
+    float2 size = far ? data.backdrop_size : data.size, g = clamp((far ? p - data.backdrop_origin : p) / st, float2(0), size - 1.001) / k, f = fract(g);
     uint2 i = uint2(g);
     uint level = ctz(uint(k));
     #define AT(x, y) (far ? t.far.read(i + uint2(x, y), level).r : t.h.read(i + uint2(x, y), level).r)
@@ -159,113 +144,110 @@ static inline int land_stride(float d, thread float& blend) {
     return s;
 }
 
-__attribute__((noinline)) static Rise land_far(constant Land& l, LandTex t, float2 eye, float2 p, bool soft) {
+__attribute__((noinline)) static Rise land_far(constant LandscapeData& data, LandTex t, float2 eye, float2 p, bool soft) {
     float b;
     int s = land_stride(distance(eye, p), b);
-    int2 size = int2(l.far.xy);
-    float2 g = clamp((p - l.far_at.xy) / l.far.z, float2(0), float2(size) - 1.001);
+    int2 size = int2(data.backdrop_size);
+    float2 g = clamp((p - data.backdrop_origin) / data.backdrop_spacing, float2(0), float2(size) - 1.001);
     int k = max(1, s / 4);
     Rise o = land_held(land_16(t.far, int2(floor(g / k)), k, size), fract(g / k), soft && k == 1);
-    o.g /= l.far.z * k;
-    o.lit /= l.far.z * k;
+    o.g /= data.backdrop_spacing * k;
+    o.lit /= data.backdrop_spacing * k;
     o.sharp = false;
     if (b > 0 && s >= 4) {
         k *= 2;
         Rise q = land_held(land_16(t.far, int2(floor(g / k)), k, size), fract(g / k), false);
         o.h = mix(o.h, q.h, b);
-        o.g = mix(o.g, q.g / (l.far.z * k), b);
-        o.lit = mix(o.lit, q.g / (l.far.z * k), b);
+        o.g = mix(o.g, q.g / (data.backdrop_spacing * k), b);
+        o.lit = mix(o.lit, q.g / (data.backdrop_spacing * k), b);
     }
-    float2 e = clamp(p, float2(0), l.far_at.zw), off = p - e;
+    float2 e = clamp(p, float2(0), data.extent), off = p - e;
     float d = length(off);
-    if (d >= l.far.w || d <= 0) return o;
-    Rise at = land_at_call(l, t, e, s);
-    float2 c = clamp((e - l.far_at.xy) / l.far.z, float2(0), float2(size) - 1.001);
+    if (d >= data.backdrop_blend_width || d <= 0) return o;
+    Rise at = land_at_call(data, t, e, s);
+    float2 c = clamp((e - data.backdrop_origin) / data.backdrop_spacing, float2(0), float2(size) - 1.001);
     Rise from = land_held(land_16(t.far, int2(floor(c)), 1, size), fract(c), false);
-    float u = d / l.far.w, w = 1 - u * u * (3 - 2 * u), more = at.h - from.h;
-    float2 slope = (at.g - from.g / l.far.z) * w * float2(off.x == 0, off.y == 0) + off * (more * -6 * u * (1 - u) / (l.far.w * d));
+    float u = d / data.backdrop_blend_width, w = 1 - u * u * (3 - 2 * u), more = at.h - from.h;
+    float2 slope = (at.g - from.g / data.backdrop_spacing) * w * float2(off.x == 0, off.y == 0) + off * (more * -6 * u * (1 - u) / (data.backdrop_blend_width * d));
     o.h += more * w;
     o.g += slope;
     o.lit += slope;
     return o;
 }
 
-constant float RAMP_M = 2.2, RAMP_SOFT_M = 0.5;
 static inline float ramp_up(float at) {
-    float s = clamp(at + RAMP_SOFT_M, 0.0, 2 * RAMP_SOFT_M);
-    return min((s * s / (4 * RAMP_SOFT_M) + max(at - RAMP_SOFT_M, 0.0)) / RAMP_M, 1.0);
+    float s = clamp(at + RAMP_ROUNDING, 0.0, 2 * RAMP_ROUNDING);
+    return min((s * s / (4 * RAMP_ROUNDING) + max(at - RAMP_ROUNDING, 0.0)) / RAMP_LENGTH, 1.0);
 }
-static inline float land_cut(constant Land& l, float2 p) {
-    if (any(p < l.cut_box.xy) || any(p > l.cut_box.zw)) return 0;
+static inline float land_cut(constant LandscapeData& data, float2 p) {
+    if (any(p < data.trench_min) || any(p > data.trench_max)) return 0;
     float cut = 0, open = 0, edge = 1e9, stands = 0;
-    uint2 at = min(uint2((p - l.cut_box.xy) * l.cuts.yz), uint2(15));
-    for (uint near = l.cut_near[at.y * 4 + at.x / 4][at.x % 4]; near != 0; near &= near - 1) {
+    uint2 at = min(uint2((p - data.trench_min) * data.trench_grid_scale), uint2(TRENCH_GRID_SIZE - 1));
+    for (uint near = data.trench_cells[at.y * TRENCH_GRID_SIZE + at.x]; near != 0; near &= near - 1) {
         uint i = ctz(near);
-        float4 q = l.cut[i * 3], m = l.cut[i * 3 + 1], n = l.cut[i * 3 + 2];
-        float2 e = q.zw - q.xy;
+        constant TrenchData& trench = data.trenches[i];
+        float2 e = trench.end - trench.start;
         float len = length(e);
         e /= len;
-        float along = dot(p - q.xy, e), t = clamp(along, 0.0, len), g = m.y + t;
-        bool first = n.y > 0.5, last = n.z > 0.5;
-        bool before = first && m.y <= 0 && along < 0, after = last && m.y + len >= m.z - 1e-3 && along > len;
-        if (before || after) g = m.y + along;
-        if (g < -RAMP_SOFT_M || g > m.z + RAMP_SOFT_M) continue;
-        float off = (before || after ? abs(dot(p - q.xy, float2(-e.y, e.x))) : distance(p, q.xy + e * t)) - m.x;
-        float up = min(first ? ramp_up(g) : 1.0, last ? ramp_up(m.z - g) : 1.0);
+        float along = dot(p - trench.start, e), t = clamp(along, 0.0, len), g = trench.start_distance + t;
+        bool first = trench.has_start_ramp > 0.5, last = trench.has_end_ramp > 0.5;
+        bool before = first && trench.start_distance <= 0 && along < 0, after = last && trench.start_distance + len >= trench.total_length - 1e-3 && along > len;
+        if (before || after) g = trench.start_distance + along;
+        if (g < -RAMP_ROUNDING || g > trench.total_length + RAMP_ROUNDING) continue;
+        float off = (before || after ? abs(dot(p - trench.start, float2(-e.y, e.x))) : distance(p, trench.start + e * t)) - trench.half_width;
+        float up = min(first ? ramp_up(g) : 1.0, last ? ramp_up(trench.total_length - g) : 1.0);
         float hole = 1 - smoothstep(-0.12, 0.1, off);
-        cut = max(cut, hole * (m.w + n.x * saturate((g - 0.1) / 1.2)) * up);
+        cut = max(cut, hole * (trench.depth + trench.extra_depth * saturate((g - 0.1) / 1.2)) * up);
         open = max(open, hole);
         if (off < edge) { edge = off; stands = up * up * (3 - 2 * up); }
     }
-    return edge >= 1e9 ? 0 : 0.28 * stands * (1 - open) * (1 - smoothstep(0.5, 1.7, edge)) - cut;
+    return edge >= 1e9 ? 0 : BANK_HEIGHT * stands * (1 - open) * (1 - smoothstep(0.5, 1.7, edge)) - cut;
 }
-static inline float2 land_cut_slope(constant Land& l, float2 p) {
-    if (any(p < l.cut_box.xy) || any(p > l.cut_box.zw)) return float2(0);
+static inline float2 land_cut_slope(constant LandscapeData& data, float2 p) {
+    if (any(p < data.trench_min) || any(p > data.trench_max)) return float2(0);
     const float e = 0.04;
-    return float2(land_cut(l, p + float2(e, 0)) - land_cut(l, p - float2(e, 0)), land_cut(l, p + float2(0, e)) - land_cut(l, p - float2(0, e))) / (2 * e);
+    return float2(land_cut(data, p + float2(e, 0)) - land_cut(data, p - float2(e, 0)), land_cut(data, p + float2(0, e)) - land_cut(data, p - float2(0, e))) / (2 * e);
 }
 
-static inline float land_out(constant Land& l, float2 p) { return distance(p, clamp(p, float2(0), l.far_at.zw)); }
-static inline float land_drop(constant Land& l, float out) { return out * out / l.cuts.w; }
+static inline float land_out(constant LandscapeData& data, float2 p) { return distance(p, clamp(p, float2(0), data.extent)); }
+static inline float land_drop(constant LandscapeData& data, float out) { return out * out / data.curvature_diameter; }
 
-static inline Rise land(constant Land& l, LandTex t, float2 eye, float2 p, bool soft) {
-    if (l.far.x > 0 && (any(p < 0) || any(p > l.far_at.zw))) return land_far(l, t, eye, p, soft);
+static inline Rise land(constant LandscapeData& data, LandTex t, float2 eye, float2 p, bool soft) {
+    if (data.backdrop_size.x > 0 && (any(p < 0) || any(p > data.extent))) return land_far(data, t, eye, p, soft);
     float b;
     int s = land_stride(distance(eye, p), b);
-    Rise o = land_at(l, t, p, s, soft && s == 1);
+    Rise o = land_at(data, t, p, s, soft && s == 1);
     if (b > 0) {
-        Rise q = land_at_call(l, t, p, s * 2);
+        Rise q = land_at_call(data, t, p, s * 2);
         o.h = mix(o.h, q.h, b);
         o.g = mix(o.g, q.g, b);
         o.lit = mix(o.lit, q.lit, b);
     }
-    if (l.cuts.x > 0 && all(p >= l.cut_box.xy) && all(p <= l.cut_box.zw)) {
-        float2 slope = land_cut_slope(l, p);
-        o.h += land_cut(l, p);
+    if (data.trench_count > 0 && all(p >= data.trench_min) && all(p <= data.trench_max)) {
+        float2 slope = land_cut_slope(data, p);
+        o.h += land_cut(data, p);
         o.g += slope;
         o.lit += slope;
     }
     return o;
 }
 
-#define LAND_ARGS constant Land& land_data [[buffer(10)]], texture2d<float> land_h [[texture(10)]], texture2d<float> land_c [[texture(11)]], texture2d<float> land_f [[texture(12)]], texture2d<float> land_p [[texture(18)]]
-#define LAND_TEX (LandTex{ land_h, land_c, land_f, land_p })
+#define LAND_TEX (LandTex{ land_heights, land_cliffs, land_floors, land_backdrop })
 
-struct LandPatch { float2 at; float cell; float reach; };
 struct LandPoint { float3 at; float2 plan; };
 
-static inline LandPoint land_patch(constant View& v, constant Land& l, LandTex t, constant LandPatch& p, uint i) {
-    float2 g = float2(i % 33, i / 33), low = l.far.x > 0 ? l.far_at.xy : float2(0);
-    float2 top = l.far.x > 0 ? low + (l.far.xy - 1) * l.far.z : l.far_at.zw;
-    float2 whole = round(p.at / p.cell) + g;
-    float2 at = clamp(whole * p.cell, low, top);
-    float y = land(l, t, v.eye.xz, at, false).h;
-    float k = saturate((distance(v.eye.xyz, float3(at.x, y, at.y)) / p.reach - 0.75) / 0.2);
+static inline LandPoint land_patch(constant View& v, constant LandscapeData& data, LandTex t, constant LandscapePatch& patch, uint i) {
+    float2 g = float2(i % PATCH_POINTS, i / PATCH_POINTS), low = data.backdrop_size.x > 0 ? data.backdrop_origin : float2(0);
+    float2 top = data.backdrop_size.x > 0 ? low + (data.backdrop_size - 1) * data.backdrop_spacing : data.extent;
+    float2 whole = round(patch.origin / patch.cell_size) + g;
+    float2 at = clamp(whole * patch.cell_size, low, top);
+    float y = land(data, t, v.eye.xz, at, false).h;
+    float k = saturate((distance(v.eye.xyz, float3(at.x, y, at.y)) / patch.range - 0.75) / 0.2);
     if (k > 0) {
-        at = clamp((whole - fmod(g, 2.0) * k) * p.cell, low, top);
-        y = land(l, t, v.eye.xz, at, false).h;
+        at = clamp((whole - fmod(g, 2.0) * k) * patch.cell_size, low, top);
+        y = land(data, t, v.eye.xz, at, false).h;
     }
-    return LandPoint{ float3(at.x, y - 0.15 * p.cell * (1 + k), at.y), at };
+    return LandPoint{ float3(at.x, y - 0.15 * patch.cell_size * (1 + k), at.y), at };
 }
 
 static inline bool in_hole(constant float4* holes, float n, float2 p) {
