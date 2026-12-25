@@ -1,0 +1,120 @@
+namespace plants_view
+
+priv const GRASS_CHUNK_SIZE: f32 = 8.0
+priv const GRASS_CHUNKS_PER_SIDE: u64 = 14
+priv const TUFTS_PER_SIDE: u64 = 28
+priv const TUFTS_PER_CHUNK: u64 = TUFTS_PER_SIDE * TUFTS_PER_SIDE
+priv const VERTICES_PER_TUFT: u64 = 15
+priv const MAX_BLADE_HEIGHT: f32 = 1.5
+priv const GRASS_WIND_SPEED: f32 = 6.0
+
+const GRASS_TUFT_SLOT: u64 = 1
+const GRASS_STYLE_SLOT: u64 = 2
+/// The grass ends before the edge of the chunks that are there.
+const GRASS_REACH: f32 = 46.0
+
+/// The colours are sRGB from 0 to 1.
+@derive(Copy) pub struct GrassStyle {
+    pub blade_height: f32 = 0.38
+    pub blade_width: f32 = 0.022
+    pub root_color: math.Vec3 = math.Vec3 { x: 0.20, y: 0.29, z: 0.13 }
+    pub tip_color: math.Vec3 = math.Vec3 { x: 0.47, y: 0.58, z: 0.27 }
+    pub seed: u32 = 1
+}
+
+@derive(Copy) priv struct GrassChunk { col: i32, row: i32, count: u64, min_height: f32, max_height: f32 }
+
+/// Grass around the camera. It keeps the chunks near the eye and makes a new one only when the eye comes near it.
+pub struct Grass {
+    pub style: GrassStyle
+    priv chunks: Vec<Option<GrassChunk>>
+    priv tufts: Vec<GrassTuftData>
+    priv buffer: platform.Buffer
+    priv pipeline: platform.Pipeline
+    priv depth_state: platform.DepthState
+    priv wind: math.Vec2 = math.Vec2.ZERO
+    priv wind_offset: math.Vec2 = math.Vec2.ZERO
+}
+
+pub fn Grass.new(gpu: platform.Gpu, shaders: shader_library.Shaders, style: GrassStyle = GrassStyle {}) -> Grass needs { platform.Rt } fails { platform.GpuError } {
+    let descriptor = platform.PipelineDescriptor {
+        vertex_function: "grass_vs", fragment_function: "grass_fs", color_formats: flat_renderer.SURFACE_COLOR_FORMATS.to_vec(), depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT)
+    }
+    let slot_count = GRASS_CHUNKS_PER_SIDE * GRASS_CHUNKS_PER_SIDE
+    Grass {
+        style, chunks: Vec.filled(slot_count, Option<GrassChunk>.None), tufts: Vec.with_capacity(TUFTS_PER_CHUNK), buffer: gpu.create_buffer(slot_count * TUFTS_PER_CHUNK * platform.shader_size<GrassTuftData>())
+        pipeline: gpu.create_pipeline(shaders.library("grass")?, descriptor)?, depth_state: gpu.create_depth_state(.Greater, true)
+    }
+}
+
+/// `density_at` answers how much grass grows at a point of the ground, from 0 to 1. No grass grows under water. `wind` has a length from 0 to 1.
+pub fn Grass.update<G: interfaces.Terrain>(mut grass: Grass, ground: G, eye: math.Vec3, wind: math.Vec2, seconds: f32, density_at: math.Vec3 -> f32) needs { platform.Rt } {
+    grass.wind = wind
+    grass.wind_offset = grass.wind_offset.add(wind.scale(GRASS_WIND_SPEED * seconds))
+    let half = (GRASS_CHUNKS_PER_SIDE / 2).to_i32()
+    let first_col = (eye.x / GRASS_CHUNK_SIZE).round().to_i32() - half
+    let first_row = (eye.z / GRASS_CHUNK_SIZE).round().to_i32() - half
+    for row in first_row..first_row + half * 2 { for col in first_col..first_col + half * 2 {
+        let slot = chunk_slot(col, row)
+        if grass.chunks[slot] is .Some(chunk) { if chunk.col == col && chunk.row == row { continue } }
+        grass.fill_chunk(ground, slot, col, row, density_at)
+    } }
+}
+
+/// Makes all chunks anew, after the ground or the density has changed.
+pub fn Grass.reset(mut grass: Grass) { for slot in 0..grass.chunks.len() { grass.chunks[slot] = .None } }
+
+priv fn chunk_slot(col: i32, row: i32) -> u64 {
+    let side = GRASS_CHUNKS_PER_SIDE.to_i32()
+    let wrapped_col = ((col % side) + side) % side
+    let wrapped_row = ((row % side) + side) % side
+    (wrapped_row * side + wrapped_col).to_u64()
+}
+
+priv fn Grass.fill_chunk<G: interfaces.Terrain>(mut grass: Grass, ground: G, slot: u64, col: i32, row: i32, density_at: math.Vec3 -> f32) needs { platform.Rt } {
+    let spacing = GRASS_CHUNK_SIZE / TUFTS_PER_SIDE.to_f32()
+    let corner = math.Vec2.new(col.to_f32(), row.to_f32()).scale(GRASS_CHUNK_SIZE)
+    let min_height = std.f32.INFINITY
+    let max_height = std.f32.NEG_INFINITY
+    grass.tufts.clear()
+    for i in 0..TUFTS_PER_CHUNK {
+        let random = rand.CellRandom.new(grass.style.seed, col.cast_unsigned(), row.cast_unsigned(), i.to_u32())
+        let place = math.Vec2.new((i % TUFTS_PER_SIDE).to_f32() + random.next(), (i / TUFTS_PER_SIDE).to_f32() + random.next())
+        let at = corner.add(place.scale(spacing))
+        let height = ground.height(at)
+        let density = density_at(math.Vec3.new(at.x, height, at.y))
+        if random.next() >= density { continue }
+        if ground.water_height(at) is .Some(level) { if level > height { continue } }
+        let slope = ground.slope(at)
+        min_height = std.f32.min(min_height, height)
+        max_height = std.f32.max(max_height, height)
+        let size = (0.65 + 0.7 * random.next()) * std.f32.lerp(0.6, 1.0, std.f32.min(density, 1.0))
+        grass.tufts.push(GrassTuftData { position: platform.float4(at.x, height, at.y, size), slope: platform.float2(slope.x, slope.y), random: random.next(), reserved: 0.0 })
+    }
+    grass.buffer.write_values(slot * TUFTS_PER_CHUNK * platform.shader_size<GrassTuftData>(), grass.tufts)
+    grass.chunks[slot] = .Some(GrassChunk { col, row, count: grass.tufts.len(), min_height, max_height })
+}
+
+/// Draws into the pass of `App.begin_surface_pass`.
+pub fn Grass.draw(grass: Grass, pass: platform.RenderPass, view: camera.View) needs { platform.Rt } {
+    let style = grass.style
+    pass.set_pipeline(grass.pipeline)
+    pass.set_depth_state(grass.depth_state)
+    pass.set_cull_mode(.None)
+    pass.set_vertex_data(camera.VIEW_SLOT, view.constants)
+    pass.set_vertex_value(GRASS_STYLE_SLOT, GrassStyleData {
+        root_color: platform.float4_from(style.root_color, 0.0), tip_color: platform.float4_from(style.tip_color, 0.0), wind: platform.float4(grass.wind.x, grass.wind.y, grass.wind_offset.x, grass.wind_offset.y)
+        blade_height: style.blade_height, blade_width: style.blade_width, reserved: platform.float2(0.0, 0.0)
+    })
+    let frustum = view.frustum()
+    let bytes_per_chunk = TUFTS_PER_CHUNK * platform.shader_size<GrassTuftData>()
+    for slot in 0..grass.chunks.len() {
+        let .Some(chunk) = grass.chunks[slot] else { continue }
+        if chunk.count == 0 { continue }
+        let low = math.Vec3.new(chunk.col.to_f32() * GRASS_CHUNK_SIZE - 0.5, chunk.min_height, chunk.row.to_f32() * GRASS_CHUNK_SIZE - 0.5)
+        let high = math.Vec3.new(low.x + GRASS_CHUNK_SIZE + 1.0, chunk.max_height + MAX_BLADE_HEIGHT, low.z + GRASS_CHUNK_SIZE + 1.0)
+        if !frustum.intersects_box(low, high) { continue }
+        pass.set_vertex_buffer(GRASS_TUFT_SLOT, grass.buffer, slot * bytes_per_chunk)
+        pass.draw(.Triangles, 0, VERTICES_PER_TUFT, chunk.count, 0)
+    }
+}

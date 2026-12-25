@@ -17,7 +17,7 @@ A module is one folder with one concern. The folder name is its namespace.
 11. Each state can save itself as a plain struct.
 12. A switch that only one game needs shows a wrong split. Move the split, and do not add the switch.
 13. A name says what the thing is, in the usual words of game development. Shorten nothing that a new reader must guess.
-14. A world may lie anywhere, also at negative x and z. `interfaces.Grid.origin` is the corner with the smallest x and z. `landscape.HeightGrid.centered` lays a terrain around 0. Only the backdrop of `landscape`, `landscape_view`, `water_view`, `plants` and the ambient field of `audio` start at x 0 and z 0.
+14. A world may lie anywhere, also at negative x and z. `interfaces.Grid.origin` is the corner with the smallest x and z. `landscape.HeightGrid.centered` lays a terrain around 0. Only the backdrop of `landscape`, `landscape_view`, `water_view.Surface`, `plants.plant_groves` and the ambient field of `audio` start at x 0 and z 0.
 15. A question about the ground that several modules ask stands in `interfaces`. A module keeps an own trait only for what no other module asks.
 
 ## Tables
@@ -53,11 +53,11 @@ A new game needs the core modules. Take the others one by one when the game need
 | `debug` | For development: a panel of live values with buttons, sliders and lines of text, and a profiler. The profiler measures the time and the memory allocations of named parts of a frame on the CPU, takes the GPU time of each render pass, and draws both as a table | `platform`, `ui` |
 | `shadows` | Shadow maps of the sun, for static and for moving objects. With the heights of what takes shadows, the static map stays sharp under a low sun | `camera`, `platform` |
 | `lighting` | Lamps and their shadow maps | `camera`, `platform` |
-| `skylight` | Sky colours by hour, and light from the open sky | `camera`, `platform`, `shader_library`, `time_of_day` |
+| `skylight` | Sky colours by hour, and light from the open sky. Clouds dim the sun and gray the sky | `camera`, `platform`, `shader_library`, `time_of_day` |
 | `model_renderer` | Loads groups of models, keeps their instances behind handles, each with a scale for each axis, a tint, light of its own, a flash and an outline, and draws them in few calls, for the camera and for each shadow map. Sorts transparent models and glass. Reads the PNG and JPEG textures of the models on all cores and makes their mip levels | `camera`, `models`, `platform`, `shader_library`, `shadows`, `skeleton` |
-| `flat_renderer` | A ready renderer for models with flat colours or a base colour texture, built only from the modules above. It has a box, a cylinder, a sphere and a plane without any file, and an exposure that follows the brightness of the picture. It draws the light, the flash and the outline of an instance. It puts decals on walls and on the ground, and fog of war over a grid. The game can draw into its scene pass | `camera`, `interfaces`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
 | `replay` | Scripts that press keys and gamepad buttons and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `platform`, `rand` |
 | `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, sound calls that work with and without audio, saves with their events, autosaves, rumble, cursor, full screen, a script that plays without a window and makes pictures, fixed steps with pause, freeze and time scale, actions for the frame and for the steps, frame counter, log, profiler, reload of changed files | `audio`, `camera`, `controls`, `debug`, `file_watch`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `log`, `model_renderer`, `models`, `platform`, `rand`, `replay`, `save`, `shader_library`, `skylight`, `timing`, `ui` |
+| `flat_renderer` | A ready renderer for models with flat colours or a base colour texture, built only from the modules above. It has a box, a cylinder, a sphere and a plane without any file, and an exposure that follows the brightness of the picture. It draws the light, the flash and the outline of an instance. It puts decals on walls and on the ground, and fog of war over a grid. It shows clouds, wet ground and snow on the ground. The game can draw solid surfaces before the light, and more into its scene pass | `camera`, `interfaces`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
 
 ### Common: worlds, bodies, cameras and tools for many kinds of games
 
@@ -99,13 +99,13 @@ A new game needs the core modules. Take the others one by one when the game need
 | `menus` | Menus around a game: main menu, pause menu, a page to save and to load, a page of rows that can be locked, options, a page that changes the keys, loading screen, confirm dialog, end screen, and transitions. `Screen` is a ready main menu and pause menu | `controls`, `geometry`, `platform`, `save`, `settings`, `ui` |
 | `tile_streaming` | Sparse textures, masks and buffers that follow the camera | `platform` |
 | `landscape` | Terrain from heights or from terraces: height, slope and ground type at a point, a water level, cliffs, roads, tunnels, trenches, pits, backdrop hills. It builds all that on all cores and caches it | `asset_cache`, `copy_on_write`, `interfaces`, `polygons` |
-| `landscape_view` | Terrain rendering: height tiles that follow the camera, patches with a level of detail, sun and lamps, holes | `asset_cache`, `camera`, `copy_on_write`, `landscape`, `platform`, `polygons`, `tile_streaming` |
+| `landscape_view` | Terrain rendering: height tiles that follow the camera, patches with a level of detail, sun and lamps, holes. Also a ready ground for `flat_renderer` | `asset_cache`, `camera`, `copy_on_write`, `flat_renderer`, `landscape`, `platform`, `polygons`, `shader_library`, `tile_streaming` |
 | `water` | Rivers, lakes and streams from their shores: the water at a point, its depth, its flow, the course of a river | `asset_cache`, `interfaces`, `polygons` |
-| `water_view` | The water surface as triangles, and marks that drift with the flow | `camera`, `landscape`, `platform`, `polygons`, `rand`, `water` |
+| `water_view` | The water surface as triangles, and marks that drift with the flow. Also a ready lake with waves for `flat_renderer`, from any `Terrain` | `camera`, `flat_renderer`, `interfaces`, `landscape`, `platform`, `polygons`, `rand`, `shader_library`, `water` |
 | `plants` | Plants from areas: density, clearings, sizes and species from a seed, turf with soft edges, row patterns, trunks as colliders | `asset_cache`, `interfaces`, `polygons`, `rand` |
-| `plants_view` | Plant rendering: chunks near the camera, fewer plants far away, trees sorted from front to back for the camera and for the sun | `asset_cache`, `camera`, `landscape`, `platform`, `polygons`, `tile_streaming` |
+| `plants_view` | Plant rendering: chunks near the camera, fewer plants far away, trees sorted from front to back for the camera and for the sun. For `flat_renderer` also ready tree models, trees that sway, and grass around the camera | `asset_cache`, `camera`, `flat_renderer`, `interfaces`, `landscape`, `model_renderer`, `models`, `plants`, `platform`, `polygons`, `rand`, `shader_library`, `tile_streaming` |
 | `weather` | Weather types, transitions, wind, gusts, a saved forecast that picks the next weather, wet and snowy ground | `data_tables`, `rand` |
-| `weather_view` | Rain and snow in the view, gusts as lines, dry areas, roofs that catch snow | `camera`, `interfaces`, `models`, `platform`, `rand`, `weather` |
+| `weather_view` | Rain and snow in the view, gusts as lines, dry areas, roofs that catch snow. For `flat_renderer` also the sky and the ground of each weather, and rain and snow around the camera | `camera`, `flat_renderer`, `interfaces`, `models`, `platform`, `rand`, `shader_library`, `skylight`, `time_of_day`, `weather` |
 
 ### Genre: the rules and screens of role-playing, survival, tactics and building games
 
@@ -141,7 +141,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `grid_placement` | Buildings on a grid: a footprint that turns by quarters, its cells, its middle and the cell of its door, rows and areas from a drag, who owns a cell, and a test that names the cells in the way | `interfaces` |
 | `companions` | Companions that follow the trail of a leader: formation, short cuts, pace, orders, opinion. `Party` updates them all with a `Navigator` | `interfaces`, `pathfinding` |
 | `dialogue` | Dialogue graphs: lines, choices, conditions, actions, skill checks, memory. `Story` asks the game for its values and reports each changed value | `data_tables`, `interfaces`, `rand`, `save` |
-| `quests` | Quests with stages and objectives: counts, optional and hidden objectives, choices, several endings, failure, quests that need other quests, and the events since the last look. It reads them from a JSON file and refuses wrong data | `data_tables` |
+| `quests` | Quests with stages and objectives: counts, optional and hidden objectives, choices, several endings with rewards of the game, failure, time limits, quests that can be done again, quests that need other quests, and the events since the last look. It reads them from a JSON file and refuses wrong data | `data_tables` |
 | `barks` | Short comments that a place, a surface, an hour or an event triggers, once or repeatedly, and that wait for a quiet moment | |
 | `music` | Playlists from folders and from the game, a library that scans a little in each step, and a player: order, load time, seek, broken files. `Player.update_stream` plays it through a stream of `audio` | `interfaces`, `rand` |
 | `radio` | Channels with random lines and hourly news, a dial that tunes and scans with signal strength, and a voice that lowers the music | `rand`, `save` |
@@ -240,8 +240,8 @@ These traits ask a game about its ground. `static_world` answers all of them but
 | Method | Who asks | What a simple game answers |
 |---|---|---|
 | `interfaces.Terrain.height` | Each module that stands on the ground | The height in metres |
-| `interfaces.Terrain.slope` | `static_world`, `rigid_bodies`, `ground_view`, `vehicles`, `dropped_items` | Ready: it compares four heights around the point |
-| `interfaces.Terrain.water_height` | `static_world`, `ground_view` | Ready: no water. Else the height of the water surface, also where the ground is above it |
+| `interfaces.Terrain.slope` | `static_world`, `rigid_bodies`, `ground_view`, `plants_view`, `vehicles`, `dropped_items` | Ready: it compares four heights around the point |
+| `interfaces.Terrain.water_height` | `static_world`, `ground_view`, `plants_view`, `water_view` | Ready: no water. Else the height of the water surface, also where the ground is above it |
 | `interfaces.Terrain.ray_distance` | `static_world`, `rigid_bodies` | Ready: it walks along the ray. Ground that is thinner than 0.25 m can slip through |
 | `interfaces.SurfaceKinds.kind` | `vehicles` for the grip of the wheels, and the game for footsteps | Ready: 0 |
 | `interfaces.RayTest.free_distance` | `camera_rig` | Ready: nothing is in the way |

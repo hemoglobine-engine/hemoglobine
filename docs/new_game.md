@@ -195,6 +195,69 @@ let _ = body.step(place, move_config, input, app.steps.seconds)
 - A walking body stops at deep water by itself. `static_world.Config.max_wading_depth` sets the depth.
 - `samples/hills` is a small program with all of this. `docs/modules.md` lists each question about the ground.
 
+## Trees, grass, a lake and weather
+
+These parts work with `App`. Name their shaders in the config:
+
+```blood
+let config = application.AppConfig {
+    title, shader_dirs, font, shader_files: ["grass", "lake", "falling_weather"]
+    shader_headers: [plants_view.grass_shader_header(), water_view.lake_shader_header(), weather_view.fall_shader_header()]
+}
+```
+
+Make them once:
+
+```blood
+let handles = app.renderer.load_models("trees", [plants_view.new_conifer("conifer"), plants_view.new_broadleaf("broadleaf")])?
+let kind_models: Vec<Vec<model_renderer.ModelHandle>> = [[handles[0]], [handles[1]]]
+let trees = plants_view.TreeInstances.new(mut app.renderer.instances, ground, plant_collection, kind_models)
+let grass = plants_view.Grass.new(app.renderer.gpu, app.shaders)?
+let lake = water_view.Lake.new(app.renderer.gpu, app.shaders, ground, water_view.LakeArea { min, max })?
+let falling_weather = weather_view.FallingWeather.new(app.renderer.gpu, app.shaders)?
+```
+
+In each frame, update them and draw them in two passes. These lines replace `app.present`:
+
+```blood
+let conditions = current_weather.conditions(app.steps.fraction)
+let wind = weather_view.wind_push_at(current_weather, conditions, player_position)
+trees.update(mut app.renderer.instances, view_camera.eye, context.dt, { at => weather_view.wind_push_at(current_weather, conditions, at) })
+grass.update(ground, view_camera.eye, wind, context.dt, { point => if point.y > 0.5 { 1.0 } else { 0.0 } })
+falling_weather.update(current_weather.wind, conditions, context.dt)
+let _ = app.begin_scene(view_camera)
+let render_settings = weather_view.render_settings_in(flat_renderer.RenderSettings {}, conditions, ground_cover)
+let scene = application.Scene { focus_point, sky: weather_view.sky_in(day, conditions), render_settings }
+let surface_pass = app.begin_surface_pass(context.frame, scene)
+grass.draw(surface_pass.pass, app.renderer.view)
+let scene_pass = app.light_surfaces(context.frame, move surface_pass)
+lake.draw(scene_pass.pass, app.renderer.view, wind, conditions.rain)
+falling_weather.draw(scene_pass.pass, app.renderer.view, app.renderer.ambient_sky)
+app.present_scene(mut runner, move context, move scene_pass)
+```
+
+- `current_weather` is a `weather.Weather` and `ground_cover` is a `weather.GroundCover`. The game updates both in its fixed steps. The kinds of weather are data of the game.
+- The trees are instances of models, so they take and cast shadows. A game with its own tree models gives their handles in `kind_models`. `plants_view.TreeShape` changes the size, the colours and the seed of the ready ones.
+- `plants.PlantCollection` holds the places of the trees. Give `static_world` a cylinder for each trunk. When a tree falls, call `fell` of the collection and `remove` of the instances with the same index.
+- `Grass` keeps chunks near the camera, up to 46 m away. Call `reset` after a change of the ground.
+- With a `Lake`, set `ground_view.Config.has_flat_water` to `false`.
+- Rain and snow fall only where the sky is open, up to about 16 m from `focus_point`. Under a roof the ground stays dry.
+- `App.begin_surface_pass` is for solid things that are no models. A pipeline for it needs `flat_renderer.SURFACE_COLOR_FORMATS` and `SCENE_DEPTH_FORMAT`, and its shader includes `flat_renderer_surface.metal`.
+- `samples/forest` shows all of this.
+
+`ground_view` makes its whole mesh at the load, which is good for a few hundred metres. A ground of several kilometres takes `landscape_view.LandscapeGround`, which loads the heights near the camera:
+
+```blood
+let cache = asset_cache.open("out/ground.cache", cache_key)?
+let ground = landscape_view.LandscapeGround.new(app.renderer.gpu, app.shaders, terrain, mut cache, { point => if point.steepness > 0.8 { rock_color } else { grass_color } })?
+ground.update(app.renderer.gpu, context.frame, terrain, app.renderer.view)   // After `begin_scene`, before the first pass
+ground.draw(surface_pass.pass, app.renderer.view)
+```
+
+- `terrain` is a `landscape.Terrain` that starts at x 0 and z 0. `cache_key` must change with the heights.
+- The config needs the shader file `landscape_ground` and the header `landscape_view.shader_header()`, and `main` provides `asset_cache.Pages` too.
+- This ground takes shadows, but its hills cast none.
+
 ## Crates, balls and barrels
 
 ```blood
@@ -523,7 +586,7 @@ let spark_styles = [effects_view.ParticleStyle { color: math.Vec3.new(14.0, 7.0,
 - A pipeline of the game needs `SCENE_COLOR_FORMAT` and `SCENE_DEPTH_FORMAT`. The sky, the settings, the sun shadows and the lamps are bound for its fragment shader.
 - `samples/room` draws sparks this way when the lamp goes on or off.
 
-A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`, `draw_opaque`, `begin_scene_pass`, `draw_output`. `draw` calls all four.
+A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`, `draw_opaque`, `begin_scene_pass`, `draw_output`. `draw` calls all four. `begin_surface_pass` and `draw_light` are the two halves of `draw_opaque`.
 
 ## A page of levels, best scores and counters
 
@@ -759,32 +822,36 @@ if spawner.is_wave_over(alive_count) { spawner.begin_wave(waves.WaveConfig { bud
 
 ## Quests
 
-The game has an enum for its quests, one for the stages and one for what counts. All three derive `Copy, Eq, std.Json`. The JSON file uses the same names.
+The game has an enum for its quests, one for the stages and one for what counts. All three derive `Copy, Eq, std.Json`. The JSON file uses the same names. A fourth type is a reward, for example `@derive(Copy, std.Json) struct Reward { coins: u64 }`. A game without rewards takes `quests.NoReward`.
 
 ```json
 { "LostCoins": { "title": "Lost Coins", "stages": {
   "Search": { "text": "Mara lost her coins.", "objectives": [{ "goal": "Coin", "text": "Find the coins", "count": 5 }], "next": "Report" },
   "Report": { "text": "Mara waits.", "objectives": [
     { "goal": "ReturnedCoins", "text": "Give the coins back", "next": "Returned" }, { "goal": "KeptCoins", "text": "Keep the coins", "next": "Kept" }] },
-  "Returned": { "text": "Mara has her coins." },
+  "Returned": { "text": "Mara has her coins.", "rewards": [{ "coins": 20 }] },
   "Kept": { "text": "Mara is angry.", "failure": true } } } }
 ```
 
 ```blood
-let quest_log: quests.QuestLog<QuestId, StageId, Goal> = quests.QuestLog.load("quests.json")?
+let quest_log: quests.QuestLog<QuestId, StageId, Goal, Reward> = quests.QuestLog.load("quests.json")?
 let _ = quest_log.start(.LostCoins)
 let _ = quest_log.report(.Coin)   // Counts in each active quest that waits for it
+quest_log.update(app.steps.seconds)   // In each fixed step, for the time limits
 for event in quest_log.take_events() {
     match event {
         .ObjectiveCounted { count, needed, .. } => show_notice("$count of $needed")
-        .Completed(_, ending) => give_reward(ending)
+        .Completed(quest, ending) => for reward in quest_log.quest(quest).stage(ending).rewards { coins += reward.coins }
         _ => ()
     }
 }
 ```
 
 - An objective also takes `optional` and `hidden`, a quest takes `requires` with a list of quests. A hidden objective shows only when its stage begins.
-- `QuestLog.new` takes quests from code and checks them in the same way.
+- `QuestLog.new` takes quests from code. It cannot fail: the program stops when the code defines a wrong quest. Give it a local with its whole type, `let jobs: Vec<quests.Quest<QuestId, StageId, Goal, Reward>> = [...]`.
+- `"time_limit": 90` gives a quest 90 seconds from its start. `time_left` is for the clock on the screen. Without time left, the quest gives `TimeExpired` and then `Failed`.
+- `"repeatable": true` lets `start` begin a quest again after it ended. `can_start` answers for a job board, and `completion_count` says how often the player did it. One time is enough for the quests that require it.
+- `rewards` belong to a stage, so each ending can have its own. The quest log only holds them, and the game gives them.
 - Loading fails for an unknown name, a missing text, a stage that nothing leads to and a stage without a way to an ending.
 - Only the present stage counts. If the player can have the things before, call `set_count` with the number that they have when the event `StageReached` comes. `set_count` can also lower a count.
 - The last stage gives `Completed` or `Failed`, and no `StageReached`.
@@ -1035,8 +1102,12 @@ To drag a thing with the mouse in window pixels, multiply the movement by `Canva
 | `ground_view` | yes | no |
 | `vehicles_view` | yes, as poses of model instances | yes |
 | `line_renderer`, `indicators`, `effects_view` | yes, in the scene pass | yes |
+| `landscape_view` | `LandscapeGround` | the rest |
+| `plants_view` | `TreeInstances` and `Grass` | the rest |
+| `water_view` | `Lake` | the rest |
+| `weather_view` | `FallingWeather`, `sky_in`, `render_settings_in` | the rest |
 | `scope_view` | no | yes |
-| `landscape_view`, `water_view`, `plants_view`, `weather_view`, `fog_of_war_view`, `tile_streaming` | no | yes |
+| `fog_of_war_view`, `tile_streaming` | no | yes |
 
 ## Tools for models and rigs
 

@@ -1,0 +1,101 @@
+namespace forest
+
+priv const TITLE: str = "Forest"
+priv const TURN_SPEED: f32 = 1.8
+priv const TREE_SEEDS: [u32; 3] = [1, 2, 3]
+priv const MOVE_CONFIG: character_controller.MoveConfig = character_controller.MoveConfig {}
+priv const HELP: str = "W A S D: Walk    Shift: Run    Arrow Keys: Look    R: Rain    F: Snow    N: Day or Night"
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    provide { platform.Rt, std.tasks.PoolTasks } {
+        try { run()? } catch {
+            platform.GpuError { message: what } | platform.AudioError { message: what } | fonts.FontError { message: what } | application.ScriptError { message: what } => {
+                std.sys.Stdio.eprintln("$TITLE: $what")
+                return 1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("$TITLE: cannot read $path")
+                return 1
+            }
+        }
+    }
+    0
+}
+
+struct Scenery { trees: plants_view.TreeInstances, grass: plants_view.Grass, lake: water_view.Lake, falling_weather: weather_view.FallingWeather }
+
+fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError, application.ScriptError } {
+    let config = application.AppConfig {
+        title: TITLE, shader_dirs: ["../../shaders"], font: "../hello/assets/fonts/IBMPlexSans.ttf", script: application.ScriptConfig.from_arguments()
+        shader_files: ["grass", "lake", "falling_weather"], shader_headers: [plants_view.grass_shader_header(), water_view.lake_shader_header(), weather_view.fall_shader_header()]
+    }
+    let app = application.App.new(config)?
+    let land = Land {}
+    let trees = land.plant_trees()
+    let scenery = Scenery.new(mut app, land, trees)?
+    let world = static_world.StaticWorld.new(land.trunk_solids(trees), land)
+    let place = world.for_body(MOVE_CONFIG)
+    let body = character_controller.CharacterBody.new(math.Vec2.ZERO)
+    let _ = body.step(place, MOVE_CONFIG, character_controller.Input {}, app.steps.seconds)
+    let shapes = app.renderer.shapes
+    let figure = Figure.new(shapes, mut app.renderer.instances)
+    let rig = camera_rig.Rig.new_third_person(camera_rig.Config {}, math.Vec2.ZERO, 0.0)
+    let climate = Climate.new()
+    let runner = app.start(config)
+    while !app.input.quit_requested {
+        let .Some(context) = app.next_frame(mut runner) else { continue }
+        if app.input.pressed.contains(.R) { climate.toggle_weather("rain") }
+        if app.input.pressed.contains(.F) { climate.toggle_weather("snow") }
+        if app.input.pressed.contains(.N) { climate.toggle_night() }
+        rig.rotate(key_axis(app.input, .Left, .Right) * TURN_SPEED * context.dt, key_axis(app.input, .Up, .Down) * TURN_SPEED * 0.5 * context.dt)
+        let direction = rig.rotate_to_world(math.Vec2.new(key_axis(app.input, .A, .D), key_axis(app.input, .W, .S)))
+        for _ in 0..app.steps.count {
+            let _ = body.step(place, MOVE_CONFIG, character_controller.Input { direction, run: app.input.is_down(.Shift) }, app.steps.seconds)
+            climate.step(app.steps.seconds)
+        }
+        let foot_height = std.f32.lerp(body.previous_foot_height, body.foot_height, app.steps.fraction)
+        let at = body.interpolated_position(app.steps.fraction)
+        let target = camera_rig.FollowTarget { position: at, foot_height, move_direction: direction, steering: .Keys }
+        let view_camera = rig.update(place.at_height(foot_height), target, context.target.w.to_f32(), context.target.h.to_f32(), context.dt)
+        let stride = body.distance_traveled - (1.0 - app.steps.fraction) * body.speed * app.steps.seconds
+        let pose = FigurePose { position: math.Vec3.new(at.x, foot_height, at.y), heading: std.f32.atan2(body.facing.x, body.facing.y), stride, speed: body.speed }
+        figure.update(mut app.renderer.instances, pose, !rig.should_hide_target())
+        let conditions = climate.current.conditions(app.steps.fraction)
+        let wind = weather_view.wind_push_at(climate.current, conditions, at)
+        scenery.trees.update(mut app.renderer.instances, view_camera.eye, context.dt, { position => weather_view.wind_push_at(climate.current, conditions, position) })
+        scenery.grass.update(land, view_camera.eye, wind, context.dt, { point => land.grass_density(point) })
+        scenery.falling_weather.update(climate.current.wind, conditions, context.dt)
+        let _ = app.begin_scene(view_camera)
+        let _ = app.canvas.draw_text(24.0, app.canvas.h - 24.0, HELP, 15.0, 600, 0.0, app.canvas.draw_list.theme.text, .Left)
+        let render_settings = weather_view.render_settings_in(flat_renderer.RenderSettings {}, conditions, climate.ground_cover)
+        let scene = application.Scene { focus_point: pose.position, sky: weather_view.sky_in(climate.day, conditions), render_settings }
+        let surface_pass = app.begin_surface_pass(context.frame, scene)
+        scenery.grass.draw(surface_pass.pass, app.renderer.view)
+        let scene_pass = app.light_surfaces(context.frame, move surface_pass)
+        scenery.lake.draw(scene_pass.pass, app.renderer.view, wind, conditions.rain)
+        scenery.falling_weather.draw(scene_pass.pass, app.renderer.view, app.renderer.ambient_sky)
+        app.present_scene(mut runner, move context, move scene_pass)
+    }
+    app.stop(move runner)?
+}
+
+fn Scenery.new(mut app: application.App, land: Land, trees: plants.PlantCollection) -> Scenery needs { platform.Rt } fails { platform.GpuError } {
+    let corner = math.Vec2.new(HALF_SIZE, HALF_SIZE)
+    let colors = ground_view.GroundColors { low: math.Vec3.new(0.27, 0.36, 0.17), high: math.Vec3.new(0.38, 0.43, 0.22), low_height: 0.5, high_height: 9.0 }
+    ground_view.load_ground(mut app.renderer, "ground", land, ground_view.Config { min: corner.neg(), max: corner, has_flat_water: false }, { point => colors.color_at(point) })?
+    let tree_models: Vec<models.Model> = []
+    for seed in TREE_SEEDS { tree_models.push(plants_view.new_conifer("conifer $seed", plants_view.TreeShape { seed, ..plants_view.CONIFER_SHAPE })) }
+    for seed in TREE_SEEDS { tree_models.push(plants_view.new_broadleaf("broadleaf $seed", plants_view.TreeShape { seed, ..plants_view.BROADLEAF_SHAPE })) }
+    let handles = app.renderer.load_models("trees", move tree_models)?
+    let kind_models: Vec<Vec<model_renderer.ModelHandle>> = [[handles[0], handles[1], handles[2]], [handles[3], handles[4], handles[5]]]
+    let lake_reach = math.Vec2.new(LAKE_REACH, LAKE_REACH)
+    Scenery {
+        trees: plants_view.TreeInstances.new(mut app.renderer.instances, land, trees, kind_models), grass: plants_view.Grass.new(app.renderer.gpu, app.shaders)?
+        lake: water_view.Lake.new(app.renderer.gpu, app.shaders, land, water_view.LakeArea { min: LAKE_CENTER.sub(lake_reach), max: LAKE_CENTER.add(lake_reach) })?
+        falling_weather: weather_view.FallingWeather.new(app.renderer.gpu, app.shaders)?
+    }
+}
+
+fn key_axis(input: platform.Input, negative: platform.Key, positive: platform.Key) -> f32 {
+    (if input.is_down(positive) { 1.0f32 } else { 0.0 }) - (if input.is_down(negative) { 1.0f32 } else { 0.0 })
+}
