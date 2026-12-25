@@ -180,6 +180,7 @@ The next faults come from `animation_check.motion_faults`. It needs only a list 
 - `sway` allows more when a hand cannot reach its place with the hips in the median pose. An arm is 65 cm long.
 - `crooked stance` adds the slope between the two ankles. It leaves out a body that kneels, sits or lies.
 - `twisted body` counts for a body that lies or falls too.
+- The bend of a knee starts at the hip joint of the measured body: `BodyMoment.thighs`.
 - `wrong gait` counts only for a clip that loops, travels and holds no prop. `motion_faults` does not measure it.
 - A shoulder at the butt holds a prop alone for 0.25 s, no longer.
 - A prop needs the points `muzzle` and `butt` for the last two faults.
