@@ -115,6 +115,9 @@ projectiles.update(world, crowd.index, mut targets, seconds, mut events)
 - `NavAgent.half_width` is the clearance of a wide unit in cells. Make one field for each width.
 - `FlowField.direction_at` is zero where no way leads to a target. `path_length` gives the way in metres, or `.None`.
 - An agent moves towards its wanted velocity. `crowd.push(id, impulse)` knocks it back, and a heavy agent moves less. The push fades with `push_decay_rate`.
+- For people who walk round each other in time, instead of pushing each other aside, choose steering: `crowds.CrowdConfig { steering: .Some(crowds.SteeringConfig {}) }`. Then call `crowd.steer(obstacles, seconds)` before each `crowd.update`. It runs on all workers, and the result does not depend on how many there are.
+- `crowds.Obstacles.new(grid)` holds what a crowd walks round. Fill `obstacles.walls` once with `add_blocked_cells(cells)`, `add_mesh(navigation_mesh)` or `add(wall)` and then call `build`. Fill `obstacles.vehicles` and `obstacles.others`, such as the player, again before each step.
+- With steering, `AgentConfig.priority` says who gives way: with 1 more than the other one an agent does not give way at all. On several floors call `crowd.set_feet_height(id, height)`, so that nobody gives way to people above or below.
 - An agent with infinite weight stands where `set_position` puts it, and the others give way.
 - `crowd.index` holds the agents with their ids after each update. For pickups or other points, make a `spatial_index.PointIndex`: `clear`, `add` for each point, then `build`. A search without `build` gives the old points.
 - `find_in_circle`, `find_in_box` and `find_along_segment` replace the list that you give them. The radius of a point counts. The last argument picks layers, one bit for each side.
