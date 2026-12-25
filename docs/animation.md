@@ -109,7 +109,11 @@ A gait also makes the motions that repeat without a step. `swings` moves a joint
 
 1. Write `assets/props/NAME.json`: the mass, `shapes` (capsules in metres), `points` and `grips`.
 2. A grip names the place of the palm and what each finger does. A finger can touch a point (`contacts`), or it can close until it touches the shape.
+   - Fingers that close around a long part go across it. When a grip closes the ring finger and the little finger, and the part under the palm is more than twice as long as it is wide, the loader turns the palm about its own normal until the fingers cross the part at 50 degrees or more. Fingers that lie along a part cannot close around it.
 3. A part that can come off, such as a magazine, is a prop of its own. Name the place for it in the `points` of the large prop, and write `"attachments": [{"prop": "magazine", "to": "well"}]`. The part follows the large prop until a hand holds it.
+   - A long gun has a grip with `"kind": "butt"`: `palm` is the middle of the butt plate, `out` points to the muzzle. It always lies on the site `shoulder_pocket_l` or `shoulder_pocket_r`, on the side of the hand that fires. That site goes with the collarbone, 5.5 cm inward of the shoulder joint and 1 cm below it. It lies in `assets/skeletons/NAME.sites.json`, so a change of it makes only the clips of long guns old.
+   - A key gives such a prop only its direction: `{"hand": "r", "point": "rifle.butt", "out": [0, 0, -1], "up": [0, 1, 0], "world_turn": true}`. The studio refuses `to` and `at` there, a place for another point of that prop, and any place beside a `grip`.
+   - `"look": {"to": "rifle.sight"}` brings the eye to the line of the sights: the neck, the head and the collarbone do it inside their limits. The build stops when the eye stays more than 1.5 cm away, and the check measures it in each frame. `"look": {"to": "rifle.bolt"}` looks at any other point of a held prop.
 4. `samples/studio/run.sh hands FILE` shows all grips.
    - A clip that changes a prop for a new one, such as `rifle_reload`, has six events: `NAME_out`, `NAME_at_opening`, `NAME_stored`, `NAME_taken`, `NAME_clear` and `NAME_in`. `retarget.PropSwap.from_clip` reads them.
    - `PropSwap.is_prop_hidden` is true from `NAME_stored` to `NAME_taken`. The game hides the prop then.
