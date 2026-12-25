@@ -68,8 +68,10 @@ A new game needs the core modules. Take the others one by one when the game need
 | `copy_on_write` | Arrays over a mapped file, with changes in blocks on top: one writer, many readers | |
 | `polygons` | 2D geometry: point in polygon, distance, clipping, rounded corners, circles, the outline of a line with a width, triangulation, fast lookup | |
 | `scene_files` | Readers for scene files and config files, node transforms, and a cache that reads each file once. A wrong value gives an error with the file, the node and the key | `data_tables` |
+| `levels` | A level as one JSON file: objects with the data of the game, points, areas and paths. Each item keeps its id for ever. Wrong data gives an error with the file, the item and the key | `data_tables` |
 | `asset_cache` | A mapped cache file for generated data: a key from its sources and from the code that bakes it, groups that are built once, tables, words. A read of a missing entry or of another type stops the program | |
 | `placed_objects` | The instances in a level: lookup near a point, moved, hidden or changed instances, pools that grow when the game places more, and which instance belongs to which object | `polygons` |
+| `level_editor` | The rules of a level editor without a picture: select by a ray, by a box or by a list, move, rotate and scale with snapping, add from a palette, duplicate, delete, properties as text, undo and redo | `data_tables`, `interfaces`, `levels` |
 | `appearance` | The looks of a person: features from a name, equipment slots and what lies under them, clothes fitted to the body, one skinned mesh | `data_tables`, `models`, `rand` |
 | `pathfinding` | Path search on foot and on wheels, links such as jumps and ladders, search on a second task, cached paths, the trail that a leader walked, and all cells within a movement cost, on a flat map or on the ground and on floors. Units that stand in cells | `asset_cache`, `interfaces` |
 | `locomotion` | Procedural movement of any rig on legs, on wings or on wheels: gaits, foot planting, IK, joint limits, springs, additive layers | `interfaces`, `skeleton` |
@@ -89,6 +91,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `portrait` | Pictures of a person for a screen: framing, light, size, and when to redraw. `DefaultPainter` is a ready look for a mesh of `appearance` | `appearance`, `camera`, `platform`, `shader_library` |
 | `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, compass, toasts, animated lists, a log, a focus panel, segmented bars, banners. `Screen` is a ready HUD, and says when the pointer is over it | `geometry`, `ui` |
 | `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd. Floating texts and health bars | `camera`, `ui` |
+| `level_editor_view` | The picture of `level_editor` with mouse and keys: palette, tools, properties, handles, grid, names and the camera of the editor | `camera`, `indicators`, `interfaces`, `level_editor`, `levels`, `line_renderer`, `platform`, `polygons`, `ui`, `world_markers` |
 | `effects_view` | Turns `effects` into instance lists for one view, and draws them as soft streaks and rings in the colours of the game | `camera`, `effects`, `platform`, `shader_library` |
 | `menus` | Menus around a game: main menu, pause menu, a page to save and to load, options, a page that changes the keys, loading screen, confirm dialog, end screen, and transitions. `Screen` is a ready main menu and pause menu | `controls`, `geometry`, `platform`, `save`, `settings`, `ui` |
 | `tile_streaming` | Sparse textures, masks and buffers that follow the camera | `platform` |
@@ -187,6 +190,21 @@ tracker.update(exits, 0, static_world.Body { position: math.Vec3.new(body.positi
 - A body slides down ground that is steeper than `Config.max_slope`, in metres of rise for each metre of way.
 - Each solid takes a material as its last argument. `SurfaceKinds.kind` answers it for steps on that solid.
 - `samples/room` builds its level on flat ground, and `samples/hills` on hills with water.
+
+## A level from a file
+
+Three modules read or hold what stands in a level:
+
+| You have | Take |
+|---|---|
+| A level that you build in the level editor of the engine | `levels` |
+| A scene file of another editor, or a config file | `scene_files` |
+| Thousands of instances to find near a point, to hide or to move while the game runs | `placed_objects`. It has no file of its own |
+
+- `levels` keeps the data. `static_world`, `placed_objects` and the renderer keep what the game makes of it.
+- An id belongs to one item for ever. A deleted id never comes back, because the file keeps `next_id`.
+- `level_editor` has no window. A game with another look of the editor writes its own view on it.
+- `docs/new_game.md` shows how a game loads a level and turns the editor on.
 
 ## Loose things
 

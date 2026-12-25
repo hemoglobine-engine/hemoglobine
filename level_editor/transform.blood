@@ -1,0 +1,237 @@
+namespace level_editor
+
+@derive(Copy, Eq) pub enum Axis { X, Y, Z }
+
+/// `Ground` moves along x and z, and each item keeps its height above the ground.
+@derive(Copy, Eq) pub enum MoveDirection { Ground, Along(Axis) }
+
+struct Drag<K, D> { items: Vec<ItemChange<K, D>>, pivot: math.Vec3, path_point: Option<u64>, has_changed: bool = false }
+
+priv const MIN_SCALE: f32 = 0.01
+priv const MIN_SIZE: f32 = 0.1
+priv const MILLIMETER: f32 = 0.001
+
+fn snap(value: f32, step: f32) -> f32 {
+    let unit = if step > 0.0 { step } else { MILLIMETER }
+    let snapped = std.f32.round(value / unit) * unit
+    std.f32.round(snapped * 1000.0) / 1000.0
+}
+
+fn round_position(position: math.Vec3) -> math.Vec3 { math.Vec3.new(snap(position.x, 0.0), snap(position.y, 0.0), snap(position.z, 0.0)) }
+
+/// From above -180 up to 180.
+fn wrap_degrees(degrees: f32) -> f32 {
+    let wrapped = std.f32.rem_euclid(degrees, 360.0)
+    snap(if wrapped > 180.0 { wrapped - 360.0 } else { wrapped }, 0.0)
+}
+
+priv fn Snapping.step(snapping: Snapping, step: f32) -> f32 { if snapping.is_enabled { step } else { 0.0 } }
+
+pub fn Editor.is_dragging<K, D>(editor: Editor<K, D>) -> bool { editor.drag.is_some() }
+
+/// Starts one change of the selection. Then call `drag_move`, `drag_rotate` or `drag_scale` as often as the mouse moves, always with the whole way since the start.
+/// `finish_drag` makes one step for undo of it, and `cancel_drag` puts all back. It answers false when nothing is selected.
+pub fn Editor.begin_drag<K: std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>) -> bool {
+    if editor.drag.is_some() { return false }
+    let .Some(pivot) = editor.pivot() else { return false }
+    let items: Vec<ItemChange<K, D>> = []
+    for id in editor.selection {
+        let .Some(place) = editor.level.find(id) else { continue }
+        items.push(ItemChange { id, section: place.section, index: place.index, before: .Some(copy_item(editor.level, place)) })
+    }
+    editor.drag = .Some(Drag { items: move items, pivot, path_point: editor.active_path_point })
+    true
+}
+
+pub fn Editor.finish_drag<K: std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>) {
+    let .Some(taken) = editor.drag.take() else { return }
+    let drag = move taken
+    if !drag.has_changed {
+        editor.restore_items(drag)
+        return
+    }
+    let Drag { items, .. } = move drag
+    for item in mut items { item.after = .Some(copy_item(editor.level, levels.ItemPlace { section: item.section, index: item.index })) }
+    editor.record(move items)
+}
+
+pub fn Editor.cancel_drag<K: std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>) {
+    let .Some(taken) = editor.drag.take() else { return }
+    let drag = move taken
+    editor.restore_items(drag)
+}
+
+priv fn Editor.restore_items<K: std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>, drag: Drag<K, D>) {
+    for item in drag.items {
+        if item.before is .Some(before) { replace_item(mut editor.level, item.index, before) }
+        editor.mark_changed(item.id)
+    }
+}
+
+/// Puts each item where `place` sends its position from before the drag.
+priv fn Editor.set_positions<K, D>(mut editor: Editor<K, D>, drag: Drag<K, D>, place: math.Vec3 -> math.Vec3) {
+    for item in drag.items {
+        match item.before {
+            .Some(.Object(object)) => { editor.level.objects[item.index].position = round_position(place(object.position)) }
+            .Some(.Point(point)) => { editor.level.points[item.index].position = round_position(place(point.position)) }
+            .Some(.Area(area)) => { editor.level.areas[item.index].position = round_position(place(area.position)) }
+            .Some(.Path(path)) => {
+                for i in 0..path.points.len() {
+                    let is_moved = drag.path_point.is_none() || drag.path_point == .Some(i)
+                    editor.level.paths[item.index].points[i] = if is_moved { round_position(place(path.points[i])) } else { path.points[i] }
+                }
+            }
+            .None => ()
+        }
+        editor.mark_changed(item.id)
+    }
+}
+
+priv fn Snapping.snap_offset(snapping: Snapping, pivot: math.Vec3, offset: math.Vec3, direction: MoveDirection) -> math.Vec3 {
+    let step = snapping.step(snapping.move_step)
+    let snapped = math.Vec3.new(snap(pivot.x + offset.x, step) - pivot.x, snap(pivot.y + offset.y, step) - pivot.y, snap(pivot.z + offset.z, step) - pivot.z)
+    match direction {
+        .Ground => math.Vec3.new(snapped.x, 0.0, snapped.z)
+        .Along(.X) => math.Vec3.new(snapped.x, 0.0, 0.0)
+        .Along(.Y) => math.Vec3.new(0.0, snapped.y, 0.0)
+        .Along(.Z) => math.Vec3.new(0.0, 0.0, snapped.z)
+    }
+}
+
+/// The active item lands on the grid, and the others keep their distance to it.
+pub fn Editor.drag_move<K, D, T: interfaces.Terrain>(mut editor: Editor<K, D>, direction: MoveDirection, offset: math.Vec3, land: T) {
+    let .Some(taken) = editor.drag.take() else { return }
+    let drag = move taken
+    let snapped = editor.snapping.snap_offset(drag.pivot, offset, direction)
+    drag.has_changed = snapped != math.Vec3.ZERO
+    editor.set_positions(drag, { position =>
+        let moved = position.add(snapped)
+        if direction == .Ground { moved.y += land.height(math.Vec2.new(moved.x, moved.z)) - land.height(math.Vec2.new(position.x, position.z)) }
+        moved
+    })
+    editor.drag = .Some(move drag)
+}
+
+/// Around y all items turn together around the active one. Around x and z each object turns in its place.
+pub fn Editor.drag_rotate<K, D>(mut editor: Editor<K, D>, axis: Axis, degrees: f32) {
+    let .Some(taken) = editor.drag.take() else { return }
+    let drag = move taken
+    let angle = snap(degrees, editor.snapping.step(editor.snapping.rotation_step))
+    drag.has_changed = angle != 0.0
+    if axis == .Y {
+        let pivot = drag.pivot
+        let rotation = math.Quat.from_rotation_y(angle * std.f32.PI / 180.0)
+        editor.set_positions(drag, { position => rotation.mul_vec3(position.sub(pivot)).add(pivot) })
+    }
+    for item in drag.items {
+        match item.before {
+            .Some(.Object(object)) => {
+                let rotation = object.rotation
+                match axis {
+                    .X => { rotation.x = wrap_degrees(rotation.x + angle) }
+                    .Y => { rotation.y = wrap_degrees(rotation.y + angle) }
+                    .Z => { rotation.z = wrap_degrees(rotation.z + angle) }
+                }
+                editor.level.objects[item.index].rotation = rotation
+            }
+            .Some(.Point(point)) => if axis == .Y { editor.level.points[item.index].heading = wrap_degrees(point.heading + angle) }
+            .Some(.Area(area)) => if axis == .Y { editor.level.areas[item.index].shape = turn_shape(area.shape, angle) }
+            _ => ()
+        }
+        editor.mark_changed(item.id)
+    }
+    editor.drag = .Some(move drag)
+}
+
+priv fn turn_shape(shape: levels.AreaShape, angle: f32) -> levels.AreaShape {
+    match shape {
+        .Box { size, heading } => .Box { size, heading: wrap_degrees(heading + angle) }
+        .Circle(radius) => .Circle(radius)
+    }
+}
+
+priv fn scale_value(value: f32, factor: f32, step: f32, min_value: f32) -> f32 { std.f32.max(snap(value * factor, step), std.f32.max(step, min_value)) }
+
+/// Without an axis it scales all three. It changes objects and the size of areas, each in its place. Points and paths stay.
+pub fn Editor.drag_scale<K, D>(mut editor: Editor<K, D>, axis: Option<Axis>, factor: f32) {
+    let .Some(taken) = editor.drag.take() else { return }
+    let drag = move taken
+    let scale_step = editor.snapping.step(editor.snapping.scale_step)
+    let size_step = editor.snapping.step(editor.snapping.move_step)
+    let (scales_x, scales_y, scales_z) = (axis.is_none() || axis == .Some(.X), axis.is_none() || axis == .Some(.Y), axis.is_none() || axis == .Some(.Z))
+    drag.has_changed = false
+    for item in drag.items {
+        match item.before {
+            .Some(.Object(object)) => {
+                let scale = object.scale
+                if factor != 1.0 {
+                    if scales_x { scale.x = scale_value(scale.x, factor, scale_step, MIN_SCALE) }
+                    if scales_y { scale.y = scale_value(scale.y, factor, scale_step, MIN_SCALE) }
+                    if scales_z { scale.z = scale_value(scale.z, factor, scale_step, MIN_SCALE) }
+                }
+                if scale != object.scale { drag.has_changed = true }
+                editor.level.objects[item.index].scale = scale
+            }
+            .Some(.Area(area)) => {
+                let shape = area.shape
+                let height = area.height
+                if factor != 1.0 {
+                    if scales_y { height = scale_value(height, factor, size_step, MIN_SIZE) }
+                    if scales_x || scales_z { shape = scale_shape(shape, factor, size_step, scales_x, scales_z) }
+                }
+                if shape != area.shape || height != area.height { drag.has_changed = true }
+                editor.level.areas[item.index].shape = shape
+                editor.level.areas[item.index].height = height
+            }
+            _ => ()
+        }
+        editor.mark_changed(item.id)
+    }
+    editor.drag = .Some(move drag)
+}
+
+priv fn scale_shape(shape: levels.AreaShape, factor: f32, step: f32, scales_x: bool, scales_z: bool) -> levels.AreaShape {
+    match shape {
+        .Box { size, heading } => {
+            let width = if scales_x { scale_value(size.x, factor, step, MIN_SIZE) } else { size.x }
+            let depth = if scales_z { scale_value(size.y, factor, step, MIN_SIZE) } else { size.y }
+            .Box { size: math.Vec2.new(width, depth), heading }
+        }
+        .Circle(radius) => .Circle(scale_value(radius, factor, step, MIN_SIZE))
+    }
+}
+
+/// Moves the selection in one step.
+pub fn Editor.move_by<K: std.Clone + std.Storable, D: std.Clone + std.Storable, T: interfaces.Terrain>(mut editor: Editor<K, D>, direction: MoveDirection, offset: math.Vec3, land: T) {
+    if !editor.begin_drag() { return }
+    editor.drag_move(direction, offset, land)
+    editor.finish_drag()
+}
+
+pub fn Editor.rotate_by<K: std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>, axis: Axis, degrees: f32) {
+    if !editor.begin_drag() { return }
+    editor.drag_rotate(axis, degrees)
+    editor.finish_drag()
+}
+
+pub fn Editor.scale_by<K: std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>, axis: Option<Axis>, factor: f32) {
+    if !editor.begin_drag() { return }
+    editor.drag_scale(axis, factor)
+    editor.finish_drag()
+}
+
+/// Puts the lower side of each selected item on the ground.
+pub fn Editor.drop_to_ground<K: Copy + Eq + std.Clone + std.Storable, D: std.Clone + std.Storable, T: interfaces.Terrain>(mut editor: Editor<K, D>, land: T) {
+    if !editor.begin_drag() { return }
+    let .Some(taken) = editor.drag.take() else { return }
+    let drag = move taken
+    editor.set_positions(drag, { position => math.Vec3.new(position.x, land.height(math.Vec2.new(position.x, position.z)), position.z) })
+    for item in drag.items {
+        if item.section != .Objects { continue }
+        let bottom = editor.object_bounds(item.index).min.y
+        editor.level.objects[item.index].position.y = snap(editor.level.objects[item.index].position.y - bottom, 0.0)
+    }
+    for item in drag.items { if item.before is .Some(before) { if editor.item_position(item.id) != .Some(before.position()) { drag.has_changed = true } } }
+    editor.drag = .Some(move drag)
+    editor.finish_drag()
+}

@@ -1,0 +1,159 @@
+namespace level_editor_view
+
+/// The middle of the handles, or the part for one axis.
+@derive(Copy, Eq) enum Handle { Center, Along(level_editor.Axis) }
+
+/// All places are points of the canvas. The drag starts when the mouse has moved a little, so a click never moves anything.
+@derive(Copy) struct HandleDrag {
+    handle: Handle
+    pivot: math.Vec3
+    start: math.Vec2
+    start_value: f32 = 0.0
+    start_ground: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    last_angle: f32 = 0.0
+    angle: f32 = 0.0
+    has_started: bool = false
+}
+
+priv const HANDLE_LENGTH: f32 = 90.0
+priv const RING_SHARE: f32 = 0.8
+priv const RING_CORNERS: u64 = 40
+priv const HANDLE_REACH: f32 = 8.0
+priv const CENTER_REACH: f32 = 11.0
+priv const DRAG_START_DISTANCE: f32 = 3.0
+priv const AXES: [level_editor.Axis; 3] = [.X, .Y, .Z]
+
+fn axis_direction(axis: level_editor.Axis) -> math.Vec3 { match axis { .X => math.Vec3.X, .Y => math.Vec3.Y, .Z => math.Vec3.Z } }
+
+priv fn axis_color(axis: level_editor.Axis) -> MarkColor { match axis { .X => .AxisX, .Y => .AxisY, .Z => .AxisZ } }
+
+/// The length in metres that looks `HANDLE_LENGTH` long on the screen.
+priv fn Screen.handle_length(screen: Screen, view: camera.View, pivot: math.Vec3) -> f32 { HANDLE_LENGTH * screen.projection.pixel_scale / view.pixels_per_meter(view.world_to_screen(pivot).z) }
+
+priv fn ring_point(pivot: math.Vec3, axis: level_editor.Axis, radius: f32, index: u64) -> math.Vec3 {
+    let (sin, cos) = std.f32.sin_cos(index.to_f32() / RING_CORNERS.to_f32() * std.f32.TAU)
+    let (a, b) = (sin * radius, cos * radius)
+    pivot.add(match axis { .X => math.Vec3.new(0.0, a, b), .Y => math.Vec3.new(a, 0.0, b), .Z => math.Vec3.new(a, b, 0.0) })
+}
+
+fn Screen.find_handle(screen: Screen, view: camera.View, pivot: math.Vec3, pointer: math.Vec2) -> Option<Handle> {
+    let .Some(center) = screen.projection.project(view, pivot) else { return .None }
+    let length = screen.handle_length(view, pivot)
+    if screen.tool != .Rotate && pointer.distance(center) <= CENTER_REACH { return .Some(.Center) }
+    let nearest: Option<Handle> = .None
+    let nearest_distance = HANDLE_REACH
+    for axis in AXES {
+        let distance = std.f32.INFINITY
+        if screen.tool == .Rotate {
+            for i in 0..RING_CORNERS {
+                let .Some(from) = screen.projection.project(view, ring_point(pivot, axis, length * RING_SHARE, i)) else { continue }
+                let .Some(to) = screen.projection.project(view, ring_point(pivot, axis, length * RING_SHARE, i + 1)) else { continue }
+                distance = std.f32.min(distance, polygons.segment_distance(pointer, from, to))
+            }
+        } else if screen.projection.project(view, pivot.add(axis_direction(axis).scale(length))) is .Some(tip) {
+            distance = polygons.segment_distance(pointer, center, tip)
+        }
+        if distance < nearest_distance {
+            nearest_distance = distance
+            nearest = .Some(.Along(axis))
+        }
+    }
+    nearest
+}
+
+/// How far along the axis through the pivot the ray of the mouse comes closest.
+priv fn axis_distance(ray: math.Ray, pivot: math.Vec3, direction: math.Vec3) -> Option<f32> {
+    let offset = pivot.sub(ray.origin)
+    let share = direction.dot(ray.dir)
+    let spread = 1.0 - share * share
+    if spread < 1.0e-3 { return .None }
+    .Some((share * offset.dot(ray.dir) - offset.dot(direction)) / spread)
+}
+
+fn Screen.pointer_ray(screen: Screen, view: camera.View, pointer: math.Vec2) -> math.Ray { view.screen_to_ray(pointer.x * screen.projection.pixel_scale, pointer.y * screen.projection.pixel_scale) }
+
+fn Screen.plane_point(screen: Screen, view: camera.View, pointer: math.Vec2, height: f32) -> Option<math.Vec2> {
+    let ray = screen.pointer_ray(view, pointer)
+    if ray.dir.y.abs() < 1.0e-3 { return .None }
+    let distance = (height - ray.origin.y) / ray.dir.y
+    if distance <= 0.0 { return .None }
+    let point = ray.at(distance)
+    .Some(math.Vec2.new(point.x, point.z))
+}
+
+priv fn Screen.pointer_angle(screen: Screen, view: camera.View, pivot: math.Vec3, pointer: math.Vec2) -> f32 {
+    let .Some(center) = screen.projection.project(view, pivot) else { return 0.0 }
+    std.f32.atan2(pointer.y - center.y, pointer.x - center.x)
+}
+
+fn Screen.start_handle_drag(screen: Screen, view: camera.View, handle: Handle, pivot: math.Vec3, pointer: math.Vec2) -> HandleDrag {
+    let start_value = if handle is .Along(axis) { axis_distance(screen.pointer_ray(view, pointer), pivot, axis_direction(axis)) ?? 0.0 } else { 0.0 }
+    HandleDrag { handle, pivot, start: pointer, start_value, start_ground: screen.plane_point(view, pointer, pivot.y) ?? math.Vec2.new(pivot.x, pivot.z), last_angle: screen.pointer_angle(view, pivot, pointer) }
+}
+
+fn Screen.update_handle_drag<K: std.Clone + std.Storable, D: std.Clone + std.Storable, T: interfaces.Terrain>(screen: Screen, mut drag: HandleDrag, mut editor: level_editor.Editor<K, D>, view: camera.View, pointer: math.Vec2, land: T) {
+    if !drag.has_started {
+        if pointer.distance(drag.start) < DRAG_START_DISTANCE || !editor.begin_drag() { return }
+        drag.has_started = true
+    }
+    match screen.tool {
+        .Move => match drag.handle {
+            .Center => if screen.plane_point(view, pointer, drag.pivot.y) is .Some(point) { editor.drag_move(.Ground, math.Vec3.new(point.x - drag.start_ground.x, 0.0, point.y - drag.start_ground.y), land) }
+            .Along(axis) => if axis_distance(screen.pointer_ray(view, pointer), drag.pivot, axis_direction(axis)) is .Some(distance) {
+                editor.drag_move(.Along(axis), axis_direction(axis).scale(distance - drag.start_value), land)
+            }
+        }
+        .Rotate => if drag.handle is .Along(axis) {
+            let angle = screen.pointer_angle(view, drag.pivot, pointer)
+            drag.angle += std.f32.rem_euclid(angle - drag.last_angle + std.f32.PI, std.f32.TAU) - std.f32.PI
+            drag.last_angle = angle
+            // The y of the screen goes down, so a positive turn around an axis towards the camera makes this angle smaller.
+            let direction: f32 = if axis_direction(axis).dot(view.cam.back) >= 0.0 { -1.0 } else { 1.0 }
+            editor.drag_rotate(axis, drag.angle * direction * 180.0 / std.f32.PI)
+        }
+        .Scale => match drag.handle {
+            .Center => editor.drag_scale(.None, scale_factor(pointer.x - drag.start.x - pointer.y + drag.start.y))
+            .Along(axis) => if axis_distance(screen.pointer_ray(view, pointer), drag.pivot, axis_direction(axis)) is .Some(distance) {
+                editor.drag_scale(.Some(axis), scale_factor((distance - drag.start_value) / screen.handle_length(view, drag.pivot) * HANDLE_LENGTH))
+            }
+        }
+    }
+}
+
+/// The length of a handle doubles the size.
+priv fn scale_factor(distance: f32) -> f32 { std.f32.max(1.0 + distance / HANDLE_LENGTH, 0.01) }
+
+fn Screen.draw_handles(screen: Screen, pivot: math.Vec3, mut lines: line_renderer.Renderer<MarkColor>, view: camera.View) {
+    let .Some(center) = screen.projection.project(view, pivot) else { return }
+    let length = screen.handle_length(view, pivot)
+    let pixel_scale = screen.projection.pixel_scale
+    let active: Option<Handle> = if screen.handle_drag is .Some(drag) { .Some(drag.handle) } else { screen.hovered_handle }
+    if screen.tool != .Rotate { draw_square(mut lines, center.scale(pixel_scale), 6.0 * pixel_scale, if active == .Some(.Center) { .Handle } else { .Hover }) }
+    for axis in AXES {
+        let color = if active == .Some(.Along(axis)) { MarkColor.Handle } else { axis_color(axis) }
+        if screen.tool == .Rotate {
+            for i in 0..RING_CORNERS {
+                let .Some(from) = screen.projection.project(view, ring_point(pivot, axis, length * RING_SHARE, i)) else { continue }
+                let .Some(to) = screen.projection.project(view, ring_point(pivot, axis, length * RING_SHARE, i + 1)) else { continue }
+                lines.draw_screen_line(from.scale(pixel_scale), to.scale(pixel_scale), 2.5, color, 1.0)
+            }
+            continue
+        }
+        let .Some(tip) = screen.projection.project(view, pivot.add(axis_direction(axis).scale(length))) else { continue }
+        lines.draw_screen_line(center.scale(pixel_scale), tip.scale(pixel_scale), 3.0, color, 1.0)
+        if screen.tool == .Scale { draw_square(mut lines, tip.scale(pixel_scale), 5.0 * pixel_scale, color) } else { draw_arrow_head(mut lines, center.scale(pixel_scale), tip.scale(pixel_scale), 10.0 * pixel_scale, color) }
+    }
+}
+
+priv fn draw_square(mut lines: line_renderer.Renderer<MarkColor>, center: math.Vec2, half: f32, color: MarkColor) {
+    let corners = [center.add(math.Vec2.new(-half, -half)), center.add(math.Vec2.new(half, -half)), center.add(math.Vec2.new(half, half)), center.add(math.Vec2.new(-half, half))]
+    for i in 0..4 { lines.draw_screen_line(corners[i], corners[(i + 1) % 4], 2.5, color, 1.0) }
+}
+
+priv fn draw_arrow_head(mut lines: line_renderer.Renderer<MarkColor>, from: math.Vec2, tip: math.Vec2, size: f32, color: MarkColor) {
+    let .Some(direction) = tip.sub(from).try_normalize() else { return }
+    let back = tip.sub(direction.scale(size))
+    let side = math.Vec2.new(-direction.y, direction.x).scale(size * 0.5)
+    lines.draw_screen_line(tip, back.add(side), 3.0, color, 1.0)
+    lines.draw_screen_line(tip, back.sub(side), 3.0, color, 1.0)
+}

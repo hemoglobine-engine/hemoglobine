@@ -157,6 +157,39 @@ app.renderer.instances.update(instance_of_crate) { mut instance =>
 - The numbers in `rigid_bodies.Config` are in metres, kilograms and seconds. The mass of two bodies that touch should differ by less than 20 times.
 - `samples/crates` shows all of this but the save.
 
+## A level
+
+```blood
+@derive(Copy, Eq, std.Json) enum Kind { Wall, Crate, Gem }
+@derive(Copy, std.Json) struct ObjectData { pub points: u64 = 0 }
+@derive(Copy, Eq, std.Json) enum PointName { PlayerStart }
+
+let level: levels.Level<Kind, ObjectData> = levels.Level.load("level.json")?
+let start = level.require_point(PointName.PlayerStart)?.position
+for object in level.objects { add_instance(object.id, object.kind, object.position, object.orientation(), object.scale) }
+
+let editor = level_editor.Editor.new(move level, move palette)       // One PaletteEntry for each kind
+let screen = level_editor_view.Screen.new()
+// In each frame of the editor, after app.begin_scene(screen.camera.to_camera())
+if screen.update(mut editor, mut app.canvas, app.renderer.view, pointer, ground) == .Save { editor.save()? }
+editor.take_changed_ids(mut changed_ids)                             // Make the instances of these ids again
+screen.draw_marks(editor, mut lines, app.renderer.view, ground)      // Into a line_renderer.Renderer<level_editor_view.MarkColor>
+screen.draw(editor, mut app.canvas, app.renderer.view, pointer)
+```
+
+- Start with a file that has only `{"next_id": 1, "objects": [], "points": [], "areas": [], "paths": []}`, and build the rest in the editor.
+- A save of the game keeps a `levels.ItemId`, never the index of an object. The index changes when somebody deletes an object before it.
+- `require_point`, `require_area` and `require_path` take an enum of the game. A name that the level lacks gives an error at the start, and not in the middle of the game.
+- An id of `take_changed_ids` that `level.find_object` does not find belongs to a deleted object, or to a point, an area or a path.
+- The editor changes only the level. Make the solids and the paths of the game again when the player goes back to play, and call `screen.close(mut editor)` before.
+- Pause the rules with `app.set_paused(true)` while the editor is open. Open it with a key only when `AppConfig.is_development` is on, so the players never see it.
+- The marks need `line_renderer` in `AppConfig.shader_files` and `line_renderer.shader_header()` in `AppConfig.shader_headers`. Take the colours from `level_editor_view.line_style()`.
+- `PaletteEntry.bounds` is the size of a kind at scale 1, around its position. The mouse finds the object by it.
+- The editor shows each key of the data of an object. An `Option` that is `.None` has no key in the list, so give each value a default.
+- Points and paths have no scale. A group scales each object at its own place.
+- Cmd+W and Cmd+Q end the game, also in the editor. Save before.
+- `samples/level_editor` shows all of this. There F1 opens the editor in each build.
+
 ## Shapes without a file
 
 A first version of a game needs no models:
