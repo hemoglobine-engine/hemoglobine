@@ -244,7 +244,7 @@ radio_view.draw(mut canvas, radio, hour, now)
 let texts = menus.Texts {
     title: "MY GAME", rows: [(.Continue, "Continue"), (.NewGame, "New Game"), (.Load, "Load"), (.Settings, "Settings"), (.Quit, "Quit")]
     pause_title: "PAUSED", pause_rows: [(.Resume, "Resume"), (.Save, "Save"), (.Load, "Load"), (.Settings, "Settings"), (.MainMenu, "Main Menu"), (.Quit, "Quit")]
-    slot_names: ["Slot 1", "Slot 2", "Slot 3"], new_game: "New Game", loading: "Loading", load_failed: "This save does not load", back: "Back", empty: "Empty", broken: "Damaged", outdated: "Old version"
+    slot_names: ["Slot 1", "Slot 2", "Slot 3"], new_game: "New Game", loading: "Loading", load_failed: "This save does not load", overwrite: "Overwrite this save?", yes: "Yes", no: "No", back: "Back", empty: "Empty", broken: "Damaged", outdated: "Old version"
 }
 ```
 
