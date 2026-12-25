@@ -32,6 +32,8 @@ A module is one folder with one concern. The folder name is its namespace.
 | `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain`, `Navigator`, `Shape2D`. The cell grid | |
 | `data_tables` | JSON data tables, with errors that name the file and the key | |
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
+| `geometry` | Small maths that all modules share: angles and directions, interpolation, smooth steps | |
+| `format` | Numbers and positions as text | |
 | `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error | |
 | `turns` | Turn order by initiative or by side: who joins and leaves, rounds, and the action budget of a turn | `interfaces` |
 | `command_queue` | Queued commands that run, fail or expire, and the one command that the player plans while the game is paused | `interfaces` |
@@ -57,10 +59,10 @@ A module is one folder with one concern. The folder name is its namespace.
 | `destruction` | Hit points of objects, their damage stages, falling trees and bridges, a pool of destructible objects | `copy_on_write`, `interfaces` |
 | `collision` | Colliders, structures with floors and doors, line of sight past them, and moving a point out of a collider | `asset_cache`, `copy_on_write`, `destruction`, `interfaces` |
 | `character_controller` | One body that walks, runs, follows a path, slides, falls, jumps, vaults and climbs over any ground that the game describes | |
-| `easing` | Smoothed values, and angles that wrap | |
-| `vehicles` | Vehicle kinds, driving on a road, suspension, jumps, impacts, seats and doors, fuel, damage, keys, and a driver AI that follows a path | `easing`, `interfaces` |
+| `easing` | Values that follow a target smoothly | |
+| `vehicles` | Vehicle kinds, driving on a road, suspension, jumps, impacts, seats and doors, fuel, damage, keys, and a driver AI that follows a path | `geometry`, `interfaces` |
 | `vehicles_view` | The rig of a moving vehicle: wheels, doors, steering, lamps, and the hands and feet of each rider | `locomotion`, `skeleton`, `vehicles` |
-| `animals` | Herds that graze and flee, animals that guard a den, young that follow, steering around obstacles, bird flocks, and poultry with a leader | `easing`, `interfaces`, `rand`, `save` |
+| `animals` | Herds that graze and flee, animals that guard a den, young that follow, steering around obstacles, bird flocks, and poultry with a leader | `easing`, `geometry`, `interfaces`, `rand`, `save` |
 | `inventory` | Items in a grid, in slots or in a pile: free space, stacks, moves, weight | |
 | `house_generator` | A house from a type and a seed: rooms, inner walls, doorways and furniture, with a free path to each | `rand` |
 | `power_grid` | Power sources, consumers and switches: who supplies whom, damage, and timed repairs | |
@@ -87,10 +89,10 @@ A module is one folder with one concern. The folder name is its namespace.
 | `time_of_day` | Date, hour and sun position | |
 | `camera` | Camera, frame constants, frustum culling | |
 | `interaction` | Interactive objects: ray test, distance, mouse hover, the nearest object of each rank. Timed tasks with progress, a pause and a result | `camera` |
-| `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way | `camera`, `easing` |
+| `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way | `camera`, `easing`, `geometry` |
 | `shader_library` | Loads shader sources, draws fullscreen passes | `platform` |
 | `line_renderer` | Lines and dashes in the scene with a width in pixels: in front of objects, faint behind them, or on top of all | `camera`, `platform`, `shader_library` |
-| `ui` | Canvas, shapes, text, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones | `fonts`, `platform`, `shader_library` |
+| `ui` | Canvas, shapes, text, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones | `fonts`, `geometry`, `platform`, `shader_library` |
 | `scope` | Aiming through a scope or binoculars: raise and lower, zoom, sway, recoil | `camera`, `camera_rig` |
 | `scope_view` | The picture of the scope around the view, with a reticle and glare | `platform`, `scope`, `shader_library` |
 | `indicators` | Marks that show what a click does: paths, paths with a cost, rings, throw arcs, view cones, arrows, label placement, and a cursor that says why not | `camera`, `line_renderer`, `ui` |
@@ -108,8 +110,8 @@ A module is one folder with one concern. The folder name is its namespace.
 | `journal_screen` | Journal pages that turn, text input, crossed out entries and a pile of offers. It reports what the player did. `DefaultPainter` is a ready look | `journal`, `platform`, `ui` |
 | `map_screen` | A map view that pans and zooms, hover, labels that do not overlap, a legend and a scale bar. `DefaultPainter` is a ready look | `map`, `platform`, `ui` |
 | `rest_screen` | A dialog that picks the hours, with the daylight of each hour, and an overlay while time passes | `platform`, `ui` |
-| `music_screen` | A music player: songs and playlists as rows, buttons, a volume wheel, a disc tray, a toast with the new song. `DefaultPainter` is a ready look | `music`, `platform`, `ui` |
-| `radio_screen` | A radio: power switch, knob, tuning scale, a needle, and a message feed. `DefaultPainter` is a ready look | `platform`, `radio`, `ui` |
+| `music_screen` | A music player: songs and playlists as rows, buttons, a volume wheel, a disc tray, a toast with the new song. `DefaultPainter` is a ready look | `geometry`, `music`, `platform`, `ui` |
+| `radio_screen` | A radio: power switch, knob, tuning scale, a needle, and a message feed. `DefaultPainter` is a ready look | `geometry`, `platform`, `radio`, `ui` |
 | `tile_streaming` | Sparse textures, masks and buffers that follow the camera | `platform` |
 | `shadows` | Shadow maps of the sun, for static and for moving objects | `camera`, `platform` |
 | `lighting` | Lamps and their shadow maps | `camera`, `platform` |
@@ -124,7 +126,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `weather_view` | Rain and snow in the view, gusts as lines, dry areas, roofs that catch snow | `camera`, `interfaces`, `models`, `rand`, `weather` |
 | `model_renderer` | Draws many models in few calls, for the camera and for each shadow map | `camera`, `models`, `platform`, `shader_library`, `shadows`, `skeleton` |
 | `flat_renderer` | A ready renderer in flat colours, built only from the modules above | `camera`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
-| `fog_of_war` | Unexplored, explored and visible ground, the view cone of each observer, light pools | `easing`, `interfaces` |
+| `fog_of_war` | Unexplored, explored and visible ground, the view cone of each observer, light pools | `geometry`, `interfaces` |
 | `fog_of_war_view` | The fog texture, and the view cones as draw lists | `fog_of_war`, `interfaces`, `platform`, `tile_streaming` |
 | `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, audio, fixed steps, frame counter | `audio`, `camera`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `models`, `platform`, `rand`, `skylight`, `timing`, `ui` |
 
