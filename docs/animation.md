@@ -150,6 +150,24 @@ These functions place a limb each frame, before `locomotion.solve_limb`:
 - `locomotion.kneeling_hip_height` gives the height of the hip joint of a person on one knee, whose rear knee and shin lie on the ground.
 - `skeleton.flat_hand_rotation` turns a hand from the direction of its fingers and the direction of its palm, for a palm on a surface.
 
+## Fit a clip to the situation
+
+`samples/warping/run.sh NAME` prints what each technique changes, as a number with it and without it.
+
+### End a motion on a target (motion warping)
+
+A clip source can name windows beside its `events`: `"warp_windows": [{"name": "landing", "from": 0.2, "to": 1.1}]`. The times are seconds of the clip. The build refuses a window that lies outside the clip.
+
+1. Play the clip in a slot with `root_motion: true`.
+2. After each `Animator.step`, call `Animator.warp_root(set, body, scale, targets)`. `body` is the place of the person in the world. An `animation.WarpTarget` gives a place and a turn for the name of a window.
+3. Move the person by the `RootStep` that comes back: `root` on the ground, already multiplied by `scale`, and `rise` in height.
+
+- At the end of the window the person stands exactly on the target. A target that moves is followed.
+- The correction grows with the way that the root travels, so a foot that stands is not pushed. In a window where the root does not travel, it grows with the time.
+- Without a target for the window, the clip plays as it is.
+- A window that is still open when the slot starts to blend out ends there, and the person is on the target at that time.
+- `Clip.warp_window(name)` fails when the clip has no such window. Call it once at load.
+
 ## Place the hips of a person who stands or moves
 
 The game gives the hips that its stance wants, and gets the place back:
