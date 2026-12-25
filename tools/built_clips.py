@@ -1,4 +1,4 @@
-"""Finds built clips that are not made from their present sources, and counts those with an open hold. modules.py runs it."""
+"""Finds built clips that do not fit to their records, and names those that are open, earlier or not built. modules.py runs it."""
 import hashlib
 import json
 import pathlib
@@ -53,6 +53,11 @@ def record(creature, name, clip, verdict):
     return f"{whole.hexdigest()} {hashlib.sha256(clip).hexdigest()} {verdict}\n"
 
 
+# For a clip that stays although its sources have changed since.
+def earlier_record(clip):
+    return f"{hashlib.sha256(clip).hexdigest()} earlier\n"
+
+
 def folder_of(creature):
     return ASSETS / "animation" if creature == HUMAN else ASSETS / "animation" / creature
 
@@ -72,27 +77,32 @@ def faults():
         if creature in unknown:
             continue
         folder = folder_of(creature)
-        sources = {path.stem for path in (folder / "clips").glob("*.json")}
-        gaits = folder / "gaits.json"
-        if gaits.exists():
-            sources |= {name for gait in json.loads(gaits.read_text())["gaits"] for name in gait_clips(gait)}
-        sources |= names_in(folder / "steps.json", "steps")
+        sources = sources_of(creature)
         built = {path.stem for path in (folder / "built").glob("*.clip")}
         option = "" if creature == HUMAN else f" --creature {creature}"
         for name in sorted(sources | built):
             where = f"{(folder / 'built' / name).relative_to(ROOT)}.clip"
             if name not in sources:
                 out.append(f"{where}: it has no source")
-            elif name not in built:
-                out.append(f"{where}: it was never built. samples/studio/run.sh build {name}{option}")
-            else:
+            elif name in built:
                 clip = folder / "built" / f"{name}.clip"
                 stored = clip.with_suffix(".sources")
-                if not stored.exists() or stored.read_text() not in [record(creature, name, clip.read_bytes(), verdict) for verdict in ("solved", "open")]:
+                if not stored.exists() or stored.read_text() not in [earlier_record(clip.read_bytes()), *(record(creature, name, clip.read_bytes(), verdict) for verdict in ("solved", "open"))]:
                     out.append(f"{where}: it is not made from its present sources. Run samples/studio/run.sh build {name}{option}, then copy {name}.clip and {name}.sources")
     return out
 
 
-# The clips that miss a hold: the build measured it and wrote it into the record.
-def open_clips():
-    return [f"{creature} {path.stem}" for creature in creatures() for path in sorted((folder_of(creature) / "built").glob("*.sources")) if path.read_text().endswith(" open\n")]
+def sources_of(creature):
+    folder = folder_of(creature)
+    gaits = folder / "gaits.json"
+    out = {path.stem for path in (folder / "clips").glob("*.json")} | names_in(folder / "steps.json", "steps")
+    return out | ({name for gait in json.loads(gaits.read_text())["gaits"] for name in gait_clips(gait)} if gaits.exists() else set())
+
+
+# "open": the build measured a hold that the body misses. "earlier": the clip is older than its sources.
+def clips_with(verdict):
+    return [f"{creature} {path.stem}" for creature in creatures() for path in sorted((folder_of(creature) / "built").glob("*.sources")) if path.read_text().endswith(f" {verdict}\n")]
+
+
+def not_built():
+    return [f"{creature} {name}" for creature in creatures() for name in sorted(sources_of(creature)) if not (folder_of(creature) / "built" / f"{name}.clip").exists()]

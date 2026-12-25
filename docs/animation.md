@@ -326,7 +326,7 @@ The only number in this decision is `SOLVED` in `ik/holds.blood` (0.5 mm), the p
 
 A gait whose solver holds nothing exactly is `NOT SOLVED`. The build says so, because nobody has asked the question.
 
-Each built clip gets a file `NAME.sources`, which ends in `solved`, or in `open` when the body misses a hold. `tools/modules.py` refuses a built clip whose sources have changed since, and names the open ones, so nobody takes an open clip for a solved one. `samples/studio/run.sh check [NAME ...] --creature NAME` names the built clips that are not the solved clips of their sources. It solves nothing. With the name of a clip it also prints its measurements.
+Each built clip gets a file `NAME.sources`, which ends in `solved`, or in `open` when the body misses a hold. `tools/modules.py` refuses a built clip whose sources have changed since, and names the open ones, so nobody takes an open clip for a solved one. A clip that stays although its sources have changed gets a record that ends in `earlier`. The tool names these too, and the sources that have no built clip yet. `samples/studio/run.sh check [NAME ...] --creature NAME` names the built clips that are not the solved clips of their sources. It solves nothing. With the name of a clip it also prints its measurements.
 
 The solver sees only its own frames. So `animation_check.check` reads the written clip again and plays it at 240 poses a second. Between two frames it bends the joints as the game does. It prints the largest distance from what was solved, and names each hold that is off by more than that precision. This does not change the answer.
 
