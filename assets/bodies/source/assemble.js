@@ -123,7 +123,7 @@ export function with_eyes(l, index) {
     const e = sphere(c, 12, rings), base = l.pos.length / 3;
     for (let i = 0; i < e.pos.length; i += 3) {
       const n = unit(sub([e.pos[i], e.pos[i + 1], e.pos[i + 2]], c)), turn = Math.acos(Math.min(1, -n[2]));
-      l.normals.push(...n); l.tones.push(turn < 0.2 ? 8 : turn < 0.46 ? 60 : 200, 255, 0, 0);
+      l.normals.push(...n); l.tones.push(turn < 0.2 ? 5 : turn < 0.46 ? 38 : 128, 255, 0, 0);
     }
     l.pos.push(...e.pos); tris.push(...e.tris.map(v => v + base));
   }

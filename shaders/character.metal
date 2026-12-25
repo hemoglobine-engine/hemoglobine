@@ -42,7 +42,7 @@ vertex CharacterV character_vs(uint i [[vertex_id]], uint k [[instance_id]], con
     CharacterV o;
     o.at = to_clip(v, c.p);
     o.n = c.n;
-    o.tint = saturate(color.rgb * pow(float3(max(c.tone, 0.02)), float3(0.75, 1.1, 1.15)));
+    o.tint = saturate(color.rgb * (c.tone > 1 ? 1 - (c.tone - 1) * float3(0.08, 0.85, 0.75) : pow(float3(max(c.tone, 0.02)), float3(0.75, 1.1, 1.15))));
     o.gloss = color.a;
     return o;
 }
