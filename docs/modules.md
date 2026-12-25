@@ -51,8 +51,8 @@ A new game needs the core modules. Take the others one by one when the game need
 | `shadows` | Shadow maps of the sun, for static and for moving objects | `camera`, `platform` |
 | `lighting` | Lamps and their shadow maps | `camera`, `platform` |
 | `skylight` | Sky colours by hour, and light from the open sky | `camera`, `platform`, `shader_library`, `time_of_day` |
-| `model_renderer` | Draws many models in few calls, for the camera and for each shadow map | `camera`, `models`, `platform`, `shader_library`, `shadows`, `skeleton` |
-| `flat_renderer` | A ready renderer in flat colours, built only from the modules above | `camera`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
+| `model_renderer` | Loads groups of models, keeps their instances behind handles, and draws them in few calls, for the camera and for each shadow map. Sorts transparent models and glass | `camera`, `models`, `platform`, `shader_library`, `shadows`, `skeleton` |
+| `flat_renderer` | A ready renderer in flat colours, built only from the modules above. The game can draw into its scene pass | `camera`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
 | `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, audio, fixed steps with pause and time scale, frame counter | `audio`, `camera`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `model_renderer`, `models`, `platform`, `rand`, `shader_library`, `skylight`, `timing`, `ui` |
 
 ### Common: worlds, bodies, cameras and tools for many kinds of games
@@ -81,7 +81,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `portrait` | Pictures of a person for a screen: framing, light, size, and when to redraw. `DefaultPainter` is a ready look for a mesh of `appearance` | `appearance`, `camera`, `platform`, `shader_library` |
 | `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, compass, toasts, animated lists, a log, a focus panel, segmented bars, banners. `DefaultPainter` is a ready HUD | `platform`, `ui` |
 | `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd | `camera`, `ui` |
-| `effects_view` | Turns `effects` into instance lists for one view, with no look of its own | `camera`, `effects` |
+| `effects_view` | Turns `effects` into instance lists for one view, and draws them as soft streaks and rings in the colours of the game | `camera`, `effects`, `platform`, `shader_library` |
 | `debug` | A debug panel of live values: buttons, sliders, lines of text | `platform`, `ui` |
 | `replay` | Scripts that press keys and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `controls`, `platform`, `rand` |
 | `menus` | Menus around a game: main menu, save slots, options, loading screen, confirm dialog, end screen, and transitions. `DefaultPainter` is a ready look | `platform`, `save`, `settings`, `ui` |

@@ -8,9 +8,10 @@ Hemoglobine is a game engine in the Blood language. It runs on macOS on Apple si
 
 ```blood
 fn run() needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError } {
-    let config = application.AppConfig { title: TITLE, shader_dirs: [SHADERS], font: "assets/fonts/IBMPlexSans.ttf", model_folder: "assets/models", models: ["barrel"] }
+    let config = application.AppConfig { title: TITLE, shader_dirs: [SHADERS], font: "assets/fonts/IBMPlexSans.ttf" }
     let app = application.App.new(config)?
-    app.renderer.instances.push(model_renderer.ModelInstance { model: 0, position: math.Vec3.ZERO, is_moving: true })
+    let models = app.load_models("start", "assets/models", ["barrel"])?
+    let barrel = app.renderer.instances.add(model_renderer.ModelInstance { model: models[0], position: math.Vec3.ZERO, is_moving: true })
     let sky = skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour: 9.0, latitude: 47.0 })
     let orbit = camera.Camera.orbit(math.Vec3.new(0.0, 0.5, 0.0), 30.0, 15.0, 4.0, 40.0)
     let runner = app.open_window(config)
@@ -24,7 +25,8 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails
             previous_angle = angle
             angle += TURN_SPEED * app.steps.seconds
         }
-        app.renderer.instances[0].rotation = math.Quat.from_rotation_y(std.f32.lerp(previous_angle, angle, app.steps.fraction))
+        let rotation = math.Quat.from_rotation_y(std.f32.lerp(previous_angle, angle, app.steps.fraction))
+        app.renderer.instances.update(barrel) { mut instance => instance.rotation = rotation }
         let top = app.begin_scene(orbit).world_to_screen(math.Vec3.new(0.0, 1.1, 0.0))
         let x = top.x / app.renderer.view.w * app.canvas.w
         let y = top.y / app.renderer.view.h * app.canvas.h
@@ -50,12 +52,12 @@ Each folder is one module with one concern. [`docs/modules.md`](docs/modules.md)
 
 A game chooses one of two ways:
 
-- It uses `flat_renderer.Renderer`. It gives models and a list of instances, and gets a finished picture.
+- It uses `flat_renderer.Renderer`. It loads groups of models, adds instances, and gets a finished picture. It can draw particles, lines and its own things into the scene.
 - It writes its own passes on `camera`, `shadows`, `lighting`, `shader_library` and `tile_streaming`. It can add its own fields to `View` with `camera.shader_header(fields)`.
 
 ## Samples
 
-`samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. Its models are placeholders. `static_world` holds its walls, floors and door. It also opens each screen of the engine in the ready look `DefaultPainter`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
+`samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. Its models are placeholders. Sparks fly when the lamp goes on or off. `static_world` holds its walls, floors and door. It also opens each screen of the engine in the ready look `DefaultPainter`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
 
 ```zsh
 samples/room/run.sh

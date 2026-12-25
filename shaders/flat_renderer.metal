@@ -1,3 +1,5 @@
+#include "model_placement.metal"
+
 static inline float gloss(float3 n, float3 to_eye, float3 to_light, float rough) {
     float3 h = normalize(to_eye + to_light);
     float a = max(rough * rough, 0.02), a2 = a * a, nh = saturate(dot(n, h)), lh = saturate(dot(to_light, h));
@@ -5,24 +7,13 @@ static inline float gloss(float3 n, float3 to_eye, float3 to_light, float rough)
     return a2 / (d * d) * (0.04 + 0.96 * pow(1 - lh, 5.0)) / max(4 * lh * lh, 0.2);
 }
 
-fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS,
-                         depth2d<float> depth [[texture(0)]], texture2d<float> normals [[texture(1)]], texture2d<float> tints [[texture(2)]],
-                         texture2d<float> skylight [[texture(3)]], SUN_ARGS, LAMP_ARGS) {
-    uint2 at = uint2(in.at.xy);
-    float z = depth.read(at);
-    if (z <= 0) {
-        float3 d = normalize(point_at(v, in.at.xy, 1) - v.eye.xyz);
-        float disc = smoothstep(0.99985, 0.99992, dot(d, v.sun.xyz));
-        return float4(sky_to(v, sky_colors, d) + sky_colors.sun.rgb * 20 * disc, 1);
-    }
-    float3 p = point_at(v, in.at.xy, z), n = normals.read(at).xyz, ray = p - v.eye.xyz;
-    float dist = length(ray);
-    float3 to_eye = -ray / dist;
-    float4 tint = tints.read(at);
-    float kind = round(tint.a * 255), rough = kind < 128 ? 1 - kind / 127 : 1, glows = kind < 128 ? 0 : (kind - 128) / 127;
-    float3 own = to_linear(tint.rgb);
+struct SurfacePoint { float3 p, n, color; float rough, glows; };
 
-    Open sky = sky_filled(v, skylight, depth, normals, in.at.xy, p, n, dist);
+static inline float3 lit_color(constant View& v, constant SkyData& sky_colors, constant RenderSettings& settings, constant SunShadowData& sun, SunTex sun_maps,
+                               constant LightList& lamps, depth2d<float> lamp_map, SurfacePoint s, Open sky) {
+    float3 p = s.p, n = s.n, ray = p - v.eye.xyz;
+    float dist = length(ray), rough = s.rough;
+    float3 to_eye = -ray / dist;
     float within = saturate(1 - 2.2 * sky.all), down = 0.5 - 0.5 * n.y;
     float3 day = sky_colors.sun.rgb * max(v.sun.y, 0.0) + mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6);
     float3 light = sky.light + sky_colors.ground.rgb * day * sky.all * (0.35 + 0.65 * down) + settings.fill_light * day * (0.75 + 0.25 * n.y);
@@ -30,7 +21,7 @@ fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], S
 
     float facing = dot(n, v.sun.xyz);
     if (facing > 0) {
-        Lit lit = sun_at(v, sun, SUN_TEX, p + n * (1.5 * sun.static_texel * (1 - facing)), n, view_depth(v, p));
+        Lit lit = sun_at(v, sun, sun_maps, p + n * (1.5 * sun.static_texel * (1 - facing)), n, view_depth(v, p));
         float open = lit.common * lit.trees * smoothstep(0.0, 0.08, facing);
         light += sky_colors.sun.rgb * facing * open;
         shine += sky_colors.sun.rgb * facing * open * gloss(n, to_eye, v.sun.xyz, rough);
@@ -52,9 +43,73 @@ fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], S
     float edge = pow(1 - saturate(dot(n, to_eye)), 5.0) * (1 - rough) * (1 - rough);
     shine += sky_to(v, sky_colors, reflect(-to_eye, n)) * sky.all * (0.04 * (1 - rough) + 0.6 * edge);
 
-    float3 c = own * light + shine + own * glows * settings.glow_strength;
+    float3 c = s.color * light + shine + s.color * s.glows * settings.glow_strength;
     float lost = 1 - exp(-dist * settings.mist_density);
-    return float4(mix(c, sky_to(v, sky_colors, normalize(float3(ray.x, max(ray.y, 0.02 * dist), ray.z))), lost), 1);
+    return mix(c, sky_to(v, sky_colors, normalize(float3(ray.x, max(ray.y, 0.02 * dist), ray.z))), lost);
+}
+
+static inline SurfacePoint surface_point(float3 p, float3 n, float4 tint) {
+    float kind = round(tint.a * 255);
+    return { p, n, to_linear(tint.rgb), kind < 128 ? 1 - kind / 127 : 1, kind < 128 ? 0 : (kind - 128) / 127 };
+}
+
+fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS,
+                         depth2d<float> depth [[texture(0)]], texture2d<float> normals [[texture(1)]], texture2d<float> tints [[texture(2)]],
+                         texture2d<float> skylight [[texture(3)]], SUN_ARGS, LAMP_ARGS) {
+    uint2 at = uint2(in.at.xy);
+    float z = depth.read(at);
+    if (z <= 0) {
+        float3 d = normalize(point_at(v, in.at.xy, 1) - v.eye.xyz);
+        float disc = smoothstep(0.99985, 0.99992, dot(d, v.sun.xyz));
+        return float4(sky_to(v, sky_colors, d) + sky_colors.sun.rgb * 20 * disc, 1);
+    }
+    float3 p = point_at(v, in.at.xy, z), n = normals.read(at).xyz;
+    Open sky = sky_filled(v, skylight, depth, normals, in.at.xy, p, n, length(p - v.eye.xyz));
+    return float4(lit_color(v, sky_colors, settings, sun, SUN_TEX, lamps, lamp_map, surface_point(p, n, tints.read(at)), sky), 1);
+}
+
+struct TransparentV { float4 at [[position]]; float3 p, n; float4 tint [[flat]]; float opacity [[flat]]; };
+
+vertex TransparentV transparent_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], MODEL_ARGS, MODEL_TINT_ARGS) {
+    constant Stand& s = stands[shown[k]];
+    TransparentV o;
+    o.p = placed(s, bones, verts + i * 9, o.n);
+    o.at = to_clip(v, o.p);
+    float4 own = unpack_unorm4x8_to_float(tints[i]);
+    o.tint = float4(own.rgb * unpack_unorm4x8_to_float(s.tint).rgb, own.a);
+    o.opacity = s.more.x;
+    return o;
+}
+
+fragment float4 transparent_fs(TransparentV in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS) {
+    float3 n = normalize(in.n);
+    Open sky = { mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.5 + 0.5 * n.y), 1 };
+    return float4(lit_color(v, sky_colors, settings, sun, SUN_TEX, lamps, lamp_map, surface_point(in.p, n, in.tint), sky), 1) * in.opacity;
+}
+
+struct GlassV { float4 at [[position]]; float3 p; float3 n [[flat]]; float opacity [[flat]]; };
+
+vertex GlassV glass_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], MODEL_ARGS, MODEL_PANE_ARGS) {
+    constant Stand& s = stands[shown[2 * k]];
+    const device ModelPane& pane = panes[shown[2 * k + 1]];
+    float3 corner = i == 0 ? pane.a.xyz : i == 1 ? pane.b.xyz : pane.c.xyz;
+    GlassV o;
+    o.n = normalize(cross(pane.b.xyz - pane.a.xyz, pane.c.xyz - pane.a.xyz));
+    o.p = placed_point(s, bones, uint(pane.b.w), corner, o.n);
+    o.at = to_clip(v, o.p);
+    o.opacity = s.more.x * share_of(pane.a.w, s.f);
+    return o;
+}
+
+constant float GLASS_ABSORPTION = 0.08;
+
+fragment float4 glass_fs(GlassV in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS) {
+    float3 ray = in.p - v.eye.xyz;
+    float dist = length(ray);
+    float3 to_eye = -ray / dist, n = dot(in.n, to_eye) < 0 ? -in.n : in.n, mirrored = reflect(-to_eye, n);
+    float fresnel = 0.04 + 0.96 * pow(1 - saturate(dot(n, to_eye)), 5.0), kept = exp(-dist * settings.mist_density);
+    float3 c = sky_to(v, sky_colors, mirrored) + sky_colors.sun.rgb * 20 * smoothstep(0.9995, 0.9999, dot(mirrored, v.sun.xyz));
+    return float4(c * fresnel, fresnel + GLASS_ABSORPTION * (1 - fresnel)) * in.opacity * kept;
 }
 
 static inline float3 fits(float3 c) {
