@@ -1,0 +1,123 @@
+namespace compendium_run
+
+priv const WALK_ROWS: [str; 5] = ["walk_1", "walk_2", "walk_3", "walk_4", "walk_5"] // WALK-3, table 6-1
+priv const WALK_SCALARS: [str; 3] = ["stride_length_L", "duty_factor", "step_width_L"]
+priv const WALK_CURVES: [str; 19] = [
+    "foot_pitch", "ball_up_mL", "toe_up_mL", "ball_fwd_stride", "knee_flexion"
+    "pelvis_fwd_mL", "pelvis_side_mL", "pelvis_yaw", "pelvis_roll", "pelvis_tilt"
+    "trunk_lean", "trunk_side", "shoulder_yaw", "shoulder_roll", "upperarm_flex", "upperarm_out", "elbow_flex", "head_yaw", "head_roll"
+]
+priv const WALK_LIMIT: f64 = 0.75 // WALK-3
+priv const TURN_PER_STEP: f64 = 75.0 * DEGREE // MOVE-4, code/walk.py
+priv const STAND_REACH: f64 = 0.9937 // WALK-11, code/walk.py
+priv const SAMPLES_PER_STRIDE: u64 = 100 // WALK-5, code/walk.py Gait.curve
+
+priv struct WalkRow { speed_hat: f64, scalars: Vec<f64> = [], curves: Vec<Vec<f64>> = [], means: Vec<f64> = [] }
+
+priv fn WalkRow.read(data: std.json.Value, key: str, path: str) -> WalkRow fails { data_tables.DataError } {
+    let row = WalkRow { speed_hat: data_tables.require_number(data, "$key.scalars.speed_hat.mean", path)? }
+    for name in WALK_SCALARS { row.scalars.push(data_tables.require_number(data, "$key.scalars.$name.mean", path)?) }
+    for name in WALK_CURVES {
+        let values = data_tables.require_numbers(data, "$key.curves.$name.mean", path)?
+        if values.len() != SAMPLES_PER_STRIDE + 1 { fail data_tables.make_error("$path: $key.curves.$name needs 101 samples") }
+        let total: f64 = 0.0
+        for i in 0..SAMPLES_PER_STRIDE { total += values[i] }
+        row.means.push(total / SAMPLES_PER_STRIDE.to_f64())
+        row.curves.push(move values)
+    }
+    row
+}
+
+pub struct WalkGait {
+    pub sheet: RigSheet
+    pub length: f64
+    pub speed: f64 = 0.0
+    pub stride: f64 = 0.0
+    pub period: f64 = 0.0
+    pub duty: f64 = 0.0
+    pub width: f64 = 0.0
+    pub slow: f64 = 0.0
+    rows: Vec<WalkRow> = []
+    low: u64 = 0
+    share: f64 = 0.0
+}
+
+pub fn WalkGait.load(speed: f64, sheet: RigSheet, path: str, turn: f64 = 0.0) -> WalkGait needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let data = data_tables.read_json(path)?
+    let gait = WalkGait { sheet, length: sheet.thigh + sheet.shank + sheet.ankle_up }
+    for key in WALK_ROWS {
+        let row = WalkRow.read(data, key, path)?
+        let last = gait.rows.len()
+        if row.speed_hat <= 0.0 || last > 0 && row.speed_hat <= gait.rows[last - 1].speed_hat { fail data_tables.make_error("$path: $key needs an increasing speed_hat") }
+        gait.rows.push(move row)
+    }
+    gait.set_speed(speed, turn)?
+    gait
+}
+
+// WALK-3, MOVE-4. The five recordings stay loaded when the requested speed or turn changes.
+pub fn WalkGait.set_speed(mut gait: WalkGait, speed: f64, turn: f64 = 0.0) fails { data_tables.DataError } {
+    let scale = std.f64.sqrt(G * gait.length)
+    let speed_hat = speed / scale
+    if !std.f64.is_finite(speed_hat) || speed_hat < 0.0 || speed_hat > WALK_LIMIT || !std.f64.is_finite(turn) {
+        fail data_tables.make_error("WALK-3: cannot walk at $speed m/s with a leg of ${gait.length} m and a turn of $turn rad/s")
+    }
+    let low: u64 = 0
+    while low + 2 < gait.rows.len() && speed_hat > gait.rows[low + 1].speed_hat { low += 1 }
+    let first = gait.rows[0].speed_hat
+    let a = gait.rows[low].speed_hat
+    let b = gait.rows[low + 1].speed_hat
+    gait.low = low
+    gait.share = std.f64.clamp((speed_hat - a) / (b - a), 0.0, 1.0)
+    gait.speed = speed
+    gait.slow = std.f64.min(1.0, speed_hat / first)
+    gait.period = gait.num("stride_length_L") * gait.length / std.f64.max(speed, first * scale)
+    if turn != 0.0 { gait.period = std.f64.min(gait.period, TURN_PER_STEP / std.f64.abs(turn)) }
+    gait.stride = speed * gait.period
+    gait.duty = gait.num("duty_factor")
+    gait.width = gait.num("step_width_L") * gait.length
+}
+
+pub fn WalkGait.num(gait: WalkGait, name: str) -> f64 {
+    for i in 0..WALK_SCALARS.len() {
+        if WALK_SCALARS[i] == name { return lerp(gait.rows[gait.low].scalars[i], gait.rows[gait.low + 1].scalars[i], gait.share) }
+    }
+    std.f64.NAN
+}
+
+pub fn WalkGait.mean(gait: WalkGait, name: str) -> f64 {
+    for i in 0..WALK_CURVES.len() {
+        if WALK_CURVES[i] == name { return lerp(gait.rows[gait.low].means[i], gait.rows[gait.low + 1].means[i], gait.share) }
+    }
+    std.f64.NAN
+}
+
+pub fn WalkGait.curve(gait: WalkGait, name: str, phase: f64, end: bool = false) -> f64 {
+    let count = SAMPLES_PER_STRIDE
+    let p = if end { count.to_f64() } else { std.f64.rem_euclid(phase, 1.0) * count.to_f64() }
+    let i = std.num.min(count - 1, std.f64.floor(p).to_u64())
+    let f = p - i.to_f64()
+    for k in 0..WALK_CURVES.len() {
+        if WALK_CURVES[k] != name { continue }
+        let a: view Vec<f64> = gait.rows[gait.low].curves[k]
+        let b: view Vec<f64> = gait.rows[gait.low + 1].curves[k]
+        return lerp(lerp(a[i], a[i + 1], f), lerp(b[i], b[i + 1], f), gait.share)
+    }
+    std.f64.NAN
+}
+
+// WALK-6 and FEET-7, code/walk.py leg_length, knee_of and soft_reach.
+pub fn walk_leg_length(sheet: RigSheet, knee: f64) -> f64 {
+    std.f64.sqrt(sheet.thigh * sheet.thigh + sheet.shank * sheet.shank + 2.0 * sheet.thigh * sheet.shank * std.f64.cos(knee * DEGREE))
+}
+
+pub fn WalkGait.knee(gait: WalkGait, phase: f64) -> f64 {
+    let standing = 2.0 * std.f64.acos(STAND_REACH) / DEGREE
+    std.f64.max(MIN_KNEE, lerp(standing, gait.curve("knee_flexion", phase), gait.slow))
+}
+
+pub fn walk_soft_reach(x: f64) -> f64 {
+    if x <= STAND_REACH { return x }
+    let room = MAX_REACH - STAND_REACH
+    STAND_REACH + room * (1.0 - std.f64.exp(-(x - STAND_REACH) / room))
+}
