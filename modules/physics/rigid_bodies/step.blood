@@ -1,23 +1,27 @@
 namespace rigid_bodies
 
+// What the contacts of one step are worked out in. It is filled again for each part of a body.
+priv struct Scratch { first: Form, second: Form, triangle: collision.ConvexHull, surface: SurfaceContacts }
+
 pub fn RigidBodies.step<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, seconds: f32, mut hits: Vec<Hit>) {
     assert seconds > 0.0
     bodies.start_moving_solids(seconds)
     if bodies.awake_count() == 0 { return }
     bodies.begin_step(seconds)
+    let scratch = Scratch { first: Form.new(), second: Form.new(), triangle: collision.ConvexHull.empty(), surface: SurfaceContacts.new() }
     loop {
         bodies.find_pairs()
-        if !bodies.wake_touched() { break }
+        if !bodies.wake_touched(mut scratch) { break }
     }
     bodies.fill_solver()
-    for i in 0..bodies.slots.len() { if bodies.is_dynamic(i) { bodies.add_world_contacts(ground, solids, i) } }
-    bodies.add_body_contacts()
+    for i in 0..bodies.slots.len() { if bodies.is_dynamic(i) { bodies.add_world_contacts(ground, solids, i, mut scratch) } }
+    bodies.add_body_contacts(mut scratch)
     let config = bodies.config
     bodies.solver.run(config, seconds)
     bodies.store_motions()
     for i in 0..bodies.slots.len() {
         if !bodies.is_active(i) { continue }
-        if bodies.is_dynamic(i) { bodies.stop_at_world(ground, solids, i) }
+        if bodies.is_dynamic(i) { bodies.stop_at_world(ground, solids, i, mut scratch) }
         bodies.refresh_convex(i)
         bodies.refresh_bounds(i, 0.0)
     }
@@ -34,7 +38,8 @@ priv fn RigidBodies.start_moving_solids(mut bodies: RigidBodies, seconds: f32) {
     for i in 0..bodies.slots.len() {
         if !bodies.slots[i].is_used || !bodies.slots[i].body.is_moving_solid { continue }
         let body = bodies.slots[i].body
-        body.velocity = body.target.position.sub(body.position).scale(1.0 / seconds)
+        let goal = body.target.position.add(body.target.rotation.mul_vec3(body.mass_center))
+        body.velocity = goal.sub(body.center_of_mass()).scale(1.0 / seconds)
         body.angular_velocity = turn_between(body.rotation, body.target.rotation).scale(1.0 / seconds)
         body.is_awake = body.velocity != math.Vec3.ZERO || body.angular_velocity != math.Vec3.ZERO
         body.previous_position = body.position
@@ -112,7 +117,26 @@ priv fn RigidBodies.find_pairs(mut bodies: RigidBodies) {
 
 priv fn RigidBodies.pair_margin(bodies: RigidBodies, pair: BodyPair) -> f32 { std.f32.max(bodies.bounds[pair.first].margin, bodies.bounds[pair.second].margin) }
 
-priv fn RigidBodies.wake_touched(mut bodies: RigidBodies) -> bool {
+priv fn RigidBodies.set_form(bodies: RigidBodies, index: u64, part: u64, mut form: Form) {
+    let body = bodies.slots[index].body
+    if body.shape.is_simple() { form.set_convex(bodies.convexes[index]) } else { form.set_part(bodies.shapes, bodies.shapes.part(body.as_part(), part)) }
+}
+
+// Two forms that touch here also get a contact, or else two bodies could wake each other forever.
+priv fn RigidBodies.touches(bodies: RigidBodies, pair: BodyPair, margin: f32, mut scratch: Scratch) -> bool {
+    let (first, second) = (bodies.slots[pair.first].body, bodies.slots[pair.second].body)
+    if first.shape.is_simple() && second.shape.is_simple() { return find_separation(bodies.convexes[pair.first], bodies.convexes[pair.second], margin).distance <= margin }
+    for i in 0..bodies.shapes.part_count(first.shape) {
+        bodies.set_form(pair.first, i, mut scratch.first)
+        for k in 0..bodies.shapes.part_count(second.shape) {
+            bodies.set_form(pair.second, k, mut scratch.second)
+            if find_form_separation(mut scratch.first, mut scratch.second, margin).distance <= margin { return true }
+        }
+    }
+    false
+}
+
+priv fn RigidBodies.wake_touched(mut bodies: RigidBodies, mut scratch: Scratch) -> bool {
     let has_woken = false
     for i in 0..bodies.pairs.len() {
         let pair = bodies.pairs[i]
@@ -120,7 +144,7 @@ priv fn RigidBodies.wake_touched(mut bodies: RigidBodies) -> bool {
         let sleeper = if bodies.slots[pair.first].body.is_awake { pair.second } else { pair.first }
         if bodies.slots[sleeper].body.is_moving_solid { continue }
         let margin = bodies.pair_margin(pair)
-        if find_separation(bodies.convexes[pair.first], bodies.convexes[pair.second], margin).distance > margin { continue }
+        if !bodies.touches(pair, margin, mut scratch) { continue }
         bodies.wake_slot(sleeper)
         has_woken = true
     }
@@ -133,39 +157,113 @@ priv fn RigidBodies.fill_solver(mut bodies: RigidBodies) {
     for i in 0..bodies.slots.len() {
         if !bodies.slots[i].is_used || !bodies.slots[i].body.is_awake && !bodies.slots[i].body.is_moving_solid { continue }
         let body = bodies.slots[i].body
-        let inverse_inertia = bodies.convexes[i].world_inverse_inertia(body.inverse_inertia)
+        let inverse_inertia = body.world_inverse_inertia(bodies.convexes[i])
         bodies.solver.motions[i + 1] = Motion { velocity: body.velocity, angular_velocity: body.angular_velocity, inverse_mass: body.inverse_mass, inverse_inertia }
-        bodies.solver.poses[i + 1] = Pose { position: body.position, rotation: body.rotation }
+        bodies.solver.poses[i + 1] = Pose { position: body.center_of_mass(), rotation: body.rotation }
         bodies.solver.dampings[i + 1] = (body.material.damping, body.material.angular_damping)
         if !body.is_moving_solid { bodies.solver.awake.push(i + 1) }
     }
 }
 
-priv fn Body.rolling_resistance(body: Body) -> f32 { body.material.rolling_resistance * body.shape.rolling_radius() }
-
-priv fn RigidBodies.add_contacts(mut bodies: RigidBodies, first: u64, second: u64, target: HitTarget, contacts: ContactPoints, surface: SurfacePair) {
-    for i in 0..contacts.count { bodies.solver.add_contact(first, second, target, contacts.points[i], surface) }
+priv fn RigidBodies.add_contacts(mut bodies: RigidBodies, first: u64, second: u64, target: HitTarget, parts: PartPair, contacts: ContactPoints, surface: SurfacePair) {
+    for i in 0..contacts.count { bodies.solver.add_contact(first, second, target, parts, contacts.points[i], surface) }
 }
 
-priv fn RigidBodies.add_world_contacts<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, index: u64) {
-    let config = bodies.config
-    let body = bodies.slots[index].body
-    let convex = bodies.convexes[index]
-    let bounds = bodies.bounds[index]
-    let surface = SurfacePair {
-        friction: std.f32.sqrt(body.material.friction * config.world_friction), bounciness: std.f32.max(body.material.bounciness, config.world_bounciness), rolling_resistance: body.rolling_resistance()
+priv fn BodyPart.surface_on_world(part: BodyPart, config: Config) -> SurfacePair {
+    SurfacePair {
+        friction: std.f32.sqrt(part.material.friction * config.world_friction), bounciness: std.f32.max(part.material.bounciness, config.world_bounciness), rolling_resistance: part.rolling_resistance()
     }
-    bodies.add_contacts(WORLD, index + 1, .Ground, find_ground_contacts(ground, convex, bounds.margin), surface)
+}
+
+// The contacts of a body with one target stand one after the other, also those of a compound.
+priv fn RigidBodies.add_world_contacts<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, index: u64, mut scratch: Scratch) {
+    let config = bodies.config
+    let body = bodies.slots[index].body.as_part()
+    let bounds = bodies.bounds[index]
+    let part_count = bodies.shapes.part_count(body.shape)
+    // For a body of one part the first form then stays right for all of its solids.
+    for i in 0..part_count { bodies.add_ground_contacts(ground, index, i, mut scratch) }
     solids.find_solids(math.Vec2.new(bounds.min.x, bounds.min.z), math.Vec2.new(bounds.max.x, bounds.max.z), mut bodies.nearby_solids)
-    for i in 0..bodies.nearby_solids.len() {
-        let id = bodies.nearby_solids[i]
+    for k in 0..bodies.nearby_solids.len() {
+        let id = bodies.nearby_solids[k]
         let solid = solids.solid(id)
         if solid.highest_top() < bounds.min.y || solid.shape.bottom > bounds.max.y { continue }
-        bodies.add_contacts(WORLD, index + 1, .Solid(id), find_solid_contacts(solid_convex(solid), convex, bounds.margin, config.seam_height), surface)
+        for i in 0..part_count {
+            let part = bodies.shapes.part(body, i)
+            if part_count > 1 { bodies.set_form(index, i, mut scratch.first) }
+            let contacts = if scratch.first.is_hull {
+                scratch.second.set_convex(solid_convex(solid))
+                find_solid_hull_contacts(mut scratch.second, scratch.first, bounds.margin, config.seam_height)
+            } else { find_solid_contacts(solid_convex(solid), scratch.first.convex, bounds.margin, config.seam_height) }
+            bodies.add_contacts(WORLD, index + 1, .Solid(id), PartPair { second: i.to_u32() }, contacts, part.surface_on_world(config))
+        }
+    }
+    if solids.shapes() is .Some(shapes) { bodies.add_shape_contacts(shapes, index, mut scratch) }
+}
+
+priv fn RigidBodies.add_ground_contacts<G: interfaces.Terrain>(mut bodies: RigidBodies, ground: G, index: u64, part_index: u64, mut scratch: Scratch) {
+    let config = bodies.config
+    let margin = bodies.bounds[index].margin
+    let part = bodies.shapes.part(bodies.slots[index].body.as_part(), part_index)
+    let (parts, surface) = (PartPair { second: part_index.to_u32() }, part.surface_on_world(config))
+    bodies.set_form(index, part_index, mut scratch.first)
+    let center = scratch.first.convex.center
+    // A triangle has no back, so it is no help for a body that has sunk in. Its corners find the way out.
+    let has_cells = if config.ground_cells.is_some() { center.y >= ground.height(math.Vec2.new(center.x, center.z)) } else { false }
+    if !has_cells {
+        let contacts = if scratch.first.is_hull { find_hull_ground_contacts(ground, scratch.first, margin) } else { find_ground_contacts(ground, scratch.first.convex, margin) }
+        bodies.add_contacts(WORLD, index + 1, .Ground, parts, contacts, surface)
+        return
+    }
+    let .Some(cells) = config.ground_cells else { return }
+    scratch.first.need_hull()
+    scratch.surface.clear()
+    scratch.surface.add_ground(ground, cells, scratch.first, mut scratch.triangle, mut bodies.ground_heights, margin, config.seam_height)
+    scratch.surface.finish()
+    for i in 0..scratch.surface.count { bodies.add_contacts(WORLD, index + 1, .Ground, parts, scratch.surface.planes[i], surface) }
+}
+
+// A part of a body in the axes of a still shape, because a mesh is too large to turn.
+priv fn BodyPart.seen_from(part: BodyPart, still: collision.StillShape) -> BodyPart {
+    let inverse = still.rotation.conjugate()
+    BodyPart { position: inverse.mul_vec3(part.position.sub(still.position)), rotation: inverse.mul(part.rotation), ..part }
+}
+
+priv fn RigidBodies.add_shape_contacts(mut bodies: RigidBodies, shapes: collision.StillShapes, index: u64, mut scratch: Scratch) {
+    let config = bodies.config
+    let body = bodies.slots[index].body.as_part()
+    let Bounds { min, max, margin } = bodies.bounds[index]
+    shapes.find_in_box(math.Aabb { min, max }, interfaces.MOVEMENT_LAYER, mut bodies.nearby_shapes)
+    for k in 0..bodies.nearby_shapes.len() {
+        let id = bodies.nearby_shapes[k]
+        let still = shapes.get(id)
+        for i in 0..bodies.shapes.part_count(body.shape) {
+            let part = bodies.shapes.part(body, i)
+            let (parts, surface) = (PartPair { second: i.to_u32() }, part.surface_on_world(config))
+            scratch.first.set_part(bodies.shapes, part.seen_from(still))
+            scratch.surface.clear()
+            match still.form {
+                .Hull(hull) => {
+                    let contacts = find_still_hull_contacts(shapes.hull(hull), mut scratch.first, still.rotation.conjugate().mul_vec3(math.Vec3.Y), margin, config.seam_height)
+                    bodies.add_contacts(WORLD, index + 1, .Shape(id), parts, contacts.placed(still.position, still.rotation), surface)
+                }
+                .Mesh(mesh) => scratch.find_mesh_contacts(shapes.mesh(mesh), margin, config.seam_height)
+            }
+            for plane in 0..scratch.surface.count { bodies.add_contacts(WORLD, index + 1, .Shape(id), parts, scratch.surface.planes[plane].placed(still.position, still.rotation), surface) }
+        }
     }
 }
 
-priv fn RigidBodies.add_body_contacts(mut bodies: RigidBodies) {
+priv fn Scratch.find_mesh_contacts(mut scratch: Scratch, mesh: collision.TriangleMesh, margin: f32, seam_height: f32) {
+    scratch.first.need_hull()
+    let (center, half) = (scratch.first.convex.center, scratch.first.half_extents().add(math.Vec3.splat(margin)))
+    for i in mesh.search(math.Aabb { min: center.sub(half), max: center.add(half) }) {
+        scratch.surface.add_triangle(mesh.triangle(i), scratch.first, mut scratch.triangle, margin, seam_height)
+    }
+    scratch.surface.finish()
+}
+
+priv fn RigidBodies.add_body_contacts(mut bodies: RigidBodies, mut scratch: Scratch) {
     for i in 0..bodies.pairs.len() {
         let pair = bodies.pairs[i]
         // The first body of a contact carries, and the second one gives the hit.
@@ -174,15 +272,21 @@ priv fn RigidBodies.add_body_contacts(mut bodies: RigidBodies) {
         let second = bodies.slots[pair.second].body
         if !first.is_awake && !first.is_moving_solid || !second.is_awake { continue }
         let margin = bodies.pair_margin(pair)
-        let (first_convex, second_convex) = (bodies.convexes[pair.first], bodies.convexes[pair.second])
-        let found = find_separation(first_convex, second_convex, margin)
-        if found.distance > margin { continue }
-        let surface = SurfacePair {
-            friction: std.f32.sqrt(first.material.friction * second.material.friction), bounciness: std.f32.max(first.material.bounciness, second.material.bounciness)
-            rolling_resistance: std.f32.max(first.rolling_resistance(), second.rolling_resistance())
-        }
         let target = HitTarget.Body(bodies.handle_at(pair.first))
-        bodies.add_contacts(pair.first + 1, pair.second + 1, target, find_contacts(first_convex, second_convex, found, margin, false), surface)
+        for k in 0..bodies.shapes.part_count(first.shape) {
+            let first_part = bodies.shapes.part(first.as_part(), k)
+            bodies.set_form(pair.first, k, mut scratch.first)
+            for n in 0..bodies.shapes.part_count(second.shape) {
+                let second_part = bodies.shapes.part(second.as_part(), n)
+                bodies.set_form(pair.second, n, mut scratch.second)
+                let contacts = find_form_contacts(mut scratch.first, mut scratch.second, margin)
+                let surface = SurfacePair {
+                    friction: std.f32.sqrt(first_part.material.friction * second_part.material.friction), bounciness: std.f32.max(first_part.material.bounciness, second_part.material.bounciness)
+                    rolling_resistance: std.f32.max(first_part.rolling_resistance(), second_part.rolling_resistance())
+                }
+                bodies.add_contacts(pair.first + 1, pair.second + 1, target, PartPair { first: k.to_u32(), second: n.to_u32() }, contacts, surface)
+            }
+        }
     }
 }
 
@@ -199,34 +303,73 @@ priv fn RigidBodies.store_motions(mut bodies: RigidBodies) {
         let pose = bodies.solver.poses[i + 1]
         bodies.slots[i].body.velocity = motion.velocity
         bodies.slots[i].body.angular_velocity = motion.angular_velocity
-        bodies.slots[i].body.position = pose.position
         bodies.slots[i].body.rotation = pose.rotation
+        bodies.slots[i].body.set_center(pose.position)
     }
 }
 
-priv fn RigidBodies.stop_at_world<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, index: u64) {
+// Only what moves by half of its thinnest size in one step can pass through a thing. It keeps its turn, but not the rest of its way.
+priv fn RigidBodies.stop_at_world<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, index: u64, mut scratch: Scratch) {
     let config = bodies.config
     let body = bodies.slots[index].body
-    let travel = body.position.sub(body.previous_position)
+    let previous = body.previous_center()
+    let travel = body.center_of_mass().sub(previous)
     let distance = travel.length()
-    let inner_radius = body.shape.inner_radius()
-    if distance <= inner_radius * 0.5 { return }
-    let start = body.shape.convex(body.previous_position, body.previous_rotation)
-    let half = start.half_extents()
-    let min = body.previous_position.min(body.position).sub(half)
-    let max = body.previous_position.max(body.position).add(half)
+    if distance <= body.inner_radius * 0.5 { return }
+    let start = BodyPart { position: body.previous_position, rotation: body.previous_rotation, ..body.as_part() }
+    let part_count = bodies.shapes.part_count(body.shape)
+    let convex = bodies.shapes.convex(start.shape, start.position, start.rotation)
+    let half = convex.half_extents()
+    let end = if body.shape.is_simple() { body.position } else { convex.center.add(travel) }
+    let min = convex.center.min(end).sub(half)
+    let max = convex.center.max(end).add(half)
     let fraction: f32 = 1.0
     solids.find_solids(math.Vec2.new(min.x, min.z), math.Vec2.new(max.x, max.z), mut bodies.nearby_solids)
-    for i in 0..bodies.nearby_solids.len() {
-        let solid = solids.solid(bodies.nearby_solids[i])
+    for k in 0..bodies.nearby_solids.len() {
+        let solid = solids.solid(bodies.nearby_solids[k])
         if solid.highest_top() < min.y || solid.shape.bottom > max.y { continue }
-        fraction = std.f32.min(fraction, free_fraction(solid_convex(solid), start, travel, config.allowed_overlap, config.seam_height))
+        for i in 0..part_count {
+            scratch.first.set_part(bodies.shapes, bodies.shapes.part(start, i))
+            scratch.second.set_convex(solid_convex(solid))
+            fraction = std.f32.min(fraction, free_solid_way(mut scratch.second, scratch.first, travel, config.allowed_overlap, config.seam_height))
+        }
     }
-    let lowest = body.previous_position.sub(math.Vec3.Y.scale(inner_radius))
+    if solids.shapes() is .Some(shapes) {
+        shapes.find_in_box(math.Aabb { min, max }, interfaces.MOVEMENT_LAYER, mut bodies.nearby_shapes)
+        for k in 0..bodies.nearby_shapes.len() {
+            let still = shapes.get(bodies.nearby_shapes[k])
+            for i in 0..part_count {
+                scratch.first.set_part(bodies.shapes, bodies.shapes.part(start, i).seen_from(still))
+                fraction = std.f32.min(fraction, scratch.free_shape_way(shapes, still, still.rotation.conjugate().mul_vec3(travel), config))
+            }
+        }
+    }
+    let lowest = previous.sub(math.Vec3.Y.scale(body.inner_radius))
     if lowest.y - ground.height(math.Vec2.new(lowest.x, lowest.z)) > config.allowed_overlap {
         if ground.ray_distance(lowest, travel.scale(1.0 / distance), distance) is .Some(reach) { fraction = std.f32.min(fraction, reach / distance) }
     }
-    if fraction < 1.0 { bodies.slots[index].body.position = body.previous_position.add(travel.scale(fraction)) }
+    if fraction < 1.0 { bodies.slots[index].body.set_center(previous.add(travel.scale(fraction))) }
+}
+
+// The first form of the scratch moves along `travel`, both in the axes of the still shape.
+priv fn Scratch.free_shape_way(mut scratch: Scratch, shapes: collision.StillShapes, still: collision.StillShape, travel: math.Vec3, config: Config) -> f32 {
+    match still.form {
+        .Hull(hull) => {
+            let up = still.rotation.conjugate().mul_vec3(math.Vec3.Y)
+            free_still_hull_way(shapes.hull(hull), mut scratch.first, up, travel, config.allowed_overlap, config.seam_height)
+        }
+        .Mesh(mesh) => {
+            scratch.first.need_hull()
+            let distance = travel.length()
+            let fraction: f32 = 1.0
+            let walk = shapes.mesh(mesh).sweep(scratch.first.convex.center, travel.scale(1.0 / distance), scratch.first.half_extents().add(math.Vec3.splat(config.allowed_overlap)), distance)
+            while walk.next() is .Some(i) {
+                fraction = std.f32.min(fraction, free_triangle_way(shapes.mesh(mesh).triangle(i), scratch.first, mut scratch.triangle, travel, config.allowed_overlap))
+                walk.reach = distance * fraction
+            }
+            fraction
+        }
+    }
 }
 
 // The contacts of two bodies stand one after the other, so each pair gives one hit.
@@ -242,7 +385,10 @@ priv fn RigidBodies.report_hits(bodies: RigidBodies, mut hits: Vec<Hit>) {
         if !is_last { continue }
         if hardest is .Some(hit) {
             let speed = -hit.start_speed
-            hits.push(Hit { body: bodies.handle_at(hit.second - 1), target: hit.target, position: hit.position, normal: hit.normal, speed, impulse: speed * hit.normal_mass })
+            hits.push(Hit {
+                body: bodies.handle_at(hit.second - 1), target: hit.target, position: hit.position, normal: hit.normal, speed, impulse: speed * hit.normal_mass
+                part: hit.parts.second.to_u64(), target_part: hit.parts.first.to_u64()
+            })
         }
         hardest = .None
     }
