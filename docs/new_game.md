@@ -245,6 +245,41 @@ All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.
 - `hud.Screen.reserve(rect)` keeps the HUD out of an area, for example out of `turns_screen.Screen.areas`. Call it in each frame before `update`.
 - `samples/tactics` does all of this.
 
+## Quests
+
+The game has an enum for its quests, one for the stages and one for what counts. All three derive `Copy, Eq, std.Json`. The JSON file uses the same names.
+
+```json
+{ "LostCoins": { "title": "Lost Coins", "stages": {
+  "Search": { "text": "Mara lost her coins.", "objectives": [{ "goal": "Coin", "text": "Find the coins", "count": 5 }], "next": "Report" },
+  "Report": { "text": "Mara waits.", "objectives": [
+    { "goal": "ReturnedCoins", "text": "Give the coins back", "next": "Returned" }, { "goal": "KeptCoins", "text": "Keep the coins", "next": "Kept" }] },
+  "Returned": { "text": "Mara has her coins." },
+  "Kept": { "text": "Mara is angry.", "failure": true } } } }
+```
+
+```blood
+let quest_log: quests.QuestLog<QuestId, StageId, Goal> = quests.QuestLog.load("quests.json")?
+let _ = quest_log.start(.LostCoins)
+let _ = quest_log.report(.Coin)   // Counts in each active quest that waits for it
+for event in quest_log.take_events() {
+    match event {
+        .ObjectiveCounted { count, needed, .. } => show_notice("$count of $needed")
+        .Completed(_, ending) => give_reward(ending)
+        _ => ()
+    }
+}
+```
+
+- An objective also takes `optional` and `hidden`, a quest takes `requires` with a list of quests. A hidden objective shows only when its stage begins.
+- `QuestLog.new` takes quests from code and checks them in the same way.
+- Loading fails for an unknown name, a missing text, a stage that nothing leads to and a stage without a way to an ending.
+- Only the present stage counts. If the player can have the things before, call `set_count` with the number that they have when the event `StageReached` comes. `set_count` can also lower a count.
+- The last stage gives `Completed` or `Failed`, and no `StageReached`.
+- `for_each_objective` gives the objectives that the player may see, for a tracker.
+- The program stops when it asks for a quest that is not in the file.
+- `save_state` and `restore` hold the progress. `restore` gives no events.
+
 ## Tools for development
 
 - Set `AppConfig.log_folder`, and `App.log` writes a file there with the name of the program. The log of the run before lies beside it as `.previous.log`. In an app bundle take `platform.data_folder("My Game")`, because the folder must be writable.

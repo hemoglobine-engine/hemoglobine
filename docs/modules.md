@@ -35,7 +35,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit, errors of the GPU | `platform`, `timing` |
 | `settings` | Player settings: name, kind, default value, a file in a folder that it makes | |
 | `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ActionSpender`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain` with height, slope, water height and ray distance, `SurfaceKinds`, `BlockedCells`, `RayTest`, `Navigator`, `Shape2D`, `StreamOutput`. The cell grid, and `FlatGround`, a flat terrain for a game with no hills | |
-| `data_tables` | JSON data tables, with errors that name the file and the key. A table reader refuses a wrong type and a key that nothing reads. `TableFile` holds one parsed file for several readers | |
+| `data_tables` | JSON data tables, with errors that name the file and the key. A table reader refuses a wrong type and a key that nothing reads, and reads the ids of a game as its own enums. `TableFile` holds one parsed file for several readers | |
 | `controls` | The actions of a game and their bindings to keys, mouse and gamepad: contexts on top of each other, pressed, held and repeated actions, presses that wait for the next fixed step, axes, labels for the device in use, a file of the player's own bindings, and the menu actions that every screen of the engine takes | `data_tables`, `platform` |
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
 | `geometry` | Small maths that all modules share: angles and directions, ranges, interpolation, smooth steps | |
@@ -130,6 +130,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `npc_schedule` | People with a daily schedule: the stop for each hour, free spots, patrols, crowd avoidance, and the way out of the path of a moving box such as a car. `Npcs` updates them all with a `Navigator` | `interfaces`, `pathfinding`, `rand`, `save` |
 | `companions` | Companions that follow the trail of a leader: formation, short cuts, pace, orders, opinion. `Party` updates them all with a `Navigator` | `interfaces`, `pathfinding` |
 | `dialogue` | Dialogue graphs: lines, choices, conditions, actions, skill checks, memory. `Story` asks the game for its values and reports each changed value | `data_tables`, `interfaces`, `rand`, `save` |
+| `quests` | Quests with stages and objectives: counts, optional and hidden objectives, choices, several endings, failure, quests that need other quests, and the events since the last look. It reads them from a JSON file and refuses wrong data | `data_tables` |
 | `barks` | Short comments that a place, a surface, an hour or an event triggers, once or repeatedly, and that wait for a quiet moment | |
 | `music` | Playlists from folders and from the game, a library that scans a little in each step, and a player: order, load time, seek, broken files. `Player.update_stream` plays it through a stream of `audio` | `interfaces`, `rand` |
 | `radio` | Channels with random lines and hourly news, a dial that tunes and scans with signal strength, and a voice that lowers the music | `rand`, `save` |
@@ -269,6 +270,16 @@ impl interfaces.ValueSource<str> for Bag {
 - `Story.player` is the `who` of each question.
 - A game without own values passes `dialogue.NoGameValues {}`.
 - `dialogue_screen.Screen` takes its whole layout from the area of each `update`.
+
+## Quests
+
+`quests` holds the rules of the quests, `journal` holds the texts that the player reads, and `dialogue` holds the talks. None of them knows another one. The game connects them.
+
+- `quests` to `journal`: the game loops over `take_events`. On `StageReached`, `Completed` and `Failed` it adds the text of the stage with `Journal.add`. The journal keeps its texts when a quest goes on, so it is the history. `quests` always tells the present state.
+- `quests` to `dialogue`: a condition of a talk names a value, for example `"if": "has_all_coins == 1"`. The `interfaces.ValueSource<str>` of the game answers it with `quest_log.is_at(.LostCoins, .Report)` or `quest_log.status(.LostCoins)`.
+- `dialogue` to `quests`: an answer in a talk sets a value, for example `"do": [{ "set": "returned_coins", "value": 1 }]`. The game gets `ValueChanged` and calls `quest_log.report(.ReturnedCoins)`.
+
+A quest starts with its first stage. When all required objectives of a stage are done, the quest goes on to `next` of the stage. An objective with its own `next` is a choice: it leads there at once, whatever else is open. A stage without objectives is an ending.
 
 ## A bag
 
