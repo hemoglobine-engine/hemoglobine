@@ -1,0 +1,236 @@
+namespace ragdoll
+
+@derive(Copy, Eq, std.Json) pub enum Mode { Off, Pushed, Limp, Rising }
+
+pub struct Ragdoll {
+    pub config: Config
+    pub mode: Mode = .Off
+    pub is_resting: bool = false
+    pub strength: Strength = Strength.NONE
+    pub root: armature.Transform = armature.Transform.IDENTITY
+    pub angles: Vec<f32>
+    lowest: Strength = Strength.NONE
+    time: f32 = 0.0
+    still: f32 = 0.0
+    fade: f32 = 0.0
+    velocity: Vec<f32> = []
+    links: Vec<Link> = []
+    axes: Vec<Axis> = []
+    spheres: Vec<Sphere> = []
+    pairs: Vec<(armature.Capsule, armature.Capsule)> = []
+    states: Vec<LinkState> = []
+    target: Vec<f32> = []
+    target_root: armature.Transform = armature.Transform.IDENTITY
+    target_velocity: Vec<f32> = []
+    is_target_known: bool = false
+    motions: Vec<Motion> = []
+    inertias: Vec<Inertia> = []
+    momenta: Vec<Motion> = []
+    weights: Vec<Motion> = []
+    matrix: Vec<f32> = []
+    wanted: Vec<f32> = []
+    touches: Vec<interfaces.SphereTouch> = []
+    contacts: Vec<SphereContact> = []
+    rows: Vec<Row> = []
+    row_axes: Vec<f32> = []
+    row_answers: Vec<f32> = []
+}
+
+pub fn Ragdoll.new(skeleton: armature.Skeleton, config: Config = Config {}) -> Ragdoll { Ragdoll { config, angles: skeleton.rest_angles() } }
+
+pub fn Ragdoll.is_active(body: Ragdoll) -> bool { body.mode != .Off }
+
+priv fn Ragdoll.prepare(mut body: Ragdoll, skeleton: armature.Skeleton) {
+    if body.links.len() > 0 { return }
+    make_links(skeleton, body.config.mass, mut body.links, mut body.axes)
+    make_spheres(skeleton, body.links, mut body.spheres)
+    for i in 0..skeleton.capsules.len() { for k in 0..i {
+        let (a, b) = (skeleton.capsules[i], skeleton.capsules[k])
+        if skeleton.collides(a.layer, b.layer) && link_of(body.links, a.bone) != NONE && link_of(body.links, b.bone) != NONE { body.pairs.push((a, b)) }
+    } }
+    let n = body.axes.len()
+    body.states = Vec.filled(body.links.len(), LinkState {})
+    body.inertias = Vec.filled(body.links.len(), Inertia { mass: 0.0, first: math.Vec3.ZERO, diagonal: math.Vec3.ZERO, off: math.Vec3.ZERO })
+    body.momenta = Vec.filled(body.links.len(), Motion.ZERO)
+    body.weights = Vec.filled(body.links.len(), Motion.ZERO)
+    body.motions = Vec.filled(n, Motion.ZERO)
+    body.velocity = Vec.filled(n, 0.0)
+    body.target = Vec.filled(skeleton.dofs.len(), 0.0)
+    body.target_velocity = Vec.filled(n, 0.0)
+    body.matrix = Vec.filled(n * n, 0.0)
+    body.wanted = Vec.filled(n, 0.0)
+}
+
+fn link_of(links: [Link], bone: u32) -> u32 {
+    for i in 0..links.len() { if links[i].bone == bone { return i.to_u32() } }
+    NONE
+}
+
+pub fn Ragdoll.start(mut body: Ragdoll, skeleton: armature.Skeleton, before: armature.Pose, now: armature.Pose, dt: f32) {
+    body.prepare(skeleton)
+    skeleton.read_angles(before, mut body.target)
+    skeleton.read_angles(now, mut body.angles)
+    for i in 0..body.angles.len() { if skeleton.dofs[i].bone == 0 { body.angles[i] = 0.0 } }
+    body.root = now.global[0]
+    let shift = now.global[0].p.sub(before.global[0].p).scale(1.0 / dt)
+    let spin = armature.to_rotation_vector(now.global[0].q.mul(before.global[0].q.conjugate())).scale(1.0 / dt)
+    body.set_root_velocity(shift, spin)
+    for j in ROOT_AXES..body.axes.len() {
+        let k = body.axes[j].angle.to_u64()
+        body.velocity[j] = (body.angles[k] - body.target[k]) / dt
+    }
+    skeleton.clamp(mut body.angles)
+    body.is_target_known = false
+    body.is_resting = false
+    body.strength = Strength.FULL
+    body.lowest = Strength.FULL
+    body.time = 0.0
+    body.still = 0.0
+    body.fade = 0.0
+    body.place_links(skeleton)
+    body.move_links()
+    body.mode = .Pushed
+}
+
+priv fn Ragdoll.set_root_velocity(mut body: Ragdoll, shift: math.Vec3, spin: math.Vec3) {
+    let list = [shift.x, shift.y, shift.z, spin.x, spin.y, spin.z]
+    for k in 0..ROOT_AXES { body.velocity[k] = list[k] }
+}
+
+pub fn Ragdoll.push(mut body: Ragdoll, bone: u32, impulse: math.Vec3, at: Option<math.Vec3> = .None) {
+    if body.mode == .Off { return }
+    body.add_impulse(bone, impulse, at)
+    if body.mode == .Limp { return }
+    let share = std.f32.min(impulse.length() / body.config.hard_push, 1.0)
+    body.lowest = Strength.lerp(body.strength, body.config.pushed, share)
+    body.strength = body.lowest
+    body.mode = .Pushed
+    body.time = 0.0
+    body.fade = 0.0
+}
+
+pub fn Ragdoll.go_limp(mut body: Ragdoll, strength: Strength = Strength.NONE) {
+    if body.mode == .Off { return }
+    body.mode = .Limp
+    body.strength = Strength { balance: 0.0, ..strength }
+    body.is_resting = false
+    body.time = 0.0
+    body.still = 0.0
+    body.fade = 0.0
+}
+
+pub fn Ragdoll.rise(mut body: Ragdoll) {
+    if body.mode == .Off { return }
+    body.mode = .Rising
+    body.lowest = Strength.NONE
+    body.strength = Strength.NONE
+    body.is_resting = false
+    body.is_target_known = false
+    body.time = 0.0
+    body.fade = 0.0
+    for v in mut body.target_velocity { v = 0.0 }
+}
+
+pub fn Ragdoll.stop(mut body: Ragdoll) {
+    body.mode = .Off
+    body.is_resting = false
+}
+
+priv fn Ragdoll.add_impulse(mut body: Ragdoll, bone: u32, impulse: math.Vec3, at: Option<math.Vec3>) {
+    let link = link_of(body.links, bone)
+    if link == NONE { return }
+    let k = link.to_u64()
+    let point = if at is .Some(p) { p.sub(body.root.p) } else { body.states[k].center }
+    body.states[k].push = body.states[k].push.add(impulse)
+    body.states[k].twist = body.states[k].twist.add(point.sub(body.states[k].center).cross(impulse))
+    body.is_resting = false
+    body.still = 0.0
+}
+
+pub fn Ragdoll.step<W: interfaces.SphereTouches>(mut body: Ragdoll, skeleton: armature.Skeleton, target: [f32], target_root: armature.Transform, world: W, dt: f32) {
+    if body.mode == .Off { return }
+    body.time += dt
+    if body.is_resting { return }
+    body.recover(dt)
+    body.aim_motors(target, target_root, dt)
+    body.find_contacts(world, dt)
+    let count = body.config.substeps
+    let h = dt / count.to_f32()
+    for k in 0..count { body.substep(skeleton, h, h * (count - 1 - k).to_f32()) }
+    body.follow_fingers(skeleton)
+    if body.mode == .Limp { body.settle(dt) } else { body.finish(dt) }
+}
+
+priv fn Ragdoll.recover(mut body: Ragdoll, dt: f32) {
+    if body.mode == .Limp { return }
+    let seconds = if body.mode == .Rising { body.config.rise_seconds } else { body.config.recover_seconds }
+    let t = std.f32.min(body.time / seconds, 1.0)
+    body.strength = Strength.lerp(body.lowest, Strength.FULL, t * t * (3.0 - 2.0 * t))
+}
+
+priv fn Ragdoll.aim_motors(mut body: Ragdoll, target: [f32], target_root: armature.Transform, dt: f32) {
+    if body.is_target_known {
+        let shift = target_root.p.sub(body.target_root.p).scale(1.0 / dt)
+        let spin = armature.to_rotation_vector(target_root.q.mul(body.target_root.q.conjugate())).scale(1.0 / dt)
+        let list = [shift.x, shift.y, shift.z, spin.x, spin.y, spin.z]
+        for k in 0..ROOT_AXES { body.target_velocity[k] = list[k] }
+        for j in ROOT_AXES..body.axes.len() {
+            let k = body.axes[j].angle.to_u64()
+            body.target_velocity[j] = (target[k] - body.target[k]) / dt
+        }
+    } else if body.mode != .Rising { for j in 0..body.axes.len() { body.target_velocity[j] = body.velocity[j] } }
+    for k in 0..target.len() { body.target[k] = target[k] }
+    body.target_root = target_root
+    body.is_target_known = true
+}
+
+priv fn Ragdoll.follow_fingers(mut body: Ragdoll, skeleton: armature.Skeleton) {
+    let share = body.strength.arms * 0.3
+    for hand in skeleton.hands { for finger in hand.fingers { for bone in finger.bones { for dof in skeleton.bones[bone.to_u64()].dofs {
+        if dof == NONE { continue }
+        let k = dof.to_u64()
+        body.angles[k] += (body.target[k] - body.angles[k]) * share
+    } } } }
+}
+
+pub fn Ragdoll.fastest(body: Ragdoll) -> f32 {
+    let most: f32 = 0.0
+    for state in body.states { most = std.f32.max(most, state.velocity.length()) }
+    most
+}
+
+pub fn Ragdoll.row_count(body: Ragdoll) -> u64 { body.rows.len() }
+
+pub fn Ragdoll.distance_to_target(body: Ragdoll) -> f32 { body.root.p.distance(body.target_root.p) }
+
+priv fn Ragdoll.settle(mut body: Ragdoll, dt: f32) {
+    body.still = if body.fastest() < body.config.rest_speed { body.still + dt } else { 0.0 }
+    if body.still < body.config.rest_seconds { return }
+    body.is_resting = true
+    for v in mut body.velocity { v = 0.0 }
+    for state in mut body.states {
+        state.velocity = math.Vec3.ZERO
+        state.spin = math.Vec3.ZERO
+    }
+}
+
+priv fn Ragdoll.finish(mut body: Ragdoll, dt: f32) {
+    if body.mode == .Pushed && body.distance_to_target() > body.config.fall_distance {
+        body.go_limp(Strength { balance: 0.0, ..body.config.pushed })
+        return
+    }
+    let seconds = if body.mode == .Rising { body.config.rise_seconds } else { body.config.recover_seconds }
+    if body.time < seconds { return }
+    body.fade += dt / body.config.fade_seconds
+    if body.fade >= 1.0 { body.stop() }
+}
+
+pub fn Ragdoll.write(body: Ragdoll, skeleton: armature.Skeleton, root: armature.Transform, mut angles: [f32], mut pose: armature.Pose) {
+    let place = root.inverse().mul(body.root)
+    if body.fade > 0.0 { place = place.lerp(pose.global[0], body.fade) }
+    for i in 0..angles.len() { if skeleton.dofs[i].bone != 0 { angles[i] = std.f32.lerp(body.angles[i], angles[i], body.fade) } }
+    for i in 0..skeleton.bones.len() { pose.local[i] = skeleton.bones[i].turn(angles) }
+    pose.root = place.p
+    pose.local[0] = place.q
+    skeleton.globals(mut pose)
+}
