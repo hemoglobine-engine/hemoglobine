@@ -154,6 +154,7 @@ The next faults come from `animation_check.motion_faults`. It needs only a list 
 | `hand off the grip` | A palm that rests on a long prop for 0.2 s, away from its grips | 6 cm |
 | `prop in the ground` | The depth of the muzzle or the butt | 0.5 cm |
 
+- `hand off the grip` leaves out a hand that holds another prop, such as a magazine: `BodyMoment.holds_other_prop`. With `PropMoment.support_rear` the hand may rest anywhere between `support` and that point.
 - `sway` and `crooked stance` leave out 0.4 s before a foot lifts and after it lands. The weight must move there.
 - `sway` allows more when a hand cannot reach its place with the hips in the median pose. An arm is 65 cm long.
 - `crooked stance` adds the slope between the two ankles. It leaves out a body that kneels, sits or lies.
