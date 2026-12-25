@@ -1192,6 +1192,19 @@ let _ = app.begin_scene(scene_view.camera)
 - `app.rumble(strength, seconds)` shakes the gamepad, when the player used it last. The strongest rumble is felt, and a weak one does not end it. A game without `App` calls `Window.rumble`.
 - `app.input.gamepad` is the gamepad in use. `app.input.gamepads` has all of them, each with an `id`. For a second player, `Actions.update_from_gamepad` reads one gamepad, and `app.rumble` takes its `gamepad_id`.
 - A stick has a round dead zone, so a slow walk keeps its direction.
+- `controls.StickPointer` lets a stick move the pointer. It writes the place and the click into the input like a mouse, so the code for the mouse serves both. Call it after `update_actions`:
+
+```blood
+let is_pointer_shown = game.stick_pointer.update(mut app.input, controls.StickPointerFrame {
+    direction: actions.direction(.PointLeft, .PointRight, .PointUp, .PointDown), is_over_target: game.hovered_enemy.is_some()
+    is_button_pressed: actions.is_pressed(.Click), is_button_held: actions.is_held(.Click), width: window_width, height: window_height, scale: window_scale, seconds: app.frame_time.seconds
+})
+```
+
+- The pointer starts in the middle of the window and stays inside. It moves slower over a target. `edge_push` tells how far the stick pushes it against an edge, for example to turn the camera. It hides when the player uses the mouse, and `StickPointer.hide` hides it for a screen without a pointer.
+- `width` and `height` are the size of the window in pixels, like `input.mouse_x`. `StickPointerConfig.speed` is in points for each second, and `scale` is the number of pixels in a point.
+- `controls.HoldButton` gives one button two uses. `update` answers `Tapped`, or `HoldStarted` and later `HoldEnded`.
+- `actions.press` and `actions.hold` press and hold an action from code, for example for a button on the screen.
 - `input.wheel_notches()` counts the wheel in notches for a zoom, with a mouse and with a trackpad. `input.scroll_points()` gives points for a list.
 
 ## Things to use
@@ -1254,6 +1267,7 @@ game.widgets.end(mut app.canvas)
 - `begin_table` takes a function that compares two items in a column. It sorts again while values change, and equal items keep the order of their numbers. `Table.item(row)` gives the item in a row, and `Table.selected` is an item, not a row.
 - `graph` shows the values of the last point in its legend, or of the point under the pointer. It takes one text for each point, or an empty list. `draw_sparkline` is a small graph for a cell.
 - `CardChoice.open` shows cards over everything, and `choose_card` answers with the index of the chosen one. For `input_delay` seconds it takes no click, because the player may still hold the fire button.
+- `ActionWheel` puts many actions on one button. Call `open` when the button is held, `point` with the direction of a stick in each frame, and `close` when the button is let go. `close` answers with the index of the chosen item, and `cancel` chooses nothing. The first item is at the top, and the others follow clockwise. `draw` has the colours of the theme. A game with its own look draws the items itself, with `WheelLayout.item_center` and `highlights`.
 - The function of a tooltip runs in each frame while the tooltip is open, so its numbers are never old. `ui.Popover.hover` does the same for a thing in the world.
 - The colours come from `AppConfig.ui_theme`. `Widgets.style` holds the sizes, and `Theme.card_style` holds the sizes of a card.
 - `samples/widget_gallery` shows all of it.
