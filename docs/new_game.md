@@ -466,17 +466,17 @@ Lamps: `Vehicle.collect_lamp_beams` gives the place and the direction of each la
 - Lights show only when the sky is dark. The renderer shows 12 lights, and only the 2 nearest dynamic ones throw shadows.
 - `owner_id` is the `owner_id` of the model instances of the vehicle, so that its own body does not shade its lamps.
 
-A driver without a player: `Driver.step` follows a path and gives the input and a `DriverState`.
+A driver without a player: `Driver.step` follows a path and gives the input and a `DriverState`. A state that starts with `Needs` waits for the game.
 
 | State | Who acts | How it ends |
 |---|---|---|
 | `Driving` | The driver | At the end of the path, or when the vehicle does not get ahead |
-| `Stuck` | The driver. It shows for one step | `Reversing` follows |
+| `StartsReversing` | The driver. It shows for one step | `Reversing` follows |
 | `Reversing` | The driver | After `reverse_duration`, with `NeedsPath` |
 | `NeedsPath` | The game: find a new path from here. It shows for one step | The driver follows the path that it gets, also the old one |
-| `Yielding` | The driver waits for a person in the way, with `yields_to_people` | When the person has gone |
+| `WaitsForPerson` | The driver. A person is in the way, with `yields_to_people` | When the person has gone |
 | `Arrived` | The game: give a new path and set `next` to 0 | With a new path |
-| `GaveUp` | The game: move the vehicle, or leave it there. It has reversed `max_reverse_count` times | Call `Driver.reset`. Without it the driver gives up again at the next obstacle |
+| `NeedsReset` | The game: move the vehicle, or leave it there. It has reversed `max_reverse_count` times | With `Driver.reset`. Until then the vehicle gets no throttle |
 
 A rig for `vehicles_view`: `N` counts from 0.
 
@@ -718,7 +718,7 @@ A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`
 
 ## A page of levels, best scores and counters
 
-`menus.ListPage` shows rows that the player can pick. A row with `is_enabled: false` is dim and gives no event. The same page is a shop or a job board: put the price in `value`.
+`menus.ListPage` shows rows that the player can pick. A row with `is_enabled: false` is dim and gives no event, and shows its `disabled_reason` in place of the detail.
 
 ```blood
 @derive(std.Json) struct Progress { finished_levels: u64 = 0, scores: save.ScoreTable = save.ScoreTable {} }
@@ -742,6 +742,25 @@ level_page.draw(mut app.canvas, now)
 - A field that you add later needs `@std.Json(default: true)`. Without it an old file does not read.
 - `scores.add(save.ScoreRow { name, value })` returns the place in the table, from 0, or `.None` if the score is too low. For a race pass `.LowestFirst`, both to `add` and to `find_place`.
 
+`menus.ListScreen` is a panel over the game with the same rows, for a shop or a job board. It works by mouse, keys and gamepad, and scrolls:
+
+```blood
+let shop = menus.ListScreen.new<ItemKind>(menus.ListTexts { title: "Shop", empty: "Sold out" })
+let rows = [menus.ListRow { id: item.kind, name: item.name.clone(), detail: item.text.clone(), value: "${item.price} coins", is_enabled: item.price <= money, disabled_reason: "Not enough money" } for item in items]
+shop.open(move rows, now)
+
+shop.balance = "$money coins"
+match shop.update_and_draw(mut app.canvas, app.canvas.area().place(460.0, 400.0), context) {
+    .Picked(kind) => buy(kind)
+    .Back | .Nothing => ()
+}
+```
+
+- Call `update_and_draw` once in each frame. It draws nothing after the screen has closed.
+- `Picked` leaves the screen open. Set `rows` and `balance` again after a purchase. `open` starts at the first enabled row.
+- `Back` closes the screen, and so does `Cancel`. While `is_open` is true, give the input to no other screen and not to the player.
+- `samples/widget_gallery` has a shop.
+
 The ready HUD takes plain values. Each part shows when its value is set:
 
 ```blood
@@ -750,11 +769,28 @@ let hud_state = hud.State {
     tracker: .Some(hud.TrackerState { title: "Deliver the parcel", seconds_left: .Some(95.0), objectives: [hud.ObjectiveState { text: "Collect the boxes", progress: "2/5" }] })
     combo: .Some(hud.ComboState { text: "x4", fraction_left: 0.6 })
     boss: .Some(hud.BossState { name: "THE WARDEN", level: 60.0, max_value: 100.0, phase_fractions: [0.5] })
+    dial: .Some(hud.DialState { value: speed * 3.6, max_value: 160.0, unit: "km/h", danger_from: .Some(120.0) })
 }
 ```
 
 - The combo meter and the boss bar fade out when the value is `.None`.
 - `level` and `max_value` have one unit. `phase_fractions` are marks on the boss bar from 0 to 1.
+- The dial has a tick and a number at each `tick_step`. The part from `danger_from` to the end is red, and so is the large number there. `DialState.draw` also draws it without `hud.Screen`.
+
+The compass shows when `bearing` is set. A marker has its offset from the player in metres, an icon, a name and a colour:
+
+```blood
+bearing: .Some(camera_bearing), compass_labels: ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+compass_markers: [
+    hud.CompassMarker { offset: garage.sub(position), icon: hud.CompassIcon.Square, name: "Garage" }
+    hud.CompassMarker { offset: parcel.sub(position), icon: hud.CompassIcon.Diamond, name: "Parcel", color: .Some(PARCEL_COLOR) }
+]
+```
+
+- The bearing is in degrees. North is -y of the offset, and 90 is +x.
+- The line below the strip has the name and the distance of the marker in the middle.
+- Without a colour a marker has the accent colour of the theme. `CompassIcon.Image(texture, uv)` draws a picture of the game, and the colour tints it.
+- A game with its own look takes `CompassStrip` for the places on the strip, and `CompassMarker` with an icon type of its own. `CompassStrip.nearest_marker` finds the marker under the pointer.
 
 ## Many units and alerts
 

@@ -65,7 +65,7 @@ A game chooses one of two ways:
 samples/room/run.sh
 ```
 
-`samples/widget_gallery` shows each control of `widgets` on one screen: windows, a table, a graph, fields and a choice between cards.
+`samples/widget_gallery` shows each control of `widgets` on one screen: windows, a table, a graph, fields, a choice between cards and a shop.
 
 ```zsh
 samples/widget_gallery/run.sh
