@@ -41,7 +41,7 @@ mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/
 | `island` | ROW | |
 | `town` | ROW | |
 | `station` | ROW | |
-| `pasture` | ROW | |
+| `animal_behavior` | Sheep flee from a running child, and a goose guards its goslings and charges. Then night comes, and a saved state brings the animals back | `animals`, `format`, `interfaces` |
 | `ai_planning` | A rover finds all cells that its power can reach, picks the best of three sites, and plans its actions there | `format`, `interfaces`, `pathfinding`, `utility_ai` |
 | `strider` | ROW | |
 | `gait` | Runs one body through quick changes of direction and prints how far its legs lean, cross and slip. Look at these numbers after each change of `locomotion` or `character_controller` | `character_controller`, `locomotion` |
