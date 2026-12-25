@@ -86,6 +86,7 @@ The time that a foot stays on the ground is the length of its sweep divided by t
 
 - The cycle follows from the speed and the legs by the dynamic similarity of Alexander: the stride is 2.3 times the height of the hind hip, times the Froude number to the power 0.3. The Froude number is the square of the speed over gravity and that height. The limits above still hold.
 - A foot is on the ground for four frames or more, so a fast clip has up to 240 frames a second. `rate` is then the lowest rate.
+- The solver weighs an acceleration against the cycle. The weight is that of a stride of 0.64 s, the run of a person, and it falls with the square of a shorter cycle. Otherwise the short stride of a small animal costs too much, and its feet slide.
 
 A sample of a blend space is one clip with a typed `x` (and `y`), or a gait: `"samples": [{"gait": "trot_f"}]`. A gait brings all its built clips, and each clip stands at the speed that its own root covers. The mirrored clips have the same names with the other side: `walk_r_3` comes from `walk_l_3`. Between two speeds the space blends the two clips at the same phase of the stride, so the play rate stays near 1. The loader refuses a space with `match_speed` that has a gap: two neighbouring samples between which the play rate would leave `least_rate` to `most_rate`.
 
