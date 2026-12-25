@@ -42,7 +42,7 @@ mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/
 | `town` | ROW | |
 | `station` | ROW | |
 | `pasture` | ROW | |
-| `rover` | ROW | |
+| `ai_planning` | A rover finds all cells that its power can reach, picks the best of three sites, and plans its actions there | `format`, `interfaces`, `pathfinding`, `utility_ai` |
 | `strider` | ROW | |
 | `gait` | Runs one body through quick changes of direction and prints how far its legs lean, cross and slip. Look at these numbers after each change of `locomotion` or `character_controller` | `character_controller`, `locomotion` |
 | `tunes` | A radio with three stations, a dial, a tunnel, and two tapes. A folder as argument adds the music files in it | `music`, `radio` |
