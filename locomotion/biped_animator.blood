@@ -43,6 +43,8 @@ const Foot.NONE: Foot = Foot { position: math.Vec2 { x: 0.0, y: 0.0 }, height: 0
     pub push_sideways: skeleton.Spring = skeleton.Spring {}
     pub push_twist: skeleton.Spring = skeleton.Spring {}
     pub hip_drop: skeleton.Spring = skeleton.Spring {}
+    pub support_sideways: skeleton.Spring = skeleton.Spring {}
+    pub support_forward: skeleton.Spring = skeleton.Spring {}
     pub secondary_springs: [skeleton.Spring; 12] = [skeleton.Spring {}; 12]
     pub feet: [Foot; 2] = [Foot.NONE, Foot.NONE]
 }
@@ -81,6 +83,7 @@ priv fn LocomotionState.lerp(a: LocomotionState, b: LocomotionState, t: f32) -> 
         duty_factor: a.duty_factor.lerp(b.duty_factor, t), kneel_weight: a.kneel_weight.lerp(b.kneel_weight, t), lean_forward: a.lean_forward.lerp(b.lean_forward, t),
         lean_sideways: a.lean_sideways.lerp(b.lean_sideways, t), push_forward: a.push_forward.lerp(b.push_forward, t), push_sideways: a.push_sideways.lerp(b.push_sideways, t),
         push_twist: a.push_twist.lerp(b.push_twist, t), hip_drop: a.hip_drop.lerp(b.hip_drop, t),
+        support_sideways: a.support_sideways.lerp(b.support_sideways, t), support_forward: a.support_forward.lerp(b.support_forward, t),
     }
     for i in 0..MAX_SECONDARY_SPRINGS { body.secondary_springs[i] = a.secondary_springs[i].lerp(b.secondary_springs[i], t) }
     for i in 0..2 {
@@ -104,6 +107,7 @@ priv fn LocomotionState.lerp(a: LocomotionState, b: LocomotionState, t: f32) -> 
     early_liftoff_phase: f32 = 0.0
     touchdown_phase: f32 = 0.0
     start: Foot = Foot.NONE
+    direction: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
     velocity: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
     vertical_velocity: f32 = 0.0
     progress_at_stop: f32 = 0.0
@@ -133,17 +137,28 @@ pub struct BipedAnimator {
     catch_up: f32 = 0.0
     slope_shortening: f32 = 0.0
     heading: f32 = 0.0
+    smoothed_heading: f32 = 0.0
+    is_settling: bool = false
     previous_chest_velocity: f32 = 0.0
 }
 
 priv const FOOTSTEP_WEIGHT: f32 = 0.5
+priv const VELOCITY_SMOOTHING: f32 = 0.22
+priv const VELOCITY_FEED: f32 = 0.75
+priv const TURN_LIMIT: f32 = 1.0
+priv const SETTLED_LIMIT: f32 = 0.15
+
+priv fn turn_toward_travel(angle: f32, most: f32) -> f32 {
+    let a = if angle.abs() > skeleton.PI * 0.5 { angle - std.f32.copysign(skeleton.PI, angle) } else { angle }
+    std.f32.clamp(a, -most, most) * (1.0 - skeleton.smoothstep(1.1, skeleton.PI * 0.5, a.abs()))
+}
 
 priv fn bob_phase_offset(d: f32) -> f32 { d * skeleton.TAU + skeleton.smoothstep(0.50, 0.38, d) * skeleton.PI }
 
 priv fn BipedAnimator.reset_to<L: interfaces.Terrain>(mut walker: BipedAnimator, strides: LocomotionConfig, land: L, ask: WalkInput) {
     let sole = strides.proportions.foot_shape
     let still = BipedAnimator {
-        is_first_update: false, step_counts: walker.step_counts, last_input: ask, target_position: ask.position, heading: ask.heading, on_floor: ask.floor.is_some(),
+        is_first_update: false, step_counts: walker.step_counts, last_input: ask, target_position: ask.position, heading: ask.heading, smoothed_heading: ask.heading, on_floor: ask.floor.is_some(),
         smoothed_ground_height: sole.smoothed_height(land, ask.floor, ask.position)
     }
     let body = LocomotionState { position: ask.position, height: sole.surface_height(land, ask.floor, ask.position) }
@@ -230,7 +245,7 @@ priv fn BipedAnimator.fixed_step<L: interfaces.Terrain>(mut walker: BipedAnimato
     let (at_was, hips_was) = (body.position, body.hips_yaw.value)
     let raw = ask.position.sub(walker.target_position).scale(1.0 / skeleton.SPRING_TIME_STEP)
     walker.target_position = ask.position
-    walker.target_velocity = walker.target_velocity.add(raw.sub(walker.target_velocity).scale(0.22))
+    walker.target_velocity = walker.target_velocity.add(raw.sub(walker.target_velocity).scale(VELOCITY_SMOOTHING))
 
     let was = body.velocity
     let follow = 11.5 + 1.75 * std.f32.min(std.f32.max(walker.target_velocity.length(), body.velocity.length()), 14.0)
@@ -243,8 +258,8 @@ priv fn BipedAnimator.fixed_step<L: interfaces.Terrain>(mut walker: BipedAnimato
     } else {
         let x = skeleton.Spring { value: body.position.x, velocity: body.velocity.x }
         let y = skeleton.Spring { value: body.position.y, velocity: body.velocity.y }
-        x.step(ask.position.x, follow, 1.0, -walker.target_velocity.x * (follow * 0.75))
-        y.step(ask.position.y, follow, 1.0, -walker.target_velocity.y * (follow * 0.75))
+        x.step(ask.position.x, follow, 1.0, -walker.target_velocity.x * (follow * VELOCITY_FEED))
+        y.step(ask.position.y, follow, 1.0, -walker.target_velocity.y * (follow * VELOCITY_FEED))
         body.position = skeleton.vec2(x.value, y.value)
         body.velocity = skeleton.vec2(x.velocity, y.velocity)
     }
@@ -254,10 +269,22 @@ priv fn BipedAnimator.fixed_step<L: interfaces.Terrain>(mut walker: BipedAnimato
 
     walker.heading += skeleton.wrap_angle(ask.heading - walker.heading)
     let far = walker.heading - body.hips_yaw.value
-    if far.abs() > skeleton.PI * 1.08 { walker.heading -= skeleton.TAU * std.f32.round(far / skeleton.TAU) }
+    if far.abs() > skeleton.PI * 1.08 {
+        let turns = skeleton.TAU * std.f32.round(far / skeleton.TAU)
+        walker.heading -= turns
+        walker.smoothed_heading -= turns
+    }
+    let heading_was = walker.smoothed_heading
+    walker.smoothed_heading += (walker.heading - walker.smoothed_heading) * VELOCITY_SMOOTHING
+    let heading_rate = (walker.smoothed_heading - heading_was) / skeleton.SPRING_TIME_STEP
     let aims = body.chest_aim.value
-    let moves = skeleton.smoothstep(0.5, 3.0, speed)
-    body.hips_yaw.step(walker.heading, skeleton.lerp(7.0 + 7.0 * aims, follow, moves))
+    let moves = skeleton.smoothstep(frame.move_start_speed[0], frame.full_walk_speed * 0.75, speed)
+    let waist = if ask.is_held || strides.is_prone(body.hip_stance.value) { 0.0f32 } else {
+        frame.max_chest_twist * (1.0 - 0.4 * aims) * moves * skeleton.smoothstep(0.2, 0.7, walker.move_direction.length())
+    }
+    let toward_travel = turn_toward_travel(std.f32.atan2(walker.move_direction.y, walker.move_direction.x), waist)
+    let hips_follow = skeleton.lerp(7.0 + 7.0 * aims, follow, moves)
+    body.hips_yaw.step(walker.heading + toward_travel, hips_follow, 1.0, -heading_rate * hips_follow * VELOCITY_FEED * moves)
     body.chest_yaw.step(
         body.hips_yaw.value + std.f32.clamp(walker.heading - body.hips_yaw.value, -frame.max_chest_twist, frame.max_chest_twist), skeleton.lerp(11.0 + 7.0 * aims, follow + 2.0, moves)
     )
@@ -279,8 +306,8 @@ priv fn BipedAnimator.fixed_step<L: interfaces.Terrain>(mut walker: BipedAnimato
     let go = !ask.is_held && pace > frame.move_start_speed[if walker.is_walking { 0u64 } else { 1 }]
     walker.smoothed_velocity = if go { walker.smoothed_velocity.add(body.velocity.sub(walker.smoothed_velocity).scale(0.075)) } else { body.velocity }
     if walker.target_velocity.length() > frame.move_start_speed[0] {
-        let (sn, cs) = std.f32.sin_cos(std.f32.atan2(walker.target_velocity.y, walker.target_velocity.x) - ask.heading)
-        walker.move_direction = walker.move_direction.add(skeleton.vec2(cs, sn).sub(walker.move_direction).scale(if walker.is_walking { 0.075 } else { 1.0 }))
+        let (sn, cs) = std.f32.sin_cos(std.f32.atan2(walker.target_velocity.y, walker.target_velocity.x) - walker.smoothed_heading)
+        walker.move_direction = walker.move_direction.add(skeleton.vec2(cs, sn).sub(walker.move_direction).scale(if walker.is_walking { 0.15 } else { 1.0 }))
     }
     let stance = strides.stance_at(low, walker.smoothed_speed)
     body.phase_offset *= 0.955
@@ -302,6 +329,9 @@ priv fn BipedAnimator.fixed_step<L: interfaces.Terrain>(mut walker: BipedAnimato
         walker.foot_swings[i].velocity = body.feet[i].position.sub(before[i].position).scale(1.0 / skeleton.SPRING_TIME_STEP)
         walker.foot_swings[i].vertical_velocity = (body.feet[i].height - before[i].height) / skeleton.SPRING_TIME_STEP
     }
+    let support = walker.support_offset(strides, body, go || ask.is_held)
+    body.support_sideways.step(support.x, 14.0)
+    body.support_forward.step(support.y, 14.0)
 
     let f = skeleton.direction_from_angle(body.hips_yaw.value)
     let fore = std.f32.clamp(push.dot(f) / 9.8, -1.6, 1.6)
@@ -333,6 +363,15 @@ priv fn LocomotionState.apply_forces(mut body: LocomotionState, strides: Locomot
     }
 }
 
+priv fn BipedAnimator.support_offset(walker: BipedAnimator, strides: LocomotionConfig, body: LocomotionState, is_walking: bool) -> math.Vec2 {
+    let lifted = walker.foot_swings[0].in_air
+    if is_walking || lifted == walker.foot_swings[1].in_air || strides.is_prone(body.hip_stance.value) { return math.Vec2.ZERO }
+    let f = skeleton.direction_from_angle(body.hips_yaw.value)
+    let d = body.feet[if lifted { 1u64 } else { 0 }].position.sub(body.position)
+    let over = skeleton.vec2(d.dot(skeleton.right_of(f)), d.dot(f)).scale(0.6 * (1.0 - skeleton.saturate(body.kneel_weight.value)))
+    over.scale(std.f32.min(1.0, 0.08 / std.f32.max(over.length(), 0.001)))
+}
+
 priv fn BipedAnimator.update_height<L: interfaces.Terrain>(mut walker: BipedAnimator, sole: FootShape, land: L, ask: WalkInput, mut body: LocomotionState) {
     let under = sole.smoothed_height(land, ask.floor, body.position)
     if walker.on_floor != ask.floor.is_some() {
@@ -361,7 +400,10 @@ priv fn BipedAnimator.update_stride<L: interfaces.Terrain>(
     let cycles = strides.cadence(low, speed) * 0.5
     let hips = skeleton.direction_from_angle(body.hips_yaw.value)
     let over = skeleton.right_of(hips)
-    let ahead = hips.scale(walker.move_direction.x + 0.05).add(over.scale(walker.move_direction.y)).normalize_or_zero()
+    let facing = if stance.is_prone { hips } else { skeleton.direction_from_angle(walker.smoothed_heading) }
+    let ahead = facing.scale(walker.move_direction.x + 0.05).add(skeleton.right_of(facing).scale(walker.move_direction.y)).normalize_or_zero()
+    if !stance.is_prone { ahead = ahead.lerp(body.velocity.normalize_or_zero(), skeleton.smoothstep(0.3, 0.9, body.velocity.length())).normalize_or_zero() }
+    let forward = ahead.dot(hips)
     if !walker.is_walking {
         walker.is_walking = true
         walker.begin_walk(mut body, ahead, d)
@@ -387,7 +429,7 @@ priv fn BipedAnimator.update_stride<L: interfaces.Terrain>(
     let far = strides.stride_length(low, speed) * (1.0 - walker.slope_shortening) * (1.0 - 0.45 * bend)
     let gap = skeleton.lerp(stance.foot_gap[0], stance.foot_gap[1], run)
     let front = skeleton.lerp(stance.step_lead[0], stance.step_lead[1], run) * (1.0 - walker.slope_shortening) * (1.0 - 0.5 * bend)
-    let face = body.hips_yaw.value + std.f32.clamp(skeleton.wrap_angle(std.f32.atan2(ahead.y, ahead.x) - body.hips_yaw.value), -0.4, 0.4)
+    let face = body.hips_yaw.value + turn_toward_travel(skeleton.wrap_angle(std.f32.atan2(ahead.y, ahead.x) - body.hips_yaw.value), 0.4)
     let hurry: f32 = 0.0
     for i in 0..2 {
         if walker.foot_swings[i].in_air { continue }
@@ -407,7 +449,7 @@ priv fn BipedAnimator.update_stride<L: interfaces.Terrain>(
     let waits: f32 = 0.0
     for i in 0..2 {
         if walker.foot_swings[i].in_air { continue }
-        let (_, out) = frame.clamp_foot(stance, body, walker.move_direction.x, i, body.feet[i].position)
+        let (_, out) = frame.clamp_foot(stance, body, forward, i, body.feet[i].position)
         waits = std.f32.max(waits, std.f32.min(1.0, out / 0.08))
     }
     let strike = skeleton.lerp(stance.heel_strike_angle[0], stance.heel_strike_angle[1], run) * std.f32.min(1.0, speed)
@@ -424,10 +466,12 @@ priv fn BipedAnimator.update_stride<L: interfaces.Terrain>(
                 t.progress = if p < d { 0.5 } else { std.f32.clamp((p - d) / (1.0 - d), 0.0, 0.9) }
                 t.start_progress = t.progress
                 t.start = foot
+                t.direction = ahead
             }
+            let astray = if stance.is_prone { 0.0f32 } else { skeleton.smoothstep(0.90, 0.45, t.direction.dot(ahead)) }
             let since = if t.early_liftoff_phase > 0.0 { t.early_liftoff_phase } else { d }
             let due = if p < since { 1.25f32 } else { (p - since) / (1.0 - since) }
-            t.progress += cycles / (1.0 - since) * skeleton.SPRING_TIME_STEP * std.f32.clamp(1.0 + 2.5 * (due - t.progress), 0.6, 2.2) * (1.0 + 3.0 * waits)
+            t.progress += cycles / (1.0 - since) * skeleton.SPRING_TIME_STEP * std.f32.clamp(1.0 + 2.5 * (due - t.progress), 0.6, 2.2) * (1.0 + 3.0 * waits) * (1.0 + 0.5 * astray)
                 * (if t.is_fast { 1.5f32 } else { 1.0 })
             if t.progress >= 1.0 {
                 t.in_air = false
@@ -440,8 +484,8 @@ priv fn BipedAnimator.update_stride<L: interfaces.Terrain>(
             let n = swing_timing(skeleton.saturate((t.progress - t.start_progress) / (1.0 - t.start_progress)), 0.10 * (1.0 - run))
             let k = swing_curve(n, skeleton.lerp(stance.liftoff_velocity[0], stance.liftoff_velocity[1], run), skeleton.lerp(stance.landing_velocity[0], stance.landing_velocity[1], run))
             let left = (1.0 - t.progress) * (1.0 - since) / cycles
-            let to = body.position.add(walker.smoothed_velocity.scale(left)).add(
-                ahead.scale((far + front) * (if i == 0 { 1.0 - 0.55 * ask.limp } else { 1.0 }))
+            let to = body.position.add(ahead.scale(std.f32.max(0.0, walker.smoothed_velocity.dot(ahead)) * left)).add(
+                ahead.scale((far + front) * (1.0 - 0.7 * astray) * (if i == 0 { 1.0 - 0.55 * ask.limp } else { 1.0 }))
             ).add(over.scale(o * gap))
             let other = body.feet[1 - i]
             let apart = gap * 0.9
@@ -465,7 +509,7 @@ priv fn BipedAnimator.update_stride<L: interfaces.Terrain>(
             let longest = if stance.is_prone { frame.max_leg_reach_prone } else { frame.max_leg_reach }
             let length = leg.length()
             if length > longest { a = a.sub(leg.scale((length - longest) / length * 0.5)) }
-            let (near, _) = frame.clamp_foot(stance, body, walker.move_direction.x, i, a)
+            let (near, _) = frame.clamp_foot(stance, body, forward, i, a)
             a = a.add(near.sub(a).scale(0.35))
             let turn = t.start.yaw + skeleton.wrap_angle(face + o * stance.toe_out_angle - t.start.yaw) * k
             let (next, lies) = sole.ground_contact(land, floor, to.lerp(a, skeleton.smoothstep(0.55, 1.0, n)), turn)
@@ -489,9 +533,10 @@ priv fn BipedAnimator.update_stride<L: interfaces.Terrain>(
             walker.foot_swings[i] = t
             continue
         }
-        let (near, out) = frame.clamp_foot(stance, body, walker.move_direction.x, i, foot.position)
+        let (near, out) = frame.clamp_foot(stance, body, forward, i, foot.position)
         let alone = walker.foot_swings[1 - i].in_air && run < 0.5
-        let turned = out > 0.0 && !alone
+        let twisted = !stance.is_prone && !walker.foot_swings[1 - i].in_air && skeleton.wrap_angle(foot.yaw - body.hips_yaw.value).abs() > frame.max_foot_twist
+        let turned = out > 0.0 && !alone || twisted
         let ends = p < d && ((p > 0.02 && !alone && frame.is_stance_over(stance, body, i, foot.position)) || turned)
         if !ends && out > 0.02 {
             foot.position = foot.position.add(near.sub(foot.position).scale(skeleton.lerp(0.08, 0.20, std.f32.min(1.0, out / 0.15))))
@@ -509,6 +554,7 @@ priv fn BipedAnimator.update_stride<L: interfaces.Terrain>(
             t.progress = std.f32.clamp((p - d) / (1.0 - d), 0.0, 0.5)
             t.start_progress = t.progress
             t.start = foot
+            t.direction = ahead
             body.feet[i] = foot
             walker.foot_swings[i] = t
             continue
@@ -659,6 +705,11 @@ priv fn BipedAnimator.update_standing<L: interfaces.Terrain>(mut walker: BipedAn
         worst = off
         pick = i
     }
-    if ask.is_held || pick > 1 || worst < 1.0 || walker.foot_swings[0].in_air || walker.foot_swings[1].in_air { return }
-    walker.foot_swings[pick] = FootSwing { in_air: true, is_time_based: true, duration: std.f32.clamp(0.34 - 0.05 * (worst - 1.0), 0.20, 0.34), start: body.feet[pick] }
+    if ask.is_held || walker.foot_swings[0].in_air || walker.foot_swings[1].in_air { return }
+    if worst >= TURN_LIMIT { walker.is_settling = true }
+    let has_stopped = body.hips_yaw.velocity.abs() < 0.5 && body.velocity.length() < 0.05
+    if has_stopped && worst < SETTLED_LIMIT { walker.is_settling = false }
+    let limit = if walker.is_settling && has_stopped { SETTLED_LIMIT } else { TURN_LIMIT }
+    if pick > 1 || worst < limit { return }
+    walker.foot_swings[pick] = FootSwing { in_air: true, is_time_based: true, duration: std.f32.clamp(0.34 - 0.05 * (worst - TURN_LIMIT), 0.20, 0.34), start: body.feet[pick] }
 }
