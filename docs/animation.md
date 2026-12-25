@@ -168,6 +168,22 @@ A clip source can name windows beside its `events`: `"warp_windows": [{"name": "
 - A window that is still open when the slot starts to blend out ends there, and the person is on the target at that time.
 - `Clip.warp_window(name)` fails when the clip has no such window. Call it once at load.
 
+### Play a clip by distance (distance matching)
+
+A start, a stop or a landing goes by the metres that are left, not by the time. A state with one `clip` and `"loops": false` says so in the states file: `"distance": {"by": "stop_distance", "kind": "stop"}`. `by` is a number parameter that the game sets before each step.
+
+| `kind` | What the parameter holds | What the clip does |
+|---|---|---|
+| `start` | The speed in metres a second | It goes on by the metres that the body covers. The play rate stays between `least_rate` (0.6) and `most_rate` (1.35) |
+| `stop` | The metres to the stopping point | It shows the pose that has as many metres left |
+| `land` | The metres down to the ground | It shows the pose whose lowest foot is as high above the ground |
+
+- `event` names the event of the arrival. Without it, the arrival is the end of the travel, or the first contact of a foot for `land`. After the arrival the clip plays by time.
+- The clip never plays backward. When the distance grows, it waits.
+- A value below 0 means that the distance is not known. The clip then plays by time. Give it when a person stops short of the point.
+- Divide each distance by the scale of the body.
+- For a slot, call `Animator.drive_slot(slot, time)` before each step. `DistanceCurve.of_travel` and `of_height` measure a clip once at load, and `DistanceCurve.time_at` gives the time for a distance.
+
 ## Place the hips of a person who stands or moves
 
 The game gives the hips that its stance wants, and gets the place back:
