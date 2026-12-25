@@ -51,10 +51,78 @@ app.stop(move runner)?
 - `next_frame` answers `.None` while the window is hidden. Skip the frame then.
 - Each `context` must go to `present`. The compiler refuses a loop that leaves with `break` before that. Set `app.input.quit_requested` to end the game.
 - `steps` holds the number of rule steps that are due, the length of one step in seconds, and how far the picture lies between the last two steps.
-- `set_paused(true)` stops the steps. `set_time_scale(0.5)` gives slow motion. At most eight steps run in one frame.
+- `set_paused(true)` stops the steps. `set_time_scale(0.5)` gives slow motion, and `slow_down(0.3, 0.5)` gives it for half a second.
+- At most `AppConfig.max_steps_per_frame` steps run in one frame, eight without a change. `is_running_slow` is true when the frame dropped time.
+- `freeze(0.05)` stops the steps for a moment, for example at a hit. The camera and the screens go on.
+- No step runs between `load` and the event that `take_save_events` gives for it. `is_loading` is true in that time.
 - Time that passes while the game is paused or hidden is dropped.
 - `context.dt` and `context.total_time` go on during a pause. Use them for the camera and the screens.
-- `begin_scene` must come before `present` in each frame.
+- `begin_scene` must come before `present` in each frame. Before it, `last_view` gives the view of the last frame, for example to find the ground under the mouse. It is `.None` before the first frame.
+- `has_lost_input` is true in one frame when the window lost the focus or the gamepad in use went away. Open the pause menu then.
+- `set_fullscreen(true)` or `AppConfig.is_fullscreen` fills the screen. `set_cursor(.Hand)` changes the cursor until the next call, and `.Hidden` hides it. `AppConfig.cursor_styles` gives the cursors your own colours.
+
+A value that changes in a step needs its last two states. `timing.Stepped` keeps them:
+
+```blood
+let position = timing.Stepped.new(start)
+for _ in 0..app.steps.count { position.step(new_position) }
+let drawn = position.at(app.steps.fraction)
+```
+
+- `teleport` sets both states, so that nothing slides across the level. `timing.Angle` takes the short way around the circle.
+- `timing.Cooldown` counts the time between two shots. `try_use(0.13)` answers true when the time is over. It keeps the rest of the step, so a gun with any interval keeps its rate.
+
+## Starting again
+
+A jump back to a checkpoint and the start of a level reset these parts:
+
+1. The body and its last state: `Stepped.teleport`, or both positions of the `character_controller` body.
+2. The camera: `rig.teleport(position, .Some(heading))`. The heading is in degrees. The height comes with the next `FollowTarget`.
+3. The trigger volumes that the player stood in, so that they send no leave event.
+4. The springs of the animation.
+5. The light: `app.renderer.auto_exposure.reset()`.
+
+## A camera
+
+`camera_rig.Rig` is the camera of a game with a hero, a car or a map. `rig.update(world, target, width, height, seconds)` follows a `FollowTarget`. Its fields:
+
+- `foot_height` is the ground under the target, and `eye_height` is counted from there. `follow_height` replaces `foot_height` for the height of the camera only.
+- `move_direction` turns the camera behind the target. `steering` says how fast: `Path` for a click on the ground, `Keys` for direct control, `Vehicle` for a car.
+- `surface` is `Air` during a jump, `Floor` on a bridge or in a house, and `Terrain` on the ground.
+- `falling` brings the third-person camera 35 % nearer. Set it for a deep fall, not for a jump.
+- `indoors` turns the check of the hills off. `carried_by_vehicle` moves the overhead camera with the vehicle, without delay.
+- `size` is the length of the target in metres. The camera stays outside of a large vehicle.
+- `speed` is the speed of a vehicle in metres in a second. It is negative in reverse.
+
+Some games need another setting:
+
+- A platformer sets `Config.vertical_window`, for example to 2 metres. During a jump the camera keeps its height, until the body is that far above it. It follows a landing and a fall below the start.
+- A racing game sets `ThirdPersonConfig.chase`: `extra_distance_fraction` and `extra_fov` at `top_speed`, `turn_rate`, `follow_delay` and `stays_behind_in_reverse`. `rig.looks_back` looks behind while it is true.
+- A builder or a strategy game sets `Config.is_overhead_only` and has no target:
+
+```blood
+if app.input.wheel_y != 0.0 {
+    let now = app.frame_time.total_seconds.to_f32()
+    if app.last_view() is .Some(view) { if view.ground_point(app.input.mouse_x.to_f32(), app.input.mouse_y.to_f32()) is .Some(point) { rig.zoom_at(app.input.wheel_notches(), point, false, now) } }
+}
+rig.pan_with_keys(direction, app.frame_time.seconds)
+rig.turn_free(turn, app.frame_time.seconds)
+let camera = rig.update_free(world, width, height, app.frame_time.seconds)
+```
+
+- `zoom_at` keeps the point under the mouse in its place. Positive notches zoom in. `apply_wheel` counts the other way.
+- `go_to(place)` glides to a place, and `teleport` jumps. `ViewBounds` keeps the camera on the map. `restore(saved.position(), saved)` brings a saved view back.
+
+`camera.Shake` turns the camera for a hit or a blast, in degrees. It looks the same at each distance and for each camera:
+
+```blood
+shake.add(0.8)
+shake.update(app.frame_time.seconds)
+let _ = app.begin_scene(shake.apply(camera))
+```
+
+- Shakes add up to `max_degrees`, and the rest halves in each `half_life`. `player_scale` is for a setting of the player: 0 turns the shake off.
+- `Rig.shake` moves an overhead camera by points of the picture. Use `camera.Shake` for the other cameras.
 
 ## A run without a window
 
@@ -73,6 +141,8 @@ Now `run.sh --script "wait 1; key SPACE; wait 0.5; shot jump"` plays the game an
 - `shot jump` writes `jump.png` in `ScriptConfig.picture_folder`. `application.save_picture` writes any texture as PNG.
 - `key` takes a label from `platform.Key.label`: a letter, a digit, or a name such as `ESC`, `ENTER`, `SPACE`, `TAB`, `UP`, `DOWN`, `LEFT` and `RIGHT`. In code the same keys are `platform.Key.Escape` and `platform.Key.Enter`. `ScriptConfig.key_aliases` adds names of the game.
 - A place of the mouse is in points: the pixels of the picture, divided by `ScriptConfig.scale`.
+- `pad A` presses a button of the gamepad for one frame, and `pad A 0.5` holds it. The names are `A`, `B`, `X`, `Y`, `UP`, `DOWN`, `LEFT`, `RIGHT`, `LEFT_SHOULDER`, `RIGHT_SHOULDER`, `LEFT_STICK`, `RIGHT_STICK`, `MENU` and `OPTIONS`.
+- `stick LEFT 1 0` tilts a stick until the next `stick LEFT`. Up and right are positive. `trigger RIGHT 0.7` does the same for a trigger.
 - An unknown command ends the run, and `stop` fails with an error that names it.
 - A script opens no audio, and `update_saves` waits for the disk.
 - `samples/starter/run.sh --script "key ENTER; wait 1; shot start"` shows this. A script has its own folder for saves, so it does not touch the saves of the player.
@@ -357,6 +427,9 @@ let spark_styles = [effects_view.ParticleStyle { color: math.Vec3.new(14.0, 7.0,
 
 - The styles stand in the order of `Particles.kinds`. `add_drops`, `add_marks` and `add_rings` take the other lists of `effects`.
 - The scene pass comes after the light and before the glow. Colours are linear, and a colour above 1 glows.
+- `emit` and `emit_burst` take an `effects.Burst` as the last argument: scales for the count, speed, width and lifetime, and a velocity that is added, for example that of a car.
+- A full `Particles` replaces the particle that ends next. `replaced_count` tells how often. Raise `max_count` when it grows fast.
+- `effects.GroundTrail` draws tyre marks. Make it with one line for each wheel. Call `draw_to(wheel, ground_position, width, opacity)` in each step of a slide and `lift(wheel)` after it, and `step(seconds)` always. `add_ground_trail` draws it, and each mark fades with its age.
 - The solid models hide what lies behind them. Nothing in this pass writes depth.
 - `line_renderer.Renderer` draws in the same pass. Give it the shader file `line_renderer`, its header and `SCENE_COLOR_FORMAT`.
 - A pipeline of the game needs `SCENE_COLOR_FORMAT` and `SCENE_DEPTH_FORMAT`. The sky, the settings, the sun shadows and the lamps are bound for its fragment shader.
@@ -682,7 +755,10 @@ let _ = app.begin_scene(scene_view.camera)
 - The screens of the engine take `controls.Actions<controls.MenuAction>`. Give the game one action `Menu(controls.MenuAction)`, bind it with `controls.default_menu_bindings`, and read it with `Actions.select`. `samples/room/commands.blood` shows this.
 - `menus.BindingsPage` is a ready page where the player changes the keys. A game with its own look gives rectangles to `menus.BindingEditor` and draws them itself. When the new key belongs to another action, the two actions swap their keys.
 - `ActionMap.save` writes only the bindings that the player changed, and `ActionMap.load` reads them at the start. `ActionMap.reset` gives the default ones back. `samples/starter` shows the page and the file.
-- `Window.rumble` shakes the gamepad.
+- `app.rumble(strength, seconds)` shakes the gamepad, when the player used it last. The strongest rumble is felt, and a weak one does not end it. A game without `App` calls `Window.rumble`.
+- `app.input.gamepad` is the gamepad in use. `app.input.gamepads` has all of them, each with an `id`. For a second player, `Actions.update_from_gamepad` reads one gamepad, and `app.rumble` takes its `gamepad_id`.
+- A stick has a round dead zone, so a slow walk keeps its direction.
+- `input.wheel_notches()` counts the wheel in notches for a zoom, with a mouse and with a trackpad. `input.scroll_points()` gives points for a list.
 
 ## Things to use
 
@@ -782,6 +858,8 @@ save.Worker.release(move save_worker)
 - A number of the state must be below 100 million, because a larger one is mostly a fault of the game. Save a full u64, such as a seed or a time in milliseconds, as `save.JsonU64`. `rand.Pcg` and `rand.GameRandom` save themselves.
 - `app.saves.slot_list` is the list of slots for `menus.Screen`. `app.saves.has_unsaved_progress()` tells whether steps ran since the last save.
 - `save.SlotFiles.add_autosave_slots(count)` and `save.Manager.new(slot_count, autosave_count)` add slots for autosaves after the slots of the player. `Manager.is_autosave_due(interval_seconds)` tells when to save, and `slot_list.next_autosave_slot()` gives the unused slot or the oldest one.
+
+- `SaveConfig.autosave` adds slots after the slots of the player. Call `app.autosave(title, state)` once in each frame. It saves when `interval_seconds` of play are over since the last save, first into an unused slot and then over the oldest one. It is off without that field.
 - `samples/starter` shows all of it with a small state. `samples/room` shows it with the save states of the journal, the map, the stats, the dialogue, the music, the radio and the camera.
 - `app.save` makes the text of the state in the frame. A game with a state of many megabytes uses `save.Manager` with its own type, as `samples/save_and_replay` does. Then the worker makes the text.
 
@@ -790,6 +868,11 @@ save.Worker.release(move save_worker)
 - `AppConfig.audio_setup` lists the sounds. `audio.Setup` gives a handle for each group, sound, loop and playlist.
 - `app.play_sound(cue)` plays a sound, and `app.play_sound_at(cue, position)` plays it at a place in the world.
 - `app.set_sound_loop`, `app.set_engine_sounds` and `app.set_music` set what goes on. `app.set_volume` and `app.set_group_volume` take a volume from 0 to 1.
+- `Cue.priority` protects a sound. When many sounds play, one of a higher priority keeps its loudness, and the others go down. It also keeps its voice.
+- `Cue.min_interval` and `Cue.max_voices` limit one sound, for example the hits of a shotgun or the steps of a crowd. Without them a sound has no limit of its own.
+- `audio.PrototypeSound` has made sounds for a first version: click, step, shot, hit, alarm, jump, bounce, pickup, success and fail. `audio.ToneSynth` makes others from a list of notes.
+- `audio.PrototypeLoop` has loops for an engine, a skid and rain. Give the engine to `Setup.add_engine_sound` with `PrototypeLoop.engine_sound()`, and the others to `Setup.add_loop` as `audio.LoopedSound { source: audio.PrototypeLoop.source(.Rain) }`.
+- `audio.Gearbox` makes an engine sound like a car. Call `gearbox.step(speed, throttle, seconds)` in each step, and pass `gearbox.engine_state(vehicle, sound, position)` to `app.set_engine_sounds`.
 - The player hears from the camera of `begin_scene`. `app.set_listener` sets another place, for example the head of the hero.
 - Without an audio setup these calls do nothing. So the rules can call them in a run without sound.
 

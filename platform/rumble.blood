@@ -1,0 +1,122 @@
+namespace platform
+
+@derive(Copy) pub struct Rumble { pub strength: f32, pub sharpness: f32 = 0.5, pub seconds: f32, pub gamepad_id: Option<u64> = .None }
+
+priv const FALL_SECONDS: f32 = 0.08
+priv const HAPTIC_EVENT_SECONDS: f32 = 30.0
+priv const MIN_HAPTIC_CHANGE: f32 = 0.02
+
+struct RumbleMixer { live: Vec<Rumble> = [] }
+
+fn RumbleMixer.add(mut mixer: RumbleMixer, rumble: Rumble) {
+    if rumble.strength <= 0.0 || rumble.seconds <= 0.0 { return }
+    if mixer.live.any({ other => other.strength >= rumble.strength && other.seconds >= rumble.seconds }) { return }
+    mixer.live.retain({ other => other.strength > rumble.strength || other.seconds > rumble.seconds })
+    mixer.live.push(rumble)
+}
+
+fn RumbleMixer.strongest(mixer: RumbleMixer) -> (f32, f32) {
+    let (strength, sharpness) = (0.0f32, 0.0f32)
+    for rumble in mixer.live {
+        let present_strength = std.f32.clamp(rumble.strength, 0.0, 1.0) * std.f32.min(rumble.seconds / FALL_SECONDS, 1.0)
+        if present_strength <= strength { continue }
+        strength = present_strength
+        sharpness = std.f32.clamp(rumble.sharpness, 0.0, 1.0)
+    }
+    (strength, sharpness)
+}
+
+fn RumbleMixer.step(mut mixer: RumbleMixer, seconds: f32) {
+    for rumble in mut mixer.live { rumble.seconds -= seconds }
+    mixer.live.retain({ rumble => rumble.seconds > 0.0 })
+}
+
+struct HapticMotor { engine: Option<Id> = .None, player: Option<Id> = .None, is_running: bool = false, running_seconds: f32 = 0.0, strength: f32 = 0.0, sharpness: f32 = 0.0, mixer: RumbleMixer = RumbleMixer {} }
+
+fn HapticMotor.release(mut motor: HapticMotor) needs { Rt } {
+    release_object(motor.player)
+    release_object(motor.engine)
+    motor.player = .None
+    motor.engine = .None
+    motor.is_running = false
+}
+
+fn HapticMotor.update(mut motor: HapticMotor, seconds: f32) needs { Rt } {
+    let .Some(engine) = motor.engine else {
+        motor.mixer.live.clear()
+        return
+    }
+    let (strength, sharpness) = motor.mixer.strongest()
+    motor.mixer.step(seconds)
+    if strength <= 0.0 {
+        motor.stop()
+        return
+    }
+    if !motor.is_running || motor.running_seconds >= HAPTIC_EVENT_SECONDS { motor.start(engine) }
+    motor.running_seconds += seconds
+    if (strength - motor.strength).abs() < MIN_HAPTIC_CHANGE && (sharpness - motor.sharpness).abs() < MIN_HAPTIC_CHANGE { return }
+    motor.send(strength, sharpness)
+}
+
+priv fn HapticMotor.stop(mut motor: HapticMotor) needs { Rt } {
+    if !motor.is_running { return }
+    motor.is_running = false
+    let error_address: u64 = 0
+    if motor.player is .Some(player) { let _ = Rt.b_de(player, Rt.sel(c"stopAtTime:error:"), 0.0, mut error_address) }
+}
+
+priv fn HapticMotor.start(mut motor: HapticMotor, engine: Id) needs { Rt } {
+    let error_address: u64 = 0
+    if Rt.b_e(engine, Rt.sel(c"startAndReturnError:"), mut error_address) == 0 { return }
+    if motor.player.is_none() { motor.player = create_haptic_player(engine) }
+    let .Some(player) = motor.player else { return }
+    motor.is_running = Rt.b_de(player, Rt.sel(c"startAtTime:error:"), 0.0, mut error_address) != 0
+    motor.running_seconds = 0.0
+    motor.strength = -1.0
+    if !motor.is_running { motor.drop_player() }
+}
+
+priv fn HapticMotor.drop_player(mut motor: HapticMotor) needs { Rt } {
+    release_object(motor.player)
+    motor.player = .None
+    motor.is_running = false
+}
+
+priv fn HapticMotor.send(mut motor: HapticMotor, strength: f32, sharpness: f32) needs { Rt } {
+    let .Some(player) = motor.player else { return }
+    let parameters = Rt.o_u(Rt.cls(c"NSMutableArray"), Rt.sel(c"arrayWithCapacity:"), 2)
+    Rt.v_o(parameters, Rt.sel(c"addObject:"), .Some(dynamic_haptic_parameter("HapticIntensityControl", strength)))
+    Rt.v_o(parameters, Rt.sel(c"addObject:"), .Some(dynamic_haptic_parameter("HapticSharpnessControl", sharpness - 0.5)))
+    let error_address: u64 = 0
+    if Rt.b_ode(player, Rt.sel(c"sendParameters:atTime:error:"), parameters, 0.0, mut error_address) == 0 {
+        motor.drop_player()
+        return
+    }
+    motor.strength = strength
+    motor.sharpness = sharpness
+}
+
+priv fn create_haptic_player(engine: Id) -> Option<Id> needs { Rt } {
+    let error_address: u64 = 0
+    let parameters = Rt.o_u(Rt.cls(c"NSMutableArray"), Rt.sel(c"arrayWithCapacity:"), 2)
+    Rt.v_o(parameters, Rt.sel(c"addObject:"), .Some(haptic_parameter("HapticIntensity", 1.0)))
+    Rt.v_o(parameters, Rt.sel(c"addObject:"), .Some(haptic_parameter("HapticSharpness", 0.5)))
+    let event = Rt.o(Rt.o_oodd(Rt.o(Rt.cls(c"CHHapticEvent"), Rt.sel(c"alloc")), Rt.sel(c"initWithEventType:parameters:relativeTime:duration:"), ns_string("HapticContinuous"), parameters, 0.0, HAPTIC_EVENT_SECONDS.to_f64()), Rt.sel(c"autorelease"))
+    let events = Rt.o_o(Rt.cls(c"NSArray"), Rt.sel(c"arrayWithObject:"), event)
+    let no_parameters = Rt.o(Rt.cls(c"NSArray"), Rt.sel(c"array"))
+    let .Some(pattern) = Rt.o_ooe(Rt.o(Rt.cls(c"CHHapticPattern"), Rt.sel(c"alloc")), Rt.sel(c"initWithEvents:parameters:error:"), events, .Some(no_parameters), mut error_address) else { return .None }
+    let created = Rt.o_oe(engine, Rt.sel(c"createPlayerWithPattern:error:"), pattern, mut error_address)
+    Rt.v(pattern, Rt.sel(c"release"))
+    let .Some(player) = created else { return .None }
+    .Some(Rt.o(player, Rt.sel(c"retain")))
+}
+
+priv fn haptic_parameter(name: str, value: f32) -> Id needs { Rt } {
+    let parameter = Rt.o_of(Rt.o(Rt.cls(c"CHHapticEventParameter"), Rt.sel(c"alloc")), Rt.sel(c"initWithParameterID:value:"), ns_string(name), value)
+    Rt.o(parameter, Rt.sel(c"autorelease"))
+}
+
+priv fn dynamic_haptic_parameter(name: str, value: f32) -> Id needs { Rt } {
+    let parameter = Rt.o_ofd(Rt.o(Rt.cls(c"CHHapticDynamicParameter"), Rt.sel(c"alloc")), Rt.sel(c"initWithParameterID:value:relativeTime:"), ns_string(name), value, 0.0)
+    Rt.o(parameter, Rt.sel(c"autorelease"))
+}

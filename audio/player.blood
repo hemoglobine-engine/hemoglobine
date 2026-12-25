@@ -3,9 +3,12 @@ namespace audio
 priv const LOOP_HEADROOM: f32 = 4.0
 priv const CENTER_PAN_GAIN: f32 = 0.70710678
 pub const DEFAULT_FADE_RATE: f32 = 2.5
+priv const PEAK_WINDOW: f64 = 0.15
+priv const MIN_LIMITER_GAIN: f32 = 0.1
+priv const LOWER_PRIORITY_ADVANTAGE: f32 = 1000.0
 
 @derive(Copy) priv struct ClipSet { first_clip: u64, variant_count: u64, pitch_count: u64, last_variant: u64 }
-priv struct OneShotVoice { voice: platform.AudioVoice, buffers: [platform.AudioClip; 2], active_buffer: u64, start_time: f64, end_time: f64, volume: f32, peak: f32 }
+priv struct OneShotVoice { voice: platform.AudioVoice, buffers: [platform.AudioClip; 2], active_buffer: u64, start_time: f64, end_time: f64, volume: f32, peak: f32, ducking: f32 = 1.0, priority: u64 = 0, sound_effect: Option<SoundId> = .None }
 priv struct LoopVoice { voice: platform.AudioVoice, clip: platform.AudioClip, gain: f32 = 0.0, applied_gain: f32 = 0.0, pan: f32 }
 @derive(Copy) priv struct LoopState { first_voice: u64, stereo: bool, playback: LoopPlayback, target_gain: f32 = 0.0, pan: f32 = 0.0, fade_rate: f32 = DEFAULT_FADE_RATE, playing: bool = false }
 priv struct EngineVoice {
@@ -72,6 +75,7 @@ priv fn generate_wave(source: Source) -> Wave {
         .Surf(surf) => Wave { sample_rate: SAMPLE_RATE, samples: surf.generate() }
         .Leaves(leaves) => Wave { sample_rate: SAMPLE_RATE, samples: leaves.generate() }
         .Knock(knock) => Wave { sample_rate: SAMPLE_RATE, samples: knock.generate() }
+        .Tones(tones) => Wave { sample_rate: SAMPLE_RATE, samples: tones.generate() }
         .Wave(wave) => wave.clone()
     }
 }
@@ -373,13 +377,27 @@ priv fn Player.jittered_volume_db(mut player: Player, cue: Cue) -> f32 {
     if cue.volume_jitter > 0.0 { cue.volume_db + 2.0 * cue.volume_jitter * player.random.next().to_f32() - cue.volume_jitter } else { cue.volume_db }
 }
 
-priv fn Player.find_one_shot_voice(player: Player, pool: VoicePoolId, gain: f32) -> Option<u64> {
+priv fn Player.can_start(player: Player, cue: Cue) -> bool {
+    if cue.min_interval <= 0.0 && cue.max_voices == std.u64.MAX { return true }
+    let voice_count = 0u64
+    for shot in player.one_shot_voices {
+        if shot.sound_effect != .Some(cue.sound_effect) { continue }
+        if shot.start_time + cue.min_interval.to_f64() > player.time { return false }
+        if shot.end_time > player.time { voice_count += 1 }
+    }
+    voice_count < cue.max_voices
+}
+
+priv fn Player.find_one_shot_voice(player: Player, pool: VoicePoolId, priority: u64, gain: f32) -> Option<u64> {
     let (range, steal_policy) = player.voice_pools[pool.index]
     let quietest: Option<u64> = .None
     let quietest_volume = if steal_policy == .Any { 1.0e9f32 } else { gain }
     for i in range.start..range.end {
         if player.one_shot_voices[i].end_time <= player.time { return .Some(i) }
-        let volume = if player.one_shot_voices[i].start_time + 0.05 > player.time { 1.0e9f32 } else { player.one_shot_voices[i].volume }
+        if player.one_shot_voices[i].priority > priority { continue }
+        let volume = if player.one_shot_voices[i].priority < priority {
+            player.one_shot_voices[i].volume - LOWER_PRIORITY_ADVANTAGE
+        } else if player.one_shot_voices[i].start_time + 0.05 > player.time { 1.0e9f32 } else { player.one_shot_voices[i].volume }
         if volume < quietest_volume {
             quietest_volume = volume
             quietest = .Some(i)
@@ -402,15 +420,30 @@ priv fn Player.pick_clip(mut player: Player, sound_effect: SoundId) -> u64 {
     clip_set.first_clip + variant * clip_set.pitch_count + (player.random.next() * clip_set.pitch_count.to_f64()).to_u64()
 }
 
+priv fn Player.duck_less_important(mut player: Player, priority: u64, gain: f32) needs { platform.Rt } {
+    let earliest_start = player.time - PEAK_WINDOW
+    for shot in mut player.one_shot_voices {
+        if shot.priority >= priority || shot.start_time <= earliest_start { continue }
+        shot.ducking *= gain
+        shot.peak *= gain
+        shot.voice.set_volume(shot.ducking)
+    }
+}
+
 priv fn Player.play_one_shot(mut player: Player, cue: Cue, gain: f32, pan: f32, occlusion_db: f32) -> Option<f32> needs { platform.Rt } {
-    if !player.running || gain < 0.002 { return .None }
-    let voice = player.find_one_shot_voice(cue.pool, gain)?
+    if !player.running || gain < 0.002 || !player.can_start(cue) { return .None }
+    let voice = player.find_one_shot_voice(cue.pool, cue.priority, gain)?
     let clip = player.pick_clip(cue.sound_effect)
     let frame_count = player.clips[clip].len()
-    let recent_peak: f32 = 0.0
-    for shot in player.one_shot_voices { if shot.start_time + 0.15 > player.time { recent_peak += shot.peak } }
+    let (recent_peak, less_important_peak) = (0.0f32, 0.0f32)
+    for i in 0..player.one_shot_voices.len() {
+        if player.one_shot_voices[i].start_time + PEAK_WINDOW <= player.time { continue }
+        if player.one_shot_voices[i].priority < cue.priority { less_important_peak += player.one_shot_voices[i].peak } else { recent_peak += player.one_shot_voices[i].peak }
+    }
     let peak = gain / CENTER_PAN_GAIN * std.f32.sqrt(0.5 + 0.5 * pan.abs()) * player.clip_peaks[clip]
-    let limiter_gain = std.f32.clamp((player.peak_limit - recent_peak) / peak, 0.1, 1.0)
+    let limiter_gain = std.f32.clamp((player.peak_limit - recent_peak) / peak, MIN_LIMITER_GAIN, 1.0)
+    let remaining_peak = std.f32.max(player.peak_limit - recent_peak - limiter_gain * peak, 0.0)
+    if less_important_peak > remaining_peak { player.duck_less_important(cue.priority, std.f32.clamp(remaining_peak / less_important_peak, MIN_LIMITER_GAIN, 1.0)) }
     let left_gain = limiter_gain * gain / CENTER_PAN_GAIN * std.f32.sqrt(0.5 - 0.5 * pan)
     let right_gain = limiter_gain * gain / CENTER_PAN_GAIN * std.f32.sqrt(0.5 + 0.5 * pan)
     for i in 0..frame_count {
@@ -433,6 +466,12 @@ priv fn Player.play_one_shot(mut player: Player, cue: Cue, gain: f32, pan: f32, 
     player.one_shot_voices[voice].active_buffer = buffer
     player.one_shot_voices[voice].buffers[buffer].fill(player.left_buffer[0..frame_count], player.right_buffer[0..frame_count])
     player.one_shot_voices[voice].voice.schedule_clip(player.one_shot_voices[voice].buffers[buffer], false)
+    if player.one_shot_voices[voice].ducking != 1.0 {
+        player.one_shot_voices[voice].ducking = 1.0
+        player.one_shot_voices[voice].voice.set_volume(1.0)
+    }
+    player.one_shot_voices[voice].priority = cue.priority
+    player.one_shot_voices[voice].sound_effect = .Some(cue.sound_effect)
     player.one_shot_voices[voice].volume = gain
     player.one_shot_voices[voice].peak = limiter_gain * peak
     player.one_shot_voices[voice].start_time = player.time
