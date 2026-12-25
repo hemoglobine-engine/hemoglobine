@@ -20,15 +20,19 @@ pub struct Graph<P> {
     job_count: u64 = 0
     draws_per_job: u64 = 0
     splits: Vec<Split> = []
+    // The passes that stay open. They lie in the commands of the frame itself, between its parts.
+    open_splits: Vec<Split> = []
+    priv set_aside: Vec<platform.OpenPass> = []
     frame_part_count: u64 = 0
     priv frame_parts: Vec<platform.FramePart> = []
+    priv reserved_parts: Vec<platform.FramePart> = []
     priv pass_parts: Vec<platform.PassPart> = []
     // Each job of a frame has an arena of its own.
     pub upload_memory: platform.UploadMemory
     priv workers: Vec<WorkerTime> = []
 }
 
-struct Pass<P> { pass: P, name: str, kind: PassKind, first_target: u64 = 0, target_count: u64 = 0, depth: Option<DepthTarget> = .None, size: PassSize }
+struct Pass<P> { pass: P, name: str, kind: PassKind, first_target: u64 = 0, target_count: u64 = 0, depth: Option<DepthTarget> = .None, size: PassSize, stays_open: bool = false }
 
 @derive(Copy) enum PassKind { Render, Compute(platform.DispatchOrder), Commands }
 
@@ -94,27 +98,24 @@ priv fn Graph.add_pass<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P
     for resource in reads { graph.add_use(resource, .Read) }
 }
 
-// Records the new passes, and comes back when all workers are done. A caller that has no workers provides `std.tasks.Tasks.Deterministic`, and then its own thread records everything.
-pub fn Graph.record<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, frame: platform.Frame, record: |u64, mut [Job<P>]| -> () from {}) needs { platform.Rt, std.tasks.Tasks } {
-    let jobs_per_task = graph.plan_jobs(graph.passes.len(), std.tasks.Tasks.width())
-    graph.lend_memory(frame)
-    graph.record_from_split(0, jobs_per_task, record)
-    graph.finish_jobs()
-}
-
-// Like `record`, but the last pass, which must be a render pass, stays open, so that a game can draw into it. What the workers record of it runs before what the caller draws.
+// The pass that was added last, which must be a render pass, stays open after `record`, so that a game can draw into it. A frame can have several open passes at the same time. What the workers record of such a pass runs before what the caller draws.
 // The open pass comes without a pipeline, buffers, textures, a viewport or a depth state, whatever the workers have set. With `draws: 0` the workers record nothing of it.
-pub fn Graph.record_open<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, frame: platform.Frame, record: |u64, mut [Job<P>]| -> () from {}) -> platform.RenderPass needs { platform.Rt, std.tasks.Tasks } {
+pub fn Graph.leave_open<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>) {
     let last = graph.passes.len() - 1
     assert last >= graph.recorded_count && graph.passes[last].kind is .Render
-    let jobs_per_task = graph.plan_jobs(last, std.tasks.Tasks.width())
-    let first_job = graph.job_count
-    graph.plan_open_pass(last)
-    graph.lend_memory(frame)
-    let pass = graph.begin_split_pass(frame, Split { pass: last, first_job, job_count: graph.job_count - first_job, frame_part: 0 })
+    graph.passes[last].stays_open = true
+}
+
+// The passes that the last `record` left open, in their order. The caller resumes each of them once and ends it before the frame is committed.
+pub fn Graph.open_passes<P: Copy + std.Portable + std.Storable>(graph: Graph<P>) -> [platform.OpenPass] { graph.set_aside }
+
+// Records the new passes, and comes back when all workers are done. A caller that has no workers provides `std.tasks.Tasks.Deterministic`, and then its own thread records everything.
+pub fn Graph.record<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, frame: platform.Frame, record: |u64, mut [Job<P>]| -> () from {}) needs { platform.Rt, std.tasks.Tasks } {
+    let jobs_per_task = graph.plan_jobs(std.tasks.Tasks.width())
+    graph.begin_open_passes(frame)
+    graph.lend_memory()
     graph.record_from_split(0, jobs_per_task, record)
     graph.finish_jobs()
-    pass
 }
 
 // The first fault in the order of the passes since the program started, once. Later ones are not reported, because each frame would repeat them.
@@ -122,8 +123,26 @@ pub fn Graph.take_fault<P: Copy + std.Portable + std.Storable>(mut graph: Graph<
 
 pub fn Graph.worker_times<P: Copy + std.Portable + std.Storable>(graph: Graph<P>) -> [WorkerTime] { graph.workers }
 
-priv fn Graph.lend_memory<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, frame: platform.Frame) needs { platform.Rt } {
-    if graph.frame_part_count > 0 { frame.reserve(graph.frame_part_count, mut graph.frame_parts) }
+// Takes the places of all parts in the order of the frame. The thread of the frame begins the open passes between them, each in commands of its own.
+priv fn Graph.begin_open_passes<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, frame: platform.Frame) needs { platform.Rt } {
+    graph.frame_parts.clear()
+    graph.set_aside.clear()
+    for i in 0..graph.open_splits.len() {
+        let split = graph.open_splits[i]
+        graph.reserve_up_to(frame, split.frame_part)
+        let pass = graph.begin_split_pass(frame, split)
+        graph.set_aside.push(pass.set_aside())
+    }
+    if graph.frame_parts.len() < graph.frame_part_count { graph.reserve_up_to(frame, graph.frame_part_count) }
+}
+
+// It also reserves when no part is missing, because two open passes need different commands.
+priv fn Graph.reserve_up_to<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, frame: platform.Frame, end: u64) needs { platform.Rt } {
+    frame.reserve(end - graph.frame_parts.len(), mut graph.reserved_parts)
+    for part in graph.reserved_parts { graph.frame_parts.push(part) }
+}
+
+priv fn Graph.lend_memory<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>) {
     graph.upload_memory.add_arenas(graph.job_count)
     for i in 0..graph.job_count {
         if graph.jobs[i].frame_part is .Some(place) { graph.jobs[i].part = .Some(.OfFrame(graph.frame_parts[place])) }
