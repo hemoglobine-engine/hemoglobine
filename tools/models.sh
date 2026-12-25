@@ -35,7 +35,7 @@ for n in "${names[@]}"; do
 	is_made "$n" "$hash" && continue
 	"$forma" eval --no-strict --scene --out "$work/$n.glb" "$from/$n.forma" > "$work/$n.said" 2>&1 && ! grep -q '^WARN' "$work/$n.said" || {
 		grep -E '^(ERR|WARN)' "$work/$n.said" | tr '|' '\n' >&2
-		fail "could not make $n"
+		fail "could not make $n: each line above must go, because a warning (WARN) of Forma also stops the work"
 	}
 	uv run -q --script "$here/levels.py" "$work/$n.glb" "$to/$n.body" "$hash"
 done

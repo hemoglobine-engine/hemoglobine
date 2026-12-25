@@ -22,6 +22,15 @@ The new game is a copy of `samples/starter`: a ball that rolls, jumps and collec
 
 `tools/app.sh` makes the app for any game. Its first lines list the options.
 
+## The calls of a module
+
+```zsh
+engine/tools/reference.py interaction save   # Public structs with fields and defaults, enums, traits, functions, and lines of the samples
+engine/tools/reference.py --find formation   # Which module has a name like this
+```
+
+`docs/modules.md` tells what each module is for and which traits a game answers. The reference comes from the source at that moment, so it is never old.
+
 ## The frame
 
 A game on `application.App` calls these in each frame, in this order:
@@ -283,6 +292,7 @@ save.Worker.release(move save_worker)
 - `app.save(slot, title, state)` saves the state as it is at that moment. `app.load(slot)` asks for a saved state.
 - `app.finish_saves(save_worker)` waits until the last save is on the disk. Call it before `app.stop`.
 - `app.take_save_events()` tells what is done: `Saved`, `Loaded` with the state, or `SaveFailed` and `LoadFailed` with the reason. Read the state with `state.decode<GameState>()`. The log also gets each error.
+- A number of the state must be below 100 million, because a larger one is mostly a fault of the game. Save a full u64, such as a seed or a time in milliseconds, as `save.JsonU64`. `rand.Pcg` and `rand.GameRandom` save themselves.
 - `app.saves.slot_list` is the list of slots for `menus.Screen`. `app.saves.has_unsaved_progress()` tells whether steps ran since the last save.
 - `samples/starter` shows all of it.
 - `app.save` makes the text of the state in the frame. A game with a state of many megabytes uses `save.Manager` with its own type, as `samples/save_and_replay` does. Then the worker makes the text.
