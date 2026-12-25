@@ -1,38 +1,45 @@
-# Hemoglobine logo
+# Hemoglobine logo and splash screen
 
-The `brand` module draws directly into a Hemoglobine UI canvas. The lettering is a 256 × 61 grid in `lettering.blood`. No image, SVG, or lettering font is required. The progress labels use the game's UI font.
+`brand` draws the HEMOGLOBINE wordmark into a `ui.Canvas`. The letters are a grid of 256 × 61 cells in `lettering.blood`. They need no image and no font.
 
-## Draw just the logo
+## The splash screen
 
-Create the logo once before the frame loop.
+A game shows `SplashScreen` once, when the program starts. It has no text and no progress bar.
+
+```blood
+let splash = brand.SplashScreen.new()
+// In each frame, after next_frame
+splash.take_input(mut app.input)
+splash.update(context.dt)
+// After the menu and the game have drawn into the canvas
+splash.draw(mut app.canvas)
+```
+
+| Time | What the player sees |
+|---|---|
+| 0 to 0.9 s | The letters come in on black |
+| 0.6 to 1.86 s | The glint goes over them |
+| 1.86 to 2.33 s | The letters go out |
+| 2.33 to 2.6 s | The black fades to what is behind it |
+
+- All times are in seconds of `dt`. The frame rate does not change them.
+- `take_input` skips the splash on a key, a mouse button or a gamepad button. It then clears the presses, so they do not reach the menu behind the splash. `skip` does the same without an input.
+- A skip starts the exit of 0.74 s at once. It has no effect in the first 0.4 s.
+- `finished()` is true after the fade. Start the music of the menu then.
+- `end()` ends the splash with no exit, for a run that a script plays.
+- `update(dt, true)` holds the black after the letters are gone. `is_logo_gone()` tells when that point is reached. A game that still loads can wait there, or let the black fade to its loading screen.
+- `samples/starter` shows the shortest use. `samples/country_roads` loads behind the splash.
+
+## The logo alone
 
 ```blood
 let logo = brand.Logo.new()
-```
-
-Each frame, choose a rectangle in canvas units and draw before presenting the scene. This example leaves an 8% margin on each side.
-
-```blood
 let area = app.canvas.area()
-let bounds = area.expand(-area.w * 0.08)
-logo.draw(mut app.canvas, bounds)
+logo.draw(mut app.canvas, area.expand(-area.w * 0.08))
 ```
 
-For the entrance and repeating glint, replace the last line with the following call. Pass seconds since the animation began as an `f32`. The optional fourth argument is seconds since the exit began. Keep it at zero until the exit starts.
-
-```blood
-logo.draw_animated(mut app.canvas, bounds, elapsed)
-```
-
-Both calls center the letters and preserve the aspect ratio. Only the moving streaks reach beyond the bounds. The canvas shows through the worn spots.
-
-## Draw the full loading screen
-
-Create `let loading = brand.LoadingScreen.new()` before the loop. Call `loading.reset()` to reuse it for a new level. Each frame, pass the time step in seconds, the loader's completion flag and its progress from 0 to 1.
-
-```blood
-loading.update(context.dt, loader.is_done())
-loading.draw(mut app.canvas, loader.progress())
-```
-
-Draw this overlay last. The meter eases in over 1.62 seconds and never gets ahead of the loader. The exit begins when the game is ready and at least 1.86 seconds have passed. It lasts 0.65 seconds. Use `loading.finished()` to enable gameplay after the fade. The Country Roads sample shows the full integration.
+- `draw_animated(mut canvas, area, elapsed, exit_time)` moves it. `elapsed` is the time since the entrance began, and `exit_time` the time since the exit began. Without `exit_time` the glint repeats.
+- Both calls put the letters in the middle of the area and keep their proportions. Only the moving streaks go past the area.
+- The worn spots are transparent, so the logo also works over a scene.
+- `hemoglobine.html` shows the logo in a browser. `?loop` repeats the entrance and the exit, and `?splash` repeats the splash screen. `?transparent` and `?dark` set the background.
+- `docs/brand/` holds the logo and the letter H as SVG files.

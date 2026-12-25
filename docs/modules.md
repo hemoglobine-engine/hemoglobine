@@ -73,7 +73,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | Module | Concern | Uses |
 |---|---|---|
 | `format` | Numbers, large numbers, durations, distances, positions and the time of a day as text | |
-| `brand` | Hemoglobine wordmark and animated loading screen | `geometry`, `ui` |
+| `brand` | The Hemoglobine wordmark, and a splash screen of 2.6 seconds for the start of a game that a key, a click or a gamepad button skips | `geometry`, `platform`, `ui` |
 | `widgets` | Ready controls for mouse, keys and gamepad: buttons, toggles, tabs, sliders, number and text fields, drop-downs, progress bars, lists, sortable tables, graphs, tooltips, a choice between cards, a wheel of actions for a stick, and windows that lie over each other. It knows whether the pointer belongs to the interface or to the world | `controls`, `format`, `platform`, `ui` |
 | `localization` | The texts of the game from one JSON file for each language: plural forms, values in a text, the language that fits the player, and a list of the keys that a translation lacks | `data_tables` |
 | `copy_on_write` | Arrays over a mapped file, with changes in blocks on top: one writer, many readers | |
