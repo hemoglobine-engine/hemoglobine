@@ -63,7 +63,13 @@ A game chooses one of two ways:
 samples/room/run.sh
 ```
 
-`run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
+`samples/hills` is a hilly ground with water and barrels. You walk over it in first person. It uses `ground_view` for the picture and `static_world` for the collision.
+
+```zsh
+samples/hills/run.sh
+```
+
+`samples/room/run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
 
 The other samples run in the terminal. This command builds and runs one of them. Put its name in the first line, and arguments at the end of the second line.
 

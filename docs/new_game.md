@@ -59,6 +59,32 @@ app.renderer.unload_models("harbor")
 - The glass in a Forma model is transparent without any setting.
 - The renderer sorts transparent models and glass from far to near. Two transparent things that cross each other can show in the wrong order.
 
+## Ground and water
+
+```blood
+@derive(Copy) struct Hills {}
+
+impl interfaces.Terrain for Hills {
+    fn height(hills: Hills, at: math.Vec2) -> f32 { 3.0 * std.f32.sin(at.x / 20.0) }
+    fn water_height(hills: Hills, at: math.Vec2) -> Option<f32> { .Some(0.0) }
+}
+
+let config = ground_view.Config { min: math.Vec2.new(-96.0, -96.0), max: math.Vec2.new(96.0, 96.0) }
+let colors = ground_view.GroundColors { high_height: 7.0 }
+ground_view.load_ground(mut app.renderer, "ground", Hills {}, config, { point => colors.color_at(point) })?
+let world = static_world.StaticWorld.new(move solids, Hills {})
+let place = world.for_body(move_config)
+let _ = body.step(place, move_config, input, app.steps.seconds)
+```
+
+- `ground_view` draws the ground, and `static_world` lets bodies, rays, paths and the camera meet it. Give both the same ground.
+- The ground casts shadows and takes them. The water is transparent, and it takes shadows but casts none.
+- `load_ground` reads the ground once. After a change of the ground, call `app.renderer.unload_models("ground")` and then `load_ground` again.
+- The game gives the colour of each point. `ground_view.GroundColors` is a ready choice by height, steepness and water.
+- For a ground from data, use `landscape.Terrain`. `landscape.HeightGrid.centered(width, depth, step)` lies around 0, `build_heights` fills it, and `water_level` sets the water.
+- A walking body stops at deep water by itself. `static_world.Config.max_wading_depth` sets the depth.
+- `samples/hills` is a small program with all of this. `docs/modules.md` lists each question about the ground.
+
 ## Models from Blender or from a model pack
 
 1. In Blender, export the model as glTF Binary (`.glb`) with normals and texture coordinates, with images and without compression. A `.glb` of a model pack needs no change.
@@ -190,6 +216,7 @@ To drag a thing with the mouse in window pixels, multiply the movement by `Canva
 | Module | With `App` and `flat_renderer` | With your own passes |
 |---|---|---|
 | `camera_rig`, `world_markers`, `hud`, `portrait`, each module with `_screen` in its name | yes | yes |
+| `ground_view` | yes | no |
 | `vehicles_view` | yes, as poses of model instances | yes |
 | `line_renderer`, the lines of `indicators`, `effects_view` | yes, in the scene pass | yes |
 | `scope_view` | no | yes |

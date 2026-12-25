@@ -17,7 +17,7 @@ A module is one folder with one concern. The folder name is its namespace.
 11. Each state can save itself as a plain struct.
 12. A switch that only one game needs shows a wrong split. Move the split, and do not add the switch.
 13. A name says what the thing is, in the usual words of game development. Shorten nothing that a new reader must guess.
-14. A world may lie anywhere, also at negative x and z. `interfaces.Grid.origin` is the corner with the smallest x and z. Only `landscape`, `plants` and the ambient field of `audio` start at x 0 and z 0.
+14. A world may lie anywhere, also at negative x and z. `interfaces.Grid.origin` is the corner with the smallest x and z. `landscape.HeightGrid.centered` lays a terrain around 0. Only the backdrop of `landscape`, `landscape_view`, `water_view`, `plants` and the ambient field of `audio` start at x 0 and z 0.
 15. A question about the ground that several modules ask stands in `interfaces`. A module keeps an own trait only for what no other module asks.
 
 ## Tables
@@ -34,7 +34,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `timing` | Fixed time steps at a rate that the game picks, a time scale, and frame pacing | |
 | `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit, errors of the GPU | `platform`, `timing` |
 | `settings` | Player settings: name, kind, default value, file | |
-| `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ActionSpender`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain` with height and slope, `SurfaceKinds`, `BlockedCells`, `RayTest`, `Navigator`, `Shape2D`, `StreamOutput`. The cell grid | |
+| `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ActionSpender`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain` with height, slope, water height and ray distance, `SurfaceKinds`, `BlockedCells`, `RayTest`, `Navigator`, `Shape2D`, `StreamOutput`. The cell grid | |
 | `data_tables` | JSON data tables, with errors that name the file and the key. A table reader refuses a wrong type and a key that nothing reads. `TableFile` holds one parsed file for several readers | |
 | `controls` | The actions of a game and their bindings to keys, mouse and gamepad: contexts on top of each other, pressed, held and repeated actions, axes, labels for the device in use, a file of the player's own bindings, and the menu actions that every screen of the engine takes | `data_tables`, `platform` |
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
@@ -79,7 +79,8 @@ A new game needs the core modules. Take the others one by one when the game need
 | `easing` | Values that follow a target smoothly | |
 | `interaction` | Interactive objects: ray test, distance, mouse hover, the nearest object of each rank. Timed tasks with progress, a pause and a result | `camera` |
 | `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way | `camera`, `easing`, `geometry`, `interfaces` |
-| `static_world` | A level of boxes, walls, floors and ramps. It answers `character_controller`, `camera_rig` and the shared ground traits: floor under a foot, push out, overlap, ray test. Trigger volumes with enter and leave events | `camera_rig`, `character_controller`, `collision`, `interfaces` |
+| `static_world` | A level of boxes, cylinders, walls, floors and ramps on any ground. It answers `character_controller`, `camera_rig` and the shared ground traits: floor under a foot, push out, deep water, overlap, ray test. It makes the tiles for paths. Trigger volumes with enter and leave events | `camera_rig`, `character_controller`, `collision`, `interfaces`, `pathfinding` |
+| `ground_view` | A simple ground for `flat_renderer`: tiles with levels of detail from any `Terrain`, colours from the game, and a flat water surface | `flat_renderer`, `interfaces`, `model_renderer`, `models`, `platform` |
 | `line_renderer` | Lines and dashes in the scene with a width in pixels: in front of objects, faint behind them, or on top of all | `camera`, `platform`, `shader_library` |
 | `indicators` | Marks that show what a click does: paths, paths with a cost, rings, throw arcs, view cones, arrows, label placement, and a cursor that says why not | `camera`, `line_renderer`, `ui` |
 | `portrait` | Pictures of a person for a screen: framing, light, size, and when to redraw. `DefaultPainter` is a ready look for a mesh of `appearance` | `appearance`, `camera`, `platform`, `shader_library` |
@@ -89,7 +90,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `replay` | Scripts that press keys and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `platform`, `rand` |
 | `menus` | Menus around a game: main menu, save slots, options, loading screen, confirm dialog, end screen, and transitions. `Screen` is a ready main menu | `geometry`, `platform`, `save`, `settings`, `ui` |
 | `tile_streaming` | Sparse textures, masks and buffers that follow the camera | `platform` |
-| `landscape` | Terrain from heights or from terraces: height, slope and ground type at a point, cliffs, roads, tunnels, trenches, pits, backdrop hills. It builds all that on all cores and caches it | `asset_cache`, `copy_on_write`, `interfaces`, `polygons` |
+| `landscape` | Terrain from heights or from terraces: height, slope and ground type at a point, a water level, cliffs, roads, tunnels, trenches, pits, backdrop hills. It builds all that on all cores and caches it | `asset_cache`, `copy_on_write`, `interfaces`, `polygons` |
 | `landscape_view` | Terrain rendering: height tiles that follow the camera, patches with a level of detail, sun and lamps, holes | `asset_cache`, `camera`, `copy_on_write`, `landscape`, `platform`, `polygons`, `tile_streaming` |
 | `water` | Rivers, lakes and streams from their shores: the water at a point, its depth, its flow, the course of a river | `asset_cache`, `interfaces`, `polygons` |
 | `water_view` | The water surface as triangles, and marks that drift with the flow | `camera`, `landscape`, `platform`, `polygons`, `rand`, `water` |
@@ -150,7 +151,7 @@ A new game needs the core modules. Take the others one by one when the game need
 
 ## A level
 
-`static_world` holds what stands still. The game lists solids, and a cell grid finds them.
+`static_world` holds what stands still. The game lists solids and gives a ground, and a cell grid finds the solids. The ground is any `interfaces.Terrain`, for example `interfaces.FlatGround` or `landscape.Terrain`.
 
 ```blood
 let solids = [
@@ -158,7 +159,8 @@ let solids = [
     static_world.Solid.wall(math.Vec2.new(-5.0, -5.0), math.Vec2.new(5.0, -5.0), 0.2, 0.0, 3.0),
     static_world.Solid.ramp(math.Vec3.new(5.0, 0.0, 0.0), math.Vec3.new(9.0, 2.0, 0.0), 2.0)
 ]
-let world = static_world.StaticWorld.new(move solids, static_world.Config { ground_height: -0.2 })
+let world = static_world.StaticWorld.new(move solids, interfaces.FlatGround { height: -0.2 })
+let place = world.for_body(move_config)
 let exits = static_world.TriggerVolumes.new([static_world.box_shape(math.Vec3.new(9.0, 2.0, 0.0), math.Vec3.new(1.0, 2.0, 2.0), 0.0)])
 let tracker = static_world.TriggerTracker.new()
 let events: Vec<static_world.TriggerEvent> = []
@@ -167,15 +169,43 @@ let events: Vec<static_world.TriggerEvent> = []
 One step of the game:
 
 ```blood
-let _ = body.step(world, move_config, input, dt)
+let _ = body.step(place, move_config, input, dt)
 events.clear()
 tracker.update(exits, 0, static_world.Body { position: math.Vec3.new(body.position.x, body.foot_height, body.position.y) }, mut events)
 ```
 
-- The camera asks for one storey: `rig.update(world.at_height(body.foot_height), target, width, height, dt)`.
+- `for_body` gives the world as one body meets it. The radius and the step height come from the `MoveConfig` of the body, and its height is the second argument.
+- The camera asks for one storey: `rig.update(place.at_height(body.foot_height), target, width, height, dt)`.
+- `world.cast_ray` hits the ground and the solids. A hit on the ground has no `solid`.
 - `set_enabled` takes a solid out of the world, for example an open door.
-- `step_height`, `body_radius` and `body_height` in `Config` must fit the bodies of the game.
-- `samples/room` builds its level this way.
+- `place.build_tiles(grid)` makes a `pathfinding.TileGrid`. Deep water, steep ground and solids block a tile. After a change such as a closed door, `place.update_tiles(tiles, min, max)` looks at one area again.
+- The tiles hold one layer: the ground and what a body can step on from it. They do not lead to an upper storey.
+- A body walks into water up to `Config.max_wading_depth` and stops there. A floor or a ramp over the water carries it.
+- A body slides down ground that is steeper than `Config.max_slope`, in metres of rise for each metre of way.
+- Each solid takes a material as its last argument. `SurfaceKinds.kind` answers it for steps on that solid.
+- `samples/room` builds its level on flat ground, and `samples/hills` on hills with water.
+
+## The ground
+
+These traits ask a game about its ground. `static_world` answers all of them. A game that answers them itself writes only the methods without a ready answer.
+
+| Method | Who asks | What a simple game answers |
+|---|---|---|
+| `interfaces.Terrain.height` | Each module that stands on the ground | The height in metres |
+| `interfaces.Terrain.slope` | `static_world`, `ground_view`, `vehicles`, `dropped_items` | Ready: it compares four heights around the point |
+| `interfaces.Terrain.water_height` | `static_world`, `ground_view` | Ready: no water. Else the height of the water surface, also where the ground is above it |
+| `interfaces.Terrain.ray_distance` | `static_world` | Ready: it walks along the ray. Ground that is thinner than 0.25 m can slip through |
+| `interfaces.SurfaceKinds.kind` | `vehicles` for the grip of the wheels, and the game for footsteps | Ready: 0 |
+| `interfaces.RayTest.free_distance` | `camera_rig` | Ready: nothing is in the way |
+| `camera_rig.ViewBounds.bounds` | `camera_rig` | Ready: no bounds |
+| `camera_rig.CollisionQuery.floor_height` | `camera_rig` | The floor under the camera. `soft` is true when the camera asks for the shape of the hill, and false when it must not go through the floor. A simple game ignores it |
+| `camera_rig.CollisionQuery.free_distance_outside` | `camera_rig`, after `free_distance` | Ready: `far`. A game with separate indoor walls answers the distance to its outer walls |
+| `character_controller.Environment.floor_at` | Each step of a body | The highest floor that the foot can reach. In the first step `foot` is NaN: answer the ground |
+| `character_controller.Environment.push_out` | Each step of a body | The nearest free position. Deep water belongs here, because this stops a walking body |
+| `character_controller.Environment.speed_factor` | Each step of a body | 1.0 |
+| `character_controller.Environment.ground_height` | Sliding | The height of the ground without floors |
+| `character_controller.Environment.slope_excess` | Sliding | `.None` where a body can stand. Else how much too steep the ground is |
+| `character_controller.Environment.is_deep_water` | Sliding, the target of a jump, the next points of a path | True where a body cannot stand |
 
 ## Screens
 
