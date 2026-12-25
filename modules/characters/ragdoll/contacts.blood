@@ -3,14 +3,16 @@ namespace ragdoll
 priv const SLOP: f32 = 0.002
 priv const PUSH_OUT: f32 = 0.2
 priv const FASTEST_PUSH_OUT: f32 = 1.5
+priv const FASTEST_TURN_BACK: f32 = 3.0
 priv const MARGIN: f32 = 0.04
 priv const MOST_SPHERES: u64 = 6
 priv const SAME_PLANE: f32 = 0.004
+priv const SAME_NORMAL: f32 = 0.95
 
 @derive(Copy) struct Sphere { link: u32, at: math.Vec3, radius: f32, is_end: bool }
 @derive(Copy) pub struct Probe { pub center: math.Vec3, pub radius: f32 }
-@derive(Copy) struct SphereContact { link: u32, at: math.Vec3, radius: f32, point: math.Vec3, normal: math.Vec3 }
-@derive(Copy) struct Row { bias: f32, effective: f32, impulse: f32 = 0.0, normal: u32 = 0xffff_ffff }
+@derive(Copy) struct SphereContact { sphere: u32, link: u32, at: math.Vec3, radius: f32, point: math.Vec3, normal: math.Vec3, impulses: [f32; 3] = [0.0, 0.0, 0.0] }
+@derive(Copy) struct Row { bias: f32, effective: f32, impulse: f32 = 0.0, normal: u32 = 0xffff_ffff, contact: u32 = 0xffff_ffff, pair: u32 = 0xffff_ffff, limit: u32 = 0xffff_ffff, part: u32 = 0 }
 
 fn make_spheres(skeleton: armature.Skeleton, links: [Link], mut spheres: Vec<Sphere>) {
     for capsule in skeleton.capsules {
@@ -41,7 +43,9 @@ pub fn Ragdoll.add_touches(mut body: Ragdoll, index: u64) {
     for k in 0..body.touches.len() {
         let touch = body.touches[k]
         if !sphere.is_end && body.is_covered(sphere.link, touch) { continue }
-        body.contacts.push(SphereContact { link: sphere.link, at: sphere.at, radius: sphere.radius, point: touch.point, normal: touch.normal })
+        let contact = SphereContact { sphere: index.to_u32(), link: sphere.link, at: sphere.at, radius: sphere.radius, point: touch.point, normal: touch.normal }
+        for old in body.previous_contacts { if old.sphere == contact.sphere && old.normal.dot(contact.normal) > SAME_NORMAL { contact.impulses = old.impulses } }
+        body.contacts.push(contact)
     }
 }
 
@@ -104,20 +108,28 @@ fn Ragdoll.solve_contacts(mut body: Ragdoll, skeleton: armature.Skeleton, h: f32
         let center = state.p.add(state.q.mul_vec3(contact.at))
         let gap = center.sub(contact.point.sub(body.root.p)).dot(contact.normal) - contact.radius
         let point = center.sub(contact.normal.scale(contact.radius))
-        if gap > SLOP && gap + body.link_motion(contact.link).at(point).dot(contact.normal) * h > SLOP { continue }
-        body.add_row_with_friction(contact.link, NONE, point, contact.normal, wanted_speed(gap, h, FASTEST_PUSH_OUT))
+        if gap > SLOP && gap + body.link_motion(contact.link).at(point).dot(contact.normal) * h > SLOP {
+            body.contacts[i].impulses = [0.0, 0.0, 0.0]
+            continue
+        }
+        body.add_contact_rows(i, point, wanted_speed(gap, h, FASTEST_PUSH_OUT))
     }
     if body.strength.balance <= 0.0 && body.config.keeps_limbs_apart { body.keep_limbs_apart(h) }
     for j in ROOT_AXES..n {
         let k = body.axes[j].angle.to_u64()
         let dof = skeleton.dofs[k]
         let to = body.angles[k] + body.velocity[j] * h
-        if to >= dof.lo && to <= dof.hi { continue }
-        let sign: f32 = if to < dof.lo { 1.0 } else { -1.0 }
+        let is_low = to < dof.lo
+        let before = body.limit_impulses[if is_low { j } else { n + j }]
+        body.limit_impulses[j] = 0.0
+        body.limit_impulses[n + j] = 0.0
+        if !is_low && to <= dof.hi { continue }
+        let sign: f32 = if is_low { 1.0 } else { -1.0 }
         let gap = if to < dof.lo { body.angles[k] - dof.lo } else { dof.hi - body.angles[k] }
         let start = body.row_axes.len()
         for i in 0..n { body.row_axes.push(if i == j { sign } else { 0.0 }) }
-        body.finish_row(start, -gap / h, NONE)
+        body.finish_row(start, wanted_speed(gap, h, FASTEST_TURN_BACK), NONE)
+        body.start_limit(if is_low { j } else { n + j }, before)
     }
     body.limit_swings(skeleton, h)
     for _ in 0..body.config.iterations {
@@ -148,20 +160,52 @@ priv fn Ragdoll.limit_swings(mut body: Ragdoll, skeleton: armature.Skeleton, h: 
             now += x * x / (most * most)
             next += to * to / (most * most)
         }
+        let before = body.limit_impulses[2 * n + i]
+        body.limit_impulses[2 * n + i] = 0.0
         if next <= 1.0 { continue }
         let size = std.f32.sqrt(next)
         let start = body.row_axes.len()
         for j in 0..n { body.row_axes.push(if j == first { -slopes[0] / size } else if j == first + 1 { -slopes[1] / size } else { 0.0 }) }
-        body.finish_row(start, -std.f32.max(1.0 - std.f32.sqrt(now), 0.0) / h, NONE)
+        body.finish_row(start, wanted_speed(1.0 - std.f32.sqrt(now), h, FASTEST_TURN_BACK), NONE)
+        body.start_limit(2 * n + i, before)
     }
 }
 
-priv fn Ragdoll.add_row_with_friction(mut body: Ragdoll, link: u32, other: u32, point: math.Vec3, normal: math.Vec3, bias: f32) {
-    let row = body.rows.len().to_u32()
-    body.add_row(link, other, point, normal, bias, NONE)
+priv fn Ragdoll.add_contact_rows(mut body: Ragdoll, index: u64, point: math.Vec3, bias: f32) {
+    let contact = body.contacts[index]
+    let normal = contact.normal
+    let first = body.rows.len()
     let side = (if normal.x.abs() < 0.7 { math.Vec3.X } else { math.Vec3.Y }).cross(normal).normalize_or_zero()
-    body.add_row(link, other, point, side, 0.0, row)
-    body.add_row(link, other, point, normal.cross(side), 0.0, row)
+    body.add_row(contact.link, NONE, point, normal, bias, NONE)
+    body.add_row(contact.link, NONE, point, side, 0.0, first.to_u32())
+    body.add_row(contact.link, NONE, point, normal.cross(side), 0.0, first.to_u32())
+    for k in 0..3 {
+        body.rows[first + k].contact = index.to_u32()
+        body.rows[first + k].part = k.to_u32()
+        body.start_row(first + k, contact.impulses[k])
+    }
+}
+
+priv fn Ragdoll.start_row(mut body: Ragdoll, r: u64, impulse: f32) {
+    let n = body.axes.len()
+    body.rows[r].impulse = impulse
+    if impulse == 0.0 { return }
+    for j in 0..n { body.velocity[j] += body.row_answers[r * n + j] * impulse }
+}
+
+priv fn Ragdoll.start_limit(mut body: Ragdoll, limit: u64, before: f32) {
+    let row = body.rows.len() - 1
+    body.rows[row].limit = limit.to_u32()
+    body.start_row(row, before)
+}
+
+fn Ragdoll.keep_impulses(mut body: Ragdoll) {
+    for r in 0..body.rows.len() {
+        let row = body.rows[r]
+        if row.contact != NONE { body.contacts[row.contact.to_u64()].impulses[row.part.to_u64()] = row.impulse }
+        if row.limit != NONE { body.limit_impulses[row.limit.to_u64()] = row.impulse }
+        if row.pair != NONE { body.pair_impulses[row.pair.to_u64()] = row.impulse }
+    }
 }
 
 priv fn Ragdoll.keep_limbs_apart(mut body: Ragdoll, h: f32) {
@@ -177,9 +221,14 @@ priv fn Ragdoll.keep_limbs_apart(mut body: Ragdoll, h: f32) {
         let away = pa.sub(pb)
         let distance = away.length()
         let gap = distance - std.f32.lerp(a.ra, a.rb, s) - std.f32.lerp(b.ra, b.rb, t)
+        let before = body.pair_impulses[i]
+        body.pair_impulses[i] = 0.0
         if gap > SLOP || distance < 1.0e-4 { continue }
+        let row = body.rows.len()
         let normal = away.scale(1.0 / distance)
         body.add_row(la, lb, pb.add(normal.scale(std.f32.lerp(b.ra, b.rb, t))), normal, wanted_speed(gap, h, 0.5), NONE)
+        body.rows[row].pair = i.to_u32()
+        body.start_row(row, before)
     }
 }
 
