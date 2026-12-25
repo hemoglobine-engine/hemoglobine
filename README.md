@@ -153,6 +153,8 @@ blood check
 tools/modules.py
 ```
 
+An agent that opens a picture must review it before it works on. [`docs/picture_review.md`](docs/picture_review.md) explains this lock.
+
 ## Use it in a game
 
 `tools/new_game.sh` does all of this for a new game. For a game that exists:
