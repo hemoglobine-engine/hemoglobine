@@ -9,6 +9,9 @@ pub fn Level.load<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clon
     let value = std.json.Value.parse_bytes(bytes) catch { std.json.Bad { .. } => fail data_tables.make_error("$path is no JSON") }
     let level: Level<K, D> = Level.read(value, path, mut problems)
     if problems.len() > 0 { fail data_tables.make_error(problems[0].message) }
+    level.open(mut problems)
+    if problems.len() > 0 { fail data_tables.make_error(problems[0].message) }
+    if level.loose_ends() is .Some(problem) { fail data_tables.make_error("$path: $problem") }
     level.file_text = .Some(std.text.from_utf8_lossy(bytes))
     level.layout = Layout.load(path)
     if level.has_relations() && level.layout.problem != "" { fail data_tables.make_error("$path: the places of its objects cannot be computed: ${level.layout.problem}") }
@@ -17,7 +20,8 @@ pub fn Level.load<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clon
     level
 }
 
-// Reads all that can be read. The rows with a problem are not in the level. Objects with relations have no place before `Level.arrange`.
+// Reads all that can be read. The rows with a problem are not in the level. Objects with relations or a parent have no place before `Level.arrange`.
+// It reads no other file, so the instances of prefabs are closed: `Level.open` puts their things into the level.
 pub fn Level.read<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(value: std.json.Value, path: str, mut problems: Vec<LevelProblem>) -> Level<K, D> {
     let level: Level<K, D> = Level { file: path.clone() }
     let count = problems.len()
@@ -32,6 +36,10 @@ pub fn Level.read<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clon
         for row in mut area_rows { keep_row(try read_area(mut row), "areas", row.name, mut level.areas, mut problems) }
         let path_rows = file.optional_rows("paths")?
         for row in mut path_rows { keep_row(try read_path(mut row), "paths", row.name, mut level.paths, mut problems) }
+        let group_rows = file.optional_rows("groups")?
+        for row in mut group_rows { keep_row(try read_group(mut row), "groups", row.name, mut level.groups, mut problems) }
+        let layer_rows = file.optional_rows("layers")?
+        for row in mut layer_rows { keep_row(try read_layer(mut row), "layers", row.name, mut level.layers, mut problems) }
         file.finish()?
     } catch { data_tables.DataError { message } => problems.push(LevelProblem { section: "", row: 0, message }) }
     if problems.len() == count { if level.find_problem() is .Some((section, row, problem)) { problems.push(LevelProblem { section, row, message: "$path: $section, row $row: $problem" }) } }
@@ -49,10 +57,12 @@ priv fn keep_row<T: std.Storable>(move result: Result<T, data_tables.DataError>,
     }
 }
 
-priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) }
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) }
 
 // Writes over what stands in the file. `Level.foreign_text` says before if that is the work of somebody else.
+// In its own file the level brings its changed prefabs along, and `Level.foreign_prefabs` says the same about them.
 pub fn Level.save<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(mut level: Level<K, D>, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path == level.file { level.save_prefabs()? }
     let old_text = (try { read_text(path)? }).ok() ?? ""
     let text = level.to_json(old_text)
     saved_files.save(path, std.bytes.of_str(text))?
@@ -86,6 +96,7 @@ priv fn kept_rows<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clon
     for point in level.points { written.insert("${point.id.number}", point_row(point)) }
     for area in level.areas { written.insert("${area.id.number}", area_row(area)) }
     for path in level.paths { written.insert("${path.id.number}", path_row(path)) }
+    for group in level.groups { written.insert("${group.id.number}", group_row(group, group.differences)) }
     for line in text.lines() {
         let trimmed = "${line.trim()}"
         let row = if trimmed.ends_with(",") { "${trimmed[..trimmed.len() - 1]}" } else { trimmed }
@@ -104,13 +115,41 @@ priv fn keep_text(rows: Map<str, (str, str)>, id: ItemId, move row: str) -> str 
 }
 
 // A row that says the same as in `old_text` keeps the text that it has there, so a change of one thing changes one line of the file.
-pub fn Level.to_json<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(level: Level<K, D>, old_text: str = "") -> str {
+pub fn Level.to_json<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(level: Level<K, D>, old_text: str = "") -> str { level.text_with(level.prefabs, old_text) }
+
+fn Level.text_with<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(level: Level<K, D>, prefabs: [Prefab<K, D>], old_text: str) -> str {
+    if level.aside.count() > 0 {
+        let whole = level.clone()
+        whole.take_back()
+        return whole.text_with(prefabs, old_text)
+    }
     let kept = kept_rows<K, D>(old_text)
-    let objects = [keep_text(kept, object.id, object_row(object)) for object in level.objects]
-    let points = [keep_text(kept, point.id, point_row(point)) for point in level.points]
-    let areas = [keep_text(kept, area.id, area_row(area)) for area in level.areas]
-    let paths = [keep_text(kept, path.id, path_row(path)) for path in level.paths]
-    "{\n  \"next_id\": ${level.next_id},\n  \"objects\": ${section_text(objects)},\n  \"points\": ${section_text(points)},\n  \"areas\": ${section_text(areas)},\n  \"paths\": ${section_text(paths)}\n}\n"
+    let objects = [(object.id, keep_text(kept, object.id, object_row(object))) for object in level.objects if object.origin.is_none()]
+    let points = [(point.id, keep_text(kept, point.id, point_row(point))) for point in level.points]
+    let areas = [(area.id, keep_text(kept, area.id, area_row(area))) for area in level.areas]
+    let paths = [(path.id, keep_text(kept, path.id, path_row(path))) for path in level.paths]
+    let differences = level.differences(prefabs)
+    let groups: Vec<(ItemId, str)> = []
+    for i in 0..level.groups.len() { if level.groups[i].origin.is_none() { groups.push((level.groups[i].id, keep_text(kept, level.groups[i].id, group_row(level.groups[i], differences[i])))) } }
+    let layers = [layer_row(layer) for layer in level.layers]
+    // A layer that was not loaded comes back at the end of the lists. The file keeps the order that it had.
+    let order: Map<u64, u64> = Map.new()
+    if level.layers.len() > 0 { for key in kept.keys_view() { if (try { std.num.parse_u64(key)? }).ok() is .Some(number) { order.insert(number, order.len()) } } }
+    let text = "{\n  \"next_id\": ${level.next_id}"
+    if layers.len() > 0 { text.push(",\n  \"layers\": ${section_text(layers)}") }
+    text.push(",\n  \"objects\": ${section_text(ordered(objects, order))}")
+    if groups.len() > 0 { text.push(",\n  \"groups\": ${section_text(ordered(groups, order))}") }
+    if !is_prefab_file(level.file) { text.push(",\n  \"points\": ${section_text(ordered(points, order))},\n  \"areas\": ${section_text(ordered(areas, order))},\n  \"paths\": ${section_text(ordered(paths, order))}") }
+    text.push("\n}\n")
+    text
+}
+
+// The rows as `order` has them, and after them those that it does not know.
+priv fn ordered(rows: [(ItemId, str)], order: Map<u64, u64>) -> Vec<str> {
+    let places: Vec<(u64, u64)> = []
+    for i in 0..rows.len { places.push((order.lookup(rows[i].0.number) ?? order.len(), i)) }
+    places.sort_by_key({ place => (place.0, place.1) })
+    [rows[i].1.clone() for (_, i) in places]
 }
 
 priv fn section_text(rows: [str]) -> str {
@@ -125,32 +164,65 @@ priv fn section_text(rows: [str]) -> str {
 }
 
 // Adding zero turns -0 into 0.
-priv fn number_text(number: f32) -> str { std.json.encode(number + 0.0) }
+fn number_text(number: f32) -> str { std.json.encode(number + 0.0) }
 
-priv fn vec3_text(value: math.Vec3) -> str { "[${number_text(value.x)}, ${number_text(value.y)}, ${number_text(value.z)}]" }
+fn vec3_text(value: math.Vec3) -> str { "[${number_text(value.x)}, ${number_text(value.y)}, ${number_text(value.z)}]" }
+
+// What groups and objects have in the same way.
+priv fn tie_text(name: str, prefab: str, parent: Option<ItemId>, layer: str) -> str {
+    let text = ""
+    if name != "" { text.push(", \"name\": ${std.json.encode(name)}") }
+    if prefab != "" { text.push(", \"prefab\": ${std.json.encode(prefab)}") }
+    if parent is .Some(id) { text.push(", \"parent\": ${id.number}") }
+    text.push(layer_text(layer))
+    text
+}
+
+priv fn layer_text(layer: str) -> str { if layer == "" { "" } else { ", \"layer\": ${std.json.encode(layer)}" } }
 
 priv fn object_row<K: std.Json, D: std.Json>(object: LevelObject<K, D>) -> str {
-    let row = "{\"id\": ${object.id.number}, \"kind\": ${std.json.encode(object.kind)}"
+    let frame = object.own_frame()
+    let row = "{\"id\": ${object.id.number}, \"kind\": ${std.json.encode(object.kind)}${tie_text(object.name, "", object.parent, object.layer)}"
     if object.relations is .Some(relations) { for field in relations.fields() { row.push(", $field") } } else {
-        row.push(", \"position\": ${vec3_text(object.position)}")
-        if object.rotation != math.Vec3.ZERO { row.push(", \"rotation\": ${vec3_text(object.rotation)}") }
+        row.push(", \"position\": ${vec3_text(frame.position)}")
+        if frame.rotation != math.Vec3.ZERO { row.push(", \"rotation\": ${vec3_text(frame.rotation)}") }
     }
-    if object.scale != math.Vec3.ONE { row.push(", \"scale\": ${vec3_text(object.scale)}") }
+    if frame.scale != math.Vec3.ONE { row.push(", \"scale\": ${vec3_text(frame.scale)}") }
     let data = std.json.encode(object.data)
     if data != "{}" { row.push(", \"data\": $data") }
     row.push("}")
     row
 }
 
+priv fn group_row(group: Group, differences: [Difference]) -> str {
+    let frame = group.own_frame()
+    let row = "{\"id\": ${group.id.number}${tie_text(group.name, group.prefab, group.parent, group.layer)}, \"position\": ${vec3_text(frame.position)}"
+    if frame.rotation != math.Vec3.ZERO { row.push(", \"rotation\": ${vec3_text(frame.rotation)}") }
+    if frame.scale != math.Vec3.ONE { row.push(", \"scale\": ${vec3_text(frame.scale)}") }
+    if group.ids.len() > 0 { row.push(", \"ids\": {${std.text.join(["\"$number\": $own" for (number, own) in group.ids], ", ")}}") }
+    if differences.len > 0 { row.push(", \"changes\": [${std.text.join([difference.text() for difference in differences], ", ")}]") }
+    row.push("}")
+    row
+}
+
+priv fn layer_row(layer: Layer) -> str {
+    let row = "{\"name\": ${std.json.encode(layer.name)}"
+    if !layer.is_visible { row.push(", \"visible\": false") }
+    if layer.is_locked { row.push(", \"locked\": true") }
+    if !layer.is_loaded { row.push(", \"loaded\": false") }
+    row.push("}")
+    row
+}
+
 priv fn point_row(point: Point) -> str {
-    let row = "{\"id\": ${point.id.number}, \"name\": ${std.json.encode(point.name)}, \"position\": ${vec3_text(point.position)}"
+    let row = "{\"id\": ${point.id.number}, \"name\": ${std.json.encode(point.name)}, \"position\": ${vec3_text(point.position)}${layer_text(point.layer)}"
     if point.heading != 0.0 { row.push(", \"heading\": ${number_text(point.heading)}") }
     row.push("}")
     row
 }
 
 priv fn area_row(area: Area) -> str {
-    let row = "{\"id\": ${area.id.number}, \"name\": ${std.json.encode(area.name)}, \"position\": ${vec3_text(area.position)}, \"height\": ${number_text(area.height)}"
+    let row = "{\"id\": ${area.id.number}, \"name\": ${std.json.encode(area.name)}, \"position\": ${vec3_text(area.position)}${layer_text(area.layer)}, \"height\": ${number_text(area.height)}"
     match area.shape {
         .Box { size, heading } => {
             row.push(", \"size\": [${number_text(size.x)}, ${number_text(size.y)}]")
@@ -164,13 +236,29 @@ priv fn area_row(area: Area) -> str {
 
 priv fn path_row(path: Path) -> str {
     let points = [vec3_text(point) for point in path.points]
-    let row = "{\"id\": ${path.id.number}, \"name\": ${std.json.encode(path.name)}, \"points\": [${std.text.join(points, ", ")}]"
+    let row = "{\"id\": ${path.id.number}, \"name\": ${std.json.encode(path.name)}, \"points\": [${std.text.join(points, ", ")}]${layer_text(path.layer)}"
     if path.is_closed { row.push(", \"closed\": true") }
     row.push("}")
     row
 }
 
-priv fn read_id(mut row: data_tables.TableReader) -> ItemId fails { data_tables.DataError } { ItemId { number: row.count("id")? } }
+priv fn read_id(mut row: data_tables.TableReader) -> ItemId fails { data_tables.DataError } { ItemId { number: read_whole(mut row, "id")? } }
+
+// The things of instances can have numbers that a float no longer holds exactly.
+fn read_whole(mut row: data_tables.TableReader, key: str) -> u64 fails { data_tables.DataError } {
+    let number = row.count(key)?
+    if number < 9007199254740992 { number } else { row.decode<u64>(key)? }
+}
+
+priv fn read_parent(mut row: data_tables.TableReader) -> Option<ItemId> fails { data_tables.DataError } { if row.contains("parent") { .Some(ItemId { number: read_whole(mut row, "parent")? }) } else { .None } }
+
+fn refuse_place(row: data_tables.TableReader) fails { data_tables.DataError } { for key in ["position", "rotation"] { if row.contains(key) { fail row.make_error(key, "stands beside relations. A person puts an object to a place, or its relations do") } } }
+
+fn read_scale(mut row: data_tables.TableReader) -> math.Vec3 fails { data_tables.DataError } {
+    let scale = if row.contains("scale") { read_vec3(mut row, "scale")? } else { math.Vec3.ONE }
+    if scale.x <= 0.0 || scale.y <= 0.0 || scale.z <= 0.0 { fail row.make_error("scale", "must have three numbers above 0") }
+    scale
+}
 
 priv fn read_number(mut row: data_tables.TableReader, key: str, default_value: f32) -> f32 fails { data_tables.DataError } { row.number_or(key, default_value.to_f64())?.to_f32() }
 
@@ -180,7 +268,7 @@ priv fn read_size(mut row: data_tables.TableReader, key: str) -> f32 fails { dat
     size
 }
 
-priv fn read_vec3(mut row: data_tables.TableReader, key: str) -> math.Vec3 fails { data_tables.DataError } {
+fn read_vec3(mut row: data_tables.TableReader, key: str) -> math.Vec3 fails { data_tables.DataError } {
     let numbers = row.numbers(key)?
     if numbers.len() != 3 { fail row.make_error(key, "must be a list of three numbers") }
     math.Vec3.new(numbers[0].to_f32(), numbers[1].to_f32(), numbers[2].to_f32())
@@ -217,14 +305,44 @@ priv fn read_object<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Cl
     let id = read_id(mut row)?
     let kind: K = row.decode<K>("kind")?
     let relations = object_relations.Relations.read(mut row)?
-    if relations.is_some() { for key in ["position", "rotation"] { if row.contains(key) { fail row.make_error(key, "stands beside relations. A person puts an object to a place, or its relations do") } } }
+    if relations.is_some() { refuse_place(row)? }
     let position = if relations.is_some() { math.Vec3.ZERO } else { read_vec3(mut row, "position")? }
     let rotation = if row.contains("rotation") { read_vec3(mut row, "rotation")? } else { math.Vec3.ZERO }
-    let scale = if row.contains("scale") { read_vec3(mut row, "scale")? } else { math.Vec3.ONE }
-    if scale.x <= 0.0 || scale.y <= 0.0 || scale.z <= 0.0 { fail row.make_error("scale", "must have three numbers above 0") }
+    let scale = read_scale(mut row)?
     let data: D = read_data<D>(mut row)?
+    let (name, layer, parent) = (row.text_or("name", "")?, row.text_or("layer", "")?, read_parent(mut row)?)
     row.finish()?
-    LevelObject { id, kind: move kind, position, rotation, scale, data: move data, relations: move relations }
+    LevelObject { id, kind: move kind, position, rotation, scale, data: move data, relations: move relations, name, layer, parent, local: Frame { position, rotation, scale } }
+}
+
+priv fn read_group(mut row: data_tables.TableReader) -> Group fails { data_tables.DataError } {
+    let id = read_id(mut row)?
+    let prefab = row.text_or("prefab", "")?
+    if row.contains("prefab") {
+        if prefab_name_problem(prefab) is .Some(problem) { fail row.make_error("prefab", "is wrong: $problem") }
+        if id.number == 0 { fail row.make_error("id", "must be above 0 for an instance") }
+    } else { for key in ["ids", "changes"] { if row.contains(key) { fail row.make_error(key, "needs the name of a prefab beside it") } } }
+    let position = read_vec3(mut row, "position")?
+    let rotation = if row.contains("rotation") { read_vec3(mut row, "rotation")? } else { math.Vec3.ZERO }
+    let scale = read_scale(mut row)?
+    let group = Group { id, name: row.text_or("name", "")?, prefab, position, rotation, scale, layer: row.text_or("layer", "")?, parent: read_parent(mut row)?, local: Frame { position, rotation, scale } }
+    if row.contains("ids") {
+        for key in row.keys("ids")? {
+            let number = std.num.parse_u64(key) catch { _ => fail row.make_error("ids", "has the key $key, which is no number") }
+            group.ids.push((number, read_whole(mut row, "ids.$key")?))
+        }
+        group.ids.sort_by_key({ pair => pair.0 })
+    }
+    let changes = row.optional_rows("changes")?
+    for change in mut changes { group.differences.push(Difference.read(mut change)?) }
+    row.finish()?
+    group
+}
+
+priv fn read_layer(mut row: data_tables.TableReader) -> Layer fails { data_tables.DataError } {
+    let layer = Layer { name: row.text("name")?, is_visible: row.flag_or("visible", true)?, is_locked: row.flag_or("locked", false)?, is_loaded: row.flag_or("loaded", true)? }
+    row.finish()?
+    layer
 }
 
 priv fn read_point(mut row: data_tables.TableReader) -> Point fails { data_tables.DataError } {
@@ -232,8 +350,9 @@ priv fn read_point(mut row: data_tables.TableReader) -> Point fails { data_table
     let name = row.text("name")?
     let position = read_vec3(mut row, "position")?
     let heading = read_number(mut row, "heading", 0.0)?
+    let layer = row.text_or("layer", "")?
     row.finish()?
-    Point { id, name: move name, position, heading }
+    Point { id, name: move name, position, heading, layer }
 }
 
 priv fn read_area_shape(mut row: data_tables.TableReader) -> AreaShape fails { data_tables.DataError } {
@@ -251,8 +370,9 @@ priv fn read_area(mut row: data_tables.TableReader) -> Area fails { data_tables.
     let position = read_vec3(mut row, "position")?
     let height = read_size(mut row, "height")?
     let shape = read_area_shape(mut row)?
+    let layer = row.text_or("layer", "")?
     row.finish()?
-    Area { id, name: move name, position, height, shape }
+    Area { id, name: move name, position, height, shape, layer }
 }
 
 priv fn read_path(mut row: data_tables.TableReader) -> Path fails { data_tables.DataError } {
@@ -262,8 +382,9 @@ priv fn read_path(mut row: data_tables.TableReader) -> Path fails { data_tables.
     for numbers in row.number_rows("points", 3)? { points.push(math.Vec3.new(numbers[0].to_f32(), numbers[1].to_f32(), numbers[2].to_f32())) }
     if points.len() < 2 { fail row.make_error("points", "needs at least two points") }
     let is_closed = row.flag_or("closed", false)?
+    let layer = row.text_or("layer", "")?
     row.finish()?
-    Path { id, name: move name, points: move points, is_closed }
+    Path { id, name: move name, points: move points, is_closed, layer }
 }
 
 priv fn find_repeated_name(names: [str]) -> Option<u64> {
@@ -272,19 +393,34 @@ priv fn find_repeated_name(names: [str]) -> Option<u64> {
 }
 
 // The section, the row and what is wrong there.
-priv fn Level.find_problem<K, D>(level: Level<K, D>) -> Option<(str, u64, str)> {
+fn Level.find_problem<K, D>(level: Level<K, D>) -> Option<(str, u64, str)> {
     let places: Vec<(str, u64, ItemId)> = []
     for i in 0..level.objects.len() { places.push(("objects", i, level.objects[i].id)) }
     for i in 0..level.points.len() { places.push(("points", i, level.points[i].id)) }
     for i in 0..level.areas.len() { places.push(("areas", i, level.areas[i].id)) }
     for i in 0..level.paths.len() { places.push(("paths", i, level.paths[i].id)) }
+    for i in 0..level.groups.len() { places.push(("groups", i, level.groups[i].id)) }
     let used_ids: Set<u64> = Set.new()
     for (section, index, id) in places {
-        if id.number >= level.next_id { return .Some(("$section", index + 1, "id ${id.number} must be below next_id")) }
+        if !is_known_number(id.number, level.next_id) { return .Some(("$section", index + 1, "id ${id.number} must be below next_id")) }
         if !used_ids.insert(id.number) { return .Some(("$section", index + 1, "id ${id.number} is used twice")) }
     }
     if find_repeated_name([point.name.clone() for point in level.points]) is .Some(i) { return .Some(("points", i + 1, "name ${level.points[i].name} is used twice")) }
     if find_repeated_name([area.name.clone() for area in level.areas]) is .Some(i) { return .Some(("areas", i + 1, "name ${level.areas[i].name} is used twice")) }
     if find_repeated_name([path.name.clone() for path in level.paths]) is .Some(i) { return .Some(("paths", i + 1, "name ${level.paths[i].name} is used twice")) }
+    if find_repeated_name([layer.name.clone() for layer in level.layers]) is .Some(i) { return .Some(("layers", i + 1, "name ${level.layers[i].name} is used twice")) }
+    if is_prefab_file(level.file) { for (section, count) in [("points", level.points.len()), ("areas", level.areas.len()), ("paths", level.paths.len()), ("layers", level.layers.len())] { if count > 0 { return .Some(("$section", 1, "a prefab holds only objects and groups")) } } }
+    if level.find_layer_problem() is .Some(problem) { return .Some(problem) }
+    level.find_parent_problem()
+}
+
+priv fn Level.find_layer_problem<K, D>(level: Level<K, D>) -> Option<(str, u64, str)> {
+    let rows: Vec<(str, u64, str)> = []
+    for i in 0..level.objects.len() { if level.objects[i].layer != "" { rows.push(("objects", i, level.objects[i].layer.clone())) } }
+    for i in 0..level.points.len() { if level.points[i].layer != "" { rows.push(("points", i, level.points[i].layer.clone())) } }
+    for i in 0..level.areas.len() { if level.areas[i].layer != "" { rows.push(("areas", i, level.areas[i].layer.clone())) } }
+    for i in 0..level.paths.len() { if level.paths[i].layer != "" { rows.push(("paths", i, level.paths[i].layer.clone())) } }
+    for i in 0..level.groups.len() { if level.groups[i].layer != "" { rows.push(("groups", i, level.groups[i].layer.clone())) } }
+    for (section, index, layer) in rows { if level.find_layer(layer).is_none() { return .Some(("$section", index + 1, "layer $layer is not in the list of layers")) } }
     .None
 }
