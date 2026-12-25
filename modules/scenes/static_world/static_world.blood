@@ -1,65 +1,115 @@
 namespace static_world
 
 @derive(Copy) pub struct Config {
+    // Nothing reads it any more, because the tree of boxes has no cells. It stays for the games that set it.
     pub cell_size: f32 = 4.0
     pub max_slope: f32 = 1.0
     pub max_wading_depth: f32 = 1.1
     pub view_bounds: Option<(math.Vec2, math.Vec2)> = .None
 }
 
-pub struct StaticWorld<G: interfaces.Terrain> { pub ground: G, pub config: Config, solids: Vec<Solid>, previous_solids: Vec<Solid>, enabled: Vec<bool>, movers: Vec<u32>, index: CellIndex }
+pub struct StaticWorld<G: interfaces.Terrain> { pub ground: G, pub config: Config, slots: Vec<SolidSlot>, free_slots: Vec<u64>, movers: Vec<u64>, highest_rise: f32, tree: BoxTree }
 
+@derive(Copy) struct SolidSlot { solid: Solid, previous_shape: collision.Collider, leaf: u64, generation: u32 = 0, is_used: bool = true, is_enabled: bool = true }
+
+// `solid` is the id of the solid that was hit.
 @derive(Copy) pub struct RayHit { pub distance: f32, pub solid: Option<u64> }
 
-@derive(Copy) struct Contact { solid: u64, gap: f32, normal: math.Vec2, top: f32 }
+@derive(Copy) struct Contact { slot: u64, gap: f32, normal: math.Vec2, top: f32 }
 
 const FLOOR_TOLERANCE: f32 = 0.001
 
+// The solids of the list get their index in it as id.
 pub fn StaticWorld.new<G: interfaces.Terrain>(move solids: Vec<Solid>, move ground: G, config: Config = Config {}) -> StaticWorld<G> {
-    let shapes = [solid.shape for solid in solids]
-    let count = solids.len()
-    let previous_solids = solids.clone()
-    StaticWorld { ground: move ground, config, solids, previous_solids, enabled: Vec.filled(count, true), movers: [], index: CellIndex.new(shapes, config.cell_size) }
+    let world = StaticWorld { ground: move ground, config, slots: Vec.with_capacity(solids.len()), free_slots: [], movers: [], highest_rise: 0.0, tree: BoxTree {} }
+    for solid in solids { let _ = world.add_solid(solid) }
+    world
+}
+
+// An id is the handle of a solid. It holds a slot, and above it how many solids had that slot before. So it stays the same while others come and go, and it never means another solid later.
+fn StaticWorld.id_at<G: interfaces.Terrain>(world: StaticWorld<G>, slot: u64) -> u64 { world.slots[slot].generation.to_u64() << 32 | slot }
+
+priv fn slot_of(id: u64) -> u64 { id & 0xffff_ffff }
+
+pub fn StaticWorld.contains<G: interfaces.Terrain>(world: StaticWorld<G>, id: u64) -> bool {
+    let slot = slot_of(id)
+    slot < world.slots.len() && world.slots[slot].is_used && world.id_at(slot) == id
+}
+
+priv fn StaticWorld.used_slot<G: interfaces.Terrain>(world: StaticWorld<G>, id: u64) -> u64 {
+    assert world.contains(id)
+    slot_of(id)
 }
 
 pub fn StaticWorld.add_solid<G: interfaces.Terrain>(mut world: StaticWorld<G>, solid: Solid) -> u64 {
-    let i = world.solids.len()
-    world.solids.push(solid)
-    world.previous_solids.push(solid)
-    world.enabled.push(true)
-    world.movers.push(i.to_u32())
-    i
+    let slot = world.slots.len()
+    if world.free_slots.len() > 0 {
+        slot = world.free_slots[world.free_slots.len() - 1]
+        world.free_slots.truncate(world.free_slots.len() - 1)
+    }
+    let leaf = world.tree.add(slot, solid.bounds(), solid.layers())
+    if slot == world.slots.len() { world.slots.push(SolidSlot { solid, previous_shape: solid.shape, leaf }) } else {
+        let generation = world.slots[slot].generation
+        world.slots[slot] = SolidSlot { solid, previous_shape: solid.shape, leaf, generation }
+    }
+    world.id_at(slot)
 }
 
-pub fn StaticWorld.solid_pose<G: interfaces.Terrain>(world: StaticWorld<G>, i: u64) -> SolidPose {
-    let shape = world.solids[i].shape
-    SolidPose { solid: i, position: math.Vec3.new(shape.center.x, shape.bottom, shape.center.y), yaw: std.f32.atan2(-shape.axis.y, shape.axis.x) }
+// Loose bodies that sleep on the solid do not see that it is gone. Give the `bounds` of the answer to `rigid_bodies.RigidBodies.wake_area`.
+pub fn StaticWorld.remove_solid<G: interfaces.Terrain>(mut world: StaticWorld<G>, id: u64) -> Solid {
+    let slot = world.used_slot(id)
+    let SolidSlot { solid, leaf, .. } = world.slots[slot]
+    world.tree.remove(leaf)
+    world.slots[slot].is_used = false
+    world.slots[slot].generation += 1
+    world.free_slots.push(slot)
+    solid
 }
 
-priv fn StaticWorld.set_solid_pose<G: interfaces.Terrain>(mut world: StaticWorld<G>, pose: SolidPose) {
-    if !world.movers.contains(pose.solid.to_u32()) { world.movers.push(pose.solid.to_u32()) }
-    let moved = world.solids[pose.solid].at_pose(pose.position, pose.yaw)
-    world.solids[pose.solid] = moved
+pub fn StaticWorld.solid_pose<G: interfaces.Terrain>(world: StaticWorld<G>, id: u64) -> SolidPose {
+    let shape = world.solid(id).shape
+    SolidPose { solid: id, position: math.Vec3.new(shape.center.x, shape.bottom, shape.center.y), yaw: std.f32.atan2(-shape.axis.y, shape.axis.x) }
+}
+
+priv fn StaticWorld.set_solid_pose<G: interfaces.Terrain>(mut world: StaticWorld<G>, pose: SolidPose) -> u64 {
+    let slot = world.used_slot(pose.solid)
+    let moved = world.slots[slot].solid.at_pose(pose.position, pose.yaw)
+    let leaf = world.slots[slot].leaf
+    world.slots[slot].solid = moved
+    world.tree.move_leaf(leaf, moved.bounds())
+    slot
 }
 
 pub fn StaticWorld.move_solids<G: interfaces.Terrain>(mut world: StaticWorld<G>, poses: [SolidPose]) {
     for k in 0..world.movers.len() {
-        let i = world.movers[k].to_u64()
-        let last = world.solids[i]
-        world.previous_solids[i] = last
+        let slot = world.movers[k]
+        let last = world.slots[slot].solid.shape
+        world.slots[slot].previous_shape = last
     }
-    for pose in poses { world.set_solid_pose(pose) }
+    world.movers.clear()
+    world.highest_rise = 0.0
+    for pose in poses {
+        let slot = world.set_solid_pose(pose)
+        world.movers.push(slot)
+        world.highest_rise = std.f32.max(world.highest_rise, world.slots[slot].rise())
+    }
 }
 
 pub fn StaticWorld.place_solid<G: interfaces.Terrain>(mut world: StaticWorld<G>, pose: SolidPose) {
-    world.set_solid_pose(pose)
-    let placed = world.solids[pose.solid]
-    world.previous_solids[pose.solid] = placed
+    let slot = world.set_solid_pose(pose)
+    let placed = world.slots[slot].solid.shape
+    world.slots[slot].previous_shape = placed
 }
 
-fn StaticWorld.floor_motion_at<G: interfaces.Terrain>(world: StaticWorld<G>, i: u64, at: math.Vec3) -> character_controller.FloorMotion {
-    let (before, now) = (world.previous_solids[i].shape, world.solids[i].shape)
-    let surface_velocity = world.solids[i].surface_velocity
+// How far the last `move_solids` has lifted the solid.
+fn SolidSlot.rise(slot: SolidSlot) -> f32 { std.f32.max(slot.solid.shape.bottom - slot.previous_shape.bottom, 0.0) }
+
+// A body can still name the solid on which it stood when that one is gone. Then nothing carries it.
+fn StaticWorld.floor_motion_at<G: interfaces.Terrain>(world: StaticWorld<G>, id: u64, at: math.Vec3) -> character_controller.FloorMotion {
+    if !world.contains(id) { return character_controller.FloorMotion {} }
+    let slot = world.slots[slot_of(id)]
+    let (before, now) = (slot.previous_shape, slot.solid.shape)
+    let surface_velocity = slot.solid.surface_velocity
     let rise = now.bottom - before.bottom
     if before.center == now.center && before.axis == now.axis { return character_controller.FloorMotion { offset: math.Vec3.new(0.0, rise, 0.0), surface_velocity } }
     let from = to_2d(at)
@@ -68,127 +118,106 @@ fn StaticWorld.floor_motion_at<G: interfaces.Terrain>(world: StaticWorld<G>, i: 
     character_controller.FloorMotion { offset: math.Vec3.new(shift.x, rise, shift.y), turn, surface_velocity }
 }
 
-pub fn StaticWorld.solid<G: interfaces.Terrain>(world: StaticWorld<G>, i: u64) -> Solid { world.solids[i] }
-pub fn StaticWorld.solid_count<G: interfaces.Terrain>(world: StaticWorld<G>) -> u64 { world.solids.len() }
-pub fn StaticWorld.is_enabled<G: interfaces.Terrain>(world: StaticWorld<G>, i: u64) -> bool { world.enabled[i] }
-pub fn StaticWorld.set_enabled<G: interfaces.Terrain>(mut world: StaticWorld<G>, i: u64, enabled: bool) { world.enabled[i] = enabled }
+pub fn StaticWorld.solid<G: interfaces.Terrain>(world: StaticWorld<G>, id: u64) -> Solid { world.slots[world.used_slot(id)].solid }
+pub fn StaticWorld.solid_count<G: interfaces.Terrain>(world: StaticWorld<G>) -> u64 { world.slots.len() - world.free_slots.len() }
+pub fn StaticWorld.is_enabled<G: interfaces.Terrain>(world: StaticWorld<G>, id: u64) -> bool { world.slots[world.used_slot(id)].is_enabled }
 
-fn StaticWorld.contact<G: interfaces.Terrain>(world: StaticWorld<G>, i: u64, at: math.Vec2, radius: f32, foot_height: f32, height: f32, step_height: f32) -> Option<Contact> {
-    let solid = world.solids[i]
-    if !world.enabled[i] || !solid.shape.blocks_movement || solid.shape.bottom >= foot_height + height { return .None }
+// The ids of all solids, also of those that are not enabled. After `remove_solid` they are no longer the numbers below `solid_count`.
+pub fn StaticWorld.solid_ids<G: interfaces.Terrain>(world: StaticWorld<G>, mut out: Vec<u64>) {
+    out.clear()
+    for slot in 0..world.slots.len() { if world.slots[slot].is_used { out.push(world.id_at(slot)) } }
+}
+
+pub fn StaticWorld.set_enabled<G: interfaces.Terrain>(mut world: StaticWorld<G>, id: u64, enabled: bool) {
+    let slot = world.used_slot(id)
+    world.slots[slot].is_enabled = enabled
+    world.refresh_layers(slot)
+}
+
+pub fn StaticWorld.set_game_layers<G: interfaces.Terrain>(mut world: StaticWorld<G>, id: u64, layers: u32) {
+    let slot = world.used_slot(id)
+    world.slots[slot].solid.game_layers = layers
+    world.refresh_layers(slot)
+}
+
+// A solid that is not enabled lies in no layer, so no question finds it.
+priv fn StaticWorld.refresh_layers<G: interfaces.Terrain>(mut world: StaticWorld<G>, slot: u64) {
+    let SolidSlot { solid, leaf, is_enabled, .. } = world.slots[slot]
+    world.tree.set_layers(leaf, if is_enabled { solid.layers() } else { 0 })
+}
+
+// The slots of the enabled solids near an upright column. `low` and `high` are heights.
+fn StaticWorld.slots_around<G: interfaces.Terrain>(world: StaticWorld<G>, at: math.Vec2, radius: f32, low: f32, high: f32, mask: u32) -> BoxSearch {
+    world.tree.search(math.Aabb { min: math.Vec3.new(at.x - radius, low, at.y - radius), max: math.Vec3.new(at.x + radius, high, at.y + radius) }, mask)
+}
+
+// The slots of the solids that can block a body: something of them lies between the highest step and the head.
+fn StaticWorld.slots_in_way<G: interfaces.Terrain>(world: StaticWorld<G>, at: math.Vec2, radius: f32, foot_height: f32, height: f32, step_height: f32) -> BoxSearch {
+    world.slots_around(at, radius, foot_height + step_height, foot_height + height, interfaces.MOVEMENT_LAYER)
+}
+
+fn StaticWorld.contact<G: interfaces.Terrain>(world: StaticWorld<G>, slot: u64, at: math.Vec2, radius: f32, foot_height: f32, height: f32, step_height: f32) -> Option<Contact> {
+    let solid = world.slots[slot].solid
+    if solid.shape.bottom >= foot_height + height { return .None }
     let (gap, normal) = solid.shape.distance_to(at)
     if gap >= radius { return .None }
     let top = solid.top_at(at.sub(normal.scale(std.f32.max(gap, 0.0))))
-    if top <= foot_height + step_height + FLOOR_TOLERANCE { .None } else { .Some(Contact { solid: i, gap, normal, top }) }
+    if top <= foot_height + step_height + FLOOR_TOLERANCE { .None } else { .Some(Contact { slot, gap, normal, top }) }
 }
 
+// Of two solids that are equally near, the one with the lower slot counts. So the answer does not depend on the order in the tree.
 fn StaticWorld.nearest_contact<G: interfaces.Terrain>(world: StaticWorld<G>, at: math.Vec2, radius: f32, foot_height: f32, height: f32, step_height: f32) -> Option<Contact> {
     let best: Option<Contact> = .None
-    for item in world.movers { best = nearer_contact(best, world.contact(item.to_u64(), at, radius, foot_height, height, step_height)) }
-    let range = world.index.range(math.Vec2.new(at.x - radius, at.y - radius), math.Vec2.new(at.x + radius, at.y + radius))
-    for r in range.row_start..range.row_end { for c in range.col_start..range.col_end {
-        for item in world.index.items_at(c, r) { best = nearer_contact(best, world.contact(item.to_u64(), at, radius, foot_height, height, step_height)) }
-    } }
+    for slot in world.slots_in_way(at, radius, foot_height, height, step_height) {
+        let .Some(contact) = world.contact(slot, at, radius, foot_height, height, step_height) else { continue }
+        if best is .Some(nearest) { if nearest.gap < contact.gap || nearest.gap == contact.gap && nearest.slot < slot { continue } }
+        best = .Some(contact)
+    }
     best
 }
 
-priv fn nearer_contact(best: Option<Contact>, found: Option<Contact>) -> Option<Contact> {
-    let .Some(contact) = found else { return best }
-    if best is .Some(nearest) { if nearest.gap <= contact.gap { return best } }
-    .Some(contact)
-}
-
+// The ids of the enabled solids that block movement and whose bounds touch the area, from the lowest to the highest.
 pub fn StaticWorld.find_in_area<G: interfaces.Terrain>(world: StaticWorld<G>, min: math.Vec2, max: math.Vec2, mut out: Vec<u64>) {
     out.clear()
-    let range = world.index.range(min, max)
-    for r in range.row_start..range.row_end { for c in range.col_start..range.col_end {
-        for item in world.index.items_at(c, r) {
-            let i = item.to_u64()
-            if world.enabled[i] && world.solids[i].shape.blocks_movement && !out.contains(i) { out.push(i) }
-        }
-    } }
-    for item in world.movers {
-        let i = item.to_u64()
-        let shape = world.solids[i].shape
-        let (low, high) = (shape.center.sub(shape.half_extents()), shape.center.add(shape.half_extents()))
-        if low.x > max.x || high.x < min.x || low.y > max.y || high.y < min.y { continue }
-        if world.enabled[i] && shape.blocks_movement && !out.contains(i) { out.push(i) }
+    let column = math.Aabb { min: math.Vec3.new(min.x, std.f32.NEG_INFINITY, min.y), max: math.Vec3.new(max.x, std.f32.INFINITY, max.y) }
+    for slot in world.tree.search(column, interfaces.MOVEMENT_LAYER) {
+        let bounds = world.slots[slot].solid.bounds()
+        if bounds.min.x > max.x || bounds.max.x < min.x || bounds.min.z > max.y || bounds.max.z < min.y { continue }
+        out.push(world.id_at(slot))
     }
+    out.sort_unstable()
 }
 
 pub fn StaticWorld.find_overlap<G: interfaces.Terrain>(world: StaticWorld<G>, body: Body) -> Option<u64> {
     let contact = world.nearest_contact(to_2d(body.position), body.radius, body.position.y, body.height, 0.0)?
-    .Some(contact.solid)
+    .Some(world.id_at(contact.slot))
 }
 
 // A `radius` above zero moves a sphere that gives way: closer to a surface than its radius, it is as small as the place allows.
 pub fn StaticWorld.cast_ray<G: interfaces.Terrain>(world: StaticWorld<G>, from: math.Vec3, direction: math.Vec3, max_distance: f32, radius: f32) -> Option<RayHit> {
     let sweep = Sweep { shape: .Sphere { radius }, from, direction, gives_way: radius > 0.0 }
-    let hit = world.nearest_touch(sweep, max_distance, { _ => true })
+    let hit = world.nearest_touch(sweep, max_distance, interfaces.ALL_LAYERS, { _ => true })
     let reach = if hit is .Some(found) { found.touch.distance } else { max_distance }
     if world.ground_touch(sweep, reach) is .Some(touch) { return .Some(RayHit { distance: touch.distance, solid: .None }) }
     let found = hit?
-    .Some(RayHit { distance: found.touch.distance, solid: .Some(found.solid) })
+    .Some(RayHit { distance: found.touch.distance, solid: .Some(world.id_at(found.slot)) })
 }
 
-fn StaticWorld.nearest_touch<G: interfaces.Terrain>(world: StaticWorld<G>, sweep: Sweep, max_distance: f32, counts: Solid -> bool) -> Option<SolidTouch> {
-    let origin = to_2d(sweep.from)
-    let way = to_2d(sweep.direction)
-    let margin = to_2d(sweep.shape.half_extents())
-    let speed = way.length()
-    let nearest = max_distance
+fn StaticWorld.nearest_touch<G: interfaces.Terrain>(world: StaticWorld<G>, sweep: Sweep, max_distance: f32, mask: u32, counts: Solid -> bool) -> Option<SolidTouch> {
     let best: Option<SolidTouch> = .None
-    for item in world.movers {
-        let i = item.to_u64()
-        let solid = world.solids[i]
-        if !world.enabled[i] || !counts(solid) { continue }
-        let .Some(touch) = solid.first_touch(sweep, nearest) else { continue }
-        if touch.distance >= nearest { continue }
-        nearest = touch.distance
-        best = .Some(SolidTouch { solid: i, touch })
-    }
-    let .Some((start, stop)) = world.index.clip_ray(origin, way, nearest, margin) else { return best }
-    let piece = if speed < 1.0e-6 { std.f32.INFINITY } else { world.index.grid.cell_size / speed }
-    nearest = std.f32.min(nearest, stop)
-    let t = start
-    loop {
-        let next = std.f32.min(t + piece, nearest)
-        let a = origin.add(way.scale(t))
-        let b = if speed < 1.0e-6 { a } else { origin.add(way.scale(next)) }
-        let (low, high) = (a.min(b), a.max(b))
-        let range = world.index.range(low.sub(margin), high.add(margin))
-        for r in range.row_start..range.row_end { for c in range.col_start..range.col_end {
-            for item in world.index.items_at(c, r) {
-                let i = item.to_u64()
-                let solid = world.solids[i]
-                if !world.enabled[i] || !counts(solid) { continue }
-                let .Some(touch) = solid.first_touch(sweep, nearest) else { continue }
-                if touch.distance >= nearest { continue }
-                nearest = touch.distance
-                best = .Some(SolidTouch { solid: i, touch })
-            }
-        } }
-        if next >= nearest { break }
-        t = next
+    let way = world.tree.sweep(sweep.from, sweep.direction, sweep.shape.half_extents(), max_distance, mask)
+    while way.next() is .Some(slot) {
+        let solid = world.slots[slot].solid
+        if !counts(solid) { continue }
+        // It asks for the whole way, because near its end `first_touch` leaves out what comes within its tolerance.
+        let .Some(touch) = solid.first_touch(sweep, max_distance) else { continue }
+        // Of two solids at the same distance the one with the lower slot counts, as in `nearest_contact`.
+        let wins_tie = if best is .Some(other) { slot < other.slot } else { false }
+        if touch.distance > way.reach || touch.distance == way.reach && !wins_tie { continue }
+        way.reach = touch.distance
+        best = .Some(SolidTouch { slot, touch })
     }
     best
-}
-
-priv fn CellIndex.clip_ray(index: CellIndex, origin: math.Vec2, way: math.Vec2, max_distance: f32, margin: math.Vec2) -> Option<(f32, f32)> {
-    let low = index.grid.origin
-    let high = index.grid.max_corner()
-    let start: f32 = 0.0
-    let stop = max_distance
-    for (at, rate, from, to) in [(origin.x, way.x, low.x - margin.x, high.x + margin.x), (origin.y, way.y, low.y - margin.y, high.y + margin.y)] {
-        if rate.abs() < 1.0e-6 {
-            if at < from || at > to { return .None }
-            continue
-        }
-        let (a, b) = ((from - at) / rate, (to - at) / rate)
-        start = std.f32.max(start, std.f32.min(a, b))
-        stop = std.f32.min(stop, std.f32.max(a, b))
-    }
-    if start >= stop { .None } else { .Some((start, stop)) }
 }
 
 impl<G: interfaces.Terrain> interfaces.RayTest for StaticWorld<G> {

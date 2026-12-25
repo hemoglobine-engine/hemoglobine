@@ -29,15 +29,18 @@ pub fn WorldView.find_floor<G: interfaces.Terrain>(place: WorldView<G>, at: math
 
 priv fn WorldView.surface_at<G: interfaces.Terrain>(place: WorldView<G>, at: math.Vec2) -> character_controller.Floor { place.find_support(at, place.foot_height, place.step_height, 0.0) }
 
-priv fn StaticWorld.higher_support<G: interfaces.Terrain>(world: StaticWorld<G>, best: character_controller.Floor, i: u64, at: math.Vec2, limit: f32, foot_radius: f32, mask: u32) -> character_controller.Floor {
-    let solid = world.solids[i]
-    if !world.enabled[i] || (solid.layers() & mask) == 0 { return best }
+priv fn StaticWorld.higher_support<G: interfaces.Terrain>(world: StaticWorld<G>, best: character_controller.Floor, slot: u64, at: math.Vec2, limit: f32, foot_radius: f32) -> character_controller.Floor {
+    let solid = world.slots[slot].solid
     let (gap, normal) = solid.shape.distance_to(at)
     if gap > foot_radius { return best }
     let top = solid.top_at(at.sub(normal.scale(std.f32.max(gap, 0.0))))
-    let rise = std.f32.max(solid.shape.bottom - world.previous_solids[i].shape.bottom, 0.0)
-    if top > limit + rise || top <= best.height { return best }
-    character_controller.Floor { height: top, slope: solid.slope, structure: .Some(i) }
+    if top > limit + world.slots[slot].rise() || top < best.height { return best }
+    // Of two floors at the same height the one with the lower slot carries, as in `nearest_contact`. The ground comes before both.
+    if top == best.height {
+        let .Some(other) = best.structure else { return best }
+        if slot_of(other) < slot { return best }
+    }
+    character_controller.Floor { height: top, slope: solid.slope, structure: .Some(world.id_at(slot)) }
 }
 
 priv fn WorldView.find_support<G: interfaces.Terrain>(place: WorldView<G>, at: math.Vec2, foot_height: f32, step_height: f32, foot_radius: f32) -> character_controller.Floor {
@@ -50,11 +53,7 @@ priv fn WorldView.find_support<G: interfaces.Terrain>(place: WorldView<G>, at: m
 // The highest top that is not above `limit`, or `best` if no solid is higher.
 fn StaticWorld.highest_support<G: interfaces.Terrain>(world: StaticWorld<G>, best: character_controller.Floor, at: math.Vec2, limit: f32, foot_radius: f32, mask: u32) -> character_controller.Floor {
     let highest = best
-    let range = world.index.range(math.Vec2.new(at.x - foot_radius, at.y - foot_radius), math.Vec2.new(at.x + foot_radius, at.y + foot_radius))
-    for r in range.row_start..range.row_end { for c in range.col_start..range.col_end {
-        for item in world.index.items_at(c, r) { highest = world.higher_support(highest, item.to_u64(), at, limit, foot_radius, mask) }
-    } }
-    for item in world.movers { highest = world.higher_support(highest, item.to_u64(), at, limit, foot_radius, mask) }
+    for slot in world.slots_around(at, foot_radius, best.height, limit + world.highest_rise, mask) { highest = world.higher_support(highest, slot, at, limit, foot_radius) }
     highest
 }
 
@@ -62,9 +61,9 @@ pub fn WorldView.push_out_of_solids<G: interfaces.Terrain>(place: WorldView<G>, 
     place.push_out_above(at, foot_height, radius, place.step_height)
 }
 
-priv fn WorldView.find_side_push<G: interfaces.Terrain>(place: WorldView<G>, i: u64, at: math.Vec2, foot_height: f32, radius: f32, step_height: f32) -> Option<math.Vec2> {
-    let contact = place.world.contact(i, at, radius, foot_height, place.body_height, step_height)?
-    let is_overhead = contact.gap <= 0.0 && place.world.solids[i].shape.bottom > foot_height + place.body_height * 0.5
+priv fn WorldView.find_side_push<G: interfaces.Terrain>(place: WorldView<G>, slot: u64, at: math.Vec2, foot_height: f32, radius: f32, step_height: f32) -> Option<math.Vec2> {
+    let contact = place.world.contact(slot, at, radius, foot_height, place.body_height, step_height)?
+    let is_overhead = contact.gap <= 0.0 && place.world.slots[slot].solid.shape.bottom > foot_height + place.body_height * 0.5
     if is_overhead { .None } else { .Some(contact.normal.scale(radius - contact.gap)) }
 }
 
@@ -73,16 +72,8 @@ priv fn WorldView.push_out_above<G: interfaces.Terrain>(place: WorldView<G>, at:
     let p = at
     for _ in 0..PUSH_PASSES {
         let was_clear = true
-        let range = world.index.range(math.Vec2.new(p.x - radius, p.y - radius), math.Vec2.new(p.x + radius, p.y + radius))
-        for r in range.row_start..range.row_end { for c in range.col_start..range.col_end {
-            for item in world.index.items_at(c, r) {
-                let .Some(push) = place.find_side_push(item.to_u64(), p, foot_height, radius, step_height) else { continue }
-                p = p.add(push)
-                was_clear = false
-            }
-        } }
-        for item in world.movers {
-            let .Some(push) = place.find_side_push(item.to_u64(), p, foot_height, radius, step_height) else { continue }
+        for slot in world.slots_in_way(p, radius, foot_height, place.body_height, step_height) {
+            let .Some(push) = place.find_side_push(slot, p, foot_height, radius, step_height) else { continue }
             p = p.add(push)
             was_clear = false
         }
@@ -91,9 +82,9 @@ priv fn WorldView.push_out_above<G: interfaces.Terrain>(place: WorldView<G>, at:
     p
 }
 
-priv fn StaticWorld.headroom_under<G: interfaces.Terrain>(world: StaticWorld<G>, i: u64, at: math.Vec2, radius: f32, middle_height: f32, head_height: f32) -> f32 {
-    let shape = world.solids[i].shape
-    if !world.enabled[i] || !shape.blocks_movement || shape.bottom <= middle_height || shape.distance_to(at).0 >= radius { return std.f32.INFINITY }
+priv fn Solid.headroom_under(solid: Solid, at: math.Vec2, radius: f32, middle_height: f32, head_height: f32) -> f32 {
+    let shape = solid.shape
+    if shape.bottom <= middle_height || shape.distance_to(at).0 >= radius { return std.f32.INFINITY }
     std.f32.max(shape.bottom - head_height - HEAD_CLEARANCE, 0.0)
 }
 
@@ -102,11 +93,7 @@ pub fn WorldView.find_headroom<G: interfaces.Terrain>(place: WorldView<G>, at: m
     let reach = radius * HEAD_RADIUS_SHARE
     let (middle, head) = (foot_height + place.body_height * 0.5, foot_height + place.body_height)
     let headroom = std.f32.INFINITY
-    let range = world.index.range(math.Vec2.new(at.x - reach, at.y - reach), math.Vec2.new(at.x + reach, at.y + reach))
-    for r in range.row_start..range.row_end { for c in range.col_start..range.col_end {
-        for item in world.index.items_at(c, r) { headroom = std.f32.min(headroom, world.headroom_under(item.to_u64(), at, reach, middle, head)) }
-    } }
-    for item in world.movers { headroom = std.f32.min(headroom, world.headroom_under(item.to_u64(), at, reach, middle, head)) }
+    for slot in world.slots_around(at, reach, middle, std.f32.INFINITY, interfaces.MOVEMENT_LAYER) { headroom = std.f32.min(headroom, world.slots[slot].solid.headroom_under(at, reach, middle, head)) }
     headroom
 }
 
@@ -186,14 +173,14 @@ impl<G: interfaces.Terrain> character_controller.Environment for WorldView<G> {
     }
     fn headroom_at(place: WorldView<G>, at: math.Vec2, foot: f32, round: f32) -> f32 { place.find_headroom(at, foot, round) }
     fn floor_motion(place: WorldView<G>, floor: character_controller.Floor, at: math.Vec3) -> character_controller.FloorMotion {
-        if floor.structure is .Some(i) { place.world.floor_motion_at(i, at) } else { character_controller.FloorMotion {} }
+        if floor.structure is .Some(id) { place.world.floor_motion_at(id, at) } else { character_controller.FloorMotion {} }
     }
     fn max_floor_slope(place: WorldView<G>) -> Option<f32> { .Some(place.world.config.max_slope) }
 }
 
-priv fn WorldView.obstacle_top<G: interfaces.Terrain>(place: WorldView<G>, i: u64, at: math.Vec2, radius: f32, low: f32, height: f32) -> f32 {
-    let .Some(contact) = place.world.contact(i, at, radius, low, height, place.step_height) else { return std.f32.NEG_INFINITY }
-    let solid = place.world.solids[i]
+priv fn WorldView.obstacle_top<G: interfaces.Terrain>(place: WorldView<G>, slot: u64, at: math.Vec2, radius: f32, low: f32, height: f32) -> f32 {
+    let .Some(contact) = place.world.contact(slot, at, radius, low, height, place.step_height) else { return std.f32.NEG_INFINITY }
+    let solid = place.world.slots[slot].solid
     if solid.is_platform { std.f32.NEG_INFINITY } else if solid.shape.see_through { std.f32.INFINITY } else { contact.top }
 }
 
@@ -205,20 +192,16 @@ impl<G: interfaces.Terrain> character_controller.Obstacles for WorldView<G> {
     fn highest_top(place: WorldView<G>, at: math.Vec2, round: f32, low: f32, tall: f32) -> f32 {
         let world: view StaticWorld<G> = place.world
         let best = std.f32.NEG_INFINITY
-        let range = world.index.range(math.Vec2.new(at.x - round, at.y - round), math.Vec2.new(at.x + round, at.y + round))
-        for r in range.row_start..range.row_end { for c in range.col_start..range.col_end {
-            for item in world.index.items_at(c, r) {
-                best = std.f32.max(best, place.obstacle_top(item.to_u64(), at, round, low, tall))
-                if best == std.f32.INFINITY { return best }
-            }
-        } }
-        for item in world.movers { best = std.f32.max(best, place.obstacle_top(item.to_u64(), at, round, low, tall)) }
+        for slot in world.slots_in_way(at, round, low, tall, place.step_height) {
+            best = std.f32.max(best, place.obstacle_top(slot, at, round, low, tall))
+            if best == std.f32.INFINITY { return best }
+        }
         best
     }
 
     fn find_obstacle(place: WorldView<G>, from: math.Vec2, at: math.Vec2, round: f32, foot: f32, tall: f32) -> Option<character_controller.Obstacle> {
         let contact = place.world.nearest_contact(at, round, foot, tall, place.step_height)?
-        let shape = place.world.solids[contact.solid].shape
+        let shape = place.world.slots[contact.slot].solid.shape
         .Some(character_controller.Obstacle { top: contact.top, normal: shape.distance_to(from).1, see_through: shape.see_through })
     }
 }
@@ -235,7 +218,7 @@ impl<G: interfaces.Terrain> interfaces.Terrain for WorldView<G> {
 
 impl<G: interfaces.Terrain + interfaces.SurfaceKinds> interfaces.SurfaceKinds for WorldView<G> {
     fn kind(place: WorldView<G>, at: math.Vec2) -> u64 {
-        if place.surface_at(at).structure is .Some(i) { place.world.solids[i].shape.material.to_u64() } else { place.world.ground.kind(at) }
+        if place.surface_at(at).structure is .Some(id) { place.world.solid(id).shape.material.to_u64() } else { place.world.ground.kind(at) }
     }
 }
 
@@ -243,7 +226,7 @@ impl<G: interfaces.Terrain> interfaces.RayTest for WorldView<G> {
     fn free_distance(place: WorldView<G>, from: math.Vec3, direction: math.Vec3, max_distance: f32, radius: f32) -> f32 {
         let floor_limit = place.foot_height + place.step_height
         let sweep = Sweep { shape: .Sphere { radius }, from, direction, gives_way: radius > 0.0 }
-        let hit = place.world.nearest_touch(sweep, max_distance, { solid => solid.shape.blocks_camera && !(solid.highest_top() <= floor_limit) })
+        let hit = place.world.nearest_touch(sweep, max_distance, interfaces.CAMERA_LAYER, { solid => !(solid.highest_top() <= floor_limit) })
         if hit is .Some(wall) { wall.touch.distance } else { max_distance }
     }
 }

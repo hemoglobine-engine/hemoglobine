@@ -1,0 +1,282 @@
+namespace static_world
+
+// A tree of boxes after `b2DynamicTree` of Box2D v3 by Erin Catto (src/dynamic_tree.c). Its cost is the surface of the boxes, the surface area heuristic, where Box2D takes the perimeter.
+// It is a tree and no grid of cells, because a solid lies in it once, whatever its size. So nobody has to look for doubles, the world needs no edges, and the storeys of a house lie apart.
+// Box2D builds its trees anew from time to time. This one turns its nodes after each change instead, so no single step pays for all solids.
+struct BoxTree { nodes: Vec<BoxNode> = [], root: u64 = NO_NODE, first_free: u64 = NO_NODE }
+
+// The box and the layers of a node hold those of all leaves below it. A leaf has no children. A free node has the next free one as its parent.
+@derive(Copy) struct BoxNode { box: math.Aabb, layers: u32, parent: u64 = NO_NODE, first: u64 = NO_NODE, second: u64 = NO_NODE, item: u64 = 0 }
+
+priv const NO_NODE: u64 = std.u64.MAX
+
+// A leaf is wider than its item by this much, so that small moves do not change the tree. Both numbers are from Box2D v3 (include/box2d/constants.h):
+// `B2_MAX_AABB_MARGIN` in metres, and `B2_AABB_MARGIN_FRACTION`, the share of its size that a small item gets at most.
+priv const MAX_MARGIN: f32 = 0.05
+priv const MARGIN_SHARE: f32 = 0.125
+
+priv fn widened(box: math.Aabb) -> math.Aabb {
+    let half = box.max.sub(box.min).scale(0.5)
+    let margin = math.Vec3.splat(std.f32.min(std.f32.max(std.f32.max(half.x, half.y), half.z) * MARGIN_SHARE, MAX_MARGIN))
+    math.Aabb { min: box.min.sub(margin), max: box.max.add(margin) }
+}
+
+priv fn joined(a: math.Aabb, b: math.Aabb) -> math.Aabb { math.Aabb { min: a.min.min(b.min), max: a.max.max(b.max) } }
+
+// Half of the surface, which compares as well as the whole.
+priv fn surface(box: math.Aabb) -> f32 {
+    let size = box.max.sub(box.min)
+    size.x * size.y + size.y * size.z + size.z * size.x
+}
+
+priv fn holds(outer: math.Aabb, inner: math.Aabb) -> bool {
+    outer.min.x <= inner.min.x && outer.min.y <= inner.min.y && outer.min.z <= inner.min.z && outer.max.x >= inner.max.x && outer.max.y >= inner.max.y && outer.max.z >= inner.max.z
+}
+
+// A side that is not a number leaves nothing out, as a foot without a height has to.
+@inline priv fn touches(a: math.Aabb, b: math.Aabb) -> bool {
+    !(a.min.x > b.max.x || a.max.x < b.min.x || a.min.y > b.max.y || a.max.y < b.min.y || a.min.z > b.max.z || a.max.z < b.min.z)
+}
+
+@inline priv fn BoxNode.is_leaf(node: BoxNode) -> bool { node.first == NO_NODE }
+
+// The number of the leaf stays the same until `remove`.
+fn BoxTree.add(mut tree: BoxTree, item: u64, box: math.Aabb, layers: u32) -> u64 {
+    let leaf = tree.take_node(BoxNode { box: widened(box), layers, item })
+    tree.insert(leaf)
+    leaf
+}
+
+fn BoxTree.remove(mut tree: BoxTree, leaf: u64) {
+    tree.take_out(leaf)
+    tree.free_node(leaf)
+}
+
+// It takes the node that it has just freed, so a move allocates nothing.
+fn BoxTree.move_leaf(mut tree: BoxTree, leaf: u64, box: math.Aabb) {
+    if holds(tree.nodes[leaf].box, box) { return }
+    tree.take_out(leaf)
+    tree.nodes[leaf].box = widened(box)
+    tree.insert(leaf)
+}
+
+// A leaf without a layer is there, but no question finds it.
+fn BoxTree.set_layers(mut tree: BoxTree, leaf: u64, layers: u32) {
+    if tree.nodes[leaf].layers == layers { return }
+    tree.nodes[leaf].layers = layers
+    let parent = tree.nodes[leaf].parent
+    tree.refit(parent)
+}
+
+priv fn BoxTree.take_node(mut tree: BoxTree, node: BoxNode) -> u64 {
+    let place = tree.first_free
+    if place == NO_NODE {
+        tree.nodes.push(node)
+        return tree.nodes.len() - 1
+    }
+    tree.first_free = tree.nodes[place].parent
+    tree.nodes[place] = node
+    place
+}
+
+priv fn BoxTree.free_node(mut tree: BoxTree, node: u64) {
+    tree.nodes[node].parent = tree.first_free
+    tree.first_free = node
+}
+
+priv fn BoxTree.replace_child(mut tree: BoxTree, parent: u64, old: u64, new: u64) {
+    tree.nodes[new].parent = parent
+    if parent == NO_NODE { tree.root = new } else if tree.nodes[parent].first == old { tree.nodes[parent].first = new } else { tree.nodes[parent].second = new }
+}
+
+priv fn BoxTree.insert(mut tree: BoxTree, leaf: u64) {
+    if tree.root == NO_NODE {
+        tree.root = leaf
+        tree.nodes[leaf].parent = NO_NODE
+        return
+    }
+    let BoxNode { box, layers, .. } = tree.nodes[leaf]
+    let sibling = tree.best_sibling(box)
+    let above = tree.nodes[sibling].parent
+    let parent = tree.take_node(BoxNode { box, layers, first: sibling, second: leaf })
+    tree.replace_child(above, sibling, parent)
+    tree.nodes[sibling].parent = parent
+    tree.nodes[leaf].parent = parent
+    tree.refit(parent)
+}
+
+priv fn BoxTree.take_out(mut tree: BoxTree, leaf: u64) {
+    let parent = tree.nodes[leaf].parent
+    if parent == NO_NODE {
+        tree.root = NO_NODE
+        return
+    }
+    let BoxNode { first, second, parent: above, .. } = tree.nodes[parent]
+    tree.replace_child(above, parent, if first == leaf { second } else { first })
+    tree.free_node(parent)
+    tree.refit(above)
+}
+
+// The greedy way down of `b2FindBestSibling`. A place costs the surface of the new node there, and what all nodes above it gain.
+priv fn BoxTree.best_sibling(tree: BoxTree, box: math.Aabb) -> u64 {
+    let size = surface(box)
+    let center = box.min.add(box.max)
+    let node = tree.root
+    let joined_size = surface(joined(tree.nodes[node].box, box))
+    let (best, best_cost) = (node, joined_size)
+    let gained_above: f32 = 0.0
+    while !tree.nodes[node].is_leaf() {
+        gained_above += joined_size - surface(tree.nodes[node].box)
+        let (next, next_size) = (NO_NODE, 0.0f32)
+        let (least_cost, least_distance) = (std.f32.INFINITY, std.f32.INFINITY)
+        for child in [tree.nodes[node].first, tree.nodes[node].second] {
+            let child_box = tree.nodes[child].box
+            let child_size = surface(joined(child_box, box))
+            let cost = child_size + gained_above
+            if cost < best_cost {
+                best = child
+                best_cost = cost
+            }
+            if tree.nodes[child].is_leaf() { continue }
+            // No place below the child can cost less than this. If both children hold the whole box, the nearer one is the better guess.
+            let lowest_cost = cost + std.f32.min(size - surface(child_box), 0.0)
+            let distance = child_box.min.add(child_box.max).distance_sq(center)
+            if lowest_cost > least_cost || lowest_cost == least_cost && distance >= least_distance { continue }
+            next = child
+            next_size = child_size
+            least_cost = lowest_cost
+            least_distance = distance
+        }
+        if next == NO_NODE || best_cost <= least_cost { break }
+        node = next
+        joined_size = next_size
+    }
+    best
+}
+
+priv fn BoxTree.refit(mut tree: BoxTree, start: u64) {
+    let node = start
+    while node != NO_NODE {
+        tree.rotate(node)
+        tree.refresh(node)
+        node = tree.nodes[node].parent
+    }
+}
+
+priv fn BoxTree.refresh(mut tree: BoxTree, node: u64) {
+    let (first, second) = (tree.nodes[tree.nodes[node].first], tree.nodes[tree.nodes[node].second])
+    tree.nodes[node].box = joined(first.box, second.box)
+    tree.nodes[node].layers = first.layers | second.layers
+}
+
+// Swaps a child with a child of its sibling if that makes the box of the sibling smaller, as `b2RotateNodes` does. Of the four ways it takes the best one.
+priv fn BoxTree.rotate(mut tree: BoxTree, node: u64) {
+    let BoxNode { first, second, .. } = tree.nodes[node]
+    let most_saved: f32 = 0.0
+    let (goes_down, goes_up) = (NO_NODE, NO_NODE)
+    for (child, sibling) in [(first, second), (second, first)] {
+        let inner = tree.nodes[sibling]
+        if inner.is_leaf() { continue }
+        for (leaves, stays) in [(inner.first, inner.second), (inner.second, inner.first)] {
+            let saved = surface(inner.box) - surface(joined(tree.nodes[child].box, tree.nodes[stays].box))
+            if !(saved > most_saved) { continue }
+            most_saved = saved
+            goes_down = child
+            goes_up = leaves
+        }
+    }
+    if goes_up == NO_NODE { return }
+    let sibling = tree.nodes[goes_up].parent
+    tree.replace_child(node, goes_down, goes_up)
+    tree.replace_child(sibling, goes_up, goes_down)
+    tree.refresh(sibling)
+}
+
+// The items whose boxes touch a box and that share a layer with the mask. Some lie beside it, by the margin of a leaf.
+// Both walks below follow the links of the tree. They need no stack, so they allocate nothing at any depth, and all workers can walk at the same time.
+struct BoxSearch { tree: view BoxTree, node: u64, box: math.Aabb, mask: u32 }
+
+fn BoxTree.search(tree: BoxTree, box: math.Aabb, mask: u32) -> BoxSearch { BoxSearch { tree, node: tree.root, box, mask } }
+
+impl std.Iter<u64> for BoxSearch {
+    fn next(mut search: BoxSearch) -> Option<u64> {
+        while search.node != NO_NODE {
+            let place = search.node
+            let node = search.tree.nodes[place]
+            let is_met = (node.layers & search.mask) != 0 && touches(node.box, search.box)
+            if is_met && !node.is_leaf() {
+                search.node = node.first
+                continue
+            }
+            search.node = search.tree.node_after(place)
+            if is_met { return .Some(node.item) }
+        }
+        .None
+    }
+}
+
+priv fn BoxTree.node_after(tree: BoxTree, place: u64) -> u64 {
+    let below = place
+    loop {
+        let parent = tree.nodes[below].parent
+        if parent == NO_NODE { return NO_NODE }
+        if tree.nodes[parent].first == below { return tree.nodes[parent].second }
+        below = parent
+    }
+}
+
+// The items that a moved box can meet, about from the nearest to the farthest. Who has found a touch makes `reach` shorter, and the walk leaves out what lies behind it.
+struct BoxSweep { tree: view BoxTree, node: u64, from: math.Vec3, direction: math.Vec3, half_size: math.Vec3, reach: f32, mask: u32 }
+
+fn BoxTree.sweep(tree: BoxTree, from: math.Vec3, direction: math.Vec3, half_size: math.Vec3, reach: f32, mask: u32) -> BoxSweep {
+    BoxSweep { tree, node: tree.root, from, direction, half_size, reach, mask }
+}
+
+impl std.Iter<u64> for BoxSweep {
+    fn next(mut sweep: BoxSweep) -> Option<u64> {
+        while sweep.node != NO_NODE {
+            let place = sweep.node
+            let node = sweep.tree.nodes[place]
+            let is_met = (node.layers & sweep.mask) != 0 && sweep.meets(node.box)
+            if is_met && !node.is_leaf() {
+                sweep.node = sweep.tree.nearer_first(node, sweep.direction).0
+                continue
+            }
+            sweep.node = sweep.tree.node_after_along(place, sweep.direction)
+            if is_met { return .Some(node.item) }
+        }
+        .None
+    }
+}
+
+priv fn BoxSweep.meets(sweep: BoxSweep, box: math.Aabb) -> bool {
+    let (low, high) = (box.min.sub(sweep.half_size).sub(sweep.from), box.max.add(sweep.half_size).sub(sweep.from))
+    let (enter, leave) = (0.0f32, sweep.reach)
+    for (rate, near, far) in [(sweep.direction.x, low.x, high.x), (sweep.direction.y, low.y, high.y), (sweep.direction.z, low.z, high.z)] {
+        if rate == 0.0 {
+            if near > 0.0 || far < 0.0 { return false }
+            continue
+        }
+        let (a, b) = (near / rate, far / rate)
+        enter = std.f32.max(enter, std.f32.min(a, b))
+        leave = std.f32.min(leave, std.f32.max(a, b))
+    }
+    enter <= leave
+}
+
+priv fn BoxTree.nearer_first(tree: BoxTree, node: BoxNode, direction: math.Vec3) -> (u64, u64) {
+    let (first, second) = (tree.nodes[node.first].box, tree.nodes[node.second].box)
+    let is_behind = second.min.add(second.max).sub(first.min.add(first.max)).dot(direction) < 0.0
+    if is_behind { (node.second, node.first) } else { (node.first, node.second) }
+}
+
+priv fn BoxTree.node_after_along(tree: BoxTree, place: u64, direction: math.Vec3) -> u64 {
+    let below = place
+    loop {
+        let parent = tree.nodes[below].parent
+        if parent == NO_NODE { return NO_NODE }
+        let (near, far) = tree.nearer_first(tree.nodes[parent], direction)
+        if near == below { return far }
+        below = parent
+    }
+}

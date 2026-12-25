@@ -67,7 +67,7 @@ for event in events {
 - Call `move_solids` once in each step with all solids that move. A solid that is not in the list stands still in this step.
 - `position` is the middle of the lower side of the solid, and `yaw` is as for `Solid.box`. `solid_pose` answers the present one. `place_solid` moves a solid and carries nobody, for example after a load.
 - A body rides on its floor, turns with it, and takes its speed into a jump. `CharacterBody.floor_velocity` is that speed.
-- Each query looks at every solid that has moved, so keep them to some dozens.
+- A solid that has moved costs a question no more than one that stands still. Each move of more than a few centimetres changes the index, so do not list solids that stand still.
 - Crates of `rigid_bodies` meet a solid where it is now, but they do not ride on it.
 - A volume that is off or has moved away sends `Left`. `set_position` takes the middle of its lower side.
 - `TriggerTracker.reset(who)` forgets where a body was and sends no events. Use it after a jump to a checkpoint.
