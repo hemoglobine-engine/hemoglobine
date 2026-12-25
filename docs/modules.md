@@ -18,6 +18,7 @@ A module is one folder with one concern. The folder name is its namespace.
 12. A switch that only one game needs shows a wrong split. Move the split, and do not add the switch.
 13. A name says what the thing is, in the usual words of game development. Shorten nothing that a new reader must guess.
 14. A world may lie anywhere, also at negative x and z. `interfaces.Grid.origin` is the corner with the smallest x and z. Only `landscape`, `plants` and the ambient field of `audio` start at x 0 and z 0.
+15. A question about the ground that several modules ask stands in `interfaces`. A module keeps an own trait only for what no other module asks.
 
 ## Table
 
@@ -30,7 +31,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit | `platform`, `timing` |
 | `controls` | Input actions, their key bindings, and key names for prompts | `platform` |
 | `settings` | Player settings: name, kind, default value, file | |
-| `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain`, `Navigator`, `Shape2D`. The cell grid | |
+| `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain` with height and slope, `SurfaceKinds`, `BlockedCells`, `RayTest`, `Navigator`, `Shape2D`. The cell grid | |
 | `data_tables` | JSON data tables, with errors that name the file and the key | |
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
 | `geometry` | Small maths that all modules share: angles and directions, interpolation, smooth steps | |
@@ -76,7 +77,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `loot` | Loot tables, rolled from a seed or a generator, and what is left in each opened container | `interfaces`, `rand` |
 | `gathering` | Resource spots that regrow: scattering, seasons, the spots near a person | `interfaces` |
 | `rest` | Time that passes fast, for sleep, for waiting and for long work, and what interrupts it | |
-| `ropes` | Ropes that a person ties and climbs: how a rope lies on the ground, where it can be anchored, why not, and the climbable part | |
+| `ropes` | Ropes that a person ties and climbs: how a rope lies on the ground, where it can be anchored, why not, and the climbable part | `interfaces` |
 | `npc_schedule` | People with a daily schedule: the stop for each hour, free spots, patrols, crowd avoidance. `Npcs` updates them all with a `Navigator` | `interfaces`, `pathfinding`, `rand` |
 | `companions` | Companions that follow the trail of a leader: formation, short cuts, pace, orders, opinion. `Party` updates them all with a `Navigator` | `interfaces`, `pathfinding` |
 | `dialogue` | Dialogue graphs: lines, choices, conditions, actions, skill checks, memory | `data_tables`, `rand`, `save` |
@@ -90,7 +91,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `time_of_day` | Date, hour and sun position | |
 | `camera` | Camera, frame constants, frustum culling | |
 | `interaction` | Interactive objects: ray test, distance, mouse hover, the nearest object of each rank. Timed tasks with progress, a pause and a result | `camera` |
-| `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way | `camera`, `easing`, `geometry` |
+| `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way | `camera`, `easing`, `geometry`, `interfaces` |
 | `shader_library` | Loads shader sources, draws fullscreen passes | `platform` |
 | `line_renderer` | Lines and dashes in the scene with a width in pixels: in front of objects, faint behind them, or on top of all | `camera`, `platform`, `shader_library` |
 | `ui` | Canvas, shapes, text, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones | `fonts`, `geometry`, `platform`, `shader_library` |
