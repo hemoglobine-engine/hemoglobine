@@ -87,7 +87,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd. Floating texts and health bars | `camera`, `ui` |
 | `effects_view` | Turns `effects` into instance lists for one view, and draws them as soft streaks and rings in the colours of the game | `camera`, `effects`, `platform`, `shader_library` |
 | `replay` | Scripts that press keys and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `platform`, `rand` |
-| `menus` | Menus around a game: main menu, save slots, options, loading screen, confirm dialog, end screen, and transitions. `Screen` is a ready main menu | `geometry`, `platform`, `save`, `settings`, `ui` |
+| `menus` | Menus around a game: main menu, pause menu, a page to save and to load, options, loading screen, confirm dialog, end screen, and transitions. `Screen` is a ready main menu and pause menu | `geometry`, `platform`, `save`, `settings`, `ui` |
 | `tile_streaming` | Sparse textures, masks and buffers that follow the camera | `platform` |
 | `landscape` | Terrain from heights or from terraces: height, slope and ground type at a point, cliffs, roads, tunnels, trenches, pits, backdrop hills. It builds all that on all cores and caches it | `asset_cache`, `copy_on_write`, `interfaces`, `polygons` |
 | `landscape_view` | Terrain rendering: height tiles that follow the camera, patches with a level of detail, sun and lamps, holes | `asset_cache`, `camera`, `copy_on_write`, `landscape`, `platform`, `polygons`, `tile_streaming` |
@@ -113,7 +113,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `vehicles` | Vehicle kinds, driving on a road, suspension, jumps, impacts, seats and doors, fuel, damage, keys, and a driver AI that follows a path | `geometry`, `interfaces` |
 | `vehicles_view` | The rig of a moving vehicle: wheels, doors, steering, lamps, and the hands and feet of each rider | `locomotion`, `skeleton`, `vehicles` |
 | `animals` | Herds that graze and flee, animals that guard a den, young that follow, steering around obstacles, bird flocks, and poultry with a leader | `easing`, `geometry`, `interfaces`, `rand`, `save` |
-| `inventory` | Items in a grid, in slots or in a pile: free space, stacks, moves, weight | |
+| `inventory` | Items in a grid, in slots or in a pile: free space, stacks, splitting, moves inside a container and between containers, weight | |
 | `house_generator` | A house from a type and a seed: rooms, inner walls, doorways and furniture, with a free path to each | `data_tables`, `rand` |
 | `power_grid` | Power sources, consumers and switches: who supplies whom, damage, and timed repairs | |
 | `fire` | Burning ground and objects: spread by wind and wetness, char, heat at a point | `interfaces` |
@@ -128,7 +128,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `ropes` | Ropes that a person ties and climbs: how a rope lies on the ground, where it can be anchored, why not, and the climbable part | `interfaces` |
 | `npc_schedule` | People with a daily schedule: the stop for each hour, free spots, patrols, crowd avoidance, and the way out of the path of a moving box such as a car. `Npcs` updates them all with a `Navigator` | `interfaces`, `pathfinding`, `rand`, `save` |
 | `companions` | Companions that follow the trail of a leader: formation, short cuts, pace, orders, opinion. `Party` updates them all with a `Navigator` | `interfaces`, `pathfinding` |
-| `dialogue` | Dialogue graphs: lines, choices, conditions, actions, skill checks, memory | `data_tables`, `rand`, `save` |
+| `dialogue` | Dialogue graphs: lines, choices, conditions, actions, skill checks, memory. `Story` asks the game for its values and reports each changed value | `data_tables`, `interfaces`, `rand`, `save` |
 | `barks` | Short comments that a place, a surface, an hour or an event triggers, once or repeatedly, and that wait for a quiet moment | |
 | `music` | Playlists from folders and from the game, a library that scans a little in each step, and a player: order, load time, seek, broken files. `Player.update_stream` plays it through a stream of `audio` | `interfaces`, `rand` |
 | `radio` | Channels with random lines and hourly news, a dial that tunes and scans with signal strength, and a voice that lowers the music | `rand`, `save` |
@@ -136,8 +136,8 @@ A new game needs the core modules. Take the others one by one when the game need
 | `map` | Marker layers, named places, routes, and picking a marker or a place at a point | `save` |
 | `scope` | Aiming through a scope or binoculars: raise and lower, zoom, sway, recoil | `camera`, `camera_rig` |
 | `scope_view` | The picture of the scope around the view, with a reticle and glare | `platform`, `scope`, `shader_library` |
-| `dialogue_screen` | A dialogue panel: history, choices, scrolling, keys and mouse, the position of each row. `Screen` is a ready screen, `DialoguePanel` is the same without a look | `dialogue`, `platform`, `ui` |
-| `inventory_screen` | Items on the screen that move, lift, shake and follow the pointer over grids and slots. It reports what the player wants. `Screen` is a ready screen, `Board` is the same without a look | `geometry`, `ui` |
+| `dialogue_screen` | A dialogue panel: history, choices, scrolling, keys and mouse, the position of each row. `Screen` is a ready screen, `DialoguePanel` is the same without a look | `dialogue`, `interfaces`, `platform`, `ui` |
+| `inventory_screen` | Items on the screen that move, lift, shake and follow the pointer over grids and slots. `Screen` is a ready bag screen for one or more containers of `inventory`. `Board` is for a game with its own items and its own look | `geometry`, `inventory`, `ui` |
 | `stats_screen` | Stats and perks on the screen: hover, a second press to buy, a perk tree that opens and fills. `Screen` is a ready screen, `StatList` and `PerkTree` are the same without a look | `stats`, `ui` |
 | `turns_screen` | The screen of a turn-based fight: turn order bar, action points, the end turn button, target selection. `Screen` is a ready screen, and says when the pointer is over it | `hud`, `platform`, `turns`, `ui` |
 | `journal_screen` | Journal pages that turn, text input, crossed out entries and a pile of offers. It reports what the player did. `Screen` is a ready screen, `Book` and `OfferList` are the same without a look | `controls`, `journal`, `platform`, `ui` |
@@ -206,7 +206,63 @@ radio_view.draw(mut canvas, radio, hour, now)
 
 `samples/room` opens every screen this way.
 
-## Items on the screen
+## Menus
+
+`menus.Screen` is the main menu and the pause menu. The game gives the rows of both in `menus.Texts`, and the sizes in `menus.Style`. The colours come from the `ui.Theme` of the canvas.
+
+```blood
+let texts = menus.Texts {
+    title: "MY GAME", rows: [(.Continue, "Continue"), (.NewGame, "New Game"), (.Load, "Load"), (.Settings, "Settings"), (.Quit, "Quit")]
+    pause_title: "PAUSED", pause_rows: [(.Resume, "Resume"), (.Save, "Save"), (.Load, "Load"), (.Settings, "Settings"), (.MainMenu, "Main Menu"), (.Quit, "Quit")]
+    slot_names: ["Slot 1", "Slot 2", "Slot 3"], new_game: "New Game", loading: "Loading", load_failed: "This save does not load", back: "Back", empty: "Empty", broken: "Damaged", outdated: "Old version"
+}
+```
+
+- `open` shows the main menu. `open_paused` shows the pause menu over the game. There `Resume` and `Cancel` close the menu and return `Closed`.
+- `Save` and `Load` open a page with the slots. `MenuEvent.Save(slot)` and `MenuEvent.Load(slot)` name the slot. The save page stays open and shows the new save as soon as the `save.SlotList` holds it. The menu does not ask before it saves over an old save.
+- `main_menu.saving_locked` turns `Save` off, for example during a fight.
+- After `NewGame` and `Load` the menu shows a loading page. The game calls `main_menu.set_load_progress`, and then `close`. If `main_menu.has_loading_page` is false, the menu closes at once, for a game that loads in one frame.
+- If a save does not load, call `main_menu.show_load_failure`. It opens the main page again with the text `load_failed`.
+- After `MenuEvent.MainMenu` the game ends its session and calls `open`.
+
+## Talks
+
+A name in a condition or an action of a talk belongs to the game or to the talk. `dialogue.Story` asks the game first, through `interfaces.ValueSource<str>`. If the game answers `.None`, the talk keeps the value in its own memory.
+
+```blood
+impl interfaces.ValueSource<str> for Bag {
+    fn find_value(bag: Bag, who: u64, what: str) -> Option<f64> { if what == "batteries" { .Some(bag.batteries.to_f64()) } else { .None } }
+}
+```
+
+- `StoryEvent.ValueChanged` reports each changed value with its old and its new number. For a value of the game, the game must set it before it calls `next_event` again. `dialogue_screen.Event.ValueChanged` is the same for the ready screen.
+- `Story.player` is the `who` of each question.
+- A game without own values passes `dialogue.NoGameValues {}`.
+- `dialogue_screen.Screen` takes its whole layout from the area of each `update`.
+
+## A bag
+
+`inventory_screen.Screen` shows a `Vec` of `inventory.Container`. The id of an item must be unique in all of them. The rules of the game implement `inventory.ItemRules` and `inventory_screen.ItemInfo`.
+
+```blood
+match bag_screen.handle_input(context, mut containers, rules) {
+    .Used { id, container } => eat(mut containers[container], id)
+    .Split { id, container, count } => { let _ = containers[container].split(rules, id, count, new_id()) }
+    .Dropped { item, from } => put_on_ground(move item)
+    .Closed => screens.close(.Bag)
+    .Moved { .. } | .Nothing => ()
+}
+bag_screen.update(canvas.area(), containers, rules, now, dt)
+bag_screen.draw(mut canvas, now)
+```
+
+- The screen moves the items itself, and then reports `Moved`. It takes a dropped item out of its container and gives it to the game. `Used` and `Split` are wishes, and the game does them.
+- The player drags an item, or opens its menu with the right mouse button or `Secondary`. A double click moves the item to the next container. With only one container it uses the item.
+- A held `Confirm` drags with the keyboard and the gamepad.
+- The screen sees each change of the containers, so the game may change them at any time.
+- `inventory_screen.Style` holds the sizes and how many containers stand in a row. The screen lies in the middle of its area, and gets smaller if the area is too small. `Screen.size` tells how much room it wants without its margin.
+
+## Items with their own look
 
 `inventory_screen.Board` holds panels and items. It knows no rule of the game.
 
@@ -216,7 +272,7 @@ radio_view.draw(mut canvas, radio, hour, now)
 4. In each frame call `update_drag` with the aim. If it answers yes, try the move without keeping it, and tell the board with `set_can_drop` if it fits. Then call `update`.
 5. On `Dropped` move the item in your own state, show all items again, and call `end_drag` last.
 
-A game paints the items from `ItemView.pose` and the panels from `SlotPanel.highlight`. `Board.draw` is a ready painter, and `inventory_screen.Screen` does steps 3 and 4 with a board, a menu and a cursor. `ContextMenu` is a short list beside an item. `RecipeList` lists what the player can make.
+A game paints the items from `ItemView.pose` and the panels from `SlotPanel.highlight`. `Board.draw` is a ready painter for items with an `ItemLabel`. `inventory_screen.Screen` does all five steps for the containers of `inventory`. `ContextMenu` is a short list beside an item. `RecipeList` lists what the player can make.
 
 `ui.CachedMesh` and `ui.CachedImage` keep shapes that do not change, but no text. Draw the text again in each frame.
 
