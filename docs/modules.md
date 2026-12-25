@@ -139,7 +139,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `dialogue_screen` | A dialogue panel: history, choices, scrolling, keys and mouse, the position of each row. `Screen` is a ready screen, `DialoguePanel` is the same without a look | `dialogue`, `platform`, `ui` |
 | `inventory_screen` | Items on the screen that move, lift, shake and follow the pointer over grids and slots. It reports what the player wants. `Screen` is a ready screen, `Board` is the same without a look | `geometry`, `ui` |
 | `stats_screen` | Stats and perks on the screen: hover, a second press to buy, a perk tree that opens and fills. `Screen` is a ready screen, `StatList` and `PerkTree` are the same without a look | `stats`, `ui` |
-| `turns_screen` | The screen of a turn-based fight: turn order bar, action points, the end turn button, target selection. `DefaultPainter` is a ready look | `controls`, `hud`, `platform`, `turns`, `ui` |
+| `turns_screen` | The screen of a turn-based fight: turn order bar, action points, the end turn button, target selection. `Screen` is a ready screen | `hud`, `platform`, `turns`, `ui` |
 | `journal_screen` | Journal pages that turn, text input, crossed out entries and a pile of offers. It reports what the player did. `Screen` is a ready screen, `Book` and `OfferList` are the same without a look | `controls`, `journal`, `platform`, `ui` |
 | `map_screen` | A map view that pans and zooms, hover, labels that do not overlap, a legend and a scale bar. `Screen` is a ready screen, `MapView` is the same without a look | `geometry`, `map`, `ui` |
 | `rest_screen` | A dialog that picks the hours, with the daylight of each hour, and an overlay while time passes | `ui` |
