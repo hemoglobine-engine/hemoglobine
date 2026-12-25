@@ -55,6 +55,5 @@ fragment float4 outline_fs(OutlineVertex in [[stage_in]], constant View& view [[
     float own_depth = mask_depth.read(uint2(nearest));
     if (covering != 0 && mask_depth.read(uint2(pixel)) > own_depth) return 0;
     if (outline.is_visible_through_walls < 0.5 && scene_depth_at(view, out, scene_depth, in.at.xy) > own_depth / (1 - OUTLINE_DEPTH_MARGIN)) return 0;
-    // The shape ends half a pixel outside the middle of its last pixel.
     return float4(outline.color.rgb, saturate(outline.width + 1 - sqrt(float(nearest_squared))));
 }
