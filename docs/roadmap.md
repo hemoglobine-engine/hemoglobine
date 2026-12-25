@@ -173,6 +173,71 @@ One line cannot do all of this, because Blood has no trait objects and a method 
 - Two workers can add panels at the same time. They meet only in the lists of `root.blood`, where both lines stay.
 - `apps/agent_server/editor_tool.blood` tells agents the names of the panels in a text. A new name goes there too.
 
+## Shaders
+
+New shaders are written in Slang, in `shaders/NAME.slang`. `shader_library` gives Metal its text and Vulkan its SPIR-V. A `.metal` file loads by the same calls as before, and `character_renderer.metal` stays one. `area_fill.slang` is the smallest example.
+
+### A file
+
+- `Shaders.precompile`, `library` and `enable_reload` take a name without its ending. The first folder that has a file of this name decides, so a file of the game wins. If one folder has both, the `.slang` file wins, and the `.metal` file serves only a start that has neither `slangc` nor the text in the cache. `Shaders.spirv(name, entry_point)` gives the bytes for Vulkan.
+- A file names each engine file that it uses with `#include "camera.slang"`, at the start of a row. The library puts the text there, and only once. `slangc` itself finds no file: it runs in an empty folder, because the cache and the reload would not see a change of what it reads. So an `import` of a file, or an `#include` with a blank in front of it, is an error. The shared files of `Shaders.open` go only before `.metal` files.
+- An entry point has `[shader("vertex")]`, `[shader("fragment")]` or `[shader("compute")]` in front of it. The library compiles each one alone. A pipeline finds it by its plain name, also when two of them have helpers of the same name.
+- The structs of Blood come through `platform.ShaderHeader`. Its field `slang` stands before the `.slang` file, and `text` before the `.metal` file. Both take `platform.shader_struct<T>()`. The library checks the size of each struct again in the Metal text. No struct of `ShaderData` has a gap, so an equal size means equal places.
+- Write helpers as `[ForceInline]`. Without it Slang puts all slots into a struct in the memory of the thread.
+- Use `SV_VulkanVertexID` and `SV_VulkanInstanceID`. They count as `[[vertex_id]]` and `[[instance_id]]` do. `SV_InstanceID` leaves out the first instance of the draw.
+
+### Slots
+
+A slot is declared at the level of the file, never on a parameter of an entry point. The number for Metal and the binding for Vulkan are the same. Buffers and textures use the same numbers on Metal, so each kind has its own set on Vulkan.
+
+| What | Declaration | Metal | Vulkan |
+|---|---|---|---|
+| Constants | `platform.slang_constants("View", "view", 0)` writes `[[vk::binding(0, 0)]] ConstantBuffer<View> view : register(b0);` | `buffer(0)` | set 0 |
+| Rows | `platform.slang_buffer("Line", "lines", 1)` writes `[[vk::binding(1, 0)]] StructuredBuffer<Line> lines : register(t1);` | `buffer(1)` | set 0 |
+| Texture | `[[vk::binding(2, 1)]] Texture2D<float4> tints : register(t2);` | `texture(2)` | set 1 |
+| Depth map | `[[vk::binding(3, 1)]] DepthTexture2D sun_map : register(t3);` | `texture(3)`, as `depth2d` | set 1 |
+| Sampler | `[[vk::binding(0, 2)]] SamplerState smooth : register(s0);` | `sampler(0)`, which `platform` does not bind | set 2 |
+
+- Without `register` Metal takes any free number and nothing says so. Without `vk::binding` the compiler stops with an error.
+- A storage texture (`RWTexture2D`, `WTexture2D`) ignores every number on Metal. It takes the first free texture number in the order of the declarations. Look at the Metal text in the cache before you bind one.
+- Two things in one slot of one entry point stop the compiler of Metal. Nothing finds them for Vulkan.
+
+### Layouts
+
+- Structs of Blood lie equally on both targets, because SPIR-V is made with `-fvk-use-scalar-layout`. The Vulkan device needs `scalarBlockLayout`, and `spirv-val` needs `--scalar-block-layout`.
+- Never put a `float3` into a constant buffer: the next field lies at 16 on Metal and at 12 on Vulkan. `ShaderData` refuses it.
+- Write a matrix as `float4 name[4]`, as the headers do.
+
+### What works on one target only
+
+These come from trials with Slang 2026.24.2 on an M5. SPIR-V was checked with `spirv-val` and never ran.
+
+| What | Metal | Instead |
+|---|---|---|
+| `AppendStructuredBuffer` | Binds the wrong buffers without a word | `RWStructuredBuffer` and an `Atomic<uint>` in the arguments of the draw |
+| Size of a compute group | The Metal text does not hold it, and `ComputePipeline.threads_per_group` gives another one | The caller passes the numbers of `[numthreads]` |
+| Samplers in the shader | `SamplerState { Filter = ... }` is refused | `__target_switch` with `__requirePrelude("constexpr sampler ...;")` and `__intrinsic_asm "$0.sample_compare(name, $1, $2)"` for Metal |
+| `Gather` on a `DepthTexture2D` | Does not compile | `__intrinsic_asm "$0.gather(name, $1)"` for Metal |
+| `Texture2D all[]`, `ResourceDescriptorHeap` | Does not compile | `DescriptorHandle<Texture2D<float4>>` in the rows of a buffer, 8 bytes on both targets |
+| `RayDesc` beside a `DescriptorHandle` | Does not compile | Declare the struct with `__requirePrelude` |
+| `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH` | Ignored without a word | `accept_any_intersection(true)` in a function for Metal |
+| `InterlockedMax` on `uint64_t` | Does not compile | `atomic_max_explicit` through `__intrinsic_asm`. The M1 has no such call |
+| `WaveMatch`, `WaveMultiPrefixSum`, `WaveActiveAllEqual`, `WaveClusteredSum`, `[WaveSize]` | Missing | Other wave calls work |
+| `AllMemoryBarrier`, `DeviceMemoryBarrier` | Each thread of the group must reach it | Never inside of a branch |
+| `SubpassInput<uint>` | Works, but its SPIR-V is not valid | `SubpassInput<uint4>`, at the level of the file |
+| `[SpecializationConstant]` | `platform` cannot load such a function yet | |
+
+A storage texture that a shader only writes is a `WTexture2D` with `.Store` and a `[format("rgba16f")]`. An `RWTexture2D` costs a fence at each write on Metal.
+
+### The compiler
+
+- The engine is checked with Slang 2026.24.2. `shader_library` takes `slangc` from `SLANGC`, then from the `PATH`, then from `~/.local/slang/bin`.
+- What it writes lies in `~/Library/Caches/hemoglobine/shaders`, under a hash of the options, the entry point and the whole source, the version of `slangc`, and a hash of the content. A damaged file does not fit its name, so it is compiled again. Any number of programs can use the folder at once. If it cannot be written, each start compiles again. It is safe to delete, and nothing cleans it.
+- Without `slangc` the cache answers for each source that it knows. For another one the `.metal` file beside it serves, and without such a file `Shaders.library` fails and says what to install. Packing does not put the compiled text into an app yet. Until it does, each `.slang` file that an app for another Mac needs keeps a `.metal` file beside it that draws the same, as `area_fill` does.
+- An error names the `.slang` file and its row, also when the compiler of Metal finds it. A running game keeps its last good shader.
+- A reload waits for `slangc` in the frame, for 10 seconds at most. Then the shader has an error. `platform.run_program` takes the limit.
+- The ways around in the table use calls that are internal to Slang. Check them again before you take another version.
+
 ## Names of shared files
 
 One worker at a time changes these, in the order of the plan: `docs/modules.md`, `package.blood`, `workspace.blood`, `modules/foundation/platform/{metal,objc_rt}.blood`, `modules/rendering/flat_renderer/renderer.blood`, `shaders/flat_renderer*.metal`, `modules/sound/game_audio/player.blood`, `apps/game_editor/{root,state,panel}.blood`.

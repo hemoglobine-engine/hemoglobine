@@ -1,3 +1,4 @@
+// Serves where there is no slangc and no text in the cache, for example in an app for another Mac. area_fill.slang draws the same: change both.
 constant float Z_FIGHTING_DEPTH_SCALE = 1.002;
 
 struct AreaFragment { float4 position [[position]]; float4 color [[flat]]; };

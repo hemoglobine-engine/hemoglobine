@@ -1,7 +1,17 @@
 namespace shader_library
 
-priv enum CompileState { Ready(u64), Failed(str) }
+priv enum CompileState { Ready(u64), Failed(ShaderFailure) }
 
+@derive(Copy, Eq) enum Language { Metal, Slang }
+
+priv fn Language.extension(language: Language) -> str { match language { .Metal => "metal", .Slang => "slang" } }
+
+// The whole text of a shader file with its headers and all that it includes.
+priv struct ShaderSource { name: str, language: Language, text: str }
+
+priv fn ShaderSource.file_name(source: ShaderSource) -> str { "${source.name}.${source.language.extension()}" }
+
+// `source` is the last text that a compiler has judged. It is empty without a watcher.
 priv struct CompiledShader { name: str, state: CompileState, source: str }
 
 pub struct Shaders {
@@ -14,6 +24,7 @@ pub struct Shaders {
     priv watcher: file_watch.FileWatcher = file_watch.FileWatcher.new()
 }
 
+// `reloaded` holds the names of the files.
 pub struct ReloadReport { pub reloaded: Vec<str> = [], pub errors: Vec<str> = [] }
 
 priv const FIRST_LINES: str = "#include <metal_stdlib>\nusing namespace metal;"
@@ -27,7 +38,8 @@ pub fn Shaders.open(dirs: [str], shared: [str], move headers: Vec<platform.Shade
 
 priv fn Shaders.read_shared_sources(shaders: Shaders) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let sources: Vec<str> = [FIRST_LINES.clone()]
-    for name in shaders.shared_names { sources.push(shaders.read_with_includes(name)?) }
+    let seen: Vec<str> = []
+    for name in shaders.shared_names { sources.push(shaders.read_with_includes(name, .Metal, mut seen)?) }
     sources
 }
 
@@ -37,114 +49,218 @@ priv fn Shaders.find(shaders: Shaders, name: str) -> Option<u64> {
 }
 
 pub fn Shaders.library(shaders: Shaders, name: str) -> view platform.ShaderLibrary fails { platform.GpuError } {
-    let .Some(index) = shaders.find(name) else { fail platform.GpuError { message: "the shader file $name.metal is not compiled: name it in Shaders.precompile" } }
-    let library_index = match shaders.compiled[index].state { .Ready(ready) => ready, .Failed(message) => fail platform.GpuError { message: message.clone() } }
+    let .Some(index) = shaders.find(name) else { fail platform.GpuError { message: "the shader file $name is not compiled: name it in Shaders.precompile" } }
+    let library_index = match shaders.compiled[index].state { .Ready(ready) => ready, .Failed(failure) => fail platform.GpuError { message: failure.message.clone() } }
     shaders.libraries[library_index]
 }
 
-priv fn Shaders.read_with_includes(shaders: Shaders, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let text = shaders.read_file(name)?
+priv fn Shaders.read_with_includes(shaders: Shaders, name: str, language: Language, mut seen: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    seen.push(name.clone())
+    let extension = language.extension()
+    let text = shaders.read_file(name, language)?
     let parts: Vec<str> = []
-    for header in shaders.headers { if header.shader == name { parts.push("#line 1 \"$name header\"\n${header.text}") } }
-    parts.push("#line 1 \"$name.metal\"")
+    for header in shaders.headers { if header.shader == name { parts.push("#line 1 \"$name header\"\n${if language == .Slang { header.slang } else { header.text }}") } }
+    parts.push("#line 1 \"$name.$extension\"")
     let line: u64 = 1
     for row in text.split("\n") {
         line += 1
         if row.starts_with("#include \"") {
-            let inner = row.replace("#include \"", "").replace(".metal\"", "")
-            parts.push("${shaders.read_with_includes(inner)?}\n#line $line \"$name.metal\"")
+            let inner = row.replace("#include \"", "").replace(".$extension\"", "")
+            // A Slang file names each file that it uses, so several of them can name the same one.
+            if language == .Slang && seen.contains(inner) { parts.push("") } else { parts.push("${shaders.read_with_includes(inner, language, mut seen)?}\n#line $line \"$name.$extension\"") }
         } else { parts.push(row.clone()) }
     }
     std.text.join(parts, "\n")
 }
 
-priv fn Shaders.read_file(shaders: Shaders, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn Shaders.read_file(shaders: Shaders, name: str, language: Language) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = "$name.${language.extension()}"
     for i in 0..shaders.directories.len() - 1 {
-        let path = "${shaders.directories[i]}/$name.metal"
+        let path = "${shaders.directories[i]}/$file"
         if std.sys.Fs.exists(path)? { return std.text.from_utf8_lossy(std.sys.Fs.read(path)?) }
     }
-    std.text.from_utf8_lossy(std.sys.Fs.read("${shaders.directories[shaders.directories.len() - 1]}/$name.metal")?)
+    std.text.from_utf8_lossy(std.sys.Fs.read("${shaders.directories[shaders.directories.len() - 1]}/$file")?)
 }
 
-priv fn Shaders.full_source(shaders: Shaders, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+// The first folder with a file of this name decides, and in one folder a .slang file wins.
+priv fn Shaders.find_language(shaders: Shaders, name: str) -> Language needs { std.sys.Fs } fails { std.sys.IoError } {
+    for directory in shaders.directories { for language in [Language.Slang, .Metal] { if std.sys.Fs.exists("$directory/$name.${language.extension()}")? { return language } } }
+    .Metal
+}
+
+priv fn Shaders.full_source(shaders: Shaders, name: str) -> ShaderSource needs { std.sys.Fs } fails { std.sys.IoError } { shaders.full_source_in(name, shaders.find_language(name)?)? }
+
+priv fn Shaders.full_source_in(shaders: Shaders, name: str, language: Language) -> ShaderSource needs { std.sys.Fs } fails { std.sys.IoError } {
     let parts: Vec<str> = []
-    for text in shaders.shared_sources { parts.push(text.clone()) }
-    parts.push(shaders.read_with_includes(name)?)
-    std.text.join(parts, "\n")
+    if language == .Metal { for text in shaders.shared_sources { parts.push(text.clone()) } }
+    let seen: Vec<str> = []
+    parts.push(shaders.read_with_includes(name, language, mut seen)?)
+    ShaderSource { name: name.clone(), language, text: std.text.join(parts, "\n") }
+}
+
+// Without slangc a .slang file that is not in the cache cannot load. Then the .metal file beside it serves, if there is one.
+// Only a start does this. In a reload the person who edits the .slang file has to read what is missing.
+priv fn Shaders.use_metal_twins(shaders: Shaders, mut sources: Vec<ShaderSource>) needs { platform.Rt, std.sys.Fs } fails { std.sys.IoError } {
+    if !sources.any({ source => source.language == .Slang }) { return }
+    let compiler = SlangCompiler.find()
+    for i in 0..sources.len() {
+        if sources[i].language == .Metal || compiler.can_compile(sources[i].metal_jobs()) { continue }
+        if shaders.has_metal_twin(sources[i].name)? { sources[i] = shaders.full_source_in(sources[i].name, .Metal)? }
+    }
+}
+
+// Only the folder that holds the .slang file counts, so a file of the engine never stands in for one of the game.
+priv fn Shaders.has_metal_twin(shaders: Shaders, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for directory in shaders.directories { if std.sys.Fs.exists("$directory/$name.slang")? { return std.sys.Fs.exists("$directory/$name.metal")? } }
+    false
+}
+
+priv fn compile_libraries(gpu: platform.Gpu, sources: [ShaderSource]) -> Vec<Result<platform.ShaderLibrary, ShaderFailure>> needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
+    let texts = metal_texts(sources)
+    std.tasks.par_map_dynamic(texts, 1, { text => match text {
+        .Ok(metal) => match gpu.try_compile_library(metal) {
+            .Ok(library) => .Ok(library)
+            .Err(error) => .Err(ShaderFailure { message: error.message.clone() })
+        }
+        .Err(failure) => .Err(failure.clone())
+    } })
+}
+
+// slangc runs once for each entry point, because a file with all of them would give each one the slots of the others.
+priv fn ShaderSource.metal_jobs(source: ShaderSource) -> Vec<SlangJob> { [SlangJob { name: source.name.clone(), source: source.text.clone(), entry_point: entry_point.clone(), target: .Metal } for entry_point in entry_points(source.text)] }
+
+// A .metal file is its own text.
+priv fn metal_texts(sources: [ShaderSource]) -> Vec<Result<str, ShaderFailure>> needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
+    let jobs: Vec<SlangJob> = []
+    for source in sources {
+        if source.language == .Metal { continue }
+        for job in move source.metal_jobs() { jobs.push(move job) }
+    }
+    let compiled = compile_slang(jobs)
+    let texts: Vec<Result<str, ShaderFailure>> = []
+    let next: u64 = 0
+    for source in sources {
+        if source.language == .Metal {
+            texts.push(.Ok(source.text.clone()))
+            continue
+        }
+        let first = next
+        while next < jobs.len() && jobs[next].name == source.name { next += 1 }
+        texts.push(try join_entry_points(source, jobs[first..next], compiled[first..next]))
+    }
+    texts
+}
+
+priv fn compile_slang(jobs: [SlangJob]) -> Vec<Result<Vec<u8>, ShaderFailure>> needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
+    if jobs.is_empty() { return [] }
+    let compiler = SlangCompiler.find()
+    std.tasks.par_map_dynamic(jobs, 1, { job => try compiler.compile(job) })
+}
+
+priv fn join_entry_points(source: ShaderSource, jobs: [SlangJob], compiled: [Result<Vec<u8>, ShaderFailure>]) -> str fails { ShaderFailure } {
+    if jobs.is_empty() { fail ShaderFailure { message: "${source.file_name()} has no entry point: write [shader(\"vertex\")], [shader(\"fragment\")] or [shader(\"compute\")] in front of one" } }
+    let names: Vec<str> = []
+    let texts: Vec<str> = []
+    for i in 0..jobs.len() {
+        match compiled[i] {
+            .Ok(bytes) => texts.push(std.text.from_utf8_lossy(bytes))
+            .Err(failure) => fail failure.clone()
+        }
+        names.push(jobs[i].entry_point.clone())
+    }
+    join_metal_texts(source.text, names, texts)
+}
+
+// The SPIR-V of one entry point, for Vulkan. It comes from the same source and the same cache as the Metal text.
+pub fn Shaders.spirv(shaders: Shaders, name: str, entry_point: str) -> Vec<u8> needs { platform.Rt, std.sys.Fs } fails { std.sys.IoError, platform.GpuError } {
+    let source = shaders.full_source(name)?
+    if source.language == .Metal { fail platform.GpuError { message: "${source.file_name()} has no SPIR-V: only a .slang file has it" } }
+    SlangCompiler.find().compile(SlangJob { name: name.clone(), source: source.text.clone(), entry_point: entry_point.clone(), target: .SpirV }) catch { ShaderFailure { message, .. } => fail platform.GpuError { message } }
 }
 
 pub fn Shaders.precompile(mut shaders: Shaders, gpu: platform.Gpu, names: [str]) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let new_names: Vec<str> = []
-    let sources: Vec<str> = []
+    let sources: Vec<ShaderSource> = []
+    let texts: Vec<str> = []
     for name in names {
         if shaders.find(name).is_some() || new_names.contains(name) { continue }
-        sources.push(shaders.full_source(name)?)
+        let source = shaders.full_source(name)?
+        texts.push(if shaders.watcher.is_empty() { "" } else { source.text.clone() })
+        sources.push(move source)
         new_names.push(name.clone())
     }
-    let results = std.tasks.par_map_dynamic(sources, 1, { source => gpu.try_compile_library(source) })
+    shaders.use_metal_twins(mut sources)?
+    let results = compile_libraries(gpu, sources)
     let index: u64 = 0
     for result in move results {
+        let source = if is_judged(result) { texts[index].clone() } else { "" }
         let state = shaders.add_result(move result)
-        shaders.compiled.push(CompiledShader { name: new_names[index].clone(), state: move state, source: if shaders.watcher.is_empty() { "" } else { sources[index].clone() } })
+        shaders.compiled.push(CompiledShader { name: new_names[index].clone(), state: move state, source })
         index += 1
     }
 }
 
-priv fn Shaders.add_result(mut shaders: Shaders, move result: Result<platform.ShaderLibrary, platform.GpuError>) -> CompileState {
+// False when the same source may compile the next time, for example after somebody has installed slangc.
+priv fn is_judged(result: Result<platform.ShaderLibrary, ShaderFailure>) -> bool { if result is .Err(failure) { failure.is_judged } else { true } }
+
+priv fn Shaders.add_result(mut shaders: Shaders, move result: Result<platform.ShaderLibrary, ShaderFailure>) -> CompileState {
     match move result {
         .Ok(library) => {
             shaders.libraries.push(move library)
             .Ready(shaders.libraries.len() - 1)
         }
-        .Err(error) => .Failed(error.message.clone())
+        .Err(failure) => .Failed(move failure)
     }
 }
 
 pub fn Shaders.enable_reload(mut shaders: Shaders) needs { std.sys.Fs } fails { std.sys.IoError } {
-    for directory in shaders.directories { shaders.watcher.add_folder(directory, ".metal")? }
-    for i in 0..shaders.compiled.len() { shaders.compiled[i].source = shaders.full_source(shaders.compiled[i].name)? }
+    for directory in shaders.directories { for language in [Language.Metal, .Slang] { shaders.watcher.add_folder(directory, ".${language.extension()}")? } }
+    for i in 0..shaders.compiled.len() {
+        if shaders.compiled[i].state is .Failed(failure) { if !failure.is_judged { continue } }
+        shaders.compiled[i].source = shaders.full_source(shaders.compiled[i].name)?.text.clone()
+    }
 }
 
 pub fn Shaders.reload_changed(mut shaders: Shaders, gpu: platform.Gpu, now: f64) -> ReloadReport needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
     let report = ReloadReport {}
     if shaders.watcher.take_changed_files(now).is_empty() { return report }
     let indexes: Vec<u64> = []
-    let sources: Vec<str> = []
+    let sources: Vec<ShaderSource> = []
     try { shaders.collect_changed_sources(mut indexes, mut sources)? } catch {
         std.sys.IoError { path, .. } => {
             report.errors.push("cannot read $path")
             return report
         }
     }
-    let results = std.tasks.par_map_dynamic(sources, 1, { source => gpu.try_compile_library(source) })
+    let results = compile_libraries(gpu, sources)
     let position: u64 = 0
     for result in move results {
         let index = indexes[position]
-        let name = shaders.compiled[index].name.clone()
-        shaders.compiled[index].source = sources[position].clone()
+        let file = sources[position].file_name()
+        if is_judged(result) { shaders.compiled[index].source = sources[position].text.clone() }
         position += 1
         try {
             shaders.replace_library(gpu, index, move result)?
-            report.reloaded.push(name.clone())
-        } catch { platform.GpuError { message } => report.errors.push("$name.metal: $message") }
+            report.reloaded.push(file.clone())
+        } catch { platform.GpuError { message } => report.errors.push("$file: $message") }
     }
     report
 }
 
-priv fn Shaders.collect_changed_sources(mut shaders: Shaders, mut indexes: Vec<u64>, mut sources: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn Shaders.collect_changed_sources(mut shaders: Shaders, mut indexes: Vec<u64>, mut sources: Vec<ShaderSource>) needs { std.sys.Fs } fails { std.sys.IoError } {
     shaders.shared_sources = shaders.read_shared_sources()?
     for i in 0..shaders.compiled.len() {
         let source = shaders.full_source(shaders.compiled[i].name)?
-        if source == shaders.compiled[i].source { continue }
+        if source.text == shaders.compiled[i].source { continue }
         indexes.push(i)
         sources.push(move source)
     }
 }
 
-priv fn Shaders.replace_library(mut shaders: Shaders, gpu: platform.Gpu, index: u64, move result: Result<platform.ShaderLibrary, platform.GpuError>) needs { platform.Rt } fails { platform.GpuError } {
+priv fn Shaders.replace_library(mut shaders: Shaders, gpu: platform.Gpu, index: u64, move result: Result<platform.ShaderLibrary, ShaderFailure>) needs { platform.Rt } fails { platform.GpuError } {
     let new_library = match move result {
         .Ok(library) => library
-        .Err(error) => fail platform.GpuError { message: error.message.clone() }
+        .Err(failure) => fail platform.GpuError { message: failure.message.clone() }
     }
     if shaders.compiled[index].state is .Ready(library_index) { return gpu.replace_library(mut shaders.libraries[library_index], move new_library)? }
     shaders.libraries.push(move new_library)
