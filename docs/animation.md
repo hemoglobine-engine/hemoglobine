@@ -63,7 +63,7 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
 4. Build and check it: `samples/studio/run.sh build NAME`. The command names each fault with its time and its limit. Below the faults of a refused clip it prints the six largest costs at the time of the first fault, each with the name of its rule. The rule with the largest cost is the one to change.
 5. Correct the goals until the check says `passed`. `samples/studio/run.sh keys NAME FILE` shows the key poses, and what each goal costs. Two large numbers are two goals that pull against each other.
 6. Look at the contact sheet `out/NAME.png`: the front, the side and the back. A clip is made for the view from outside. The check cannot see that a motion is ugly.
-7. Copy the clip to `assets/animation/built`. Add it to `humanoid.states.json` as a state, or play it in a slot such as `upper_body`.
+7. Copy `NAME.clip` and `NAME.sources` to `assets/animation/built`. The second file holds a hash of all sources of the clip, and `tools/modules.py` refuses a built clip whose sources have changed. Add it to `humanoid.states.json` as a state, or play it in a slot such as `upper_body`.
 8. To show a clip in your own code, call `Clip.pose_at(clip, rig, time, mut pose)`. It applies the root too. Never sample the angles and apply them by hand. `Clip.event_time(name)` gives the time of an event.
 9. Measure it in motion: `samples/animation/run.sh --measure NAME --at 4` prints the worst jump of a joint and the longest slide of a foot. `--stress 60` does this with random input. It counts each sole at the height of the ground, so toes that drag on purpose in `get_up` count as a slide.
 
@@ -73,6 +73,11 @@ A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with it
 
 In a gait with a flight (`duty` below 0.5), the height of the body follows from the time when each foot lands and from its own `duty`. `pitch` rocks the trunk about the centre of mass once in each cycle: `middle` and `degrees` lean it forward, and `at` is the phase at which the chest is lowest. A gallop needs it: the chest is up when the hind legs push, and down when the fore legs carry. `rounds` (60) is the most rounds that the solver may take. The studio prints how many it took: at the limit the solve was cut off, so give a gallop more.
 
+A gait also makes the motions that repeat without a step. `swings` moves a joint by a cosine: `middle` and `degrees` give its range, `times` how often it goes in one cycle, and `at` the phase of its highest value.
+
+- `"duty": 1` with `"speed": 0` keeps all feet on the ground, for an animal that stands, grazes or beats its wings on the spot.
+- `"airborne": true` gives the feet no goal and the check no ground. The legs keep the angles of the posture, and `bounce` lifts the body once in each cycle. A wing beat, a glide and a swim are such gaits. A creature without feet needs it in all its gaits.
+- `look` is the weight of the look straight ahead (1). Give 0 when the posture says where the head is.
 - `hip_drop` lowers the hip of the leg that swings, in degrees.
 - `chest_side` leans the chest to his left all the time, in degrees.
 - `chest_sway` leans the chest over the foot that carries, in degrees.
@@ -127,7 +132,7 @@ A person is a list of sliders between -1 and 1, such as `weight`, `muscle`, `sho
 
 ## Add a creature
 
-The dog is the example. Its files are `assets/skeletons/dog.json`, `assets/animation/dog/` and `assets/bodies/dog*`.
+The dog is the example. Its files are `assets/skeletons/dog.json`, `assets/animation/dog/` and `assets/bodies/dog*`. The goose is the example of a body with two legs and two wings. It has no body mesh. The bird hops: in its gait `hop` both feet have the same `lands`. The fish has no feet, so all its gaits are `airborne`. Its length is 1, and the game scales it.
 
 1. Write `assets/skeletons/NAME.json`: bones with `flex`, `side` and `twist` limits, the mass of each part, `feet`, `limbs`, `sites` with an eye, and capsules. The origin lies on the ground under the centre of mass.
 2. Write `assets/animation/NAME/`: `gaits.json`, `style.json` with one posture, `limits.json` for the checker, `states.json`, `masks.json`, `foot_ik.json` and `clips/`.
