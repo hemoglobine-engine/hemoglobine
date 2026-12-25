@@ -87,7 +87,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd | `camera`, `ui` |
 | `effects_view` | Turns `effects` into instance lists for one view, and draws them as soft streaks and rings in the colours of the game | `camera`, `effects`, `platform`, `shader_library` |
 | `replay` | Scripts that press keys and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `platform`, `rand` |
-| `menus` | Menus around a game: main menu, save slots, options, loading screen, confirm dialog, end screen, and transitions. `DefaultPainter` is a ready look | `controls`, `geometry`, `platform`, `save`, `settings`, `ui` |
+| `menus` | Menus around a game: main menu, save slots, options, loading screen, confirm dialog, end screen, and transitions. `Screen` is a ready main menu | `geometry`, `platform`, `save`, `settings`, `ui` |
 | `tile_streaming` | Sparse textures, masks and buffers that follow the camera | `platform` |
 | `landscape` | Terrain from heights or from terraces: height, slope and ground type at a point, cliffs, roads, tunnels, trenches, pits, backdrop hills. It builds all that on all cores and caches it | `asset_cache`, `copy_on_write`, `interfaces`, `polygons` |
 | `landscape_view` | Terrain rendering: height tiles that follow the camera, patches with a level of detail, sun and lamps, holes | `asset_cache`, `camera`, `copy_on_write`, `landscape`, `platform`, `polygons`, `tile_streaming` |
