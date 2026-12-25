@@ -136,6 +136,7 @@ menu.set_load_progress(loader.progress())
 ```
 
 - One call loads up to 16 tiles. A tile has 32 cells on each side. More tiles in a call load sooner, and make the frame longer.
+- Between `next_frame` and `present`, catch the error instead of passing it on. `samples/country_roads` shows it.
 - `menu` is a `menus.MainMenu` on its loading page. When the game loads more than the ground, give each part a share of the bar.
 - `loader.unload(mut app.renderer)` takes the ground away, also when it is only half loaded.
 
@@ -225,7 +226,7 @@ for edge in network.edges { map.draw_road(mut app.canvas, edge.line, edge.config
 route_line.clear()
 route.append_rest(mut route_line)
 map.draw_line(mut app.canvas, route_line, 4.0, theme.accent)
-map.draw_dot(mut app.canvas, goal, 4.0, theme.accent, stays_at_edge: true)
+map.draw_dot(mut app.canvas, goal, 4.0, theme.accent, true)
 map.draw_arrow(mut app.canvas, player_position, look_direction, 8.0, theme.text)
 map.draw_frame(mut app.canvas, 2.0, theme.text)
 map.draw_north(mut app.canvas, "N", 12.0, theme.text)
@@ -234,6 +235,7 @@ map.draw_north(mut app.canvas, "N", 12.0, theme.text)
 - `ahead` is the direction that points up on the map, with a length of 1. Leave it at its default for a map with north at the top.
 - `shape` is `.Round` or `.Square`. `meters_across` is the zoom.
 - Things are drawn in the order of the calls.
+- The last argument of `draw_dot` keeps the dot at the edge when its place is outside the map.
 - `view.to_world(position)` turns a click into a place in the world, and `view.contains(position)` says whether the click is on the map.
 
 ## Crates, balls and barrels
@@ -618,6 +620,7 @@ save.Worker.release(move save_worker)
 | A fight with turns, without a grid | `samples/room/water_fight.blood` |
 | A fight on a grid, with cover and fog of war | `samples/tactics/game.blood` |
 | Hills and water | `samples/hills` |
+| Roads, traffic, a minimap, and a ground that loads behind a loading page | `samples/country_roads` |
 
 ## Units and axes
 
@@ -660,7 +663,7 @@ To drag a thing with the mouse in window pixels, multiply the movement by `Canva
 
 | Module | With `App` and `flat_renderer` | With your own passes |
 |---|---|---|
-| `camera_rig`, `world_markers`, `hud`, `portrait`, each module with `_screen` in its name | yes | yes |
+| `camera_rig`, `world_markers`, `hud`, `minimap`, `portrait`, each module with `_screen` in its name | yes | yes |
 | `ground_view` | yes | no |
 | `vehicles_view` | yes, as poses of model instances | yes |
 | `line_renderer`, `indicators`, `effects_view` | yes, in the scene pass | yes |
