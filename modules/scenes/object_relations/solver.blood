@@ -1,0 +1,527 @@
+namespace object_relations
+
+priv const SLIDE_STEP: f32 = 0.25
+priv const SPACE_STEPS: f32 = 24.0
+priv const HALTON_TRIES: u64 = 400
+priv const BISECTIONS: u64 = 24
+// What a walker needs beside the own width, because the checks of the way work with cells.
+priv const WALK_SLACK: f32 = 0.2
+priv const DEGREES: f32 = 57.29577951308232
+priv const ROUND_SPREAD: [f32; 9] = [0.0, 0.15, -0.15, 0.3, -0.3, 0.5, -0.5, 0.75, -0.75]
+priv const COMPASS: [(str, Spot); 4] = [("north", .North), ("south", .South), ("east", .East), ("west", .West)]
+priv const GROUND_NAMES: [str; 3] = ["floor", "field", "ground"]
+priv const MAX_BLOCKERS: u64 = 3
+
+// The size of a person of the game, as `rules.json` has it.
+@derive(Copy) pub struct Walker { pub radius: f32 = 0.25, pub height: f32 = 1.9, pub step_height: f32 = 0.4 }
+
+// A thing of the level as a box. `bounds` lies around its position, with its scale and without its turn. `rotation` holds degrees.
+pub struct Body {
+    pub id: u64
+    // The kind and the number, such as `Crate 7`.
+    pub name: str
+    pub bounds: math.Aabb
+    pub is_round: bool = false
+    pub position: math.Vec3
+    pub rotation: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub relations: Option<Relations> = .None
+}
+
+// An area. `half` holds half of its width and depth, and for a round one the radius twice. `turn` is in degrees.
+pub struct Zone { pub name: str, pub position: math.Vec3, pub half: math.Vec2, pub turn: f32 = 0.0, pub is_round: bool = false }
+
+pub struct Mark { pub name: str, pub position: math.Vec3 }
+
+@derive(Copy) pub struct Field { pub min: math.Vec2, pub max: math.Vec2 }
+
+// All that a place can depend on.
+pub struct Site {
+    pub walker: Walker = Walker {}
+    pub ground_height: f32 = 0.0
+    pub field: Option<Field> = .None
+    pub zones: Vec<Zone> = []
+    pub marks: Vec<Mark> = []
+    pub bodies: Vec<Body> = []
+}
+
+// Why a thing has no place. A broken relation names something that is not there or goes round in a circle. Any other one is right, but there is no room for it.
+pub struct Fault { pub id: u64, pub is_broken: bool, pub message: str }
+
+priv struct RelationError { message: str }
+
+// What the relations of a thing point to.
+priv struct Links { on: Option<u64>, against: Option<u64>, beside: Option<u64>, between: Vec<u64>, zone: Option<u64>, facing: Look }
+
+@derive(Copy) priv enum Look { Nowhere, Along(math.Vec2), At(math.Vec2), Thing(u64) }
+
+@derive(Copy) priv struct Pose { center: math.Vec2, turn: f32 }
+
+// The places to try, with the relation that they come from.
+priv struct Plan { word: str, poses: Vec<Pose> }
+
+priv struct Taken { name: str, footprint: Footprint }
+
+pub fn Walker.gap_length(walker: Walker, gap: Gap) -> f32 {
+    match gap {
+        .Touching => 0.0
+        .Walkable => walker.radius * 2.0 + WALK_SLACK
+        // Somebody who stands at the one thing has an arm of half their height, and it begins at the shoulder.
+        .OutOfReach => walker.radius * 2.0 + walker.height * 0.5
+    }
+}
+
+priv fn flat(point: math.Vec3) -> math.Vec2 { math.Vec2.new(point.x, point.z) }
+
+priv fn Body.half(body: Body) -> math.Vec2 { math.Vec2.new((body.bounds.max.x - body.bounds.min.x) * 0.5, (body.bounds.max.z - body.bounds.min.z) * 0.5) }
+
+priv fn Body.middle(body: Body, turn: f32) -> math.Vec2 { side_axis(turn).scale((body.bounds.min.x + body.bounds.max.x) * 0.5).add(front_axis(turn).scale((body.bounds.min.z + body.bounds.max.z) * 0.5)) }
+
+fn Body.footprint(body: Body) -> Footprint {
+    let turn = body.rotation.y / DEGREES
+    if body.rotation.x == 0.0 && body.rotation.z == 0.0 {
+        return Footprint { center: flat(body.position).add(body.middle(turn)), half: body.half(), turn, bottom: body.position.y + body.bounds.min.y, top: body.position.y + body.bounds.max.y }
+    }
+    // What lies on its side counts as the straight box around it.
+    let turned = math.Quat.from_euler(math.EulerRot.Yxz, turn, body.rotation.x / DEGREES, body.rotation.z / DEGREES)
+    let around = math.Aabb.EMPTY
+    for x in [body.bounds.min.x, body.bounds.max.x] { for y in [body.bounds.min.y, body.bounds.max.y] { for z in [body.bounds.min.z, body.bounds.max.z] { around = around.expand(turned.mul_vec3(math.Vec3.new(x, y, z)).add(body.position)) } } }
+    Footprint { center: math.Vec2.new((around.min.x + around.max.x) * 0.5, (around.min.z + around.max.z) * 0.5), half: math.Vec2.new((around.max.x - around.min.x) * 0.5, (around.max.z - around.min.z) * 0.5), turn: 0.0, bottom: around.min.y, top: around.max.y }
+}
+
+priv fn to_millimeters(value: f32) -> f32 { std.f32.round(value * 1000.0) / 1000.0 + 0.0 }
+
+priv fn meters(value: f32) -> str { "${std.f64.round(value.to_f64() * 100.0) / 100.0 + 0.0} m" }
+
+// Gives a place to each thing with relations. The same site always gives the same places. A thing waits for all that its relations name, and of those that can go the one with the lowest number goes first.
+// A thing with a fault stands where it would come nearest to its relations.
+pub fn Site.solve(mut site: Site) -> Vec<Fault> {
+    let faults: Vec<Fault> = []
+    let taken: Vec<Taken> = [Taken { name: body.name.clone(), footprint: body.footprint() } for body in site.bodies if body.relations.is_none()]
+    let is_done: Vec<bool> = [body.relations.is_none() for body in site.bodies]
+    let open: Vec<u64> = [i for i in 0..site.bodies.len() if site.bodies[i].relations.is_some()]
+    open.sort_by_key({ i => site.bodies[i].id.to_f64() })
+    let links: Map<u64, Links> = Map.new()
+    for i in open.clone() {
+        try { links.insert(i, site.find_links(i)?) } catch { RelationError { message } => {
+            faults.push(Fault { id: site.bodies[i].id, is_broken: true, message })
+            is_done[i] = true
+        } }
+    }
+    open.retain({ i => !is_done[i] })
+    while open.len() > 0 {
+        let next = open.find_index({ i => if links.get_view(i) is .Some(found) { found.needs().all({ other => is_done[other] }) } else { true } })
+        let .Some(at) = next else {
+            for i in open { faults.push(Fault { id: site.bodies[i].id, is_broken: true, message: site.circle_words(i, links, is_done) }) }
+            break
+        }
+        let i = open[at]
+        let _ = (try { open.remove(at)? }).ok()
+        is_done[i] = true
+        let .Some(found) = links.get_view(i) else { continue }
+        let (pose, bottom, problem) = site.find_place(i, found, taken)
+        site.bodies[i].stand(pose, bottom)
+        if problem != "" { faults.push(Fault { id: site.bodies[i].id, is_broken: false, message: problem }) }
+        taken.push(Taken { name: site.bodies[i].name.clone(), footprint: site.bodies[i].footprint() })
+    }
+    faults
+}
+
+priv fn Body.stand(mut body: Body, pose: Pose, bottom: f32) {
+    let degrees = pose.turn * DEGREES
+    let wrapped = std.f32.rem_euclid(degrees, 360.0)
+    let turn = to_millimeters(if wrapped > 180.0 { wrapped - 360.0 } else { wrapped })
+    let center = pose.center.sub(body.middle(turn / DEGREES))
+    body.rotation = math.Vec3.new(0.0, turn, 0.0)
+    body.position = math.Vec3.new(to_millimeters(center.x), to_millimeters(bottom - body.bounds.min.y), to_millimeters(center.y))
+}
+
+priv fn Links.needs(links: Links) -> Vec<u64> {
+    let needed: Vec<u64> = links.between.clone()
+    for one in [links.on, links.against, links.beside] { if one is .Some(i) { needed.push(i) } }
+    if links.facing is .Thing(i) { needed.push(i) }
+    needed
+}
+
+priv fn Site.circle_words(site: Site, start: u64, links: Map<u64, Links>, is_done: [bool]) -> str {
+    let names: Vec<str> = [site.bodies[start].name.clone()]
+    let at = start
+    for _ in 0..site.bodies.len() {
+        let .Some(found) = links.get_view(at) else { break }
+        let needed = found.needs()
+        let .Some(next) = needed.find_index({ other => !is_done[other] }) else { break }
+        at = needed[next]
+        let is_known = names.any({ name => name == site.bodies[at].name })
+        names.push(site.bodies[at].name.clone())
+        if is_known { break }
+    }
+    "the relations go round in a circle: ${std.text.join(names, " needs ")}"
+}
+
+priv fn Site.find_links(site: Site, i: u64) -> Links fails { RelationError } {
+    let links = Links { on: .None, against: .None, beside: .None, between: [], zone: .None, facing: .Nowhere }
+    let .Some(relations) = site.bodies[i].relations else { return links }
+    if relations.on != "" && !GROUND_NAMES.any({ name => is_same_name(name, relations.on) }) { links.on = .Some(site.find_body("on", relations.on, i)?) }
+    if relations.against != "" { links.against = .Some(site.find_body("against", relations.against, i)?) }
+    if relations.beside != "" { links.beside = .Some(site.find_body("beside", relations.beside, i)?) }
+    for name in relations.between { links.between.push(site.find_body("between", name, i)?) }
+    if links.between.len() == 2 && (links.against.is_some() || links.beside.is_some()) { fail RelationError { message: "`between` names the place alone, so `against` and `beside` do not go with it" } }
+    if relations.area != "" && !GROUND_NAMES.any({ name => is_same_name(name, relations.area) }) {
+        let .Some(zone) = site.zones.find_index({ zone => is_same_name(zone.name, relations.area) }) else {
+            let known = if site.zones.len() == 0 { "The level has no area" } else { "The areas: ${std.text.join([zone.name.clone() for zone in site.zones], ", ")}" }
+            fail RelationError { message: "`in`: there is no area ${relations.area}. $known" }
+        }
+        links.zone = .Some(zone)
+    }
+    if relations.facing != "" { links.facing = site.find_look(relations.facing, i)? }
+    if relations.slot is .Some(slot) {
+        if slot.pattern != .Row && relations.at.is_some() { fail RelationError { message: "`at`: a ${slot.pattern.name()} fills all of its place, so it has no edge. Only a row can stand at one" } }
+        if slot.pattern != .Ring && slot.pattern != .Row && (links.against.is_some() || links.beside.is_some()) { fail RelationError { message: "`${slot.pattern.name()}` fills an area. Only a row stands `against` or `beside` something, and a ring `beside` it" } }
+        if slot.pattern == .Ring && links.against.is_some() || links.between.len() == 2 { fail RelationError { message: "`${slot.pattern.name()}` has no room `${if links.against.is_some() { "against" } else { "between" }}` something" } }
+    }
+    if relations.at.is_some() && links.zone.is_none() && links.on.is_none() && links.against.is_none() && links.beside.is_none() && site.field.is_none() { fail RelationError { message: "`at`: the kinds have no field, so nobody knows its edges. Name an area with `in`" } }
+    links
+}
+
+priv fn Site.find_body(site: Site, word: str, name: str, own: u64) -> u64 fails { RelationError } {
+    if site.bodies.find_index({ body => is_same_name(body.name, name) }) is .Some(found) {
+        if found == own { fail RelationError { message: "`$word`: ${site.bodies[own].name} cannot stand by itself" } }
+        return found
+    }
+    let words = name.trim().split(" ")
+    if (try { std.num.parse_u64(words[words.len() - 1])? }).ok() is .Some(number) { if site.bodies.find_index({ body => body.id == number }) is .Some(other) { fail RelationError { message: "`$word`: there is no $name in the level. The number $number is ${site.bodies[other].name}" } } }
+    fail RelationError { message: "`$word`: there is no $name in the level. A thing is named by its kind and its number, such as wall 3" }
+}
+
+priv fn Site.find_look(site: Site, name: str, own: u64) -> Look fails { RelationError } {
+    for (word, spot) in COMPASS { if is_same_name(word, name) { return .Along(spot.direction()) } }
+    if site.marks.find_index({ mark => is_same_name(mark.name, name) }) is .Some(mark) { return .At(flat(site.marks[mark].position)) }
+    if site.zones.find_index({ zone => is_same_name(zone.name, name) }) is .Some(zone) { return .At(flat(site.zones[zone].position)) }
+    .Thing(site.find_body("facing", name, own)?)
+}
+
+// The direction in which a thing at this point has to look.
+priv fn Site.look_from(site: Site, look: Look, point: math.Vec2) -> Option<math.Vec2> {
+    let direction = match look {
+        .Nowhere => return .None
+        .Along(direction) => direction
+        .At(target) => target.sub(point)
+        .Thing(i) => site.bodies[i].footprint().center.sub(point)
+    }
+    if direction.length() < 0.001 { .None } else { .Some(direction.scale(1.0 / direction.length())) }
+}
+
+// Of the four quarter turns the one with which the front looks best in the wanted direction.
+priv fn Site.quarter_turn(site: Site, look: Look, point: math.Vec2, turn: f32) -> f32 {
+    let .Some(direction) = site.look_from(look, point) else { return turn }
+    let (best, most) = (turn, -std.f32.INFINITY)
+    for k in 0..4 {
+        let candidate = turn + k.to_f32() * std.f32.PI * 0.5
+        let score = front_axis(candidate).dot(direction)
+        if score > most + 0.001 {
+            best = candidate
+            most = score
+        }
+    }
+    best
+}
+
+priv fn Site.free_turn(site: Site, look: Look, point: math.Vec2, turn: f32) -> f32 { if site.look_from(look, point) is .Some(direction) { turn_towards(direction) } else { turn } }
+
+priv fn Site.field_space(site: Site) -> Space {
+    let .Some(field) = site.field else { return Space { center: math.Vec2.new(0.0, 0.0), half: math.Vec2.new(LARGEST_HALF, LARGEST_HALF), is_endless: true } }
+    Space { center: field.min.add(field.max).scale(0.5), half: field.max.sub(field.min).scale(0.5) }
+}
+
+priv fn Zone.space(zone: Zone) -> Space { Space { center: flat(zone.position), half: zone.half, turn: zone.turn / DEGREES, is_round: zone.is_round } }
+
+priv fn Site.top_space(site: Site, i: u64) -> Space {
+    let footprint = site.bodies[i].footprint()
+    Space { center: footprint.center, half: footprint.half, turn: footprint.turn, is_round: site.bodies[i].is_round }
+}
+
+// The place, the height of the ground under it, and what is wrong with it or an empty text.
+priv fn Site.find_place(site: Site, i: u64, links: Links, taken: [Taken]) -> (Pose, f32, str) {
+    let .Some(relations) = site.bodies[i].relations else { return (Pose { center: math.Vec2.new(0.0, 0.0), turn: 0.0 }, 0.0, "") }
+    let bottom = if links.on is .Some(under) { site.bodies[under].footprint().top } else { site.ground_height }
+    let space = if links.zone is .Some(zone) { site.zones[zone].space() } else if links.on is .Some(under) { site.top_space(under) } else { site.field_space() }
+    let first: Option<Pose> = .None
+    let problem = ""
+    for is_wide in [false, true] {
+        let plan = site.make_plan(i, relations, links, space, is_wide) catch { RelationError { message } => return (Pose { center: space.center, turn: space.turn }, bottom, message) }
+        if first.is_none() && plan.poses.len() > 0 { first = .Some(plan.poses[0]) }
+        match site.try_poses(i, relations, links, plan, bottom, taken) {
+            .Ok(pose) => return (pose, bottom, "")
+            .Err(reason) => { problem = reason.clone() }
+        }
+    }
+    (first ?? Pose { center: space.center, turn: space.turn }, bottom, problem)
+}
+
+// Goes through the places in their order. The answer of a failure names the relation that no place could keep, and what is in the way.
+priv fn Site.try_poses(site: Site, i: u64, relations: Relations, links: Links, plan: Plan, bottom: f32, taken: [Taken]) -> Result<Pose, str> {
+    let body: view Body = site.bodies[i]
+    let height = body.bounds.max.y - body.bounds.min.y
+    let clearance = if relations.slot is .Some(slot) { if slot.pattern == .Scatter { site.walker.gap_length(relations.gap ?? .Touching) } else { 0.0 } } else { 0.0 }
+    // Each place fails at one step, and the furthest step tells the most.
+    let furthest: u64 = 0
+    let reason = "`${plan.word}` leaves no place at all"
+    let blockers: Vec<(str, u64)> = []
+    for pose in plan.poses {
+        let footprint = Footprint { center: pose.center, half: body.half(), turn: pose.turn, bottom, top: bottom + height }
+        if links.zone is .Some(zone) { if !site.zones[zone].space().holds(footprint) {
+            if furthest < 1 {
+                furthest = 1
+                reason = if plan.word == "in" { "`in` ${site.zones[zone].name}: ${body.name} does not fit into it" } else { "`in` ${site.zones[zone].name}: no place `${plan.word}` ${site.target_of(plan.word, relations)} lies inside of it" }
+            }
+            continue
+        } }
+        if links.on is .Some(under) {
+            let top = site.top_space(under)
+            // What is larger than the thing below it can only stand on its middle.
+            if !top.holds(footprint) && pose.center.sub(top.center).length() > TOLERANCE {
+                if furthest < 2 {
+                    furthest = 2
+                    reason = "`on` ${site.bodies[under].name}: no place `${plan.word}` ${site.target_of(plan.word, relations)} lies on it"
+                }
+                continue
+            }
+        }
+        if plan.word == "against" { if links.beside is .Some(other) {
+            let gap = site.walker.gap_length(relations.gap ?? .Touching)
+            if (separation(footprint, site.bodies[other].footprint()) - gap).abs() > 0.02 {
+                if furthest < 3 {
+                    furthest = 3
+                    reason = "`beside` ${site.bodies[other].name}: no place `against` ${relations.against} lies beside it"
+                }
+                continue
+            }
+        } }
+        if !site.field_space().holds(footprint) {
+            if furthest < 4 {
+                furthest = 4
+                reason = "`${plan.word}` ${site.target_of(plan.word, relations)}: ${body.name} would stand outside of the field"
+            }
+            continue
+        }
+        let blocker = taken.find_index({ other => footprint.shares_height(other.footprint) && separation(footprint, other.footprint) < clearance - TOLERANCE })
+        let .Some(found) = blocker else { return .Ok(pose) }
+        furthest = 5
+        if blockers.find_index({ known => known.0 == taken[found].name }) is .Some(known) { blockers[known].1 += 1 } else { blockers.push((taken[found].name.clone(), 1)) }
+    }
+    if furthest < 5 { return .Err(reason) }
+    blockers.sort_by_key({ known => -known.1.to_f64() })
+    let names: Vec<str> = [blockers[k].0.clone() for k in 0..std.num.min(blockers.len(), MAX_BLOCKERS)]
+    .Err("`${plan.word}` ${site.target_of(plan.word, relations)}: no free place, ${std.text.join(names, " and ")} ${if names.len() == 1 { "is" } else { "are" }} in the way")
+}
+
+priv fn Site.target_of(site: Site, word: str, relations: Relations) -> str {
+    match word {
+        "against" => relations.against.clone()
+        "beside" => relations.beside.clone()
+        "between" => "${relations.between[0]} and ${relations.between[1]}"
+        "in" => relations.area.clone()
+        "on" => if relations.on == "" { "floor" } else { relations.on.clone() }
+        "at" => if relations.at is .Some(spot) { "${spot.name()}${if relations.area != "" { " of ${relations.area}" } else { "" }}" } else { "" }
+        _ => if relations.slot is .Some(slot) { "number ${slot.number} of ${slot.count}" } else { "" }
+    }
+}
+
+priv fn Site.make_plan(site: Site, i: u64, relations: Relations, links: Links, space: Space, is_wide: bool) -> Plan fails { RelationError } {
+    let gap = site.walker.gap_length(relations.gap ?? .Touching)
+    if links.between.len() == 2 { return site.plan_between(i, links, gap)? }
+    if relations.slot is .Some(slot) {
+        if slot.pattern == .Row { if links.against is .Some(target) { return site.plan_sides(i, "against", relations, links, target, space, gap)? } }
+        if slot.pattern == .Row { if links.beside is .Some(target) { return site.plan_sides(i, "beside", relations, links, target, space, gap)? } }
+        return site.plan_slot(i, relations, links, slot, space, gap)?
+    }
+    if links.against is .Some(target) { return site.plan_sides(i, "against", relations, links, target, space, gap)? }
+    if links.beside is .Some(target) { return site.plan_sides(i, "beside", relations, links, target, space, gap)? }
+    site.plan_space(i, relations, links, space, is_wide)
+}
+
+priv fn Site.plan_between(site: Site, i: u64, links: Links, gap: f32) -> Plan fails { RelationError } {
+    let (first, second) = (site.bodies[links.between[0]].footprint(), site.bodies[links.between[1]].footprint())
+    let offset = second.center.sub(first.center)
+    let names = "${site.bodies[links.between[0]].name} and ${site.bodies[links.between[1]].name}"
+    if offset.length() < 0.001 { fail RelationError { message: "`between`: $names have the same place" } }
+    let way = offset.scale(1.0 / offset.length())
+    // The long side of a wall or a door fills the way between the two.
+    let turn = turn_towards(math.Vec2.new(-way.y, way.x))
+    if front_axis(turn).y < -0.001 || front_axis(turn).y < 0.001 && front_axis(turn).x < 0.0 { turn += std.f32.PI }
+    turn = site.quarter_turn(links.facing, first.center.add(second.center).scale(0.5), turn)
+    let own = reach(site.bodies[i].half(), turn, way)
+    let (start, end) = (reach(first.half, first.turn, way) + gap + own, offset.length() - reach(second.half, second.turn, way) - gap - own)
+    if end < start - TOLERANCE { fail RelationError { message: "`between`: ${site.bodies[i].name} needs ${meters((own + gap) * 2.0)}, and $names leave ${meters(std.f32.max(end - start + (own + gap) * 2.0, 0.0))}" } }
+    let middle = (start + end) * 0.5
+    Plan { word: "between", poses: [Pose { center: first.center.add(way.scale(middle + slide)), turn } for slide in slides(std.f32.max(end - start, 0.0) * 0.5)] }
+}
+
+// From the middle to both ends.
+priv fn slides(limit: f32) -> Vec<f32> {
+    let list: Vec<f32> = [0.0]
+    let step = SLIDE_STEP
+    while step < limit {
+        list.push(step)
+        list.push(-step)
+        step += SLIDE_STEP
+    }
+    if limit > TOLERANCE {
+        list.push(limit)
+        list.push(-limit)
+    }
+    list
+}
+
+// The point to which a thing turns its side when nothing else says which side of the target it takes.
+priv fn Site.anchor(site: Site, links: Links, space: Space, target: math.Vec2) -> math.Vec2 {
+    if links.zone.is_none() { if site.look_from(links.facing, target) is .Some(direction) { return target.add(direction) } }
+    space.center
+}
+
+// Places along the sides of another thing, with the back to it.
+priv fn Site.plan_sides(site: Site, i: u64, word: str, relations: Relations, links: Links, target: u64, space: Space, gap: f32) -> Plan fails { RelationError } {
+    let is_wall = word == "against"
+    let footprint = site.bodies[target].footprint()
+    let half = site.bodies[i].half()
+    let sides = sides_of(footprint, is_wall)
+    let towards_anchor = site.anchor(links, space, footprint.center).sub(footprint.center)
+    let spot = relations.at ?? .Center
+    let direction = spot.direction()
+    let has_side = spot != .Center && sides.any({ side => side.normal.dot(direction) > 0.5 })
+    let wanted = if has_side { direction } else { towards_anchor }
+    sides.sort_by({ first, second => if first.normal.dot(wanted) > second.normal.dot(wanted) + 0.001 { .Less } else if first.normal.dot(wanted) < second.normal.dot(wanted) - 0.001 { .Greater } else { .Equal } })
+    // Behind a wall is another room, so only somebody who names that side gets it.
+    if is_wall || has_side { sides.truncate(1) }
+    let own_gap = if is_wall && links.beside.is_some() { 0.0 } else { gap }
+    let poses: Vec<Pose> = []
+    for side in sides {
+        let turn = site.quarter_turn(links.facing, footprint.center.add(side.normal.scale(side.depth)), if is_wall { turn_towards(side.normal) } else { footprint.turn })
+        let (out, along) = (reach(half, turn, side.normal), reach(half, turn, side.along))
+        let limit = if is_wall { std.f32.max(side.length - along, 0.0) } else { side.length }
+        let places: Vec<f32> = []
+        let end = side.along.dot(direction)
+        if relations.slot is .Some(slot) { places.push(row_offset(slot, side.length * 2.0, along * 2.0, if relations.gap.is_some() { .Some(gap) } else { .None }, site.bodies[i].name)?) } else if is_wall && links.beside is .Some(other) {
+            let neighbour = site.bodies[other].footprint()
+            let (middle, reached) = (neighbour.center.sub(footprint.center).dot(side.along), reach(neighbour.half, neighbour.turn, side.along) + gap + along)
+            let near = if (middle + reached).abs() <= (middle - reached).abs() { [middle + reached, middle - reached] } else { [middle - reached, middle + reached] }
+            for place in near { if place.abs() <= limit + TOLERANCE { places.push(place) } }
+            if places.len() == 0 { places.push(std.f32.clamp(near[0], -limit, limit)) }
+        } else if spot == .Center && relations.at.is_some() { places.push(0.0) } else if spot != .Center && end.abs() > 0.3 && (spot.is_corner() || !has_side) {
+            let last = std.f32.max(side.length - along, 0.0)
+            places.push(if end > 0.0 { last } else { -last })
+        } else { places = slides(limit) }
+        for place in places { poses.push(Pose { center: footprint.center.add(side.normal.scale(side.depth + own_gap + out)).add(side.along.scale(place)), turn }) }
+    }
+    Plan { word: word.clone(), poses: move poses }
+}
+
+// Where the middle of one member of a row lies, from the middle of the row. Without a gap the row fills the whole length.
+priv fn row_offset(slot: Slot, length: f32, size: f32, gap: Option<f32>, name: str) -> f32 fails { RelationError } {
+    let count = slot.count.to_f32()
+    let needed = size * count + (gap ?? 0.0) * (count - 1.0)
+    if needed > length + TOLERANCE { fail RelationError { message: "`${slot.pattern.name()}` of ${slot.count}: $name and the others need ${meters(needed)}, and there are ${meters(length)}" } }
+    let pitch = if gap is .Some(between) { size + between } else { length / count }
+    (slot.number.to_f32() - (count + 1.0) * 0.5) * pitch
+}
+
+// Places inside of an area, on top of a thing or on the field.
+priv fn Site.plan_space(site: Site, i: u64, relations: Relations, links: Links, space: Space, is_wide: bool) -> Plan {
+    let half = site.bodies[i].half()
+    let base_word = if relations.area != "" { "in" } else { "on" }
+    if relations.at is .Some(spot) {
+        let places: Vec<f32> = if spot == .Center || spot.is_corner() || !is_wide { slides(0.0) } else if space.is_round { ROUND_SPREAD.to_vec() } else { slides(std.f32.max(space.half.x, space.half.y)) }
+        let poses: Vec<Pose> = [site.spot_pose(half, links.facing, space, space.local_spot(spot), slide) for slide in places]
+        return Plan { word: "at", poses: move poses }
+    }
+    let poses: Vec<Pose> = [Pose { center: space.center, turn: site.free_turn(links.facing, space.center, space.turn) }]
+    if !is_wide { return Plan { word: base_word, poses: move poses } }
+    let step = std.f32.max(SLIDE_STEP, std.f32.max(space.half.x, space.half.y) / SPACE_STEPS)
+    let (columns, rows) = ((space.half.x / step).to_i64(), (space.half.y / step).to_i64())
+    let points: Vec<math.Vec2> = []
+    for x in -columns..columns + 1 { for z in -rows..rows + 1 { points.push(math.Vec2.new(x.to_f32() * step, z.to_f32() * step)) } }
+    points.sort_by_key({ point => point.dot(point).to_f64() })
+    for point in points {
+        let center = space.to_world(point)
+        poses.push(Pose { center, turn: site.free_turn(links.facing, center, space.turn) })
+    }
+    Plan { word: base_word, poses: move poses }
+}
+
+// A place that touches the edge or the corner of a space from the inside. `slide` goes along the edge, and around a round space in radians.
+priv fn Site.spot_pose(site: Site, half: math.Vec2, look: Look, space: Space, local: (f32, f32), slide: f32) -> Pose {
+    let (x, z) = local
+    let direction = side_axis(space.turn).scale(x).add(front_axis(space.turn).scale(z))
+    if x == 0.0 && z == 0.0 { return Pose { center: space.center, turn: site.free_turn(look, space.center, space.turn) } }
+    if space.is_round {
+        let way = front_axis(turn_towards(direction) + slide)
+        let turn = site.free_turn(look, space.center.add(way.scale(space.half.x * 0.8)), space.turn)
+        let (inside, outside) = (0.0f32, space.half.x)
+        for _ in 0..BISECTIONS {
+            let middle = (inside + outside) * 0.5
+            if space.holds(Footprint { center: space.center.add(way.scale(middle)), half, turn }) { inside = middle } else { outside = middle }
+        }
+        return Pose { center: space.center.add(way.scale(inside)), turn }
+    }
+    let turn = site.free_turn(look, space.to_world(math.Vec2.new(space.half.x * x * 0.8, space.half.y * z * 0.8)), space.turn)
+    let (limit_x, limit_z) = (std.f32.max(space.half.x - reach(half, turn, side_axis(space.turn)), 0.0), std.f32.max(space.half.y - reach(half, turn, front_axis(space.turn)), 0.0))
+    Pose { center: space.to_world(math.Vec2.new(if x == 0.0 { std.f32.clamp(slide, -limit_x, limit_x) } else { limit_x * x }, if z == 0.0 { std.f32.clamp(slide, -limit_z, limit_z) } else { limit_z * z })), turn }
+}
+
+// A number of a sequence that fills a line evenly and still looks like chance.
+priv fn halton(index: u64, base: u64) -> f32 {
+    let (left, share, result) = (index, 1.0f64, 0.0f64)
+    while left > 0 {
+        share /= base.to_f64()
+        result += share * (left % base).to_f64()
+        left /= base
+    }
+    result.to_f32()
+}
+
+priv fn Site.plan_slot(site: Site, i: u64, relations: Relations, links: Links, slot: Slot, space: Space, gap: f32) -> Plan fails { RelationError } {
+    let name = site.bodies[i].name.clone()
+    let half = site.bodies[i].half()
+    let word = slot.pattern.name()
+    let own_gap: Option<f32> = if relations.gap.is_some() { .Some(gap) } else { .None }
+    let poses: Vec<Pose> = []
+    match slot.pattern {
+        .Row => {
+            let (x, z) = space.local_spot(relations.at ?? .Center)
+            let is_along_x = if x == 0.0 && z == 0.0 { space.half.x >= space.half.y } else { x == 0.0 }
+            let (half_line, axis) = if is_along_x { (space.half.x, side_axis(space.turn)) } else { (space.half.y, front_axis(space.turn)) }
+            if x != 0.0 && z != 0.0 { fail RelationError { message: "`at`: a row stands along an edge and not in a corner" } }
+            let edge = site.spot_pose(half, links.facing, space, (x, z), 0.0)
+            let turn = edge.turn
+            let place = edge.center.add(axis.scale(row_offset(slot, half_line * 2.0, reach(half, turn, axis) * 2.0, own_gap, name)?))
+            poses.push(Pose { center: place, turn: site.free_turn(links.facing, place, space.turn) })
+        }
+        .Ring => {
+            // Number 1 stands in the north, and the others follow with the clock.
+            let angle = std.f32.TAU * (slot.number - 1).to_f32() / slot.count.to_f32()
+            let way = math.Vec2.new(std.f32.sin(angle), -std.f32.cos(angle))
+            let (center, radius) = if links.beside is .Some(target) {
+                let footprint = site.bodies[target].footprint()
+                (footprint.center, (if site.bodies[target].is_round { std.f32.max(footprint.half.x, footprint.half.y) } else { footprint.half.length() }) + gap + half.y)
+            } else { (space.center, std.f32.min(space.half.x, space.half.y) - half.length()) }
+            if radius < half.length() && slot.count > 1 { fail RelationError { message: "`ring` of ${slot.count}: $name is too large for a ring here" } }
+            let place = center.add(way.scale(std.f32.max(radius, 0.0)))
+            poses.push(Pose { center: place, turn: site.free_turn(links.facing, place, turn_towards(way.neg())) })
+        }
+        .Grid => {
+            let columns = std.num.clamp(std.f32.ceil(std.f32.sqrt(slot.count.to_f32() * space.half.x / space.half.y) - 0.001).to_u64(), 1, slot.count)
+            let rows = (slot.count + columns - 1) / columns
+            let turn = site.free_turn(links.facing, space.center, space.turn)
+            let (across, down) = (reach(half, turn, side_axis(space.turn)) * 2.0, reach(half, turn, front_axis(space.turn)) * 2.0)
+            let column = Slot { pattern: .Grid, number: (slot.number - 1) % columns + 1, count: columns }
+            let row = Slot { pattern: .Grid, number: (slot.number - 1) / columns + 1, count: rows }
+            poses.push(Pose { center: space.to_world(math.Vec2.new(row_offset(column, space.half.x * 2.0, across, own_gap, name)?, row_offset(row, space.half.y * 2.0, down, own_gap, name)?)), turn })
+        }
+        .Scatter => for k in 0..HALTON_TRIES {
+            let index = slot.number + k * slot.count
+            let point = math.Vec2.new((halton(index, 2) * 2.0 - 1.0) * space.half.x, (halton(index, 3) * 2.0 - 1.0) * space.half.y)
+            let center = space.to_world(point)
+            poses.push(Pose { center, turn: site.free_turn(links.facing, center, halton(index, 5) * std.f32.TAU) })
+        }
+    }
+    Plan { word, poses: move poses }
+}
