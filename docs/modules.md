@@ -28,10 +28,10 @@ A new game needs the core modules. Take the others one by one when the game need
 
 | Module | Concern | Uses |
 |---|---|---|
-| `platform` | macOS layer: Metal, buffers and textures with one owner and a `BufferRef` or `TextureRef` for each other place, the queue of the frames that the GPU still draws, GPU time of each render pass, pipelines that take a new shader, window, keyboard, mouse, gamepad with rumble, audio output, the files of the app, the folder for saves, the languages that the player prefers, memory and CPU usage | |
+| `platform` | macOS layer: Metal, buffers and textures with one owner and a `BufferRef` or `TextureRef` for each other place, the queue of the frames that the GPU still draws, GPU time of each render pass, pipelines that take a new shader, window, keyboard, mouse, all gamepads with mixed rumble, audio output, the files of the app, the folder for saves, the languages that the player prefers, memory and CPU usage | |
 | `log` | A log file with levels, and the log of the last run beside it. It tells if the last run crashed, and finds the crash report of macOS | `platform` |
 | `file_watch` | Tells which files changed, so that a game can load them again while it runs | |
-| `timing` | Fixed time steps at a rate that the game picks, a time scale, and frame pacing | |
+| `timing` | Fixed time steps at a rate that the game picks, a time scale, a freeze and a slow motion for a time, frame pacing, a cooldown, and `Stepped`, a value that lies between two steps | |
 | `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit, errors of the GPU | `platform`, `timing` |
 | `settings` | Player settings: name, kind, default value, a file in a folder that it makes | |
 | `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ActionSpender`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain` with height, slope, water height and ray distance, `SurfaceKinds`, `BlockedCells`, `RayTest`, `Navigator`, `Shape2D`, `StreamOutput`. The cell grid, and `FlatGround`, a flat terrain for a game with no hills | |
@@ -40,14 +40,14 @@ A new game needs the core modules. Take the others one by one when the game need
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
 | `geometry` | Small maths that all modules share: angles and directions, ranges, interpolation, smooth steps | |
 | `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error. A saved row carries the id of its table row. `EncodedState` holds a state of any type | |
-| `audio` | Loads and synthesises sounds, plays them by group and in 3D, loops, engine sounds, music with crossfades, streamed files, loudness. `Setup` gives a typed handle for each sound, and `Player.load_sound` adds one later. `PrototypeSound` has made sounds for a game with no recordings | `interfaces`, `platform`, `rand` |
+| `audio` | Loads and synthesises sounds, plays them by group and in 3D, loops, engine sounds, music with crossfades, streamed files, loudness. A sound has a priority, a shortest interval and a voice limit. `Setup` gives a typed handle for each sound, and `Player.load_sound` adds one later. `PrototypeSound` and `PrototypeLoop` have made sounds for a game with no recordings, and `Gearbox` makes the engine sound of a car | `interfaces`, `platform`, `rand` |
 | `fonts` | Font reader, fallback fonts for characters that the main font lacks, rasteriser, glyph atlas that drops the rows of glyphs which no frame has used for the longest time | |
 | `models` | `.body` models, their levels of detail, and texture coordinates for a model that has textures | |
 | `skeleton` | `.bdc` rigs, clips, and poses for jointed models | |
 | `fps` | Frame counter: frames per second and the longest frame | |
 | `resolution_scale` | Render scale, fixed or by a target frame time | `platform` |
 | `time_of_day` | Date, hour and sun position | |
-| `camera` | Camera, frame constants, frustum culling, the ground point and the grid cell under the mouse | `interfaces`, `platform` |
+| `camera` | Camera, a shake in degrees, frame constants, frustum culling, the ground point and the grid cell under the mouse | `interfaces`, `platform` |
 | `shader_library` | Loads shader sources, loads changed ones again, draws fullscreen passes | `file_watch`, `platform` |
 | `ui` | Canvas, shapes, text that stays sharp when it turns or grows, line breaks, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones. The shape of a screen: its input, its area, its fade, the focus for keys and gamepad, and the stack of open screens | `controls`, `fonts`, `geometry`, `platform`, `shader_library` |
 | `debug` | For development: a panel of live values with buttons, sliders and lines of text, and a profiler. The profiler measures the time and the memory allocations of named parts of a frame on the CPU, takes the GPU time of each render pass, and draws both as a table | `platform`, `ui` |
@@ -56,8 +56,8 @@ A new game needs the core modules. Take the others one by one when the game need
 | `skylight` | Sky colours by hour, and light from the open sky | `camera`, `platform`, `shader_library`, `time_of_day` |
 | `model_renderer` | Loads groups of models, keeps their instances behind handles, each with a scale for each axis and a tint, and draws them in few calls, for the camera and for each shadow map. Sorts transparent models and glass. Reads the PNG and JPEG textures of the models on all cores and makes their mip levels | `camera`, `models`, `platform`, `shader_library`, `shadows`, `skeleton` |
 | `flat_renderer` | A ready renderer for models with flat colours or a base colour texture, built only from the modules above. It has a box, a cylinder, a sphere and a plane without any file, and an exposure that follows the brightness of the picture. It puts decals on walls and on the ground, and fog of war over a grid. The game can draw into its scene pass | `camera`, `interfaces`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
-| `replay` | Scripts that press keys and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `platform`, `rand` |
-| `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, sound calls that work with and without audio, saves with their events, a script that plays without a window and makes pictures, fixed steps with pause and time scale, actions for the frame and for the steps, frame counter, log, profiler, reload of changed files | `audio`, `camera`, `controls`, `debug`, `file_watch`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `log`, `model_renderer`, `models`, `platform`, `rand`, `replay`, `save`, `shader_library`, `skylight`, `timing`, `ui` |
+| `replay` | Scripts that press keys and gamepad buttons and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `platform`, `rand` |
+| `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, sound calls that work with and without audio, saves with their events, autosaves, rumble, cursor, full screen, a script that plays without a window and makes pictures, fixed steps with pause, freeze and time scale, actions for the frame and for the steps, frame counter, log, profiler, reload of changed files | `audio`, `camera`, `controls`, `debug`, `file_watch`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `log`, `model_renderer`, `models`, `platform`, `rand`, `replay`, `save`, `shader_library`, `skylight`, `timing`, `ui` |
 
 ### Common: worlds, bodies, cameras and tools for many kinds of games
 
@@ -73,13 +73,13 @@ A new game needs the core modules. Take the others one by one when the game need
 | `appearance` | The looks of a person: features from a name, equipment slots and what lies under them, clothes fitted to the body, one skinned mesh | `data_tables`, `models`, `rand` |
 | `pathfinding` | Path search on foot and on wheels, links such as jumps and ladders, search on a second task, cached paths, the trail that a leader walked, and all cells within a movement cost, on a flat map or on the ground and on floors. Units that stand in cells | `asset_cache`, `interfaces` |
 | `locomotion` | Procedural movement of any rig on legs, on wings or on wheels: gaits, foot planting, IK, joint limits, springs, additive layers | `interfaces`, `skeleton` |
-| `effects` | Effects that change no rule: particles, droplets, surface marks, footprints, ripples, tracers, throws, ropes | `geometry`, `rand` |
+| `effects` | Effects that change no rule: particles, droplets, surface marks, trails that fade, footprints, ripples, tracers, throws, ropes | `geometry`, `rand` |
 | `destruction` | Hit points of objects, their damage stages, falling trees and bridges, a pool of destructible objects | `copy_on_write`, `interfaces` |
 | `collision` | Colliders, a compact store for thousands of upright cylinders with foliage, structures made of floors, walls, openings and a centre line, line of sight past them, and moving a point out of a collider | `asset_cache`, `copy_on_write`, `destruction`, `interfaces` |
 | `character_controller` | One body that walks, runs, follows a path, slides, falls, jumps, vaults and climbs over any ground that the game describes | |
 | `easing` | Values that follow a target smoothly, and curves from 0 to 1 | |
 | `interaction` | Things to use: ray test, distance, mouse hover, and `find_best_target` for the key. The game gives each thing a rank: 0 wins over 1, up to 15, and the nearest one wins in a rank. `None` as the rank means that the thing cannot be used now. The answer is the index in the list of targets, or `None`. Timed tasks with progress, a pause and a result | `camera` |
-| `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way | `camera`, `easing`, `geometry`, `interfaces` |
+| `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way, a free camera without a target, a zoom to a point, a chase camera with speed | `camera`, `easing`, `geometry`, `interfaces` |
 | `cutscenes` | A timed sequence over the game: camera shots with cuts and blends, fades, black bars, events of the game at a time, a wait for a confirm, pause and skip. It gives values and draws nothing | `camera`, `easing`, `geometry` |
 | `static_world` | A level of boxes, cylinders, walls, floors and ramps on any ground. It answers `character_controller`, `camera_rig` and the shared ground traits: floor under a foot, push out, deep water, overlap, ray test. It makes the tiles for paths. Trigger volumes with enter and leave events | `camera_rig`, `character_controller`, `collision`, `interfaces`, `pathfinding` |
 | `rigid_bodies` | Loose things that fall, bounce, roll, slide, tip over and come to rest: spheres, boxes, cylinders and capsules. They meet a ground, the solids of `static_world` or `collision`, and each other. Impulses, blasts, the push of a character, hits with their strength, bodies that sleep | `collision`, `interfaces`, `static_world` |
