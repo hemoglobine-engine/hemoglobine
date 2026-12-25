@@ -3,23 +3,31 @@ namespace check_scenes
 // Claude Code gives a program that ends with 2 to the agent as an error, with the text of stderr.
 priv const BLOCKS: u8 = 2
 
-// Reads what a hook of Claude Code writes on stdin. After an edit it checks the levels of that file, and at the end of a turn all levels of the project.
+// Reads what a hook of Claude Code writes on stdin. After an edit it checks the levels of that file.
+// At each end of a turn, and before a subagent hands its report over, it checks all levels of the project.
 // Input that is no such hook, or a file without a part in a level, is no reason to speak.
-fn answer_hook(folders: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn answer_hook(folders: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let .Some(input) = (try { std.json.Value.parse_bytes(read_input()?)? }).ok() else { return CLEAN }
     let event = data_tables.text_or(input, "hook_event_name", "")
-    if event == "Stop" || event == "SubagentStop" {
-        // The agent has seen the faults once and goes on because of them. A second refusal would hold an agent for ever that cannot mend them.
-        if input.get_view("stop_hook_active") is .Some(active) { if active.as_bool() ?? false { return CLEAN } }
-        let folder = if folders.len() > 0 { folders[0].clone() } else { std.sys.Env.var("CLAUDE_PROJECT_DIR") ?? data_tables.text_or(input, "cwd", ".") }
-        let checker = scene_checks.Checker.new(folder)
-        return block_on(checker.check_all())
+    let given = input.get_view("tool_input")
+    let last_message: Option<str> = if event == "Stop" || event == "SubagentStop" { .Some(data_tables.text_or(input, "last_assistant_message", "")) } else if data_tables.text_or(input, "tool_name", "") == "SubagentHandback" {
+        if event != "PreToolUse" { return CLEAN }
+        if given is .Some(content) { .Some(data_tables.text_or(content, "message", "")) } else { .Some("") }
+    } else { .None }
+    if last_message is .Some(message) {
+        // A report that was handed over ends the run without a last message, and the tool that took it was checked before.
+        if event == "SubagentStop" && message == "" { return CLEAN }
+        let checker = scene_checks.Checker.new(if folders.len() > 0 { folders[0].clone() } else { std.sys.Env.var("CLAUDE_PROJECT_DIR") ?? data_tables.text_or(input, "cwd", ".") })
+        let report = checker.check_all()
+        return block_with(refuse_end(report.faults(), find_uncommitted(report), message))
     }
-    let .Some(tool_input) = input.get_view("tool_input") else { return CLEAN }
-    let file = data_tables.text_or(tool_input, "file_path", "")
+    let .Some(content) = given else { return CLEAN }
+    let file = data_tables.text_or(content, "file_path", "")
     if file == "" { return CLEAN }
     let checker = scene_checks.Checker.new(project_of(file))
-    block_on(checker.check_file(path_in(checker.folder, file)))
+    let report = checker.check_file(path_in(checker.folder, file))
+    let accepted = if file.ends_with(scene_checks.KNOWN_FILE) { find_uncommitted(report) } else { [] }
+    block_with(refuse_edit(report.faults(), accepted))
 }
 
 priv fn read_input() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -28,10 +36,74 @@ priv fn read_input() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.
     input
 }
 
-priv fn block_on(report: scene_checks.Report) -> u8 needs { std.sys.Stdio } {
-    let faults = report.faults()
-    if faults.len() == 0 { return CLEAN }
-    std.sys.Stdio.eprintln("${count_of(faults.len(), "fault")} in the levels. Mend what your change has broken:")
-    for fault in faults { std.sys.Stdio.eprintln(fault.line()) }
+priv fn block_with(text: str) -> u8 needs { std.sys.Stdio } {
+    if text == "" { return CLEAN }
+    std.sys.Stdio.eprintln(text)
     BLOCKS
 }
+
+// The accepted faults that the last commit does not accept yet. Without git they all count.
+priv fn find_uncommitted(report: scene_checks.Report) -> Vec<scene_checks.Finding> needs { std.sys.Process } {
+    let found: Vec<scene_checks.Finding> = []
+    let texts: Map<str, str> = Map.new()
+    for finding in report.findings {
+        if !finding.is_accepted { continue }
+        let folder = folder_of(finding.level)
+        if !texts.contains(folder) { texts.insert("$folder", read_committed(folder)) }
+        if !finding.is_accepted_by(texts.get_cloned(folder) ?? "") { found.push(finding.clone()) }
+    }
+    found
+}
+
+priv fn read_committed(folder: str) -> str needs { std.sys.Process } {
+    let command = std.sys.command("git")
+    std.sys.in_dir(mut command, folder)
+    for argument in ["show", "HEAD:./${scene_checks.KNOWN_FILE}"] { std.sys.arg(mut command, argument) }
+    let output = std.sys.Process.run(command) catch {
+        std.sys.IoError { .. } => return ""
+        std.sys.Nonzero { .. } => return ""
+    }
+    output.stdout
+}
+
+priv fn lines_of(findings: [scene_checks.Finding]) -> str { std.text.join([finding.line() for finding in findings], "\n") }
+
+fn refuse_edit(faults: [scene_checks.Finding], accepted: [scene_checks.Finding]) -> str {
+    let texts: Vec<str> = []
+    if faults.len() > 0 { texts.push("${count_of(faults.len(), "fault")} in the levels. Mend what your change has broken:\n${lines_of(faults)}") }
+    if accepted.len() > 0 { texts.push("Only a person accepts faults in ${scene_checks.KNOWN_FILE}. Take out what no person has asked for:\n${lines_of(accepted)}") }
+    std.text.join(texts, "\n")
+}
+
+// An agent ends when nothing is at fault, or when its last message names each object at fault. So it never ends in silence, and one that cannot mend a fault still gets out.
+fn refuse_end(faults: [scene_checks.Finding], accepted: [scene_checks.Finding], message: str) -> str {
+    let silent = [finding.clone() for finding in faults if !names(message, finding.object)]
+    let unseen = [finding.clone() for finding in accepted if !names(message, finding.object)]
+    if silent.len() + unseen.len() == 0 { return "" }
+    let texts: Vec<str> = []
+    if silent.len() > 0 { texts.push("${count_of(silent.len(), "fault")} in the levels that your last message does not name:\n${lines_of(silent)}") }
+    if unseen.len() > 0 { texts.push("Accepted in ${scene_checks.KNOWN_FILE}, but not committed and not named in your last message. Only a person accepts faults:\n${lines_of(unseen)}") }
+    let objects: Vec<str> = []
+    for findings in [silent, unseen] { for finding in findings { if !objects.contains(finding.object) { objects.push(finding.object.clone()) } } }
+    texts.push("There are two ways to end: mend the faults, or tell the person in your last message what is left and why, with these names: ${std.text.join(objects, ", ")}.")
+    std.text.join(texts, "\n")
+}
+
+// `Crate 2` is not named by `Crate 25`.
+fn names(message: str, object: str) -> bool {
+    let (text, wanted) = (small_letters(message), small_letters(object))
+    if wanted.len() == 0 { return true }
+    let from: u64 = 0
+    while from + wanted.len() <= text.len() {
+        let start = std.bytes.find(text, from, text.len(), wanted)
+        if start >= text.len() { return false }
+        let end = start + wanted.len()
+        if (start == 0 || !is_word(text[start - 1])) && (end == text.len() || !is_word(text[end])) { return true }
+        from = start + 1
+    }
+    false
+}
+
+priv fn small_letters(text: str) -> Vec<u8> { [if byte >= 'A' && byte <= 'Z' { byte + 32 } else { byte } for byte in std.bytes.of_str(text)] }
+
+priv fn is_word(byte: u8) -> bool { byte >= '0' && byte <= '9' || byte >= 'a' && byte <= 'z' || byte == '_' || byte >= 128 }

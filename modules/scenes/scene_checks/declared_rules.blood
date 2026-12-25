@@ -1,0 +1,188 @@
+namespace scene_checks
+
+// The walker goes over cells of this size, so a gap that is less than a cell wider than the walker can count as closed.
+priv const CELL_SIZE: f32 = 0.25
+// A larger level gets larger cells.
+priv const MAX_CELLS: f32 = 400_000.0
+// How far around the level the walker goes.
+priv const MARGIN: f32 = 2.0
+// How far from its place a walker can start.
+priv const START_REACH: f32 = 0.5
+
+// Where a rule starts or ends: an object, a point or an area of the level.
+priv struct Target { name: str, id: u64, position: math.Vec3, area: Option<levels.Area> }
+
+// The ground on which a walker gets from cell to cell. Cells with the same region belong together, and region 0 is blocked.
+priv struct WalkMap { grid: interfaces.Grid, regions: Vec<u32>, ground_height: f32 }
+
+fn Subject.check_declared(subject: Subject, scene: Scene, table: levels.KindTable, rules: RuleSet, mut findings: Vec<Finding>, mut notes: Vec<str>) {
+    let map: Option<WalkMap> = .None
+    for rule in rules.rules {
+        if !rule.is_for(subject.name) { continue }
+        match rule.kind {
+            .Count { of, at_least, at_most: most } => subject.check_count(table, of, at_least, most, mut findings)
+            .Reach { from, to, within } => {
+                let run = subject.begin("reach", "ways from $from to $to")
+                let (starts, goals) = (subject.find_targets(table, from), subject.find_targets(table, to))
+                if starts.is_none() { run.fail_unknown(from) }
+                if goals.is_none() { run.fail_unknown(to) }
+                if table.field.is_none() { run.fail_with(to, .None, from, .None, "nobody can tell the way from $from to $to, because ${levels.KINDS_FILE} has no field") }
+                if run.faults.len() == 0 {
+                    if map.is_none() {
+                        map = .Some(subject.build_walk_map(scene, table, rules.walker))
+                        if map is .Some(built) { if built.grid.cell_size > CELL_SIZE { notes.push("${subject.name} is large, so the ways in it are only checked in steps of ${meters(built.grid.cell_size)}") } }
+                    }
+                    if map is .Some(built) { check_reach(built, starts ?? [], goals ?? [], from, within, mut run) }
+                }
+                run.finish(mut findings)
+            }
+        }
+    }
+}
+
+priv fn RuleRun.fail_unknown(mut run: RuleRun, name: str) { run.fail_with(name, .None, "", .None, "$RULES_FILE has a rule for $name, which is no kind and no point or area of this level") }
+
+priv fn Subject.check_count(subject: Subject, table: levels.KindTable, kind: str, least: Option<u64>, most: Option<u64>, mut findings: Vec<Finding>) {
+    let run = subject.begin("count", kind)
+    if table.find(kind).is_none() { run.fail_with(kind, .None, "", .None, "$RULES_FILE counts $kind, which ${levels.KINDS_FILE} does not have") }
+    for object in subject.level.objects { if object.kind == kind { run.count += 1 } }
+    if run.faults.len() == 0 {
+        if least is .Some(number) { if run.count < number { run.fail_with(kind, .None, "", .Some(at_least(run.count.to_f32(), number.to_f32())), "the level has ${run.count} of the kind $kind, and at least $number are needed") } }
+        if most is .Some(number) { if run.count > number { run.fail_with(kind, .None, "", .Some(at_most(run.count.to_f32(), number.to_f32())), "the level has ${run.count} of the kind $kind, and at most $number are allowed") } }
+    }
+    run.finish(mut findings)
+}
+
+// Everything with that name, or nothing when the name means nothing here. A known kind can have no object.
+priv fn Subject.find_targets(subject: Subject, table: levels.KindTable, name: str) -> Option<Vec<Target>> {
+    let targets: Vec<Target> = []
+    for object in subject.level.objects { if object.kind == name { targets.push(Target { name: object_name(object), id: object.id.number, position: object.position, area: .None }) } }
+    for point in subject.level.points { if point.name == name { targets.push(Target { name: name.clone(), id: point.id.number, position: point.position, area: .None }) } }
+    for area in subject.level.areas { if area.name == name { targets.push(Target { name: name.clone(), id: area.id.number, position: area.position, area: .Some(area.clone()) }) } }
+    if targets.len() == 0 && table.find(name).is_none() { .None } else { .Some(targets) }
+}
+
+priv fn Subject.build_walk_map(subject: Subject, scene: Scene, table: levels.KindTable, walker: Walker) -> WalkMap {
+    let ground = scene.ground_height
+    let (min, max) = (math.Vec2.new(std.f32.INFINITY, std.f32.INFINITY), math.Vec2.new(-std.f32.INFINITY, -std.f32.INFINITY))
+    let places: Vec<(math.Vec3, math.Vec3)> = [(thing.bounds.min, thing.bounds.max) for thing in scene.things]
+    for point in subject.level.points { places.push((point.position, point.position)) }
+    for area in subject.level.areas { places.push((area.position, area.position)) }
+    for (low, high) in places {
+        min = math.Vec2.new(std.f32.min(min.x, low.x - MARGIN), std.f32.min(min.y, low.z - MARGIN))
+        max = math.Vec2.new(std.f32.max(max.x, high.x + MARGIN), std.f32.max(max.y, high.z + MARGIN))
+    }
+    // Nobody walks out of the field. One more cell on each side stays blocked.
+    if table.field is .Some(field) {
+        min = math.Vec2.new(std.f32.max(min.x, field.min.x), std.f32.max(min.y, field.min.y))
+        max = math.Vec2.new(std.f32.min(max.x, field.max.x), std.f32.min(max.y, field.max.y))
+    }
+    let cell_size = std.f32.max(CELL_SIZE, std.f32.sqrt(std.f32.max(max.x - min.x, 1.0) * std.f32.max(max.y - min.y, 1.0) / MAX_CELLS))
+    let edge = math.Vec2.new(cell_size, cell_size)
+    let grid = interfaces.Grid.covering(min.sub(edge), max.add(edge), cell_size)
+    let solids: Vec<static_world.Solid> = []
+    for thing in scene.things { if table.looks[thing.look].is_solid && !thing.is_mesh { solids.push(thing.to_solid()) } }
+    let world = static_world.StaticWorld.new(move solids, interfaces.FlatGround { height: ground })
+    let config = character_controller.MoveConfig { radius: walker.radius, step_height: walker.step_height, foot_radius: std.f32.min(walker.radius, 0.15), ..character_controller.MoveConfig {} }
+    let tiles = world.for_body(config, walker.height).build_tiles(grid)
+    let stops: Vec<u8> = [if interfaces.BlockedCells.is_blocked(tiles, i) { 1 } else { 0 } for i in 0..grid.cols * grid.rows]
+    for thing in scene.things { if table.looks[thing.look].is_solid && thing.is_mesh { block_triangles(grid, thing, ground + walker.step_height, ground + walker.height, walker.radius, mut stops) } }
+    let regions: Vec<u32> = Vec.filled(stops.len(), 0)
+    let _ = pathfinding.label_regions(grid.cols, stops, mut regions)
+    WalkMap { grid, regions: move regions, ground_height: ground }
+}
+
+// The same solids that a game makes of plain shapes. One that is tilted counts with the box around it.
+priv fn Thing.to_solid(thing: Thing) -> static_world.Solid {
+    let part = thing.parts[0]
+    if !thing.is_upright() {
+        let size = thing.bounds.max.sub(thing.bounds.min)
+        let middle = thing.bounds.center()
+        return static_world.Solid.box(math.Vec3.new(middle.x, thing.bounds.min.y, middle.z), size, 0.0)
+    }
+    if part.kind == .Box { return static_world.Solid.box(thing.position, thing.size, std.f32.atan2(-part.x.z, part.x.x)) }
+    static_world.Solid.cylinder(thing.position, std.f32.max(thing.size.x, thing.size.z) * 0.5, thing.size.y)
+}
+
+// Blocks the cells in which a walker would touch a triangle between its step height and its head.
+priv fn block_triangles(grid: interfaces.Grid, thing: Thing, low: f32, high: f32, radius: f32, mut stops: Vec<u8>) {
+    for i in 0..thing.parts.len() {
+        let box = thing.boxes[i]
+        if box.max.y <= low || box.min.y >= high { continue }
+        let part = thing.parts[i]
+        let corners = cut_above(cut_above([part.center.add(part.x), part.center.add(part.y), part.center.add(part.z)], low, 1.0), high, -1.0)
+        if corners.len() == 0 { continue }
+        let outline = [math.Vec2.new(corner.x, corner.z) for corner in corners]
+        for row in grid.row(box.min.z - radius)..grid.row(box.max.z + radius) + 1 { for col in grid.col(box.min.x - radius)..grid.col(box.max.x + radius) + 1 {
+            let cell = row * grid.cols + col
+            if stops[cell] == 0 && polygons.polygon_distance(outline, grid.cell_center(cell)) < radius { stops[cell] = 1 }
+        } }
+    }
+}
+
+// The part of an outline above a height, or below it with a `side` of -1.
+priv fn cut_above(corners: [math.Vec3], height: f32, side: f32) -> Vec<math.Vec3> {
+    let kept: Vec<math.Vec3> = []
+    for i in 0..corners.len() {
+        let (corner, next) = (corners[i], corners[(i + 1) % corners.len()])
+        let (above, next_above) = ((corner.y - height) * side, (next.y - height) * side)
+        if above >= 0.0 { kept.push(corner) }
+        if above >= 0.0 != (next_above >= 0.0) { kept.push(corner.add(next.sub(corner).scale(above / (above - next_above)))) }
+    }
+    kept
+}
+
+priv fn check_reach(map: WalkMap, starts: [Target], goals: [Target], from: str, within: f32, mut run: RuleRun) {
+    let regions: Vec<u32> = []
+    for start in starts {
+        let land = map.region_near(start.position)
+        if land == 0 { run.fail_with(start.name, .Some(start.id), "", .None, "${start.name} has no room for a walker, so nobody can start there") } else if !regions.contains(land) { regions.push(land) }
+    }
+    if starts.len() == 0 { run.fail_with(from, .None, "", .None, "the level has no $from to start from") }
+    if regions.len() == 0 { return }
+    for goal in goals {
+        run.count += 1
+        let measure = at_most(map.distance_to(goal, regions), within)
+        if measure.passes() { run.pass(goal.name, goal.id, from, measure) } else {
+            run.fail_with(goal.name, .Some(goal.id), from, .Some(measure), "nobody gets from $from to ${goal.name}: the way ends ${meters(measure.measured)} before it, and ${meters(measure.allowed)} is allowed")
+        }
+    }
+}
+
+// The region of the nearest free cell around a place.
+priv fn WalkMap.region_near(map: WalkMap, place: math.Vec3) -> u32 {
+    let at = math.Vec2.new(place.x, place.z)
+    let (best, land) = (START_REACH, 0u32)
+    for row in map.grid.row(at.y - START_REACH)..map.grid.row(at.y + START_REACH) + 1 { for col in map.grid.col(at.x - START_REACH)..map.grid.col(at.x + START_REACH) + 1 {
+        let cell = row * map.grid.cols + col
+        let distance = map.grid.cell_center(cell).distance(at)
+        if map.regions[cell] == 0 || distance >= best { continue }
+        best = distance
+        land = map.regions[cell]
+    } }
+    land
+}
+
+// How near a walker gets to a place. Everywhere in a free cell counts as reached.
+priv fn WalkMap.distance_to(map: WalkMap, goal: Target, regions: [u32]) -> f32 {
+    let half = map.grid.cell_size * 0.5
+    let best = std.f32.INFINITY
+    for cell in 0..map.regions.len() {
+        if map.regions[cell] == 0 || !regions.any({ known => known == map.regions[cell] }) { continue }
+        let center = map.grid.cell_center(cell)
+        let foot = math.Vec3.new(std.f32.clamp(goal.position.x, center.x - half, center.x + half), map.ground_height, std.f32.clamp(goal.position.z, center.y - half, center.y + half))
+        let distance = if goal.area is .Some(area) { area.distance_to(foot) } else { foot.distance(goal.position) }
+        best = std.f32.min(best, distance)
+    }
+    best
+}
+
+priv fn levels.Area.distance_to(area: levels.Area, point: math.Vec3) -> f32 {
+    let local = area.to_local(point)
+    let height = std.f32.max(std.f32.max(-local.y, local.y - area.height), 0.0)
+    let side = match area.shape {
+        .Box { size, .. } => math.Vec2.new(std.f32.max(local.x.abs() - size.x * 0.5, 0.0), std.f32.max(local.z.abs() - size.y * 0.5, 0.0)).length()
+        .Circle(radius) => std.f32.max(math.Vec2.new(local.x, local.z).length() - radius, 0.0)
+    }
+    std.f32.sqrt(side * side + height * height)
+}
