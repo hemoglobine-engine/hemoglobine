@@ -4,11 +4,15 @@ namespace mixer
 @derive(Copy, Eq) pub struct VoiceId { index: u64, number: u64 }
 
 // The side of the game. One thread of the game gives orders, and the thread of the sound renders with `Mixer.render`.
-// Everything that both sides touch is atomic, so no side waits for the other. An order answers false when the queue is full, and then nothing changes.
+// Everything in it is atomic, so all sides can hold it at once and no side waits for the other. An order answers false when the queue is full, and then nothing changes.
 pub struct Desk {
     orders: OrderQueue
-    clips: Vec<Clip>
-    priv clip_count: u64 = 0
+    // The boxes of new clips. The mixer takes a clip out of its box when the first voice names it.
+    clips: Vec<std.sync.Atomic<u64>>
+    priv clip_count: std.sync.Atomic<u64>
+    priv clip_lengths: Vec<std.sync.Atomic<u64>>
+    priv clip_shapes: Vec<std.sync.Atomic<u64>>
+    streams: Vec<Stream>
     priv voice_count: u64
     priv started: Vec<std.sync.Atomic<u64>>
     ended: Vec<std.sync.Atomic<u64>>
@@ -23,27 +27,40 @@ pub fn Desk.new(setup: Setup) -> Desk {
     // A snapshot must always find room beside the orders of a frame.
     let capacity = std.num.max(setup.order_count, 4 * Snapshot.new(setup).order_count())
     Desk {
-        orders: OrderQueue.new(capacity), clips: Vec.from_fn(setup.clip_count, { _ => Clip.empty() }), voice_count: setup.voice_count, started: std.Vec.zeroed_atomic_u64(setup.voice_count), ended: std.Vec.zeroed_atomic_u64(setup.voice_count)
+        orders: OrderQueue.new(capacity), clips: std.Vec.zeroed_atomic_u64(setup.clip_count), clip_count: std.sync.Atomic.new<u64>(0), clip_lengths: std.Vec.zeroed_atomic_u64(setup.clip_count)
+        clip_shapes: std.Vec.zeroed_atomic_u64(setup.clip_count), streams: [Stream.new(frame_count) for frame_count in setup.streams], voice_count: setup.voice_count, started: std.Vec.zeroed_atomic_u64(setup.voice_count), ended: std.Vec.zeroed_atomic_u64(setup.voice_count)
         positions: std.Vec.zeroed_atomic_u64(setup.voice_count), levels: std.Vec.zeroed_atomic_u64(2 * setup.buses.len()), limiter_gain: std.sync.Atomic.new<u32>((1.0f32).to_bits()), rendered_frames: std.sync.Atomic.new<u64>(0)
     }
 }
 
-// A clip can come while the mixer renders: it lies in a place that no voice reads before an order names it, and the list never moves.
-// It answers `.None` when `Setup.clip_count` clips are there. A clip stays until the desk goes.
-pub fn Desk.add_clip(mut desk: Desk, move samples: Vec<f32>, sample_rate: f32 = SAMPLE_RATE) -> Option<ClipId> { desk.add_stereo_clip(move samples, [], sample_rate) }
+// A clip can come while the mixer renders. It answers `.None` when `Setup.clip_count` clips are there. A clip stays until the mixer goes.
+pub fn Desk.add_clip(desk: Desk, move samples: Vec<f32>, sample_rate: f32 = SAMPLE_RATE) -> Option<ClipId> { desk.add_stereo_clip(move samples, [], sample_rate) }
 
-pub fn Desk.add_stereo_clip(mut desk: Desk, move left: Vec<f32>, move right: Vec<f32>, sample_rate: f32 = SAMPLE_RATE) -> Option<ClipId> {
+pub fn Desk.add_stereo_clip(desk: Desk, move left: Vec<f32>, move right: Vec<f32>, sample_rate: f32 = SAMPLE_RATE) -> Option<ClipId> {
     assert left.len() > 0 && (right.len() == 0 || right.len() == left.len()) && sample_rate > 0.0
-    if desk.clip_count == desk.clips.len() { return .None }
-    let index = desk.clip_count
-    desk.clips[index] = Clip.new(move left, move right, sample_rate)
-    desk.clip_count += 1
+    let index = desk.clip_count.load(.Relaxed)
+    if index == desk.clips.len() { return .None }
+    let (boxes, lengths, shapes) = (desk.clips.view_of(), desk.clip_lengths.view_of(), desk.clip_shapes.view_of())
+    let clip = Clip.new(move left, move right, sample_rate)
+    lengths[index].store(clip.left.len(), .Relaxed)
+    shapes[index].store(join(clip.sample_rate, clip.peak), .Relaxed)
+    let .Ok(handle) = std.hot.try_box_new_shared_with_key(move clip, CLIP_BOX) else { return .None }
+    boxes[index].store(handle, .Release)
+    desk.clip_count.store(index + 1, .Relaxed)
     .Some(ClipId { index })
 }
 
-pub fn Desk.clip_duration(desk: Desk, clip: ClipId) -> f32 { desk.clips[clip.index].left.len().to_f32() / desk.clips[clip.index].sample_rate }
+pub fn Desk.clip_duration(desk: Desk, clip: ClipId) -> f32 {
+    let (lengths, shapes) = (desk.clip_lengths.view_of(), desk.clip_shapes.view_of())
+    lengths[clip.index].load(.Relaxed).to_f32() / low_half(shapes[clip.index].load(.Relaxed))
+}
 
-pub fn Desk.clip_peak(desk: Desk, clip: ClipId) -> f32 { desk.clips[clip.index].peak }
+pub fn Desk.clip_peak(desk: Desk, clip: ClipId) -> f32 {
+    let shapes = desk.clip_shapes.view_of()
+    high_half(shapes[clip.index].load(.Relaxed))
+}
+
+priv fn Desk.has_clip(desk: Desk, clip: ClipId) -> bool { clip.index < desk.clip_count.load(.Relaxed) || clip.index >= desk.clips.len() && clip.index < desk.clips.len() + desk.streams.len() }
 
 // The first voice of a range that plays nothing.
 pub fn Desk.find_free_voice(desk: Desk, first: u64, count: u64) -> Option<u64> {
@@ -54,7 +71,7 @@ pub fn Desk.find_free_voice(desk: Desk, first: u64, count: u64) -> Option<u64> {
 
 // It starts a clip on the voice with this index. What played there fades out in one block on a spare voice.
 pub fn Desk.start(desk: Desk, voice: u64, start: VoiceStart) -> Option<VoiceId> {
-    assert voice < desk.voice_count && start.clip.index < desk.clip_count && start.bus.index < desk.levels.len() / 2
+    assert voice < desk.voice_count && desk.has_clip(start.clip) && start.bus.index < desk.levels.len() / 2
     let started = desk.started.view_of()
     let number = started[voice].load(.Relaxed) + 1
     let clean = VoiceStart { left_gain: clean_gain(start.left_gain), right_gain: clean_gain(start.right_gain), rate: clean_gain(start.rate), low_pass: clean_low_pass(start.low_pass), fade_time: clean_gain(start.fade_time), ..start }

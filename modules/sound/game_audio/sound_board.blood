@@ -1,0 +1,54 @@
+namespace game_audio
+
+// What the game, the thread of the sound and the worker of the files share. Everything in it is atomic, so no side waits for another.
+// Each side has its own box with a handle on it, so nobody ever finds a box taken.
+struct SoundBoard { desk: mixer.Desk, files: Vec<FileSlot>, priv host_time: std.sync.Atomic<u64> }
+
+linear struct GameSide { board: std.sync.Shared<SoundBoard> }
+linear struct SoundSide { board: std.sync.Shared<SoundBoard>, mix: mixer.Mixer }
+priv const SOUND_SIDE: std.hot.BoxKey<SoundSide> = std.hot.box_key()
+
+@derive(Copy) struct BoardLink { priv game_side: u64, sound_side: u64, file_side: u64 }
+
+fn BoardLink.open(setup: mixer.Setup, streams: [mixer.StreamId], worker: Option<platform.AudioWorker>) -> BoardLink fails { platform.AudioError } {
+    let board = std.sync.Shared.new(SoundBoard { desk: mixer.Desk.new(setup), files: [FileSlot.new(stream) for stream in streams], host_time: std.sync.Atomic.new<u64>(0) })
+    let file_side = box_file_side(board.share(), worker)
+    let sound_side = match std.hot.try_box_new_shared_with_key(SoundSide { board: board.share(), mix: mixer.Mixer.new(setup) }, SOUND_SIDE) {
+        .Ok(handle) => handle
+        .Err(refused) => {
+            let SoundSide { board: unused, .. } = move refused
+            unused.release()
+            0
+        }
+    }
+    let game_side = match std.hot.try_box_new_shared(GameSide { board: move board }) {
+        .Ok(handle) => handle
+        .Err(refused) => {
+            let GameSide { board: unused } = move refused
+            unused.release()
+            0
+        }
+    }
+    if game_side == 0 || sound_side == 0 || file_side == 0 { fail platform.AudioError { message: "no room for the state of the sound" } }
+    BoardLink { game_side, sound_side, file_side }
+}
+
+// Only for the game. The board stays as long as the program, because the thread of the sound can come at any time.
+fn BoardLink.with<R>(link: BoardLink, f: |SoundBoard| -> R from { f }) -> R { std.hot.with_box<GameSide, R>(link.game_side, { side => side.board.with(f) }) }
+
+fn SoundBoard.last_host_time(board: SoundBoard) -> u64 { board.host_time.load(.Relaxed) }
+
+// The output calls it on the thread of the sound. It allocates nothing, takes no lock and never waits.
+@c_fn("hemoglobine_render_sound")
+fn render_sound(context: u64, host_time: u64, mut out: [f32]) needs { platform.Rt } {
+    let .Claimed((lease, taken)) = std.hot.try_box_lease(context, SOUND_SIDE) else {
+        for i in 0..out.len() { out[i] = 0.0 }
+        return
+    }
+    let SoundSide { board, mix } = move taken
+    board.with({ shared =>
+        mix.render(shared.desk, mut out)
+        shared.host_time.store(host_time, .Relaxed)
+    })
+    std.hot.box_restore(move lease, SoundSide { board: move board, mix: move mix })
+}

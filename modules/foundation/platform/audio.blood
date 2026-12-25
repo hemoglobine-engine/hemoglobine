@@ -5,196 +5,195 @@ pub const AUDIO_BLOCK_FRAMES: u64 = 4096
 
 pub struct AudioError { pub message: str }
 
-pub struct AudioEngine {
-    priv engine: Id
-    priv main_mixer: Id
-    priv mono_format: Id
-    priv stereo_format: Id
-    priv worker_queue: Id
-    pub realtime: bool
-    priv render_buffer: Id
-    priv has_safe_play: bool
-}
+// The one output of the sound: the default output unit of the system. The system asks it for blocks on a thread of its own and gets them
+// from `hemoglobine_render_sound`, so no frame of the game stands between two blocks. The unit follows the default device by itself.
+//
+// What the game orders is heard after the block of the mixer, its limiter, the buffer of the device and the device itself. The buffer has
+// 512 frames when nobody asks for another size (Apple, Technical Note TN2321), which are 10.7 ms at 48000 Hz.
+@derive(Copy) pub struct AudioEngine { priv control: u64, priv worker: u64, priv queue: u64, pub realtime: bool }
 
-pub struct AudioStartup { priv engine: Id, priv worker_queue: Id, priv realtime: bool }
+pub struct AudioStartup { priv engine: AudioEngine }
 
-// Voices play from this memory directly: never change it while one is playing.
-pub struct AudioClip { priv id: Id, pub frame_count: u64 }
-@derive(Copy) pub struct AudioBus { priv id: Id }
-@derive(Copy) pub struct AudioVoice { priv id: Id }
-@derive(Copy) pub struct PitchControl { priv id: Id }
-pub struct AudioFileLoad { priv operation: Option<Id>, priv url: Id, priv path: str }
-@derive(Copy) pub struct SpeedControl { priv id: Id }
-@derive(Copy) pub struct LowPassFilter { priv id: Id }
-pub struct AudioFile { priv id: Id, priv format: Id, priv silence: Id, pub frame_count: u64, pub sample_rate: f64, pub channels: u32 }
+@derive(Copy, Eq) priv enum OutputOrder { Nothing, Prepare, Start, Rebuild, Stop }
 
-priv fn create_pcm_buffer(format: Id, frames: u64) -> Id needs { Rt } fails { AudioError } {
-    let raw = Rt.o(Rt.cls(c"AVAudioPCMBuffer"), Rt.sel(c"alloc"))
-    let .Some(b) = Rt.maybe_pcm(raw, Rt.sel(c"initWithPCMFormat:frameCapacity:"), format, frames.to_u32()) else {
-        fail AudioError { message: "no buffer of $frames frames" }
-    }
-    Rt.v_u32(b, Rt.sel(c"setFrameLength:"), frames.to_u32())
-    b
-}
+// What the game and the worker of the output share. A start can take long, so only the worker does it.
+struct OutputState { order: std.sync.Atomic<u64>, pending: std.sync.Atomic<u64>, context: std.sync.Atomic<u64>, latency: std.sync.Atomic<u64> }
+linear struct OutputControl { state: std.sync.Shared<OutputState> }
+linear struct OutputWorker { state: std.sync.Shared<OutputState>, unit: u64, is_ready: bool }
+priv const OUTPUT_WORKER: std.hot.BoxKey<OutputWorker> = std.hot.box_key()
 
-priv fn channel_addresses(buffer: Id, two: bool) -> [u64; 2] needs { Rt } {
-    let at: [u64; 2] = [0, 0]
-    let _ = Rt.words_at(mut at, Rt.u(buffer, Rt.sel(c"floatChannelData")), if two { 16 } else { 8 })
-    if !two { at[1] = at[0] }
-    at
-}
-
-priv fn run_on_worker(hand: Id, target: Id, what: Selector) needs { Rt } {
-    let job = Rt.o_call(Rt.o(Rt.cls(c"NSInvocationOperation"), Rt.sel(c"alloc")), Rt.sel(c"initWithTarget:selector:object:"), target, what, .None)
-    Rt.v_o(hand, Rt.sel(c"addOperation:"), .Some(job))
-    Rt.v(job, Rt.sel(c"release"))
-}
+priv fn OutputOrder.code(order: OutputOrder) -> u64 { match order { .Nothing => 0, .Prepare => 1, .Start => 2, .Rebuild => 3, .Stop => 4 } }
+priv fn order_of(code: u64) -> OutputOrder { match code { 1 => .Prepare, 2 => .Start, 3 => .Rebuild, 4 => .Stop, _ => .Nothing } }
 
 pub fn AudioStartup.begin(live: bool) -> AudioStartup needs { Rt } {
-    let engine = Rt.o(Rt.cls(c"AVAudioEngine"), Rt.sel(c"new"))
-    let hand = Rt.o(Rt.cls(c"NSOperationQueue"), Rt.sel(c"new"))
-    Rt.v_u(hand, Rt.sel(c"setMaxConcurrentOperationCount:"), 1)
-    if live { run_on_worker(hand, engine, Rt.sel(c"outputNode")) }
-    AudioStartup { engine, worker_queue: hand, realtime: live }
-}
-
-pub fn AudioEngine.open(audio_startup: AudioStartup) -> AudioEngine needs { Rt } fails { AudioError } {
-    let AudioStartup { engine, worker_queue: hand, realtime: live } = audio_startup
-    let of = Rt.cls(c"AVAudioFormat")
-    let standard = Rt.sel(c"initStandardFormatWithSampleRate:channels:")
-    let .Some(mono) = Rt.maybe_format(Rt.o(of, Rt.sel(c"alloc")), standard, AUDIO_SAMPLE_RATE.to_f64(), 1) else {
-        fail AudioError { message: "no format of one channel" }
-    }
-    let .Some(stereo) = Rt.maybe_format(Rt.o(of, Rt.sel(c"alloc")), standard, AUDIO_SAMPLE_RATE.to_f64(), 2) else {
-        fail AudioError { message: "no format of two channels" }
-    }
-    Rt.v(hand, Rt.sel(c"waitUntilAllOperationsAreFinished"))
-    if !live {
-        let err: u64 = 0
-        if Rt.b_manual(engine, Rt.sel(c"enableManualRenderingMode:format:maximumFrameCount:error:"), 0, stereo, AUDIO_BLOCK_FRAMES.to_u32(), mut err) == 0 {
-            fail AudioError { message: "no rendering without a device: ${error_text(err)}" }
+    if !live { return AudioStartup { engine: AudioEngine { control: 0, worker: 0, queue: 0, realtime: false } } }
+    let state = std.sync.Shared.new(OutputState { order: std.sync.Atomic.new<u64>(0), pending: std.sync.Atomic.new<u64>(0), context: std.sync.Atomic.new<u64>(0), latency: std.sync.Atomic.new<u64>(0) })
+    let control = match std.hot.try_box_new_shared(OutputControl { state: state.share() }) {
+        .Ok(handle) => handle
+        .Err(refused) => {
+            let OutputControl { state: unused } = move refused
+            unused.release()
+            0
         }
     }
-    let careful = Rt.b_o(Rt.cls(c"AVAudioPlayerNode"), Rt.sel(c"instancesRespondToSelector:"), Rt.sel(c"playAndReturnError:")) != 0
-    let main = Rt.o(engine, Rt.sel(c"mainMixerNode"))
-    AudioEngine { engine, main_mixer: main, mono_format: mono, stereo_format: stereo, worker_queue: hand, realtime: live, render_buffer: create_pcm_buffer(stereo, AUDIO_BLOCK_FRAMES)?, has_safe_play: careful }
-}
-
-// The engine must not start without an output device.
-pub fn AudioEngine.has_output_device(audio: AudioEngine) -> bool needs { Rt } {
-    if !audio.realtime { return true }
-    let f = Rt.o_u(Rt.o(audio.engine, Rt.sel(c"outputNode")), Rt.sel(c"outputFormatForBus:"), 0)
-    Rt.f(f, Rt.sel(c"sampleRate")) > 0.0 && Rt.u32_of(f, Rt.sel(c"channelCount")) > 0
-}
-
-pub fn AudioEngine.start(audio: AudioEngine) -> bool needs { Rt } {
-    if !audio.has_output_device() { return false }
-    if !audio.realtime {
-        let err: u64 = 0
-        return Rt.b_e(audio.engine, Rt.sel(c"startAndReturnError:"), mut err) != 0
+    let worker = match std.hot.try_box_new_shared_with_key(OutputWorker { state: move state, unit: 0, is_ready: false }, OUTPUT_WORKER) {
+        .Ok(handle) => handle
+        .Err(refused) => {
+            let OutputWorker { state: unused, .. } = move refused
+            unused.release()
+            0
+        }
     }
-    Rt.v_ooo(audio.engine, Rt.sel(c"connect:to:format:"), audio.main_mixer, Rt.o(audio.engine, Rt.sel(c"outputNode")), .None)
-    run_on_worker(audio.worker_queue, audio.engine, Rt.sel(c"prepare"))
-    run_on_worker(audio.worker_queue, audio.engine, Rt.sel(c"startAndReturnError:"))
-    true
+    let engine = AudioEngine { control, worker, queue: Rt.create_queue(c"hemoglobine.audio.output", 0), realtime: true }
+    if control != 0 && worker != 0 { engine.give_order(.Prepare) }
+    AudioStartup { engine }
 }
 
-pub fn AudioEngine.is_running(audio: AudioEngine) -> bool needs { Rt } { Rt.b(audio.engine, Rt.sel(c"isRunning")) != 0 }
-pub fn AudioEngine.is_busy(audio: AudioEngine) -> bool needs { Rt } { Rt.u(audio.worker_queue, Rt.sel(c"operationCount")) > 0 }
-pub fn AudioEngine.pause(audio: AudioEngine) needs { Rt } {
-    if audio.realtime { run_on_worker(audio.worker_queue, audio.engine, Rt.sel(c"pause")) } else { Rt.v(audio.engine, Rt.sel(c"pause")) }
-}
-pub fn AudioEngine.stop(audio: AudioEngine) needs { Rt } { Rt.v(audio.engine, Rt.sel(c"stop")) }
-pub fn AudioEngine.set_volume(audio: AudioEngine, gain: f32) needs { Rt } { Rt.v_f32(audio.main_mixer, Rt.sel(c"setOutputVolume:"), gain) }
+pub fn AudioStartup.is_live(startup: AudioStartup) -> bool { startup.engine.realtime }
 
-pub fn AudioEngine.create_bus(audio: AudioEngine) -> AudioBus needs { Rt } {
-    let b = Rt.o(Rt.cls(c"AVAudioMixerNode"), Rt.sel(c"new"))
-    Rt.v_o(audio.engine, Rt.sel(c"attachNode:"), .Some(b))
-    Rt.v_ooo(audio.engine, Rt.sel(c"connect:to:format:"), b, audio.main_mixer, .Some(audio.stereo_format))
-    AudioBus { id: b }
+// The output gives `context` to `hemoglobine_render_sound` with each block. It is silent until `start`.
+pub fn AudioEngine.open(audio_startup: AudioStartup, context: u64) -> AudioEngine fails { AudioError } {
+    let engine = audio_startup.engine
+    if !engine.realtime { return engine }
+    if engine.control == 0 || engine.worker == 0 { fail AudioError { message: "no room for the state of the sound output" } }
+    engine.with_state({ state => state.context.store(context, .Release) })
+    engine
 }
 
-pub fn AudioBus.set_pan(bus: AudioBus, side: f32) needs { Rt } { Rt.v_f32(bus.id, Rt.sel(c"setPan:"), side) }
-pub fn AudioBus.set_volume(bus: AudioBus, gain: f32) needs { Rt } { Rt.v_f32(bus.id, Rt.sel(c"setOutputVolume:"), gain) }
+priv fn AudioEngine.with_state<R>(engine: AudioEngine, f: |OutputState| -> R from { f }) -> R { std.hot.with_box<OutputControl, R>(engine.control, { control => control.state.with(f) }) }
 
-pub fn AudioEngine.create_low_pass_bus(audio: AudioEngine, hz: f32) -> (AudioBus, LowPassFilter) needs { Rt } {
-    let bus = audio.create_bus()
-    let eq = Rt.o_u(Rt.o(Rt.cls(c"AVAudioUnitEQ"), Rt.sel(c"alloc")), Rt.sel(c"initWithNumberOfBands:"), 1)
-    let band = Rt.o_u(Rt.o(eq, Rt.sel(c"bands")), Rt.sel(c"objectAtIndex:"), 0)
-    Rt.v_u(band, Rt.sel(c"setFilterType:"), 1)
-    Rt.v_f32(band, Rt.sel(c"setFrequency:"), hz)
-    Rt.v_b(band, Rt.sel(c"setBypass:"), 0)
-    Rt.v_o(audio.engine, Rt.sel(c"attachNode:"), .Some(eq))
-    let join = Rt.sel(c"connect:to:format:")
-    Rt.v_ooo(audio.engine, join, bus.id, eq, .Some(audio.stereo_format))
-    Rt.v_ooo(audio.engine, join, eq, audio.main_mixer, .Some(audio.stereo_format))
-    (bus, LowPassFilter { id: eq })
+priv fn AudioEngine.give_order(engine: AudioEngine, order: OutputOrder) needs { Rt } {
+    engine.with_state({ state =>
+        state.order.store(order.code(), .Release)
+        let _ = state.pending.fetch_add(1, .AcqRel)
+    })
+    // The names below keep the two functions in a program, because only the system calls them.
+    if false {
+        update_output(0)
+        let _ = fill_output(0, 0, 0, 0, 0, 0)
+    }
+    Rt.run_soon(engine.queue, engine.worker, Rt.output_job())
 }
 
-pub fn LowPassFilter.set_enabled(low_pass_filter: LowPassFilter, on: bool) needs { Rt } { Rt.v_b(low_pass_filter.id, Rt.sel(c"setBypass:"), if on { 0 } else { 1 }) }
+// It works in the background: the output runs when its blocks come. `rebuild` makes the unit anew, for an output that has gone silent.
+pub fn AudioEngine.start(engine: AudioEngine, rebuild: bool = false) needs { Rt } { if engine.realtime { engine.give_order(if rebuild { .Rebuild } else { .Start }) } }
+pub fn AudioEngine.pause(engine: AudioEngine) needs { Rt } { if engine.realtime { engine.give_order(.Stop) } }
+pub fn AudioEngine.is_busy(engine: AudioEngine) -> bool { engine.realtime && engine.with_state({ state => state.pending.load(.Acquire) > 0 }) }
 
-priv fn create_player_node(audio: AudioEngine, to: AudioBus, format: Id) -> AudioVoice needs { Rt } {
-    let p = Rt.o(Rt.cls(c"AVAudioPlayerNode"), Rt.sel(c"new"))
-    Rt.v_o(audio.engine, Rt.sel(c"attachNode:"), .Some(p))
-    Rt.v_ooo(audio.engine, Rt.sel(c"connect:to:format:"), p, to.id, .Some(format))
-    AudioVoice { id: p }
+// When a block is heard whose host time came with `hemoglobine_render_sound`, in seconds of `system_uptime`.
+pub fn AudioEngine.heard_time(engine: AudioEngine, host_time: u64) -> f64 needs { Rt } {
+    let latency = if engine.realtime { engine.with_state({ state => std.f64.from_bits(state.latency.load(.Relaxed)) }) } else { 0.0 }
+    Rt.f_u(Rt.cls(c"AVAudioTime"), Rt.sel(c"secondsForHostTime:"), host_time) + latency
 }
 
-pub fn AudioEngine.create_voice(audio: AudioEngine, to: AudioBus) -> AudioVoice needs { Rt } { create_player_node(audio, to, audio.mono_format) }
-pub fn AudioEngine.create_stereo_voice(audio: AudioEngine, to: AudioBus) -> AudioVoice needs { Rt } { create_player_node(audio, to, audio.stereo_format) }
-pub fn AudioEngine.create_pitched_voice(audio: AudioEngine, to: AudioBus) -> (AudioVoice, PitchControl) needs { Rt } {
-    let g = Rt.o(Rt.cls(c"AVAudioUnitVarispeed"), Rt.sel(c"new"))
-    Rt.v_o(audio.engine, Rt.sel(c"attachNode:"), .Some(g))
-    Rt.v_ooo(audio.engine, Rt.sel(c"connect:to:format:"), g, to.id, .Some(audio.mono_format))
-    (create_player_node(audio, AudioBus { id: g }, audio.mono_format), PitchControl { id: g })
-}
-pub fn PitchControl.set_rate(pitch_control: PitchControl, x: f32) needs { Rt } { Rt.v_f32(pitch_control.id, Rt.sel(c"setRate:"), x) }
-pub fn AudioEngine.create_file_voice(audio: AudioEngine, to: AudioBus, file: AudioFile) -> AudioVoice needs { Rt } { create_player_node(audio, to, file.format) }
-
-pub fn AudioEngine.create_variable_speed_voice(audio: AudioEngine, to: AudioBus, file: AudioFile) -> (AudioVoice, SpeedControl) needs { Rt } {
-    let s = Rt.o(Rt.cls(c"AVAudioUnitVarispeed"), Rt.sel(c"new"))
-    Rt.v_o(audio.engine, Rt.sel(c"attachNode:"), .Some(s))
-    let voice = create_player_node(audio, AudioBus { id: s }, file.format)
-    Rt.v_ooo(audio.engine, Rt.sel(c"connect:to:format:"), s, to.id, .Some(file.format))
-    (voice, SpeedControl { id: s })
-}
-
-pub fn SpeedControl.set_rate(speed_control: SpeedControl, rate: f32) needs { Rt } { Rt.v_f32(speed_control.id, Rt.sel(c"setRate:"), rate) }
-
-pub fn AudioEngine.create_clip(audio: AudioEngine, samples: [f32]) -> AudioClip needs { Rt } fails { AudioError } {
-    let id = create_pcm_buffer(audio.mono_format, samples.len())?
-    let _ = Rt.copy_f32s(channel_addresses(id, false)[0], samples, samples.len() * 4)
-    AudioClip { id: id, frame_count: samples.len() }
-}
-
-// Never refill it while a voice is playing it.
-pub fn AudioEngine.create_stereo_clip(audio: AudioEngine, frames: u64) -> AudioClip needs { Rt } fails { AudioError } { AudioClip { id: create_pcm_buffer(audio.stereo_format, frames)?, frame_count: frames } }
-
-pub fn AudioClip.fill(mut clip: AudioClip, left: [f32], right: [f32]) needs { Rt } {
-    let count = left.len()
-    assert right.len() == count && count <= Rt.u32_of(clip.id, Rt.sel(c"frameCapacity")).to_u64()
-    clip.frame_count = count
-    Rt.v_u32(clip.id, Rt.sel(c"setFrameLength:"), count.to_u32())
-    let at = channel_addresses(clip.id, true)
-    let _ = Rt.copy_f32s(at[0], left, count * 4)
-    let _ = Rt.copy_f32s(at[1], right, count * 4)
+// The jobs of one queue run one after the other, so nobody else holds the box of the worker.
+@c_fn("hemoglobine_update_audio_output")
+priv fn update_output(context: u64) needs { Rt } {
+    let .Claimed((lease, taken)) = std.hot.try_box_lease(context, OUTPUT_WORKER) else { return }
+    let OutputWorker { state, unit, is_ready } = move taken
+    let pool = Rt.pool_push()
+    let (order, sound) = state.with({ shared => (order_of(shared.order.swap(0, .AcqRel)), shared.context.load(.Acquire)) })
+    if order == .Rebuild && unit != 0 {
+        close_unit(unit)
+        unit = 0
+    }
+    if order == .Stop && unit != 0 { let _ = Rt.stop_unit(unit) }
+    if (order == .Prepare || order == .Start || order == .Rebuild) && unit == 0 {
+        unit = open_unit()
+        is_ready = false
+    }
+    if (order == .Start || order == .Rebuild) && unit != 0 {
+        is_ready = is_ready || connect_unit(unit, sound)
+        if is_ready && Rt.start_unit(unit) == 0 {
+            let latency = unit_latency(unit)
+            state.with({ shared => shared.latency.store(latency.to_bits(), .Relaxed) })
+        } else {
+            close_unit(unit)
+            unit = 0
+        }
+    }
+    Rt.pool_pop(pool)
+    let _ = state.with({ shared => shared.pending.fetch_sub(1, .AcqRel) })
+    std.hot.box_restore(move lease, OutputWorker { state: move state, unit, is_ready })
 }
 
-pub fn AudioClip.free(move clip: AudioClip) needs { Rt } { Rt.v(clip.id, Rt.sel(c"release")) }
+// The numbers of the headers AUComponent.h, AudioUnitProperties.h, CoreAudioBaseTypes.h and AudioHardwareBase.h.
+priv const DEFAULT_OUTPUT: [u32; 5] = [0x61756F75, 0x64656620, 0x6170706C, 0, 0]
+priv const STREAM_FORMAT: u32 = 8
+priv const UNIT_LATENCY: u32 = 12
+priv const RENDER_CALLBACK: u32 = 23
+priv const DEVICE_LATENCY: u32 = 0x6C746E63
+priv const DEVICE_SAMPLE_RATE: u32 = 0x6E737274
+priv const GLOBAL_SCOPE: u32 = 0
+priv const INPUT_SCOPE: u32 = 1
+priv const OUTPUT_SCOPE: u32 = 2
+priv const LINEAR_PCM: u64 = 0x6C70636D
+priv const PACKED_FLOATS: u64 = 9
 
-// A voice that plays the old clip keeps it until it is done.
-pub fn AudioClip.replace(mut clip: AudioClip, move replacement: AudioClip) needs { Rt } { std.mem.replace(mut clip, move replacement).free() }
+priv fn open_unit() -> u64 needs { Rt } {
+    let component = Rt.find_component(0, DEFAULT_OUTPUT)
+    let unit: u64 = 0
+    if component == 0 || Rt.create_unit(component, mut unit) != 0 { return 0 }
+    // The rate, then kind and flags, bytes and frames of a packet, bytes and channels of a frame, and bits of a channel.
+    let format: [u64; 5] = [AUDIO_SAMPLE_RATE.to_f64().to_bits(), LINEAR_PCM | PACKED_FLOATS << 32, 8 | 1 << 32, 8 | 2 << 32, 32]
+    if Rt.set_unit_property(unit, STREAM_FORMAT, INPUT_SCOPE, 0, format, 40) == 0 { return unit }
+    let _ = Rt.free_unit(unit)
+    0
+}
+
+priv fn connect_unit(unit: u64, context: u64) -> bool needs { Rt } { Rt.set_unit_property(unit, RENDER_CALLBACK, INPUT_SCOPE, 0, [Rt.output_callback().raw(), context], 16) == 0 && Rt.initialize_unit(unit) == 0 }
+
+priv fn close_unit(unit: u64) needs { Rt } {
+    let _ = Rt.stop_unit(unit)
+    let _ = Rt.uninitialize_unit(unit)
+    let _ = Rt.free_unit(unit)
+}
+
+priv fn unit_word(unit: u64, property: u32, scope: u32, size: u32) -> u64 needs { Rt } {
+    let word: [u64; 1] = [0]
+    let written = size
+    if Rt.unit_property(unit, property, scope, 0, mut word, mut written) == 0 { word[0] } else { 0 }
+}
+
+priv fn unit_latency(unit: u64) -> f64 needs { Rt } {
+    let device_rate = std.f64.from_bits(unit_word(unit, DEVICE_SAMPLE_RATE, OUTPUT_SCOPE, 8))
+    let device_latency = if device_rate > 0.0 { unit_word(unit, DEVICE_LATENCY, OUTPUT_SCOPE, 4).to_f64() / device_rate } else { 0.0 }
+    std.f64.from_bits(unit_word(unit, UNIT_LATENCY, GLOBAL_SCOPE, 8)) + device_latency
+}
+
+// The system calls this on the thread of the sound. Everything below it allocates nothing, takes no lock and never waits.
+// The host time is the second word of an AudioTimeStamp. The list has one buffer of left and right in turn, whose address is its third word.
+@c_fn("hemoglobine_fill_audio_output")
+priv fn fill_output(context: u64, _flags: u64, time: u64, _bus: u32, frame_count: u32, buffers: u64) -> i32 needs { Rt } {
+    let stamp: [u64; 2] = [0, 0]
+    let list: [u64; 3] = [0, 0, 0]
+    let _ = Rt.words_at(mut stamp, time, 16)
+    let _ = Rt.words_at(mut list, buffers, 24)
+    if list[2] != 0 { Rt.render_sound(context, stamp[1], list[2], 2 * frame_count.to_u64()) }
+    0
+}
+
+pub fn system_uptime() -> f64 needs { Rt } { Rt.f(Rt.o(Rt.cls(c"NSProcessInfo"), Rt.sel(c"processInfo")), Rt.sel(c"systemUptime")) }
+
+// A queue of the system that runs one job after the other, away from the frames and from the thread of the sound.
+@derive(Copy) pub struct AudioWorker { priv queue: u64 }
+
+pub fn AudioWorker.new() -> AudioWorker needs { Rt } { AudioWorker { queue: Rt.create_queue(c"hemoglobine.audio.files", 0) } }
+
+// It calls `hemoglobine_read_sound_files` with `context` after so many seconds.
+pub fn AudioWorker.read_files(worker: AudioWorker, context: u64, delay: f64 = 0.0) needs { Rt } {
+    if delay > 0.0 { Rt.run_later(Rt.time_after(0, (delay * 1.0e9).to_i64()), worker.queue, context, Rt.file_job()) } else { Rt.run_soon(worker.queue, context, Rt.file_job()) }
+}
+
+// A file belongs to one thread at a time.
+pub struct AudioFile { priv id: Id, priv buffer: Id, pub frame_count: u64, pub sample_rate: f64, pub channels: u32 }
 
 pub fn AudioFile.open(path: str) -> AudioFile needs { Rt } fails { AudioError } {
     let url = Rt.o_o(Rt.cls(c"NSURL"), Rt.sel(c"fileURLWithPath:"), ns_string(path))
     let err: u64 = 0
-    let .Some(f) = Rt.o_oe(Rt.o(Rt.cls(c"AVAudioFile"), Rt.sel(c"alloc")), Rt.sel(c"initForReading:error:"), url, mut err) else {
+    let .Some(id) = Rt.o_oe(Rt.o(Rt.cls(c"AVAudioFile"), Rt.sel(c"alloc")), Rt.sel(c"initForReading:error:"), url, mut err) else {
         fail AudioError { message: "$path: ${error_text(err)}" }
     }
-    create_audio_file(f, path)?
-}
-
-priv fn create_audio_file(id: Id, path: str) -> AudioFile needs { Rt } fails { AudioError } {
     let format = Rt.o(id, Rt.sel(c"processingFormat"))
     let channels = Rt.u32_of(format, Rt.sel(c"channelCount"))
     let frames = Rt.u(id, Rt.sel(c"length"))
@@ -202,107 +201,29 @@ priv fn create_audio_file(id: Id, path: str) -> AudioFile needs { Rt } fails { A
         Rt.v(id, Rt.sel(c"release"))
         fail AudioError { message: "$path: $channels channels, $frames frames" }
     }
-    let gap = create_pcm_buffer(format, 256) catch { AudioError { message: what } => {
+    let .Some(buffer) = Rt.maybe_pcm(Rt.o(Rt.cls(c"AVAudioPCMBuffer"), Rt.sel(c"alloc")), Rt.sel(c"initWithPCMFormat:frameCapacity:"), format, AUDIO_BLOCK_FRAMES.to_u32()) else {
         Rt.v(id, Rt.sel(c"release"))
-        fail AudioError { message: what }
-    } }
-    AudioFile { id, format, silence: gap, frame_count: frames, sample_rate: Rt.f(format, Rt.sel(c"sampleRate")), channels }
+        fail AudioError { message: "$path: no buffer of $AUDIO_BLOCK_FRAMES frames" }
+    }
+    AudioFile { id, buffer, frame_count: frames, sample_rate: Rt.f(format, Rt.sel(c"sampleRate")), channels }
 }
 
 pub fn AudioFile.free(move file: AudioFile) needs { Rt } {
     Rt.v(file.id, Rt.sel(c"release"))
-    Rt.v(file.silence, Rt.sel(c"release"))
+    Rt.v(file.buffer, Rt.sel(c"release"))
 }
 
-pub fn AudioEngine.load_file_async(audio: AudioEngine, path: str) -> AudioFileLoad needs { Rt } {
-    let url = Rt.o(Rt.o_o(Rt.cls(c"NSURL"), Rt.sel(c"fileURLWithPath:"), ns_string(path)), Rt.sel(c"retain"))
-    if !audio.realtime { return AudioFileLoad { operation: .None, url, path: path.clone() } }
-    let file = Rt.o(Rt.cls(c"AVAudioFile"), Rt.sel(c"alloc"))
-    let what = Rt.sel(c"initForReading:error:")
-    let call = Rt.o_o(Rt.cls(c"NSInvocation"), Rt.sel(c"invocationWithMethodSignature:"), Rt.o_sel(file, Rt.sel(c"methodSignatureForSelector:"), what))
-    Rt.v_o(call, Rt.sel(c"setTarget:"), .Some(file))
-    Rt.v_sel(call, Rt.sel(c"setSelector:"), what)
-    Rt.v_word(call, Rt.sel(c"setArgument:atIndex:"), [Rt.u(url, Rt.sel(c"self"))], 2)
-    let job = Rt.o_o(Rt.o(Rt.cls(c"NSInvocationOperation"), Rt.sel(c"alloc")), Rt.sel(c"initWithInvocation:"), call)
-    Rt.v_o(audio.worker_queue, Rt.sel(c"addOperation:"), .Some(job))
-    AudioFileLoad { operation: .Some(job), url, path: path.clone() }
-}
+pub fn AudioFile.seek(file: AudioFile, frame: u64) needs { Rt } { Rt.v_u(file.id, Rt.sel(c"setFramePosition:"), std.num.min(frame, file.frame_count)) }
 
-pub fn AudioFileLoad.is_done(audio_file_load: AudioFileLoad) -> bool needs { Rt } { if audio_file_load.operation is .Some(job) { Rt.b(job, Rt.sel(c"isFinished")) != 0 } else { true } }
-
-pub fn AudioFileLoad.finish(move audio_file_load: AudioFileLoad) -> AudioFile needs { Rt } fails { AudioError } {
-    let AudioFileLoad { operation: job, url, path } = audio_file_load
-    let .Some(j) = job else {
-        Rt.v(url, Rt.sel(c"release"))
-        return AudioFile.open(path)?
-    }
-    let file = Rt.maybe(j, Rt.sel(c"result"))
-    Rt.v(j, Rt.sel(c"release"))
-    Rt.v(url, Rt.sel(c"release"))
-    let .Some(x) = file else { fail AudioError { message: "$path does not open" } }
-    create_audio_file(x, path)?
-}
-
-pub fn AudioFile.has_same_format(file: AudioFile, b: AudioFile) -> bool { file.sample_rate == b.sample_rate && file.channels == b.channels }
-
-pub fn AudioEngine.start_voice(audio: AudioEngine, voice: AudioVoice) needs { Rt } {
-    if audio.realtime && audio.has_safe_play { return run_on_worker(audio.worker_queue, voice.id, Rt.sel(c"playAndReturnError:")) }
-    if !audio.is_running() { return }
-    Rt.v(voice.id, Rt.sel(c"play"))
-}
-
-pub fn AudioEngine.can_queue_voice_starts(audio: AudioEngine) -> bool { !audio.realtime || audio.has_safe_play }
-
-pub fn AudioVoice.is_playing(voice: AudioVoice) -> bool needs { Rt } { Rt.b(voice.id, Rt.sel(c"isPlaying")) != 0 }
-
-pub fn AudioEngine.pause_voice(audio: AudioEngine, voice: AudioVoice) needs { Rt } {
-    if audio.realtime { run_on_worker(audio.worker_queue, voice.id, Rt.sel(c"pause")) } else { Rt.v(voice.id, Rt.sel(c"pause")) }
-}
-
-pub fn AudioVoice.set_volume(voice: AudioVoice, gain: f32) needs { Rt } { Rt.v_f32(voice.id, Rt.sel(c"setVolume:"), gain) }
-pub fn AudioVoice.set_pan(voice: AudioVoice, side: f32) needs { Rt } { Rt.v_f32(voice.id, Rt.sel(c"setPan:"), side) }
-pub fn AudioVoice.schedule_clip(voice: AudioVoice, clip: AudioClip, round: bool) needs { Rt } {
-    Rt.v_clip(voice.id, Rt.sel(c"scheduleBuffer:atTime:options:completionHandler:"), clip.id, .None, if round { 3 } else { 2 }, .None)
-}
-pub fn AudioEngine.schedule_file(audio: AudioEngine, voice: AudioVoice, file: AudioFile, from: u64) needs { Rt } {
-    Rt.v_clip(voice.id, Rt.sel(c"scheduleBuffer:atTime:options:completionHandler:"), file.silence, .None, 2, .None)
-    if from >= file.frame_count { return }
-    let what = Rt.sel(c"scheduleSegment:startingFrame:frameCount:atTime:completionHandler:")
-    if !audio.realtime { return Rt.v_track(voice.id, what, file.id, from.to_i64(), (file.frame_count - from).to_u32(), .None, .None) }
-    let call = Rt.o_o(Rt.cls(c"NSInvocation"), Rt.sel(c"invocationWithMethodSignature:"), Rt.o_sel(voice.id, Rt.sel(c"methodSignatureForSelector:"), what))
-    Rt.v_o(call, Rt.sel(c"setTarget:"), .Some(voice.id))
-    Rt.v_sel(call, Rt.sel(c"setSelector:"), what)
-    let set = Rt.sel(c"setArgument:atIndex:")
-    Rt.v_word(call, set, [Rt.u(file.id, Rt.sel(c"self"))], 2)
-    Rt.v_word(call, set, [from], 3)
-    Rt.v_word(call, set, [file.frame_count - from], 4)
-    let job = Rt.o_o(Rt.o(Rt.cls(c"NSInvocationOperation"), Rt.sel(c"alloc")), Rt.sel(c"initWithInvocation:"), call)
-    Rt.v_o(audio.worker_queue, Rt.sel(c"addOperation:"), .Some(job))
-    Rt.v(job, Rt.sel(c"release"))
-}
-
-pub fn system_uptime() -> f64 needs { Rt } { Rt.f(Rt.o(Rt.cls(c"NSProcessInfo"), Rt.sel(c"processInfo")), Rt.sel(c"systemUptime")) }
-
-pub fn AudioEngine.voice_output_time(audio: AudioEngine, voice: AudioVoice) -> Option<f64> needs { Rt } {
-    let pool = Rt.pool_push()
-    defer Rt.pool_pop(pool)
-    let .Some(t) = Rt.maybe(voice.id, Rt.sel(c"lastRenderTime")) else { return .None }
-    let at = Rt.f_u(Rt.cls(c"AVAudioTime"), Rt.sel(c"secondsForHostTime:"), Rt.u(t, Rt.sel(c"hostTime")))
-    .Some(at + Rt.f(Rt.o(audio.engine, Rt.sel(c"outputNode")), Rt.sel(c"presentationLatency")))
-}
-
-pub fn AudioEngine.render(audio: AudioEngine, frames: u64, mut out: Vec<f32>) needs { Rt } fails { AudioError } {
+// It reads the next frames and answers how many: at most `AUDIO_BLOCK_FRAMES`, and 0 at the end. A file with one channel fills both sides.
+pub fn AudioFile.read(file: AudioFile, mut left: Vec<f32>, mut right: Vec<f32>) -> u64 needs { Rt } {
+    assert left.len() >= AUDIO_BLOCK_FRAMES && right.len() >= AUDIO_BLOCK_FRAMES
     let err: u64 = 0
-    let how = Rt.i_render(audio.engine, Rt.sel(c"renderOffline:toBuffer:error:"), frames.to_u32(), audio.render_buffer, mut err)
-    if how != 0 { fail AudioError { message: "rendering gave $how: ${error_text(err)}" } }
-    let n = Rt.u32_of(audio.render_buffer, Rt.sel(c"frameLength")).to_u64()
-    let at = channel_addresses(audio.render_buffer, true)
-    let l: Vec<f32> = Vec.filled(n, 0.0)
-    let r: Vec<f32> = Vec.filled(n, 0.0)
-    let _ = Rt.f32s_at(mut l, at[0], n * 4)
-    let _ = Rt.f32s_at(mut r, at[1], n * 4)
-    for i in 0..n {
-        out.push(l[i])
-        out.push(r[i])
-    }
+    if Rt.b_read(file.id, Rt.sel(c"readIntoBuffer:frameCount:error:"), file.buffer, AUDIO_BLOCK_FRAMES.to_u32(), mut err) == 0 { return 0 }
+    let count = Rt.u32_of(file.buffer, Rt.sel(c"frameLength")).to_u64()
+    let channels: [u64; 2] = [0, 0]
+    let _ = Rt.words_at(mut channels, Rt.u(file.buffer, Rt.sel(c"floatChannelData")), 8 * file.channels.to_u64())
+    let _ = Rt.f32s_at(mut left, channels[0], count * 4)
+    let _ = Rt.f32s_at(mut right, if file.channels == 2 { channels[1] } else { channels[0] }, count * 4)
+    count
 }
