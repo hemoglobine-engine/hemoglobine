@@ -134,9 +134,10 @@ fn Voice.finish_clip(mut voice: Voice, clip: Clip, first_step: f64, last_step: f
 
 // A voice without enough frames goes to silence in its last whole block and waits there, so a slow disk makes a gap but no click. A voice
 // in time does not wait: its place goes on, and it is heard again as soon as the stream has caught up.
-fn Voice.render_stream(mut voice: Voice, stream: Stream, frame: u64, mut resampler: Resampler, mut left: Vec<f32>, mut right: Vec<f32>, mut bus: Bus) {
+fn Voice.render_stream(mut voice: Voice, stream: Stream, frame: u64, mut resampler: Resampler, mut left: Vec<f32>, mut right: Vec<f32>, mut bus: Bus) -> Option<SpotBlock> {
     let (written, has_ended) = stream.supply()
-    let (first_step, last_step) = voice.advance_step(stream.sample_rate())
+    let in_space = voice.space.is_some()
+    let (first_step, last_step) = if in_space { voice.spot_steps(stream.sample_rate()) } else { voice.advance_step(stream.sample_rate()) }
     let next = end_of_block(voice.position, first_step, last_step)
     let needed = end_of_block(next, last_step, last_step) + margin_for(last_step).to_f64() + 2.0
     let is_supplied = has_ended || needed <= written.to_f64()
@@ -145,16 +146,32 @@ fn Voice.render_stream(mut voice: Voice, stream: Stream, frame: u64, mut resampl
         let _ = voice.fade.advance()
         if voice.is_in_time { voice.position = next }
         voice.finish_fade()
-        return
+        return .None
     }
     let (first_supply, last_supply) = voice.supply.advance()
-    resampler.read_stream(stream, false, written, voice.position, first_step, last_step, mut left)
-    resampler.read_stream(stream, true, written, voice.position, first_step, last_step, mut right)
-    voice.apply_edges(frame, true, mut left, mut right)
-    voice.add_to_bus(true, first_supply, last_supply, mut left, mut right, mut bus)
+    // Virtual streams keep their place in the ring without filtering the samples.
+    let audible = !in_space || !voice.spot.is_virtual
+    if audible {
+        resampler.read_stream(stream, false, written, voice.position, first_step, last_step, mut left)
+        resampler.read_stream(stream, true, written, voice.position, first_step, last_step, mut right)
+        voice.apply_edges(frame, true, mut left, mut right)
+    }
+    let routed: Option<SpotBlock> = .None
+    if in_space {
+        let (first_frequency, last_frequency) = voice.low_pass.advance()
+        let (left_gain, right_gain) = voice.advance_gains(first_supply, last_supply)
+        if audible {
+            // Stereo to mono, as for a clip in Voice.read_spot.
+            for k in 0..BLOCK_FRAMES { left[k] = 0.5 * (left[k] + right[k]) }
+            voice.muffle(false, first_frequency, last_frequency, mut left, mut right)
+            routed = .Some(SpotBlock { first_step, last_step, left_gain, right_gain })
+        }
+    } else { voice.add_to_bus(true, first_supply, last_supply, mut left, mut right, mut bus) }
     voice.position = next
-    if has_ended && next >= written.to_f64() + margin_for(last_step).to_f64() { voice.state = .Idle }
+    let tail = if in_space { TAIL_FRAMES * last_step } else { 0.0 }
+    if has_ended && next >= written.to_f64() + margin_for(last_step).to_f64() + tail { voice.state = .Idle }
     voice.finish_fade()
+    routed
 }
 
 priv fn Voice.finish_fade(mut voice: Voice) {
