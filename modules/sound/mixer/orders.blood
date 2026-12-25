@@ -1,0 +1,121 @@
+namespace mixer
+
+@derive(Copy) enum Order {
+    Start { voice: u64, number: u64, start: VoiceStart }
+    Stop { voice: u64, number: u64, time: f32 }
+    Pause { voice: u64, number: u64, time: f32 }
+    Resume { voice: u64, number: u64, time: f32 }
+    SetGains { voice: u64, number: u64, left: f32, right: f32, time: f32 }
+    SetRate { voice: u64, number: u64, rate: f32, time: f32 }
+    SetLowPass { voice: u64, number: u64, frequency: f32, time: f32 }
+    Seek { voice: u64, number: u64, frame: u64 }
+    StopAll { time: f32 }
+    SetVolume { bus: u64, volume: f32, time: f32 }
+    SetMuted { bus: u64, muted: bool, time: f32 }
+    SetSendLevel { send: u64, level: f32, time: f32 }
+    SetEffectMix { effect: u64, mix: f32, time: f32 }
+    SetEffectFrequency { effect: u64, frequency: f32, time: f32 }
+}
+
+priv const WORDS_PER_ORDER: u64 = 8
+
+priv fn join(low: f32, high: f32) -> u64 { low.to_bits().to_u64() | high.to_bits().to_u64() << 32 }
+priv fn low_half(word: u64) -> f32 { std.f32.from_bits((word & 0xFFFFFFFF).to_u32()) }
+priv fn high_half(word: u64) -> f32 { std.f32.from_bits((word >> 32).to_u32()) }
+
+priv fn encode(order: Order) -> [u64; 8] {
+    match order {
+        .Start { voice, number, start } => {
+            let looped = if start.looped { 1u64 << 8 } else { 0 }
+            let ranked = if start.priority.is_some() { 1u64 << 9 } else { 0 }
+            [looped | ranked | start.bus.index << 16 | voice << 32, number, join(start.left_gain, start.right_gain), join(start.rate, start.low_pass), join(start.fade_time, 0.0), start.clip.index, start.first_frame, start.priority ?? 0]
+        }
+        .Stop { voice, number, time } => [1 | voice << 32, number, join(time, 0.0), 0, 0, 0, 0, 0]
+        .Pause { voice, number, time } => [2 | voice << 32, number, join(time, 0.0), 0, 0, 0, 0, 0]
+        .Resume { voice, number, time } => [3 | voice << 32, number, join(time, 0.0), 0, 0, 0, 0, 0]
+        .SetGains { voice, number, left, right, time } => [4 | voice << 32, number, join(time, 0.0), join(left, right), 0, 0, 0, 0]
+        .SetRate { voice, number, rate, time } => [5 | voice << 32, number, join(time, rate), 0, 0, 0, 0, 0]
+        .SetLowPass { voice, number, frequency, time } => [6 | voice << 32, number, join(time, frequency), 0, 0, 0, 0, 0]
+        .Seek { voice, number, frame } => [7 | voice << 32, number, frame, 0, 0, 0, 0, 0]
+        .StopAll { time } => [8, 0, join(time, 0.0), 0, 0, 0, 0, 0]
+        .SetVolume { bus, volume, time } => [9 | bus << 32, 0, join(time, volume), 0, 0, 0, 0, 0]
+        .SetMuted { bus, muted, time } => [10 | bus << 32, if muted { 1 } else { 0 }, join(time, 0.0), 0, 0, 0, 0, 0]
+        .SetSendLevel { send, level, time } => [11 | send << 32, 0, join(time, level), 0, 0, 0, 0, 0]
+        .SetEffectMix { effect, mix, time } => [12 | effect << 32, 0, join(time, mix), 0, 0, 0, 0, 0]
+        .SetEffectFrequency { effect, frequency, time } => [13 | effect << 32, 0, join(time, frequency), 0, 0, 0, 0, 0]
+    }
+}
+
+priv fn decode(words: [u64; 8]) -> Order {
+    let (index, number, time, value) = (words[0] >> 32, words[1], low_half(words[2]), high_half(words[2]))
+    match words[0] & 0xFF {
+        0 => {
+            let start = VoiceStart {
+                clip: ClipId { index: words[5] }
+                bus: BusId { index: words[0] >> 16 & 0xFFFF }
+                left_gain: low_half(words[2])
+                right_gain: high_half(words[2])
+                rate: low_half(words[3])
+                low_pass: high_half(words[3])
+                looped: words[0] >> 8 & 1 == 1
+                first_frame: words[6]
+                fade_time: low_half(words[4])
+                priority: if words[0] >> 9 & 1 == 1 { .Some(words[7]) } else { .None }
+            }
+            .Start { voice: index, number, start }
+        }
+        1 => .Stop { voice: index, number, time }
+        2 => .Pause { voice: index, number, time }
+        3 => .Resume { voice: index, number, time }
+        4 => .SetGains { voice: index, number, left: low_half(words[3]), right: high_half(words[3]), time }
+        5 => .SetRate { voice: index, number, rate: value, time }
+        6 => .SetLowPass { voice: index, number, frequency: value, time }
+        7 => .Seek { voice: index, number, frame: words[2] }
+        8 => .StopAll { time }
+        9 => .SetVolume { bus: index, volume: value, time }
+        10 => .SetMuted { bus: index, muted: number == 1, time }
+        11 => .SetSendLevel { send: index, level: value, time }
+        12 => .SetEffectMix { effect: index, mix: value, time }
+        _ => .SetEffectFrequency { effect: index, frequency: value, time }
+    }
+}
+
+// One thread writes and one thread reads, and neither ever waits. The counters lie apart, so the two threads do not share a cache line.
+struct OrderQueue {
+    priv words: Vec<std.sync.Atomic<u64>>
+    priv capacity: u64
+    priv written: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv read: std.sync.CachePadded<std.sync.Atomic<u64>>
+}
+
+fn OrderQueue.new(capacity: u64) -> OrderQueue {
+    OrderQueue {
+        words: std.Vec.zeroed_atomic_u64(capacity * WORDS_PER_ORDER), capacity, written: std.sync.CachePadded.new(std.sync.Atomic.new<u64>(0)), read: std.sync.CachePadded.new(std.sync.Atomic.new<u64>(0))
+    }
+}
+
+fn OrderQueue.capacity(queue: OrderQueue) -> u64 { queue.capacity }
+
+fn OrderQueue.room(queue: OrderQueue) -> u64 { queue.capacity - (queue.written.value.load(.Relaxed) - queue.read.value.load(.Acquire)) }
+
+fn OrderQueue.push(queue: OrderQueue, order: Order) -> bool {
+    if queue.room() == 0 { return false }
+    let written = queue.written.value.load(.Relaxed)
+    let first = written % queue.capacity * WORDS_PER_ORDER
+    let encoded = encode(order)
+    let words = queue.words.view_of()
+    for i in 0..WORDS_PER_ORDER { words[first + i].store(encoded[i], .Relaxed) }
+    queue.written.value.store(written + 1, .Release)
+    true
+}
+
+fn OrderQueue.pop(queue: OrderQueue) -> Option<Order> {
+    let read = queue.read.value.load(.Relaxed)
+    if read == queue.written.value.load(.Acquire) { return .None }
+    let first = read % queue.capacity * WORDS_PER_ORDER
+    let words = queue.words.view_of()
+    let encoded: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..WORDS_PER_ORDER { encoded[i] = words[first + i].load(.Relaxed) }
+    queue.read.value.store(read + 1, .Release)
+    .Some(decode(encoded))
+}

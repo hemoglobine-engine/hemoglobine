@@ -1,0 +1,131 @@
+namespace mixer
+
+// It names one start of a voice. After the voice plays something else, orders for the old start do nothing.
+@derive(Copy, Eq) pub struct VoiceId { index: u64, number: u64 }
+
+// The side of the game. One thread of the game gives orders, and the thread of the sound renders with `Mixer.render`.
+// Everything that both sides touch is atomic, so no side waits for the other. An order answers false when the queue is full, and then nothing changes.
+pub struct Desk {
+    orders: OrderQueue
+    clips: Vec<Clip>
+    priv clip_count: u64 = 0
+    priv voice_count: u64
+    priv started: Vec<std.sync.Atomic<u64>>
+    ended: Vec<std.sync.Atomic<u64>>
+    positions: Vec<std.sync.Atomic<u64>>
+    levels: Vec<std.sync.Atomic<u64>>
+    limiter_gain: std.sync.Atomic<u32>
+    rendered_frames: std.sync.Atomic<u64>
+}
+
+pub fn Desk.new(setup: Setup) -> Desk {
+    assert setup.voice_count > 0 && setup.voice_count < 1 << 32 && setup.buses.len() < 1 << 16
+    // A snapshot must always find room beside the orders of a frame.
+    let capacity = std.num.max(setup.order_count, 4 * Snapshot.new(setup).order_count())
+    Desk {
+        orders: OrderQueue.new(capacity), clips: Vec.from_fn(setup.clip_count, { _ => Clip.empty() }), voice_count: setup.voice_count, started: std.Vec.zeroed_atomic_u64(setup.voice_count), ended: std.Vec.zeroed_atomic_u64(setup.voice_count)
+        positions: std.Vec.zeroed_atomic_u64(setup.voice_count), levels: std.Vec.zeroed_atomic_u64(2 * setup.buses.len()), limiter_gain: std.sync.Atomic.new<u32>((1.0f32).to_bits()), rendered_frames: std.sync.Atomic.new<u64>(0)
+    }
+}
+
+// A clip can come while the mixer renders: it lies in a place that no voice reads before an order names it, and the list never moves.
+// It answers `.None` when `Setup.clip_count` clips are there. A clip stays until the desk goes.
+pub fn Desk.add_clip(mut desk: Desk, move samples: Vec<f32>, sample_rate: f32 = SAMPLE_RATE) -> Option<ClipId> { desk.add_stereo_clip(move samples, [], sample_rate) }
+
+pub fn Desk.add_stereo_clip(mut desk: Desk, move left: Vec<f32>, move right: Vec<f32>, sample_rate: f32 = SAMPLE_RATE) -> Option<ClipId> {
+    assert left.len() > 0 && (right.len() == 0 || right.len() == left.len()) && sample_rate > 0.0
+    if desk.clip_count == desk.clips.len() { return .None }
+    let index = desk.clip_count
+    desk.clips[index] = Clip.new(move left, move right, sample_rate)
+    desk.clip_count += 1
+    .Some(ClipId { index })
+}
+
+pub fn Desk.clip_duration(desk: Desk, clip: ClipId) -> f32 { desk.clips[clip.index].left.len().to_f32() / desk.clips[clip.index].sample_rate }
+
+pub fn Desk.clip_peak(desk: Desk, clip: ClipId) -> f32 { desk.clips[clip.index].peak }
+
+// The first voice of a range that plays nothing.
+pub fn Desk.find_free_voice(desk: Desk, first: u64, count: u64) -> Option<u64> {
+    let (started, ended) = (desk.started.view_of(), desk.ended.view_of())
+    for i in first..first + count { if started[i].load(.Relaxed) == ended[i].load(.Acquire) { return .Some(i) } }
+    .None
+}
+
+// It starts a clip on the voice with this index. What played there fades out in one block on a spare voice.
+pub fn Desk.start(desk: Desk, voice: u64, start: VoiceStart) -> Option<VoiceId> {
+    assert voice < desk.voice_count && start.clip.index < desk.clip_count && start.bus.index < desk.levels.len() / 2
+    let started = desk.started.view_of()
+    let number = started[voice].load(.Relaxed) + 1
+    let clean = VoiceStart { left_gain: clean_gain(start.left_gain), right_gain: clean_gain(start.right_gain), rate: clean_gain(start.rate), low_pass: clean_low_pass(start.low_pass), fade_time: clean_gain(start.fade_time), ..start }
+    if !desk.orders.push(.Start { voice, number, start: clean }) { return .None }
+    started[voice].store(number, .Relaxed)
+    .Some(VoiceId { index: voice, number })
+}
+
+pub fn Desk.stop(desk: Desk, voice: VoiceId, time: f32 = 0.0) -> bool { desk.orders.push(.Stop { voice: voice.index, number: voice.number, time }) }
+pub fn Desk.stop_all(desk: Desk, time: f32 = 0.0) -> bool { desk.orders.push(.StopAll { time }) }
+pub fn Desk.pause(desk: Desk, voice: VoiceId, time: f32 = 0.0) -> bool { desk.orders.push(.Pause { voice: voice.index, number: voice.number, time }) }
+pub fn Desk.resume(desk: Desk, voice: VoiceId, time: f32 = 0.0) -> bool { desk.orders.push(.Resume { voice: voice.index, number: voice.number, time }) }
+pub fn Desk.seek(desk: Desk, voice: VoiceId, frame: u64) -> bool { desk.orders.push(.Seek { voice: voice.index, number: voice.number, frame }) }
+
+pub fn Desk.set_gains(desk: Desk, voice: VoiceId, left: f32, right: f32, time: f32 = 0.0) -> bool {
+    desk.orders.push(.SetGains { voice: voice.index, number: voice.number, left: clean_gain(left), right: clean_gain(right), time })
+}
+pub fn Desk.set_rate(desk: Desk, voice: VoiceId, rate: f32, time: f32 = 0.0) -> bool { desk.orders.push(.SetRate { voice: voice.index, number: voice.number, rate: clean_gain(rate), time }) }
+pub fn Desk.set_low_pass(desk: Desk, voice: VoiceId, frequency: f32, time: f32 = 0.0) -> bool {
+    desk.orders.push(.SetLowPass { voice: voice.index, number: voice.number, frequency: clean_low_pass(frequency), time })
+}
+
+pub fn Desk.set_volume(desk: Desk, bus: BusId, volume: f32, time: f32 = 0.0) -> bool { desk.orders.push(.SetVolume { bus: bus.index, volume: clean_gain(volume), time }) }
+pub fn Desk.set_muted(desk: Desk, bus: BusId, muted: bool, time: f32 = 0.0) -> bool { desk.orders.push(.SetMuted { bus: bus.index, muted, time }) }
+pub fn Desk.set_send_level(desk: Desk, send: SendId, level: f32, time: f32 = 0.0) -> bool { desk.orders.push(.SetSendLevel { send: send.index, level: clean_gain(level), time }) }
+pub fn Desk.set_effect_mix(desk: Desk, effect: EffectId, mix: f32, time: f32 = 0.0) -> bool { desk.orders.push(.SetEffectMix { effect: effect.index, mix: clean_share(mix), time }) }
+// Only the three filters have a frequency.
+pub fn Desk.set_effect_frequency(desk: Desk, effect: EffectId, frequency: f32, time: f32 = 0.0) -> bool { desk.orders.push(.SetEffectFrequency { effect: effect.index, frequency: clean_gain(frequency), time }) }
+
+// All settings of a snapshot or none: everything goes from where it is now to the snapshot in `time` seconds.
+pub fn Desk.apply(desk: Desk, snapshot: Snapshot, time: f32 = 0.0) -> bool {
+    if desk.orders.room() < snapshot.order_count() { return false }
+    for i in 0..snapshot.volumes.len() {
+        let _ = desk.set_volume(BusId { index: i }, snapshot.volumes[i], time)
+        let _ = desk.set_muted(BusId { index: i }, snapshot.muted[i], time)
+    }
+    for i in 0..snapshot.send_levels.len() { let _ = desk.set_send_level(SendId { index: i }, snapshot.send_levels[i], time) }
+    for i in 0..snapshot.effect_mixes.len() {
+        let _ = desk.set_effect_mix(EffectId { index: i }, snapshot.effect_mixes[i], time)
+        let _ = desk.set_effect_frequency(EffectId { index: i }, snapshot.effect_frequencies[i], time)
+    }
+    true
+}
+
+// A paused voice still counts as playing.
+pub fn Desk.is_playing(desk: Desk, voice: VoiceId) -> bool {
+    let (started, ended) = (desk.started.view_of(), desk.ended.view_of())
+    started[voice.index].load(.Relaxed) == voice.number && ended[voice.index].load(.Acquire) != voice.number
+}
+
+// The place in the clip in seconds, as of the last block. It can belong to the start before until the mixer has read the new one.
+pub fn Desk.position(desk: Desk, voice: VoiceId) -> f32 {
+    let positions = desk.positions.view_of()
+    std.f64.from_bits(positions[voice.index].load(.Relaxed)).to_f32()
+}
+
+pub fn Desk.level(desk: Desk, bus: BusId) -> BusLevel {
+    let levels = desk.levels.view_of()
+    let (peaks, means) = (levels[2 * bus.index].load(.Relaxed), levels[2 * bus.index + 1].load(.Relaxed))
+    BusLevel { left_peak: low_half(peaks), right_peak: high_half(peaks), left_rms: low_half(means), right_rms: high_half(means) }
+}
+
+fn Desk.publish_level(desk: Desk, bus: u64, level: BusLevel) {
+    let levels = desk.levels.view_of()
+    levels[2 * bus].store(join(level.left_peak, level.right_peak), .Relaxed)
+    levels[2 * bus + 1].store(join(level.left_rms, level.right_rms), .Relaxed)
+}
+
+// The lowest gain of the limiter in the last block. Below 1 the mix is too loud.
+pub fn Desk.limiter_gain(desk: Desk) -> f32 { std.f32.from_bits(desk.limiter_gain.load(.Relaxed)) }
+
+pub fn Desk.rendered_frames(desk: Desk) -> u64 { desk.rendered_frames.load(.Relaxed) }
+
+priv fn clean_low_pass(frequency: f32) -> f32 { if frequency < NO_LOW_PASS { clean_gain(frequency) } else { NO_LOW_PASS } }

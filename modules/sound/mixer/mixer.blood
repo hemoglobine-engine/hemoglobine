@@ -1,0 +1,194 @@
+namespace mixer
+
+// The numbers of `game_audio`: sounds that start within 0.15 s of each other share the peak limit, and none of them gets below a tenth.
+priv const PEAK_WINDOW_FRAMES: u64 = 7200
+priv const MIN_LIMITER_GAIN: f32 = 0.1
+// The sound comes so much later out of `Mixer.render`, because the limiter looks ahead.
+pub const LATENCY_FRAMES: u64 = 208
+
+@derive(Copy) struct Send { from: u64, to: u64, level: Ramp }
+
+// The side of the sound. `render` allocates nothing, takes no lock and never waits.
+pub struct Mixer {
+    // The voices of the desk come first, and the spare voices after them.
+    priv voices: Vec<Voice>
+    priv voice_count: u64
+    priv buses: Vec<Bus>
+    priv sends: Vec<Send>
+    priv effects: Vec<EffectState>
+    priv resampler: Resampler
+    priv limiter: Limiter
+    priv peak_limit: f32
+    priv left: Vec<f32>
+    priv right: Vec<f32>
+    priv block: Vec<f32>
+    priv block_at: u64
+    priv frame: u64 = 0
+}
+
+pub fn Mixer.new(setup: Setup) -> Mixer {
+    let effects = [EffectState.new(effect) for effect in setup.effects]
+    let buses: Vec<Bus> = []
+    for i in 0..setup.buses.len() {
+        let held = 0u64
+        for effect in effects { if effect.bus == i { held += effect.held_frames() } }
+        buses.push(Bus.new(setup.buses[i], held / BLOCK_FRAMES + 1))
+    }
+    Mixer {
+        voices: Vec.filled(setup.voice_count + setup.spare_voice_count, Voice {}), voice_count: setup.voice_count, buses, sends: [Send { from: send.from, to: send.to, level: Ramp.new(send.level) } for send in setup.sends], effects
+        resampler: Resampler.new(), limiter: Limiter.new(), peak_limit: setup.peak_limit, left: Vec.filled(BLOCK_FRAMES, 0.0f32), right: Vec.filled(BLOCK_FRAMES, 0.0f32), block: Vec.filled(2 * BLOCK_FRAMES, 0.0f32), block_at: 2 * BLOCK_FRAMES
+    }
+}
+
+// It fills `out` with left and right in turn at 48000 Hz. Any length is right, and the rest of a block waits for the next call.
+pub fn Mixer.render(mut mixer: Mixer, desk: Desk, mut out: [f32]) {
+    for i in 0..out.len() {
+        if mixer.block_at == mixer.block.len() {
+            mixer.render_block(desk)
+            mixer.block_at = 0
+        }
+        out[i] = mixer.block[mixer.block_at]
+        mixer.block_at += 1
+    }
+}
+
+priv fn Mixer.render_block(mut mixer: Mixer, desk: Desk) {
+    // The game can go on giving orders meanwhile, so the count is bounded.
+    for _ in 0..desk.orders.capacity() {
+        let .Some(order) = desk.orders.pop() else { break }
+        mixer.obey(desk, order)
+    }
+    let positions = desk.positions.view_of()
+    for i in 0..mixer.voices.len() {
+        if !mixer.voices[i].is_heard() { continue }
+        let (clip, bus) = (mixer.voices[i].clip, mixer.voices[i].bus)
+        mixer.voices[i].render(desk.clips[clip], mut mixer.resampler, mut mixer.left, mut mixer.right, mut mixer.buses[bus])
+        if i >= mixer.voice_count { continue }
+        positions[i].store((mixer.voices[i].position / desk.clips[clip].sample_rate.to_f64()).to_bits(), .Relaxed)
+        if mixer.voices[i].state == .Idle { mixer.report_end(desk, i) }
+    }
+    for i in 0..mixer.buses.len() { mixer.render_bus(desk, mixer.buses.len() - 1 - i) }
+    mixer.limiter.render(mixer.resampler, mixer.buses[0].left, mixer.buses[0].right, mut mixer.block)
+    mixer.buses[0].clear()
+    mixer.frame += BLOCK_FRAMES
+    desk.limiter_gain.store(mixer.limiter.lowest_gain.to_bits(), .Relaxed)
+    desk.rendered_frames.store(mixer.frame, .Relaxed)
+}
+
+priv fn Mixer.report_end(mixer: Mixer, desk: Desk, voice: u64) {
+    let ended = desk.ended.view_of()
+    ended[voice].store(mixer.voices[voice].number, .Release)
+}
+
+// A bus stands after its parent and after the buses that it sends to, so all that it gets is there when its turn comes.
+priv fn Mixer.render_bus(mut mixer: Mixer, desk: Desk, index: u64) {
+    let (first_volume, last_volume) = mixer.buses[index].volume.advance()
+    let (first_unmuted, last_unmuted) = mixer.buses[index].unmuted.advance()
+    let is_awake = mixer.buses[index].wake()
+    if is_awake {
+        for effect in mut mixer.effects { if effect.bus == index { effect.render(mut mixer.buses[index].left, mut mixer.buses[index].right, mut mixer.left, mut mixer.right) } }
+        mixer.buses[index].finish_effects()
+        if mixer.buses[index].is_asleep { for effect in mut mixer.effects { if effect.bus == index { effect.reset() } } }
+        mixer.buses[index].apply_volume(first_volume * first_unmuted, last_volume * last_unmuted)
+    } else { for effect in mut mixer.effects { if effect.bus == index { effect.advance() } } }
+    mixer.buses[index].measure()
+    desk.publish_level(index, mixer.buses[index].level())
+    // The parent and this bus lie in one list, so the block of this bus leaves it for a moment.
+    let (left, right) = (std.mem.take(mut mixer.buses[index].left), std.mem.take(mut mixer.buses[index].right))
+    if is_awake && index > 0 { mixer.buses[mixer.buses[index].parent].receive(left, right, 1.0, 1.0) }
+    for i in 0..mixer.sends.len() {
+        if mixer.sends[i].from != index { continue }
+        let (first_level, last_level) = mixer.sends[i].level.advance()
+        if is_awake && (first_level > 0.0 || last_level > 0.0) { mixer.buses[mixer.sends[i].to].receive(left, right, first_level, last_level) }
+    }
+    mixer.buses[index].left = move left
+    mixer.buses[index].right = move right
+    if is_awake && index > 0 { mixer.buses[index].clear() }
+}
+
+priv fn Mixer.has_started(mixer: Mixer, voice: u64, number: u64) -> bool { mixer.voices[voice].number == number && mixer.voices[voice].state != .Idle }
+
+priv fn Mixer.obey(mut mixer: Mixer, desk: Desk, order: Order) {
+    match order {
+        .Start { voice, number, start } => mixer.start(voice, number, start, desk.clips[start.clip.index])
+        .Stop { voice, number, time } => if mixer.has_started(voice, number) {
+            mixer.voices[voice].stop(time)
+            if mixer.voices[voice].state == .Idle { mixer.report_end(desk, voice) }
+        }
+        .Pause { voice, number, time } => if mixer.has_started(voice, number) { mixer.voices[voice].pause(time) }
+        .Resume { voice, number, time } => if mixer.has_started(voice, number) { mixer.voices[voice].resume(time) }
+        .SetGains { voice, number, left, right, time } => if mixer.has_started(voice, number) {
+            mixer.voices[voice].left_gain.approach(left, time)
+            mixer.voices[voice].right_gain.approach(right, time)
+        }
+        .SetRate { voice, number, rate, time } => if mixer.has_started(voice, number) { mixer.voices[voice].rate.approach(rate, time) }
+        .SetLowPass { voice, number, frequency, time } => if mixer.has_started(voice, number) { mixer.voices[voice].low_pass.approach(frequency, time) }
+        .Seek { voice, number, frame } => if mixer.has_started(voice, number) { mixer.seek(voice, std.num.min(frame, desk.clips[mixer.voices[voice].clip].left.len())) }
+        .StopAll { time } => for i in 0..mixer.voices.len() {
+            if mixer.voices[i].state == .Idle { continue }
+            mixer.voices[i].stop(time)
+            if mixer.voices[i].state == .Idle && i < mixer.voice_count { mixer.report_end(desk, i) }
+        }
+        .SetVolume { bus, volume, time } => mixer.buses[bus].volume.approach(volume, time)
+        .SetMuted { bus, muted, time } => mixer.buses[bus].unmuted.approach(if muted { 0.0 } else { 1.0 }, time)
+        .SetSendLevel { send, level, time } => mixer.sends[send].level.approach(level, time)
+        .SetEffectMix { effect, mix, time } => mixer.effects[effect].mix.approach(mix, time)
+        .SetEffectFrequency { effect, frequency, time } => mixer.effects[effect].frequency.approach(frequency, time)
+    }
+}
+
+// Without a free spare voice, the one that is nearest to silence gives its place.
+priv fn Mixer.fade_out_copy(mut mixer: Mixer, voice: u64) {
+    if !mixer.voices[voice].is_heard() { return }
+    let best: Option<u64> = .None
+    for i in mixer.voice_count..mixer.voices.len() {
+        if mixer.voices[i].state == .Idle {
+            best = .Some(i)
+            break
+        }
+        if best is .Some(other) && mixer.voices[other].fade.value <= mixer.voices[i].fade.value { continue }
+        best = .Some(i)
+    }
+    let .Some(spare) = best else { return }
+    mixer.voices[spare] = mixer.voices[voice]
+    mixer.voices[spare].stop(0.0)
+}
+
+priv fn Mixer.seek(mut mixer: Mixer, voice: u64, frame: u64) {
+    mixer.fade_out_copy(voice)
+    mixer.voices[voice].position = frame.to_f64()
+    mixer.voices[voice].fade.value = 0.0
+    if mixer.voices[voice].state == .Playing { mixer.voices[voice].fade.approach(1.0, 0.0) }
+}
+
+priv fn Mixer.start(mut mixer: Mixer, voice: u64, number: u64, start: VoiceStart, clip: Clip) {
+    mixer.fade_out_copy(voice)
+    let peak = std.f32.max(start.left_gain, start.right_gain) * clip.peak
+    let limiter_gain = if start.priority is .Some(priority) { mixer.make_room(priority, peak) } else { 1.0 }
+    let first_frame = std.num.min(start.first_frame, clip.left.len())
+    mixer.voices[voice] = Voice.new(number, VoiceStart { first_frame, ..start }, limiter_gain, limiter_gain * peak, mixer.frame)
+}
+
+// The same rule as in `Player.play_one_shot` of `game_audio`: the new sound gets what the sounds of its priority and above leave,
+// and the less important ones share the rest. A sound still counts after its end, and so does the one that gives its voice.
+priv fn Mixer.make_room(mut mixer: Mixer, priority: u64, peak: f32) -> f32 {
+    if peak <= 0.0 { return 1.0 }
+    let (recent_peak, less_important_peak) = (0.0f32, 0.0f32)
+    for i in 0..mixer.voice_count {
+        if mixer.voices[i].start_frame + PEAK_WINDOW_FRAMES <= mixer.frame { continue }
+        let .Some(other) = mixer.voices[i].priority else { continue }
+        if other < priority { less_important_peak += mixer.voices[i].peak } else { recent_peak += mixer.voices[i].peak }
+    }
+    let limiter_gain = std.f32.clamp((mixer.peak_limit - recent_peak) / peak, MIN_LIMITER_GAIN, 1.0)
+    let remaining_peak = std.f32.max(mixer.peak_limit - recent_peak - limiter_gain * peak, 0.0)
+    if less_important_peak <= remaining_peak { return limiter_gain }
+    let ducking = std.f32.clamp(remaining_peak / less_important_peak, MIN_LIMITER_GAIN, 1.0)
+    for i in 0..mixer.voice_count {
+        if mixer.voices[i].start_frame + PEAK_WINDOW_FRAMES <= mixer.frame { continue }
+        let .Some(other) = mixer.voices[i].priority else { continue }
+        if other >= priority { continue }
+        mixer.voices[i].ducking.approach(mixer.voices[i].ducking.target * ducking, 0.0)
+        mixer.voices[i].peak *= ducking
+    }
+    limiter_gain
+}
