@@ -20,8 +20,15 @@ struct FileSlot {
 // Frames are frames of the file. `frame_count` is 0 when the file does not open.
 @derive(Copy) struct FileAnswer { first_frame: u64, frame_count: u64, sample_rate: f64 }
 
-struct FileRequest { number: u64, path: str, position: f64 }
-priv struct OpenFile { number: u64, file: platform.AudioFile }
+// The frames of a file that play again and again, without a gap. The end is the first frame that is no longer part of it, and the end of the
+// file bounds it. What is shorter than one reading of `platform.AUDIO_BLOCK_FRAMES` frames, 85 ms at 48000 Hz, plays only once.
+@derive(Copy, Eq) pub struct FileLoop { pub first_frame: u64 = 0, pub end_frame: u64 = std.u64.MAX }
+
+@derive(Copy) enum FilePlace { Second(f64), Frame(u64) }
+
+struct FileRequest { number: u64, path: str, place: FilePlace, looped: Option<FileLoop> }
+// `at` is the next frame of the file that the reading gives.
+priv struct OpenFile { number: u64, file: platform.AudioFile, at: u64, looped: Option<FileLoop> }
 
 // Without a worker the reading comes with `Player.render`.
 linear struct FileSide { board: std.sync.Shared<SoundBoard>, worker: Option<platform.AudioWorker>, files: Vec<Option<OpenFile>>, left: Vec<f32>, right: Vec<f32>, next_reading: f64 }
@@ -105,6 +112,12 @@ fn read_sound_files(context: u64) needs { platform.Rt } {
     std.hot.box_restore(move lease, FileSide { board: move board, worker, files: move files, left: move left, right: move right, next_reading })
 }
 
+// The loop as it is for a file with so many frames.
+fn FileLoop.within(looped: FileLoop, frame_count: u64) -> Option<FileLoop> {
+    let end_frame = std.num.min(looped.end_frame, frame_count)
+    if looped.first_frame >= end_frame || end_frame - looped.first_frame < platform.AUDIO_BLOCK_FRAMES { .None } else { .Some(FileLoop { end_frame, ..looped }) }
+}
+
 // The game hears of the file when its stream is full, so the voice has its first frames at once.
 priv fn open_file(board: std.sync.Shared<SoundBoard>, index: u64, request: FileRequest, mut left: Vec<f32>, mut right: Vec<f32>) -> Option<OpenFile> needs { platform.Rt } {
     let number = request.number
@@ -112,27 +125,38 @@ priv fn open_file(board: std.sync.Shared<SoundBoard>, index: u64, request: FileR
         board.with({ shared => shared.files[index].give_answer(number, FileAnswer { first_frame: 0, frame_count: 0, sample_rate: 1.0 }) })
         return .None
     } }
-    let has_rest = request.position > 0.0 && request.position < file.frame_count.to_f64() / file.sample_rate - SHORTEST_REST
-    let first_frame = if has_rest { (request.position * file.sample_rate).to_u64() } else { 0 }
+    let first_frame = match request.place {
+        // The nearest frame, so a place that came out of a frame gives the same frame again.
+        .Second(position) => if position > 0.0 && position < file.frame_count.to_f64() / file.sample_rate - SHORTEST_REST { (position * file.sample_rate + 0.5).to_u64() } else { 0 }
+        .Frame(frame) => if frame < file.frame_count { frame } else { 0 }
+    }
+    let looped: Option<FileLoop> = if request.looped is .Some(wanted) { wanted.within(file.frame_count) } else { .None }
+    if looped is .Some(known) && first_frame >= known.end_frame { first_frame = known.first_frame }
     let answer = FileAnswer { first_frame, frame_count: file.frame_count, sample_rate: file.sample_rate }
     if first_frame > 0 { file.seek(first_frame) }
-    board.with({ shared => shared.desk.begin_stream(shared.files[index].stream) })
-    let open = fill_stream(board, index, OpenFile { number, file: move file }, mut left, mut right)
+    board.with({ shared => shared.desk.begin_stream(shared.files[index].stream, answer.sample_rate.to_f32()) })
+    let open = fill_stream(board, index, OpenFile { number, file: move file, at: first_frame, looped }, mut left, mut right)
     board.with({ shared => shared.files[index].give_answer(number, answer) })
     open
 }
 
-// It gives the file back as long as there is more to read and the game still wants it.
+// It gives the file back as long as there is more to read and the game still wants it. After the last frame of a loop its first one goes
+// into the stream, so the voice finds no seam.
 priv fn fill_stream(board: std.sync.Shared<SoundBoard>, index: u64, move open: OpenFile, mut left: Vec<f32>, mut right: Vec<f32>) -> Option<OpenFile> needs { platform.Rt } {
     let number = open.number
     while board.with({ shared => shared.files[index].is_wanted(number) }) {
         if board.with({ shared => shared.desk.stream_room(shared.files[index].stream) }) < platform.AUDIO_BLOCK_FRAMES { return .Some(move open) }
         let count = open.file.read(mut left, mut right)
-        if count == 0 {
+        if open.looped is .Some(looped) { count = std.num.min(count, looped.end_frame - open.at) }
+        let _ = board.with({ shared => shared.desk.write_stream(shared.files[index].stream, left[0..count], right[0..count]) })
+        open.at += count
+        if open.looped is .Some(looped) && (open.at == looped.end_frame || count == 0 && open.at > looped.first_frame) {
+            open.file.seek(looped.first_frame)
+            open.at = looped.first_frame
+        } else if count == 0 {
             board.with({ shared => shared.desk.end_stream(shared.files[index].stream) })
             break
         }
-        let _ = board.with({ shared => shared.desk.write_stream(shared.files[index].stream, left[0..count], right[0..count]) })
     }
     open.file.free()
     .None

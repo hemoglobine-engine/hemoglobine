@@ -27,6 +27,8 @@ pub struct Mixer {
     priv block: Vec<f32>
     priv block_at: u64
     priv frame: u64 = 0
+    // The first frame of the next voice that starts. Its order comes before the start.
+    priv prepared_begin: Option<u64> = .None
 }
 
 pub fn Mixer.new(setup: Setup) -> Mixer {
@@ -61,6 +63,7 @@ priv fn Mixer.render_block(mut mixer: Mixer, desk: Desk) {
         let .Some(order) = desk.orders.pop() else { break }
         mixer.obey(desk, order)
     }
+    mixer.begin_voices(desk)
     mixer.move_spots()
     let positions = desk.positions.view_of()
     for i in 0..mixer.voices.len() {
@@ -69,11 +72,13 @@ priv fn Mixer.render_block(mut mixer: Mixer, desk: Desk) {
         let sample_rate = SAMPLE_RATE
         if clip < mixer.clips.len() {
             sample_rate = mixer.clips[clip].sample_rate
-            if mixer.voices[i].space.is_some() { mixer.render_spot(i) } else { mixer.voices[i].render(mixer.clips[clip], mut mixer.resampler, mut mixer.left, mut mixer.right, mut mixer.buses[bus]) }
+            if mixer.voices[i].space.is_some() { mixer.render_spot(i) } else { mixer.voices[i].render(mixer.clips[clip], mixer.frame, mut mixer.resampler, mut mixer.left, mut mixer.right, mut mixer.buses[bus]) }
         } else {
-            mixer.voices[i].render_stream(desk.streams[clip - mixer.clips.len()], mut mixer.resampler, mut mixer.left, mut mixer.right, mut mixer.buses[bus])
+            sample_rate = desk.streams[clip - mixer.clips.len()].sample_rate()
+            mixer.voices[i].render_stream(desk.streams[clip - mixer.clips.len()], mixer.frame, mut mixer.resampler, mut mixer.left, mut mixer.right, mut mixer.buses[bus])
             if i < mixer.voice_count { desk.streams[clip - mixer.clips.len()].publish_place(mixer.voices[i].position) }
         }
+        if mixer.voices[i].edges.has_ended(mixer.frame + BLOCK_FRAMES) { mixer.voices[i].state = .Idle }
         if i >= mixer.voice_count { continue }
         positions[i].store((mixer.voices[i].position / sample_rate.to_f64()).to_bits(), .Relaxed)
         if mixer.voices[i].state == .Idle { mixer.report_end(desk, i) }
@@ -86,9 +91,18 @@ priv fn Mixer.render_block(mut mixer: Mixer, desk: Desk) {
     desk.rendered_frames.store(mixer.frame, .Relaxed)
 }
 
+priv fn Mixer.begin_voices(mut mixer: Mixer, desk: Desk) {
+    for i in 0..mixer.voice_count {
+        if mixer.voices[i].state != .Waiting { continue }
+        let clip = mixer.voices[i].clip
+        mixer.voices[i].begin_in_time(mixer.frame, if clip < mixer.clips.len() { mixer.clips[clip].sample_rate } else { desk.streams[clip - mixer.clips.len()].sample_rate() })
+    }
+}
+
 priv fn Mixer.render_spot(mut mixer: Mixer, voice: u64) {
     let (clip, bus) = (mixer.voices[voice].clip, mixer.voices[voice].bus)
     let block = mixer.voices[voice].read_spot(mixer.clips[clip], mut mixer.resampler, mut mixer.left, mut mixer.right)
+    if !mixer.voices[voice].spot.is_virtual { mixer.voices[voice].apply_edges(mixer.frame, false, mut mixer.left, mut mixer.right) }
     mixer.send_to_rooms(voice, block)
     if !mixer.voices[voice].spot.is_unheard { mixer.voices[voice].send_to_ears(mut mixer.room, mut mixer.lines[voice], mut mixer.left, mut mixer.right, block.left_gain, block.right_gain, mut mixer.buses[bus]) }
     mixer.voices[voice].finish_spot(mixer.clips[clip], block)
@@ -125,6 +139,7 @@ priv fn Mixer.render_bus(mut mixer: Mixer, desk: Desk, index: u64) {
     let (first_volume, last_volume) = mixer.buses[index].volume.advance()
     let (first_unmuted, last_unmuted) = mixer.buses[index].unmuted.advance()
     let is_awake = mixer.buses[index].wake()
+    for i in 0..mixer.effects.len() { if mixer.effects[i].bus == index && mixer.effects[i].effect is .Duck { key, .. } { mixer.effects[i].hear_key(mixer.buses[key.index].level()) } }
     if is_awake {
         for effect in mut mixer.effects { if effect.bus == index { effect.render(mut mixer.buses[index].left, mut mixer.buses[index].right, mut mixer.left, mut mixer.right) } }
         mixer.buses[index].finish_effects()
@@ -150,7 +165,12 @@ priv fn Mixer.has_started(mixer: Mixer, voice: u64, number: u64) -> bool { mixer
 
 priv fn Mixer.obey(mut mixer: Mixer, desk: Desk, order: Order) {
     match order {
-        .Start { voice, number, start, space } => if mixer.fetch_clip(desk, start.clip.index) { mixer.start(voice, number, start, space) }
+        .Start { voice, number, start, space } => {
+            let at = mixer.prepared_begin.take()
+            if mixer.fetch_clip(desk, start.clip.index) { mixer.start(voice, number, VoiceStart { at, ..start }, space) }
+        }
+        .PrepareBegin { frame } => mixer.prepared_begin = .Some(frame)
+        .StopAt { voice, number, frame, time } => if mixer.has_started(voice, number) { mixer.voices[voice].end_in_time(mixer.frame, frame, time) }
         .Prepare { place } => {
             mixer.room.prepared = place
             mixer.room.prepared_passage = Passage {}
