@@ -67,6 +67,41 @@ let _ = body.step(place, move_config, input, app.steps.seconds)
 - A walking body stops at deep water by itself. `static_world.Config.max_wading_depth` sets the depth.
 - `samples/hills` is a small program with all of this. `docs/modules.md` lists each question about the ground.
 
+## What is at a place
+
+`interfaces.WorldQueries` is one set of questions for each world. `static_world.StaticWorld` answers it:
+
+```blood
+use_hit(world.find_ray_hit(eye, direction, 80.0, interfaces.SIGHT_LAYER | interfaces.GROUND_LAYER))
+let body = interfaces.QueryShape.Capsule { radius: 0.3, height: 1.8 }
+let blocked = world.find_shape_hit(body, middle, direction, 2.0, interfaces.MOVEMENT_LAYER | interfaces.GROUND_LAYER)
+let touched: Vec<interfaces.WorldHit> = []
+world.find_overlaps(interfaces.QueryShape.box(math.Vec3.new(1.0, 1.0, 1.0), yaw), middle, interfaces.ALL_LAYERS, mut touched)
+let ground = world.find_ground(feet, 3.0, interfaces.MOVEMENT_LAYER | interfaces.GROUND_LAYER)
+```
+
+- A `WorldHit` has the distance, the point, the normal out of the thing, its `id` in the asked world and its material. The `id` of the ground is `.None`, and the `id` of a solid is the one that `add_solid` gave.
+- A shape stands with its middle at the point. A capsule and a box are always upright. A direction has the length 1.
+- A ray that starts inside of a thing does not hit it. A shape that starts in a thing hits it at distance 0, unless it moves out or along its surface.
+- The distance of an overlap is not above zero. The shape is free when it moves that far along the normal.
+- The layers of a solid come from the flags of its shape: `blocks_movement`, `blocks_camera` and `see_through`. `Solid.game_layers` adds layers of the game, from `interfaces.FIRST_GAME_LAYER` on.
+- The ground of the world has to answer `interfaces.SurfaceKinds` too. `impl interfaces.SurfaceKinds for Hills {}` is enough.
+- A question changes nothing and allocates nothing, so several workers may ask the same world at the same time. Only a list that the game gives can grow.
+
+Solids can come and go at any time:
+
+```blood
+let crate = world.add_solid(static_world.Solid.box(place, math.Vec3.new(1.0, 1.0, 1.0), yaw))
+world.set_game_layers(crate, BREAKABLE_LAYER)
+let gone = world.remove_solid(crate).bounds()
+bodies.wake_area(gone.min, gone.max)
+```
+
+- An id stays the same until `remove_solid`, and no later solid gets it. The solids of `StaticWorld.new` have their index in the list as id.
+- `contains` tells if a solid is still there. All other calls stop the program for an id that is gone, so ask it first for an id that is older than this step.
+- `rigid_bodies` that sleep do not see that a solid has gone, moved or been switched off. `wake_area` wakes them. Take the `bounds` from before the change.
+- `set_enabled` hides a solid from all questions, and it keeps its id. It costs less than `remove_solid` and `add_solid`.
+
 ## Trees, grass, a lake and weather
 
 These parts work with `App`. Name their shaders in the config:
