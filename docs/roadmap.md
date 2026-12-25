@@ -19,12 +19,13 @@ Animations, and the bodies of people and animals, wait for a word of the person:
 - `assets/{animation,bodies,clothes,props,skeletons}`, `assets/gestures.json`, `docs/animation.md`, `tools/built_clips.py`
 - `samples/{animation,studio,gait,legged_locomotion,warping,ragdoll,animal_behavior}`
 
-These files must compile without an edit. So every public call that they use keeps its name, its parameters, its `needs` and its `fails`. A new field of a public struct has a default value, and a new parameter has one too.
+These files must compile without an edit. So every public call that they use keeps its name and its parameters, and its `needs` and `fails` grow only where every such caller already holds them. A new field of a public struct has a default value, and a new parameter has one too.
 
 ## Threads
 
 - Every core culls, sorts, writes instance rows and records commands. There is no thread for rendering, and none for the game. Only events of the window stay on the main thread, because macOS demands it.
-- Parallel work goes through `std.tasks`. A public call of the renderer does not ask for `std.tasks.Tasks`. It provides `std.tasks.PoolTasks` inside, so old callers stay as they are. `BLOOD_THREADS` sets the number of workers.
+- Parallel work goes through `std.tasks`. Only the entry of a program can provide `std.tasks.PoolTasks`, so each call that a normal frame of a game goes through asks for `std.tasks.Tasks` and hands it on. These are `App.present`, `App.present_scene`, `App.begin_scene_pass`, the calls between them, and the calls of `flat_renderer.Renderer` below them. `BLOOD_THREADS` sets the number of workers.
+- `App.draw`, `App.begin_frame`, `App.begin_scene` and `flat_renderer.Renderer.draw` do not ask for it, because files that nobody changes call them without it. They provide `std.tasks.Tasks.Deterministic` inside and record on one worker. They serve pictures for files and the studio. No other path does this: a frame of a game that silently records on one core is a fault.
 - The picture does not depend on the number of workers. Each chunk writes to its own place, and the order of draws comes from the data, not from who finished first.
 - No worker waits for a lock in a frame. Each worker has its own upload memory.
 - A warm frame allocates nothing, on any worker.
@@ -42,6 +43,117 @@ These files must compile without an edit. So every public call that they use kee
 - `flat_renderer` grows. There is no second renderer. A model without maps looks as it did.
 - People are drawn first into the surface targets, in a pass with the two old targets only: normal `Rgba16F` and tint `Rgba8`. Everything else follows with the new targets for material and motion. Their cleared value means "as before".
 - A slot of a shader has one owner. The table of slots stands here, and a new slot is added to it in the same commit.
+- The light has one file for each concern, so that several people can change it side by side. A new input goes into the struct and the `ARGS` of its own file, and no shader that lights a surface has to change.
+
+| Concern | File in `shaders/` | What it gives |
+|---|---|---|
+| What a surface is | `flat_renderer_surface.metal` | `SurfaceOutput` for the targets, `SurfacePoint` for the light, `read_surface`, `surface_point` |
+| How it answers to light | `flat_renderer_reflection.metal` | `ArrivingLight`, `ReflectedLight`, `add_light`, `gloss`, `fresnel` |
+| The sun and its shadow | `flat_renderer_sun.metal`, `shadows.metal` | `SunShadows`, `add_sun` |
+| Lamps and their shadows | `flat_renderer_lamps.metal`, `lighting.metal` | `Lamps`, `add_lamps` |
+| Light of the sky, and what the ground and the walls throw back | `flat_renderer_ambient.metal`, `skylight.metal` | `open_sky_at`, `open_sky_over`, `ambient_light`, `lamp_light_from_walls`, `mirrored_sky` |
+| The haze of the air | `flat_renderer_mist.metal` | `mist_kept`, `misted` |
+| The picture of the sky and the clouds | `flat_renderer_sky.metal`, `sky.metal` | `sky_behind`, `sky_with_sun` |
+| Rain and snow on a surface | `flat_renderer_weather.metal` | `weathered` |
+| Fog of war | `flat_renderer_fog.metal` | `fogged` |
+| The light and the flash of an instance | `flat_renderer_instance_light.metal` | `instance_light`, `with_instance_light` |
+| The sum | `flat_renderer_lighting.metal` | `Lighting`, `LIGHTING_ARGS`, `LIGHTING`, `lit_color` |
+
+### Slots of the shaders
+
+These tables hold every slot of `shaders/`. There is no compute shader yet, so no slot for compute is in use. No sampler has a slot either: each stands in its shader as a `constexpr sampler`.
+
+One function can have 31 buffers, 128 textures and 16 samplers, and a `constexpr sampler` counts too (Apple, Metal Feature Set Tables, October 2026, page 6). The light pass has 2 of them, and the textured transparent models have 3.
+
+A number below 10 belongs to the shader file, so two files use it for different things. From 10 on a number means the same in each file, but for vertex buffer 10. A slot stays bound until the pass ends. So `line_renderer`, which takes the fragment buffers 1 to 3, hides the sky and the settings from a lake or rain that is drawn after it in the same pass. Draw lines last. Who holds the `PreparedFrame` can also call `flat_renderer.Renderer.bind_lighting` after them.
+
+Vertex buffers:
+
+| Slot | What | Owner | Files in `shaders/` |
+|---|---|---|---|
+| 0 | The view | `camera` | all that take one |
+| 0, 1 | Corners, placement | `game_ui` | `ui` |
+| 1 | Decals | `flat_renderer` | `flat_renderer` |
+| 1 | Streaks or rings | `effects_view` | `effects_view` |
+| 1 | Cells of an area | `indicators` | `area_fill` |
+| 1 | Lines | `line_renderer` | `line_renderer` |
+| 1 | Corners of the lake | `water_view` | `lake` |
+| 1 | Rain or snow | `weather_view` | `falling_weather` |
+| 2 | Views of the sky light | `skylight` | `falling_weather` |
+| 1, 2 | Tufts, style | `plants_view` | `grass` |
+| 1, 2, 3 | Corners, bones, light and colours | `portrait` | `portrait` |
+| 2 | Patches of the ground | `landscape_view` | `landscape_ground` |
+| 2 to 8 | Corners, instances, visible instances, tints, bones, panes, texture coordinates | `model_renderer` | `model_renderer`, `model_pictures`, `flat_renderer`, `flat_renderer_outlines` |
+| 2 to 6 | Corners, characters, visible characters, colours, bones | `character_renderer` | `character_renderer` |
+| 3 | Size of the output | `flat_renderer` | `flat_renderer_outlines` |
+| 9, 10 | Outlines, the outline of each instance | `model_renderer` | `flat_renderer_outlines` |
+| 10 | The ground | `landscape_view` | `landscape_ground` |
+
+Vertex textures:
+
+| Slot | What | Owner | Files in `shaders/` |
+|---|---|---|---|
+| 0 | Depth maps of the sky | `skylight` | `falling_weather` |
+| 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
+
+Fragment buffers:
+
+| Slot | What | Owner | Files in `shaders/` |
+|---|---|---|---|
+| 0 | The view | `camera` | all that take one |
+| 0 | The scope | `scope_view` | `scope_view` |
+| 0, 1 | Holes and their count | `landscape_view` | none, only for a shader of a game |
+| 1 | Colours of the sky | `skylight` | `flat_renderer`, `skylight`, `lake`, `falling_weather` |
+| 1 | Decals | `flat_renderer` | `flat_renderer` |
+| 1, 2, 3 | Lines, style, colours | `line_renderer` | `line_renderer` |
+| 2 | Settings of the picture | `flat_renderer` | `flat_renderer`, `lake`, `falling_weather` |
+| 2 | Views of the sky light | `skylight` | `skylight` |
+| 3 | Size of the output | `flat_renderer` | `flat_renderer`, `flat_renderer_outlines` |
+| 3 | The lake | `water_view` | `lake` |
+| 3 | Colour of rain or snow | `weather_view` | `falling_weather` |
+| 3 | Light and colours | `portrait` | `portrait` |
+| 4 | Exposure | `flat_renderer` | `flat_renderer_exposure` |
+| 9 | Outlines | `model_renderer` | `flat_renderer_outlines` |
+| 10 | The ground | `landscape_view` | `landscape_ground` |
+| 12 | Shadow of the sun | `shadows` | `flat_renderer`, `lake` |
+| 13 | Lamps | `lighting` | `flat_renderer` |
+| 14, 15 | Fog of war, its levels | `flat_renderer` | `flat_renderer`, `lake`, `falling_weather` |
+
+Fragment textures:
+
+| Slot | What | Owner | Files in `shaders/` |
+|---|---|---|---|
+| 0, 1, 2, 4 | Depth, normal, tint, material of the surfaces | `flat_renderer` | `flat_renderer_surface`, for the light pass |
+| 3 | Light of the sky | `flat_renderer` | `flat_renderer`, for the light pass |
+| 0, 1, 2 | Depth, normal, picture of a decal | `flat_renderer` | `flat_renderer`, for decals |
+| 0, 1, 2 | Depth, normal, depth maps of the sky | `skylight` | `skylight` |
+| 0, 1, 2 | Light, halo, exposure | `flat_renderer` | `flat_renderer`, for halo and output |
+| 0, 1 | Light, last exposure | `flat_renderer` | `flat_renderer_exposure` |
+| 0, 1, 2 | Mask, depth of the mask, depth of the scene | `flat_renderer` | `flat_renderer_outlines` |
+| 0 | Colour texture of a model | `model_renderer` | `model_renderer`, `model_pictures`, `flat_renderer` |
+| 0 | Large picture of a model | `flat_renderer` | `model_pictures` |
+| 0 | Colours of the ground | `landscape_view` | `landscape_ground` |
+| 0 to 3 | Glyphs, grain, picture, glyphs as distances | `game_ui` | `ui` |
+| 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
+| 15, 17 | Static and moving shadows of the sun | `shadows` | `flat_renderer`, `lake` |
+| 19 | Shadows of the lamps | `lighting` | `flat_renderer` |
+| 20 | Exposure of the last frame | `flat_renderer` | `flat_renderer` |
+
+The game picks the numbers for `fog_of_war_view.FanRenderer`, `water_view.Surface`, `water_view.FlowMarks`, `plants_view.TreeRenderer` and `plants_view.InstanceStreamer`. The shaders of `samples/studio` take fragment buffers 0 and 1 and fragment textures 0 to 2.
+
+These ranges are reserved, with the same numbers for vertex, fragment and compute. Nothing uses them yet. What has a slot today keeps it until its owner moves it. The sizes of the ranges have no source: each has some room to grow.
+
+| For | Buffers | Textures | Samplers |
+|---|---|---|---|
+| Materials | 16, 17 | 24 to 31 | 0, 1 |
+| Cascades | 18, 19 | 32 to 35 | 2 |
+| Clustered lamps | 20 to 22 | 36 to 39 | 3 |
+| Probes | 23, 24 | 40 to 47 | 4 |
+| Atmosphere | 25 | 48 to 51 | 5 |
+| Fog volumes | 26, 27 | 52 to 55 | 6 |
+| Ambient occlusion | 28 | 56, 57 | 7 |
+
+Buffers 11, 29 and 30 and the textures 21 to 23 and from 58 on are free. Samplers 8 to 15 stay without a slot, as room for the `constexpr` ones.
 
 ## Names of shared files
 

@@ -127,7 +127,8 @@ fn App.reload_shaders(mut app: App, now: f64) needs { platform.Rt, std.sys.Fs, s
     for message in report.errors { app.log.write(.Error, message) }
 }
 
-fn App.log_decal_limit(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn App.log_drawing_problems(mut app: App) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if app.renderer.take_graph_fault() is .Some(message) { app.log.write(.Error, message) }
     let count = app.renderer.decals.dropped_count
     if count == 0 || app.has_logged_decal_limit { return }
     app.has_logged_decal_limit = true
@@ -190,23 +191,24 @@ fn App.restore_view(mut app: App, camera: camera.Camera) {
     app.renderer.set_view(camera, size.width, size.height, size.scale, size.seconds)
 }
 
-pub fn App.begin_scene_pass(mut app: App, frame: platform.Frame, scene: Scene) -> ScenePass needs { platform.Rt, std.sys.Clock } {
+pub fn App.begin_scene_pass(mut app: App, frame: platform.Frame, scene: Scene) -> ScenePass needs { platform.Rt, std.sys.Clock, std.tasks.Tasks } {
     let surface_pass = app.begin_surface_pass(frame, scene)
     app.light_surfaces(frame, move surface_pass)
 }
 
-pub fn App.begin_surface_pass(mut app: App, frame: platform.Frame, scene: Scene) -> SurfacePass needs { platform.Rt, std.sys.Clock } {
+pub fn App.begin_surface_pass(mut app: App, frame: platform.Frame, scene: Scene) -> SurfacePass needs { platform.Rt, std.sys.Clock, std.tasks.Tasks } {
     let shadow_pass = app.begin_shadow_pass(frame, scene)
     app.draw_surfaces(frame, move shadow_pass)
 }
 
-pub fn App.begin_shadow_pass(mut app: App, frame: platform.Frame, scene: Scene) -> ShadowPass needs { platform.Rt, std.sys.Clock } {
+// The workers record the whole frame up to the scene here, so the later stages of the engine take almost no time.
+pub fn App.begin_shadow_pass(mut app: App, frame: platform.Frame, scene: Scene) -> ShadowPass needs { platform.Rt, std.sys.Clock, std.tasks.Tasks } {
     assert app.has_view
     app.profiler.begin("Shadows")
     app.hold_objects()
     if app.link.is_on { app.link.own_rendering = RenderingChange.of_game(scene.render_settings) }
     let hidden = app.hide_others()
-    let prepared = app.renderer.prepare(app.link.rendering.change_sky(scene.sky), app.link.rendering.change_settings(scene.render_settings), scene.focus_point, scene.ground_heights)
+    let prepared = app.renderer.prepare(frame, app.link.rendering.change_sky(scene.sky), app.link.rendering.change_settings(scene.render_settings), scene.focus_point, scene.ground_heights)
     app.show_others(hidden)
     let pass = app.renderer.begin_shadow_pass(frame, prepared)
     app.profiler.end()
@@ -224,7 +226,6 @@ pub fn App.draw_surfaces(mut app: App, frame: platform.Frame, move shadow_pass: 
 pub fn App.light_surfaces(mut app: App, frame: platform.Frame, move surface_pass: SurfacePass) -> ScenePass needs { platform.Rt, std.sys.Clock } {
     let SurfacePass { pass: open_pass, prepared } = move surface_pass
     open_pass.end()
-    app.renderer.draw_probe(frame, prepared)
     app.profiler.begin("Light")
     app.renderer.draw_light(frame, prepared)
     let pass = app.renderer.begin_scene_pass(frame, prepared)
@@ -232,11 +233,17 @@ pub fn App.light_surfaces(mut app: App, frame: platform.Frame, move surface_pass
     ScenePass { pass: move pass, prepared }
 }
 
-pub fn App.finish_scene(mut app: App, frame: platform.Frame, to: platform.TextureRef, move scene_pass: ScenePass) needs { platform.Rt, std.sys.Clock } {
+pub fn App.finish_scene(mut app: App, frame: platform.Frame, to: platform.TextureRef, move scene_pass: ScenePass) needs { platform.Rt, std.sys.Clock, std.tasks.Tasks } {
     let ScenePass { pass: open_pass, prepared } = move scene_pass
     open_pass.end()
     app.profiler.begin("Overlay")
     app.renderer.draw_output(frame, prepared, to)
+    let worker: u64 = 0
+    while app.renderer.worker_time(worker) is .Some(time) {
+        // A worker that recorded nothing gets no row, because its thread may be gone.
+        if time.seconds > 0.0 { app.profiler.add_recording(worker, time.seconds, time.allocations) }
+        worker += 1
+    }
     if app.link.hides_interface {
         app.profiler.end()
         return
@@ -249,7 +256,10 @@ pub fn App.finish_scene(mut app: App, frame: platform.Frame, to: platform.Textur
     app.profiler.end()
 }
 
+// For a single picture, by a caller that has no workers. `present` uses all of them.
 pub fn App.draw(mut app: App, frame: platform.Frame, to: platform.TextureRef, scene: Scene) needs { platform.Rt, std.sys.Clock } {
-    let scene_pass = app.begin_scene_pass(frame, scene)
-    app.finish_scene(frame, to, move scene_pass)
+    provide { std.tasks.Tasks.Deterministic } {
+        let scene_pass = app.begin_scene_pass(frame, scene)
+        app.finish_scene(frame, to, move scene_pass)
+    }
 }

@@ -1,0 +1,217 @@
+namespace render_graph
+
+// The task pool of Blood ends an extra thread that had no work for this long (Blood 0.0.22, std/rt/sync.blood, `CARRIER_IDLE_NS`).
+priv const THREAD_IDLE_NANOSECONDS: u64 = 5_000_000_000
+
+// The passes of one frame, in the order in which the graphics card runs them. The graph never changes that order. It checks it, and it records all passes that it has got at the same time on all workers.
+//
+//     graph.begin_frame(frame)
+//     graph.add_render_pass(Pass.Lamps, "lamp shadows", [], .Some(render_graph.DepthTarget { texture: lamp_map, clear: .Some(0.0) }), [], render_graph.PassSize { draws, parts: lamp_count })
+//     graph.record(frame, { _, mut jobs => render_graph.run_jobs(mut jobs, { recording, mut upload => renderer.record(recording, mut upload) }) })
+//
+// `P` is an enum of the caller that names its passes, and the code that records them asks for it. The graph keeps no function. It calls that code only while `record` runs, on many workers at once, so the code only reads what it shares.
+// A frame can call `record` more than once, each time with the passes that it has added since.
+pub struct Graph<P> {
+    passes: Vec<Pass<P>> = []
+    targets: Vec<platform.ColorTarget> = []
+    uses: Vec<Use> = []
+    old_contents: Vec<platform.ResourceId> = []
+    fault: Option<str> = .None
+    has_fault: bool = false
+    recorded_count: u64 = 0
+    jobs: Vec<Job<P>> = []
+    job_count: u64 = 0
+    draws_per_job: u64 = 0
+    splits: Vec<Split> = []
+    // The passes that stay open. They lie in the commands of the frame itself, between its parts.
+    open_splits: Vec<Split> = []
+    priv set_aside: Vec<platform.OpenPass> = []
+    frame_part_count: u64 = 0
+    priv frame_parts: Vec<platform.FramePart> = []
+    priv reserved_parts: Vec<platform.FramePart> = []
+    priv pass_parts: Vec<platform.PassPart> = []
+    // Each job of a frame has an arena of its own.
+    pub upload_memory: platform.UploadMemory
+    priv workers: Vec<WorkerTime> = []
+}
+
+struct Pass<P> { pass: P, name: str, kind: PassKind, first_target: u64 = 0, target_count: u64 = 0, depth: Option<DepthTarget> = .None, size: PassSize, stays_open: bool = false }
+
+@derive(Copy) enum PassKind { Render, Compute(platform.DispatchOrder), Commands }
+
+// Without `clear` the pass goes on with what the texture holds.
+@derive(Copy) pub struct DepthTarget { pub texture: platform.TextureRef, pub clear: Option<f64> = .None, pub store: platform.StoreAction = .Store, pub place: platform.TexturePlace = platform.TexturePlace {} }
+
+// `draws` counts the draws and dispatches. A guess is good enough, because it only decides how the work is divided.
+// `parts` says into how many parts the caller can cut a render pass, such as one for each lamp or one for each draw. A worker gets one or more parts that follow each other. Only a render pass can have more than one.
+@derive(Copy) pub struct PassSize { pub draws: u64 = 1, pub parts: u64 = 1 }
+
+// What one worker has recorded in this frame. Worker 0 is the thread that calls `record`. The seconds are 0 for a worker that has recorded nothing, and its thread may be gone.
+@derive(Copy) pub struct WorkerTime { pub seconds: f64 = 0.0, pub allocations: u64 = 0, priv thread: u64, priv last_record_time: u64 }
+
+pub fn Graph.new<P: Copy + std.Portable + std.Storable>(gpu: platform.Gpu, upload_chunk_bytes: u64) -> Graph<P> { Graph { upload_memory: gpu.create_upload_memory(0, upload_chunk_bytes) } }
+
+pub fn Graph.free<P: Copy + std.Portable + std.Storable>(move graph: Graph<P>) needs { platform.Rt } {
+    let Graph { upload_memory, .. } = move graph
+    upload_memory.free()
+}
+
+// Call it once for each frame, before the first pass.
+pub fn Graph.begin_frame<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, frame: platform.Frame) needs { platform.Rt } {
+    graph.upload_memory.begin_frame(frame)
+    graph.passes.clear()
+    graph.targets.clear()
+    graph.uses.clear()
+    graph.old_contents.clear()
+    graph.recorded_count = 0
+    for worker in mut graph.workers {
+        worker.seconds = 0.0
+        worker.allocations = 0
+    }
+}
+
+// The targets count as written, so `reads` names only the textures and buffers that the shaders read. A pass that reads another mip level of its target names a view of that level. A `name` that is no literal and has more than 23 bytes costs an allocation in each frame.
+pub fn Graph.add_render_pass<P: Copy + std.Portable + std.Storable>(
+    mut graph: Graph<P>, pass: P, name: str, targets: [platform.ColorTarget], depth: Option<DepthTarget>, reads: [platform.ResourceId], size: PassSize = PassSize {}
+) {
+    let first_target = graph.targets.len()
+    graph.passes.push(Pass { pass, name: name.clone(), kind: .Render, first_target, target_count: targets.len(), depth, size })
+    for target in targets {
+        graph.targets.push(target)
+        graph.add_target_use(target.texture.resource_id(), target.clear_color.is_some(), target.store)
+        if target.resolve_to is .Some(resolved) { graph.add_use(resolved.resource_id(), .Write) }
+    }
+    if depth is .Some(target) { graph.add_target_use(target.texture.resource_id(), target.clear.is_some(), target.store) }
+    for resource in reads { graph.add_use(resource, .Read) }
+}
+
+// What the pass reads and also writes belongs only into `writes`.
+pub fn Graph.add_compute_pass<P: Copy + std.Portable + std.Storable>(
+    mut graph: Graph<P>, pass: P, name: str, reads: [platform.ResourceId], writes: [platform.ResourceId], size: PassSize = PassSize {}, order: platform.DispatchOrder = .Serial
+) { graph.add_pass(Pass { pass, name: name.clone(), kind: .Compute(order), size }, reads, writes) }
+
+// For code that takes a frame and begins its own passes in it, and for copies. The passes in it have their own names in the profiler, which times the first 16 of them.
+pub fn Graph.add_commands<P: Copy + std.Portable + std.Storable>(
+    mut graph: Graph<P>, pass: P, name: str, reads: [platform.ResourceId], writes: [platform.ResourceId], size: PassSize = PassSize {}
+) { graph.add_pass(Pass { pass, name: name.clone(), kind: .Commands, size }, reads, writes) }
+
+priv fn Graph.add_pass<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, move pass: Pass<P>, reads: [platform.ResourceId], writes: [platform.ResourceId]) {
+    graph.passes.push(move pass)
+    for resource in writes { graph.add_use(resource, .Write) }
+    for resource in reads { graph.add_use(resource, .Read) }
+}
+
+// The pass that was added last, which must be a render pass, stays open after `record`, so that a game can draw into it. A frame can have several open passes at the same time. What the workers record of such a pass runs before what the caller draws.
+// The open pass comes without a pipeline, buffers, textures, a viewport or a depth state, whatever the workers have set. With `draws: 0` the workers record nothing of it.
+pub fn Graph.leave_open<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>) {
+    let last = graph.passes.len() - 1
+    assert last >= graph.recorded_count && graph.passes[last].kind is .Render
+    graph.passes[last].stays_open = true
+}
+
+// The passes that the last `record` left open, in their order. The caller resumes each of them once and ends it before the frame is committed.
+pub fn Graph.open_passes<P: Copy + std.Portable + std.Storable>(graph: Graph<P>) -> [platform.OpenPass] { graph.set_aside }
+
+// Records the new passes, and comes back when all workers are done. A caller that has no workers provides `std.tasks.Tasks.Deterministic`, and then its own thread records everything.
+pub fn Graph.record<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, frame: platform.Frame, record: |u64, mut [Job<P>]| -> () from {}) needs { platform.Rt, std.tasks.Tasks } {
+    let jobs_per_task = graph.plan_jobs(std.tasks.Tasks.width())
+    graph.begin_open_passes(frame)
+    graph.lend_memory()
+    graph.record_from_split(0, jobs_per_task, record)
+    graph.finish_jobs()
+}
+
+// The first fault in the order of the passes since the program started, once. Later ones are not reported, because each frame would repeat them.
+pub fn Graph.take_fault<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>) -> Option<str> { graph.fault.take() }
+
+pub fn Graph.worker_times<P: Copy + std.Portable + std.Storable>(graph: Graph<P>) -> [WorkerTime] { graph.workers }
+
+// Takes the places of all parts in the order of the frame. The thread of the frame begins the open passes between them, each in commands of its own.
+priv fn Graph.begin_open_passes<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, frame: platform.Frame) needs { platform.Rt } {
+    graph.frame_parts.clear()
+    graph.set_aside.clear()
+    for i in 0..graph.open_splits.len() {
+        let split = graph.open_splits[i]
+        graph.reserve_up_to(frame, split.frame_part)
+        let pass = graph.begin_split_pass(frame, split)
+        graph.set_aside.push(pass.set_aside())
+    }
+    if graph.frame_parts.len() < graph.frame_part_count { graph.reserve_up_to(frame, graph.frame_part_count) }
+}
+
+// It also reserves when no part is missing, because two open passes need different commands.
+priv fn Graph.reserve_up_to<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, frame: platform.Frame, end: u64) needs { platform.Rt } {
+    frame.reserve(end - graph.frame_parts.len(), mut graph.reserved_parts)
+    for part in graph.reserved_parts { graph.frame_parts.push(part) }
+}
+
+priv fn Graph.lend_memory<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>) {
+    graph.upload_memory.add_arenas(graph.job_count)
+    for i in 0..graph.job_count {
+        if graph.jobs[i].frame_part is .Some(place) { graph.jobs[i].part = .Some(.OfFrame(graph.frame_parts[place])) }
+        graph.jobs[i].upload = (try graph.upload_memory.arenas.pop()).ok()
+    }
+}
+
+// The thread that begins a pass in several parts also ends it, after all parts. The recursion keeps each such pass open until then.
+priv fn Graph.record_from_split<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, at: u64, jobs_per_task: u64, record: |u64, mut [Job<P>]| -> () from {}) needs { platform.Rt, std.tasks.Tasks } {
+    if at == graph.splits.len() {
+        std.tasks.par_for_chunks_mut(mut graph.jobs[0..graph.job_count], jobs_per_task, record)
+        return
+    }
+    let split = graph.splits[at]
+    let part_frame = graph.frame_parts[split.frame_part].begin()
+    let pass = graph.begin_split_pass(part_frame, split)
+    graph.record_from_split(at + 1, jobs_per_task, record)
+    pass.end()
+    part_frame.commit(false)
+}
+
+priv fn Graph.begin_split_pass<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, frame: platform.Frame, split: Split) -> platform.RenderPass needs { platform.Rt } {
+    let pass: view Pass<P> = graph.passes[split.pass]
+    let targets = graph.targets[pass.first_target..pass.first_target + pass.target_count]
+    if split.job_count == 0 { return pass.begin_render(frame, targets) }
+    let whole_pass = match pass.depth {
+        .Some(depth) => frame.begin_parallel_pass(split.job_count, mut graph.pass_parts, targets, .Some(depth.texture), depth.clear, pass.name, depth.store, depth.place)
+        .None => frame.begin_parallel_pass(split.job_count, mut graph.pass_parts, targets, .None, .None, pass.name)
+    }
+    for i in 0..split.job_count { graph.jobs[split.first_job + i].part = .Some(.OfPass(graph.pass_parts[i])) }
+    whole_pass
+}
+
+fn Pass.begin_render<P>(pass: Pass<P>, frame: platform.Frame, targets: [platform.ColorTarget]) -> platform.RenderPass needs { platform.Rt } {
+    match pass.depth {
+        .Some(depth) => frame.begin_pass(targets, .Some(depth.texture), depth.clear, pass.name, depth.store, depth.place)
+        .None => frame.begin_pass(targets, .None, .None, pass.name)
+    }
+}
+
+priv fn Graph.finish_jobs<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>) {
+    let now = std.perf.now_ns()
+    if graph.workers.is_empty() { graph.workers.push(WorkerTime { thread: std.perf.thread_id(), last_record_time: now }) }
+    // Backwards, so that each job gets the same arena again in the next frame.
+    for i in 0..graph.job_count {
+        let job = graph.job_count - 1 - i
+        // `record` has to run all jobs that it gets.
+        assert graph.jobs[job].part.is_none()
+        if graph.jobs[job].upload.take() is .Some(arena) { graph.upload_memory.arenas.push(move arena) }
+        let worker = graph.find_or_add_worker(graph.jobs[job].thread, now)
+        graph.workers[worker].last_record_time = now
+        graph.workers[worker].seconds += graph.jobs[job].seconds
+        graph.workers[worker].allocations += graph.jobs[job].allocations
+    }
+    graph.recorded_count = graph.passes.len()
+}
+
+// A new thread takes the place of one that has recorded nothing for so long that it may be gone. So the list does not grow with each thread that comes and goes.
+priv fn Graph.find_or_add_worker<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, thread: u64, now: u64) -> u64 {
+    for i in 0..graph.workers.len() { if graph.workers[i].thread == thread { return i } }
+    for i in 1..graph.workers.len() {
+        if now - graph.workers[i].last_record_time >= THREAD_IDLE_NANOSECONDS {
+            graph.workers[i].thread = thread
+            return i
+        }
+    }
+    graph.workers.push(WorkerTime { thread, last_record_time: now })
+    graph.workers.len() - 1
+}
