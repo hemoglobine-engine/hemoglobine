@@ -1,5 +1,6 @@
 // Light that comes from all sides: from the open sky, and back from the ground and the walls. flat_renderer_ambient.metal holds the same for the shaders in Metal: change both.
 #include "flat_renderer_data.slang"
+#include "flat_renderer_reflection.slang"
 #include "flat_renderer_surface.slang"
 #include "sky.slang"
 
@@ -21,7 +22,14 @@
 [ForceInline] float share_of_room(Open sky) { return saturate(1 - 2.2 * sky.all); }
 [ForceInline] float3 lamp_light_from_walls(float3 color, float within, float facing, float distance) { return color * within * 0.10 * (0.6 + 0.4 * facing) / (distance * distance + 2); }
 
+// The rougher the surface, the wider it looks around, and a wide look sees the same light as the ambient one. There is no source for the way from one to the other.
+[ForceInline] float3 mirrored_sky_in_material(SurfacePoint surface, float3 to_eye, Open sky) {
+    float3 clear = sky_to(reflect(-to_eye, surface.normal)) * sky.all;
+    return lerp(clear, ambient_light(surface, sky), surface.roughness) * mirrored_share(surface, to_eye) * mirrored_opening(surface, to_eye);
+}
+
 [ForceInline] float3 mirrored_sky(SurfacePoint surface, float3 to_eye, Open sky) {
+    if (surface.has_material) return mirrored_sky_in_material(surface, to_eye, sky);
     float smoothness = 1 - surface.roughness, edge = pow(1 - saturate(dot(surface.normal, to_eye)), 5.0) * smoothness * smoothness;
     return sky_to(reflect(-to_eye, surface.normal)) * sky.all * (0.04 * smoothness + 0.6 * edge);
 }

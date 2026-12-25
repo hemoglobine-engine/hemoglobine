@@ -1,7 +1,7 @@
 namespace flat_renderer
 
 // The passes of the engine, in the order in which the graphics card runs them.
-@derive(Copy) enum EnginePass { SunShadows, MovingShadows, SkyShadows, LampShadows, People, Surface, Probe, ProbeCopies, Decals, SkyLight, Lighting, Scene, Mipmaps, Exposure, Halo, Output, Outlines }
+@derive(Copy) enum EnginePass { SunShadows, MovingShadows, SkyShadows, LampShadows, People, Surface, Probe, ProbeCopies, Decals, SkyLight, Lighting, Lights, LightBehindGlass, Scene, Mipmaps, Exposure, Halo, Output, Outlines }
 
 // No source. The passes of the engine write no upload memory yet, and an arena takes its first chunk only when somebody writes.
 const UPLOAD_CHUNK_BYTES: u64 = 65536
@@ -96,15 +96,17 @@ priv fn Renderer.add_light_passes(renderer: Renderer, mut graph: render_graph.Gr
     let (sun_shadows, moving_shadows) = (renderer.sun_shadows.static_map.as_ref().resource_id(), renderer.sun_shadows.dynamic_map.as_ref().resource_id())
     let lamp_shadows = renderer.lights.shadow_map.as_ref().resource_id()
     graph.add_commands(.Lighting, "lighting", [depth, normal, tint, material, sky, sun_shadows, moving_shadows, lamp_shadows], [targets.light.as_ref().resource_id()])
+    renderer.add_glass_passes(mut graph, lists)
     let scene_draws = renderer.emissive_draw_count(lists) + renderer.model_draws.draw_count(lists.transparent)
     graph.add_render_pass(
         .Scene, "scene", [platform.ColorTarget { texture: targets.light.as_ref() }], .Some(render_graph.DepthTarget { texture: targets.depth.as_ref() }),
-        [sun_shadows, moving_shadows, lamp_shadows, renderer.auto_exposure.last_exposure().resource_id()], render_graph.PassSize { draws: scene_draws, parts: std.num.max(scene_draws, 1) }
+        [sun_shadows, moving_shadows, lamp_shadows, renderer.auto_exposure.last_exposure().resource_id(), targets.blurred_light.as_ref().resource_id()], render_graph.PassSize { draws: scene_draws, parts: std.num.max(scene_draws, 1) }
     )
     graph.leave_open()
 }
 
-priv fn Renderer.emissive_draw_count(renderer: Renderer, lists: DrawLists) -> u64 { if lists.emissive is .Some(list) { renderer.model_draws.draw_count(list) } else { 0 } }
+// How many draws of the scene pass add light. With rough glass they have a pass of their own.
+priv fn Renderer.emissive_draw_count(renderer: Renderer, lists: DrawLists) -> u64 { if lists.emissive is .Some(list) && !lists.has_rough_glass { renderer.model_draws.draw_count(list) } else { 0 } }
 
 priv fn Renderer.add_output_passes(renderer: Renderer, mut graph: render_graph.Graph<EnginePass>, lists: DrawLists, to: platform.TextureRef) {
     let targets: view RenderTargets = renderer.targets
@@ -152,6 +154,10 @@ priv fn Renderer.record_parts(renderer: Renderer, pass: platform.RenderPass, eng
         .People => renderer.character_draws.draw(pass, renderer.view, lists.camera, false)
         .Surface => renderer.model_draws.draw_surfaces(pass, renderer.view, lists.camera, model_renderer.DrawRange { first: first_part, end: end_part })
         .Probe => { if lists.probed is .Some(probed) { renderer.draw_view(pass, renderer.view, probed.models, probed.characters, first_part, end_part) } }
+        .Lights => {
+            renderer.bind_scene(pass, data)
+            renderer.draw_lights(pass, first_part, end_part, data)
+        }
         .Scene => renderer.draw_scene_parts(pass, first_part, end_part, data)
         _ => {}
     }
@@ -168,19 +174,17 @@ priv fn Renderer.draw_view(renderer: Renderer, pass: platform.RenderPass, view: 
 priv fn Renderer.draw_scene_parts(renderer: Renderer, pass: platform.RenderPass, first_part: u64, end_part: u64, data: FrameData) needs { platform.Rt } {
     renderer.bind_scene(pass, data)
     let emissive_draws = renderer.emissive_draw_count(data.lists)
-    if data.lists.emissive is .Some(list) && first_part < emissive_draws {
-        pass.set_depth_state(renderer.scene_depth_state)
-        renderer.model_draws.draw_shapes(pass, renderer.view, list, renderer.emission_pipeline, model_renderer.DrawRange { first: first_part, end: end_part })
-    }
+    if first_part < emissive_draws { renderer.draw_lights(pass, first_part, end_part, data) }
     if end_part <= emissive_draws { return }
     let range = model_renderer.DrawRange { first: std.num.max(first_part, emissive_draws) - emissive_draws, end: end_part - emissive_draws }
-    renderer.model_draws.draw_transparent(pass, renderer.view, data.lists.transparent, renderer.transparent_pipeline, renderer.textured_transparent_pipeline, renderer.glass_pipeline, range)
+    renderer.draw_transparent_models(pass, range, data)
 }
 
 priv fn Renderer.record_commands(renderer: Renderer, frame: platform.Frame, engine_pass: EnginePass, data: FrameData) needs { platform.Rt } {
     let targets: view RenderTargets = renderer.targets
     match engine_pass {
         .ProbeCopies => renderer.copy_probe(frame)
+        .LightBehindGlass => frame.generate_mipmaps(targets.light)
         .Decals => renderer.decals.draw(frame, renderer.view, targets.tint.as_ref(), targets.depth.as_ref(), targets.normal.as_ref())
         .SkyLight => renderer.ambient_sky.draw(frame, renderer.view, data.sky, targets.depth.as_ref(), targets.normal.as_ref(), targets.sky.as_ref())
         .Lighting => {

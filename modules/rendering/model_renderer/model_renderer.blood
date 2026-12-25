@@ -14,11 +14,11 @@ priv fn count_tasks(block_count: u64) -> u64 { (block_count + BLOCKS_PER_TASK - 
 
 @derive(Copy, Eq) pub struct ModelHandle { priv index: u64, priv generation: u32 }
 
-@derive(Copy) priv struct GroupBuffers { id: u64, vertices: platform.BufferRef, tints: platform.BufferRef, indices: platform.BufferRef, panes: platform.BufferRef, texture_coordinates: Option<platform.BufferRef> }
+@derive(Copy) priv struct GroupBuffers { id: u64, vertices: platform.BufferRef, tints: platform.BufferRef, indices: platform.BufferRef, panes: platform.BufferRef, texture_coordinates: Option<platform.BufferRef>, materials: Option<MaterialBuffers> = .None }
 
 priv struct GroupResources { group_id: u64, buffers: Vec<platform.Buffer>, textures: Vec<platform.Texture> }
 
-priv struct ModelEntry { group: str, generation: u32, is_loaded: bool = true, model: models.Model, buffers: GroupBuffers, first_index: u64, first_pane: u32, first_lod_key: u32 = 0, textures: Vec<platform.TextureRef> = [] }
+priv struct ModelEntry { group: str, generation: u32, is_loaded: bool = true, model: models.Model, buffers: GroupBuffers, first_index: u64, first_pane: u32, first_lod_key: u32 = 0, textures: Vec<platform.TextureRef> = [], materials: Vec<BoundMaterial> = [] }
 
 @derive(Copy) priv struct OutlinedInstance { key: u64, instance: u32, outline: Outline }
 
@@ -32,6 +32,7 @@ pub struct Renderer {
     priv plain_pipeline: platform.Pipeline
     priv plain_textured_pipeline: platform.Pipeline
     priv shadow_pipeline: platform.Pipeline
+    priv material_draws: MaterialDraws
     priv depth_state: platform.DepthState
     priv transparent_depth_state: platform.DepthState
     priv next_group_id: u64 = 0
@@ -85,9 +86,10 @@ pub fn Renderer.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Rende
     let plain = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "solid_vs", fragment_function: "solid_fs", color_formats: [formats[0], formats[1]], depth_format: .Some(.Depth32F) })?
     let plain_textured = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "textured_solid_vs", fragment_function: "textured_solid_fs", color_formats: [formats[0], formats[1]], depth_format: .Some(.Depth32F) })?
     let shade = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "solid_cast_vs", fragment_function: "", color_formats: [], depth_format: .Some(.Depth32F) })?
+    let material_draws = MaterialDraws.new(gpu, library)?
     let room: u64 = 4096
     Renderer {
-        surface_pipeline: faces, textured_pipeline: textured, plain_pipeline: plain, plain_textured_pipeline: plain_textured, shadow_pipeline: shade, depth_state: gpu.create_depth_state(.Greater, true), transparent_depth_state: gpu.create_depth_state(.Greater, false), entries: []
+        surface_pipeline: faces, textured_pipeline: textured, plain_pipeline: plain, plain_textured_pipeline: plain_textured, shadow_pipeline: shade, material_draws, depth_state: gpu.create_depth_state(.Greater, true), transparent_depth_state: gpu.create_depth_state(.Greater, false), entries: []
         instance_buffers: gpu.create_ring_buffer(room), bone_buffers: gpu.create_ring_buffer(room), visible_buffers: gpu.create_ring_buffer(room),
         outline_buffers: gpu.create_ring_buffer(room), outline_index_buffers: gpu.create_ring_buffer(room)
     }
@@ -103,7 +105,8 @@ pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: st
     for i in 0..meshes.len() {
         if meshes[i].vertex_count() == 0 || meshes[i].lods.len() == 0 { fail platform.GpuError { message: "the model ${meshes[i].name} has no surface" } }
         for k in 0..i { if meshes[k].name == meshes[i].name { fail platform.GpuError { message: "the model group $group holds the model ${meshes[i].name} twice" } } }
-        for file in meshes[i].texture_files { if find_texture(textures, file).is_none() { fail platform.GpuError { message: "the model ${meshes[i].name} needs the texture $file: load it with model_renderer.load_model_textures" } } }
+        for file in texture_files_of(meshes[i]) { if find_texture(textures, file).is_none() { fail platform.GpuError { message: "the model ${meshes[i].name} needs the texture $file: load it with model_renderer.load_material_textures" } } }
+        check_materials(meshes[i])?
     }
     for texture_image in textures { if texture_image.format.is_compressed() && !gpu.has_bc_formats() { fail platform.GpuError { message: "this graphics card cannot read the texture ${texture_image.file}, because it lacks the BC formats" } } }
     let vertices: Vec<u32> = []
@@ -111,17 +114,24 @@ pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: st
     let indices: Vec<u32> = []
     let panes: Vec<ModelPane> = []
     let texture_coordinates: Vec<f32> = []
+    let material_corners: Vec<MaterialCorner> = []
     let first_indices: Vec<u64> = Vec.filled(meshes.len(), 0)
     let first_panes: Vec<u32> = Vec.filled(meshes.len(), 0)
-    for has_textures in [true, false] { for number in 0..meshes.len() {
+    // The buffers with more numbers for a vertex have no place for the models that need none. So those that need the most come first.
+    for vertex_kind in [VertexKind.WithMaterials, .WithTextures, .Plain] { for number in 0..meshes.len() {
         let mesh: view models.Model = meshes[number]
-        if mesh.has_textures() != has_textures { continue }
+        if vertex_kind_of(mesh) != vertex_kind { continue }
         let first_vertex = (vertices.len() / models.VERTEX_STRIDE).to_u32()
         first_indices[number] = indices.len()
         first_panes[number] = panes.len().to_u32()
         for i in mesh.indices { indices.push(i + first_vertex) }
         vertices.append_copy(mesh.vertices)
         texture_coordinates.append_copy(mesh.texture_coordinates)
+        if mesh.has_materials() {
+            // A model whose materials have no map comes without them.
+            if mesh.texture_coordinates.is_empty() { for _ in 0..mesh.vertex_count() * 2 { texture_coordinates.push(0.0) } }
+            push_material_corners(mut material_corners, mesh)
+        }
         for i in 0..mesh.vertex_count() { tints.push(if mesh.tints.len() > 0 { mesh.tints[i] } else { 0xffffff }) }
         for pane in mesh.panes { panes.push(ModelPane { a: platform.float4_from(pane.a, pane.lod_end), b: platform.float4_from(pane.b, pane.group.to_f32()), c: platform.float4_from(pane.c, 0.0) }) }
     } }
@@ -135,6 +145,12 @@ pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: st
         buffers.texture_coordinates = .Some(coordinate_buffer.as_ref())
         resources.buffers.push(move coordinate_buffer)
     }
+    if !material_corners.is_empty() {
+        let (number_buffer, corner_buffer) = (gpu.create_buffer_of(collect_material_data(meshes)), gpu.create_buffer_of(material_corners))
+        buffers.materials = .Some(MaterialBuffers { numbers: number_buffer.as_ref(), corners: corner_buffer.as_ref() })
+        resources.buffers.push(move number_buffer)
+        resources.buffers.push(move corner_buffer)
+    }
     renderer.next_group_id += 1
     let uploaded: Vec<platform.TextureRef> = []
     for texture_image in textures {
@@ -144,6 +160,7 @@ pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: st
     }
     renderer.group_resources.push(move resources)
     let handles: Vec<ModelHandle> = []
+    let material_count: u64 = 0
     for mesh in move meshes {
         let number = handles.len()
         let model = move mesh
@@ -151,9 +168,15 @@ pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: st
         model.indices = []
         model.tints = []
         model.texture_coordinates = []
+        model.tangent_frames = []
+        model.second_texture_coordinates = []
         let model_textures: Vec<platform.TextureRef> = []
         for file in model.texture_files { if find_texture(textures, file) is .Some(index) { model_textures.push(uploaded[index]) } }
-        let entry = ModelEntry { group: group.clone(), generation: 0, model: move model, buffers, first_index: first_indices[number], first_pane: first_panes[number], textures: move model_textures }
+        let pictures: Vec<platform.TextureRef> = []
+        for file in model.pictures { if find_texture(textures, file) is .Some(index) { pictures.push(uploaded[index]) } }
+        let materials = renderer.material_draws.bound_materials(model, pictures, material_count)
+        material_count += materials.len()
+        let entry = ModelEntry { group: group.clone(), generation: 0, model: move model, buffers, first_index: first_indices[number], first_pane: first_panes[number], textures: move model_textures, materials: move materials }
         let slot = renderer.find_free_entry()
         if slot is .Some(index) {
             entry.generation = renderer.entries[index].generation
@@ -167,6 +190,13 @@ pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: st
     renderer.assign_lod_keys()
     handles
 }
+
+@derive(Copy, Eq) priv enum VertexKind { WithMaterials, WithTextures, Plain }
+
+priv fn vertex_kind_of(mesh: models.Model) -> VertexKind { if mesh.has_materials() { .WithMaterials } else if mesh.has_textures() { .WithTextures } else { .Plain } }
+
+// The base colour textures of a model with materials are among its pictures.
+fn texture_files_of(mesh: models.Model) -> [str] { if mesh.has_materials() { mesh.pictures } else { mesh.texture_files } }
 
 priv fn find_texture(textures: [TextureImage], file: str) -> Option<u64> {
     for index in 0..textures.len() { if textures[index].file == file { return .Some(index) } }
@@ -514,6 +544,7 @@ priv fn GroupBuffers.bind(buffers: GroupBuffers, pass: platform.RenderPass) need
     pass.set_vertex_buffer(TINT_SLOT, buffers.tints, 0)
     pass.set_vertex_buffer(PANE_SLOT, buffers.panes, 0)
     if buffers.texture_coordinates is .Some(buffer) { pass.set_vertex_buffer(TEXTURE_COORDINATE_SLOT, buffer, 0) }
+    if buffers.materials is .Some(own) { pass.set_vertex_buffer(MATERIAL_CORNER_SLOT, own.corners, 0) }
 }
 
 priv fn Renderer.draw_texture_ranges(renderer: Renderer, pass: platform.RenderPass, model: u64, lod: u64, instance_count: u64, plain_pipeline: platform.Pipeline, textured_pipeline: platform.Pipeline) needs { platform.Rt } {
@@ -536,30 +567,34 @@ pub fn Renderer.draw_count(renderer: Renderer, list: u64) -> u64 { renderer.list
 // Draws into a pass with all targets of `shader_library.SURFACE_COLOR_FORMATS`.
 pub fn Renderer.draw_surfaces(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, range: DrawRange = DrawRange {}) needs { platform.Rt } {
     pass.set_depth_state(renderer.depth_state)
-    renderer.draw_list(pass, view, list, range, renderer.surface_pipeline, .Some(renderer.textured_pipeline), .Front)
+    renderer.draw_list(pass, view, list, range, renderer.surface_pipeline, .Some(renderer.textured_pipeline), .Front, .Some(MaterialPass { kind: .Surface, solid: renderer.material_draws.surface_pipeline, masked: renderer.material_draws.masked_surface_pipeline }))
 }
 
 // With `shade` it draws into a shadow map, and otherwise into a pass that has only the first two surface targets. A pipeline must have the formats of its pass, so `draw_surfaces` is for a pass with all of them.
 pub fn Renderer.draw(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, shade: bool, range: DrawRange = DrawRange {}) needs { platform.Rt } {
     pass.set_depth_state(renderer.depth_state)
     if shade {
-        renderer.draw_list(pass, view, list, range, renderer.shadow_pipeline, .None, .None)
+        renderer.draw_list(pass, view, list, range, renderer.shadow_pipeline, .None, .None, .Some(MaterialPass { kind: .Shadow, solid: renderer.shadow_pipeline, masked: renderer.material_draws.masked_shadow_pipeline }))
     } else {
-        renderer.draw_list(pass, view, list, range, renderer.plain_pipeline, .Some(renderer.plain_textured_pipeline), .Front)
+        renderer.draw_list(pass, view, list, range, renderer.plain_pipeline, .Some(renderer.plain_textured_pipeline), .Front, .None)
     }
 }
 
-// The caller sets the depth state.
-pub fn Renderer.draw_shapes(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, pipeline: platform.Pipeline, range: DrawRange = DrawRange {}) needs { platform.Rt } {
-    renderer.draw_list(pass, view, list, range, pipeline, .None, .Front)
+// The caller sets the depth state. `masked_pipeline` leaves out what the mask of a material cuts away, and without it nothing is cut away.
+pub fn Renderer.draw_shapes(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, pipeline: platform.Pipeline, range: DrawRange = DrawRange {}, masked_pipeline: Option<platform.Pipeline> = .None) needs { platform.Rt } {
+    let material_pass: Option<MaterialPass> = if masked_pipeline is .Some(masked) { .Some(MaterialPass { kind: .Shape, solid: pipeline, masked }) } else { .None }
+    renderer.draw_list(pass, view, list, range, pipeline, .None, .Front, material_pass)
 }
 
-priv fn Renderer.draw_list(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, range: DrawRange, pipeline: platform.Pipeline, textured_pipeline: Option<platform.Pipeline>, cull_mode: platform.CullMode) needs { platform.Rt } {
+fn Renderer.draw_list(
+    renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, range: DrawRange, pipeline: platform.Pipeline, textured_pipeline: Option<platform.Pipeline>, cull_mode: platform.CullMode, material_pass: Option<MaterialPass>
+) needs { platform.Rt } {
     assert list < renderer.list_count
     pass.set_pipeline(pipeline)
     pass.set_cull_mode(cull_mode)
     renderer.bind_instances(pass, view)
     let bound_group: Option<u64> = .None
+    let bindings = MaterialBindings {}
     let draw_list: view DrawList = renderer.lists[list]
     for k in range.first..std.num.min(range.end, draw_list.draw_calls.len()) {
         let call = draw_list.draw_calls[k]
@@ -570,6 +605,12 @@ priv fn Renderer.draw_list(renderer: Renderer, pass: platform.RenderPass, view: 
             bound_group = .Some(buffers.id)
         }
         pass.set_vertex_buffer(VISIBLE_SLOT, renderer.visible_buffers.current_buffer(), (draw_list.first_visible + call.first_instance) * 4)
+        if material_pass is .Some(own) && !renderer.entries[level.model].materials.is_empty() {
+            renderer.draw_materials(pass, call, draw_list.visible_instances[call.first_instance..call.first_instance + call.instance_count], own, mut bindings)
+            pass.set_pipeline(pipeline)
+            pass.set_cull_mode(cull_mode)
+            continue
+        }
         if textured_pipeline is .Some(textured) && renderer.entries[level.model].model.has_textures() {
             renderer.draw_texture_ranges(pass, level.model, level.lod, call.instance_count, pipeline, textured)
             pass.set_pipeline(pipeline)
@@ -613,9 +654,9 @@ pub fn Renderer.draw_single_model(mut renderer: Renderer, pass: platform.RenderP
     pass.draw(.Triangles, 0, 3, entry.model.panes.len(), 0)
 }
 
-// `list` comes from a view with the filter `Transparent`.
+// `list` comes from a view with the filter `Transparent`. A caller with models that have materials gives `material_pipelines`, and binds what `BLURRED_LIGHT_SLOT` asks for.
 pub fn Renderer.draw_transparent(
-    renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, model_pipeline: platform.Pipeline, textured_pipeline: platform.Pipeline, glass_pipeline: platform.Pipeline, range: DrawRange = DrawRange {}
+    renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, model_pipeline: platform.Pipeline, textured_pipeline: platform.Pipeline, glass_pipeline: platform.Pipeline, range: DrawRange = DrawRange {}, material_pipelines: Option<BlendedPipelines> = .None
 ) needs { platform.Rt } {
     assert list < renderer.list_count
     let draw_list: view DrawList = renderer.lists[list]
@@ -624,6 +665,7 @@ pub fn Renderer.draw_transparent(
     pass.set_depth_state(renderer.transparent_depth_state)
     renderer.bind_instances(pass, view)
     let bound_group: Option<u64> = .None
+    let bindings = MaterialBindings {}
     for k in range.first..end {
         let call = draw_list.transparent_draws[k]
         let level = call.level
@@ -633,6 +675,10 @@ pub fn Renderer.draw_transparent(
             bound_group = .Some(buffers.id)
         }
         pass.set_vertex_buffer(VISIBLE_SLOT, renderer.visible_buffers.current_buffer(), (draw_list.first_visible + call.first) * 4)
+        if material_pipelines is .Some(pipelines) && !call.is_glass && !renderer.entries[level.model].materials.is_empty() {
+            renderer.draw_blended_materials(pass, level, draw_list.visible_instances[call.first], pipelines, mut bindings)
+            continue
+        }
         pass.set_pipeline(if call.is_glass { glass_pipeline } else { model_pipeline })
         pass.set_cull_mode(if call.is_glass { .None } else { .Front })
         if call.is_glass {

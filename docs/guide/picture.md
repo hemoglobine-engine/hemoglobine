@@ -295,13 +295,15 @@ The model file takes over these parts of the glTF file:
 | `KHR_texture_transform`, two sets of texture coordinates for each material, the edges of a texture | The texture coordinates and `MaterialMap` |
 | The names of the top nodes | The parts, 128 at most |
 
-- `flat_renderer` does not draw the materials yet. It shows the base colour with its texture, the roughness factor as shine, and the emissive factor as glow when the material has no emissive texture.
+- `flat_renderer` draws the materials after "Physically Based Rendering in Filament". A cut out surface is cut out in its shadow and its outline too. The emission has the strength of the glow of the other models, and does not light other things.
+- A blended material and glass throw no shadow. Glass gives what is behind it its colour, and rough glass blurs it. Behind a rough glass no other glass shows in what it blurs.
+- The index of refraction and `KHR_materials_specular` count only for glass and blended materials, and the colour of `KHR_materials_specular` not at all. The pictures of single models show only the base colour, without a cut.
 - The tool names what it leaves out: vertex colours, the skeleton, textures of `KHR_materials_specular`, the filter `NEAREST`, other extensions. It warns if a material is cut out or blended and its picture has no transparency.
 - glTF says that a material without a word about metal is metal. A model pack that forgets it looks dark.
 - [The model file](../model_format.md) says what each number means.
 - `ModelInstance.tint` multiplies the texture. `model_renderer.Tint.from_hex(0xff8000)` takes red, green and blue as on the web, and `Tint.new` takes them from 0 to 1. `opacity` works as for each other model.
 - Models with the same picture share one texture file, and a group loads it once. The files are compressed for the graphics card, with mip levels that keep the leaves of a tree dense and a rough surface dull in the distance.
-- A game that loads on another task calls `model_renderer.load_model`, then `model_renderer.load_model_textures`, and gives both to `app.renderer.load_models`.
+- A game that loads on another task calls `model_renderer.load_model`, then `model_renderer.load_material_textures`, and gives both to `app.renderer.load_models`.
 
 ## Pixels
 

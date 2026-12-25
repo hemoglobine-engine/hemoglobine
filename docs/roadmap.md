@@ -49,7 +49,7 @@ These files must compile without an edit. So every public call that they use kee
 | Concern | File in `shaders/` | What it gives |
 |---|---|---|
 | What a surface is | `flat_renderer_surface.slang`* | `SurfaceOutput` for the targets, `SurfacePoint` for the light, `read_surface`, `surface_point` |
-| How it answers to light | `flat_renderer_reflection.slang`* | `ArrivingLight`, `ReflectedLight`, `add_light`, `gloss`, `fresnel` |
+| How it answers to light | `flat_renderer_reflection.slang`* | `ArrivingLight`, `ReflectedLight`, `add_light`, `gloss`, `fresnel`. For a real material `diffuse_color`, `material_gloss`, `mirrored_share`, `mirrored_opening` |
 | The sun and its shadow | `flat_renderer_sun.slang`*, `shadows.slang`* | `add_sun`, `sunlight` |
 | Lamps and their shadows | `flat_renderer_lamps.slang`*, `lighting.slang`* | `add_lamps`, `lamp_open` |
 | Light of the sky, and what the ground and the walls throw back | `flat_renderer_ambient.slang`*, `skylight.slang` | `open_sky_at`, `open_sky_over`, `ambient_light`, `lamp_light_from_walls`, `mirrored_sky` |
@@ -58,13 +58,28 @@ These files must compile without an edit. So every public call that they use kee
 | Rain and snow on a surface | `flat_renderer_weather.slang` | `weathered` |
 | Fog of war | `flat_renderer_fog.slang`* | `fogged` |
 | The light and the flash of an instance | `flat_renderer_instance_light.slang` | `instance_light`, `with_instance_light` |
-| The sum | `flat_renderer_lighting.slang`* | `lit_color` |
+| The sum | `flat_renderer_lighting.slang`* | `reflected_light`, `lit_color` |
+| What the maps of a material say | `materials.slang` | `placed_corner`, `base_color`, `bumped_normal`, `occlusion_roughness_metal`, `emission_of`, `transmission_of`, `steadied_roughness` |
+| What a material draws over the lit picture | `flat_renderer_materials.slang` | The entry points for its light, for what is blended, for glass and for the mask of its outline |
+
+### Materials
+
+A model of version 3 of `docs/model_format.md` has real materials. Its surface goes into the same targets as the others, with the flag `SURFACE_HAS_MATERIAL` in the alpha of the material target. With the flag a surface follows "Physically Based Rendering in Filament", and without it nothing has changed. The calls are in `modules/rendering/model_renderer/materials.blood` and `material_draws.blood`.
+
+- Each draw binds its material directly, and there is no argument buffer. A worker binds only the textures of what it draws, no encoder has to name the textures of a whole group with `useResource`, and Vulkan can do the same.
+- A range of indices with a material costs at the most one pipeline, one cull mode, one offset into the numbers of its group, two samplers, one draw, and these textures: 4 for the surface, 1 for a mask in a shadow map or an outline, 2 for its own light, 5 for what is blended, 6 for glass. What the range before it has bound already is not bound again. Solid ranges that follow each other are one draw in a shadow map.
+- The light of a material needs no target. The ranges that have some are drawn a second time in the scene pass, where the light of the instances is added too. It counts as a share of `glow_strength`, like the glow of a model without materials.
+- Alpha mode `Mask` cuts out in the surface, in all shadow maps and in the outline. `Blend` and glass throw no shadow, like the panes of the older models.
+- What is blended goes from back to front by model, and not by range. A surface with two sides draws its back first.
+- Glass is drawn over what is behind it: one draw gives that the colour of the glass, and one adds what the glass reflects. Glass without a colour needs only the second. Slang cannot give Metal a blend with one factor for each colour, so it takes two.
+- Rough glass reads the mip levels of the light, which `RenderTargets.blurred_light` shows without the largest one. Only a frame with such glass makes them before the scene pass, and it draws the lights of the models in the pass `lights` before that. Glass behind rough glass is missing in what the front one blurs.
+- An opaque surface always reflects 4 % from above, or its own colour if it is a metal. The targets have no room for `KHR_materials_ior` and `KHR_materials_specular`. Only what is blended and glass use them.
 
 ### Slots of the shaders
 
-These tables hold every slot of `shaders/`. There is no compute shader yet, so no slot for compute is in use. On Metal no sampler has a slot either: each stands in its shader as a `constexpr sampler`.
+These tables hold every slot of `shaders/`. There is no compute shader yet, so no slot for compute is in use. On Metal only the samplers of the materials have a slot. Each other one stands in its shader as a `constexpr sampler`.
 
-One function can have 31 buffers, 128 textures and 16 samplers, and a `constexpr sampler` counts too (Apple, Metal Feature Set Tables, October 2026, page 6). The light pass has 2 of them, and the textured transparent models have 3.
+One function can have 31 buffers, 128 textures and 16 samplers, and a `constexpr sampler` counts too (Apple, Metal Feature Set Tables, October 2026, page 6). The light pass has 2 of them, the textured transparent models have 3, and glass has 5.
 
 A number below 10 belongs to the shader file, so two files use it for different things. From 10 on a number means the same in each file, but for vertex buffer 10. A slot stays bound until the pass ends. So `line_renderer`, which takes the fragment buffers 1 to 3, hides the sky and the settings from a lake or rain that is drawn after it in the same pass. Draw lines last. Who holds the `PreparedFrame` can also call `flat_renderer.Renderer.bind_lighting` after them.
 
@@ -89,6 +104,7 @@ Vertex buffers:
 | 3 | Size of the output | `flat_renderer` | `flat_renderer_outlines` |
 | 9, 10 | Outlines, the outline of each instance | `model_renderer` | `flat_renderer_outlines` |
 | 10 | The ground | `landscape_view` | `landscape_ground` |
+| 17 | Normals, tangents and second texture coordinates of the materials | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
 
 Vertex textures:
 
@@ -119,6 +135,7 @@ Fragment buffers:
 | 12 | Shadow of the sun | `shadows` | `flat_renderer`, `lake` |
 | 13 | Lamps | `lighting` | `flat_renderer` |
 | 14, 15 | Fog of war, its levels | `flat_renderer` | `flat_renderer`, `lake`, `falling_weather` |
+| 16 | Numbers of a material | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
 
 Fragment textures:
 
@@ -139,6 +156,8 @@ Fragment textures:
 | 15, 17 | Static and moving shadows of the sun | `shadows` | `flat_renderer`, `lake` |
 | 19 | Shadows of the lamps | `lighting` | `flat_renderer` |
 | 20 | Exposure of the last frame | `flat_renderer` | `flat_renderer` |
+| 24 to 29 | Maps of a material: base colour, normal, surface, occlusion, emission, transmission | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
+| 30 | Smaller mip levels of the light, behind rough glass | `model_renderer`, bound by `flat_renderer` | `flat_renderer_materials` |
 
 Targets of the pass that a fragment shader reads. The number is that of the target:
 
@@ -157,9 +176,15 @@ Samplers of `samplers.slang`. They have a slot on Vulkan only, where the pipelin
 | 12 | Decals | As 11, with an anisotropy of 8 |
 | 13 | Colour textures of models | As 12, and repeats |
 
+Samplers with a slot on both targets, which a draw binds:
+
+| Slot | What | Owner | Files in `shaders/` |
+|---|---|---|---|
+| 0, 1 | The two ways in which the maps of a material end at their edges. Linear, with an anisotropy of 8 | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
+
 The game picks the numbers for `fog_of_war_view.FanRenderer`, `water_view.Surface`, `water_view.FlowMarks`, `plants_view.TreeRenderer` and `plants_view.InstanceStreamer`. The shaders of `samples/studio` take fragment buffers 0 and 1 and fragment textures 0 to 2.
 
-These ranges are reserved, with the same numbers for vertex, fragment and compute. Nothing uses them yet. What has a slot today keeps it until its owner moves it. The sizes of the ranges have no source: each has some room to grow.
+These ranges are reserved, with the same numbers for vertex, fragment and compute. Only the materials use theirs so far, all but texture 31. What has a slot today keeps it until its owner moves it. The sizes of the ranges have no source: each has some room to grow.
 
 | For | Buffers | Textures | Samplers |
 |---|---|---|---|
@@ -216,7 +241,7 @@ A slot is declared at the level of the file, never on a parameter of an entry po
 | Rows | `platform.slang_buffer("Line", "lines", 1)` writes `[[vk::binding(1, 0)]] StructuredBuffer<Line> lines : register(t1);` | `buffer(1)` | set 0 |
 | Texture | `platform.slang_texture("Texture2D<float4>", "tints", 2)` writes `[[vk::binding(2, 1)]] Texture2D<float4> tints : register(t2);` | `texture(2)` | set 1 |
 | Depth map | `platform.slang_texture("DepthTexture2D", "sun_map", 3)` writes `[[vk::binding(3, 1)]] DepthTexture2D sun_map : register(t3);` | `texture(3)`, as `depth2d` | set 1 |
-| Sampler | `platform.slang_sampler("SamplerState", "smooth", 0)` writes `[[vk::binding(0, 2)]] SamplerState smooth : register(s0);` | `sampler(0)`, which `platform` does not bind | set 2 |
+| Sampler | `platform.slang_sampler("SamplerState", "smooth", 0)` writes `[[vk::binding(0, 2)]] SamplerState smooth : register(s0);` | `sampler(0)`, with `RenderPass.set_fragment_sampler` | set 2 |
 | Target of the pass | `[[vk::input_attachment_index(0)]] [[vk::binding(0, 3)]] SubpassInput<float4> tint_below;` | `color(0)` | set 3 |
 
 - The header writes a slot whose number is a constant of the module. A texture that `shader_library.begin_fullscreen_pass` binds by its order has no such constant, so its slot stands in the `.slang` file itself.
