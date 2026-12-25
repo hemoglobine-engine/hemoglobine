@@ -15,13 +15,13 @@ An author never writes the angle of a joint. The author writes goals: which hand
 
 | Module | Concern |
 |---|---|
-| `skeleton` | Bones as data, joint limits, poses, mirror, proportions, sites such as `mouth` |
+| `armature` | Bones as data, joint limits, poses, mirror, proportions, sites such as `mouth` |
 | `ik` | Goals and contacts, the solver for one pose and for a whole clip, a fast solver for one limb |
 | `grip` | Shapes of props, grip points, fingers that close until they touch, gestures |
 | `animation` | Clips, events, root motion, blend spaces, masks, additive layers, state machine, inertialization, foot IK, aim, look, recoil |
 | `authoring` | Goals to clips, style, gaits for walk and run, learning |
 | `animation_check` | Measures a clip, refuses it, draws the contact sheet |
-| `character` | Body, proportions and features, skin weights, clothes, hidden skin |
+| `character_mesh` | Body, proportions and features, skin weights, clothes, hidden skin |
 | `character_view` | Draws characters, for the eye and for shadows |
 
 `samples/animation` shows it in the first and in the third person. `samples/studio` is the tool.
