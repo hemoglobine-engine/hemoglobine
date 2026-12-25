@@ -5,6 +5,10 @@ priv const FACE_REACH_END: f32 = 0.44
 priv const HIP_SHIFT_SHARE: f32 = 0.4
 priv const MAX_HIP_SHIFT: f32 = 0.07
 priv const STRAIGHT_KNEE_BIAS: f32 = 0.02
+priv const TRUNK_END_FADE: f32 = 0.15
+priv const KNEE_REST_HEIGHT: f32 = 0.065
+priv const WRIST_REST_HEIGHT: f32 = 0.075
+priv const GROUND_FADE: f32 = 0.06
 
 @derive(std.Json) pub struct BoneMap {
     pub pelvis: str = "pelvis"
@@ -32,11 +36,14 @@ priv const STRAIGHT_KNEE_BIAS: f32 = 0.02
     pub arm_length: f32
     pub mouth_from_head: math.Vec3
     pub hand_turns: [math.Quat; 2]
+    pub trunk_half_width: f32 = 0.15
+    pub trunk_half_depth: f32 = 0.115
+    pub arm_radius: f32 = 0.04
 }
 
 @derive(Copy) pub struct LayerWeights { pub hips: f32 = 0.0, pub chest: f32 = 0.0, pub head: f32 = 0.0, pub arms: [f32; 2] = [0.0, 0.0] }
 
-@derive(Copy) priv struct SideBones { shoulder: u64, elbow: u64, wrist: u64, thigh: u64, knee: u64, ankle: u64, toe: u64, arm_scale: f32 }
+@derive(Copy) priv struct SideBones { shoulder: u64, elbow: u64, wrist: u64, thigh: u64, knee: u64, ankle: u64, toe: u64, arm_scale: f32, upper_arm: f32, forearm: f32, thigh_length: f32, shin_length: f32 }
 
 @derive(Copy) priv struct ArmGoal { from_shoulder: math.Vec3, from_mouth: math.Vec3, near_face: f32, elbow_pole: math.Vec3, hand: math.Quat }
 
@@ -70,10 +77,14 @@ priv fn side_bone(source: armature.Skeleton, left_name: str, side: u64) -> u64 f
 
 priv fn side_bones(source: armature.Skeleton, bones: BoneMap, target: TargetBody, side: u64) -> SideBones fails { data_tables.DataError } {
     let (shoulder, elbow, wrist) = (side_bone(source, bones.upper_arm, side)?, side_bone(source, bones.forearm, side)?, side_bone(source, bones.hand, side)?)
-    let length = source.bones[elbow].rest.distance(source.bones[shoulder].rest) + source.bones[wrist].rest.distance(source.bones[elbow].rest)
+    let (thigh, knee, ankle) = (side_bone(source, bones.thigh, side)?, side_bone(source, bones.shin, side)?, side_bone(source, bones.foot, side)?)
+    let upper_arm = source.bones[elbow].rest.distance(source.bones[shoulder].rest)
+    let forearm = source.bones[wrist].rest.distance(source.bones[elbow].rest)
+    let arm_scale = target.arm_length / (upper_arm + forearm)
+    let leg_scale = (target.hip_height - target.ankle_height) / (source.bones[thigh].rest.y - source.bones[ankle].rest.y)
     SideBones {
-        shoulder, elbow, wrist, thigh: side_bone(source, bones.thigh, side)?, knee: side_bone(source, bones.shin, side)?, ankle: side_bone(source, bones.foot, side)?,
-        toe: side_bone(source, bones.toe, side)?, arm_scale: target.arm_length / length
+        shoulder, elbow, wrist, thigh, knee, ankle, toe: side_bone(source, bones.toe, side)?, arm_scale, upper_arm: upper_arm * arm_scale, forearm: forearm * arm_scale,
+        thigh_length: source.bones[knee].rest.distance(source.bones[thigh].rest) * leg_scale, shin_length: source.bones[ankle].rest.distance(source.bones[knee].rest) * leg_scale
     }
 }
 
@@ -135,6 +146,46 @@ priv fn TargetBody.mouth(target: TargetBody, neck: math.Vec3, chest: math.Quat, 
     neck.add(chest.slerp(head, 0.5).mul_vec3(math.Vec3.new(0.0, target.neck_length, 0.0))).add(head.mul_vec3(target.mouth_from_head))
 }
 
+priv fn TargetBody.out_of_trunk(target: TargetBody, hip: math.Vec3, neck: math.Vec3, chest: math.Quat, at: math.Vec3) -> math.Vec3 {
+    let spine = neck.sub(hip)
+    let share = at.sub(hip).dot(spine) / std.f32.max(spine.length_sq(), 1.0e-6)
+    let weight = geometry.smoothstep(-TRUNK_END_FADE, 0.0, share) * (1.0 - geometry.smoothstep(1.0 - TRUNK_END_FADE, 1.0, share))
+    if weight <= 0.0 { return at }
+    let up = spine.normalize_or_zero()
+    let right = chest.mul_vec3(math.Vec3.X)
+    let right = right.sub(up.scale(right.dot(up))).normalize_or_zero()
+    let front = up.cross(right)
+    let off = at.sub(hip.lerp(neck, share))
+    let (half_width, half_depth) = (target.trunk_half_width + target.arm_radius, target.trunk_half_depth + target.arm_radius)
+    let (x, z) = (off.dot(right) / half_width, off.dot(front) / half_depth)
+    let distance = std.f32.hypot(x, z)
+    if distance >= 1.0 { return at }
+    let (x, z) = if distance > 1.0e-3 { (x / distance, z / distance) } else { (0.0f32, 1.0f32) }
+    let surface = hip.lerp(neck, share).add(right.scale(x * half_width)).add(front.scale(z * half_depth))
+    at.lerp(surface, weight)
+}
+
+priv fn Retargeter.clear_trunk(retargeter: Retargeter, hip: math.Vec3, neck: math.Vec3, chest: math.Quat, i: u64, weight: f32, mut limb: LimbGoals) {
+    let target = retargeter.target
+    let bones = retargeter.sides[i]
+    limb.wrist = limb.wrist.lerp(target.out_of_trunk(hip, neck, chest, limb.wrist), weight)
+    let shoulder = target.shoulder(neck, chest, i)
+    let elbow = middle_joint(shoulder, limb.wrist, bones.upper_arm, bones.forearm, limb.elbow_pole)
+    let clear = target.out_of_trunk(hip, neck, chest, elbow)
+    if clear.distance(elbow) < 1.0e-4 { return }
+    let line = limb.wrist.sub(shoulder).normalize_or_zero()
+    let out = clear.sub(shoulder)
+    limb.elbow_pole = limb.elbow_pole.lerp(out.sub(line.scale(out.dot(line))).normalize_or_zero(), weight)
+}
+
+priv fn middle_joint(root: math.Vec3, end: math.Vec3, upper: f32, lower: f32, pole: math.Vec3) -> math.Vec3 {
+    let straight = math.Vec3.NEG_Y
+    let (joint, _) = ik.two_bone(root, root.add(straight.scale(upper)), root.add(straight.scale(upper + lower)), end, pole)
+    joint
+}
+
+priv fn ground_weight(height: f32, rest_height: f32) -> f32 { 1.0 - geometry.smoothstep(rest_height, rest_height + GROUND_FADE, height) }
+
 priv fn turn_part(facing: math.Quat, turn: math.Quat, weight: f32) -> math.Quat { math.Quat.IDENTITY.slerp(facing.mul(turn).mul(facing.conjugate()).normalize_or_identity(), weight) }
 
 // The root stays out: the legs are not from the clip, so its turn would twist the hips against them.
@@ -153,7 +204,7 @@ pub fn Retargeter.add_layer(
     goals.pelvis = turn_part(facing, pose.global[retargeter.pelvis].q, weights.hips).mul(goals.pelvis).normalize_or_identity()
     let chest_turn = turn_part(facing, pose.global[retargeter.chest].q, weights.chest)
     goals.chest = chest_turn.mul(goals.chest).normalize_or_identity()
-    goals.head = turn_part(facing, pose.global[retargeter.head].q, weights.head).mul(goals.head).normalize_or_identity()
+    goals.head = goals.head.slerp(facing.mul(pose.global[retargeter.head].q), weights.head).normalize_or_identity()
     let mouth = retargeter.target.mouth(goals.neck, goals.chest, goals.head)
     for i in 0..2 {
         let limb = goals.limbs[i]
@@ -167,6 +218,7 @@ pub fn Retargeter.add_layer(
             limb.wrist = limb.wrist.lerp(from_shoulder.lerp(from_mouth, arm.near_face), weight)
             limb.hand = limb.hand.slerp(facing.mul(arm.hand), weight)
             limb.elbow_pole = limb.elbow_pole.lerp(facing.mul_vec3(arm.elbow_pole), weight)
+            retargeter.clear_trunk(goals.hip, goals.neck, goals.chest, i, weight, mut limb)
         }
         goals.limbs[i] = limb
     }
@@ -184,10 +236,51 @@ pub fn Retargeter.whole_body(retargeter: Retargeter, clip: animation.Clip, time:
     let neck = hip.add(pose.global[retargeter.neck].p.sub(source_hip).scale(trunk_scale))
     let pelvis = pose.global[retargeter.pelvis].q
     let chest = pose.global[retargeter.chest].q
+    let lift = retargeter.knee_lift(pose, hip, pelvis, leg_scale)
+    let (hip, neck) = (hip.add(lift), neck.add(lift))
     BodyGoals {
         hip, neck, pelvis, chest, head: pose.global[retargeter.head].q,
         limbs: [retargeter.limb(pose, hip, neck, pelvis, chest, leg_scale, 0), retargeter.limb(pose, hip, neck, pelvis, chest, leg_scale, 1)]
     }
+}
+
+priv fn Retargeter.hip_socket(retargeter: Retargeter, hip: math.Vec3, pelvis: math.Quat, i: u64) -> math.Vec3 {
+    let side = if i == 0 { -1.0f32 } else { 1.0 }
+    hip.add(pelvis.mul_vec3(math.Vec3.new(side * retargeter.target.hip_half_width, 0.0, 0.0)))
+}
+
+priv fn Retargeter.ankle(retargeter: Retargeter, pose: armature.Pose, socket: math.Vec3, leg_scale: f32, i: u64) -> math.Vec3 {
+    let bones = retargeter.sides[i]
+    let source = pose.global[bones.ankle].p
+    let ankle = socket.add(source.sub(pose.global[bones.thigh].p).scale(leg_scale))
+    let foot_scale = retargeter.target.ankle_height / retargeter.skeleton.bones[bones.ankle].rest.y
+    let on_ground = ground_weight(pose.global[bones.toe].p.y, retargeter.skeleton.bones[bones.toe].rest.y)
+    math.Vec3.new(ankle.x, std.f32.lerp(ankle.y, source.y * foot_scale, on_ground), ankle.z)
+}
+
+priv fn Retargeter.knee_pole(retargeter: Retargeter, pose: armature.Pose, i: u64) -> math.Vec3 {
+    let bones = retargeter.sides[i]
+    let knee_front = pose.global[bones.thigh].q.mul_vec3(math.Vec3.new(0.0, 0.0, -STRAIGHT_KNEE_BIAS))
+    pose.global[bones.knee].p.sub(pose.global[bones.thigh].p.lerp(pose.global[bones.ankle].p, 0.5)).add(knee_front).normalize_or_zero()
+}
+
+priv fn Retargeter.knee_lift(retargeter: Retargeter, pose: armature.Pose, hip: math.Vec3, pelvis: math.Quat, leg_scale: f32) -> math.Vec3 {
+    let sum: f32 = 0.0
+    let weights: f32 = 0.0
+    let strongest: f32 = 0.0
+    for i in 0..2 {
+        let bones = retargeter.sides[i]
+        let height = pose.global[bones.knee].p.y
+        let weight = ground_weight(height, KNEE_REST_HEIGHT)
+        if weight <= 0.0 { continue }
+        let socket = retargeter.hip_socket(hip, pelvis, i)
+        let knee = middle_joint(socket, retargeter.ankle(pose, socket, leg_scale, i), bones.thigh_length, bones.shin_length, retargeter.knee_pole(pose, i))
+        sum += (height * leg_scale - knee.y) * weight
+        weights += weight
+        strongest = std.f32.max(strongest, weight)
+    }
+    if weights <= 0.0 { return math.Vec3.ZERO }
+    math.Vec3.new(0.0, sum / weights * strongest, 0.0)
 }
 
 priv fn Retargeter.limb(
@@ -195,13 +288,14 @@ priv fn Retargeter.limb(
 ) -> LimbGoals {
     let bones = retargeter.sides[i]
     let arm = retargeter.arm(pose, i)
-    let side = if i == 0 { -1.0f32 } else { 1.0 }
-    let socket = hip.add(pelvis.mul_vec3(math.Vec3.new(side * retargeter.target.hip_half_width, 0.0, 0.0)))
-    let (thigh, knee, ankle) = (pose.global[bones.thigh].p, pose.global[bones.knee].p, pose.global[bones.ankle].p)
-    let knee_front = pose.global[bones.thigh].q.mul_vec3(math.Vec3.new(0.0, 0.0, -STRAIGHT_KNEE_BIAS))
     let toe = pose.global[bones.ankle].q.conjugate().mul(pose.global[bones.toe].q)
-    LimbGoals {
-        ankle: socket.add(ankle.sub(thigh).scale(leg_scale)), knee_pole: knee.sub(thigh.lerp(ankle, 0.5)).add(knee_front).normalize_or_zero(), foot: pose.global[bones.ankle].q,
+    let limb = LimbGoals {
+        ankle: retargeter.ankle(pose, retargeter.hip_socket(hip, pelvis, i), leg_scale, i), knee_pole: retargeter.knee_pole(pose, i), foot: pose.global[bones.ankle].q,
         toe_bend: 2.0 * std.f32.atan2(toe.x, toe.w), wrist: retargeter.target.shoulder(neck, chest, i).add(arm.from_shoulder), elbow_pole: arm.elbow_pole, hand: arm.hand
     }
+    retargeter.clear_trunk(hip, neck, chest, i, 1.0, mut limb)
+    let wrist = pose.global[bones.wrist].p
+    let on_ground = math.Vec3.new(wrist.x * leg_scale, wrist.y * bones.arm_scale, wrist.z * leg_scale)
+    limb.wrist = limb.wrist.lerp(on_ground, ground_weight(wrist.y, WRIST_REST_HEIGHT))
+    limb
 }
