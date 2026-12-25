@@ -1,0 +1,82 @@
+namespace agent_server
+
+priv fn goal_game() -> harness.Parameter { parameter("game", .Text, "The folder name of the game. Without it: the only game with rules.") }
+
+priv fn measure_names() -> Vec<str> { [measure.name.clone() for measure in goals.measures()] }
+
+priv fn measure_words() -> str { std.text.join(["`${measure.name}` is ${measure.about}" for measure in goals.measures()], ". ") }
+
+// An agent reads goals, proposes one and has a number solved. None of its tools changes a goal, so this list must stay without one.
+fn goal_tools() -> Vec<agent_protocol.Tool> {
+    [
+        tool("goals", "Goals", "The goals that the person has written for a game, each with the value that the engine measured, its bound and if it holds. Then the proposals that wait for the person, and the numbers of the game with who chose each. When something changed since the last measurement, the engine measures first. Only the engine says if a goal holds.", [goal_game()])
+        tool("propose_goal", "Propose goal", "Proposes a goal to the person. It counts for nothing until the person accepts it in the window of the editor, on the page Goals. Measures: ${measure_words()}.", [
+            parameter("sentence", .Text, "What the person gets, in one sentence, such as `The jump clears a gap of 2 m`.", true)
+            parameter("measure", .Text, "What the engine measures.", true, measure_names())
+            parameter("of", .Text, "The kind of the level that `reached` and `cleared` are about.")
+            parameter("at_least", .Number, "The lower bound."), parameter("at_most", .Number, "The upper bound.")
+            parameter("round", .Texts, "What the player does while the engine measures, one part after the other, such as `run east until edge`, `jump`, `run on until landed`. For obstacles: `run north jumping at crate until passed crate`.", true)
+            parameter("seconds", .Number, "The longest time of the round, 60 without this."), parameter("why", .Text, "Why the game needs it, for the person."), goal_game()
+        ], false)
+        tool("solve_number", "Solve number", "Finds the value of one number of the game with which all goals hold, and saves it. You name the number and the goal, and the engine computes the value or finds it by playing the rules. If no value does it, the answer names the goals that conflict and the closest value, and nothing is saved.", [
+            parameter("entry", .Text, "The name of the number, as `goals` lists it.", true), parameter("goal", .Text, "The sentence of the goal that the number is for.", true), goal_game()
+        ], false)
+    ]
+}
+
+priv fn Server.goal_project(server: Server, arguments: std.json.Value) -> Result<u64, str> needs { std.sys.Fs } {
+    let name = data_tables.text_or(arguments, "game", "")
+    let projects: view Vec<workbench.Project> = server.bench.workspace.projects
+    if name != "" { return if projects.find_index({ project => project.name == name }) is .Some(index) { .Ok(index) } else { .Err("There is no game $name. `games` lists them.") } }
+    let with_rules: Vec<u64> = []
+    for i in 0..projects.len() { if projects[i].has_rules() { with_rules.push(i) } }
+    if with_rules.len() == 1 { return .Ok(with_rules[0]) }
+    if projects.len() == 1 { return .Ok(0) }
+    .Err(if with_rules.len() == 0 { "No game of this folder has rules that the engine can play. Say the name of the game in `game`." } else { "Say which game in `game`: ${std.text.join([projects[i].name.clone() for i in with_rules], ", ")}." })
+}
+
+fn Server.call_goal_tool(mut server: Server, call: agent_protocol.Call, tool: str, arguments: std.json.Value) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let project = match server.goal_project(arguments) {
+        .Ok(index) => index
+        .Err(reason) => {
+            server.refuse(call, reason)
+            return
+        }
+    }
+    match tool {
+        "propose_goal" => {
+            let goal = goals.Goal {
+                sentence: "${data_tables.text_or(arguments, "sentence", "").trim()}", measure: data_tables.text_or(arguments, "measure", ""), of: data_tables.text_or(arguments, "of", "")
+                at_least: optional_number(arguments, "at_least"), at_most: optional_number(arguments, "at_most"), round: data_tables.optional_texts(arguments, "round"), seconds: data_tables.number_or(arguments, "seconds", 60.0)
+            }
+            let words = "The proposal waits for the person: ${goal.sentence}, ${goal.bound_words()}. It is no goal until they accept it on the page Goals of the editor."
+            if server.bench.propose_goal(project, workbench.Proposal { goal, why: data_tables.text_or(arguments, "why", "") }) is .Some(reason) { server.refuse(call, reason) } else { server.say(call, words) }
+        }
+        "solve_number" => match server.bench.solve_number(project, data_tables.text_or(arguments, "entry", ""), data_tables.text_or(arguments, "goal", "")) {
+            .Ok(number) => server.wait_for(call, .Measure { number, project, is_search: true })
+            .Err(reason) => server.refuse(call, reason)
+        }
+        _ => {
+            let sheet = server.bench.goal_sheet(project)
+            if sheet.is_old && server.bench.workspace.projects[project].has_rules() {
+                match server.bench.measure_goals(project) {
+                    .Ok(number) => server.wait_for(call, .Measure { number, project, is_search: false })
+                    .Err(reason) => server.refuse(call, reason)
+                }
+                return
+            }
+            server.say(call, server.bench.goals_text(project))
+        }
+    }
+}
+
+priv fn optional_number(arguments: std.json.Value, name: str) -> Option<f64> { if arguments.get_view(name) is .Some(value) { value.as_f64() } else { .None } }
+
+// Goes on when the engine has played the rules. It returns false while it still plays.
+fn Server.advance_measure(mut server: Server, call: agent_protocol.Call, number: u64, project: u64, is_search: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if server.bench.find_job(number) is .Some(at) { if server.bench.jobs[at].is_running() { return false } }
+    server.bench.finish_measuring()
+    let (has_worked, words) = server.bench.measuring_answer(number) ?? (false, "The measurement was forgotten.")
+    if !has_worked { server.refuse(call, words) } else { server.say(call, if is_search { words } else { server.bench.goals_text(project) }) }
+    true
+}
