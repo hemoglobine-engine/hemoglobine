@@ -42,16 +42,23 @@ constant float SUN_ANGULAR_SIZE = 0.0093;
     return light_sum / weight_sum;
 }
 
-static inline float static_sunlight(constant View& view, constant SunShadowData& sun, depth2d<float> static_map, float3 position, float3 normal, float depth) {
-    if (view.shadow_strength <= 0 || depth >= sun.static_range) return 1;
-    float3 map_point = shadow_map_point(sun.static_matrix, position + normal * (sun.static_texel * (1 - saturate(dot(normal, view.sun.xyz)))));
-    if (any(map_point.xy <= 0) || any(map_point.xy >= 1)) return 1;
-    map_point.z += sun.static_bias;
-    return mix(sample_shadow(static_map, map_point, sun.uv_texel), 1.0, smoothstep(0.9, 1.0, depth / sun.static_range));
+struct StaticShadowPoint { float3 position; float fade; };
+
+static inline StaticShadowPoint static_shadow_point(constant View& view, constant SunShadowData& sun, float3 position, float3 normal, float depth) {
+    if (view.shadow_strength <= 0 || depth >= sun.static_range) return { float3(0), 1 };
+    float3 point = shadow_map_point(sun.static_matrix, position + normal * (sun.static_texel * (1 - saturate(dot(normal, view.sun.xyz)))));
+    if (any(point.xy <= 0) || any(point.xy >= 1)) return { float3(0), 1 };
+    return { point + float3(0, 0, sun.static_bias), smoothstep(0.9, 1.0, depth / sun.static_range) };
+}
+
+static inline float static_sunlight(constant SunShadowData& sun, depth2d<float> static_map, StaticShadowPoint point) {
+    return point.fade >= 1 ? 1 : mix(sample_shadow(static_map, point.position, sun.uv_texel), 1.0, point.fade);
+}
+
+static inline float dynamic_sunlight(constant View& view, constant SunShadowData& sun, depth2d<float> dynamic_map, float3 position, float depth) {
+    return view.shadow_strength > 0 && sun.has_dynamic > 0 ? sample_dynamic_shadow(sun, dynamic_map, position, 1 / pixels_per_meter_at(view, depth)) : 1;
 }
 
 static inline float sunlight(constant View& view, constant SunShadowData& sun, SunShadowMaps maps, float3 position, float3 normal, float depth) {
-    if (view.shadow_strength <= 0) return 1;
-    float dynamic_light = sun.has_dynamic > 0 ? sample_dynamic_shadow(sun, maps.dynamic_map, position, 1 / pixels_per_meter_at(view, depth)) : 1;
-    return min(dynamic_light, static_sunlight(view, sun, maps.static_map, position, normal, depth));
+    return min(dynamic_sunlight(view, sun, maps.dynamic_map, position, depth), static_sunlight(sun, maps.static_map, static_shadow_point(view, sun, position, normal, depth)));
 }
