@@ -8,7 +8,7 @@ It reads the triangles with their places, normals and texture coordinates, and o
 the roughness as shine and the emissive factor as glow. It names what it leaves out. The textures go into textures/ beside the model.
 A model has levels of detail. A level misses at most half a pixel at the distance where the engine begins to draw it, so no
 change of level shows. Two colours in one plane would flicker, so such a model is an error. Each point has a colour, and either a shine or a glow. The points of each named part of the scene have
-its number, so that a rig can move the parts apart. Only a model with a texture has texture coordinates. models/model.blood reads the file.
+its number, so that a rig can move the parts apart. Only a model with a texture has texture coordinates. modules/rendering/models/model.blood reads the file.
 """
 import base64
 import ctypes
@@ -26,7 +26,7 @@ from meshoptimizer._loader import lib
 from shapely import STRtree
 from shapely.geometry import Polygon
 
-SHADER_DATA = Path(__file__).resolve().parent.parent / "model_renderer/shader_data.blood"
+SHADER_DATA = Path(__file__).resolve().parent.parent / "modules/rendering/model_renderer/shader_data.blood"
 DETAIL_PIXELS = float(re.search(r"DETAIL_PIXELS: f32 = ([\d.]+)", SHADER_DATA.read_text())[1])
 MISS_PX = 0.5
 SHARP = np.cos(np.radians(35))
