@@ -23,6 +23,15 @@ pub struct Solver {
     priv below_at: Vec<math.Vec3>
     priv spread: Vec<[f32; 6]>
     priv bones: u64
+    priv moved: Vec<u32> = []
+    priv weighs: bool = true
+}
+
+pub struct Workspace { system: System, best: Vec<f32>, h: Vec<f64>, g: Vec<f64>, x: Vec<f64> }
+
+pub fn Workspace.new(rig: armature.Skeleton, solver: Solver) -> Workspace {
+    let n = solver.free.len()
+    Workspace { system: System.new(n), best: Vec.filled(rig.dofs.len(), 0.0), h: Vec.filled(n * n, 0.0), g: Vec.filled(n, 0.0), x: Vec.filled(n, 0.0) }
 }
 
 pub fn Solver.new(rig: armature.Skeleton, free: [bool]) -> Solver {
@@ -45,6 +54,19 @@ pub fn Solver.new(rig: armature.Skeleton, free: [bool]) -> Solver {
         eased: move eased, free: move list, column: move columns, pairs: move pairs, on_floor: Vec.filled(rig.capsules.len(), true), com: Vec.filled(n * 3, 0.0), com_at: math.Vec3.ZERO, swing: Vec.filled(n * 2, 0.0), affects: move affects, axis: Vec.filled(n, math.Vec3.ZERO),
         pivot: Vec.filled(n, math.Vec3.ZERO), shift: Vec.filled(n, math.Vec3.ZERO), below: Vec.filled(rig.bones.len(), 0.0), below_at: Vec.filled(rig.bones.len(), math.Vec3.ZERO), spread: Vec.filled(rig.bones.len(), [0.0; 6]), bones: rig.bones.len()
     }
+}
+
+fn Solver.of_limb(rig: armature.Skeleton, limb: armature.Limb) -> Solver {
+    let moved: Vec<u32> = [limb.root, limb.joint, limb.end]
+    let solver = Solver.new(rig, [dof.bone == limb.root || dof.bone == limb.joint || dof.bone == limb.end for dof in rig.dofs])
+    solver.pairs.clear()
+    solver.moved = move moved
+    solver.weighs = false
+    solver
+}
+
+priv fn Solver.place(solver: Solver, rig: armature.Skeleton, angles: [f32], mut pose: armature.Pose) {
+    if solver.moved.len() == 0 { rig.apply(angles, mut pose) } else { for bone in solver.moved { rig.apply_bone(angles, mut pose, bone) } }
 }
 
 pub fn body_dofs(rig: armature.Skeleton) -> Vec<bool> {
@@ -95,7 +117,7 @@ pub fn Solver.frame(mut solver: Solver, rig: armature.Skeleton, angles: [f32], p
         }
         solver.axis[k] = up.mul_vec3(axis)
     }
-    solver.center(rig, pose)
+    if solver.weighs { solver.center(rig, pose) }
 }
 
 priv fn Solver.center(mut solver: Solver, rig: armature.Skeleton, pose: armature.Pose) {
@@ -303,68 +325,71 @@ pub fn Solver.solve(mut solver: Solver, rig: armature.Skeleton, problem: Problem
 }
 
 pub fn Solver.solve_with(mut solver: Solver, rig: armature.Skeleton, problem: Problem, mut angles: [f32], mut pose: armature.Pose, most: u64, more: (mut System, Solver, armature.Pose) -> ()) -> Result {
+    let work = Workspace.new(rig, solver)
+    solver.solve_in(mut work, rig, problem, mut angles, mut pose, most, more)
+}
+
+pub fn Solver.solve_in(
+    mut solver: Solver, mut work: Workspace, rig: armature.Skeleton, problem: Problem, mut angles: [f32], mut pose: armature.Pose, most: u64, more: (mut System, Solver, armature.Pose) -> ()
+) -> Result {
     let n = solver.free.len()
-    let system = System.new(n)
-    let best: Vec<f32> = [x for x in angles]
-    let h: Vec<f64> = Vec.filled(n * n, 0.0)
-    let g: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..work.best.len() { work.best[i] = angles[i] }
     let cost = std.f64.INFINITY
     let damp = 1.0e-3
     let rounds: u64 = 0
     for round in 0..most {
         rounds = round + 1
-        rig.apply(angles, mut pose)
-        system.clear()
-        solver.gather(mut system, rig, problem, angles, pose)
-        more(mut system, solver, pose)
-        if system.cost <= cost {
-            let gain = cost - system.cost
-            cost = system.cost
-            for i in 0..best.len() { best[i] = angles[i] }
-            for i in 0..h.len() { h[i] = system.h[i] }
-            for i in 0..n { g[i] = system.g[i] }
+        solver.place(rig, angles, mut pose)
+        work.system.clear()
+        solver.gather(mut work.system, rig, problem, angles, pose)
+        more(mut work.system, solver, pose)
+        if work.system.cost <= cost {
+            let gain = cost - work.system.cost
+            cost = work.system.cost
+            for i in 0..work.best.len() { work.best[i] = angles[i] }
+            for i in 0..work.h.len() { work.h[i] = work.system.h[i] }
+            for i in 0..n { work.g[i] = work.system.g[i] }
             damp = std.f64.max(damp * 0.3, 1.0e-7)
             if gain < 1.0e-7 * (1.0 + cost) { break }
         } else {
             damp *= 6.0
             if damp > 1.0e4 { break }
         }
-        let step = system.step(solver, rig, best, h, g, damp) ?? break
-        for i in 0..best.len() { angles[i] = best[i] }
+        if !work.step(solver, rig, damp) { break }
+        for i in 0..work.best.len() { angles[i] = work.best[i] }
         for k in 0..n {
             let i = solver.free[k].to_u64()
             let limit = rig.dofs[i]
-            angles[i] = std.f32.clamp(best[i] + step[k], limit.lo, limit.hi)
+            angles[i] = std.f32.clamp(work.best[i] + work.x[k].to_f32(), limit.lo, limit.hi)
         }
     }
-    for i in 0..best.len() { angles[i] = best[i] }
+    for i in 0..work.best.len() { angles[i] = work.best[i] }
     rig.clamp(mut angles)
-    rig.apply(angles, mut pose)
+    solver.place(rig, angles, mut pose)
     Result { cost, rounds }
 }
 
-priv fn System.step(mut system: System, solver: Solver, rig: armature.Skeleton, best: [f32], h: [f64], g: [f64], damp: f64) -> Option<Vec<f32>> {
-    let n = system.n
-    let x: Vec<f64> = Vec.filled(n, 0.0)
-    for i in 0..h.len() { system.h[i] = h[i] }
+priv fn Workspace.step(mut work: Workspace, solver: Solver, rig: armature.Skeleton, damp: f64) -> bool {
+    let n = work.system.n
+    for i in 0..work.h.len() { work.system.h[i] = work.h[i] }
     for k in 0..n {
-        x[k] = -g[k]
-        system.h[k * n + k] += damp * (h[k * n + k] + 1.0e-3)
+        work.x[k] = -work.g[k]
+        work.system.h[k * n + k] += damp * (work.h[k * n + k] + 1.0e-3)
         let i = solver.free[k].to_u64()
         let limit = rig.dofs[i]
-        let stuck = best[i] <= limit.lo + 1.0e-6 && g[k] > 0.0 || best[i] >= limit.hi - 1.0e-6 && g[k] < 0.0
+        let stuck = work.best[i] <= limit.lo + 1.0e-6 && work.g[k] > 0.0 || work.best[i] >= limit.hi - 1.0e-6 && work.g[k] < 0.0
         if !stuck { continue }
         for j in 0..n {
-            system.h[k * n + j] = 0.0
-            system.h[j * n + k] = 0.0
+            work.system.h[k * n + j] = 0.0
+            work.system.h[j * n + k] = 0.0
         }
-        system.h[k * n + k] = 1.0
-        x[k] = 0.0
+        work.system.h[k * n + k] = 1.0
+        work.x[k] = 0.0
     }
-    if !cholesky(mut system.h, n) { return .None }
-    cholesky_solve(system.h, n, mut x)
+    if !cholesky(mut work.system.h, n) { return false }
+    cholesky_solve(work.system.h, n, mut work.x)
     let most = 0.0
-    for v in x { most = std.f64.max(most, std.f64.abs(v)) }
-    let k = if most > FAR.to_f64() { FAR.to_f64() / most } else { 1.0 }
-    .Some([(v * k).to_f32() for v in x])
+    for v in work.x { most = std.f64.max(most, std.f64.abs(v)) }
+    if most > FAR.to_f64() { for k in 0..n { work.x[k] *= FAR.to_f64() / most } }
+    true
 }
