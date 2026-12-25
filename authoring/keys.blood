@@ -13,9 +13,10 @@ pub struct KeyState {
     pub steps: Vec<(f32, f32)>
     pub hands: Vec<Option<HandGoal>>
     pub gestures: Vec<str>
-    pub body: BodyKey
+    pub body: BodyState
     pub look: LookKey
     pub angles: Vec<f32>
+    pub held_hips: Option<armature.Transform> = .None
 }
 
 pub struct HeldPose { pub prop: u64, pub hand: u64, pub from: f32, pub to: f32, pub pose: grip.HandPose }
@@ -38,7 +39,7 @@ priv fn HandKey.same_place(a: HandKey, b: HandKey) -> bool {
     a.point == b.point && a.to == b.to && a.grip == b.grip && a.contact == b.contact && a.extension < 0.0 && b.extension < 0.0 && same_numbers(a.at, b.at) && same_numbers(a.out, b.out) && same_numbers(a.up, b.up)
 }
 
-priv fn same_numbers(a: [f32], b: [f32]) -> bool {
+fn same_numbers(a: [f32], b: [f32]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() { if std.f32.abs(a[i] - b[i]) > 1.0e-5 { return false } }
     true
@@ -53,7 +54,7 @@ pub fn Plan.new(kit: Kit, source: ClipSource) -> Plan fails { data_tables.DataEr
     let now = KeyState {
         time: 0.0, leaves: 0.0, pass: false, airborne: false, lag: 1.0, feet: [FootPose { x: 0.0, z: station(kit.rig, f), yaw: 0.0, pitch: 0.0, lift: 0.0 } for f in 0..kit.rig.feet.len()],
         steps: [(0.12, 0.92) for _ in 0..kit.rig.feet.len()], hands: [Option<HandGoal>.None for _ in 0..kit.rig.hands.len()], gestures: ["relaxed" for _ in 0..kit.rig.hands.len()],
-        body: BodyKey {}, look: LookKey { at: [0.0, eye_level(kit.rig), -12.0], weight: 0.5 }, angles: [a for a in angles]
+        body: BodyState {}, look: LookKey { at: [0.0, eye_level(kit.rig), -12.0], weight: 0.5 }, angles: [a for a in angles]
     }
     place_feet(kit, posture.feet, mut now)?
     let keys: Vec<KeyState> = []
@@ -77,7 +78,7 @@ pub fn Plan.new(kit: Kit, source: ClipSource) -> Plan fails { data_tables.DataEr
                 now.hands[h] = .Some(HandGoal { key: first, data: hand.clone() })
             }
         }
-        if key.body is .Some(body) { now.body = body.clone() }
+        if key.body is .Some(body) { now.body.follow(body) }
         if key.look is .Some(look) { now.look = look.clone() }
         keys.push(now.clone())
     }
@@ -233,7 +234,7 @@ pub fn Plan.shape_fingers(plan: Plan, kit: Kit, state: KeyState, mut angles: [f3
     }
 }
 
-priv fn turn_of(body: BodyKey, twist: f32, bend: f32, side: f32) -> math.Quat {
+priv fn turn_of(body: BodyState, twist: f32, bend: f32, side: f32) -> math.Quat {
     let lies = math.Quat.from_rotation_x(-body.pitch * DEGREE).mul(math.Quat.from_rotation_y((body.roll + twist) * DEGREE))
     math.Quat.from_rotation_y(body.turn * DEGREE).mul(lies).mul(armature.from_rotation_vector(math.Vec3.new(-body.bend * bend * DEGREE, 0.0, -body.side * side * DEGREE)))
 }
@@ -252,17 +253,24 @@ pub fn Plan.problem_of(plan: Plan, kit: Kit, state: KeyState) -> ik.Problem fail
         rest.add(mut problem, 1.0)
         rest.support(mut problem.support)
     }
-    let body: view BodyKey = state.body
+    let body: view BodyState = state.body
     let moved = body.at.len() == 3
     let at = body_at(rig, state.feet).add(armature.vec3(body.at, math.Vec3.ZERO))
     problem.reference[0] = at.x
     problem.reference[1] += at.y - body.crouch
     problem.reference[2] = at.z
     let hips = armature.Transform { p: math.Vec3.new(at.x, problem.reference[1], at.z), q: turn_of(body, 0.0, 0.4, 0.3) }
-    if body.pitch != 0.0 || body.roll != 0.0 { rig.bones[0].angles(hips.q, mut problem.reference) }
+    let is_held = state.held_hips.is_some()
+    let place = state.held_hips ?? hips
+    if is_held || body.pitch != 0.0 || body.roll != 0.0 { rig.bones[0].angles(place.q, mut problem.reference) }
+    if is_held {
+        problem.reference[0] = place.p.x
+        problem.reference[1] = place.p.y
+        problem.reference[2] = place.p.z
+    }
     problem.goals.push(ik.Goal {
-        from: ik.Anchor { bone: 0, local: armature.Transform.IDENTITY }, to: ik.Anchor.world(hips), position: if moved { math.Vec3.new(9.0, 14.0, 9.0) } else { math.Vec3.new(1.2, 9.0, 1.2) },
-        rotation: math.Vec3.splat(1.4)
+        from: ik.Anchor { bone: 0, local: armature.Transform.IDENTITY }, to: ik.Anchor.world(place), position: if is_held { math.Vec3.splat(HIPS_POSITION) } else if moved { math.Vec3.new(9.0, 14.0, 9.0) } else { math.Vec3.new(1.2, 9.0, 1.2) },
+        rotation: math.Vec3.splat(if is_held { HIPS_TURN } else { 1.4 })
     })
     let over = body_at(rig, state.feet).sub(rig.bones[0].rest).add(rig.bones[chest.to_u64()].rest)
     problem.goals.push(ik.Goal {
@@ -301,6 +309,10 @@ pub fn Plan.solve_keys(mut plan: Plan, kit: Kit) fails { data_tables.DataError }
         if i > 0 {
             let before = plan.keys[i - 1].clone()
             plan.keys[i].follow_rests(before)
+            if plan.holds_hips(i) {
+                let hips = plan.keys[i - 1].held_hips ?? hips_of(rig, plan.keys[i - 1].angles)
+                plan.keys[i].held_hips = .Some(hips)
+            }
         }
         if plan.keys[i].rests.any({ rest => rest.place.is_none() }) { plan.lie_down(kit, mut solver, i)? }
         let state = plan.keys[i].clone()

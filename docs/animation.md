@@ -33,7 +33,9 @@ An author never writes the angle of a joint. The author writes goals: which hand
    - `hands`: which `point` of the hand or of the held prop goes `to` which site (`mouth`, `chest`, `world`), and `at` which place.
    - `out` and `up` of a hand turn it. `out` is where the point looks. For the `palm`, `out` is where the palm looks, and `up` is the side of the thumb, not the fingers.
    - `feet`: the place and the angle of a foot. A foot that no key moves stays on the ground. A foot with `"free": true` has no goal, for example when the body lies.
-   - `body`: `weight` on a foot, `bend`, `twist`, `side`, `turn`, `crouch`. Leave these out if the reach can decide them. `pitch` leans the whole body forward: 88 lies face down. `roll` leans it to the side.
+   - `body`: `weight` on a foot, `bend`, `twist`, `side`, `turn`, `crouch`. A field that a key leaves out keeps the value of the last key that names it. Write 0 to end it. `"at": []` ends a place of the hips. `pitch` leans the whole body forward: 88 lies face down. `roll` leans it to the side.
+     The hips stand still between two keys when both feet stay planted and only `twist` changes. Then the arms and the spine do the reach. To move the hips, change another field of `body`, and write `"hips_move": true` beside the name of the clip. The checker then allows it.
+   - `airborne`: no foot carries the body at this key. Between two airborne keys the body stays in the air, so a long fall needs no key in the middle.
    - `rests`: the parts of the body that lie on the ground and carry weight, such as `chest`, `hip_l` or `knee_r`, each with a place `at: [x, z]`. A part that rests in two keys at two places slides from one to the other.
    - `look`: where the eyes go.
    - `pass`: the motion goes through this key without a stop.
@@ -42,9 +44,10 @@ An author never writes the angle of a joint. The author writes goals: which hand
 5. Correct the goals until the check says `passed`. `samples/studio/run.sh keys NAME FILE` shows the key poses, and what each goal costs. Two large numbers are two goals that pull against each other.
 6. Look at the contact sheet `out/NAME.png`: three sides and the first person. The check cannot see that a motion is ugly.
 7. Copy the clip to `assets/animation/built`. Add it to `humanoid.states.json` as a state, or play it in a slot such as `upper_body`.
-8. Measure it in motion: `samples/animation/run.sh --measure NAME --at 4` prints the worst jump of a joint and the longest slide of a foot. `--stress 60` does this with random input. It counts each sole at the height of the ground, so toes that drag on purpose in `get_up` count as a slide.
+8. To show a clip in your own code, call `Clip.pose_at(clip, rig, time, mut pose)`. It applies the root too. Never sample the angles and apply them by hand.
+9. Measure it in motion: `samples/animation/run.sh --measure NAME --at 4` prints the worst jump of a joint and the longest slide of a foot. `--stress 60` does this with random input. It counts each sole at the height of the ground, so toes that drag on purpose in `get_up` count as a slide.
 
-Never call a clip good before steps 4, 6 and 8. Never loosen a limit to pass the check.
+Never call a clip good before steps 4, 6 and 9. Never loosen a limit to pass the check.
 
 A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with its speed, its cycle and the share of time on the ground. Then add it to a blend space in `humanoid.states.json`.
 
@@ -104,6 +107,5 @@ The dog is the example. Its files are `assets/skeletons/dog.json`, `assets/anima
 - The first person shows no arms in a walk or a run with empty hands.
 - The studio cannot change a gait with the mouse. It shows only the human live.
 - The clips have no motion of the face.
-- `airborne` counts at a key and its hold, not between two keys. A long fall needs a key in the middle.
 - The dog has no run, no sit and no jump. The sample shows it only as a picture.
 - No clip has two people who touch each other, such as one who drags the other.
