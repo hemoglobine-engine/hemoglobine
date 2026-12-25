@@ -1,0 +1,204 @@
+namespace town_simulation
+
+priv const DT: f32 = 1.0 / 60.0
+priv const STEPS_PER_SECOND: u64 = 60
+priv const DURATION: f32 = 90.0
+priv const HOUSE_SEED: u32 = 7
+
+priv const WALK_SPEED: f32 = 1.4
+priv const WORK_END: f32 = 45.0
+priv const ADA: u64 = 0
+priv const BEN: u64 = 1
+priv const MAX_SEARCH_CELLS: u64 = 4000
+
+priv const GENERATOR: power_grid.NodeId = .Source(0)
+priv const SWITCHED_LAMP: u64 = 1
+priv const LAMP_OFF_TIME: f32 = 5.0
+priv const REPAIR_RANGE: f32 = 3.0
+
+priv const FIRE_START: f32 = 10.0
+priv const FIRE_START_POSITION: math.Vec2 = math.Vec2 { x: 14.5, y: 16.5 }
+priv const FIRE_DAMAGE_PER_SECOND: f32 = 2.0
+priv const BARN: u64 = 0
+priv const GENERATOR_HOUSE: u64 = 1
+priv const BUILDING_NAMES: [str; 2] = ["barn", "generator"]
+priv const BARN_POSITION: math.Vec2 = math.Vec2 { x: 21.5, y: 17.0 }
+priv const TREE_FALL_START: f32 = 30.0
+
+struct Resident { name: str, position: math.Vec2, home: math.Vec2, workplace: math.Vec2, has_arrived: bool = false }
+
+struct Simulation {
+    town: Town
+    time: f32 = 0.0
+    residents: Vec<Resident>
+    pathfinder: pathfinding.Pathfinder
+    path_followers: pathfinding.PathFollowers
+    obstacles: Vec<interfaces.RoundedBox>
+    power: power_grid.Grid
+    fires: fire.Fires<u64>
+    air: fire.AirConditions
+    burnt_cell_count: u64 = 0
+    buildings: destruction.Destructibles
+    has_seen_fire: bool = false
+    dropped_items: dropped_items.DroppedItems<str>
+    item_events: Vec<dropped_items.Event> = []
+    falling_tree: destruction.FallAnimation
+}
+
+priv fn print(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+priv fn Simulation.print(simulation: Simulation, line: str) needs { std.sys.Stdio } { print("${format.decimal(simulation.time, 0)} s: $line") }
+
+priv fn new_power_grid() -> power_grid.Grid {
+    let power = power_grid.Grid { sources: [power_grid.Source { key: "generator", position: math.Vec2.new(31.5, 6.5), range: 40.0 }] }
+    for i in 0..3 { power.consumers.push(power_grid.Consumer { key: "street lamp ${i + 1}", position: math.Vec2.new(8.0 + i.to_f32() * 10.0, 11.5), repair_time: 2.0 }) }
+    power.connect()
+    power
+}
+
+priv fn new_buildings() -> destruction.Destructibles {
+    destruction.Destructibles.new(
+        [destruction.Kind { max_health: 30.0, stage_thresholds: [0.5, 0.0] }, destruction.Kind { max_health: 12.0 }],
+        [
+            destruction.Destructible { kind: 0, position: math.Vec3.new(BARN_POSITION.x, 1.0, BARN_POSITION.y), radius: 4.0 },
+            destruction.Destructible { kind: 1, position: math.Vec3.new(31.5, 1.5, 6.5), radius: 2.0 }
+        ]
+    )
+}
+
+priv fn Simulation.new() -> Simulation {
+    let town = Town.new([
+        CellRect { first_col: 4, first_row: 4, end_col: 12, end_row: 9 }, CellRect { first_col: 18, first_row: 14, end_col: 25, end_row: 20 },
+        CellRect { first_col: 30, first_row: 5, end_col: 33, end_row: 8 }
+    ])
+    let residents: Vec<Resident> = [
+        Resident { name: "Ada", position: math.Vec2.new(8.5, 10.5), home: math.Vec2.new(8.5, 10.5), workplace: math.Vec2.new(28.5, 8.5) },
+        Resident { name: "Ben", position: math.Vec2.new(21.5, 12.5), home: math.Vec2.new(21.5, 12.5), workplace: math.Vec2.new(6.5, 14.5) }
+    ]
+    let path_followers = pathfinding.PathFollowers.new()
+    for i in 0..residents.len() { path_followers.add(i, pathfinding.NavAgent {}) }
+    Simulation {
+        pathfinder: pathfinding.Pathfinder.new(town.tiles, pathfinding.Regions.new(town.tiles), pathfinding.SearchConfig {}), town, residents, path_followers
+        obstacles: [interfaces.RoundedBox { center: math.Vec2.new(15.0, 12.5), half_size: math.Vec2.new(1.5, 0.8) }]
+        power: new_power_grid(), fires: fire.Fires.new(GRID, fire.Config { burn_duration: 9.0, spread_time: 2.0 })
+        air: fire.AirConditions { wind_speed: 0.7, wind_direction: math.Vec2.X }, buildings: new_buildings()
+        dropped_items: dropped_items.DroppedItems.new(8), falling_tree: destruction.FallAnimation.for_size(1.4)
+    }
+}
+
+priv fn Simulation.is_work_time(simulation: Simulation) -> bool { simulation.time < WORK_END }
+
+priv fn Simulation.move_residents(mut simulation: Simulation) needs { std.sys.Stdio } {
+    for i in 0..simulation.residents.len() {
+        let position = simulation.residents[i].position
+        let destination = if simulation.is_work_time() { simulation.residents[i].workplace } else { simulation.residents[i].home }
+        let has_arrived = false
+        match interfaces.Navigator.next_step(mut simulation.path_followers, i, position, destination) {
+            .MoveTo(corner) => {
+                let offset = corner.sub(position)
+                simulation.residents[i].position = position.add(offset.normalize_or_zero().scale(std.f32.min(WALK_SPEED * DT, offset.length())))
+            }
+            .Arrived => { has_arrived = true }
+            .Wait | .Unreachable => ()
+        }
+        if has_arrived && !simulation.residents[i].has_arrived { simulation.print("${simulation.residents[i].name} arrives ${if simulation.is_work_time() { "at work" } else { "at home" }}") }
+        simulation.residents[i].has_arrived = has_arrived
+    }
+    simulation.path_followers.find_paths(mut simulation.pathfinder, simulation.town.tiles, simulation.obstacles, MAX_SEARCH_CELLS)
+}
+
+priv fn Simulation.lamp_status(simulation: Simulation) -> str {
+    let lit_count: u64 = 0
+    for i in 0..simulation.power.consumers.len() { if simulation.power.is_running(.Consumer(i)) { lit_count += 1 } }
+    "$lit_count of ${simulation.power.consumers.len()} lamps are on"
+}
+
+priv fn Simulation.update_lamps(mut simulation: Simulation, is_switch_off_step: bool) needs { std.sys.Stdio } {
+    let lamp: power_grid.NodeId = .Consumer(SWITCHED_LAMP)
+    if is_switch_off_step {
+        let _ = simulation.power.toggle(lamp)
+        simulation.print("A street lamp is switched off: ${simulation.lamp_status()}")
+    }
+    if !simulation.power.can_restore(lamp) { return }
+    let is_near = simulation.residents[ADA].position.distance(simulation.power.consumers[SWITCHED_LAMP].position) < REPAIR_RANGE
+    if simulation.power.repair(lamp, is_near, DT) { simulation.print("Ada switches the lamp on again: ${simulation.lamp_status()}") }
+}
+
+priv fn Simulation.spread_fire(mut simulation: Simulation) {
+    simulation.fires.advance(DT)
+    while simulation.fires.next_event(simulation.town, simulation.air) is .Some(event) {
+        if event is .Extinguished { was, .. } && was.fuel is .Cell(cell) {
+            simulation.town.has_grass[cell.to_u64()] = false
+            simulation.burnt_cell_count += 1
+        }
+    }
+}
+
+priv fn Simulation.burn_buildings(mut simulation: Simulation) needs { std.sys.Stdio } {
+    for building in 0..BUILDING_NAMES.len() {
+        let result = simulation.fires.burn_target(mut simulation.buildings, building, FIRE_DAMAGE_PER_SECOND)
+        if building == BARN && result == .Some(.Damaged) { let _ = simulation.fires.ignite(BARN, fire.Placement { position: BARN_POSITION, y: 1.0, radius: 4.0, duration: 30.0 }) }
+    }
+    let events = std.mem.take(mut simulation.buildings.events)
+    for event in events {
+        simulation.print("The ${BUILDING_NAMES[event.object]} ${if event.destroyed { "is destroyed by the fire" } else { "is damaged by the fire" }}")
+        if event.object == GENERATOR_HOUSE && simulation.power.destroy(GENERATOR) { simulation.print("The power is out: ${simulation.lamp_status()}") }
+    }
+}
+
+priv fn Simulation.throw_bucket_at_fire(mut simulation: Simulation) needs { std.sys.Stdio } {
+    if simulation.has_seen_fire || simulation.fires.list.len() == 0 { return }
+    let thrower = simulation.residents[BEN].position
+    let target = simulation.fires.list[0].position
+    if !fog_of_war.has_line_of_sight(simulation.town, fog_of_war.Observer { position: thrower, eye_height: 1.6 }, target, 1.0) { return }
+    simulation.has_seen_fire = true
+    let bucket = dropped_items.PhysicsProps { mass: 1.5, radius: 0.15 }
+    let velocity = target.sub(thrower).normalize_or_zero().scale(bucket.throw_speed(40.0, 9.0))
+    let placed = simulation.dropped_items.place("bucket", math.Vec3.new(thrower.x, 1.5, thrower.y), 0.0, 1)
+    simulation.dropped_items.throw(placed.index, bucket, math.Vec3.new(velocity.x, 3.0, velocity.y))
+    simulation.print("Ben has line of sight to the fire and throws a bucket")
+}
+
+priv fn Simulation.update_dropped_items(mut simulation: Simulation) needs { std.sys.Stdio } {
+    let town: view Town = simulation.town
+    simulation.item_events.clear()
+    simulation.dropped_items.update(town, DT, { position => !town.tiles.is_blocked(GRID.cell_index(position)) }, mut simulation.item_events)
+    for event in simulation.item_events { match event {
+        .Landed { k: item, hard: speed } => simulation.print("The ${simulation.dropped_items.list[item].item} hits the ground at ${format.decimal(speed, 1)} m/s")
+        .Settled(item) => {
+            simulation.print("The bucket stops at ${format.position(geometry.xz(simulation.dropped_items.list[item].position()), 1.0)} and is picked up")
+            let _ = simulation.dropped_items.remove(item)
+        }
+    } }
+}
+
+priv fn step_at(seconds: f32) -> u64 { (seconds * STEPS_PER_SECOND.to_f32()).to_u64() }
+
+priv fn Simulation.update(mut simulation: Simulation, step: u64) needs { std.sys.Stdio } {
+    simulation.time = step.to_f32() * DT
+    simulation.move_residents()
+    simulation.update_lamps(step == step_at(LAMP_OFF_TIME))
+    if step == step_at(FIRE_START) && simulation.fires.ignite_cell(simulation.town, GRID.cell_index(FIRE_START_POSITION), simulation.air.wind_speed) { simulation.print("The grass catches fire") }
+    simulation.spread_fire()
+    if step % STEPS_PER_SECOND == 0 { simulation.burn_buildings() }
+    simulation.throw_bucket_at_fire()
+    simulation.update_dropped_items()
+    if step >= step_at(TREE_FALL_START) && simulation.falling_tree.update(DT) { simulation.print("A falling tree hits the ground") }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let house = generate_house(HOUSE_SEED) catch { std.json.Bad { .. } => {
+        print("HOUSE_CATALOG in town.blood is not valid")
+        return 1
+    } }
+    print("Generated a cabin with ${house.rooms.len()} rooms:")
+    for furniture in house.furniture {
+        print("  ${furniture.kind} in the ${house.rooms[furniture.room_index].purpose} at ${format.decimal(furniture.x.to_f32(), 1)}, ${format.decimal(furniture.y.to_f32(), 1)}")
+    }
+    print("The town runs for ${format.decimal(DURATION, 0)} s:")
+    let simulation = Simulation.new()
+    for step in 0..step_at(DURATION) { simulation.update(step) }
+    simulation.time = DURATION
+    simulation.print("${simulation.burnt_cell_count} grass cells burnt, ${simulation.fires.save_state().burning.len()} fires left, ${simulation.lamp_status()}")
+    0
+}

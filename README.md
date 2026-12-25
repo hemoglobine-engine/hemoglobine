@@ -63,89 +63,29 @@ samples/room/run.sh
 
 `run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
 
-`samples/bags` shows four kinds of inventory in the terminal: a case with cells, a belt with slots, a heap, and places on a body.
+The other samples run in the terminal. This command builds and runs one of them. Put its name in the first line, and arguments at the end of the second line.
 
 ```zsh
-mkdir -p samples/bags/out && blood build bags.main -o samples/bags/out/bags && samples/bags/out/bags
+sample=inventory_containers
+mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/$sample && samples/$sample/out/$sample
 ```
 
-`samples/talk` plays a talk of `samples/talk/talk.json` in the terminal. The game writes only the talk file. The numbers after the name pick the answers.
-
-```zsh
-mkdir -p samples/talk/out && blood build talk.main -o samples/talk/out/talk && samples/talk/out/talk 0,1
-```
-
-`samples/drill` drills through ice in the terminal. A script presses the keys, saves and loads. Then a hand plays by chance and looks for faults.
-
-```zsh
-mkdir -p samples/drill/out && blood build drill.main -o samples/drill/out/drill && samples/drill/out/drill "keys D 5; tell"
-```
-
-`samples/island` prints an island with a river, two woods and a hut in the terminal. Then a day of weather passes. Storms fell trees, and snow may stay on the ground.
-
-```zsh
-mkdir -p samples/island/out && blood build island.main -o samples/island/out/island && samples/island/out/island
-```
-
-`samples/gait` runs one body through quick changes of direction and prints how far its legs lean, cross and slip. Look at these numbers after each change of `locomotion` or `character_controller`.
-
-```sh
-mkdir -p samples/gait/out && blood build gait.main -o samples/gait/out/gait && samples/gait/out/gait
-```
-
-`samples/strider` walks a machine with six legs over a moon. The terminal shows each footfall, the prints and two portraits.
-
-```zsh
-mkdir -p samples/strider/out && blood build strider.main -o samples/strider/out/strider && samples/strider/out/strider
-```
-
-`samples/station` runs a space station for four days in the terminal: needs, trays that grow again, recipes, wear, levels, a valve to weld, a night of sleep, a crew with a day of its own, a cat that follows, and a cable in a shaft.
-
-```zsh
-mkdir -p samples/station/out && blood build station.main -o samples/station/out/station && samples/station/out/station
-```
-
-`samples/town` is a small town in the terminal. People walk to work and home, lamps hang on a generator, and a grass fire spreads with the wind.
-
-```zsh
-mkdir -p samples/town/out && blood build town.main -o samples/town/out/town && samples/town/out/town
-```
-
-`samples/tunes` is a night in a taxi, in the terminal: a radio with three stations, a dial, a tunnel, and two tapes. A folder after the name adds the music files in it. With `--sound` the night runs in real time, and you hear the tapes, the rain and the keys.
-
-```zsh
-mkdir -p samples/tunes/out && blood build tunes.main -o samples/tunes/out/tunes && samples/tunes/out/tunes
-```
-
-`samples/duel` plays a fight of five space ships in turns in the terminal. It shows the strip of the turns, the log and the choice of a target. The keys come from a list in the code.
-
-```zsh
-mkdir -p samples/duel/out && blood build duel.main -o samples/duel/out/duel && samples/duel/out/duel
-```
-
-`samples/rover` sends a rover over a crater in the terminal. It finds the places that its power can pay, weighs three sites, and plans what it does at the best one.
-
-```zsh
-mkdir -p samples/rover/out && blood build rover.main -o samples/rover/out/rover && samples/rover/out/rover
-```
-
-`samples/pasture` is a farm in the terminal: sheep that run from a child, a goose that guards her goslings, a night, and a step back to a kept state.
-
-```zsh
-mkdir -p samples/pasture/out && blood build pasture.main -o samples/pasture/out/pasture && samples/pasture/out/pasture
-```
-
-`samples/papers` keeps the papers of a ship in the terminal: a log with entries, corrections and lines crossed out, and a sea chart with a route, places, dangers and marks in pencil. A wave takes the papers, and the kept copy brings them back.
-
-```zsh
-mkdir -p samples/papers/out && blood build papers.main -o samples/papers/out/papers && samples/papers/out/papers
-```
-
-`samples/harbour` is a harbour in the terminal. A crane moves a box, a boat lays its three buoys, and the game hears what changed. Then it keeps the state and brings it back.
-
-```zsh
-mkdir -p samples/harbour/out && blood build harbour.main -o samples/harbour/out/harbour && samples/harbour/out/harbour
-```
+| Sample | What it shows | Modules |
+|---|---|---|
+| `inventory_containers` | Puts the same items into a backpack with cells, a belt with slots and an unlimited chest. Then it equips a helmet and a rifle, and shrinks the backpack | `format`, `inventory` |
+| `dialogue_tree` | Plays two conversations with a guard from `dialogue.json`: conditions, a skill check, and flags that the second conversation remembers. `0,1` as argument picks the answers | `data_tables`, `dialogue` |
+| `save_and_replay` | Drills through ice. A script presses the keys, saves and loads a slot. Then an input bot plays at random and looks for faults. Script commands as argument replace the script, for example `"keys D 5; status"` | `format`, `menus`, `platform`, `replay`, `save`, `settings` |
+| `turn_based_combat` | Five ships fight in turns by initiative, with two actions in each turn. It shows the turn order bar, target selection by keys, action points and the combat log | `hud`, `interfaces`, `platform`, `turns`, `turns_screen` |
+| `journal_and_map` | A ship sails along a route. The journal gets game entries and player notes, the map reveals places and markers near the ship, and a saved game brings both back | `format`, `interfaces`, `journal`, `map` |
+| `scene_objects` | Reads crates from a scene file, moves them, changes a skin and places buoys from a pool. It prints which instances changed, then resets and restores them | `format`, `geometry`, `placed_objects`, `scene_files` |
+| `landscape_and_weather` | Generates an island with a hill, a river, two groves and a hut, and prints it as a map. Then a day of weather passes: storms fell trees, and snow covers the ground | `copy_on_write`, `format`, `geometry`, `landscape`, `plants`, `polygons`, `rand`, `water`, `weather` |
+| `town_simulation` | A small town for 90 seconds: a generated house, two people who walk to work and home, street lamps on a generator, and a grass fire that spreads with the wind and burns a barn | `destruction`, `dropped_items`, `fire`, `fog_of_war`, `format`, `geometry`, `house_generator`, `interfaces`, `pathfinding`, `power_grid` |
+| `survival_systems` | Four days on a space station: loot, algae tanks that regrow, crafting, a worn air filter, needs, experience, a welding task, a crew with a schedule, a cat that follows, a climbing rope, and a night of sleep | `companions`, `crafting`, `format`, `gathering`, `interaction`, `interfaces`, `item_condition`, `loot`, `needs`, `npc_schedule`, `rand`, `rest`, `ropes`, `stats` |
+| `animal_behavior` | Sheep flee from a running child, and a goose guards its goslings and charges. Then night comes, and a saved state brings the animals back | `animals`, `format`, `interfaces` |
+| `ai_planning` | A rover finds all cells that its power can reach, picks the best of three sites, and plans its actions there | `format`, `interfaces`, `pathfinding`, `utility_ai` |
+| `legged_locomotion` | A robot with six legs walks over the moon. Its rig and walk clip are built in code. It prints each footstep with dust or cracks, two portraits before and after a tank is unequipped, and a map of the footprints | `appearance`, `camera`, `effects`, `format`, `geometry`, `interfaces`, `locomotion`, `portrait`, `rand`, `skeleton` |
+| `gait` | Runs one body through quick changes of direction and prints how far its legs lean, cross and slip. Look at these numbers after each change of `locomotion` or `character_controller` | `character_controller`, `interfaces`, `locomotion`, `skeleton` |
+| `tunes` | A radio with three stations, a dial, a tunnel, and two tapes. A folder as argument adds the music files in it. With `--sound` it runs in real time, and you hear the tapes, the rain and the keys | `music`, `radio`, `rand` |
 
 ## Models and rigs
 
