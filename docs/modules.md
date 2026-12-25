@@ -6,16 +6,17 @@ A module is one folder with one concern. The folder name is its namespace.
 
 1. A module uses only modules that stand above it in the table. `tools/modules.py` refuses anything else.
 2. There is no engine object, no base class, no object tree and no event bus. A module gives plain values. The game owns them and calls them.
-3. A module answers. It never calls the game back. It returns what happened, and the game decides what that means.
+3. A module never calls the game back. It returns what happened, and the game decides what that means.
 4. The game brings its own types. A module asks them only for what it needs, through a small trait.
-5. Rules and picture never share a module. The rules of a module run without a window.
+5. Rules and rendering never share a module. The rules of a module run without a window.
 6. A module that a game does not call costs nothing. A warm module allocates nothing in a frame.
-7. Only `plat` talks to macOS.
+7. Only `platform` talks to macOS.
 8. A person is a number. Each module keeps its own record for that number. There is no common character type.
-9. Two modules of the game rules know each other only through a role of `roles`. For example, `combat` knows a `Target`, but not `health`.
-10. Time comes in seconds, and chance comes from a stream of the game. No module knows a step rate or holds a seed of its own.
+9. Two modules of game rules know each other only through a trait of `interfaces`. For example, `combat` knows a `Damageable`, but not `health`.
+10. Time comes in seconds, and random numbers come from a generator of the game. No module knows a step rate or holds a seed of its own.
 11. Each state can save itself as a plain struct.
-12. A switch that only one game needs shows a wrong cut. Move the cut, and do not add the switch.
+12. A switch that only one game needs shows a wrong split. Move the split, and do not add the switch.
+13. A name says what the thing is, in the usual words of game development. Shorten nothing that a new reader must guess.
 
 ## Table
 
@@ -23,132 +24,132 @@ A module is one folder with one concern. The folder name is its namespace.
 
 | Module | Concern | Uses |
 |---|---|---|
-| `plat` | macOS: Metal, window, keys, pointer, audio output, meters | |
-| `timing` | Fixed steps at the rate that the game picks, and the time at which a picture shows | |
-| `frames` | The loop of a window: two pictures under way, the pace of the display, rest while nobody sees it, a limit below the display | `plat`, `timing` |
-| `controls` | Actions of the game, the keys that start them, key signs | `plat` |
-| `settings` | Choices of the player: name, kind, first value, file | |
-| `roles` | What a module may know of another one: `Target`, `Actor`, `Owner`, `Values`, `Sign`, `Land`, `Guide`, `Shape`. Cells of the ground. A person is a number | |
-| `records` | Data tables in JSON, with errors that name the file and the key | |
-| `rand` | Number streams, and numbers that a name always gives | |
-| `save` | Slots with a title and a time, one struct of the game in each, written on a second task, and the faults of a file | |
-| `turns` | Turns by roll or by side: who joins and leaves, rounds, and what each may still do in a turn | `roles` |
-| `orders` | Orders that wait: a queue whose first order runs, is refused or comes too late, and the one order that the player picks while the game stands still | `roles` |
-| `overlay` | Numbers of a mapped file with the changes on top: one writer, many readers | |
-| `outlines` | Rings and lines on the plane: inside, distance, cuts, round corners, triangles, fast lookup | |
-| `health` | Layers that stop a hit one after another, parts of a body, wounds and their care, bleeding, going down, morale as a bar with stages | `roles` |
-| `combat` | Sums of reasons with odds and grades, parts picked by weight, deeds that wait, leave and land, throws in an arc, shots, near misses, blasts and cover | `rand`, `roles` |
-| `traps` | Things that wait: what sets one off, whom it hurts not, a fuse, chains, who looks for them and finds them | |
-| `senses` | What a watcher knows of another one, from unclear to sure to lost: sight, movement at the edge of the eye, sound, smell, the direction of a sound | `rand`, `roles` |
-| `groups` | People who guard and act together: alert levels, shouts, bands, calls for help by radio, errands in bounds, routes, places to search, a hunt, prisoners | |
-| `mind` | Choice of acts and places by a worth of the game, a few in each step, plans of several acts, the time to think, places behind a thing | `roles` |
-| `scene` | Readers for scene files and settings, the place and turn of each node, a library that reads each file once | |
-| `sound` | Loads and makes sounds, plays them by group and in space, loops, motors, music with fades, files as streams, loudness | `plat`, `rand` |
-| `depot` | Mapped file for a made world: the key of its sources, groups that are made once, sheets, rows of the game, words in order | |
-| `places` | The loaded place: what stands in it, the things near a point, what moved, went or changed its look, ready things that come out one by one, which stand belongs to which thing | `outlines` |
-| `text` | Font reader, rasteriser, glyph atlas | |
-| `body` | `.body` models and their levels of detail | |
-| `man` | `.bdc` rigs, clips, and poses for models with joints | |
-| `dress` | How each person looks: features drawn by a name, pieces on slots and what lies under them, models fitted to the body, one mesh with bones | `body`, `rand`, `records` |
-| `ways` | Search over the ground on foot and on wheels, links such as jumps and ladders, search on a second task, kept ways, all places in reach of a price on ground and floors | `depot`, `roles` |
-| `motion` | One moving body of any rig on legs, on wings or on wheels: gaits, planted feet, reach, limits, springs, layers of clips | `man`, `roles` |
-| `effects` | What comes and goes and changes no rule: flying bits and drops, marks on surfaces, prints that wear off, rings on water, tracers, throws, streams, cords | `rand` |
-| `breaks` | Wear of things by number, their broken forms, the fall of a tree or a bridge, a ready stock that takes hits | `overlay`, `roles` |
-| `space` | Solids, rooms, towers and tunnels with floors, doors, lines past them, a place out of a solid | `breaks`, `depot`, `overlay`, `roles` |
-| `walker` | One body that walks, runs, follows a way, slides, falls, leaps, vaults and climbs over any ground that the game describes | |
-| `easing` | Values that follow others smoothly, and angles that wrap | |
-| `vehicles` | Kinds of vehicles with numbers, driving over a road, springs, jumps, knocks, seats and doors, fuel, damage, keys, a driver that follows a way | `easing`, `roles` |
-| `vehicles_view` | The rig of a vehicle in motion: wheels, doors, steering, lamps, and where the hands and feet of each rider rest | `man`, `motion`, `vehicles` |
-| `animals` | Herds that graze, rest, take fright and come back, beasts that guard a den, young that follow, the steering round what is shut, flocks that rise, circle and land, and yard birds with a leader | `easing`, `rand`, `roles`, `save` |
-| `inventory` | Things in cells, in slots or in a heap: room, piles, moves, weight | |
-| `rooms` | A house from its kind and a seed: rooms, inner walls, doorways and furniture, with a free way to each of them | `rand` |
-| `power` | Sources, users and their switches: who feeds whom, breaks, and repairs that take time | |
-| `fire` | Burning patches and things: spread by wind and wet, char, heat at a point | `roles` |
-| `lying` | Things that lie around: a bounded list, a free spot, a throw that lands and rolls out, a load that somebody drags | `roles` |
-| `stats` | Ranks, points, prices, levels, experience, perks, bonuses with their source and end | `roles` |
-| `needs` | Meters that drain and fill, with stages: hunger, breath, warmth, oxygen | `roles` |
-| `condition` | Change of a thing by use and by time: wear, faults, repair, spoiling, cooking | |
-| `making` | Recipes: parts, tools, places, time, grade, what is missing, a bench that works on one job after the other | `roles` |
-| `loot` | Tables of what a place holds, drawn from a seed or a stream, and what is left in each place that somebody opened | `rand`, `roles` |
-| `gather` | Spots on the ground that give things and grow again: scattering, seasons, the spots near a person | `roles` |
-| `rest` | Hours that pass fast, for sleep, for waiting and for long work, and what ends them | |
-| `ropes` | Ropes that a person ties and climbs: how a rope lies over the ground, where it can hold, why not, the part to climb | |
-| `folk` | People with a day of their own: which stop the hour wants, free places round a spot, rounds in file, passing others and making room. `Folk` steps them all with a `Guide` | `rand`, `roles`, `ways` |
-| `companions` | People who follow a leader over his trail: order in the file, short cuts, pace, orders, opinion. `Band` steps them all with a `Guide` | `roles`, `ways` |
-| `dialogue` | Talks as graphs: lines, choices, conditions, deeds, checks, memory | `rand`, `records`, `save` |
-| `notices` | Lines that come by place, ground, hour or event, once or again, and wait for a quiet moment | |
-| `music` | Playlists from folders and from the game, a library that reads them a little in each step, and a player: order, time to find a song, seek, songs that break | `rand` |
-| `radio` | Channels with lines by chance and news by hour, a dial that tunes, scans and hears a channel more or less clearly, and a voice that lowers the music | `rand` |
-| `journal` | Entries that the game adds or the player writes, corrects and crosses out, what changed since a version, and offers that wait until the player takes or refuses them | |
-| `map` | Layers of markers, places with a name, routes, and which marker or place lies at a point | |
-| `fps` | Frame counter: pictures per second and the longest gap | |
-| `resolution` | Share of the full resolution, fixed or by a time goal | `plat` |
-| `daylight` | Date, hour and place of the sun | |
-| `optics` | Camera, frame constants, what the camera sees | |
-| `use` | Things in reach: a ray against them, the gap to them, what the pointer means, the nearest of each rank. A deed that takes time: its share, the moment it acts, a pause, done or stopped | `optics` |
-| `camera` | View from above, over the shoulder and through the eyes: zoom stops, turns, pans, groups, walls between | `easing`, `optics` |
-| `shading` | Loads shader texts, draws passes over the full picture | `plat` |
-| `strokes` | Lines and dashes in the scene with a width in pixels: before things, faint behind them, or over all | `optics`, `plat`, `shading` |
-| `ui` | Canvas, shapes, letters, cards that pop up, text writing, scrolling, hover states, key signs, motion, keys and wheels of a machine | `plat`, `shading`, `text` |
-| `lens` | A look through a scope or through two tubes: how the eye comes to it, zoom, sway, kick | `camera`, `optics` |
-| `lens_view` | The picture of the tube around it, with a cross and with glare | `lens`, `plat`, `shading` |
-| `guides` | Marks that show what a click does: ways, ways with a price, rings, flights, corners, sights, arrows, places for labels, a pointer that says why not | `optics`, `strokes`, `ui` |
-| `portrait` | Pictures of a figure or a head for a screen: camera, light, size, when a new one is due. `Plain` is a ready look for a mesh of `dress` | `dress`, `optics`, `plat`, `shading` |
-| `hud` | Pieces over the picture: layout with no overlap, gauges, signs, slots, actions, prompts at a thing, compass, notes, rows, a log, a card for the one thing that counts now, bars of shares, news. `Plain` is a ready screen | `plat`, `ui` |
-| `tags` | Signs that stay with things of the world: over a head, at the side or at the rim when the thing is outside, together when they crowd, struck out when it ends | `optics`, `ui` |
-| `effects_view` | Lists of `effects` to draw, with places and widths in pixels for one view, and no look | `effects`, `optics` |
-| `debug` | A panel of live values with names: rows to press, sliders, lines below them | `plat`, `ui` |
-| `replay` | A script that presses keys and takes pictures, a hand that plays by chance with orders of the game, faults with their count, broken files, costs of frames | `controls`, `plat`, `rand` |
-| `menus` | Pages around a game: front page, slots, settings from `Choice`, loading, a list to save and load, a question, an ending, and the stages of a change of the world behind them. `Plain` is a ready painter | `plat`, `save`, `settings`, `ui` |
-| `dialogue_screen` | A column for talks: rows that stay, offers, scrolling, keys and pointer, the place of each row for a painter. `Plain` is a ready painter | `dialogue`, `plat`, `ui` |
-| `inventory_screen` | Things on the screen: they fly, lift, shake and follow the pointer over cells and slots, and it answers what the player wants | `plat`, `ui` |
-| `stats_screen` | Values and perks on the screen: what the player looks at, the second press that buys, how a tree opens and fills. `Plain` is a ready painter | `plat`, `stats`, `ui` |
-| `turns_screen` | The screen of a fight in turns: the strip of the order, what is left in this turn, the button that ends it, the choice of a target. `Plain` is a ready screen | `hud`, `plat`, `turns`, `ui` |
-| `journal_screen` | Pages, leaves that turn, writing, crossing out and a pile of offers. It answers what the player did. `Plain` is a ready painter | `journal`, `plat`, `ui` |
-| `map_screen` | A view that pans and zooms, the thing under the pointer, names that do not overlap, a legend and a ruler. `Plain` is a ready painter | `map`, `plat`, `ui` |
-| `rest_screen` | A picker of hours with the light of each hour, and a strip of the hours that pass | `plat`, `ui` |
-| `music_screen` | A music player on the screen: songs and lists as rows, buttons, a volume wheel, a tray that takes and gives a disc, a note with the song that begins. `Plain` is a ready painter | `music`, `plat`, `ui` |
-| `radio_screen` | A radio on the screen: switch, knob, scale that the player drags, a needle that sweeps, and a strip of lines that come and go. `Plain` is a ready painter | `plat`, `radio`, `ui` |
-| `tiling` | Sparse textures, masks and buffers that follow the eye | `plat` |
-| `shadows` | Shadow maps of the sun, for still and for moving things | `optics`, `plat` |
-| `lighting` | Lamps and their shadow maps | `optics`, `plat` |
-| `skylight` | Colours of the sky by hour, and light from the open sky | `daylight`, `optics`, `plat`, `shading` |
-| `ground` | Land from heights or from terraces: height, slope and kind at a point, cliffs, roads, tunnels, ditches, pits, far land. It makes all that on all cores and keeps it in a depot | `depot`, `outlines`, `overlay`, `roles` |
-| `ground_view` | The land on the card: heights in tiles that follow the eye, squares in the right size for the eye, the sun and the lamps, holes | `depot`, `ground`, `optics`, `outlines`, `overlay`, `plat`, `tiling` |
-| `water` | Rivers, lakes and creeks from their shores: which water is at a point, how deep it is, where it flows, the course of a river | `depot`, `outlines`, `roles` |
-| `water_view` | The surface of the water as triangles, marks that drift with the flow | `ground`, `optics`, `outlines`, `plat`, `rand`, `water` |
-| `plants` | Plants from areas: density, clearings, sizes and kinds from a seed, turf that fades at its edges, rows of places, thinner growth past the edge, trunks as shapes | `depot`, `outlines`, `rand`, `roles` |
-| `plants_view` | Plants on the card: squares near the eye, fewer tufts far away, trees from front to back for the eye and for the sun | `depot`, `ground`, `optics`, `outlines`, `plat`, `tiling` |
-| `weather` | Kinds of weather, change, wind, gusts, a forecast, wet and snowy ground | `rand` |
-| `weather_view` | What falls over the picture, gusts as lines, dry places, roofs that catch snow | `body`, `optics`, `rand`, `roles`, `weather` |
-| `solids` | Draws many models in few calls, for the eye and for each shadow map | `body`, `man`, `optics`, `plat`, `shading`, `shadows` |
-| `color` | A ready look in flat colours. It only joins the modules above | `body`, `lighting`, `optics`, `plat`, `resolution`, `shading`, `shadows`, `skylight`, `solids` |
-| `seen` | Ground never seen, seen before and seen now, the view area of each eye, reach, lit places | `easing`, `roles` |
-| `seen_view` | The mask of the seen ground, and the view areas as lists to draw | `plat`, `roles`, `seen`, `tiling` |
-| `start` | The core in one piece for a new game: window, picture in `color`, drawing over it, sound, fixed steps, frame counter | `body`, `color`, `fps`, `frames`, `optics`, `plat`, `rand`, `skylight`, `sound`, `text`, `timing`, `ui` |
+| `platform` | macOS layer: Metal, window, keyboard, mouse, audio output, memory and CPU usage | |
+| `timing` | Fixed time steps at a rate that the game picks, and frame pacing | |
+| `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit | `platform`, `timing` |
+| `controls` | Input actions, their key bindings, and key names for prompts | `platform` |
+| `settings` | Player settings: name, kind, default value, file | |
+| `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain`, `Navigator`, `Shape2D`. The cell grid | |
+| `data_tables` | JSON data tables, with errors that name the file and the key | |
+| `rand` | Random number generators, and hashes that give each name a fixed number | |
+| `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error | |
+| `turns` | Turn order by initiative or by side: who joins and leaves, rounds, and the action budget of a turn | `interfaces` |
+| `command_queue` | Queued commands that run, fail or expire, and the one command that the player plans while the game is paused | `interfaces` |
+| `copy_on_write` | Arrays over a mapped file, with changes in blocks on top: one writer, many readers | |
+| `polygons` | 2D geometry: point in polygon, distance, clipping, rounded corners, triangulation, fast lookup | |
+| `health` | Armour layers, body parts, wounds and treatment, bleeding, the downed state, morale as a bar with stages | `interfaces` |
+| `combat` | Hit chance from a list of modifiers, weighted choice of a body part, queued actions, throw arcs, shots, near misses, explosions and cover | `interfaces`, `rand` |
+| `traps` | Triggers, fuses, chain reactions, who is safe from a trap, and who detects it | |
+| `perception` | What an observer knows about a target, from unsure to certain to lost: sight, peripheral movement, hearing, smell, and the direction of a sound | `interfaces`, `rand` |
+| `squads` | Group behaviour: alert levels, shouts, radio calls for help, missions with advances, patrol routes, search, prisoners | |
+| `utility_ai` | Utility scoring of actions and positions over several frames, plans of several actions, think time, cover positions | `interfaces` |
+| `scene_files` | Readers for scene files and config files, node transforms, and a cache that reads each file once | |
+| `audio` | Loads and synthesises sounds, plays them by group and in 3D, loops, engine sounds, music with crossfades, streamed files, loudness | `platform`, `rand` |
+| `asset_cache` | A mapped cache file for generated data: a key from its sources, groups that are built once, tables, words | |
+| `placed_objects` | The instances in a level: lookup near a point, moved, hidden or changed instances, instance pools, and which instance belongs to which object | `polygons` |
+| `fonts` | Font reader, rasteriser, glyph atlas | |
+| `models` | `.body` models and their levels of detail | |
+| `skeleton` | `.bdc` rigs, clips, and poses for jointed models | |
+| `appearance` | The looks of a person: features from a name, equipment slots and what lies under them, clothes fitted to the body, one skinned mesh | `data_tables`, `models`, `rand` |
+| `pathfinding` | Path search on foot and on wheels, links such as jumps and ladders, search on a second task, cached paths, and all cells within a movement cost, on the ground and on floors | `asset_cache`, `interfaces` |
+| `locomotion` | Procedural movement of any rig on legs, on wings or on wheels: gaits, foot planting, IK, joint limits, springs, additive layers | `interfaces`, `skeleton` |
+| `effects` | Effects that change no rule: particles, droplets, surface marks, footprints, ripples, tracers, throws, ropes | `rand` |
+| `destruction` | Hit points of objects, their damage stages, falling trees and bridges, a pool of destructible objects | `copy_on_write`, `interfaces` |
+| `collision` | Colliders, structures with floors and doors, line of sight past them, and moving a point out of a collider | `asset_cache`, `copy_on_write`, `destruction`, `interfaces` |
+| `character_controller` | One body that walks, runs, follows a path, slides, falls, jumps, vaults and climbs over any ground that the game describes | |
+| `easing` | Smoothed values, and angles that wrap | |
+| `vehicles` | Vehicle kinds, driving on a road, suspension, jumps, impacts, seats and doors, fuel, damage, keys, and a driver AI that follows a path | `easing`, `interfaces` |
+| `vehicles_view` | The rig of a moving vehicle: wheels, doors, steering, lamps, and the hands and feet of each rider | `locomotion`, `skeleton`, `vehicles` |
+| `animals` | Herds that graze and flee, animals that guard a den, young that follow, steering around obstacles, bird flocks, and poultry with a leader | `easing`, `interfaces`, `rand`, `save` |
+| `inventory` | Items in a grid, in slots or in a pile: free space, stacks, moves, weight | |
+| `house_generator` | A house from a type and a seed: rooms, inner walls, doorways and furniture, with a free path to each | `rand` |
+| `power_grid` | Power sources, consumers and switches: who supplies whom, damage, and timed repairs | |
+| `fire` | Burning ground and objects: spread by wind and wetness, char, heat at a point | `interfaces` |
+| `dropped_items` | Items on the ground: a bounded list, a free spot, a thrown item that lands and rolls, a dragged load | `interfaces` |
+| `stats` | Skill ranks, points, costs, levels, experience, perks, and modifiers with a source and an end | `interfaces` |
+| `needs` | Meters that drain and fill, with stages: hunger, stamina, warmth, oxygen | `interfaces` |
+| `item_condition` | Item wear, faults, repair, spoiling, cooking | |
+| `crafting` | Recipes: ingredients, tools, stations, time, quality, what is missing, and a crafting queue | `interfaces` |
+| `loot` | Loot tables, rolled from a seed or a generator, and what is left in each opened container | `interfaces`, `rand` |
+| `gathering` | Resource spots that regrow: scattering, seasons, the spots near a person | `interfaces` |
+| `rest` | Time that passes fast, for sleep, for waiting and for long work, and what interrupts it | |
+| `ropes` | Ropes that a person ties and climbs: how a rope lies on the ground, where it can be anchored, why not, and the climbable part | |
+| `npc_schedule` | People with a daily schedule: the stop for each hour, free spots, patrols, crowd avoidance. `Npcs` updates them all with a `Navigator` | `interfaces`, `pathfinding`, `rand` |
+| `companions` | Companions that follow the trail of a leader: formation, short cuts, pace, orders, opinion. `Party` updates them all with a `Navigator` | `interfaces`, `pathfinding` |
+| `dialogue` | Dialogue graphs: lines, choices, conditions, actions, skill checks, memory | `data_tables`, `rand`, `save` |
+| `barks` | Short comments that a place, a surface, an hour or an event triggers, once or repeatedly, and that wait for a quiet moment | |
+| `music` | Playlists from folders and from the game, a library that scans a little in each step, and a player: order, load time, seek, broken files | `rand` |
+| `radio` | Channels with random lines and hourly news, a dial that tunes and scans with signal strength, and a voice that lowers the music | `rand` |
+| `journal` | Journal entries that the game adds or the player writes, edits and crosses out, changes since a version, and offers that wait for an answer | |
+| `map` | Marker layers, named places, routes, and picking a marker or a place at a point | |
+| `fps` | Frame counter: frames per second and the longest frame | |
+| `resolution_scale` | Render scale, fixed or by a target frame time | `platform` |
+| `time_of_day` | Date, hour and sun position | |
+| `camera` | Camera, frame constants, frustum culling | |
+| `interaction` | Interactive objects: ray test, distance, mouse hover, the nearest object of each rank. Timed tasks with progress, a pause and a result | `camera` |
+| `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way | `camera`, `easing` |
+| `shader_library` | Loads shader sources, draws fullscreen passes | `platform` |
+| `line_renderer` | Lines and dashes in the scene with a width in pixels: in front of objects, faint behind them, or on top of all | `camera`, `platform`, `shader_library` |
+| `ui` | Canvas, shapes, text, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones | `fonts`, `platform`, `shader_library` |
+| `scope` | Aiming through a scope or binoculars: raise and lower, zoom, sway, recoil | `camera`, `camera_rig` |
+| `scope_view` | The picture of the scope around the view, with a reticle and glare | `platform`, `scope`, `shader_library` |
+| `indicators` | Marks that show what a click does: paths, paths with a cost, rings, throw arcs, view cones, arrows, label placement, and a cursor that says why not | `camera`, `line_renderer`, `ui` |
+| `portrait` | Pictures of a person for a screen: framing, light, size, and when to redraw. `DefaultPainter` is a ready look for a mesh of `appearance` | `appearance`, `camera`, `platform`, `shader_library` |
+| `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, compass, toasts, animated lists, a log, a focus panel, segmented bars, banners. `DefaultPainter` is a ready HUD | `platform`, `ui` |
+| `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd | `camera`, `ui` |
+| `effects_view` | Turns `effects` into instance lists for one view, with no look of its own | `camera`, `effects` |
+| `debug` | A debug panel of live values: buttons, sliders, lines of text | `platform`, `ui` |
+| `replay` | Scripts that press keys and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `controls`, `platform`, `rand` |
+| `menus` | Menus around a game: main menu, save slots, options, loading screen, confirm dialog, end screen, and transitions. `DefaultPainter` is a ready look | `platform`, `save`, `settings`, `ui` |
+| `dialogue_screen` | A dialogue panel: history, choices, scrolling, keys and mouse, the position of each row. `DefaultPainter` is a ready look | `dialogue`, `platform`, `ui` |
+| `inventory_screen` | Items on the screen that move, lift, shake and follow the mouse over grids and slots. It reports what the player wants | `platform`, `ui` |
+| `stats_screen` | Stats and perks on the screen: hover, a second press to buy, a perk tree that opens and fills. `DefaultPainter` is a ready look | `platform`, `stats`, `ui` |
+| `turns_screen` | The screen of a turn-based fight: turn order bar, action points, the end turn button, target selection. `DefaultPainter` is a ready look | `hud`, `platform`, `turns`, `ui` |
+| `journal_screen` | Journal pages that turn, text input, crossed out entries and a pile of offers. It reports what the player did. `DefaultPainter` is a ready look | `journal`, `platform`, `ui` |
+| `map_screen` | A map view that pans and zooms, hover, labels that do not overlap, a legend and a scale bar. `DefaultPainter` is a ready look | `map`, `platform`, `ui` |
+| `rest_screen` | A dialog that picks the hours, with the daylight of each hour, and an overlay while time passes | `platform`, `ui` |
+| `music_screen` | A music player: songs and playlists as rows, buttons, a volume wheel, a disc tray, a toast with the new song. `DefaultPainter` is a ready look | `music`, `platform`, `ui` |
+| `radio_screen` | A radio: power switch, knob, tuning scale, a needle, and a message feed. `DefaultPainter` is a ready look | `platform`, `radio`, `ui` |
+| `tile_streaming` | Sparse textures, masks and buffers that follow the camera | `platform` |
+| `shadows` | Shadow maps of the sun, for static and for moving objects | `camera`, `platform` |
+| `lighting` | Lamps and their shadow maps | `camera`, `platform` |
+| `skylight` | Sky colours by hour, and light from the open sky | `camera`, `platform`, `shader_library`, `time_of_day` |
+| `landscape` | Terrain from heights or from terraces: height, slope and ground type at a point, cliffs, roads, tunnels, trenches, pits, backdrop hills. It builds all that on all cores and caches it | `asset_cache`, `copy_on_write`, `interfaces`, `polygons` |
+| `landscape_view` | Terrain rendering: height tiles that follow the camera, patches with a level of detail, sun and lamps, holes | `asset_cache`, `camera`, `copy_on_write`, `landscape`, `platform`, `polygons`, `tile_streaming` |
+| `water` | Rivers, lakes and streams from their shores: the water at a point, its depth, its flow, the course of a river | `asset_cache`, `interfaces`, `polygons` |
+| `water_view` | The water surface as triangles, and marks that drift with the flow | `camera`, `landscape`, `platform`, `polygons`, `rand`, `water` |
+| `plants` | Plants from areas: density, clearings, sizes and species from a seed, turf with soft edges, row patterns, trunks as colliders | `asset_cache`, `interfaces`, `polygons`, `rand` |
+| `plants_view` | Plant rendering: chunks near the camera, fewer plants far away, trees sorted from front to back for the camera and for the sun | `asset_cache`, `camera`, `landscape`, `platform`, `polygons`, `tile_streaming` |
+| `weather` | Weather types, transitions, wind, gusts, a forecast, wet and snowy ground | `rand` |
+| `weather_view` | Rain and snow in the view, gusts as lines, dry areas, roofs that catch snow | `camera`, `interfaces`, `models`, `rand`, `weather` |
+| `model_renderer` | Draws many models in few calls, for the camera and for each shadow map | `camera`, `models`, `platform`, `shader_library`, `shadows`, `skeleton` |
+| `flat_renderer` | A ready renderer in flat colours, built only from the modules above | `camera`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
+| `fog_of_war` | Unexplored, explored and visible ground, the view cone of each observer, light pools | `easing`, `interfaces` |
+| `fog_of_war_view` | The fog texture, and the view cones as draw lists | `fog_of_war`, `interfaces`, `platform`, `tile_streaming` |
+| `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, audio, fixed steps, frame counter | `audio`, `camera`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `models`, `platform`, `rand`, `skylight`, `timing`, `ui` |
 
-## Things on the screen
+## Items on the screen
 
-`inventory_screen.Board` holds places and things. It knows no rule of the game.
+`inventory_screen.Board` holds panels and items. It knows no rule of the game.
 
-1. Give each place once with `place`: a sheet of cells or a slot. Of two places that lie over each other, the first one counts. A place with a `reach` keeps a near miss from being a drop outside.
-2. After each change call `begin`, then `see` for each thing, then `end`. The board lets each thing fly from its old place to its new one. After `anew` the things lie at once.
-3. Give each input to `event`. The board answers what the player wants: `Lifts`, `Click`, `Asks`, `Drops`.
-4. In each frame call `carry` with the aim. If it answers yes, try the move without keeping it, and tell the board with `judge` if it fits. Then call `step`.
-5. On `Drops` move the thing in your own state, show all things again, and call `drop` last.
+1. Add each panel once with `set_panel`: a grid or a slot. If two panels overlap, the first one counts. A panel with an `outer_margin` keeps a near miss from being a drop outside.
+2. After each change call `begin_update`, then `update_item` for each item, then `end_update`. The board moves each item from its old position to its new one. After `reset_layout` the items appear in place at once.
+3. Give each input to `handle_input`. It returns an `Event`: `DragStarted`, `Clicked`, `RightClicked`, `Dropped`.
+4. In each frame call `update_drag` with the aim. If it answers yes, try the move without keeping it, and tell the board with `set_can_drop` if it fits. Then call `update`.
+5. On `Dropped` move the item in your own state, show all items again, and call `end_drag` last.
 
-A game paints the things from `View.pose` and the places from `Place.mark`. `Board.draw` is a ready painter. `Menu` is a short list beside a thing. `Jobs` is a list of what the player can make.
+A game paints the items from `ItemView.pose` and the panels from `SlotPanel.highlight`. `Board.draw` is a ready painter. `ContextMenu` is a short list beside an item. `RecipeList` lists what the player can make.
 
-`ui.Print` and `ui.Plate` keep shapes that do not change, but no letters. Write the letters again in each frame.
+`ui.CachedMesh` and `ui.CachedImage` keep shapes that do not change, but no text. Draw the text again in each frame.
 
-`stats_screen.Plain` takes its words from the game in `stats_screen.Words`. No screen of the engine holds a word of its own.
+`stats_screen.DefaultPainter` takes its words from the game in `stats_screen.Texts`. No screen of the engine holds a word of its own.
 
 ## Buffers of a frame
 
-`plat.Ring` holds three buffers, one for each frame that the graphics card can still read. `Ring.next` takes the size that the frame needs and makes the buffer wider if it is too small. So no list to draw needs a fixed limit.
+`platform.RingBuffer` holds three buffers, one for each frame that the graphics card can still read. `RingBuffer.next_buffer` takes the size that the frame needs and makes the buffer larger if it is too small. So no draw list needs a fixed limit.
 
 ## Shaders
 
-A shader text belongs to the module of the same name. `body.metal` and `sky.metal` hold what other shaders share about models and the sky. A game names the texts that it shares in `shading.Shaders.open`.
+A shader file belongs to the module of the same name. `models.metal` and `sky.metal` hold what other shaders share about models and the sky. A game names the files that all its shaders share in `shader_library.Shaders.open`.
 
-A text can hold `#include "name.metal"`. A file of the game wins over a file of the engine. So a game adds its own marks to `ui` with its own `ui_marks.metal`, and sets the depth of `strokes` with its own `strokes_look.metal`.
+A shader can hold `#include "name.metal"`. A file of the game wins over a file of the engine. So a game adds its own icons to `ui` with its own `ui_icons.metal`, and sets the depth of `line_renderer` with its own `line_renderer_style.metal`.

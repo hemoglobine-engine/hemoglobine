@@ -1,0 +1,365 @@
+namespace vehicles
+
+priv const MIN_ROLLING_SPEED: f32 = 0.0625
+priv const INPUT_DEADZONE: f32 = 0.05
+priv const STUCK_TIMEOUT: f32 = 0.8
+priv const UNSTICK_RINGS: u64 = 12
+priv const UNSTICK_DIRECTIONS: u64 = 16
+
+@derive(Copy) pub struct DriveInput { pub throttle: f32 = 0.0, pub steer: f32 = 0.0, pub brake: bool = false }
+
+@derive(Copy) pub struct DriveEvent {
+    pub hit_speed: Option<f32> = .None
+    pub landing_speed: Option<f32> = .None
+    pub excess_speeds: [f32; 2] = [0.0; 2]
+    pub hit_person: Option<(u64, f32)> = .None
+    pub engine_fault: Option<Fault> = .None
+}
+
+pub fn Vehicle.step<R: Environment>(mut vehicle: Vehicle, kind: Kind, road: R, wish: DriveInput, tank_time: f32, dt: f32) -> DriveEvent {
+    let went = DriveEvent {}
+    let does = vehicle.filter_input(kind, wish)
+    vehicle.drive(kind, road, does, mut went, dt)
+    let ran = vehicle.engine_running
+    let had = !vehicle.is_out_of_fuel(kind)
+    vehicle.consume_fuel(kind, tank_time)
+    if had && vehicle.is_out_of_fuel(kind) { went.engine_fault = .Some(.NoFuel) }
+    if vehicle.breakdown is .Some(was) {
+        let failing = was
+        if !vehicle.in_air && failing.distance_driven < failing.failure_distance {
+            failing.distance_driven += vehicle.current.position.distance(vehicle.previous.position)
+            vehicle.breakdown = .Some(failing)
+            if failing.distance_driven >= failing.failure_distance {
+                went.engine_fault = .Some(.BrokenDown)
+                vehicle.engine_running = false
+            }
+        }
+    }
+    if ran && vehicle.is_wrecked() { went.engine_fault = .Some(.Wrecked) }
+    if vehicle.is_out_of_fuel(kind) || vehicle.is_wrecked() { vehicle.engine_running = false }
+    went
+}
+
+pub fn Vehicle.hold_still(mut vehicle: Vehicle) {
+    vehicle.previous = vehicle.current
+    vehicle.current.speed = 0.0
+    vehicle.is_braking = false
+    vehicle.is_reversing = false
+    vehicle.current.yaw_rate = 0.0
+    vehicle.current.acceleration = 0.0
+}
+
+pub fn Vehicle.park(mut vehicle: Vehicle) {
+    vehicle.engine_running = false
+    vehicle.current.speed = 0.0
+    vehicle.is_braking = false
+    vehicle.is_reversing = false
+}
+
+priv fn Vehicle.filter_input(vehicle: Vehicle, kind: Kind, wish: DriveInput) -> DriveInput {
+    let out = wish
+    if !kind.has_motor && vehicle.is_wrecked() {
+        out.throttle = 0.0
+        out.steer = 0.0
+    }
+    if kind.has_motor && !vehicle.engine_running || vehicle.is_broken_down() { out.throttle = if vehicle.current.speed > MIN_ROLLING_SPEED { std.f32.min(out.throttle, 0.0) } else { 0.0 } }
+    out
+}
+
+fn Vehicle.ground_grade<R: Environment>(vehicle: Vehicle, road: R, half: f32) -> f32 {
+    let d = direction_from_angle(vehicle.current.angle)
+    road.ground_height(vehicle.level, vehicle.current.position.add(d.scale(half))) - road.ground_height(vehicle.level, vehicle.current.position.sub(d.scale(half)))
+}
+
+priv fn Vehicle.drive<R: Environment>(mut vehicle: Vehicle, kind: Kind, road: R, wish: DriveInput, mut went: DriveEvent, dt: f32) {
+    let pull = kind.drive
+    vehicle.was_used = true
+    vehicle.previous = vehicle.current
+    let keys = if wish.brake { 0.0 } else { std.f32.clamp(wish.throttle, -1.0, 1.0) }
+    let gas = if vehicle.in_air { 0.0 } else { keys }
+    let sp = vehicle.current.speed
+    let was = sp
+    let sign = if sp.abs() > MIN_ROLLING_SPEED { (if sp < 0.0 { -1.0f32 } else { 1.0 }) } else if gas < -INPUT_DEADZONE { -1.0 } else { 1.0 }
+    let ground = kind.ground_type(road.ground_type(vehicle.level, vehicle.current.position))
+    let grade = if ground.ignores_slope { 0.0 } else { vehicle.ground_grade(road, kind.steering.wheelbase * 0.5) / kind.steering.wheelbase * sign }
+    let slope_share = std.f32.clamp(1.0 - std.f32.max(grade, 0.0) / pull.max_climb_grade, 0.0, 1.0)
+    let top = pull.top_speed * vehicle.flat_tire_factor(kind) * ground.speed_factor * slope_share
+    let force = std.f32.min(pull.max_acceleration, pull.power / std.f32.max(sp.abs(), 1.0e-3))
+    if vehicle.in_air { sp -= sp * kind.airborne.air_drag * dt } else if wish.brake { sp = move_toward(sp, 0.0, pull.brake_deceleration * dt) } else if gas > INPUT_DEADZONE {
+        if sp < -MIN_ROLLING_SPEED { sp = move_toward(sp, 0.0, pull.brake_deceleration * dt) } else {
+            let want = top * gas
+            sp = move_toward(sp, want, (if sp > want { pull.brake_deceleration } else { force }) * dt)
+        }
+    } else if gas < -INPUT_DEADZONE {
+        if sp > MIN_ROLLING_SPEED { sp = move_toward(sp, 0.0, pull.brake_deceleration * gas.abs() * dt) } else { sp = move_toward(sp, -pull.reverse_speed * gas.abs() * slope_share, force * dt) }
+    } else {
+        sp = move_toward(sp, 0.0, (if sp < 0.0 || sp <= pull.idle_brake_max_speed { pull.brake_deceleration * pull.idle_brake_fraction } else { pull.coast_deceleration }) * dt)
+    }
+    vehicle.is_braking = was.abs() > 0.03 && !vehicle.in_air
+            && (
+                if wish.brake || gas > INPUT_DEADZONE {
+                    was < -0.06 || was > top * gas + 0.06
+                } else if gas < -INPUT_DEADZONE {
+                    was > 0.06
+                } else {
+                    was < 0.0 || was <= pull.idle_brake_max_speed
+                }
+            )
+    vehicle.is_reversing = sp < -MIN_ROLLING_SPEED || gas < -INPUT_DEADZONE && sp <= MIN_ROLLING_SPEED
+    if sp.abs() > MIN_ROLLING_SPEED && !vehicle.in_air { sp -= sign * grade * road.gravity() * pull.slope_gravity_factor * dt }
+    vehicle.current.speed = sp
+    vehicle.current.acceleration = if vehicle.in_air { 0.0 } else { (sp - was) / dt }
+    let turn = vehicle.update_steering(kind, road.gravity(), wish.steer, dt)
+    vehicle.update_position(kind, road, turn, gas, mut went, dt)
+    vehicle.update_height(kind, road, keys, mut went, dt)
+    vehicle.level = road.level(vehicle.current.position, vehicle.height, kind.hull.length * vehicle.scale)
+    if !vehicle.in_air { vehicle.last_grounded = vehicle.current }
+}
+
+priv fn Vehicle.update_position<R: Environment>(mut vehicle: Vehicle, kind: Kind, road: R, turn: f32, gas: f32, mut went: DriveEvent, dt: f32) {
+    vehicle.current.yaw_rate = turn
+    let sp = vehicle.current.speed
+    let angle = vehicle.current.angle + turn * dt
+    let to = vehicle.current.position.add(direction_from_angle(vehicle.current.angle + turn * dt * 0.5).scale(sp * dt))
+    vehicle.stop_cause = .None
+    if sp.abs() < 1.0e-3 && turn == 0.0 {
+        vehicle.current.speed = 0.0
+    } else {
+        let (why, squarely) = vehicle.check_fit(kind, road, vehicle.level, to, angle, true)
+        if why == .None {
+            if vehicle.find_person_at(kind, road, to, angle) is .Some(who) {
+                why = .Person
+                squarely = 1.0
+                let over = sp.abs() - kind.damage.safe_impact_speed
+                if over > 0.0 { went.hit_person = .Some((who, over)) }
+            }
+        }
+        vehicle.stop_cause = why
+        if why == .None {
+            vehicle.current.position = to
+            vehicle.current.angle = easing.wrap_angle(angle)
+            vehicle.current.wheel_distance += sp * dt
+            vehicle.stuck_time = 0.0
+        } else {
+            let into = sp.abs() * squarely
+            if why != .Slope && into > MIN_ROLLING_SPEED * 4.0 {
+                went.hit_speed = .Some(into)
+                vehicle.hit_count += 1
+                vehicle.hit_speed = into
+                if into > kind.damage.safe_impact_speed {
+                    went.excess_speeds[0] = into - kind.damage.safe_impact_speed
+                    vehicle.apply_impact_damage(kind, went.excess_speeds[0])
+                }
+            }
+            vehicle.current.speed = 0.0
+            vehicle.lean_rate = 0.0
+        }
+    }
+    if vehicle.current.speed == 0.0 && vehicle.stop_cause != .Person && gas.abs() > INPUT_DEADZONE && vehicle.current.position.distance(vehicle.previous.position) < 1.0e-4 {
+        vehicle.stuck_time += dt
+    } else {
+        vehicle.stuck_time = 0.0
+    }
+    if vehicle.stuck_time >= STUCK_TIMEOUT {
+        let way: f32 = if (gas < 0.0) != (vehicle.stop_cause == .Slope) { -1.0 } else { 1.0 }
+        vehicle.unstick(kind, road, way)
+        vehicle.stuck_time = 0.0
+    }
+}
+
+pub fn Vehicle.is_stuck(vehicle: Vehicle) -> bool { vehicle.stuck_time > 0.0 && vehicle.current.speed.abs() < 0.06 }
+
+priv fn Vehicle.update_steering(mut vehicle: Vehicle, kind: Kind, gravity: f32, key: f32, dt: f32) -> f32 {
+    let steering = kind.steering
+    let out = key.abs() > vehicle.smoothed_steer.abs() && key * vehicle.smoothed_steer >= 0.0
+    vehicle.smoothed_steer = move_toward(vehicle.smoothed_steer, key, (if out { steering.turn_in_rate } else { steering.return_rate }) * dt)
+    let sp = vehicle.current.speed
+    let fast = sp.abs()
+    if steering.kind == .Skid {
+        vehicle.current.steer_amount = vehicle.smoothed_steer
+        if vehicle.in_air { return 0.0 }
+        let spin = if fast < 0.25 { steering.max_spin_rate } else { std.f32.min(steering.max_spin_rate, fast / std.f32.max(steering.min_turn_radius, 0.5)) }
+        return vehicle.smoothed_steer * spin * (if sp < -MIN_ROLLING_SPEED { -1.0f32 } else { 1.0 })
+    }
+    let lock_k = std.f32.min(std.f32.tan(steering.max_steer_angle) / steering.wheelbase, 1.0 / std.f32.max(steering.min_turn_radius, 0.0625))
+    if steering.kind == .Wheels {
+        let k = vehicle.smoothed_steer * (if fast > MIN_ROLLING_SPEED { std.f32.min(lock_k, steering.grip * gravity / (fast * fast)) } else { lock_k })
+        vehicle.current.steer_amount = std.f32.clamp(std.f32.atan(k * steering.wheelbase) / steering.max_steer_angle, -1.0, 1.0)
+        return if vehicle.in_air { 0.0 } else { sp * k }
+    }
+    let lean = steering.lean
+    let sign = if sp < 0.0 { -1.0f32 } else { 1.0 }
+    let most = std.f32.min(lean.max_angle, std.f32.atan(steering.grip))
+    let v2 = std.f32.max(fast * fast, 1.0e-3)
+    let want = vehicle.smoothed_steer * std.f32.min(lock_k, gravity * std.f32.tan(most) / v2)
+    let goal = std.f32.atan(fast * fast * want / gravity) * sign
+    vehicle.lean_rate += (lean.response_rate * lean.response_rate * (goal - vehicle.current.lean_angle) - 2.0 * lean.response_rate * vehicle.lean_rate) * dt
+    vehicle.current.lean_angle += vehicle.lean_rate * dt
+    let t = std.f32.clamp((fast - lean.start_speed) / (lean.full_speed - lean.start_speed), 0.0, 1.0)
+    let share = t * t * (3.0 - 2.0 * t)
+    let by_lean = gravity * std.f32.tan(vehicle.current.lean_angle) / v2 * sign
+    let k = std.f32.clamp((1.0 - share) * want + share * by_lean, -lock_k, lock_k)
+    vehicle.current.steer_amount = std.f32.clamp((std.f32.atan(k * steering.wheelbase) - share * lean.counter_steer * (goal - vehicle.current.lean_angle)) / steering.max_steer_angle, -1.0, 1.0)
+    if vehicle.in_air { 0.0 } else { sp * k }
+}
+
+priv fn Vehicle.update_height<R: Environment>(mut vehicle: Vehicle, kind: Kind, road: R, keys: f32, mut went: DriveEvent, dt: f32) {
+    let base = kind.steering.wheelbase
+    let flight = kind.airborne
+    let gravity = road.gravity()
+    let d = direction_from_angle(vehicle.current.angle)
+    let front = road.ground_height(vehicle.level, vehicle.current.position.add(d.scale(base * 0.5)))
+    let back = road.ground_height(vehicle.level, vehicle.current.position.sub(d.scale(base * 0.5)))
+    let ground = (front + back) * 0.5
+    let slope = std.f32.atan2(front - back, base)
+    if !vehicle.is_height_set {
+        vehicle.is_height_set = true
+        vehicle.height = ground
+        vehicle.vertical_velocity = 0.0
+        vehicle.ground_slope = slope
+        vehicle.current.height_above_ground = 0.0
+        vehicle.current.pitch = 0.0
+        vehicle.pitch_rate = 0.0
+        vehicle.in_air = false
+        return
+    }
+    let was = vehicle.ground_slope
+    vehicle.ground_slope = slope
+    let sp = vehicle.current.speed
+    if !vehicle.in_air {
+        let crest = if sp > MIN_ROLLING_SPEED { std.f32.clamp((was - slope) / dt / flight.full_crest_rate, 0.0, 1.0) } else { 0.0 }
+        let pop = std.f32.max(flight.crest_boost_speed * crest * std.f32.max(keys, 0.0) - vehicle.crest_boost, 0.0)
+        vehicle.crest_boost += pop
+        let free = vehicle.height + (vehicle.vertical_velocity + pop) * dt - 0.5 * gravity * dt * dt
+        if free > ground {
+            vehicle.height = free
+            vehicle.vertical_velocity += pop - gravity * dt
+            if vehicle.height - ground > flight.takeoff_height {
+                vehicle.in_air = true
+                vehicle.current.pitch = was - slope
+                vehicle.pitch_rate = std.f32.clamp((slope - was) / dt, -3.0, 3.0) * 0.5
+            }
+        } else {
+            vehicle.vertical_velocity = std.f32.min((ground - vehicle.height) / dt, sp.abs() + 1.0)
+            vehicle.height = ground
+            vehicle.crest_boost = 0.0
+        }
+        if !vehicle.in_air {
+            vehicle.pitch_rate += (18.0 * 18.0 * (0.0 - vehicle.current.pitch) - 36.0 * vehicle.pitch_rate) * dt
+            vehicle.current.pitch += vehicle.pitch_rate * dt
+        }
+    } else {
+        vehicle.vertical_velocity -= gravity * dt
+        vehicle.height += vehicle.vertical_velocity * dt
+        if keys.abs() > INPUT_DEADZONE { vehicle.pitch_rate = move_toward(vehicle.pitch_rate, keys * flight.max_pitch_rate, flight.pitch_acceleration * keys.abs() * dt) }
+        vehicle.current.pitch += vehicle.pitch_rate * dt - (slope - was)
+        if vehicle.height <= ground {
+            let into = std.f32.max(sp * std.f32.sin(slope) - vehicle.vertical_velocity * std.f32.cos(slope), 0.0)
+            let miss = easing.wrap_angle(vehicle.current.pitch).abs()
+            let hard = into + sp.abs() * std.f32.sin(std.f32.clamp(miss - flight.landing_angle_tolerance, 0.0, std.f32.PI * 0.5))
+            vehicle.current.speed = sp * std.f32.cos(std.f32.min(miss, std.f32.PI * 0.5))
+            vehicle.height = ground
+            let up = vehicle.current.speed.abs() + 1.0
+            vehicle.vertical_velocity = std.f32.clamp(vehicle.current.speed * std.f32.tan(slope), -up, up)
+            vehicle.in_air = false
+            vehicle.crest_boost = 0.0
+            vehicle.landing_count += 1
+            vehicle.landing_speed = hard
+            vehicle.pitch_rate *= 0.3
+            went.landing_speed = .Some(hard)
+            if hard > kind.damage.safe_landing_speed {
+                vehicle.hit_count += 1
+                vehicle.hit_speed = hard
+                went.excess_speeds[1] = hard - kind.damage.safe_landing_speed
+                vehicle.apply_impact_damage(kind, went.excess_speeds[1])
+            }
+        }
+    }
+    vehicle.current.height_above_ground = std.f32.max(vehicle.height - ground, 0.0)
+}
+
+pub fn Vehicle.check_fit<R: Environment>(vehicle: Vehicle, kind: Kind, road: R, level: u64, at: math.Vec2, angle: f32, slopes: bool) -> (StopCause, f32) {
+    let row = kind.hull.circle_row(vehicle.scale)
+    let d = direction_from_angle(angle)
+    let here = direction_from_angle(vehicle.current.angle)
+    for k in 0..row.count {
+        let along = row.offset_at(k)
+        let p = at.add(d.scale(along))
+        if !road.is_inside(p, row.radius) { return (.Edge, 1.0) }
+        let was = vehicle.current.position.add(here.scale(along))
+        if !vehicle.in_air {
+            if kind.ground_type(road.ground_type(level, p)).is_blocked { return (.Ground, 1.0) }
+            match road.ground_change(level, was, p) {
+                .Ledge(up) => { if up > 0.0 || -up > kind.drive.max_drop_height + 0.01 { return (.Cliff, 1.0) } }
+                .Slope(grade) => { if slopes && grade > kind.drive.max_climb_grade * kind.drive.blocked_grade_factor { return (.Slope, 1.0) } }
+            }
+        }
+        let foot = road.ground_height(level, p) + vehicle.current.height_above_ground
+        if road.find_obstacle(Probe { level, from: was, to: p, radius: row.radius, bottom: foot, height: kind.hull.height }) is .Some(bump) {
+            return (.Obstacle, vehicle.impact_fraction(bump, here, kind.hull.width * vehicle.scale * 0.5))
+        }
+    }
+    (.None, 0.0)
+}
+
+priv fn Vehicle.impact_fraction(vehicle: Vehicle, bump: Obstacle, here: math.Vec2, wide: f32) -> f32 {
+    if bump.is_wall { return 1.0 }
+    let d = bump.position.sub(vehicle.current.position)
+    std.f32.clamp(1.0 - (d.x * here.y - d.y * here.x).abs() / (wide + bump.radius), 0.2, 1.0)
+}
+
+priv fn Vehicle.find_person_at<R: Environment>(vehicle: Vehicle, kind: Kind, road: R, at: math.Vec2, angle: f32) -> Option<u64> {
+    let row = kind.hull.circle_row(vehicle.scale)
+    let d = direction_from_angle(angle)
+    for k in 0..row.count {
+        let probe = Probe {
+            level: vehicle.level, from: vehicle.current.position, to: at.add(d.scale(row.offset_at(k))), radius: row.radius, bottom: vehicle.height, height: kind.hull.height
+        }
+        if road.find_person(probe) is .Some(who) { return .Some(who) }
+    }
+    .None
+}
+
+pub fn Vehicle.is_path_clear<R: Environment>(vehicle: Vehicle, kind: Kind, road: R, at: math.Vec2, angle: f32, far: f32, step: f32) -> bool {
+    let probe = vehicle.clone()
+    probe.current.angle = angle
+    probe.current.position = at
+    let d = direction_from_angle(angle).scale(if far < 0.0 { -1.0f32 } else { 1.0 })
+    for n in 1..(far.abs() / step).to_u64() + 1 {
+        let p = at.add(d.scale(n.to_f32() * step))
+        if probe.check_fit(kind, road, vehicle.level, p, angle, true).0 != .None { return false }
+        probe.current.position = p
+    }
+    true
+}
+
+priv fn Vehicle.unstick<R: Environment>(mut vehicle: Vehicle, kind: Kind, road: R, way: f32) {
+    let d = direction_from_angle(vehicle.current.angle)
+    for ring in 1..UNSTICK_RINGS + 1 {
+        let r = ring.to_f32() * 0.5
+        let best = std.f32.INFINITY
+        let to = vehicle.current.position
+        let turned: f32 = 0.0
+        for k in 0..UNSTICK_DIRECTIONS {
+            let w = direction_from_angle(k.to_f32() * std.f32.TAU / UNSTICK_DIRECTIONS.to_f32())
+            let p = vehicle.current.position.add(w.scale(r))
+            for bend in [0.0f32, 1.0, -1.0, 2.0, -2.0] {
+                let cost = r * (2.0 - w.dot(d) * way) + 0.25 * bend.abs()
+                if cost >= best { continue }
+                let turn = vehicle.current.angle + bend * std.f32.PI / 6.0
+                if vehicle.check_fit(kind, road, vehicle.level, p, turn, false).0 == .None && vehicle.find_person_at(kind, road, p, turn) is .None {
+                    best = cost
+                    to = p
+                    turned = turn
+                }
+            }
+        }
+        if best < std.f32.INFINITY {
+            vehicle.current.position = to
+            vehicle.current.angle = easing.wrap_angle(turned)
+            vehicle.current.speed = 0.0
+            vehicle.is_height_set = false
+            return
+        }
+    }
+}

@@ -1,0 +1,197 @@
+namespace models
+
+pub struct RawMesh {
+    priv bounds_min: math.Vec3
+    priv quantization_step: math.Vec3
+    priv quantized_points: Vec<u16>
+    priv lod_start: f32
+    priv line_data: Vec<f32>
+    pub indices: Vec<u32>
+    pub groups: Vec<u8>
+}
+
+priv const FLOATS_PER_LINE: u64 = 9
+priv const GRID_LIMIT: f32 = 131071.0
+
+pub fn RawMesh.vertex_count(raw: RawMesh) -> u64 { raw.groups.len() }
+pub fn RawMesh.point(raw: RawMesh, i: u64) -> math.Vec3 {
+    let n = raw.vertex_count()
+    math.Vec3.new(
+        raw.bounds_min.x + raw.quantized_points[i].to_f32() * raw.quantization_step.x, raw.bounds_min.y + raw.quantized_points[n + i].to_f32() * raw.quantization_step.y,
+        raw.bounds_min.z + raw.quantized_points[2 * n + i].to_f32() * raw.quantization_step.z
+    )
+}
+
+pub fn RawMesh.decode(file: [u8], level: u64 = 0) -> Option<RawMesh> {
+    let .Some(b) = decompress(file) else { return .None }
+    let f = [std.f32.from_bits(std.bytes.load_u32_le(b, i * 4)) for i in 0..6]
+    let n = std.bytes.load_u32_le(b, 24).to_u64()
+    let levels = std.bytes.load_u32_le(b, 28).to_u64()
+    let lines = std.bytes.load_u32_le(b, 32).to_u64()
+    if levels == 0 { return .None }
+    let own = std.num.min(level, levels - 1)
+    let counts = [std.bytes.load_u32_le(b, 40 + (levels + i) * 4).to_u64() for i in 0..levels]
+    let from = if own == 0 { 0.0f32 } else { std.f32.from_bits(std.bytes.load_u32_le(b, 40 + own * 4)) }
+    let at = 40 + levels * 8
+    if at + n * 29 > b.len() { return .None }
+    let places: Vec<u16> = Vec.with_capacity(n * 3)
+    for i in 0..n * 3 { places.push(std.bytes.load_u16_le(b, at + i * 2)) }
+    at += n * 29
+    let groups: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        let g = b[at - n + i].to_u32()
+        groups.push((if g > 127 { 383 - g } else { g }).to_u8())
+    }
+    let wide = n >= 65536
+    let each: u64 = if wide { 4 } else { 2 }
+    let first = at
+    for i in 0..own { first += counts[i] * each }
+    for count in counts { at += count * each }
+    if at + lines * FLOATS_PER_LINE * 4 > b.len() { return .None }
+    .Some(RawMesh {
+        bounds_min: math.Vec3.new(f[0], f[1], f[2]), quantization_step: math.Vec3.new((f[3] - f[0]) / 65535.0, (f[4] - f[1]) / 65535.0, (f[5] - f[2]) / 65535.0),
+        quantized_points: places, lod_start: from, line_data: [std.f32.from_bits(std.bytes.load_u32_le(b, at + i * 4)) for i in 0..lines * FLOATS_PER_LINE],
+        indices: [read_index(b, first + i * each, wide) for i in 0..counts[own]], groups,
+    })
+}
+
+pub struct WeldedMesh { pub points: Vec<math.Vec3>, pub groups: Vec<u8>, pub indices: Vec<u32> }
+
+priv fn quantize(x: f32, steps: f32) -> u64 { (std.f32.round(x * steps) + GRID_LIMIT + 1.0).to_u64() }
+
+pub fn RawMesh.weld(raw: RawMesh, unit: f32 = 1.0, steps: f32 = 0.0) -> WeldedMesh {
+    let n = raw.vertex_count()
+    let far: f32 = 0.0
+    for i in 0..n {
+        let v = raw.point(i).scale(unit)
+        far = std.f32.max(far, std.f32.max(std.f32.abs(v.x), std.f32.max(std.f32.abs(v.y), std.f32.abs(v.z))))
+    }
+    let grid = if far * steps > GRID_LIMIT { GRID_LIMIT / far } else { steps }
+    let index: Map<u64, u32> = Map.with_capacity(n)
+    let welded = WeldedMesh { points: [], groups: [], indices: [] }
+    let one: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let v = raw.point(i).scale(unit)
+        let key = if steps == 0.0 {
+            raw.quantized_points[i].to_u64() | raw.quantized_points[n + i].to_u64() << 16 | raw.quantized_points[2 * n + i].to_u64() << 32
+        } else {
+            quantize(v.x, grid) | quantize(v.y, grid) << 18 | quantize(v.z, grid) << 36
+        }
+        key = key ^ raw.groups[i].to_u64() << 56
+        if index.lookup(key) is .Some(k) { one.push(k) } else {
+            let k = welded.points.len().to_u32()
+            index.insert(key, k)
+            one.push(k)
+            welded.points.push(v)
+            welded.groups.push(raw.groups[i])
+        }
+    }
+    for i in 0..raw.indices.len() / 3 {
+        let a = one[raw.indices[i * 3].to_u64()]
+        let b = one[raw.indices[i * 3 + 1].to_u64()]
+        let c = one[raw.indices[i * 3 + 2].to_u64()]
+        if a != b && b != c && c != a { for x in [a, b, c] { welded.indices.push(x) } }
+    }
+    welded
+}
+
+pub struct Island { pub points: Vec<math.Vec3>, pub indices: Vec<u32>, pub group: u8 }
+
+priv fn find_root(mut root: Vec<u32>, i: u32) -> u32 {
+    let k = i
+    while root[k.to_u64()] != k {
+        root[k.to_u64()] = root[root[k.to_u64()].to_u64()]
+        k = root[k.to_u64()]
+    }
+    k
+}
+
+pub fn WeldedMesh.find_islands(welded: WeldedMesh) -> Vec<Island> {
+    let count = welded.points.len()
+    let root = [i.to_u32() for i in 0..count]
+    for i in 0..welded.indices.len() / 3 {
+        let a = find_root(mut root, welded.indices[i * 3])
+        let b = find_root(mut root, welded.indices[i * 3 + 1])
+        root[b.to_u64()] = a
+        let c = find_root(mut root, welded.indices[i * 3 + 2])
+        root[c.to_u64()] = a
+    }
+    let none: u32 = 0xffff_ffff
+    let island: Vec<u32> = Vec.filled(count, none)
+    let place: Vec<u32> = Vec.filled(count, none)
+    let out: Vec<Island> = []
+    for corner in welded.indices {
+        let i = corner.to_u64()
+        let r = find_root(mut root, corner).to_u64()
+        if island[r] == none {
+            island[r] = out.len().to_u32()
+            out.push(Island { points: [], indices: [], group: welded.groups[i] })
+        }
+        let p = island[r].to_u64()
+        if place[i] == none {
+            place[i] = out[p].points.len().to_u32()
+            out[p].points.push(welded.points[i])
+        }
+        out[p].indices.push(place[i])
+    }
+    out
+}
+
+pub struct Polyline { pub points: Vec<math.Vec3>, pub width: f32, pub lod_end: f32 }
+
+pub fn RawMesh.polylines(raw: RawMesh, unit: f32 = 1.0) -> Vec<Polyline> {
+    let out: Vec<Polyline> = []
+    let line: Vec<math.Vec3> = []
+    let width: f32 = 0.0
+    let goes: f32 = 0.0
+    for i in 0..raw.line_data.len() / FLOATS_PER_LINE {
+        let own = raw.line_data[i * FLOATS_PER_LINE..i * FLOATS_PER_LINE + FLOATS_PER_LINE]
+        if own[7] > raw.lod_start || own[8] > 0.0 && own[8] <= raw.lod_start { continue }
+        let a = math.Vec3.new(own[0], own[1], own[2]).scale(unit)
+        if line.len() == 0 || line[line.len() - 1].distance(a) > 1.0e-4 {
+            if line.len() > 1 { out.push(Polyline { points: std.mem.take(mut line), width, lod_end: goes }) } else { line.clear() }
+            line.push(a)
+        }
+        width = own[6]
+        goes = own[8]
+        line.push(math.Vec3.new(own[3], own[4], own[5]).scale(unit))
+    }
+    if line.len() > 1 { out.push(Polyline { points: line, width, lod_end: goes }) }
+    out
+}
+
+pub fn compute_bounds(points: [math.Vec3]) -> (math.Vec3, math.Vec3) {
+    let lo = points[0]
+    let hi = points[0]
+    for point in points {
+        lo = lo.min(point)
+        hi = hi.max(point)
+    }
+    (lo, hi)
+}
+
+pub fn compute_normals(points: [math.Vec3], corners: [u32]) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = Vec.filled(points.len(), math.Vec3.ZERO)
+    for i in 0..corners.len() / 3 {
+        let a = corners[i * 3].to_u64()
+        let b = corners[i * 3 + 1].to_u64()
+        let c = corners[i * 3 + 2].to_u64()
+        let f = points[c].sub(points[a]).cross(points[b].sub(points[a]))
+        for k in [a, b, c] { out[k] = out[k].add(f) }
+    }
+    for x in mut out { x = if x.length_sq() > 1.0e-20 { x.normalize_or_zero() } else { math.Vec3.Y } }
+    out
+}
+
+pub fn compute_thickness(points: [math.Vec3], corners: [u32]) -> f32 {
+    let area: f32 = 0.0
+    let volume: f32 = 0.0
+    for i in 0..corners.len() / 3 {
+        let a = points[corners[i * 3].to_u64()]
+        let b = points[corners[i * 3 + 1].to_u64()]
+        let c = points[corners[i * 3 + 2].to_u64()]
+        area += c.sub(a).cross(b.sub(a)).length() * 0.5
+        volume += a.sub(points[0]).dot(b.sub(points[0]).cross(c.sub(points[0]))) / 6.0
+    }
+    4.0 * std.f32.abs(volume) / std.f32.max(area, 1.0e-9)
+}

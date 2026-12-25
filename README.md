@@ -10,12 +10,12 @@ Each folder is one module with one concern. [`docs/modules.md`](docs/modules.md)
 
 A game chooses one of two ways:
 
-- It uses `color.Renderer`. It gives models and a list of things, and gets a finished picture.
-- It writes its own passes on `optics`, `shadows`, `lighting`, `shading` and `tiling`. It can add its own numbers to `View` in the macro `VIEW_OF_GAME`.
+- It uses `flat_renderer.Renderer`. It gives models and a list of instances, and gets a finished picture.
+- It writes its own passes on `camera`, `shadows`, `lighting`, `shader_library` and `tile_streaming`. It can add its own numbers to `View` in the macro `VIEW_OF_GAME`.
 
 ## Samples
 
-`samples/room` is a small house with a garden. It uses `start` and `color`. Its models are placeholders. It also opens each screen of the engine in the ready look `Plain`: pack, notes, map, values, talk, tapes, radio, turns, rest and menu.
+`samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. Its models are placeholders. It also opens each screen of the engine in the ready look `DefaultPainter`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
 
 ```zsh
 samples/room/run.sh
@@ -47,7 +47,7 @@ mkdir -p samples/drill/out && blood build drill.main -o samples/drill/out/drill 
 mkdir -p samples/island/out && blood build island.main -o samples/island/out/island && samples/island/out/island
 ```
 
-`samples/gait` runs one body through quick changes of direction and prints how far its legs lean, cross and slip. Look at these numbers after each change of `motion` or `walker`.
+`samples/gait` runs one body through quick changes of direction and prints how far its legs lean, cross and slip. Look at these numbers after each change of `locomotion` or `character_controller`.
 
 ```sh
 mkdir -p samples/gait/out && blood build gait.main -o samples/gait/out/gait && samples/gait/out/gait
@@ -114,10 +114,11 @@ mkdir -p samples/harbour/out && blood build harbour.main -o samples/harbour/out/
 
 ## Rules
 
-- The engine never names a game, or a thing, a place or a file of a game.
+- The engine never names a game, or an object, a place or a file of a game.
 - The engine holds no look of a game. The game gives its colours, fonts, shaders and paths.
-- The game owns the main loop and calls the engine. `start.Core.next` gives it one picture at a time.
+- The game owns the main loop and calls the engine. `application.App.next_frame` gives it one frame at a time.
 - A module uses only modules above it in the table.
+- A name says what the thing is, in the usual words of game development.
 - Nothing depends on the frame rate.
 
 ## Check

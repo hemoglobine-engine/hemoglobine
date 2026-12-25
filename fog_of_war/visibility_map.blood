@@ -1,0 +1,485 @@
+namespace fog_of_war
+
+priv const SWEEP_RAYS: u64 = 1440
+priv const SPANS_PER_RAY: u64 = 16
+priv const RAYS_PER_TASK: u64 = 90
+priv const MAX_LIT_SPANS: u64 = 12
+priv const TILE_ACTIVE: u8 = 1
+priv const TILE_FULL: u8 = 2
+pub const TILE_SIZE: u64 = 64
+pub const NO_NIGHT_LIMIT: f32 = 1.0e6
+
+@derive(Copy) pub struct Config {
+    pub crest_tolerance: f32 = 1.5
+    pub max_merge_gap: f32 = 1.5
+    pub span_extension: f32 = 0.5
+    pub flat_sight_distance: f32 = 200.0
+    pub flat_eye_height: f32 = 1.6
+    pub min_gap_width: f32 = 0.0
+    pub min_span_depth: f32 = 0.0
+    pub narrow_start: f32 = 15.0
+    pub narrow_end: f32 = 60.0
+    pub shape_margin: f32 = 1.0
+    pub reveal_time: f32 = 0.3
+    pub move_threshold: f32 = 0.25
+    pub range_change_threshold: f32 = 0.02
+    pub light_pool_interval: f32 = 0.2
+}
+
+pub struct SightRange { pub distance: f32, pub night_distance: f32 = NO_NIGHT_LIMIT, pub light_pools: Vec<LightPool> = [] }
+
+pub struct VisibilityUpdate { pub tiles: Vec<u32>, pub data: Vec<u8>, pub compute_time: u64 = 0, pub saved_runs: Option<Vec<u32>> = .None, priv max_tiles: u64 }
+
+pub fn VisibilityUpdate.new(most: u64) -> VisibilityUpdate { VisibilityUpdate { tiles: Vec.with_capacity(most), data: Vec.filled(most * TILE_SIZE * TILE_SIZE, 0), max_tiles: most } }
+pub fn VisibilityUpdate.is_full(seen: VisibilityUpdate) -> bool { seen.tiles.len() >= seen.max_tiles }
+
+pub struct VisibilityMap {
+    pub cols: u64
+    pub rows: u64
+    priv cell_size: f32
+    priv config: Config
+    priv explored: Vec<u8>
+    priv opacity: Vec<u8>
+    priv spans: Vec<f32>
+    priv filtered_spans: Vec<f32>
+    priv tiles_across: u64
+    priv next_tile: u64 = 0
+    priv observer: Observer
+    priv range: SightRange
+    priv elapsed: f32 = 0.0
+    priv pending_reveal: f32 = 0.0
+    priv revealed_shapes: Vec<bool> = []
+}
+
+priv const NO_OBSERVER: Observer = Observer { position: math.Vec2 { x: -1.0e6, y: 0.0 }, eye_height: 0.0 }
+
+pub fn VisibilityMap.new(grid: interfaces.Grid, rules: Config) -> VisibilityMap {
+    let across = (grid.cols + TILE_SIZE - 1) / TILE_SIZE
+    let down = (grid.rows + TILE_SIZE - 1) / TILE_SIZE
+    VisibilityMap {
+        cols: grid.cols, rows: grid.rows, cell_size: grid.cell_size, config: rules, explored: Vec.filled(down * (grid.cols * TILE_SIZE + across), 0)
+        opacity: Vec.filled(grid.cols * grid.rows, 0), spans: Vec.filled(SWEEP_RAYS * SPANS_PER_RAY * 2, 0.0), filtered_spans: Vec.filled(SWEEP_RAYS * SPANS_PER_RAY * 2, 0.0), tiles_across: across, observer: NO_OBSERVER
+        range: SightRange { distance: 0.0 }
+    }
+}
+
+priv fn sweep_ray<R: SightTerrain>(relief: R, rules: Config, eye: Observer, ray: u64, far: f32, mut out: [f32]) {
+    let (s, c) = std.f32.sin_cos((ray.to_f32() + 0.5) / SWEEP_RAYS.to_f32() * std.f32.TAU)
+    let way = math.Vec2.new(c, s)
+    let range = if eye.cone is .Some(cone) { if cone.contains(way) { std.f32.max(cone.range, far) } else { far } } else { far }
+    let flat = if range > far { 1.0e9f32 } else { rules.flat_sight_distance * rules.flat_sight_distance / rules.flat_eye_height }
+    let grid = relief.grid()
+    let cell = grid.cell_size
+    let (width, depth) = (grid.cols.to_f32() * cell, grid.rows.to_f32() * cell)
+    let gate = relief.ray_limits(eye, way)
+    let n: u64 = 0
+    let last = gate.start_distance
+    let from: f32 = if gate.starts_visible { 0.0 } else { last }
+    let most = gate.min_slope
+    let d = gate.exit_distance ?? range
+    let on = gate.starts_visible || d < range
+    while d < range && (on || n < SPANS_PER_RAY) {
+        let x = eye.position.x + c * d
+        let z = eye.position.y + s * d
+        if x < 0.0 || z < 0.0 || x >= width || z >= depth { break }
+        let i = (z / cell).to_u64() * grid.cols + (x / cell).to_u64()
+        let y = relief.height(i)
+        let slope = (y - eye.eye_height) / d
+        let sees = slope >= most && slope <= gate.max_slope && d * d <= flat * std.f32.max((y - eye.eye_height).abs(), rules.flat_eye_height)
+        if sees && !on {
+            on = true
+            if n > 0 && d - out[n * 2 - 1] < rules.max_merge_gap {
+                n -= 1
+                from = out[n * 2]
+            } else { from = d }
+        } else if !sees && on {
+            on = false
+            out[n * 2] = from
+            out[n * 2 + 1] = last
+            n += 1
+        }
+        most = std.f32.max(most, (y - rules.crest_tolerance - eye.eye_height) / d)
+        let cover = relief.cover_height(i)
+        if cover > y && d > gate.cover_start { most = std.f32.max(most, (cover - eye.eye_height) / d) }
+        last = d
+        d += step_size(d)
+    }
+    if on {
+        out[n * 2] = from
+        out[n * 2 + 1] = last
+        n += 1
+    }
+    for k in 0..n { out[k * 2 + 1] += rules.span_extension }
+    while n < SPANS_PER_RAY {
+        out[n * 2] = 1.0e9
+        out[n * 2 + 1] = 0.0
+        n += 1
+    }
+}
+
+priv fn limit_by_night(at: math.Vec2, ray: u64, cone: Option<ViewCone>, reach: SightRange, mut out: [f32]) {
+    let (s, c) = std.f32.sin_cos((ray.to_f32() + 0.5) / SWEEP_RAYS.to_f32() * std.f32.TAU)
+    let u = math.Vec2.new(c, s)
+    let night = reach.night_distance
+    if cone is .Some(a) { if a.contains(u) { night = std.f32.max(night, a.range) } }
+    let old: [f32; 32] = [0.0; 32]
+    let had: u64 = 0
+    let end: f32 = 0.0
+    while had < SPANS_PER_RAY && out[had * 2] < 1.0e8 {
+        old[had * 2] = out[had * 2]
+        old[had * 2 + 1] = out[had * 2 + 1]
+        end = out[had * 2 + 1]
+        had += 1
+    }
+    if end <= night { return }
+    let lit: [(f32, f32); 12] = [(0.0, 0.0); 12]
+    let burn: u64 = 0
+    for pool in reach.light_pools {
+        if burn >= MAX_LIT_SPANS { break }
+        if pool.ray_interval(at, u, end) is .Some(q) { if q.1 > night {
+            lit[burn] = q
+            burn += 1
+        } }
+    }
+    let n: u64 = 0
+    for k in 0..had {
+        let from = old[k * 2]
+        let to = old[k * 2 + 1]
+        if from < night { n = merge_span(mut out, n, from, std.f32.min(to, night)) }
+        for j in 0..burn { n = merge_span(mut out, n, std.f32.max(std.f32.max(from, lit[j].0), night), std.f32.min(to, lit[j].1)) }
+    }
+    for k in n..SPANS_PER_RAY {
+        out[k * 2] = 1.0e9
+        out[k * 2 + 1] = 0.0
+    }
+}
+priv fn merge_span(mut out: [f32], n: u64, from: f32, to: f32) -> u64 {
+    if to <= from { return n }
+    let a = from
+    let b = to
+    let k: u64 = 0
+    while k < n && out[k * 2 + 1] < a { k += 1 }
+    let last = k
+    while last < n && out[last * 2] <= b {
+        a = std.f32.min(a, out[last * 2])
+        b = std.f32.max(b, out[last * 2 + 1])
+        last += 1
+    }
+    let gone = last - k
+    if gone == 0 {
+        if n >= SPANS_PER_RAY { return n }
+        let i = n
+        while i > k {
+            out[i * 2] = out[i * 2 - 2]
+            out[i * 2 + 1] = out[i * 2 - 1]
+            i -= 1
+        }
+    } else if gone > 1 {
+        for i in last..n {
+            out[(i + 1 - gone) * 2] = out[i * 2]
+            out[(i + 1 - gone) * 2 + 1] = out[i * 2 + 1]
+        }
+    }
+    out[k * 2] = a
+    out[k * 2 + 1] = b
+    n + 1 - gone
+}
+
+@inline priv fn ray_position(x: f32, y: f32) -> f32 {
+    let ax = x.abs()
+    let ay = y.abs()
+    let t = std.f32.min(ax, ay) / std.f32.max(std.f32.max(ax, ay), 1.0e-6)
+    let q = t * t
+    let a = t * (0.9998660 + q * (-0.3302995 + q * (0.1801410 + q * (-0.0851330 + q * 0.0208351))))
+    if ay > ax { a = 1.57079633 - a }
+    if x < 0.0 { a = 3.14159265 - a }
+    if y < 0.0 { a = std.f32.TAU - a }
+    a / std.f32.TAU * SWEEP_RAYS.to_f32()
+}
+
+priv fn is_in_spans(spans: [f32], ray: u64, d: f32) -> bool {
+    let k = ray * SPANS_PER_RAY * 2
+    for n in 0..SPANS_PER_RAY {
+        let span = spans[k + n * 2]
+        if d < span { return false }
+        if d <= spans[k + n * 2 + 1] { return true }
+    }
+    false
+}
+
+priv fn Config.narrow_fraction(rules: Config, d: f32) -> f32 { std.f32.clamp((d - rules.narrow_start) / (rules.narrow_end - rules.narrow_start), 0.0, 1.0) }
+
+priv fn Config.is_wide_enough(rules: Config, spans: [f32], ray: u64, d: f32) -> bool {
+    let need = rules.min_gap_width * rules.narrow_fraction(d)
+    let more = (need / (d * std.f32.TAU / SWEEP_RAYS.to_f32())).ceil().to_u64()
+    if more < 2 { return true }
+    let run: u64 = 1
+    let k: u64 = 1
+    while run < more && k < more && is_in_spans(spans, (ray + k) % SWEEP_RAYS, d) {
+        run += 1
+        k += 1
+    }
+    k = 1
+    while run < more && k < more && is_in_spans(spans, (ray + SWEEP_RAYS - k) % SWEEP_RAYS, d) {
+        run += 1
+        k += 1
+    }
+    run >= more
+}
+
+priv fn Config.filter_spans(rules: Config, spans: [f32], ray: u64, range: f32, mut out: [f32]) {
+    let k = ray * SPANS_PER_RAY * 2
+    let n: u64 = 0
+    for i in 0..SPANS_PER_RAY {
+        let from = spans[k + i * 2]
+        let to = spans[k + i * 2 + 1]
+        if from > range { break }
+        if from < rules.narrow_start {
+            out[n * 2] = from
+            out[n * 2 + 1] = std.f32.min(to, rules.narrow_start)
+            n += 1
+        }
+        if to - from < rules.min_span_depth * rules.narrow_fraction(from) { continue }
+        let d = std.f32.max(from, rules.narrow_start)
+        while d < to && !rules.is_wide_enough(spans, ray, d) { d += std.f32.max(0.5, d * 0.03) }
+        if d >= to || n >= SPANS_PER_RAY { continue }
+        if n > 0 && d <= out[n * 2 - 1] { out[n * 2 - 1] = to } else {
+            out[n * 2] = d
+            out[n * 2 + 1] = to
+            n += 1
+        }
+    }
+    while n < SPANS_PER_RAY {
+        out[n * 2] = 1.0e9
+        out[n * 2 + 1] = 0.0
+        n += 1
+    }
+}
+
+priv fn tile_meets_spans(spans: [f32], cell: f32, past: f32, mid: math.Vec2, range: f32) -> bool {
+    let radius = TILE_SIZE.to_f32() * cell * 0.7072
+    let far = mid.length()
+    if far > range + radius { return false }
+    if far <= radius * 1.1 { return true }
+    let half = std.f32.asin(radius / far) / std.f32.TAU * SWEEP_RAYS.to_f32() + 1.5
+    let first = ray_position(mid.x, mid.y) - half + SWEEP_RAYS.to_f32()
+    let lo = far - radius - past
+    let hi = far + radius
+    for i in 0..(half * 2.0).to_u64() + 2 {
+        let k = (first.to_u64() + i) % SWEEP_RAYS * SPANS_PER_RAY * 2
+        for n in 0..SPANS_PER_RAY {
+            if spans[k + n * 2] > hi { break }
+            if spans[k + n * 2 + 1] >= lo { return true }
+        }
+    }
+    false
+}
+
+priv fn mark_tile_row(grid: interfaces.Grid, past: f32, spans: [f32], at: math.Vec2, range: f32, band: u64, mut out: [u8]) {
+    let cells = grid.cols * TILE_SIZE
+    for t in 0..out.len() - cells {
+        if out[cells + t] == TILE_FULL { continue }
+        let side = TILE_SIZE.to_f32() * grid.cell_size
+        if !tile_meets_spans(spans, grid.cell_size, past, math.Vec2.new((t.to_f32() + 0.5) * side - at.x, (band.to_f32() + 0.5) * side - at.y), range) { continue }
+        let found = false
+        let missing = false
+        let c1 = std.num.min((t + 1) * TILE_SIZE, grid.cols)
+        for r in 0..std.num.min(TILE_SIZE, grid.rows - band * TILE_SIZE) {
+            let z = ((band * TILE_SIZE + r).to_f32() + 0.5) * grid.cell_size - at.y
+            for c in t * TILE_SIZE..c1 {
+                let i = r * grid.cols + c
+                if out[i] != 0 { continue }
+                let x = (c.to_f32() + 0.5) * grid.cell_size - at.x
+                let d = std.f32.sqrt(x * x + z * z)
+                let a = ray_position(x, z)
+                let k = std.num.min(a.to_u64(), SWEEP_RAYS - 1)
+                let part = a - k.to_f32()
+                if is_in_spans(spans, k, d) || (part < 0.1 && is_in_spans(spans, (k + SWEEP_RAYS - 1) % SWEEP_RAYS, d)) || (part > 0.9 && is_in_spans(spans, (k + 1) % SWEEP_RAYS, d)) {
+                    out[i] = 1
+                    found = true
+                } else { missing = true }
+            }
+        }
+        if found { out[cells + t] = TILE_ACTIVE } else if !missing && out[cells + t] == 0 { out[cells + t] = TILE_FULL }
+    }
+}
+
+pub fn VisibilityMap.recompute<R: SightTerrain, S: interfaces.Shape2D>(mut sight: VisibilityMap, relief: R, whole: [S], eye: Observer, move reach: SightRange) needs { std.tasks.Tasks } {
+    sight.observer = eye
+    sight.elapsed = 0.0
+    let rules = sight.config
+    let grid = relief.grid()
+    let far = reach.distance
+    let night = reach.night_distance < far
+    let range = if eye.cone is .Some(cone) { std.f32.max(cone.range, far) } else { far }
+    std.tasks.par_for_chunks_mut(mut sight.spans, SPANS_PER_RAY * 2 * RAYS_PER_TASK, { k, mut out =>
+        for i in 0..RAYS_PER_TASK {
+            sweep_ray(relief, rules, eye, k * RAYS_PER_TASK + i, far, mut out[i * SPANS_PER_RAY * 2..(i + 1) * SPANS_PER_RAY * 2])
+            if night { limit_by_night(eye.position, k * RAYS_PER_TASK + i, eye.cone, reach, mut out[i * SPANS_PER_RAY * 2..(i + 1) * SPANS_PER_RAY * 2]) }
+        }
+    })
+    let all = sight.spans.view_of()
+    std.tasks.par_for_chunks_mut(mut sight.filtered_spans, SPANS_PER_RAY * 2 * RAYS_PER_TASK, { k, mut out =>
+        for i in 0..RAYS_PER_TASK { rules.filter_spans(all, k * RAYS_PER_TASK + i, range, mut out[i * SPANS_PER_RAY * 2..(i + 1) * SPANS_PER_RAY * 2]) }
+    })
+    let spans = sight.filtered_spans.view_of()
+    std.tasks.par_for_chunks_mut(mut sight.explored, grid.cols * TILE_SIZE + sight.tiles_across, { k, mut out =>
+        mark_tile_row(grid, rules.span_extension, spans, eye.position, range, k, mut out)
+    })
+    while sight.revealed_shapes.len() < whole.len() { sight.revealed_shapes.push(false) }
+    for k in 0..whole.len() { if !sight.revealed_shapes[k] && whole[k].center().distance(eye.position) < range { sight.revealed_shapes[k] = sight.reveal_shape(grid, whole[k]) } }
+    sight.range = move reach
+}
+
+priv fn VisibilityMap.reveal_shape<S: interfaces.Shape2D>(mut sight: VisibilityMap, grid: interfaces.Grid, shape: S) -> bool {
+    let rim = sight.config.shape_margin
+    let at = shape.center()
+    let e = shape.half_extents().add(math.Vec2.new(rim, rim))
+    let (c0, c1) = (grid.col(at.x - e.x), grid.col(at.x + e.x) + 1)
+    let (r0, r1) = (grid.row(at.y - e.y), grid.row(at.y + e.y) + 1)
+    let seen = false
+    for pass in 0..2 {
+        if pass == 1 && !seen { return false }
+        for r in r0..r1 {
+            let head = r / TILE_SIZE * (sight.cols * TILE_SIZE + sight.tiles_across)
+            for c in c0..c1 {
+                let i = head + r % TILE_SIZE * sight.cols + c
+                let gap = shape.distance_to(math.Vec2.new((c.to_f32() + 0.5) * grid.cell_size, (r.to_f32() + 0.5) * grid.cell_size))
+                if pass == 0 {
+                    if gap <= 0.0 && sight.explored[i] != 0 { seen = true }
+                } else if gap <= rim && sight.explored[i] == 0 {
+                    sight.explored[i] = 1
+                    sight.explored[head + TILE_SIZE * sight.cols + c / TILE_SIZE] = TILE_ACTIVE
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn VisibilityMap.fade_in_tiles(mut sight: VisibilityMap, whole: bool, dt: f32, mut out: VisibilityUpdate) {
+    out.tiles.clear()
+    sight.pending_reveal += dt / sight.config.reveal_time * 255.0
+    let step = if whole { 255u64 } else { std.f32.min(sight.pending_reveal, 255.0).to_u64() }
+    if step == 0 { return }
+    sight.pending_reveal = std.f32.max(sight.pending_reveal - step.to_f32(), 0.0)
+    let count = sight.tiles_across * ((sight.rows + TILE_SIZE - 1) / TILE_SIZE)
+    let band = sight.cols * TILE_SIZE + sight.tiles_across
+    for _ in 0..count {
+        if out.is_full() { break }
+        let next = sight.next_tile
+        sight.next_tile = (sight.next_tile + 1) % count
+        let head = next / sight.tiles_across * band
+        let note = head + sight.cols * TILE_SIZE + next % sight.tiles_across
+        if sight.explored[note] != TILE_ACTIVE { continue }
+        let n = out.tiles.len() * TILE_SIZE * TILE_SIZE
+        out.tiles.push(next.to_u32())
+        let left = false
+        for y in 0..TILE_SIZE {
+            let r = (next / sight.tiles_across) * TILE_SIZE + y
+            for x in 0..TILE_SIZE {
+                let c = (next % sight.tiles_across) * TILE_SIZE + x
+                if r >= sight.rows || c >= sight.cols {
+                    out.data[n + y * TILE_SIZE + x] = 0
+                    continue
+                }
+                let i = r * sight.cols + c
+                if sight.explored[head + y * sight.cols + c] != 0 && sight.opacity[i] != 255 {
+                    sight.opacity[i] = std.num.min(sight.opacity[i].to_u64() + step, 255).to_u8()
+                    if sight.opacity[i] != 255 { left = true }
+                }
+                out.data[n + y * TILE_SIZE + x] = sight.opacity[i]
+            }
+        }
+        if !left { sight.explored[note] = 0 }
+    }
+}
+
+priv fn has_cone_changed(a: Option<ViewCone>, b: Option<ViewCone>) -> bool {
+    let .Some(p) = a else { return b.is_some() }
+    let .Some(q) = b else { return true }
+    !p.is_similar(q)
+}
+
+priv fn VisibilityMap.has_range_changed(sight: VisibilityMap, reach: SightRange) -> bool {
+    let changed = sight.config.range_change_threshold
+    (reach.distance - sight.range.distance).abs() > changed * sight.range.distance || (reach.night_distance - sight.range.night_distance).abs() > changed * sight.range.night_distance
+            || sight.elapsed >= sight.config.light_pool_interval && reach.night_distance < reach.distance && !are_pools_similar(reach.light_pools, sight.range.light_pools)
+}
+
+pub fn VisibilityMap.update<R: SightTerrain, S: interfaces.Shape2D>(
+    mut sight: VisibilityMap, relief: R, whole: [S], eye: Observer, move reach: SightRange, dt: f32, at_once: bool, mut out: VisibilityUpdate
+) needs { std.tasks.Tasks } {
+    sight.elapsed += dt
+    let was = sight.observer
+    if eye.position.distance(was.position) >= sight.config.move_threshold || sight.has_range_changed(reach) || (eye.eye_height - was.eye_height).abs() > 0.3 || eye.space_index != was.space_index
+            || eye.can_see_through_doors != was.can_see_through_doors || has_cone_changed(was.cone, eye.cone) {
+        sight.recompute(relief, whole, eye, move reach)
+    }
+    sight.fade_in_tiles(at_once, dt, mut out)
+}
+
+pub fn VisibilityMap.explored_mask(sight: VisibilityMap) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(sight.cols * sight.rows)
+    for r in 0..sight.rows {
+        let head = r / TILE_SIZE * (sight.cols * TILE_SIZE + sight.tiles_across) + r % TILE_SIZE * sight.cols
+        for c in 0..sight.cols { out.push(if sight.explored[head + c] != 0 { 255u8 } else { 0 }) }
+    }
+    out
+}
+
+priv fn find_run_end(row: [u8], from: u64, v: u8) -> u64 {
+    let eight: u64 = if v == 0 { 0 } else { 0x0101010101010101 }
+    let i = from
+    while i + 8 <= row.len() && std.bytes.load_u64_le(row, i) == eight { i += 8 }
+    while i < row.len() && row[i] == v { i += 1 }
+    i
+}
+
+pub fn VisibilityMap.save_state(sight: VisibilityMap) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(4096)
+    let v: u8 = 0
+    let long: u64 = 0
+    for r in 0..sight.rows {
+        let head = r / TILE_SIZE * (sight.cols * TILE_SIZE + sight.tiles_across) + r % TILE_SIZE * sight.cols
+        let row = sight.explored.view_of()[head..head + sight.cols]
+        let c: u64 = 0
+        while c < sight.cols {
+            let to = find_run_end(row, c, v)
+            long += to - c
+            c = to
+            if c == sight.cols { break }
+            out.push(long.to_u32())
+            long = 0
+            v = 1 - v
+        }
+    }
+    if v == 1 { out.push(long.to_u32()) }
+    out
+}
+
+pub fn VisibilityMap.restore(mut sight: VisibilityMap, runs: [u32]) {
+    for x in mut sight.opacity { x = 0 }
+    for x in mut sight.explored { x = 0 }
+    let cells = sight.cols * TILE_SIZE
+    let band = cells + sight.tiles_across
+    for b in 0..(sight.rows + TILE_SIZE - 1) / TILE_SIZE { for t in 0..sight.tiles_across { sight.explored[b * band + cells + t] = TILE_ACTIVE } }
+    let all = sight.cols * sight.rows
+    let at: u64 = 0
+    for k in 0..runs.len() {
+        let to = std.num.min(at + runs[k].to_u64(), all)
+        while k % 2 == 1 && at < to {
+            let r = at / sight.cols
+            let c = at % sight.cols
+            let n = std.num.min(to - at, sight.cols - c)
+            let head = r / TILE_SIZE * band + r % TILE_SIZE * sight.cols + c
+            for i in head..head + n { sight.explored[i] = 1 }
+            at += n
+        }
+        at = to
+    }
+    for x in mut sight.revealed_shapes { x = false }
+    sight.next_tile = 0
+    sight.pending_reveal = 0.0
+    sight.observer = NO_OBSERVER
+}

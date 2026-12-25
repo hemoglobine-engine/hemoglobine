@@ -1,0 +1,146 @@
+namespace audio
+
+@derive(Copy, Eq) pub enum StreamState { Idle, Opening, Playing, Finished, Failed }
+
+@derive(Copy) pub struct StreamStatus { pub state: StreamState, pub position: f64, pub duration: f64 }
+
+priv const STOP_FADE_DURATION: f32 = 0.05
+
+@derive(Copy) priv struct FormatVoice { format_file: platform.AudioFile, voice: platform.AudioVoice, speed_control: platform.SpeedControl }
+
+struct StreamPlayer {
+    group: u64
+    bus: platform.AudioBus
+    low_pass: Option<platform.LowPassFilter>
+    format_voices: Vec<FormatVoice> = []
+    active_voice: u64 = 0
+    state: StreamState = .Idle
+    pending_load: Option<platform.AudioFileLoad> = .None
+    cancelled_loads: Vec<platform.AudioFileLoad> = []
+    finished_files: Vec<platform.AudioFile> = []
+    file: Option<platform.AudioFile> = .None
+    start_position: f64 = 0.0
+    position: f64 = 0.0
+    playing: bool = false
+    stop_timer: f32 = 0.0
+    gain: f32 = 1.0
+    applied_gain: f32 = -1.0
+    speed: f32 = 1.0
+    muffled: bool = true
+    applied_muffled: bool = true
+}
+
+fn StreamPlayer.new(audio: platform.AudioEngine, stream: StreamConfig) -> StreamPlayer needs { platform.Rt } {
+    let tone: Option<platform.LowPassFilter> = .None
+    let bus = if stream.low_pass_frequency is .Some(hz) {
+        let (own, soft) = audio.create_low_pass_bus(hz)
+        tone = .Some(soft)
+        own
+    } else { audio.create_bus() }
+    bus.set_volume(0.0)
+    StreamPlayer { group: stream.group, bus, low_pass: tone }
+}
+
+priv fn StreamPlayer.release_current(mut streamed: StreamPlayer) needs { platform.Rt } {
+    if streamed.playing && streamed.stop_timer <= 0.0 { streamed.stop_timer = STOP_FADE_DURATION }
+    if streamed.file.take() is .Some(track) { streamed.finished_files.push(track) }
+    if streamed.pending_load.take() is .Some(fetch) { streamed.cancelled_loads.push(fetch) }
+}
+
+// The hand of the audio reads a track later without holding it, so tracks go only when the hand is idle.
+priv fn StreamPlayer.free_finished_files(mut streamed: StreamPlayer, audio: platform.AudioEngine) needs { platform.Rt } {
+    let i: u64 = 0
+    while i < streamed.cancelled_loads.len() {
+        if !streamed.cancelled_loads[i].is_done() {
+            i += 1
+            continue
+        }
+        let fetch = streamed.cancelled_loads.remove(i) catch { std.NotFound { .. } => return }
+        let track = fetch.finish() catch { platform.AudioError { .. } => continue }
+        streamed.finished_files.push(track)
+    }
+    if streamed.finished_files.len() == 0 || audio.is_busy() { return }
+    for track in streamed.finished_files { track.free() }
+    streamed.finished_files.clear()
+}
+
+fn StreamPlayer.open(mut streamed: StreamPlayer, audio: platform.AudioEngine, path: str, from: f64) needs { platform.Rt } {
+    streamed.release_current()
+    streamed.start_position = from
+    streamed.pending_load = .Some(audio.load_file_async(path))
+    streamed.state = .Opening
+}
+
+fn StreamPlayer.stop(mut streamed: StreamPlayer) needs { platform.Rt } {
+    streamed.release_current()
+    streamed.state = .Idle
+}
+
+priv fn StreamPlayer.start(mut streamed: StreamPlayer, audio: platform.AudioEngine, track: platform.AudioFile) needs { platform.Rt } {
+    let way = streamed.format_voices.len()
+    for i in 0..streamed.format_voices.len() { if streamed.format_voices[i].format_file.has_same_format(track) { way = i } }
+    if way == streamed.format_voices.len() {
+        let (voice, speed) = audio.create_variable_speed_voice(streamed.bus, track)
+        streamed.format_voices.push(FormatVoice { format_file: track, voice, speed_control: speed })
+    }
+    streamed.active_voice = way
+    streamed.position = if streamed.start_position * track.sample_rate < track.frame_count.to_f64() - 0.1 * track.sample_rate { streamed.start_position } else { 0.0 }
+    streamed.file = .Some(track)
+    streamed.state = .Playing
+    streamed.start_voice(audio)
+}
+
+priv fn StreamPlayer.start_voice(mut streamed: StreamPlayer, audio: platform.AudioEngine) needs { platform.Rt } {
+    if streamed.file is .Some(track) {
+        audio.schedule_file(streamed.format_voices[streamed.active_voice].voice, track, (streamed.position * track.sample_rate).to_u64())
+        audio.start_voice(streamed.format_voices[streamed.active_voice].voice)
+        streamed.playing = true
+        streamed.applied_gain = -1.0
+    }
+}
+
+fn StreamPlayer.step(mut streamed: StreamPlayer, audio: platform.AudioEngine, loud: f32, dt: f32) needs { platform.Rt } {
+    streamed.free_finished_files(audio)
+    if streamed.stop_timer > 0.0 {
+        streamed.stop_timer -= dt
+        if streamed.applied_gain != 0.0 {
+            streamed.applied_gain = 0.0
+            streamed.bus.set_volume(0.0)
+        }
+        if streamed.stop_timer <= 0.0 {
+            audio.pause_voice(streamed.format_voices[streamed.active_voice].voice)
+            streamed.playing = false
+        }
+    }
+    if streamed.pending_load is .Some(opening) {
+        if !streamed.playing && opening.is_done() {
+            if streamed.pending_load.take() is .Some(x) {
+                try { streamed.start(audio, x.finish()?) } catch { platform.AudioError { .. } => { streamed.state = .Failed } }
+            }
+        }
+    }
+    if streamed.state == .Playing {
+        streamed.format_voices[streamed.active_voice].speed_control.set_rate(streamed.speed)
+        streamed.position += (dt * streamed.speed).to_f64()
+        let gain = streamed.gain * loud
+        if gain != streamed.applied_gain && streamed.stop_timer <= 0.0 {
+            streamed.applied_gain = gain
+            streamed.bus.set_volume(gain)
+        }
+        if streamed.file is .Some(track) { if streamed.position > track.frame_count.to_f64() / track.sample_rate + 0.1 { streamed.state = .Finished } }
+    }
+    if streamed.muffled != streamed.applied_muffled {
+        streamed.applied_muffled = streamed.muffled
+        if streamed.low_pass is .Some(tone) { tone.set_enabled(streamed.muffled) }
+    }
+}
+
+fn StreamPlayer.restart(mut streamed: StreamPlayer, audio: platform.AudioEngine) needs { platform.Rt } {
+    streamed.playing = false
+    streamed.stop_timer = 0.0
+    if streamed.state == .Playing { streamed.start_voice(audio) }
+}
+
+fn StreamPlayer.status(streamed: StreamPlayer) -> StreamStatus {
+    StreamStatus { state: streamed.state, position: streamed.position, duration: if streamed.file is .Some(track) { track.frame_count.to_f64() / track.sample_rate } else { 0.0 } }
+}

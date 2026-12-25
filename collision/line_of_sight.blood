@@ -1,0 +1,348 @@
+namespace collision
+
+@derive(Copy) pub struct GroundTop { pub height: f32, pub underpass_height: f32 = -1.0e9 }
+
+pub trait HeightField { fn top_at(relief: Self, at: math.Vec2) -> GroundTop }
+
+@derive(Copy) pub struct FlatGround { pub height: f32 = 0.0 }
+impl HeightField for FlatGround { fn top_at(level: FlatGround, at: math.Vec2) -> GroundTop { GroundTop { height: level.height } } }
+
+pub struct DynamicBlockers { pub open_doors: Vec<bool>, pub boxes: Vec<Collider> }
+
+pub fn DynamicBlockers.new(spaces: Structures) -> DynamicBlockers { DynamicBlockers { open_doors: Vec.filled(spaces.list.len(), false), boxes: [] } }
+
+@derive(Copy, Eq) pub enum SightBlocker { Nothing, Ground, Collider(u64), Box(u64), Structure(u64), Tunnel }
+
+@derive(Copy) pub struct SightResult {
+    pub blockers: [SightBlocker; 3] = [.Nothing, .Nothing, .Nothing]
+    pub distances: [f32; 3] = [1.0e9, 1.0e9, 1.0e9]
+    pub is_covered: [bool; 3] = [false, false, false]
+    pub through_foliage: [bool; 3] = [false, false, false]
+    pub crown_count: u32 = 0
+}
+
+pub struct SightScene { pub colliders: view Colliders, pub structures: view Structures, pub dynamic_blockers: view DynamicBlockers }
+
+@derive(Copy) pub struct SightLine {
+    pub from: math.Vec3
+    pub from_structure: Option<u64> = .None
+    pub to: math.Vec2
+    pub to_structure: Option<u64> = .None
+    pub heights: [f32; 3]
+    pub cover_distance: f32 = 0.0
+    pub ignore_distance: f32 = 0.0
+    pub includes_trunks: bool = true
+}
+
+priv const OWN_TREE_RADIUS: f32 = 0.6
+priv const LOW_WALL_HEIGHT: f32 = 1.6
+priv const GRAZE_DISTANCE: f32 = 0.75
+priv const CORNER_DISTANCE: f32 = 0.875
+priv const END_SKIP_DISTANCE: f32 = 0.75
+priv const GROUND_TOLERANCE: f32 = 0.12
+
+priv fn SightResult.block(mut lines: SightResult, q: u64, bar: SightBlocker, at: f32) {
+    if at >= lines.distances[q] { return }
+    lines.blockers[q] = bar
+    lines.distances[q] = at
+}
+
+priv fn SightResult.block_all(lines: SightResult, bar: SightBlocker, at: f32) -> SightResult { SightResult { blockers: [bar, bar, bar], distances: [at, at, at], ..lines } }
+
+pub fn SightResult.is_open(lines: SightResult) -> bool { lines.blockers[0] == .Nothing || lines.blockers[1] == .Nothing || lines.blockers[2] == .Nothing }
+
+pub fn SightResult.is_hidden_by_foliage(lines: SightResult) -> bool {
+    for q in 0..3 { if lines.blockers[q] == .Nothing && !lines.through_foliage[q] { return false } }
+    true
+}
+
+priv fn SightScene.distance_to_end(scene: SightScene, solid: Collider, i: u64, p: math.Vec2) -> f32 {
+    let x = p.sub(solid.center).dot(solid.axis)
+    if solid.joint_flags == 0 { return solid.half_size.x + solid.radius - x.abs() }
+    let from = if scene.colliders.continues(solid, i, false) { 1.0e9f32 } else { solid.half_size.x + solid.radius + x }
+    let to = if scene.colliders.continues(solid, i, true) { 1.0e9f32 } else { solid.half_size.x + solid.radius - x }
+    std.f32.min(from, to)
+}
+
+priv fn SightScene.is_in_opening(scene: SightScene, p: math.Vec2, z: f32) -> bool {
+    for n in scene.structures.structures_near(p) {
+        let k = n.to_u64()
+        let home: view Structure = scene.structures.list[k]
+        if home.kind != .House { continue }
+        let q = home.to_local(p)
+        if q.x.abs() > home.half_size.x + 0.4 || q.y.abs() > home.half_size.y + 0.4 { continue }
+        for slot in home.openings {
+            if slot.is_door && !scene.dynamic_blockers.open_doors[k] || z < slot.bottom || z > slot.top { continue }
+            let e = slot.end.sub(slot.start)
+            let long = e.length()
+            let u = q.sub(slot.start).dot(e) / long
+            let off = q.sub(slot.start.add(e.scale(u / long))).length()
+            if u >= 0.0 && u <= long && off < 0.35 { return true }
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq) priv enum BlockResult { None, Partial, Full }
+
+priv fn SightScene.block_result<R: HeightField>(scene: SightScene, relief: R, solid: Collider, i: u64, state: u8, p: math.Vec2, z: f32, left: f32, near: f32) -> BlockResult {
+    let top = solid.top_in_state(state, scene.colliders.tree_config.stump_height)
+    if z < solid.bottom { return .None }
+    let tall = top - relief.top_at(solid.center).height
+    if tall <= LOW_WALL_HEIGHT || state == STUMP {
+        if z < top { return .Full }
+        return if left <= near && z < top + GRAZE_DISTANCE && z < solid.bottom + BURIED_DEPTH + solid.cover_height { .Partial } else { .None }
+    }
+    if z >= top { return .None }
+    if solid.has_openings && scene.is_in_opening(p, z) { return .None }
+    if left <= near && scene.distance_to_end(solid, i, p) <= CORNER_DISTANCE { .Partial } else { .Full }
+}
+
+pub fn SightScene.trace<R: HeightField>(scene: SightScene, relief: R, line: SightLine) -> SightResult {
+    let out = SightResult {}
+    let a = line.from
+    let z = line.heights
+    let p = math.Vec2.new(a.x, a.z)
+    let d = line.to.sub(p)
+    let far = d.length()
+    if far < 0.05 { return out }
+    let u = d.scale(1.0 / far)
+    let start: f32 = END_SKIP_DISTANCE
+    let end = far - END_SKIP_DISTANCE
+    let tower: Option<u64> = .None
+    for side in 0..2 {
+        let at = if side == 0 { line.from_structure } else { line.to_structure }
+        let .Some(k) = at else { continue }
+        let room: view Structure = scene.structures.list[k]
+        if room.kind == .Tower { tower = at }
+        if room.kind != .Tunnel { continue }
+        if line.from_structure == line.to_structure {
+            let n = (far / 0.5).to_u64() + 1
+            for i in 0..n { if room.project_on_center_line(p.add(u.scale(far * i.to_f32() / n.to_f32()))).0 > room.half_width { return out.block_all(.Tunnel, 0.5) } }
+            return out
+        }
+        let (eye, look) = if side == 0 { (a.y, u) } else { (z[2], u.neg()) }
+        let .Some(o) = room.view_opening(if side == 0 { p } else { line.to }, eye, look, true) else { return out.block_all(.Tunnel, 0.5) }
+        for i in 0..3 {
+            let rise = if side == 0 { (z[i] - a.y) / far } else { (a.y - z[i]) / far }
+            if rise > o.max_slope { out.block(i, .Tunnel, o.distance) }
+        }
+        if side == 0 { start = o.distance + 0.6 } else { end = std.f32.min(end, far - o.distance - 0.6) }
+    }
+    scene.trace_colliders(relief, line, p, u, far, tower, mut out)
+    if line.includes_trunks { scene.trace_boxes(relief, line, p, u, far, mut out) }
+    scene.trace_structures(line, p, u, far, mut out)
+    let t = start
+    while t < end {
+        let top = relief.top_at(p.add(u.scale(t)))
+        let done = true
+        for q in 0..3 {
+            if t >= out.distances[q] { continue }
+            done = false
+            let y = a.y + (z[q] - a.y) * t / far
+            if top.height > y + GROUND_TOLERANCE && y >= top.underpass_height { out.block(q, .Ground, t) }
+        }
+        if done { break }
+        t += 0.5
+    }
+    out
+}
+
+priv fn SightScene.trace_colliders<R: HeightField>(scene: SightScene, relief: R, line: SightLine, p: math.Vec2, u: math.Vec2, far: f32, tower: Option<u64>, mut out: SightResult) {
+    let a = line.from
+    let z = line.heights
+    let solids: view Colliders = scene.colliders
+    let walk = solids.start_bucket_walk(p, u, line.to)
+    let last: u32 = 0xFFFFFFFF
+    for _ in 0..walk.step_count() + 1 {
+        for item in solids.items_at(walk) {
+            let i = item.to_u64()
+            let o = solids.get(i)
+            let tree = i < solids.tree_count
+            let state = solids.damage_stages.at(i)
+            if state == REMOVED || o.see_through { continue }
+            if tree && state == INTACT {
+                let e = o.center.sub(p)
+                let t = std.f32.clamp(e.dot(u), 0.0, far)
+                let off = p.add(u.scale(t)).distance_sq(o.center)
+                let w = solids.crown(i)
+                if off < w.radius * w.radius && e.length_sq() > OWN_TREE_RADIUS * OWN_TREE_RADIUS && item != last {
+                    let foot = o.bottom + BURIED_DEPTH
+                    for q in 0..3 {
+                        let y = a.y + (z[q] - a.y) * t / far
+                        if y > foot + w.bottom && y < foot + w.top {
+                            out.through_foliage[q] = true
+                            if q == 1 { out.crown_count += 1 }
+                        }
+                    }
+                }
+                last = item
+                if off >= o.radius * o.radius { continue }
+            }
+            if !o.blocks_movement || !line.includes_trunks && !o.is_wall { continue }
+            if tower is .Some(w) { if scene.structures.list[w].center.distance(o.center) < scene.structures.list[w].radius {
+                if line.to_structure == tower { out.is_covered = [true, true, false] }
+                continue
+            } }
+            let .Some((t0, t1)) = o.segment_span(p, u, far) else { continue }
+            if o.center.distance(p) <= line.ignore_distance && o.top - o.bottom > LOW_WALL_HEIGHT + 0.5 && o.half_size.x < 0.6 && o.joint_flags == 0 { continue }
+            let t = (t0 + t1) * 0.5
+            for q in 0..3 {
+                if t0 >= out.distances[q] { continue }
+                let y0 = a.y + (z[q] - a.y) * t0 / far
+                let y1 = a.y + (z[q] - a.y) * t1 / far
+                match scene.block_result(relief, o, i, state, p.add(u.scale(t)), std.f32.min(y0, y1), far - t1, line.cover_distance) {
+                    .None => ()
+                    .Partial => { out.is_covered[q] = true }
+                    .Full => { out.block(q, .Collider(i), t0) }
+                }
+            }
+        }
+        if !walk.advance(solids, std.f32.INFINITY) { break }
+    }
+}
+
+priv fn SightScene.trace_boxes<R: HeightField>(scene: SightScene, relief: R, line: SightLine, p: math.Vec2, u: math.Vec2, far: f32, mut out: SightResult) {
+    let a = line.from
+    let z = line.heights
+    for i in 0..scene.dynamic_blockers.boxes.len() {
+        let box = scene.dynamic_blockers.boxes[i]
+        if box.distance_to(p).0 < 0.0 || box.distance_to(line.to).0 < 0.0 { continue }
+        let .Some((t0, t1)) = box.segment_span(p, u, far) else { continue }
+        for q in 0..3 {
+            if t0 >= out.distances[q] { continue }
+            let y = std.f32.min(a.y + (z[q] - a.y) * t0 / far, a.y + (z[q] - a.y) * t1 / far)
+            match scene.block_result(relief, box, scene.colliders.count(), INTACT, p.add(u.scale(t0)), y, far - t1, line.cover_distance) {
+                .None => ()
+                .Partial => { out.is_covered[q] = true }
+                .Full => { out.block(q, .Box(i), t0) }
+            }
+        }
+    }
+}
+
+priv fn SightScene.trace_structures(scene: SightScene, line: SightLine, p: math.Vec2, u: math.Vec2, far: f32, mut out: SightResult) {
+    let a = line.from
+    let z = line.heights
+    for k in 0..scene.structures.list.len() {
+        let home: view Structure = scene.structures.list[k]
+        if home.kind != .House { continue }
+        let t = std.f32.clamp(home.center.sub(p).dot(u), 0.0, far)
+        if p.add(u.scale(t)).distance_sq(home.center) > home.radius * home.radius { continue }
+        if home.door is .Some(door) { if !scene.dynamic_blockers.open_doors[k] {
+            if Collider.wall(door.start, door.end, 0.08, home.floor_height - 1.5, 4.0).segment_span(p, u, far) is .Some((t0, _)) {
+                for q in 0..3 { if t0 < out.distances[q] && a.y + (z[q] - a.y) * t0 / far < home.floor_height + door.height { out.block(q, .Structure(k), t0) } }
+            }
+        } }
+        let from_here = line.from_structure == .Some(k)
+        if from_here == (line.to_structure == .Some(k)) { continue }
+        let block = Collider { center: home.center, axis: home.x_axis, half_size: home.half_size, bottom: home.floor_height - 1.5, top: home.floor_height + home.height }
+        if block.segment_span(p, u, far) is .Some((t0, t1)) {
+            let t = if from_here { t1 } else { t0 }
+            for q in 0..3 { if t < out.distances[q] && a.y + (z[q] - a.y) * t / far > home.floor_height + home.height { out.block(q, .Structure(k), t) } }
+        }
+    }
+}
+
+pub fn SightScene.blocker_at(scene: SightScene, p: math.Vec2, y: f32) -> SightBlocker {
+    let solids: view Colliders = scene.colliders
+    for item in solids.items_in(solids.bucket_index(p)) {
+        let i = item.to_u64()
+        let o = solids.get(i)
+        if !o.blocks_movement || solids.damage_stages.at(i) == REMOVED || y < o.bottom { continue }
+        if y > solids.top_height(i) || o.distance_to(p).0 > 0.0 { continue }
+        if o.has_openings && scene.is_in_opening(p, y) { continue }
+        return .Collider(i)
+    }
+    for i in 0..scene.dynamic_blockers.boxes.len() { if y > scene.dynamic_blockers.boxes[i].bottom && y < scene.dynamic_blockers.boxes[i].top { if scene.dynamic_blockers.boxes[i].distance_to(p).0 <= 0.0 { return .Box(i) } } }
+    .Nothing
+}
+
+pub fn SightScene.has_support_ahead(scene: SightScene, p: math.Vec2, u: math.Vec2, reach: f32, z: f32) -> bool {
+    let solids: view Colliders = scene.colliders
+    for item in solids.items_in(solids.bucket_index(p.add(u.scale(reach * 0.5)))) {
+        let i = item.to_u64()
+        let o = solids.get(i)
+        if !o.blocks_movement || o.see_through || solids.state(i) == REMOVED || o.bottom > z || o.top < z { continue }
+        if o.segment_span(p, u, reach) is .Some(_) { return true }
+    }
+    for box in scene.dynamic_blockers.boxes { if box.bottom < z && box.top > z { if box.segment_span(p, u, reach) is .Some(_) { return true } } }
+    false
+}
+
+pub fn SightScene.find_peek_positions(
+    scene: SightScene, p: math.Vec2, foot: f32, to: math.Vec2, reach: f32, clear: f32, mut out: Vec<math.Vec2>, stands: math.Vec2 -> bool
+) {
+    out.clear()
+    let solids: view Colliders = scene.colliders
+    let b = solids.bucket_range(p, math.Vec2.new(reach + clear, reach + clear))
+    for r in b.row_start..b.row_end + 1 { for c in b.col_start..b.col_end + 1 {
+        for item in solids.items_in(r * solids.cols + c) {
+            let i = item.to_u64()
+            let o = solids.get(i)
+            if !o.blocks_movement || solids.damage_stages.at(i) != INTACT || o.bottom > foot + 1.0 || o.top - foot <= LOW_WALL_HEIGHT { continue }
+            scene.add_corner_positions(o, i, p, foot, to, reach, clear, mut out, stands)
+        }
+    } }
+    for box in scene.dynamic_blockers.boxes { if box.top - foot > LOW_WALL_HEIGHT { scene.add_corner_positions(box, solids.count(), p, foot, to, reach, clear, mut out, stands) } }
+}
+
+priv fn SightScene.add_corner_positions(
+    scene: SightScene, solid: Collider, i: u64, p: math.Vec2, foot: f32, to: math.Vec2, reach: f32, clear: f32, mut out: Vec<math.Vec2>, stands: math.Vec2 -> bool
+) {
+    if solid.distance_to(p).0 > reach + clear { return }
+    let off = solid.radius + clear + 0.02
+    let across = math.Vec2.new(-solid.axis.y, solid.axis.x)
+    if solid.half_size.x + solid.half_size.y < 1.0e-4 {
+        let d = to.sub(solid.center).normalize_or_zero()
+        let n = math.Vec2.new(-d.y, d.x).scale(off)
+        for q in [solid.center.add(n), solid.center.sub(n)] { scene.add_peek_position(p, foot, q, reach, clear, mut out, stands) }
+        return
+    }
+    for x in [-1.0f32, 1.0] { for y in [-1.0f32, 1.0] {
+        if scene.colliders.continues(solid, i, x > 0.0) { continue }
+        let end = solid.center.add(solid.axis.scale(x * (solid.half_size.x + off))).add(across.scale(y * solid.half_size.y))
+        scene.add_peek_position(p, foot, end, reach, clear, mut out, stands)
+        scene.add_peek_position(p, foot, end.add(across.scale(y * off)), reach, clear, mut out, stands)
+    } }
+}
+
+priv fn SightScene.add_peek_position(
+    scene: SightScene, p: math.Vec2, foot: f32, q: math.Vec2, reach: f32, clear: f32, mut out: Vec<math.Vec2>, stands: math.Vec2 -> bool
+) {
+    let far = q.distance(p)
+    if far > reach || far < 0.02 || out.len() >= 16 || !stands(q) { return }
+    let u = q.sub(p).scale(1.0 / far)
+    let solids: view Colliders = scene.colliders
+    for item in solids.items_in(solids.bucket_index(q)) {
+        let i = item.to_u64()
+        let o = solids.get(i)
+        if !o.is_obstacle() || solids.damage_stages.at(i) == REMOVED || o.bottom > foot + solids.agent_size.height || o.top < foot + solids.agent_size.step_height { continue }
+        if o.distance_to(q).0 < clear { return }
+        if o.half_size.x > 0.3 { if o.segment_span(p, u, far) is .Some(_) { return } }
+    }
+    for box in scene.dynamic_blockers.boxes { if box.distance_to(q).0 < clear { return } }
+    out.push(q)
+}
+
+pub fn Structures.find_crossed_windows(spaces: Structures, a: math.Vec3, b: math.Vec3, mut out: Vec<(u64, u64, math.Vec3)>) {
+    out.clear()
+    let p = math.Vec2.new(a.x, a.z)
+    let d = math.Vec2.new(b.x, b.z).sub(p)
+    let long = d.length()
+    if long < 0.01 { return }
+    for k in 0..spaces.list.len() {
+        let home: view Structure = spaces.list[k]
+        if home.kind != .House { continue }
+        let near = std.f32.clamp(home.center.sub(p).dot(d) / (long * long), 0.0, 1.0)
+        if p.add(d.scale(near)).distance_sq(home.center) > home.radius * home.radius { continue }
+        for n in 0..home.openings.len() {
+            let slot = home.openings[n]
+            if slot.is_door { continue }
+            if intersect_segments(p, d, home.to_world(slot.start), home.to_world(slot.end)) is .Some(u) {
+                let q = a.lerp(b, u)
+                if q.y > slot.bottom && q.y < slot.top { out.push((k, n, q)) }
+            }
+        }
+    }
+}

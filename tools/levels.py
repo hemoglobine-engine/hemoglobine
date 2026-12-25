@@ -6,7 +6,7 @@
 
 A model has levels of detail. A level misses at most half a pixel at the distance where the engine begins to draw it, so no
 change of level shows. Two colours in one plane would flicker, so such a model is an error. Each point has a colour, and either a shine or a glow. The points of each named part of the scene have
-its number, so that a rig can move the parts apart. body/solid.blood reads the file.
+its number, so that a rig can move the parts apart. models/model.blood reads the file.
 """
 import json
 import struct
@@ -19,7 +19,7 @@ import numpy as np
 from shapely import STRtree
 from shapely.geometry import Polygon
 
-# Must match DETAIL_PX in draw/view.blood.
+# Must match `DETAIL_PX` in `model_renderer/model_renderer.blood`.
 DETAIL_PX = 12
 MISS_PX = 0.5
 SHARP = np.cos(np.radians(35))

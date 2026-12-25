@@ -1,0 +1,187 @@
+namespace character_controller
+
+@derive(Copy, Eq) pub enum JumpBlocker { None, TooFar, Obstructed, TooHigh, DeepWater, NoRoom, Custom(u8) }
+
+@derive(Copy) pub struct JumpConfig {
+    pub max_rise: f32 = 1.0
+    pub min_peak_height: f32 = 0.25
+    pub max_peak_height: f32 = 1.0
+    pub body_height: f32 = 3.0
+    pub crouch_time: f32 = 0.16
+    pub base_air_time: f32 = 0.3
+    pub air_time_per_distance: f32 = 0.096
+    pub air_time_per_drop: f32 = 0.26
+    pub land_time: f32 = 0.24
+}
+
+@derive(Copy) pub struct VaultConfig {
+    pub max_obstacle_height: f32 = 1.2
+    pub max_floor_difference: f32 = 1.0
+    pub max_distance: f32 = 2.5
+    pub radius: f32 = 0.25
+    pub body_height: f32 = 1.9
+    pub min_peak_height: f32 = 0.3
+    pub crouch_time: f32 = 0.3
+    pub air_time: f32 = 0.75
+    pub land_time: f32 = 0.25
+}
+
+@derive(Copy) pub struct Jump {
+    pub from: math.Vec3
+    pub to: math.Vec3
+    pub peak_height: f32
+    pub distance: f32
+    pub range: f32
+    pub flat_range: f32
+    pub drop: f32
+    pub blocker: JumpBlocker
+    pub crouch_time: f32
+    pub air_time: f32
+    pub land_time: f32
+    pub is_vault: bool
+    pub cross_fraction: f32
+    pub is_failed: bool
+}
+
+priv const ARC_CLEARANCE: f32 = 0.0625
+priv const ARC_RADIUS: f32 = 0.125
+priv const ARC_SAMPLE_STEP: f32 = 0.125
+priv const ARC_END_MARGIN: f32 = 0.5
+priv const FINE_STEP: f32 = 0.0625
+priv const HAND_PLANT_FRACTION: f32 = 0.47
+priv const MIN_CROSS_FRACTION: f32 = 0.26
+priv const MAX_CROSS_FRACTION: f32 = 0.68
+priv const TOUCH_DISTANCE: f32 = 0.125
+priv const MIN_FACING_DOT: f32 = 0.6
+
+pub fn Jump.none() -> Jump { Jump { blocker: .NoRoom, ..Jump.between(math.Vec3.ZERO, math.Vec3.ZERO, JumpConfig { min_peak_height: 0.0 }) } }
+
+pub fn Jump.between(from: math.Vec3, to: math.Vec3, by: JumpConfig) -> Jump {
+    let far = to_2d(from).distance(to_2d(to))
+    let drop = std.f32.max(from.y - to.y, 0.0)
+    Jump {
+        from, to, peak_height: by.min_peak_height, distance: far, range: 0.0, flat_range: 0.0, drop, blocker: .None, crouch_time: by.crouch_time,
+        air_time: by.base_air_time + by.air_time_per_distance * far + (if drop > 0.0 { std.f32.sqrt(drop) * by.air_time_per_drop } else { 0.0 }), land_time: by.land_time,
+        is_vault: false, cross_fraction: 0.5, is_failed: false
+    }
+}
+
+pub fn Jump.duration(leap: Jump) -> f32 { leap.crouch_time + leap.air_time + leap.land_time }
+pub fn Jump.air_progress(leap: Jump, t: f32) -> f32 { std.f32.clamp((t - leap.crouch_time) / leap.air_time, 0.0, 1.0) }
+pub fn Jump.is_in_air(leap: Jump, t: f32) -> bool { !leap.is_vault && t >= leap.crouch_time && t < leap.crouch_time + leap.air_time }
+pub fn Jump.just_landed(leap: Jump, was: f32, now: f32) -> bool { leap.air_progress(was) < 1.0 && leap.air_progress(now) >= 1.0 }
+
+pub fn Jump.mark_failed(mut leap: Jump, seconds: f32) {
+    leap.is_failed = true
+    leap.land_time = seconds
+}
+
+pub fn jump_range(flat: f32, drop: f32) -> f32 {
+    if flat <= 0.0 { 0.0 } else { flat * 0.5 * (1.0 + std.f32.sqrt(std.f32.max(1.0 + 4.0 * drop / flat, 0.0))) }
+}
+
+pub fn Jump.position_at(leap: Jump, f: f32) -> math.Vec3 {
+    if leap.is_vault {
+        let c = (leap.cross_fraction - HAND_PLANT_FRACTION) / (HAND_PLANT_FRACTION * (1.0 - HAND_PLANT_FRACTION))
+        let s = f + c * f * (1.0 - f)
+        let up = std.f32.smoothstep(0.0, 1.0, f / (HAND_PLANT_FRACTION - 0.05)) * (1.0 - std.f32.smoothstep(0.0, 1.0, (f - HAND_PLANT_FRACTION - 0.05) / (0.95 - HAND_PLANT_FRACTION)))
+        let p = leap.from.lerp(leap.to, s)
+        p.y += leap.peak_height * up
+        return p
+    }
+    let top = std.f32.max(leap.from.y, leap.to.y) + leap.peak_height
+    let a = top - leap.from.y
+    let b = top - leap.to.y
+    let up = 2.0 * a + 2.0 * std.f32.sqrt(a * b)
+    math.Vec3.new(
+        leap.from.x + (leap.to.x - leap.from.x) * f, leap.from.y + up * f - (up + leap.from.y - leap.to.y) * f * f,
+        leap.from.z + (leap.to.z - leap.from.z) * f
+    )
+}
+
+pub fn Jump.raise_until_clear<P: Environment + Obstacles>(mut leap: Jump, place: P, by: JumpConfig) -> bool {
+    let n = std.num.clamp(std.f32.ceil(leap.distance / ARC_SAMPLE_STEP).to_u64(), 2, 256)
+    let rise = by.min_peak_height
+    let low = std.f32.min(leap.from.y, leap.to.y) - 0.3
+    loop {
+        leap.peak_height = rise
+        for k in 1..n {
+            let f = k.to_f32() / n.to_f32()
+            let p = leap.position_at(f)
+            let q = to_2d(p)
+            let near = std.f32.min(f, 1.0 - f) * leap.distance < ARC_END_MARGIN
+            let need = if near { -1.0e6 } else { place.floor_at(q, p.y).height + ARC_CLEARANCE }
+            need = std.f32.max(need, place.highest_top(q, ARC_RADIUS, low, by.body_height) + ARC_CLEARANCE)
+            if p.y < need { break }
+        } else { return true }
+        rise += FINE_STEP
+        if rise > by.max_peak_height + 1.0e-4 {
+            leap.peak_height = by.max_peak_height
+            return false
+        }
+    }
+}
+
+pub fn Jump.plan<P: Environment + Obstacles>(place: P, by: JumpConfig, from: math.Vec3, goal: math.Vec3, flat: f32, shows: bool) -> Jump {
+    let to = to_2d(goal)
+    let leap = Jump.between(from, math.Vec3.new(to.x, place.floor_at(to, goal.y).height, to.y), by)
+    leap.flat_range = flat
+    leap.range = jump_range(flat, leap.from.y - leap.to.y)
+    leap.blocker = if leap.distance > leap.range {
+        .TooFar
+    } else if place.is_deep_water(to) {
+        .DeepWater
+    } else if leap.to.y - leap.from.y > by.max_rise {
+        .TooHigh
+    } else if !place.can_stand(to, leap.to.y) {
+        .NoRoom
+    } else {
+        .None
+    }
+    if leap.blocker == .None || shows { if !(leap.distance > 0.05 && leap.raise_until_clear(place, by)) && leap.blocker == .None { leap.blocker = .Obstructed } }
+    leap
+}
+
+pub fn Jump.vault(from: math.Vec3, to: math.Vec3, cross: f32, peak: f32, by: VaultConfig) -> Jump {
+    Jump {
+        peak_height: peak, crouch_time: by.crouch_time, air_time: by.air_time, land_time: by.land_time, is_vault: true, cross_fraction: std.f32.clamp(cross, MIN_CROSS_FRACTION, MAX_CROSS_FRACTION), ..Jump.between(from, to, JumpConfig {})
+    }
+}
+
+pub fn Jump.vault_over<T: Obstacles>(things: T, from: math.Vec3, to: math.Vec3, by: VaultConfig) -> Jump {
+    let (a, b) = (to_2d(from), to_2d(to))
+    let n = std.num.clamp(std.f32.ceil(a.distance(b) / 0.05).to_u64(), 2, 64)
+    let first = 1.0f32
+    let last = 0.0f32
+    let top = 0.0f32
+    for k in 0..n + 1 {
+        let f = k.to_f32() / n.to_f32()
+        if things.find_obstacle(a, a.lerp(b, f), 0.05, std.f32.min(from.y, to.y) - 0.3, 3.0) is .Some(bar) {
+            first = std.f32.min(first, f)
+            last = std.f32.max(last, f)
+            top = std.f32.max(top, bar.top - (from.y + (to.y - from.y) * f))
+        }
+    }
+    Jump.vault(from, to, if last > 0.0 { (first + last) * 0.5 } else { 0.5 }, std.f32.max(top, by.min_peak_height), by)
+}
+
+pub fn find_vault_target<P: Environment + Obstacles>(place: P, by: VaultConfig, at: math.Vec2, foot: f32, way: math.Vec2) -> Option<math.Vec3> {
+    let .Some(bar) = place.find_obstacle(at, at.add(way.scale(TOUCH_DISTANCE)), by.radius, foot, by.body_height) else { return .None }
+    if bar.top - foot > by.max_obstacle_height || bar.see_through || -bar.normal.dot(way) < MIN_FACING_DOT { return .None }
+    let far = by.radius
+    let through = false
+    while far <= by.max_distance {
+        let p = at.add(way.scale(far))
+        far += FINE_STEP
+        if place.find_obstacle(at, p, by.radius, foot, by.body_height) is .Some(next) {
+            if next.top - foot > by.max_obstacle_height || next.see_through { return .None }
+            through = true
+            continue
+        }
+        if !through { continue }
+        let y = place.floor_at(p, foot).height
+        if !place.is_firm(p) || (y - foot).abs() > by.max_floor_difference { return .None }
+        return .Some(math.Vec3.new(p.x, y, p.y))
+    }
+    .None
+}

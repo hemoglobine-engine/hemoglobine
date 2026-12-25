@@ -1,0 +1,357 @@
+namespace platform
+
+pub struct GpuError { pub message: str }
+
+@derive(Copy, Eq) pub enum PixelFormat { R8, R16F, R32F, R32U, Rg16F, Rg32F, Rg8, Rgba8, Rgba8Srgb, Bgra8, Bgra8Srgb, Rgba16F, Rgba32F, Depth32F }
+
+pub fn PixelFormat.code(fmt: PixelFormat) -> u64 {
+    match fmt {
+        .R8 => 10
+        .R16F => 25
+        .R32U => 53
+        .R32F => 55
+        .Rg16F => 65
+        .Rg8 => 30
+        .Rg32F => 105
+        .Rgba8 => 70
+        .Rgba8Srgb => 71
+        .Bgra8 => 80
+        .Bgra8Srgb => 81
+        .Rgba16F => 115
+        .Rgba32F => 125
+        .Depth32F => 252
+    }
+}
+
+pub fn PixelFormat.bytes_per_pixel(fmt: PixelFormat) -> u64 {
+    match fmt {
+        .R8 => 1
+        .R16F | .Rg8 => 2
+        .Rgba16F | .Rg32F => 8
+        .Rgba32F => 16
+        _ => 4
+    }
+}
+
+@derive(Copy, Eq) pub enum Blend { Off, Alpha, PremultipliedAlpha, Additive, Multiply }
+@derive(Copy, Eq) pub enum PrimitiveType { Points, Lines, LineStrip, Triangles, TriangleStrip }
+@derive(Copy, Eq) pub enum CullMode { None, Front, Back }
+@derive(Copy, Eq) pub enum CompareFunction { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always }
+
+pub struct Gpu { priv device: Id, priv queue: Id, pub name: str }
+@derive(Copy) pub struct Buffer { priv id: Id, priv address: u64, pub bytes: u64 }
+@derive(Copy) pub struct Texture { priv id: Id, pub w: u64, pub h: u64, pub format: PixelFormat }
+@derive(Copy) pub struct ShaderLibrary { priv id: Id }
+@derive(Copy) pub struct Pipeline { priv id: Id }
+@derive(Copy) pub struct DepthState { priv id: Id }
+@derive(Copy) pub struct Frame { priv command_buffer: Id, priv autorelease_pool: u64 }
+@derive(Copy) pub struct RenderPass { priv encoder: Id }
+
+pub struct PipelineDescriptor {
+    pub vertex_function: str
+    pub fragment_function: str
+    pub color_formats: Vec<PixelFormat>
+    pub depth_format: Option<PixelFormat> = .None
+    pub blend: Blend = .Off
+    pub blend_mask: u32 = 1
+}
+
+@derive(Copy) pub struct ColorTarget { pub texture: Texture, pub clear_color: Option<ClearColor> = .None }
+
+pub fn Gpu.open() -> Gpu needs { Rt } {
+    let dev = Rt.metal_device()
+    let queue = Rt.o(dev, Rt.sel(c"newCommandQueue"))
+    let name = Rt.cstr(Rt.o(dev, Rt.sel(c"name")), Rt.sel(c"UTF8String")).to_str() ?? "?"
+    Gpu { device: dev, queue, name }
+}
+
+pub fn Gpu.create_buffer_f32(gpu: Gpu, data: [f32]) -> Buffer needs { Rt } {
+    if data.len() == 0 { return gpu.create_buffer(4) }
+    let id = Rt.o_f32s(gpu.device, Rt.sel(c"newBufferWithBytes:length:options:"), data, data.len() * 4, 0)
+    Buffer { id, address: Rt.u(id, Rt.sel(c"contents")), bytes: data.len() * 4 }
+}
+
+pub fn Gpu.create_buffer_u32(gpu: Gpu, data: [u32]) -> Buffer needs { Rt } {
+    if data.len() == 0 { return gpu.create_buffer(4) }
+    let id = Rt.o_u32s(gpu.device, Rt.sel(c"newBufferWithBytes:length:options:"), data, data.len() * 4, 0)
+    Buffer { id, address: Rt.u(id, Rt.sel(c"contents")), bytes: data.len() * 4 }
+}
+
+pub fn Gpu.create_buffer_u8(gpu: Gpu, data: [u8]) -> Buffer needs { Rt } {
+    if data.len() == 0 { return gpu.create_buffer(4) }
+    let id = Rt.o_bytes(gpu.device, Rt.sel(c"newBufferWithBytes:length:options:"), data, data.len(), 0)
+    Buffer { id, address: Rt.u(id, Rt.sel(c"contents")), bytes: data.len() }
+}
+
+pub fn Gpu.create_buffer(gpu: Gpu, bytes: u64) -> Buffer needs { Rt } {
+    let id = Rt.o_uu(gpu.device, Rt.sel(c"newBufferWithLength:options:"), bytes, 0)
+    Buffer { id, address: Rt.u(id, Rt.sel(c"contents")), bytes }
+}
+
+pub fn Buffer.write_f32(buf: Buffer, at: u64, data: [f32]) needs { Rt } {
+    let n = data.len() * 4
+    assert at + n <= buf.bytes
+    if n > 0 { let _ = Rt.copy_f32s(buf.address + at, data, n) }
+}
+
+pub fn Buffer.write_u32(buf: Buffer, at: u64, data: [u32]) needs { Rt } {
+    let n = data.len() * 4
+    assert at + n <= buf.bytes
+    if n > 0 { let _ = Rt.copy_u32s(buf.address + at, data, n) }
+}
+
+pub fn Buffer.copy_from(buf: Buffer, from: Buffer) needs { Rt } {
+    assert from.bytes <= buf.bytes
+    let _ = Rt.copy_bufs(buf.address, from.address, from.bytes)
+}
+
+priv fn Buffer.create_larger(buf: Buffer, bytes: u64) -> Buffer needs { Rt } {
+    let all = std.num.max(bytes, buf.bytes * 2)
+    let id = Rt.o_uu(Rt.o(buf.id, Rt.sel(c"device")), Rt.sel(c"newBufferWithLength:options:"), all, 0)
+    Buffer { id, address: Rt.u(id, Rt.sel(c"contents")), bytes: all }
+}
+
+pub fn Buffer.free(buf: Buffer) needs { Rt } { Rt.v(buf.id, Rt.sel(c"release")) }
+
+pub fn Gpu.create_texture(gpu: Gpu, fmt: PixelFormat, w: u64, h: u64, target: bool, mips: bool) -> Texture needs { Rt } {
+    let m: u8 = if mips { 1 } else { 0 }
+    let d = Rt.o_uuub(Rt.cls(c"MTLTextureDescriptor"), Rt.sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), fmt.code(), w, h, m)
+    Rt.v_u(d, Rt.sel(c"setUsage:"), if target { 5 } else { 1 })
+    Rt.v_u(d, Rt.sel(c"setStorageMode:"), if fmt is .Depth32F { 2 } else { 0 })
+    Texture { id: Rt.o_o(gpu.device, Rt.sel(c"newTextureWithDescriptor:"), d), w, h, format: fmt }
+}
+
+pub fn Texture.free(tex: Texture) needs { Rt } { Rt.v(tex.id, Rt.sel(c"release")) }
+
+pub fn Texture.write_level(tex: Texture, level: u64, w: u64, h: u64, data: [u8]) needs { Rt } {
+    assert data.len() >= w * h * tex.format.bytes_per_pixel()
+    Rt.v_region(tex.id, Rt.sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), Region { x: 0, y: 0, z: 0, w, h, d: 1 }, level, data, w * tex.format.bytes_per_pixel())
+}
+
+pub fn Texture.write_region(tex: Texture, x: u64, y: u64, w: u64, h: u64, data: [u8], row: u64) needs { Rt } {
+    assert h == 0 || data.len() >= (h - 1) * row + w * tex.format.bytes_per_pixel()
+    Rt.v_region(tex.id, Rt.sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), Region { x, y, z: 0, w, h, d: 1 }, 0, data, row)
+}
+
+pub fn Texture.write_region_f32(tex: Texture, x: u64, y: u64, w: u64, h: u64, data: [f32]) needs { Rt } {
+    assert data.len() * 4 >= w * h * tex.format.bytes_per_pixel()
+    Rt.v_region_f32(tex.id, Rt.sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), Region { x, y, z: 0, w, h, d: 1 }, 0, data, w * tex.format.bytes_per_pixel())
+}
+
+pub fn Gpu.compile_library(gpu: Gpu, source: str) -> ShaderLibrary needs { Rt } fails { GpuError } {
+    let err: u64 = 0
+    let lib = Rt.o_ooe(gpu.device, Rt.sel(c"newLibraryWithSource:options:error:"), ns_string(source), .None, mut err)
+    let .Some(id) = lib else { fail GpuError { message: "shader: ${error_text(err)}" } }
+    ShaderLibrary { id }
+}
+
+pub fn Gpu.try_compile_library(gpu: Gpu, source: str) -> Option<ShaderLibrary> needs { Rt } {
+    let pool = Rt.pool_push()
+    let lib: Option<ShaderLibrary> = try { .Some(gpu.compile_library(source)?) } catch { GpuError { .. } => .None }
+    Rt.pool_pop(pool)
+    lib
+}
+
+priv fn find_shader_function(lib: ShaderLibrary, name: str) -> Id needs { Rt } fails { GpuError } {
+    let .Some(f) = Rt.maybe_o(lib.id, Rt.sel(c"newFunctionWithName:"), ns_string(name)) else { fail GpuError { message: "no shader function $name" } }
+    f
+}
+
+pub fn Gpu.create_pipeline(gpu: Gpu, lib: ShaderLibrary, pipe_desc: PipelineDescriptor) -> Pipeline needs { Rt } fails { GpuError } {
+    let p = Rt.o(Rt.cls(c"MTLRenderPipelineDescriptor"), Rt.sel(c"new"))
+    let corner = find_shader_function(lib, pipe_desc.vertex_function)?
+    Rt.v_o(p, Rt.sel(c"setVertexFunction:"), .Some(corner))
+    Rt.v(corner, Rt.sel(c"release"))
+    if pipe_desc.fragment_function.len() > 0 {
+        let pixel = find_shader_function(lib, pipe_desc.fragment_function)?
+        Rt.v_o(p, Rt.sel(c"setFragmentFunction:"), .Some(pixel))
+        Rt.v(pixel, Rt.sel(c"release"))
+    }
+    let all = Rt.o(p, Rt.sel(c"colorAttachments"))
+    for i in 0..pipe_desc.color_formats.len() {
+        let c = Rt.o_u(all, Rt.sel(c"objectAtIndexedSubscript:"), i)
+        Rt.v_u(c, Rt.sel(c"setPixelFormat:"), pipe_desc.color_formats[i].code())
+        if !(pipe_desc.blend is .Off) && ((pipe_desc.blend_mask >> i.to_u32()) & 1) == 1 {
+            let (src, dst): (u64, u64) = match pipe_desc.blend {
+                .PremultipliedAlpha => (1, 5)
+                .Additive => (4, 1)
+                .Multiply => (6, 0)
+                _ => (4, 5)
+            }
+            Rt.v_b(c, Rt.sel(c"setBlendingEnabled:"), 1)
+            Rt.v_u(c, Rt.sel(c"setSourceRGBBlendFactor:"), src)
+            Rt.v_u(c, Rt.sel(c"setDestinationRGBBlendFactor:"), dst)
+            Rt.v_u(c, Rt.sel(c"setSourceAlphaBlendFactor:"), if pipe_desc.blend is .Multiply { 0 } else { 1 })
+            Rt.v_u(c, Rt.sel(c"setDestinationAlphaBlendFactor:"), if pipe_desc.blend is .Multiply { 1 } else { 5 })
+        }
+    }
+    if pipe_desc.depth_format is .Some(depth) { Rt.v_u(p, Rt.sel(c"setDepthAttachmentPixelFormat:"), depth.code()) }
+    let err: u64 = 0
+    let got = Rt.o_oe(gpu.device, Rt.sel(c"newRenderPipelineStateWithDescriptor:error:"), p, mut err)
+    let .Some(id) = got else { fail GpuError { message: "pipeline ${pipe_desc.vertex_function}/${pipe_desc.fragment_function}: ${error_text(err)}" } }
+    Rt.v(p, Rt.sel(c"release"))
+    Pipeline { id }
+}
+
+pub fn Gpu.create_depth_state(gpu: Gpu, cmp: CompareFunction, write: bool) -> DepthState needs { Rt } {
+    let d = Rt.o(Rt.cls(c"MTLDepthStencilDescriptor"), Rt.sel(c"new"))
+    let code: u64 = match cmp {
+        .Never => 0
+        .Less => 1
+        .Equal => 2
+        .LessEqual => 3
+        .Greater => 4
+        .NotEqual => 5
+        .GreaterEqual => 6
+        .Always => 7
+    }
+    Rt.v_u(d, Rt.sel(c"setDepthCompareFunction:"), code)
+    Rt.v_b(d, Rt.sel(c"setDepthWriteEnabled:"), if write { 1 } else { 0 })
+    let id = Rt.o_o(gpu.device, Rt.sel(c"newDepthStencilStateWithDescriptor:"), d)
+    Rt.v(d, Rt.sel(c"release"))
+    DepthState { id }
+}
+
+/// Opens an autorelease pool that `commit` closes.
+pub fn Gpu.begin_frame(gpu: Gpu) -> Frame needs { Rt } {
+    let pool = Rt.pool_push()
+    Frame { command_buffer: Rt.o(gpu.queue, Rt.sel(c"commandBuffer")), autorelease_pool: pool }
+}
+
+pub fn Frame.begin_pass(frame: Frame, targets: [ColorTarget], depth: Option<Texture>, depth_clear: Option<f64>) -> RenderPass needs { Rt } {
+    let d = Rt.o(Rt.cls(c"MTLRenderPassDescriptor"), Rt.sel(c"renderPassDescriptor"))
+    let all = Rt.o(d, Rt.sel(c"colorAttachments"))
+    for i in 0..targets.len() {
+        let c = Rt.o_u(all, Rt.sel(c"objectAtIndexedSubscript:"), i)
+        Rt.v_o(c, Rt.sel(c"setTexture:"), .Some(targets[i].texture.id))
+        Rt.v_u(c, Rt.sel(c"setStoreAction:"), 1)
+        if targets[i].clear_color is .Some(col) {
+            Rt.v_u(c, Rt.sel(c"setLoadAction:"), 2)
+            Rt.v_clear(c, Rt.sel(c"setClearColor:"), col)
+        } else {
+            Rt.v_u(c, Rt.sel(c"setLoadAction:"), 1)
+        }
+    }
+    if depth is .Some(tex) {
+        let a = Rt.o(d, Rt.sel(c"depthAttachment"))
+        Rt.v_o(a, Rt.sel(c"setTexture:"), .Some(tex.id))
+        Rt.v_u(a, Rt.sel(c"setStoreAction:"), 1)
+        if depth_clear is .Some(z) {
+            Rt.v_u(a, Rt.sel(c"setLoadAction:"), 2)
+            Rt.v_f(a, Rt.sel(c"setClearDepth:"), z)
+        } else {
+            Rt.v_u(a, Rt.sel(c"setLoadAction:"), 1)
+        }
+    }
+    RenderPass { encoder: Rt.o_o(frame.command_buffer, Rt.sel(c"renderCommandEncoderWithDescriptor:"), d) }
+}
+
+pub fn Frame.generate_mipmaps(frame: Frame, tex: Texture) needs { Rt } {
+    let b = Rt.o(frame.command_buffer, Rt.sel(c"blitCommandEncoder"))
+    Rt.v_o(b, Rt.sel(c"generateMipmapsForTexture:"), .Some(tex.id))
+    Rt.v(b, Rt.sel(c"endEncoding"))
+}
+
+pub fn Frame.commit(frame: Frame, wait: bool) needs { Rt } {
+    Rt.v(frame.command_buffer, Rt.sel(c"commit"))
+    if wait { Rt.v(frame.command_buffer, Rt.sel(c"waitUntilCompleted")) }
+    Rt.pool_pop(frame.autorelease_pool)
+}
+
+@derive(Copy) pub struct PendingFrame { priv command_buffer: Id }
+
+pub fn Frame.commit_async(frame: Frame) -> PendingFrame needs { Rt } {
+    let _ = Rt.o(frame.command_buffer, Rt.sel(c"retain"))
+    frame.commit(false)
+    PendingFrame { command_buffer: frame.command_buffer }
+}
+
+pub fn PendingFrame.wait(pending: PendingFrame) -> f64 needs { Rt } {
+    Rt.v(pending.command_buffer, Rt.sel(c"waitUntilCompleted"))
+    let t = Rt.f(pending.command_buffer, Rt.sel(c"GPUEndTime")) - Rt.f(pending.command_buffer, Rt.sel(c"GPUStartTime"))
+    Rt.v(pending.command_buffer, Rt.sel(c"release"))
+    t
+}
+
+pub fn PendingFrame.wait_for_error(pending: PendingFrame) -> str needs { Rt } {
+    Rt.v(pending.command_buffer, Rt.sel(c"waitUntilCompleted"))
+    error_text(Rt.u(pending.command_buffer, Rt.sel(c"error")))
+}
+
+@derive(Copy) pub struct RingBuffer { priv buffers: [Buffer; 3], priv index: u64 }
+
+pub fn Gpu.create_ring_buffer(gpu: Gpu, bytes: u64) -> RingBuffer needs { Rt } { RingBuffer { buffers: [gpu.create_buffer(bytes), gpu.create_buffer(bytes), gpu.create_buffer(bytes)], index: 0 } }
+pub fn RingBuffer.free(ring: RingBuffer) needs { Rt } { for part in ring.buffers { part.free() } }
+pub fn RingBuffer.next_buffer(mut ring: RingBuffer, bytes: u64) -> Buffer needs { Rt } {
+    ring.index = (ring.index + 1) % 3
+    let part = ring.buffers[ring.index]
+    if part.bytes < bytes {
+        ring.buffers[ring.index] = part.create_larger(bytes)
+        part.free()
+    }
+    ring.buffers[ring.index]
+}
+pub fn RingBuffer.current_buffer(ring: RingBuffer) -> Buffer { ring.buffers[ring.index] }
+
+pub fn Frame.commit_and_measure(frame: Frame) -> f64 needs { Rt } {
+    Rt.v(frame.command_buffer, Rt.sel(c"commit"))
+    Rt.v(frame.command_buffer, Rt.sel(c"waitUntilCompleted"))
+    let s = Rt.f(frame.command_buffer, Rt.sel(c"GPUEndTime")) - Rt.f(frame.command_buffer, Rt.sel(c"GPUStartTime"))
+    Rt.pool_pop(frame.autorelease_pool)
+    s
+}
+
+pub fn RenderPass.set_pipeline(pass: RenderPass, pipe: Pipeline) needs { Rt } { Rt.v_o(pass.encoder, Rt.sel(c"setRenderPipelineState:"), .Some(pipe.id)) }
+pub fn RenderPass.set_depth_state(pass: RenderPass, depth: DepthState) needs { Rt } { Rt.v_o(pass.encoder, Rt.sel(c"setDepthStencilState:"), .Some(depth.id)) }
+pub fn RenderPass.set_depth_bias(pass: RenderPass, bias: f32, slope: f32) needs { Rt } { Rt.v_fff(pass.encoder, Rt.sel(c"setDepthBias:slopeScale:clamp:"), bias, slope, 0.0) }
+
+pub fn RenderPass.set_cull_mode(pass: RenderPass, cull: CullMode) needs { Rt } {
+    Rt.v_u(pass.encoder, Rt.sel(c"setFrontFacingWinding:"), 1)
+    Rt.v_u(pass.encoder, Rt.sel(c"setCullMode:"), match cull { .None => 0, .Front => 1, .Back => 2 })
+}
+
+pub fn RenderPass.set_scissor(pass: RenderPass, x: u64, y: u64, w: u64, h: u64) needs { Rt } { Rt.v_scissor(pass.encoder, Rt.sel(c"setScissorRect:"), ScissorRect { x, y, w, h }) }
+pub fn RenderPass.set_viewport(pass: RenderPass, x: u64, y: u64, w: u64, h: u64) needs { Rt } {
+    Rt.v_viewport(
+        pass.encoder, Rt.sel(c"setViewport:"), Viewport { x: x.to_f64(), y: y.to_f64(), w: w.to_f64(), h: h.to_f64(), near: 0.0, far: 1.0 }
+    )
+}
+pub fn RenderPass.set_vertex_buffer(pass: RenderPass, at: u64, buf: Buffer, off: u64) needs { Rt } { Rt.v_ouu(pass.encoder, Rt.sel(c"setVertexBuffer:offset:atIndex:"), buf.id, off, at) }
+pub fn RenderPass.set_fragment_buffer(pass: RenderPass, at: u64, buf: Buffer, off: u64) needs { Rt } { Rt.v_ouu(pass.encoder, Rt.sel(c"setFragmentBuffer:offset:atIndex:"), buf.id, off, at) }
+
+pub fn RenderPass.set_vertex_data(pass: RenderPass, at: u64, data: [f32]) needs { Rt } { Rt.v_f32s(pass.encoder, Rt.sel(c"setVertexBytes:length:atIndex:"), data, data.len() * 4, at) }
+pub fn RenderPass.set_fragment_data(pass: RenderPass, at: u64, data: [f32]) needs { Rt } { Rt.v_f32s(pass.encoder, Rt.sel(c"setFragmentBytes:length:atIndex:"), data, data.len() * 4, at) }
+pub fn RenderPass.set_vertex_texture(pass: RenderPass, at: u64, tex: Texture) needs { Rt } { Rt.v_ou(pass.encoder, Rt.sel(c"setVertexTexture:atIndex:"), tex.id, at) }
+pub fn RenderPass.set_fragment_texture(pass: RenderPass, at: u64, tex: Texture) needs { Rt } { Rt.v_ou(pass.encoder, Rt.sel(c"setFragmentTexture:atIndex:"), tex.id, at) }
+
+priv fn PrimitiveType.code(prim: PrimitiveType) -> u64 { match prim { .Points => 0, .Lines => 1, .LineStrip => 2, .Triangles => 3, .TriangleStrip => 4 } }
+
+pub fn RenderPass.draw(pass: RenderPass, prim: PrimitiveType, first: u64, count: u64, inst: u64, base: u64) needs { Rt } {
+    if count > 0 && inst > 0 {
+        Rt.v_draw(pass.encoder, Rt.sel(c"drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"), prim.code(), first, count, inst, base)
+    }
+}
+
+pub fn RenderPass.draw_indexed(pass: RenderPass, ix: Buffer, first: u64, count: u64, inst: u64) needs { Rt } {
+    if count > 0 && inst > 0 {
+        Rt.v_indexed(
+            pass.encoder, Rt.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:"), 3, count, 1, ix.id,
+            first * 4, inst
+        )
+    }
+}
+
+pub fn RenderPass.end(pass: RenderPass) needs { Rt } { Rt.v(pass.encoder, Rt.sel(c"endEncoding")) }
+
+pub fn Texture.read_rgba(tex: Texture) -> Vec<u8> needs { Rt } {
+    let out: Vec<u8> = Vec.filled(tex.w * tex.h * 4, 0)
+    Rt.v_read(tex.id, Rt.sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:"), mut out, tex.w * 4, Region { x: 0, y: 0, z: 0, w: tex.w, h: tex.h, d: 1 }, 0)
+    if tex.format is .Bgra8 | .Bgra8Srgb {
+        for i in 0..tex.w * tex.h {
+            let b = out[i * 4]
+            out[i * 4] = out[i * 4 + 2]
+            out[i * 4 + 2] = b
+        }
+    }
+    out
+}

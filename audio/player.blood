@@ -1,0 +1,562 @@
+namespace audio
+
+priv const LOOP_HEADROOM: f32 = 4.0
+priv const CENTER_PAN_GAIN: f32 = 0.70710678
+priv const NO_ENGINE: u64 = 1 << 40
+priv const DEFAULT_FADE_RATE: f32 = 2.5
+
+@derive(Copy) priv struct ClipSet { first_clip: u64, variant_count: u64, pitch_count: u64, last_variant: u64 }
+priv struct OneShotVoice { voice: platform.AudioVoice, buffers: [platform.AudioClip; 2], active_buffer: u64, start_time: f64, end_time: f64, volume: f32, peak: f32 }
+@derive(Copy) priv struct LoopVoice { voice: platform.AudioVoice, clip: platform.AudioClip, gain: f32 = 0.0, applied_gain: f32 = 0.0, pan: f32 }
+@derive(Copy) priv struct LoopState { first_voice: u64, stereo: bool, playback: LoopPlayback, target_gain: f32 = 0.0, pan: f32 = 0.0, fade_rate: f32 = DEFAULT_FADE_RATE, playing: bool = false }
+priv struct EngineVoice {
+    voice: platform.AudioVoice
+    pitch_control: platform.PitchControl
+    bus: platform.AudioBus
+    engine_sound: Option<u64> = .None
+    engine_id: u64 = NO_ENGINE
+    needs_start: bool = false
+    active: bool = false
+    load: f32 = 0.0
+    target_load: f32 = 0.0
+    volume: f32 = 1.0
+    gain: f32 = 0.0
+    position: math.Vec3 = math.Vec3.ZERO
+    range: f32 = 1.0
+}
+@derive(Copy) priv struct EngineClip { clip: platform.AudioClip, volume_db: f32, min_pitch: f32, max_pitch: f32, idle_volume: f32 }
+@derive(Copy) priv struct VoiceRange { group: u64, start: u64, end: u64 }
+
+pub struct Player {
+    priv audio_engine: platform.AudioEngine
+    priv buses: Vec<platform.AudioBus>
+    priv base_volumes_db: Vec<f32>
+    priv group_volumes: Vec<f32>
+    priv applied_group_volumes: Vec<f32>
+    priv master_volume: f32 = 1.0
+    priv applied_master_volume: f32 = 1.0
+    priv clips: Vec<Vec<f32>>
+    priv clip_peaks: Vec<f32>
+    priv left_buffer: Vec<f32>
+    priv right_buffer: Vec<f32>
+    priv clip_sets: Vec<ClipSet>
+    priv voice_pools: Vec<(VoiceRange, StealPolicy)>
+    priv one_shot_voices: Vec<OneShotVoice>
+    priv loop_voices: Vec<LoopVoice>
+    priv loops: Vec<LoopState>
+    priv engine_clips: Vec<EngineClip>
+    priv engine_voice_ranges: Vec<VoiceRange>
+    priv engine_voices: Vec<EngineVoice>
+    priv playlists: Vec<PlaylistPlayer>
+    priv current_playlist: Option<u64> = .None
+    priv previous_playlist: Option<u64> = .None
+    priv music_muted: bool = false
+    priv streams: Vec<StreamPlayer>
+    priv peak_limit: f32
+    priv music_mute_duration: f32
+    priv listener: Listener
+    priv time: f64 = 0.0
+    priv running: bool = false
+    priv started_voice_count: u64 = 0
+    priv paused: bool = false
+    priv retry_timer: f32 = 1.0
+    priv retry_interval: f32 = 1.0
+}
+
+@derive(Copy) priv enum RenderJob { Variant { source: u64, pitch: f32 }, Loop { source: u64, gain: f32 } }
+
+priv fn generate_wave(source: Source) -> Wave {
+    match source {
+        .File(_) => Wave { sample_rate: SAMPLE_RATE, samples: [] }
+        .Brook(brook) => Wave { sample_rate: SAMPLE_RATE, samples: brook.generate() }
+        .Surf(surf) => Wave { sample_rate: SAMPLE_RATE, samples: surf.generate() }
+        .Leaves(leaves) => Wave { sample_rate: SAMPLE_RATE, samples: leaves.generate() }
+        .Knock(knock) => Wave { sample_rate: SAMPLE_RATE, samples: knock.generate() }
+        .Wave(wave) => wave.clone()
+    }
+}
+
+priv fn amplify(move wave: Wave, by: f32) -> Vec<f32> {
+    let Wave { samples: at, .. } = move wave
+    for x in mut at { x *= by }
+    at
+}
+
+pub fn Player.open(door: platform.AudioStartup, plan: Config) -> Player needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.AudioError } {
+    let sources: Vec<Source> = []
+    let jobs: Vec<RenderJob> = []
+    let sets: Vec<ClipSet> = []
+    for sample in plan.sound_effects {
+        sets.push(ClipSet { first_clip: jobs.len(), variant_count: sample.variants.len(), pitch_count: sample.pitch_count, last_variant: sample.variants.len() })
+        for take in sample.variants {
+            for k in 0..sample.pitch_count {
+                let pitch = if sample.pitch_count == 1 { 1.0 } else { 1.0 + sample.pitch_spread * (2.0 * k.to_f32() / (sample.pitch_count - 1).to_f32() - 1.0) }
+                jobs.push(.Variant { source: sources.len(), pitch })
+            }
+            sources.push(take.clone())
+        }
+    }
+    let loops = jobs.len()
+    for own in plan.loops {
+        jobs.push(.Loop { source: sources.len(), gain: LOOP_HEADROOM })
+        sources.push(own.source.clone())
+    }
+    let motors = jobs.len()
+    for motor in plan.engine_sounds {
+        jobs.push(.Loop { source: sources.len(), gain: LOOP_HEADROOM })
+        sources.push(motor.source.clone())
+    }
+    let rounds = jobs.len()
+    for tune in plan.playlists { if tune.source is .Loop(source) {
+        jobs.push(.Loop { source: sources.len(), gain: db_to_gain(tune.volume_db) })
+        sources.push(source.clone())
+    } }
+    let waves: Vec<Option<Wave>> = []
+    for source in sources { waves.push(if source is .File(path) { .Some(Wave.decode_wav(path, std.sys.Fs.read(path)?)?) } else { .None }) }
+    let between = Resampler.new()
+    let done = std.tasks.par_map_dynamic(jobs, 1, { job => match job {
+        RenderJob.Variant { source, pitch } => if waves[source] is .Some(wave) { between.resample(wave, pitch, 1.0, false) } else { between.resample(generate_wave(sources[source]), pitch, 1.0, false) }
+        RenderJob.Loop { source, gain } => if waves[source] is .Some(wave) { between.resample(wave, 1.0, gain, true) } else { amplify(generate_wave(sources[source]), gain) }
+    } })
+
+    let pool = platform.Rt.pool_push()
+    defer platform.Rt.pool_pop(pool)
+    let audio = platform.AudioEngine.open(door)?
+    let buses: Vec<platform.AudioBus> = []
+    for db in plan.group_volumes_db {
+        let bus = audio.create_bus()
+        if db != 0.0 { bus.set_volume(db_to_gain(db)) }
+        buses.push(bus)
+    }
+    let beds: Vec<LoopVoice> = []
+    let looped: Vec<LoopState> = []
+    for i in 0..plan.loops.len() {
+        let own: view LoopedSound = plan.loops[i]
+        looped.push(LoopState { first_voice: beds.len(), stereo: own.stereo, playback: own.playback })
+        if own.stereo {
+            beds.push(LoopVoice { voice: audio.create_voice(buses[own.group]), clip: audio.create_clip(done[loops + i])?, pan: -1.0 })
+            beds.push(LoopVoice { voice: audio.create_voice(buses[own.group]), clip: audio.create_clip(rotate_by_half(done[loops + i]))?, pan: 1.0 })
+        } else { beds.push(LoopVoice { voice: audio.create_voice(buses[own.group]), clip: audio.create_clip(done[loops + i])?, pan: 0.0 }) }
+    }
+    for bed in beds {
+        bed.voice.set_volume(0.0)
+        bed.voice.set_pan(bed.pan)
+    }
+    let geared: Vec<EngineClip> = []
+    for i in 0..plan.engine_sounds.len() {
+        let motor: view EngineSound = plan.engine_sounds[i]
+        geared.push(EngineClip { clip: audio.create_clip(done[motors + i])?, volume_db: motor.volume_db, min_pitch: motor.min_pitch, max_pitch: motor.max_pitch, idle_volume: motor.idle_volume })
+    }
+    let spans: Vec<VoiceRange> = []
+    let turning: Vec<EngineVoice> = []
+    for own in plan.engine_pools {
+        spans.push(VoiceRange { group: own.group, start: turning.len(), end: turning.len() + own.voice_count })
+        for _ in 0..own.voice_count {
+            let bus = audio.create_bus()
+            bus.set_volume(0.0)
+            let (voice, gear) = audio.create_pitched_voice(bus)
+            turning.push(EngineVoice { voice, pitch_control: gear, bus })
+        }
+    }
+    let tunes: Vec<PlaylistPlayer> = []
+    let next = rounds
+    for tune in plan.playlists {
+        let clip: Option<platform.AudioClip> = .None
+        if tune.source is .Loop(_) {
+            clip = .Some(audio.create_clip(done[next])?)
+            next += 1
+        }
+        tunes.push(PlaylistPlayer.new(audio, buses[plan.music_group], tune, clip)?)
+    }
+    let streams: Vec<StreamPlayer> = []
+    for stream in plan.streams { streams.push(StreamPlayer.new(audio, stream)) }
+    let clips = move done
+    clips.truncate(loops)
+    let most: u64 = 1
+    let peaks: Vec<f32> = []
+    for clip in clips {
+        most = std.num.max(most, clip.len())
+        let top: f32 = 0.0
+        for x in clip { top = std.f32.max(top, x.abs()) }
+        peaks.push(top)
+    }
+    let pools: Vec<(VoiceRange, StealPolicy)> = []
+    let shots: Vec<OneShotVoice> = []
+    for own in plan.pools {
+        pools.push((VoiceRange { group: own.group, start: shots.len(), end: shots.len() + own.voice_count }, own.steal_policy))
+        for _ in 0..own.voice_count {
+            shots.push(OneShotVoice {
+                voice: audio.create_stereo_voice(buses[own.group]), buffers: [audio.create_stereo_clip(most)?, audio.create_stereo_clip(most)?], active_buffer: 0, start_time: -1.0, end_time: 0.0, volume: 0.0, peak: 0.0
+            })
+        }
+    }
+    let groups = buses.len()
+    let player = Player {
+        audio_engine: audio, buses: move buses, base_volumes_db: plan.group_volumes_db.clone(), group_volumes: Vec.filled(groups, 1.0), applied_group_volumes: Vec.filled(groups, 1.0), clips, clip_peaks: peaks
+        left_buffer: Vec.filled(most, 0.0), right_buffer: Vec.filled(most, 0.0), clip_sets: move sets, voice_pools: move pools, one_shot_voices: move shots, loop_voices: move beds, loops: move looped
+        engine_clips: move geared, engine_voice_ranges: move spans, engine_voices: move turning, playlists: move tunes, streams: move streams, peak_limit: plan.peak_limit, music_mute_duration: plan.music_mute_duration, listener: Listener {}
+    }
+    for own in player.loops { if own.playback == .Always { for i in own.first_voice..own.first_voice + (if own.stereo { 2 } else { 1 }) { player.loop_voices[i].voice.schedule_clip(player.loop_voices[i].clip, true) } } }
+    if player.audio_engine.start() && player.audio_engine.can_queue_voice_starts() {
+        for own in player.loops { if own.playback == .Always { for i in own.first_voice..own.first_voice + (if own.stereo { 2 } else { 1 }) { player.audio_engine.start_voice(player.loop_voices[i].voice) } } }
+        for shot in player.one_shot_voices { player.audio_engine.start_voice(shot.voice) }
+        for one in player.engine_voices { player.audio_engine.start_voice(one.voice) }
+        player.started_voice_count = player.voice_count()
+    }
+    player
+}
+
+priv fn Player.voice_count(player: Player) -> u64 { player.loops.len() + player.one_shot_voices.len() + player.playlists.len() + player.streams.len() + player.engine_voices.len() }
+
+priv fn Player.start_pending_voices(mut player: Player, most: u64) needs { platform.Rt } {
+    for _ in 0..most {
+        if player.started_voice_count == player.voice_count() { return }
+        let i = player.started_voice_count
+        player.started_voice_count += 1
+        if i < player.loops.len() {
+            player.loops[i].playing = false
+            if player.loops[i].playback == .OnDemand { continue }
+            for k in player.loops[i].first_voice..player.loops[i].first_voice + (if player.loops[i].stereo { 2 } else { 1 }) {
+                player.loop_voices[k].voice.schedule_clip(player.loop_voices[k].clip, true)
+                player.audio_engine.start_voice(player.loop_voices[k].voice)
+            }
+            continue
+        }
+        i -= player.loops.len()
+        if i < player.one_shot_voices.len() {
+            player.one_shot_voices[i].end_time = 0.0
+            player.audio_engine.start_voice(player.one_shot_voices[i].voice)
+            continue
+        }
+        i -= player.one_shot_voices.len()
+        if i < player.playlists.len() {
+            player.playlists[i].restart(player.audio_engine)
+            continue
+        }
+        i -= player.playlists.len()
+        if i < player.streams.len() {
+            player.streams[i].restart(player.audio_engine)
+            continue
+        }
+        i -= player.streams.len()
+        player.engine_voices[i].engine_sound = .None
+        player.engine_voices[i].engine_id = NO_ENGINE
+        player.audio_engine.start_voice(player.engine_voices[i].voice)
+    }
+}
+
+priv fn Player.is_still_playing(player: Player) -> bool needs { platform.Rt } { if player.one_shot_voices.len() > 0 { player.one_shot_voices[0].voice.is_playing() } else { true } }
+
+priv fn Player.keep_running(mut player: Player, dt: f32) needs { platform.Rt } {
+    if !player.running && player.audio_engine.is_busy() { return }
+    if player.audio_engine.is_running() {
+        if !player.running && player.started_voice_count == player.voice_count() && !player.is_still_playing() { player.started_voice_count = 0 }
+        player.running = true
+        player.retry_interval = 1.0
+        player.retry_timer = 0.0
+        player.start_pending_voices(3)
+        return
+    }
+    if player.running {
+        player.running = false
+        player.started_voice_count = 0
+        player.retry_timer = 0.0
+    }
+    player.retry_timer -= dt
+    if player.retry_timer > 0.0 { return }
+    let _ = player.audio_engine.start()
+    player.retry_timer = player.retry_interval
+    player.retry_interval = std.f32.min(player.retry_interval * 2.0, 10.0)
+}
+
+pub fn Player.pause(mut player: Player) needs { platform.Rt } {
+    if player.paused { return }
+    player.paused = true
+    player.running = false
+    let pool = platform.Rt.pool_push()
+    player.audio_engine.pause()
+    for own in player.loops {
+        if own.playback == .OnDemand { continue }
+        for i in own.first_voice..own.first_voice + (if own.stereo { 2 } else { 1 }) {
+            player.loop_voices[i].gain = 0.0
+            player.loop_voices[i].applied_gain = 0.0
+            player.loop_voices[i].voice.set_volume(0.0)
+        }
+    }
+    for one in mut player.engine_voices {
+        one.gain = 0.0
+        one.bus.set_volume(0.0)
+    }
+    platform.Rt.pool_pop(pool)
+}
+
+pub fn Player.resume(mut player: Player) {
+    if !player.paused { return }
+    player.paused = false
+    player.retry_timer = 0.0
+}
+
+pub fn Player.set_master_volume(mut player: Player, x: f32) { player.master_volume = std.f32.clamp(x, 0.0, 1.0) }
+pub fn Player.set_group_volume(mut player: Player, group: u64, x: f32) { player.group_volumes[group] = std.f32.clamp(x, 0.0, 1.0) }
+pub fn Player.group_volume(player: Player, group: u64) -> f32 { player.group_volumes[group] }
+
+priv fn Player.apply_volumes(mut player: Player) needs { platform.Rt } {
+    if player.master_volume != player.applied_master_volume {
+        player.applied_master_volume = player.master_volume
+        player.audio_engine.set_volume(player.master_volume)
+    }
+    for k in 0..player.group_volumes.len() {
+        if player.group_volumes[k] == player.applied_group_volumes[k] { continue }
+        player.applied_group_volumes[k] = player.group_volumes[k]
+        player.buses[k].set_volume(player.group_volumes[k] * db_to_gain(player.base_volumes_db[k]))
+    }
+}
+
+pub fn Player.set_listener(mut player: Player, ear: Listener) { player.listener = ear }
+
+pub fn Player.play(mut player: Player, cue: Cue, mut chance: rand.Pcg, more: f32 = 0.0) -> Option<f32> needs { platform.Rt } {
+    let db = cue.volume_db + more
+    if cue.volume_jitter > 0.0 { db += 2.0 * cue.volume_jitter * chance.next().to_f32() - cue.volume_jitter }
+    player.play_one_shot(cue, db_to_gain(db), 0.0, 0.0, mut chance)
+}
+
+pub fn Player.play_at(mut player: Player, cue: Cue, at: math.Vec3, mut chance: rand.Pcg, more: f32 = 0.0, walls: f32 = 0.0) -> Option<f32> needs { platform.Rt } {
+    let db = cue.volume_db + more
+    if cue.volume_jitter > 0.0 { db += 2.0 * cue.volume_jitter * chance.next().to_f32() - cue.volume_jitter }
+    let (left, side) = player.listener.attenuation_and_pan(at, cue.range)
+    player.play_one_shot(cue, player.listener.gain * left * db_to_gain(db - walls), side, walls, mut chance)
+}
+
+priv fn Player.play_one_shot(mut player: Player, cue: Cue, gain: f32, side: f32, walls: f32, mut chance: rand.Pcg) -> Option<f32> needs { platform.Rt } {
+    if !player.running || gain < 0.002 { return .None }
+    let (span, steals) = player.voice_pools[cue.pool]
+    let pick = span.end
+    let least = if steals == .Any { 1.0e9f32 } else { gain }
+    for i in span.start..span.end {
+        let loud = if player.one_shot_voices[i].end_time <= player.time { -1.0f32 } else if player.one_shot_voices[i].start_time + 0.05 > player.time { 1.0e9 } else { player.one_shot_voices[i].volume }
+        if loud < least {
+            least = loud
+            pick = i
+        }
+        if loud < 0.0 { break }
+    }
+    if pick == span.end { return .None }
+    let (takes, pitches, last) = (player.clip_sets[cue.sound_effect].variant_count, player.clip_sets[cue.sound_effect].pitch_count, player.clip_sets[cue.sound_effect].last_variant)
+    let take = if takes == 1 {
+        0u64
+    } else if last >= takes {
+        (chance.next() * takes.to_f64()).to_u64()
+    } else {
+        (last + 1 + (chance.next() * (takes - 1).to_f64()).to_u64()) % takes
+    }
+    player.clip_sets[cue.sound_effect].last_variant = take
+    let k = player.clip_sets[cue.sound_effect].first_clip + take * pitches + (chance.next() * pitches.to_f64()).to_u64()
+    let count = player.clips[k].len()
+    let taken: f32 = 0.0
+    for shot in player.one_shot_voices { if shot.start_time + 0.15 > player.time { taken += shot.peak } }
+    let peak = gain / CENTER_PAN_GAIN * std.f32.sqrt(0.5 + 0.5 * side.abs()) * player.clip_peaks[k]
+    let press = std.f32.clamp((player.peak_limit - taken) / peak, 0.1, 1.0)
+    let l = press * gain / CENTER_PAN_GAIN * std.f32.sqrt(0.5 - 0.5 * side)
+    let r = press * gain / CENTER_PAN_GAIN * std.f32.sqrt(0.5 + 0.5 * side)
+    for i in 0..count {
+        let clip = player.clips[k][i]
+        player.left_buffer[i] = clip * l
+        player.right_buffer[i] = clip * r
+    }
+    if walls > 0.0 {
+        let dull = std.f32.exp(-std.f32.TAU * 18000.0 * std.f32.exp2(-walls / 5.0) / SAMPLE_RATE)
+        let (a, b) = (0.0f32, 0.0f32)
+        for i in 0..count {
+            a = player.left_buffer[i] + (a - player.left_buffer[i]) * dull
+            b = player.right_buffer[i] + (b - player.right_buffer[i]) * dull
+            player.left_buffer[i] = a
+            player.right_buffer[i] = b
+        }
+    }
+    let turn = 1 - player.one_shot_voices[pick].active_buffer
+    let long = count.to_f32() / SAMPLE_RATE
+    player.one_shot_voices[pick].active_buffer = turn
+    player.one_shot_voices[pick].buffers[turn].fill(player.left_buffer[0..count], player.right_buffer[0..count])
+    player.one_shot_voices[pick].voice.schedule_clip(player.one_shot_voices[pick].buffers[turn], false)
+    player.one_shot_voices[pick].volume = gain
+    player.one_shot_voices[pick].peak = press * peak
+    player.one_shot_voices[pick].start_time = player.time
+    player.one_shot_voices[pick].end_time = player.time + long.to_f64() + 0.06
+    .Some(long)
+}
+
+pub fn Player.set_loop(mut player: Player, i: u64, gain: f32, side: f32 = 0.0, pace: f32 = DEFAULT_FADE_RATE) {
+    player.loops[i].target_gain = gain
+    player.loops[i].pan = side
+    player.loops[i].fade_rate = pace
+}
+
+pub fn Player.loop_gains(player: Player, i: u64) -> (f32, f32) {
+    let own = player.loops[i].first_voice
+    (player.loop_voices[own].gain, if player.loops[i].stereo { player.loop_voices[own + 1].gain } else { player.loop_voices[own].gain })
+}
+
+priv fn LoopVoice.fade_to(mut bed: LoopVoice, want: f32, part: f32) needs { platform.Rt } {
+    bed.gain += (want - bed.gain) * part
+    if want == 0.0 && bed.gain < 1.0e-5 { bed.gain = 0.0 }
+    if (bed.gain - bed.applied_gain).abs() <= 0.01 * bed.applied_gain { return }
+    bed.applied_gain = bed.gain
+    bed.voice.set_volume(std.f32.min(1.0, bed.gain / LOOP_HEADROOM))
+}
+
+priv fn Player.update_loops(mut player: Player, dt: f32) needs { platform.Rt } {
+    for i in 0..player.loops.len() {
+        let bed = player.loops[i].first_voice
+        let (want, side) = (player.loops[i].target_gain, player.loops[i].pan)
+        if player.loops[i].playback == .OnDemand {
+            player.update_on_demand_loop(i, bed, dt)
+            continue
+        }
+        let part = 1.0 - std.f32.exp(-player.loops[i].fade_rate * dt)
+        if player.loops[i].stereo {
+            let s = std.f32.clamp(side, -0.9, 0.9)
+            player.loop_voices[bed].fade_to(want * std.f32.sqrt(0.5 - 0.5 * s), part)
+            player.loop_voices[bed + 1].fade_to(want * std.f32.sqrt(0.5 + 0.5 * s), part)
+            continue
+        }
+        if player.loop_voices[bed].pan != side && want > 0.0 {
+            player.loop_voices[bed].pan += (side - player.loop_voices[bed].pan) * part
+            player.loop_voices[bed].voice.set_pan(player.loop_voices[bed].pan)
+        }
+        player.loop_voices[bed].fade_to(want, part)
+    }
+}
+
+priv fn Player.update_on_demand_loop(mut player: Player, i: u64, bed: u64, dt: f32) needs { platform.Rt } {
+    let want = player.loops[i].target_gain
+    if want > 0.0 && !player.loops[i].playing {
+        for k in bed..bed + (if player.loops[i].stereo { 2 } else { 1 }) {
+            player.loop_voices[k].voice.schedule_clip(player.loop_voices[k].clip, true)
+            player.audio_engine.start_voice(player.loop_voices[k].voice)
+        }
+        player.loops[i].playing = true
+    }
+    let gain = player.loop_voices[bed].gain
+    if gain != want {
+        let by = dt * player.loops[i].fade_rate * std.f32.max(want, gain)
+        gain = if gain < want { std.f32.min(want, gain + by) } else { std.f32.max(want, gain - by) }
+        if gain < 0.0001 && want == 0.0 { gain = 0.0 }
+        for k in bed..bed + (if player.loops[i].stereo { 2 } else { 1 }) {
+            player.loop_voices[k].gain = gain
+            player.loop_voices[k].voice.set_volume(std.f32.min(1.0, gain / LOOP_HEADROOM))
+        }
+    }
+    if gain == 0.0 && want == 0.0 && player.loops[i].playing {
+        for k in bed..bed + (if player.loops[i].stereo { 2 } else { 1 }) { player.audio_engine.pause_voice(player.loop_voices[k].voice) }
+        player.loops[i].playing = false
+    }
+}
+
+pub fn Player.set_engines(mut player: Player, pool: u64, list: [EngineState]) {
+    let span = player.engine_voice_ranges[pool]
+    for i in span.start..span.end { player.engine_voices[i].active = false }
+    for n in 0..std.num.min(list.len(), span.end - span.start) {
+        let runs = list[n]
+        let free = span.end
+        for i in span.start..span.end { if player.engine_voices[i].engine_id == runs.id { free = i } }
+        if free == span.end { for i in span.start..span.end {
+            let taken = player.engine_voices[i].active
+            for other in list { taken = taken || other.id == player.engine_voices[i].engine_id }
+            if !taken { free = i }
+        } }
+        if free == span.end { continue }
+        let fresh = player.engine_voices[free].engine_id != runs.id || player.engine_voices[free].engine_sound != .Some(runs.engine_sound)
+        player.engine_voices[free].active = true
+        player.engine_voices[free].target_load = std.f32.clamp(runs.load, 0.0, 1.0)
+        player.engine_voices[free].volume = runs.volume
+        player.engine_voices[free].position = runs.position
+        player.engine_voices[free].range = runs.range
+        if fresh {
+            player.engine_voices[free].engine_id = runs.id
+            player.engine_voices[free].engine_sound = .Some(runs.engine_sound)
+            player.engine_voices[free].load = player.engine_voices[free].target_load
+            player.engine_voices[free].gain = 0.0
+            player.engine_voices[free].needs_start = true
+        }
+    }
+}
+
+priv fn Player.update_engines(mut player: Player, dt: f32) needs { platform.Rt } {
+    for span in player.engine_voice_ranges {
+        for i in span.start..span.end {
+            let (left, side) = player.listener.attenuation_and_pan(player.engine_voices[i].position, player.engine_voices[i].range)
+            if player.engine_voices[i].active { player.engine_voices[i].bus.set_pan(side) }
+            if player.engine_voices[i].engine_sound is .Some(k) { player.engine_voices[i].update(player.engine_clips[k], dt, player.group_volumes[span.group] * left) }
+        }
+    }
+}
+
+priv fn EngineVoice.update(mut turning: EngineVoice, motor: EngineClip, dt: f32, loud: f32) needs { platform.Rt } {
+    if turning.needs_start {
+        turning.needs_start = false
+        turning.voice.schedule_clip(motor.clip, true)
+    }
+    let on = turning.active && turning.volume > 0.0
+    if !on && turning.gain == 0.0 { return }
+    turning.load += (turning.target_load - turning.load) * (1.0 - std.f32.exp(-4.0 * dt))
+    let goal = if on { turning.volume * (motor.idle_volume + (1.0 - motor.idle_volume) * turning.load) } else { 0.0f32 }
+    turning.gain += (goal - turning.gain) * (1.0 - std.f32.exp(-6.0 * dt))
+    if !on && turning.gain < 0.004 { turning.gain = 0.0 }
+    turning.pitch_control.set_rate(motor.min_pitch + (motor.max_pitch - motor.min_pitch) * turning.load)
+    turning.bus.set_volume(db_to_gain(motor.volume_db) * turning.gain / LOOP_HEADROOM * loud)
+}
+
+pub fn Player.set_music(mut player: Player, tune: Option<u64>, hushed: bool = false) {
+    player.current_playlist = tune
+    player.music_muted = hushed
+}
+
+pub fn Player.skip_music_fade(mut player: Player, tune: u64) needs { platform.Rt } { player.playlists[tune].skip_fade() }
+
+pub fn Player.current_track(player: Player) -> Option<(u64, f64)> {
+    let tune = player.current_playlist?
+    let piece = player.playlists[tune].current_track?
+    .Some((piece, player.playlists[tune].position))
+}
+
+pub fn Player.play_stream(mut player: Player, i: u64, path: str, from: f64 = 0.0) needs { platform.Rt } {
+    let pool = platform.Rt.pool_push()
+    player.streams[i].open(player.audio_engine, path, from)
+    platform.Rt.pool_pop(pool)
+}
+
+pub fn Player.stop_stream(mut player: Player, i: u64) needs { platform.Rt } { player.streams[i].stop() }
+pub fn Player.stream_status(player: Player, i: u64) -> StreamStatus { player.streams[i].status() }
+
+pub fn Player.set_stream(mut player: Player, i: u64, gain: f32, rate: f32 = 1.0, soft: bool = true) {
+    player.streams[i].gain = std.f32.clamp(gain, 0.0, 1.0)
+    player.streams[i].speed = rate
+    player.streams[i].muffled = soft
+}
+
+pub fn Player.step(mut player: Player, dt: f32, mut chance: rand.Pcg) needs { platform.Rt } {
+    if player.paused { return }
+    let pool = platform.Rt.pool_push()
+    player.time += dt.to_f64()
+    player.keep_running(dt)
+    if player.running {
+        player.apply_volumes()
+        player.update_loops(dt)
+        let fresh = player.current_playlist != player.previous_playlist
+        player.previous_playlist = player.current_playlist
+        for i in 0..player.playlists.len() {
+            player.playlists[i].step(player.audio_engine, mut chance, player.current_playlist == .Some(i), fresh, if player.music_muted { .Some(player.music_mute_duration) } else { .None }, dt)
+        }
+        for stream in mut player.streams {
+            let group = stream.group
+            stream.step(player.audio_engine, player.group_volumes[group] * db_to_gain(player.base_volumes_db[group]), dt)
+        }
+        player.update_engines(dt)
+    }
+    platform.Rt.pool_pop(pool)
+}
+
+pub fn Player.render(player: Player, frames: u64, mut out: Vec<f32>) needs { platform.Rt } fails { platform.AudioError } { player.audio_engine.render(frames, mut out)? }
+pub fn Player.audio_engine(player: Player) -> platform.AudioEngine { player.audio_engine }
+pub fn Player.is_running(player: Player) -> bool { player.running }
+pub fn Player.output_time(player: Player) -> Option<f64> needs { platform.Rt } { if player.one_shot_voices.len() > 0 { player.audio_engine.voice_output_time(player.one_shot_voices[0].voice) } else { .None } }

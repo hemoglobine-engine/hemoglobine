@@ -1,0 +1,131 @@
+namespace landscape_view
+
+priv const MAX_TRENCHES: u64 = 32
+priv const MAX_FLOORS: u64 = 8
+priv const TRENCH_GRID_SIZE: u64 = 16
+priv const CONSTANT_FLOATS: u64 = 148 + MAX_TRENCHES * 12 + TRENCH_GRID_SIZE * TRENCH_GRID_SIZE
+
+/// Must match `Land` and `LAND_ARGS` in `landscape.metal`.
+pub struct Renderer {
+    constants: Vec<f32>
+    trenches_built_for: Option<(math.Vec2, (u64, u64))> = .None
+    nearest: Vec<(f32, u32)> = []
+    textures: StreamedTextures
+    index_buffer: platform.Buffer
+    pub second_area: Option<(math.Vec2, math.Vec2)> = .None
+}
+
+pub fn Renderer.new(gpu: platform.Gpu, from: landscape.Terrain, mut d: asset_cache.CacheFile, room: math.Vec2) -> Renderer needs { platform.Rt, asset_cache.Pages, std.tasks.Tasks } {
+    let data: Vec<f32> = Vec.filled(CONSTANT_FLOATS, 0.0)
+    for (at, x) in [
+        (0u64, from.cols.to_f32()), (1u64, from.rows.to_f32()), (2u64, from.spacing), (132u64, from.backdrop.cols.to_f32()), (133u64, from.backdrop.rows.to_f32())
+        (134u64, from.backdrop.spacing), (135u64, from.backdrop.blend_width), (136u64, from.backdrop.origin_x), (137u64, from.backdrop.origin_z), (138u64, from.width()), (139u64, from.depth())
+        (147u64, 2.0 * from.backdrop.curvature_radius)
+    ] {
+        data[at] = x
+    }
+    let land = Renderer { constants: data, textures: StreamedTextures.new(gpu, from, mut d, room), index_buffer: gpu.create_buffer_u32(build_patch_indices()) }
+    land.update_trenches(from, math.Vec2.ZERO)
+    land
+}
+
+pub fn Renderer.update(mut land: Renderer, gpu: platform.Gpu, frame: platform.Frame, from: landscape.Terrain, eye: math.Vec2) needs { platform.Rt, std.tasks.Tasks } {
+    land.update_trenches(from, eye)
+    land.textures.update(gpu, frame, from, eye, land.second_area)
+}
+
+pub fn Renderer.mark_changed(mut land: Renderer, from: landscape.Terrain, part: landscape.GridRegion) { land.textures.mark_changed(from, part) }
+
+pub fn Renderer.tile_usage(land: Renderer) -> [(u64, u64); 4] { land.textures.tile_usage() }
+
+pub fn Renderer.bind_vertex(land: Renderer, pass: platform.RenderPass) needs { platform.Rt } {
+    pass.set_vertex_data(10, land.constants)
+    pass.set_vertex_texture(10, land.textures.heights.texture)
+    pass.set_vertex_texture(11, land.textures.cliffs.texture)
+    pass.set_vertex_texture(12, land.textures.floors.texture)
+    pass.set_vertex_texture(18, land.textures.backdrop.texture)
+}
+
+pub fn Renderer.bind_fragment(land: Renderer, pass: platform.RenderPass) needs { platform.Rt } {
+    pass.set_fragment_data(10, land.constants)
+    pass.set_fragment_texture(10, land.textures.heights.texture)
+    pass.set_fragment_texture(11, land.textures.cliffs.texture)
+    pass.set_fragment_texture(12, land.textures.floors.texture)
+    pass.set_fragment_texture(18, land.textures.backdrop.texture)
+}
+
+pub fn Renderer.draw(land: Renderer, pass: platform.RenderPass, patches: PatchList) needs { platform.Rt } {
+    pass.set_vertex_buffer(2, patches.buffer.current_buffer(), 0)
+    pass.draw_indexed(land.index_buffer, 0, PATCH_INDEX_COUNT, patches.count())
+}
+
+priv fn Renderer.update_trenches(mut land: Renderer, from: landscape.Terrain, eye: math.Vec2) {
+    let count = (from.floors.len(), from.trenches.len())
+    if land.trenches_built_for is .Some((cut_at, laid)) { if laid == count {
+        if from.floors.len() <= MAX_FLOORS && from.trenches.len() <= MAX_TRENCHES || cut_at.distance(eye) < 8.0 { return }
+    } }
+    land.trenches_built_for = .Some((eye, count))
+    land.nearest.clear()
+    for i in 0..from.floors.len() { land.nearest.push((from.floors[i].min.max(eye).min(from.floors[i].max).distance(eye), i.to_u32())) }
+    select_nearest(mut land.nearest, MAX_FLOORS)
+    let n = std.num.min(land.nearest.len(), MAX_FLOORS)
+    land.constants[3] = n.to_f32()
+    for i in 0..n {
+        let floor: view landscape.Floor = from.floors[land.nearest[i].1.to_u64()]
+        for k in 0..4 {
+            land.constants[4 + i * 8 + k * 2] = floor.corners[k].x
+            land.constants[5 + i * 8 + k * 2] = floor.corners[k].y
+        }
+        write_vec4(mut land.constants, 68 + i * 4, floor.fade_start, floor.fade_end)
+        write_vec4(mut land.constants, 100 + i * 4, floor.min, floor.max)
+    }
+    land.nearest.clear()
+    for i in 0..from.trenches.len() {
+        let (lo, hi) = from.trenches[i].bounds()
+        land.nearest.push((lo.max(eye).min(hi).distance(eye), i.to_u32()))
+    }
+    select_nearest(mut land.nearest, MAX_TRENCHES)
+    let n = std.num.min(land.nearest.len(), MAX_TRENCHES)
+    let lo = from.trenches_min
+    let hi = from.trenches_max
+    land.constants[144] = n.to_f32()
+    for i in 0..n {
+        let cut = from.trenches[land.nearest[i].1.to_u64()]
+        let (a, b) = cut.bounds()
+        lo = if i == 0 { a } else { lo.min(a) }
+        hi = if i == 0 { b } else { hi.max(b) }
+        let at = 148 + i * 12
+        write_vec4(mut land.constants, at, cut.start, cut.end)
+        write_vec4(mut land.constants, at + 4, math.Vec2.new(cut.half_width, cut.start_distance), math.Vec2.new(cut.total_length, cut.depth))
+        write_vec4(mut land.constants, at + 8, math.Vec2.new(cut.extra_depth, if cut.has_start_ramp { 1.0f32 } else { 0.0 }), math.Vec2.new(if cut.has_end_ramp { 1.0f32 } else { 0.0 }, 0.0))
+    }
+    write_vec4(mut land.constants, 140, lo, hi)
+    let per = math.Vec2.new(TRENCH_GRID_SIZE.to_f32() / std.f32.max(hi.x - lo.x, 0.1), TRENCH_GRID_SIZE.to_f32() / std.f32.max(hi.y - lo.y, 0.1))
+    land.constants[145] = per.x
+    land.constants[146] = per.y
+    let bits: [u32; 256] = [0u32; 256]
+    for i in 0..n {
+        let (a, b) = from.trenches[land.nearest[i].1.to_u64()].bounds()
+        for y in trench_grid_cell(a.y - lo.y, per.y)..trench_grid_cell(b.y - lo.y, per.y) + 1 {
+            for x in trench_grid_cell(a.x - lo.x, per.x)..trench_grid_cell(b.x - lo.x, per.x) + 1 { bits[y * TRENCH_GRID_SIZE + x] |= 1u32 << i.to_u32() }
+        }
+    }
+    for i in 0..TRENCH_GRID_SIZE * TRENCH_GRID_SIZE { land.constants[148 + MAX_TRENCHES * 12 + i] = std.f32.from_bits(bits[i]) }
+}
+priv fn trench_grid_cell(off: f32, per: f32) -> u64 { std.num.min(std.f32.max(off * per, 0.0).to_u64(), TRENCH_GRID_SIZE - 1) }
+
+priv fn select_nearest(mut v: Vec<(f32, u32)>, n: u64) {
+    if v.len() <= n { return }
+    for i in 0..n {
+        let best = i
+        for k in i + 1..v.len() { if v[k].0 < v[best].0 { best = k } }
+        v.swap(i, best)
+    }
+}
+
+priv fn write_vec4(mut out: Vec<f32>, at: u64, a: math.Vec2, b: math.Vec2) {
+    out[at] = a.x
+    out[at + 1] = a.y
+    out[at + 2] = b.x
+    out[at + 3] = b.y
+}

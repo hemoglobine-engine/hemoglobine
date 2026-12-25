@@ -1,0 +1,231 @@
+namespace animals
+
+pub struct Yard {
+    pub outline: Vec<math.Vec2>
+    pub center: math.Vec2
+    pub house: interfaces.RoundedBox
+    pub door_position: math.Vec2
+    pub pond: Option<interfaces.RoundedBox>
+}
+
+@derive(Copy) pub struct PoultryConfig {
+    pub scale: f32 = 1.0
+    pub notice_range: f32 = 20.0
+    pub warn_range: f32 = 13.0
+    pub charge_range: f32 = 7.5
+    pub max_chase_distance: f32 = 6.5
+    pub chase_duration: f32 = 6.0
+    pub required_trust_time: f32 = 25.0
+    pub min_scare_speed: f32 = 2.0
+    pub max_scare_speed: f32 = 25.0
+    pub scare_range: f32 = 12.5
+    pub wake_daylight: f32 = 0.42
+    pub sleep_daylight: f32 = 0.26
+    pub noon_hour: f32 = 13.0
+    pub flee_speed: f32 = 4.0
+    pub attack_speed: f32 = 3.0
+    pub walk_speed: f32 = 0.75
+    pub lead_speed: f32 = 0.6
+}
+
+@derive(Copy) pub struct Visitor { pub actor_id: u64, pub position: math.Vec2, pub is_moving: bool = false, pub speed: f32 = 0.0 }
+
+@derive(Copy, Eq, std.Json) pub enum PoultryAction { Graze, Preen, Rest, Bathe, Walk, Alert, Charge, Return, Flee, Sleep, Awake }
+
+@derive(Copy, Eq) pub enum PoultrySound { Call, Cry, Alarm, Hiss, Flap }
+
+@derive(Copy) pub struct PoultryBird {
+    pub position: math.Vec2
+    pub previous_position: math.Vec2
+    pub heading: f32 = 0.0
+    pub previous_heading: f32 = 0.0
+    pub speed: f32 = 0.0
+    pub action: PoultryAction = .Graze
+    pub action_time: f32 = 0.0
+    pub time_since_sound: f32 = 99.0
+    pub wing_spread: f32 = 0.0
+    pub is_inside: bool = false
+    goal: math.Vec2
+    group_offset: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    action_timer: f32 = 0.0
+}
+
+@derive(Copy) struct VisitorTrust { actor_id: u64, trust_time: f32 = 0.0, is_trusted: bool = false }
+
+pub struct PoultryFlock {
+    pub config: PoultryConfig
+    pub yard: Yard
+    pub birds: Vec<PoultryBird> = []
+    pub is_night: bool = false
+    pub watched_visitor: Option<(u64, math.Vec2)> = .None
+    pub sounds: Vec<(PoultrySound, math.Vec2)> = []
+    pub revealed_actors: Vec<(u64, math.Vec2)> = []
+    visitor_trust: Vec<VisitorTrust> = []
+    fear_time: f32 = 0.0
+    fear_position: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    alarm_level: f32 = 0.0
+    charge_cooldown: f32 = 0.0
+    charge_time_left: f32 = 0.0
+    reveal_cooldown: f32 = 0.0
+    walk_timer: f32 = 20.0
+    call_timer: f32 = 6.0
+    rng: rand.XorShift
+}
+
+const GOLDEN_ANGLE: f32 = 2.39996
+
+pub fn Yard.new(move ring: Vec<math.Vec2>, house: interfaces.RoundedBox, door: math.Vec2, pond: Option<interfaces.RoundedBox>) -> Yard {
+    let mid = math.Vec2.ZERO
+    let area: f32 = 0.0
+    for i in 0..ring.len() {
+        let q = ring[(i + 1) % ring.len()]
+        mid = mid.add(ring[i])
+        area += ring[i].x * q.y - q.x * ring[i].y
+    }
+    if area < 0.0 { ring.reverse() }
+    Yard { center: mid.scale(1.0 / ring.len().to_f32()), outline: move ring, house, door_position: door, pond }
+}
+
+pub fn Yard.contains(yard: Yard, p: math.Vec2) -> bool {
+    for i in 0..yard.outline.len() {
+        let e = yard.outline[(i + 1) % yard.outline.len()].sub(yard.outline[i])
+        if e.x * (p.y - yard.outline[i].y) - e.y * (p.x - yard.outline[i].x) < 0.0 { return false }
+    }
+    true
+}
+
+priv fn Yard.clamp_inside(yard: Yard, at: math.Vec2, margin: f32, size: f32) -> math.Vec2 {
+    let p = at
+    for _ in 0..2 {
+        for i in 0..yard.outline.len() {
+            let a = yard.outline[i]
+            let e = yard.outline[(i + 1) % yard.outline.len()].sub(a).normalize_or_zero()
+            let n = math.Vec2.new(-e.y, e.x)
+            let d = p.sub(a).dot(n)
+            if d < margin * size { p = p.add(n.scale(margin * size - d)) }
+        }
+    }
+    let h = p.sub(yard.house.center)
+    let half = yard.house.half_size.add(math.Vec2.new(0.3125 * size, 0.3125 * size))
+    if h.x.abs() < half.x && h.y.abs() < half.y {
+        let (ox, oy) = (half.x - h.x.abs(), half.y - h.y.abs())
+        if ox < oy { p.x += if h.x < 0.0 { -ox } else { ox } } else { p.y += if h.y < 0.0 { -oy } else { oy } }
+    }
+    if yard.pond is .Some(pond) {
+        let t = p.sub(pond.center)
+        let r = pond.corner_radius + 0.25 * size
+        if t.length_sq() < r * r { p = pond.center.add((if t.length_sq() > 1.0e-6 { t.normalize_or_zero() } else { math.Vec2.X }).scale(r)) }
+    }
+    p
+}
+
+pub fn PoultryFlock.new(keeping: PoultryConfig, move yard: Yard, count: u64, dice: rand.XorShift) -> PoultryFlock {
+    let mid = yard.center
+    let gaggle = PoultryFlock { config: keeping, yard: move yard, rng: dice }
+    for _ in 0..count { gaggle.birds.push(PoultryBird { position: mid, previous_position: mid, goal: mid }) }
+    gaggle
+}
+
+fn PoultryFlock.clamp_to_yard(gaggle: PoultryFlock, p: math.Vec2, margin: f32) -> math.Vec2 { gaggle.yard.clamp_inside(p, margin, gaggle.config.scale) }
+
+pub fn PoultryFlock.reset(mut gaggle: PoultryFlock, day: f32) {
+    let size = gaggle.config.scale
+    gaggle.is_night = day <= gaggle.config.sleep_daylight
+    gaggle.fear_time = 0.0
+    gaggle.alarm_level = 0.0
+    gaggle.charge_cooldown = 0.0
+    gaggle.charge_time_left = 0.0
+    gaggle.reveal_cooldown = 0.0
+    gaggle.walk_timer = 20.0
+    gaggle.call_timer = 6.0
+    gaggle.watched_visitor = .None
+    gaggle.visitor_trust.clear()
+    gaggle.sounds.clear()
+    gaggle.revealed_actors.clear()
+    for i in 0..gaggle.birds.len() {
+        let a = i.to_f32() * GOLDEN_ANGLE + gaggle.rng.next_fraction() * 0.8
+        let r = 2.5 * size * std.f32.sqrt((i.to_f32() + 0.6) / gaggle.birds.len().to_f32()) * (0.7 + 0.5 * gaggle.rng.next_fraction())
+        let at = if gaggle.is_night { gaggle.yard.house.center } else { gaggle.clamp_to_yard(gaggle.yard.center.add(direction_from_angle(a).scale(r)), 0.125) }
+        let to = gaggle.rng.next_fraction() * std.f32.TAU
+        gaggle.birds[i] = PoultryBird {
+            position: at, previous_position: at, goal: at, heading: to, previous_heading: to, is_inside: gaggle.is_night, action: if gaggle.is_night { .Sleep } else { .Graze }, time_since_sound: gaggle.birds[i].time_since_sound
+            action_timer: 4.0 + 10.0 * gaggle.rng.next_fraction()
+        }
+    }
+}
+
+pub fn PoultryFlock.is_all_inside(gaggle: PoultryFlock) -> bool {
+    for fowl in gaggle.birds { if !fowl.is_inside { return false } }
+    true
+}
+
+pub fn PoultryFlock.center(gaggle: PoultryFlock) -> math.Vec2 {
+    let sum = math.Vec2.ZERO
+    let n: f32 = 0.0
+    for fowl in gaggle.birds {
+        if fowl.is_inside { continue }
+        sum = sum.add(fowl.position)
+        n += 1.0
+    }
+    if n > 0.0 { sum.scale(1.0 / n) } else { gaggle.yard.house.center }
+}
+
+pub fn PoultryBird.interpolated_position(fowl: PoultryBird, k: f32) -> math.Vec2 { fowl.previous_position.lerp(fowl.position, k) }
+pub fn PoultryBird.interpolated_heading(fowl: PoultryBird, k: f32) -> f32 { fowl.previous_heading + easing.wrap_angle(fowl.heading - fowl.previous_heading) * k }
+
+fn PoultryBird.set_action(mut fowl: PoultryBird, does: PoultryAction) {
+    fowl.action = does
+    fowl.action_time = 0.0
+}
+
+pub fn PoultryBird.hold_action(mut fowl: PoultryBird, does: PoultryAction) {
+    if fowl.action != does { fowl.set_action(does) }
+    fowl.action_timer = 60.0
+}
+
+@derive(Copy, std.Json) pub struct PoultryBirdSaveState {
+    pub x: f32
+    pub y: f32
+    pub heading: f32
+    pub action: PoultryAction
+    pub action_time: f32
+    pub action_timer: f32
+    pub is_inside: bool
+    pub group_offset_x: f32
+    pub group_offset_y: f32
+}
+@derive(Copy, std.Json) pub struct VisitorTrustSaveState { pub actor_id: u64, pub trust_time: f32, pub is_trusted: bool }
+@derive(std.Json) pub struct PoultryFlockSaveState { pub birds: Vec<PoultryBirdSaveState>, pub is_night: bool, pub walk_timer: f32, pub visitor_trust: Vec<VisitorTrustSaveState> }
+
+priv const MAX_TRUSTED_VISITORS: u64 = 256
+
+pub fn PoultryFlock.save_state(gaggle: PoultryFlock) -> PoultryFlockSaveState {
+    let all: Vec<PoultryBirdSaveState> = []
+    for fowl in gaggle.birds {
+        all.push(PoultryBirdSaveState {
+            x: fowl.position.x, y: fowl.position.y, heading: easing.wrap_angle(fowl.heading), action: fowl.action, action_time: fowl.action_time, action_timer: fowl.action_timer, is_inside: fowl.is_inside,
+            group_offset_x: fowl.group_offset.x, group_offset_y: fowl.group_offset.y
+        })
+    }
+    PoultryFlockSaveState { birds: all, is_night: gaggle.is_night, walk_timer: gaggle.walk_timer, visitor_trust: [VisitorTrustSaveState { actor_id: met.actor_id, trust_time: met.trust_time, is_trusted: met.is_trusted } for met in gaggle.visitor_trust] }
+}
+
+pub fn PoultryFlock.restore(mut gaggle: PoultryFlock, kept: PoultryFlockSaveState) {
+    gaggle.reset(1.0)
+    gaggle.is_night = kept.is_night
+    gaggle.walk_timer = std.f32.clamp(kept.walk_timer, 0.0, 120.0)
+    for i in 0..std.num.min(kept.visitor_trust.len(), MAX_TRUSTED_VISITORS) {
+        gaggle.visitor_trust.push(VisitorTrust { actor_id: kept.visitor_trust[i].actor_id, trust_time: std.f32.clamp(kept.visitor_trust[i].trust_time, 0.0, 1.0e4), is_trusted: kept.visitor_trust[i].is_trusted })
+    }
+    for i in 0..std.num.min(gaggle.birds.len(), kept.birds.len()) {
+        let x = kept.birds[i].x
+        let y = kept.birds[i].y
+        let inside = kept.birds[i].is_inside
+        let at = if inside { gaggle.yard.house.center } else { gaggle.clamp_to_yard(math.Vec2.new(x, y), 0.03125) }
+        let face = easing.wrap_angle(kept.birds[i].heading)
+        gaggle.birds[i] = PoultryBird {
+            position: at, previous_position: at, goal: at, heading: face, previous_heading: face, action: kept.birds[i].action, action_time: std.f32.clamp(kept.birds[i].action_time, -10.0, 1.0e4)
+            time_since_sound: gaggle.birds[i].time_since_sound, is_inside: inside, group_offset: math.Vec2.new(kept.birds[i].group_offset_x, kept.birds[i].group_offset_y), action_timer: std.f32.clamp(kept.birds[i].action_timer, 0.0, 120.0)
+        }
+    }
+}

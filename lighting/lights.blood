@@ -1,141 +1,141 @@
 namespace lighting
 
 /// Must match `Lamps` in `shaders/lighting.metal`.
-priv const MOST_LAMPS: u64 = 12
-priv const LAMP_FLOATS: u64 = 20
-priv const LAMPS_FLOATS: u64 = 4 + MOST_LAMPS * LAMP_FLOATS
-pub const LAMP_PX: u64 = 768
-priv const CELL_COLS: u64 = 4
-priv const CELL_ROWS: u64 = 3
-priv const CELL_ROOM: f32 = 1.02
-priv const CELL_NEAR: f32 = 0.05
+priv const MAX_LIGHTS: u64 = 12
+priv const LIGHT_FLOATS: u64 = 20
+priv const LIGHT_BUFFER_FLOATS: u64 = 4 + MAX_LIGHTS * LIGHT_FLOATS
+pub const SHADOW_CELL_SIZE: u64 = 768
+priv const SHADOW_CELL_COLUMNS: u64 = 4
+priv const SHADOW_CELL_ROWS: u64 = 3
+priv const SHADOW_CELL_PADDING: f32 = 1.02
+priv const SHADOW_NEAR: f32 = 0.05
 
 @derive(Copy) pub struct Light {
-    pub at: math.Vec3
-    pub dir: math.Vec3
-    pub reach: f32
-    pub cone: f32
+    pub position: math.Vec3
+    pub direction: math.Vec3
+    pub range: f32
+    pub cone_angle: f32
     pub color: math.Vec3 = math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
-    pub fire: bool = false
-    pub still: bool = false
-    pub round: bool = false
-    pub holder: u32 = 0
+    pub is_fire: bool = false
+    pub is_static: bool = false
+    pub is_omnidirectional: bool = false
+    pub owner_id: u32 = 0
 }
 
-pub struct Cell { pub view: optics.View, pub at: math.Vec3, pub reach: f32, pub holder: u32, pub x: u64, pub y: u64 }
+pub struct ShadowCell { pub view: camera.View, pub position: math.Vec3, pub range: f32, pub owner_id: u32, pub x: u64, pub y: u64 }
 
 pub struct Lights {
-    priv posts: Vec<Light>
-    priv ids: Vec<str>
-    priv lit: Vec<bool>
-    priv carried: Vec<Light>
-    priv order: Vec<(f32, Light)>
-    pub cells: Vec<Cell>
-    pub data: Vec<f32>
-    pub map: plat.Tex
-    pub used: u64
-    pub on: bool
+    priv static_lights: Vec<Light>
+    priv static_ids: Vec<str>
+    priv static_enabled: Vec<bool>
+    priv dynamic_lights: Vec<Light>
+    priv sorted_lights: Vec<(f32, Light)>
+    pub shadow_cells: Vec<ShadowCell>
+    pub constants: Vec<f32>
+    pub shadow_map: platform.Texture
+    pub used_cells: u64
+    pub enabled: bool
 }
 
-pub fn Lights.new(gpu: plat.Gpu) -> Lights needs { plat.Rt } {
+pub fn Lights.new(gpu: platform.Gpu) -> Lights needs { platform.Rt } {
     let lights = Lights {
-        posts: [], ids: [], lit: [], carried: Vec.with_capacity(64), order: Vec.with_capacity(128), cells: [], data: Vec.filled(LAMPS_FLOATS, 0.0),
-        map: gpu.tex(.Depth32F, LAMP_PX * CELL_COLS, LAMP_PX * CELL_ROWS, true, false), used: 0, on: true
+        static_lights: [], static_ids: [], static_enabled: [], dynamic_lights: Vec.with_capacity(64), sorted_lights: Vec.with_capacity(128), shadow_cells: [], constants: Vec.filled(LIGHT_BUFFER_FLOATS, 0.0),
+        shadow_map: gpu.create_texture(.Depth32F, SHADOW_CELL_SIZE * SHADOW_CELL_COLUMNS, SHADOW_CELL_SIZE * SHADOW_CELL_ROWS, true, false), used_cells: 0, enabled: true
     }
-    for k in 0..CELL_COLS * CELL_ROWS {
-        lights.cells.push(
-            Cell { view: optics.View.new(), at: math.Vec3.ZERO, reach: 0.0, holder: 0, x: k % CELL_COLS * LAMP_PX, y: k / CELL_COLS * LAMP_PX }
+    for k in 0..SHADOW_CELL_COLUMNS * SHADOW_CELL_ROWS {
+        lights.shadow_cells.push(
+            ShadowCell { view: camera.View.new(), position: math.Vec3.ZERO, range: 0.0, owner_id: 0, x: k % SHADOW_CELL_COLUMNS * SHADOW_CELL_SIZE, y: k / SHADOW_CELL_COLUMNS * SHADOW_CELL_SIZE }
         )
     }
     lights
 }
 
 /// Must match `LAMP_ARGS` in `shaders/lighting.metal`.
-pub fn Lights.bind(lights: Lights, pass: plat.Pass) needs { plat.Rt } {
-    pass.fdata(13, lights.data)
-    pass.ftex(19, lights.map)
+pub fn Lights.bind(lights: Lights, pass: platform.RenderPass) needs { platform.Rt } {
+    pass.set_fragment_data(13, lights.constants)
+    pass.set_fragment_texture(19, lights.shadow_map)
 }
 
-pub fn Lights.hang(mut lights: Lights, id: str, light: Light) {
-    lights.posts.push(Light { still: true, ..light })
-    lights.ids.push(id.clone())
-    lights.lit.push(true)
+pub fn Lights.add_static(mut lights: Lights, id: str, light: Light) {
+    lights.static_lights.push(Light { is_static: true, ..light })
+    lights.static_ids.push(id.clone())
+    lights.static_enabled.push(true)
 }
 
-pub fn Lights.switch(mut lights: Lights, id: str, on: bool) { for i in 0..lights.ids.len() { if lights.ids[i] == id { lights.lit[i] = on } } }
+pub fn Lights.set_enabled(mut lights: Lights, id: str, on: bool) { for i in 0..lights.static_ids.len() { if lights.static_ids[i] == id { lights.static_enabled[i] = on } } }
 
-pub fn Lights.carry(mut lights: Lights, light: Light) { lights.carried.push(light) }
+pub fn Lights.add_dynamic(mut lights: Lights, light: Light) { lights.dynamic_lights.push(light) }
 
-pub fn Lights.place(mut lights: Lights, view: optics.View, focus: math.Vec3, night: f32) {
-    lights.used = 0
-    lights.data[0] = 0.0
-    lights.data[1] = night
-    lights.order.clear()
-    if lights.on && night > 0.001 {
-        let see = view.sight()
-        for i in 0..lights.posts.len() + lights.carried.len() {
-            if i < lights.posts.len() && !lights.lit[i] { continue }
-            let x = if i < lights.posts.len() { lights.posts[i] } else { lights.carried[i - lights.posts.len()] }
-            let r = if x.cone > 0.0 { x.reach * 0.55 } else { x.reach }
-            let c = if x.cone > 0.0 { x.at.add(x.dir.scale(x.reach * 0.5)) } else { x.at }
+pub fn Lights.update(mut lights: Lights, view: camera.View, focus: math.Vec3, night: f32) {
+    lights.used_cells = 0
+    lights.constants[0] = 0.0
+    lights.constants[1] = night
+    lights.sorted_lights.clear()
+    if lights.enabled && night > 0.001 {
+        let see = view.frustum()
+        for i in 0..lights.static_lights.len() + lights.dynamic_lights.len() {
+            if i < lights.static_lights.len() && !lights.static_enabled[i] { continue }
+            let x = if i < lights.static_lights.len() { lights.static_lights[i] } else { lights.dynamic_lights[i - lights.static_lights.len()] }
+            let r = if x.cone_angle > 0.0 { x.range * 0.55 } else { x.range }
+            let c = if x.cone_angle > 0.0 { x.position.add(x.direction.scale(x.range * 0.5)) } else { x.position }
             let e = math.Vec3.new(r, r, r)
-            if !see.sees(c.sub(e), c.add(e)) { continue }
-            lights.order.push((math.Vec2.new(x.at.x - focus.x, x.at.z - focus.z).length(), x))
+            if !see.intersects_box(c.sub(e), c.add(e)) { continue }
+            lights.sorted_lights.push((math.Vec2.new(x.position.x - focus.x, x.position.z - focus.z).length(), x))
         }
     }
-    lights.carried.clear()
-    if lights.order.len() == 0 { return }
-    lights.order.sort_by { a, b => std.Ord.cmp((a.0 * 100.0).to_i64(), (b.0 * 100.0).to_i64()) }
-    let n = std.num.min(lights.order.len(), MOST_LAMPS)
-    lights.data[0] = n.to_f32()
-    lights.data[2] = 1.0 / LAMP_PX.to_f32()
-    lights.data[3] = CELL_ROOM
+    lights.dynamic_lights.clear()
+    if lights.sorted_lights.len() == 0 { return }
+    lights.sorted_lights.sort_by { a, b => std.Ord.cmp((a.0 * 100.0).to_i64(), (b.0 * 100.0).to_i64()) }
+    let n = std.num.min(lights.sorted_lights.len(), MAX_LIGHTS)
+    lights.constants[0] = n.to_f32()
+    lights.constants[2] = 1.0 / SHADOW_CELL_SIZE.to_f32()
+    lights.constants[3] = SHADOW_CELL_PADDING
     let lamps: u64 = 0
     let beams: u64 = 0
     for i in 0..n {
-        let (_, x) = lights.order[i]
+        let (_, x) = lights.sorted_lights[i]
         let first = -1.0
         let side = math.Vec3.X
-        let wide: f32 = CELL_ROOM
-        if x.cone > 0.0 { wide = std.f32.tan(x.cone) * CELL_ROOM }
-        let room = lights.used + (if x.cone > 0.0 { 1 } else if x.round { 6 } else { 5 }) <= lights.cells.len()
-        let shaded = room && !x.fire && (if x.still { lamps < 2 } else { beams < 2 })
-        if x.cone > 0.0 {
-            side = (if std.f32.abs(x.dir.y) > 0.98 { math.Vec3.Z } else { math.Vec3.Y }).cross(x.dir.scale(-1.0)).normalize_or_zero()
+        let wide: f32 = SHADOW_CELL_PADDING
+        if x.cone_angle > 0.0 { wide = std.f32.tan(x.cone_angle) * SHADOW_CELL_PADDING }
+        let room = lights.used_cells + (if x.cone_angle > 0.0 { 1 } else if x.is_omnidirectional { 6 } else { 5 }) <= lights.shadow_cells.len()
+        let shaded = room && !x.is_fire && (if x.is_static { lamps < 2 } else { beams < 2 })
+        if x.cone_angle > 0.0 {
+            side = (if std.f32.abs(x.direction.y) > 0.98 { math.Vec3.Z } else { math.Vec3.Y }).cross(x.direction.scale(-1.0)).normalize_or_zero()
             if shaded {
-                first = lights.used.to_f32()
-                lights.cell(x, side, x.dir.scale(-1.0), wide, view)
+                first = lights.used_cells.to_f32()
+                lights.add_shadow_cell(x, side, x.direction.scale(-1.0), wide, view)
             }
         } else if shaded {
-            first = lights.used.to_f32()
-            lights.cell(x, math.Vec3.X, math.Vec3.Y, wide, view)
-            lights.cell(x, math.Vec3.Z, math.Vec3.NEG_X, wide, view)
-            lights.cell(x, math.Vec3.NEG_Z, math.Vec3.X, wide, view)
-            lights.cell(x, math.Vec3.NEG_X, math.Vec3.NEG_Z, wide, view)
-            lights.cell(x, math.Vec3.X, math.Vec3.Z, wide, view)
-            if x.round { lights.cell(x, math.Vec3.X, math.Vec3.NEG_Y, wide, view) }
+            first = lights.used_cells.to_f32()
+            lights.add_shadow_cell(x, math.Vec3.X, math.Vec3.Y, wide, view)
+            lights.add_shadow_cell(x, math.Vec3.Z, math.Vec3.NEG_X, wide, view)
+            lights.add_shadow_cell(x, math.Vec3.NEG_Z, math.Vec3.X, wide, view)
+            lights.add_shadow_cell(x, math.Vec3.NEG_X, math.Vec3.NEG_Z, wide, view)
+            lights.add_shadow_cell(x, math.Vec3.X, math.Vec3.Z, wide, view)
+            if x.is_omnidirectional { lights.add_shadow_cell(x, math.Vec3.X, math.Vec3.NEG_Y, wide, view) }
         }
-        if shaded { if x.still { lamps += 1 } else { beams += 1 } }
-        let o = 4 + i * LAMP_FLOATS
+        if shaded { if x.is_static { lamps += 1 } else { beams += 1 } }
+        let o = 4 + i * LIGHT_FLOATS
         let row = [
-            x.at.x, x.at.y, x.at.z, x.reach,
-            x.dir.x, x.dir.y, x.dir.z, if x.cone > 0.0 { std.f32.cos(x.cone) } else { -2.0 },
+            x.position.x, x.position.y, x.position.z, x.range,
+            x.direction.x, x.direction.y, x.direction.z, if x.cone_angle > 0.0 { std.f32.cos(x.cone_angle) } else { -2.0 },
             side.x, side.y, side.z, wide,
-            if x.fire { 1.0 } else { 0.0 }, first, if x.round { 1.0 } else { 0.0 }, 0.0f32,
+            if x.is_fire { 1.0 } else { 0.0 }, first, if x.is_omnidirectional { 1.0 } else { 0.0 }, 0.0f32,
             x.color.x, x.color.y, x.color.z, 0.0,
         ]
-        for k in 0..LAMP_FLOATS { lights.data[o + k] = row[k] }
+        for k in 0..LIGHT_FLOATS { lights.constants[o + k] = row[k] }
     }
 }
 
-priv fn Lights.cell(mut lights: Lights, light: Light, right: math.Vec3, back: math.Vec3, tan_half: f32, view: optics.View) {
-    let used = lights.used
-    lights.used += 1
+priv fn Lights.add_shadow_cell(mut lights: Lights, light: Light, right: math.Vec3, back: math.Vec3, tan_half: f32, view: camera.View) {
+    let used = lights.used_cells
+    lights.used_cells += 1
     let up = back.cross(right)
-    let cam = optics.Camera { eye: light.at, right, up, back, tan_half, near: CELL_NEAR }
-    lights.cells[used].at = light.at
-    lights.cells[used].reach = light.reach
-    lights.cells[used].holder = light.holder
-    lights.cells[used].view.look(cam, view, LAMP_PX)
+    let cam = camera.Camera { eye: light.position, right, up, back, tan_half_fov: tan_half, near: SHADOW_NEAR }
+    lights.shadow_cells[used].position = light.position
+    lights.shadow_cells[used].range = light.range
+    lights.shadow_cells[used].owner_id = light.owner_id
+    lights.shadow_cells[used].view.set_shadow_camera(cam, view, SHADOW_CELL_SIZE)
 }
 

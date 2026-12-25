@@ -1,0 +1,191 @@
+namespace collision
+
+pub struct FloorGrid { origin: math.Vec2, cols: u64, rows: u64, heights: copy_on_write.FloatArray }
+
+priv const FLOOR_CELL_SIZE: f32 = 0.25
+priv const MAX_CELL_STEP: f32 = 0.4
+
+pub fn FloorGrid.empty() -> FloorGrid { FloorGrid { origin: math.Vec2.ZERO, cols: 0, rows: 0, heights: copy_on_write.FloatArray.new([]) } }
+
+priv fn Structure.walkable_height(space: Structure, q: math.Vec2) -> f32 {
+    if space.kind == .House {
+        if q.x > space.min.x && q.x < space.max.x && q.y > space.min.y && q.y < space.max.y { return space.floor_height }
+        if space.door is .Some(door) {
+            let p = space.to_world(q).sub(door.center)
+            let u = door.end.sub(door.start).normalize_or_zero()
+            let out = p.dot(door.outward)
+            if p.dot(u).abs() < door.half_width - WALL_CLEARANCE + 0.05 && out < DOORSTEP_LENGTH + 0.1 && out > -0.6 { return space.floor_height }
+        }
+        if space.is_damaged() {
+            for i in 0..space.wall_faces.len() { if space.breached_faces.get(i) != 0 && space.wall_faces[i].is_in_front(q, 0.6, DOORSTEP_LENGTH + 0.1) { return space.floor_height } }
+        }
+        return NO_FLOOR
+    }
+    for plate in space.floor_plates { if plate.distance_to(q) <= 0.0 { return plate.height_at(q) } }
+    if space.apron is .Some(plate) { if q.x > plate.min.x && q.x <= plate.max.x && q.y > plate.min.y && q.y < plate.max.y { return plate.height_at(q) } }
+    NO_FLOOR
+}
+
+fn Structure.build_floor_grid(space: Structure, solids: Colliders) -> FloorGrid {
+    if space.kind == .Tunnel || space.kind == .Dugout { return FloorGrid.empty() }
+    let half = space.half_size.add(vec2(1.0, 1.0))
+    if space.kind == .Tower {
+        half = math.Vec2.ZERO
+        for plate in space.floor_plates { half = half.max(plate.min.abs()).max(plate.max.abs()) }
+    }
+    let cols = (half.x * 2.0 / FLOOR_CELL_SIZE).ceil().to_u64() + 1
+    let rows = (half.y * 2.0 / FLOOR_CELL_SIZE).ceil().to_u64() + 1
+    let floor: Vec<f32> = Vec.filled(cols * rows, NO_FLOOR)
+    let lo = half.neg()
+    for r in 0..rows {
+        for c in 0..cols {
+            let q = lo.add(vec2(c.to_f32(), r.to_f32()).scale(FLOOR_CELL_SIZE))
+            let y = space.walkable_height(q)
+            if y > NO_FLOOR && solids.is_clear(space.to_world(q), WALL_CLEARANCE, y) { floor[r * cols + c] = y }
+        }
+    }
+    FloorGrid { origin: lo, cols, rows, heights: copy_on_write.FloatArray.new(floor) }
+}
+
+fn WallFace.is_in_front(face: WallFace, q: math.Vec2, deep: f32, far: f32) -> bool {
+    let e = face.end.sub(face.start)
+    let p = q.sub(face.start)
+    let u = p.dot(e)
+    let out = p.dot(face.normal)
+    u >= 0.0 && u <= e.length_sq() && out < far && out > -deep
+}
+
+pub fn Structure.rebuild_floor_grid_near(space: Structure, solids: Colliders, at: math.Vec2, r: f32) {
+    let grid: view FloorGrid = space.floor_grid
+    if grid.cols == 0 { return }
+    let q = space.to_local(at)
+    let from = q.sub(vec2(r, r)).sub(grid.origin).scale(1.0 / FLOOR_CELL_SIZE).max(math.Vec2.ZERO)
+    let to = q.add(vec2(r, r)).sub(grid.origin).scale(1.0 / FLOOR_CELL_SIZE).max(math.Vec2.ZERO)
+    for z in from.y.to_u64()..std.num.min(to.y.to_u64() + 2, grid.rows) {
+        for c in from.x.to_u64()..std.num.min(to.x.to_u64() + 2, grid.cols) {
+            let p = grid.origin.add(vec2(c.to_f32(), z.to_f32()).scale(FLOOR_CELL_SIZE))
+            let y = space.walkable_height(p)
+            grid.heights.set(z * grid.cols + c, if y > NO_FLOOR && solids.is_clear(space.to_world(p), WALL_CLEARANCE, y) { y } else { NO_FLOOR })
+        }
+    }
+}
+
+priv fn FloorGrid.cell_position(grid: FloorGrid, i: u64) -> math.Vec2 { grid.origin.add(vec2((i % grid.cols).to_f32(), (i / grid.cols).to_f32()).scale(FLOOR_CELL_SIZE)) }
+
+pub fn Structure.is_room_at(space: Structure, p: math.Vec2) -> bool { space.kind == .House && space.floor_at(p).is_some() }
+pub fn Structure.floor_at(space: Structure, p: math.Vec2) -> Option<f32> {
+    if space.kind == .Tunnel {
+        let (off, gone, h, _) = space.project_on_center_line(p)
+        return if off <= space.half_width - WALL_CLEARANCE && gone > space.tunnel_profile.mouth_length * 0.6 && gone < space.tunnel_length() - space.tunnel_profile.mouth_length * 0.6 { .Some(h) } else { .None }
+    }
+    let q = space.to_local(p)
+    let grid: view FloorGrid = space.floor_grid
+    if grid.cols == 0 || space.kind == .House && (q.x.abs() > space.half_size.x || q.y.abs() > space.half_size.y) { return .None }
+    let c = (q.x - grid.origin.x) / FLOOR_CELL_SIZE + 0.5
+    let r = (q.y - grid.origin.y) / FLOOR_CELL_SIZE + 0.5
+    if c < 0.0 || r < 0.0 || c.to_u64() >= grid.cols || r.to_u64() >= grid.rows { return .None }
+    let y = grid.heights.get(r.to_u64() * grid.cols + c.to_u64())
+    if y == NO_FLOOR { .None } else { .Some(y) }
+}
+
+priv fn FloorGrid.find_nearest(grid: FloorGrid, q: math.Vec2, known: [f32]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least = std.f32.INFINITY
+    for i in 0..grid.heights.len() {
+        if grid.heights.get(i) <= NO_FLOOR || (known.len() > 0 && known[i] == std.f32.INFINITY) { continue }
+        let d = grid.cell_position(i).distance_sq(q)
+        if d < least {
+            least = d
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+priv fn FloorGrid.is_straight(grid: FloorGrid, a: math.Vec2, b: math.Vec2) -> bool {
+    let n = (a.distance(b) / 0.1).ceil().to_u64()
+    let was = NO_FLOOR
+    for k in 1..n {
+        let q = a.lerp(b, k.to_f32() / n.to_f32())
+        let c = std.f32.round((q.x - grid.origin.x) / FLOOR_CELL_SIZE)
+        let r = std.f32.round((q.y - grid.origin.y) / FLOOR_CELL_SIZE)
+        if c < 0.0 || r < 0.0 || c >= grid.cols.to_f32() || r >= grid.rows.to_f32() { return false }
+        let y = grid.heights.get(r.to_u64() * grid.cols + c.to_u64())
+        if y <= NO_FLOOR || (was > NO_FLOOR && (y - was).abs() > MAX_CELL_STEP) { return false }
+        was = y
+    }
+    true
+}
+
+priv fn heap_key(price: f32, i: u64) -> u64 { ~(price.to_bits().to_u64() << 32 | i) }
+
+pub fn Structure.find_path(space: Structure, from: math.Vec2, to: math.Vec2, mut out: Vec<math.Vec2>) -> bool {
+    push_point(mut out, from)
+    if space.kind == .Tunnel {
+        let (_, a, _, _) = space.project_on_center_line(from)
+        let (_, b, _, _) = space.project_on_center_line(to)
+        let gone: Vec<f32> = [0.0]
+        for i in 1..space.center_line.len() { gone.push(gone[i - 1] + vec2(space.center_line[i - 1].x, space.center_line[i - 1].z).distance(vec2(space.center_line[i].x, space.center_line[i].z))) }
+        for n in 0..space.center_line.len() {
+            let i = if b > a { n } else { space.center_line.len() - 1 - n }
+            if (gone[i] > a + 0.1 && gone[i] < b - 0.1) || (gone[i] < a - 0.1 && gone[i] > b + 0.1) { push_point(mut out, vec2(space.center_line[i].x, space.center_line[i].z)) }
+        }
+        push_point(mut out, to)
+        return true
+    }
+    let grid = space.floor_grid
+    let a = space.to_local(from)
+    let b = space.to_local(to)
+    let .Some(start) = grid.find_nearest(a, []) else { return false }
+    let cost: Vec<f32> = Vec.filled(grid.heights.len(), std.f32.INFINITY)
+    let back: Vec<u32> = Vec.filled(grid.heights.len(), 0)
+    let open: std.BinaryHeap<u64> = std.BinaryHeap.new()
+    cost[start] = 0.0
+    open.push(heap_key(0.0, start))
+    while open.pop() is .Some(top) {
+        let here = std.f32.from_bits((~top >> 32).to_u32())
+        let i = ~top & 0xFFFFFFFF
+        if here > cost[i] { continue }
+        let c = (i % grid.cols).to_i64()
+        let r = (i / grid.cols).to_i64()
+        for (dc, dr) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+            let x = c + dc
+            let y = r + dr
+            if x < 0 || y < 0 || x >= grid.cols.to_i64() || y >= grid.rows.to_i64() { continue }
+            let j = (y * grid.cols.to_i64() + x).to_u64()
+            if grid.heights.get(j) <= NO_FLOOR || (grid.heights.get(j) - grid.heights.get(i)).abs() > MAX_CELL_STEP { continue }
+            if dc != 0 && dr != 0
+                    && (grid.heights.get((r * grid.cols.to_i64() + x).to_u64()) <= NO_FLOOR || grid.heights.get((y * grid.cols.to_i64() + c).to_u64()) <= NO_FLOOR) {
+                continue
+            }
+            let d = here + (if dc != 0 && dr != 0 { 1.41421356f32 } else { 1.0 })
+            if d >= cost[j] { continue }
+            cost[j] = d
+            back[j] = i.to_u32()
+            open.push(heap_key(d, j))
+        }
+    }
+    let .Some(end) = grid.find_nearest(b, cost) else { return false }
+    let cells: Vec<math.Vec2> = []
+    let i = end
+    while i != start {
+        cells.push(grid.cell_position(i))
+        i = back[i].to_u64()
+    }
+    cells.push(grid.cell_position(start))
+    cells.reverse()
+    if cells[cells.len() - 1].distance(b) < FLOOR_CELL_SIZE { cells.push(b) }
+    let at = a
+    let k: u64 = 0
+    while k < cells.len() {
+        let far = k
+        for j in k..cells.len() { if grid.is_straight(at, cells[j]) { far = j } }
+        push_point(mut out, space.to_world(cells[far]))
+        at = cells[far]
+        k = far + 1
+    }
+    true
+}
+
+pub fn push_point(mut out: Vec<math.Vec2>, p: math.Vec2) { if out.len() == 0 || out[out.len() - 1].distance(p) > 0.02 { out.push(p) } }
+

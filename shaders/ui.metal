@@ -19,7 +19,7 @@ vertex Drawn ui_vs(uint i [[vertex_id]], device const Mark* marks [[buffer(0)]],
     return o;
 }
 
-#include "ui_marks.metal"
+#include "ui_icons.metal"
 
 fragment float4 ui_fs(Drawn v [[stage_in]], texture2d<float> glyphs [[texture(0)]], texture2d<float> grain [[texture(1)]],
                       texture2d<float> picture [[texture(2)]], texture2d<float> field [[texture(3)]],

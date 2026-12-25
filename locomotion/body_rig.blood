@@ -1,0 +1,173 @@
+namespace locomotion
+
+@derive(Copy) pub struct Leg {
+    pub upper_bone: u64
+    pub lower_bone: u64
+    pub foot_bone: Option<u64> = .None
+    pub hip: math.Vec3
+    pub knee: math.Vec3
+    pub foot: math.Vec3
+    pub upper_length: f32
+    pub lower_length: f32
+}
+
+pub struct LegConfig { pub upper_bone: str, pub lower_bone: str, pub foot_bone: Option<str> = .None, pub knee: Option<math.Vec3> = .None }
+
+pub struct BodyConfig {
+    pub scale: f32 = 1.0
+    pub forward: math.Vec3 = math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    pub legs: Vec<LegConfig>
+    pub gait_clips: Vec<str>
+    pub pose_clips: Vec<str> = []
+    pub breath_clip: Option<str> = .None
+    pub ground_tolerance: f32 = 0.010
+}
+
+pub struct Gait { pub clip: skeleton.Clip, pub duration: f32, pub speed: f32, pub touchdown_phases: Vec<f32>, pub stance_fractions: Vec<f32> }
+
+pub struct BodyRig {
+    pub rig: skeleton.Rig
+    pub scale: f32
+    pub forward: math.Vec3
+    pub forward_angle: f32
+    pub rest_positions: Vec<math.Vec3>
+    pub legs: Vec<Leg>
+    pub gaits: Vec<Gait>
+    pub pose_clips: Vec<skeleton.Clip>
+    pub breath_clip: Option<skeleton.Clip>
+    swing_curve: Vec<math.Vec2>
+    is_below_foot: Vec<bool>
+    front_leg_offset: f32
+    rear_leg_offset: f32
+}
+
+pub const MAX_LEGS: u64 = 8
+pub const MAX_GAITS: u64 = 4
+priv const GAIT_SAMPLES: u64 = 160
+priv const SWING_CURVE_POINTS: u64 = 9
+
+pub fn BodyRig.new(move rig: skeleton.Rig, plan: BodyConfig) -> BodyRig fails { skeleton.RigError } {
+    let legs: Vec<Leg> = []
+    let rest = [bone.position.scale(plan.scale) for bone in rig.model_rest_pose]
+    for leg in plan.legs {
+        let up = rig.get_bone(leg.upper_bone)?
+        let low = rig.get_bone(leg.lower_bone)?
+        let sole: Option<u64> = if leg.foot_bone is .Some(name) { .Some(rig.get_bone(name)?) } else { .None }
+        let knee = if leg.knee is .Some(at) { at.scale(plan.scale) } else { rest[low] }
+        let end = rest[sole ?? low]
+        legs.push(Leg { upper_bone: up, lower_bone: low, foot_bone: sole, hip: rest[up], knee, foot: end, upper_length: knee.distance(rest[up]), lower_length: end.distance(knee) })
+    }
+    if legs.len() == 0 || legs.len() > MAX_LEGS { fail skeleton.RigError { message: "a body walks on 1 to $MAX_LEGS legs" } }
+    if plan.gait_clips.len() == 0 || plan.gait_clips.len() > MAX_GAITS { fail skeleton.RigError { message: "a body has 1 to $MAX_GAITS gaits" } }
+    let poses: Vec<skeleton.Clip> = []
+    for name in plan.pose_clips { poses.push(rig.get_clip(name)?) }
+    let breath: Option<skeleton.Clip> = if plan.breath_clip is .Some(name) { .Some(rig.get_clip(name)?) } else { .None }
+    let build = BodyRig {
+        scale: plan.scale, forward: plan.forward, forward_angle: std.f32.atan2(plan.forward.z, plan.forward.x), rest_positions: rest, legs, gaits: [], pose_clips: poses, breath_clip: breath, swing_curve: [], is_below_foot: [],
+        front_leg_offset: -1.0e9, rear_leg_offset: 1.0e9, rig: move rig,
+    }
+    for leg in build.legs {
+        build.front_leg_offset = std.f32.max(build.front_leg_offset, leg.foot.dot(plan.forward))
+        build.rear_leg_offset = std.f32.min(build.rear_leg_offset, leg.foot.dot(plan.forward))
+    }
+    if build.front_leg_offset - build.rear_leg_offset < 0.2 * build.leg_length() {
+        build.front_leg_offset += 0.2 * build.leg_length()
+        build.rear_leg_offset -= 0.2 * build.leg_length()
+    }
+    for name in plan.gait_clips { build.analyze_gait(build.rig.get_clip(name)?, plan.ground_tolerance) }
+    build.analyze_swing()
+    for n in 0..build.legs.len() {
+        let sole = build.legs[n].foot_bone
+        for bone in 0..build.rest_positions.len() {
+            let hangs = if sole is .Some(on) { build.is_descendant(bone, on) } else { false }
+            build.is_below_foot.push(hangs)
+        }
+    }
+    build
+}
+
+pub fn BodyRig.leg_length(build: BodyRig) -> f32 {
+    let last = build.legs[build.legs.len() - 1]
+    last.upper_length + last.lower_length
+}
+
+priv fn BodyRig.is_descendant(build: BodyRig, bone: u64, on: u64) -> bool {
+    let at = bone.to_i64()
+    while at > on.to_i64() { at = build.rig.parents[at.to_u64()] }
+    at == on.to_i64()
+}
+
+pub fn BodyRig.sample_model_space(build: BodyRig, clip: skeleton.Clip, t: f32, bone: u64) -> skeleton.BoneTransform {
+    let out = build.rig.sample(clip, t, bone)
+    let at = build.rig.parents[bone]
+    while at >= 0 {
+        out = build.rig.sample(clip, t, at.to_u64()).compose(out)
+        at = build.rig.parents[at.to_u64()]
+    }
+    out
+}
+
+priv fn BodyRig.foot_position(build: BodyRig, clip: skeleton.Clip, t: f32, leg: Leg) -> math.Vec3 { build.sample_model_space(clip, t, leg.foot_bone ?? leg.lower_bone).position.scale(build.scale) }
+
+priv fn BodyRig.analyze_gait(mut build: BodyRig, clip: skeleton.Clip, within: f32) {
+    let long = build.rig.duration(clip)
+    let legs = build.legs.len()
+    let gait = Gait { clip, duration: long, speed: 0.0, touchdown_phases: Vec.filled(legs, 0.0), stance_fractions: Vec.filled(legs, 0.5) }
+    let sum: f32 = 0.0
+    for k in 0..legs {
+        let at = [build.foot_position(clip, long * i.to_f32() / GAIT_SAMPLES.to_f32(), build.legs[k]) for i in 0..GAIT_SAMPLES]
+        let low: f32 = 1.0e9
+        for p in at { low = std.f32.min(low, p.y) }
+        let on = [p.y < low + within * build.leg_length() for p in at]
+        let best: u64 = 0
+        let first: u64 = 0
+        for i in 0..GAIT_SAMPLES {
+            if !on[i] || on[(i + GAIT_SAMPLES - 1) % GAIT_SAMPLES] { continue }
+            let n: u64 = 0
+            while n < GAIT_SAMPLES && on[(i + n) % GAIT_SAMPLES] { n += 1 }
+            if n > best {
+                best = n
+                first = i
+            }
+        }
+        if best < 2 { continue }
+        gait.touchdown_phases[k] = first.to_f32() / GAIT_SAMPLES.to_f32()
+        gait.stance_fractions[k] = (best - 1).to_f32() / GAIT_SAMPLES.to_f32()
+        sum += at[first].sub(at[(first + best - 1) % GAIT_SAMPLES]).dot(build.forward) / (gait.stance_fractions[k] * long)
+    }
+    gait.speed = std.f32.max(sum / legs.to_f32(), 0.05)
+    build.gaits.push(gait)
+}
+
+priv fn BodyRig.analyze_swing(mut build: BodyRig) {
+    for k in 0..build.legs.len() {
+        let leg = build.legs[k]
+        let (clip, long, lands, stands) = (build.gaits[0].clip, build.gaits[0].duration, build.gaits[0].touchdown_phases[k], build.gaits[0].stance_fractions[k])
+        let from = lands + stands
+        let a = build.foot_position(clip, skeleton.fract(from) * long, leg)
+        let z = build.foot_position(clip, skeleton.fract(lands) * long, leg)
+        for i in 0..SWING_CURVE_POINTS {
+            let t = i.to_f32() / (SWING_CURVE_POINTS - 1).to_f32()
+            let p = build.foot_position(clip, skeleton.fract(from + (1.0 - stands) * t) * long, leg)
+            let along = skeleton.saturate(p.sub(a).dot(build.forward) / std.f32.max(z.sub(a).dot(build.forward), 0.01))
+            build.swing_curve.push(math.Vec2.new(
+                if i == 0 { 0.0 } else if i == SWING_CURVE_POINTS - 1 { 1.0 } else { along }, std.f32.max(p.y - std.f32.lerp(a.y, z.y, t), 0.0)
+            ))
+        }
+    }
+}
+
+pub fn BodyRig.swing_point(build: BodyRig, k: u64, u: f32) -> math.Vec2 {
+    let x = skeleton.saturate(u) * (SWING_CURVE_POINTS - 1).to_f32()
+    let i = std.num.min(x.to_u64(), SWING_CURVE_POINTS - 2)
+    build.swing_curve[k * SWING_CURVE_POINTS + i].lerp(build.swing_curve[k * SWING_CURVE_POINTS + i + 1], x - i.to_f32())
+}
+
+@derive(Copy) pub struct FootPhase { pub is_grounded: bool, pub progress: f32 }
+
+pub fn compute_foot_phase(phase: f32, lands: f32, stands: f32) -> FootPhase {
+    let x = skeleton.fract(phase - lands)
+    if x < stands { FootPhase { is_grounded: true, progress: x / stands } } else { FootPhase { is_grounded: false, progress: (x - stands) / (1.0 - stands) } }
+}
+
+pub fn Gait.foot_phase(gait: Gait, k: u64, phase: f32) -> FootPhase { compute_foot_phase(phase, gait.touchdown_phases[k], gait.stance_fractions[k]) }

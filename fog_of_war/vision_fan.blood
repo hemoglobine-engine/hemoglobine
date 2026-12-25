@@ -1,0 +1,128 @@
+namespace fog_of_war
+
+pub const RAYS: u64 = 96
+pub const RINGS: u64 = 64
+pub const COLS: u64 = RAYS + 2
+pub const ROWS: u64 = RINGS + 2
+
+@derive(Copy) pub struct VisionSector {
+    pub position: math.Vec2, pub eye_height: f32, pub heading: f32, pub half_angle: f32, pub range: f32, pub night_range: f32 = NO_NIGHT_LIMIT
+}
+
+@derive(Copy) pub struct Occluder { pub distance: f32, pub min_slope: f32, pub max_slope: f32 }
+
+@derive(Copy) pub struct FanConfig { pub target_heights: [f32; 3] = [1.6, 1.0, 0.3], pub sample_spacing: f32 = 1.0, pub rays_per_update: u64 = 12 }
+
+pub struct VisionFan {
+    pub sector: VisionSector
+    pub nodes: Vec<u32>
+    pub version: u64
+    priv config: FanConfig
+    priv next_ray: u64
+    priv next_sector: VisionSector
+    priv raw_zones: Vec<u8>
+    priv occluders: Vec<Occluder>
+    priv light_pools: Vec<LightPool>
+}
+
+pub fn VisionFan.new(watch: VisionSector, heads: FanConfig) -> VisionFan {
+    VisionFan {
+        sector: watch, nodes: Vec.filled(COLS * ROWS, 0), version: 0, config: heads, next_ray: 0, next_sector: watch, raw_zones: Vec.filled(RAYS * (RINGS + 1), 0)
+        occluders: Vec.with_capacity(64), light_pools: []
+    }
+}
+
+priv fn VisionSector.is_similar(watch: VisionSector, was: VisionSector) -> bool {
+    was.position.distance_sq(watch.position) < 0.06 && (was.heading - watch.heading).abs() < 0.05 && (was.eye_height - watch.eye_height).abs() < 0.1
+            && (was.range - watch.range).abs() < 0.02 * watch.range && (was.night_range - watch.night_range).abs() < 0.02 * watch.night_range
+}
+
+pub fn VisionFan.update<R: SightTerrain>(
+    mut fan: VisionFan, relief: R, watch: VisionSector, pools: [LightPool], carries: (u64, u64) -> f32, hides: (VisionSector, math.Vec2, mut Vec<Occluder>) -> ()
+) {
+    if fan.next_ray == 0 {
+        if fan.version > 0 && watch.is_similar(fan.next_sector) && (watch.night_range >= watch.range || are_pools_similar(pools, fan.light_pools)) { return }
+        fan.next_sector = watch
+        fan.light_pools.clear()
+        for pool in pools { fan.light_pools.push(pool) }
+    }
+    for _ in 0..fan.config.rays_per_update {
+        fan.cast_ray(relief, carries, hides)
+        fan.next_ray += 1
+        if fan.next_ray == RAYS { break }
+    }
+    if fan.next_ray < RAYS { return }
+    fan.next_ray = 0
+    fan.sector = fan.next_sector
+    fan.smooth_nodes()
+    fan.version += 1
+}
+
+priv fn VisionFan.cast_ray<R: SightTerrain>(
+    mut fan: VisionFan, relief: R, carries: (u64, u64) -> f32, hides: (VisionSector, math.Vec2, mut Vec<Occluder>) -> ()
+) {
+    let grid = relief.grid()
+    let next = fan.next_sector
+    let a = next.heading - next.half_angle + next.half_angle * 2.0 * fan.next_ray.to_f32() / (RAYS - 1).to_f32()
+    let (sn, cs) = std.f32.sin_cos(a)
+    let u = math.Vec2.new(cs, sn)
+    let row = fan.next_ray * (RINGS + 1)
+    fan.raw_zones[row] = 3
+    fan.occluders.clear()
+    hides(next, u, mut fan.occluders)
+    let highest: f32 = -1.0e9
+    let each = fan.config.sample_spacing
+    let s = each
+    for r in 1..RINGS + 1 {
+        let d = next.range * r.to_f32() / RINGS.to_f32()
+        while s <= d - each {
+            highest = std.f32.max(highest, (relief.height(grid.cell_index(next.position.add(u.scale(s)))) - next.eye_height) / s)
+            s += each
+        }
+        let q = next.position.add(u.scale(d))
+        if q.x < 0.0 || q.y < 0.0 || q.x >= grid.cols.to_f32() * grid.cell_size || q.y >= grid.rows.to_f32() * grid.cell_size {
+            fan.raw_zones[row + r] = 0
+            continue
+        }
+        if d > next.night_range {
+            let lit = for pool in fan.light_pools { if pool.contains(q) { break true } } else { false }
+            if !lit {
+                fan.raw_zones[row + r] = 0
+                continue
+            }
+        }
+        let c = grid.cell_index(q)
+        let zone: u8 = 0
+        for k in 0..3 {
+            if d > next.range * carries(c, k) { break }
+            let slope = (relief.height(c) + fan.config.target_heights[k] - next.eye_height) / d
+            if slope < highest { break }
+            let hidden = for hide in fan.occluders { if hide.distance < d - 0.3 && slope > hide.min_slope && slope < hide.max_slope { break true } } else { false }
+            if hidden { break }
+            zone += 1
+        }
+        fan.raw_zones[row + r] = zone
+    }
+}
+
+priv fn VisionFan.smooth_nodes(mut fan: VisionFan) {
+    let rings = RINGS + 1
+    for c in 0..COLS { for r in 0..ROWS {
+        let word: u32 = 0
+        if c > 0 && c <= RAYS && r < rings {
+            let i = (c - 1).to_i64()
+            for z in 0..3 {
+                let n: u32 = 0
+                let all: u32 = 0
+                for di in -2i64..3 { for dr in -1i64..2 {
+                    let a = std.num.clamp(i + di, 0, RAYS.to_i64() - 1).to_u64()
+                    let b = std.num.clamp(r.to_i64() + dr, 0, rings.to_i64() - 1).to_u64()
+                    if fan.raw_zones[a * rings + b].to_u64() > z { n += 1 }
+                    all += 1
+                } }
+                word = word | (n * 255 / all) << (z.to_u32() * 8)
+            }
+        }
+        fan.nodes[r * COLS + c] = word
+    } }
+}

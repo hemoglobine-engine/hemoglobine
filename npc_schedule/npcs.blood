@@ -1,0 +1,211 @@
+namespace npc_schedule
+
+@derive(Copy) pub struct ScheduleStop<D: Copy> {
+    pub start_minute: f32
+    pub position: math.Vec2
+    pub activity: D
+    pub facing: Option<f32> = .None
+    pub patrol: Option<u64> = .None
+}
+
+pub struct Npc<D: Copy> {
+    pub id: u64
+    pub stops: Vec<ScheduleStop<D>>
+    pub position: math.Vec2
+    pub previous_position: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub facing: f32 = 0.0
+    pub speed: f32 = 1.4
+    pub stop_index: u64 = 0
+    pub has_arrived: bool = false
+    pub time_at_stop: f32 = 0.0
+    pub moving: bool = false
+    pub goal: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    priv yield_offset: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    priv stuck_time: f32 = 0.0
+    priv wait_time: f32 = 0.0
+    priv retries: u32 = 0
+}
+
+pub fn Npc.activity<D: Copy>(person: Npc<D>) -> D { person.stops[person.stop_index].activity }
+
+pub struct Npcs<D: Copy> {
+    pub list: Vec<Npc<D>> = []
+    pub patrols: Vec<Patrol> = []
+    pub avoidance: CrowdAvoidance = CrowdAvoidance {}
+    pub min_spacing: f32 = 0.75
+    pub follow_distance: f32 = 2.0
+    pub teleport_minutes: f32 = 15.0
+    pub minute: f32 = -1.0
+    priv neighbors: Vec<Neighbor> = []
+}
+
+priv const STUCK_TIMEOUT: f32 = 1.0
+priv const SIDESTEP_SPEED: f32 = 0.95
+
+pub fn Npcs.new<D: Copy>() -> Npcs<D> { Npcs {} }
+
+pub fn Npcs.add<D: Copy>(mut folk: Npcs<D>, who: u64, at: math.Vec2, move stops: Vec<ScheduleStop<D>>) {
+    folk.list.push(Npc { id: who, stops: move stops, position: at, previous_position: at, goal: at })
+}
+
+pub fn Npcs.update<D: Copy, G: interfaces.Navigator, S: rand.Generator>(mut folk: Npcs<D>, mut guide: G, mut dice: S, more: [Neighbor], minute: f32, dt: f32) {
+    let jumps = folk.minute < 0.0 || minutes_between(folk.minute, minute).abs() > folk.teleport_minutes
+    folk.minute = minute
+    folk.collect_neighbors(more)
+    if jumps { return folk.teleport_all() }
+    for i in 0..folk.list.len() {
+        let want = folk.scheduled_stop(i)
+        folk.list[i].previous_position = folk.list[i].position
+        folk.list[i].moving = false
+        if want != folk.list[i].stop_index { folk.depart(i, want) }
+        if folk.list[i].has_arrived { folk.idle(mut dice, i, dt) } else { folk.travel(mut guide, i, dt) }
+        folk.neighbors[i].position = folk.list[i].position
+    }
+}
+
+priv fn Npcs.collect_neighbors<D: Copy>(mut folk: Npcs<D>, more: [Neighbor]) {
+    folk.neighbors.clear()
+    for person in folk.list {
+        let way = if person.moving { person.position.sub(person.previous_position).normalize_or_zero() } else { math.Vec2.ZERO }
+        folk.neighbors.push(Neighbor { position: person.position, radius: folk.avoidance.radius, direction: way })
+    }
+    for other in more { folk.neighbors.push(other) }
+}
+
+priv fn Npcs.scheduled_stop<D: Copy>(folk: Npcs<D>, i: u64) -> u64 { scheduled_index(folk.list[i].stops.len(), folk.minute) { k => folk.list[i].stops[k].start_minute } }
+
+priv fn Npcs.teleport_all<D: Copy>(mut folk: Npcs<D>) {
+    for i in 0..folk.list.len() {
+        let want = folk.scheduled_stop(i)
+        folk.depart(i, want)
+        folk.list[i].position = folk.list[i].goal
+        folk.list[i].previous_position = folk.list[i].goal
+        folk.list[i].moving = false
+        folk.arrive(i)
+    }
+}
+
+priv fn Npcs.depart<D: Copy>(mut folk: Npcs<D>, i: u64, want: u64) {
+    if folk.list[i].stops[folk.list[i].stop_index].patrol is .Some(r) { folk.patrols[r].leave(folk.list[i].id) }
+    folk.list[i].stop_index = want
+    folk.list[i].has_arrived = false
+    folk.list[i].retries = 0
+    folk.list[i].wait_time = 0.0
+    folk.list[i].stuck_time = 0.0
+    folk.list[i].goal = folk.find_goal(i)
+}
+
+priv fn Npcs.find_goal<D: Copy>(folk: Npcs<D>, i: u64) -> math.Vec2 {
+    let stop = folk.list[i].stops[folk.list[i].stop_index]
+    let to = if stop.patrol is .Some(r) { folk.patrols[r].goal() } else { stop.position }
+    find_vacant_spot(to, i.to_f32(), folk.list[i].retries, { q => folk.is_free(i, q) }) ?? to
+}
+
+priv fn Npcs.is_free<D: Copy>(folk: Npcs<D>, i: u64, at: math.Vec2) -> bool {
+    for j in 0..folk.list.len() { if j != i && folk.list[j].goal.distance_sq(at) < folk.min_spacing * folk.min_spacing { return false } }
+    true
+}
+
+priv fn Npcs.arrive<D: Copy>(mut folk: Npcs<D>, i: u64) {
+    folk.list[i].has_arrived = true
+    folk.list[i].time_at_stop = 0.0
+    folk.list[i].retries = 0
+    folk.list[i].stuck_time = 0.0
+    folk.list[i].yield_offset = math.Vec2.ZERO
+    folk.list[i].goal = folk.list[i].position
+    if folk.list[i].stops[folk.list[i].stop_index].facing is .Some(look) { folk.list[i].facing = look }
+}
+
+priv fn Npcs.travel<D: Copy, G: interfaces.Navigator>(mut folk: Npcs<D>, mut guide: G, i: u64, dt: f32) {
+    folk.list[i].wait_time -= dt
+    if folk.list[i].wait_time > 0.0 { return }
+    match guide.next_step(folk.list[i].id, folk.list[i].position, folk.list[i].goal) {
+        .MoveTo(to) => folk.walk_to(i, to, dt)
+        .Arrived => folk.arrive(i)
+        .Wait => ()
+        .Unreachable => folk.retry_goal(i)
+    }
+}
+
+priv fn Npcs.retry_goal<D: Copy>(mut folk: Npcs<D>, i: u64) {
+    if folk.list[i].position.distance(folk.list[i].goal) < 0.5 { return folk.arrive(i) }
+    let (tries, rest) = retry_delay(folk.list[i].retries, i)
+    folk.list[i].retries = tries
+    folk.list[i].wait_time = rest
+    folk.list[i].stuck_time = 0.0
+    folk.list[i].goal = folk.find_goal(i)
+}
+
+priv fn Npcs.walk_to<D: Copy>(mut folk: Npcs<D>, i: u64, to: math.Vec2, dt: f32) {
+    let at = folk.list[i].position
+    let far = to.distance(at)
+    if far < 1.0e-4 { return }
+    let way = to.sub(at).scale(1.0 / far)
+    let (side, keep) = folk.avoidance.steer(folk.neighbors, i, at, 0.0, way)
+    let meant = folk.list[i].speed * dt
+    let on = at.add(way.scale(std.f32.min(meant * keep, far))).add(right_vector(way).scale(side * SIDESTEP_SPEED * dt))
+    on = folk.avoidance.separate(folk.neighbors, i, on, 0.0, folk.avoidance.radius * 2.0, 1.0)
+    folk.list[i].position = on
+    folk.list[i].facing = std.f32.atan2(way.y, way.x)
+    folk.list[i].moving = true
+    folk.list[i].stuck_time = update_stuck_time(folk.list[i].stuck_time, on.sub(at).dot(way), std.f32.min(meant, far), dt)
+    if folk.list[i].stuck_time > STUCK_TIMEOUT { folk.retry_goal(i) }
+}
+
+priv fn Npcs.idle<D: Copy, S: rand.Generator>(mut folk: Npcs<D>, mut dice: S, i: u64, dt: f32) {
+    folk.list[i].time_at_stop += dt
+    if folk.list[i].stops[folk.list[i].stop_index].patrol is .Some(r) { return folk.patrol(mut dice, i, r, dt) }
+    let at = folk.list[i].position
+    let aside = folk.avoidance.step_aside(folk.neighbors, i, at, 0.0, folk.list[i].goal, folk.list[i].yield_offset, (i % 7).to_f32() / 7.0, dt)
+    let .Some(to) = aside else { return }
+    folk.list[i].yield_offset = to
+    folk.list[i].position = folk.list[i].goal.add(to)
+}
+
+priv fn Npcs.patrol<D: Copy, S: rand.Generator>(mut folk: Npcs<D>, mut dice: S, i: u64, r: u64, dt: f32) {
+    let ahead = find_ahead(folk.list.len(), i) { j => if folk.list[j].stops[folk.list[j].stop_index].patrol == .Some(r) { .Some(0) } else { .None } }
+    if ahead is .Some(j) {
+        let to = folk.list[j].position
+        if to.distance(folk.list[i].position) > folk.follow_distance { folk.walk_to(i, to, dt) }
+        return
+    }
+    let _ = folk.patrols[r].take_lead(folk.list[i].id, folk.list[i].position)
+    if folk.list[i].wait_time <= 0.0 { folk.list[i].wait_time = folk.patrols[r].pause_time(rand.Generator.next(mut dice).to_f32()) }
+    if folk.list[i].time_at_stop < folk.list[i].wait_time { return }
+    folk.list[i].wait_time = 0.0
+    if folk.patrols[r].next_point(rand.Generator.next(mut dice).to_f32()) is .Some(to) {
+        folk.list[i].goal = to
+        folk.list[i].has_arrived = false
+    }
+}
+
+@derive(Copy, std.Json) pub struct NpcSaveState { pub id: u64, pub x: f32, pub y: f32, pub goal_x: f32, pub goal_y: f32, pub facing: f32, pub stop_index: u64, pub has_arrived: bool, pub time_at_stop: f32 }
+@derive(std.Json) pub struct SaveState { pub minute: f32, pub list: Vec<NpcSaveState>, pub patrols: Vec<u64> }
+
+pub fn Npcs.save_state<D: Copy>(folk: Npcs<D>) -> SaveState {
+    SaveState {
+        minute: folk.minute
+        list: [
+            NpcSaveState { id: p.id, x: p.position.x, y: p.position.y, goal_x: p.goal.x, goal_y: p.goal.y, facing: p.facing, stop_index: p.stop_index, has_arrived: p.has_arrived, time_at_stop: p.time_at_stop }
+            for p in folk.list
+        ]
+        patrols: [round.point_index for round in folk.patrols]
+    }
+}
+
+pub fn Npcs.restore<D: Copy>(mut folk: Npcs<D>, saved: SaveState) {
+    folk.minute = saved.minute
+    for r in 0..std.num.min(folk.patrols.len(), saved.patrols.len()) {
+        if saved.patrols[r] < folk.patrols[r].points.len() { folk.patrols[r].point_index = saved.patrols[r] }
+    }
+    for was in saved.list { for p in mut folk.list {
+        if p.id != was.id || was.stop_index >= p.stops.len() { continue }
+        p.position = math.Vec2.new(was.x, was.y)
+        p.previous_position = p.position
+        p.goal = math.Vec2.new(was.goal_x, was.goal_y)
+        p.facing = was.facing
+        p.stop_index = was.stop_index
+        p.has_arrived = was.has_arrived
+        p.time_at_stop = was.time_at_stop
+    } }
+}

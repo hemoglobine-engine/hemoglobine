@@ -1,0 +1,145 @@
+namespace line_renderer
+
+/// Must match `Stroke` in `shaders/line_renderer.metal`.
+priv const FLOATS_PER_LINE: u64 = 12
+pub const FLAT_CAP_START: u32 = 1
+pub const FLAT_CAP_END: u32 = 2
+priv const DASHED: u32 = 7
+priv const XRAY: u32 = 8
+priv const MIN_NEAR_FACTOR: f32 = 2.0
+
+pub trait LineColor { fn color_index(tone: Self) -> u64 }
+
+@derive(Copy) pub struct Dash { pub length: f32, pub period: f32 }
+pub struct Style { pub colors: Vec<math.Vec3>, pub dash: Dash = Dash { length: 5.0, period: 9.0 }, pub xray_hatch_spacing: f32 = 4.0, pub xray_opacity: f32 = 1.0 }
+
+pub struct Renderer<T: LineColor> {
+    pub style: Style
+    priv line_pipeline: platform.Pipeline
+    priv xray_pipeline: platform.Pipeline
+    priv depth_visible: platform.DepthState
+    priv depth_occluded: platform.DepthState
+    priv depth_always: platform.DepthState
+    priv buffer: platform.RingBuffer
+    priv max_lines: u64
+    priv has_xray: bool = false
+    priv lines: Vec<f32>
+    priv overlay_lines: Vec<f32>
+    priv style_constants: Vec<f32> = []
+}
+
+pub fn Renderer.new<T: LineColor>(gpu: platform.Gpu, shaders: shader_library.Shaders, to: platform.PixelFormat, most: u64, move style: Style) -> Renderer<T>
+        needs { platform.Rt, std.sys.Fs } fails { std.sys.IoError, platform.GpuError } {
+    let lib = shaders.library(gpu, "line_renderer")?
+    Renderer {
+        style: move style
+        line_pipeline: gpu.create_pipeline(lib, platform.PipelineDescriptor { vertex_function: "stroke_vs", fragment_function: "stroke_fs", color_formats: [to], depth_format: .Some(.Depth32F), blend: .Alpha })?
+        xray_pipeline: gpu.create_pipeline(lib, platform.PipelineDescriptor { vertex_function: "stroke_vs", fragment_function: "stroke_ghost_fs", color_formats: [to], depth_format: .Some(.Depth32F), blend: .Alpha })?
+        depth_visible: gpu.create_depth_state(.GreaterEqual, false), depth_occluded: gpu.create_depth_state(.Less, false), depth_always: gpu.create_depth_state(.Always, false)
+        buffer: gpu.create_ring_buffer(most * FLOATS_PER_LINE * 4), max_lines: most, lines: Vec.with_capacity(most * FLOATS_PER_LINE), overlay_lines: Vec.with_capacity(1024 * FLOATS_PER_LINE)
+    }
+}
+
+pub fn Renderer.clear<T: LineColor>(mut strokes: Renderer<T>) {
+    strokes.lines.clear()
+    strokes.overlay_lines.clear()
+    strokes.has_xray = false
+}
+
+pub fn Renderer.count<T: LineColor>(strokes: Renderer<T>) -> u64 { (strokes.lines.len() + strokes.overlay_lines.len()) / FLOATS_PER_LINE }
+
+priv fn Renderer.push<T: LineColor>(mut strokes: Renderer<T>, over: bool, a: math.Vec3, b: math.Vec3, along: (f32, f32), wide: f32, tone: T, code: u32, ink: f32) {
+    if strokes.lines.len() + strokes.overlay_lines.len() + FLOATS_PER_LINE > strokes.max_lines * FLOATS_PER_LINE { return }
+    if code & XRAY != 0 { strokes.has_xray = true }
+    let half = std.f32.max(wide * 0.5, 0.5)
+    let strong = ink * std.f32.min(wide, 1.0)
+    for x in [a.x, a.y, a.z, along.0, b.x, b.y, b.z, along.1, half, tone.color_index().to_f32(), code.to_f32(), strong] {
+        if over { strokes.overlay_lines.push(x) } else { strokes.lines.push(x) }
+    }
+}
+
+priv fn project_point(view: camera.View, p: math.Vec3, near: f32) -> Option<math.Vec3> {
+    let q = view.world_to_screen(p)
+    let least = view.cam.near * MIN_NEAR_FACTOR
+    if q.z <= least { return .None }
+    .Some(math.Vec3.new(q.x, q.y, std.f32.max(q.z - near, least)))
+}
+priv fn is_off_screen(view: camera.View, a: math.Vec3, b: math.Vec3) -> bool {
+    (a.x < 0.0 && b.x < 0.0) || (a.y < 0.0 && b.y < 0.0) || (a.x > view.w && b.x > view.w) || (a.y > view.h && b.y > view.h)
+}
+
+pub fn Renderer.draw_line<T: LineColor>(
+    mut strokes: Renderer<T>, view: camera.View, a: math.Vec3, b: math.Vec3, wide: f32, tone: T, ink: f32, near: f32 = 0.15, flat: u32 = 0
+) {
+    let .Some(q) = project_point(view, a, near) else { return }
+    let .Some(r) = project_point(view, b, near) else { return }
+    if !is_off_screen(view, q, r) { strokes.push(false, q, r, (0.0, 0.0), wide, tone, flat, ink) }
+}
+
+pub fn Renderer.draw_xray_line<T: LineColor>(mut strokes: Renderer<T>, view: camera.View, a: math.Vec3, b: math.Vec3, wide: f32, tone: T, ink: f32, near: f32 = 0.15) {
+    strokes.draw_line(view, a, b, wide, tone, ink, near, XRAY)
+}
+
+pub fn Renderer.draw_dashed_line<T: LineColor>(
+    mut strokes: Renderer<T>, view: camera.View, a: math.Vec3, b: math.Vec3, from: f32, wide: f32, tone: T, ink: f32, near: f32 = 0.15, through: bool = false
+) -> f32 {
+    let .Some(q) = project_point(view, a, near) else { return from }
+    let .Some(r) = project_point(view, b, near) else { return from }
+    let to = from + math.Vec2.new(r.x - q.x, r.y - q.y).length() / view.pixel_scale
+    if !is_off_screen(view, q, r) { strokes.push(false, q, r, (from, to), wide, tone, DASHED | (if through { XRAY } else { 0 }), ink) }
+    let every = strokes.style.dash.period
+    to - every * std.f32.floor(to / every)
+}
+
+pub fn Renderer.draw_billboard_line<T: LineColor>(
+    mut strokes: Renderer<T>, view: camera.View, at: math.Vec3, x0: f32, y0: f32, x1: f32, y1: f32, wide: f32, tone: T, ink: f32, near: f32 = 0.15,
+    over: bool = false, through: bool = false
+) {
+    let .Some(q) = project_point(view, at, near) else { return }
+    strokes.push(
+        over, math.Vec3.new(q.x + x0, q.y + y0, q.z), math.Vec3.new(q.x + x1, q.y + y1, q.z), (0.0, 0.0), wide, tone, if through { XRAY } else { 0 }, ink
+    )
+}
+
+pub fn Renderer.draw_screen_line<T: LineColor>(mut strokes: Renderer<T>, a: math.Vec2, b: math.Vec2, wide: f32, tone: T, ink: f32) {
+    strokes.push(true, math.Vec3.new(a.x, a.y, 1.0), math.Vec3.new(b.x, b.y, 1.0), (0.0, 0.0), wide, tone, 0, ink)
+}
+
+pub fn Renderer.upload<T: LineColor>(mut strokes: Renderer<T>) needs { platform.Rt } {
+    if strokes.count() == 0 { return }
+    let buf = strokes.buffer.next_buffer((strokes.lines.len() + strokes.overlay_lines.len()) * 4)
+    buf.write_f32(0, strokes.lines)
+    buf.write_f32(strokes.lines.len() * 4, strokes.overlay_lines)
+    strokes.style_constants.clear()
+    for x in [strokes.style.dash.length, strokes.style.dash.period, strokes.style.xray_hatch_spacing, strokes.style.xray_opacity] { strokes.style_constants.push(x) }
+    for c in strokes.style.colors { for x in [c.x, c.y, c.z, 1.0] { strokes.style_constants.push(x) } }
+}
+
+pub fn Renderer.draw<T: LineColor>(strokes: Renderer<T>, pass: platform.RenderPass, view: camera.View) needs { platform.Rt } {
+    if strokes.count() == 0 { return }
+    pass.set_cull_mode(.None)
+    pass.set_vertex_data(0, view.constants)
+    pass.set_fragment_data(0, view.constants)
+    pass.set_fragment_data(2, strokes.style_constants)
+    let under = strokes.lines.len() / FLOATS_PER_LINE
+    let over = strokes.overlay_lines.len() / FLOATS_PER_LINE
+    if under > 0 {
+        pass.set_vertex_buffer(1, strokes.buffer.current_buffer(), 0)
+        pass.set_fragment_buffer(1, strokes.buffer.current_buffer(), 0)
+        pass.set_pipeline(strokes.line_pipeline)
+        pass.set_depth_state(strokes.depth_visible)
+        pass.draw(.TriangleStrip, 0, 4, under, 0)
+        if strokes.has_xray {
+            pass.set_pipeline(strokes.xray_pipeline)
+            pass.set_depth_state(strokes.depth_occluded)
+            pass.draw(.TriangleStrip, 0, 4, under, 0)
+        }
+    }
+    if over > 0 {
+        pass.set_vertex_buffer(1, strokes.buffer.current_buffer(), under * FLOATS_PER_LINE * 4)
+        pass.set_fragment_buffer(1, strokes.buffer.current_buffer(), under * FLOATS_PER_LINE * 4)
+        pass.set_pipeline(strokes.line_pipeline)
+        pass.set_depth_state(strokes.depth_always)
+        pass.draw(.TriangleStrip, 0, 4, over, 0)
+    }
+}

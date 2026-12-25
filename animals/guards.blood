@@ -1,0 +1,267 @@
+namespace animals
+
+pub struct Den { pub home: math.Vec2, pub food_position: Option<math.Vec2> = .None, pub route: Vec<math.Vec2> = [] }
+
+@derive(Copy) pub struct Prey { pub position: math.Vec2, pub is_fighting: bool = false }
+
+priv const YOUNG_WAIT_DISTANCE: f32 = 6.0
+priv const MAX_YOUNG_WAIT_TIME: f32 = 20.0
+priv const MIN_TARGET_DISTANCE: f32 = 1.6
+
+pub fn Wildlife.add_guard<C: Terrain>(mut life: Wildlife, country: C, kind: u64, move den: Den) -> u64 {
+    let animal = Animal.new(kind, life.dens.len(), 0, find_open_position(country, den.home, 12.0), 0.0, .Forage, rand.XorShift.new(life.seed + GUARD_SEED + life.dens.len()))
+    animal.action_timer = 0.5
+    life.dens.push(move den)
+    life.add(move animal)
+}
+
+priv fn Wildlife.is_near_young(life: Wildlife, i: u64, rule: GuardConfig, p: math.Vec2) -> bool {
+    for k in 0..life.all.len() { if life.is_young_of(k, i) && life.all[k].position.distance(p) <= rule.young_range { return true } }
+    false
+}
+
+priv fn Wildlife.is_near_food(life: Wildlife, i: u64, rule: GuardConfig, p: math.Vec2) -> bool {
+    if life.dens[life.all[i].group].food_position is .Some(food) { food.distance(p) <= rule.food_range } else { false }
+}
+
+priv fn Wildlife.is_badly_hurt(life: Wildlife, i: u64, rule: GuardConfig) -> bool {
+    let body = life.kinds[life.all[i].kind].max_health
+    body - life.all[i].damage <= body * rule.retreat_health_fraction
+}
+
+priv fn Wildlife.retreat_speed(life: Wildlife, i: u64) -> f32 {
+    let kind = life.kinds[life.all[i].kind]
+    if life.all[i].is_running { kind.run_speed } else { kind.walk_speed }
+}
+
+fn Wildlife.retreat<C: Terrain>(mut life: Wildlife, i: u64, rule: GuardConfig, country: C, from: math.Vec2, runs: bool) {
+    let animal = life.all[i]
+    let d = animal.position.sub(from)
+    life.all[i].set_action(.Retreat)
+    life.all[i].is_running = runs
+    life.all[i].set_goal(find_escape_position(country, animal.position, if d.length_sq() > 1.0e-4 { angle_from_direction(d) } else { animal.heading }, rule.flight_distance * 0.5))
+    life.update_steering(i, country, life.kinds[animal.kind].walk_speed, true)
+}
+
+priv fn Wildlife.charge<C: Terrain>(mut life: Wildlife, i: u64, country: C, whom: u64, at: math.Vec2) {
+    life.all[i].set_action(.Charge)
+    life.all[i].target_id = .Some(whom)
+    life.all[i].lost_time = 0.0
+    life.all[i].look_target = .Some(at)
+    life.all[i].set_goal(at)
+    life.update_steering(i, country, life.kinds[life.all[i].kind].run_speed, true)
+    life.sounds.push((i, .Charge))
+}
+
+pub fn Wildlife.provoke<C: Terrain>(mut life: Wildlife, i: u64, country: C, whom: u64, at: math.Vec2) {
+    if life.all[i].action != .Charge || life.all[i].target_id != .Some(whom) { life.charge(i, country, whom, at) }
+}
+
+pub fn Wildlife.release<C: Terrain>(mut life: Wildlife, i: u64, country: C, from: math.Vec2, runs: bool) {
+    let .Guard(rule) = life.kinds[life.all[i].kind].role else { return }
+    life.all[i].is_externally_moved = false
+    life.retreat(i, rule, country, from, runs)
+    life.tracked_actors[i].clear()
+}
+
+pub fn Wildlife.find_warning_animal(life: Wildlife, at: math.Vec2) -> Option<u64> {
+    for i in 0..life.all.len() {
+        let .Guard(rule) = life.kinds[life.all[i].kind].role else { continue }
+        if life.all[i].action == .Warn && !life.all[i].is_calmed && life.all[i].position.distance(at) < rule.warn_range * 1.5 { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Wildlife.calm_down(mut life: Wildlife, i: u64) { if i < life.all.len() && life.all[i].action == .Warn { life.all[i].is_calmed = true } }
+
+fn Wildlife.startle<C: Terrain>(mut life: Wildlife, i: u64, rule: GuardConfig, country: C, from: math.Vec2, blames: Option<u64>) {
+    let animal = life.all[i]
+    if animal.is_externally_moved || animal.action == .Charge || animal.action == .Halt || animal.action == .Dead { return }
+    if blames is .Some(whom) && animal.damage > 0.0 && !life.is_badly_hurt(i, rule) { return life.charge(i, country, whom, from) }
+    life.retreat(i, rule, country, from, true)
+}
+
+fn Wildlife.update_guard_decision<C: Terrain>(mut life: Wildlife, i: u64, rule: GuardConfig, country: C, dt: f32) {
+    let at = life.all[i].position
+    let spent = life.is_badly_hurt(i, rule)
+    let contact = Contact {}
+    let far: f32 = 1.0e9
+    for j in 0..life.tracked_actors[i].len() {
+        let heed = life.tracked_actors[i][j]
+        let c = heed.contact
+        let new = !heed.is_noticed
+        heed.is_noticed = c.awareness != .Unaware
+        if !heed.is_noticed {
+            heed.stay_time = 0.0
+            life.tracked_actors[i][j] = heed
+            continue
+        }
+        let distance = at.distance(c.position)
+        if heed.was_warned && c.awareness == .Seen && !heed.was_seen_after_warning {
+            heed.was_seen_after_warning = true
+            heed.warned_distance = distance
+        }
+        if distance < far {
+            far = distance
+            contact = c
+        }
+        let goes = false
+        if !spent && life.all[i].action != .Charge && life.all[i].action != .Halt && !(life.all[i].action == .Retreat && life.all[i].is_running) {
+            goes = new && distance <= rule.surprise_range || heed.was_warned && distance < heed.warned_distance - rule.press_distance
+            if !goes && heed.was_warned {
+                heed.stay_time = if !life.all[i].is_calmed && (life.is_near_young(i, rule, c.position) || life.is_near_food(i, rule, c.position)) { heed.stay_time + dt } else { 0.0 }
+                goes = heed.stay_time >= rule.max_stay_time
+                heed.warned_distance = std.f32.max(heed.warned_distance, distance)
+            } else if !goes && distance <= rule.warn_range {
+                heed.was_warned = true
+                heed.warned_distance = distance
+                heed.was_seen_after_warning = c.awareness == .Seen
+                heed.stay_time = 0.0
+                life.all[i].set_action(.Warn)
+                life.sounds.push((i, .Warn))
+            }
+        }
+        life.tracked_actors[i][j] = heed
+        if goes { return life.charge(i, country, heed.actor_id, c.position) }
+    }
+    let knows = contact.awareness != .Unaware
+    life.all[i].calm_time = if far <= rule.wary_range { 0.0 } else { life.all[i].calm_time + dt }
+    if life.all[i].calm_time >= rule.forgive_delay { for j in 0..life.tracked_actors[i].len() { life.tracked_actors[i][j].was_warned = false } }
+    if knows && spent && life.all[i].action != .Retreat && far <= rule.wary_range { life.retreat(i, rule, country, contact.position, true) }
+    let animal = life.all[i]
+    let kind = life.kinds[animal.kind]
+    match animal.action {
+        .Charge => {
+            let c = life.target_contact(i)
+            let there = c.awareness != .Unaware
+            life.all[i].lost_time = if there { 0.0 } else { animal.lost_time + dt }
+            if life.all[i].lost_time >= rule.search_duration {
+                life.retreat(i, rule, country, animal.position.sub(direction_from_angle(animal.heading)), false)
+            } else if there && animal.position.distance(c.position) > rule.wary_range {
+                life.retreat(i, rule, country, c.position, false)
+            } else {
+                if there {
+                    life.all[i].goal = c.position
+                    life.all[i].look_target = .Some(c.position)
+                }
+                life.update_steering(i, country, kind.run_speed, true)
+            }
+        }
+        .Halt => {
+            let c = life.target_contact(i)
+            if c.awareness != .Unaware { life.all[i].look_target = .Some(c.position) }
+            if animal.action_time >= rule.halt_duration {
+                for j in 0..life.tracked_actors[i].len() { life.tracked_actors[i][j].warned_distance = animal.position.distance(life.tracked_actors[i][j].contact.position) }
+                life.retreat(i, rule, country, if c.awareness != .Unaware { c.position } else { life.all[i].look_target ?? animal.position }, false)
+            }
+        }
+        .Warn => {
+            life.all[i].look_target = if knows { .Some(contact.position) } else { animal.look_target }
+            if far > rule.warn_range * 1.5 {
+                life.all[i].set_action(.Wary)
+            } else if animal.action_time >= rule.warn_duration * (if animal.is_calmed { rule.calmed_warn_factor } else { 1.0 })
+                    && (animal.is_calmed || !life.is_near_young(i, rule, contact.position) && !life.is_near_food(i, rule, contact.position)) {
+                life.retreat(i, rule, country, contact.position, false)
+            }
+        }
+        .Wary => {
+            life.all[i].look_target = if knows { .Some(contact.position) } else { animal.look_target }
+            if animal.action_time >= rule.wary_duration { if far > rule.wary_range { life.all[i].start_foraging() } else { life.retreat(i, rule, country, contact.position, false) } }
+        }
+        .Retreat => {
+            if !animal.has_goal || animal.action_time > rule.flight_distance / kind.walk_speed {
+                if far <= rule.wary_range { life.retreat(i, rule, country, contact.position, false) } else { life.all[i].start_foraging() }
+            } else {
+                life.update_steering(i, country, life.retreat_speed(i), true)
+            }
+        }
+        _ => {
+            if far <= rule.wary_range {
+                life.all[i].set_action(.Wary)
+                life.all[i].look_target = .Some(contact.position)
+            } else if animal.action == .Roam { life.update_steering(i, country, kind.walk_speed, false) }
+        }
+    }
+}
+
+priv fn Animal.start_foraging(mut animal: Animal) {
+    animal.set_action(.Forage)
+    animal.action_timer = 0.5
+}
+
+priv fn Wildlife.is_waiting_for_young(life: Wildlife, i: u64, at: math.Vec2) -> bool {
+    if life.all[i].action_time >= MAX_YOUNG_WAIT_TIME { return false }
+    for k in 0..life.all.len() { if life.is_young_of(k, i) && life.all[k].position.distance(at) > YOUNG_WAIT_DISTANCE { return true } }
+    false
+}
+
+fn Wildlife.update_guard_movement<C: Terrain>(mut life: Wildlife, i: u64, rule: GuardConfig, country: C, prey: u64 -> Option<Prey>, dt: f32) {
+    let animal = life.all[i]
+    let kind = life.kinds[animal.kind]
+    match animal.action {
+        .Forage => {
+            life.all[i].brake(country, dt)
+            life.all[i].action_timer -= dt
+            if life.all[i].action_timer > 0.0 || life.is_waiting_for_young(i, animal.position) { return }
+            let den: view Den = life.dens[animal.group]
+            let to = animal.position
+            let leg = animal.route_index
+            if den.route.len() > 1 {
+                to = find_open_position(country, den.route[leg % den.route.len()], 6.0)
+                leg = (leg + 1) % den.route.len()
+            } else {
+                let post = den.food_position ?? den.home
+                let dice = animal.rng
+                for _ in 0..6 {
+                    let a = dice.next_fraction() * std.f32.TAU
+                    to = clamp_to_bounds(country, post.add(direction_from_angle(a).scale(rule.roam_radius * std.f32.sqrt(dice.next_fraction()))))
+                    if !country.is_blocked(country.grid().cell_index(to), false) && to.distance(animal.position) > 1.5 { break }
+                }
+                life.all[i].rng = dice
+            }
+            life.all[i].route_index = leg
+            life.all[i].set_action(.Roam)
+            life.all[i].set_goal(to)
+            life.update_steering(i, country, kind.walk_speed, false)
+        }
+        .Roam => {
+            if life.all[i].move_to_goal(country, kind.walk_speed, 0.6, false, dt) {
+                let round = life.dens[animal.group].route.len() > 1
+                life.all[i].set_action(.Forage)
+                life.all[i].action_timer = if round { 1.2 + 1.2 * life.all[i].rng.next_fraction() } else { 2.0 + 2.5 * life.all[i].rng.next_fraction() }
+            }
+        }
+        .Retreat => { let _ = life.all[i].move_to_goal(country, life.retreat_speed(i), 2.0, true, dt) }
+        .Charge => {
+            let found = life.find_prey(i, prey)
+            let reach = (if found.is_fighting { rule.strike_range } else { rule.halt_range }) + std.f32.min(animal.speed * 0.14, 1.3)
+            if animal.position.distance(found.position) <= reach && life.target_contact(i).awareness != .Unaware {
+                life.all[i].has_goal = false
+                life.all[i].look_target = .Some(found.position)
+                if !found.is_fighting { return life.all[i].set_action(.Halt) }
+                life.all[i].brake(country, dt)
+                return life.all[i].turn_toward(found.position, 3.0, 0.1, dt)
+            }
+            let _ = life.all[i].move_to_goal(country, kind.run_speed, 1.0, true, dt)
+            if !life.all[i].has_goal { life.all[i].brake(country, dt) }
+        }
+        _ => {
+            let from = animal.position
+            life.all[i].brake(country, dt)
+            if animal.action == .Halt {
+                let at = life.find_prey(i, prey).position
+                let gap = life.all[i].position.distance(at)
+                if gap < MIN_TARGET_DISTANCE && gap < from.distance(at) {
+                    life.all[i].position = from
+                    life.all[i].speed = 0.0
+                }
+            }
+            if animal.look_target is .Some(eyes_on) { life.all[i].turn_toward(eyes_on, 1.8, 0.1, dt) }
+        }
+    }
+}
+
+priv fn Wildlife.find_prey(life: Wildlife, i: u64, prey: u64 -> Option<Prey>) -> Prey {
+    if life.all[i].target_id is .Some(whom) { if prey(whom) is .Some(found) { return found } }
+    Prey { position: life.all[i].goal }
+}

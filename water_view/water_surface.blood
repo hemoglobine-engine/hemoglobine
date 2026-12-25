@@ -1,0 +1,147 @@
+namespace water_view
+
+@derive(Copy) pub struct SurfaceMargin { pub level_offset: f32 = 0.03, pub margin_cells: u64 = 5, pub puddle_ratio: u64 = 20 }
+
+/// Must match `WaterCorner` and `WaterBody` in `water.metal`.
+pub fn build_surface(land: landscape.Terrain, waters: [water.Body], margin: SurfaceMargin) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..waters.len() { if !waters[i].is_creek { add_body(land, waters[i], i, margin, mut out) } }
+    for i in 0..land.backdrop.streams.len() { add_stream(land, land.backdrop.streams[i], waters.len() + i, mut out) }
+    out
+}
+
+pub struct Surface { vertex_buffer: platform.Buffer, vertex_count: u64, body_buffer: platform.Buffer }
+
+pub fn Surface.new(gpu: platform.Gpu, land: landscape.Terrain, waters: [water.Body], corners: [f32]) -> Surface needs { platform.Rt } {
+    let bodies: Vec<f32> = []
+    for body in waters { for v in [body.level, body.flow_speed, 0.0, 0.0] { bodies.push(v) } }
+    for river in land.backdrop.streams { for v in [river.level, 0.0, 0.0, 0.0] { bodies.push(v) } }
+    Surface { vertex_buffer: gpu.create_buffer_f32(corners), vertex_count: corners.len() / 4, body_buffer: gpu.create_buffer_f32(bodies) }
+}
+
+pub fn Surface.bind_fragment(surface: Surface, pass: platform.RenderPass, slot: u64) needs { platform.Rt } { pass.set_fragment_buffer(slot, surface.body_buffer, 0) }
+
+pub fn Surface.draw(surface: Surface, pass: platform.RenderPass, slot: u64) needs { platform.Rt } {
+    if surface.vertex_count == 0 { return }
+    pass.set_vertex_buffer(slot, surface.vertex_buffer, 0)
+    pass.draw(.Triangles, 0, surface.vertex_count, 1, 0)
+}
+
+priv fn is_under_water(land: landscape.Terrain, level: f32, c: u64, r: u64) -> bool { land.height(c.to_f32() * land.spacing, r.to_f32() * land.spacing) < level }
+
+priv fn is_near_water(mask: [u8], cols: u64, c: u64, r: u64) -> bool {
+    for y in (if r > 0 { r - 1 } else { 0u64 })..std.num.min(r + 3, mask.len() / cols) {
+        for x in (if c > 0 { c - 1 } else { 0u64 })..std.num.min(c + 3, cols) {
+            if mask[y * cols + x] == 2 { return true }
+        }
+    }
+    false
+}
+
+priv fn add_body(land: landscape.Terrain, body: water.Body, n: u64, margin: SurfaceMargin, mut out: Vec<f32>) {
+    let (lo, hi) = polygons.bounds(body.shore)
+    let room = margin.margin_cells.to_f32() + 1.0
+    let level = body.level - margin.level_offset
+    let c0 = std.f32.max(lo.x / land.spacing - room, 0.0).to_u64()
+    let r0 = std.f32.max(lo.y / land.spacing - room, 0.0).to_u64()
+    let cols = std.num.min(std.f32.max(hi.x / land.spacing + room, 0.0).to_u64() + 1, land.cols) - c0
+    let rows = std.num.min(std.f32.max(hi.y / land.spacing + room, 0.0).to_u64() + 1, land.rows) - r0
+    let mask: Vec<u8> = Vec.filled(cols * rows, 0)
+    let start: Vec<u64> = []
+    let xs: Vec<f32> = []
+    for r in 0..rows {
+        let z = (r0 + r).to_f32() * land.spacing
+        xs.clear()
+        for i in 0..body.shore.len() {
+            let a = body.shore[i]
+            let b = body.shore[if i == 0 { body.shore.len() - 1 } else { i - 1 }]
+            if (a.y > z) != (b.y > z) { xs.push(a.x + (b.x - a.x) * (z - a.y) / (b.y - a.y)) }
+        }
+        xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        for k in 0..xs.len() / 2 {
+            let from = std.f32.max(std.f32.ceil(xs[k * 2] / land.spacing) - c0.to_f32() - margin.margin_cells.to_f32(), 0.0).to_u64()
+            let to = std.num.min(std.f32.max(std.f32.floor(xs[k * 2 + 1] / land.spacing) - c0.to_f32() + margin.margin_cells.to_f32() + 1.0, 0.0).to_u64(), cols)
+            for y in (if r > margin.margin_cells { r - margin.margin_cells } else { 0u64 })..std.num.min(r + margin.margin_cells + 1, rows) {
+                for x in from..to { mask[y * cols + x] = 1 }
+            }
+            let first = std.f32.max(std.f32.ceil(xs[k * 2] / land.spacing) - c0.to_f32(), 0.0).to_u64()
+            let last = std.num.min(std.f32.max(std.f32.floor(xs[k * 2 + 1] / land.spacing) - c0.to_f32() + 1.0, 0.0).to_u64(), cols)
+            for x in first..last { start.push(r * cols + x) }
+        }
+    }
+    let found: Vec<u64> = []
+    let parts: Vec<u64> = []
+    for i in start {
+        if mask[i] != 1 || !is_under_water(land, level, c0 + i % cols, r0 + i / cols) { continue }
+        parts.push(found.len())
+        mask[i] = 3
+        found.push(i)
+        let next = found.len() - 1
+        while next < found.len() {
+            let c = found[next] % cols
+            let r = found[next] / cols
+            next += 1
+            for y in (if r > 0 { r - 1 } else { 0u64 })..std.num.min(r + 2, rows) {
+                for x in (if c > 0 { c - 1 } else { 0u64 })..std.num.min(c + 2, cols) {
+                    let j = y * cols + x
+                    if mask[j] == 1 && is_under_water(land, level, c0 + x, r0 + y) {
+                        mask[j] = 3
+                        found.push(j)
+                    }
+                }
+            }
+        }
+    }
+    parts.push(found.len())
+    let most: u64 = 0
+    for k in 1..parts.len() { most = std.num.max(most, parts[k] - parts[k - 1]) }
+    for k in 1..parts.len() {
+        if (parts[k] - parts[k - 1]) * margin.puddle_ratio >= most { for i in parts[k - 1]..parts[k] { mask[found[i]] = 2 } }
+    }
+    for r in 0..rows - 1 {
+        let c: u64 = 0
+        while c < cols - 1 {
+            if !is_near_water(mask, cols, c, r) {
+                c += 1
+                continue
+            }
+            let from = c
+            while c < cols - 1 && is_near_water(mask, cols, c, r) { c += 1 }
+            add_quad(
+                mut out, (c0 + from).to_f32() * land.spacing, (r0 + r).to_f32() * land.spacing, (c0 + c).to_f32() * land.spacing,
+                (r0 + r + 1).to_f32() * land.spacing + 0.02, body.level, n
+            )
+        }
+    }
+}
+
+priv fn add_quad(mut out: Vec<f32>, x0: f32, z0: f32, x1: f32, z1: f32, y: f32, n: u64) {
+    for p in [math.Vec2.new(x0, z0), math.Vec2.new(x0, z1), math.Vec2.new(x1, z0), math.Vec2.new(x1, z0), math.Vec2.new(x0, z1), math.Vec2.new(x1, z1)] {
+        for v in [p.x, p.y, y, n.to_f32()] { out.push(v) }
+    }
+}
+
+priv fn add_stream(land: landscape.Terrain, river: landscape.Stream, n: u64, mut out: Vec<f32>) {
+    let half = river.half_width + 3.0
+    let first = river.line[0].sub(river.line[1]).normalize_or_zero()
+    let line: Vec<math.Vec2> = [river.line[0].add(first.scale(12.0))]
+    for p in river.line { if land.outside_distance(p.x, p.y) < land.backdrop.extent { line.push(p) } }
+    let was: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..line.len() {
+        let d = line[std.num.min(i + 1, line.len() - 1)].sub(line[if i == 0 { 0 } else { i - 1 }]).normalize_or_zero()
+        let side = math.Vec2.new(-d.y, d.x).scale(half)
+        let a = line[i].add(side)
+        let b = line[i].sub(side)
+        let now = [a.x, a.y, river.level - land.backdrop.curvature_drop(land.outside_distance(a.x, a.y)), b.x, b.y, river.level - land.backdrop.curvature_drop(land.outside_distance(b.x, b.y))]
+        if i > 0 {
+            for p in [
+                [was[0], was[1], was[2]], [now[0], now[1], now[2]], [was[3], was[4], was[5]], [was[3], was[4], was[5]],
+                [now[0], now[1], now[2]], [now[3], now[4], now[5]]
+            ] {
+                for x in p { out.push(x) }
+                out.push(n.to_f32())
+            }
+        }
+        was = now
+    }
+}

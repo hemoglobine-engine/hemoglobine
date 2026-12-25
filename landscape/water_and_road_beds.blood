@@ -1,0 +1,371 @@
+namespace landscape
+
+priv const EMBANKMENT_REACH: f32 = 8.0
+priv const EMBANKMENT_ROUNDING: f32 = 0.4
+priv const SHOULDER_WIDTH: f32 = 3.0
+priv const MAX_UNSLOPED_GAP: f32 = 0.35
+priv const CUT_SLOPE_GRADE: f32 = 1.5
+priv const CUT_SLOPE_ROUNDING: f32 = 0.8
+
+pub struct Shore { pub ring: Vec<math.Vec2>, pub level: f32 }
+
+struct RoadBed { road: Road, distances: Vec<f32>, heights: Vec<f32> }
+
+priv const MAX_SHORE_DISTANCE: f32 = 12.0
+
+priv fn RoadBed.build(grid: Grid, road: Road, h: [f32], f: [f32], floors: [Floor], shores: [Shore]) -> RoadBed {
+    let along = polygons.cumulative_lengths(road.line)
+    let count = road.line.len()
+    let top: Vec<f32> = Vec.with_capacity(count)
+    for q in road.line {
+        let s = floor_weight(floors, q.x, q.y)
+        let v = grid.sample_cubic(h, q.x, q.y)
+        top.push(if s > 0.0 { lerp(v, grid.sample_cubic(f, q.x, q.y), s) } else { v })
+    }
+    if road.smoothing_length > 0.0 {
+        let half = road.smoothing_length / 2.0 + 0.01
+        for _ in 0..3 {
+            let s: Vec<f32> = Vec.with_capacity(count)
+            let lo: u64 = 0
+            let hi: u64 = 0
+            for i in 0..count {
+                while along[i] - along[lo] > half { lo += 1 }
+                while hi + 1 < count && along[hi + 1] - along[i] <= half { hi += 1 }
+                let sum: f32 = 0.0
+                for k in lo..hi + 1 { sum += top[k] }
+                s.push(sum / (hi - lo + 1).to_f32())
+            }
+            top = s
+        }
+    }
+    if road.embankment is .Some(dam) { for k in 0..count { top[k] += dam.height } }
+    if road.worn_depth > 0.0 {
+        for k in 0..count {
+            let worn = smoothstep(0.0, SHOULDER_WIDTH, std.f32.min(along[k], along[count - 1] - along[k]))
+            let level = std.f32.NEG_INFINITY
+            for shore in shores { if shore.level > level && polygons.polygon_distance(shore.ring, road.line[k]) <= MAX_SHORE_DISTANCE { level = shore.level } }
+            top[k] -= road.worn_depth * worn * (if level == std.f32.NEG_INFINITY { 1.0 } else { smoothstep(level + 0.3, level + 1.2, top[k]) })
+        }
+    }
+    RoadBed { road: road.clone(), distances: along, heights: top }
+}
+
+priv fn RoadBed.length(bed: RoadBed) -> f32 { bed.distances[bed.distances.len() - 1] }
+
+priv fn RoadBed.height_at(bed: RoadBed, at: f32) -> f32 {
+    let count = bed.distances.len()
+    if at <= 0.0 { return bed.heights[0] }
+    if at >= bed.distances[count - 1] { return bed.heights[count - 1] }
+    let (lo, t) = find_segment(bed.distances, at)
+    lerp(bed.heights[lo], bed.heights[lo + 1], t)
+}
+
+priv fn find_segment(along: [f32], at: f32) -> (u64, f32) {
+    let lo: u64 = 0
+    let hi = along.len() - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if along[mid] <= at { lo = mid } else { hi = mid }
+    }
+    let len = along[hi] - along[lo]
+    (lo, if len > 0.0 { (at - along[lo]) / len } else { 0.0 })
+}
+
+priv fn RoadBed.find_nearest(bed: RoadBed, p: math.Vec2) -> (f32, f32, math.Vec2) {
+    let best = std.f32.INFINITY
+    let at: f32 = 0.0
+    let dir = math.Vec2.new(1.0, 0.0)
+    for i in 0..bed.road.line.len() - 1 {
+        let ab = bed.road.line[i + 1].sub(bed.road.line[i])
+        if ab.length_sq() <= 0.0 { continue }
+        let t = polygons.segment_fraction(p, bed.road.line[i], bed.road.line[i + 1])
+        let distance = p.distance(bed.road.line[i].add(ab.scale(t)))
+        if distance >= best { continue }
+        best = distance
+        at = lerp(bed.distances[i], bed.distances[i + 1], t)
+        dir = ab.normalize_or_zero()
+    }
+    (best, at, dir)
+}
+
+priv fn RoadBed.end_direction(bed: RoadBed, end: u64) -> math.Vec2 {
+    let count = bed.road.line.len()
+    if end == 0 { polygons.tangent(bed.road.line, 0) } else { polygons.tangent(bed.road.line, count - 1) }
+}
+
+priv fn RoadBed.outer_half_width(bed: RoadBed) -> f32 { bed.road.half_width + (if bed.road.embankment is .Some(dam) { dam.slope_width } else { 0.3 }) }
+
+@derive(Copy) priv struct Junction { distance: f32, height: f32, flat_length: f32 }
+
+priv fn junction_flat_length(bed: RoadBed, b: RoadBed, sin: f32) -> f32 {
+    let cos = std.f32.sqrt(std.f32.max(0.0, 1.0 - sin * sin))
+    std.f32.min((b.outer_half_width() + bed.road.half_width * cos) / std.f32.max(sin, 0.25), 30.0) + 0.5
+}
+
+priv fn add_junction(mut found: Vec<Junction>, at: f32, height: f32, flat: f32) {
+    for meeting in found { if (meeting.distance - at).abs() < 1.0 { return } }
+    found.push(Junction { distance: at, height, flat_length: flat })
+}
+
+priv fn find_junctions(bed: RoadBed, b: RoadBed) -> Vec<Junction> {
+    let found: Vec<Junction> = []
+    let (lo, hi) = polygons.bounds(b.road.line)
+    for i in 0..bed.road.line.len() - 1 {
+        let pa = bed.road.line[i]
+        let pb = bed.road.line[i + 1]
+        if std.f32.max(pa.x, pb.x) < lo.x || std.f32.min(pa.x, pb.x) > hi.x || std.f32.max(pa.y, pb.y) < lo.y || std.f32.min(pa.y, pb.y) > hi.y { continue }
+        let r = pb.sub(pa)
+        for j in 0..b.road.line.len() - 1 {
+            let s = b.road.line[j + 1].sub(b.road.line[j])
+            let ac = b.road.line[j].sub(pa)
+            let den = polygons.cross(r, s)
+            if den.abs() < 1.0e-9 { continue }
+            let u = polygons.cross(ac, s) / den
+            let v = polygons.cross(ac, r) / den
+            if u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0 { continue }
+            let sin = polygons.cross(r.normalize_or_zero(), s.normalize_or_zero()).abs()
+            add_junction(mut found, lerp(bed.distances[i], bed.distances[i + 1], u), b.height_at(lerp(b.distances[j], b.distances[j + 1], v)), junction_flat_length(bed, b, sin))
+        }
+    }
+    for e in 0..2 {
+        let (d, sb, db) = b.find_nearest(if e == 0 { bed.road.line[0] } else { bed.road.line[bed.road.line.len() - 1] })
+        if d > b.outer_half_width() + 0.5 { continue }
+        let joint = sb < 0.5 || sb > b.length() - 0.5
+        add_junction(
+            mut found, if e == 0 { 0.0 } else { bed.length() }, b.height_at(sb),
+            if joint { 0.5 } else { junction_flat_length(bed, b, polygons.cross(bed.end_direction(e), db).abs()) }
+        )
+    }
+    for e in 0..2 {
+        let (d, sa, da) = bed.find_nearest(if e == 0 { b.road.line[0] } else { b.road.line[b.road.line.len() - 1] })
+        if d > bed.road.half_width + 0.5 { continue }
+        add_junction(mut found, sa, b.height_at(if e == 0 { 0.0 } else { b.length() }), junction_flat_length(bed, b, polygons.cross(da, b.end_direction(e)).abs()))
+    }
+    found
+}
+
+priv fn RoadBed.ramp_to_junction(mut bed: RoadBed, meeting: Junction) {
+    let run = std.f32.max(3.0, 1.5 * (meeting.height - bed.height_at(meeting.distance)).abs() / bed.road.max_grade)
+    for k in 0..bed.heights.len() {
+        let u = (bed.distances[k] - meeting.distance).abs()
+        if u < meeting.flat_length + run { bed.heights[k] += (meeting.height - bed.heights[k]) * (1.0 - smoothstep(meeting.flat_length, meeting.flat_length + run, u)) }
+    }
+}
+
+fn build_road_beds(grid: Grid, roads: [Road], h: [f32], f: [f32], floors: [Floor], shores: [Shore]) -> Vec<RoadBed> needs { std.tasks.Tasks } {
+    let own: Vec<u64> = []
+    for i in 0..roads.len() { if roads[i].line.len() >= 2 { own.push(i) } }
+    let beds = std.tasks.par_map_dynamic(own, 1, { i => RoadBed.build(grid, roads[i], h, f, floors, shores) })
+    beds.sort_by({ a, b =>
+        if a.road.rank != b.road.rank { return b.road.rank.cmp(a.road.rank) }
+        if a.road.smoothing_length != b.road.smoothing_length { return compare_descending(a.road.smoothing_length, b.road.smoothing_length) }
+        compare_descending(a.length(), b.length())
+    })
+    let out: Vec<RoadBed> = []
+    beds.reverse()
+    while (try beds.pop()).ok() is .Some(a) {
+        for bed in out { for meeting in find_junctions(a, bed) { a.ramp_to_junction(meeting) } }
+        out.push(move a)
+    }
+    out
+}
+
+priv fn compare_descending(a: f32, b: f32) -> std.Ordering { if b < a { .Less } else if b > a { .Greater } else { .Equal } }
+
+priv fn embankment_weight(dam: Embankment, crown: f32, land: f32, run: f32) -> f32 {
+    let g = (crown - land).abs()
+    if g < 1.0e-4 { return if run <= 0.0 { 1.0 } else { 0.0 } }
+    let r = EMBANKMENT_ROUNDING
+    let ramp = if run <= -r { 0.0 } else if run >= r { run } else { (run + r) * (run + r) / (4.0 * r) }
+    let drop = ramp * dam.height / dam.slope_width
+    let k = r * dam.height / dam.slope_width
+    let m = std.f32.max(k - (g - drop).abs(), 0.0) / k
+    std.f32.clamp(1.0 - (std.f32.min(g, drop) - m * m * k / 4.0) / g, 0.0, 1.0)
+}
+
+@derive(Copy) priv struct BlendedPoint { index: u32, height: f32, weight: f32, smoothing: f32 }
+
+priv const SMOOTH_FOOT_START: f32 = 0.4
+priv const SMOOTH_FOOT_END: f32 = 1.6
+
+priv const ROAD_END_FADE: f32 = 1.6
+priv const ROWS_PER_TASK: u64 = 48
+
+priv const HEIGHT_SAMPLE_SPACING: f32 = 0.15
+priv const HEIGHT_SAMPLE_MARGIN: f32 = 1.0
+
+priv fn sample_weight(d2: f32) -> f32 {
+    let q = d2 + 0.25
+    1.0 / (q * q)
+}
+
+priv fn blend_road_rows(grid: Grid, beds: [RoadBed], src: [f32], floors: [Floor], outside: bool, r0: u64) -> Vec<BlendedPoint> {
+    let cols = grid.cols
+    let r1 = std.num.min(r0 + ROWS_PER_TASK, grid.rows)
+    let n = (r1 - r0) * cols
+    let step = grid.spacing.to_f32()
+    let base = r0 * cols
+    let h: Vec<f32> = src[base..base + n].to_vec()
+    let deep: Vec<f32> = Vec.filled(n, 0.0)
+    let ease: Vec<f32> = Vec.filled(n, 0.0)
+    let dist: Vec<f32> = Vec.filled(n, std.f32.INFINITY)
+    let bed: Vec<f32> = Vec.filled(n, 0.0)
+    let sum: Vec<f32> = Vec.filled(n, 0.0)
+    let said: Vec<f32> = Vec.filled(n, 0.0)
+    let left: Vec<f32> = Vec.filled(n, 1.0)
+    let touched: Vec<u32> = []
+    for q in 0..beds.len() {
+        let b = beds[beds.len() - 1 - q]
+        let line = b.road.line
+        let raised = b.road.embankment.is_some()
+        let reach = b.road.half_width + (if raised { EMBANKMENT_REACH } else { SHOULDER_WIDTH })
+        let level = b.road.verge_width
+        let first = line[0]
+        let end = line[line.len() - 1]
+        let from = b.first_direction()
+        let to = b.last_direction()
+        let early_out = b.road.end_extensions[0]
+        let late_out = b.road.end_extensions[1]
+        touched.clear()
+        for i in 0..line.len() - 1 {
+            let a = line[i]
+            let ab = line[i + 1].sub(a)
+            let l2 = ab.length_sq()
+            if l2 <= 0.0 { continue }
+            let by_first = b.distances[i] < reach * 2.0
+            let by_end = b.distances[line.len() - 1] - b.distances[i + 1] < reach * 2.0
+            let box = grid.cells_in(a.min(line[i + 1]).sub(math.Vec2.splat(reach)), a.max(line[i + 1]).add(math.Vec2.splat(reach)))
+            for r in std.num.max(box.first_row, r0)..std.num.min(box.last_row + 1, r1) {
+                let z = r.to_f32() * step
+                for c in box.first_col..box.last_col + 1 {
+                    let x = c.to_f32() * step
+                    let early = if by_first { -((x - first.x) * from.x + (z - first.y) * from.y) } else { 0.0f32 }
+                    let late = if by_end { (x - end.x) * to.x + (z - end.y) * to.y } else { 0.0f32 }
+                    let past = std.f32.max(std.f32.max(early, late), 0.0)
+                    if early > early_out || late > late_out { continue }
+                    let t = std.f32.clamp(((x - a.x) * ab.x + (z - a.y) * ab.y) / l2, 0.0, 1.0)
+                    let d = math.Vec2.new(a.x + ab.x * t, a.y + ab.y * t).distance(math.Vec2.new(x, z))
+                    if d > reach { continue }
+                    let k = r * cols + c - base
+                    if d >= dist[k] { continue }
+                    if dist[k] == std.f32.INFINITY { touched.push(k.to_u32()) }
+                    dist[k] = d
+                    left[k] = 1.0 - smoothstep(0.0, ROAD_END_FADE, past)
+                    bed[k] = lerp(b.heights[i], b.heights[i + 1], t)
+                }
+            }
+        }
+        if !raised && touched.len() > 0 {
+            let far = reach + HEIGHT_SAMPLE_MARGIN
+            for i in 0..line.len() - 1 {
+                let len = b.distances[i + 1] - b.distances[i]
+                if len <= 0.0 { continue }
+                let pieces = std.f32.ceil(len / HEIGHT_SAMPLE_SPACING).to_u64()
+                for m in 0..pieces {
+                    let t = (m.to_f32() + 0.5) / pieces.to_f32()
+                    let q = math.Vec2.new(lerp(line[i].x, line[i + 1].x, t), lerp(line[i].y, line[i + 1].y, t))
+                    let v = lerp(b.heights[i], b.heights[i + 1], t)
+                    let box = grid.cells_in(q.sub(math.Vec2.splat(far)), q.add(math.Vec2.splat(far)))
+                    for r in std.num.max(box.first_row, r0)..std.num.min(box.last_row + 1, r1) {
+                        let dz = r.to_f32() * step - q.y
+                        for c in box.first_col..box.last_col + 1 {
+                            let k = r * cols + c - base
+                            if dist[k] == std.f32.INFINITY { continue }
+                            let dx = c.to_f32() * step - q.x
+                            let much = sample_weight(dx * dx + dz * dz) * len / pieces.to_f32()
+                            sum[k] += v * much
+                            said[k] += much
+                        }
+                    }
+                }
+            }
+        }
+        for t in touched {
+            let k = t.to_u64()
+            let d = dist[k]
+            let v = if said[k] > 0.0 { sum[k] / said[k] } else { bed[k] }
+            let w: f32 = 0.0
+            if b.road.embankment is .Some(dam) { w = embankment_weight(dam, v, h[k], d - b.road.half_width) } else {
+                w = 1.0 - smoothstep(b.road.half_width + level, reach, d)
+                let gap = h[k] - v
+                let run = d - b.road.half_width - (level - 0.3)
+                if run > 0.0 && gap.abs() > MAX_UNSLOPED_GAP { v += std.f32.copysign(std.f32.min(gap.abs() - MAX_UNSLOPED_GAP, CUT_SLOPE_GRADE * run * run / (run + CUT_SLOPE_ROUNDING)), gap) }
+            }
+            w *= left[k]
+            if outside && w > 0.0 { w *= 1.0 - behind_wall_weight(floors, (k % cols).to_f32() * step, (r0 + k / cols).to_f32() * step) }
+            let s = if b.road.embankment is .Some(dam) {
+                let foot = (v - h[k]).abs() * dam.slope_width / dam.height
+                left[k] * (1.0 - smoothstep(foot + SMOOTH_FOOT_START, foot + SMOOTH_FOOT_END, d - b.road.half_width))
+            } else { smoothstep(0.0, SMOOTH_WEIGHT_RANGE, w) }
+            ease[k] = std.f32.max(ease[k], s)
+            h[k] += (v - h[k]) * w
+            deep[k] += w * (1.0 - deep[k])
+            dist[k] = std.f32.INFINITY
+            sum[k] = 0.0
+            said[k] = 0.0
+        }
+    }
+    let out: Vec<BlendedPoint> = []
+    for k in 0..n { if deep[k] > 0.0 || ease[k] > 0.0 { out.push(BlendedPoint { index: (base + k).to_u32(), height: h[k], weight: deep[k], smoothing: ease[k] }) } }
+    out
+}
+
+priv fn RoadBed.first_direction(bed: RoadBed) -> math.Vec2 {
+    for q in bed.road.line { if q.distance_sq(bed.road.line[0]) > 0.0 { return q.sub(bed.road.line[0]).normalize_or_zero() } }
+    math.Vec2.new(0.0, 0.0)
+}
+priv fn RoadBed.last_direction(bed: RoadBed) -> math.Vec2 {
+    let count = bed.road.line.len()
+    for i in 0..count {
+        if bed.road.line[count - 1 - i].distance_sq(bed.road.line[count - 1]) > 0.0 {
+            return bed.road.line[count - 1].sub(bed.road.line[count - 1 - i]).normalize_or_zero()
+        }
+    }
+    math.Vec2.new(0.0, 0.0)
+}
+
+priv const SMOOTH_PASSES: u32 = 2
+priv const SMOOTH_WEIGHT_RANGE: f32 = 0.35
+
+priv fn smooth_points(cols: u64, parts: [Vec<BlendedPoint>], mut h: Vec<f32>) {
+    let to: Vec<BlendedPoint> = []
+    for part in parts {
+        for laid in part {
+            let k = laid.index.to_u64()
+            if k < cols || k + cols >= h.len() || k % cols == 0 || k % cols == cols - 1 { continue }
+            let sum: f32 = 0.0
+            let low = h[k]
+            let high = h[k]
+            for i in 0..3u64 {
+                for j in 0..3u64 {
+                    let v = h[k + i * cols + j - cols - 1]
+                    low = std.f32.min(low, v)
+                    high = std.f32.max(high, v)
+                    sum += v * (if i == 1 { 2.0 } else { 1.0 }) * (if j == 1 { 2.0 } else { 1.0 })
+                }
+            }
+            if high - low < 2.0 { to.push(BlendedPoint { index: laid.index, height: lerp(h[k], sum / 16.0, laid.smoothing), weight: laid.weight, smoothing: laid.smoothing }) }
+        }
+    }
+    for laid in to { h[laid.index.to_u64()] = laid.height }
+}
+
+fn blend_road_beds(grid: Grid, beds: [RoadBed], floors: [Floor], outside: bool, mut h: Vec<f32>) -> Vec<f32> needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = []
+    let r: u64 = 0
+    while r < grid.rows {
+        starts.push(r)
+        r += ROWS_PER_TASK
+    }
+    let src = h.view_of()
+    let parts = std.tasks.par_map_dynamic(starts, 1, { r0 => blend_road_rows(grid, beds, src, floors, outside, r0) })
+    let deep: Vec<f32> = Vec.filled(grid.cols * grid.rows, 0.0)
+    for part in parts {
+        for q in part {
+            h[q.index.to_u64()] = q.height
+            deep[q.index.to_u64()] = q.weight
+        }
+    }
+    for _ in 0..SMOOTH_PASSES { smooth_points(grid.cols, parts, mut h) }
+    deep
+}

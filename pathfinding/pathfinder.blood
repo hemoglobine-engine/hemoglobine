@@ -1,0 +1,539 @@
+namespace pathfinding
+
+@derive(Copy, Eq) pub enum PathStatus { Unreachable, Partial, Complete, Stale }
+
+@derive(Copy) pub struct SearchConfig {
+    pub clearance: f32 = 0.375
+    pub start_radius: i64 = 6
+    pub goal_radius: i64 = 16
+    pub cost_slack: f32 = 0.75
+    pub max_cells: u64 = 1_000_000
+    pub max_seek_cells: u64 = 200_000
+}
+
+priv const CLOSED_FLAG: u8 = 0x80
+priv const LINK_FLAG: u8 = 0x40
+priv const STALE_CHECK_INTERVAL: u64 = 2048
+priv const RESET_CELL_COUNT: u64 = 250_000
+priv const MAX_RUNS: u32 = 0xFF_FFFE
+
+pub struct Pathfinder {
+    pub cells_opened: u64 = 0
+    pub extra_cost: f32 = 0.0
+    priv config: SearchConfig
+    priv grid: interfaces.Grid
+    priv agent: NavAgent = NavAgent {}
+    priv has_impassable_terrain: bool = false
+    priv min_terrain_cost: f32 = 1.0
+    priv regions: Regions
+    priv region_links: Vec<u32> = []
+    priv reachable_regions: Vec<bool> = []
+    priv extra_links: Vec<Link> = []
+    priv blocked_bits: Vec<u64>
+    priv obstacle_cells: Vec<u32> = []
+    priv applied_change_count: u64
+    priv costs: Vec<f32>
+    priv stamps: Vec<u32>
+    priv link_steps: Vec<(u32, u32)> = []
+    priv link_segments: Vec<(u64, math.Vec2, math.Vec2)> = []
+    priv heap: Heap
+    priv path_cells: Vec<u32> = []
+    priv run_id: u32 = 0
+    priv cells_since_reset: u64 = 0
+    priv nearest_cell: u64 = 0
+    priv start_cell: u64 = 0
+    priv goal_cell: u64 = 0
+    priv seek_radius: f32 = 0.0
+    priv end_cell: u64 = 0
+}
+
+pub fn Pathfinder.new<G: NavGrid>(ground: G, move parts: Regions, limits: SearchConfig) -> Pathfinder {
+    let grid = ground.grid()
+    let count = grid.cols * grid.rows
+    let search = Pathfinder {
+        config: limits, grid, regions: move parts, blocked_bits: Vec.filled(count / 64 + 1, 0), applied_change_count: 0, costs: Vec.filled(count, 0.0), stamps: Vec.filled(count, 0), heap: Heap.new(1 << 16)
+    }
+    let links = ground.links()
+    for k in 0..links.list.len() {
+        let (a, b) = (search.regions.region_at(links.list[k].from_cell.to_u64()), search.regions.region_at(links.list[k].to_cell.to_u64()))
+        if a != b || a == 0 { search.region_links.push(k.to_u32()) }
+    }
+    for i in 0..count { if ground.is_blocked(i) { search.set_blocked(i, true) } }
+    search.apply_changes(ground, true)
+    search
+}
+
+priv fn Pathfinder.set_blocked(mut search: Pathfinder, i: u64, stops: bool) {
+    let bit = 1u64 << (i & 63)
+    search.blocked_bits[i >> 6] = if stops { search.blocked_bits[i >> 6] | bit } else { search.blocked_bits[i >> 6] & ~bit }
+}
+
+priv fn Pathfinder.apply_changes<G: NavGrid>(mut search: Pathfinder, ground: G, all: bool) {
+    let n = ground.changes().count()
+    if n == search.applied_change_count { return }
+    let (cols, rows) = (search.grid.cols, search.grid.rows)
+    let whole = n - search.applied_change_count > CHANGE_LOG_CAPACITY / 2
+    for k in if whole { n - 1 } else { search.applied_change_count }..n {
+        let rect = if whole { CellRect { col_start: 1, col_end: cols - 1, row_start: 1, row_end: rows - 1 } } else { ground.changes().rect(k) }
+        for r in std.num.max(rect.row_start, 1)..std.num.min(rect.row_end, rows - 1) { for c in std.num.max(rect.col_start, 1)..std.num.min(rect.col_end, cols - 1) {
+            let i = r * cols + c
+            let stops = ground.is_blocked(i)
+            if !all && stops == search.is_blocked(i) { continue }
+            search.set_blocked(i, stops)
+            if stops { continue }
+            let beside: [u64; 4] = [0; 4]
+            let count: u64 = 0
+            for j in [i - cols, i - 1, i + 1, i + cols] { if !search.is_blocked(j) {
+                beside[count] = j
+                count += 1
+            } }
+            search.regions.open_cell(i, beside[..count])
+        } }
+    }
+    search.applied_change_count = n
+}
+
+pub fn Pathfinder.reset_if_needed(mut search: Pathfinder) needs { asset_cache.Pages } {
+    if search.cells_since_reset < RESET_CELL_COUNT && search.run_id < MAX_RUNS { return }
+    asset_cache.clear_u32(mut search.stamps)
+    asset_cache.clear_f32(mut search.costs)
+    search.cells_since_reset = 0
+    search.run_id = 0
+}
+
+@inline priv fn Pathfinder.step_flags(s: Pathfinder, i: u64) -> u8 { (s.stamps[i] & 0xFF).to_u8() }
+@inline priv fn Pathfinder.is_visited(s: Pathfinder, i: u64) -> bool { s.stamps[i] >> 8 == s.run_id }
+@inline priv fn Pathfinder.is_blocked(s: Pathfinder, i: u64) -> bool { (s.blocked_bits[i >> 6] >> (i & 63) & 1) != 0 }
+
+priv fn Pathfinder.link_at<G: NavGrid>(search: Pathfinder, ground: G, n: u64) -> Link {
+    let fixed = ground.links().list.len()
+    if n < fixed { ground.links().list[n] } else { search.extra_links[n - fixed] }
+}
+
+priv fn Pathfinder.can_use_link<G: NavGrid>(search: Pathfinder, ground: G, n: u64) -> bool { search.agent.can_use(ground.links().list[n]) && !ground.links().is_closed(n) }
+
+priv fn Pathfinder.begin<G: NavGrid, B: interfaces.Shape2D>(mut search: Pathfinder, ground: G, goer: NavAgent, blocks: [B], extra: [Link]) {
+    search.agent = goer
+    search.has_impassable_terrain = false
+    search.min_terrain_cost = 1.0
+    for price in goer.terrain_costs {
+        if price >= IMPASSABLE { search.has_impassable_terrain = true }
+        search.min_terrain_cost = std.f32.min(search.min_terrain_cost, price)
+    }
+    search.extra_links.clear()
+    for link in extra { search.extra_links.push(link) }
+    for k in 0..search.obstacle_cells.len() { search.set_blocked(search.obstacle_cells[k].to_u64(), false) }
+    search.obstacle_cells.clear()
+    search.apply_changes(ground, false)
+    let grid = search.grid
+    let clear = search.config.clearance
+    for block in blocks {
+        let (at, reach) = (block.center(), block.half_extents())
+        for r in grid.row(at.y - reach.y - clear)..grid.row(at.y + reach.y + clear) + 1 {
+            for c in grid.col(at.x - reach.x - clear)..grid.col(at.x + reach.x + clear) + 1 {
+                let i = r * grid.cols + c
+                if search.is_blocked(i) || block.distance_to(grid.cell_center(i)) >= clear { continue }
+                search.set_blocked(i, true)
+                search.obstacle_cells.push(i.to_u32())
+            }
+        }
+    }
+}
+
+priv fn Pathfinder.mark_reachable_regions<G: NavGrid>(mut search: Pathfinder, ground: G, a: u64) {
+    search.reachable_regions.clear()
+    for _ in 0..search.regions.count + 1 { search.reachable_regions.push(false) }
+    search.reachable_regions[search.regions.region_at(a).to_u64()] = true
+    let more = true
+    while more {
+        more = false
+        for k in 0..search.regions.joined_pairs.len() {
+            let (c, d) = search.regions.joined_pairs[k]
+            if search.connect_regions(c, d) || search.connect_regions(d, c) { more = true }
+        }
+        for k in 0..search.extra_links.len() {
+            let link = search.extra_links[k]
+            if search.agent.can_use(link) && search.connect_regions(search.regions.region_at(link.from_cell.to_u64()), search.regions.region_at(link.to_cell.to_u64())) { more = true }
+        }
+        for k in 0..search.region_links.len() {
+            let n = search.region_links[k].to_u64()
+            let link = ground.links().list[n]
+            let (c, d) = (search.regions.region_at(link.from_cell.to_u64()), search.regions.region_at(link.to_cell.to_u64()))
+            if search.reachable_regions[c.to_u64()] && !search.reachable_regions[d.to_u64()] && search.can_use_link(ground, n) && search.connect_regions(c, d) { more = true }
+        }
+    }
+}
+
+priv fn Pathfinder.connect_regions(mut search: Pathfinder, a: u32, b: u32) -> bool {
+    if a == 0 || b == 0 || !search.reachable_regions[a.to_u64()] || search.reachable_regions[b.to_u64()] { return false }
+    search.reachable_regions[b.to_u64()] = true
+    true
+}
+
+@inline priv fn Pathfinder.is_impassable<G: NavGrid>(s: Pathfinder, ground: G, i: u64) -> bool {
+    if s.is_blocked(i) || s.has_impassable_terrain && s.agent.terrain_costs[ground.terrain_kind(i)] >= IMPASSABLE { return true }
+    let k = s.agent.half_width
+    if k == 0 { return false }
+    let (cols, rows) = (s.grid.cols, s.grid.rows)
+    let c = i % cols
+    let r = i / cols
+    if c < k || r < k || c + k >= cols || r + k >= rows { return true }
+    for n in [k, (k + 1) / 2] {
+        let d = n * 7 / 10
+        for j in [i - n, i + n, i - n * cols, i + n * cols, i - d - d * cols, i + d - d * cols, i - d + d * cols, i + d + d * cols] {
+            if s.is_blocked(j) { return !s.is_near_endpoint(c, r, k) }
+        }
+    }
+    false
+}
+
+priv fn Pathfinder.is_near_endpoint(search: Pathfinder, c: u64, r: u64, k: u64) -> bool {
+    for e in [search.start_cell, search.goal_cell] {
+        let (a, b) = (e % search.grid.cols, e / search.grid.cols)
+        if (if c > a { c - a } else { a - c }) <= k && (if r > b { r - b } else { b - r }) <= k { return true }
+    }
+    false
+}
+
+priv fn Pathfinder.is_valid_cell<G: NavGrid>(search: Pathfinder, ground: G, i: u64, there: bool, calm: bool) -> bool {
+    !search.is_impassable(ground, i) && (!there || search.reachable_regions[search.regions.region_at(i).to_u64()]) && !(calm && ground.should_avoid(i))
+}
+
+priv fn Pathfinder.find_nearest_cell<G: NavGrid>(search: Pathfinder, ground: G, i: u64, rings: i64, there: bool, calm: bool) -> Option<u64> {
+    if search.is_valid_cell(ground, i, there, calm) { return .Some(i) }
+    let (cols, rows) = (search.grid.cols.to_i64(), search.grid.rows.to_i64())
+    let c = i.to_i64() % cols
+    let r = i.to_i64() / cols
+    let best: Option<u64> = .None
+    let least = std.i64.MAX
+    for k in 1..rings + 1 {
+        if k * k > least { break }
+        for a in -k..k + 1 {
+            for p in [(a, -k), (a, k), (-k, a), (k, a)] {
+                let x = c + p.0
+                let z = r + p.1
+                if x < 0 || z < 0 || x >= cols || z >= rows { continue }
+                let d = p.0 * p.0 + p.1 * p.1
+                if d < least && search.is_valid_cell(ground, (z * cols + x).to_u64(), there, calm) {
+                    least = d
+                    best = .Some((z * cols + x).to_u64())
+                }
+            }
+        }
+    }
+    best
+}
+
+@inline priv fn Pathfinder.octile_distance(s: Pathfinder, i: u64, j: u64) -> f32 {
+    let (c, gc) = (i % s.grid.cols, j % s.grid.cols)
+    let (r, gr) = (i / s.grid.cols, j / s.grid.cols)
+    let a = (std.num.max(c, gc) - std.num.min(c, gc)).to_f32()
+    let b = (std.num.max(r, gr) - std.num.min(r, gr)).to_f32()
+    (std.f32.max(a, b) + 0.41421356 * std.f32.min(a, b)) * s.min_terrain_cost
+}
+
+@inline priv fn Pathfinder.heuristic<G: NavGrid>(s: Pathfinder, ground: G, j: u64, b: u64) -> f32 {
+    if s.seek_radius > 0.0 { std.f32.max(s.octile_distance(j, b) - s.seek_radius, 0.0) } else { s.octile_distance(j, b) + ground.min_extra_cost(j, b) }
+}
+
+priv fn Pathfinder.open_cell<G: NavGrid>(mut search: Pathfinder, ground: G, j: u64, b: u64, g: f32, by: u8) {
+    search.costs[j] = g
+    search.stamps[j] = search.run_id << 8 | by.to_u32()
+    search.heap.push(g + search.heuristic(ground, j, b), j)
+}
+
+priv fn Pathfinder.follow_link<G: NavGrid>(mut search: Pathfinder, ground: G, link: Link, n: u64, b: u64, here: f32) {
+    let j = link.to_cell.to_u64()
+    let g = here + link.cost
+    if search.is_blocked(j) || search.is_visited(j) && ((search.step_flags(j) & CLOSED_FLAG) != 0 || g >= search.costs[j]) { return }
+    search.link_steps.push((j.to_u32(), n.to_u32()))
+    search.open_cell(ground, j, b, g, LINK_FLAG)
+}
+
+priv fn Pathfinder.run_search<G: NavGrid>(mut search: Pathfinder, ground: G, a: u64, b: u64, stale: () -> bool, ends: u64 -> bool) -> PathStatus {
+    let cols = search.grid.cols
+    let goer = search.agent
+    let best = std.f32.INFINITY
+    search.nearest_cell = a
+    if search.run_id >= MAX_RUNS {
+        std.slice.fill(mut search.stamps, 0)
+        search.run_id = 0
+    }
+    search.run_id += 1
+    let run = search.run_id
+    search.heap.clear()
+    search.link_steps.clear()
+    search.cells_opened = 0
+    search.open_cell(ground, a, b, 0.0, 0)
+    let step = [0 - cols.to_i64(), 1 - cols.to_i64(), 1, cols.to_i64() + 1, cols.to_i64(), cols.to_i64() - 1, -1, -1 - cols.to_i64()]
+    while search.heap.len() > 0 {
+        let i = search.heap.pop()
+        if (search.step_flags(i) & CLOSED_FLAG) != 0 && search.is_visited(i) { continue }
+        if ends(i) {
+            search.end_cell = i
+            return .Complete
+        }
+        search.stamps[i] = search.stamps[i] | CLOSED_FLAG.to_u32()
+        search.cells_opened += 1
+        search.cells_since_reset += 1
+        if search.seek_radius > 0.0 && search.cells_opened > search.config.max_seek_cells { return .Unreachable }
+        if goer.allow_partial {
+            let left = search.octile_distance(i, b)
+            if left < best {
+                best = left
+                search.nearest_cell = i
+            }
+            if search.cells_opened > search.config.max_cells { return .Partial }
+        }
+        if search.cells_opened % STALE_CHECK_INTERVAL == 0 { if stale() { return .Stale } }
+        let open: [bool; 8] = [false; 8]
+        let near: [u64; 8] = [0; 8]
+        for k in 0..8 {
+            near[k] = (i.to_i64() + step[k]).to_u64()
+            open[k] = !search.is_impassable(ground, near[k])
+        }
+        let here = search.costs[i]
+        let h = ground.height_at(i)
+        for k in 0..8 {
+            if !open[k] || ((k & 1) == 1 && (!open[k - 1] || !open[(k + 1) & 7])) { continue }
+            let j = near[k]
+            let old = search.is_visited(j)
+            if old && (search.step_flags(j) & CLOSED_FLAG) != 0 { continue }
+            let far: f32 = if (k & 1) == 1 { 1.41421356 } else { 1.0 }
+            if goer.max_slope > 0.0 && (ground.height_at(j) - h).abs() > goer.max_slope * far * search.grid.cell_size + 0.1 { continue }
+            let g = here + scaled_terrain_cost(ground, goer, j, far) + ground.step_cost(i, j)
+            if old && g >= search.costs[j] { continue }
+            search.costs[j] = g
+            search.stamps[j] = run << 8 | k.to_u32()
+            search.heap.push(g + search.heuristic(ground, j, b), j)
+        }
+        if ground.links().has_any(i) {
+            let n = ground.links().first_index(i)
+            while n < ground.links().list.len() && ground.links().list[n].from_cell.to_u64() == i {
+                if search.can_use_link(ground, n) { search.follow_link(ground, ground.links().list[n], n, b, here) }
+                n += 1
+            }
+        }
+        for n in 0..search.extra_links.len() {
+            let link = search.extra_links[n]
+            if link.from_cell.to_u64() == i && goer.can_use(link) { search.follow_link(ground, link, ground.links().list.len() + n, b, here) }
+        }
+    }
+    .Partial
+}
+
+@inline fn scaled_terrain_cost<G: NavGrid>(ground: G, goer: NavAgent, i: u64, long: f32) -> f32 {
+    let price = long * goer.terrain_costs[ground.terrain_kind(i)]
+    if goer.off_road_cost > 1.0 && !ground.is_road(i) { price * goer.off_road_cost } else { price }
+}
+
+pub fn line_cost<G: NavGrid>(ground: G, goer: NavAgent, a: math.Vec2, b: math.Vec2) -> Option<f32> { trace_line_cost(ground, goer, a, b, { i => ground.is_blocked(i) }) }
+
+priv fn trace_line_cost<G: NavGrid>(ground: G, goer: NavAgent, a: math.Vec2, b: math.Vec2, shut: u64 -> bool) -> Option<f32> {
+    let grid = ground.grid()
+    let cell = grid.cell_size
+    let d = b.sub(a)
+    let long = d.length() / cell
+    let c = grid.col(a.x)
+    let r = grid.row(a.y)
+    let i = r * grid.cols + c
+    let end = grid.cell_index(b)
+    if shut(i) { return .None }
+    if i == end { return .Some(scaled_terrain_cost(ground, goer, i, long)) }
+    let dx = d.x.abs() / cell
+    let dz = d.y.abs() / cell
+    let tx = if dx > 1.0e-6 { (if d.x > 0.0 { (c + 1).to_f32() - a.x / cell } else { a.x / cell - c.to_f32() }) / dx } else { std.f32.INFINITY }
+    let tz = if dz > 1.0e-6 { (if d.y > 0.0 { (r + 1).to_f32() - a.y / cell } else { a.y / cell - r.to_f32() }) / dz } else { std.f32.INFINITY }
+    let sx = if dx > 1.0e-6 { 1.0 / dx } else { std.f32.INFINITY }
+    let sz = if dz > 1.0e-6 { 1.0 / dz } else { std.f32.INFINITY }
+    let t: f32 = 0.0
+    let price: f32 = 0.0
+    let left = std.num.max(c, end % grid.cols) - std.num.min(c, end % grid.cols) + std.num.max(r, end / grid.cols) - std.num.min(r, end / grid.cols)
+    let h = ground.height_at(i)
+    let t_h: f32 = 0.0
+    while left > 0 {
+        let was = i
+        let to = std.f32.min(tx, tz)
+        price += scaled_terrain_cost(ground, goer, i, (std.f32.min(to, 1.0) - t) * long)
+        t = std.f32.min(to, 1.0)
+        if (tx - tz).abs() < 1.0e-6 && left >= 2 {
+            let x = if d.x > 0.0 { i + 1 } else { i - 1 }
+            let z = if d.y > 0.0 { i + grid.cols } else { i - grid.cols }
+            if shut(x) || shut(z) { return .None }
+            i = if d.y > 0.0 { x + grid.cols } else { x - grid.cols }
+            tx += sx
+            tz += sz
+            left -= 2
+        } else if tx < tz {
+            i = if d.x > 0.0 { i + 1 } else { i - 1 }
+            tx += sx
+            left -= 1
+        } else {
+            i = if d.y > 0.0 { i + grid.cols } else { i - grid.cols }
+            tz += sz
+            left -= 1
+        }
+        if shut(i) { return .None }
+        price += ground.step_cost(was, i)
+        if (t - t_h) * long >= 1.0 || left == 0 {
+            if goer.max_slope > 0.0 && (ground.height_at(i) - h).abs() > goer.max_slope * std.f32.max((t - t_h) * long, 1.0) * cell + 0.1 { return .None }
+            h = ground.height_at(i)
+            t_h = t
+        }
+        if was == i { break }
+    }
+    .Some(price + scaled_terrain_cost(ground, goer, i, (1.0 - t) * long))
+}
+
+priv fn Pathfinder.line_cost<G: NavGrid>(search: Pathfinder, ground: G, a: math.Vec2, b: math.Vec2) -> Option<f32> {
+    trace_line_cost(ground, search.agent, a, b, { i => search.is_impassable(ground, i) })
+}
+
+priv fn Pathfinder.string_pull<G: NavGrid>(search: Pathfinder, ground: G, first: u64, last: u64, to: math.Vec2, mut out: Vec<math.Vec2>) {
+    let n = last + 1
+    let from = out.len() - 1
+    let at = first
+    while at + 1 < n {
+        let a = out[out.len() - 1]
+        let g0 = search.costs[search.path_cells[at].to_u64()]
+        let good = at + 1
+        let bad = n
+        let jump: u64 = 2
+        while good < n - 1 {
+            let k = std.num.min(at + jump, n - 1)
+            if search.is_straight(ground, a, k, g0, to, n) { good = k } else {
+                bad = k
+                break
+            }
+            jump *= 2
+        }
+        while bad > good + 1 && bad < n {
+            let mid = (good + bad) / 2
+            if search.is_straight(ground, a, mid, g0, to, n) { good = mid } else { bad = mid }
+        }
+        out.push(if good == n - 1 { to } else { search.grid.cell_center(search.path_cells[good].to_u64()) })
+        at = good
+    }
+    if last == first && out[from].distance(to) > 0.02 { out.push(to) }
+    let k = from + 1
+    while k + 1 < out.len() {
+        let whole = search.line_cost(ground, out[k - 1], out[k + 1])
+        let one = search.line_cost(ground, out[k - 1], out[k])
+        let two = search.line_cost(ground, out[k], out[k + 1])
+        if whole is .Some(w) {
+            if one is .Some(p) { if two is .Some(q) { if w <= p + q + 1.0e-3 {
+                for i in k..out.len() - 1 { out[i] = out[i + 1] }
+                out.truncate(out.len() - 1)
+                continue
+            } } }
+        }
+        k += 1
+    }
+}
+
+priv fn Pathfinder.is_straight<G: NavGrid>(search: Pathfinder, ground: G, a: math.Vec2, k: u64, g0: f32, to: math.Vec2, n: u64) -> bool {
+    let cell = search.path_cells[k].to_u64()
+    let p = if k == n - 1 { to } else { search.grid.cell_center(cell) }
+    if search.line_cost(ground, a, p) is .Some(price) { return price <= search.costs[cell] - g0 + search.config.cost_slack }
+    false
+}
+
+pub fn Pathfinder.find_path<G: NavGrid, B: interfaces.Shape2D>(
+    mut search: Pathfinder, ground: G, goer: NavAgent, from: math.Vec2, goal: math.Vec2, blocks: [B], extra: [Link], mut out: Vec<math.Vec2>, stale: () -> bool
+) -> PathStatus {
+    out.clear()
+    search.cells_opened = 0
+    search.extra_cost = 0.0
+    search.begin(ground, goer, blocks, extra)
+    let i = search.grid.cell_index(from)
+    let b = search.grid.cell_index(goal)
+    search.start_cell = i
+    search.goal_cell = b
+    let .Some(a) = search.find_nearest_cell(ground, i, search.config.start_radius, false, false) else { return .Unreachable }
+    search.mark_reachable_regions(ground, a)
+    let to = goal
+    if search.find_nearest_cell(ground, b, search.config.goal_radius, true, true) is .Some(k) {
+        if k != b { to = search.grid.cell_center(k) }
+        b = k
+    } else if !goer.allow_partial { return .Unreachable }
+    if a == i {
+        if search.line_cost(ground, from, to) is .Some(price) {
+            if price <= search.octile_distance(a, b) + ground.min_extra_cost(a, b) + search.config.cost_slack {
+                out.push(from)
+                out.push(to)
+                return .Complete
+            }
+        }
+    }
+    let found = search.run_search(ground, a, b, stale, { k => k == b })
+    if found != .Complete {
+        if found == .Stale { return .Stale }
+        if !goer.allow_partial || search.nearest_cell == a { return .Unreachable }
+        b = search.nearest_cell
+        to = search.grid.cell_center(b)
+        found = .Partial
+    }
+    if !search.trace_back(ground, a, b) { return .Unreachable }
+    out.push(if a == i { from } else { search.grid.cell_center(a) })
+    let count = search.path_cells.len()
+    let first: u64 = 0
+    for m in 0..search.link_segments.len() {
+        let leg = search.link_segments[search.link_segments.len() - 1 - m]
+        let last = count - 1 - leg.0
+        search.string_pull(ground, first, last, leg.1, mut out)
+        out.push(leg.2)
+        first = last + 1
+    }
+    search.string_pull(ground, first, count - 1, to, mut out)
+    found
+}
+
+priv fn Pathfinder.trace_back<G: NavGrid>(mut search: Pathfinder, ground: G, a: u64, b: u64) -> bool {
+    search.path_cells.clear()
+    search.link_segments.clear()
+    let k = b
+    let cols = search.grid.cols.to_i64()
+    let back = [cols, cols - 1, -1, -1 - cols, 0 - cols, 1 - cols, 1, cols + 1]
+    while k != a {
+        search.path_cells.push(k.to_u32())
+        if (search.step_flags(k) & LINK_FLAG) != 0 {
+            let count = search.link_steps.len()
+            while count > 0 && search.link_steps[count - 1].0.to_u64() != k { count -= 1 }
+            if count == 0 { return false }
+            let link = search.link_at(ground, search.link_steps[count - 1].1.to_u64())
+            search.link_segments.push((search.path_cells.len(), link.from, link.to))
+            search.extra_cost += link.extra_cost
+            k = link.from_cell.to_u64()
+        } else { k = (k.to_i64() + back[(search.step_flags(k) & 7).to_u64()]).to_u64() }
+    }
+    search.path_cells.push(a.to_u32())
+    search.path_cells.reverse()
+    true
+}
+
+pub fn Pathfinder.find_nearest_where<G: NavGrid, B: interfaces.Shape2D>(
+    mut search: Pathfinder, ground: G, goer: NavAgent, from: math.Vec2, around: math.Vec2, reach: f32, blocks: [B], extra: [Link], stale: () -> bool,
+    ends: u64 -> bool
+) -> Option<math.Vec2> {
+    search.cells_opened = 0
+    search.begin(ground, goer, blocks, extra)
+    let i = search.grid.cell_index(from)
+    let b = search.grid.cell_index(around)
+    search.start_cell = i
+    search.goal_cell = b
+    let .Some(a) = search.find_nearest_cell(ground, i, search.config.start_radius, false, false) else { return .None }
+    search.mark_reachable_regions(ground, a)
+    let far = (reach / search.grid.cell_size).to_i64()
+    let near = false
+    for r in -far..far + 1 { for c in -far..far + 1 {
+        if near { break }
+        let j = b.to_i64() + r * search.grid.cols.to_i64() + c
+        if j < 0 || j >= search.costs.len().to_i64() || c * c + r * r > far * far { continue }
+        near = search.is_valid_cell(ground, j.to_u64(), true, false)
+    } }
+    if !near { return .None }
+    search.seek_radius = reach / search.grid.cell_size + 1.0
+    let found = search.run_search(ground, a, b, stale, ends)
+    search.seek_radius = 0.0
+    if found == .Complete { .Some(search.grid.cell_center(search.end_cell)) } else { .None }
+}
