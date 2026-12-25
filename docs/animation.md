@@ -179,7 +179,15 @@ The next faults come from `animation_check.motion_faults`. It needs only a list 
 | | How much lower the hips of an upright walk forward are as the legs pass than an eighth of the cycle before | 0.4 cm |
 | | The bend of the carrying knee in that walk, as the legs pass and as the heel lands | 20 degrees |
 
-`animation_check.strap_faults` needs a list of `StrapMoment`: the points of a strap and the limbs near it, all in the space of the prop. It reports `strap through a limb` when a limb goes through the strap between two moments. A limb that leaves past its own end is no fault.
+`animation_check.strap_faults` needs a list of `StrapMoment`: the points of a strap, the limbs near it with their radius, other surfaces that can hold it up, the shape of the prop and the way down, all in the space of the prop. A moment without `surfaces` and `prop_shape` is allowed.
+
+| Fault | What it measures | Limit |
+|---|---|---|
+| `strap through a limb` | How often a limb goes through the strap between two moments. A limb that leaves past its own end is no fault | 0 times |
+| `hidden strap` | How long the lowest point of the strap hangs less than a third of its free depth below the lower end, with no limb and no surface under the strap that holds it up | 0.2 s |
+| | How long more than a third of the strap is inside the prop, held up or not | 0.2 s |
+
+The free depth is the depth at which a strap of that length hangs between those two ends. A strap that has less than 3 cm of free depth is never called hidden for its depth.
 
 - `hand off the grip` leaves out a hand that holds another prop, such as a magazine: `BodyMoment.holds_other_prop`. With `PropMoment.support_rear` the hand may rest anywhere between `support` and that point.
 - `sway` and `crooked stance` leave out 0.4 s before a foot lifts and after it lands. The weight must move there.
