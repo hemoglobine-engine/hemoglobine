@@ -1,0 +1,232 @@
+namespace authoring
+
+@derive(std.Json) pub struct SceneThing {
+    pub name: str
+    pub at: Vec<f32> = []
+    pub yaw: f32 = 0.0
+    pub speed: Vec<f32> = []
+    pub points: Vec<grip.PointData>
+}
+
+@derive(Copy) pub enum PlaceShape { Surface(math.Vec3), Bar { along: math.Vec3, radius: f32, length: f32 }, Spot }
+
+pub struct ScenePoint { pub name: str, pub at: armature.Transform, pub speed: math.Vec3, pub shape: PlaceShape }
+
+@derive(Copy) pub struct TouchPlace { pub at: ik.Anchor, pub shape: PlaceShape }
+
+pub struct BarWay { pub hand: u64, pub to: str, pub way: f32 }
+
+pub struct BarGrip { pub hand: u64, pub radius: f32, pub pose: grip.HandPose }
+
+const WIDEST_OFFSET: f32 = 0.0301
+priv const LEVEL: f32 = 0.8
+priv const OBLIQUE: f32 = 0.35
+priv const TOUCH_LEAD: f32 = 0.2
+priv const BAR_ANGLE_COST: f32 = 200.0
+priv const BAR_MISS: f32 = 0.01
+
+priv fn shape_of(data: grip.PointData) -> PlaceShape {
+    if data.thickness > 0.0 { return PlaceShape.Bar { along: armature.vec3(data.along, math.Vec3.X).normalize_or_zero(), radius: data.thickness * 0.5, length: data.length } }
+    if data.out.len() == 3 { return .Surface(armature.vec3(data.out, math.Vec3.Y).normalize_or_zero()) }
+    .Spot
+}
+
+fn ClipSource.scene_points(source: ClipSource) -> Vec<ScenePoint> {
+    let out: Vec<ScenePoint> = []
+    for thing in source.scene {
+        let stands = armature.Transform { p: armature.vec3(thing.at, math.Vec3.ZERO), q: math.Quat.from_rotation_y(thing.yaw * DEGREE) }
+        for point in thing.points {
+            let at = stands.mul(armature.Transform { p: armature.vec3(point.at, math.Vec3.ZERO), q: math.Quat.IDENTITY })
+            out.push(ScenePoint { name: "${thing.name}.${point.name}", at, speed: armature.vec3(thing.speed, math.Vec3.ZERO), shape: shape_of(point) })
+        }
+    }
+    out
+}
+
+fn Plan.scene_point(plan: Plan, name: str) -> Option<u64> { plan.scene.find_index({ point => point.name == name }) }
+
+fn held_by_scene(scene: [ScenePoint], key: HandKey) -> (bool, bool) {
+    if key.contact { return (true, true) }
+    if !key.touches() || key.point.contains(".") { return (false, false) }
+    for point in scene { if point.name == key.to { return (true, match point.shape { .Surface(normal) => normal.y > LEVEL, _ => false }) } }
+    (false, false)
+}
+
+fn Plan.speed_of(plan: Plan, name: str) -> Vec<f32> { if plan.scene_point(name) is .Some(i) { listed3(plan.scene[i].speed) } else { [] } }
+
+fn Plan.scene_moves(plan: Plan) -> bool { plan.scene.any({ point => point.speed.length_sq() > 0.0 }) }
+
+pub fn Plan.place(plan: Plan, kit: Kit, hand: u64, name: str, time: f32) -> TouchPlace fails { data_tables.DataError } {
+    if plan.scene_point(name) is .Some(i) {
+        let point: view ScenePoint = plan.scene[i]
+        return TouchPlace { at: ik.Anchor.world(armature.Transform { p: point.at.p.add(point.speed.scale(time)), q: point.at.q }), shape: point.shape }
+    }
+    if !name.contains(".") { return TouchPlace { at: ik.Anchor.site(kit.rig, kit.rig.site(name)?), shape: .Surface(math.Vec3.NEG_Z) } }
+    let at = plan.point(kit, 1 - hand, name, time)?
+    let (prop, point) = split(name)?
+    for data in kit.props[kit.prop(prop)?].points { if data.name == point && data.radius > 0.0 {
+        return TouchPlace { at, shape: PlaceShape.Bar { along: data.at.q.conjugate().mul_vec3(data.along), radius: data.radius, length: 0.0 } }
+    } }
+    TouchPlace { at, shape: .Surface(math.Vec3.NEG_Z) }
+}
+
+fn HandKey.touches(key: HandKey) -> bool { !key.free && !key.lets_go && key.pose == "" && key.grip == "" && key.to != "world" }
+
+priv fn HandKey.is_own(key: HandKey) -> bool { !key.point.contains(".") }
+
+fn HandKey.lays_palm(key: HandKey) -> bool { key.point == "palm" || key.point == "back" }
+
+fn Plan.lies_flat(plan: Plan, key: HandKey) -> bool {
+    if key.point != "palm" || !key.touches() { return false }
+    let i = plan.scene_point(key.to) ?? return false
+    match plan.scene[i].shape { .Surface(normal) => normal.y > LEVEL, _ => false }
+}
+
+priv fn radius_of(shape: PlaceShape) -> f32 { match shape { .Bar { radius, .. } => radius, _ => 0.0 } }
+
+fn Plan.bar_grip(plan: Plan, hand: u64, key: HandKey, shape: PlaceShape) -> Option<u64> {
+    if key.point != "palm" || radius_of(shape) <= 0.0 { return .None }
+    plan.bars.find_index({ bar => bar.hand == hand && bar.radius == radius_of(shape) })
+}
+
+fn Plan.bar_of(plan: Plan, kit: Kit, hand: u64, key: HandKey, time: f32) -> Option<u64> {
+    if !key.touches() || key.point != "palm" { return .None }
+    let place = plan.place(kit, hand, key.to, time) catch { _ => return .None }
+    plan.bar_grip(hand, key, place.shape)
+}
+
+priv fn fit_bar(kit: Kit, hand: u64, radius: f32) -> grip.HandPose fails { data_tables.DataError } {
+    let bar = grip.Prop.of(grip.PropData {
+        name: "bar", shapes: [grip.ShapeData { from: [0.0, -0.3, 0.0], to: [0.0, 0.3, 0.0], radius }]
+        grips: [grip.GripData { name: "hold", gesture: "wrap", palm: [0.0, 0.0, radius], out: [0.0, 0.0, -1.0], up: [-std.f32.sin(OBLIQUE), std.f32.cos(OBLIQUE), 0.0], close: [finger.clone() for finger in grip.FINGERS] }]
+    })?
+    grip.fit(kit.rig, hand, bar, "hold", kit.gestures)?.pose.clone()
+}
+
+fn Plan.fit_bars(mut plan: Plan, kit: Kit) fails { data_tables.DataError } {
+    for k in 0..plan.keys.len() { for hand in 0..plan.keys[k].hands.len() { if plan.keys[k].hands[hand].clone() is .Some(goal) {
+        if goal.data.point != "palm" || !goal.data.touches() { continue }
+        let radius = radius_of(plan.place(kit, hand, goal.data.to, plan.keys[k].time)?.shape)
+        if radius <= 0.0 || plan.bars.any({ bar => bar.hand == hand && bar.radius == radius }) { continue }
+        plan.bars.push(BarGrip { hand, radius, pose: fit_bar(kit, hand, radius)? })
+    } } }
+}
+
+fn Plan.way_of_bar(plan: Plan, hand: u64, to: str) -> f32 {
+    for own in plan.bar_ways { if own.hand == hand && own.to == to { return own.way } }
+    1.0
+}
+
+// A hand closes around a bar with the thumb to one end or to the other. The arm that bends less decides, once for the clip.
+fn Plan.choose_bar_ways(mut plan: Plan, kit: Kit) fails { data_tables.DataError } {
+    for k in 0..plan.keys.len() { for hand in 0..plan.keys[k].hands.len() { if plan.keys[k].hands[hand].clone() is .Some(goal) {
+        if !goal.data.touches() || goal.data.point != "palm" || plan.bar_ways.any({ own => own.hand == hand && own.to == goal.data.to }) { continue }
+        if radius_of(plan.place(kit, hand, goal.data.to, plan.keys[k].time)?.shape) <= 0.0 { continue }
+        let index = plan.bar_ways.len()
+        plan.bar_ways.push(BarWay { hand, to: goal.data.to.clone(), way: 1.0 })
+        let one = plan.clone()
+        let other = plan.clone()
+        other.bar_ways[index].way = -1.0
+        if other.bar_cost(kit, hand, goal.data.to)? < one.bar_cost(kit, hand, goal.data.to)? { plan.bar_ways[index].way = -1.0 }
+    } } }
+}
+
+priv fn Plan.bar_cost(mut plan: Plan, kit: Kit, hand: u64, to: str) -> f32 fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let _ = plan.solve_each_key(kit)?
+    let pose = rig.rest_pose()
+    let cost: f32 = 0.0
+    for state in plan.keys { if state.hands[hand].clone() is .Some(goal) {
+        if goal.data.to != to || !goal.data.touches() { continue }
+        rig.apply(state.angles, mut pose)
+        let target = plan.target(kit, hand, goal.data, state.time)?
+        let (from, place) = (target.from.at(pose), target.to.at(pose))
+        let far = from.p.distance(place.p) / BAR_MISS
+        cost += from_middle(rig, hand, state.angles) + far * far + BAR_ANGLE_COST * (1.0 - from.q.mul_vec3(math.Vec3.NEG_Z).dot(place.q.mul_vec3(math.Vec3.NEG_Z)))
+    } }
+    cost
+}
+
+priv fn listed3(v: math.Vec3) -> Vec<f32> { [v.x, v.y, v.z] }
+
+fn Plan.lay_hands(mut plan: Plan, kit: Kit, i: u64, angles: [f32]) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let pose = rig.rest_pose()
+    rig.apply(angles, mut pose)
+    for hand in 0..rig.hands.len() {
+        let goal = plan.keys[i].hands[hand].clone() ?? continue
+        if !goal.data.touches() { continue }
+        if i > 0 && !plan.lies_flat(goal.data) { if plan.keys[i - 1].hands[hand].clone() is .Some(before) { if before.key == goal.key {
+            plan.keys[i].hands[hand] = .Some(before)
+            continue
+        } } }
+        let place = plan.place(kit, hand, goal.data.to, plan.keys[i].time)?
+        let own = goal.data.clone()
+        match place.shape {
+            .Surface(_) if plan.lies_flat(own) => for limb in rig.limbs { if limb.end == rig.hands[hand].bone {
+                let heading = heading_of(pose.global[rig.sites[rig.site("chest")?.to_u64()].bone.to_u64()].q, math.Quat.IDENTITY)
+                let turn = palm_turn(rig, hand, heading, palm_roll(pose.global[limb.root.to_u64()].p, place.at.at(pose).p))
+                own.out = listed3(turn.mul_vec3(math.Vec3.NEG_Z))
+                own.up = listed3(turn.mul_vec3(math.Vec3.Y))
+            } }
+            .Surface(normal) => if (own.lays_palm() || plan.scene_point(own.to).is_some()) { own.out = listed3(normal.neg()) }
+            .Bar { along, length, .. } => if own.point == "palm" { for limb in rig.limbs { if limb.end == rig.hands[hand].bone {
+                let into = place.at.at(pose).inverse()
+                let shoulder = into.point(pose.global[limb.root.to_u64()].p)
+                let slid = armature.vec3(own.at, math.Vec3.ZERO).add(along.scale(std.f32.clamp(shoulder.dot(along), -length * 0.5, length * 0.5)))
+                let line = slid.sub(shoulder)
+                let fingers = line.sub(along.scale(line.dot(along))).normalize_or_zero()
+                let inward = if rig.sites[rig.hands[hand].palm.to_u64()].local.q.mul_vec3(math.Vec3.NEG_Z).x > 0.0 { 1.0 } else { -1.0 }
+                let up = along.scale(plan.way_of_bar(hand, own.to))
+                let palm = fingers.cross(up).scale(inward)
+                own.at = listed3(slid)
+                own.out = listed3(palm)
+                own.up = listed3(up)
+            } } }
+            .Spot => {}
+        }
+        plan.keys[i].hands[hand] = .Some(HandGoal { data: move own, ..goal })
+    }
+}
+
+priv fn HandKey.fault(key: HandKey) -> Option<str> {
+    if key.free || key.lets_go || key.pose != "" || key.grip != "" {
+        if key.at.len() > 0 || key.out.len() > 0 || key.up.len() > 0 { return .Some("has coordinates that it does not use: take at, out and up away") }
+        return .None
+    }
+    if gesture_only(key) { return .None }
+    if key.to == "world" { return .Some("has coordinates that belong to no named place: touch a site of the body or a point of the scene, name an arm pose, or free the hand") }
+    if !key.is_own() && !key.to.contains(".") { return .None }
+    if armature.vec3(key.at, math.Vec3.ZERO).length() > WIDEST_OFFSET { return .Some("lies more than 3 cm beside ${key.to}: name the place that it touches") }
+    if key.is_own() && (key.out.len() > 0 || key.up.len() > 0 || key.extension >= 0.0 || key.world_turn) { return .Some("has a typed turn at ${key.to}: the shape of the place turns it") }
+    if key.lays_palm() && key.gesture != "" { return .Some("has a typed gesture at ${key.to}: the shape of the place closes it") }
+    .None
+}
+
+fn ClipSource.refuse_loose_hands(source: ClipSource, plan_scene: [ScenePoint], kit: Kit) fails { data_tables.DataError } {
+    let faults: Vec<str> = []
+    for key in source.keys { for own in key.hands {
+        let side = if own.hand == "l" { "left" } else { "right" }
+        let what = own.fault()
+        if what.is_none() && own.touches() && !plan_scene.any({ point => point.name == own.to }) {
+            if own.to.contains(".") {
+                let (prop, _) = split(own.to)?
+                if !source.held.any({ held => held.prop == prop || kit.props.any({ thing => thing.name == held.prop && thing.attachments.any({ part => part.prop == prop }) }) }) { what = .Some("touches ${own.to}, which neither the scene nor a hand has") }
+            } else if kit.rig.find_site(own.to).is_none() { what = .Some("touches ${own.to}, which is no site of the body") }
+        }
+        if what is .Some(fault) { faults.push("${source.name}: the $side hand at ${digits(key.time)} s $fault") }
+    } }
+    if faults.len() > 0 { fail data_tables.make_error(std.text.join(faults, "\n")) }
+}
+
+fn Plan.touch_of(plan: Plan, kit: Kit, span: Span, frame: [f32]) -> Option<animation.Touch> fails { data_tables.DataError } {
+    let _ = plan.scene_point(span.data.to) ?? return .None
+    if !span.data.is_own() { return .None }
+    let pose = kit.rig.rest_pose()
+    kit.rig.apply(frame, mut pose)
+    let bone = kit.rig.hands[span.hand].bone.to_u64()
+    let hand = plan.place(kit, span.hand, span.data.to, span.from)?.at.at(pose).inverse().mul(pose.global[bone])
+    .Some(animation.Touch {
+        point: span.data.to.clone(), hand: span.hand.to_u32(), from: span.from, to: span.to, lead: std.f32.min(TOUCH_LEAD, span.before), at: listed3(hand.p), turn: [hand.q.x, hand.q.y, hand.q.z, hand.q.w], keeps_rotation: plan.lies_flat(span.data)
+    })
+}

@@ -1,70 +1,95 @@
 namespace ik
 
-priv const TRIES: u64 = 60
-priv const ON_SUPPORT: f64 = 400.0
-priv const INSIDE: f64 = 0.4
-priv const STAY: f64 = 0.15
-priv const CALM: f64 = 0.004
-priv const SHRINK: f32 = 0.25
+priv const WISH: f64 = 0.1
+priv const HOLD: f64 = 1.0
+priv const PATH_ROUNDS: u64 = 200
+priv const PATH_REST: f32 = 2.0e-4
+priv const REMEMBERS: f32 = 3.0
 
-pub struct Stance { pub at: math.Vec3, pub height: f32, pub support: Vec<math.Vec3> }
-
-pub fn Stance.new(rig: armature.Skeleton, before: [math.Vec3], at: [math.Vec3], after: [math.Vec3], step: f32, move support: Vec<math.Vec3>) -> Stance {
-    let own = pressure(rig, before, at, after, step)
-    let high: f32 = 0.0
-    for b in 0..rig.bones.len() { high += rig.bones[b].mass * at[b].y }
-    let middle = center_of(support.view_of())
-    for p in mut support { p = p.lerp(middle, SHRINK) }
-    Stance { at: own.at, height: high / (std.f32.max(own.load, 0.35) * GRAVITY.to_f32()), support: move support }
+pub struct MassMoment {
+    pub pressure: math.Vec3 = math.Vec3.ZERO
+    pub wanted: math.Vec3
+    pub height: f32
+    pub support: Vec<math.Vec3> = []
+    pub load: f32 = 1.0
+    pub stay: f32 = 1.0e-6
+    pub home: math.Vec3 = math.Vec3.ZERO
 }
 
-pub fn shift_mass(stances: [Stance], step: f32) -> Vec<math.Vec2> {
-    let count = stances.len()
-    let out: Vec<math.Vec2> = Vec.filled(count, math.Vec2.new(0.0, 0.0))
-    if count < 3 { return out }
-    let k = 1.0 / (step * step).to_f64()
-    let part: [f64; 3] = [k, -2.0 * k, k]
-    for round in 0..TRIES {
-        let sides = [Band.new(1, count), Band.new(1, count)]
+pub struct MassPath { pub moments: Vec<MassMoment>, pub step: f32, pub loops: bool = false }
+
+priv fn MassPath.row(path: MassPath, t: u64, count: u64) -> [f64; 3] {
+    let own: view MassMoment = path.moments[t % path.moments.len()]
+    let bend = (own.height / (path.step * path.step)).to_f64()
+    let first = if t == 0 { 0.0 } else { bend }
+    let last = if t + 1 == count { 0.0 } else { bend }
+    [-first, first + last + if own.support.len() == 0 { 0.0 } else { 1.0 }, -last]
+}
+
+pub fn MassPath.solve(path: MassPath) -> Vec<math.Vec3> {
+    let own = path.moments.len()
+    if own < 3 { return Vec.filled(own, math.Vec3.ZERO) }
+    let turns: u64 = if path.loops { std.f32.ceil(REMEMBERS / (own.to_f32() * path.step)).to_u64() } else { 0 }
+    let count = own * (turns * 2 + 1)
+    let rows = [path.row(t, count) for t in 0..count]
+    let band = Band.new(1, count)
+    for t in 0..count {
+        let now: view MassMoment = path.moments[t % own]
+        band.add_square(t, rows[t], (WISH + HOLD) * now.load.to_f64())
+        band.add_square(t, [0.0, 1.0, 0.0], now.stay.to_f64())
+    }
+    if !band.factor() { return Vec.filled(own, math.Vec3.ZERO) }
+    let places: Vec<math.Vec3> = [now.pressure.sub(support_push(now.support.view_of(), now.pressure)) for now in path.moments]
+    let held: Vec<math.Vec3> = [places[t % own] for t in 0..count]
+    let debts: Vec<math.Vec3> = Vec.filled(count, math.Vec3.ZERO)
+    let x: Vec<f64> = Vec.filled(count, 0.0)
+    let z: Vec<f64> = Vec.filled(count, 0.0)
+    for _ in 0..PATH_ROUNDS {
+        for t in 0..count {
+            let now: view MassMoment = path.moments[t % own]
+            x[t] = now.stay.to_f64() * now.home.x.to_f64()
+            z[t] = now.stay.to_f64() * now.home.z.to_f64()
+        }
+        for t in 0..count {
+            let now: view MassMoment = path.moments[t % own]
+            if now.support.len() == 0 { continue }
+            let wish = now.wanted.sub(now.pressure)
+            let hold = held[t].sub(debts[t]).sub(now.pressure)
+            let load = now.load.to_f64()
+            for a in 0..3 { if rows[t][a] != 0.0 {
+                x[t + a - 1] += load * rows[t][a] * (WISH * wish.x.to_f64() + HOLD * hold.x.to_f64())
+                z[t + a - 1] += load * rows[t][a] * (WISH * wish.z.to_f64() + HOLD * hold.z.to_f64())
+            } }
+        }
+        band.solve(mut x)
+        band.solve(mut z)
         let most: f32 = 0.0
         for t in 0..count {
-            for side in mut sides { side.add_square(t, [0.0, 1.0, 0.0], 0.0, STAY) }
-            let inner = t > 0 && t + 1 < count
-            if inner { for side in mut sides { side.add_square(t, part, 0.0, CALM) } }
-            if stances[t].support.len() == 0 { continue }
-            let height = if inner { stances[t].height.to_f64() } else { 0.0 }
-            let bend = if inner { out[t - 1].add(out[t + 1]).sub(out[t].scale(2.0)).scale(k.to_f32() * stances[t].height) } else { math.Vec2.new(0.0, 0.0) }
-            let now = stances[t].at.add(math.Vec3.new(out[t].x - bend.x, 0.0, out[t].y - bend.y))
-            let push = support_push(stances[t].support.view_of(), now)
-            let long = push.length()
-            most = std.f32.max(most, long)
-            let weight = if long > 1.0e-4 { ON_SUPPORT } else { INSIDE }
-            let row: [f64; 3] = [-height * part[0], 1.0 - height * part[1], -height * part[2]]
-            let to = now.sub(push)
-            sides[0].add_square(t, row, (to.x - stances[t].at.x).to_f64(), weight)
-            sides[1].add_square(t, row, (to.z - stances[t].at.z).to_f64(), weight)
+            let now: view MassMoment = path.moments[t % own]
+            if now.support.len() == 0 { continue }
+            let (dx, dz) = (0.0f64, 0.0f64)
+            for a in 0..3 { if rows[t][a] != 0.0 {
+                dx += rows[t][a] * x[t + a - 1]
+                dz += rows[t][a] * z[t + a - 1]
+            } }
+            let at = now.pressure.add(math.Vec3.new(dx.to_f32(), 0.0, dz.to_f32()))
+            let free = at.add(debts[t])
+            debts[t] = support_push(now.support.view_of(), free)
+            held[t] = free.sub(debts[t])
+            most = std.f32.max(most, at.sub(held[t]).length() * now.load)
         }
-        if most < 1.0e-3 { break }
-        let found: Vec<Vec<f64>> = []
-        for side in mut sides {
-            let x: Vec<f64> = [-g for g in side.g]
-            if !side.factor() { return out }
-            side.solve(mut x)
-            found.push(move x)
-        }
-        for t in 0..count { out[t] = math.Vec2.new(found[0][t].to_f32(), found[1][t].to_f32()) }
+        if most < PATH_REST { break }
     }
-    out
+    let first = own * turns
+    [math.Vec3.new(x[first + t].to_f32(), 0.0, z[first + t].to_f32()) for t in 0..own]
 }
 
-priv fn Band.add_square(mut band: Band, t: u64, part: [f64; 3], to: f64, weight: f64) {
+priv fn Band.add_square(mut band: Band, t: u64, part: [f64; 3], weight: f64) {
     for a in 0..3 {
         if part[a] == 0.0 { continue }
-        let row = t + a - 1
-        band.g[row] -= weight * part[a] * to
         for b in a..3 {
             if part[b] == 0.0 { continue }
-            let at = band.at(row, t + b - 1)
+            let at = band.at(t + a - 1, t + b - 1)
             band.h[at] += weight * part[a] * part[b]
         }
     }

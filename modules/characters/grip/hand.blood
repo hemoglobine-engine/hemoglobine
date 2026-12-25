@@ -4,16 +4,16 @@ namespace grip
 @derive(std.Json) pub struct Gesture { pub name: str, pub fingers: Vec<FingerShape> }
 @derive(std.Json) pub struct Gestures { pub all: Vec<Gesture> }
 
-pub struct HandPose { pub hand: u32, pub held: armature.Transform, pub dofs: Vec<u32>, pub angles: Vec<f32>, pub open: Vec<f32> = [] }
+pub struct HandPose { pub hand: u32, pub held: armature.Transform, pub dofs: Vec<u32>, pub angles: Vec<f32>, pub open: Vec<f32> = [], pub freed: Vec<f32> = [] }
 
 pub struct Fit { pub pose: HandPose, pub deepest: f32, pub gaps: Vec<f32> }
 
-priv const SKIN: f32 = 0.0006
+const SKIN: f32 = 0.0006
 priv const STEP: f32 = 0.0175
 priv const WIDER: f32 = 0.2
 priv const OPEN_STEPS: u64 = 80
-priv const LIFT_ROUNDS: u64 = 24
-priv const MOST_LIFT: f32 = 0.03
+const LIFT_ROUNDS: u64 = 24
+const MOST_LIFT: f32 = 0.03
 
 pub fn Gestures.load(path: str) -> Gestures needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } { data_tables.load(path)? }
 
@@ -40,7 +40,7 @@ priv fn set(rig: armature.Skeleton, mut angles: [f32], dof: u32, value: f32) {
     angles[dof.to_u64()] = std.f32.clamp(value, limit.lo, limit.hi)
 }
 
-priv fn among(list: [u32], bone: u32) -> bool {
+fn among(list: [u32], bone: u32) -> bool {
     for b in list { if b == bone { return true } }
     false
 }
@@ -69,27 +69,28 @@ pub fn shape_hand(rig: armature.Skeleton, hand: u64, gesture: Gesture, share: f3
     }
 }
 
-priv fn deepest(rig: armature.Skeleton, pose: armature.Pose, bone: u32, prop: Option<view Prop>, held: armature.Transform, hand: u32, others: [u32]) -> f32 {
+fn prop_depth(rig: armature.Skeleton, pose: armature.Pose, bone: u32, prop: Prop, into: [armature.Transform]) -> f32 {
     let worst = std.f32.NEG_INFINITY
-    for c in rig.capsules {
-        if c.bone != bone { continue }
-        let t = pose.global[bone.to_u64()]
-        if prop is .Some(p) {
-            let into = held.inverse()
-            for s in 0..5 {
-                let u = s.to_f32() / 4.0
-                let at = into.point(t.point(c.a.lerp(c.b, u)))
-                worst = std.f32.max(worst, std.f32.lerp(c.ra, c.rb, u) - p.distance(at))
-            }
-        }
-        for own in rig.capsules { if own.bone == hand || among(others, own.bone) { worst = std.f32.max(worst, ik.touch(c, own, pose).depth) } }
-    }
+    let own = pose.global[bone.to_u64()]
+    for c in rig.capsules { if c.bone == bone { for s in 0..5 {
+        let u = s.to_f32() / 4.0
+        let at = own.point(c.a.lerp(c.b, u))
+        for place in into { worst = std.f32.max(worst, std.f32.lerp(c.ra, c.rb, u) - prop.distance(place.point(at))) }
+    } } }
     worst
 }
 
+priv fn hand_depth(rig: armature.Skeleton, pose: armature.Pose, bone: u32, hand: u32, others: [u32]) -> f32 {
+    let worst = std.f32.NEG_INFINITY
+    for c in rig.capsules { if c.bone == bone { for own in rig.capsules { if own.bone == hand || among(others, own.bone) { worst = std.f32.max(worst, ik.touch(c, own, pose).depth) } } } }
+    worst
+}
+
+priv fn move_finger(rig: armature.Skeleton, bones: Vec<u32>, angles: [f32], mut pose: armature.Pose) { for bone in bones { rig.apply_bone(angles, mut pose, bone) } }
+
 priv struct Turn { dof: u32, from: u64, rate: f32, most: f32 }
 
-pub fn close_finger(rig: armature.Skeleton, hand: u64, finger: u64, prop: Option<view Prop>, held: armature.Transform, others: [u32], most: f32, mut angles: [f32], mut pose: armature.Pose) {
+pub fn close_finger(rig: armature.Skeleton, hand: u64, finger: u64, prop: Option<view Prop>, into: [armature.Transform], others: [u32], most: f32, mut angles: [f32], mut pose: armature.Pose) {
     let bones: view Vec<u32> = rig.hands[hand].fingers[finger].bones
     let turns: Vec<Turn> = []
     if finger == 0 {
@@ -101,8 +102,13 @@ pub fn close_finger(rig: armature.Skeleton, hand: u64, finger: u64, prop: Option
         if d != armature.NONE { turns.push(Turn { dof: d, from: k, rate: STEP * full(k) / 1.5, most: std.f32.min(rig.dofs[d.to_u64()].hi, most * full(k)) }) }
     }
     rig.apply(angles, mut pose)
-    let start: [f32; 3] = [0.0; 3]
-    for k in 0..3 { start[k] = std.f32.max(deepest(rig, pose, bones[k], prop, held, rig.hands[hand].bone, others), SKIN) }
+    let palm = rig.hands[hand].bone
+    let in_hand: [f32; 3] = [SKIN; 3]
+    let in_prop: [f32; 3] = [SKIN; 3]
+    for k in 0..3 {
+        in_hand[k] = std.f32.max(hand_depth(rig, pose, bones[k], palm, others), SKIN)
+        if prop is .Some(own) { in_prop[k] = std.f32.max(prop_depth(rig, pose, bones[k], own, into), SKIN) }
+    }
     let blocked: Vec<bool> = Vec.filled(turns.len(), false)
     for _ in 0..140 {
         let moved = false
@@ -121,9 +127,13 @@ pub fn close_finger(rig: armature.Skeleton, hand: u64, finger: u64, prop: Option
             for round in 0..6 {
                 let next = if round == 0 { to } else { (free + hit) * 0.5 }
                 angles[d] = next
-                rig.apply(angles, mut pose)
+                move_finger(rig, bones, angles, mut pose)
                 let touches = rig.swing_share(angles, rig.bones[rig.dofs[d].bone.to_u64()]) > 1.0
-                for j in turn.from..3 { if deepest(rig, pose, bones[j], prop, held, rig.hands[hand].bone, others) > start[j] { touches = true } }
+                for j in turn.from..3 {
+                    if touches { break }
+                    touches = hand_depth(rig, pose, bones[j], palm, others) > in_hand[j]
+                    if !touches { if prop is .Some(own) { touches = prop_depth(rig, pose, bones[j], own, into) > in_prop[j] } }
+                }
                 if touches { hit = next } else { free = next }
                 if round == 0 && !touches { break }
             }
@@ -132,21 +142,21 @@ pub fn close_finger(rig: armature.Skeleton, hand: u64, finger: u64, prop: Option
         }
         if !moved { break }
     }
-    rig.apply(angles, mut pose)
+    move_finger(rig, bones, angles, mut pose)
 }
 
-priv fn finger_depth(rig: armature.Skeleton, hand: u64, finger: u64, prop: Prop, pose: armature.Pose) -> f32 {
+priv fn finger_depth(rig: armature.Skeleton, hand: u64, finger: u64, prop: Prop, into: [armature.Transform], pose: armature.Pose) -> f32 {
     let out = std.f32.NEG_INFINITY
-    for b in rig.hands[hand].fingers[finger].bones { out = std.f32.max(out, deepest(rig, pose, b, .Some(prop), armature.Transform.IDENTITY, armature.NONE, [])) }
+    for b in rig.hands[hand].fingers[finger].bones { out = std.f32.max(out, prop_depth(rig, pose, b, prop, into)) }
     out
 }
 
 // Opens a finger until no part of it is inside the prop, and answers how deep it still is when it cannot open further.
-priv fn free_finger(rig: armature.Skeleton, hand: u64, finger: u64, prop: Prop, mut angles: [f32], mut pose: armature.Pose) -> f32 {
+fn free_finger(rig: armature.Skeleton, hand: u64, finger: u64, prop: Prop, into: [armature.Transform], mut angles: [f32], mut pose: armature.Pose) -> f32 {
     let bones: view Vec<u32> = rig.hands[hand].fingers[finger].bones
     for _ in 0..OPEN_STEPS {
-        rig.apply(angles, mut pose)
-        let depth = finger_depth(rig, hand, finger, prop, pose)
+        move_finger(rig, bones, angles, mut pose)
+        let depth = finger_depth(rig, hand, finger, prop, into, pose)
         if depth <= SKIN { return 0.0 }
         let moved: f32 = 0.0
         for k in 0..3 {
@@ -166,11 +176,11 @@ priv fn free_finger(rig: armature.Skeleton, hand: u64, finger: u64, prop: Prop, 
         }
         if moved < 1.0e-5 { return depth }
     }
-    rig.apply(angles, mut pose)
-    std.f32.max(finger_depth(rig, hand, finger, prop, pose), 0.0)
+    move_finger(rig, bones, angles, mut pose)
+    std.f32.max(finger_depth(rig, hand, finger, prop, into, pose), 0.0)
 }
 
-priv fn open_finger(rig: armature.Skeleton, hand: u64, finger: u64, mut angles: [f32]) {
+fn open_finger(rig: armature.Skeleton, hand: u64, finger: u64, mut angles: [f32]) {
     let bones: view Vec<u32> = rig.hands[hand].fingers[finger].bones
     if finger == 0 {
         let side = rig.bones[bones[0].to_u64()].dofs[1]
@@ -182,13 +192,13 @@ priv fn open_finger(rig: armature.Skeleton, hand: u64, finger: u64, mut angles: 
     }
 }
 
-priv fn finger_bones(rig: armature.Skeleton, hand: u64, skip: u64) -> Vec<u32> {
+fn finger_bones(rig: armature.Skeleton, hand: u64, skip: u64) -> Vec<u32> {
     let out: Vec<u32> = []
     for f in 0..rig.hands[hand].fingers.len() { if f != skip { for b in rig.hands[hand].fingers[f].bones { out.push(b) } } }
     out
 }
 
-priv fn taken(rig: armature.Skeleton, hand: u64, held: armature.Transform, angles: [f32]) -> HandPose {
+fn taken(rig: armature.Skeleton, hand: u64, held: armature.Transform, angles: [f32]) -> HandPose {
     let list = finger_dofs(rig, hand)
     let dofs: Vec<u32> = []
     let own: Vec<f32> = []
@@ -218,7 +228,7 @@ pub fn gesture_pose(rig: armature.Skeleton, hand: u64, gesture: Gesture) -> Hand
             let d = rig.bones[bones[0].to_u64()].dofs[0]
             set(rig, mut angles, d, shape.base * full(0))
         }
-        close_finger(rig, hand, f, .None, armature.Transform.IDENTITY, others, shape.curl, mut angles, mut pose)
+        close_finger(rig, hand, f, .None, [], others, shape.curl, mut angles, mut pose)
     }
     follow(rig, hand, mut angles)
     taken(rig, hand, armature.Transform.IDENTITY, angles)
@@ -293,32 +303,14 @@ pub fn fit(rig: armature.Skeleton, hand: u64, prop: Prop, name: str, gestures: G
             }
         }
     }
-    let away = grip.palm.q.mul_vec3(math.Vec3.Z)
-    let lifted: f32 = 0.0
-    if grip.close.len() > 0 {
-        for _ in 0..LIFT_ROUNDS {
-            rig.apply(angles, mut pose)
-            let depth = std.f32.max(deepest(rig, pose, palm_bone, .Some(prop), armature.Transform.IDENTITY, armature.NONE, []), 0.0)
-            for f in grip.close { depth = std.f32.max(depth, free_finger(rig, hand, f.to_u64(), prop, mut angles, mut pose)) }
-            if depth <= SKIN { break }
-            lifted += depth
-            if lifted > MOST_LIFT { fail data_tables.make_error("${prop.name}: no hand closes around $name without going into it") }
-            angles[0] += away.x * depth
-            angles[1] += away.y * depth
-            angles[2] += away.z * depth
-        }
-    }
-    let wide = [a for a in angles]
-    for f in grip.close { open_finger(rig, hand, f.to_u64(), mut wide) }
-    rig.clamp(mut wide)
-    let before = taken(rig, hand, armature.Transform.IDENTITY, wide)
-    rig.clamp(mut angles)
-    for turn in 0..5 {
-        let f = 4 - turn
-        if !grip.close.contains(f.to_u32()) { continue }
-        let others = if f == 0 { finger_bones(rig, hand, 0) } else { [] }
-        close_finger(rig, hand, f, .Some(prop), armature.Transform.IDENTITY, others, 1.0, mut angles, mut pose)
-    }
+    rig.apply(angles, mut pose)
+    let place = pose.global[palm_bone.to_u64()]
+    let .Some(made) = grasp(rig, hand, prop, place, grip.close, .OnlyAway, angles) else { fail data_tables.make_error("${prop.name}: no hand closes around $name without going into it") }
+    for d in 0..made.dofs.len() { angles[made.dofs[d].to_u64()] = made.angles[d] }
+    let laid = made.held.inverse().p.sub(place.p)
+    angles[0] += laid.x
+    angles[1] += laid.y
+    angles[2] += laid.z
     rig.apply(angles, mut pose)
     let worst: f32 = 0.0
     for c in rig.capsules { if rig.under(c.bone, palm_bone) { for s in 0..9 {
@@ -329,10 +321,10 @@ pub fn fit(rig: armature.Skeleton, hand: u64, prop: Prop, name: str, gestures: G
     for c in grip.contacts { gaps.push(face_frame(rig, hand, c).at(pose).p.distance(c.at)) }
     for f in grip.close {
         let gap = std.f32.INFINITY
-        for b in rig.hands[hand].fingers[f.to_u64()].bones { gap = std.f32.min(gap, -deepest(rig, pose, b, .Some(prop), armature.Transform.IDENTITY, armature.NONE, [])) }
+        for b in rig.hands[hand].fingers[f.to_u64()].bones { gap = std.f32.min(gap, -prop_depth(rig, pose, b, prop, [armature.Transform.IDENTITY])) }
         gaps.push(std.f32.max(gap, 0.0))
     }
-    Fit { pose: HandPose { open: before.angles.clone(), ..taken(rig, hand, pose.global[palm_bone.to_u64()].inverse(), angles) }, deepest: worst, gaps: move gaps }
+    Fit { pose: move made, deepest: worst, gaps: move gaps }
 }
 
 priv fn prop_palm(grip: Grip) -> armature.Transform { grip.palm }
