@@ -10,7 +10,19 @@ pub fn ScriptConfig.from_arguments() -> Option<ScriptConfig> needs { std.sys.Env
     .None
 }
 
-struct ScriptRun { target: platform.Texture, script: replay.Script, config: ScriptConfig, time: u64 = 0, picture_name: Option<str> = .None }
+struct ScriptRun {
+    target: platform.Texture
+    script: replay.Script
+    config: ScriptConfig
+    time: u64 = 0
+    picture_name: Option<str> = .None
+    // `on` starts to measure, and any other word names the file that takes the report.
+    profile_order: Option<str> = .None
+    pass_timer: Option<platform.PassTimer> = .None
+    is_timed: bool = false
+    gpu_time: f64 = 0.0
+    frame_start: u64 = 0
+}
 
 pub struct Runner {
     pub window: Option<frame_loop.Runner> = .None
@@ -45,7 +57,7 @@ pub fn App.next_frame(mut app: App, mut runner: Runner) -> Option<FrameContext> 
     if app.link.is_on { return app.next_harness_frame(mut runner) }
     if runner.script_run.take() is .Some(taken) {
         let script_run = move taken
-        let context = app.begin_script_frame(mut script_run, mut runner.script_error)
+        let context = app.begin_script_frame(mut script_run, mut runner.script_error, std.sys.Clock.now())
         runner.script_run = .Some(move script_run)
         return context
     }
@@ -132,14 +144,16 @@ fn App.begin_window_frame(mut app: App, mut window: frame_loop.Runner, mut runne
     .Some(FrameContext { frame: move frame, target: drawable.texture, dt: time.seconds, total_time: time.total_seconds })
 }
 
-fn App.begin_script_frame(mut app: App, mut script_run: ScriptRun, mut script_error: Option<str>) -> Option<FrameContext> needs { platform.Rt } {
+fn App.begin_script_frame(mut app: App, mut script_run: ScriptRun, mut script_error: Option<str>, now: u64) -> Option<FrameContext> needs { platform.Rt } {
     if script_run.script.is_done() {
         app.input.quit_requested = true
         return .None
     }
     script_run.time += app.step_clock.step_nanoseconds()
     app.frame_time = FrameTime { seconds: app.steps.seconds, total_seconds: script_run.time.to_f64() * 1.0e-9 }
-    app.profiler.begin_frame(app.frame_time.total_seconds, app.frame_time.seconds.to_f64(), 0.0, [])
+    let pass_times: Vec<platform.PassTime> = if script_run.is_timed && script_run.pass_timer is .Some(timer) { timer.read() } else { [] }
+    app.profiler.begin_frame(app.frame_time.total_seconds, if script_run.frame_start == 0 { 0.0 } else { (now - script_run.frame_start).to_f64() * 1.0e-9 }, script_run.gpu_time, pass_times)
+    script_run.frame_start = now
     app.input.begin_frame()
     if script_run.play_commands(mut app.input, app.steps.seconds) is .Some(message) {
         script_error = .Some(move message)
@@ -149,13 +163,24 @@ fn App.begin_script_frame(mut app: App, mut script_run: ScriptRun, mut script_er
     app.input.update_last_device()
     app.update_steps(script_run.time)
     app.begin_frame(script_run.target.w, script_run.target.h, script_run.config.scale, app.frame_time.total_seconds.to_f32())
-    .Some(FrameContext { frame: app.renderer.gpu.begin_frame(), target: script_run.target.as_ref(), dt: app.frame_time.seconds, total_time: app.frame_time.total_seconds })
+    .Some(FrameContext { frame: script_run.begin_frame(app.renderer.gpu, app.profiler.is_enabled()), target: script_run.target.as_ref(), dt: app.frame_time.seconds, total_time: app.frame_time.total_seconds })
+}
+
+priv fn ScriptRun.begin_frame(mut script_run: ScriptRun, gpu: platform.Gpu, is_profiling: bool) -> platform.Frame needs { platform.Rt } {
+    script_run.is_timed = is_profiling && script_run.pass_timer.is_some()
+    if script_run.is_timed { if script_run.pass_timer is .Some(timer) { return gpu.begin_timed_frame(timer) } }
+    gpu.begin_frame()
 }
 
 fn ScriptRun.play_commands(mut script_run: ScriptRun, mut input: platform.Input, seconds: f32) -> Option<str> {
     let scale = script_run.config.scale.to_f64()
     script_run.script.begin_frame(seconds)
     while script_run.script.current_command() is .Some(command) {
+        if command[0] == "profile" {
+            script_run.script.finish_command()
+            script_run.profile_order = .Some(if command.len() > 1 { command[1].clone() } else { "on" })
+            return .None
+        }
         match script_run.script.play_command(command, mut input, script_run.config.key_aliases, replay.ScreenMapping { scale, window_scale: scale }) {
             .Running => continue
             .Finished => return .None
@@ -214,10 +239,15 @@ pub fn App.end_frame(mut app: App, mut runner: Runner, move context: FrameContex
         return
     }
     app.window_requests.rumbles.clear()
-    frame.commit(true)
+    let gpu_time = frame.commit_and_measure()
     let .Some(taken) = runner.script_run.take() else { return }
     let script_run = move taken
+    script_run.gpu_time = gpu_time
     if script_run.picture_name.take() is .Some(name) { if script_run.save_picture_named(name) is .Some(message) {
+        runner.script_error = .Some(move message)
+        app.input.quit_requested = true
+    } }
+    if script_run.profile_order.take() is .Some(order) { if app.follow_profile_order(mut script_run, order) is .Some(message) {
         runner.script_error = .Some(move message)
         app.input.quit_requested = true
     } }
@@ -232,6 +262,22 @@ fn ScriptRun.save_picture_named(script_run: ScriptRun, name: str) -> Option<str>
         std.sys.IoError { kind, path } => { return .Some("$path: ${kind.message()}") }
         image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => { return .Some("cannot make the picture $name") }
     }
+    .None
+}
+
+priv fn App.follow_profile_order(mut app: App, mut script_run: ScriptRun, order: str) -> Option<str> needs { platform.Rt, std.sys.Fs } {
+    if order == "on" {
+        if script_run.pass_timer.is_none() { try { script_run.pass_timer = .Some(app.renderer.gpu.create_pass_timer()?) } catch { platform.GpuError { message } => { return .Some(message.clone()) } } }
+        app.profiler.set_enabled(true)
+        return .None
+    }
+    let path = "${script_run.config.picture_folder}/$order.txt"
+    let report = app.profiler.report()
+    app.profiler.set_enabled(false)
+    try {
+        std.sys.Fs.make_dir_all(script_run.config.picture_folder)?
+        std.sys.Fs.write(path, std.bytes.of_str(report))?
+    } catch { std.sys.IoError { kind, .. } => { return .Some("$path: ${kind.message()}") } }
     .None
 }
 

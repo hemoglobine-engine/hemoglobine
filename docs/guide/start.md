@@ -130,6 +130,7 @@ Now `blood run my_game.main -- --script "wait 1; key SPACE; wait 0.5; shot jump"
 - Each frame of a script is as long as one step, so each run gives the same result.
 - `app.frame_time` holds the length of the frame and the time since the start, with and without a window.
 - `shot jump` writes `jump.png` in `ScriptConfig.picture_folder`. `application.save_picture` writes any texture as PNG.
+- `profile on` starts to measure, and a later `profile walk` writes `walk.txt` into the same folder: the time of each part of a frame and of each pass on the graphics card, over the last half second.
 - `key` takes a label from `platform.Key.label`: a letter, a digit, or a name such as `ESC`, `ENTER`, `SPACE`, `TAB`, `UP`, `DOWN`, `LEFT` and `RIGHT`. In code the same keys are `platform.Key.Escape` and `platform.Key.Enter`. `ScriptConfig.key_aliases` adds names of the game.
 - A place of the mouse is in points: the pixels of the picture, divided by `ScriptConfig.scale`.
 - `pad A` presses a button of the gamepad for one frame, and `pad A 0.5` holds it. The names are `A`, `B`, `X`, `Y`, `UP`, `DOWN`, `LEFT`, `RIGHT`, `LEFT_SHOULDER`, `RIGHT_SHOULDER`, `LEFT_STICK`, `RIGHT_STICK`, `MENU` and `OPTIONS`.
