@@ -81,6 +81,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `interaction` | Interactive objects: ray test, distance, mouse hover, the nearest object of each rank. Timed tasks with progress, a pause and a result | `camera` |
 | `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way | `camera`, `easing`, `geometry`, `interfaces` |
 | `static_world` | A level of boxes, cylinders, walls, floors and ramps on any ground. It answers `character_controller`, `camera_rig` and the shared ground traits: floor under a foot, push out, deep water, overlap, ray test. It makes the tiles for paths. Trigger volumes with enter and leave events | `camera_rig`, `character_controller`, `collision`, `interfaces`, `pathfinding` |
+| `rigid_bodies` | Loose things that fall, bounce, roll, slide, tip over and come to rest: spheres, boxes, cylinders and capsules. They meet a ground, the solids of `static_world` or `collision`, and each other. Impulses, blasts, the push of a character, hits with their strength, bodies that sleep | `collision`, `interfaces`, `static_world` |
 | `ground_view` | A simple ground for `flat_renderer`: tiles with levels of detail from any `Terrain`, colours from the game, and a flat water surface | `flat_renderer`, `interfaces`, `model_renderer`, `models`, `platform` |
 | `line_renderer` | Lines and dashes in the scene with a width in pixels: in front of objects, faint behind them, or on top of all | `camera`, `platform`, `shader_library` |
 | `indicators` | Marks that show what a click does: paths, paths with a cost, areas of grid cells, rings, throw arcs, view cones, arrows, label placement, and a cursor that says why not | `camera`, `interfaces`, `line_renderer`, `platform`, `shader_library`, `ui` |
@@ -185,6 +186,25 @@ tracker.update(exits, 0, static_world.Body { position: math.Vec3.new(body.positi
 - Each solid takes a material as its last argument. `SurfaceKinds.kind` answers it for steps on that solid.
 - `samples/room` builds its level on flat ground, and `samples/hills` on hills with water.
 
+## Loose things
+
+`rigid_bodies` moves crates, balls and barrels. Its method is sequential impulses with warm starting, in short substeps with soft contacts. A stack stands still, and a pile at rest falls asleep.
+
+Several modules move things. Take the smallest one that does the job.
+
+| What moves | Module |
+|---|---|
+| Things that push each other, stack, roll or tip over | `rigid_bodies` |
+| Items that the player drops or throws and picks up again. They do not touch each other | `dropped_items` |
+| Sparks, drops and throws that change no rule | `effects` |
+| A tree or a bridge that breaks and falls in a fixed way | `destruction` |
+| A person who walks, jumps and climbs | `character_controller` |
+
+- `rigid_bodies.Solids` asks the game for what stands still. `static_world.StaticWorld` and `collision.Colliders` answer it. `NoSolids` is for a world with only a ground.
+- A body meets the ground at its corners or its ends. A ridge that is narrower than the body can go through its side.
+- `rigid_bodies` has no joints, no soft bodies and no vehicles. Water does not carry a body.
+- `samples/crates` shows it.
+
 ## The ground
 
 These traits ask a game about its ground. `static_world` answers all of them. A game that answers them itself writes only the methods without a ready answer.
@@ -192,9 +212,9 @@ These traits ask a game about its ground. `static_world` answers all of them. A 
 | Method | Who asks | What a simple game answers |
 |---|---|---|
 | `interfaces.Terrain.height` | Each module that stands on the ground | The height in metres |
-| `interfaces.Terrain.slope` | `static_world`, `ground_view`, `vehicles`, `dropped_items` | Ready: it compares four heights around the point |
+| `interfaces.Terrain.slope` | `static_world`, `rigid_bodies`, `ground_view`, `vehicles`, `dropped_items` | Ready: it compares four heights around the point |
 | `interfaces.Terrain.water_height` | `static_world`, `ground_view` | Ready: no water. Else the height of the water surface, also where the ground is above it |
-| `interfaces.Terrain.ray_distance` | `static_world` | Ready: it walks along the ray. Ground that is thinner than 0.25 m can slip through |
+| `interfaces.Terrain.ray_distance` | `static_world`, `rigid_bodies` | Ready: it walks along the ray. Ground that is thinner than 0.25 m can slip through |
 | `interfaces.SurfaceKinds.kind` | `vehicles` for the grip of the wheels, and the game for footsteps | Ready: 0 |
 | `interfaces.RayTest.free_distance` | `camera_rig` | Ready: nothing is in the way |
 | `camera_rig.ViewBounds.bounds` | `camera_rig` | Ready: no bounds |
