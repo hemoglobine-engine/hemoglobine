@@ -24,7 +24,8 @@ OutlineMaskVertex outline_mask_vs(uint i : SV_VulkanVertexID, uint k : SV_Vulkan
     return out;
 }
 
-[ForceInline] float scene_depth_at(DepthTexture2D scene_depth, float2 pixel) { return scene_depth[min(uint2(pixel * output_size.zw * view.size.xy), uint2(view.size.xy) - 1)]; }
+// The scene was drawn with the jitter, and the outlines are not.
+[ForceInline] float scene_depth_at(DepthTexture2D scene_depth, float2 pixel) { return scene_depth[min(uint2(max(pixel * output_size.zw * view.size.xy + view.jitter, 0.0)), uint2(view.size.xy) - 1)]; }
 
 [shader("fragment")]
 uint outline_mask_fs(OutlineMaskVertex in) : SV_Target {

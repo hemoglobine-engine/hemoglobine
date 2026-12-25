@@ -42,6 +42,7 @@ These files must compile without an edit. So every public call that they use kee
 
 - `flat_renderer` grows. There is no second renderer. A model without maps looks as it did.
 - People are drawn first into the surface targets, in a pass with the two old targets only: normal `Rgba16F` and tint `Rgba8`. Everything else follows with the new targets for material and motion. Their cleared value means "as before".
+- `flat_renderer_antialiasing.slang` joins the finished light with that of the frames before it, and brings it to the size of the window. It stands behind the scene pass, so glass, water and effects go through it too, and before the exposure, the halo and the output. The material target has a flag for what moves (`SURFACE_HAS_MOTION`) and one for what stands still (`SURFACE_STANDS_STILL`). Without both a pixel shows a person, and there the shader takes more of the new frame. The light pass leaves the alpha of the light at 0, and what is drawn over it adds its cover, so the shader finds that as well. Nothing else may write this alpha.
 - A slot of a shader has one owner. The table of slots stands here, and a new slot is added to it in the same commit.
 - The light has one file for each concern, so that several people can change it side by side. A new input is declared once, in its own file or in the header of its module, and no shader that lights a surface has to change.
 - The renderer is written in Slang. A file with a star has a twin in Metal for the shaders of other modules that are still in Metal. Both change together, until the last of these shaders has moved. A new concern gets no twin.
@@ -109,11 +110,12 @@ Fragment buffers:
 | 1, 2, 3 | Lines, style, colours | `line_renderer` | `line_renderer` |
 | 2 | Settings of the picture | `flat_renderer` | `flat_renderer`, `lake`, `falling_weather` |
 | 2 | Views of the sky light | `skylight` | `skylight` |
-| 3 | Size of the output | `flat_renderer` | `flat_renderer`, `flat_renderer_outlines` |
+| 3 | Size of the output | `flat_renderer` | `flat_renderer`, `flat_renderer_outlines`, `flat_renderer_antialiasing` |
 | 3 | The lake | `water_view` | `lake` |
 | 3 | Colour of rain or snow | `weather_view` | `falling_weather` |
 | 3 | Light and colours | `portrait` | `portrait` |
 | 4 | Exposure | `flat_renderer` | `flat_renderer_exposure` |
+| 5 | The way of the eye since the last frame, the share of the new one | `flat_renderer` | `flat_renderer_antialiasing` |
 | 9 | Outlines | `model_renderer` | `flat_renderer_outlines` |
 | 10 | The ground | `landscape_view` | `landscape_ground` |
 | 12 | Shadow of the sun | `shadows` | `flat_renderer`, `lake` |
@@ -130,6 +132,7 @@ Fragment textures:
 | 0, 1, 2 | Depth, normal, depth maps of the sky | `skylight` | `skylight` |
 | 0, 1, 2 | Light, halo, exposure | `flat_renderer` | `flat_renderer`, for halo and output |
 | 0, 1 | Light, last exposure | `flat_renderer` | `flat_renderer_exposure` |
+| 0 to 4 | Depth, light, motion, last picture, material | `flat_renderer` | `flat_renderer_antialiasing` |
 | 0, 1, 2 | Mask, depth of the mask, depth of the scene | `flat_renderer` | `flat_renderer_outlines` |
 | 0 | Colour texture of a model | `model_renderer` | `model_renderer`, `model_pictures`, `flat_renderer` |
 | 0 | Large picture of a model | `flat_renderer` | `model_pictures` |

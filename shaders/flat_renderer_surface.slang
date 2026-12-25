@@ -2,13 +2,13 @@
 #include "camera.slang"
 
 // `material` holds the occlusion, the roughness, the metallic part and the flags, and `motion` is what `screen_motion` gives. A flag says that something of it is set.
-// Without a flag everything is as in the first two targets: the light takes the shine from the alpha of `tint`, and the point has moved only because the camera has. The cleared targets say the same, for people, who write only the first two.
+// Without a flag everything is as in the first two targets: the light takes the shine from the alpha of `tint`, and the point has moved only because the camera has. The cleared targets say the same, for people, who write only the first two. `SURFACE_STANDS_STILL` says that surely nothing but the camera has moved. People never have it, so the antialiasing knows them.
 struct SurfaceOutput { float4 normal : SV_Target0; float4 tint : SV_Target1; float4 material : SV_Target2; float2 motion : SV_Target3; };
 
-static const uint SURFACE_HAS_MOTION = 1, SURFACE_HAS_MATERIAL = 2;
+static const uint SURFACE_HAS_MOTION = 1, SURFACE_HAS_MATERIAL = 2, SURFACE_STANDS_STILL = 4;
 
 // For something that stands still in the world.
-[ForceInline] SurfaceOutput surface_output(float3 normal, float3 color, float roughness) { return { float4(normal, 0), float4(color, (1 - saturate(roughness)) * 127 / 255), float4(0), float2(0) }; }
+[ForceInline] SurfaceOutput surface_output(float3 normal, float3 color, float roughness) { return { float4(normal, 0), float4(color, (1 - saturate(roughness)) * 127 / 255), float4(0, 0, 0, SURFACE_STANDS_STILL / 255.0), float2(0) }; }
 
 // `tint` has the same alpha as the vertices of a model.
 [ForceInline] SurfaceOutput moving_surface_output(float3 normal, float4 tint, float2 motion) { return { float4(normal, 0), tint, float4(0, 0, 0, SURFACE_HAS_MOTION / 255.0), motion }; }

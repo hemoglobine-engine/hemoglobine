@@ -1,0 +1,94 @@
+namespace flat_renderer
+
+// A pixel at rest counts as 19 samples (Yang, Liu and Salvi, "A Survey of Temporal Antialiasing Techniques", 2020, section 3.3).
+priv const LEAST_NEW_SHARE: f32 = 0.1
+
+// Joins each frame with the frames before it. So edges get smooth, and a picture with fewer pixels than the window gets sharp. shaders/flat_renderer_antialiasing.slang says how.
+// It needs frames that follow each other, so a single picture goes without it.
+pub struct Antialiasing {
+    pub is_enabled: bool = true
+    priv pipeline: platform.Pipeline
+    // The finished picture of this frame and that of the last one, in the size of the window. There are none before the first frame that needs them.
+    priv pictures: Vec<platform.Texture> = []
+    priv current: u64 = 0
+    priv frame_number: u64 = 0
+    // How many frames in a row the picture holds.
+    priv joined_frames: u64 = 0
+    priv last_camera: Option<camera.Camera> = .None
+    priv eye_change: math.Vec3 = math.Vec3.ZERO
+    // For what is drawn over the finished picture. Only a frame that is joined sets it.
+    steady_view: camera.View
+}
+
+fn Antialiasing.new(gpu: platform.Gpu, library: platform.ShaderLibrary) -> Antialiasing needs { platform.Rt } fails { platform.GpuError } {
+    let pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "antialiasing_fs", color_formats: [SCENE_COLOR_FORMAT] })?
+    Antialiasing { pipeline, steady_view: camera.View.new() }
+}
+
+// The next frame starts from nothing. Call it when the camera jumps to another place. `AutoExposure.reset` does the same.
+pub fn Antialiasing.reset(mut antialiasing: Antialiasing) {
+    antialiasing.joined_frames = 0
+    antialiasing.last_camera = .None
+}
+
+// Says if this frame is joined with the ones before it, and moves the view by a part of a pixel then. A picture that does not follow the last one, such as a look from another side, leaves everything as it is for the frame after it.
+fn Antialiasing.begin_frame(mut antialiasing: Antialiasing, mut view: camera.View, follows_last_frame: bool, has_jumped: bool) -> bool needs { platform.Rt } {
+    if has_jumped { antialiasing.reset() }
+    if !antialiasing.is_enabled {
+        antialiasing.reset()
+        antialiasing.free_pictures()
+    }
+    if !antialiasing.is_enabled || !follows_last_frame {
+        view.set_jitter(math.Vec2.ZERO)
+        return false
+    }
+    if !antialiasing.has_seen_middle(view) { antialiasing.reset() }
+    antialiasing.eye_change = if antialiasing.last_camera is .Some(last) { view.cam.eye.sub(last.eye) } else { math.Vec3.ZERO }
+    antialiasing.last_camera = .Some(view.cam)
+    antialiasing.frame_number += 1
+    // The textures get the detail of a picture in the size of the window.
+    view.set_jitter(camera.frame_jitter(antialiasing.frame_number, view.render_scale), std.f32.log2(view.render_scale))
+    antialiasing.steady_view.set_steady(view)
+    true
+}
+
+// False when the middle of the picture was outside of the last one. More than half of the picture is new then, so it counts as a cut. No source.
+priv fn Antialiasing.has_seen_middle(antialiasing: Antialiasing, view: camera.View) -> bool {
+    let .Some(last) = antialiasing.last_camera else { return false }
+    let depth = view.cam.back.dot(last.back)
+    let reach = depth * last.tan_half_fov
+    depth > 0.0 && view.cam.back.dot(last.up).abs() <= reach && view.cam.back.dot(last.right).abs() <= reach * view.w / view.h
+}
+
+priv fn Antialiasing.free_pictures(mut antialiasing: Antialiasing) needs { platform.Rt } { for picture in std.mem.take(mut antialiasing.pictures) { picture.free() } }
+
+// Call it once for each frame that is joined, before the passes that use the picture. Another size starts from nothing, but a new `render_scale` does not.
+fn Antialiasing.begin_picture(mut antialiasing: Antialiasing, gpu: platform.Gpu, width: u64, height: u64) needs { platform.Rt } {
+    let is_same_size = antialiasing.pictures.len() > 0 && antialiasing.pictures[0].w == width && antialiasing.pictures[0].h == height
+    if !is_same_size {
+        antialiasing.free_pictures()
+        for _ in 0..2 { antialiasing.pictures.push(gpu.create_texture(SCENE_COLOR_FORMAT, width, height, true, true, .Private)) }
+        antialiasing.joined_frames = 0
+    }
+    antialiasing.current = 1 - antialiasing.current
+    antialiasing.joined_frames += 1
+}
+
+fn Antialiasing.picture(antialiasing: Antialiasing) -> platform.TextureRef { antialiasing.pictures[antialiasing.current].as_ref() }
+
+fn Antialiasing.last_picture(antialiasing: Antialiasing) -> platform.TextureRef { antialiasing.pictures[1 - antialiasing.current].as_ref() }
+
+fn Antialiasing.draw(antialiasing: Antialiasing, frame: platform.Frame, view: camera.View, targets: RenderTargets) needs { platform.Rt } {
+    let picture = antialiasing.picture()
+    // The order is that of the slots in shaders/flat_renderer_antialiasing.slang.
+    let from = [targets.depth.as_ref(), targets.light.as_ref(), targets.motion.as_ref(), antialiasing.last_picture(), targets.material.as_ref()]
+    let pass = shader_library.begin_fullscreen_pass(frame, antialiasing.pipeline, picture, from, "antialiasing")
+    pass.set_fragment_data(0, view.constants)
+    pass.set_fragment_data(OUTPUT_SLOT, [picture.w.to_f32(), picture.h.to_f32(), 1.0 / picture.w.to_f32(), 1.0 / picture.h.to_f32()])
+    // The first frames all count the same (the same survey, section 3.3).
+    pass.set_fragment_value(HISTORY_SLOT, HistoryData {
+        eye_change: platform.float4_from(antialiasing.eye_change, 0.0), new_share: std.f32.max(1.0 / antialiasing.joined_frames.to_f32(), LEAST_NEW_SHARE)
+        has_history: if antialiasing.joined_frames > 1 { 1.0 } else { 0.0 }, reserved: platform.float2(0.0, 0.0)
+    })
+    shader_library.draw_fullscreen(move pass)
+}

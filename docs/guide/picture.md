@@ -207,6 +207,16 @@ app.renderer.instances.update(figure) { mut instance => skin.write_pose(mut inst
 - Set `is_enabled` to false, and only `RenderSettings.exposure` counts.
 - Call `app.renderer.auto_exposure.reset()` when the camera jumps to another place. The next frame then has the right exposure at once.
 
+## Smooth edges
+
+The frames of a window are joined with the ones before them (temporal antialiasing). So edges are smooth, and a picture that `dynamic_resolution` draws with fewer pixels gets sharp again after some frames.
+
+- It is on. `app.renderer.antialiasing.is_enabled = false` turns it off.
+- It begins anew when the size of the window changes and when the middle of the picture was not in the last one. Call `app.renderer.antialiasing.reset()` when the camera jumps to a place that looks to the same side. `auto_exposure.reset()` does it too.
+- `App.draw`, `Renderer.draw`, the pictures of `look` and the order `shot` of a script draw one complete picture without it. The order `film` shows it as a window does.
+- A thing that `App.begin_surface_pass` draws needs `surface_output` or `moving_surface_output`. Without them it counts as a person: its edges flicker a little, because nobody knows how it moves.
+- What `App.begin_scene_pass` draws has no motion either. The alpha that it writes says how much it covers, and there the picture takes more of the new frame.
+
 ## Decals
 
 A decal is a picture on a wall or on the ground: a poster, a sign, a stain, a bullet hole. The game loads the pictures once and places each decal with one call.
