@@ -1,0 +1,188 @@
+namespace authoring
+
+pub struct ChosenRoll { pub grip: str, pub roll: f32, pub slide: f32 }
+
+priv const ROLL_STEP: f32 = 0.262
+priv const ROLL_STEPS: u64 = 6
+priv const FINEST_ROLL: f32 = 0.03
+priv const JOINT_MIDDLE: f32 = 4.0
+priv const SETTLES: u64 = 3
+priv const MOST_SETTLE: f32 = 0.15
+priv const STAYS_ON_PLACE: f32 = 1.0
+priv const SAME_PLACE: f32 = 0.0004
+priv const SAME_TURN: f32 = 0.004
+
+priv struct HandleGrip { index: u64, hand: u64, prop: u64, handle: grip.Handle, close: Vec<u32>, base: grip.HandPose, keys: Vec<u64> }
+priv struct TriedHold { hold: grip.HandleHold, cost: f64, pose: grip.HandPose, angles: Vec<Vec<f32>> }
+
+priv fn Plan.handle_grip(plan: Plan, kit: Kit, index: u64) -> Option<HandleGrip> fails { data_tables.DataError } {
+    let taken: view TakenGrip = plan.taken[index]
+    if plan.held.any({ held => held.hand == taken.hand && held.prop == taken.prop }) { return .None }
+    let own: view grip.Prop = kit.props[taken.prop]
+    let given: view grip.Grip = own.grips[own.grip(taken.grip)?]
+    let .Some(handle) = given.handle else { return .None }
+    let mirrored = given.left != (kit.hand_side(taken.hand) == "l")
+    let keys: Vec<u64> = []
+    for k in 0..plan.keys.len() {
+        if plan.loops && k > 0 && k + 1 == plan.keys.len() { break }
+        let state: view KeyState = plan.keys[k]
+        if k > 0 && !state.named[LIMB_PARTS + taken.hand] { continue }
+        if state.hands[taken.hand] is .Some(goal) { if goal.data.grip == taken.name { keys.push(k) } }
+    }
+    if keys.len() == 0 { return .None }
+    .Some(HandleGrip { index, hand: taken.hand, prop: taken.prop, handle: if mirrored { handle.mirrored() } else { handle }, close: given.close.clone(), base: taken.pose.clone(), keys })
+}
+
+fn Plan.choose_rolls(mut plan: Plan, kit: Kit) fails { data_tables.DataError } {
+    let grips: Vec<HandleGrip> = []
+    for i in 0..plan.taken.len() { if plan.handle_grip(kit, i)? is .Some(own) { grips.push(own) } }
+    if grips.len() == 0 { return }
+    let trial = plan.clone()
+    let _ = trial.solve_each_key(kit)?
+    for own in grips {
+        let .Some(best) = trial.best_hold(kit, own)? else { continue }
+        trial.taken[own.index].pose = best.pose.clone()
+        plan.taken[own.index].pose = best.pose.clone()
+        plan.rolls.push(ChosenRoll { grip: plan.taken[own.index].name.clone(), roll: best.hold.roll, slide: best.hold.slide })
+    }
+}
+
+priv fn Plan.best_hold(mut plan: Plan, kit: Kit, own: HandleGrip) -> Option<TriedHold> fails { data_tables.DataError } {
+    let first = [plan.keys[k].angles.clone() for k in own.keys]
+    let .Some(best) = plan.try_hold(kit, own, grip.HandleHold {}, first)? else { return .None }
+    let middle = best.angles.clone()
+    for side in [1.0f32, -1.0] {
+        let from = middle.clone()
+        for i in 1..=ROLL_STEPS {
+            let .Some(next) = plan.try_hold(kit, own, grip.HandleHold { roll: side * ROLL_STEP * i.to_f32() }, from)? else { break }
+            from = next.angles.clone()
+            if next.cost < best.cost { best = move next }
+        }
+    }
+    let wide = grip.hand_width(kit.rig, own.hand)
+    let palm = own.base.held.inverse().mul(kit.rig.sites[kit.rig.hands[own.hand].palm.to_u64()].local).p
+    let roll = best.hold.roll
+    for share in [0.5f32, 1.0, -0.5, -1.0] {
+        let slide = share * wide
+        if !own.handle.has(palm.add(own.handle.axis.scale(slide)), wide) { continue }
+        if plan.try_hold(kit, own, grip.HandleHold { roll, slide }, best.angles.clone())? is .Some(next) { if next.cost < best.cost { best = move next } }
+    }
+    let step = ROLL_STEP * 0.5
+    while step > FINEST_ROLL {
+        let middle = best.hold
+        for side in [1.0f32, -1.0] {
+            if plan.try_hold(kit, own, grip.HandleHold { roll: middle.roll + side * step, slide: middle.slide }, best.angles.clone())? is .Some(next) { if next.cost < best.cost { best = move next } }
+        }
+        step *= 0.5
+    }
+    for _ in 0..SETTLES {
+        plan.taken[own.index].pose = best.pose.clone()
+        let .Some(next) = plan.try_place(kit, own, best.hold, plan.solved_place(kit, own, best)?, best.angles.clone())? else { break }
+        best = move next
+    }
+    .Some(best)
+}
+
+// The palm lies on the prop at the angle that the arm really reached.
+priv fn Plan.solved_place(plan: Plan, kit: Kit, own: HandleGrip, tried: TriedHold) -> armature.Transform fails { data_tables.DataError } {
+    let asked = tried.pose.held.inverse()
+    let rig: view armature.Skeleton = kit.rig
+    let pose = rig.rest_pose()
+    let turn = math.Vec3.ZERO
+    for i in 0..own.keys.len() {
+        rig.apply(tried.angles[i], mut pose)
+        let prop = plan.point(kit, 1 - own.hand, "${kit.props[own.prop].name}.center", plan.keys[own.keys[i]].time)?.at(pose)
+        let reached = prop.inverse().mul(pose.global[rig.hands[own.hand].bone.to_u64()])
+        turn = turn.add(armature.to_rotation_vector(reached.q.mul(asked.q.conjugate())).scale(1.0 / own.keys.len().to_f32()))
+    }
+    if turn.length() > MOST_SETTLE { turn = turn.scale(MOST_SETTLE / turn.length()) }
+    let palm = asked.mul(rig.sites[rig.hands[own.hand].palm.to_u64()].local).p
+    let q = armature.from_rotation_vector(turn)
+    armature.Transform { p: palm.add(q.mul_vec3(asked.p.sub(palm))), q: q.mul(asked.q).normalize_or_identity() }
+}
+
+priv fn Plan.try_hold(mut plan: Plan, kit: Kit, own: HandleGrip, hold: grip.HandleHold, starts: Vec<Vec<f32>>) -> Option<TriedHold> fails { data_tables.DataError } {
+    plan.try_place(kit, own, hold, own.handle.moved(own.base.held.inverse(), hold), starts)?
+}
+
+priv fn Plan.try_place(mut plan: Plan, kit: Kit, own: HandleGrip, hold: grip.HandleHold, place: armature.Transform, starts: Vec<Vec<f32>>) -> Option<TriedHold> fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let .Some(pose) = grip.grasp(rig, own.hand, kit.props[own.prop], place, own.close, .ToSurface, own.base.freed_angles(rig)) else { return .None }
+    plan.taken[own.index].pose = pose.clone()
+    let slid = hold.slide / grip.hand_width(rig, own.hand)
+    let cost = (STAYS_ON_PLACE * slid * slid).to_f64()
+    let half = plan.half_dofs(rig, true)
+    let found: Vec<Vec<f32>> = []
+    let now = rig.rest_pose()
+    for i in 0..own.keys.len() {
+        let k = own.keys[i]
+        let angles = starts[i].clone()
+        let free = [half[d] && (k == 0 || plan.keys[k].named[plan.parts[d]]) for d in 0..half.len()]
+        let solver = ik.Solver.new(rig, free)
+        if solver.count() > 0 {
+            let problem = plan.upper_problem(kit, plan.keys[k])?
+            angles = solve_best(rig, mut solver, free, problem, angles)
+            rig.apply(angles, mut now)
+            cost += (solver.solve(rig, problem, mut angles, mut now, 1).cost + from_middle(rig, own.hand, angles).to_f64()) / own.keys.len().to_f64()
+        }
+        found.push(move angles)
+    }
+    .Some(TriedHold { hold, cost, pose, angles: move found })
+}
+
+priv fn grip.HandPose.freed_angles(pose: grip.HandPose, rig: armature.Skeleton) -> Vec<f32> {
+    let out = rig.rest_angles()
+    let own: view Vec<f32> = if pose.freed.len() > 0 { pose.freed } else { pose.angles }
+    for d in 0..pose.dofs.len() { out[pose.dofs[d].to_u64()] = own[d] }
+    out
+}
+
+priv fn from_middle(rig: armature.Skeleton, hand: u64, angles: [f32]) -> f32 {
+    let out: f32 = 0.0
+    for limb in rig.limbs { if limb.end == rig.hands[hand].bone { for d in 0..rig.dofs.len() {
+        let dof = rig.dofs[d]
+        if dof.bone != limb.end && dof.bone != limb.joint { continue }
+        let off = (2.0 * angles[d] - dof.lo - dof.hi) / (dof.hi - dof.lo)
+        out += JOINT_MIDDLE * off * off
+    } } }
+    out
+}
+
+fn Plan.close_on_prop(mut plan: Plan, kit: Kit, spans: [Span], times: [f32], step: f32, count: u64, pad: u64, mut frames: Vec<Vec<f32>>) fails { data_tables.DataError } {
+    if plan.taken.len() == 0 { return }
+    let rig: view armature.Skeleton = kit.rig
+    let pose = rig.rest_pose()
+    let changed: Vec<bool> = Vec.filled(rig.dofs.len(), false)
+    for i in 0..plan.taken.len() {
+        let own = plan.taken[i].clone()
+        let given: view grip.Grip = kit.props[own.prop].grips[kit.props[own.prop].grip(own.grip)?]
+        if given.close.len() == 0 { continue }
+        let places: Vec<armature.Transform> = [own.pose.held.inverse()]
+        for span in spans {
+            if span.hand != own.hand || span.data.grip != own.name { continue }
+            for f in 0..frames.len() {
+                if times[f] < span.from - 1.0e-4 || times[f] > span.to + 1.0e-4 { continue }
+                rig.apply(frames[f], mut pose)
+                let prop = plan.point(kit, 1 - own.hand, "${kit.props[own.prop].name}.center", times[f])?.at(pose)
+                let place = prop.inverse().mul(pose.global[rig.hands[own.hand].bone.to_u64()])
+                if !places.any({ p => p.p.distance(place.p) < SAME_PLACE && armature.to_rotation_vector(p.q.conjugate().mul(place.q)).length() < SAME_TURN }) { places.push(place) }
+            }
+        }
+        plan.taken[i].pose = grip.close_hand(rig, own.hand, kit.props[own.prop], own.pose.held.inverse(), places, given.close, own.pose.freed_angles(rig))
+        for d in own.pose.dofs { changed[d.to_u64()] = true }
+    }
+    for k in 0..plan.keys.len() { for h in 0..rig.hands.len() {
+        if plan.held_by(h, plan.keys[k].time).is_some() { continue }
+        if plan.taken_by(plan.keys[k], h) is .Some(i) {
+            let grasp = plan.taken[i].pose.clone()
+            for d in 0..grasp.dofs.len() { plan.keys[k].angles[grasp.dofs[d].to_u64()] = grasp.angles[d] }
+        }
+    } }
+    let timeline = plan.timeline(kit, plan.loops, step, count)
+    for f in 0..frames.len() {
+        let own = if pad > 0 { (f + (count - 1) * 4 - pad) % (count - 1) } else { f }
+        let fingers = timeline[own].clone()
+        rig.clamp(mut fingers)
+        for d in 0..changed.len() { if changed[d] { frames[f][d] = fingers[d] } }
+    }
+}
