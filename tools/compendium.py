@@ -1,0 +1,181 @@
+"""Run the supplied compendium checks offline on examples, stored clips or animator exports."""
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import csv
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+ANIMATION = ROOT / "assets/animation"
+STUDIO = ROOT / "samples/studio"
+EDITION = "f791798bf952193826904cc35dcdbb6768be57262979a29b22f343f77d1a69f9"
+EXAMPLES = {"walk": ["1.3"], "run": ["3.5"], "cup": [], "pull": [], "push": [], "wheel": [], "wheel2": [], "gun": []}
+
+
+def unpack(archive, directory):
+    data = archive.read_bytes()
+    if hashlib.sha256(data).hexdigest() != EDITION:
+        raise ValueError(f"{archive} is not the recorded edition of the compendium")
+    with zipfile.ZipFile(io.BytesIO(data)) as book:
+        book.extractall(directory)
+    root = directory / "animation-compendium"
+    if (root / "tables/human.json").read_bytes() != (ANIMATION / "compendium/human.json").read_bytes():
+        raise ValueError("The engine's human table differs from the compendium")
+    return root / "code"
+
+
+def invoke(command, folder, log):
+    result = subprocess.run(command, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    log.write_text(result.stdout)
+    if result.returncode:
+        raise ValueError(f"{log.name}: {result.stdout.strip()[-400:]}")
+
+
+def check(code, path, hands):
+    script = "check_hands.py" if hands else "check.py"
+    result = subprocess.run([sys.executable, "-I", "-B", code / script, path],
+                            cwd=code, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    path.with_suffix(".log").write_text(result.stdout)
+    rows = [line.split(maxsplit=2) for line in result.stdout.splitlines()
+            if line.startswith(("PASS ", "WARN ", "FAIL "))]
+    if result.returncode not in (0, 1) or not rows or result.returncode != int(any(r[0] == "FAIL" for r in rows)):
+        raise ValueError(f"{script}: {result.stdout.strip()[-400:]}")
+    return rows
+
+
+def coverage(motion, hands):
+    frames = motion["frames"]
+    if not math.isfinite(motion["fps"]) or motion["fps"] < 60:
+        raise ValueError("WORK-5 needs at least 60 frames per second")
+    if hands:
+        if not motion.get("holds"):
+            raise ValueError("CHECK-7 has no recorded grip intervals")
+        for hold in motion["holds"]:
+            first, last = hold["from"], hold["to"]
+            if not 0 <= first <= last < len(frames):
+                raise ValueError(f"CHECK-7 invalid interval {first}..{last}")
+            for i in range(first, last + 1):
+                f = frames[i]
+                if hold["hand"] not in f or hold["thing"] not in f["marks"] or hold["thing"] not in f["things"]:
+                    raise ValueError(f"CHECK-7 missing hand, shape or grip mark at frame {i}")
+    else:
+        if not all(motion.get("radii", {}).get(k, 0) > 0 for k in ("trunk", "forearm", "shank")):
+            raise ValueError("CHECK-2 missing radii for GATE-14")
+        axes = motion["axes"]
+        basis = [axes[k] for k in ("left", "up", "forward")]
+        for point in motion["rest"].values():
+            local = [sum(x * y for x, y in zip(point, axis)) / axes["units_per_metre"] for axis in basis]
+            for i in range(3):
+                back = axes["units_per_metre"] * sum(x * axis[i] for x, axis in zip(local, basis))
+                if not abs(back - point[i]) < 0.0001:
+                    raise ValueError("AXES-5 rest pose did not round trip")
+
+
+def clip_info(path):
+    with path.open("rb") as clip:
+        if clip.read(4) != b"CLP1":
+            raise ValueError(f"Invalid clip {path}")
+        return json.loads(clip.read(int.from_bytes(clip.read(4), "little")))
+
+
+def check_motion(code, path, hands):
+    motion = json.loads(path.read_text())
+    coverage(motion, hands)
+    return check(code, path, hands)
+
+
+def measure(source, args, code, out):
+    name = source.stem
+    rows = []
+    try:
+        if args.examples:
+            hands = not EXAMPLES[name]
+            demo = "demo_hands.py" if hands else "demo.py"
+            file = out / f"{name}.json"
+            invoke([sys.executable, "-E", "-s", "-B", demo, name, *EXAMPLES[name], file], code, out / f"{name}.demo.log")
+            rows.extend(check_motion(code, file, hands))
+        elif source.suffix == ".json":
+            file = out / source.name
+            file.write_bytes(source.read_bytes())
+            hands = "finger_radius" in json.loads(file.read_text())
+            if args.hands and not hands:
+                raise ValueError("Expected a CHECK-7 hand export")
+            rows.extend(check_motion(code, file, hands))
+        else:
+            info = clip_info(source)
+            if info["name"] != name or info["skeleton"] != "humanoid":
+                raise ValueError(f"Expected humanoid/{name}, got {info['skeleton']}/{info['name']}")
+            kinds = ["body"]
+            if info["held"] or info.get("touches") or args.hands:
+                kinds.append("hands")
+            for kind in kinds:
+                path = out / f"{name}.{kind}.json"
+                command = [*args.prefix, "./out/studio", "motion", source, path]
+                if kind == "hands":
+                    command.append("--hands")
+                invoke(command, STUDIO, out / f"{name}.{kind}.studio.log")
+                rows.extend(check_motion(code, path, kind == "hands"))
+    except (OSError, ValueError, KeyError, IndexError, TypeError, ArithmeticError) as exc:
+        rows.append(["ERROR", "export", str(exc).replace("\n", " ")])
+    return name, rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--book", type=Path, required=True, help="Unmodified animation-compendium.zip")
+    parser.add_argument("--out", type=Path, default=ROOT / "out/measurements")
+    parser.add_argument("--runner", type=Path, help="Run the studio through a local command scheduler")
+    parser.add_argument("--jobs", type=int, default=6)
+    parser.add_argument("--examples", action="store_true", help="Run the book's eight examples")
+    parser.add_argument("--hands", action="store_true", help="Require hand checks even without clip attachments")
+    parser.add_argument("clips", nargs="*", help="Human clip names, .clip files or .json exports. Default: all stored human clips")
+    args = parser.parse_args()
+    if args.jobs < 1 or (args.examples and (args.clips or args.hands)):
+        parser.error("Use at least one job and run examples separately")
+    args.prefix = [args.runner.resolve()] if args.runner else []
+    built = ANIMATION / "built"
+    if args.examples:
+        files = [Path(name) for name in EXAMPLES]
+    elif args.clips:
+        files = [Path(c).resolve() if c.endswith((".clip", ".json")) else built / f"{c}.clip" for c in args.clips]
+    else:
+        files = sorted(built.glob("*.clip"))
+    if not files or len({f.stem for f in files}) != len(files) or any(f.name in (".json", ".clip") for f in files):
+        parser.error("Expected at least one motion with a unique name per file")
+    args.out.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(dir=args.out.resolve(), prefix="batch-"))
+    print(out, flush=True)
+    with tempfile.TemporaryDirectory() as directory:
+        code = unpack(args.book, Path(directory))
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            reports = dict(pool.map(lambda f: measure(f, args, code, out), files))
+    with (out / "gates.tsv").open("w", newline="") as table:
+        writer = csv.writer(table, delimiter="\t")
+        writer.writerow(["motion", "result", "gate", "measurement"])
+        for name, rows in reports.items():
+            for row in rows:
+                writer.writerow([name, *row])
+                if row[0] != "PASS":
+                    print(name, *row)
+    for prefix in ("body", "hands"):
+        gates = Counter(g for rows in reports.values() for g in
+                        {gate for status, gate, _ in rows if status == "FAIL"}
+                        if (int(g.split("-")[1]) >= 31) == (prefix == "hands"))
+        if gates:
+            print(prefix, dict(sorted(gates.items())))
+    counts = Counter(status for rows in reports.values() for status in {r[0] for r in rows})
+    print(f"{len(reports)} motions, {counts['FAIL']} with failures, {counts['WARN']} with warnings, {counts['ERROR']} incomplete")
+    return 2 if counts["ERROR"] else int(bool(counts["FAIL"]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
