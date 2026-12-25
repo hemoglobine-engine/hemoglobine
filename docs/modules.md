@@ -11,7 +11,7 @@ A module is one folder with one concern. The folder name is its namespace.
 5. Rules and rendering never share a module. The rules of a module run without a window.
 6. A module that a game does not call costs nothing. A warm module allocates nothing in a frame.
 7. Only `platform` talks to macOS.
-8. A person is an id. Each module keeps its own record for that id. There is no common character type. `turns`, `squads`, `turns_screen` and the wildlife of `animals` take the id type of the game. The other modules take the plain index.
+8. A person is an id. Each module keeps its own record for that id. There is no common character type. `turns`, `squads`, `turns_screen`, `animals` and the follow order of `companions` take the id type of the game. The other modules take the plain index.
 9. Two modules of game rules know each other only through a trait of `interfaces`. For example, `combat` knows a `Damageable`, but not `health`.
 10. Time comes in seconds, and random numbers come from a generator or a seed of the game. No module knows a step rate or picks a seed of its own.
 11. Each state can save itself as a plain struct.
