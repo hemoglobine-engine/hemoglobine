@@ -90,7 +90,7 @@ What an agent cannot do, whichever program it runs in:
 | leave a game behind | a game without a window ends two seconds after the server that started it is gone. One that holds changes which no file has, or that somebody else uses, goes on |
 | choose a folder, or name a path outside of the project | `open_folder` follows the window of the person, and tasks and `check_levels` refuse such a path |
 | pass options to a program or to the compiler | tasks refuse a word that begins with `-` |
-| move an object of a level by hand | `level_add` and `level_change` are for the window of the person, and a game that edits its level takes no keys and no mouse from an agent |
+| move an object of a level by hand | `level_add` and `level_change` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent |
 | write a goal, approve a request, accept a file, write to the agent of the page | only a click in the window does it, and the session of the editor has no command for it |
 
 ## A game for agents
@@ -110,7 +110,7 @@ A game can offer commands of its own:
 app.offer_commands([harness.CommandInfo { name: "jump_to_wave", about: "Starts a wave.", parameters: [harness.Parameter { name: "wave", kind: .Integer, about: "Its number.", is_required: true }] }])
 ```
 
-It takes them once a frame with `app.take_commands()` and answers each with `app.answer` or `app.refuse`. `samples/level_editor` offers the commands of `level_commands` this way.
+It takes them once a frame with `app.take_commands()` and answers each with `app.answer` or `app.refuse`. `samples/level_editor` offers the commands of `level_commands` this way, and `rules_game` does it for each game that it runs: a change of the level counts in the running round at once, and `level_save` writes the file.
 
 ## Without the MCP server
 

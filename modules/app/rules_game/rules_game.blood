@@ -35,7 +35,8 @@ pub fn run<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules: ga
 
 priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules: game_rules.Rules<S>) -> u8 needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
         fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError, application.ScriptError, data_tables.DataError } {
-    let files = GameFiles.load(config.folder)?
+    let level = load_level(config.folder)?
+    let files = GameFiles.load_around(config.folder, level)?
     let arguments = std.os.args()
     if measured_file(arguments) is .Some(goals_path) {
         let (words, code) = measure_goals(rules, files, goals_path)
@@ -55,10 +56,14 @@ priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules:
         title: config.title.clone(), shader_dirs: [config.shaders.clone()], font: config.font.clone(), log_folder: data_folder.clone(), saves: .Some(move saves), script: move script, watched_files: move watched, audio_setup: .Some(move audio_setup)
     }
     let app = application.App.new(app_config)?
-    let game = Game.new(mut app, config, rules, move files, move sounds, move data_folder)?
+    let game = Game.new(mut app, config, rules, move level, move files, move sounds, move data_folder)?
     let splash = brand.SplashScreen.new()
     if app_config.script.is_some() || !app.has_window() { splash.end() }
     let save_worker = application.new_save_worker()
+    let commands = level_commands.command_infos()
+    // Nobody selects a thing in the picture of the game itself.
+    commands.retain({ info => info.name != level_commands.SELECT_COMMAND })
+    app.offer_commands(commands)
     let runner = app.start(app_config)
     scope {
         let save_task = fork { save_worker.run(save_files) }
@@ -89,6 +94,8 @@ priv fn play<S: std.Json + std.Clone + std.Storable>(mut app: application.App, m
 }
 
 struct Game<S: std.Storable> {
+    // The level with the changes of the person at the window of the editor. `files` follows it.
+    editor: level_editor.Editor<str, std.json.Value>
     files: GameFiles
     round: Round<S>
     picture: Picture
@@ -101,9 +108,13 @@ struct Game<S: std.Storable> {
     save_notice: str = ""
     // What is wrong with a data file that changed while the game ran.
     file_notice: str = ""
+    // Why the round still shows the level as it was before the last change of a person.
+    level_notice: str = ""
+    // Somebody else has written the level file while the level here has changes that are not saved.
+    waits_for_level: bool = false
 }
 
-priv fn Game.new<S: std.Json + std.Clone + std.Storable>(mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>, move files: GameFiles, move sounds: Sounds, move data_folder: Option<str>) -> Game<S>
+priv fn Game.new<S: std.Json + std.Clone + std.Storable>(mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>, move level: levels.Level<str, std.json.Value>, move files: GameFiles, move sounds: Sounds, move data_folder: Option<str>) -> Game<S>
         needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError, data_tables.DataError } {
     let models = KindModels.load(mut app, files, config.folder, 0)?
     let picture = Picture.new(mut app, files, move models)
@@ -120,7 +131,8 @@ priv fn Game.new<S: std.Json + std.Clone + std.Storable>(mut app: application.Ap
         }
     }
     let .Some(round) = begin_round(rules, files.world, files.numbers) else { fail data_tables.make_error(NO_SAVED_FORM) }
-    let game = Game { files: move files, round: move round, picture: move picture, shake: camera.Shake.new(), sounds: move sounds, commands: move commands, menu: move menu, data_folder: move data_folder }
+    let editor = level_editor.Editor.new(move level, files.palette()?)
+    let game = Game { editor: move editor, files: move files, round: move round, picture: move picture, shake: camera.Shake.new(), sounds: move sounds, commands: move commands, menu: move menu, data_folder: move data_folder }
     game.apply_settings(mut app)
     game
 }
@@ -129,7 +141,8 @@ priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, m
         needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let now = app.frame_time.total_seconds
     for event in app.take_save_events() { game.handle_save_event(mut app, rules, event, now) }
-    if app.changed_files.len() > 0 { game.reload_files(mut app, config) }
+    if app.changed_files.len() > 0 || game.waits_for_level && !game.editor.has_unsaved_changes() { game.reload_files(mut app, config, rules) }
+    game.edit_level(mut app, rules)
     game.commands.update(app, game.menu.screen.is_open())
     if game.menu.screen.is_open() { game.handle_menu(mut app, config, rules, now) } else if game.commands.play.is_pressed(.OpenMenu) || app.has_lost_input() { game.menu.screen.open_paused(app.saves.slot_list, now) }
     app.set_paused(game.menu.screen.is_open())
@@ -195,7 +208,7 @@ priv fn Game.draw_texts<S: std.Storable>(game: Game<S>, mut app: application.App
         line += 26.0
     }
     if game.round.shown.words != "" { let _ = app.canvas.draw_text(24.0, line, game.round.shown.words, game_ui.semibold(18.0), color, .Left) }
-    let notice = if game.file_notice != "" { game.file_notice.clone() } else { game.save_notice.clone() }
+    let notice = if game.level_notice != "" { game.level_notice.clone() } else if game.file_notice != "" { game.file_notice.clone() } else { game.save_notice.clone() }
     if notice != "" { let _ = app.canvas.draw_text(24.0, app.canvas.h - 24.0, notice, game_ui.semibold(14.0), app.canvas.draw_list.theme.error, .Left) }
 }
 
@@ -204,16 +217,58 @@ priv fn Game.save_title<S: std.Storable>(game: Game<S>, config: GameConfig) -> s
     if parts.len() == 0 { config.title.clone() } else { std.text.join(parts, ", ") }
 }
 
+// Runs the commands of the window of the editor and of the agents on the level, and lets the round go on in the changed level.
+priv fn Game.edit_level<S: std.Storable>(mut game: Game<S>, mut app: application.App, rules: game_rules.Rules<S>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !app.has_harness() { return }
+    for command in app.take_commands() {
+        match level_commands.run(mut game.editor, command, interfaces.FlatGround { height: game.files.world.ground }) {
+            .Ok(value) => app.answer_text(command, value)
+            .Err(reason) => app.refuse(command, reason)
+        }
+    }
+    app.note_unsaved_changes(level_commands.unsaved_changes(game.editor))
+    let changed_ids: Vec<levels.ItemId> = []
+    game.editor.take_changed_ids(mut changed_ids)
+    if changed_ids.len() == 0 { return }
+    let before = game.files.placed.clone()
+    game.level_notice = ""
+    // `undo` can bring back an object whose kind is gone from the table since then.
+    try { game.files.follow(game.editor.level)? } catch {
+        data_tables.DataError { message } => {
+            game.level_notice = "$message"
+            app.log.write(.Error, message)
+            return
+        }
+    }
+    game.picture.follow(mut app, before, game.files)
+    game.round.show_again(rules, game.files.world, game.files.numbers)
+}
+
 // The round goes on with the new level and the new numbers. With a file that has a fault, the old ones stay.
-priv fn Game.reload_files<S: std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+// Changes of the level that are not saved stay too, and what somebody else has written into its file waits until there are none.
+priv fn Game.reload_files<S: std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    game.waits_for_level = false
     try {
-        let files = GameFiles.load(config.folder)?
+        let level_path = "${config.folder}/$LEVEL_FILE"
+        let is_foreign = game.editor.level.foreign_text()?.is_some()
+        // The game itself has saved its level, and shows it already.
+        if !is_foreign && game.file_notice == "" && app.changed_files.all({ path => path == level_path }) { return }
+        game.waits_for_level = is_foreign && game.editor.has_unsaved_changes()
+        let new_level: Option<levels.Level<str, std.json.Value>> = if is_foreign && !game.waits_for_level { .Some(load_level(config.folder)?) } else { .None }
+        let files = if new_level is .Some(level) { GameFiles.load_around(config.folder, level)? } else { GameFiles.load_around(config.folder, game.editor.level)? }
+        let palette = files.palette()?
         // The old picture stays until the new models are there.
         let models = KindModels.load(mut app, files, config.folder, game.picture.models.number + 1)?
+        if new_level is .Some(level) { game.editor.replace_level(level.clone()) }
+        game.editor.set_kinds(move palette, levels.Layout.load(level_path))
+        // Other sizes move what stands by its relations.
+        files.follow(game.editor.level)?
         game.picture.clear(mut app)
         game.picture = Picture.new(mut app, files, move models)
         game.files = move files
-        game.file_notice = ""
+        game.round.show_again(rules, game.files.world, game.files.numbers)
+        game.level_notice = ""
+        game.file_notice = if game.waits_for_level { "Somebody else has changed $level_path. The game keeps its own changes, and reads the file when none of them is unsaved." } else { "" }
         app.log.write(.Info, "Reloaded the level, the kinds and the numbers")
     } catch {
         data_tables.DataError { message } | platform.GpuError { message } => game.refuse_files(mut app, message)
