@@ -1,0 +1,239 @@
+namespace tactics
+
+priv const TITLE: str = "Tactics"
+priv const SHADERS: str = "../../shaders"
+priv const ROOM_ASSETS: str = "../room/assets"
+priv const CRATE_SCALE: f32 = 2.0
+priv const CRATE_HEIGHT: f32 = 1.04
+priv const GROUND_MODEL_HEIGHT: f32 = 0.2
+priv const HEAD_HEIGHT: f32 = 2.1
+priv const MARK_HEIGHT: f32 = 0.03
+priv const EXPLORED_FOG: f32 = 0.55
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    provide { platform.Rt, std.tasks.PoolTasks } {
+        try { run()? } catch {
+            platform.GpuError { message: what } | platform.AudioError { message: what } | fonts.FontError { message: what } => {
+                std.sys.Stdio.eprintln("$TITLE: $what")
+                return 1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("$TITLE: cannot read $path")
+                return 1
+            }
+        }
+    }
+    0
+}
+
+@derive(Copy) enum LineTone { Movement, Path }
+
+impl line_renderer.LineColor for LineTone { fn color_index(tone: LineTone) -> u64 { match tone { .Movement => 0, .Path => 1 } } }
+
+@derive(Copy) struct Sounds { step: audio.SoundId, shot: audio.SoundId, hit: audio.SoundId, alarm: audio.SoundId }
+
+/// Everything that shows the game: models, marks on the ground, texts and the turn screen.
+struct Display {
+    figures: Vec<model_renderer.InstanceHandle>
+    areas: indicators.AreaRenderer
+    lines: line_renderer.Renderer<LineTone>
+    screen: turns_screen.Screen<u64>
+    texts: world_markers.FloatingTexts = world_markers.FloatingTexts {}
+    sounds: Sounds
+}
+
+fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError } {
+    let setup = audio.Setup.new()
+    let sounds = Sounds {
+        step: setup.add_sound(audio.PrototypeSound.sound_effect(.Step)), shot: setup.add_sound(audio.PrototypeSound.sound_effect(.Shot))
+        hit: setup.add_sound(audio.PrototypeSound.sound_effect(.Hit)), alarm: setup.add_sound(audio.PrototypeSound.sound_effect(.Alarm))
+    }
+    let config = application.AppConfig {
+        title: TITLE, shader_dirs: [SHADERS], shader_files: ["area_fill", "line_renderer"], shader_headers: [indicators.shader_header(), line_renderer.shader_header()]
+        font: "$ROOM_ASSETS/fonts/IBMPlexSans.ttf", audio_setup: .Some(move setup)
+    }
+    let app = application.App.new(config)?
+    let models = app.load_models("board", "$ROOM_ASSETS/models", ["land", "crate", "figure"])?
+    let game = Game.new(7)
+    let line_style = line_renderer.Style { colors: [math.Vec3.new(0.35, 0.7, 1.0), math.Vec3.new(1.0, 1.0, 1.0)] }
+    let words = turns_screen.Texts { round: "ROUND", acted: "ACTED", removed: "DOWN", later: "LATER", next_round: "NEXT", turn: "YOUR TURN", end_turn: "END TURN", log_title: "COMBAT LOG", point_names: ["MOVEMENT", "ACTIONS"] }
+    let display = Display {
+        figures: place_models(game, models, mut app.renderer.instances), areas: indicators.AreaRenderer.new(app.renderer.gpu, app.shaders, flat_renderer.SCENE_COLOR_FORMAT)?
+        lines: line_renderer.Renderer.new<LineTone>(app.renderer.gpu, app.shaders, flat_renderer.SCENE_COLOR_FORMAT, move line_style)?
+        screen: turns_screen.Screen.new<u64>(move words, [TURN_BUDGET.movement, TURN_BUDGET.actions.to_f32()]), sounds
+    }
+    display.screen.open(0.0)
+
+    let sky = skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour: 10.0, latitude: 47.0 })
+    let board_camera = camera.Camera.orbit(math.Vec3.new(0.0, 0.0, 1.0), 0.0, 55.0, 26.0, 40.0)
+    let menu_actions = controls.Actions.new<controls.MenuAction>()
+    let runner = app.open_window(config)
+    while !app.input.quit_requested {
+        let .Some(context) = app.next_frame(mut runner) else { continue }
+        let now = context.total_time
+        for _ in 0..app.steps.count { game.step(app.steps.seconds) }
+        display.show_events(mut app, mut game, now)
+        display.place_figures(game, mut app.renderer.instances, app.steps.fraction)
+        let _ = app.begin_scene(board_camera)
+        let pointer = ui.ScreenContext.new(app.input, menu_actions, app.canvas.scale, now)
+        let hovered_cell = display.hovered_cell(game, app.renderer.view, pointer)
+        display.handle_input(mut game, pointer, hovered_cell)
+        display.draw_marks(game, app.renderer.view, hovered_cell)
+        display.draw_overlay(game, mut app.canvas, app.renderer.view, pointer, hovered_cell)
+        let scene_pass = app.begin_scene_pass(context.frame, application.Scene { focus_point: math.Vec3.ZERO, sky })
+        display.areas.upload()
+        display.areas.draw(scene_pass.pass, app.renderer.view)
+        display.lines.upload()
+        display.lines.draw(scene_pass.pass, app.renderer.view)
+        app.present_scene(mut runner, context, scene_pass)
+    }
+    app.stop(mut runner)
+}
+
+fn place_models(game: Game, models: [model_renderer.ModelHandle], mut instances: model_renderer.Instances) -> Vec<model_renderer.InstanceHandle> {
+    let _ = instances.add(model_renderer.ModelInstance { model: models[0], position: math.Vec3.new(0.0, -GROUND_MODEL_HEIGHT, 0.0) })
+    for cell in 0..game.covers.len() {
+        let crate_count: u64 = match game.covers[cell] { .None => 0, .Half => 1, .Full => 2 }
+        let center = game.grid.cell_center(cell)
+        for level in 0..crate_count { let _ = instances.add(model_renderer.ModelInstance { model: models[1], position: math.Vec3.new(center.x, level.to_f32() * CRATE_HEIGHT, center.y), scale: CRATE_SCALE }) }
+    }
+    let figures: Vec<model_renderer.InstanceHandle> = []
+    for unit in game.squad.units {
+        let tint: u32 = if unit.side == PLAYER_SIDE { 0xffc080 } else { 0x8090ff }
+        figures.push(instances.add(model_renderer.ModelInstance { model: models[2], position: math.Vec3.new(unit.position.x, 0.0, unit.position.y), tint, is_moving: true }))
+    }
+    figures
+}
+
+fn Display.show_events(mut display: Display, mut app: application.App, mut game: Game, now: f64) needs { platform.Rt } {
+    for event in game.events {
+        match event {
+            .SightChanged => {
+                let visibility: view fog_of_war.TileVisibility = game.visibility
+                app.renderer.fog.set(game.grid, { cell => match visibility.cells[cell] { .Visible => 0.0, .Explored => EXPLORED_FOG, .Unexplored => 1.0 } })
+            }
+            .Stepped(unit) => if game.is_unit_visible(unit) { app.play_sound(audio.Cue { sound_effect: display.sounds.step, volume_db: -8.0 }) }
+            .Shot { shooter, target, result, damage } => {
+                let theme = app.canvas.draw_list.theme
+                let position = head_position(game.squad.units[target])
+                app.play_sound(audio.Cue { sound_effect: display.sounds.shot })
+                if result == .Miss { display.texts.add("Miss", position, theme.text, now) } else {
+                    app.play_sound(audio.Cue { sound_effect: display.sounds.hit })
+                    display.texts.add(if result == .Critical { "-$damage critical" } else { "-$damage" }, position, theme.hostile, now)
+                }
+                if game.squad.units[target].health <= 0 { app.play_sound(audio.Cue { sound_effect: display.sounds.alarm, volume_db: -6.0 }) }
+                display.screen.log.add("${game.squad.units[shooter].name} shoots at ${game.squad.units[target].name}: ${if result == .Miss { "miss" } else { "$damage damage" }}", now)
+            }
+        }
+    }
+    game.events.clear()
+}
+
+/// The units move in fixed steps. The picture lies between the last two steps.
+fn Display.place_figures(display: Display, game: Game, mut instances: model_renderer.Instances, fraction: f32) {
+    for i in 0..display.figures.len() {
+        let unit: view Unit = game.squad.units[i]
+        let position = unit.previous_position.lerp(unit.position, fraction)
+        let rotation = math.Quat.from_rotation_y(unit.heading)
+        let is_visible = game.is_unit_visible(i)
+        instances.update(display.figures[i]) { mut instance =>
+            instance.position = math.Vec3.new(position.x, 0.0, position.y)
+            instance.rotation = rotation
+            instance.is_visible = is_visible
+        }
+    }
+}
+
+/// The cell under the mouse, unless the pointer is over the turn screen.
+fn Display.hovered_cell(display: Display, game: Game, view: camera.View, pointer: ui.ScreenContext) -> Option<u64> {
+    if !pointer.has_pointer() || display.screen.is_pointer_over(pointer) { return .None }
+    view.ground_cell(pointer.input.mouse_x.to_f32(), pointer.input.mouse_y.to_f32(), game.grid)
+}
+
+fn Game.target_at(game: Game, cell: Option<u64>) -> Option<u64> {
+    let .Some(shooter) = game.order.active_id() else { return .None }
+    for target in 0..game.squad.units.len() { if cell == .Some(game.squad.units[target].cell) && game.is_unit_visible(target) && game.can_shoot(shooter, target) { return .Some(target) } }
+    .None
+}
+
+fn Display.handle_input(mut display: Display, mut game: Game, pointer: ui.ScreenContext, hovered_cell: Option<u64>) {
+    let can_act = game.is_player_turn() && game.walk.is_none() && !game.is_over()
+    let shooter = game.order.active_id() ?? 0
+    let candidates = [target for target in 0..game.squad.units.len() if can_act && game.is_unit_visible(target) && game.can_shoot(shooter, target)]
+    display.screen.targets.set_candidates(candidates)
+    let target = if can_act { game.target_at(hovered_cell) } else { .None }
+    let event = display.screen.handle_input(pointer, target)
+    if !can_act { return }
+    match event {
+        .TurnEnded => game.end_turn()
+        .TargetPicked(picked) => game.shoot(shooter, picked)
+        .Nothing | .Closed => if pointer.is_clicked() && hovered_cell is .Some(cell) { let _ = game.move_active_unit(cell) }
+    }
+}
+
+fn Display.draw_marks(mut display: Display, game: Game, view: camera.View, hovered_cell: Option<u64>) {
+    display.areas.clear()
+    display.lines.clear()
+    if !game.is_player_turn() || game.walk.is_some() || game.is_over() { return }
+    let is_reached: Vec<bool> = Vec.filled(game.covers.len(), false)
+    for reached in game.range.cells() {
+        is_reached[reached.cell] = true
+        display.areas.add_cell(game.grid, reached.cell, math.Vec3.new(0.1, 0.35, 0.9), 0.25, { _ => MARK_HEIGHT })
+    }
+    let outline = indicators.LineStyle { color: LineTone.Movement, width: 2.0 }
+    indicators.draw_area_outline(mut display.lines, view, game.grid, outline, { cell => is_reached[cell] }, { _ => MARK_HEIGHT })
+    let .Some(cell) = hovered_cell else { return }
+    if game.path_to(cell) is .Some(path) {
+        indicators.draw_ground_path(mut display.lines, view, path.points, 0.0, 0.5, indicators.LineStyle { color: LineTone.Path, width: 3.0, dashed: true }, { _, _ => MARK_HEIGHT })
+    }
+}
+
+fn Display.draw_overlay(mut display: Display, game: Game, mut canvas: ui.Canvas, view: camera.View, pointer: ui.ScreenContext, hovered_cell: Option<u64>) {
+    let theme = canvas.draw_list.theme
+    for i in 0..game.squad.units.len() {
+        let unit: view Unit = game.squad.units[i]
+        if !game.is_unit_visible(i) { continue }
+        world_markers.draw_health_bar(mut canvas, view, head_position(unit), unit.health.to_f32() / MAX_HEALTH.to_f32(), if unit.side == PLAYER_SIDE { theme.accent } else { theme.hostile })
+    }
+    display.texts.update(pointer.now)
+    display.texts.draw(mut canvas, view, pointer.now)
+    if game.is_player_turn() && game.walk.is_none() {
+        let hint = game.describe_cell(hovered_cell)
+        let _ = canvas.draw_text(pointer.pointer.x, pointer.pointer.y - 14.0, hint, 15.0, 600, 0.0, theme.text, .Center)
+    }
+    if game.is_over() { let _ = canvas.draw_text(canvas.w * 0.5, canvas.h * 0.5, if game.is_side_alive(PLAYER_SIDE) { "Victory" } else { "Defeat" }, 48.0, 700, 0.0, theme.text, .Center) }
+    display.draw_turn_screen(game, mut canvas, pointer.now)
+}
+
+/// The hit chance with its reasons for an enemy, or the length of the path for a free cell.
+fn Game.describe_cell(game: Game, hovered_cell: Option<u64>) -> str {
+    let .Some(cell) = hovered_cell else { return "" }
+    let .Some(shooter) = game.order.active_id() else { return "" }
+    if game.target_at(hovered_cell) is .Some(target) {
+        let modifiers = game.shot_modifiers(shooter, target)
+        let text = "${hit_roll().chance(modifiers.total)}%"
+        for i in 0..modifiers.count {
+            let modifier = modifiers.modifier(i)
+            let reason = match modifier.reason { .Aim => "aim", .Distance => "distance", .HalfCover => "half cover", .FullCover => "full cover" }
+            text = "$text  $reason ${modifier.points}"
+        }
+        return text
+    }
+    if cell == game.squad.units[shooter].cell { return "" }
+    if game.path_to(cell) is .Some(path) { "${(path.total_cost() * 10.0).round() / 10.0} m" } else { "" }
+}
+
+fn Display.draw_turn_screen(mut display: Display, game: Game, mut canvas: ui.Canvas, now: f64) {
+    let removed = [i for i in 0..game.squad.units.len() if game.squad.units[i].health <= 0]
+    if display.screen.turn_order.sync(game.order, removed, .None, canvas.w * 0.5, now) {
+        let budget = game.order.remaining_budget
+        let is_player_turn = game.is_player_turn()
+        display.screen.action_points.set_visible(true, now)
+        display.screen.action_points.update([budget.movement, budget.actions.to_f32()], is_player_turn, .None, budget.actions == 0, now)
+    }
+    display.screen.update(canvas.area(), now)
+    let units: view Vec<Unit> = game.squad.units
+    display.screen.draw(mut canvas, now, { i => turns_screen.Portrait { symbol: units[i].name[0..1].clone(), name: units[i].name.clone(), health_fraction: units[i].health.to_f32() / MAX_HEALTH.to_f32(), is_hostile: units[i].side == ENEMY_SIDE } })
+}
+
+fn head_position(unit: Unit) -> math.Vec3 { math.Vec3.new(unit.position.x, HEAD_HEIGHT, unit.position.y) }

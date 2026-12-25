@@ -1,0 +1,233 @@
+namespace tactics
+
+const PLAYER_SIDE: u64 = 0
+const ENEMY_SIDE: u64 = 1
+const MAX_HEALTH: i64 = 4
+const TURN_BUDGET: turns.Budget = turns.Budget { movement: 7.5, actions: 1, bonus_actions: 0 }
+
+priv const CELL_SIZE: f32 = 1.5
+priv const SIGHT_DISTANCE: f32 = 12.0
+priv const WALK_SPEED: f32 = 4.0
+priv const ENEMY_DELAY: f32 = 0.7
+
+priv const MAP_COLS: u64 = 14
+priv const MAP_ROWS: u64 = 12
+/// `#` is the edge, `o` a low crate, `W` a high stack of crates, `e` an enemy and `a` a unit of the player.
+priv const MAP: [str; 12] = [
+    "##############"
+    "#....e....e..#"
+    "#..o....o....#"
+    "#..W..e.W..o.#"
+    "#............#"
+    "#.o...WW...o.#"
+    "#....o..o....#"
+    "#..W......W..#"
+    "#......o.....#"
+    "#..o.a...o...#"
+    "#....a..a....#"
+    "##############"
+]
+priv const NAMES: [str; 6] = ["Rook", "Vale", "Moss", "Ada", "Ben", "Cleo"]
+priv const INITIATIVES: [u64; 6] = [1, 3, 5, 6, 4, 2]
+
+struct Unit { name: str, side: u64, health: i64, cell: u64, position: math.Vec2, previous_position: math.Vec2, heading: f32 }
+
+struct Squad { units: Vec<Unit> }
+
+impl interfaces.Actor<u64> for Squad { fn can_act(squad: Squad, unit: u64) -> bool { squad.units[unit].health > 0 } }
+
+struct Walk { unit: u64, to_cell: u64, path: pathfinding.PlannedPath, distance: f32 }
+
+@derive(Copy, Eq) enum ShotReason { Aim, Distance, HalfCover, FullCover }
+
+/// What the window must show or play.
+@derive(Copy) enum GameEvent { SightChanged, Stepped(u64), Shot { shooter: u64, target: u64, result: combat.RollResult, damage: i64 } }
+
+struct Game {
+    grid: interfaces.Grid
+    tiles: pathfinding.TileGrid
+    covers: Vec<combat.Cover>
+    squad: Squad
+    order: turns.Manager<u64>
+    range: pathfinding.FlatMovementRange
+    visibility: fog_of_war.TileVisibility
+    walk: Option<Walk> = .None
+    enemy_delay: f32 = 0.0
+    random: rand.Pcg
+    events: Vec<GameEvent> = []
+}
+
+fn Game.new(seed: u64) -> Game {
+    let origin = math.Vec2.new(-0.5 * MAP_COLS.to_f32() * CELL_SIZE, -0.5 * MAP_ROWS.to_f32() * CELL_SIZE)
+    let grid = interfaces.Grid { cols: MAP_COLS, rows: MAP_ROWS, cell_size: CELL_SIZE, origin }
+    let tiles = pathfinding.TileGrid.new(grid)
+    let covers: Vec<combat.Cover> = Vec.filled(MAP_COLS * MAP_ROWS, combat.Cover.None)
+    let units: Vec<Unit> = []
+    for cell in 0..MAP_COLS * MAP_ROWS {
+        let col = cell % MAP_COLS
+        let symbol = MAP[cell / MAP_COLS][col..col + 1]
+        if symbol == "o" { covers[cell] = .Half }
+        if symbol == "W" { covers[cell] = .Full }
+        if symbol == "#" || covers[cell] != .None { tiles.set_blocked(cell, true) }
+        if symbol != "a" && symbol != "e" { continue }
+        tiles.set_occupant(cell, units.len())
+        let position = grid.cell_center(cell)
+        let side = if symbol == "a" { PLAYER_SIDE } else { ENEMY_SIDE }
+        units.push(Unit { name: NAMES[units.len()].clone(), side, health: MAX_HEALTH, cell, position, previous_position: position, heading: if side == PLAYER_SIDE { 0.0 } else { std.f32.PI } })
+    }
+    let order = turns.Manager.new<u64>(turns.Config { budget: TURN_BUDGET })
+    order.start([turns.Participant { id: i, side: units[i].side, initiative: INITIATIVES[i], joined: true } for i in 0..units.len()])
+    let game = Game {
+        grid, tiles: move tiles, covers: move covers, squad: Squad { units: move units }, order: move order, range: pathfinding.FlatMovementRange.new(MAP_COLS, pathfinding.NavAgent {})
+        visibility: fog_of_war.TileVisibility.new(grid), random: rand.Pcg.new(seed)
+    }
+    game.update_sight()
+    game.begin_next_turn()
+    game
+}
+
+fn Game.is_player_turn(game: Game) -> bool { if game.order.active_id() is .Some(unit) { game.squad.units[unit].side == PLAYER_SIDE } else { false } }
+
+fn Game.is_unit_visible(game: Game, unit: u64) -> bool { game.squad.units[unit].health > 0 && game.visibility.is_visible(game.squad.units[unit].cell) }
+
+fn Game.is_side_alive(game: Game, side: u64) -> bool { game.squad.units.find_index({ unit => unit.side == side && unit.health > 0 }).is_some() }
+
+fn Game.is_over(game: Game) -> bool { !game.is_side_alive(PLAYER_SIDE) || !game.is_side_alive(ENEMY_SIDE) }
+
+fn Game.end_turn(mut game: Game) {
+    let _ = game.order.end_turn()
+    game.begin_next_turn()
+}
+
+priv fn Game.begin_next_turn(mut game: Game) {
+    while game.order.next_event(game.squad) is .Some(event) { if event is .TurnStarted(_) { break } }
+    game.enemy_delay = ENEMY_DELAY
+    game.update_range()
+}
+
+/// All cells that the active unit can reach with the movement it has left.
+priv fn Game.update_range(mut game: Game) {
+    let .Some(unit) = game.order.active_id() else { return }
+    game.range.agent = pathfinding.NavAgent { unit_id: .Some(unit) }
+    game.range.begin(game.tiles, game.squad.units[unit].position, game.order.remaining_budget.movement)
+    while !game.range.is_done() { game.range.expand(game.tiles, 256) }
+}
+
+/// The units of the player share what they see. Only a high stack of crates blocks the view.
+priv fn Game.update_sight(mut game: Game) {
+    let observers = [fog_of_war.TileObserver { cell: unit.cell, distance: SIGHT_DISTANCE } for unit in game.squad.units if unit.side == PLAYER_SIDE && unit.health > 0]
+    let covers: view Vec<combat.Cover> = game.covers
+    game.visibility.update(observers, { cell => covers[cell] == .Full })
+    game.events.push(.SightChanged)
+}
+
+fn Game.path_to(game: Game, cell: u64) -> Option<pathfinding.PlannedPath> { game.range.find_path(game.tiles, game.grid.cell_center(cell)) }
+
+fn Game.move_active_unit(mut game: Game, to_cell: u64) -> bool {
+    let .Some(unit) = game.order.active_id() else { return false }
+    if game.walk.is_some() || to_cell == game.squad.units[unit].cell { return false }
+    let .Some(path) = game.path_to(to_cell) else { return false }
+    if !game.order.remaining_budget.try_spend_movement(path.total_cost()) { return false }
+    game.tiles.clear_occupant(game.squad.units[unit].cell, unit)
+    game.tiles.set_occupant(to_cell, unit)
+    game.walk = .Some(Walk { unit, to_cell, path: move path, distance: 0.0 })
+    true
+}
+
+fn Game.can_shoot(game: Game, shooter: u64, target: u64) -> bool {
+    let (from, to) = (game.squad.units[shooter].cell, game.squad.units[target].cell)
+    if game.order.remaining_budget.actions == 0 || game.squad.units[target].health <= 0 || game.squad.units[target].side == game.squad.units[shooter].side { return false }
+    if game.grid.cell_center(from).distance(game.grid.cell_center(to)) > SIGHT_DISTANCE { return false }
+    let covers: view Vec<combat.Cover> = game.covers
+    fog_of_war.has_clear_line(game.grid, from, to, { cell => covers[cell] == .Full })
+}
+
+/// The total is the hit chance in percent, and each modifier has its reason.
+fn Game.shot_modifiers(game: Game, shooter: u64, target: u64) -> combat.ModifierSum<ShotReason> {
+    let (from, to) = (game.squad.units[shooter].cell, game.squad.units[target].cell)
+    let covers: view Vec<combat.Cover> = game.covers
+    let modifiers = combat.ModifierSum.new(ShotReason.Aim)
+    modifiers.add(.Aim, 90)
+    modifiers.add(.Distance, -(game.grid.cell_center(from).distance(game.grid.cell_center(to)) * 3.0).to_i64())
+    match combat.grid_cover(game.grid, to, from, { cell => covers[cell] }) {
+        .None => ()
+        .Half => modifiers.add(.HalfCover, -20)
+        .Full => modifiers.add(.FullCover, -40)
+    }
+    modifiers
+}
+
+fn hit_roll() -> combat.PercentRoll { combat.PercentRoll { critical_chance: 10 } }
+
+fn Game.shoot(mut game: Game, shooter: u64, target: u64) {
+    if game.walk.is_some() || !game.can_shoot(shooter, target) || !game.order.remaining_budget.try_spend_action() { return }
+    let modifiers = game.shot_modifiers(shooter, target)
+    let result = hit_roll().roll(modifiers.total, mut game.random)
+    let damage: i64 = match result { .Miss => 0, .Hit => 2, .Critical => 3 }
+    game.squad.units[shooter].heading = heading_of(game.squad.units[target].position.sub(game.squad.units[shooter].position))
+    game.squad.units[target].health -= damage
+    game.events.push(.Shot { shooter, target, result, damage })
+    if game.squad.units[target].health > 0 { return }
+    game.order.leave(target)
+    game.tiles.clear_occupant(game.squad.units[target].cell, target)
+    game.update_range()
+    game.update_sight()
+}
+
+fn Game.step(mut game: Game, seconds: f32) {
+    for unit in mut game.squad.units { unit.previous_position = unit.position }
+    if game.walk.take() is .Some(taken) {
+        game.step_walk(move taken, seconds)
+        return
+    }
+    if game.is_over() || game.is_player_turn() { return }
+    game.enemy_delay -= seconds
+    if game.enemy_delay > 0.0 { return }
+    game.enemy_delay = ENEMY_DELAY
+    if game.order.active_id() is .Some(enemy) { game.act_as_enemy(enemy) }
+}
+
+priv fn Game.step_walk(mut game: Game, move walk: Walk, seconds: f32) {
+    let unit = walk.unit
+    walk.distance += WALK_SPEED * seconds
+    let is_done = walk.distance >= walk.path.length()
+    if walk.path.point_at(walk.distance) is .Some(point) {
+        game.squad.units[unit].position = if is_done { game.grid.cell_center(walk.to_cell) } else { point.position }
+        if point.direction != math.Vec2.ZERO { game.squad.units[unit].heading = heading_of(point.direction) }
+    }
+    let cell = game.grid.cell_index(game.squad.units[unit].position)
+    if cell != game.squad.units[unit].cell {
+        game.squad.units[unit].cell = cell
+        game.events.push(.Stepped(unit))
+        if game.squad.units[unit].side == PLAYER_SIDE { game.update_sight() }
+    }
+    if is_done { game.update_range() } else { game.walk = .Some(move walk) }
+}
+
+/// Shoots if it can, else walks towards the nearest unit of the player.
+priv fn Game.act_as_enemy(mut game: Game, enemy: u64) {
+    for target in 0..game.squad.units.len() {
+        if !game.can_shoot(enemy, target) { continue }
+        game.shoot(enemy, target)
+        return
+    }
+    if game.order.remaining_budget.actions > 0 && game.move_active_unit(game.nearest_cell_to_player()) { return }
+    game.end_turn()
+}
+
+priv fn Game.nearest_cell_to_player(game: Game) -> u64 {
+    let nearest: u64 = 0
+    let nearest_distance = std.f32.INFINITY
+    for reached in game.range.cells() {
+        for unit in game.squad.units {
+            let distance = game.grid.cell_center(reached.cell).distance(unit.position)
+            if unit.side != PLAYER_SIDE || unit.health <= 0 || distance >= nearest_distance { continue }
+            nearest = reached.cell
+            nearest_distance = distance
+        }
+    }
+    nearest
+}
+
+/// The model looks along -z.
+priv fn heading_of(direction: math.Vec2) -> f32 { std.f32.atan2(-direction.x, -direction.y) }
