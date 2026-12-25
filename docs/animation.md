@@ -247,7 +247,7 @@ The game gives the places on its own bodies and guns. The gun points along -Z.
 
 ## What the check refuses
 
-`animation_check.check` measures each frame of a clip. The limits are in `limits.json`. `motion` in that file changes a limit of the second table. A limit that the file leaves out has the value below.
+`animation_check.check` measures a clip at 240 poses a second, whatever its own rate is. Between two frames it bends the joints as the game does. It measures the speed of a joint and the balance over 1/60 of a second. The slide of a foot counts only inside its contact, and a contact begins and ends on a frame of the clip. `samples/studio/run.sh check [NAME ...] --creature NAME` checks the built clips without a new build. The limits are in `limits.json`. `motion` in that file changes a limit of the second table. A limit that the file leaves out has the value below.
 
 | Fault | What it means |
 |---|---|
