@@ -140,7 +140,13 @@ def upper(t, e_body, e_arm, hem, end, thick, drop, bf, af, neck, hemstep, wedge=
     base = lambda z, a: b(z, a) + lerp(e_body, z)
     flat = base
     base = lambda z, a: max(flat(z, a), flat(z - 10*smooth(1410, 1450, z), a))
-    outer = lambda z, a: base(z, a) + smooth(.05, .35, abs((a+PI) % TAU - PI) if wedge else 1)*fold(bf, z, a, 140) + (1.1 if z < hem+hemstep else 0)
+    open_ = lambda z, a: base(z, a) + smooth(.05, .35, abs((a+PI) % TAU - PI) if wedge else 1)*fold(bf, z, a, 140) + (1.1 if z < hem+hemstep else 0)
+    necks = {}
+    def outer(z, a):
+        k = round(a % TAU, 4)
+        if k not in necks: necks[k] = neckline(Surf(open_), neck, a)
+        r = open_(z, a)
+        return min(r, neck(a) - 3) if z > necks[k] + 12 else r
     abase = lambda z, a: smax((arm(z, a) + lerp(e_arm, -z) + 4*smooth(30, -10, -z))*lerp([(-62, .35), (-50, .72), (-34, .95), (-20, 1)], -z), opening*lerp([(200, 0), (380, 1)], -z) + .1)
     aouter = lambda z, a: abase(z, a) + fold(af, -z, a, 55) + (1.0 if -z > end-hemstep*.8 else 0)
     o, i = Surf(outer), Surf(lambda z, a: min(base(z, a), base(z + thick, a)) - thick)
