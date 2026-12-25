@@ -99,6 +99,7 @@ A gait also makes the motions that repeat without a step. `swings` moves a joint
 
 1. Write `assets/props/NAME.json`: the mass, `shapes` (capsules in metres), `points` and `grips`.
 2. A grip names the place of the palm and what each finger does. A finger can touch a point (`contacts`), or it can close until it touches the shape.
+   - Fingers that close around a long part go across it. When a grip closes the ring finger and the little finger, and the part under the palm is more than twice as long as it is wide, the loader turns the palm about its own normal until the fingers cross the part at 50 degrees or more. Fingers that lie along a part cannot close around it.
 3. A part that can come off, such as a magazine, is a prop of its own. Name the place for it in the `points` of the large prop, and write `"attachments": [{"prop": "magazine", "to": "well"}]`. The part follows the large prop until a hand holds it.
 4. `samples/studio/run.sh hands FILE` shows all grips.
    - A clip that changes a prop for a new one, such as `rifle_reload`, has six events: `NAME_out`, `NAME_at_opening`, `NAME_stored`, `NAME_taken`, `NAME_clear` and `NAME_in`. `retarget.PropSwap.from_clip` reads them.
