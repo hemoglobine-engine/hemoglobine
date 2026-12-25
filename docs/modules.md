@@ -81,7 +81,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `effects` | Effects that change no rule: particles, droplets, surface marks, trails that fade, footprints, ripples, tracers, throws, ropes | `geometry`, `rand` |
 | `destruction` | Hit points of objects, their damage stages, falling trees and bridges, a pool of destructible objects | `copy_on_write`, `interfaces` |
 | `collision` | Colliders, a compact store for thousands of upright cylinders with foliage, structures made of floors, walls, openings and a centre line, line of sight past them, and moving a point out of a collider | `asset_cache`, `copy_on_write`, `destruction`, `interfaces` |
-| `character_controller` | One body that walks, runs, follows a path with round corners, slides, falls, jumps, vaults and climbs over any ground that the game describes. Momentum, jump height by key, air jumps, launches, ledges, and floors that move | |
+| `character_controller` | One body that walks, runs, follows a path with round corners, slides, falls, jumps, vaults and climbs over any ground that the game describes. Momentum, jump height by key, air jumps, launches, ledges, and floors that move. `PathMotion` gives the smooth motion on a path to people without a body | |
 | `easing` | Values that follow a target smoothly, and curves from 0 to 1 | |
 | `interaction` | Things to use: ray test, distance, mouse hover, and `find_best_target` for the key. The game gives each thing a rank: 0 wins over 1, up to 15, and the nearest one wins in a rank. `None` as the rank means that the thing cannot be used now. The answer is the index in the list of targets, or `None`. Timed tasks with progress, a pause and a result. `BoxSelection` selects targets with a click or a box | `camera`, `ui` |
 | `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way, a free camera without a target, a zoom to a point, a chase camera with speed | `camera`, `easing`, `geometry`, `interfaces` |
@@ -258,6 +258,8 @@ These traits ask a game about its ground. `static_world` answers all of them. A 
 | `character_controller.Environment.headroom_at` | Each step of a rise, ledges | Ready: no ceiling. Else how far the body can rise |
 | `character_controller.Environment.floor_motion` | Each step on a floor, ledges | Ready: the floor stands still. Else how far it carried this point in this step, its turn, and the speed of a belt |
 | `character_controller.Environment.max_floor_slope` | Sliding | Ready: a body never slides on a floor with a `structure`. Else the steepest slope on which it stands |
+| `character_controller.PathCorridor.is_corner_free` | Before a corner of a path | True where the person can cut the corner |
+| `character_controller.PathCorridor.is_crossing` | At each point of a path | True where the person must jump or climb |
 
 ## Screens
 
