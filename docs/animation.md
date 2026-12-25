@@ -51,7 +51,7 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
    - `out` and `up` of a hand turn it. `out` is where the point looks. For the `palm`, `out` is where the palm looks, and `up` is the side of the thumb, not the fingers.
      A wrist bends back by 68 degrees at most, so a flat palm cannot stay on the ground when the shoulder passes over it. Let the hand roll over its fingers: turn `out` back by the angle of the roll (25 degrees in `get_up.json`), raise `at` so that the knuckles stay in place, and name the gesture `push`, which bends the fingers back by 20 degrees at the knuckles.
      A hand on the ground carries weight only from a key to the next one with the same goal and the same gesture.
-   - `feet`: the place and the angle of a foot. A foot that no key moves stays on the ground. A foot with `"free": true` has no goal, for example when the body lies. With a `pitch` above 0 the toes stay level with the ground. In the air or in water give `toe` the same angle as `pitch`, and the toes go on in the line of the foot.
+   - `feet`: the place and the angle of a foot. A foot that no key moves stays on the ground. A foot with `"free": true` has no goal, for example when the body lies. With a `pitch` above 0 the toes stay level with the ground. In the air or in water give `toe` the same angle as `pitch`, and the toes go on in the line of the foot. `roll` tips the foot about its own length, for a leg that lies turned out, as in `crawl.json`.
    - `body`: `weight` on a foot, `bend`, `twist`, `side`, `turn`, `crouch`. A field that a key leaves out keeps the value of the last key that names it. Write 0 to end it. The solver gives the trunk away first when goals disagree. `firm` 3 makes it hold the hips and the chest three times as hard, for a kneel or a sit that must stay upright. Name both feet in such a key: a leg that a key leaves out keeps its last angles, and the hips bend around it. `at` counts from the middle between the two feet, a free foot too, so a foot that moves takes the hips with it. `"at": []` ends a place of the hips. `pitch` leans the whole body forward: 88 lies face down. `roll` leans it to the side. On an animal with two pairs of legs, `roll` turns the body about its long axis: 90 lies on the right side, -90 on the left side.
      The spine and the hips take these numbers and nothing more. `bend`, `side` and `twist` are the angle of the chest against the hips, added to the posture. To lean the hips too, give `pitch`.
    - `airborne`: no foot carries the body at this key: he jumps, or water, a rope, a slope or another person carries him. Between two airborne keys the body stays in the air, so a long fall needs no key in the middle.
@@ -149,6 +149,56 @@ These functions place a limb each frame, before `locomotion.solve_limb`:
 - `Stance.drag_share` is the part of a swing in which the foot is dragged behind the body before the leg is drawn up. So one leg is straight while the other one pushes.
 - `locomotion.kneeling_hip_height` gives the height of the hip joint of a person on one knee, whose rear knee and shin lie on the ground.
 - `skeleton.flat_hand_rotation` turns a hand from the direction of its fingers and the direction of its palm, for a palm on a surface.
+
+## Fit a clip to the situation
+
+`samples/warping/run.sh NAME` prints what each technique changes, as a number with it and without it.
+
+### End a motion on a target (motion warping)
+
+A clip source can name windows beside its `events`: `"warp_windows": [{"name": "landing", "from": 0.2, "to": 1.1}]`. The times are seconds of the clip. The build refuses a window that lies outside the clip.
+
+1. Play the clip in a slot with `root_motion: true`.
+2. After each `Animator.step`, call `Animator.warp_root(set, body, scale, targets)`. `body` is the place of the person in the world. An `animation.WarpTarget` gives a place and a turn for the name of a window.
+3. Move the person by the `RootStep` that comes back: `root` on the ground, already multiplied by `scale`, and `rise` in height.
+
+- At the end of the window the person stands exactly on the target. A target that moves is followed.
+- The correction grows with the way that the root travels, so a foot that stands is not pushed. In a window where the root does not travel, it grows with the time.
+- Without a target for the window, the clip plays as it is.
+- A window that is still open when the slot starts to blend out ends there, and the person is on the target at that time.
+- `Clip.warp_window(name)` fails when the clip has no such window. Call it once at load.
+
+### Play a clip by distance (distance matching)
+
+A start, a stop or a landing goes by the metres that are left, not by the time. A state with one `clip` and `"loops": false` says so in the states file: `"distance": {"by": "stop_distance", "kind": "stop"}`. `by` is a number parameter that the game sets before each step.
+
+| `kind` | What the parameter holds | What the clip does |
+|---|---|---|
+| `start` | The speed in metres a second | It goes on by the metres that the body covers. The play rate stays between `least_rate` (0.6) and `most_rate` (1.35) |
+| `stop` | The metres to the stopping point | It shows the pose that has as many metres left |
+| `land` | The metres down to the ground | It shows the pose whose lowest foot is as high above the ground |
+
+- `event` names the event of the arrival. Without it, the arrival is the end of the travel, or the first contact of a foot for `land`. After the arrival the clip plays by time.
+- The clip never plays backward. When the distance grows, it waits.
+- A value below 0 means that the distance is not known. The clip then plays by time. Give it when a person stops short of the point.
+- Divide each distance by the scale of the body.
+- For a slot, call `Animator.drive_slot(slot, time)` before each step. `DistanceCurve.of_travel` and `of_height` measure a clip once at load, and `DistanceCurve.time_at` gives the time for a distance.
+
+### Fit the stride to the speed (stride warping)
+
+`animation.PoseWarping` works on the joint angles after `Animator.step` and before aim, look and `FootIk`. Each leg goes through `ik.LimbSolvers`, so no joint passes its limit.
+
+```blood
+let warping = animation.PoseWarping.new(skeleton, animation.PoseWarpData {})
+// In each step. `angles` holds a copy of `animator.output()`.
+warping.step(skeleton, mut limbs, mut angles, mut pose, animation.WarpMotion { clip: animator.root, velocity, yaw, ground, weight }, seconds)
+```
+
+- `velocity` is the real speed to the right and forward, divided by the scale of the body. `yaw` is the turn of the body, and `ground` is the normal of the ground in the world.
+- `weight` is 1 for a person who walks, runs or crouches on the ground. Give 0 in the air, in water, on a ladder, in a seat and for a person who lies.
+- The blend space picks the clips first, then the play rate follows the speed. The stride takes what is left, 20 percent at most (`most_stride`). So it works at speeds that are too slow or too fast for the clips. Between two clips it changes nothing.
+- A longer stride lowers the hips, by 7 percent of the leg at most (`most_drop`).
+- Call `reset` after a teleport.
 
 ## Place the hips of a person who stands or moves
 
