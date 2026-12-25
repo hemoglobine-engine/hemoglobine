@@ -466,17 +466,17 @@ Lamps: `Vehicle.collect_lamp_beams` gives the place and the direction of each la
 - Lights show only when the sky is dark. The renderer shows 12 lights, and only the 2 nearest dynamic ones throw shadows.
 - `owner_id` is the `owner_id` of the model instances of the vehicle, so that its own body does not shade its lamps.
 
-A driver without a player: `Driver.step` follows a path and gives the input and a `DriverState`.
+A driver without a player: `Driver.step` follows a path and gives the input and a `DriverState`. A state that starts with `Needs` waits for the game.
 
 | State | Who acts | How it ends |
 |---|---|---|
 | `Driving` | The driver | At the end of the path, or when the vehicle does not get ahead |
-| `Stuck` | The driver. It shows for one step | `Reversing` follows |
+| `StartsReversing` | The driver. It shows for one step | `Reversing` follows |
 | `Reversing` | The driver | After `reverse_duration`, with `NeedsPath` |
 | `NeedsPath` | The game: find a new path from here. It shows for one step | The driver follows the path that it gets, also the old one |
-| `Yielding` | The driver waits for a person in the way, with `yields_to_people` | When the person has gone |
+| `WaitsForPerson` | The driver. A person is in the way, with `yields_to_people` | When the person has gone |
 | `Arrived` | The game: give a new path and set `next` to 0 | With a new path |
-| `GaveUp` | The game: move the vehicle, or leave it there. It has reversed `max_reverse_count` times | Call `Driver.reset`. Without it the driver gives up again at the next obstacle |
+| `NeedsReset` | The game: move the vehicle, or leave it there. It has reversed `max_reverse_count` times | With `Driver.reset`. Until then the vehicle gets no throttle |
 
 A rig for `vehicles_view`: `N` counts from 0.
 
