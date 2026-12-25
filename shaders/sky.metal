@@ -1,10 +1,11 @@
 // sky.slang holds the same for the shaders in Slang: change both.
 struct Open { float3 light; float all; };
 
-// The last numbers of `zenith` and `horizon` say how much of the sky the clouds cover and how bright they are. atmosphere_tables.metal writes them.
+// The last number of each cloud texel is the share of the sky behind it that shows through.
 static inline float3 sky_with_air(constant SkyData& sky_colors, Air air, float3 direction) {
-    float3 clouds = CLOUD_COLOR * (sky_colors.horizon.w * mix(1.0, 0.8, 1 - pow(1 - saturate(direction.y), 2.6)));
-    return mix(mix(clear_sky(air.sky_view, direction), clouds, sky_colors.zenith.w), sky_colors.horizon.rgb * sky_colors.ground.rgb * 2, smoothstep(0.0, 0.3, -direction.y));
+    float4 cloud = clouds_to(air.data, air.cloud_view, direction);
+    float3 behind = mix(clear_sky(air.sky_view, direction), sky_colors.horizon.rgb * sky_colors.ground.rgb * 2, smoothstep(0.0, 0.3, -direction.y));
+    return cloud.rgb + cloud.a * behind;
 }
 
 static inline float3 sky_to(constant View& view, constant SkyData& sky_colors, Air air, float3 direction) {

@@ -5,11 +5,11 @@
 // The cosines at the outer and the inner edge of the disc.
 static const float2 SUN_DISC = float2(0.99985, 0.99992), SUN_DISC_IN_GLASS = float2(0.9995, 0.9999);
 
-// The disc has its true size and place, and the air in front of it. Clouds dim it as `Sky.with_clouds` dims its light.
+// The disc has its true size and place. Only its light that gets through the air and clouds reaches the eye.
 [ForceInline] float3 sun_in_air(float3 direction) {
-    float share = 1 - smoothstep(0.95, 1.05, length(direction - air.sun.xyz) / SUN_RADIUS), height = camera_height(), covered = air.night_light.w;
+    float share = 1 - smoothstep(0.95, 1.05, length(direction - air.sun.xyz) / SUN_RADIUS), height = camera_height();
     if (share <= 0) return 0;
-    return air.sun_light.rgb * transmittance_to_top(height, direction.y) * (20 * share * disc_above_horizon(height, direction.y, 0.1 * SUN_RADIUS) * (1 - 0.95 * covered * sqrt(covered)));
+    return air.sun_light.rgb * transmittance_to_top(height, direction.y) * (20 * share * disc_above_horizon(height, direction.y, 0.1 * SUN_RADIUS) * clouds_to(direction).a);
 }
 
 [ForceInline] float3 sky_with_sun(float3 direction, float2 disc) {
@@ -43,10 +43,16 @@ struct Clouds { float amount, threshold, density; };
     return lerp(sky, lit * lerp(1.0, 0.72, settings.cloud_cover * smoothstep(clouds.threshold, 0.9, clouds.amount)), clouds.density);
 }
 
-[ForceInline] float3 sky_behind(float2 pixel) {
-    float3 direction = normalize(point_at(pixel, 1) - view.eye.xyz);
-    return clouded(direction, sky_with_sun(direction, SUN_DISC), view.pixels_per_meter_at_1m);
+// Reflections take the light of the sun separately.
+[ForceInline] float3 sky_without_sun(float3 direction, float pixels_per_meter_at_1m) {
+    float3 sky = sky_to(direction);
+    if (has_air()) return sky;
+    return clouded(direction, sky, pixels_per_meter_at_1m);
 }
 
-// The sky as the light from the surroundings takes it, in any direction and in a picture of any size. The disc of the sun is missing, because the sun lights each surface by itself. Who changes the sky changes it here and in `sky_behind`.
-[ForceInline] float3 sky_without_sun(float3 direction, float pixels_per_meter_at_1m) { return clouded(direction, sky_to(direction), pixels_per_meter_at_1m); }
+[ForceInline] float3 sky_behind(float2 pixel) {
+    float3 direction = normalize(point_at(pixel, 1) - view.eye.xyz);
+    float3 sky = sky_with_sun(direction, SUN_DISC);
+    if (has_air()) return sky;
+    return clouded(direction, sky, view.pixels_per_meter_at_1m);
+}

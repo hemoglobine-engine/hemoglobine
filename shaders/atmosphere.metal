@@ -1,8 +1,8 @@
 // Reads the tables of the air, which atmosphere_tables.metal fills. Only a sky with `air.data.sun.w` above 0 has them. atmosphere.slang holds the same for the shaders in Slang: change both.
 constexpr sampler air_sampler(filter::linear, address::clamp_to_edge);
 
-struct Air { constant AirData& data; texture2d<float> sky_view; texture3d<float> haze_volume; texture2d<float> transmittance_table; texture2d<float> cloud_shadows; };
-#define AIR (Air{ air_data, sky_view, haze_volume, transmittance_table, cloud_shadows })
+struct Air { constant AirData& data; texture2d<float> sky_view; texture3d<float> haze_volume; texture2d<float> transmittance_table; texture2d<float> cloud_shadows; texture2d<float> cloud_view; };
+#define AIR (Air{ air_data, sky_view, haze_volume, transmittance_table, cloud_shadows, cloud_view })
 
 // Heights and distances are in kilometres. A height counts from the ground, because the radius of the earth leaves no digits for the metres. `cosine` belongs to the angle between a direction and the zenith.
 static inline bool has_air(Air air) { return air.data.sun.w > 0; }
@@ -19,6 +19,16 @@ static inline float distance_to_top(float height, float cosine) {
 
 // From a share of a side of a table to its place in the texture, so that 0 and 1 are the middles of the outer texels.
 static inline float2 table_place(float2 share, float2 size) { return (0.5 + share * (size - 1)) / size; }
+
+static inline float2 cloud_place(float3 direction) {
+    float around = abs(direction.x) + abs(direction.z) < 1e-6 ? 0.5 : atan2(direction.z, direction.x) / 6.2831853 + 0.5;
+    return table_place(float2(around, asin(clamp(direction.y, -1.0, 1.0)) / 3.14159265 + 0.5), CLOUD_VIEW_SIZE);
+}
+
+static inline float4 clouds_to(constant AirData& air_data, texture2d<float> cloud_view, float3 direction) {
+    if (air_data.ground_color.w <= 0) return float4(0, 0, 0, 1);
+    return cloud_view.sample(air_sampler, cloud_place(direction), level(0.0));
+}
 
 // The share of the light that comes from outside of the air. The places in the table are those of Bruneton and Neyret, "Precomputed Atmospheric Scattering" (2008).
 static inline float3 transmittance_to_top(texture2d<float> transmittance_table, float height, float cosine) {

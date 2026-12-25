@@ -242,9 +242,9 @@ The sky uses these slots when a game supplies an atmosphere.
 | Stage | Buffers | Textures |
 |---|---|---|
 | Atmosphere compute | View 0, sky colors 1, air 25 | Output 0, volume output 1, multiple scattering 2, sky 48, transmittance 50 |
-| Stars and moon | View 0, stars 2, night 3, settings 11, air 25 | Transmittance 50, moon 51 |
-| Cloud compute | View 0, wind 2, air 25 | Noise output 0, map output 1, noise 2, weather 3 |
-| Lighting and scene | Air 25 | Sky 48, haze 49, transmittance 50, cloud shadows 58 |
+| Stars and moon | View 0, stars 2, night 3, air 25 | Transmittance 50, moon 51, cloud view 59 |
+| Cloud compute | View 0, wind, motion and sampling 2, air 25 | Noise output 0, map output 1, noise 2, weather 3, previous clouds 4, sky 48 |
+| Lighting and scene | Air 25 | Sky 48, haze 49, transmittance 50, cloud shadows 58, cloud view 59 |
 
 These ranges are reserved, with the same numbers for vertex, fragment and compute. The materials use theirs, all but texture 31, and of those for probes the light from the surroundings uses buffers 23 and 24 and textures 40 and 41. What has a slot today keeps it until its owner moves it. The sizes of the ranges have no source: each has some room to grow.
 
@@ -254,11 +254,11 @@ These ranges are reserved, with the same numbers for vertex, fragment and comput
 | Cascades, beside the slots above | 19 | 34, 35 | 2 |
 | Clustered lamps, beside the slots above | | 37 to 39 | 3 |
 | Probes | 23, 24 | 40 to 47 | 4 |
-| Atmosphere | 25 | 48 to 51, 58 | 5 |
+| Atmosphere | 25 | 48 to 51, 58, 59 | 5 |
 | Fog volumes | 26, 27 | 52 to 55 | 6 |
 | Ambient occlusion | 28 | 56, 57 | 7 |
 
-Buffer 30 and the textures 21 to 23 and from 59 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
+Buffer 30 and the textures 21 to 23 and from 60 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
 
 ## The editor
 
