@@ -47,6 +47,10 @@ A module is one folder with one concern. The folder name is its namespace.
 | `depot` | Mapped file for a made world: the key of its sources, groups that are made once, sheets, rows of the game, words in order | |
 | `places` | The loaded place: what stands in it, the things near a point, what moved, went or changed its look, ready things that come out one by one, which stand belongs to which thing | `outlines` |
 | `text` | Font reader, rasteriser, glyph atlas | |
+| `skeleton` | A skeleton as data: bones, joint limits, poses from angles, mirror, proportions, sites such as a mouth | `records` |
+| `ik` | Goals, looks, contacts, balance and collision between capsules. A solver for one pose, a solver for a whole clip, a fast solver for one limb | `skeleton` |
+| `grip` | Props with shapes, points and grips. Fingers that touch a grip point or close until they touch, and gestures of an empty hand | `ik`, `records`, `skeleton` |
+| `contact_sheet` | Pictures without a graphics card: capsules, blocks, triangles, several views in one picture | `skeleton` |
 | `body` | `.body` models and their levels of detail | |
 | `man` | `.bdc` rigs, clips, and poses for models with joints | |
 | `dress` | How each person looks: features drawn by a name, pieces on slots and what lies under them, models fitted to the body, one mesh with bones | `body`, `rand`, `records` |
