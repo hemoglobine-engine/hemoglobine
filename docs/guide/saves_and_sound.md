@@ -52,6 +52,8 @@ save.Worker.release(move save_worker)
 - Pass `true` as the last argument of `app.play_stream(stream, path, position, true)` to loop a file. For an exact region use `app.prepare_stream` with a `game_audio.FileLoop` in frames of the original file. The first frame is included and the end frame is excluded. A region shorter than `platform.AUDIO_BLOCK_FRAMES` plays once.
 - Without an audio setup these calls do nothing. So the rules can call them in a run without sound.
 
+Call `setup.duck_under(music_group, speech_group)` to lower a group under dialogue. Both groups must already exist. The optional `game_audio.Ducking` settings use a threshold in dB, a positive reduction in dB and attack, hold and release times in seconds.
+
 ### Timing a stream
 
 `app.sound_frame()` gives the first sample the mixer can still change. There are 48,000 frames per second. Call `app.prepare_stream` for each layer, wait until all report `app.is_stream_ready`, then pass the same frame to each `app.start_stream_at`. An order can fail if the queue is full. Retry with the original frame to stay in sync. A late voice skips ahead by the missed time. `app.stop_stream_at` starts its fade on the requested frame.
