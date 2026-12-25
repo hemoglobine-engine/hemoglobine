@@ -1,6 +1,3 @@
-#include <metal_stdlib>
-using namespace metal;
-
 #ifndef VIEW_OF_GAME
 #define VIEW_OF_GAME
 #endif

@@ -32,7 +32,7 @@ fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], c
 
     float facing = dot(n, v.sun.xyz);
     if (facing > 0) {
-        Lit lit = sun_at(v, sun, SUN_TEX, p + n * (1.5 * sun.info.x * (1 - facing)), n, view_depth(v, p));
+        Lit lit = sun_at(v, sun, SUN_TEX, p + n * (1.5 * sun.static_texel * (1 - facing)), n, view_depth(v, p));
         float open = lit.common * lit.trees * smoothstep(0.0, 0.08, facing);
         light += k.sun.rgb * facing * open;
         shine += k.sun.rgb * facing * open * gloss(n, to_eye, v.sun.xyz, rough);

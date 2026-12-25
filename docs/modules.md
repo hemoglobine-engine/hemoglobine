@@ -154,4 +154,6 @@ A game paints the items from `ItemView.pose` and the panels from `SlotPanel.high
 
 A shader file belongs to the module of the same name. `models.metal` and `sky.metal` hold what other shaders share about models and the sky. A game names the files that all its shaders share in `shader_library.Shaders.open`.
 
+Each struct, constant and slot number that a module shares with a shader is written once, in `shader_data.blood` of that module. `shader_header()` turns it into Metal text, and `Shaders.open` puts that text before the shader file. A struct derives `abi.Metal`, `platform.ShaderData` and `Copy`, and `RenderPass.set_vertex_value` or `RenderPass.set_fragment_value` sends it. A game passes the headers of all modules whose shaders it loads.
+
 A shader can hold `#include "name.metal"`. A file of the game wins over a file of the engine. So a game adds its own icons to `ui` with its own `ui_icons.metal`, and sets the depth of `line_renderer` with its own `line_renderer_style.metal`.
