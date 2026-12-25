@@ -1,0 +1,70 @@
+"""Finds built clips whose sources have changed. modules.py runs it."""
+import hashlib
+import json
+import pathlib
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+ASSETS = ROOT / "assets"
+HUMAN = "humanoid"
+
+
+# Must match source_files in samples/studio/clip_sources.blood.
+def source_files(creature, name):
+    folder = "animation" if creature == HUMAN else f"animation/{creature}"
+    keyed = f"{folder}/clips/{name}.json"
+    is_keyed = (ASSETS / keyed).exists()
+    files = [keyed if is_keyed else f"{folder}/gaits.json", f"{folder}/style.json", "gestures.json", f"skeletons/{creature}.json"]
+    if creature != HUMAN or not is_keyed:
+        return files
+    lesson = f"animation/lessons/{name}.json"
+    if (ASSETS / lesson).exists():
+        files.append(lesson)
+    text = (ASSETS / keyed).read_text()
+    props = sorted(path.stem for path in (ASSETS / "props").glob("*.json"))
+    return files + [f"props/{prop}.json" for prop in props if f'"{prop}"' in text or f'"{prop}.' in text]
+
+
+def record(creature, name, clip):
+    whole = hashlib.sha256()
+    for file in source_files(creature, name):
+        whole.update(file.encode() + hashlib.sha256((ASSETS / file).read_bytes()).digest())
+    return f"{whole.hexdigest()} {hashlib.sha256(clip).hexdigest()}\n"
+
+
+def folder_of(creature):
+    return ASSETS / "animation" if creature == HUMAN else ASSETS / "animation" / creature
+
+
+def creatures():
+    return [HUMAN] + sorted(path.parent.name for path in ASSETS.glob("animation/*/style.json"))
+
+
+def without_records():
+    return [creature for creature in creatures() if not any((folder_of(creature) / "built").glob("*.sources"))]
+
+
+def faults():
+    out = []
+    unknown = without_records()
+    for creature in creatures():
+        if creature in unknown:
+            continue
+        folder = folder_of(creature)
+        gaits = folder / "gaits.json"
+        sources = {path.stem for path in (folder / "clips").glob("*.json")}
+        if gaits.exists():
+            sources |= {gait["name"] for gait in json.loads(gaits.read_text())["gaits"]}
+        built = {path.stem for path in (folder / "built").glob("*.clip")}
+        option = "" if creature == HUMAN else f" --creature {creature}"
+        for name in sorted(sources | built):
+            where = f"{(folder / 'built' / name).relative_to(ROOT)}.clip"
+            if name not in sources:
+                out.append(f"{where}: it has no source")
+            elif name not in built:
+                out.append(f"{where}: it was never built. samples/studio/run.sh build {name}{option}")
+            else:
+                clip = folder / "built" / f"{name}.clip"
+                stored = clip.with_suffix(".sources")
+                if not stored.exists() or stored.read_text() != record(creature, name, clip.read_bytes()):
+                    out.append(f"{where}: it is old. Run samples/studio/run.sh build {name}{option} and copy {name}.clip and {name}.sources")
+    return out
