@@ -22,10 +22,12 @@ static inline float3 turned(constant Stand& s, float3 n) {
 
 struct Skinned { float3 p; float3x3 turn; };
 static inline Skinned skinned(float3 p, float4 bind, constant float4* bones) {
-    uint b = uint(bind.x + 0.5);
-    float4 w = float4(bind.yzw, max(1 - bind.y - bind.z - bind.w, 0.0)), r0 = 0, r1 = 0, r2 = 0;
+    uint b = uint(bind.x);
+    float last = floor(bind.w), third = bind.w - last;
+    uint4 bone = uint4(b & 255, (b >> 8) & 255, b >> 16, uint(last));
+    float4 w = float4(bind.yz, third, max(1 - bind.y - bind.z - third, 0.0)), r0 = 0, r1 = 0, r2 = 0;
     for (int k = 0; k < 4; k++) {
-        uint i = ((b >> (6 * k)) & 63) * 3;
+        uint i = bone[k] * 3;
         r0 += w[k] * bones[i];
         r1 += w[k] * bones[i + 1];
         r2 += w[k] * bones[i + 2];
