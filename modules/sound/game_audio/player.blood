@@ -8,6 +8,8 @@ priv const LOWER_PRIORITY_ADVANTAGE: f32 = 1000.0
 priv const LOSS_TIME: f32 = 1.0
 // No source: so many sounds can come with `Player.load_sound`. An unused place takes 24 bytes and an empty clip.
 priv const LATER_CLIPS: u64 = 1024
+// No source: `frame_loop` has the same bound for the time of a frame (`MAX_DELTA_TIME`). After a longer stall a fade goes on where it was.
+priv const LONGEST_FADE_STEP: f32 = 0.1
 
 @derive(Copy) priv struct ClipSet { first_clip: u64, variant_count: u64, pitch_count: u64, pitch_spread: f32, last_variant: u64 }
 @derive(Copy) priv struct OneShotVoice { voice: Option<mixer.VoiceId> = .None, start_time: f64 = -1.0, end_time: f64 = 0.0, volume: f32 = 0.0, priority: u64 = 0, sound_effect: Option<SoundId> = .None }
@@ -79,6 +81,8 @@ pub struct Player {
     priv must_rebuild: bool = true
     // The clock of the sound: the frames that the mixer has made, as of the last step.
     priv rendered_frames: u64 = 0
+    // The time of the game since the last orders.
+    priv order_time: f32 = 0.0
     priv silent_time: f32 = 0.0
     priv retry_timer: f32 = 1.0
     priv retry_interval: f32 = 1.0
@@ -241,10 +245,11 @@ pub fn Player.load_sound(mut player: Player, effect: SoundEffect) -> SoundId nee
 }
 
 // The output runs as long as it asks the mixer for frames. When it stops, the mixer keeps every voice, so all goes on where it was.
-priv fn Player.keep_running(mut player: Player, dt: f32) needs { platform.Rt } {
+// It says if the mixer can take orders. Without new frames nobody has read the last ones, and more of them would fill the queue.
+priv fn Player.keep_running(mut player: Player, dt: f32) -> bool needs { platform.Rt } {
     if !player.audio_engine.realtime {
         player.running = true
-        return
+        return true
     }
     if player.must_resume {
         player.must_resume = false
@@ -253,37 +258,46 @@ priv fn Player.keep_running(mut player: Player, dt: f32) needs { platform.Rt } {
         player.retry_timer = 1.0
         player.rendered_frames = player.link.with({ board => board.desk.rendered_frames() })
         player.audio_engine.start()
-        return
+        return false
     }
     let rendered_frames = player.link.with({ board => board.desk.rendered_frames() })
     if rendered_frames != player.rendered_frames {
-        // What the mixer made before the game knew of it is no time for the music.
-        if !player.running { player.rendered_frames = rendered_frames }
+        if !player.running {
+            // What the mixer made before the game knew of it is no time for the music.
+            player.rendered_frames = rendered_frames
+            player.stop_ended_shots()
+        }
         player.running = true
         player.silent_time = 0.0
         player.retry_interval = 1.0
         player.retry_timer = 0.0
-        return
+        return true
     }
     player.silent_time += dt
     if player.running {
-        if player.silent_time < LOSS_TIME { return }
+        if player.silent_time < LOSS_TIME { return false }
         player.running = false
         player.stop_one_shots()
     }
-    if player.audio_engine.is_busy() { return }
+    if player.audio_engine.is_busy() { return false }
     player.retry_timer -= dt
-    if player.retry_timer > 0.0 { return }
+    if player.retry_timer > 0.0 { return false }
     player.audio_engine.start(true)
     player.retry_timer = player.retry_interval
     player.retry_interval = std.f32.min(player.retry_interval * 2.0, 10.0)
+    false
 }
 
 // A shot from before the loss of the device must not sound when a device comes back.
 priv fn Player.stop_one_shots(mut player: Player) {
+    for shot in mut player.one_shot_voices { shot.end_time = 0.0 }
+    player.stop_ended_shots()
+}
+
+// A shot whose order found no room keeps its voice, and its stop comes when the output runs again.
+priv fn Player.stop_ended_shots(mut player: Player) {
     for shot in mut player.one_shot_voices {
-        shot.end_time = 0.0
-        if shot.voice.take() is .Some(voice) { let _ = player.link.with({ board => board.desk.stop(voice) }) }
+        if shot.end_time == 0.0 && shot.voice is .Some(voice) && player.link.with({ board => board.desk.stop(voice) }) { shot.voice = .None }
     }
 }
 
@@ -549,14 +563,16 @@ pub fn Player.current_track(player: Player) -> Option<(u64, f64)> {
 pub fn Player.step(mut player: Player, dt: f32) needs { platform.Rt } {
     if player.paused { return }
     player.time += dt.to_f64()
-    player.keep_running(dt)
-    if !player.running { return }
+    player.order_time = std.f32.min(player.order_time + dt, LONGEST_FADE_STEP)
+    if !player.keep_running(dt) { return }
     let link = player.link
-    if link.with({ board => player.give_orders(board, dt) }) && player.worker is .Some(worker) { worker.read_files(link.file_side) }
+    if link.with({ board => player.give_orders(board) }) && player.worker is .Some(worker) { worker.read_files(link.file_side) }
 }
 
 // It says if the worker has to read files.
-priv fn Player.give_orders(mut player: Player, board: SoundBoard, dt: f32) -> bool {
+priv fn Player.give_orders(mut player: Player, board: SoundBoard) -> bool {
+    let dt = player.order_time
+    player.order_time = 0.0
     let rendered_frames = board.desk.rendered_frames()
     let sound_time = (rendered_frames - player.rendered_frames).to_f32() / SAMPLE_RATE
     player.rendered_frames = rendered_frames
