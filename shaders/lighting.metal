@@ -1,7 +1,7 @@
 // lighting.slang holds the same for the shaders in Slang: change both.
 // All that the lights of a frame need. Each lamp has a row, each cluster has a list of rows, and each view of a lamp has a tile in the shadow map.
-struct Lamps { constant LightGrid& grid; const device LightData* rows; const device uint* lists; const device ShadowTile* tiles; depth2d_array<float> shadow_map; };
-#define LAMPS (Lamps{ lamps, lamp_rows, lamp_lists, lamp_tiles, lamp_map })
+struct Lamps { constant LightGrid& grid; const device LightData* rows; const device uint* lists; const device ShadowTile* tiles; depth2d_array<float> still_map; depth2d_array<float> moving_map; };
+#define LAMPS (Lamps{ lamps, lamp_rows, lamp_lists, lamp_tiles, lamp_still_map, lamp_moving_map })
 
 // The number of the list for a point of the picture. `place` goes from 0 to 1 to the right and down, and modules/rendering/lighting/clusters.blood makes the lists.
 static inline uint lamp_cluster(constant LightGrid& grid, float2 place, float depth) {
@@ -31,9 +31,12 @@ static inline uint lamp_cluster(constant LightGrid& grid, float2 place, float de
     float uv_texel = light.shadow_texel, texel = 2 * distance * light.shadow_tan_half * uv_texel, reference_depth = LIGHT_SHADOW_NEAR / max(distance - 0.03 - 1.5 * texel, LIGHT_SHADOW_NEAR);
     float step = max(uv_texel, 0.018 / (distance * light.shadow_tan_half)), tile_size = 1 / (uv_texel * LIGHT_PAGE_SIZE), visibility = 0;
     constexpr sampler shadow_sampler(filter::linear, address::clamp_to_edge, compare_func::greater_equal);
+    uint page = uint(tile.forward.w);
+    bool has_moving = tile.forward.w > float(page);
     for (int i = 0; i < 16; i++) {
-        float2 sample_offset = (float2(i & 3, i >> 2) - 1.5) * step;
-        visibility += lamps.shadow_map.sample_compare(shadow_sampler, float2(tile.right.w, tile.down.w) + clamp(uv + sample_offset, uv_texel, 1 - uv_texel) * tile_size, uint(tile.forward.w), reference_depth);
+        float2 sample_offset = (float2(i & 3, i >> 2) - 1.5) * step, place = float2(tile.right.w, tile.down.w) + clamp(uv + sample_offset, uv_texel, 1 - uv_texel) * tile_size;
+        float share = lamps.still_map.sample_compare(shadow_sampler, place, page, reference_depth);
+        visibility += has_moving ? min(share, lamps.moving_map.sample_compare(shadow_sampler, place, page, reference_depth)) : share;
     }
     return mix(1.0f, visibility / 16, light.shadow_position.w);
 }

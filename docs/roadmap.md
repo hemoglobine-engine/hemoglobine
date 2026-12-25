@@ -137,7 +137,7 @@ Fragment textures:
 | 0 | Colours of the ground | `landscape_view` | `landscape_ground` |
 | 0 to 3 | Glyphs, grain, picture, glyphs as distances | `game_ui` | `ui` |
 | 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
-| 19 | Shadows of the lamps, with a layer for each page of tiles | `lighting` | `flat_renderer` |
+| 19, 36 | Still and moving shadows of the lamps, with a layer for each page of tiles | `lighting` | `flat_renderer` |
 | 20 | Exposure of the last frame | `flat_renderer` | `flat_renderer` |
 | 32, 33 | Still and moving shadows of the sun, with a layer for each cascade | `shadows` | `flat_renderer`, `lake` |
 
@@ -166,7 +166,7 @@ These ranges are reserved, with the same numbers for vertex, fragment and comput
 |---|---|---|---|
 | Materials | 16, 17 | 24 to 31 | 0, 1 |
 | Cascades, beside the slots above | 19 | 34, 35 | 2 |
-| Clustered lamps, beside the slots above | | 36 to 39 | 3 |
+| Clustered lamps, beside the slots above | | 37 to 39 | 3 |
 | Probes | 23, 24 | 40 to 47 | 4 |
 | Atmosphere | 25 | 48 to 51 | 5 |
 | Fog volumes | 26, 27 | 52 to 55 | 6 |

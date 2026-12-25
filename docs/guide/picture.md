@@ -181,8 +181,9 @@ let ceiling_light = lighting.Light { radius: 0.02, tube: math.Vec3.X.scale(1.2),
 ```
 
 - Every lamp but one with `is_fire` can cast shadows. It gets room in the shadow map by its size on the screen, and none when its shadow would be too small to see. A lamp that gets or loses its room fades its shadow in or out.
-- A shadow is drawn again only when the lamp or something in its light has changed. The renderer notices this for models and characters itself. A frame draws at most two lamps that shine to all sides, or 12 beams, and the others wait for the next frames with their old shadows. So many lamps that move at once have late shadows.
-- An instance that belongs to a lamp takes the `owner_id` of the lamp. Then its moves do not count as a change either.
+- The shadows of still things are drawn again only when the lamp or something still in its light has changed. The renderer notices this itself. A frame draws them for two lamps that shine to all sides, or for 12 beams, and the others wait for the next frames with their old shadows. So many lamps that move at once have late shadows. A lamp that has just come into the view does not wait, and neither does one near a thing whose `is_moving` has changed.
+- Characters and instances with `is_moving` get a new shadow in each frame, from every lamp that they come near. An instance that moves without `is_moving` counts as a changed still thing, so it can meet its own late shadow.
+- An instance that belongs to a lamp takes the `owner_id` of the lamp. With `is_moving` its moves do not count as a change either.
 
 ## Posing a figure of rigid parts
 

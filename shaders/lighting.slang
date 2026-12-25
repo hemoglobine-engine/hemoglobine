@@ -28,9 +28,12 @@
     if (any(uv <= 0) || any(uv >= 1)) return 1;
     float uv_texel = light.shadow_texel, texel = 2 * distance * light.shadow_tan_half * uv_texel, reference_depth = LIGHT_SHADOW_NEAR / max(distance - 0.03 - 1.5 * texel, LIGHT_SHADOW_NEAR);
     float step = max(uv_texel, 0.018 / (distance * light.shadow_tan_half)), tile_size = 1 / (uv_texel * LIGHT_PAGE_SIZE), visibility = 0;
+    int page = int(tile.forward.w);
+    bool has_moving = tile.forward.w > float(page);
     for (int i = 0; i < 16; i++) {
-        float2 sample_offset = (float2(i & 3, i >> 2) - 1.5) * step;
-        visibility += compare_layer_depth(lamp_map, float2(tile.right.w, tile.down.w) + clamp(uv + sample_offset, uv_texel, 1 - uv_texel) * tile_size, int(tile.forward.w), reference_depth);
+        float2 sample_offset = (float2(i & 3, i >> 2) - 1.5) * step, place = float2(tile.right.w, tile.down.w) + clamp(uv + sample_offset, uv_texel, 1 - uv_texel) * tile_size;
+        float share = compare_layer_depth(lamp_still_map, place, page, reference_depth);
+        visibility += has_moving ? min(share, compare_layer_depth(lamp_moving_map, place, page, reference_depth)) : share;
     }
     return lerp(1, visibility / 16, light.shadow_position.w);
 }
