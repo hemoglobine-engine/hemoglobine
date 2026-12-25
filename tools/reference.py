@@ -59,7 +59,7 @@ def public_fields(text):
     while position < len(body):
         line = body[position]
         end = balanced(body, position)
-        if line.strip().startswith("///"):
+        if line.strip().startswith("//"):
             notes.append(line)
         else:
             if line.strip().startswith("pub "):
@@ -76,7 +76,7 @@ def entries(module):
         lines, notes, position = path.read_text().split("\n"), [], 0
         while position < len(lines):
             line = lines[position]
-            if line.startswith("///") or line.startswith("@"):
+            if line.startswith("//") or line.startswith("@"):
                 if not START.match(line):
                     notes.append(line)
                     position += 1
@@ -89,7 +89,7 @@ def entries(module):
                     text = signature(text)
                 if kind == "struct":
                     text = public_fields(text)
-                documents = [note for note in notes if note.startswith("///")]
+                documents = [note for note in notes if note.startswith("//")]
                 yield kind, name, "\n".join([*documents, text]), f"{module}/{path.name}:{position + 1}"
             notes = []
             position = end + 1
