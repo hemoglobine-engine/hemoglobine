@@ -223,6 +223,12 @@ warping.step(skeleton, mut limbs, mut angles, mut pose, animation.WarpMotion { c
 - A longer stride lowers the hips, by 7 percent of the leg at most (`most_drop`).
 - Call `reset` after a teleport.
 
+### The speeds that a creature covers
+
+`CharacterAnimations.speeds(direction)` gives the lowest and the highest speed at which no foot slides, for a direction to the right (x) and forward (y). It counts the clips, the play rates and the stride warping of all states whose space has `match_speed`. `CharacterAnimations.state_speeds(state, direction)` gives them for one state. Both are for a body of scale 1, so multiply them by the scale. A game calls `speeds` once at load and refuses a creature that it moves faster than that.
+
+`CharacterAnimations.new` fails when a transition between two such states has only conditions on the speed, and one of the two states does not cover the speed at which it switches. `samples/studio/run.sh speeds --creature NAME` prints the speeds of each state.
+
 ### Turn the legs to the way of travel (orientation warping)
 
 `PoseWarping` also turns the hips and the legs when the person moves in another direction than the body faces, and it leans the body in a turn. Before `Animator.step`, set the parameters `velocity_x` and `velocity_y` to the result of `PoseWarping.clip_velocity(velocity)`. Up to 36 degrees (`most_turn`) off the front or the back, the blend space then plays only the clip that goes forward or backward, and the hips turn. Beyond that the clips to the side come in, and the turn ends at 90 degrees.
