@@ -8,7 +8,7 @@ An author never writes the angle of a joint. The author writes goals: which hand
 2. **Sources are JSON.** A key of a bone in a `.bd` file is the thing that goes wrong, and a `.bd` file cannot see a prop. The studio must also write its corrections back into the source. A `.bdc` clip can still be converted and must pass the same checker.
 3. **Bone names of the Unreal mannequin**: `pelvis`, `spine_01` to `spine_05`, `clavicle_l`, `upperarm_l`, `lowerarm_l`, `hand_l`, `index_01_l`, `thigh_l`, `calf_l`, `foot_l`, `ball_l`, and twist bones. Clips from other tools fit without a table.
 4. **Joint limits in one form.** Each joint has three axes: flex, side and twist. Each axis has a lowest and a highest angle. A hinge has only flex. The solver works directly with these angles, so a pose outside the limits cannot come out.
-5. **The clip is solved as one piece**, not frame by frame. First a plan moves the centre of mass over the feet, the hands or the knees that carry it. Then the solver holds the contacts, keeps the balance and keeps the motion smooth over all frames at the same time. So the weight shifts before a foot leaves the ground, and nobody has to write that.
+5. **The clip is solved as one piece**, not frame by frame. First a plan moves the centre of mass over the feet, the hands or the knees that carry it. Then the solver holds the contacts, keeps the balance and keeps the motion smooth over all frames at the same time. So the weight shifts before a foot leaves the ground. This happens only between keys that name the hips.
 6. **Style is data.** Delay from the trunk to the fingers, ease, overshoot, the spread of a bend over the spine and the lead of the head are numbers in `style.json`. The studio learns them from the clips that a person has corrected, and each other clip gets them at the next build.
 
 ## Modules
@@ -28,13 +28,28 @@ An author never writes the angle of a joint. The author writes goals: which hand
 
 ## Add an animation
 
+**A bone moves only if a key names it.** Each other bone keeps the exact angles of the key before, in each frame.
+
+| The key has | It names |
+|---|---|
+| `hands` | that arm, from the collarbone to the fingers |
+| `feet` | that leg |
+| `look` | the neck and the head |
+| `body.bend`, `side`, `twist` | the spine |
+| `body.at`, `crouch`, `weight`, `pitch`, `roll`, `turn` | the hips, and the legs that keep the feet on their places |
+| `rests` | the hips, the spine and the legs, because the ground decides how they lie |
+
+The first key names the whole body. In a loop, the last key names all that the keys between have named, so the body returns to the first pose. The breath moves only a bone that is named at both ends. The small noise does the same for the arms, the legs and the head, and never touches the hips or the spine.
+
+A hand goal never bends the spine. When the named bones cannot reach a goal, the build stops: `left hand misses magazine.base by 4.2 cm at 1.57 s: move the goal, or name the spine in this key with body.bend, side or twist`.
+
 1. Write `assets/animation/clips/NAME.json`. Copy `smoke.json` for one hand, `rifle_ready.json` for two hands, `throw_stone.json` for the whole body, `rifle_reload.json` for a thing that changes its place, `get_up.json` for a body on the ground, `death_forward.json` for a body that falls.
 2. Write keys, not poses. A key has a `time` in seconds and only what changes at that time:
    - `hands`: which `point` of the hand or of the held prop goes `to` which site (`mouth`, `chest`, `world`), and `at` which place.
    - `out` and `up` of a hand turn it. `out` is where the point looks. For the `palm`, `out` is where the palm looks, and `up` is the side of the thumb, not the fingers.
    - `feet`: the place and the angle of a foot. A foot that no key moves stays on the ground. A foot with `"free": true` has no goal, for example when the body lies.
    - `body`: `weight` on a foot, `bend`, `twist`, `side`, `turn`, `crouch`. A field that a key leaves out keeps the value of the last key that names it. Write 0 to end it. `"at": []` ends a place of the hips. `pitch` leans the whole body forward: 88 lies face down. `roll` leans it to the side.
-     The hips stand still between two keys when both feet stay planted and only `twist` changes. Then the arms and the spine do the reach. To move the hips, change another field of `body`, and write `"hips_move": true` beside the name of the clip. The checker then allows it.
+     The spine and the hips take these numbers and nothing more. `bend`, `side` and `twist` are the angle of the chest against the hips, added to the posture. To lean the hips too, give `pitch`.
    - `airborne`: no foot carries the body at this key. Between two airborne keys the body stays in the air, so a long fall needs no key in the middle.
    - `rests`: the parts of the body that lie on the ground and carry weight, such as `chest`, `hip_l` or `knee_r`, each with a place `at: [x, z]`. A part that rests in two keys at two places slides from one to the other.
    - `look`: where the eyes go.
