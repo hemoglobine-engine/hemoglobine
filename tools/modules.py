@@ -14,7 +14,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ROW = re.compile(r"^\| `(\w+)` \|[^|]*\|([^|]*)\|$", re.M)
-PUBLIC = re.compile(r"^\s*(?:@\w+\([^)]*\)\s*)*pub (?:linear |shareable |extern )*(?:fn|struct|enum|const|trait|service|error|type) (\w+)", re.M)
+PUBLIC = re.compile(r"^\s*(?:@\w+(?:\([^)]*\))?\s*)*pub (?:linear |shareable |extern )*(?:fn|struct|enum|const|trait|service|error|type) (\w+)", re.M)
 EXAMPLE = re.compile(r"```blood\n(.*?)```|`([^`\n]+)`", re.S)
 FILE_ENDINGS = {"blood", "metal", "json", "md", "py", "sh", "cfg"}
 USE = re.compile(r"(?<![\w.$])([a-z]\w*)\.(\w+)")
