@@ -40,7 +40,7 @@ mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/
 | `scene_objects` | Reads crates from a scene file, moves them, changes a skin and places buoys from a pool. It prints which instances changed, then resets and restores them | `format`, `geometry`, `placed_objects`, `scene_files` |
 | `island` | ROW | |
 | `town` | ROW | |
-| `station` | ROW | |
+| `survival_systems` | Four days on a space station: loot, algae tanks that regrow, crafting, a worn air filter, needs, experience, a welding task, a crew with a schedule, a cat that follows, a climbing rope, and a night of sleep | `companions`, `crafting`, `format`, `gathering`, `interaction`, `interfaces`, `item_condition`, `loot`, `needs`, `npc_schedule`, `rand`, `rest`, `ropes`, `stats` |
 | `animal_behavior` | Sheep flee from a running child, and a goose guards its goslings and charges. Then night comes, and a saved state brings the animals back | `animals`, `format`, `interfaces` |
 | `ai_planning` | A rover finds all cells that its power can reach, picks the best of three sites, and plans its actions there | `format`, `interfaces`, `pathfinding`, `utility_ai` |
 | `strider` | ROW | |
