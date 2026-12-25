@@ -84,6 +84,10 @@ A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with it
 2. A grip names the place of the palm and what each finger does. A finger can touch a point (`contacts`), or it can close until it touches the shape.
 3. A part that can come off, such as a magazine, is a prop of its own. Name the place for it in the `points` of the large prop, and write `"attachments": [{"prop": "magazine", "to": "well"}]`. The part follows the large prop until a hand holds it.
 4. `samples/studio/run.sh hands FILE` shows all grips.
+   - A clip that changes a prop for a new one, such as `rifle_reload`, has six events: `NAME_out`, `NAME_at_opening`, `NAME_stored`, `NAME_taken`, `NAME_clear` and `NAME_in`. `retarget.PropSwap.from_clip` reads them.
+   - `PropSwap.is_prop_hidden` is true from `NAME_stored` to `NAME_taken`. The game hides the prop then.
+   - `Container.place_at` gives the place of the prop at a pocket. A long prop slides down through the hand until its top is below the opening. `Clip.event_time` gives the time of any event.
+   - `exit_well_straight` keeps a prop on its own axis until it is out of a deep well, such as the grip of a pistol. `clearance` is 0 inside the well and 1 outside.
 5. Add a model with the same name to `samples/animation/models`, or let `models.sh` make one from the shapes.
 
 ## Add a piece of clothing
