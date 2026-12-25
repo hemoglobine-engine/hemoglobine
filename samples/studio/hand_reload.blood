@@ -1,0 +1,134 @@
+namespace studio
+
+@derive(Copy) struct GripMark { shape: u64, point: math.Vec3 }
+@derive(Copy) struct ReloadScene {
+    gun: u64, magazine: u64
+    trigger: GripMark, support: GripMark, grip: GripMark
+    contacts: first_person_reload.ReloadContacts
+}
+
+priv fn GripMark.of(prop: grip.Prop, palm: math.Vec3) -> GripMark fails { data_tables.DataError } {
+    if prop.shapes.is_empty() { fail data_tables.make_error("CHECK-7: ${prop.name} has no shape") }
+    let shape: u64 = 0
+    for i in 1..prop.shapes.len() {
+        if prop.shapes[i].distance(palm) < prop.shapes[shape].distance(palm) { shape = i }
+    }
+    let own = prop.shapes[shape]
+    let axis = own.b.sub(own.a)
+    let share = if axis.length_sq() > 0.0 { std.f32.clamp(palm.sub(own.a).dot(axis) / axis.length_sq(), 0.0, 1.0) } else { 0.0f32 }
+    GripMark { shape, point: own.a.lerp(own.b, share) }
+}
+
+fn reload_scene(assets: str, kit: authoring.Kit, clip: animation.Clip) -> Option<ReloadScene> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let name = clip.name.clone()
+    if name.contains("/") { fail data_tables.make_error("CHECK-7: invalid clip name $name") }
+    let file = "$assets/animation/compendium/$name.json"
+    if !std.sys.Fs.exists(file)? { return .None }
+    let kind: CompendiumSource = data_tables.load(file)?
+    if kind.kind != "first_person_reload" { return .None }
+    let source: first_person_reload.ReloadSource = data_tables.load(file)?
+    let made = first_person_reload.compile(kit, source, name)?
+    let a = made.clip.encode()
+    let b = clip.encode()
+    if a.len() != b.len() { fail data_tables.make_error("CHECK-7: rebuild $name before using its grip metadata") }
+    for i in 0..a.len() {
+        if a[i] != b[i] { fail data_tables.make_error("CHECK-7: $name differs from the source of the grip metadata, rebuild it") }
+    }
+    let c = made.contacts
+    let gun = kit.prop(source.gun)?
+    let magazine = kit.prop(source.part)?
+    let trigger = GripMark.of(kit.props[gun], c.trigger)?
+    let support = GripMark.of(kit.props[gun], c.support)?
+    if trigger.shape == support.shape { fail data_tables.make_error("CHECK-7 needs a distinct mark for each grip on $name") }
+    .Some(ReloadScene { gun, magazine, trigger, support, grip: GripMark.of(kit.props[magazine], c.grip)?, contacts: c })
+}
+
+fn held_place(rig: armature.Skeleton, pose: armature.Pose, held: animation.Held) -> armature.Transform {
+    pose.global[rig.hands[held.hand.to_u64()].bone.to_u64()].mul(held.transform())
+}
+
+priv fn HandFrame.mark(mut frame: HandFrame, name: str, grip: GripMark, place: armature.Transform) {
+    frame.marks.push("\"${name}_${grip.shape}\":${hand_point(place.point(grip.point))}")
+}
+
+fn held_at(held: animation.Held, time: f32, end: f32) -> bool { time >= held.from && (time < held.to || held.to >= end) }
+
+fn ReloadScene.frame(scene: ReloadScene, kit: authoring.Kit, clip: animation.Clip, pose: armature.Pose, time: f32) -> HandFrame fails { data_tables.DataError } {
+    let c = scene.contacts
+    let gun: view grip.Prop = kit.props[scene.gun]
+    let magazine: view grip.Prop = kit.props[scene.magazine]
+    let gun_at: Option<armature.Transform> = .None
+    let old = c.old
+    let fresh = c.fresh
+    for held in clip.held {
+        if !held_at(held, time, clip.duration()) { continue }
+        let at = held_place(kit.rig, pose, held)
+        if held.prop == gun.name { gun_at = .Some(at) }
+        if held.prop == magazine.name {
+            if time < c.stored { old = at } else if time >= c.taken { fresh = at }
+        }
+    }
+    let .Some(at) = gun_at else { fail data_tables.make_error("VIEW-10: no gun at $time") }
+    let frame = HandFrame {}
+    frame.add_prop("weapon", gun, at)
+    frame.mark("weapon", scene.trigger, at)
+    frame.mark("weapon", scene.support, at)
+    frame.add_prop("magazine_old", magazine, old)
+    frame.mark("magazine_old", scene.grip, old)
+    frame.add_prop("magazine_new", magazine, fresh)
+    frame.mark("magazine_new", scene.grip, fresh)
+    frame
+}
+
+@derive(std.Json) struct CheckedHold { hand: str, thing: str, from: u64, to: u64 }
+
+fn ReloadScene.holds(scene: ReloadScene, kit: authoring.Kit, playing: Playing) -> Vec<CheckedHold> fails { data_tables.DataError } {
+    let c = scene.contacts
+    let last = playing.frames - 1
+    let left = "weapon_${scene.support.shape}"
+    let holds: Vec<CheckedHold> = [CheckedHold { hand: "r", thing: "weapon_${scene.trigger.shape}", from: 0, to: last }]
+    let leave: u64 = 0
+    let back = last
+    for f in 0..playing.frames {
+        let time = playing.seconds(f).to_f32()
+        if time <= c.leave_support { leave = f }
+        if time >= c.return_support { back = std.num.min(back, f) }
+    }
+    holds.push(CheckedHold { hand: "l", thing: left.clone(), from: 0, to: leave })
+    for held in playing.clip.held {
+        if held.hand.to_u64() != c.left || held.prop != kit.props[scene.magazine].name { continue }
+        let first = playing.frames
+        let end: u64 = 0
+        for f in 0..playing.frames {
+            if !held_at(held, playing.seconds(f).to_f32(), playing.clip.duration()) { continue }
+            first = std.num.min(first, f)
+            end = f
+        }
+        if first > end { fail data_tables.make_error("CHECK-7: a magazine grip has no frames") }
+        let part = if held.from < c.stored { "magazine_old" } else { "magazine_new" }
+        holds.push(CheckedHold { hand: "l", thing: "${part}_${scene.grip.shape}", from: first, to: end })
+    }
+    holds.push(CheckedHold { hand: "l", thing: left.clone(), from: back, to: last })
+    holds
+}
+
+priv const AIM_CLEAR_DEGREES: f32 = 2.0 // VIEW-4
+priv const EYE_NEAR: f32 = 0.03 // VIEW-6, contact_sheet.Picture.colored
+
+fn ReloadScene.view_text(scene: ReloadScene, kit: authoring.Kit) -> str {
+    let aspect = EYE_WIDTH.to_f32() / EYE_HEIGHT.to_f32()
+    let horizontal = 2.0 * std.f32.atan(aspect * std.f32.tan(EYE_FIELD * 0.5 * std.f32.PI / 180.0)) * 180.0 / std.f32.PI
+    let own: Vec<str> = []
+    for (name, index) in [("weapon", scene.gun), ("magazine_old", scene.magazine), ("magazine_new", scene.magazine)] {
+        for i in 0..kit.props[index].shapes.len() { own.push("${name}_$i") }
+        for i in 0..kit.props[index].guards.len() { own.push("${name}_guard_$i") }
+    }
+    "\"view\":{\"fov\":$horizontal,\"aspect\":$aspect,\"near\":$EYE_NEAR,\"free\":$AIM_CLEAR_DEGREES,\"own\":${std.json.encode(own)}},"
+}
+
+fn eye_text(rig: armature.Skeleton, pose: armature.Pose) -> str {
+    let eye = animation.eye(rig, pose)
+    let at = hand_point(eye.p)
+    let look = hand_point(eye.point(math.Vec3.NEG_Z))
+    "\"camera\":{\"pos\":$at,\"forward\":[0,0,-1],\"up\":[0,1,0]},\"look\":{\"eye\":$at,\"at\":$look}"
+}
