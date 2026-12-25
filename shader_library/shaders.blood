@@ -1,6 +1,9 @@
 namespace shader_library
 
-priv struct CompiledShader { name: str, result: Result<platform.ShaderLibrary, platform.GpuError>, source: str }
+/// `Ready` holds the index in `libraries`, and `Failed` the message of the compiler.
+priv enum CompileState { Ready(u64), Failed(str) }
+
+priv struct CompiledShader { name: str, state: CompileState, source: str }
 
 pub struct Shaders {
     priv directories: Vec<str>
@@ -8,6 +11,7 @@ pub struct Shaders {
     priv shared_names: Vec<str>
     priv shared_sources: Vec<str>
     priv compiled: Vec<CompiledShader>
+    priv libraries: Vec<platform.ShaderLibrary>
     priv watcher: file_watch.FileWatcher = file_watch.FileWatcher.new()
 }
 
@@ -16,7 +20,7 @@ pub struct ReloadReport { pub reloaded: Vec<str> = [], pub errors: Vec<str> = []
 priv const FIRST_LINES: str = "#include <metal_stdlib>\nusing namespace metal;"
 
 pub fn Shaders.open(dirs: [str], shared: [str], move headers: Vec<platform.ShaderHeader>) -> Shaders needs { std.sys.Fs } fails { std.sys.IoError } {
-    let shaders = Shaders { directories: [], headers: move headers, shared_names: [name.clone() for name in shared], shared_sources: [], compiled: [] }
+    let shaders = Shaders { directories: [], headers: move headers, shared_names: [name.clone() for name in shared], shared_sources: [], compiled: [], libraries: [] }
     for dir in dirs { shaders.directories.push(dir.clone()) }
     shaders.shared_sources = shaders.read_shared_sources()?
     shaders
@@ -35,10 +39,8 @@ priv fn Shaders.find(shaders: Shaders, name: str) -> Option<u64> {
 
 pub fn Shaders.library(shaders: Shaders, name: str) -> view platform.ShaderLibrary fails { platform.GpuError } {
     let .Some(index) = shaders.find(name) else { fail platform.GpuError { message: "the shader file $name.metal is not compiled: name it in Shaders.precompile" } }
-    match shaders.compiled[index].result {
-        .Ok(library) => library
-        .Err(error) => fail platform.GpuError { message: error.message.clone() }
-    }
+    let library_index = match shaders.compiled[index].state { .Ready(ready) => ready, .Failed(message) => fail platform.GpuError { message: message.clone() } }
+    shaders.libraries[library_index]
 }
 
 priv fn Shaders.read_with_includes(shaders: Shaders, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -83,8 +85,19 @@ pub fn Shaders.precompile(mut shaders: Shaders, gpu: platform.Gpu, names: [str])
     let results = std.tasks.par_map_dynamic(sources, 1, { source => gpu.try_compile_library(source) })
     let index: u64 = 0
     for result in move results {
-        shaders.compiled.push(CompiledShader { name: new_names[index].clone(), result: move result, source: if shaders.watcher.is_empty() { "" } else { sources[index].clone() } })
+        let state = shaders.add_result(move result)
+        shaders.compiled.push(CompiledShader { name: new_names[index].clone(), state: move state, source: if shaders.watcher.is_empty() { "" } else { sources[index].clone() } })
         index += 1
+    }
+}
+
+priv fn Shaders.add_result(mut shaders: Shaders, move result: Result<platform.ShaderLibrary, platform.GpuError>) -> CompileState {
+    match move result {
+        .Ok(library) => {
+            shaders.libraries.push(move library)
+            .Ready(shaders.libraries.len() - 1)
+        }
+        .Err(error) => .Failed(error.message.clone())
     }
 }
 
@@ -133,21 +146,10 @@ priv fn Shaders.collect_changed_sources(mut shaders: Shaders, mut indexes: Vec<u
 
 priv fn Shaders.replace_library(mut shaders: Shaders, gpu: platform.Gpu, index: u64, move result: Result<platform.ShaderLibrary, platform.GpuError>) needs { platform.Rt } fails { platform.GpuError } {
     let new_library = match move result {
-        .Ok(compiled) => compiled
+        .Ok(library) => library
         .Err(error) => fail platform.GpuError { message: error.message.clone() }
     }
-    let old_result = std.mem.replace(mut shaders.compiled[index].result, .Err(platform.GpuError { message: "" }))
-    match move old_result {
-        .Ok(old_library) => {
-            let library = move old_library
-            gpu.replace_library(mut library, move new_library) catch {
-                platform.GpuError { message } => {
-                    shaders.compiled[index].result = .Ok(move library)
-                    fail platform.GpuError { message: message.clone() }
-                }
-            }
-            shaders.compiled[index].result = .Ok(move library)
-        }
-        .Err(_) => { shaders.compiled[index].result = .Ok(move new_library) }
-    }
+    if shaders.compiled[index].state is .Ready(library_index) { return gpu.replace_library(mut shaders.libraries[library_index], move new_library)? }
+    shaders.libraries.push(move new_library)
+    shaders.compiled[index].state = .Ready(shaders.libraries.len() - 1)
 }
