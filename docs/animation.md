@@ -69,13 +69,21 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
 
 Never call a clip good before steps 4, 6 and 9. Never loosen a limit to pass the check.
 
-A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with its speed, its cycle and the share of time on the ground. The arms follow the legs: a hand is most ahead when the foot of the other side is. `clearance` is the height of the foot in the air, and `clearance_pace` moves its highest point: below 0.8 it comes earlier. For a walk, `stance_knee` gives the bend of the knee in degrees in the middle of the stance (5 to 10). The height of the hips follows from it. Then add it to a blend space in `humanoid.states.json`.
+A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with its speed and its cycle. The legs give the time on the ground, and `duty` in the file is an error. The arms follow the legs: a hand is most ahead when the foot of the other side is. `clearance` is the height of the foot in the air, and `clearance_pace` moves its highest point: below 0.8 it comes earlier. For a walk, `stance_knee` gives the bend of the knee in degrees in the middle of the stance (5 to 10). The height of the hips follows from it. Then add it to a blend space in `humanoid.states.json`.
 
-In a gait with a flight (`duty` below 0.5), the height of the body follows from the time when each foot lands and from its own `duty`. `pitch` rocks the trunk about the centre of mass once in each cycle: `middle` and `degrees` lean it forward, and `at` is the phase at which the chest is lowest. A gallop needs it: the chest is up when the hind legs push, and down when the fore legs carry. `rounds` (60) is the most rounds that the solver may take. The studio prints how many it took: at the limit the solve was cut off, so give a gallop more.
+The time that a foot stays on the ground is the length of its sweep divided by the speed (`ground_time.blood`). The sweep is the farthest that the ankle reaches ahead at the landing (`strike`) and behind at the lift (`push`), inside the limits of the hip and the knee. The leg must stay out of the trunk. A fore leg and a hind leg on the same line meet at most in the middle between them. The rest of the cycle must be enough to swing the leg forward: 1.2 times the root of its length over gravity.
+
+- `"flight": true` is a gait with a flight: a run, a trot, a hop. All feet leave the ground, each foot stays down for at most 0.44 of the cycle, and the legs together carry at most 2.5 times the weight. In a gait without it a foot stays down for 0.52 to 0.64 of the cycle.
+- When the cycle does not fit, the generator changes it. When no cycle fits, it refuses the speed and names the highest one.
+- `load_share` of a foot makes its time shorter, for a limp.
+- `forward` moves the middle of the sweep, as far as the reach allows.
+- `samples/studio/run.sh strides --creature NAME` prints the sweep, the time, the cycle and the highest speed of each gait.
+
+In a gait with a flight, the height of the body follows from the time when each foot lands and lifts. `pitch` rocks the trunk about the centre of mass once in each cycle: `middle` and `degrees` lean it forward, and `at` is the phase at which the chest is lowest. A gallop needs it: the chest is up when the hind legs push, and down when the fore legs carry. `rounds` (60) is the most rounds that the solver may take. The studio prints how many it took: at the limit the solve was cut off, so give a gallop more.
 
 A gait also makes the motions that repeat without a step. `swings` moves a joint by a cosine: `middle` and `degrees` give its range, `times` how often it goes in one cycle, and `at` the phase of its highest value.
 
-- `"duty": 1` with `"speed": 0` keeps all feet on the ground, for an animal that stands, grazes or beats its wings on the spot.
+- `"speed": 0` without a flight keeps all feet on the ground, for an animal that stands, grazes or beats its wings on the spot.
 - `"airborne": true` gives the feet no goal and the check no ground. The legs keep the angles of the posture, and `bounce` lifts the body once in each cycle. A wing beat, a glide and a swim are such gaits. A creature without feet needs it in all its gaits.
 - `look` is the weight of the look straight ahead (1). Give 0 when the posture says where the head is.
 - `hip_drop` lowers the hip of the leg that swings, in degrees.
@@ -246,7 +254,7 @@ The game gives the places on its own bodies and guns. The gun points along -Z.
 
 ## What the check refuses
 
-`animation_check.check` measures a clip at 240 poses a second, whatever its own rate is. Between two frames it bends the joints as the game does. It measures the speed of a joint and the balance over 1/60 of a second. The slide of a foot counts only inside its contact, and a contact begins and ends on a frame of the clip. `samples/studio/run.sh check [NAME ...] --creature NAME` checks the built clips without a new build. The limits are in `limits.json`. `motion` in that file changes a limit of the second table. A limit that the file leaves out has the value below.
+`animation_check.check` measures a clip at 240 poses a second, whatever its own rate is. Between two frames it bends the joints as the game does. It measures the speed of a joint and the balance over 1/60 of a second. The slide of a foot counts only inside its contact, and the contact of a keyed clip begins and ends on a frame. A gait writes the exact times. `samples/studio/run.sh check [NAME ...] --creature NAME` checks the built clips without a new build. The limits are in `limits.json`. `motion` in that file changes a limit of the second table. A limit that the file leaves out has the value below.
 
 | Fault | What it means |
 |---|---|
