@@ -33,7 +33,7 @@ mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/
 | Sample | What it shows | Modules |
 |---|---|---|
 | `inventory_containers` | Puts the same items into a backpack with cells, a belt with slots and an unlimited chest. Then it equips a helmet and a rifle, and shrinks the backpack | `format`, `inventory` |
-| `talk` | ROW | |
+| `dialogue_tree` | Plays two conversations with a guard from `dialogue.json`: conditions, a skill check, and flags that the second conversation remembers. `0,1` as argument picks the answers | `data_tables`, `dialogue` |
 | `drill` | ROW | |
 | `duel` | ROW | |
 | `papers` | ROW | |
