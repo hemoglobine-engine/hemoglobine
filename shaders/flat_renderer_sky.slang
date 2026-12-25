@@ -12,10 +12,11 @@ static const float2 SUN_DISC = float2(0.99985, 0.99992), SUN_DISC_IN_GLASS = flo
 
 static const float CLOUD_HEIGHT = 1400, CLOUD_SIZE = 900, CLOUD_SPEED = 9;
 
-[ForceInline] float3 clouded(float3 direction, float3 sky) {
+// `pixels_per_meter_at_1m` belongs to the picture that the sky is drawn into. Detail of the clouds that is smaller than its pixels is left out.
+[ForceInline] float3 clouded(float3 direction, float3 sky, float pixels_per_meter_at_1m) {
     if (settings.cloud_cover <= 0 || direction.y <= 0.01) return sky;
     float2 place = (view.eye.xz + direction.xz * (CLOUD_HEIGHT / direction.y) + float2(view.time * CLOUD_SPEED, 0)) / CLOUD_SIZE;
-    float amount = 0, weight = 0.5, detail = 0.5 * CLOUD_SIZE * direction.y * direction.y * view.pixels_per_meter_at_1m / CLOUD_HEIGHT;
+    float amount = 0, weight = 0.5, detail = 0.5 * CLOUD_SIZE * direction.y * direction.y * pixels_per_meter_at_1m / CLOUD_HEIGHT;
     for (int octave = 0; octave < 5; octave++) {
         amount += weight * lerp(0.5, noise2(place), saturate(detail * exp2(-float(octave)) - 1));
         place = float2(0.8 * place.x - 0.6 * place.y, 0.6 * place.x + 0.8 * place.y) * 2.03;
@@ -28,5 +29,8 @@ static const float CLOUD_HEIGHT = 1400, CLOUD_SIZE = 900, CLOUD_SPEED = 9;
 
 [ForceInline] float3 sky_behind(float2 pixel) {
     float3 direction = normalize(point_at(pixel, 1) - view.eye.xyz);
-    return clouded(direction, sky_with_sun(direction, SUN_DISC));
+    return clouded(direction, sky_with_sun(direction, SUN_DISC), view.pixels_per_meter_at_1m);
 }
+
+// The sky as the light from the surroundings takes it, in any direction and in a picture of any size. The disc of the sun is missing, because the sun lights each surface by itself. Who changes the sky changes it here and in `sky_behind`.
+[ForceInline] float3 sky_without_sun(float3 direction, float pixels_per_meter_at_1m) { return clouded(direction, sky_to(direction), pixels_per_meter_at_1m); }

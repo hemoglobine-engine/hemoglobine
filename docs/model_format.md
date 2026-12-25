@@ -1,0 +1,113 @@
+# The model file
+
+A `.body` file holds one model with its levels of detail. `tools/levels.py` writes it, and `modules/rendering/models` reads it. All numbers are little endian. A text is its length in bytes as `i32` and then its UTF-8.
+
+| Bytes | What |
+|---|---|
+| 4 | `BOD2` or `BOD3` |
+| 64 | A hash of the source and the tool. `tools/models.sh` makes the model again when it changes |
+| 4 | Size of the body as `i32` |
+| rest | The body, packed with zlib |
+
+Version 2 holds colours, and textures of the base colour. `tools/levels.py` writes it for a model of Forma. Version 3 holds materials. It writes that for a `.glb` or a `.gltf`. An engine from before version 3 refuses the new file, and this one reads both. A model of version 2 looks as it did.
+
+## The body
+
+Both versions begin with the same parts. V is the number of vertices, L that of the levels of detail, S that of the lines and W that of the panes.
+
+| What | Type | Meaning |
+|---|---|---|
+| Box | 6 `f32` | The smallest and the largest corner, in metres |
+| V, L, S, W | 4 `i32` | S and W are 0 in what `tools/levels.py` writes |
+| Starts | L `f32` | A level counts from the distance on where 12 pixels are as long as this, in metres. The first one is 0 |
+| Index counts | L `i32` | |
+| Places | V `u16` for x, then for y, then for z | From 0 to 65535 across the box |
+| Normals | V `i8` for x, then for y, then for z | Times 127 |
+| Reserved | 19 bytes for each vertex | For models that change their shape between two levels. 0 in what `tools/levels.py` writes |
+| Parts | V `u8` | The number of the part. A pose moves each part on its own |
+| Indices | `u16`, or `i32` from 65536 vertices on | The triangles of each level, one level after the other. Front faces turn clockwise |
+| Lines, panes | S times 9 and W times 10 `f32` | |
+| Groups | `i32`, and as many rows | 0 in what `tools/levels.py` writes |
+
+Then come sections. Each begins with four letters, and each can be missing. They have this order:
+
+| Section | Version | What |
+|---|---|---|
+| `CAST` | 2 | A count as `i32`, then the indices of a simple shape for shadows |
+| `TINT` | 2, 3 | V as `i32`, then 4 bytes for each vertex: red, green and blue as on a screen, and up to 127 the shine or from 128 on the glow |
+| `PART` | 2, 3 | A count as `i32`, then the name of each part as a text |
+| `TEXC` | 2 | A count as `i32`, the texture files as texts, for each level the number of indices without a texture and with each texture as `i32`, then two `f32` for each vertex |
+| `MATS` | 3 | The materials, see below |
+| `TANG` | 3 | V as `i32`, then two words for each vertex, see below |
+| `SETS` | 3 | 1 or 2 as `i32`, then for each set of texture coordinates two `f32` for each vertex. It is missing if no material has a map |
+
+In version 3 `TINT` holds what a renderer without materials needs. It comes from the factors of the material, as in version 2.
+
+## Materials
+
+`MATS` has a count as `i32` and the files of the pictures as texts, from the folder of the model on. Then it has a count as `i32` and the materials. Then it has for each level and each material the number of its indices as `i32`: the triangles of one material stand together in a level, in the order of the materials. The materials with one base colour texture are neighbours, and those without one come first.
+
+A material is its name as a text, then these numbers. All colours are linear.
+
+| Number | Type | Without a word in the glTF file |
+|---|---|---|
+| Base colour and opacity | 4 `f32` | 1, 1, 1, 1 |
+| Metal | `f32` | 1 |
+| Roughness | `f32` | 1 |
+| Scale of the normal map: it multiplies x and y | `f32` | 1 |
+| Strength of the occlusion map: the light of the surroundings times `1 + strength * (red - 1)` | `f32` | 1 |
+| Emission: the emissive factor times its strength, so it can be larger than 1 | 3 `f32` | 0, 0, 0 |
+| Cutoff: below this opacity a surface with mode 1 is not there | `f32` | 0.5 |
+| Transmission: the share of the light that goes through the surface and not into it | `f32` | 0 |
+| Index of refraction. 0 means that the surface reflects all light at each angle | `f32` | 1.5 |
+| Strength of the reflection of what is no metal (`KHR_materials_specular`) | `f32` | 1 |
+| Colour of this reflection | 3 `f32` | 1, 1, 1 |
+| Mode of the opacity: 0 opaque, 1 cut out, 2 blended | `i32` | 0 |
+| 1 if it shows from both sides. From behind, the normal turns round | `i32` | 0 |
+| Six maps: base colour, metal and roughness, normal, occlusion, emission, transmission | 6 times 40 bytes | none |
+
+A map multiplies the number of its name. It has these parts:
+
+| Part | Type | Meaning |
+|---|---|---|
+| Picture | `i32` | Its place in the list of pictures, or -1 for no map |
+| Set | `i32` | Which texture coordinates, 0 or 1 |
+| Edges | 2 `i32` | For u and for v: 0 repeats, 1 repeats mirrored, 2 keeps the last pixel |
+| Transform | 6 `f32` | Two rows that turn `(u, v, 1)` into the place on the picture |
+
+- The base colour is in red, green and blue as sRGB, and the opacity in alpha. The emission is sRGB too. All other maps are linear.
+- Roughness is in green, metal in blue, occlusion in red, and transmission in red. One picture can hold several of them.
+- In a normal map green points up on the picture, which is the way of OpenGL and of glTF. A shader computes z, see below.
+- v grows downwards, from the upper edge of the picture.
+- `KHR_texture_transform` is already in the texture coordinates of the model, so most transforms change nothing. Only a map that moves in another way than the first map of its set has a transform. The base colour never has one, and it always takes set 0.
+
+## Textures
+
+The pictures of version 3 are `.dds` files with the header of DirectX 10 and all mip levels. The graphics card reads their blocks as they are, so the engine only copies them. `tools/textures.py` makes them, and `basisu` packs the blocks. A model of version 2 has PNG or JPEG files, and the engine makes their mip levels when it loads them.
+
+| Content | Format | Each smaller mip level |
+|---|---|---|
+| Base colour with opacity, emission | BC7, sRGB | The average of the light. A transparent point counts as much as it covers |
+| Occlusion, roughness and metal in one picture | BC7 | The average. The roughness is averaged as its fourth power, which is the square of alpha |
+| Normal map | BC5, x in red and y in green | The average of the normals, with the length 1 again |
+| Occlusion or transmission alone | BC4, in red | The average |
+
+- A shader computes the third number of a normal: `n.xy = 2 * texel.rg - 1`, then `n.z = sqrt(saturate(1 - dot(n.xy, n.xy)))`. The scale of the normal map comes after that.
+- A picture that is cut out keeps its coverage: on each level the same share of the points is above the cutoff as on the largest one (Castano, "Computing Alpha Mipmaps", 2010). The opacity in the material counts too.
+- An opaque material has no opacity in its texture.
+- The bumps that a smaller level of the normal map has lost make the same level of the surface rougher (Toksvig, "Mipmapping Normal Maps", 2005). The factor for the roughness and the scale of the normal map are then already in the texture, and the factor in the material is 1. A material with a normal map and no picture for the roughness gets one for this, unless its roughness is 1 everywhere. If the two maps lie differently on the model, nothing of this happens, and the tool says so.
+- Occlusion joins the picture of roughness and metal if both lie equally on the model. Then two maps of the material name one picture.
+- The name of a file has a hash of everything that made it. So several models can share a file, and the tool makes no texture twice. It deletes no old ones.
+
+## Normals and tangents
+
+`TANG` holds 16 bits for each number, as `unpackSnorm2x16ToFloat` of Slang reads them. Both directions are octahedral (Cigolle and others, "A Survey of Efficient Representations for Independent Unit Vectors", JCGT 2014).
+
+- Word 0 is the normal, finer than the one with 8 bits.
+- Word 1 is the tangent. The lowest bit of its upper half, `word >> 16 & 1`, is 1 if the bitangent is `cross(normal, tangent)`, and 0 if it is the opposite.
+
+The tangents come from the file. If it has none, `tools/tangents.py` makes them as MikkTSpace does, which is what glTF asks for. A fragment shader uses the normal and the tangent as they arrive from the vertices: it changes neither their lengths nor the angle between them. `x * tangent + y * bitangent + z * normal` alone gets the length 1. Programs that bake normal maps count on this (Mikkelsen, `mikktspace.h`). A material without a normal map has some tangent, and it means nothing.
+
+## Levels of detail
+
+All vertices of a coarser level are vertices of the finest one. So the two sides of a seam keep their own normals, tangents and texture coordinates in each level. An edge between two materials or two parts belongs to both, and each side becomes simpler on its own, so a gap there is at most half a pixel wide on each side.

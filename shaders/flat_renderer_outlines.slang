@@ -26,15 +26,17 @@ OutlineMaskVertex outline_mask_vs(uint i : SV_VulkanVertexID, uint k : SV_Vulkan
 
 [ForceInline] float scene_depth_at(DepthTexture2D scene_depth, float2 pixel) { return scene_depth[min(uint2(pixel * output_size.zw * view.size.xy), uint2(view.size.xy) - 1)]; }
 
-[shader("fragment")]
-uint outline_mask_fs(OutlineMaskVertex in) : SV_Target {
-    float slope = (abs(ddx(in.distance)) + abs(ddy(in.distance))) * max(output_size.y * view.size.w, 1.0);
-    if (outlines[in.outline].is_visible_through_walls < 0.5) {
-        float margin = min(1.5 * slope, MAX_MASK_SLOPE_MARGIN * in.distance) + MASK_DEPTH_MARGIN * in.distance;
-        if (scene_depth_at(scene_depth_for_mask, in.at.xy) > view.near_distance / (in.distance - margin)) discard;
+[ForceInline] uint outline_number(float2 pixel, float distance, uint outline) {
+    float slope = (abs(ddx(distance)) + abs(ddy(distance))) * max(output_size.y * view.size.w, 1.0);
+    if (outlines[outline].is_visible_through_walls < 0.5) {
+        float margin = min(1.5 * slope, MAX_MASK_SLOPE_MARGIN * distance) + MASK_DEPTH_MARGIN * distance;
+        if (scene_depth_at(scene_depth_for_mask, pixel) > view.near_distance / (distance - margin)) discard;
     }
-    return in.outline + 1;
+    return outline + 1;
 }
+
+[shader("fragment")]
+uint outline_mask_fs(OutlineMaskVertex in) : SV_Target { return outline_number(in.at.xy, in.distance, in.outline); }
 
 struct OutlineVertex { float4 at : SV_Position; nointerpolation uint outline : OUTLINE; };
 

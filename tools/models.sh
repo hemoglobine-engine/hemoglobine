@@ -1,32 +1,35 @@
 #!/usr/bin/env bash
-# Makes TO/<name>.body, a model with its colours and its levels of detail, from FROM/<name>.forma or FROM/<name>.glb: every file there, or the names given.
+# Makes TO/<name>.body, a model with its colours or materials and its levels of detail, from FROM/<name>.forma, FROM/<name>.glb or FROM/<name>.gltf: every file there, or the names given.
 #   tools/models.sh FROM TO [name ...]
 # All named parts of a text make its model. A name that starts with _ is a help and makes nothing by itself.
 # An error or a warning of Forma stops the work.
-# A .glb comes from Blender or from a model pack. Its textures go into TO/textures. docs/guide/picture.md says what the engine reads of it.
-# It needs uv, and for a .forma also Forma ($FORMA, or forma on the PATH). A model is made again only when its file, Forma or tools/levels.py changed.
+# A .glb or a .gltf comes from Blender or from a model pack. Its textures go into TO/textures, compressed as .dds. docs/guide/picture.md says what the engine reads of it.
+# It needs uv, for a .forma also Forma ($FORMA, or forma on the PATH), and for textures basisu (brew install basis_universal). A model is made again only when its file, a file that a .gltf names, Forma, tools/levels.py or what that imports changed.
 set -euo pipefail
 fail() { echo "models.sh: error: $1" >&2; exit 1; }
 [ $# -ge 2 ] || fail "FROM TO [name ...]"
 from=$1 to=$2; shift 2
 here=$(cd "$(dirname "$0")" && pwd)
 forma=${FORMA:-forma}
-levels=$(cat "$here/levels.py"; grep "DETAIL_PIXELS:" "$here/../modules/rendering/model_renderer/shader_data.blood")
+levels=$(cat "$here/levels.py" "$here/gltf_model.py" "$here/tangents.py" "$here/textures.py"; grep "DETAIL_PIXELS:" "$here/../modules/rendering/model_renderer/shader_data.blood")
 forma_tool=
 names=("$@")
-[ ${#names[@]} -gt 0 ] || names=($(cd "$from" && find . -maxdepth 1 \( -name '*.forma' -o -name '*.glb' \) | sed 's/^\.\///; s/\.[a-z]*$//' | LC_ALL=C sort))
+[ ${#names[@]} -gt 0 ] || names=($(cd "$from" && find . -maxdepth 1 \( -name '*.forma' -o -name '*.glb' -o -name '*.gltf' \) | sed 's/^\.\///; s/\.[a-z]*$//' | LC_ALL=C sort))
 mkdir -p "$to"
 work=$(mktemp -d "${TMPDIR:-/tmp}/models.XXXXXX")
 trap 'rm -rf "${work:?}"' EXIT
 is_made() { [ -f "$to/$1.body" ] && [ "$(head -c 68 "$to/$1.body" | tail -c 64)" = "$2" ]; }
 for n in "${names[@]}"; do
-	if [ -f "$from/$n.glb" ]; then
-		[ ! -f "$from/$n.forma" ] || fail "$from has both $n.glb and $n.forma"
-		hash=$( (echo "$levels"; cat "$from/$n.glb") | shasum -a 256 | cut -c1-64)
-		is_made "$n" "$hash" || uv run -q --script "$here/levels.py" "$from/$n.glb" "$to/$n.body" "$hash" warn
+	sources=()
+	for ending in forma glb gltf; do [ ! -f "$from/$n.$ending" ] || sources+=("$n.$ending"); done
+	[ ${#sources[@]} -gt 0 ] || fail "$from has no $n.forma, no $n.glb and no $n.gltf"
+	[ ${#sources[@]} -eq 1 ] || fail "$from has both ${sources[0]} and ${sources[1]}"
+	if [ "${sources[0]}" != "$n.forma" ]; then
+		file="$from/${sources[0]}"
+		hash=$( (echo "$levels"; uv run -q --script "$here/levels.py" --hash "$file") | shasum -a 256 | cut -c1-64)
+		is_made "$n" "$hash" || uv run -q --script "$here/levels.py" "$file" "$to/$n.body" "$hash" gltf
 		continue
 	fi
-	[ -f "$from/$n.forma" ] || fail "$from has no $n.forma and no $n.glb"
 	if [ -z "$forma_tool" ]; then
 		command -v "$forma" >/dev/null || fail "Forma is not there. Give its path in FORMA"
 		forma_tool=$( ("$forma" --version; echo "$levels") | shasum -a 256)

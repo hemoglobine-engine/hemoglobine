@@ -278,25 +278,33 @@ A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`
 
 ## Models from Blender or from a model pack
 
-1. In Blender, export the model as glTF Binary (`.glb`) with normals and texture coordinates, with images and without compression. A `.glb` of a model pack needs no change.
+1. In Blender, export the model as glTF Binary (`.glb`) with normals and texture coordinates, with images and without compression. A `.glb` or a `.gltf` of a model pack needs no change. A `.gltf` reads its other files from its own folder.
 2. Put it into a folder with your model sources, for example `models/crate.glb`. The file name is the name of the model.
-3. Run `engine/tools/models.sh models assets/models`. It writes `assets/models/crate.body` and the pictures in `assets/models/textures`.
+3. Run `engine/tools/models.sh models assets/models`. It writes `assets/models/crate.body`, and the textures as `.dds` files into `assets/models/textures`. For them it needs `basisu`: `brew install basis_universal`.
 4. Load it like each other model: `app.load_models("start", "assets/models", ["crate"])`.
 
-The engine reads these parts of the file:
+The model file takes over these parts of the glTF file:
 
-| In the `.glb` | In the game |
+| In the file | In the model |
 |---|---|
-| Triangles with their normals, one or more meshes with their places in the scene | The surface. One unit is one metre, and y is up |
-| Base colour factor and base colour texture, PNG or JPEG | The colour. The texture repeats outside of 0 to 1 |
-| Roughness factor | The shine |
-| Emissive factor | The glow, when the material has no emissive texture |
+| Triangles with their normals, one or more meshes with their places in the scene | The surface, in up to 12 levels of detail. One unit is one metre, and y is up. Without normals each triangle is flat |
+| Tangents | The tangents. Without them the tool makes them for a material with a normal map, as MikkTSpace does |
+| Base colour, metal and roughness, normal map with its scale, occlusion with its strength, emission, each with its factor and its texture, PNG or JPEG | `Model.materials` |
+| `alphaMode` with its cutoff, `doubleSided` | `Material.alpha_mode`, `alpha_cutoff` and `is_double_sided` |
+| `KHR_materials_emissive_strength`, `KHR_materials_transmission`, `KHR_materials_ior`, the factors of `KHR_materials_specular` | `Material.emission`, `transmission`, `ior`, `specular` and `specular_color` |
+| `KHR_texture_transform`, two sets of texture coordinates for each material, the edges of a texture | The texture coordinates and `MaterialMap` |
 | The names of the top nodes | The parts, 128 at most |
 
-- The tool names what it leaves out: normal maps, roughness and emissive textures, transparency, vertex colours, the skeleton.
+- `flat_renderer` draws the materials after "Physically Based Rendering in Filament". A cut out surface is cut out in its shadow and its outline too. The emission has the strength of the glow of the other models, and does not light other things.
+- Metal and smooth materials mirror the sky with its clouds and the ground, and all materials get their light from there. How much of the sky a place sees dims it. They do not mirror other things.
+- A blended material and glass throw no shadow. Glass gives what is behind it its colour, and rough glass blurs it. Behind a rough glass no other glass shows in what it blurs.
+- The index of refraction and `KHR_materials_specular` count only for glass and blended materials, and the colour of `KHR_materials_specular` not at all. The pictures of single models show only the base colour, without a cut.
+- The tool names what it leaves out: vertex colours, the skeleton, textures of `KHR_materials_specular`, the filter `NEAREST`, other extensions. It warns if a material is cut out or blended and its picture has no transparency.
+- glTF says that a material without a word about metal is metal. A model pack that forgets it looks dark.
+- [The model file](../model_format.md) says what each number means.
 - `ModelInstance.tint` multiplies the texture. `model_renderer.Tint.from_hex(0xff8000)` takes red, green and blue as on the web, and `Tint.new` takes them from 0 to 1. `opacity` works as for each other model.
-- Models with the same picture share one texture file, and a group loads it once.
-- A game that loads on another task calls `model_renderer.load_model`, then `model_renderer.load_model_textures`, and gives both to `app.renderer.load_models`.
+- Models with the same picture share one texture file, and a group loads it once. The files are compressed for the graphics card, with mip levels that keep the leaves of a tree dense and a rough surface dull in the distance.
+- A game that loads on another task calls `model_renderer.load_model`, then `model_renderer.load_material_textures`, and gives both to `app.renderer.load_models`.
 
 ## Pixels
 

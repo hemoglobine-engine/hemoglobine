@@ -1,9 +1,10 @@
 namespace model_renderer
 
-priv const MAX_TEXTURE_SIDE: u32 = 16384
+const MAX_TEXTURE_SIDE: u32 = 16384
 priv const ENCODED_COLOR_COUNT: u64 = 4096
 
-pub struct TextureImage { pub file: str, pub width: u64, pub height: u64, pub levels: Vec<Vec<u8>> }
+// A picture with its mip levels, as the graphics card takes them. They lie in `data` from `first_byte` on, from the largest to the smallest, with no gap.
+pub struct TextureImage { pub file: str, pub width: u64, pub height: u64, pub format: platform.PixelFormat = .Rgba8Srgb, pub level_count: u64, data: Vec<u8>, first_byte: u64 = 0 }
 
 priv struct ColorTables { linear: Vec<f32>, encoded: Vec<u8> }
 
@@ -18,12 +19,17 @@ priv fn ColorTables.new() -> ColorTables {
 
 priv fn ColorTables.encode(tables: ColorTables, linear: f32) -> u8 { tables.encoded[(linear * (ENCODED_COLOR_COUNT - 1).to_f32() + 0.5).to_u64()] }
 
+// A PNG or a JPEG holds colours, and its mip levels are made here. A .dds file has its levels and says what it holds: `tools/textures.py` writes such files.
 pub fn load_texture(folder: str, file: str, premultiply_alpha: bool = false) -> TextureImage needs { std.sys.Fs } fails { platform.GpuError } {
     let path = "$folder/$file"
     let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail platform.GpuError { message: "cannot read the texture $path" } }
+    if is_dds(bytes) {
+        if premultiply_alpha { fail platform.GpuError { message: "the texture $path is compressed, and a decal needs a PNG or a JPEG" } }
+        return decode_dds(file, path, move bytes)?
+    }
     let picture = image.decode(bytes, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) catch {
         image.Error.PixelLimit { .. } => fail platform.GpuError { message: "the texture $path is larger than 8192 x 8192 pixels" }
-        image.Error.Malformed | image.Error.Unsupported => fail platform.GpuError { message: "the texture $path is not a PNG or a JPEG" }
+        image.Error.Malformed | image.Error.Unsupported => fail platform.GpuError { message: "the texture $path is not a PNG, a JPEG or a .dds file" }
     }
     if picture.w == 0 || picture.h == 0 || picture.w > MAX_TEXTURE_SIDE || picture.h > MAX_TEXTURE_SIDE { fail platform.GpuError { message: "the texture $path has ${picture.w} x ${picture.h} pixels, and $MAX_TEXTURE_SIDE is the longest side" } }
     let width = picture.w.to_u64()
@@ -31,37 +37,61 @@ pub fn load_texture(folder: str, file: str, premultiply_alpha: bool = false) -> 
     let pixels = move picture.pixels
     let tables = ColorTables.new()
     if premultiply_alpha { premultiply(mut pixels, tables) }
-    TextureImage { file: file.clone(), width, height, levels: make_mip_levels(move pixels, width, height, tables) }
+    TextureImage { file: file.clone(), width, height, level_count: platform.full_level_count(width, height), data: with_mip_levels(move pixels, width, height, tables) }
 }
 
 pub fn TextureImage.from_pixels(name: str, move pixels: Vec<u8>, width: u64, height: u64) -> TextureImage {
     assert width > 0 && height > 0 && pixels.len() == width * height * 4
-    TextureImage { file: name.clone(), width, height, levels: make_mip_levels(move pixels, width, height, ColorTables.new()) }
+    TextureImage { file: name.clone(), width, height, level_count: platform.full_level_count(width, height), data: with_mip_levels(move pixels, width, height, ColorTables.new()) }
 }
 
 pub fn load_textures(folder: str, files: [str], premultiply_alpha: bool = false) -> Vec<TextureImage> needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
+    if files.is_empty() { return [] }
     let results = std.tasks.par_map_dynamic(files, 1, { file => try { load_texture(folder, file, premultiply_alpha)? } })
     let images: Vec<TextureImage> = []
     for result in move results { images.push(result?) }
     images
 }
 
+// Only the base colour textures. `Renderer.load_models` takes a model with materials only with all of its textures, so `load_material_textures` is for that.
 pub fn load_model_textures(folder: str, meshes: [models.Model]) -> Vec<TextureImage> needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
     let files: Vec<str> = []
-    for mesh in meshes { for file in mesh.texture_files { if !files.contains(file) { files.push(file.clone()) } } }
-    if files.is_empty() { return [] }
+    for mesh in meshes { add_new_files(mut files, mesh.texture_files) }
     load_textures(folder, files)?
 }
 
-pub fn TextureImage.upload(texture_image: TextureImage, gpu: platform.Gpu) -> platform.Texture needs { platform.Rt } {
-    let texture = gpu.create_texture(.Rgba8Srgb, texture_image.width, texture_image.height, false, true)
-    let width = texture_image.width
-    let height = texture_image.height
-    for level in 0..texture_image.levels.len() {
-        texture.write_level(level, width, height, texture_image.levels[level])
-        width = std.num.max(width / 2, 1)
-        height = std.num.max(height / 2, 1)
+// All textures of the materials, and those of the models that have no materials.
+pub fn load_material_textures(folder: str, meshes: [models.Model]) -> Vec<TextureImage> needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
+    let files: Vec<str> = []
+    for mesh in meshes {
+        // A PNG does not say if it holds colours or numbers.
+        for file in mesh.pictures { if !file.ends_with(".dds") { fail platform.GpuError { message: "the model ${mesh.name} has the texture $file, which is not compressed: make the model again with tools/models.sh" } } }
+        add_new_files(mut files, texture_files_of(mesh))
     }
+    load_textures(folder, files)?
+}
+
+priv fn add_new_files(mut files: Vec<str>, more: [str]) { for file in more { if !files.contains(file) { files.push(file.clone()) } } }
+
+// Where each level begins, counted from `first_byte`, and where the last one ends.
+fn TextureImage.level_offsets(texture_image: TextureImage) -> Vec<u64> {
+    let offsets: Vec<u64> = [0]
+    for level in 0..texture_image.level_count {
+        let width = std.num.max(texture_image.width >> level.to_u32(), 1)
+        let height = std.num.max(texture_image.height >> level.to_u32(), 1)
+        offsets.push(offsets[level] + texture_image.format.image_bytes(width, height))
+    }
+    offsets
+}
+
+// The copy into the memory of the graphics card is a frame of its own, and nobody waits for it. Each frame that begins later finds the texture whole. A frame whose parts are reserved already runs before the copy, so it must not draw with the texture.
+pub fn TextureImage.upload(texture_image: TextureImage, gpu: platform.Gpu) -> platform.Texture needs { platform.Rt } {
+    let texture = gpu.create_texture_with(platform.TextureDescriptor { format: texture_image.format, w: texture_image.width, h: texture_image.height, levels: texture_image.level_count })
+    let offsets = texture_image.level_offsets()
+    let parts = [platform.TextureUpload { to: platform.TexturePlace { level }, offset: offsets[level] } for level in 0..texture_image.level_count]
+    let frame = gpu.begin_frame()
+    frame.upload_texture(texture, texture_image.data.view_of()[texture_image.first_byte..], parts)
+    frame.commit(false)
     texture
 }
 
@@ -72,13 +102,15 @@ priv fn premultiply(mut pixels: Vec<u8>, tables: ColorTables) {
     }
 }
 
-priv fn make_mip_levels(move pixels: Vec<u8>, full_width: u64, full_height: u64, tables: ColorTables) -> Vec<Vec<u8>> {
-    let levels: Vec<Vec<u8>> = [move pixels]
+priv fn with_mip_levels(move pixels: Vec<u8>, full_width: u64, full_height: u64, tables: ColorTables) -> Vec<u8> {
+    let levels = move pixels
+    let first_byte: u64 = 0
     let width = full_width
     let height = full_height
     while width > 1 || height > 1 {
-        let smaller = halve(levels[levels.len() - 1], width, height, tables)
-        levels.push(move smaller)
+        let smaller = halve(levels.view_of()[first_byte..], width, height, tables)
+        first_byte = levels.len()
+        levels.append_copy(smaller)
         width = std.num.max(width / 2, 1)
         height = std.num.max(height / 2, 1)
     }

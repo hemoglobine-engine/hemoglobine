@@ -8,6 +8,8 @@
 #include "model_textures.slang"
 #include "instance_effects.slang"
 #include "flat_renderer_outlines.slang"
+#include "flat_renderer_materials.slang"
+#include "flat_renderer_surroundings.slang"
 
 [shader("fragment")]
 float4 light_fs(Full in) : SV_Target {
