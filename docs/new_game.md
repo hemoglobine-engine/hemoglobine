@@ -267,10 +267,39 @@ All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.
 - A press does not wait while the game is paused. `consume` takes a press away from the frame and from the steps.
 - A game without `App` calls `Actions.update` with `keeps_for_steps: true` when its steps read presses.
 - `ActionMap.key_label(action, app.input.last_device)` gives the name of the key for a hint on the screen. `last_device` is the keyboard or the gamepad, whichever the player used last.
-- The screens of the engine take `controls.Actions<controls.MenuAction>`. Give the game one action `Menu(controls.MenuAction)`, bind it with `controls.default_menu_bindings`, and read it with `Actions.select`. `samples/room/keys.blood` shows this.
+- The screens of the engine take `controls.Actions<controls.MenuAction>`. Give the game one action `Menu(controls.MenuAction)`, bind it with `controls.default_menu_bindings`, and read it with `Actions.select`. `samples/room/commands.blood` shows this.
 - `menus.BindingsPage` is a ready page where the player changes the keys. A game with its own look gives rectangles to `menus.BindingEditor` and draws them itself. When the new key belongs to another action, the two actions swap their keys.
 - `ActionMap.save` writes only the bindings that the player changed, and `ActionMap.load` reads them at the start. `ActionMap.reset` gives the default ones back. `samples/starter` shows the page and the file.
 - `Window.rumble` shakes the gamepad.
+
+## Things to use
+
+Give each thing that the player can use an `interaction.Target`: a `kind` of your own, a place, a size and a height. This is a door, an item and a person from `samples/room`:
+
+```blood
+@derive(Copy, Eq) enum Interactable { Door, Barrel, Ida }
+
+let targets = [
+    interaction.Target { kind: Interactable.Door, position: math.Vec3.new(-1.4, 0.0, 2.41), half_size: math.Vec2.new(0.49, 0.03), height: 2.1 }
+    interaction.Target { kind: Interactable.Barrel, position: math.Vec3.new(3.55, -0.15, 2.35), half_size: math.Vec2.new(0.3, 0.3), height: 0.84 }
+    interaction.Target { kind: Interactable.Ida, position: math.Vec3.new(-1.0, -0.15, -4.4), half_size: math.Vec2.new(0.22, 0.22), height: 1.75 }
+]
+let interactor = interaction.Interactor { position, foot_height, look_direction }
+let best_index = interaction.find_best_target(interactor, targets, .None, 1.6, { i => match targets[i].kind {
+    .Door | .Ida => .Some(0)
+    .Barrel => if apples_in_barrel > 0 { .Some(1) } else { .None }
+} })
+if best_index is .Some(i) { use_thing(targets[i].kind) }
+```
+
+- The last argument gives the rank of the thing at index `i`. Rank 0 wins over rank 1, also when the thing of rank 1 is nearer. The highest rank is 15.
+- Between things of the same rank the nearest one wins. A thing in the look direction counts as half a metre nearer. `Interactor.facing_bonus` changes that.
+- The rank `.None` means that the player cannot use the thing now. Here the barrel is empty.
+- `find_best_target` returns the index in `targets`, or `.None` when nothing is in reach. The number 1.6 is the reach in metres.
+- `position` is the middle of the bottom of the thing. `axis` is the direction of `half_size.x` on the ground.
+- A target with a `building_id` can be used only when the third argument is the same id. So nobody uses the sofa through the wall.
+- `raycast_targets(targets, ray, max_distance, building_id)` returns the index and the distance of the first target on a ray. Make the ray with `View.screen_to_ray`. It does not know the reach, so check `interactor.distance_to(target, reach)`.
+- `samples/room/interactions.blood` asks the ray first and then the nearest thing. The targets come from `metadata/interaction` in `room.tscn`.
 
 ## Saves
 
@@ -297,7 +326,7 @@ save.Worker.release(move save_worker)
 - `app.take_save_events()` tells what is done: `Saved`, `Loaded` with the state, or `SaveFailed` and `LoadFailed` with the reason. Read the state with `state.decode<GameState>()`. The log also gets each error.
 - A number of the state must be below 100 million, because a larger one is mostly a fault of the game. Save a full u64, such as a seed or a time in milliseconds, as `save.JsonU64`. `rand.Pcg` and `rand.GameRandom` save themselves.
 - `app.saves.slot_list` is the list of slots for `menus.Screen`. `app.saves.has_unsaved_progress()` tells whether steps ran since the last save.
-- `samples/starter` shows all of it.
+- `samples/starter` shows all of it with a small state. `samples/room` shows it with the save states of the journal, the map, the stats, the dialogue, the music, the radio and the camera.
 - `app.save` makes the text of the state in the frame. A game with a state of many megabytes uses `save.Manager` with its own type, as `samples/save_and_replay` does. Then the worker makes the text.
 
 ## Sound
@@ -307,6 +336,27 @@ save.Worker.release(move save_worker)
 - `app.set_sound_loop`, `app.set_engine_sounds` and `app.set_music` set what goes on. `app.set_volume` and `app.set_group_volume` take a volume from 0 to 1.
 - The player hears from the camera of `begin_scene`. `app.set_listener` sets another place, for example the head of the hero.
 - Without an audio setup these calls do nothing. So the rules can call them in a run without sound.
+
+## Where to look
+
+| You want | File |
+|---|---|
+| The smallest whole game: menu, settings, one save slot, fixed steps | `samples/starter/game.blood` |
+| A loop that runs in a window and in a script | `samples/starter/main.blood` |
+| Things to use, their ranks and the ray of the mouse | `samples/room/interactions.blood` |
+| A level from a Godot scene, with walls and things to use | `samples/room/level.blood` |
+| A person who walks, runs and has a camera | `samples/room/game.blood`, `samples/room/rules.blood` |
+| Keys, mouse and gamepad with contexts | `samples/room/commands.blood` |
+| One state for a save, and how to restore it | `samples/room/rules.blood`, `samples/room/session.blood` |
+| Settings in a file, and what each setting does | `samples/room/menu.blood` |
+| Sounds | `samples/room/sounds.blood`, `Session.play_sounds` in `samples/room/session.blood` |
+| Each ready screen of the engine with one `ui.ScreenStack` | `samples/room/screens.blood` |
+| An inventory with a pack and a belt | `samples/room/backpack.blood` |
+| A picture of a character in a screen | `samples/room/player_portrait.blood` |
+| Particles and decals | `samples/room/sparks.blood`, `samples/room/decals.blood` |
+| A fight with turns, without a grid | `samples/room/water_fight.blood` |
+| A fight on a grid, with cover and fog of war | `samples/tactics/game.blood` |
+| Hills and water | `samples/hills` |
 
 ## Units and axes
 
