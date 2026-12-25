@@ -31,9 +31,9 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
         let x = top.x / app.renderer.view.w * app.canvas.w
         let y = top.y / app.renderer.view.h * app.canvas.h
         let _ = app.canvas.draw_text(x, y, if paused { "Paused" } else { "Press Space to pause" }, 16.0, 600, 0.0, app.canvas.draw_list.theme.text, .Center)
-        app.present(mut runner, context, application.Scene { focus_point: math.Vec3.ZERO, sky })
+        app.present(mut runner, move context, application.Scene { focus_point: math.Vec3.ZERO, sky })
     }
-    app.stop(mut runner)?
+    app.stop(move runner)?
 }
 ```
 

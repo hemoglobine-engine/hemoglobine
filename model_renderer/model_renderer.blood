@@ -8,11 +8,12 @@ priv const WHOLE_MODEL: u32 = 0xffffffff
 
 @derive(Copy, Eq) pub struct ModelHandle { priv index: u64, priv generation: u32 }
 
-@derive(Copy) priv struct GroupBuffers { id: u64, vertices: platform.Buffer, tints: platform.Buffer, indices: platform.Buffer, panes: platform.Buffer, texture_coordinates: Option<platform.Buffer> }
+@derive(Copy) priv struct GroupBuffers { id: u64, vertices: platform.BufferRef, tints: platform.BufferRef, indices: platform.BufferRef, panes: platform.BufferRef, texture_coordinates: Option<platform.BufferRef> }
 
-@derive(Copy) priv struct GroupTexture { group_id: u64, texture: platform.Texture }
+/// The owner of what the models of one group share.
+priv struct GroupResources { group_id: u64, buffers: Vec<platform.Buffer>, textures: Vec<platform.Texture> }
 
-priv struct ModelEntry { group: str, generation: u32, is_loaded: bool = true, model: models.Model, buffers: GroupBuffers, first_index: u64, first_pane: u32, first_lod_key: u32 = 0, textures: Vec<platform.Texture> = [] }
+priv struct ModelEntry { group: str, generation: u32, is_loaded: bool = true, model: models.Model, buffers: GroupBuffers, first_index: u64, first_pane: u32, first_lod_key: u32 = 0, textures: Vec<platform.TextureRef> = [] }
 
 @derive(Copy) priv struct TransparentItem { distance: f32, instance: u32, pane: u32 }
 
@@ -32,7 +33,7 @@ pub struct Renderer {
     priv transparent_depth_state: platform.DepthState
     priv next_group_id: u64 = 0
     priv entries: Vec<ModelEntry>
-    priv group_textures: Vec<GroupTexture> = []
+    priv group_resources: Vec<GroupResources> = []
     priv lod_key_count: u64
     priv instance_rows: Vec<f32>
     priv bone_rows: Vec<f32>
@@ -100,17 +101,24 @@ pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: st
         for i in 0..mesh.vertex_count() { tints.push(if mesh.tints.len() > 0 { mesh.tints[i] } else { 0xffffff }) }
         for pane in mesh.panes { panes.push(ModelPane { a: platform.float4_from(pane.a, pane.lod_end), b: platform.float4_from(pane.b, pane.group.to_f32()), c: platform.float4_from(pane.c, 0.0) }) }
     } }
+    let (vertex_buffer, tint_buffer, index_buffer, pane_buffer) = (gpu.create_buffer_u32(vertices), gpu.create_buffer_u32(tints), gpu.create_buffer_u32(indices), gpu.create_buffer_of(panes))
     let buffers = GroupBuffers {
-        id: renderer.next_group_id, vertices: gpu.create_buffer_u32(vertices), tints: gpu.create_buffer_u32(tints), indices: gpu.create_buffer_u32(indices), panes: gpu.create_buffer_of(panes)
-        texture_coordinates: if texture_coordinates.is_empty() { .None } else { .Some(gpu.create_buffer_f32(texture_coordinates)) }
+        id: renderer.next_group_id, vertices: vertex_buffer.as_ref(), tints: tint_buffer.as_ref(), indices: index_buffer.as_ref(), panes: pane_buffer.as_ref(), texture_coordinates: .None
+    }
+    let resources = GroupResources { group_id: buffers.id, buffers: [move vertex_buffer, move tint_buffer, move index_buffer, move pane_buffer], textures: [] }
+    if !texture_coordinates.is_empty() {
+        let coordinate_buffer = gpu.create_buffer_f32(texture_coordinates)
+        buffers.texture_coordinates = .Some(coordinate_buffer.as_ref())
+        resources.buffers.push(move coordinate_buffer)
     }
     renderer.next_group_id += 1
-    let uploaded: Vec<platform.Texture> = []
+    let uploaded: Vec<platform.TextureRef> = []
     for texture_image in textures {
         let texture = texture_image.upload(gpu)
-        uploaded.push(texture)
-        renderer.group_textures.push(GroupTexture { group_id: buffers.id, texture })
+        uploaded.push(texture.as_ref())
+        resources.textures.push(move texture)
     }
+    renderer.group_resources.push(move resources)
     let handles: Vec<ModelHandle> = []
     for mesh in move meshes {
         let number = handles.len()
@@ -119,7 +127,7 @@ pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: st
         model.indices = []
         model.tints = []
         model.texture_coordinates = []
-        let model_textures: Vec<platform.Texture> = []
+        let model_textures: Vec<platform.TextureRef> = []
         for file in model.texture_files { if find_texture(textures, file) is .Some(index) { model_textures.push(uploaded[index]) } }
         let entry = ModelEntry { group: group.clone(), generation: 0, model: move model, buffers, first_index: first_indices[number], first_pane: first_panes[number], textures: move model_textures }
         let slot = renderer.find_free_entry()
@@ -142,22 +150,29 @@ priv fn find_texture(textures: [TextureImage], file: str) -> Option<u64> {
 }
 
 pub fn Renderer.unload_models(mut renderer: Renderer, group: str, mut instances: Instances) needs { platform.Rt } {
-    let buffers_freed = false
+    let unloaded_group: Option<u64> = .None
     for index in 0..renderer.entries.len() {
         if !renderer.entries[index].is_loaded || renderer.entries[index].group != group { continue }
         instances.remove_model(ModelHandle { index, generation: renderer.entries[index].generation })
         renderer.entries[index].is_loaded = false
         renderer.entries[index].generation += 1
-        if !buffers_freed {
-            let buffers = renderer.entries[index].buffers
-            for buffer in [buffers.vertices, buffers.tints, buffers.indices, buffers.panes] { buffer.free() }
-            if buffers.texture_coordinates is .Some(buffer) { buffer.free() }
-            for group_texture in renderer.group_textures { if group_texture.group_id == buffers.id { group_texture.texture.free() } }
-            renderer.group_textures.retain { group_texture => group_texture.group_id != buffers.id }
-            buffers_freed = true
-        }
+        unloaded_group = .Some(renderer.entries[index].buffers.id)
     }
+    if unloaded_group is .Some(group_id) { renderer.free_group(group_id) }
     renderer.assign_lod_keys()
+}
+
+priv fn Renderer.free_group(mut renderer: Renderer, group_id: u64) needs { platform.Rt } {
+    let all_resources = std.mem.take(mut renderer.group_resources)
+    for resources in move all_resources {
+        if resources.group_id != group_id {
+            renderer.group_resources.push(move resources)
+            continue
+        }
+        let GroupResources { buffers, textures, .. } = move resources
+        for buffer in move buffers { buffer.free() }
+        for texture in move textures { texture.free() }
+    }
 }
 
 priv fn Renderer.find_free_entry(renderer: Renderer) -> Option<u64> {
