@@ -75,7 +75,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `appearance` | The looks of a person: features from a name, equipment slots and what lies under them, clothes fitted to the body, one skinned mesh | `data_tables`, `models`, `rand` |
 | `pathfinding` | Path search on foot and on wheels, links such as jumps and ladders, search on a second task, cached paths, the trail that a leader walked, and all cells within a movement cost, on a flat map or on the ground and on floors. Units that stand in cells. `PathFollowers` walks many people, each to an own goal, and `FlowField` leads many to the same targets. Both notice a changed cell | `asset_cache`, `interfaces` |
 | `spatial_index` | An index of points that move: who is in a circle, in a box, along a line, or nearest. Layers tell sides apart | `interfaces` |
-| `crowds` | Many bodies that push each other apart by radius and weight, get knocked back, and stay out of walls | `geometry`, `interfaces`, `spatial_index` |
+| `crowds` | Many bodies that push each other apart by radius and weight, get knocked back, and stay out of walls | `interfaces`, `spatial_index` |
 | `locomotion` | Procedural movement of any rig on legs, on wings or on wheels: gaits, foot planting, IK, joint limits, springs, additive layers | `interfaces`, `skeleton` |
 | `effects` | Effects that change no rule: particles, droplets, surface marks, footprints, ripples, tracers, throws, ropes | `geometry`, `rand` |
 | `destruction` | Hit points of objects, their damage stages, falling trees and bridges, a pool of destructible objects | `copy_on_write`, `interfaces` |
