@@ -192,6 +192,25 @@ let ground_type = terrain.kinds.at(x, z)
 - `road_weights` has one value for each point of the height grid, from 0 beside a road to 1 on it. Use it to mix the colour of the ground.
 - `holes` are the outlines of the tunnel mouths. The ground has no surface there. Give them to `landscape_view`.
 
+## Traffic
+
+```blood
+let lanes = roads.LaneGraph.new(network)
+let cars = traffic.Traffic.new(lanes, traffic.TrafficConfig { car_count: 30 }, [traffic.CarSize {}, traffic.CarSize { length: 7.5, width: 2.3 }], seed)
+cars.fill(lanes, player_position)
+
+let obstacles = [traffic.Obstacle { position: player_position, radius: 0.5 }]                        // In each fixed step
+cars.step(lanes, player_position, obstacles, app.steps.seconds, { position => is_in_view(position) })
+for i in 0..cars.cars.len() { if cars.cars[i].is_active { draw_car(i, cars.pose(i, app.steps.fraction)) } }   // In each frame
+```
+
+- The car at index `i` always has the size at `i % sizes.len()`. So the game can keep one model for each index.
+- `variation` is a random number that a car gets when it appears. Pick the paint with it.
+- A car appears only between `min_spawn_distance` and `max_spawn_distance` from the player, and only where the last argument returns false. Beyond `remove_distance` it goes away.
+- `CarPose.angle` is 0 along x and grows toward z, as in `vehicles`. `travelled_distance` turns the wheels.
+- For a car near the player that must drive with real physics, call `set_guided(i, true)`. Then drive it with `vehicles.Driver` along `append_path_ahead`, and report its place with `guide` in each step. The other cars keep their distance to it.
+- A save does not need the cars. Call `fill` after a load.
+
 ## Crates, balls and barrels
 
 ```blood
