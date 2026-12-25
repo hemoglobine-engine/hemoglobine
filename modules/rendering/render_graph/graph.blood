@@ -1,5 +1,8 @@
 namespace render_graph
 
+// The task pool of Blood ends an extra thread that had no work for this long (Blood 0.0.22, std/rt/sync.blood, `CARRIER_IDLE_NS`).
+priv const THREAD_IDLE_NANOSECONDS: u64 = 5_000_000_000
+
 // The passes of one frame, in the order in which the graphics card runs them. The graph never changes that order. It checks it, and it records all passes that it has got at the same time on all workers.
 //
 //     graph.begin_frame(frame)
@@ -43,8 +46,8 @@ struct Pass<P> { pass: P, name: str, kind: PassKind, first_target: u64 = 0, targ
 // `parts` says into how many parts the caller can cut a render pass, such as one for each lamp or one for each draw. A worker gets one or more parts that follow each other. Only a render pass can have more than one.
 @derive(Copy) pub struct PassSize { pub draws: u64 = 1, pub parts: u64 = 1 }
 
-// What one worker has recorded in this frame. Worker 0 is the thread that calls `record`.
-@derive(Copy) pub struct WorkerTime { pub seconds: f64 = 0.0, pub allocations: u64 = 0, priv thread: u64 }
+// What one worker has recorded in this frame. Worker 0 is the thread that calls `record`. The seconds are 0 for a worker that has recorded nothing, and its thread may be gone.
+@derive(Copy) pub struct WorkerTime { pub seconds: f64 = 0.0, pub allocations: u64 = 0, priv thread: u64, priv last_record_time: u64 }
 
 pub fn Graph.new<P: Copy + std.Portable + std.Storable>(gpu: platform.Gpu, upload_chunk_bytes: u64) -> Graph<P> { Graph { upload_memory: gpu.create_upload_memory(0, upload_chunk_bytes) } }
 
@@ -184,22 +187,31 @@ fn Pass.begin_render<P>(pass: Pass<P>, frame: platform.Frame, targets: [platform
 }
 
 priv fn Graph.finish_jobs<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>) {
-    if graph.workers.is_empty() { graph.workers.push(WorkerTime { thread: std.perf.thread_id() }) }
+    let now = std.perf.now_ns()
+    if graph.workers.is_empty() { graph.workers.push(WorkerTime { thread: std.perf.thread_id(), last_record_time: now }) }
     // Backwards, so that each job gets the same arena again in the next frame.
     for i in 0..graph.job_count {
         let job = graph.job_count - 1 - i
         // `record` has to run all jobs that it gets.
         assert graph.jobs[job].part.is_none()
         if graph.jobs[job].upload.take() is .Some(arena) { graph.upload_memory.arenas.push(move arena) }
-        let worker = graph.find_or_add_worker(graph.jobs[job].thread)
+        let worker = graph.find_or_add_worker(graph.jobs[job].thread, now)
+        graph.workers[worker].last_record_time = now
         graph.workers[worker].seconds += graph.jobs[job].seconds
         graph.workers[worker].allocations += graph.jobs[job].allocations
     }
     graph.recorded_count = graph.passes.len()
 }
 
-priv fn Graph.find_or_add_worker<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, thread: u64) -> u64 {
+// A new thread takes the place of one that has recorded nothing for so long that it may be gone. So the list does not grow with each thread that comes and goes.
+priv fn Graph.find_or_add_worker<P: Copy + std.Portable + std.Storable>(mut graph: Graph<P>, thread: u64, now: u64) -> u64 {
     for i in 0..graph.workers.len() { if graph.workers[i].thread == thread { return i } }
-    graph.workers.push(WorkerTime { thread })
+    for i in 1..graph.workers.len() {
+        if now - graph.workers[i].last_record_time >= THREAD_IDLE_NANOSECONDS {
+            graph.workers[i].thread = thread
+            return i
+        }
+    }
+    graph.workers.push(WorkerTime { thread, last_record_time: now })
     graph.workers.len() - 1
 }
