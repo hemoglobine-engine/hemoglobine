@@ -1,0 +1,105 @@
+namespace mountains
+
+priv const TITLE: str = "Mountains"
+priv const GRID: landscape.HeightGrid = landscape.HeightGrid { cols: 1025, rows: 1025, spacing: 2.0 }
+priv const HEIGHTS_VERSION: u32 = 1
+priv const TALLEST_RIDGE: f32 = 260.0
+priv const FLIGHT_SPEED: f32 = 0.9
+priv const TURN_SPEED: f32 = 80.0
+priv const PITCH_SPEED: f32 = 40.0
+priv const ZOOM_SPEED: f32 = 1.2
+priv const HOURS_PER_SECOND: f32 = 1.5
+priv const EDGE_MARGIN: f32 = 60.0
+priv const FIELD_OF_VIEW: f32 = 45.0
+priv const HELP: str = "W A S D: Move    Arrow Keys: Turn    Q E: Zoom    T: Pass Time"
+
+struct Flight { position: math.Vec2, heading: f32 = 35.0, pitch: f32 = 24.0, distance: f32 = 180.0, hour: f32 = 7.5 }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    provide { platform.Rt, asset_cache.Pages, std.tasks.PoolTasks } {
+        try { run()? } catch {
+            platform.GpuError { message: what } | platform.AudioError { message: what } | fonts.FontError { message: what } | application.ScriptError { message: what } | asset_cache.CacheError { message: what } => {
+                std.sys.Stdio.eprintln("$TITLE: $what")
+                return 1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("$TITLE: cannot read $path")
+                return 1
+            }
+        }
+    }
+    0
+}
+
+fn ridge_height(x: f32, z: f32) -> f32 {
+    let height: f32 = 0.0
+    let (cell, share) = (520.0f32, 0.5f32)
+    for _ in 0..7 {
+        let ridge = 1.0 - (2.0 * rand.value_noise(x, z, cell) - 1.0).abs()
+        height += share * ridge * ridge
+        cell *= 0.5
+        share *= 0.42
+    }
+    TALLEST_RIDGE * height * height
+}
+
+fn ground_color(point: landscape_view.LandscapePoint) -> math.Vec3 {
+    let grass = math.Vec3.new(0.30, 0.40, 0.18)
+    let rock = math.Vec3.new(0.42, 0.40, 0.38)
+    let snow = math.Vec3.new(0.90, 0.92, 0.96)
+    let covered = if point.position.y > 0.45 * TALLEST_RIDGE { snow } else { grass }
+    covered.lerp(rock, std.f32.clamp((point.steepness - 0.6) * 3.0, 0.0, 1.0))
+}
+
+fn run() needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+        fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError, application.ScriptError, asset_cache.CacheError } {
+    let config = application.AppConfig {
+        title: TITLE, shader_dirs: ["../../shaders"], font: "../hello/assets/fonts/IBMPlexSans.ttf", script: application.ScriptConfig.from_arguments()
+        shader_files: ["landscape_ground"], shader_headers: [landscape_view.shader_header()]
+    }
+    let app = application.App.new(config)?
+    let terrain = landscape.Terrain.from_heights(GRID, [ridge_height((i % GRID.cols).to_f32() * 2.0, (i / GRID.cols).to_f32() * 2.0) for i in 0..GRID.cols * GRID.rows])
+    let key = asset_cache.Key.new()
+    key.add_number(HEIGHTS_VERSION)
+    let cache = asset_cache.open("out/ground.cache", key.hash())?
+    let ground = landscape_view.LandscapeGround.new(app.renderer.gpu, app.shaders, terrain, mut cache, { point => ground_color(point) })?
+    let flight = Flight { position: math.Vec2.new(0.5 * terrain.width(), 0.5 * terrain.depth()) }
+    let runner = app.start(config)
+    while !app.input.quit_requested {
+        let .Some(context) = app.next_frame(mut runner) else { continue }
+        flight.update(app.input, terrain, context.dt)
+        let focus_point = math.Vec3.new(flight.position.x, terrain.height(flight.position.x, flight.position.y), flight.position.y)
+        let _ = app.begin_scene(camera.Camera.orbit(focus_point, flight.heading, flight.pitch, flight.distance, FIELD_OF_VIEW))
+        let _ = app.canvas.draw_text(24.0, app.canvas.h - 24.0, HELP, ui.semibold(15.0), app.canvas.draw_list.theme.text, .Left)
+        ground.update(app.renderer.gpu, context.frame, terrain, app.renderer.view)
+        let sky = skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour: flight.hour.to_f64(), latitude: 47.0 })
+        let ground_heights = landscape_view.ground_heights_near(terrain, app.renderer.view, focus_point)
+        let scene = application.Scene { focus_point, sky, ground_heights: .Some(ground_heights) }
+        let shadow_pass = app.begin_shadow_pass(context.frame, scene)
+        ground.draw_shadows(shadow_pass.pass, app.renderer.sun_view(), app.renderer.view, terrain)
+        let surface_pass = app.draw_surfaces(context.frame, move shadow_pass)
+        ground.draw(surface_pass.pass, app.renderer.view)
+        let scene_pass = app.light_surfaces(context.frame, move surface_pass)
+        app.present_scene(mut runner, move context, move scene_pass)
+    }
+    app.stop(move runner)?
+}
+
+fn Flight.update(mut flight: Flight, input: platform.Input, terrain: landscape.Terrain, seconds: f32) {
+    flight.heading += key_axis(input, .Right, .Left) * TURN_SPEED * seconds
+    flight.pitch = std.f32.clamp(flight.pitch + key_axis(input, .Up, .Down) * PITCH_SPEED * seconds, 8.0, 80.0)
+    flight.distance = std.f32.clamp(flight.distance * std.f32.exp(key_axis(input, .E, .Q) * ZOOM_SPEED * seconds), 30.0, 900.0)
+    if input.is_down(.T) { flight.hour = (flight.hour + HOURS_PER_SECOND * seconds) % 24.0 }
+    let axes = camera.Camera.orbit(math.Vec3.ZERO, flight.heading, flight.pitch, 1.0, FIELD_OF_VIEW)
+    let right = geometry.xz(axes.right)
+    let forward = math.Vec2.new(right.y, -right.x)
+    let direction = right.scale(key_axis(input, .A, .D)).add(forward.scale(key_axis(input, .S, .W)))
+    let moved = flight.position.add(direction.scale(FLIGHT_SPEED * flight.distance * seconds))
+    flight.position = math.Vec2.new(
+        std.f32.clamp(moved.x, EDGE_MARGIN, terrain.width() - EDGE_MARGIN), std.f32.clamp(moved.y, EDGE_MARGIN, terrain.depth() - EDGE_MARGIN)
+    )
+}
+
+fn key_axis(input: platform.Input, negative: platform.Key, positive: platform.Key) -> f32 {
+    (if input.is_down(positive) { 1.0f32 } else { 0.0 }) - (if input.is_down(negative) { 1.0f32 } else { 0.0 })
+}

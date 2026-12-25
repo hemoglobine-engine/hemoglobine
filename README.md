@@ -79,6 +79,8 @@ samples/hills/run.sh
 
 `samples/forest` is a hilly forest with grass and a lake. A figure walks through it with the camera behind it. R starts and ends rain, F does the same with snow, and N changes between day and night. It needs no model file, and it uses `plants_view`, `water_view`, `weather_view`, `ground_view` and `application`. `samples/forest/run.sh` starts it.
 
+`samples/mountains` is a mountain range of two kilometres. You fly over it, and T passes the time, so the shadows of the ridges move. It uses `landscape`, `landscape_view` and `asset_cache`. `samples/mountains/run.sh` starts it.
+
 `samples/country_roads` is a road network with crossings, 40 cars, a route and a round minimap. The ground loads behind a loading page. It uses `roads`, `traffic`, `minimap`, `ground_view` and `menus`. The roads are in `roads.json`. `samples/country_roads/run.sh` starts it.
 
 `samples/room/run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.

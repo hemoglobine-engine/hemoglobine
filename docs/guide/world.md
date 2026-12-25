@@ -121,13 +121,18 @@ ground.draw(surface_pass.pass, app.renderer.view)
 
 - `terrain` is a `landscape.Terrain` that starts at x 0 and z 0. `cache_key` must change with the heights.
 - The config needs the shader file `landscape_ground` and the header `landscape_view.shader_header()`, and `main` provides `asset_cache.Pages` too.
-- The hills cast shadows when the game draws them into the shadow map of the sun. Give the heights of the ground near the focus point in `Scene.ground_heights`:
+- The hills cast shadows when the game draws them into the shadow map of the sun. `Scene.ground_heights` keeps the map sharp under a low sun:
 
 ```blood
+let ground_heights = landscape_view.ground_heights_near(terrain, app.renderer.view, focus_point)
+let scene = application.Scene { focus_point, sky, ground_heights: .Some(ground_heights) }
 let shadow_pass = app.begin_shadow_pass(context.frame, scene)
 ground.draw_shadows(shadow_pass.pass, app.renderer.sun_view(), app.renderer.view, terrain)
 let surface_pass = app.draw_surfaces(context.frame, move shadow_pass)
 ```
+
+- The shadows reach 1.6 times the distance from the camera to the focus point, and at most 420 metres.
+- `samples/mountains` shows all of this on a ground of two kilometres.
 
 ### A large ground behind a loading page
 
