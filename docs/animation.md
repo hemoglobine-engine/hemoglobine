@@ -69,7 +69,7 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
 
 Never call a clip good before steps 4, 6 and 9. Never loosen a limit to pass the check.
 
-A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with its speed, its cycle and the share of time on the ground. For a walk, `stance_knee` gives the bend of the knee in degrees in the middle of the stance (5 to 10). The height of the hips follows from it. Then add it to a blend space in `humanoid.states.json`.
+A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with its speed, its cycle and the share of time on the ground. The arms follow the legs: a hand is most ahead when the foot of the other side is. `clearance` is the height of the foot in the air, and `clearance_pace` moves its highest point: below 0.8 it comes earlier. For a walk, `stance_knee` gives the bend of the knee in degrees in the middle of the stance (5 to 10). The height of the hips follows from it. Then add it to a blend space in `humanoid.states.json`.
 
 In a gait with a flight (`duty` below 0.5), the height of the body follows from the time when each foot lands and from its own `duty`. `pitch` rocks the trunk about the centre of mass once in each cycle: `middle` and `degrees` lean it forward, and `at` is the phase at which the chest is lowest. A gallop needs it: the chest is up when the hind legs push, and down when the fore legs carry. `rounds` (60) is the most rounds that the solver may take. The studio prints how many it took: at the limit the solve was cut off, so give a gallop more.
 
@@ -248,7 +248,7 @@ The free depth is the depth at which a strap of that length hangs between those 
 - `twisted body` counts for a body that lies or falls too.
 - The bend of a knee starts at the hip joint of the measured body: `BodyMoment.thighs`.
 - `wrong gait` counts only for a clip that loops, travels and holds no prop. `motion_faults` does not measure it.
-- A game measures the gait of its own characters with `GaitKind.faults`. `GaitKind` says which faults count: the swing of the hips in `Walk`, `Crouch` and `Run`, and the carrying knee only in `Walk`. `Crawl` has only its own faults. A built clip on the body of a game has passed the check of the swing before: give `is_checked_clip`. `BodyMoment.feet_down` says which foot is on the ground, and `BodyMoment.planted` which foot stays on its place in the whole motion.
+- A game measures the gait of its own characters with `GaitKind.faults`. `GaitKind` says which faults count: the swing of the hips in `Walk`, `Crouch` and `Run`, a hand that swings with the foot of its own side in `Walk` and `Run` without a prop, and the carrying knee only in `Walk`. `Crawl` has only its own faults. A built clip on the body of a game has passed the check of the swing before: give `is_checked_clip`. `BodyMoment.feet_down` says which foot is on the ground, and `BodyMoment.planted` which foot stays on its place in the whole motion.
 - `GaitKind.carrying_knee` gives the bend of the knee as the legs pass and as the heel lands, and `animation_check.hip_move` gives how far the hips move and turn from the first moment. Use them for a report without a limit.
 - A shoulder at the butt holds a prop alone for 0.25 s, no longer.
 - A prop needs the points `muzzle` and `butt` for the last two faults.
