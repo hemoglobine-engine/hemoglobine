@@ -1,0 +1,221 @@
+namespace character_view
+
+pub struct Figure {
+    pub model: u64
+    pub matrices: Vec<f32>
+    pub hidden: u32 = 0
+    pub colors: Vec<u32> = []
+    pub shown: bool = true
+    pub casts: bool = true
+    pub moves: bool = true
+    pub holder: u32 = 0
+}
+
+@derive(Copy) priv struct Stage { first: u64, count: u64, mark: u32 }
+
+priv struct Model { verts: plat.Buf, index: plat.Buf, bases: Vec<u64>, stages: Vec<Vec<Stage>>, colors: Vec<u32>, middle: math.Vec3, radius: f32, height: f32, bones: u64 }
+
+@derive(Copy) priv struct Seen { key: u32, lo: math.Vec3, hi: math.Vec3, deep: f32, hidden: u32, shown: bool, casts: bool, moves: bool, holder: u32 }
+
+@derive(Copy) priv struct Call { model: u32, base: u64, index: u64, count: u64, first: u64, many: u64 }
+
+@derive(Copy) pub enum Who { Eye, Still, Mover, Caster, Near(math.Vec3, f32, u32) }
+
+pub struct Characters {
+    priv faces: plat.Pipe
+    priv shade: plat.Pipe
+    priv writes: plat.Depth
+    priv models: Vec<Model>
+    priv rows: Vec<u32>
+    priv bones: Vec<f32>
+    priv colors: Vec<u32>
+    priv seen: Vec<Seen>
+    priv order: Vec<u64>
+    priv shown: Vec<u32>
+    priv calls: Vec<Call>
+    priv ends: Vec<u64>
+    priv row_ring: plat.Ring
+    priv bone_ring: plat.Ring
+    priv color_ring: plat.Ring
+    priv shown_ring: plat.Ring
+}
+
+priv const LEVELS: u32 = 8
+priv const NONE: u32 = 0xffff_ffff
+priv const LEVEL_PX: [f32; 3] = [640.0, 220.0, 70.0]
+priv const LEAST_PX: f32 = 2.0
+priv const REACH: f32 = 0.75
+
+pub fn Characters.new(gpu: plat.Gpu, shaders: shading.Shaders) -> Characters needs { plat.Rt, std.sys.Fs } fails { plat.GpuError, std.sys.IoError } {
+    let lib = shaders.lib(gpu, "character")?
+    let faces = gpu.pipe(lib, plat.PipeDesc { vs: "character_vs", fs: "character_fs", colors: [.Rgba16F, .Rgba8], depth: .Some(.Depth32F) })?
+    let shade = gpu.pipe(lib, plat.PipeDesc { vs: "character_cast_vs", fs: "", colors: [], depth: .Some(.Depth32F) })?
+    let room: u64 = 4096
+    Characters {
+        faces, shade, writes: gpu.depth(.Greater, true), models: [], rows: [], bones: [], colors: [], seen: [], order: [], shown: [], calls: [], ends: [],
+        row_ring: gpu.ring(room), bone_ring: gpu.ring(room), color_ring: gpu.ring(room), shown_ring: gpu.ring(room),
+    }
+}
+
+priv fn Model.new(gpu: plat.Gpu, made: character.Character) -> Model needs { plat.Rt } {
+    let verts: Vec<u32> = []
+    let index: Vec<u32> = []
+    let bases: Vec<u64> = []
+    let stages: Vec<Vec<Stage>> = []
+    for level in made.levels {
+        bases.push(verts.len() * 4)
+        let own: Vec<Stage> = []
+        for part in level.parts { own.push(Stage { first: index.len() + part.first, count: part.count, mark: part.mark }) }
+        stages.push(move own)
+        verts.append_copy(level.vertices)
+        index.append_copy(level.indices)
+    }
+    if verts.len() == 0 { verts.push(0) }
+    if index.len() == 0 { index.push(0) }
+    Model {
+        verts: gpu.buf_u32(verts), index: gpu.buf_u32(index), bases: move bases, stages: move stages, colors: made.colors.clone(), middle: made.skeleton.bones[0].rest,
+        radius: made.skeleton.height * REACH, height: made.skeleton.height, bones: made.skeleton.bones.len()
+    }
+}
+
+pub fn Characters.add(mut characters: Characters, gpu: plat.Gpu, made: character.Character) -> u64 needs { plat.Rt } {
+    characters.models.push(Model.new(gpu, made))
+    characters.models.len() - 1
+}
+
+pub fn Characters.replace(mut characters: Characters, gpu: plat.Gpu, model: u64, made: character.Character) needs { plat.Rt } {
+    characters.models[model].verts.free()
+    characters.models[model].index.free()
+    characters.models[model] = Model.new(gpu, made)
+}
+
+priv fn Model.level(model: Model, px: f32) -> u64 {
+    let level: u64 = 0
+    while level < 3 && level + 1 < model.stages.len() && px < LEVEL_PX[level] { level += 1 }
+    level
+}
+
+pub fn Characters.start(mut characters: Characters, figures: [Figure], view: optics.View, mut movers: shadows.Movers) {
+    characters.rows.clear()
+    characters.bones.clear()
+    characters.colors.clear()
+    characters.seen.clear()
+    characters.order.clear()
+    characters.shown.clear()
+    characters.calls.clear()
+    characters.ends.clear()
+    for i in 0..figures.len() {
+        let figure: view Figure = figures[i]
+        let m = figure.model
+        let whole = figure.matrices.len() >= characters.models[m].bones * 12
+        let at = if whole { moved(figure.matrices, characters.models[m].middle) } else { math.Vec3.ZERO }
+        let radius = characters.models[m].radius
+        let lo = at.sub(math.Vec3.splat(radius))
+        let hi = at.add(math.Vec3.splat(radius))
+        let far = view.cam.eye.sub(view.cam.eye.max(lo).min(hi)).length()
+        let px = characters.models[m].height * view.px_per_m(view.cam.eye.distance(at))
+        let key = if whole && px >= LEAST_PX && (figure.shown || figure.casts) { m.to_u32() * LEVELS + characters.models[m].level(px).to_u32() } else { NONE }
+        characters.rows.push((characters.bones.len() / 4).to_u32())
+        characters.rows.push(characters.colors.len().to_u32())
+        if key != NONE {
+            characters.bones.append_copy(figure.matrices)
+            for c in 0..characters.models[m].colors.len() {
+                let color = if c < figure.colors.len() { figure.colors[c] } else { characters.models[m].colors[c] }
+                characters.colors.push(color)
+            }
+            characters.order.push(key.to_u64() << 32 | i)
+            if figure.moves && figure.casts { movers.add(at, radius, far) }
+        }
+        characters.seen.push(Seen {
+            key, lo, hi, deep: far, hidden: figure.hidden, shown: figure.shown, casts: figure.casts, moves: figure.moves, holder: figure.holder
+        })
+    }
+    characters.order.sort_u64()
+}
+
+priv fn moved(m: [f32], p: math.Vec3) -> math.Vec3 {
+    math.Vec3.new(m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3], m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7], m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11])
+}
+
+pub fn Characters.gather(mut characters: Characters, see: optics.Sight, who: Who, within: f32) -> u64 {
+    let eye = who is Who.Eye
+    let key = NONE
+    let hidden: u32 = 0
+    let first = characters.shown.len()
+    for n in 0..characters.order.len() {
+        let i = characters.order[n] & 0xffff_ffff
+        let seen = characters.seen[i]
+        if !see.sees(seen.lo, seen.hi) { continue }
+        let sharp = seen.moves && seen.deep <= within
+        let takes = match who {
+            Who.Eye => seen.shown
+            Who.Still => seen.casts && !sharp
+            Who.Mover => seen.casts && sharp
+            Who.Caster => seen.casts
+            Who.Near(at, reach, holder) => seen.casts && (seen.holder == 0 || seen.holder != holder) && at.sub(at.max(seen.lo).min(seen.hi)).length_sq() <= reach * reach
+        }
+        if !takes { continue }
+        let without = if eye { seen.hidden } else { 0u32 }
+        if seen.key != key || without != hidden {
+            characters.close(key, hidden, first)
+            key = seen.key
+            hidden = without
+            first = characters.shown.len()
+        }
+        characters.shown.push(i.to_u32())
+    }
+    characters.close(key, hidden, first)
+    characters.ends.push(characters.calls.len())
+    characters.ends.len() - 1
+}
+
+priv fn Characters.close(mut characters: Characters, key: u32, hidden: u32, first: u64) {
+    let many = characters.shown.len() - first
+    if key == NONE || many == 0 { return }
+    let model = (key / LEVELS).to_u64()
+    let level = (key % LEVELS).to_u64()
+    let base = characters.models[model].bases[level]
+    let open = false
+    for k in 0..characters.models[model].stages[level].len() {
+        let stage = characters.models[model].stages[level][k]
+        if stage.mark & hidden != 0 {
+            open = false
+            continue
+        }
+        if open {
+            let last = characters.calls.len() - 1
+            characters.calls[last].count += stage.count
+        } else {
+            characters.calls.push(Call { model: model.to_u32(), base, index: stage.first, count: stage.count, first, many })
+            open = true
+        }
+    }
+}
+
+pub fn Characters.send(mut characters: Characters) needs { plat.Rt } {
+    if characters.shown.len() == 0 { return }
+    characters.row_ring.next(characters.rows.len() * 4).put_u32(0, characters.rows)
+    characters.bone_ring.next(characters.bones.len() * 4).put_f32(0, characters.bones)
+    characters.color_ring.next(characters.colors.len() * 4).put_u32(0, characters.colors)
+    characters.shown_ring.next(characters.shown.len() * 4).put_u32(0, characters.shown)
+}
+
+pub fn Characters.draw(characters: Characters, pass: plat.Pass, view: optics.View, list: u64, shade: bool) needs { plat.Rt } {
+    let from = if list > 0 { characters.ends[list - 1] } else { 0 }
+    let to = characters.ends[list]
+    if from == to { return }
+    pass.pipe(if shade { characters.shade } else { characters.faces })
+    pass.depth(characters.writes)
+    pass.cull(if shade { .None } else { .Back })
+    pass.vdata(0, view.data)
+    pass.vbuf(3, characters.row_ring.now(), 0)
+    pass.vbuf(5, characters.color_ring.now(), 0)
+    pass.vbuf(6, characters.bone_ring.now(), 0)
+    for k in from..to {
+        let call = characters.calls[k]
+        let model = call.model.to_u64()
+        pass.vbuf(2, characters.models[model].verts, call.base)
+        pass.vbuf(4, characters.shown_ring.now(), call.first * 4)
+        pass.indexed(characters.models[model].index, call.index, call.count, call.many)
+    }
+}
