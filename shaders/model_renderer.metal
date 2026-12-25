@@ -13,9 +13,7 @@ static inline float3 placed(constant Stand& s, constant float4* bones, const dev
     return stood(s, p);
 }
 
-vertex SolidV solid_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], const device uint* verts [[buffer(2)]],
-                       constant Stand* stands [[buffer(3)]], const device uint* shown [[buffer(4)]], const device uint* tints [[buffer(5)]],
-                       constant float4* bones [[buffer(6)]]) {
+vertex SolidV solid_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], MODEL_ARGS, MODEL_TINT_ARGS) {
     constant Stand& s = stands[shown[k]];
     SolidV o;
     o.at = to_clip(v, placed(s, bones, verts + i * 9, o.n));
@@ -25,8 +23,7 @@ vertex SolidV solid_vs(uint i [[vertex_id]], uint k [[instance_id]], constant Vi
 }
 
 struct CastV { float4 at [[position]]; };
-vertex CastV solid_cast_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], const device uint* verts [[buffer(2)]],
-                            constant Stand* stands [[buffer(3)]], const device uint* shown [[buffer(4)]], constant float4* bones [[buffer(6)]]) {
+vertex CastV solid_cast_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], MODEL_ARGS) {
     float3 n;
     CastV o;
     o.at = to_clip(v, placed(stands[shown[k]], bones, verts + i * 9, n));
