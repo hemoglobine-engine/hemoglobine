@@ -1,0 +1,379 @@
+namespace rigid_bodies
+
+priv const EDGE_TOLERANCE: f32 = 0.001
+priv const CLOSEST_POINT_TOLERANCE: f32 = 0.0001
+priv const CLOSEST_POINT_PASSES: u64 = 8
+priv const SHORTEST_AXIS_SQ: f32 = 1.0e-4
+priv const SHORTEST_OFFSET_SQ: f32 = 1.0e-10
+priv const LYING_LIMIT: f32 = 0.17
+priv const STANDING_LIMIT: f32 = 0.985
+priv const CAP_CORNERS: u64 = 8
+priv const MAX_POINTS: u64 = 16
+priv const MAX_CONTACTS: u64 = 4
+priv const SIDE_NORMAL_LIMIT: f32 = 0.5
+priv const STEEPEST_CLEARANCE: f32 = 4.0
+priv const SWEEP_PASSES: u64 = 16
+priv const SMALLEST_FACING: f32 = 0.1
+priv const DEPTH_TOLERANCE: f32 = 0.005
+
+/// The direction from the first shape to the second one in which they lie farthest apart. A negative distance is an overlap.
+@derive(Copy) struct Separation { normal: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, distance: f32 = std.f32.NEG_INFINITY }
+
+/// `position` lies in the middle between the two surfaces, and `normal` points to the second body.
+@derive(Copy) struct ContactPoint { position: math.Vec3, normal: math.Vec3, separation: f32 }
+
+@derive(Copy) struct ContactPoints { points: [ContactPoint; 16], count: u64 = 0 }
+
+@derive(Copy) priv struct Polygon { points: [math.Vec3; 16], count: u64 = 0 }
+
+fn separation_along(first: Convex, second: Convex, normal: math.Vec3) -> f32 { normal.dot(second.support(normal.neg()).sub(first.support(normal))) }
+
+priv fn Separation.test_direction(mut best: Separation, first: Convex, second: Convex, normal: math.Vec3, tolerance: f32) {
+    let distance = separation_along(first, second, normal)
+    if distance <= best.distance + tolerance { return }
+    best.normal = normal
+    best.distance = distance
+}
+
+priv fn Separation.test_axis(mut best: Separation, first: Convex, second: Convex, axis: math.Vec3, tolerance: f32) {
+    let unit = axis.normalize_or_zero()
+    if unit == math.Vec3.ZERO { return }
+    let direction = if unit.dot(second.center.sub(first.center)) < 0.0 { unit.neg() } else { unit }
+    best.test_direction(first, second, direction, tolerance)
+    if first.is_sloped() || second.is_sloped() { best.test_direction(first, second, direction.neg(), tolerance) }
+}
+
+priv fn Separation.test_faces(mut best: Separation, first: Convex, second: Convex, owner: Convex) {
+    if owner.kind == .Round { return }
+    best.test_axis(first, second, owner.axis_y, 0.0)
+    if owner.kind == .Cylinder { return }
+    best.test_axis(first, second, owner.axis_x, 0.0)
+    best.test_axis(first, second, owner.axis_z, 0.0)
+    if owner.is_sloped() { best.test_axis(first, second, owner.top_normal(), 0.0) }
+}
+
+priv fn Convex.edge_count(convex: Convex) -> u64 {
+    match convex.kind {
+        .Round => if convex.half_size.y > 0.0 { 1 } else { 0 }
+        .Box => 3
+        .Cylinder => 1
+    }
+}
+
+priv fn Convex.edge(convex: Convex, index: u64) -> math.Vec3 { if index == 0 { convex.axis_y } else if index == 1 { convex.axis_x } else { convex.axis_z } }
+
+priv fn closest_offset(first: Convex, second: Convex, on_axis: bool) -> math.Vec3 {
+    let on_second = second.center
+    let on_first = first.center
+    for _ in 0..CLOSEST_POINT_PASSES {
+        on_first = first.closest_point(on_second, on_axis)
+        on_second = second.closest_point(on_first, on_axis)
+    }
+    on_second.sub(on_first)
+}
+
+/// Stops as soon as the shapes lie farther apart than `margin`.
+fn find_separation(first: Convex, second: Convex, margin: f32) -> Separation {
+    let best = Separation {}
+    best.test_faces(first, second, first)
+    best.test_faces(first, second, second)
+    if best.distance > margin { return best }
+    if first.kind != .Box || second.kind != .Box {
+        let offset = closest_offset(first, second, false)
+        if offset.length_sq() > SHORTEST_OFFSET_SQ { best.test_direction(first, second, offset.normalize_or_zero(), CLOSEST_POINT_TOLERANCE) }
+        if best.distance > margin { return best }
+    }
+    if first.kind == .Cylinder || second.kind == .Cylinder {
+        let offset = closest_offset(first, second, true)
+        for owner in [first, second] {
+            if owner.kind != .Cylinder { continue }
+            let radial = owner.radial(offset)
+            if radial.length_sq() > SHORTEST_OFFSET_SQ { best.test_axis(first, second, radial, CLOSEST_POINT_TOLERANCE) }
+        }
+    }
+    for i in 0..first.edge_count() { for k in 0..second.edge_count() {
+        let axis = first.edge(i).cross(second.edge(k))
+        if axis.length_sq() < SHORTEST_AXIS_SQ { continue }
+        best.test_axis(first, second, axis, EDGE_TOLERANCE)
+        if best.distance > margin { return best }
+    } }
+    // Two balls with the same middle have no axis.
+    if best.distance == std.f32.NEG_INFINITY { best.distance = separation_along(first, second, best.normal) }
+    best
+}
+
+priv fn Polygon.new() -> Polygon { Polygon { points: [math.Vec3.ZERO; 16] } }
+
+priv fn Polygon.add(mut polygon: Polygon, point: math.Vec3) {
+    if polygon.count == MAX_POINTS { return }
+    polygon.points[polygon.count] = point
+    polygon.count += 1
+}
+
+priv fn Polygon.center(polygon: Polygon) -> math.Vec3 {
+    let sum = math.Vec3.ZERO
+    for i in 0..polygon.count { sum = sum.add(polygon.points[i]) }
+    sum.scale(1.0 / std.num.max(polygon.count, 1).to_f32())
+}
+
+/// Zero for a point and for a line.
+priv fn Polygon.normal(polygon: Polygon, facing: math.Vec3) -> math.Vec3 {
+    if polygon.count < 3 { return math.Vec3.ZERO }
+    let normal = polygon.points[1].sub(polygon.points[0]).cross(polygon.points[2].sub(polygon.points[0])).normalize_or_zero()
+    if normal.dot(facing) < 0.0 { normal.neg() } else { normal }
+}
+
+/// The face, the line or the point of the shape that lies farthest along a direction.
+priv fn Convex.face(convex: Convex, direction: math.Vec3) -> Polygon {
+    let face = Polygon.new()
+    if convex.kind == .Box {
+        convex.add_box_face(mut face, direction)
+        return face
+    }
+    let along = direction.dot(convex.axis_y)
+    let line = convex.axis_y.scale(convex.half_size.y)
+    if convex.half_size.y > 0.0 && along.abs() < LYING_LIMIT {
+        let side = if convex.kind == .Round { direction } else { convex.radial(direction).normalize_or_zero() }
+        let middle = convex.center.add(side.scale(convex.radius))
+        face.add(middle.sub(line))
+        face.add(middle.add(line))
+    } else if convex.kind == .Cylinder && along.abs() > STANDING_LIMIT {
+        let middle = if along < 0.0 { convex.center.sub(line) } else { convex.center.add(line) }
+        for i in 0..CAP_CORNERS {
+            let (sin, cos) = std.f32.sin_cos(std.f32.TAU * i.to_f32() / CAP_CORNERS.to_f32())
+            face.add(middle.add(convex.axis_x.scale(cos * convex.radius)).add(convex.axis_z.scale(sin * convex.radius)))
+        }
+    } else { face.add(convex.support(direction)) }
+    face
+}
+
+priv fn Convex.add_box_face(convex: Convex, mut face: Polygon, direction: math.Vec3) {
+    let half = convex.half_size
+    let along_x = direction.dot(convex.axis_x)
+    let along_z = direction.dot(convex.axis_z)
+    let along_y = direction.dot(convex.axis_y)
+    if along_y > 0.0 { along_y = direction.dot(convex.top_normal()) }
+    if along_y.abs() >= along_x.abs() && along_y.abs() >= along_z.abs() {
+        for (x, z) in [(-half.x, -half.z), (half.x, -half.z), (half.x, half.z), (-half.x, half.z)] { face.add(convex.corner(x, z, along_y > 0.0)) }
+    } else if along_x.abs() >= along_z.abs() {
+        let x = if along_x < 0.0 { -half.x } else { half.x }
+        for (z, is_top) in [(-half.z, false), (-half.z, true), (half.z, true), (half.z, false)] { face.add(convex.corner(x, z, is_top)) }
+    } else {
+        let z = if along_z < 0.0 { -half.z } else { half.z }
+        for (x, is_top) in [(-half.x, false), (-half.x, true), (half.x, true), (half.x, false)] { face.add(convex.corner(x, z, is_top)) }
+    }
+}
+
+/// Cuts off what lies on the outer side of a plane.
+priv fn Polygon.clip(polygon: Polygon, origin: math.Vec3, outside: math.Vec3) -> Polygon {
+    let result = Polygon.new()
+    for i in 0..polygon.count {
+        let from = polygon.points[i]
+        let to = polygon.points[(i + 1) % polygon.count]
+        let from_distance = from.sub(origin).dot(outside)
+        let to_distance = to.sub(origin).dot(outside)
+        if from_distance <= 0.0 { result.add(from) }
+        // The way back along a line of two points would add each cut twice.
+        if polygon.count == 2 && i == 1 { continue }
+        if (from_distance <= 0.0) != (to_distance <= 0.0) { result.add(from.lerp(to, from_distance / (from_distance - to_distance))) }
+    }
+    result
+}
+
+priv fn Polygon.clip_to(polygon: Polygon, reference: Polygon, reference_normal: math.Vec3) -> Polygon {
+    let middle = reference.center()
+    let result = polygon
+    for i in 0..reference.count {
+        let from = reference.points[i]
+        let side = reference.points[(i + 1) % reference.count].sub(from).cross(reference_normal)
+        result = result.clip(from, if side.dot(middle.sub(from)) > 0.0 { side.neg() } else { side })
+    }
+    result
+}
+
+fn ContactPoints.new() -> ContactPoints { ContactPoints { points: [ContactPoint { position: math.Vec3.ZERO, normal: math.Vec3.Y, separation: 0.0 }; 16] } }
+
+priv fn ContactPoints.add(mut contacts: ContactPoints, position: math.Vec3, normal: math.Vec3, separation: f32) {
+    if contacts.count == MAX_POINTS { return }
+    contacts.points[contacts.count] = ContactPoint { position, normal, separation }
+    contacts.count += 1
+}
+
+priv fn ContactPoints.add_segment_pair(mut contacts: ContactPoints, first: Polygon, second: Polygon, found: Separation) {
+    let from = first.points[0]
+    let first_line = first.points[1].sub(from)
+    let second_line = second.points[1].sub(second.points[0])
+    let length_sq = first_line.length_sq()
+    if first_line.cross(second_line).length_sq() > 0.01 * length_sq * second_line.length_sq() {
+        let closest = math.closest_seg_seg(from, first.points[1], second.points[0], second.points[1])
+        contacts.add(closest.point_a.lerp(closest.point_b, 0.5), found.normal, found.distance)
+        return
+    }
+    let start = std.f32.clamp(second.points[0].sub(from).dot(first_line) / length_sq, 0.0, 1.0)
+    let end = std.f32.clamp(second.points[1].sub(from).dot(first_line) / length_sq, 0.0, 1.0)
+    let to_middle = found.normal.scale(found.distance * 0.5)
+    contacts.add(from.add(first_line.scale(start)).add(to_middle), found.normal, found.distance)
+    if (end - start).abs() > 0.001 { contacts.add(from.add(first_line.scale(end)).add(to_middle), found.normal, found.distance) }
+}
+
+/// The points where two shapes touch. `needs_overlap` gives no point when their faces do not lie above each other.
+fn find_contacts(first: Convex, second: Convex, found: Separation, margin: f32, needs_overlap: bool) -> ContactPoints {
+    let contacts = ContactPoints.new()
+    let normal = found.normal
+    let first_face = first.face(normal)
+    let second_face = second.face(normal.neg())
+    let to_middle = normal.scale(found.distance * 0.5)
+    if first_face.count == 1 && !needs_overlap {
+        contacts.add(first_face.points[0].add(to_middle), normal, found.distance)
+        return contacts
+    }
+    if second_face.count == 1 && !needs_overlap {
+        contacts.add(second_face.points[0].sub(to_middle), normal, found.distance)
+        return contacts
+    }
+    if first_face.count == 2 && second_face.count == 2 {
+        contacts.add_segment_pair(first_face, second_face, found)
+        return contacts
+    }
+    let first_normal = first_face.normal(normal)
+    let second_normal = second_face.normal(normal.neg())
+    let is_first_reference = second_face.count < 3 || first_face.count >= 3 && first_normal.dot(normal) + 0.01 >= -second_normal.dot(normal)
+    let reference = if is_first_reference { first_face } else { second_face }
+    let reference_normal = if is_first_reference { first_normal } else { second_normal }
+    let incident = if is_first_reference { second_face } else { first_face }
+    let outward = if is_first_reference { normal } else { normal.neg() }
+    let facing = reference_normal.dot(outward)
+    if facing > SMALLEST_FACING {
+        let clipped = incident.clip_to(reference, reference_normal)
+        for i in 0..clipped.count {
+            let point = clipped.points[i]
+            let gap = std.f32.max(point.sub(reference.points[0]).dot(reference_normal) / facing, found.distance)
+            if gap <= margin { contacts.add(point.sub(outward.scale(gap * 0.5)), normal, gap) }
+        }
+    }
+    if contacts.count == 0 && !needs_overlap {
+        let point = (if is_first_reference { second } else { first }).support(outward.neg())
+        contacts.add(point.sub(outward.scale(found.distance * 0.5)), normal, found.distance)
+    }
+    contacts.keep_outermost()
+    contacts
+}
+
+/// Keeps one of the deepest points and the three others that span the largest area with it.
+priv fn ContactPoints.keep_outermost(mut contacts: ContactPoints) {
+    if contacts.count <= MAX_CONTACTS { return }
+    let normal = contacts.points[0].normal
+    let (tangent, bitangent) = tangents_of(normal)
+    // A slanted direction, so that two corners of a box do not tie.
+    let slanted = tangent.scale(0.8).add(bitangent.scale(0.6))
+    let deepest: u64 = 0
+    for i in 1..contacts.count { if contacts.points[i].separation < contacts.points[deepest].separation { deepest = i } }
+    let first = deepest
+    for i in 0..contacts.count {
+        if contacts.points[i].separation > contacts.points[deepest].separation + DEPTH_TOLERANCE { continue }
+        if contacts.points[i].position.dot(slanted) > contacts.points[first].position.dot(slanted) { first = i }
+    }
+    let origin = contacts.points[first].position
+    let second = first
+    for i in 0..contacts.count { if contacts.points[i].position.distance_sq(origin) > contacts.points[second].position.distance_sq(origin) { second = i } }
+    let line = contacts.points[second].position.sub(origin)
+    let left = first
+    let right = first
+    let left_area: f32 = 0.0
+    let right_area: f32 = 0.0
+    for i in 0..contacts.count {
+        let area = line.cross(contacts.points[i].position.sub(origin)).dot(normal)
+        if area > left_area {
+            left_area = area
+            left = i
+        }
+        if area < right_area {
+            right_area = area
+            right = i
+        }
+    }
+    let kept = ContactPoints.new()
+    for i in 0..contacts.count {
+        if i == first || i == second || i == left || i == right { kept.add(contacts.points[i].position, contacts.points[i].normal, contacts.points[i].separation) }
+    }
+    contacts = kept
+}
+
+fn tangents_of(normal: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let tangent = normal.cross(if normal.x.abs() < 0.7 { math.Vec3.X } else { math.Vec3.Z }).normalize_or_zero()
+    (tangent, normal.cross(tangent))
+}
+
+priv fn is_on_top(solid: Convex, body: Convex, seam_height: f32) -> bool {
+    let lowest = body.support(math.Vec3.NEG_Y)
+    lowest.y >= solid.top_height(lowest) - seam_height
+}
+
+/// A box or a cylinder that slides over the seam between two floors would stop at the side of the next floor. There the top of the floor counts.
+fn find_solid_contacts(solid: Convex, body: Convex, margin: f32, seam_height: f32) -> ContactPoints {
+    let found = find_separation(solid, body, margin)
+    if found.distance > margin { return ContactPoints.new() }
+    if body.kind == .Round || found.normal.y.abs() > SIDE_NORMAL_LIMIT || !is_on_top(solid, body, seam_height) { return find_contacts(solid, body, found, margin, false) }
+    let normal = solid.top_normal()
+    let over_top = Separation { normal, distance: separation_along(solid, body, normal) }
+    if over_top.distance > margin { return ContactPoints.new() }
+    find_contacts(solid, body, over_top, margin, true)
+}
+
+priv fn ContactPoints.add_ground_point<G: interfaces.Terrain>(mut contacts: ContactPoints, ground: G, point: math.Vec3, radius: f32, margin: f32) {
+    let at = math.Vec2.new(point.x, point.z)
+    let clearance = point.y - ground.height(at)
+    if clearance > (radius + margin) * STEEPEST_CLEARANCE { return }
+    let slope = ground.slope(at)
+    let normal = math.Vec3.new(-slope.x, 1.0, -slope.y).normalize_or_zero()
+    let separation = clearance * normal.y - radius
+    if separation <= margin { contacts.add(point.sub(normal.scale(radius + separation * 0.5)), normal, separation) }
+}
+
+fn find_ground_contacts<G: interfaces.Terrain>(ground: G, body: Convex, margin: f32) -> ContactPoints {
+    let contacts = ContactPoints.new()
+    let line = body.axis_y.scale(body.half_size.y)
+    match body.kind {
+        .Round => {
+            contacts.add_ground_point(ground, body.center.sub(line), body.radius, margin)
+            if body.half_size.y > 0.0 { contacts.add_ground_point(ground, body.center.add(line), body.radius, margin) }
+        }
+        .Box => {
+            for x in [-body.half_size.x, body.half_size.x] { for z in [-body.half_size.z, body.half_size.z] {
+                contacts.add_ground_point(ground, body.corner(x, z, false), 0.0, margin)
+                contacts.add_ground_point(ground, body.corner(x, z, true), 0.0, margin)
+            } }
+        }
+        .Cylinder => {
+            if body.axis_y.y.abs() > STANDING_LIMIT {
+                let bottom = body.face(math.Vec3.NEG_Y)
+                for i in 0..bottom.count { contacts.add_ground_point(ground, bottom.points[i], 0.0, margin) }
+            } else {
+                let down = body.radial(math.Vec3.NEG_Y).normalize_or_zero().scale(body.radius)
+                contacts.add_ground_point(ground, body.center.sub(line).add(down), 0.0, margin)
+                contacts.add_ground_point(ground, body.center.add(line).add(down), 0.0, margin)
+            }
+        }
+    }
+    contacts.keep_outermost()
+    contacts
+}
+
+/// How much of `travel` a body can go until it meets a solid, from 0 to 1. A solid that it touches at the start does not count.
+fn free_fraction(solid: Convex, body: Convex, travel: math.Vec3, touch_distance: f32, seam_height: f32) -> f32 {
+    let moved = body
+    let fraction: f32 = 0.0
+    for pass in 0..SWEEP_PASSES {
+        moved.center = body.center.add(travel.scale(fraction))
+        let found = find_separation(solid, moved, std.f32.INFINITY)
+        if found.distance <= touch_distance {
+            let is_seam = body.kind != .Round && found.normal.y.abs() <= SIDE_NORMAL_LIMIT && is_on_top(solid, moved, seam_height)
+            return if pass == 0 || is_seam { 1.0 } else { fraction }
+        }
+        let approach = -travel.dot(found.normal)
+        if approach < 1.0e-6 { return 1.0 }
+        fraction += (found.distance - touch_distance * 0.5) / approach
+        if fraction >= 1.0 { return 1.0 }
+    }
+    fraction
+}

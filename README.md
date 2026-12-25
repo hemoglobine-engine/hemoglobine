@@ -77,6 +77,8 @@ samples/hills/run.sh
 
 `samples/short_story` is a small yard with a house and a person who lost five lanterns. It opens with a cutscene, then a quest counts the lanterns, and a talk ends the quest in one of two ways. It has a tracker and a save slot (F5 and F9). It uses `cutscenes`, `quests`, `dialogue_screen` and `application`. The quest is in `quests.json` and the talk is in `talks.json`. `samples/short_story/run.sh` starts it.
 
+`samples/crates` is a yard with stacks of crates, balls, barrels and a ramp. You push them, throw balls and set off explosions. It uses `rigid_bodies` and `static_world`. `samples/crates/run.sh` starts it. With `--script "wait 10"` it opens no window and prints how many bodies are awake and the lowest position of all.
+
 The other samples run in the terminal. This command builds and runs one of them. Put its name in the first line, and arguments at the end of the second line.
 
 ```zsh

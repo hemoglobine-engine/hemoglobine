@@ -125,6 +125,38 @@ let _ = body.step(place, move_config, input, app.steps.seconds)
 - A walking body stops at deep water by itself. `static_world.Config.max_wading_depth` sets the depth.
 - `samples/hills` is a small program with all of this. `docs/modules.md` lists each question about the ground.
 
+## Crates, balls and barrels
+
+```blood
+let bodies = rigid_bodies.RigidBodies.new()
+let crate = bodies.add(rigid_bodies.BodyConfig { shape: .Box { width: 1.0, height: 1.0, depth: 1.0 }, position: math.Vec3.new(0.0, 3.0, 0.0), mass: 25.0 })
+let hits: Vec<rigid_bodies.Hit> = []
+
+// In each fixed step. `world` is a static_world.StaticWorld.
+hits.clear()
+let pusher = rigid_bodies.Pusher { position: feet, velocity }
+let free_place = bodies.push(pusher, app.steps.seconds)
+bodies.step(world.ground, world, app.steps.seconds, mut hits)
+
+// In each frame.
+let pose = bodies.pose(crate, app.steps.fraction)
+app.renderer.instances.update(instance_of_crate) { mut instance =>
+    instance.position = pose.position
+    instance.rotation = pose.rotation
+}
+```
+
+- `position` is the middle of the shape, as for the shapes of the renderer. The height of a cylinder and of a capsule lies along its y axis. Turn it with `rotation` to lay it down.
+- `push` moves what is in the way of a character. It gives back where the character then stands. Set the position of the character to it, or the character walks into heavy bodies.
+- `apply_impulse` hits a body at a point, and `explode` throws all bodies in a radius. Both take newton seconds: an impulse of 50 gives a body of 25 kg a speed of 2 m/s. A blast goes through walls.
+- A `Hit` tells how fast two things met, for a sound. A body that rests or slides gives none.
+- A pile that is still for half a second falls asleep and costs almost nothing. A touch wakes it. After a change of the world, such as an open door, call `wake_area`.
+- A fast body does not go through a wall or the ground. Between two bodies a very fast small one can still slip through.
+- Call `step` only with fixed steps. The same calls give the same result.
+- `save_state` holds all bodies, and saved handles stay valid. A pile that was awake can settle a little differently after a load.
+- The numbers in `rigid_bodies.Config` are in metres, kilograms and seconds. The mass of two bodies that touch should differ by less than 20 times.
+- `samples/crates` shows all of this but the save.
+
 ## Shapes without a file
 
 A first version of a game needs no models:
