@@ -6,7 +6,9 @@
 [[vk::binding(1, 1)]] [format("rgba16f")] WTexture2D<float4> map_out : register(u1);
 [[vk::binding(2, 1)]] Texture3D<float4> cloud_noise : register(t2);
 [[vk::binding(3, 1)]] Texture2D<float4> weather_map : register(t3);
-struct CloudFrame { float2 wind_offset; float2 spare; };
+[[vk::binding(4, 1)]] Texture2D<float4> previous_clouds : register(t4);
+// The quarter is negative for the first frame. The eye moves relative to the wind.
+struct CloudFrame { float2 wind_offset; float quarter; float steps; float4 relative_move; };
 [[vk::binding(2, 0)]] ConstantBuffer<CloudFrame> cloud_frame : register(b2);
 
 // The hash follows hash21 in camera.slang. Wrap the index before hashing so all three axes repeat.
@@ -122,4 +124,76 @@ void cloud_shadow_cs(uint2 cell : SV_DispatchThreadID) {
     for (int i = 0; i < 12; i++) depth += density_at(start + (i + 0.5) * step, false);
     float through = exp(-depth * length(step) * CLOUD_EXTINCTION);
     map_out.Store(cell, float4(through, 0, 0, 1));
+}
+
+// Henyey and Greenstein (1941), scaled by pi because a surface facing a light has its color here.
+[ForceInline] float phase_lobe(float cosine, float g) {
+    return 0.25 * (1 - g * g) / pow(max(1 + g * g - 2 * g * cosine, 1e-4), 1.5);
+}
+
+// Each octave scatters more evenly, loses energy and sees less extinction.
+// Hillaire, "Physically Based Sky, Atmosphere and Cloud Rendering in Frostbite" (2016).
+// No source for the two lobes, weights or step lengths used here.
+[ForceInline] float cloud_light(float3 point, float cosine) {
+    float depth = 0, distance = 0;
+    for (int i = 0; i < 5; i++) {
+        float step = 64 << i;
+        depth += density_at(point + view.sun.xyz * (distance + 0.5 * step), false) * step;
+        distance += step;
+    }
+    float light = 0, share = 1;
+    for (int octave = 0; octave < 3; octave++) {
+        float phase = lerp(phase_lobe(cosine, -0.2 * share), phase_lobe(cosine, 0.75 * share), 0.8);
+        light += share * phase * exp(-depth * CLOUD_EXTINCTION * share);
+        share *= 0.5;
+    }
+    return light;
+}
+
+// No source for the range or the cutoff. A ray close to the horizon fades into the haze.
+[ForceInline] float4 march_clouds(float3 eye, float3 direction, float first, float last) {
+    int samples = int(cloud_frame.steps);
+    float step = (last - first) / samples;
+    float3 ambient = clear_sky(float3(0, 1, 0));
+    float3 light = 0;
+    float through = 1;
+    float cosine = dot(direction, view.sun.xyz);
+    for (int i = 0; i < samples; i++) {
+        float distance = first + (i + 0.5) * step;
+        float3 point = eye + direction * distance;
+        float density = density_at(point, true) * (1 - smoothstep(32000.0, 64000.0, distance));
+        if (density <= 0) continue;
+        float height = (point.y - CLOUD_BASE) / CLOUD_THICKNESS;
+        float3 incoming = air.ground_light.rgb * cloud_light(point, cosine) + ambient * lerp(0.25, 1.0, height);
+        float kept = exp(-density * CLOUD_EXTINCTION * step);
+        light += through * (1 - kept) * incoming;
+        through *= kept;
+        if (through < 0.005) break;
+    }
+    return float4(light, through);
+}
+
+// Each frame computes one texel of every two by two square. The others look up the same part of the moving layer in the last frame.
+// A direction map covers the whole sky, including the part that a reflection sees outside the window.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void cloud_view_cs(uint2 cell : SV_DispatchThreadID) {
+    float2 angles = (float2(cell) / (CLOUD_VIEW_SIZE - 1) - 0.5) * float2(6.2831853, 3.14159265);
+    float3 direction = float3(cos(angles.x) * cos(angles.y), sin(angles.y), sin(angles.x) * cos(angles.y));
+    float3 eye = view.eye.xyz + float3(0, air.moon_light.w * 1000, 0);
+    float bottom = (CLOUD_BASE - eye.y) / direction.y, top = (CLOUD_BASE + CLOUD_THICKNESS - eye.y) / direction.y;
+    float first = max(0.0, min(bottom, top)), last = min(64000.0, max(bottom, top));
+    if (first >= last) {
+        map_out.Store(cell, float4(0, 0, 0, 1));
+        return;
+    }
+    uint quarter = (cell.x & 1) + 2 * (cell.y & 1);
+    if (cloud_frame.quarter >= 0 && quarter != uint(cloud_frame.quarter)) {
+        float3 previous = direction * (0.5 * (first + last)) + cloud_frame.relative_move.xyz;
+        if (dot(previous, previous) > 1e-6) {
+            map_out.Store(cell, sample_linear(previous_clouds, cloud_place(normalize(previous))));
+            return;
+        }
+    }
+    map_out.Store(cell, march_clouds(eye, direction, first, last));
 }

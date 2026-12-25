@@ -3,11 +3,11 @@
 // The cosines at the outer and the inner edge of the disc.
 constant float2 SUN_DISC = float2(0.99985, 0.99992), SUN_DISC_IN_GLASS = float2(0.9995, 0.9999);
 
-// The disc has its true size and place, and the air in front of it. Clouds dim it as `Sky.with_clouds` dims its light.
+// The disc has its true size and place. Only its light that gets through the air and clouds reaches the eye.
 static inline float3 sun_in_air(constant View& view, Air air, float3 direction) {
-    float share = 1 - smoothstep(0.95, 1.05, length(direction - air.data.sun.xyz) / SUN_RADIUS), height = camera_height(view, air.data), covered = air.data.night_light.w;
+    float share = 1 - smoothstep(0.95, 1.05, length(direction - air.data.sun.xyz) / SUN_RADIUS), height = camera_height(view, air.data);
     if (share <= 0) return 0;
-    return air.data.sun_light.rgb * transmittance_to_top(air.transmittance_table, height, direction.y) * (20 * share * disc_above_horizon(height, direction.y, 0.1 * SUN_RADIUS) * (1 - 0.95 * covered * sqrt(covered)));
+    return air.data.sun_light.rgb * transmittance_to_top(air.transmittance_table, height, direction.y) * (20 * share * disc_above_horizon(height, direction.y, 0.1 * SUN_RADIUS) * clouds_to(air.data, air.cloud_view, direction).a);
 }
 
 static inline float3 sky_with_sun(constant View& view, constant SkyData& sky_colors, Air air, float3 direction, float2 disc) {
@@ -43,5 +43,7 @@ static inline float3 clouded(constant View& view, constant SkyData& sky_colors, 
 
 static inline float3 sky_behind(constant View& view, constant SkyData& sky_colors, Air air, constant RenderSettings& settings, float2 pixel) {
     float3 direction = normalize(point_at(view, pixel, 1) - view.eye.xyz);
-    return clouded(view, sky_colors, settings, direction, sky_with_sun(view, sky_colors, air, direction, SUN_DISC));
+    float3 sky = sky_with_sun(view, sky_colors, air, direction, SUN_DISC);
+    if (has_air(air)) return sky;
+    return clouded(view, sky_colors, settings, direction, sky);
 }

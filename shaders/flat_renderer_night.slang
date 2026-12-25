@@ -1,6 +1,5 @@
 // The stars and the moon. They add their light to the sky behind the picture. flat_renderer_night.metal holds the same: change both.
-#include "flat_renderer_data.slang"
-#include "flat_renderer_sky.slang"
+#include "atmosphere.slang"
 
 // `NightSky.draw` binds them. tools/night_sky.py says what the two numbers of a star hold.
 [[vk::binding(2, 0)]] StructuredBuffer<uint2> stars : register(t2);
@@ -14,8 +13,7 @@ static const float4 NOWHERE = float4(2, 2, 0, 1);
 // What the clouds and the air leave of the light of a star.
 [ForceInline] float3 light_through_sky(float3 direction) {
     float height = camera_height();
-    float3 light = transmittance_to_top(height, direction.y) * (disc_above_horizon(height, direction.y, 0.1 * SUN_RADIUS) * (1 - 0.92 * air.night_light.w));
-    return has_clouds(direction) ? light * (1 - clouds_at(direction).density) : light;
+    return transmittance_to_top(height, direction.y) * (disc_above_horizon(height, direction.y, 0.1 * SUN_RADIUS) * clouds_to(direction).a);
 }
 
 struct StarVertex { float4 at : SV_Position; float2 place : PLACE; nointerpolation float3 light : LIGHT; };

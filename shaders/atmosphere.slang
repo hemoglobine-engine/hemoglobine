@@ -18,6 +18,18 @@ static const float3 CLOUD_COLOR = float3(0.95, 0.99, 1.08);
 // From a share of a side of a table to its place in the texture, so that 0 and 1 are the middles of the outer texels.
 [ForceInline] float2 table_place(float2 share, float2 size) { return (0.5 + share * (size - 1)) / size; }
 
+// A map of directions stays still as the camera turns. The first and last columns meet behind the negative x axis.
+[ForceInline] float2 cloud_place(float3 direction) {
+    float around = abs(direction.x) + abs(direction.z) < 1e-6 ? 0.5 : atan2(direction.z, direction.x) / 6.2831853 + 0.5;
+    return table_place(float2(around, asin(clamp(direction.y, -1.0, 1.0)) / 3.14159265 + 0.5), CLOUD_VIEW_SIZE);
+}
+
+// RGB is the light of the clouds and alpha is the share of the sky behind them that reaches the eye.
+[ForceInline] float4 clouds_to(float3 direction) {
+    if (air.ground_color.w <= 0) return float4(0, 0, 0, 1);
+    return sample_linear(cloud_view, cloud_place(direction));
+}
+
 // The share of the light that comes from outside of the air. The places in the table are those of Bruneton and Neyret, "Precomputed Atmospheric Scattering" (2008).
 [ForceInline] float3 transmittance_to_top(float height, float cosine) {
     float to_horizon = sqrt(height * (2 * GROUND_RADIUS + height)), longest = sqrt(AIR_HEIGHT * (2 * GROUND_RADIUS + AIR_HEIGHT)), shortest = AIR_HEIGHT - height;
