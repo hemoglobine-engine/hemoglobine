@@ -83,11 +83,12 @@
     }
 }
 
-[ForceInline] float4 sample_repeating(Texture2D<float4> image, float2 place) {
+// `bias` moves the mip level. A model gives it `view.texture_bias`.
+[ForceInline] float4 sample_repeating(Texture2D<float4> image, float2 place, float bias = 0) {
     __target_switch {
     case metal:
         __requirePrelude("constexpr sampler repeating_sampler(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(8));");
-        __intrinsic_asm "$0.sample(repeating_sampler, $1)";
-    default: return image.Sample(repeating_sampler_slot, place);
+        __intrinsic_asm "$0.sample(repeating_sampler, $1, bias($2))";
+    default: return image.SampleBias(repeating_sampler_slot, place, bias);
     }
 }

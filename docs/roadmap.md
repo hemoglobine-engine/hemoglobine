@@ -43,6 +43,8 @@ These files must compile without an edit. So every public call that they use kee
 
 - `flat_renderer` grows. There is no second renderer. A model without maps looks as it did.
 - People are drawn first into the surface targets, in a pass with the two old targets only: normal `Rgba16F` and tint `Rgba8`. Everything else follows with the new targets for material and motion. Their cleared value means "as before".
+- `flat_renderer_antialiasing.slang` joins the finished light with that of the frames before it, and brings it to the size of the window. It stands behind the scene pass, so glass, water and effects go through it too, and before the exposure, the lens and the film. The material target has a flag for what moves (`SURFACE_HAS_MOTION`) and one for what stands still (`SURFACE_STANDS_STILL`). Without both a pixel shows a person. There the shader looks at two places of the last picture, one for a person who stands still and one for a camera that follows, and takes more of the new frame. The light pass leaves the alpha of the light at 0, and what is drawn over it adds its cover. Light that is only added leaves no alpha, so the shader also compares the light with a copy from before the scene pass. Where something was drawn over the light, a pixel takes up to nine tenths of the new frame. Nothing else may write this alpha. Shining models have a pass of their own before the copy, because their motion is known.
+- What comes after the scene is one chain of pictures, in `finishing.blood`: the antialiasing, the exposure, the depth of field, the motion blur, the halo or the bloom, the table of the film and the output. Each pass takes the picture that the last one gave, and a part that is off has no pass and no textures. The exposure and the halo read the picture before the lens. The halo is on unless a game turns it off, and it keeps its look. A bloom takes its place when a game asks for one.
 - A slot of a shader has one owner. The table of slots stands here, and a new slot is added to it in the same commit.
 - The light has one file for each concern, so that several people can change it side by side. A new input is declared once, in its own file or in the header of its module, and no shader that lights a surface has to change.
 - The renderer is written in Slang. Until packing puts the compiled text into an app, each of its files has a twin in Metal that draws the same, also a new one, and both change together. After that only a file with a star keeps its twin, for the shaders of other modules that are still in Metal, until the last of these has moved.
@@ -63,6 +65,10 @@ These files must compile without an edit. So every public call that they use kee
 | The sum | `flat_renderer_lighting.slang`* | `reflected_light`, `lit_color` |
 | What the maps of a material say | `materials.slang` | `placed_corner`, `base_color`, `bumped_normal`, `occlusion_roughness_metal`, `emission_of`, `transmission_of`, `steadied_roughness` |
 | What a material draws over the lit picture | `flat_renderer_materials.slang` | The entry points for its light, for what is blended, for glass and for the mask of its outline |
+| How far a pixel has moved | `flat_renderer_motion.slang` | `place_in_last_view`, `distance_of` |
+| The lens and the shutter | `flat_renderer_depth_of_field.slang`, `flat_renderer_motion_blur.slang`, `flat_renderer_halo.slang`, `flat_renderer_bloom.slang` | the passes of `DepthOfFieldPasses`, `MotionBlurPasses`, `HaloPass` and `BloomPasses` |
+| The film | `flat_renderer_film.slang`, `flat_renderer_tone_curves.slang` | the passes of `FilmPasses`, `fits`, `agx`, `aces` |
+| The exposure | `flat_renderer_exposure.slang`, `flat_renderer_histogram.slang` | the passes of `AutoExposure`, `exposure_for` |
 
 ### Materials
 
@@ -138,10 +144,17 @@ Fragment buffers:
 | 3 | The lake | `water_view` | `lake` |
 | 3 | Colour of rain or snow | `weather_view` | `falling_weather` |
 | 3 | Light and colours | `portrait` | `portrait` |
-| 4 | Exposure | `flat_renderer` | `flat_renderer_exposure` |
+| 4 | Exposure | `flat_renderer` | `flat_renderer_exposure`, `flat_renderer_histogram` |
+| 4 | The share of the smaller picture | `flat_renderer` | `flat_renderer_bloom` |
+| 5 | The way of the eye since the last frame, the share of the new one | `flat_renderer` | `flat_renderer_antialiasing` |
+| 5 | Counts of the histogram | `flat_renderer` | `flat_renderer_histogram` |
+| 6 | The shutter | `flat_renderer` | `flat_renderer_motion_blur` |
+| 7 | The lens | `flat_renderer` | `flat_renderer_depth_of_field` |
+| 6, 7 | What the film does with the colours, the table of a game | `flat_renderer` | `flat_renderer_film`, for its table |
+| 8 | Vignette and grain | `flat_renderer` | `flat_renderer_film`, for the output |
 | 9 | Outlines | `model_renderer` | `flat_renderer_outlines` |
 | 10 | The ground | `landscape_view` | `landscape_ground` |
-| 11 | Settings of the picture | `flat_renderer` | `flat_renderer`, `lake`, `falling_weather` |
+| 11 | Settings of the picture | `flat_renderer` | `flat_renderer`, `flat_renderer_film`, `lake`, `falling_weather` |
 | 13 | The clusters of the lamps | `lighting` | `flat_renderer` |
 | 14, 15 | Fog of war, its levels | `flat_renderer` | `flat_renderer`, `lake`, `falling_weather` |
 | 16 | Numbers of a material | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
@@ -149,7 +162,7 @@ Fragment buffers:
 | 20, 21, 22 | Lamps, the list of each cluster, the shadow tiles of the lamps | `lighting` | `flat_renderer` |
 | 23 | Light from the surroundings on a matt surface | `environment_light` | `surroundings`, for `flat_renderer` |
 | 24 | The face of the cube map that is drawn | `flat_renderer` | `flat_renderer_surroundings` |
-| 29 | Size of the output | `flat_renderer` | `flat_renderer`, `flat_renderer_outlines` |
+| 29 | Size of the output | `flat_renderer` | `flat_renderer`, `flat_renderer_outlines`, `flat_renderer_antialiasing`, `flat_renderer_depth_of_field`, `flat_renderer_motion_blur`, `flat_renderer_bloom`, `flat_renderer_film` |
 
 Fragment textures:
 
@@ -159,8 +172,16 @@ Fragment textures:
 | 3 | Light of the sky | `flat_renderer` | `flat_renderer_ambient`, for the light pass |
 | 0, 1, 2 | Depth, normal, picture of a decal | `flat_renderer` | `flat_renderer`, for decals |
 | 0, 1, 2 | Depth, normal, depth maps of the sky | `skylight` | `skylight` |
-| 0, 1, 2 | Light, halo, exposure | `flat_renderer` | `flat_renderer`, for halo and output |
-| 0, 1 | Light, last exposure | `flat_renderer` | `flat_renderer_exposure` |
+| 0 to 3 | Light, halo or bloom, exposure, table of the film | `flat_renderer` | `flat_renderer_film` |
+| 0 | Light with its mip levels | `flat_renderer` | `flat_renderer_halo` |
+| 0, 1 | Light or the size itself, the next smaller size | `flat_renderer` | `flat_renderer_bloom` |
+| 0 to 3 | Depth, picture, far and near blur | `flat_renderer` | `flat_renderer_depth_of_field`, for the first and the last pass |
+| 0, 1 | Half picture or tiles, tiles around the pixel | `flat_renderer` | `flat_renderer_depth_of_field`, for the passes between them |
+| 0, 1 | Gathered far and near light | `flat_renderer` | `flat_renderer_depth_of_field`, for the median |
+| 0, 2, 4 | Depth, motion, material | `flat_renderer` | `flat_renderer_motion_blur`, for the ways |
+| 0, 1, 2 | Ways, longest ways of the tiles, picture | `flat_renderer` | `flat_renderer_motion_blur` |
+| 0, 1 | Light, last exposure | `flat_renderer` | `flat_renderer_exposure`, `flat_renderer_histogram` |
+| 0 to 5 | Depth, light, motion, last picture, material, light before the effects | `flat_renderer` | `flat_renderer_antialiasing` |
 | 0, 1, 2 | Mask, depth of the mask, depth of the scene | `flat_renderer` | `flat_renderer_outlines` |
 | 0 | Colour texture of a model | `model_renderer` | `model_renderer`, `model_pictures`, `flat_renderer` |
 | 0 | Large picture of a model | `flat_renderer` | `model_pictures` |
@@ -180,11 +201,13 @@ Compute buffers:
 |---|---|---|---|
 | 0 | What one dispatch computes | `environment_light` | `environment_light` |
 | 1 | Light on a matt surface, written | `environment_light` | `environment_light` |
+| 5 | Counts of the histogram | `flat_renderer` | `flat_renderer_histogram` |
 
 Compute textures:
 
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
+| 0 | Light | `flat_renderer` | `flat_renderer_histogram` |
 | 0 | One mip level of what is mirrored, or the table, written | `environment_light` | `environment_light` |
 | 1 | The sky in a cube map | `environment_light` | `environment_light` |
 
@@ -276,7 +299,7 @@ A slot is declared at the level of the file, never on a parameter of an entry po
 
 - The header writes a slot whose number is a constant of the module. A texture that `shader_library.begin_fullscreen_pass` binds by its order has no such constant, so its slot stands in the `.slang` file itself.
 - Without `register` Metal takes any free number and nothing says so. Without `vk::binding` the compiler stops with an error.
-- A storage texture (`RWTexture2D`, `WTexture2D`) ignores every number on Metal. It takes the first free texture number in the order of the declarations. Look at the Metal text in the cache before you bind one.
+- A storage texture (`RWTexture2D`, `WTexture2D`) ignores every number on Metal. It takes the first free texture number in the order of the declarations. Every texture of the whole file counts, also those that the entry point does not use, so a new texture anywhere changes the number. In a file with many of them write into a buffer, or use a fullscreen pass. Look at the Metal text in the cache before you bind one.
 - Two things in one slot of one entry point stop the compiler of Metal. Nothing finds them for Vulkan.
 - Metal counts the slots of the vertex shader and those of the fragment shader apart, and Vulkan does not. So in one pipeline a number of a buffer, or of a texture, means the same thing in both shaders. If the vertex shader has its corners in buffer 2, the fragment shader cannot have constants there: Vulkan could not make the pipeline. Nothing finds this, because `spirv-val` sees one entry point at a time.
 - The pipelines of `flat_renderer` that draw models also keep this rule for their buffers among each other, so one layout can serve them all.

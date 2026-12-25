@@ -11,14 +11,15 @@
 #include "flat_renderer_materials.slang"
 #include "flat_renderer_surroundings.slang"
 
+// The alpha stays 0 until something is drawn over the light, so that the antialiasing knows where that is.
 [shader("fragment")]
 float4 light_fs(Full in) : SV_Target {
     float2 pixel = in.at.xy;
     float depth = surface_depth[uint2(pixel)];
-    if (depth <= 0) return float4(sky_behind(pixel), 1);
+    if (depth <= 0) return float4(sky_behind(pixel), 0);
     SurfacePoint surface = read_surface(pixel, depth);
     Open sky = open_sky_at(pixel, surface);
-    return fogged(float4(lit_color(weathered(surface, sky.all), sky), 1), surface.position);
+    return float4(fogged(float4(lit_color(weathered(surface, sky.all), sky), 1), surface.position).rgb, 0);
 }
 
 struct EmissionVertex { float4 at : SV_Position; float3 position : POSITION; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
@@ -162,53 +163,11 @@ float4 glass_fs(GlassV in) : SV_Target {
     return fogged(with_instance_light(glass, instance_light(in.p, in.emissive, in.flash)), in.p) * in.opacity;
 }
 
-[ForceInline] float3 fits(float3 c) {
-    float low = min(c.r, min(c.g, c.b));
-    c -= low < 0.08 ? low - 6.25 * low * low : 0.04;
-    float top = max(c.r, max(c.g, c.b));
-    if (top < 0.76) return c;
-    float all = 1 - 0.24 * 0.24 / (top + 0.24 - 0.76);
-    c *= all / top;
-    return lerp(c, float3(all), 1 - 1 / (0.15 * (top - all) + 1));
-}
-
 #include "flat_renderer_exposure.slang"
-
-[[vk::binding(0, 1)]] Texture2D<float4> lit_picture : register(t0);
-[[vk::binding(1, 1)]] Texture2D<float4> halo_picture : register(t1);
-[[vk::binding(2, 1)]] Texture2D<float4> measured_exposure : register(t2);
-
-[shader("fragment")]
-float4 halo_fs(Full in) : SV_Target {
-    float2 at = in.at.xy * 4 * view.size.zw;
-    float3 halo = 0;
-    float high = log2(view.size.y / 1600);
-    for (int l = 0; l < 4; l++) {
-        float mip_level = 3 + l + high;
-        float2 step = exp2(mip_level) * view.size.zw;
-        float3 sum = 0;
-        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++)
-            sum += sample_mip(lit_picture, at + float2(x, y) * step, mip_level).rgb * (2 - abs(x)) * (2 - abs(y));
-        halo += min(sum / 16, 8.0) / 4;
-    }
-    return float4(halo, 1);
-}
-
-[ForceInline] float3 grown(Texture2D<float4> image, float2 uv) {
-    uint width, height;
-    image.GetDimensions(width, height);
-    float2 size = float2(width, height), p = uv * size - 0.5, i = floor(p) + 0.5, f = p + 0.5 - i;
-    float2 w0 = f * (-0.5 + f * (1 - 0.5 * f)), w1 = 1 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
-    float2 w12 = w1 + w2, a = (i - 1) / size, b = (i + w2 / w12) / size, c = (i + 2) / size;
-    float3 sum = sample_linear(image, float2(b.x, a.y)).rgb * w12.x * w0.y + sample_linear(image, float2(a.x, b.y)).rgb * w0.x * w12.y + sample_linear(image, b).rgb * w12.x * w12.y
-               + sample_linear(image, float2(c.x, b.y)).rgb * w3.x * w12.y + sample_linear(image, float2(b.x, c.y)).rgb * w12.x * w3.y;
-    return max(sum / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y), 0.0);
-}
-
-[shader("fragment")]
-float4 show_fs(Full in) : SV_Target {
-    float2 uv = in.at.xy * output_size.zw;
-    float3 c = all(output_size.xy == view.size.xy) ? lit_picture[uint2(in.at.xy)].rgb : grown(lit_picture, uv);
-    c = to_srgb(fits(lerp(c, sample_linear(halo_picture, uv).rgb, settings.halo_strength) * settings.exposure * measured_exposure[uint2(0)].r));
-    return float4(c + (hash21(in.at.xy) - 0.5) / 255, 1);
-}
+#include "flat_renderer_histogram.slang"
+#include "flat_renderer_antialiasing.slang"
+#include "flat_renderer_motion_blur.slang"
+#include "flat_renderer_depth_of_field.slang"
+#include "flat_renderer_halo.slang"
+#include "flat_renderer_bloom.slang"
+#include "flat_renderer_film.slang"

@@ -1,12 +1,28 @@
 namespace flat_renderer
 
+// The steps of the histogram, and the pixels to a side that one group of `count_brightness` takes. shaders/flat_renderer_histogram.slang holds the same.
+priv const BRIGHTNESS_STEPS: u64 = 64
+priv const COUNT_GROUP_READS: u64 = 16
+priv const PIXELS_PER_READ: u64 = 2
+
+// How the exposure finds out how bright the picture is. `Samples` looks at 144 places in a small copy of it. `Histogram` counts all pixels, so a small bright thing that moves does not change the exposure by jumps.
+@derive(Copy, Eq) pub enum Metering { Samples, Histogram }
+
 pub struct AutoExposure {
     pub is_enabled: bool = true
+    pub metering: Metering = .Samples
+    // Only the pixels between these two count, in percent of all from dark to bright. `Histogram` alone reads them, and the usual values are what `Samples` always takes.
+    pub low_percentile: f32 = 50.0
+    pub high_percentile: f32 = 95.0
     pub min_exposure: f32 = 0.5
     pub max_exposure: f32 = 2.4
     pub middle_brightness: f32 = 0.36
     pub speed: f32 = 2.5
     priv pipeline: platform.Pipeline
+    priv histogram_pipeline: platform.Pipeline
+    priv clear_pipeline: platform.ComputePipeline
+    priv count_pipeline: platform.ComputePipeline
+    priv counts: platform.PrivateBuffer
     priv exposures: [platform.Texture; 2]
     priv current: u64 = 0
     priv last_time: Option<f32> = .None
@@ -14,11 +30,19 @@ pub struct AutoExposure {
 }
 
 fn AutoExposure.new(gpu: platform.Gpu, library: platform.ShaderLibrary) -> AutoExposure needs { platform.Rt } fails { platform.GpuError } {
-    let pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "exposure_fs", color_formats: [.R32F] })?
-    AutoExposure { pipeline, exposures: [gpu.create_texture(.R32F, 1, 1, true, false, .Private), gpu.create_texture(.R32F, 1, 1, true, false, .Private)] }
+    let pipeline = fullscreen_pipeline(gpu, library, "exposure_fs", [.R32F])?
+    let histogram_pipeline = fullscreen_pipeline(gpu, library, "histogram_exposure_fs", [.R32F])?
+    let clear_pipeline = gpu.create_compute_pipeline(library, "clear_brightness")?
+    let count_pipeline = gpu.create_compute_pipeline(library, "count_brightness")?
+    AutoExposure {
+        pipeline, histogram_pipeline, clear_pipeline, count_pipeline, counts: gpu.create_private_buffer(BRIGHTNESS_STEPS * 4)
+        exposures: [gpu.create_texture(.R32F, 1, 1, true, false, .Private), gpu.create_texture(.R32F, 1, 1, true, false, .Private)]
+    }
 }
 
 pub fn AutoExposure.reset(mut auto_exposure: AutoExposure) { auto_exposure.last_time = .None }
+
+fn AutoExposure.is_reset(auto_exposure: AutoExposure) -> bool { auto_exposure.last_time.is_none() }
 
 fn AutoExposure.prepare(mut auto_exposure: AutoExposure, seconds: f32) {
     auto_exposure.current = 1 - auto_exposure.current
@@ -30,12 +54,35 @@ fn AutoExposure.last_exposure(auto_exposure: AutoExposure) -> platform.TextureRe
 
 fn AutoExposure.current_exposure(auto_exposure: AutoExposure) -> platform.TextureRef { auto_exposure.exposures[auto_exposure.current].as_ref() }
 
+// The histogram counts the picture itself, so it needs no mip levels.
+fn AutoExposure.counts_pixels(auto_exposure: AutoExposure) -> bool { auto_exposure.is_enabled && auto_exposure.metering == .Histogram }
+
+fn AutoExposure.counts_id(auto_exposure: AutoExposure) -> platform.ResourceId { auto_exposure.counts.as_ref().resource_id() }
+
+fn AutoExposure.count_brightness(auto_exposure: AutoExposure, pass: platform.ComputePass, light: platform.TextureRef) needs { platform.Rt } {
+    let one_group = platform.Extent { w: BRIGHTNESS_STEPS }
+    pass.set_buffer(BRIGHTNESS_COUNTS_SLOT, auto_exposure.counts, 0)
+    pass.set_pipeline(auto_exposure.clear_pipeline)
+    pass.dispatch_groups(platform.Extent { w: 1 }, one_group)
+    pass.set_pipeline(auto_exposure.count_pipeline)
+    pass.set_texture(0, light)
+    let group_pixels = COUNT_GROUP_READS * PIXELS_PER_READ
+    pass.dispatch_groups(platform.Extent { w: tiles_along(light.w, group_pixels), h: tiles_along(light.h, group_pixels) }, platform.Extent { w: COUNT_GROUP_READS, h: COUNT_GROUP_READS })
+}
+
 fn AutoExposure.draw(auto_exposure: AutoExposure, frame: platform.Frame, light: platform.TextureRef) needs { platform.Rt } {
-    let pass = shader_library.begin_fullscreen_pass(frame, auto_exposure.pipeline, auto_exposure.current_exposure(), [light, auto_exposure.last_exposure()], "exposure")
-    pass.set_fragment_value(EXPOSURE_SLOT, if auto_exposure.is_enabled {
-        ExposureData { min_exposure: auto_exposure.min_exposure, max_exposure: auto_exposure.max_exposure, middle_brightness: auto_exposure.middle_brightness, blend: auto_exposure.blend }
-    } else {
-        ExposureData { min_exposure: 1.0, max_exposure: 1.0, middle_brightness: 1.0, blend: 1.0 }
-    })
+    let pipeline = if auto_exposure.counts_pixels() { auto_exposure.histogram_pipeline } else { auto_exposure.pipeline }
+    let pass = shader_library.begin_fullscreen_pass(frame, pipeline, auto_exposure.current_exposure(), [light, auto_exposure.last_exposure()], "exposure")
+    if auto_exposure.counts_pixels() { pass.set_fragment_buffer(BRIGHTNESS_COUNTS_SLOT, auto_exposure.counts, 0) }
+    pass.set_fragment_value(EXPOSURE_SLOT, auto_exposure.shader_data())
     shader_library.draw_fullscreen(move pass)
+}
+
+priv fn AutoExposure.shader_data(auto_exposure: AutoExposure) -> ExposureData {
+    let low_share = std.f32.clamp(auto_exposure.low_percentile / 100.0, 0.0, 1.0)
+    let data = ExposureData {
+        min_exposure: auto_exposure.min_exposure, max_exposure: auto_exposure.max_exposure, middle_brightness: auto_exposure.middle_brightness, blend: auto_exposure.blend
+        low_share, high_share: std.f32.clamp(auto_exposure.high_percentile / 100.0, low_share, 1.0), reserved: platform.float2(0.0, 0.0)
+    }
+    if auto_exposure.is_enabled { data } else { ExposureData { min_exposure: 1.0, max_exposure: 1.0, middle_brightness: 1.0, blend: 1.0, ..data } }
 }
