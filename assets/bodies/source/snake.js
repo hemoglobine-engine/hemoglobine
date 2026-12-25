@@ -5,8 +5,8 @@ import { put } from './build.js';
 import { decimated, sphere } from './assemble.js';
 import { skeleton_of, pack, encode } from './skin.js';
 
-const NOSE = -525, FRONT = -125, END = 125, TAIL = 475, NECK = -345, OVERLAP = 3;
-const TRIANGLES = { front: 800, middle: 340, end: 300 }, EYE = [37, 55, -450], EYE_RINGS = 4, DIAMOND_LENGTH = 125;
+const NOSE = -525, FRONT = -125, END = 125, TAIL = 475, NECK = -345;
+const HEAD_TRIANGLES = 420, EYE = [38, 54, -448], EYE_RINGS = 3, DIAMOND_LENGTH = 125, RING_STEP = 25, SIDES = 10, SEAM = -325;
 const E = (at, r, k) => ellipsoid(at, r, { k });
 const step = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 const round = (a, b, ra, rb, k) => cone(a, b, ra, rb, { k, back: [0, 1, 0], flat: 0.86 });
@@ -25,13 +25,29 @@ const head = [
 const whole = new Field({ k: 0, shapes: [...body, ...head], parts: [] });
 const piece = (from, to) => new Field({ k: 0, shapes: [...body, ...head, carve({ k: 0.01, at: (x, y, z) => z - from }), carve({ k: 0.01, at: (x, y, z) => to - z })], parts: [] });
 
+// Half the thickness of the body behind the head, and the height of its middle over the ground.
+const thickness = z => z < 125 ? 25 + 18 * step(-330, -190, z) : 41 * Math.max(0, 1 - ((z - 125) / 350) ** 1.3) + 2;
+const middle_at = z => thickness(z) * 0.86 + 3 + 9 * (1 - step(SEAM, -190, z));
+// Even rings, so that the body bends round in every corner. Two pieces share the ring where they meet.
+function rings(from, to) {
+  const pos = [], normals = [], tris = [], count = Math.round((to - from) / RING_STEP) + 1;
+  for (let i = 0; i < count; i++) for (let k = 0; k < SIDES; k++) {
+    const z = from + i * RING_STEP, a = 2 * Math.PI * k / SIDES, r = thickness(z), slope = (thickness(z - 5) - thickness(z + 5)) / 10;
+    pos.push(r * Math.sin(a), middle_at(z) + 0.86 * r * Math.cos(a), z); normals.push(...unit([0.86 * Math.sin(a), Math.cos(a), slope]));
+  }
+  for (let i = 0; i + 1 < count; i++) for (let k = 0; k < SIDES; k++) {
+    const a = i * SIDES + k, b = i * SIDES + (k + 1) % SIDES;
+    tris.push(a, a + SIDES, b, b, a + SIDES, b + SIDES);
+  }
+  return { pos, normals, tris };
+}
+
 // Dark diamonds along the back, and a dark stripe behind each eye.
 function tone([x, y, z]) {
-  const middle = z < -190 ? 40 - 6 * step(-190, NECK, z) : z > 125 ? 40 - 32 * (z - 125) / 342 : 40;
-  const side = Math.abs(Math.atan2(x, y - middle)) / Math.PI, u = (z - NOSE) / DIAMOND_LENGTH, along = 2 * Math.abs(u - Math.floor(u) - 0.5);
-  const on_body = step(-352, -322, z), diamond = (1 - step(0.65, 0.95, along + side * 2.4)) * on_body;
+  const side = Math.abs(Math.atan2(x, y - middle_at(Math.max(z, SEAM)))) / Math.PI, u = (z - NOSE) / DIAMOND_LENGTH, along = 2 * Math.abs(u - Math.floor(u) - 0.5);
+  const on_body = step(SEAM - 12, SEAM, z), diamond = (1 - step(0.45, 0.8, along + side * 1.5)) * on_body;
   const stripe = (1 - on_body) * (1 - step(8, 14, Math.abs(y - 50))) * step(-440, -420, z) * step(20, 32, Math.abs(x));
-  return Math.round(124 * (1 - 0.88 * Math.max(diamond, stripe)));
+  return Math.round(124 * (1 - 0.95 * Math.max(diamond, stripe)));
 }
 
 for (const o of Array.from(D.objects)) D.objects.remove(o);
@@ -43,21 +59,27 @@ function weights_at(z) {
   return new Map([['head', on_head], [spine[i].name, (1 - on_head) * (1 - (at - i))], [spine[i + 1].name, (1 - on_head) * (at - i)]]);
 }
 
-const PIECES = { front: [NOSE - 60, FRONT + OVERLAP], middle: [FRONT - OVERLAP, END + OVERLAP], end: [END - OVERLAP, TAIL + 60] };
 const l = { pos: [], normals: [], tones: [], ids: [], shares: [], parts: [] };
-for (const [name, [from, to]] of Object.entries(PIECES)) {
-  const net = surface(piece(from, to), [-150, -20, Math.max(from, NOSE - 20) - 8], [150, 130, Math.min(to, TAIL + 20) + 8], 3);
-  put(bulk, name, net.pos.map(v => v * 0.001), net.idx, new Int32Array(net.idx.length / 4).fill(4));
-  const { pos, tris } = decimated(bulk, name, TRIANGLES[name]), base = l.pos.length / 3;
+function add(name, pos, normals, tris) {
+  const base = l.pos.length / 3;
   for (let i = 0; i < pos.length; i += 3) {
     const p = [pos[i], pos[i + 1], pos[i + 2]], [ids, shares] = pack(names, weights_at(p[2]));
-    l.normals.push(...whole.normal(...p, 3)); l.tones.push(tone(p), 255, 0, 0); l.ids.push(...ids); l.shares.push(...shares);
+    l.tones.push(tone(p), 255, 0, 0); l.ids.push(...ids); l.shares.push(...shares);
   }
-  l.pos.push(...pos);
-  l.parts.push({ name, material: 'skin', tris: tris.map(v => v + base) });
+  l.pos.push(...pos); l.normals.push(...normals);
+  return tris.map(v => v + base);
+}
+const net = surface(piece(NOSE - 60, SEAM + 4), [-150, -20, NOSE - 28], [150, 130, SEAM + 12], 3);
+put(bulk, 'head', net.pos.map(v => v * 0.001), net.idx, new Int32Array(net.idx.length / 4).fill(4));
+const skull = decimated(bulk, 'head', HEAD_TRIANGLES), skull_normals = [];
+for (let i = 0; i < skull.pos.length; i += 3) skull_normals.push(...whole.normal(skull.pos[i], skull.pos[i + 1], skull.pos[i + 2], 3));
+for (const [name, from, to] of [['front', SEAM, FRONT], ['middle', FRONT, END], ['end', END, TAIL]]) {
+  const body = rings(from, to), tris = add(name, body.pos, body.normals, body.tris);
+  if (name === 'front') tris.push(...add(name, Array.from(skull.pos), skull_normals, Array.from(skull.tris)));
+  l.parts.push({ name, material: 'skin', tris });
 }
 for (const m of [-1, 1]) {
-  const at = [m * EYE[0], EYE[1], EYE[2]], ball = sphere(at, 11, EYE_RINGS), base = l.pos.length / 3;
+  const at = [m * EYE[0], EYE[1], EYE[2]], ball = sphere(at, 14, EYE_RINGS), base = l.pos.length / 3;
   for (let i = 0; i < ball.pos.length; i += 3) {
     l.normals.push(...unit(sub(ball.pos.slice(i, i + 3), at))); l.tones.push(128, 255, 0, 0); l.ids.push(names.indexOf('head'), 0, 0, 0); l.shares.push(255, 0, 0, 0);
   }
