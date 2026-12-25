@@ -688,6 +688,7 @@ A decal is a picture on a wall or on the ground: a poster, a sign, a stain, a bu
 ```blood
 let textures = app.renderer.load_decal_textures("harbor", "assets/pictures", ["poster.png"])?
 let poster = app.renderer.decals.add(flat_renderer.Decal { texture: textures[0], position, normal, width: 0.6, height: 0.8 })
+app.renderer.decals.update(poster, flat_renderer.Decal { texture: textures[0], position: new_position, normal, width: 0.6, height: 0.8 })
 app.renderer.decals.remove(poster)
 app.renderer.unload_decal_textures("harbor")
 ```
@@ -696,9 +697,25 @@ app.renderer.unload_decal_textures("harbor")
 - A decal lies on all solid models within `depth`, so it follows uneven ground. It does not lie on transparent models and glass. Keep `depth` small where people walk, because it also lies on what moves through it.
 - It gets the light, the shadows and the shine of the surface. The transparent parts of the picture show the surface.
 - On a wall the top of the picture is up, and on the ground it is north. `rotation` turns it around `normal`, in radians.
-- A later decal covers an earlier one.
+- A later decal covers an earlier one. `update` moves or changes a decal and keeps its place in this order.
 - `unload_decal_textures` also removes each decal that shows a picture of the group.
 - A frame draws the nearest 256 decals in view. `app.renderer.decals.dropped_count` says how many it left out, and `App` writes one warning into the log.
+
+### A round shadow below a figure
+
+The shadow of the sun lies to the side, so in a jump nobody sees where the figure will land. A soft round shadow straight below it shows the place:
+
+```blood
+app.renderer.decals.add_blob_shadow(flat_renderer.BlobShadow { ground_position, height: feet.y - ground_position.y, radius: 0.4 })
+```
+
+- Call it in each frame before `present`. It lasts for one frame, like `lights.add_dynamic`.
+- `ground_position` is the point of the ground straight below the figure. `height` is how high the feet are above it.
+- The shadow is strongest on the ground, with `opacity`. It gets weaker with the height and is gone at `fade_height`. Take a `fade_height` well above the highest jump.
+- On a slope, `ground_normal` tilts it.
+- It lies on what is within 15 cm above and below `ground_position`, so it does not darken the figure in the air.
+- These shadows do not count for the limit of 256 decals.
+- `samples/starter` has one below the ball.
 
 ## Particles, lines and your own drawing in the scene
 

@@ -3,6 +3,9 @@ namespace flat_renderer
 pub const MAX_VISIBLE_DECALS: u64 = 256
 
 priv const DECAL_BOX_VERTICES: u64 = 36
+priv const BUILT_IN_GROUP: str = "built-in decals"
+priv const BLOB_SHADOW_PIXELS: u64 = 64
+priv const BLOB_SHADOW_DEPTH: f32 = 0.3
 
 @derive(Copy, Eq) pub struct DecalTexture { priv index: u64, priv generation: u32 }
 
@@ -18,6 +21,15 @@ priv const DECAL_BOX_VERTICES: u64 = 36
     pub depth: f32 = 0.1
     pub tint: model_renderer.Tint = model_renderer.Tint.WHITE
     pub opacity: f32 = 1.0
+}
+
+@derive(Copy) pub struct BlobShadow {
+    pub ground_position: math.Vec3
+    pub ground_normal: math.Vec3 = math.Vec3.Y
+    pub height: f32 = 0.0
+    pub radius: f32 = 0.4
+    pub opacity: f32 = 0.6
+    pub fade_height: f32 = 6.0
 }
 
 priv struct DecalTextureEntry { group: str, generation: u32 = 0, texture: Option<platform.Texture> }
@@ -36,6 +48,8 @@ pub struct Decals {
     priv slots: Vec<DecalSlot> = []
     priv free_slots: Vec<u64> = []
     priv next_order: u64 = 0
+    priv blob_shadow_texture: DecalTexture
+    priv blob_shadows: Vec<DecalSlot> = []
     priv visible: Vec<VisibleDecal> = []
     priv rows: Vec<DecalData> = []
     priv batches: Vec<DecalBatch> = []
@@ -43,7 +57,20 @@ pub struct Decals {
 
 fn Decals.new(gpu: platform.Gpu, library: platform.ShaderLibrary) -> Decals needs { platform.Rt } fails { platform.GpuError } {
     let pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "decal_vs", fragment_function: "decal_fs", color_formats: [.Rgba8] })?
-    Decals { pipeline, buffers: gpu.create_ring_buffer(platform.shader_size<DecalData>()) }
+    let shadow_entry = DecalTextureEntry { group: BUILT_IN_GROUP.clone(), texture: .Some(new_blob_shadow_image().upload(gpu)) }
+    Decals { pipeline, buffers: gpu.create_ring_buffer(platform.shader_size<DecalData>()), textures: [move shadow_entry], blob_shadow_texture: DecalTexture { index: 0, generation: 0 } }
+}
+
+priv fn new_blob_shadow_image() -> model_renderer.TextureImage {
+    let pixels: Vec<u8> = []
+    let half = BLOB_SHADOW_PIXELS.to_f32() * 0.5
+    for y in 0..BLOB_SHADOW_PIXELS { for x in 0..BLOB_SHADOW_PIXELS {
+        let distance = math.Vec2.new(x.to_f32() + 0.5 - half, y.to_f32() + 0.5 - half).length() / half
+        let inside = std.f32.clamp(1.0 - distance, 0.0, 1.0)
+        for _ in 0..3 { pixels.push(0) }
+        pixels.push((inside * inside * (3.0 - 2.0 * inside) * 255.0 + 0.5).to_u8())
+    } }
+    model_renderer.TextureImage.from_pixels("blob shadow", move pixels, BLOB_SHADOW_PIXELS, BLOB_SHADOW_PIXELS)
 }
 
 fn Decals.add_texture(mut decals: Decals, group: str, move texture: platform.Texture) -> DecalTexture {
@@ -71,8 +98,7 @@ priv fn Decals.has_texture(decals: Decals, texture: DecalTexture) -> bool {
     texture.index < decals.textures.len() && decals.textures[texture.index].texture.is_some() && decals.textures[texture.index].generation == texture.generation
 }
 
-pub fn Decals.add(mut decals: Decals, decal: Decal) -> DecalHandle {
-    assert decals.has_texture(decal.texture)
+priv fn new_slot(decal: Decal, order: u64, generation: u32) -> DecalSlot {
     assert decal.width > 0.0 && decal.height > 0.0 && decal.depth > 0.0 && decal.normal.length_sq() > 0.0
     let normal = decal.normal.normalize_or_zero()
     let picture_top = if std.f32.abs(normal.y) > 0.99 { math.Vec3.NEG_Z } else { math.Vec3.Y }
@@ -88,17 +114,38 @@ pub fn Decals.add(mut decals: Decals, decal: Decal) -> DecalHandle {
         center: platform.float4_from(decal.position, 0.0), right_width: platform.float4_from(right, decal.width), up_height: platform.float4_from(up, decal.height),
         normal_depth: platform.float4_from(normal, decal.depth), tint: platform.float4(red, green, blue, std.f32.clamp(decal.opacity, 0.0, 1.0))
     }
-    let slot = DecalSlot { generation: 0, is_used: true, order: decals.next_order, texture: decal.texture, data, bounds_min: decal.position.sub(half_size), bounds_max: decal.position.add(half_size) }
+    DecalSlot { generation, is_used: true, order, texture: decal.texture, data, bounds_min: decal.position.sub(half_size), bounds_max: decal.position.add(half_size) }
+}
+
+pub fn Decals.add(mut decals: Decals, decal: Decal) -> DecalHandle {
+    assert decals.has_texture(decal.texture)
+    let order = decals.next_order
     decals.next_order += 1
     if decals.free_slots.is_empty() {
-        decals.slots.push(slot)
+        decals.slots.push(new_slot(decal, order, 0))
         return DecalHandle { index: decals.slots.len() - 1, generation: 0 }
     }
     let index = decals.free_slots[decals.free_slots.len() - 1]
     decals.free_slots.truncate(decals.free_slots.len() - 1)
-    slot.generation = decals.slots[index].generation
-    decals.slots[index] = slot
-    DecalHandle { index, generation: slot.generation }
+    let generation = decals.slots[index].generation
+    decals.slots[index] = new_slot(decal, order, generation)
+    DecalHandle { index, generation }
+}
+
+pub fn Decals.update(mut decals: Decals, handle: DecalHandle, decal: Decal) {
+    assert decals.contains(handle)
+    assert decals.has_texture(decal.texture)
+    let order = decals.slots[handle.index].order
+    decals.slots[handle.index] = new_slot(decal, order, handle.generation)
+}
+
+pub fn Decals.add_blob_shadow(mut decals: Decals, shadow: BlobShadow) {
+    assert shadow.fade_height > 0.0
+    let strength = 1.0 - std.f32.clamp(shadow.height / shadow.fade_height, 0.0, 1.0)
+    if strength <= 0.0 || shadow.opacity <= 0.0 { return }
+    let size = shadow.radius * 2.0
+    let decal = Decal { texture: decals.blob_shadow_texture, position: shadow.ground_position, normal: shadow.ground_normal, width: size, height: size, depth: BLOB_SHADOW_DEPTH, opacity: shadow.opacity * strength }
+    decals.blob_shadows.push(new_slot(decal, 0, 0))
 }
 
 pub fn Decals.count(decals: Decals) -> u64 { decals.slots.len() - decals.free_slots.len() }
@@ -125,7 +172,21 @@ fn Decals.prepare(mut decals: Decals, view: camera.View) needs { platform.Rt } {
     decals.visible.clear()
     decals.rows.clear()
     decals.batches.clear()
-    if decals.count() == 0 { return }
+    if decals.count() > 0 { decals.add_visible_decals(view) }
+    if !decals.blob_shadows.is_empty() { decals.add_visible_blob_shadows(view) }
+    if decals.rows.is_empty() { return }
+    decals.buffers.next_buffer(decals.rows.len() * platform.shader_size<DecalData>()).write_values(0, decals.rows)
+}
+
+priv fn Decals.add_visible_blob_shadows(mut decals: Decals, view: camera.View) {
+    let frustum = view.frustum()
+    let first = decals.rows.len()
+    for shadow in decals.blob_shadows { if frustum.intersects_box(shadow.bounds_min, shadow.bounds_max) { decals.rows.push(shadow.data) } }
+    decals.blob_shadows.clear()
+    if decals.rows.len() > first { decals.batches.push(DecalBatch { texture: decals.blob_shadow_texture, first, count: decals.rows.len() - first }) }
+}
+
+priv fn Decals.add_visible_decals(mut decals: Decals, view: camera.View) {
     let frustum = view.frustum()
     for index in 0..decals.slots.len() {
         let slot = decals.slots[index]
@@ -148,8 +209,6 @@ fn Decals.prepare(mut decals: Decals, view: camera.View) needs { platform.Rt } {
             decals.batches.push(DecalBatch { texture: slot.texture, first: i, count: 1 })
         }
     }
-    if decals.rows.is_empty() { return }
-    decals.buffers.next_buffer(decals.rows.len() * platform.shader_size<DecalData>()).write_values(0, decals.rows)
 }
 
 fn Decals.draw(decals: Decals, frame: platform.Frame, view: camera.View, tints: platform.TextureRef, depths: platform.TextureRef, normals: platform.TextureRef) needs { platform.Rt } {
