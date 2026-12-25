@@ -31,6 +31,7 @@ An author never writes the angle of a joint. The author writes goals: which hand
 1. Write `assets/animation/clips/NAME.json`. Copy `smoke.json` for one hand, `rifle_ready.json` for two hands, `throw_stone.json` for the whole body, `rifle_reload.json` for a thing that changes its place, `get_up.json` for a body on the ground.
 2. Write keys, not poses. A key has a `time` in seconds and only what changes at that time:
    - `hands`: which `point` of the hand or of the held prop goes `to` which site (`mouth`, `chest`, `world`), and `at` which place.
+   - `out` and `up` of a hand turn it. `out` is where the point looks. For the `palm`, `out` is where the palm looks, and `up` is the side of the thumb, not the fingers.
    - `feet`: the place and the angle of a foot. A foot that no key moves stays on the ground. A foot with `"free": true` has no goal, for example when the body lies.
    - `body`: `weight` on a foot, `bend`, `twist`, `side`, `turn`, `crouch`. Leave these out if the reach can decide them. `pitch` leans the whole body forward: 88 lies face down. `roll` leans it to the side.
    - `rests`: the parts of the body that lie on the ground and carry weight, such as `chest`, `hip_l` or `knee_r`, each with a place `at: [x, z]`. A part that rests in two keys at two places slides from one to the other.
