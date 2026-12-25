@@ -169,6 +169,38 @@ app.renderer.unload_models("harbor")
 - The glass in a Forma model is transparent without any setting.
 - The renderer sorts transparent models and glass from far to near. Two transparent things that cross each other can show in the wrong order.
 
+### Things that come and go
+
+A game keeps its enemies, coins and buildings in lists that grow and shrink. An `InstanceSet` shows such a list without any handle in the game:
+
+```blood
+let enemy_models = model_renderer.InstanceSet.new()
+
+enemy_models.begin()
+for enemy in game.enemies {
+    let _ = enemy_models.show(mut app.renderer.instances, model_renderer.ModelInstance { model: enemy_model, position: enemy.position.at(app.steps.fraction), is_moving: true })
+}
+enemy_models.end(mut app.renderer.instances)
+```
+
+- `show` puts one instance into the picture. `end` removes what this frame did not show. So a dead enemy, a sold building or a loaded save needs no code of its own.
+- Each `show` gives the whole instance: nothing stays from the frame before. A hidden thing is a thing that the game does not show.
+- One thing may show several instances, for example a body and a head.
+- `show` returns a handle for this frame, for example to pose a figure: `app.renderer.instances.update(handle) { mut instance => skin.pose(rig, clips, mut instance.pose) }`. The next frame can give the same handle to another thing.
+- The set uses its instances again. After the first frames `show` and `end` ask for no memory, and neither do `instances.add` and `instances.remove`.
+
+The same set also holds a level that stays the same:
+
+```blood
+let level_models = model_renderer.InstanceSet.new()
+let door = level_models.add(mut app.renderer.instances, model_renderer.ModelInstance { model: shapes.box, position })
+level_models.clear(mut app.renderer.instances)
+```
+
+- An instance from `add` stays until `clear`, and its handle is valid that long. `begin` and `end` do not touch it.
+- `clear` removes everything of the set. Use one set for each level, and the next level can use the same models.
+- `samples/outpost` shows its buildings and workers this way, `samples/crates` its loose things, and `samples/starter` its coins.
+
 ## Ground and water
 
 ```blood
