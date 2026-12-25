@@ -33,8 +33,8 @@ static inline float3 dotted(constant RenderSettings& settings, float2 pixel, flo
         if (1 - exp(-pow(bright, 1.4) * settings.dot_density) <= dot_random(cell, moment, layer, 5)) continue;
         float level = saturate(bright), radius = largest * mix(0.5, 1.0, level);
         float3 hue = color / max(bright, 1e-5);
-        // Very bright places get hot, like metal that glows.
-        hue = mix(hue, max(hue, 0.42), 0.55 * smoothstep(0.9, 3.0, bright));
+        // Only what glows by itself gets hot.
+        hue = mix(hue, max(hue, 0.3), 0.4 * smoothstep(2.0, 7.0, bright));
         sum = max(sum, hue * (saturate(radius + 0.5 - away) * mix(0.10, 1.0, level) * mix(0.6, 1.0, dot_random(cell, moment, layer, 6))));
     }
     return sum;

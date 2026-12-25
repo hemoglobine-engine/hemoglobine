@@ -26,10 +26,10 @@ A group holds modules of one subject. It says nothing about which module may use
 
 | Folder | Modules |
 |---|---|
-| `modules/foundation/` | `platform`, `interfaces`, `geometry`, `rand`, `easing`, `format`, `polygons`, `spatial_index`, `copy_on_write`, `file_watch`, `data_tables`, `asset_cache` |
+| `modules/foundation/` | `platform`, `interfaces`, `geometry`, `rand`, `easing`, `curves`, `format`, `polygons`, `spatial_index`, `copy_on_write`, `file_watch`, `data_tables`, `asset_cache` |
 | `modules/app/` | `application`, `frame_loop`, `timing`, `fps`, `settings`, `controls`, `save`, `localization`, `game_log`, `debug`, `replay`, `harness`, `inspection`, `agent_protocol`, `workbench` |
 | `modules/rendering/` | `camera`, `camera_rig`, `shader_library`, `resolution_scale`, `shadows`, `lighting`, `skylight`, `models`, `model_renderer`, `character_renderer`, `flat_renderer`, `line_renderer`, `tile_streaming`, `portrait`, `effects`, `effects_view` |
-| `modules/characters/` | `armature`, `skeleton`, `ik`, `grip`, `contact_sheet`, `animation`, `authoring`, `animation_check`, `character_mesh`, `appearance`, `locomotion`, `retarget` |
+| `modules/characters/` | `armature`, `skeleton`, `ik`, `grip`, `contact_sheet`, `animation`, `authoring`, `animation_check`, `character_mesh`, `appearance`, `locomotion`, `retarget`, `long_bodies` |
 | `modules/sound/` | `game_audio`, `music`, `radio` |
 | `modules/interface/` | `game_ui`, `fonts`, `widgets`, `hud`, `world_markers`, `indicators`, `minimap`, `brand` |
 | `modules/screens/` | `menus`, `dialogue_screen`, `inventory_screen`, `stats_screen`, `turns_screen`, `journal_screen`, `map_screen`, `rest_screen`, `music_screen`, `radio_screen` |
@@ -123,6 +123,8 @@ A new game needs the core modules. Take the others one by one when the game need
 | `collision` | Colliders, a compact store for thousands of upright cylinders with foliage, structures made of floors, walls, openings and a centre line, line of sight past them, and moving a point out of a collider | `asset_cache`, `copy_on_write`, `destruction`, `geometry`, `interfaces` |
 | `character_controller` | One body that walks, runs, follows a path with round corners, slides, falls, jumps, vaults and climbs over any ground that the game describes. Momentum, jump height by key, air jumps, launches, ledges, and floors that move. `PathMotion` gives the smooth motion on a path to people without a body | `interfaces` |
 | `easing` | Values that follow a target smoothly, and curves from 0 to 1 | |
+| `curves` | Lines through points in space that know their length: soft, straight or with round corners. The place and the direction at each way along them | |
+| `long_bodies` | Bodies without legs, such as snakes, eels and worms: the spine of a skinned mesh follows a curve, a middle piece that repeats gives any length, and swellings and a stiff head | `armature`, `character_mesh`, `character_renderer`, `curves`, `data_tables`, `models` |
 | `interaction` | Things to use: ray test, distance, mouse hover, and `find_best_target` for the key. The game gives each thing a rank: 0 wins over 1, up to 15, and the nearest one wins in a rank. `None` as the rank means that the thing cannot be used now. The answer is the index in the list of targets, or `None`. Timed tasks with progress, a pause and a result. `BoxSelection` selects targets with a click or a box | `camera`, `game_ui` |
 | `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way, a free camera without a target, a zoom to a point, a chase camera with speed | `camera`, `easing`, `geometry`, `interfaces` |
 | `cutscenes` | A timed sequence over the game: camera shots with cuts and blends, fades, black bars, events of the game at a time, a wait for a confirm, pause and skip. It gives values and draws nothing | `camera`, `easing`, `geometry` |
