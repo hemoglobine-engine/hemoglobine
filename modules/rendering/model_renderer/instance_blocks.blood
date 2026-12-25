@@ -51,8 +51,8 @@ struct InstanceBlock {
 // These bits change only with the instance and never with the camera.
 @derive(Copy) struct RowBits { used: u64 = 0, shown: u64 = 0, opaque: u64 = 0, transparent: u64 = 0, casting: u64 = 0, moving: u64 = 0, emissive: u64 = 0, outlined: u64 = 0 }
 
-// `seen_change` is the last change that the renderer has read before.
-@derive(Copy) struct FrameUpdate { number: u64, seen_change: u64, eye: math.Vec3, detail_per_meter: f32, has_new_camera: bool }
+// `seen_change` is the last change that the renderer has read before. With `measures_all` also the blocks that nobody has changed measure their distances.
+@derive(Copy) struct FrameUpdate { number: u64, seen_change: u64, eye: math.Vec3, detail_per_meter: f32, has_new_camera: bool, measures_all: bool }
 
 // Must match `Stand` in shaders/models.slang. The transform of the last frame is for the caller.
 fn write_instance_row(mut row: [f32], matrix: math.Mat3, center: math.Vec3, instance: ModelInstance, detail: f32, size: f32, bone_reference: u32) {
@@ -92,8 +92,9 @@ fn InstanceBlock.detail(block: InstanceBlock, row: u64) -> f32 { block.rows[row 
 
 fn InstanceBlock.update(mut block: InstanceBlock, number: u64, instances: Instances, entries: [ModelEntry], frame: FrameUpdate) {
     block.end_last_frame(frame.number)
-    if number < instances.changes.of_blocks.len() && instances.changes.of_blocks[number] > frame.seen_change { block.read_changes(number * ROWS_PER_BLOCK, instances, entries, frame) }
-    block.measure_distances(entries, frame)
+    let has_changes = number < instances.changes.of_blocks.len() && instances.changes.of_blocks[number] > frame.seen_change
+    if has_changes { block.read_changes(number * ROWS_PER_BLOCK, instances, entries, frame) }
+    if has_changes || frame.measures_all { block.measure_distances(entries, frame) }
 }
 
 // What moved in the last frame stands still in this one, unless its instance changes again.
@@ -352,10 +353,12 @@ priv fn InstanceBlock.takes(block: InstanceBlock, row: u64, view: CullView) -> b
 
 const NO_HEIGHTS: shadows.HeightRange = shadows.HeightRange { min: std.f32.INFINITY, max: -std.f32.INFINITY }
 
-fn InstanceBlock.static_height_range(block: InstanceBlock, center: math.Vec3, radius: f32) -> shadows.HeightRange {
-    let heights = NO_HEIGHTS
+// Widens the heights that other blocks have already. Most blocks lie within them, and then nobody looks at their rows.
+fn InstanceBlock.widen_heights(block: InstanceBlock, center: math.Vec3, radius: f32, known: shadows.HeightRange) -> shadows.HeightRange {
+    let heights = known
     let rest = block.drawn & block.bits.shown & ~block.bits.moving
-    if rest == 0 || flat_distance(center, block.box_min, block.box_max) > radius { return heights }
+    let is_within = block.box_min.y >= known.min && block.box_max.y <= known.max
+    if rest == 0 || is_within || flat_distance(center, block.box_min, block.box_max) > radius { return heights }
     while rest != 0 {
         let row = rest.trailing_zeros()
         rest &= rest - 1
@@ -370,20 +373,21 @@ priv fn flat_distance(center: math.Vec3, low: math.Vec3, high: math.Vec3) -> f32
     math.Vec2.new(nearest.x - center.x, nearest.z - center.z).length()
 }
 
-// Writes the rows that have changed after the frame `written`, so that the buffer holds the same as this block. Only the detail of a row follows the camera, so a row that stays gets this one number when the camera has moved.
+// Writes the rows that have changed after the frame `written`, so that the buffer holds the same as this block. The detail of each row follows the camera, so after a move all rows go in one copy, which costs less than a call for each of them.
 fn InstanceBlock.write_rows(block: InstanceBlock, number: u64, buffer: platform.Buffer, written: u64, has_new_details: bool) needs { platform.Rt } {
-    if block.last_change <= written && !has_new_details { return }
+    if has_new_details {
+        let row_count = ROWS_PER_BLOCK - block.bits.used.leading_zeros()
+        buffer.write_f32(number * ROW_FLOATS_PER_BLOCK * 4, block.rows[0..row_count * models.INSTANCE_STRIDE])
+        return
+    }
+    if block.last_change <= written { return }
     let rest = block.bits.used
     while rest != 0 {
         let row = rest.trailing_zeros()
         rest &= rest - 1
+        if block.changed_at[row] <= written { continue }
         let first = row * models.INSTANCE_STRIDE
-        let offset = (number * ROW_FLOATS_PER_BLOCK + first) * 4
-        if block.changed_at[row] > written {
-            buffer.write_f32(offset, block.rows[first..first + models.INSTANCE_STRIDE])
-        } else if has_new_details {
-            buffer.write_f32(offset + DETAIL_FLOAT * 4, block.rows[first + DETAIL_FLOAT..first + DETAIL_FLOAT + 1])
-        }
+        buffer.write_f32((number * ROW_FLOATS_PER_BLOCK + first) * 4, block.rows[first..first + models.INSTANCE_STRIDE])
     }
 }
 

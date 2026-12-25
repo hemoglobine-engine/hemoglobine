@@ -23,12 +23,13 @@ These files must compile without an edit. So every public call that they use kee
 
 ## Threads
 
-- Every core culls, sorts, writes instance rows and records commands. There is no thread for rendering, and none for the game. Only events of the window stay on the main thread, because macOS demands it.
+- All workers can cull, sort, write instance rows and record commands. Each stage divides its work when there is enough to share. A small job stays on the calling thread. Only events of the window stay on the main thread, because macOS demands it.
 - Parallel work goes through `std.tasks`. Only the entry of a program can provide `std.tasks.PoolTasks`, so each call that a normal frame of a game goes through asks for `std.tasks.Tasks` and hands it on. These are `App.present`, `App.present_scene`, `App.begin_scene_pass`, the calls between them, and the calls of `flat_renderer.Renderer` below them. `BLOOD_THREADS` sets the number of workers.
-- `App.draw`, `App.begin_frame`, `App.begin_scene` and `flat_renderer.Renderer.draw` do not ask for it, because files that nobody changes call them without it. They provide `std.tasks.Tasks.Deterministic` inside and record on one worker. They serve pictures for files and the studio. No other path does this: a frame of a game that silently records on one core is a fault.
+- `App.draw`, `App.begin_frame`, `App.begin_scene` and `flat_renderer.Renderer.draw` do not ask for it, because files that nobody changes call them without it. They provide `std.tasks.Tasks.Deterministic` inside and record on one worker. They serve pictures for files and the studio. A normal game frame keeps access to the pool even when a stage chooses to run on one worker.
+- The graph measures scene and output recording separately. The first recording supplies the timing for the next one. Fewer than 30 draws or less than three tasks of estimated work stay on the caller. Otherwise the graph uses the current draw count and the lowest cost per draw of the last five recordings to divide the work. See `render_graph/jobs.blood` for the sources and thresholds.
 - The picture does not depend on the number of workers. Each chunk writes to its own place, and the order of draws comes from the data, not from who finished first.
 - No worker waits for a lock in a frame. Each worker has its own upload memory.
-- A warm frame allocates nothing, on any worker.
+- A warm frame allocates nothing, on any worker. Blood 0.0.22 breaks this itself, and the engine cannot avoid it: each job that `std.tasks.par_for_chunks_mut` hands to a worker holds more than the 40 bytes of `std.rt.JOB_INLINE`, so `std.rt.pool_fork` takes memory for it with `malloc` and frees it after the job. The repair belongs into Blood. This is a known fault and no permission for other allocations. `std.perf.heap_allocs` does not count this memory, so a 0 in the profiler does not prove that a frame allocates nothing.
 
 ## Recording a frame
 
