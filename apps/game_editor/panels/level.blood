@@ -1,0 +1,209 @@
+namespace game_editor
+
+const LEVEL: str = "level"
+
+@derive(std.Json) struct LevelRow { id: u64, name: str, section: str, position: Vec<f32>, is_selected: bool, outline: Vec<Vec<f32>> = [] }
+// Without `items` the level is still the one of the revision that the question named.
+@derive(std.Json) priv struct LevelAnswer { revision: u64, has_unsaved_changes: bool, can_undo: bool, can_redo: bool, can_add: Vec<str>, total: u64, items: Option<Vec<LevelRow>> = .None }
+
+// `known_revision` is the one of the game to which the items belong.
+struct LevelList { known_revision: u64, has_unsaved_changes: bool, can_undo: bool, can_redo: bool, can_add: Vec<str>, total: u64, items: Vec<LevelRow> }
+
+// The items of the level that the game has open. A game without levels has no list, and the panel has no tab then.
+struct LevelPanel {
+    list: Option<LevelList> = .None
+    // Changes with the rows, so that they are drawn again only then.
+    revision: u64 = 1
+    is_adding: bool = false
+    search: str = ""
+    // The place of the selected item in the list. Many parts of a picture ask for it.
+    chosen: Option<u64> = .None
+}
+
+enum LevelMsg { Select(u64), Add(str), ToggleAdd, Search(str), Copy, Delete, Undo, Redo, Save }
+
+const SAVE_BY_HAND: str = "{\"by_hand\":true}"
+const SAVE_AT_THE_END: str = "{\"by_hand\":true,\"is_last\":true}"
+
+// What the panel asks the game for.
+priv const ITEMS: str = "items"
+priv const SAVED: str = "saved"
+// The harness carries a line of 16 MB, and a row takes about 200 bytes. No source.
+priv const MOST_ITEMS: u64 = 50_000
+
+fn level_panel() -> Panel { Panel { name: LEVEL, place: .Left, label: { _ => "Level" }, draw: Editor.draw_level, has_tab: .Some({ editor => editor.panels.level.list.is_some() }), take: .Some(Editor.take_level), forget_game: .Some(Editor.forget_level), forget_object: .Some(Editor.mark_level) } }
+
+fn Editor.receive_level(mut editor: Editor, move msg: LevelMsg) {
+    match move msg {
+        .Select(id) => editor.select_item(id)
+        .Add(name) => editor.add_item(name)
+        .ToggleAdd => { editor.panels.level.is_adding = !editor.panels.level.is_adding }
+        .Search(text) => {
+            editor.panels.level.search = move text
+            editor.panels.level.revision += 1
+        }
+        .Copy => if editor.level_item() is .Some(id) {
+            editor.ask("level_change", "{\"ids\":[$id],\"copy\":true}", .Quiet)
+            editor.ask_for_level()
+        }
+        .Delete => if editor.level_item() is .Some(id) {
+            editor.drop_item_drafts()
+            editor.ask("level_delete", "{\"ids\":[$id]}", .Quiet)
+            editor.select("")
+            editor.ask_for_level()
+        }
+        .Undo => editor.run_level_command("level_undo")
+        .Redo => editor.run_level_command("level_redo")
+        // When somebody else has changed the file, the first click of a person says so, and the second one writes over it. An agent that presses the button never does.
+        .Save => editor.run_level_command("level_save", if editor.serves_agent { "{}" } else { SAVE_BY_HAND }, .Panel { name: LEVEL, about: SAVED })
+    }
+}
+
+fn Editor.ask_for_level(mut editor: Editor) {
+    if !editor.has_command("level") { return }
+    // A game that was built before `level` knew this parameter refuses it, and sends all items each time.
+    let known = if editor.panels.level.list is .Some(level) { if editor.takes_parameter("level", level_commands.KNOWN_REVISION) { ",\"${level_commands.KNOWN_REVISION}\":${level.known_revision}" } else { "" } } else { "" }
+    if !editor.has_asked_for(LEVEL, ITEMS) { editor.ask_for_panel(LEVEL, ITEMS, "level", "{\"limit\":$MOST_ITEMS$known}") }
+    editor.ask_for_item()
+}
+
+// Where the text went that a save has written over.
+@derive(std.Json) priv struct SavedLevel { replaced: str = "" }
+
+priv fn Editor.take_level(mut editor: Editor, answer: Answer) {
+    if answer.is_refusal {
+        editor.say(answer.text)
+        return
+    }
+    if answer.about == SAVED {
+        if (try { std.json.decode<SavedLevel>(answer.text)? }).ok() is .Some(saved) { if saved.replaced != "" { editor.say("Saved. What stood in the file is in ${saved.replaced} now.") } }
+        return
+    }
+    let .Some(level) = (try { std.json.decode<LevelAnswer>(answer.text)? }).ok() else { return }
+    let game = editor.game
+    editor.unsaved.retain({ other => other != game })
+    if level.has_unsaved_changes { editor.unsaved.push(game) }
+    if level.items is .Some(items) {
+        editor.panels.level.list = .Some(LevelList { known_revision: level.revision, has_unsaved_changes: level.has_unsaved_changes, can_undo: level.can_undo, can_redo: level.can_redo, can_add: level.can_add.clone(), total: level.total, items: items.clone() })
+        editor.mark_level()
+        return
+    }
+    let .Some(taken) = editor.panels.level.list.take() else { return }
+    let list = move taken
+    list.has_unsaved_changes = level.has_unsaved_changes
+    list.can_undo = level.can_undo
+    list.can_redo = level.can_redo
+    editor.panels.level.list = .Some(move list)
+}
+
+priv fn Editor.forget_level(mut editor: Editor) {
+    editor.panels.level.list = .None
+    editor.panels.level.search = ""
+    editor.mark_level()
+}
+
+// Another list has come, or another row of it is the chosen one now.
+priv fn Editor.mark_level(mut editor: Editor) {
+    editor.panels.level.chosen = if editor.panels.level.list is .Some(level) { find_row(level.items, editor.selected) } else { .None }
+    editor.panels.level.revision += 1
+}
+
+// The item behind an object with this name. A game labels it with its name and its number, or with its name alone when no other item has it.
+priv fn find_row(items: [LevelRow], selected: str) -> Option<u64> {
+    if selected == "" { return .None }
+    let same_name: Option<u64> = .None
+    let is_alone = true
+    for i in 0..items.len {
+        if item_label(items[i]) == selected { return .Some(i) }
+        if items[i].name == selected {
+            is_alone = same_name.is_none()
+            same_name = .Some(i)
+        }
+    }
+    if is_alone { same_name } else { .None }
+}
+
+// The item of the level behind the selected object.
+fn Editor.level_item(editor: Editor) -> Option<u64> {
+    let .Some(index) = editor.panels.level.chosen else { return .None }
+    let .Some(level) = editor.panels.level.list else { return .None }
+    .Some(level.items[index].id)
+}
+
+priv fn item_label(item: LevelRow) -> str { if item.section == "object" { "${item.name} ${item.id}" } else { item.name.clone() } }
+
+// The item of the level that is selected and has no model of its own: a point, an area or a path.
+fn Editor.marked_row(editor: Editor) -> Option<LevelRow> {
+    let .Some(index) = editor.panels.level.chosen else { return .None }
+    let .Some(level) = editor.panels.level.list else { return .None }
+    if level.items[index].outline.len() > 0 { .Some(level.items[index].clone()) } else { .None }
+}
+
+priv fn Editor.select_item(mut editor: Editor, id: u64) {
+    let name = ""
+    if editor.panels.level.list is .Some(level) { for item in level.items { if item.id == id { name = item_label(item) } } }
+    editor.select(name)
+    // A game without an editor of its own has no selection.
+    if editor.has_command(level_commands.SELECT_COMMAND) { editor.ask(level_commands.SELECT_COMMAND, "{\"ids\":[$id]}", .Quiet) }
+}
+
+// The new item stands in the middle of the picture.
+priv fn Editor.add_item(mut editor: Editor, name: str) {
+    editor.panels.level.is_adding = false
+    let area = editor.picture_area()
+    let at = editor.stage.view.ground_point(area.w * 0.5, area.h * 0.5) ?? math.Vec2.ZERO
+    editor.ask("level_add", "{\"item\":${std.json.encode(name)},\"at\":[${at.x},${at.y}]}", .Quiet)
+    editor.ask_for_level()
+}
+
+priv fn Editor.run_level_command(mut editor: Editor, name: str, arguments: str = "{}", move purpose: Use = .Quiet) {
+    if !editor.has_command(name) {
+        editor.refuse("This game has no level to change")
+        return
+    }
+    editor.ask(name, arguments, move purpose)
+    editor.ask_for_level()
+}
+
+priv fn section_symbol(section: str) -> str { match section { "point" => "mappin", "area" => "square.dashed", "path" => "point.topleft.down.to.point.bottomright.curvepath", _ => "cube" } }
+
+priv fn Editor.draw_level(editor: Editor, mut v: ui.View<Msg>) {
+    let .Some(level) = editor.panels.level.list else { return }
+    v.row("bar", ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 5.0) }), h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+        symbol_button(mut v, "add", "plus", "Add an item", editor.panels.level.is_adding, true, .Level(.ToggleAdd))
+        symbol_button(mut v, "copy", "plus.square.on.square", "Copy", false, editor.level_item().is_some(), .Level(.Copy), "⌘D")
+        symbol_button(mut v, "delete", "trash", "Delete", false, editor.level_item().is_some(), .Level(.Delete), "⌫")
+        v.space()
+        symbol_button(mut v, "undo", "arrow.uturn.backward", "Undo", false, level.can_undo, .Level(.Undo), "⌘Z")
+        symbol_button(mut v, "redo", "arrow.uturn.forward", "Redo", false, level.can_redo, .Level(.Redo), "⇧⌘Z")
+        symbol_button(mut v, "save", "square.and.arrow.down", "Save", false, level.has_unsaved_changes, .Level(.Save), "⌘S", AMBER)
+    }
+    hairline(mut v, "under")
+    v.row("search", ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(8.0) }), h: .Hug }) { mut v =>
+        let spec = field_style(mut v, editor.panels.level.search)
+        v.field("field", "Search items", editor.panels.level.search, spec) { move text => .Level(.Search(text)) }
+    }
+    let box = list_box(mut v)
+    v.scroll("items", box) { mut v =>
+        if editor.panels.level.is_adding {
+            heading(mut v, "add", "ADD IN THE MIDDLE OF THE PICTURE")
+            v.col("kinds", ui.Box { gap: 1.0 }) { mut v => for i in 0..level.can_add.len() { list_row(mut v, i, level.can_add[i], RowLook { symbol: "plus" }, .Level(.Add(level.can_add[i].clone()))) } }
+            heading(mut v, "there", "IN THE LEVEL")
+        }
+        v.col_rev("rows", editor.panels.level.revision, ui.Box { gap: 1.0 }) { mut v =>
+            let wanted = std.text.lower(editor.panels.level.search)
+            let found: u64 = 0
+            for i in 0..level.items.len() {
+                let item: view LevelRow = level.items[i]
+                let label = item_label(item)
+                if wanted != "" && !std.text.lower(label).contains(wanted) { continue }
+                found += 1
+                if found > MAX_ROWS { continue }
+                list_row(mut v, i, label, RowLook { symbol: section_symbol(item.section), is_selected: editor.panels.level.chosen == .Some(i) || (editor.selected == "" && item.is_selected), on_backspace: delete_key(editor.panels.level.chosen == .Some(i)) }, .Level(.Select(item.id)))
+            }
+            if found > MAX_ROWS { v.col("more", padded(mut v)) { mut v => note(mut v, "text", "${found - MAX_ROWS} more. Search to find them.") } }
+            if found == 0 { v.col("empty", padded(mut v)) { mut v => note(mut v, "text", if wanted == "" { "The level has no items." } else { "No item has this name." }) } }
+            if level.total > level.items.len() { v.col("missing", padded(mut v)) { mut v => note(mut v, "text", "The level has ${level.total - level.items.len()} items more than this window takes.") } }
+        }
+    }
+}

@@ -1,0 +1,199 @@
+namespace game_editor
+
+const COMMANDS: str = "commands"
+
+struct Form { command: str, info: harness.CommandInfo, is_task: bool, drafts: Vec<Draft> = [], answer: str = "", is_failure: bool = false, job: u64 = 0 }
+
+// The command that the person fills in. The palette opens it.
+struct CommandsPanel { form: Option<Form> = .None }
+
+enum CommandsMsg { Edit { name: str, text: str }, Run }
+
+fn commands_panel() -> Panel { Panel { name: COMMANDS, place: .Right, label: { _ => "Commands" }, draw: Editor.draw_commands, take: .Some(Editor.show_answer), watch: .Some(Editor.finish_form_job) } }
+
+fn Editor.receive_commands(mut editor: Editor, mut bench: workbench.Workbench, move msg: CommandsMsg) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    match move msg {
+        .Edit { name, text } => editor.edit_argument(name, text)
+        .Run => editor.run_form(mut bench)
+    }
+}
+
+fn Editor.open_form(mut editor: Editor, name: str) {
+    editor.open_panel(COMMANDS)
+    if editor.current() is .Some(index) { if editor.games[index].commands.find_index({ info => info.name == name }) is .Some(at) {
+        editor.panels.commands.form = .Some(Form { command: "$name", info: editor.games[index].commands[at].clone(), is_task: false })
+        return
+    } }
+    editor.panels.commands.form = .None
+    for task in workbench.tasks() { if task.name == name {
+        editor.panels.commands.form = .Some(Form { command: "$name", info: harness.CommandInfo { name: "$name", about: task.about.clone(), parameters: task.parameters.clone() }, is_task: true })
+        if editor.project is .Some(index) { if editor.projects[index].is_game { editor.edit_argument("game", editor.projects[index].name.clone()) } }
+    } }
+    if editor.panels.commands.form.is_none() { editor.refuse("There is no command $name") }
+}
+
+fn Editor.edit_argument(mut editor: Editor, name: str, text: str) {
+    let .Some(taken) = editor.panels.commands.form.take() else { return }
+    let form = move taken
+    if form.info.parameters.any({ parameter => parameter.name == name }) { set_draft(mut form.drafts, name, text) }
+    editor.panels.commands.form = .Some(move form)
+}
+
+// The JSON of one field. `.Err` says what the field wants.
+priv fn argument_json(parameter: harness.Parameter, text: str) -> Result<str, str> {
+    let numbers = std.text.split(text.replace(",", " ").trim(), " ")
+    match parameter.kind {
+        .Text => .Ok(std.json.encode(text))
+        .Number => if (try { std.num.parse_f64(text.trim())? }).ok().is_some() { .Ok("${text.trim()}") } else { .Err("${parameter.name} is a number") }
+        .Integer => if (try { std.num.parse_u64(text.trim())? }).ok().is_some() { .Ok("${text.trim()}") } else { .Err("${parameter.name} is a whole number") }
+        .Boolean => .Ok(if text == "true" { "true" } else { "false" })
+        .Point => {
+            let parts: Vec<str> = ["$part" for part in numbers if part != ""]
+            if parts.len() == 3 && !parts.any({ part => (try { std.num.parse_f64(part)? }).ok().is_none() }) { .Ok("[${std.text.join(parts, ",")}]") } else { .Err("${parameter.name} is three numbers, such as 0 1.5 0") }
+        }
+        .Texts => {
+            let parts: Vec<str> = [std.json.encode(part.trim()) for part in std.text.split(text, ",") if part.trim() != ""]
+            .Ok("[${std.text.join(parts, ",")}]")
+        }
+        .Any => if (try { std.json.decode<std.json.Value>(text)? }).ok().is_some() { .Ok("$text") } else { .Err("${parameter.name} is JSON") }
+    }
+}
+
+fn json_value(text: str) -> std.json.Value { (try { std.json.decode<std.json.Value>(text)? }).ok() ?? std.json.Value.from_u64(0) }
+
+priv fn form_json(form: Form) -> Result<str, str> {
+    let parts: Vec<str> = []
+    for parameter in form.info.parameters {
+        let text = draft_or(form.drafts, parameter.name, "")
+        if text.trim() == "" {
+            if parameter.is_required { return .Err("${parameter.name} is empty") }
+            continue
+        }
+        match argument_json(parameter, text) {
+            .Ok(value) => parts.push("${std.json.encode(parameter.name)}:$value")
+            .Err(reason) => return .Err(reason)
+        }
+    }
+    .Ok("{${std.text.join(parts, ",")}}")
+}
+
+fn Editor.run_form(mut editor: Editor, mut bench: workbench.Workbench) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let .Some(taken) = editor.panels.commands.form.take() else { return }
+    let form = move taken
+    form.answer = ""
+    form.is_failure = false
+    match form_json(form) {
+        .Err(reason) => {
+            form.answer = move reason
+            form.is_failure = true
+        }
+        .Ok(arguments) => if form.is_task {
+            match bench.start_task(form.command, json_value(arguments)) {
+                .Ok(number) => { form.job = number }
+                .Err(reason) => {
+                    form.answer = move reason
+                    form.is_failure = true
+                }
+            }
+        } else if editor.is_running() { editor.ask_for_panel(COMMANDS, form.command, form.command, arguments) } else {
+            form.answer = "No game runs."
+            form.is_failure = true
+        }
+    }
+    editor.panels.commands.form = .Some(move form)
+}
+
+// The answer belongs to the command that `about` names, and the person may have another one open by now.
+priv fn Editor.show_answer(mut editor: Editor, answer: Answer) {
+    if editor.panels.commands.form is .Some(form) { if form.command != answer.about { return } }
+    let .Some(taken) = editor.panels.commands.form.take() else { return }
+    let form = move taken
+    form.answer = tidy_answer(answer.text)
+    form.is_failure = answer.is_refusal
+    editor.panels.commands.form = .Some(move form)
+}
+
+// JSON with one entry a line, which a person can read. Short parts stay on one line.
+priv fn tidy_value(value: std.json.Value, depth: u64, mut out: str) {
+    let plain = value.encode()
+    if plain.len() < 60 {
+        out.push(plain)
+        return
+    }
+    let space = "  ".repeat(depth + 1)
+    match value {
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                out.push("\n$space")
+                tidy_value(items[i], depth + 1, mut out)
+            }
+            out.push("\n${"  ".repeat(depth)}]")
+        }
+        .Object { keys, values } => {
+            out.push("{")
+            for i in 0..keys.len() {
+                out.push("\n$space${keys[i]}: ")
+                tidy_value(values[i], depth + 1, mut out)
+            }
+            out.push("\n${"  ".repeat(depth)}}")
+        }
+        .Str { value: inner } => out.push(inner)
+        _ => out.push(plain)
+    }
+}
+
+priv fn tidy_answer(text: str) -> str {
+    let .Some(value) = (try { std.json.decode<std.json.Value>(text)? }).ok() else { return "$text" }
+    if value.as_str() is .Some(plain) { return plain }
+    let out: str = ""
+    tidy_value(value, 0, mut out)
+    out
+}
+
+// A task runs as a job. Its words appear in the form while it runs.
+priv fn Editor.finish_form_job(mut editor: Editor, bench: workbench.Workbench) {
+    let number = if editor.panels.commands.form is .Some(form) { form.job } else { 0 }
+    if number == 0 { return }
+    let .Some(at) = bench.find_job(number) else { return }
+    let .Some(taken) = editor.panels.commands.form.take() else { return }
+    let form = move taken
+    form.answer = bench.jobs[at].output.clone()
+    if !bench.jobs[at].is_running() {
+        form.is_failure = bench.jobs[at].state != .Passed
+        if form.answer == "" { form.answer = if form.is_failure { "It failed without a word." } else { "Done." } }
+        form.job = 0
+    }
+    editor.panels.commands.form = .Some(move form)
+}
+
+priv fn Editor.draw_commands(editor: Editor, mut v: ui.View<Msg>) {
+    let .Some(form) = editor.panels.commands.form else {
+        note(mut v, "none", "Press ⌘K and choose a command. All that agents can do is there.")
+        text_button(mut v, "open", "Choose a command", .Plain, .Palette(.Toggle), .Fill)
+        return
+    }
+    line_of(mut v, "title", form.info.name, 15.0, INK, ui.FACE_SEMIBOLD)
+    let about = v.style(ui.Style { font: ui.Font.sized(SMALL_SIZE, ui.FACE_REGULAR), color: .Some(color(QUIET)) })
+    v.text("about", form.info.about, about)
+    for i in 0..form.info.parameters.len() {
+        let parameter: view harness.Parameter = form.info.parameters[i]
+        let (name, text) = (parameter.name.clone(), draft_or(form.drafts, parameter.name, ""))
+        v.col_ix(i, ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+            line_of(mut v, "name", "${parameter.name}${if parameter.is_required { " *" } else { "" }}", SMALL_SIZE, INK)
+            if parameter.kind == .Boolean { ui.kit.switch_compact(mut v, "flag", parameter.name, text == "true", .Commands(.Edit { name: name.clone(), text: if text == "true" { "false" } else { "true" } }), .Dark) } else if parameter.choices.len() > 0 {
+                v.row("choices", ui.Box { h: .Hug, gap: 3.0 }) { mut v => for k in 0..parameter.choices.len() { v.col_ix(k, ui.Box { w: .Hug, h: .Hug }) { mut v => text_button(mut v, "choice", parameter.choices[k], if text == parameter.choices[k] { .Strong } else { .Plain }, .Commands(.Edit { name: name.clone(), text: parameter.choices[k].clone() })) } } }
+            } else {
+                let spec = field_style(mut v, text, parameter.kind != .Text)
+                v.field("field", parameter.name, text, spec) { move typed => .Commands(.Edit { name: name.clone(), text: typed }) }
+                v.on_key(.Enter, ui.Mods {}, .Commands(.Run))
+            }
+            v.text("about", parameter.about, about)
+        }
+    }
+    text_button(mut v, "run", if form.job != 0 { "Running…" } else { "Run" }, .Strong, .Commands(.Run), .Fill)
+    if form.answer != "" {
+        let style = v.style(ui.Style { font: ui.Font.sized(SMALL_SIZE, ui.FACE_MONO), color: .Some(color(if form.is_failure { AMBER } else { INK })), bg: .Some(color(WINDOW)), radius: 6.0, pad: ui.Insets.all(8.0) })
+        v.text("answer", short(form.answer, 6000), style)
+    }
+}

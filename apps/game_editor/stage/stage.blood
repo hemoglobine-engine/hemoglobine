@@ -1,0 +1,184 @@
+namespace game_editor
+
+@derive(Copy, Eq) enum Mode { Play, Inspect }
+
+// The picture of the game in the middle of the window, and what a person does with the mouse there.
+struct Stage {
+    mode: Mode = .Play
+    handle: Handle = .Move
+    frame: Option<application.FrameEvent> = .None
+    is_new_frame: bool = false
+    asked_size: (u64, u64)
+    surface: Vec<platform.SharedSurface> = []
+    view: camera.View
+    pointer: Pointer = Pointer {}
+    held_keys: Vec<str> = []
+    orbit: Orbit = Orbit {}
+    // The camera goes to the object as soon as the game has said where it is.
+    wants_frame: bool = false
+    drag: Option<Drag> = .None
+}
+
+enum StageMsg { Pointer(ui.InputEvent), SetMode(Mode), SetHandle(Handle), Frame }
+
+// The event that the game sends with each picture.
+const FRAME_EVENT: str = "frame"
+priv const PICTURE_SLOT: u32 = 1
+const DEGREES: f32 = 57.29578
+
+// The camera of a person who looks around in the game.
+@derive(Copy) struct Orbit { target: math.Vec3 = math.Vec3.ZERO, heading: f32 = 30.0, pitch: f32 = 25.0, distance: f32 = 10.0, fov: f32 = 40.0 }
+
+fn Editor.receive_stage(mut editor: Editor, move msg: StageMsg) {
+    match move msg {
+        .Pointer(event) => editor.handle_pointer(event)
+        .SetMode(mode) => editor.set_mode(mode)
+        .SetHandle(handle) => { editor.stage.handle = handle }
+        .Frame => {
+            editor.set_mode(.Inspect)
+            editor.frame_object()
+        }
+    }
+}
+
+priv fn Editor.set_mode(mut editor: Editor, mode: Mode) {
+    if editor.stage.mode == mode { return }
+    editor.stage.mode = mode
+    editor.stage.drag = .None
+    if mode == .Inspect { editor.take_camera() } else { editor.ask("set_camera", "{\"free\":true}", .Quiet) }
+}
+
+fn Editor.take_frame(mut editor: Editor, value: str) {
+    let .Some(frame) = (try { std.json.decode<application.FrameEvent>(value)? }).ok() else { return }
+    editor.is_held = frame.is_held
+    editor.stage.frame = .Some(move frame)
+    editor.stage.is_new_frame = true
+    editor.set_view()
+}
+
+fn picture_slot() -> ui.ExternalSlot { ui.ExternalSlot { raw: PICTURE_SLOT } }
+
+fn Editor.stage_area(editor: Editor) -> ui.Rect {
+    let width = std.f32.max(editor.window.w - editor.left_width - editor.right_width, 80.0)
+    let height = std.f32.max(editor.window.h - TOP_HEIGHT - editor.bottom_height, 80.0)
+    ui.Rect { x: editor.left_width, y: TOP_HEIGHT, w: width, h: height }
+}
+
+// The picture keeps its shape inside of the stage while the game changes to a new size.
+fn Editor.picture_area(editor: Editor) -> ui.Rect {
+    let stage = editor.stage_area()
+    let .Some(frame) = editor.stage.frame else { return ui.Rect { x: 0.0, y: 0.0, w: stage.w, h: stage.h } }
+    let scale = std.f32.min(stage.w / frame.width.to_f32(), stage.h / frame.height.to_f32())
+    let (w, h) = (frame.width.to_f32() * scale, frame.height.to_f32() * scale)
+    ui.Rect { x: (stage.w - w) * 0.5, y: (stage.h - h) * 0.5, w, h }
+}
+
+fn Editor.set_view(mut editor: Editor) {
+    let area = editor.picture_area()
+    if editor.stage.frame is .Some(frame) { editor.stage.view.set(frame.camera.to_camera(), math.Vec3.Y, 0.0, area.w.to_u64(), area.h.to_u64(), 1.0, 0.0) }
+}
+
+// The place on the picture in points. `.None` for a point behind the camera.
+fn Editor.project(editor: Editor, point: math.Vec3) -> Option<(f32, f32)> {
+    let place = editor.stage.view.world_to_screen(point)
+    if place.z <= editor.stage.view.cam.near { .None } else { .Some((place.x, place.y)) }
+}
+
+fn Editor.pointer_ray(editor: Editor) -> math.Ray { editor.stage.view.screen_to_ray(editor.stage.pointer.x, editor.stage.pointer.y) }
+
+// The game draws exactly the pixels of the stage.
+fn Editor.fit_picture(mut editor: Editor) {
+    if !editor.is_running() || editor.window.w <= 0.0 { return }
+    let stage = editor.stage_area()
+    let scale = std.f32.max(editor.window.scale, 1.0)
+    let size = ((stage.w * scale).to_u64(), (stage.h * scale).to_u64())
+    if size == editor.stage.asked_size { return }
+    editor.stage.asked_size = size
+    editor.ask("resize", "{\"width\":${size.0},\"height\":${size.1},\"scale\":$scale}", .Quiet)
+}
+
+// Begins to look around from the place where the camera of the game stands.
+fn Editor.take_camera(mut editor: Editor) {
+    let cam = editor.stage.view.cam
+    let target: Option<math.Vec3> = if editor.object is .Some(object) { if editor.selected != "" && object.is_on_screen { .Some(inspection.to_point(object.center)) } else { .None } } else { .None }
+    let distance = if target is .Some(point) { std.f32.max(point.distance(cam.eye), 0.5) } else { 10.0 }
+    let (heading, pitch) = (std.f32.atan2(cam.back.x, cam.back.z) * DEGREES, std.f32.asin(std.f32.clamp(cam.back.y, -1.0, 1.0)) * DEGREES)
+    editor.stage.orbit = Orbit { target: cam.eye.sub(cam.back.scale(distance)), heading, pitch, distance, fov: std.f32.atan(cam.tan_half_fov) * 2.0 * DEGREES }
+}
+
+fn Editor.send_camera(mut editor: Editor) {
+    let orbit = editor.stage.orbit
+    editor.ask("set_camera", "{\"target\":[${orbit.target.x},${orbit.target.y},${orbit.target.z}],\"heading\":${orbit.heading},\"pitch\":${orbit.pitch},\"distance\":${orbit.distance},\"fov\":${orbit.fov}}", .Quiet)
+}
+
+fn Editor.frame_object(mut editor: Editor) {
+    let bounds = editor.selected_bounds()
+    editor.stage.wants_frame = bounds.is_none() && editor.selected != ""
+    let .Some((center, extent)) = bounds else { return }
+    let size = std.f32.max(extent, 0.2)
+    editor.stage.orbit.target = center
+    editor.stage.orbit.distance = size * 0.75 / std.f32.tan(editor.stage.orbit.fov * 0.5 / DEGREES)
+    editor.send_camera()
+}
+
+// The middle and the length across of what is selected.
+priv fn Editor.selected_bounds(editor: Editor) -> Option<(math.Vec3, f32)> {
+    if editor.object is .Some(object) { return .Some((inspection.to_point(object.center), inspection.to_point(object.size).length())) }
+    let .Some(row) = editor.marked_row() else { return .None }
+    let (low, high) = (math.Vec3.splat(std.f32.INFINITY), math.Vec3.splat(-std.f32.INFINITY))
+    for place in row.outline {
+        low = low.min(inspection.to_point(place))
+        high = high.max(inspection.to_point(place))
+    }
+    .Some((low.add(high).scale(0.5), std.f32.max(high.sub(low).length(), 4.0)))
+}
+
+fn Editor.draw_stage(editor: Editor, mut v: ui.View<Msg>) {
+    let (stage, area) = (editor.stage_area(), editor.picture_area())
+    v.stack("stage", ui.Box { style: v.style(ui.Style { bg: .Some(color(WINDOW)), clip_children: true }), w: .Fill, h: .Fill }) { mut v =>
+        if editor.stage.surface.len() == 0 || !editor.is_running() {
+            // A page over the stage brings its own words.
+            if editor.new_game.is_none() { editor.draw_empty_stage(mut v) }
+            return
+        }
+        let place = v.style(ui.Style { pad: ui.Insets { left: area.x, top: area.y, right: 0.0, bottom: 0.0 } })
+        let size = ui.Size { w: area.w, h: area.h }
+        v.col("picture", ui.Box { style: place, w: .Fill, h: .Fill }) { mut v => v.image("image", size, ui.ImageId.external(picture_slot())) }
+        if editor.stage.mode == .Inspect {
+            v.col("handles", ui.Box { style: place, w: .Fill, h: .Fill }) { mut v => v.canvas("canvas", size) { mut canvas, _ => editor.draw_handles(mut canvas) } }
+            let text = editor.drag_text()
+            if text != "" {
+                v.row("drag", ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(12.0) }), h: .Hug }) { mut v =>
+                    v.row("chip", ui.Box { style: v.style(ui.Style { bg: .Some(faded(WINDOW, 0.86)), radius: 6.0, pad: ui.Insets.xy(10.0, 5.0) }), w: .Hug, h: .Hug }) { mut v => word(mut v, "text", text, TEXT_SIZE, INK, ui.FACE_TABULAR_MONO) }
+                }
+            }
+        }
+        let _ = stage
+    }
+    if editor.is_running() { v.on_input({ move event => editor.stage_reply(move event) }) }
+}
+
+// The arrow tool leaves the keys to the window, all but Backspace. A key of the whole window comes before the text field that has the focus,
+// so there Backspace would delete the object instead of a letter.
+priv fn Editor.stage_reply(editor: Editor, move event: ui.InputEvent) -> ui.Reply<Msg> {
+    if event.kind is .Key { .. } && event.mods.cmd { return .Pass }
+    if editor.stage.mode == .Inspect {
+        if event.kind is .Key { key: .Backspace, .. } && event.mods == (ui.Mods {}) { return .Send(.Level(.Delete)) }
+        if event.kind is .Key { .. } || event.kind is .Text { .. } || event.kind is .KeyUp { .. } { return .Pass }
+    }
+    .Send(.Stage(.Pointer(move event)))
+}
+
+priv fn Editor.draw_empty_stage(editor: Editor, mut v: ui.View<Msg>) {
+    let state: Option<workbench.GameState> = if editor.current() is .Some(index) { .Some(editor.games[index].state) } else { .None }
+    let is_moving = state == .Some(.Building) || state == .Some(.Starting) || state == .Some(.Running)
+    let has_run = if editor.current() is .Some(index) { editor.games[index].has_run } else { false }
+    let is_late = if editor.current() is .Some(index) { editor.games[index].is_late() } else { false }
+    let (title, about) = if is_late { ("The game does not answer yet", "It still loads, or it hangs. The page Problems below says more.") } else if state == .Some(.Building) { ("Building", "The first build of a game takes the longest.") } else if is_moving { ("Starting", "The first picture comes soon.") } else if state == .Some(.Ended) && editor.panels.problems.text != "" { (if has_run { "The game has ended" } else { "The game does not build" }, "The page Problems below says why.") } else if editor.project is .Some(index) { ("${editor.projects[index].name}", "Press Start to build and run it.") } else { ("Choose a game", "The list on the left has your games and the samples.") }
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        symbol(mut v, "symbol", if is_moving { "hammer" } else { "cube.transparent" }, 44.0, 34.0, FAINT)
+        word(mut v, "title", title, 15.0, INK, ui.FACE_SEMIBOLD)
+        word(mut v, "about", about, TEXT_SIZE, FAINT)
+        if is_late { text_button(mut v, "stop", "Stop", .Plain, .Games(.Stop)) } else if !is_moving && editor.project.is_some() { text_button(mut v, "start", "Start", .Strong, .Games(.Start)) }
+    }
+}

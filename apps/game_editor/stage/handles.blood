@@ -1,0 +1,224 @@
+namespace game_editor
+
+@derive(Copy, Eq) enum Handle { Move, Turn, Size }
+
+priv const HANDLE_POINTS: f32 = 84.0
+priv const GRAB_POINTS: f32 = 9.0
+priv const BOX_EDGES: [(u64, u64); 12] = [(0, 1), (1, 3), (3, 2), (2, 0), (4, 5), (5, 7), (7, 6), (6, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
+
+@derive(Copy, Eq) enum Grip { X, Y, Z, Ground, Turn, Size }
+
+// `offset`, `turn` and `scale` say how far the object has gone since the grip began.
+@derive(Copy) struct Drag { grip: Grip, origin: math.Vec3, from: math.Vec3, base_turn: f32 = 0.0, base_scale: f32 = 1.0, offset: math.Vec3 = math.Vec3.ZERO, turn: f32 = 0.0, scale: f32 = 1.0, start_x: f32, start_y: f32 }
+
+// The middle of the handles: the place of the object itself, or the middle of its box.
+fn Editor.handle_center(editor: Editor) -> Option<math.Vec3> {
+    if editor.selected == "" { return .None }
+    let base = math.Vec3.ZERO
+    if editor.object is .Some(object) { base = if object.position is .Some(position) { inspection.to_point(position) } else { inspection.to_point(object.center) } } else if editor.marked_row() is .Some(row) { base = inspection.to_point(row.position) } else { return .None }
+    if editor.stage.drag is .Some(drag) { .Some(drag.origin.add(drag.offset)) } else { .Some(base) }
+}
+
+fn Editor.handle_length(editor: Editor, center: math.Vec3) -> f32 { HANDLE_POINTS / std.f32.max(editor.stage.view.pixels_per_meter(center.sub(editor.stage.view.cam.eye).dot(editor.stage.view.cam.back.scale(-1.0))), 0.0001) }
+
+fn grip_axis(grip: Grip) -> math.Vec3 { match grip { .X => math.Vec3.X, .Y => math.Vec3.Y, _ => math.Vec3.Z } }
+
+priv fn distance_to_line(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+    let length = dx * dx + dy * dy
+    let t = if length < 0.0001 { 0.0 } else { std.f32.clamp(((px - a.0) * dx + (py - a.1) * dy) / length, 0.0, 1.0) }
+    let (x, y) = (a.0 + dx * t - px, a.1 + dy * t - py)
+    std.f32.sqrt(x * x + y * y)
+}
+
+// The handle under the pointer.
+fn Editor.find_grip(editor: Editor) -> Option<Grip> {
+    let .Some(center) = editor.handle_center() else { return .None }
+    let .Some(middle) = editor.project(center) else { return .None }
+    let (px, py) = (editor.stage.pointer.x, editor.stage.pointer.y)
+    let length = editor.handle_length(center)
+    match editor.stage.handle {
+        .Move => {
+            let best: Option<Grip> = .None
+            let nearest = GRAB_POINTS
+            for grip in [Grip.X, Grip.Y, Grip.Z] {
+                let .Some(end) = editor.project(center.add(grip_axis(grip).scale(length))) else { continue }
+                let distance = distance_to_line(px, py, middle, end)
+                if distance < nearest && std.f32.hypot(px - middle.0, py - middle.1) > GRAB_POINTS {
+                    nearest = distance
+                    best = .Some(grip)
+                }
+            }
+            if best.is_none() && std.f32.hypot(px - middle.0, py - middle.1) <= GRAB_POINTS { .Some(.Ground) } else { best }
+        }
+        .Turn => {
+            for i in 0..RING_PARTS {
+                let (a, b) = (editor.ring_point(center, length, i), editor.ring_point(center, length, i + 1))
+                if a is .Some(first) { if b is .Some(second) { if distance_to_line(px, py, first, second) < GRAB_POINTS { return .Some(.Turn) } } }
+            }
+            .None
+        }
+        .Size => if std.f32.hypot(px - middle.0, py - middle.1) <= GRAB_POINTS * 2.0 { .Some(.Size) } else { .None }
+    }
+}
+
+const RING_PARTS: u64 = 40
+
+fn Editor.ring_point(editor: Editor, center: math.Vec3, length: f32, part: u64) -> Option<(f32, f32)> {
+    let (s, c) = std.f32.sin_cos(part.to_f32() * 2.0 * std.f32.PI / RING_PARTS.to_f32())
+    editor.project(center.add(math.Vec3.new(c * length * 0.8, 0.0, s * length * 0.8)))
+}
+
+// The point of the pointer that belongs to a grip: on an axis, or on the level through the object.
+priv fn Editor.grip_point(editor: Editor, grip: Grip, origin: math.Vec3) -> Option<math.Vec3> {
+    let ray = editor.pointer_ray()
+    if grip == .Ground || grip == .Turn {
+        if ray.dir.y.abs() < 0.001 { return .None }
+        let t = (origin.y - ray.origin.y) / ray.dir.y
+        return if t <= 0.0 { .None } else { .Some(ray.origin.add(ray.dir.scale(t))) }
+    }
+    // The point of the axis that is nearest to the ray.
+    let axis = grip_axis(grip)
+    let between = origin.sub(ray.origin)
+    let along = axis.dot(ray.dir)
+    let bottom = 1.0 - along * along
+    if bottom < 0.0005 { return .None }
+    .Some(origin.add(axis.scale((along * ray.dir.dot(between) - axis.dot(between)) / bottom)))
+}
+
+fn Editor.begin_drag(mut editor: Editor, grip: Grip) {
+    let .Some(origin) = editor.handle_center() else { return }
+    let from = editor.grip_point(grip, origin) ?? origin
+    let (base_turn, base_scale): (f32, f32) = if editor.object is .Some(object) { (object_turn(object).y, object.scale ?? 1.0) } else { (0.0, 1.0) }
+    editor.stage.drag = .Some(Drag { grip, origin, from, base_turn, base_scale, start_x: editor.stage.pointer.x, start_y: editor.stage.pointer.y })
+}
+
+fn Editor.move_drag(mut editor: Editor) {
+    let .Some(drag) = editor.stage.drag else { return }
+    let next = drag
+    let is_stepped = editor.stage.pointer.mods.shift
+    match next.grip {
+        .Size => { next.scale = std.f32.clamp(std.f32.exp((next.start_y - editor.stage.pointer.y) * 0.01), 0.05, 20.0) }
+        .Turn => if editor.grip_point(.Turn, next.origin) is .Some(point) {
+            let (before, now) = (next.from.sub(next.origin), point.sub(next.origin))
+            let angle = (std.f32.atan2(now.x, now.z) - std.f32.atan2(before.x, before.z)) * DEGREES
+            next.turn = if is_stepped { (angle / 15.0).round() * 15.0 } else { angle }
+        }
+        _ => if editor.grip_point(next.grip, next.origin) is .Some(point) {
+            let offset = point.sub(next.from)
+            next.offset = if is_stepped { math.Vec3.new((offset.x * 2.0).round() * 0.5, (offset.y * 2.0).round() * 0.5, (offset.z * 2.0).round() * 0.5) } else { offset }
+        }
+    }
+    editor.stage.drag = .Some(next)
+}
+
+priv fn point(place: (f32, f32)) -> ui.canvas.Pt { ui.canvas.Pt.new(place.0, place.1) }
+
+priv fn stroke(rgb: u32, width: f32, alpha: f32 = 1.0) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width, ink: faded(rgb, alpha), caps: ui.CAP_ROUND } }
+
+priv fn Editor.draw_edge(editor: Editor, mut canvas: ui.canvas.Ctx, a: math.Vec3, b: math.Vec3, style: ui.canvas.StrokeStyle) { if editor.project(a) is .Some(first) { if editor.project(b) is .Some(second) { canvas.line(point(first), point(second), style) } } }
+
+// The box around the selected object. While a handle moves, it runs ahead of the game.
+priv fn Editor.draw_box(editor: Editor, mut canvas: ui.canvas.Ctx, object: inspection.ObjectReport) {
+    let center = inspection.to_point(object.center)
+    let half = inspection.to_point(object.size).scale(0.5)
+    if editor.stage.drag is .Some(drag) {
+        half = half.scale(drag.scale)
+        if editor.level_item().is_some() { center = center.add(drag.offset) }
+    }
+    let corners: Vec<math.Vec3> = []
+    for i in 0..8u64 { corners.push(center.add(math.Vec3.new(if i % 2 == 0 { -half.x } else { half.x }, if (i / 2) % 2 == 0 { -half.y } else { half.y }, if i < 4 { -half.z } else { half.z }))) }
+    for (a, b) in BOX_EDGES { editor.draw_edge(mut canvas, corners[a], corners[b], stroke(RED, 1.5, 0.95)) }
+}
+
+// Points, areas and paths have no model, so the editor draws them: all of them beside the list of the level, else only the selected one.
+priv fn Editor.draw_level_marks(editor: Editor, mut canvas: ui.canvas.Ctx) {
+    let .Some(level) = editor.panels.level.list else { return }
+    let marked: u64 = if editor.marked_row() is .Some(row) { row.id } else { 0 }
+    for row in level.items {
+        let is_selected = row.id == marked
+        if row.outline.len() == 0 || !is_selected && !editor.is_open(LEVEL) { continue }
+        let offset = if is_selected { if editor.stage.drag is .Some(drag) { drag.offset } else { math.Vec3.ZERO } } else { math.Vec3.ZERO }
+        let style = if is_selected { stroke(RED, 2.5) } else { stroke(match row.section { "point" => AMBER, "area" => BLUE, _ => GREEN }, 1.5, 0.9) }
+        for k in 1..row.outline.len() { editor.draw_edge(mut canvas, inspection.to_point(row.outline[k - 1]).add(offset), inspection.to_point(row.outline[k]).add(offset), style) }
+        if row.section == "point" { if editor.project(inspection.to_point(row.position).add(offset)) is .Some(place) { canvas.arc(point(place), 7.0, 0.0, 6.2831, style) } }
+    }
+}
+
+fn Editor.draw_handles(editor: Editor, mut canvas: ui.canvas.Ctx) {
+    editor.draw_level_marks(mut canvas)
+    if editor.selected == "" { return }
+    if editor.object is .Some(object) { editor.draw_box(mut canvas, object) }
+    let .Some(center) = editor.handle_center() else { return }
+    let .Some(middle) = editor.project(center) else { return }
+    let length = editor.handle_length(center)
+    let hot: Option<Grip> = if editor.stage.drag is .Some(drag) { .Some(drag.grip) } else { editor.find_grip() }
+    match editor.stage.handle {
+        .Move => {
+            for (grip, rgb) in [(Grip.X, 0xf0524bu32), (Grip.Y, 0x57c785), (Grip.Z, BLUE)] {
+                let .Some(end) = editor.project(center.add(grip_axis(grip).scale(length))) else { continue }
+                let is_hot = hot == .Some(grip)
+                canvas.line(point(middle), point(end), stroke(if is_hot { 0xffffff } else { rgb }, if is_hot { 4.0 } else { 3.0 }))
+                let (dx, dy) = (end.0 - middle.0, end.1 - middle.1)
+                let reach = std.f32.hypot(dx, dy)
+                if reach < 6.0 { continue }
+                let (ux, uy) = (dx / reach, dy / reach)
+                canvas.tri_solid(point((end.0 + ux * 10.0, end.1 + uy * 10.0)), point((end.0 - uy * 5.0, end.1 + ux * 5.0)), point((end.0 + uy * 5.0, end.1 - ux * 5.0)), color(if is_hot { 0xffffff } else { rgb }), 0)
+            }
+            canvas.arc(point(middle), 5.0, 0.0, 6.2831, stroke(if hot == .Some(.Ground) { 0xffffff } else { AMBER }, 3.0))
+        }
+        .Turn => for i in 0..RING_PARTS {
+            let (a, b) = (editor.ring_point(center, length, i), editor.ring_point(center, length, i + 1))
+            if a is .Some(first) { if b is .Some(second) { canvas.line(point(first), point(second), stroke(if hot == .Some(.Turn) { 0xffffff } else { 0x57c785 }, 3.0)) } }
+        }
+        .Size => {
+            let ink = stroke(if hot == .Some(.Size) { 0xffffff } else { AMBER }, 3.0)
+            for (dx, dy) in [(-9.0f32, -9.0f32), (9.0, -9.0), (9.0, 9.0), (-9.0, 9.0)] { canvas.line(point((middle.0 + dx, middle.1 + dy)), point((middle.0 - dy, middle.1 + dx)), ink) }
+        }
+    }
+}
+
+fn Editor.drag_text(editor: Editor) -> str {
+    let .Some(drag) = editor.stage.drag else { return "" }
+    match drag.grip {
+        .Turn => "${format.decimal(drag.turn, 1)}°"
+        .Size => "× ${format.decimal(drag.scale, 2)}"
+        _ => "${format.decimal(drag.offset.x, 2)}  ${format.decimal(drag.offset.y, 2)}  ${format.decimal(drag.offset.z, 2)} m"
+    }
+}
+
+// Shows a change of an object that belongs to no level in the running game at once. The last change of a drag never waits for an answer.
+fn Editor.show_drag(mut editor: Editor, is_last: bool = false) {
+    if editor.level_item().is_some() || !is_last && editor.has_asked({ purpose => purpose is .Selected }) { return }
+    let .Some(drag) = editor.stage.drag else { return }
+    let .Some(object) = editor.object else { return }
+    if object.position.is_none() { return }
+    let place = drag.origin.add(drag.offset)
+    let change = match drag.grip {
+        .Turn => {
+            let turn = object_turn(object)
+            "\"turn\":[${turn.x},${drag.base_turn + drag.turn},${turn.z}]"
+        }
+        .Size => "\"scale\":${drag.base_scale * drag.scale}"
+        _ => "\"position\":[${place.x},${place.y},${place.z}]"
+    }
+    editor.change_object(change)
+}
+
+fn Editor.finish_drag(mut editor: Editor) {
+    let .Some(id) = editor.level_item() else {
+        editor.show_drag(true)
+        editor.stage.drag = .None
+        return
+    }
+    if editor.stage.drag is .Some(drag) {
+        let change = match drag.grip {
+            .Turn => "\"turn\":${drag.turn}"
+            .Size => "\"grow\":${drag.scale}"
+            _ => "\"move_by\":[${drag.offset.x},${drag.offset.y},${drag.offset.z}]"
+        }
+        editor.ask("level_change", "{\"ids\":[$id],$change}", .Quiet)
+    }
+    editor.stage.drag = .None
+    editor.ask_for_level()
+}
