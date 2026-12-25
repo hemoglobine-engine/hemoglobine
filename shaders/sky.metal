@@ -1,17 +1,10 @@
-struct Sky {
-    float4 sun;
-    float4 high;
-    float4 low;
-    float4 ground;
-};
-
 struct Open { float3 light; float all; };
 
-static inline float3 sky_to(constant View& v, constant Sky& k, float3 d) {
+static inline float3 sky_to(constant View& v, constant SkyData& sky_colors, float3 d) {
     float up = saturate(d.y), near_sun = saturate(dot(d, v.sun.xyz));
-    float3 c = mix(k.low.rgb, k.high.rgb, 1 - pow(1 - up, 2.6));
-    c += k.sun.rgb * (0.05 * pow(near_sun, 10.0) + 0.12 * pow(near_sun, 160.0));
-    return mix(c, k.low.rgb * k.ground.rgb * 2, smoothstep(0.0, 0.3, -d.y));
+    float3 c = mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 1 - pow(1 - up, 2.6));
+    c += sky_colors.sun.rgb * (0.05 * pow(near_sun, 10.0) + 0.12 * pow(near_sun, 160.0));
+    return mix(c, sky_colors.horizon.rgb * sky_colors.ground.rgb * 2, smoothstep(0.0, 0.3, -d.y));
 }
 
 static inline Open sky_filled(constant View& v, texture2d<float> skylight, depth2d<float> depth, texture2d<float> normals, float2 frag, float3 p, float3 n, float far) {
