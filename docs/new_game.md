@@ -629,6 +629,24 @@ let _ = app.renderer.instances.add(wall)
 - The plane is flat and shows only its upper side.
 - `axis_scale` works for each model and comes on top of `scale`.
 
+## A picture of a model for a button
+
+`model_picture` draws one model into a picture for a build menu, an inventory or a shop:
+
+```blood
+let pixels = std.f32.round(64.0 * app.canvas.scale).to_u64()
+let picture = app.renderer.model_picture(flat_renderer.ModelPicture { model: crate_model, width: pixels, height: pixels })
+app.canvas.draw_image(picture, x, y, 64.0, 64.0, [0.0, 0.0, 1.0, 1.0], ui.Color { r: 1.0, g: 1.0, b: 1.0 })
+```
+
+- Ask for the picture in each frame that shows it, between `begin_scene` and `present`. The renderer draws it once and keeps it.
+- `width` and `height` are window pixels. Multiply canvas units by `Canvas.scale`, and the picture is sharp on each screen.
+- The model always fits into the picture, and the background is transparent. The light comes from the upper left and does not depend on the scene.
+- `heading` and `pitch` are the direction of the camera in degrees, as in `Camera.orbit`. `tint` and `axis_scale` work as for an instance.
+- `turn` turns the model, in degrees. A new `turn` draws the same picture again, so a model can turn all the time: `turn: app.frame_time.total_seconds.to_f32() * 40.0`. A new value of another field makes one more picture.
+- Do not keep the texture: a picture that nobody asks for goes away after some time, and also when its model is unloaded.
+- `samples/outpost` shows its buildings this way.
+
 ## Light, flash and outline of an instance
 
 These fields of `ModelInstance` say "this thing here". Each one works for each model, also for a transparent one.

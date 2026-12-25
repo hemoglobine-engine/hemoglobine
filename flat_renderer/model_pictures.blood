@@ -1,0 +1,138 @@
+namespace flat_renderer
+
+priv const SUPERSAMPLING: u64 = 3
+priv const PICTURE_FOV: f32 = 18.0
+priv const PICTURE_MARGIN: f32 = 1.06
+priv const MAX_UNUSED_FRAMES: u64 = 600
+priv const SAMPLE_FORMAT: platform.PixelFormat = .Rgba16F
+
+@derive(Copy, Eq) pub struct ModelPicture {
+    pub model: model_renderer.ModelHandle
+    pub width: u64
+    pub height: u64
+    pub axis_scale: math.Vec3 = math.Vec3.ONE
+    pub tint: model_renderer.Tint = model_renderer.Tint.WHITE
+    pub heading: f32 = 30.0
+    pub pitch: f32 = 25.0
+    pub turn: f32 = 0.0
+}
+
+priv struct PictureEntry { picture: ModelPicture, turn: f32, drawn_turn: Option<f32> = .None, texture: platform.Texture, last_used_frame: u64 }
+
+priv struct PictureTargets { samples: platform.Texture, depth: platform.Texture }
+
+struct ModelPictures {
+    priv pipelines: model_renderer.ModelPipelines
+    priv resolve_pipeline: platform.Pipeline
+    priv targets: PictureTargets
+    priv entries: Vec<PictureEntry> = []
+    priv view: camera.View
+    priv frame_number: u64 = 0
+}
+
+fn picture_shader_header() -> platform.ShaderHeader { platform.ShaderHeader { shader: "model_pictures", text: "constant int PICTURE_SUPERSAMPLING = ${SUPERSAMPLING};\n" } }
+
+priv fn PictureTargets.new(gpu: platform.Gpu, width: u64, height: u64) -> PictureTargets needs { platform.Rt } {
+    PictureTargets { samples: gpu.create_texture(SAMPLE_FORMAT, width, height, true, false, .Private), depth: gpu.create_texture(.Depth32F, width, height, true, false, .Memoryless) }
+}
+
+priv fn PictureTargets.free(move targets: PictureTargets) needs { platform.Rt } {
+    let PictureTargets { samples, depth } = move targets
+    samples.free()
+    depth.free()
+}
+
+fn ModelPictures.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> ModelPictures needs { platform.Rt } fails { platform.GpuError } {
+    let library = shaders.library("model_pictures")?
+    let plain = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "solid_vs", fragment_function: "picture_fs", color_formats: [SAMPLE_FORMAT], depth_format: .Some(.Depth32F) })?
+    let textured = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "textured_solid_vs", fragment_function: "textured_picture_fs", color_formats: [SAMPLE_FORMAT], depth_format: .Some(.Depth32F) })?
+    let glass = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "picture_glass_vs", fragment_function: "picture_glass_fs", color_formats: [SAMPLE_FORMAT], depth_format: .Some(.Depth32F), blend: .PremultipliedAlpha })?
+    let resolve_pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "picture_resolve_fs", color_formats: [.Bgra8] })?
+    ModelPictures { pipelines: model_renderer.ModelPipelines { plain, textured, glass }, resolve_pipeline, targets: PictureTargets.new(gpu, 16, 16), view: camera.View.new() }
+}
+
+fn ModelPictures.request(mut pictures: ModelPictures, gpu: platform.Gpu, picture: ModelPicture) -> platform.TextureRef needs { platform.Rt } {
+    assert picture.width > 0 && picture.height > 0
+    let kept_picture = ModelPicture { turn: 0.0, ..picture }
+    let index = pictures.entries.find_index({ entry => entry.picture == kept_picture }) ?? pictures.entries.len()
+    if index == pictures.entries.len() {
+        let texture = gpu.create_texture(.Bgra8, picture.width, picture.height, true, false, .Private)
+        pictures.entries.push(PictureEntry { picture: kept_picture, turn: picture.turn, texture: move texture, last_used_frame: pictures.frame_number })
+    }
+    pictures.entries[index].turn = picture.turn
+    pictures.entries[index].last_used_frame = pictures.frame_number
+    pictures.entries[index].texture.as_ref()
+}
+
+fn ModelPictures.draw_requested(mut pictures: ModelPictures, gpu: platform.Gpu, frame: platform.Frame, mut model_draws: model_renderer.Renderer) needs { platform.Rt } {
+    for index in 0..pictures.entries.len() {
+        if pictures.entries[index].last_used_frame != pictures.frame_number { continue }
+        if pictures.entries[index].drawn_turn == .Some(pictures.entries[index].turn) { continue }
+        pictures.draw_entry(gpu, frame, mut model_draws, index)
+    }
+    pictures.free_unused(model_draws)
+    pictures.frame_number += 1
+}
+
+priv fn ModelPictures.draw_entry(mut pictures: ModelPictures, gpu: platform.Gpu, frame: platform.Frame, mut model_draws: model_renderer.Renderer, index: u64) needs { platform.Rt } {
+    let picture = pictures.entries[index].picture
+    let turn = pictures.entries[index].turn
+    let width = picture.width * SUPERSAMPLING
+    let height = picture.height * SUPERSAMPLING
+    pictures.enlarge_targets(gpu, width, height)
+    let nothing = platform.ClearColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    let pass = frame.begin_pass([platform.ColorTarget { texture: pictures.targets.samples.as_ref(), clear_color: .Some(nothing) }], .Some(pictures.targets.depth.as_ref()), .Some(0.0), "model picture", .Discard)
+    if model_draws.is_loaded(picture.model) {
+        let (bounds_min, bounds_max) = model_draws.model_bounds(picture.model)
+        let picture_camera = picture.camera(turn, bounds_min.mul(picture.axis_scale), bounds_max.mul(picture.axis_scale))
+        let sun = picture_camera.back.scale(0.6).add(picture_camera.up.scale(0.7)).sub(picture_camera.right.scale(0.4)).normalize_or_zero()
+        pictures.view.set(picture_camera, sun, 0.0, width, height, 1.0, 0.0)
+        pass.set_viewport(0, 0, width, height)
+        let instance = model_renderer.ModelInstance { model: picture.model, position: math.Vec3.ZERO, axis_scale: picture.axis_scale, tint: picture.tint }
+        model_draws.draw_single_model(pass, pictures.view, instance, pictures.pipelines)
+    }
+    pass.end()
+    let resolve_pass = shader_library.begin_fullscreen_pass(frame, pictures.resolve_pipeline, pictures.entries[index].texture.as_ref(), [pictures.targets.samples.as_ref()], "model picture edges")
+    shader_library.draw_fullscreen(move resolve_pass)
+    pictures.entries[index].drawn_turn = .Some(turn)
+}
+
+priv fn ModelPicture.camera(picture: ModelPicture, turn: f32, bounds_min: math.Vec3, bounds_max: math.Vec3) -> camera.Camera {
+    let half_size = bounds_max.sub(bounds_min).scale(0.5)
+    let radius = math.Vec2.new(half_size.x, half_size.z).length()
+    let (sin, cos) = std.f32.sin_cos(std.f32.abs(picture.pitch) * std.f32.PI / 180.0)
+    let visible_height = half_size.y * cos + radius * sin
+    let visible_width = radius * picture.height.to_f32() / picture.width.to_f32()
+    let half_view = std.f32.max(std.f32.max(visible_height, visible_width), 1.0e-3) * PICTURE_MARGIN
+    let distance = half_view / std.f32.tan(PICTURE_FOV * std.f32.PI / 360.0) + radius * cos + half_size.y * sin
+    let picture_camera = camera.Camera.orbit(bounds_min.lerp(bounds_max, 0.5), picture.heading - turn, picture.pitch, distance, PICTURE_FOV)
+    picture_camera.near = std.f32.min(picture_camera.near, half_view)
+    picture_camera
+}
+
+priv fn ModelPictures.enlarge_targets(mut pictures: ModelPictures, gpu: platform.Gpu, width: u64, height: u64) needs { platform.Rt } {
+    let old_width = pictures.targets.samples.w
+    let old_height = pictures.targets.samples.h
+    if old_width >= width && old_height >= height { return }
+    let targets = PictureTargets.new(gpu, std.num.max(old_width, width), std.num.max(old_height, height))
+    std.mem.replace(mut pictures.targets, move targets).free()
+}
+
+priv fn PictureEntry.is_unused(entry: PictureEntry, model_draws: model_renderer.Renderer, frame_number: u64) -> bool {
+    entry.last_used_frame < frame_number && (entry.last_used_frame + MAX_UNUSED_FRAMES < frame_number || !model_draws.is_loaded(entry.picture.model))
+}
+
+priv fn ModelPictures.free_unused(mut pictures: ModelPictures, model_draws: model_renderer.Renderer) needs { platform.Rt } {
+    let unused_count: u64 = 0
+    for entry in pictures.entries { if entry.is_unused(model_draws, pictures.frame_number) { unused_count += 1 } }
+    if unused_count == 0 { return }
+    let all_entries = std.mem.take(mut pictures.entries)
+    for entry in move all_entries {
+        if !entry.is_unused(model_draws, pictures.frame_number) {
+            pictures.entries.push(move entry)
+            continue
+        }
+        let PictureEntry { texture, .. } = move entry
+        texture.free()
+    }
+}

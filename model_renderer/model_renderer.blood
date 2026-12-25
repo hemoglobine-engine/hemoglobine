@@ -56,7 +56,10 @@ pub struct Renderer {
     priv visible_buffers: platform.RingBuffer
     priv outline_buffers: platform.RingBuffer
     priv outline_index_buffers: platform.RingBuffer
+    priv single_model_row: Vec<f32> = []
 }
+
+@derive(Copy) pub struct ModelPipelines { pub plain: platform.Pipeline, pub textured: platform.Pipeline, pub glass: platform.Pipeline }
 
 pub fn load_model(folder: str, name: str) -> models.Model needs { std.sys.Fs } fails { std.sys.IoError, platform.GpuError } {
     let path = "$folder/$name.body"
@@ -213,6 +216,22 @@ pub fn Renderer.part_names(renderer: Renderer, handle: ModelHandle) -> Vec<str> 
     renderer.entries[handle.index].model.part_names.clone()
 }
 
+pub fn Renderer.model_bounds(renderer: Renderer, handle: ModelHandle) -> (math.Vec3, math.Vec3) {
+    assert renderer.is_loaded(handle)
+    (renderer.entries[handle.index].model.bounds_min, renderer.entries[handle.index].model.bounds_max)
+}
+
+priv fn write_instance_values(mut rows: Vec<f32>, instance: ModelInstance, detail: f32, size: f32, bone_reference: u32) {
+    rows.push(detail)
+    rows.push(size)
+    rows.push(std.f32.from_bits(bone_reference))
+    rows.push(std.f32.from_bits(instance.tint.pack_with_share(instance.flash_share)))
+    rows.push(instance.opacity)
+    rows.push(std.f32.max(instance.emissive_strength, 0.0))
+    rows.push(std.f32.from_bits(instance.emissive_color.pack()))
+    rows.push(std.f32.from_bits(instance.flash_color.pack()))
+}
+
 pub fn Renderer.begin_frame(mut renderer: Renderer, instances: Instances, view: camera.View, mut dynamic_casters: shadows.DynamicCasters) {
     renderer.instance_rows.clear()
     renderer.bone_rows.clear()
@@ -268,14 +287,8 @@ pub fn Renderer.begin_frame(mut renderer: Renderer, instances: Instances, view: 
         }
         renderer.cull_entries.push(CullEntry { lod_key: key, model: model.to_u32(), min: lo, max: hi, size: length, distance: distance, opacity: thing.opacity, is_visible, casts_shadow: thing.casts_shadow, is_moving: thing.is_moving, owner_id: thing.owner_id, has_emission, has_outline })
         models.write_transform(mut renderer.instance_rows, m, at)
-        renderer.instance_rows.push(f)
-        renderer.instance_rows.push(size)
-        renderer.instance_rows.push(std.f32.from_bits(if posed { (renderer.bone_rows.len() / 12).to_u32() + 1 } else { 0 }))
-        renderer.instance_rows.push(std.f32.from_bits(thing.tint.pack_with_share(thing.flash_share)))
-        renderer.instance_rows.push(thing.opacity)
-        renderer.instance_rows.push(std.f32.max(thing.emissive_strength, 0.0))
-        renderer.instance_rows.push(std.f32.from_bits(thing.emissive_color.pack()))
-        renderer.instance_rows.push(std.f32.from_bits(thing.flash_color.pack()))
+        let bone_reference: u32 = if posed { (renderer.bone_rows.len() / 12).to_u32() + 1 } else { 0 }
+        write_instance_values(mut renderer.instance_rows, thing, f, size, bone_reference)
         for bone in thing.pose {
             let own = bone.rotation.to_mat3()
             models.write_transform(mut renderer.bone_rows, own, bone.position.add(own.mul_vec3(mid)).sub(mid))
@@ -498,6 +511,40 @@ priv fn Renderer.draw_list(renderer: Renderer, pass: platform.RenderPass, view: 
         }
         pass.draw_indexed(buffers.indices, call.first_index, call.index_count, call.instance_count)
     }
+}
+
+pub fn Renderer.draw_single_model(mut renderer: Renderer, pass: platform.RenderPass, view: camera.View, instance: ModelInstance, pipelines: ModelPipelines) needs { platform.Rt } {
+    assert renderer.is_loaded(instance.model) && instance.pose.is_empty()
+    let model = instance.model.index
+    let axis_scale = instance.axis_scale.scale(instance.scale)
+    let size = std.f32.max(axis_scale.x, std.f32.max(axis_scale.y, axis_scale.z))
+    let rotation = instance.rotation.to_mat3()
+    let matrix = math.Mat3.from_cols(rotation.x_axis.scale(axis_scale.x), rotation.y_axis.scale(axis_scale.y), rotation.z_axis.scale(axis_scale.z))
+    let center = instance.position.add(matrix.mul_vec3(renderer.entries[model].model.center))
+    let detail = view.cam.eye.distance(center) * DETAIL_PIXELS / (view.pixels_per_meter(1.0) * size)
+    renderer.single_model_row.clear()
+    models.write_transform(mut renderer.single_model_row, matrix, center)
+    write_instance_values(mut renderer.single_model_row, instance, detail, size, 0)
+    let entry: view ModelEntry = renderer.entries[model]
+    let lod = models.find_lod(entry.model.lods, detail)
+    pass.set_vertex_data(0, view.constants)
+    pass.set_fragment_data(0, view.constants)
+    pass.set_vertex_data(INSTANCE_SLOT, renderer.single_model_row)
+    pass.set_vertex_data(BONE_SLOT, [0.0f32; 12])
+    pass.set_vertex_data(VISIBLE_SLOT, [0.0f32, std.f32.from_bits(entry.first_pane)])
+    entry.buffers.bind(pass)
+    pass.set_depth_state(renderer.depth_state)
+    pass.set_cull_mode(.Front)
+    if entry.model.has_textures() { renderer.draw_texture_ranges(pass, model, lod, 1, pipelines.plain, pipelines.textured) } else {
+        let level = entry.model.lods[lod]
+        pass.set_pipeline(pipelines.plain)
+        pass.draw_indexed(entry.buffers.indices, entry.first_index + level.first_index, level.index_count, 1)
+    }
+    if entry.model.panes.is_empty() { return }
+    pass.set_pipeline(pipelines.glass)
+    pass.set_depth_state(renderer.transparent_depth_state)
+    pass.set_cull_mode(.None)
+    pass.draw(.Triangles, 0, 3, entry.model.panes.len(), 0)
 }
 
 pub fn Renderer.draw_transparent(renderer: Renderer, pass: platform.RenderPass, view: camera.View, model_pipeline: platform.Pipeline, textured_pipeline: platform.Pipeline, glass_pipeline: platform.Pipeline) needs { platform.Rt } {
