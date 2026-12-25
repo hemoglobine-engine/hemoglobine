@@ -1,0 +1,209 @@
+namespace level_editor
+
+/// `Data` holds the place of a key in the data of the object.
+@derive(Copy, Eq) pub enum PropertyId {
+    Name, PositionX, PositionY, PositionZ, RotationX, RotationY, RotationZ, ScaleX, ScaleY, ScaleZ, Heading, Width, Depth, Radius, Height, IsClosed, Data(u64)
+}
+
+/// A `Json` value is a list, a table or null, and shows its JSON text.
+@derive(Copy, Eq) pub enum PropertyKind { Text, Number, Flag, Json }
+
+pub struct Property { pub id: PropertyId, pub name: str, pub value: str, pub kind: PropertyKind }
+
+priv const POSITION_IDS: [PropertyId; 3] = [.PositionX, .PositionY, .PositionZ]
+priv const ROTATION_IDS: [PropertyId; 3] = [.RotationX, .RotationY, .RotationZ]
+priv const SCALE_IDS: [PropertyId; 3] = [.ScaleX, .ScaleY, .ScaleZ]
+priv const AXIS_NAMES: [str; 3] = ["X", "Y", "Z"]
+
+priv fn new_number(id: PropertyId, name: str, value: f32) -> Property { Property { id, name: name.clone(), value: std.json.encode(value + 0.0), kind: .Number } }
+
+priv fn add_vec3(mut properties: Vec<Property>, ids: [PropertyId; 3], name: str, value: math.Vec3) {
+    let numbers = [value.x, value.y, value.z]
+    for i in 0..3 { properties.push(new_number(ids[i], "$name ${AXIS_NAMES[i]}", numbers[i])) }
+}
+
+/// What a list of properties shows for the active item, with each key of its data. It makes new texts, so call it only after a change of `revision`.
+pub fn Editor.properties<K, D: std.Json>(editor: Editor<K, D>) -> Vec<Property> {
+    let properties: Vec<Property> = []
+    let .Some(id) = editor.active_item() else { return properties }
+    let .Some(place) = editor.level.find(id) else { return properties }
+    let is_whole_item = editor.active_path_point.is_none()
+    if place.section != .Objects && is_whole_item {
+        let name = match place.section {
+            .Points => editor.level.points[place.index].name.clone()
+            .Areas => editor.level.areas[place.index].name.clone()
+            _ => editor.level.paths[place.index].name.clone()
+        }
+        properties.push(Property { id: .Name, name: "Name", value: move name, kind: .Text })
+    }
+    if editor.pivot() is .Some(position) { add_vec3(mut properties, POSITION_IDS, "Position", position) }
+    match place.section {
+        .Objects => {
+            add_vec3(mut properties, ROTATION_IDS, "Rotation", editor.level.objects[place.index].rotation)
+            add_vec3(mut properties, SCALE_IDS, "Scale", editor.level.objects[place.index].scale)
+            add_data(mut properties, std.json.encode(editor.level.objects[place.index].data))
+        }
+        .Points => properties.push(new_number(.Heading, "Heading", editor.level.points[place.index].heading))
+        .Areas => {
+            match editor.level.areas[place.index].shape {
+                .Box { size, heading } => {
+                    properties.push(new_number(.Width, "Width", size.x))
+                    properties.push(new_number(.Depth, "Depth", size.y))
+                    properties.push(new_number(.Heading, "Heading", heading))
+                }
+                .Circle(radius) => properties.push(new_number(.Radius, "Radius", radius))
+            }
+            properties.push(new_number(.Height, "Height", editor.level.areas[place.index].height))
+        }
+        .Paths => if is_whole_item { properties.push(Property { id: .IsClosed, name: "Closed", value: if editor.level.paths[place.index].is_closed { "true" } else { "false" }, kind: .Flag }) }
+    }
+    properties
+}
+
+priv fn value_kind(value: std.json.Value) -> PropertyKind { if value.is_bool() { .Flag } else if value.is_number() { .Number } else if value.is_str() { .Text } else { .Json } }
+
+priv fn add_data(mut properties: Vec<Property>, text: str) {
+    let .Some(data) = (try { std.json.Value.parse(text)? }).ok() else { return }
+    let keys = data_tables.object_keys(data)
+    for i in 0..keys.len() {
+        let .Some(value) = data.get_view(keys[i]) else { continue }
+        let kind = value_kind(value)
+        properties.push(Property { id: .Data(i), name: keys[i].clone(), value: if kind == .Text { value.as_str() ?? "" } else { value.encode() }, kind })
+    }
+}
+
+/// Puts a new value into the data of an object, and asks the type of the game if it fits.
+priv fn change_data<D: std.Json>(data: D, index: u64, text: str) -> D fails { levels.DataProblem } {
+    let .Some(old_data) = (try { std.json.Value.parse(std.json.encode(data))? }).ok() else { fail levels.DataProblem { key: "", problem: "is no table" } }
+    let keys = data_tables.object_keys(old_data)
+    let members: Vec<str> = []
+    for i in 0..keys.len() {
+        let .Some(value) = old_data.get_view(keys[i]) else { continue }
+        let new_value = if i != index { value.encode() } else if value_kind(value) == .Text { std.json.encode(text) } else { text.trim() }
+        members.push("${std.json.encode(keys[i])}: $new_value")
+    }
+    levels.decode_data<D>("{${std.text.join(members, ", ")}}")?
+}
+
+priv fn parse_number(text: str) -> Option<f32> {
+    let .Some(number) = (try { std.num.parse_f64(text.trim())? }).ok() else { return .None }
+    let value = number.to_f32()
+    if std.f32.is_finite(value) { .Some(value) } else { .None }
+}
+
+/// Sets one property of the active item. It answers why not when the value does not fit, and then nothing changes.
+pub fn Editor.set_property<K: std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(mut editor: Editor<K, D>, property: PropertyId, text: str) -> Option<str> {
+    if editor.drag.is_some() { return .None }
+    let .Some(id) = editor.active_item() else { return .None }
+    let .Some(place) = editor.level.find(id) else { return .None }
+    let before = copy_item(editor.level, place)
+    let problem = match property {
+        .Name => editor.set_name(place, text.trim())
+        .IsClosed => {
+            if place.section == .Paths { editor.level.paths[place.index].is_closed = text == "true" }
+            Option<str>.None
+        }
+        .Data(index) => editor.set_data(place, index, text)
+        _ => if parse_number(text) is .Some(number) { editor.set_number(place, property, number) } else { Option<str>.Some("This must be a number") }
+    }
+    if problem.is_some() { return problem }
+    let after = copy_item(editor.level, place)
+    editor.record_item(ItemChange { id, section: place.section, index: place.index, before: .Some(move before), after: .Some(move after) })
+    .None
+}
+
+priv fn Editor.set_name<K, D>(mut editor: Editor<K, D>, place: levels.ItemPlace, name: str) -> Option<str> {
+    if name == "" { return .Some("The name is empty") }
+    let is_same_name = match place.section {
+        .Objects => true
+        .Points => editor.level.points[place.index].name == name
+        .Areas => editor.level.areas[place.index].name == name
+        .Paths => editor.level.paths[place.index].name == name
+    }
+    if is_same_name { return .None }
+    if !editor.is_name_free(place.section, name) { return .Some("Another item has the name $name") }
+    match place.section {
+        .Objects => ()
+        .Points => { editor.level.points[place.index].name = name.clone() }
+        .Areas => { editor.level.areas[place.index].name = name.clone() }
+        .Paths => { editor.level.paths[place.index].name = name.clone() }
+    }
+    .None
+}
+
+priv fn Editor.set_data<K, D: std.Json>(mut editor: Editor<K, D>, place: levels.ItemPlace, index: u64, text: str) -> Option<str> {
+    if place.section != .Objects { return .None }
+    let changed = change_data(editor.level.objects[place.index].data, index, text) catch { levels.DataProblem { key, problem } => return .Some("$key $problem") }
+    editor.level.objects[place.index].data = move changed
+    .None
+}
+
+priv fn Editor.set_number<K, D>(mut editor: Editor<K, D>, place: levels.ItemPlace, property: PropertyId, number: f32) -> Option<str> {
+    match property {
+        .PositionX | .PositionY | .PositionZ => editor.set_position_number(place, property, number)
+        .RotationX | .RotationY | .RotationZ | .ScaleX | .ScaleY | .ScaleZ => { if place.section == .Objects { return editor.set_object_number(place.index, property, number) } }
+        .Heading => {
+            if place.section == .Points { editor.level.points[place.index].heading = wrap_degrees(number) }
+            if place.section == .Areas {
+                let shape = editor.level.areas[place.index].shape
+                match shape {
+                    .Box { size, .. } => { editor.level.areas[place.index].shape = .Box { size, heading: wrap_degrees(number) } }
+                    .Circle(_) => ()
+                }
+            }
+        }
+        .Width | .Depth | .Radius | .Height => { if place.section == .Areas { return editor.set_area_size(place.index, property, number) } }
+        .Name | .IsClosed | .Data(_) => ()
+    }
+    .None
+}
+
+priv fn Editor.set_position_number<K, D>(mut editor: Editor<K, D>, place: levels.ItemPlace, property: PropertyId, number: f32) {
+    let .Some(old_position) = editor.pivot() else { return }
+    let position = old_position
+    match property {
+        .PositionX => { position.x = number }
+        .PositionY => { position.y = number }
+        _ => { position.z = number }
+    }
+    match place.section {
+        .Objects => { editor.level.objects[place.index].position = position }
+        .Points => { editor.level.points[place.index].position = position }
+        .Areas => { editor.level.areas[place.index].position = position }
+        .Paths => {
+            let offset = position.sub(old_position)
+            for i in 0..editor.level.paths[place.index].points.len() {
+                if editor.active_path_point.is_some() && editor.active_path_point != .Some(i) { continue }
+                editor.level.paths[place.index].points[i] = round_position(editor.level.paths[place.index].points[i].add(offset))
+            }
+        }
+    }
+}
+
+priv fn Editor.set_object_number<K, D>(mut editor: Editor<K, D>, index: u64, property: PropertyId, number: f32) -> Option<str> {
+    if (property == .ScaleX || property == .ScaleY || property == .ScaleZ) && number <= 0.0 { return .Some("The scale must be above 0") }
+    match property {
+        .RotationX => { editor.level.objects[index].rotation.x = wrap_degrees(number) }
+        .RotationY => { editor.level.objects[index].rotation.y = wrap_degrees(number) }
+        .RotationZ => { editor.level.objects[index].rotation.z = wrap_degrees(number) }
+        .ScaleX => { editor.level.objects[index].scale.x = number }
+        .ScaleY => { editor.level.objects[index].scale.y = number }
+        .ScaleZ => { editor.level.objects[index].scale.z = number }
+        _ => ()
+    }
+    .None
+}
+
+priv fn Editor.set_area_size<K, D>(mut editor: Editor<K, D>, index: u64, property: PropertyId, number: f32) -> Option<str> {
+    if number <= 0.0 { return .Some("The size must be above 0") }
+    if property == .Height { editor.level.areas[index].height = number }
+    let shape = editor.level.areas[index].shape
+    match shape {
+        .Box { size, heading } => {
+            let new_size = math.Vec2.new(if property == .Width { number } else { size.x }, if property == .Depth { number } else { size.y })
+            editor.level.areas[index].shape = .Box { size: new_size, heading }
+        }
+        .Circle(_) => { if property == .Radius { editor.level.areas[index].shape = .Circle(number) } }
+    }
+    .None
+}

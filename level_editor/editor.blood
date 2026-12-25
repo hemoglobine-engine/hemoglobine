@@ -1,0 +1,127 @@
+namespace level_editor
+
+/// One kind of object that the game offers. `bounds` is the box around its model at scale 1, seen from the position of the object.
+pub struct PaletteEntry<K, D> { pub kind: K, pub name: str, pub bounds: math.Aabb, pub data: D }
+
+/// `Object` holds an index of the palette.
+@derive(Copy, Eq) pub enum NewItem { Object(u64), Point, BoxArea, CircleArea, Path }
+
+@derive(Copy, Eq) pub enum SelectMode { Replace, Add, Toggle }
+
+/// A step of 0 turns the snapping off. `move_step` is in metres, `rotation_step` in degrees, and each scale is a multiple of `scale_step`.
+@derive(Copy) pub struct Snapping { pub is_enabled: bool = true, pub move_step: f32 = 0.5, pub rotation_step: f32 = 15.0, pub scale_step: f32 = 0.1 }
+
+/// The game may read `level` at any time. Only the functions of the editor change it, because each change must be able to go back.
+pub struct Editor<K, D> {
+    pub level: levels.Level<K, D>
+    pub palette: Vec<PaletteEntry<K, D>>
+    pub selection: Vec<levels.ItemId> = []
+    pub active_path_point: Option<u64> = .None
+    pub snapping: Snapping = Snapping {}
+    pub revision: u64 = 0
+    changed_ids: Vec<levels.ItemId> = []
+    undo_stack: Vec<Change<K, D>> = []
+    redo_stack: Vec<Change<K, D>> = []
+    saved_undo_count: Option<u64> = .Some(0)
+    drag: Option<Drag<K, D>> = .None
+}
+
+pub fn Editor.new<K, D>(move level: levels.Level<K, D>, move palette: Vec<PaletteEntry<K, D>>) -> Editor<K, D> { Editor { level: move level, palette: move palette } }
+
+/// Writes the level back to its file.
+pub fn Editor.save<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(mut editor: Editor<K, D>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    editor.level.save(editor.level.file)?
+    editor.saved_undo_count = .Some(editor.undo_stack.len())
+}
+
+pub fn Editor.has_unsaved_changes<K, D>(editor: Editor<K, D>) -> bool { editor.saved_undo_count != .Some(editor.undo_stack.len()) }
+
+/// Replaces `out` with each item that was added, changed or deleted since the last call. An id that the level no longer holds was deleted.
+pub fn Editor.take_changed_ids<K, D>(mut editor: Editor<K, D>, mut out: Vec<levels.ItemId>) {
+    out.clear()
+    for id in editor.changed_ids { out.push(id) }
+    editor.changed_ids.clear()
+}
+
+fn Editor.mark_changed<K, D>(mut editor: Editor<K, D>, id: levels.ItemId) {
+    editor.revision += 1
+    if !editor.changed_ids.contains(id) { editor.changed_ids.push(id) }
+}
+
+pub fn Editor.is_selected<K, D>(editor: Editor<K, D>, id: levels.ItemId) -> bool { editor.selection.contains(id) }
+
+/// The last item of the selection. The list of properties shows it, and the others turn around it.
+pub fn Editor.active_item<K, D>(editor: Editor<K, D>) -> Option<levels.ItemId> { if editor.selection.len() == 0 { .None } else { .Some(editor.selection[editor.selection.len() - 1]) } }
+
+pub fn Editor.select<K, D>(mut editor: Editor<K, D>, ids: [levels.ItemId], mode: SelectMode) {
+    editor.revision += 1
+    editor.active_path_point = .None
+    if mode == .Replace { editor.selection.clear() }
+    for id in ids {
+        let is_selected = editor.selection.contains(id)
+        if is_selected { editor.selection.retain({ other => other != id }) }
+        if !(is_selected && mode == .Toggle) { editor.selection.push(id) }
+    }
+}
+
+pub fn Editor.clear_selection<K, D>(mut editor: Editor<K, D>) { editor.select([], .Replace) }
+
+pub fn Editor.select_all<K, D>(mut editor: Editor<K, D>) {
+    let ids: Vec<levels.ItemId> = []
+    for object in editor.level.objects { ids.push(object.id) }
+    for point in editor.level.points { ids.push(point.id) }
+    for area in editor.level.areas { ids.push(area.id) }
+    for path in editor.level.paths { ids.push(path.id) }
+    editor.select(ids, .Replace)
+}
+
+/// Selects one point of a path. Until the selection changes, the editor moves and deletes only this point.
+pub fn Editor.select_path_point<K, D>(mut editor: Editor<K, D>, path: levels.ItemId, point: u64) {
+    editor.select([path], .Replace)
+    editor.active_path_point = .Some(point)
+}
+
+fn Editor.palette_index<K: Copy + Eq, D>(editor: Editor<K, D>, kind: K) -> Option<u64> {
+    for i in 0..editor.palette.len() { if editor.palette[i].kind == kind { return .Some(i) } }
+    .None
+}
+
+/// The box around an object without its position and rotation. A kind that the palette lacks gets a box of one metre.
+pub fn Editor.object_bounds<K: Copy + Eq, D>(editor: Editor<K, D>, index: u64) -> math.Aabb {
+    let kind = editor.level.objects[index].kind
+    let scale = editor.level.objects[index].scale
+    let bounds = if editor.palette_index(kind) is .Some(entry) { editor.palette[entry].bounds } else { math.Aabb.new(math.Vec3.new(-0.5, 0.0, -0.5), math.Vec3.new(0.5, 1.0, 0.5)) }
+    math.Aabb.new(bounds.min.mul(scale), bounds.max.mul(scale))
+}
+
+/// The name of the kind for an object, and its own name for each other item.
+pub fn Editor.item_name<K: Copy + Eq + std.Json, D>(editor: Editor<K, D>, id: levels.ItemId) -> str {
+    let .Some(place) = editor.level.find(id) else { return "" }
+    match place.section {
+        .Objects => {
+            let kind = editor.level.objects[place.index].kind
+            if editor.palette_index(kind) is .Some(entry) { editor.palette[entry].name.clone() } else { std.json.encode(kind) }
+        }
+        .Points => editor.level.points[place.index].name.clone()
+        .Areas => editor.level.areas[place.index].name.clone()
+        .Paths => editor.level.paths[place.index].name.clone()
+    }
+}
+
+pub fn Editor.item_position<K, D>(editor: Editor<K, D>, id: levels.ItemId) -> Option<math.Vec3> {
+    let .Some(place) = editor.level.find(id) else { return .None }
+    .Some(match place.section {
+        .Objects => editor.level.objects[place.index].position
+        .Points => editor.level.points[place.index].position
+        .Areas => editor.level.areas[place.index].position
+        .Paths => editor.level.paths[place.index].points[0]
+    })
+}
+
+/// Where the handles stand: the active point of a path, or the position of the active item.
+pub fn Editor.pivot<K, D>(editor: Editor<K, D>) -> Option<math.Vec3> {
+    let .Some(id) = editor.active_item() else { return .None }
+    let .Some(place) = editor.level.find(id) else { return .None }
+    if editor.active_path_point is .Some(point) { if place.section == .Paths { return .Some(editor.level.paths[place.index].points[point]) } }
+    editor.item_position(id)
+}
