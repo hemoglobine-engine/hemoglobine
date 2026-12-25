@@ -13,9 +13,11 @@ struct AssetsPanel {
     uses: Vec<str> = []
     name: str = ""
     plan: Option<workbench.AssetPlan> = .None
+    importing: Option<workbench.AssetImport> = .None
+    log: str = ""
 }
 
-enum AssetsMsg { Look, Search(str), Kind(str), Folder(str), Pick(str), Name(str), Prepare { deletes: bool }, Confirm, Cancel }
+enum AssetsMsg { Look, Import, Search(str), Kind(str), Folder(str), Pick(str), Name(str), Prepare { deletes: bool }, Confirm, Cancel }
 
 fn assets_panel() -> Panel {
     Panel { name: ASSETS, place: .Bottom, label: { _ => "Assets" }, draw: Editor.draw_assets, each_second: .Some(.Assets(.Look)), has_tab: .Some({ editor => editor.project.is_some() }) }
@@ -26,8 +28,14 @@ fn Editor.receive_assets(mut editor: Editor, mut bench: workbench.Workbench, mov
     let project: view workbench.Project = editor.projects[index]
     if editor.panels.assets.project != project.folder { editor.panels.assets = AssetsPanel { project: project.folder.clone() } }
     match move msg {
+        .Import => {
+            if editor.asset_edit_problem() is .Some(reason) { editor.refuse(reason) }
+            else if editor.panels.assets.importing.is_some() { editor.say("Finish or cancel this import first.") }
+            else { editor.wanted_folder = .Some(.ImportAsset) }
+        }
         .Look => {
             if !editor.is_open(ASSETS) { return }
+            editor.review_import(bench)
             let list = project.assets()
             if list != editor.panels.assets.list { editor.panels.assets.list = move list }
             if editor.panels.assets.selected_asset().is_none() { editor.panels.assets.chosen = "" }
@@ -41,9 +49,14 @@ fn Editor.receive_assets(mut editor: Editor, mut bench: workbench.Workbench, mov
         }
         .Prepare { deletes } => editor.prepare_asset(bench, deletes)
         .Confirm => editor.confirm_asset(bench)
-        .Cancel => { editor.panels.assets.plan = .None }
-        .Pick(path) => {
+        .Cancel => {
             editor.panels.assets.plan = .None
+            editor.panels.assets.importing = .None
+        }
+        .Pick(path) => {
+            if editor.panels.assets.importing.is_some() { return }
+            editor.panels.assets.plan = .None
+            editor.panels.assets.log = ""
             editor.panels.assets.chosen = move path
             if editor.panels.assets.selected_asset() is .Some(asset) {
                 editor.panels.assets.uses = project.asset_uses(editor.panels.assets.list, asset)
@@ -79,6 +92,7 @@ priv fn Editor.draw_assets(editor: Editor, mut v: ui.View<Msg>) {
     let panel: view AssetsPanel = editor.panels.assets
     let box = ui.Box { h: .Hug, gap: 2.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(6.0, 4.0) }) }
     v.row("toolbar", box) { mut v =>
+        editor.draw_choice(mut v, "import", "Import…", true, .Assets(.Import))
         for kind in FILTERS { editor.draw_choice(mut v, kind, kind, panel.filter == kind, .Assets(.Kind(kind.clone()))) }
         let spec = field_style(mut v, panel.search)
         v.field("search", "Search assets", panel.search, spec) { move text => .Assets(.Search(text)) }
@@ -113,12 +127,16 @@ priv fn Editor.draw_assets(editor: Editor, mut v: ui.View<Msg>) {
                 if panel.plan is .Some(plan) {
                     line_of(mut v, "action", plan.label, TEXT_SIZE, INK)
                     note(mut v, "warning", "These files will change. Previous versions go to .hemoglobine/taken_back.")
-                    for i in 0..plan.changes.len() { line_of(mut v, "file$i", plan.changes[i].path, SMALL_SIZE, QUIET) }
+                    for i in 0..plan.changes.len() {
+                        let label = if plan.changes[i].before.is_none() { "Add" } else if plan.changes[i].after.is_none() { "Remove" } else { "Replace" }
+                        line_of(mut v, "file$i", "$label  ${plan.changes[i].path}", SMALL_SIZE, QUIET)
+                    }
                     v.row("decision", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
                         editor.draw_choice(mut v, "cancel", "Cancel", false, .Assets(.Cancel))
                         editor.draw_choice(mut v, "apply", "Confirm changes", true, .Assets(.Confirm))
                     }
                 }
+                else if panel.importing.is_some() { note(mut v, "busy", "Preparing files…") }
                 else if panel.chosen == "" { note(mut v, "hint", "Select an asset to see where it is used.") }
                 else {
                     line_of(mut v, "title", panel.chosen, TEXT_SIZE, INK)
@@ -132,6 +150,7 @@ priv fn Editor.draw_assets(editor: Editor, mut v: ui.View<Msg>) {
                     for i in 0..panel.uses.len() { line_of(mut v, "use$i", panel.uses[i], SMALL_SIZE, QUIET) }
                     if panel.uses.len() == 0 { note(mut v, "none", "No direct references found.") }
                 }
+                if panel.log != "" { note(mut v, "log", panel.log) }
             }
         }
     }
@@ -160,6 +179,19 @@ priv fn Editor.prepare_asset(mut editor: Editor, bench: workbench.Workbench, del
 
 priv fn Editor.confirm_asset(mut editor: Editor, bench: workbench.Workbench) needs { std.sys.Fs } {
     let .Some(plan) = editor.panels.assets.plan.take() else { return }
+    if editor.panels.assets.importing.take() is .Some(job) {
+        if editor.asset_edit_problem() is .Some(reason) { editor.refuse(reason) }
+        else if editor.project is .Some(index) {
+            if job.project != editor.projects[index].folder || plan.root != bench.workspace.root { editor.refuse("The project changed. Start the import again.") }
+            else if plan.apply() is .Some(reason) { editor.refuse(reason) }
+            else {
+                editor.panels.assets.list = editor.projects[index].assets()
+                editor.look_at_files()
+                editor.say("Imported the reviewed files.")
+            }
+        }
+        return
+    }
     if editor.asset_edit_problem() is .Some(problem) { editor.refuse(problem) }
     else if editor.project is .Some(index) {
         let .Some(asset) = editor.panels.assets.selected_asset() else { return }
@@ -176,6 +208,37 @@ priv fn Editor.confirm_asset(mut editor: Editor, bench: workbench.Workbench) nee
                     editor.say("Asset files updated.")
                 }
             }
+        }
+    }
+}
+
+fn Editor.begin_asset_import(mut editor: Editor, mut bench: workbench.Workbench, path: str) needs { std.sys.Process, std.sys.Clock } {
+    if editor.asset_edit_problem() is .Some(reason) { editor.refuse(reason) }
+    else if editor.project is .Some(index) {
+        editor.panels.assets.chosen = ""
+        editor.panels.assets.log = ""
+        editor.panels.assets.plan = .None
+        editor.panels.assets.importing = .Some(bench.import_asset(editor.projects[index], path))
+    }
+}
+
+priv fn Editor.review_import(mut editor: Editor, bench: workbench.Workbench) needs { std.sys.Fs } {
+    if editor.panels.assets.plan.is_some() { return }
+    let .Some(project) = editor.project else { return }
+    let .Some(job) = editor.panels.assets.importing else { return }
+    let .Some(at) = bench.find_job(job.number) else { return }
+    editor.panels.assets.log = bench.jobs[at].output.clone()
+    if bench.jobs[at].is_running() { return }
+    if bench.jobs[at].state != .Passed {
+        editor.panels.assets.importing = .None
+        editor.say("Import failed. See the log in Assets.")
+        return
+    }
+    match bench.import_plan(editor.projects[project], job) {
+        .Ok(plan) => { editor.panels.assets.plan = .Some(move plan) }
+        .Err(reason) => {
+            editor.panels.assets.importing = .None
+            editor.say(reason)
         }
     }
 }
