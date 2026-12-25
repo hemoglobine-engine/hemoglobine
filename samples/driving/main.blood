@@ -1,0 +1,111 @@
+namespace driving
+
+priv const TITLE: str = "Driving"
+priv const SHADERS: str = "../../shaders"
+priv const FONT: str = "../hello/assets/fonts/IBMPlexSans.ttf"
+priv const CAMERA_HALF_LIFE: f32 = 0.18
+priv const CAMERA_TURN_SPEED: f32 = 2.2
+priv const CAMERA_CLEARANCE: f32 = 0.8
+priv const MIN_FOLLOW_SPEED: f32 = 1.5
+priv const DARK_DAYLIGHT: f32 = 0.6
+priv const VAN_OWNER: u32 = 1
+priv const HEADLIGHT_COLOR: math.Vec3 = math.Vec3 { x: 2.4, y: 2.2, z: 1.8 }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    provide { platform.Rt, std.tasks.PoolTasks } {
+        try { run()? } catch {
+            platform.GpuError { message: what } | platform.AudioError { message: what } | fonts.FontError { message: what } | application.ScriptError { message: what } => {
+                std.sys.Stdio.eprintln("$TITLE: $what")
+                return 1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("$TITLE: cannot read $path")
+                return 1
+            }
+        }
+    }
+    0
+}
+
+fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError, application.ScriptError } {
+    let script = application.ScriptConfig.from_arguments()
+    let is_script = script.is_some()
+    let setup = audio.Setup.new()
+    let hit_sound = setup.add_sound(audio.PrototypeSound.sound_effect(.Hit))
+    let config = application.AppConfig { title: TITLE, shader_dirs: [SHADERS], font: FONT, audio_setup: .Some(move setup), script: move script }
+    let app = application.App.new(config)?
+    let corner = math.Vec2.new(HALF_SIZE, HALF_SIZE)
+    ground_view.load_ground(mut app.renderer, "ground", LAND, ground_view.Config { min: corner.neg(), max: corner }, { point => ground_color(point) })?
+    let world = new_world()
+    let game = Game.new(world)
+    let shapes = app.renderer.shapes
+    let display = Display.new(shapes, mut app.renderer.instances, game.kind, game.crates.len(), VAN_OWNER)
+    let beams: Vec<vehicles.LampBeam> = []
+    let is_night = false
+    let camera_angle: f32 = 0.0
+    let runner = app.start(config)
+    while !app.input.quit_requested {
+        let .Some(context) = app.next_frame(mut runner) else { continue }
+        if app.input.pressed.contains(.E) { game.change_seat(world) }
+        if app.input.pressed.contains(.C) { game.load_crates() }
+        if app.input.pressed.contains(.T) { game.reset_van(world) }
+        if app.input.pressed.contains(.R) { game.is_wet = !game.is_wet }
+        if app.input.pressed.contains(.N) { is_night = !is_night }
+        let keys = math.Vec2.new(key_axis(app.input, .A, .D), key_axis(app.input, .S, .W))
+        let ahead = geometry.direction_from_angle(camera_angle)
+        let wishes = Wishes {
+            direction: ahead.scale(keys.y).add(geometry.perpendicular(ahead).scale(keys.x)), drive: vehicles.DriveInput { throttle: keys.y, steer: keys.x, handbrake: app.input.is_down(.Space) }
+        }
+        game.hits.clear()
+        game.crash_speed = 0.0
+        for _ in 0..app.steps.count { game.step(world, wishes, app.steps.seconds) }
+        let pose = game.van.pose_between(app.steps.fraction)
+        let body = pose.body()
+        play_hits(mut app, game, body.position, hit_sound)
+        let feet = game.figure_position(body, app.steps.fraction)
+        display.update(game, world, pose, body, feet, mut app.renderer.instances, app.steps.fraction)
+
+        let is_outside = game.occupant.state == .Outside
+        if is_outside { camera_angle = geometry.wrap_angle(camera_angle + key_axis(app.input, .Left, .Right) * CAMERA_TURN_SPEED * context.dt) } else {
+            let velocity = geometry.xz(game.van.velocity())
+            let wanted = if pose.speed > MIN_FOLLOW_SPEED { geometry.angle_from_direction(velocity) } else { pose.angle }
+            camera_angle = geometry.wrap_angle(camera_angle + geometry.smooth_toward(0.0, geometry.wrap_angle(wanted - camera_angle), CAMERA_HALF_LIFE, context.dt))
+        }
+        let focus_point = if is_outside { feet.add(math.Vec3.new(0.0, 1.2, 0.0)) } else { body.position.add(math.Vec3.new(0.0, 1.5, 0.0)) }
+        let _ = app.begin_scene(chase_camera(focus_point, camera_angle, if is_outside { 6.0 } else { 9.5 }))
+        let day = time_of_day.Day { month: 6, day_of_month: 12, hour: if is_night { 23.5 } else { 10.0 }, latitude: 47.0 }
+        beams.clear()
+        game.van.collect_lamp_beams(game.kind, body, day.daylight() < DARK_DAYLIGHT, mut beams)
+        for beam in beams {
+            app.renderer.lights.add_dynamic(lighting.Light { position: beam.origin, direction: beam.direction, range: 45.0, cone_angle: 0.5, color: HEADLIGHT_COLOR, owner_id: VAN_OWNER })
+        }
+        draw_text(mut app, game)
+        app.present(mut runner, move context, application.Scene { focus_point, sky: skylight.Sky.from_day(day) })
+    }
+    if is_script { std.sys.Stdio.eprintln("$TITLE: ${game.describe()}") }
+    app.stop(move runner)?
+}
+
+fn key_axis(input: platform.Input, negative: platform.Key, positive: platform.Key) -> f32 {
+    (if input.is_down(positive) { 1.0f32 } else { 0.0 }) - (if input.is_down(negative) { 1.0f32 } else { 0.0 })
+}
+
+fn chase_camera(focus_point: math.Vec3, angle: f32, distance: f32) -> camera.Camera {
+    let back = geometry.direction_from_angle(angle).neg()
+    let chase = camera.Camera.orbit(focus_point, std.f32.atan2(back.x, back.y) * 180.0 / std.f32.PI, 14.0, distance, 55.0)
+    chase.eye.y = std.f32.max(chase.eye.y, LAND.height(geometry.xz(chase.eye)) + CAMERA_CLEARANCE)
+    chase
+}
+
+fn play_hits(mut app: application.App, game: Game, van_position: math.Vec3, sound: audio.SoundId) needs { platform.Rt } {
+    if game.crash_speed > 1.0 { app.play_sound_at(audio.Cue { sound_effect: sound, volume_db: std.f32.min(-14.0 + game.crash_speed, 0.0) }, van_position) }
+    for i in 0..std.num.min(game.hits.len(), 3) { app.play_sound_at(audio.Cue { sound_effect: sound, volume_db: std.f32.min(-24.0 + 2.0 * game.hits[i].speed, -8.0) }, game.hits[i].position) }
+}
+
+fn draw_text(mut app: application.App, game: Game) {
+    let color = app.canvas.draw_list.theme.text
+    let ground = if game.is_wet { "Wet" } else { "Dry" }
+    let _ = app.canvas.draw_text(24.0, 36.0, "${(game.van.current.speed.abs() * 3.6).round()} km/h    Crates: ${game.count_loaded()} of ${game.crates.len()}    Road: $ground", 18.0, 600, 0.0, color, .Left)
+    let help = if game.occupant.state == .Outside { "W A S D: Move    Left, Right: Turn    E: Get In" } else { "W S: Drive    A D: Steer    Space: Handbrake    E: Get Out" }
+    let _ = app.canvas.draw_text(24.0, app.canvas.h - 24.0, "$help    C: Load Crates    R: Wet Road    N: Night    T: Reset Van", 15.0, 600, 0.0, color, .Left)
+}

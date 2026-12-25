@@ -155,7 +155,95 @@ app.renderer.instances.update(instance_of_crate) { mut instance =>
 - Call `step` only with fixed steps. The same calls give the same result.
 - `save_state` holds all bodies, and saved handles stay valid. A pile that was awake can settle a little differently after a load.
 - The numbers in `rigid_bodies.Config` are in metres, kilograms and seconds. The mass of two bodies that touch should differ by less than 20 times.
-- `samples/crates` shows all of this but the save.
+- `add_moving_solid` adds a solid that the game moves: a lift, a door, the bed of a truck. It carries and pushes bodies, and no body moves it. Call `move_solid` with its new pose before each `step`. Use `set_pose` for a jump to another place. It goes through the ground and through other moving solids. For a loose load in a truck, make one moving solid for each board of its bed.
+- `samples/crates` shows all of this but the save and the moving solids. `samples/driving` has those.
+
+## A car to drive
+
+`samples/driving` shows all of this section but the water, the traffic and the rig: a van made of boxes, a load of crates, a ramp, a chase camera and headlights.
+
+```blood
+let kind = vehicles.Kind { hull, mass: 1700.0, wheels: move wheels, steering, drive, ground_types: move ground_types, seats: move seats, lamps: move lamps }
+let van = vehicles.Vehicle.new(0, start, 0.0, 1.0)
+van.prepare(kind, 0.0, true)          // Full health, the fuel and the key.
+
+// `world` is a static_world.StaticWorld. `traffic` and `people` are lists that the game fills before each step.
+let road = vehicles.StaticRoad { world, traffic, people, own_vehicle_id: 0, wetness: 0.0 }
+van.settle(kind, road, start_height)  // Once, before the first step and after each `teleport`.
+
+// In each fixed step.
+let drive_event = van.step(kind, road, vehicles.DriveInput { throttle, steer, handbrake }, seconds, seconds)
+
+// In each frame.
+let pose = van.pose_between(app.steps.fraction)
+let body = pose.body()
+let position_of_part = body.to_world(center_of_part)   // Its rotation is body.rotation.
+let wheel = body.wheel(kind, pose, road, van.level, 0)  // `position` and `rotation` of one wheel.
+```
+
+Axes and angles:
+
+- A vehicle looks along +x at angle 0, and the angle grows from x to z: `atan2(direction.y, direction.x)` of a ground direction. A model that looks along +x needs `Quat.from_rotation_y(-angle)`.
+- In the space of a vehicle x is ahead, y is up and z is to the right. 0 is on the ground under its middle. `Kind.wheels`, `seats` and `lamps` use this space.
+- The two parts of `Seat.exit_offset` are ahead and to the left.
+- A wheel turns around its z axis. The cylinder of `flat_renderer` stands along y: multiply the rotation of the wheel by `Quat.from_rotation_x(PI / 2)`.
+
+The ground:
+
+- `StaticRoad` drives in a `static_world.StaticWorld`. It drives on floors and ramps, over and under bridges, and all other solids stop it. What stands less than `step_height` over the ground does not stop it.
+- `OpenTerrain` needs only a ground and lists of boxes. For any other world, answer `vehicles.Environment` yourself. `docs/modules.md` lists its methods.
+- `Kind.ground_types` holds one `GroundType` for each number that `SurfaceKinds.kind` gives. For a floor the number is the `material` of its solid. `grip` counts on dry ground, and `wet_grip` multiplies it as far as `wetness` goes from 0 to 1.
+- `DriveConfig.max_drop_height` is the highest edge that a vehicle drives down. Set it above the end of each ramp that it should jump from.
+- Water that is deeper than `Kind.water.max_wading_depth` stops the engine with the fault `Drowned`. The engine does not start before the vehicle is out of the water.
+
+Driving:
+
+- Each axle holds the vehicle up to its grip. Beyond that it slides, and `Pose.side_speed` and `Pose.slip_angle` tell how much. `DriveEvent.front_slip_speed` and `rear_slip_speed` are for the sound of the tires, smoke and marks.
+- `handbrake` locks the rear wheels. `Kind.tires` sets how a slide feels, and `counter_steer` is the help that the player gets. `tires.can_slide: false` keeps a vehicle on its line. Motorcycles and tracked vehicles never slide.
+- `parking_brake` is on at the start. The game sets it to false when someone drives. Without it a vehicle rolls down a slope. `Occupant.leave` sets it again.
+- A hit takes away only the speed into the obstacle. `DriveEvent.hit_speed` is that speed, and `DriveEvent.impact` also has the place, the direction and the impulse. `hits.can_glance: false` stops the vehicle at each hit.
+- A vehicle that is stuck stays where it is. `drive.can_teleport_when_stuck: true` puts it beside the obstacle after a moment, for vehicles that no player watches. `DriveEvent.has_teleported` reports it.
+- `Vehicle.velocity` gives the velocity in the world. `Vehicle.teleport` puts the vehicle at another place at rest.
+
+Two vehicles share a hit by their `Kind.mass`. `Fleet.step` gives the other vehicle its part. Call `Fleet.collect_obstacles` before the step of each vehicle, or one hit counts twice. Without a `Fleet`, fill `traffic` with `Vehicle.moving_obstacle`, and give `DriveEvent.impact` to `Vehicle.receive_impact` of the vehicle with the id `impact.vehicle_id`.
+
+Getting in and out: `vehicles.Occupant` is one person, with the states `Outside`, `Entering`, `Seated` and `Leaving`.
+
+- `enter` and `leave` start the way, and answer false when the vehicle is too fast. `Occupant.step` runs in each fixed step and gives the state when it changes. Seat 0 is the driver: the engine starts when they sit and stops when they leave.
+- `Vehicle.find_exit` finds a free place beside the vehicle.
+- For several people in one vehicle take `Rider` and `Vehicle.update_riders`.
+
+Lamps: `Vehicle.collect_lamp_beams` gives the place and the direction of each lamp that is on. Head lamps are on only while the engine runs and `is_dark` is true. Make a `lighting.Light` of each beam:
+
+- `app.renderer.lights.add_dynamic` holds for one picture. Call it in each frame, before `app.present`.
+- `cone_angle` is half of the cone, in radians. 0 gives a light without a cone. `range` is in metres. `color` is linear and can go above 1.
+- Lights show only when the sky is dark. The renderer shows 12 lights, and only the 2 nearest dynamic ones throw shadows.
+- `owner_id` is the `owner_id` of the model instances of the vehicle, so that its own body does not shade its lamps.
+
+A driver without a player: `Driver.step` follows a path and gives the input and a `DriverState`.
+
+| State | Who acts | How it ends |
+|---|---|---|
+| `Driving` | The driver | At the end of the path, or when the vehicle does not get ahead |
+| `Stuck` | The driver. It shows for one step | `Reversing` follows |
+| `Reversing` | The driver | After `reverse_duration`, with `NeedsPath` |
+| `NeedsPath` | The game: find a new path from here. It shows for one step | The driver follows the path that it gets, also the old one |
+| `Yielding` | The driver waits for a person in the way, with `yields_to_people` | When the person has gone |
+| `Arrived` | The game: give a new path and set `next` to 0 | With a new path |
+| `GaveUp` | The game: move the vehicle, or leave it there. It has reversed `max_reverse_count` times | Call `Driver.reset`. Without it the driver gives up again at the next obstacle |
+
+A rig for `vehicles_view`: `N` counts from 0.
+
+| Part | Bone | Clip |
+|---|---|---|
+| Body | `p_body` | `pitch`, `roll`, and `lean` for a motorcycle |
+| Wheel `N` of `Kind.wheels` | `p_wheel_N` | `spin_N`, and `susp_N` for its spring |
+| Door `N` of `Seat.door_index` | `p_door_N` | `door_N` |
+| Fork | `p_fork` | `steer` |
+| Crank of a bicycle | `p_crank` | |
+| Trailer | `p_hitch` | `hitch` |
+
+`p_body`, `pitch`, `roll`, and the bones and clips of the wheels and doors must be there, but `susp_N` can be missing. All others can be missing too.
 
 ## A level
 
@@ -507,6 +595,7 @@ save.Worker.release(move save_worker)
 | A fight with turns, without a grid | `samples/room/water_fight.blood` |
 | A fight on a grid, with cover and fog of war | `samples/tactics/game.blood` |
 | Hills and water | `samples/hills` |
+| A car, a loose load and a chase camera | `samples/driving` |
 
 ## Units and axes
 

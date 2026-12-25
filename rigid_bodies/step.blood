@@ -3,6 +3,7 @@ namespace rigid_bodies
 /// One fixed step. `ground` is any terrain, and `solids` holds what stands still. New hits come on top of `hits`.
 pub fn RigidBodies.step<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, seconds: f32, mut hits: Vec<Hit>) {
     assert seconds > 0.0
+    bodies.start_moving_solids(seconds)
     if bodies.awake_count() == 0 { return }
     bodies.begin_step(seconds)
     loop {
@@ -10,14 +11,14 @@ pub fn RigidBodies.step<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodie
         if !bodies.wake_touched() { break }
     }
     bodies.fill_solver()
-    for i in 0..bodies.slots.len() { if bodies.is_active(i) { bodies.add_world_contacts(ground, solids, i) } }
+    for i in 0..bodies.slots.len() { if bodies.is_dynamic(i) { bodies.add_world_contacts(ground, solids, i) } }
     bodies.add_body_contacts()
     let config = bodies.config
     bodies.solver.run(config, seconds)
     bodies.store_motions()
     for i in 0..bodies.slots.len() {
         if !bodies.is_active(i) { continue }
-        bodies.stop_at_world(ground, solids, i)
+        if bodies.is_dynamic(i) { bodies.stop_at_world(ground, solids, i) }
         bodies.refresh_convex(i)
     }
     bodies.report_hits(mut hits)
@@ -25,6 +26,31 @@ pub fn RigidBodies.step<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodie
 }
 
 priv fn RigidBodies.is_active(bodies: RigidBodies, index: u64) -> bool { bodies.slots[index].is_used && bodies.slots[index].body.is_awake }
+
+priv fn RigidBodies.is_dynamic(bodies: RigidBodies, index: u64) -> bool { bodies.is_active(index) && !bodies.slots[index].body.is_moving_solid }
+
+// A moving solid at rest must not be awake, or its load never falls asleep.
+priv fn RigidBodies.start_moving_solids(mut bodies: RigidBodies, seconds: f32) {
+    for i in 0..bodies.slots.len() {
+        if !bodies.slots[i].is_used || !bodies.slots[i].body.is_moving_solid { continue }
+        let body = bodies.slots[i].body
+        body.velocity = body.target.position.sub(body.position).scale(1.0 / seconds)
+        body.angular_velocity = turn_between(body.rotation, body.target.rotation).scale(1.0 / seconds)
+        body.is_awake = body.velocity != math.Vec3.ZERO || body.angular_velocity != math.Vec3.ZERO
+        body.previous_position = body.position
+        body.previous_rotation = body.rotation
+        bodies.slots[i].body = body
+        bodies.refresh_bounds(i, seconds)
+    }
+}
+
+priv fn turn_between(from: math.Quat, to: math.Quat) -> math.Vec3 {
+    let turn = to.mul(from.conjugate())
+    let axis = math.Vec3.new(turn.x, turn.y, turn.z)
+    let size = axis.length()
+    if size < 1.0e-7 { return math.Vec3.ZERO }
+    axis.scale((if turn.w < 0.0 { -2.0f32 } else { 2.0 }) * std.f32.atan2(size, turn.w.abs()) / size)
+}
 
 priv fn RigidBodies.begin_step(mut bodies: RigidBodies, seconds: f32) {
     for i in 0..bodies.slots.len() {
@@ -62,6 +88,7 @@ priv fn RigidBodies.find_pairs(mut bodies: RigidBodies) {
         for k in i + 1..bodies.order.len() {
             let other = bodies.order[k]
             if bodies.bounds[other].min.x > bounds.max.x { break }
+            if bodies.slots[index].body.is_moving_solid && bodies.slots[other].body.is_moving_solid { continue }
             if !is_awake && !bodies.slots[other].body.is_awake || !bodies.bounds[other].overlaps(bounds.min, bounds.max) { continue }
             bodies.pairs.push(BodyPair { first: std.num.min(index, other), second: std.num.max(index, other) })
         }
@@ -76,9 +103,10 @@ priv fn RigidBodies.wake_touched(mut bodies: RigidBodies) -> bool {
     for i in 0..bodies.pairs.len() {
         let pair = bodies.pairs[i]
         if bodies.slots[pair.first].body.is_awake == bodies.slots[pair.second].body.is_awake { continue }
+        let sleeper = if bodies.slots[pair.first].body.is_awake { pair.second } else { pair.first }
+        if bodies.slots[sleeper].body.is_moving_solid { continue }
         let margin = bodies.pair_margin(pair)
         if find_separation(bodies.convexes[pair.first], bodies.convexes[pair.second], margin).distance > margin { continue }
-        let sleeper = if bodies.slots[pair.first].body.is_awake { pair.second } else { pair.first }
         bodies.wake_slot(sleeper)
         has_woken = true
     }
@@ -89,13 +117,13 @@ priv fn RigidBodies.fill_solver(mut bodies: RigidBodies) {
     bodies.solver.begin()
     bodies.solver.awake.clear()
     for i in 0..bodies.slots.len() {
-        if !bodies.is_active(i) { continue }
+        if !bodies.slots[i].is_used || !bodies.slots[i].body.is_awake && !bodies.slots[i].body.is_moving_solid { continue }
         let body = bodies.slots[i].body
         let inverse_inertia = bodies.convexes[i].world_inverse_inertia(body.inverse_inertia)
         bodies.solver.motions[i + 1] = Motion { velocity: body.velocity, angular_velocity: body.angular_velocity, inverse_mass: body.inverse_mass, inverse_inertia }
         bodies.solver.poses[i + 1] = Pose { position: body.position, rotation: body.rotation }
         bodies.solver.dampings[i + 1] = (body.material.damping, body.material.angular_damping)
-        bodies.solver.awake.push(i + 1)
+        if !body.is_moving_solid { bodies.solver.awake.push(i + 1) }
     }
 }
 
@@ -126,9 +154,11 @@ priv fn RigidBodies.add_world_contacts<G: interfaces.Terrain, S: Solids>(mut bod
 priv fn RigidBodies.add_body_contacts(mut bodies: RigidBodies) {
     for i in 0..bodies.pairs.len() {
         let pair = bodies.pairs[i]
+        // The first body of a contact carries, and the second one gives the hit.
+        if bodies.slots[pair.second].body.is_moving_solid { pair = BodyPair { first: pair.second, second: pair.first } }
         let first = bodies.slots[pair.first].body
         let second = bodies.slots[pair.second].body
-        if !first.is_awake || !second.is_awake { continue }
+        if !first.is_awake && !first.is_moving_solid || !second.is_awake { continue }
         let margin = bodies.pair_margin(pair)
         let (first_convex, second_convex) = (bodies.convexes[pair.first], bodies.convexes[pair.second])
         let found = find_separation(first_convex, second_convex, margin)
@@ -145,6 +175,12 @@ priv fn RigidBodies.add_body_contacts(mut bodies: RigidBodies) {
 priv fn RigidBodies.store_motions(mut bodies: RigidBodies) {
     for i in 0..bodies.slots.len() {
         if !bodies.is_active(i) { continue }
+        if bodies.slots[i].body.is_moving_solid {
+            let target = bodies.slots[i].body.target
+            bodies.slots[i].body.position = target.position
+            bodies.slots[i].body.rotation = target.rotation
+            continue
+        }
         let motion = bodies.solver.motions[i + 1]
         let pose = bodies.solver.poses[i + 1]
         bodies.slots[i].body.velocity = motion.velocity
@@ -223,13 +259,13 @@ priv fn RigidBodies.update_sleep(mut bodies: RigidBodies, seconds: f32) {
     }
     for i in 0..bodies.solver.contacts.len() {
         let contact = bodies.solver.contacts[i]
-        if contact.first == WORLD { continue }
+        if contact.first == WORLD || bodies.slots[contact.first - 1].body.is_moving_solid { continue }
         let first_root = find_root(mut bodies.island_parents, contact.first - 1)
         let second_root = find_root(mut bodies.island_parents, contact.second - 1)
         bodies.island_parents[std.num.max(first_root, second_root)] = std.num.min(first_root, second_root)
     }
     for i in 0..bodies.slots.len() {
-        if !bodies.is_active(i) { continue }
+        if !bodies.is_dynamic(i) { continue }
         let body = bodies.slots[i].body
         let is_still = body.velocity.length() < config.sleep_speed && body.angular_velocity.length() < config.sleep_angular_speed
         let still_time = if is_still { body.still_time + seconds } else { 0.0 }
@@ -238,7 +274,7 @@ priv fn RigidBodies.update_sleep(mut bodies: RigidBodies, seconds: f32) {
         bodies.island_times[root] = std.f32.min(bodies.island_times[root], still_time)
     }
     for i in 0..bodies.slots.len() {
-        if !bodies.is_active(i) { continue }
+        if !bodies.is_dynamic(i) { continue }
         let root = find_root(mut bodies.island_parents, i)
         if bodies.island_times[root] < config.sleep_delay { continue }
         if bodies.island_groups[root] == 0 {

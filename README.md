@@ -79,6 +79,8 @@ samples/hills/run.sh
 
 `samples/crates` is a yard with stacks of crates, balls, barrels and a ramp. You push them, throw balls and set off explosions. It uses `rigid_bodies` and `static_world`. `samples/crates/run.sh` starts it. With `--script "wait 10"` it opens no window and prints how many bodies are awake and the lowest position of all.
 
+`samples/driving` is a small hilly place with a road, a ramp and a van with six loose crates in its open back. You get in with E, drive with W A S D, slide with the handbrake on Space, and jump over the ramp. R makes the road wet and N makes it night. It uses `vehicles`, `rigid_bodies` and `static_world`. `samples/driving/run.sh` starts it. With `--script "key E; wait 2"` it opens no window and prints where the van is and how many crates it still carries.
+
 `samples/level_editor` is a small yard with gems, a guard and an exit. The yard comes from `level.json`. F1 opens the level editor in the running game, and Cmd+S saves the file. It uses `levels`, `level_editor` and `level_editor_view`. `samples/level_editor/run.sh` starts it.
 
 The other samples run in the terminal. This command builds and runs one of them. Put its name in the first line, and arguments at the end of the second line.
