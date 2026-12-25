@@ -1,0 +1,201 @@
+namespace ragdoll
+
+priv const FASTEST: f32 = 25.0
+
+priv fn swing_axis(swing: math.Vec3, axis: math.Vec3) -> math.Vec3 {
+    let angle_sq = swing.length_sq()
+    if angle_sq < 1.0e-6 { return axis.add(swing.cross(axis).scale(0.5)) }
+    let angle = std.f32.sqrt(angle_sq)
+    let (sine, cosine) = std.f32.sin_cos(angle)
+    let across = swing.cross(axis)
+    axis.add(across.scale((1.0 - cosine) / angle_sq)).add(swing.cross(across).scale((angle - sine) / (angle_sq * angle)))
+}
+
+fn Ragdoll.place_links(mut body: Ragdoll, skeleton: armature.Skeleton) {
+    for i in 0..body.links.len() {
+        let link = body.links[i]
+        if i == 0 {
+            body.states[0].p = math.Vec3.ZERO
+            body.states[0].q = body.root.q
+            body.states[0].center = body.root.q.mul_vec3(link.center)
+            let axes = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+            for k in 0..3 {
+                body.motions[k] = Motion { turn: math.Vec3.ZERO, shift: axes[k] }
+                body.motions[k + 3] = Motion { turn: axes[k], shift: math.Vec3.ZERO }
+            }
+            continue
+        }
+        let above = body.states[link.parent.to_u64()]
+        let bone: view armature.Bone = skeleton.bones[link.bone.to_u64()]
+        let p = above.p.add(above.q.mul_vec3(link.offset))
+        let q = above.q.mul(bone.turn(body.angles)).normalize_or_identity()
+        let swing = bone.flex.scale(armature.angle(body.angles, bone.dofs[0])).add(bone.side.scale(armature.angle(body.angles, bone.dofs[1])))
+        let before = if bone.twist_first { above.q.mul(math.Quat.from_axis_angle(bone.aim, armature.angle(body.angles, bone.dofs[2]))) } else { above.q }
+        let next = link.first.to_u64()
+        for k in 0..3 {
+            if bone.dofs[k] == NONE { continue }
+            let axis = if k < 2 { before.mul_vec3(swing_axis(swing, if k == 0 { bone.flex } else { bone.side })) } else if bone.twist_first { above.q.mul_vec3(bone.aim) } else { q.mul_vec3(bone.aim) }
+            body.motions[next] = Motion { turn: axis, shift: p.cross(axis) }
+            next += 1
+        }
+        body.states[i].p = p
+        body.states[i].q = q
+        body.states[i].center = p.add(q.mul_vec3(link.center))
+    }
+}
+
+fn Ragdoll.link_motion(body: Ragdoll, link: u32) -> Motion {
+    let sum = Motion.ZERO
+    let j = last_axis(body.links, link)
+    while j != NONE {
+        sum = sum.add(body.motions[j.to_u64()].scale(body.velocity[j.to_u64()]))
+        j = body.axes[j.to_u64()].parent
+    }
+    sum
+}
+
+fn Ragdoll.move_links(mut body: Ragdoll) {
+    for i in 0..body.links.len() {
+        let motion = body.link_motion(i.to_u32())
+        body.states[i].velocity = motion.at(body.states[i].center)
+        body.states[i].spin = motion.turn
+    }
+}
+
+priv fn Ragdoll.group_strength(body: Ragdoll, group: BodyGroup) -> f32 {
+    match group { .Balance => body.strength.balance, .Legs => body.strength.legs, .Trunk => body.strength.trunk, .Arms => body.strength.arms }
+}
+
+priv fn Ragdoll.motor_error(body: Ragdoll, axis: u64, left: f32) -> f32 {
+    if axis >= ROOT_AXES {
+        let k = body.axes[axis].angle.to_u64()
+        return body.target[k] - body.target_velocity[axis] * left - body.angles[k]
+    }
+    let away = if axis < 3 { body.target_root.p.sub(body.root.p) } else { armature.to_rotation_vector(body.target_root.q.mul(body.root.q.conjugate())) }
+    let own = match axis % 3 { 0 => away.x, 1 => away.y, _ => away.z }
+    own - body.target_velocity[axis] * left
+}
+
+fn Ragdoll.substep(mut body: Ragdoll, skeleton: armature.Skeleton, h: f32, left: f32) {
+    body.solve_motion(h, left)
+    body.solve_contacts(skeleton, h)
+    body.integrate(skeleton, h)
+}
+
+priv fn Ragdoll.solve_motion(mut body: Ragdoll, h: f32, left: f32) {
+    let config = body.config
+    let n = body.axes.len()
+    for i in 0..body.links.len() {
+        let link = body.links[i]
+        let state = body.states[i]
+        body.inertias[i] = link.inertia(state)
+        body.momenta[i] = link.momentum(state)
+        let weight = math.Vec3.new(0.0, -link.mass * config.gravity * h, 0.0)
+        body.weights[i] = Motion { turn: state.center.cross(weight), shift: weight }
+        body.states[i].push = math.Vec3.ZERO
+        body.states[i].twist = math.Vec3.ZERO
+    }
+    let i = body.links.len()
+    while i > 0 {
+        i -= 1
+        let link = body.links[i]
+        let inertia = body.inertias[i]
+        let momentum = body.momenta[i]
+        let weight = body.weights[i]
+        if link.parent != NONE {
+            let up = link.parent.to_u64()
+            body.inertias[up] = body.inertias[up].add(inertia)
+            body.momenta[up] = body.momenta[up].add(momentum)
+            body.weights[up] = body.weights[up].add(weight)
+        }
+        for j in link.first.to_u64()..(link.first + link.count).to_u64() {
+            let own = body.motions[j]
+            let force = inertia.momentum(own)
+            let k = j.to_u32()
+            while k != NONE {
+                body.matrix[j * n + k.to_u64()] = body.motions[k.to_u64()].dot(force)
+                k = body.axes[k.to_u64()].parent
+            }
+            let strength = body.group_strength(link.group_of_axis())
+            let size = body.matrix[j * n + j]
+            let frequency = (if j < ROOT_AXES { config.balance_frequency } else { config.joint_frequency }) * std.f32.sqrt(strength)
+            let stiffness = size * frequency * frequency
+            let damping = 2.0 * size * frequency
+            let (loose, extra) = if j < ROOT_AXES { (0.0f32, 0.0f32) } else { (size * config.joint_damping * (1.0 - strength), config.joint_inertia) }
+            body.matrix[j * n + j] = size + extra + h * (damping + loose) + h * h * stiffness
+            body.wanted[j] = own.dot(momentum) + (1.0 - strength) * own.dot(weight) + extra * body.velocity[j] + h * stiffness * body.motor_error(j, left) + h * damping * body.target_velocity[j]
+        }
+    }
+    body.factor()
+    body.solve()
+    for j in 0..n { body.velocity[j] = body.wanted[j] }
+}
+
+priv fn Link.group_of_axis(link: Link) -> BodyGroup { if link.parent == NONE { .Balance } else { link.group } }
+
+priv fn Ragdoll.factor(mut body: Ragdoll) {
+    let n = body.axes.len()
+    let k = n
+    while k > 0 {
+        k -= 1
+        let pivot = std.f32.sqrt(std.f32.max(body.matrix[k * n + k], 1.0e-9))
+        body.matrix[k * n + k] = pivot
+        let i = body.axes[k].parent
+        while i != NONE {
+            body.matrix[k * n + i.to_u64()] /= pivot
+            i = body.axes[i.to_u64()].parent
+        }
+        i = body.axes[k].parent
+        while i != NONE {
+            let share = body.matrix[k * n + i.to_u64()]
+            let j = i
+            while j != NONE {
+                body.matrix[i.to_u64() * n + j.to_u64()] -= share * body.matrix[k * n + j.to_u64()]
+                j = body.axes[j.to_u64()].parent
+            }
+            i = body.axes[i.to_u64()].parent
+        }
+    }
+}
+
+fn Ragdoll.solve(mut body: Ragdoll) {
+    let n = body.axes.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let x = body.wanted[i] / body.matrix[i * n + i]
+        body.wanted[i] = x
+        if x == 0.0 { continue }
+        let j = body.axes[i].parent
+        while j != NONE {
+            body.wanted[j.to_u64()] -= body.matrix[i * n + j.to_u64()] * x
+            j = body.axes[j.to_u64()].parent
+        }
+    }
+    for i in 0..n {
+        let x = body.wanted[i]
+        let j = body.axes[i].parent
+        while j != NONE {
+            x -= body.matrix[i * n + j.to_u64()] * body.wanted[j.to_u64()]
+            j = body.axes[j.to_u64()].parent
+        }
+        body.wanted[i] = x / body.matrix[i * n + i]
+    }
+}
+
+priv fn Ragdoll.integrate(mut body: Ragdoll, skeleton: armature.Skeleton, h: f32) {
+    let shift = math.Vec3.new(body.velocity[0], body.velocity[1], body.velocity[2])
+    let speed = shift.length()
+    if speed > FASTEST { for k in 0..3 { body.velocity[k] *= FASTEST / speed } }
+    for j in ROOT_AXES..body.axes.len() {
+        let k = body.axes[j].angle.to_u64()
+        body.angles[k] += body.velocity[j] * h
+    }
+    body.root.p = body.root.p.add(math.Vec3.new(body.velocity[0], body.velocity[1], body.velocity[2]).scale(h))
+    let spin = math.Vec3.new(body.velocity[3], body.velocity[4], body.velocity[5]).scale(h)
+    body.root.q = armature.from_rotation_vector(spin).mul(body.root.q).normalize_or_identity()
+    body.keep_impulses()
+    body.relax()
+    body.move_links()
+    body.place_links(skeleton)
+}
