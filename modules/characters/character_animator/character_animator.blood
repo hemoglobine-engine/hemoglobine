@@ -11,6 +11,7 @@ pub struct CharacterAnimator {
     pub foot_ik: animation.FootIk
     aim: animation.Aim
     look_at: animation.LookAt = animation.LookAt {}
+    warping: animation.PoseWarping
     limbs: ik.LimbSolvers
     recoil: animation.Recoil
     sway: animation.Sway
@@ -29,6 +30,8 @@ pub struct CharacterAnimator {
     lean_x: animation.Spring = animation.Spring {}
     lean_z: animation.Spring = animation.Spring {}
     fall_speed: f32 = 0.0
+    previous_speed: f32 = 0.0
+    ground_height: Option<f32> = .None
     previous_facing: f32
     previous_aim: Option<Aim> = .None
     is_turning: bool = false
@@ -40,7 +43,7 @@ pub fn CharacterAnimator.new(skeleton: armature.Skeleton, animations: CharacterA
     CharacterAnimator {
         position, facing, previous_facing: facing, height: animation.Spring { at: position.y }
         output: Output { previous_pose: skeleton.rest_pose(), pose: skeleton.rest_pose() }
-        animator: animation.Animator.new(skeleton, animations.set), foot_ik: animation.FootIk.new(skeleton, config.foot_ik), aim: animations.aim.clone(), limbs: ik.LimbSolvers.new(skeleton)
+        animator: animation.Animator.new(skeleton, animations.set), foot_ik: animation.FootIk.new(skeleton, config.foot_ik), aim: animations.aim.clone(), warping: animation.PoseWarping.new(skeleton, config.pose_warping), limbs: ik.LimbSolvers.new(skeleton)
         recoil: animation.Recoil.new(config.recoil), sway: animation.Sway.new(config.sway)
         joint_angles: skeleton.rest_angles(), local_pose: skeleton.rest_pose(), planted: Vec.filled(skeleton.feet.len(), 0.0)
         slot_actions: Vec.filled(animations.set.graph.slots.len(), SlotAction {})
@@ -54,8 +57,11 @@ pub fn CharacterAnimator.teleport(mut body: CharacterAnimator, position: math.Ve
     body.height = animation.Spring { at: position.y }
     body.lying_normal = math.Vec3.Y
     body.is_turning = false
+    body.previous_speed = 0.0
+    body.ground_height = .None
     body.is_first_step = true
     body.foot_ik.reset()
+    body.warping.reset()
     body.contacts.clear()
 }
 
@@ -74,7 +80,7 @@ pub fn CharacterAnimator.advance(mut body: CharacterAnimator, skeleton: armature
     }
     body.start_actions(animations, request.actions, dt)
     body.turn(animations, request, dt)
-    body.set_parameters(animations, request)
+    body.set_parameters(animations, request, dt)
     body.animator.step(skeleton, animations.set, dt)
     body.apply_root_motion(animations, request)
     body.output.events.clear()
@@ -84,8 +90,11 @@ pub fn CharacterAnimator.advance(mut body: CharacterAnimator, skeleton: armature
 pub fn CharacterAnimator.pose<G: Ground>(mut body: CharacterAnimator, skeleton: armature.Skeleton, animations: CharacterAnimations, request: Request, ground: G, dt: f32) {
     let config: view Config = animations.config
     let root = body.place_root(config, request, ground, dt)
+    let under = ground.foot_ground(root.p)
+    body.ground_height = .Some(under.height)
     let animated = body.animator.output()
     for i in 0..animated.len() { body.joint_angles[i] = if i < 3 { animated[i] * body.scale } else { animated[i] } }
+    body.warp_pose(skeleton, request, under.normal, dt)
     body.aim_and_look(skeleton, animations, request, root, dt)
     skeleton.apply(body.joint_angles, mut body.local_pose)
     body.lean(skeleton, config.lean, request.lean, root, dt)
@@ -164,19 +173,39 @@ priv fn CharacterAnimator.set_number(mut body: CharacterAnimator, parameter: Opt
 priv fn CharacterAnimator.set_bool(mut body: CharacterAnimator, parameter: Option<u64>, is_on: bool) { body.set_number(parameter, if is_on { 1.0 } else { 0.0 }) }
 priv fn CharacterAnimator.fire_trigger(mut body: CharacterAnimator, parameter: Option<u64>) { if parameter is .Some(index) { body.animator.parameters.list[index].value = body.animator.parameters.list[index].lasts } }
 
-priv fn CharacterAnimator.set_parameters(mut body: CharacterAnimator, animations: CharacterAnimations, request: Request) {
+priv const LEAST_BRAKING: f32 = 0.5
+
+priv fn CharacterAnimator.distance_to_stop(mut body: CharacterAnimator, request: Request, dt: f32) -> f32 {
+    let speed = request.velocity.length()
+    let braking = (body.previous_speed - speed) / dt
+    body.previous_speed = speed
+    if request.stop_distance is .Some(left) { return left / body.scale }
+    if !request.is_supported() || braking < LEAST_BRAKING * body.scale { -1.0 } else { speed * speed / (2.0 * braking * body.scale) }
+}
+
+priv fn CharacterAnimator.distance_to_ground(body: CharacterAnimator, request: Request) -> f32 {
+    if request.land_distance is .Some(left) { return left / body.scale }
+    if request.is_supported() || request.vertical_speed > 0.0 { return -1.0 }
+    if body.ground_height is .Some(height) { std.f32.max(request.position.y - height, 0.0) / body.scale } else { -1.0 }
+}
+
+priv fn CharacterAnimator.set_parameters(mut body: CharacterAnimator, animations: CharacterAnimations, request: Request, dt: f32) {
     let (sine, cosine) = std.f32.sin_cos(body.facing)
     let right_speed = (request.velocity.x * cosine - request.velocity.y * sine) / body.scale
     let forward_speed = (-request.velocity.x * sine - request.velocity.y * cosine) / body.scale
     if !request.is_supported() { body.fall_speed = std.f32.max(-request.vertical_speed, 0.0) }
     let own = animations.parameters
-    body.set_number(own.velocity_x, right_speed)
-    body.set_number(own.velocity_y, forward_speed)
+    let clip_velocity = body.warping.clip_velocity(math.Vec2.new(right_speed, forward_speed))
+    body.set_number(own.velocity_x, clip_velocity.x)
+    body.set_number(own.velocity_y, clip_velocity.y)
     body.set_number(own.speed, std.f32.hypot(right_speed, forward_speed))
     body.set_number(own.fall_speed, body.fall_speed)
     let climb_speed = if request.stance == .Climb { request.vertical_speed / body.scale } else { 0.0 }
     body.set_number(own.climb_speed, climb_speed)
     body.set_number(own.climb_down_speed, std.f32.max(-climb_speed, 0.0))
+    let stop_distance = body.distance_to_stop(request, dt)
+    body.set_number(own.stop_distance, stop_distance)
+    body.set_number(own.land_distance, body.distance_to_ground(request))
     body.set_bool(own.grounded, request.is_supported())
     body.set_bool(own.crouch, request.stance == .Crouch)
     body.set_bool(own.prone, request.stance == .Prone)
@@ -189,20 +218,19 @@ priv fn CharacterAnimator.set_parameters(mut body: CharacterAnimator, animations
 }
 
 priv fn CharacterAnimator.apply_root_motion(mut body: CharacterAnimator, animations: CharacterAnimations, request: Request) {
-    body.output.root_motion = animation.Root {}
+    body.output.root_motion = animation.RootStep {}
     if request.mount is .Some(_) { return }
-    let motion = body.animator.root
     if body.moving_action() is .Some(_) {
-        let step = animation.Root { x: motion.x * body.scale, z: motion.z * body.scale, yaw: motion.yaw }
-        let target = animation.Root { x: body.position.x, z: body.position.z, yaw: body.facing }.mul(step)
-        body.position.x = target.x
-        body.position.z = target.z
+        let place = armature.Transform { p: body.position, q: math.Quat.from_rotation_y(body.facing) }
+        let step = body.animator.warp_root(animations.set, place, body.scale, request.warp_targets)
+        let target = animation.Root { x: body.position.x, z: body.position.z, yaw: body.facing }.mul(step.root)
+        body.position = math.Vec3.new(target.x, body.position.y + step.rise, target.z)
         body.facing = target.yaw
         body.output.root_motion = step
     } else if body.is_in_turn_state(animations) {
-        let yaw = motion.yaw * body.turn_correction(animations, animation.wrap(CharacterAnimator.wanted_facing(request) - body.facing))
+        let yaw = body.animator.root.yaw * body.turn_correction(animations, animation.wrap(CharacterAnimator.wanted_facing(request) - body.facing))
         body.facing += yaw
-        body.output.root_motion = animation.Root { yaw }
+        body.output.root_motion = animation.RootStep { root: animation.Root { yaw } }
     }
 }
 
@@ -223,7 +251,7 @@ priv fn CharacterAnimator.place_root<G: Ground>(mut body: CharacterAnimator, con
         return mount
     }
     if body.is_first_step { body.height = animation.Spring { at: body.position.y } }
-    body.height.follow(body.position.y, if request.is_supported() { config.ground_halflife } else { config.air_halflife }, dt)
+    body.height.follow(body.position.y, if request.is_supported() && body.moving_action().is_none() { config.ground_halflife } else { config.air_halflife }, dt)
     let at = math.Vec3.new(body.position.x, body.height.at, body.position.z)
     let turn = math.Quat.from_rotation_y(body.facing)
     let slope = config.lying_slope
@@ -242,6 +270,14 @@ priv fn ground_normal<G: Ground>(ground: G, at: math.Vec3, turn: math.Quat, slop
     let rise = std.f32.clamp((ground.foot_ground(at.add(ahead.scale(long))).height - ground.foot_ground(at.sub(ahead.scale(long))).height) / (2.0 * long), -most, most)
     let bank = std.f32.clamp((ground.foot_ground(at.add(right.scale(wide))).height - ground.foot_ground(at.sub(right.scale(wide))).height) / (2.0 * wide), -most, most)
     math.Vec3.Y.sub(ahead.scale(rise)).sub(right.scale(bank)).normalize_or_zero()
+}
+
+priv fn CharacterAnimator.warp_pose(mut body: CharacterAnimator, skeleton: armature.Skeleton, request: Request, normal: math.Vec3, dt: f32) {
+    let walks = request.is_on_feet() && request.stance != .Sit
+    let (sine, cosine) = std.f32.sin_cos(body.facing)
+    let velocity = math.Vec2.new(request.velocity.x * cosine - request.velocity.y * sine, -request.velocity.x * sine - request.velocity.y * cosine).scale(1.0 / body.scale)
+    let motion = animation.WarpMotion { clip: body.animator.root, velocity, yaw: body.facing, ground: if walks { normal } else { math.Vec3.Y }, weight: if walks { 1.0 } else { 0.0 } }
+    body.warping.step(skeleton, mut body.limbs, mut body.joint_angles, mut body.local_pose, motion, dt)
 }
 
 priv fn CharacterAnimator.aim_and_look(mut body: CharacterAnimator, skeleton: armature.Skeleton, animations: CharacterAnimations, request: Request, root: armature.Transform, dt: f32) {
