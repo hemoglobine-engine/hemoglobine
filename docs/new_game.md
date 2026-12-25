@@ -96,6 +96,29 @@ app.renderer.unload_models("harbor")
 - The glass in a Forma model is transparent without any setting.
 - The renderer sorts transparent models and glass from far to near. Two transparent things that cross each other can show in the wrong order.
 
+## Shapes without a file
+
+A first version of a game needs no models:
+
+```blood
+let shapes = app.renderer.shapes
+let wall = model_renderer.ModelInstance { model: shapes.box, position: math.Vec3.new(0.0, 1.5, -4.0), axis_scale: math.Vec3.new(8.0, 3.0, 0.2), tint: model_renderer.Tint.from_hex(0xb8a88c) }
+let _ = app.renderer.instances.add(wall)
+```
+
+- `shapes` holds a `box`, a `cylinder`, a `sphere` and a `plane`. Each one is 1 m long in each direction, so `axis_scale` is its size in metres.
+- The position is the middle of the shape. A box of 3 m that stands on the ground has y 1.5.
+- The plane is flat and shows only its upper side.
+- `axis_scale` works for each model and comes on top of `scale`.
+
+## Exposure
+
+- `app.renderer.auto_exposure` follows the average brightness of the picture. So a dark room and a sunny yard both read well.
+- `min_exposure` and `max_exposure` are its limits. A lower `max_exposure` makes the nights darker. `middle_brightness` makes the whole picture brighter or darker.
+- `RenderSettings.exposure` multiplies the result. Use it for a fade or a flash.
+- Set `is_enabled` to false, and only `RenderSettings.exposure` counts.
+- Call `app.renderer.auto_exposure.reset()` when the camera jumps to another place. The next frame then has the right exposure at once.
+
 ## Models from Blender or from a model pack
 
 1. In Blender, export the model as glTF Binary (`.glb`) with normals and texture coordinates, with images and without compression. A `.glb` of a model pack needs no change.
@@ -114,7 +137,7 @@ The engine reads these parts of the file:
 | The names of the top nodes | The parts, 128 at most |
 
 - The tool names what it leaves out: normal maps, roughness and emissive textures, transparency, vertex colours, the skeleton.
-- `ModelInstance.tint` multiplies the texture. `opacity` works as for each other model.
+- `ModelInstance.tint` multiplies the texture. `model_renderer.Tint.from_hex(0xff8000)` takes red, green and blue as on the web, and `Tint.new` takes them from 0 to 1. `opacity` works as for each other model.
 - Models with the same picture share one texture file, and a group loads it once.
 - A game that loads on another task calls `model_renderer.load_model`, then `model_renderer.load_model_textures`, and gives both to `app.renderer.load_models`.
 

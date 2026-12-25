@@ -183,6 +183,8 @@ static inline float3 fits(float3 c) {
     return mix(c, float3(all), 1 - 1 / (0.15 * (top - all) + 1));
 }
 
+#include "flat_renderer_exposure.metal"
+
 fragment float4 halo_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], texture2d<float> light [[texture(0)]]) {
     constexpr sampler s(filter::linear, mip_filter::linear, address::clamp_to_edge);
     float2 at = in.at.xy * 4 * v.size.zw;
@@ -210,10 +212,10 @@ static inline float3 grown(texture2d<float> t, float2 uv) {
 }
 
 fragment float4 show_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], SETTINGS_ARGS, OUTPUT_ARGS,
-                        texture2d<float> light [[texture(0)]], texture2d<float> halos [[texture(1)]]) {
+                        texture2d<float> light [[texture(0)]], texture2d<float> halos [[texture(1)]], texture2d<float> exposure [[texture(2)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float2 uv = in.at.xy * out.zw;
     float3 c = all(out.xy == v.size.xy) ? light.read(uint2(in.at.xy)).rgb : grown(light, uv);
-    c = to_srgb(fits(mix(c, halos.sample(s, uv).rgb, settings.halo_strength) * settings.exposure));
+    c = to_srgb(fits(mix(c, halos.sample(s, uv).rgb, settings.halo_strength) * settings.exposure * exposure.read(uint2(0)).r));
     return float4(c + (hash21(in.at.xy) - 0.5) / 255, 1);
 }
