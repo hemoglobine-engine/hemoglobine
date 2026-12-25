@@ -63,7 +63,13 @@ A game chooses one of two ways:
 samples/room/run.sh
 ```
 
-`run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
+`samples/hills` is a hilly ground with water and barrels. You walk over it in first person. It uses `ground_view` for the picture and `static_world` for the collision.
+
+```zsh
+samples/hills/run.sh
+```
+
+`samples/room/run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
 
 `samples/tactics` is a small turn-based tactics game on a grid: two sides, the cells that a unit can reach, a path with its length, cover, fog of war, and one shot in each turn. Click a blue cell to walk and an enemy to shoot. Its rules are in `game.blood`, and its window is in `main.blood`. `samples/tactics/run.sh` starts it.
 
