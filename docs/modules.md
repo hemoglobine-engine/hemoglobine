@@ -39,7 +39,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `controls` | The actions of a game and their bindings to keys, mouse and gamepad: contexts on top of each other, pressed, held and repeated actions, presses that wait for the next fixed step, axes, labels for the device in use, a file of the player's own bindings, and the menu actions that every screen of the engine takes | `data_tables`, `platform` |
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
 | `geometry` | Small maths that all modules share: angles and directions, ranges, interpolation, smooth steps | |
-| `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error. A saved row carries the id of its table row. `EncodedState` holds a state of any type | |
+| `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error. Slots for autosaves. `DataFile` is one small file outside the slots, `ScoreTable` holds the best scores, and `IdList` is a list with ids that stay. A saved row carries the id of its table row. `EncodedState` holds a state of any type | |
 | `audio` | Loads and synthesises sounds, plays them by group and in 3D, loops, engine sounds, music with crossfades, streamed files, loudness. `Setup` gives a typed handle for each sound, and `Player.load_sound` adds one later. `PrototypeSound` has made sounds for a game with no recordings | `interfaces`, `platform`, `rand` |
 | `fonts` | Font reader, fallback fonts for characters that the main font lacks, rasteriser, glyph atlas that drops the rows of glyphs which no frame has used for the longest time | |
 | `models` | `.body` models, their levels of detail, and texture coordinates for a model that has textures | |
@@ -63,7 +63,7 @@ A new game needs the core modules. Take the others one by one when the game need
 
 | Module | Concern | Uses |
 |---|---|---|
-| `format` | Numbers, positions and the time of a day as text | |
+| `format` | Numbers, large numbers, durations, positions and the time of a day as text | |
 | `localization` | The texts of the game from one JSON file for each language: plural forms, values in a text, the language that fits the player, and a list of the keys that a translation lacks | `data_tables` |
 | `copy_on_write` | Arrays over a mapped file, with changes in blocks on top: one writer, many readers | |
 | `polygons` | 2D geometry: point in polygon, distance, clipping, rounded corners, circles, the outline of a line with a width, triangulation, fast lookup | |
@@ -78,7 +78,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `collision` | Colliders, a compact store for thousands of upright cylinders with foliage, structures made of floors, walls, openings and a centre line, line of sight past them, and moving a point out of a collider | `asset_cache`, `copy_on_write`, `destruction`, `interfaces` |
 | `character_controller` | One body that walks, runs, follows a path, slides, falls, jumps, vaults and climbs over any ground that the game describes | |
 | `easing` | Values that follow a target smoothly, and curves from 0 to 1 | |
-| `interaction` | Things to use: ray test, distance, mouse hover, and `find_best_target` for the key. The game gives each thing a rank: 0 wins over 1, up to 15, and the nearest one wins in a rank. `None` as the rank means that the thing cannot be used now. The answer is the index in the list of targets, or `None`. Timed tasks with progress, a pause and a result | `camera` |
+| `interaction` | Things to use: ray test, distance, mouse hover, and `find_best_target` for the key. The game gives each thing a rank: 0 wins over 1, up to 15, and the nearest one wins in a rank. `None` as the rank means that the thing cannot be used now. The answer is the index in the list of targets, or `None`. Timed tasks with progress, a pause and a result. `BoxSelection` selects targets with a click or a box | `camera`, `ui` |
 | `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way | `camera`, `easing`, `geometry`, `interfaces` |
 | `cutscenes` | A timed sequence over the game: camera shots with cuts and blends, fades, black bars, events of the game at a time, a wait for a confirm, pause and skip. It gives values and draws nothing | `camera`, `easing`, `geometry` |
 | `static_world` | A level of boxes, cylinders, walls, floors and ramps on any ground. It answers `character_controller`, `camera_rig` and the shared ground traits: floor under a foot, push out, deep water, overlap, ray test. It makes the tiles for paths. Trigger volumes with enter and leave events | `camera_rig`, `character_controller`, `collision`, `interfaces`, `pathfinding` |
@@ -87,10 +87,10 @@ A new game needs the core modules. Take the others one by one when the game need
 | `line_renderer` | Lines and dashes in the scene with a width in pixels: in front of objects, faint behind them, or on top of all | `camera`, `platform`, `shader_library` |
 | `indicators` | Marks that show what a click does: paths, paths with a cost, areas of grid cells, rings, throw arcs, view cones, arrows, label placement, and a cursor that says why not | `camera`, `interfaces`, `line_renderer`, `platform`, `shader_library`, `ui` |
 | `portrait` | Pictures of a person for a screen: framing, light, size, and when to redraw. `DefaultPainter` is a ready look for a mesh of `appearance` | `appearance`, `camera`, `platform`, `shader_library` |
-| `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, compass, toasts, animated lists, a log, a focus panel, segmented bars, banners. `Screen` is a ready HUD, and says when the pointer is over it | `geometry`, `ui` |
-| `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd. Floating texts and health bars | `camera`, `ui` |
+| `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, compass, toasts, animated lists, a log, a focus panel, segmented bars, banners, counters, a combo meter, a boss bar, a tracker with objectives and time left. `Alerts` is a list of alerts with a weight and a place. `Screen` is a ready HUD, and says when the pointer is over it | `format`, `geometry`, `ui` |
+| `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd. Floating texts that add up amounts at one place, and health bars | `camera`, `ui` |
 | `effects_view` | Turns `effects` into instance lists for one view, and draws them as soft streaks and rings in the colours of the game | `camera`, `effects`, `platform`, `shader_library` |
-| `menus` | Menus around a game: main menu, pause menu, a page to save and to load, options, a page that changes the keys, loading screen, confirm dialog, end screen, and transitions. `Screen` is a ready main menu and pause menu | `controls`, `geometry`, `platform`, `save`, `settings`, `ui` |
+| `menus` | Menus around a game: main menu, pause menu, a page to save and to load, a page of rows that can be locked, options, a page that changes the keys, loading screen, confirm dialog, end screen, and transitions. `Screen` is a ready main menu and pause menu | `controls`, `geometry`, `platform`, `save`, `settings`, `ui` |
 | `tile_streaming` | Sparse textures, masks and buffers that follow the camera | `platform` |
 | `landscape` | Terrain from heights or from terraces: height, slope and ground type at a point, a water level, cliffs, roads, tunnels, trenches, pits, backdrop hills. It builds all that on all cores and caches it | `asset_cache`, `copy_on_write`, `interfaces`, `polygons` |
 | `landscape_view` | Terrain rendering: height tiles that follow the camera, patches with a level of detail, sun and lamps, holes | `asset_cache`, `camera`, `copy_on_write`, `landscape`, `platform`, `polygons`, `tile_streaming` |
@@ -266,12 +266,28 @@ radio_view.draw(mut canvas, radio, hour, now)
 let texts = menus.Texts {
     title: "MY GAME", rows: [(.Continue, "Continue"), (.NewGame, "New Game"), (.Load, "Load"), (.Settings, "Settings"), (.Quit, "Quit")]
     pause_title: "PAUSED", pause_rows: [(.Resume, "Resume"), (.Save, "Save"), (.Load, "Load"), (.Settings, "Settings"), (.MainMenu, "Main Menu"), (.Quit, "Quit")]
-    slot_names: ["Slot 1", "Slot 2", "Slot 3"], new_game: "New Game", loading: "Loading", load_failed: "This save does not load", overwrite: "Overwrite this save?", yes: "Yes", no: "No", back: "Back", empty: "Empty", broken: "Damaged", outdated: "Old version"
+    slot_names: ["Slot 1", "Slot 2", "Slot 3"]
 }
 ```
 
+These texts have a default value. A game in another language sets all of them:
+
+- `slot_names`, with no default: the rows of the save page and the load page, one for each slot of the player.
+- `autosave`, "Autosave": the rows of the autosave slots on the load page. With more than one slot a number follows.
+- `new_game`, "New Game", and `loading`, "Loading": the loading page.
+- `load_failed`, "This save does not load": the main page after `show_load_failure`.
+- `overwrite`, "Overwrite this save?", with `yes` and `no`: the question before a save goes over an old save.
+- `back`, "Back": the last row of each page.
+- `empty`, "Empty", `broken`, "Damaged", and `outdated`, "Old version": a slot without a save that loads.
+
+A game without saves leaves `slot_names` out, has no `Save` and `Load` row, and passes `save.SlotList.new(0)`.
+
+
 - `open` shows the main menu. `open_paused` shows the pause menu over the game. There `Resume` and `Cancel` close the menu and return `Closed`.
-- `Save` and `Load` open a page with the slots. `MenuEvent.Save(slot)` and `MenuEvent.Load(slot)` name the slot. The save page stays open and shows the new save as soon as the `save.SlotList` holds it. The menu does not ask before it saves over an old save.
+- `Save` and `Load` open a page with the slots. `MenuEvent.Save(slot)` and `MenuEvent.Load(slot)` name the slot. The save page stays open and shows the new save as soon as the `save.SlotList` holds it. The menu asks before it saves over an old save.
+- The load page also shows the autosave slots of the `save.SlotList`. The save page does not.
+- `set_row_enabled(item, false)` turns a row off, and `set_row_text(item, text)` changes its text.
+- `menus.ListPage` is a page of your own rows, for example levels or a shop. A row has a name, a detail, a value on the right, and `is_enabled`.
 - `main_menu.saving_locked` turns `Save` off, for example during a fight.
 - After `NewGame` and `Load` the menu shows a loading page. The game calls `main_menu.set_load_progress`, and then `close`. If `main_menu.has_loading_page` is false, the menu closes at once, for a game that loads in one frame.
 - If a save does not load, call `main_menu.show_load_failure`. It opens the main page again with the text `load_failed`.
@@ -338,7 +354,7 @@ A game paints the items from `ItemView.pose` and the panels from `SlotPanel.high
 
 `ui.CachedMesh` and `ui.CachedImage` keep shapes that do not change, but no text. Draw the text again in each frame.
 
-`stats_screen.Screen` takes its words from the game in `stats_screen.Texts`. No screen of the engine holds a word of its own.
+`stats_screen.Screen` takes its words from the game in `stats_screen.Texts`. `menus` has English default values for its common words, and a game can set each of them.
 
 ## Buffers of a frame
 
