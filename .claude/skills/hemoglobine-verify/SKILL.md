@@ -12,7 +12,7 @@ Never play a game in real time to reach a place, and never search a picture of t
 ## The order
 
 1. `check_levels`. It computes from the files, in milliseconds and without a game: overlaps, things that float or sink or lie outside of the field, unknown kinds and wrong data. With `file` it takes only the levels that this file has a part in. If this answers the question, you are done.
-2. `start_game`. It refuses while a level of the game has a fault. It builds only when the source is newer. The old build keeps answering until the new one is ready, so you can go on asking it.
+2. `start_game`. It refuses while a level of the game has a fault. It builds only when the source is newer. The old build keeps answering until the new one is ready, so you can go on asking it. Never make a game or a copy of one to try something: check the project that is open.
 3. Get to the moment. `run` with `until` plays minutes in seconds: `{"until":[{"value":"points","above":2}],"seconds":120}`. `play` presses keys, `click` clicks on a text or an object by its name. A game may have commands of its own that jump there: see the answer of `start_game`.
 4. `check`, with all conditions in one call.
 5. `look` only for a question of looks, at each changed thing alone. Send the looks together.
