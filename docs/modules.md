@@ -73,7 +73,9 @@ A new game needs the core modules. Take the others one by one when the game need
 | `placed_objects` | The instances in a level: lookup near a point, moved, hidden or changed instances, pools that grow when the game places more, and which instance belongs to which object | `polygons` |
 | `level_editor` | The rules of a level editor without a picture: select by a ray, by a box or by a list, move, rotate and scale with snapping, add from a palette, duplicate, delete, properties as text, undo and redo | `data_tables`, `interfaces`, `levels` |
 | `appearance` | The looks of a person: features from a name, equipment slots and what lies under them, clothes fitted to the body, one skinned mesh | `data_tables`, `models`, `rand` |
-| `pathfinding` | Path search on foot and on wheels, links such as jumps and ladders, search on a second task, cached paths, the trail that a leader walked, and all cells within a movement cost, on a flat map or on the ground and on floors. Units that stand in cells | `asset_cache`, `interfaces` |
+| `pathfinding` | Path search on foot and on wheels, links such as jumps and ladders, search on a second task, cached paths, the trail that a leader walked, and all cells within a movement cost, on a flat map or on the ground and on floors. Units that stand in cells. `PathFollowers` walks many people, each to an own goal, and `FlowField` leads many to the same targets. Both notice a changed cell | `asset_cache`, `interfaces` |
+| `spatial_index` | An index of points that move: who is in a circle, in a box, along a line, or nearest. Layers tell sides apart | `interfaces` |
+| `crowds` | Many bodies that push each other apart by radius and weight, get knocked back, and stay out of walls | `geometry`, `interfaces`, `spatial_index` |
 | `locomotion` | Procedural movement of any rig on legs, on wings or on wheels: gaits, foot planting, IK, joint limits, springs, additive layers | `interfaces`, `skeleton` |
 | `effects` | Effects that change no rule: particles, droplets, surface marks, footprints, ripples, tracers, throws, ropes | `geometry`, `rand` |
 | `destruction` | Hit points of objects, their damage stages, falling trees and bridges, a pool of destructible objects | `copy_on_write`, `interfaces` |
@@ -113,7 +115,8 @@ A new game needs the core modules. Take the others one by one when the game need
 | `turns` | Turn order by initiative or by side: who joins and leaves, rounds, and the action budget of a turn. `start` begins the first round, after the start time if there is one. The game brings the type of the id | `interfaces` |
 | `command_queue` | Queued commands that run, fail or expire, and the one command that the player plans while the game is paused | `interfaces` |
 | `health` | Armour layers, body parts, wounds and treatment, bleeding, the downed state, morale as a bar with stages | `interfaces`, `save` |
-| `combat` | Hit chance from a list of modifiers, a roll in percent, weighted choice of a body part, queued actions, throw arcs, shots, near misses, explosions and cover, also from the cells of a grid | `interfaces`, `rand` |
+| `combat` | Hit chance from a list of modifiers, a roll in percent, weighted choice of a body part, queued actions, throw arcs, shots, near misses, explosions and cover, also from the cells of a grid. Projectiles that fly, drop, pierce and hit walls, and aim assist for a stick | `geometry`, `interfaces`, `rand`, `spatial_index` |
+| `waves` | Waves of enemies: a budget, weighted kinds with a cost, a pause between two spawns, a limit of the living, and a free place that the game confirms | `rand` |
 | `traps` | Triggers, fuses, chain reactions, who is safe from a trap, and who detects it | |
 | `perception` | What an observer knows about a target, from unsure to certain to lost: sight, peripheral movement, hearing, smell, and the direction of a sound | `interfaces`, `rand` |
 | `squads` | Group behaviour: alert levels, shouts, radio calls for help, missions with advances, patrol routes, search, prisoners. The game brings the type of the id | |
@@ -188,7 +191,7 @@ tracker.update(exits, 0, static_world.Body { position: math.Vec3.new(body.positi
 - The camera asks for one storey: `rig.update(place.at_height(body.foot_height), target, width, height, dt)`.
 - `world.cast_ray` hits the ground and the solids. A hit on the ground has no `solid`.
 - `set_enabled` takes a solid out of the world, for example an open door.
-- `place.build_tiles(grid)` makes a `pathfinding.TileGrid`. Deep water, steep ground and solids block a tile. After a change such as a closed door, `place.update_tiles(tiles, min, max)` looks at one area again.
+- `place.build_tiles(grid)` makes a `pathfinding.TileGrid`. Deep water, steep ground and solids block a tile. After a change such as a closed door, `place.update_tiles(tiles, min, max)` looks at one area again. `Pathfinder`, `PathFollowers` and `FlowField` see the change by themselves.
 - The tiles hold one layer: the ground and what a body can step on from it. They do not lead to an upper storey.
 - A body walks into water up to `Config.max_wading_depth` and stops there. A floor or a ramp over the water carries it.
 - A body slides down ground that is steeper than `Config.max_slope`, in metres of rise for each metre of way.
