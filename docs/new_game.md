@@ -35,7 +35,44 @@ app.stop(mut runner)
 - Time that passes while the game is paused or hidden is dropped.
 - `context.dt` and `context.total_time` go on during a pause. Use them for the camera and the screens.
 - `begin_scene` must come before `present` in each frame.
-- For a picture without a window, call `begin_frame` with the size, then `begin_scene`, then `draw`.
+
+## A run without a window
+
+A script can play the game and make pictures. The window and the script call the same function of the game:
+
+```blood
+fn Game.update(mut game: Game, mut app: application.App, frame: platform.Frame) -> application.ScenePass {
+    app.update_actions(mut game.actions, game.action_map, [.Play])
+    for _ in 0..app.steps.count {
+        game.actions.begin_step()
+        game.step(app.steps.seconds)
+    }
+    let _ = app.begin_scene(game.camera())
+    app.begin_scene_pass(frame, game.scene())
+}
+
+// With a window:
+while !app.input.quit_requested {
+    let .Some(context) = app.next_frame(mut runner) else { continue }
+    let scene_pass = game.update(mut app, context.frame)
+    app.present_scene(mut runner, context, scene_pass)
+}
+
+// Without a window:
+let script_run = app.start_script(application.ScriptConfig { text: "wait 1; key SPACE; wait 0.5; shot jump" })
+while app.next_script_frame(mut script_run)? is .Some(frame) {
+    let scene_pass = game.update(mut app, frame)
+    app.finish_script_frame(mut script_run, frame, scene_pass)?
+}
+app.log.close()
+```
+
+- Each frame of a script is as long as one step, so each run gives the same result.
+- `app.frame_time` holds the length of the frame and the time since the start, with and without a window.
+- `shot jump` writes `jump.png` in `ScriptConfig.picture_folder`. `application.save_picture` writes any texture as PNG.
+- `key` takes a label from `platform.Key.label`: a letter, a digit, or a name such as `ESC`, `ENTER`, `SPACE`, `TAB`, `UP`, `DOWN`, `LEFT` and `RIGHT`. In code the same keys are `platform.Key.Escape` and `platform.Key.Enter`. `ScriptConfig.key_aliases` adds names of the game.
+- A place of the mouse is in points: the pixels of the picture, divided by `ScriptConfig.scale`.
+- An unknown command ends the run with an error that names it.
 
 ## Models and instances
 
