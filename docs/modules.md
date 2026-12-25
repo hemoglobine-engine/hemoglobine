@@ -82,12 +82,13 @@ A new game needs the core modules. Take the others one by one when the game need
 | `destruction` | Hit points of objects, their damage stages, falling trees and bridges, a pool of destructible objects | `copy_on_write`, `interfaces` |
 | `collision` | Colliders, a compact store for thousands of upright cylinders with foliage, structures made of floors, walls, openings and a centre line, line of sight past them, and moving a point out of a collider | `asset_cache`, `copy_on_write`, `destruction`, `interfaces` |
 | `character_controller` | One body that walks, runs, follows a path with round corners, slides, falls, jumps, vaults and climbs over any ground that the game describes. Momentum, jump height by key, air jumps, launches, ledges, and floors that move | |
+| `character_controller` | One body that walks, runs, follows a path, slides, falls, jumps, vaults and climbs over any ground that the game describes | `interfaces` |
 | `easing` | Values that follow a target smoothly, and curves from 0 to 1 | |
 | `interaction` | Things to use: ray test, distance, mouse hover, and `find_best_target` for the key. The game gives each thing a rank: 0 wins over 1, up to 15, and the nearest one wins in a rank. `None` as the rank means that the thing cannot be used now. The answer is the index in the list of targets, or `None`. Timed tasks with progress, a pause and a result. `BoxSelection` selects targets with a click or a box | `camera`, `ui` |
 | `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way, a free camera without a target, a zoom to a point, a chase camera with speed | `camera`, `easing`, `geometry`, `interfaces` |
 | `cutscenes` | A timed sequence over the game: camera shots with cuts and blends, fades, black bars, events of the game at a time, a wait for a confirm, pause and skip. It gives values and draws nothing | `camera`, `easing`, `geometry` |
 | `static_world` | A level of boxes, cylinders, walls, floors and ramps on any ground. It answers `character_controller`, `camera_rig` and the shared ground traits: floor under a foot, push out, deep water, overlap, ray test. Solids that move and turn carry the bodies on them. It makes the tiles for paths. Trigger volumes with a value of the game and enter and leave events | `camera_rig`, `character_controller`, `collision`, `interfaces`, `pathfinding` |
-| `rigid_bodies` | Loose things that fall, bounce, roll, slide, tip over and come to rest: spheres, boxes, cylinders and capsules. They meet a ground, the solids of `static_world` or `collision`, and each other. Impulses, blasts, the push of a character, hits with their strength, bodies that sleep | `collision`, `interfaces`, `static_world` |
+| `rigid_bodies` | Loose things that fall, bounce, roll, slide, tip over and come to rest: spheres, boxes, cylinders and capsules. They meet a ground, the solids of `static_world` or `collision`, and each other. Impulses, blasts, the push of a character, hits with their strength, bodies that sleep. Solids that the game moves carry a load | `collision`, `interfaces`, `static_world` |
 | `ground_view` | A simple ground for `flat_renderer`: tiles with levels of detail from any `Terrain`, colours from the game, and a flat water surface | `flat_renderer`, `interfaces`, `model_renderer`, `models`, `platform` |
 | `line_renderer` | Lines and dashes in the scene with a width in pixels: in front of objects, faint behind them, or on top of all | `camera`, `platform`, `shader_library` |
 | `indicators` | Marks that show what a click does: paths, paths with a cost, areas of grid cells, rings, throw arcs, view cones, arrows, label placement, and a cursor that says why not | `camera`, `interfaces`, `line_renderer`, `platform`, `shader_library`, `ui` |
@@ -120,7 +121,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `perception` | What an observer knows about a target, from unsure to certain to lost: sight, peripheral movement, hearing, smell, and the direction of a sound | `interfaces`, `rand` |
 | `squads` | Group behaviour: alert levels, shouts, radio calls for help, missions with advances, patrol routes, search, prisoners. The game brings the type of the id | |
 | `utility_ai` | Utility scoring of actions and positions over several frames, plans of several actions, think time, cover positions | `interfaces` |
-| `vehicles` | Vehicle kinds, driving on a road, suspension, jumps, impacts, seats and doors, fuel, damage, keys, and a driver AI that follows a path | `geometry`, `interfaces` |
+| `vehicles` | Vehicle kinds, driving on any ground or in a `static_world`, grip and slides, a handbrake, suspension, jumps, hits that two vehicles share, water, the pose of the body and the wheels, getting in and out, doors, fuel, damage, keys, lamps, and a driver AI that follows a path | `character_controller`, `geometry`, `interfaces`, `static_world` |
 | `vehicles_view` | The rig of a moving vehicle: wheels, doors, steering, lamps, and the hands and feet of each rider | `locomotion`, `skeleton`, `vehicles` |
 | `animals` | Herds that graze and flee, animals that guard a den, young that follow, steering around obstacles, bird flocks, and poultry with a leader | `easing`, `geometry`, `interfaces`, `rand`, `save` |
 | `inventory` | Items in a grid, in slots or in a pile: free space, stacks, splitting, moves inside a container and between containers, weight | |
@@ -226,15 +227,16 @@ Several modules move things. Take the smallest one that does the job.
 | Sparks, drops and throws that change no rule | `effects` |
 | A tree or a bridge that breaks and falls in a fixed way | `destruction` |
 | A person who walks, jumps and climbs | `character_controller` |
+| A car, a motorcycle or a tracked vehicle | `vehicles` |
 
 - `rigid_bodies.Solids` asks the game for what stands still. `static_world.StaticWorld` and `collision.Colliders` answer it. `NoSolids` is for a world with only a ground.
 - A body meets the ground at its corners or its ends. A ridge that is narrower than the body can go through its side.
-- `rigid_bodies` has no joints, no soft bodies and no vehicles. Water does not carry a body.
-- `samples/crates` shows it.
+- `rigid_bodies` has no joints and no soft bodies. Water does not carry a body. `vehicles` moves cars, and moving solids let a car carry and push loose things.
+- `samples/crates` shows it, and `samples/driving` shows a load in a van.
 
 ## The ground
 
-These traits ask a game about its ground. `static_world` answers all of them. A game that answers them itself writes only the methods without a ready answer.
+These traits ask a game about its ground. `static_world` answers all of them but `vehicles.Environment`, which `vehicles.StaticRoad` answers for a `static_world`. A game that answers them itself writes only the methods without a ready answer.
 
 | Method | Who asks | What a simple game answers |
 |---|---|---|
@@ -258,6 +260,16 @@ These traits ask a game about its ground. `static_world` answers all of them. A 
 | `character_controller.Environment.headroom_at` | Each step of a rise, ledges | Ready: no ceiling. Else how far the body can rise |
 | `character_controller.Environment.floor_motion` | Each step on a floor, ledges | Ready: the floor stands still. Else how far it carried this point in this step, its turn, and the speed of a belt |
 | `character_controller.Environment.max_floor_slope` | Sliding | Ready: a body never slides on a floor with a `structure`. Else the steepest slope on which it stands |
+| `vehicles.Environment.gravity` | Each step of a vehicle | 9.81 |
+| `vehicles.Environment.is_inside` | Each step of a vehicle | False beyond the edge of the world |
+| `vehicles.Environment.level` | Each step of a vehicle | The number of the storey at this height, for example of a bridge. A world with one storey answers 0 |
+| `vehicles.Environment.ground_height` | Each step of a vehicle, for each wheel | The height of the ground or the floor of this level |
+| `vehicles.Environment.ground_type` | Each step of a vehicle | The index into `Kind.ground_types` |
+| `vehicles.Environment.ground_change` | Each step of a vehicle | `.Slope` with the rise for each metre of the way. `.Ledge` with the height of a step, which is below 0 on the way down |
+| `vehicles.Environment.find_obstacle` | Each step of a vehicle | What the circle of the probe touches. `obstacle_from_box` makes the answer |
+| `vehicles.Environment.find_person` | Each step of a vehicle | The person in the circle of the probe, or `.None` |
+| `vehicles.Environment.wetness` | Each step of a vehicle | Ready: 0, dry. 1 is wet |
+| `vehicles.Environment.water_depth` | Each step of a vehicle | Ready: 0 |
 
 ## Screens
 
