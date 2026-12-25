@@ -160,8 +160,8 @@ The next faults come from `animation_check.motion_faults`. It needs only a list 
 | | The bend of the chest against the hips | 85 degrees |
 | | The turn of the head against the chest | 85 degrees |
 | | A knee that bends 15 degrees or more, against the hips | 55 degrees |
-| | A foot against its knee | 45 degrees |
-| | The foot of a straight leg against the hips | 75 degrees |
+| | A foot against its knee, as a turn about the shin | 45 degrees |
+| | The foot of a straight leg against the hips, as a turn about the leg | 75 degrees |
 | `floating prop` | The distance from the nearest palm to a grip | 6 cm |
 | `hand off the grip` | A palm that rests on a long prop for 0.2 s, away from its grips | 6 cm |
 | `prop in the ground` | The depth of the muzzle or the butt | 0.5 cm |
