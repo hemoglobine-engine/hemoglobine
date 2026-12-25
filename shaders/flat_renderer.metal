@@ -69,7 +69,7 @@ fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], S
     return fogged(float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(p, n, tints.read(at)), sky), 1), fog, fog_levels, p);
 }
 
-struct TransparentV { float4 at [[position]]; float3 p, n; float4 tint [[flat]]; float opacity [[flat]]; };
+struct TransparentV { float4 at [[position]]; float3 p, n, color; float material [[flat]]; float opacity [[flat]]; };
 
 vertex TransparentV transparent_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], MODEL_ARGS, MODEL_TINT_ARGS) {
     constant Stand& s = stands[shown[k]];
@@ -77,7 +77,8 @@ vertex TransparentV transparent_vs(uint i [[vertex_id]], uint k [[instance_id]],
     o.p = placed(s, bones, verts + i * 9, o.n);
     o.at = to_clip(v, o.p);
     float4 own = unpack_unorm4x8_to_float(tints[i]);
-    o.tint = float4(own.rgb * unpack_unorm4x8_to_float(s.tint).rgb, own.a);
+    o.color = own.rgb * unpack_unorm4x8_to_float(s.tint).rgb;
+    o.material = own.a;
     o.opacity = s.more.x;
     return o;
 }
@@ -85,10 +86,10 @@ vertex TransparentV transparent_vs(uint i [[vertex_id]], uint k [[instance_id]],
 fragment float4 transparent_fs(TransparentV in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, FOG_ARGS) {
     float3 n = normalize(in.n);
     Open sky = { mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.5 + 0.5 * n.y), 1 };
-    return fogged(float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(in.p, n, in.tint), sky), 1), fog, fog_levels, in.p) * in.opacity;
+    return fogged(float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(in.p, n, float4(in.color, in.material)), sky), 1), fog, fog_levels, in.p) * in.opacity;
 }
 
-struct TexturedTransparentVertex { float4 at [[position]]; float3 position, normal; float2 uv; float4 tint [[flat]]; float opacity [[flat]]; };
+struct TexturedTransparentVertex { float4 at [[position]]; float3 position, normal, color; float2 uv; float material [[flat]]; float opacity [[flat]]; };
 
 vertex TexturedTransparentVertex textured_transparent_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& view [[buffer(0)]], MODEL_ARGS, MODEL_TINT_ARGS, MODEL_TEXTURE_COORDINATE_ARGS) {
     constant Stand& instance = stands[shown[k]];
@@ -96,7 +97,8 @@ vertex TexturedTransparentVertex textured_transparent_vs(uint i [[vertex_id]], u
     out.position = placed(instance, bones, verts + i * 9, out.normal);
     out.at = to_clip(view, out.position);
     float4 tint = unpack_unorm4x8_to_float(tints[i]);
-    out.tint = float4(tint.rgb * unpack_unorm4x8_to_float(instance.tint).rgb, tint.a);
+    out.color = tint.rgb * unpack_unorm4x8_to_float(instance.tint).rgb;
+    out.material = tint.a;
     out.uv = texture_coordinates[i];
     out.opacity = instance.more.x;
     return out;
@@ -105,7 +107,7 @@ vertex TexturedTransparentVertex textured_transparent_vs(uint i [[vertex_id]], u
 fragment float4 textured_transparent_fs(TexturedTransparentVertex in [[stage_in]], constant View& view [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, FOG_ARGS, MODEL_TEXTURE_ARGS) {
     float3 normal = normalize(in.normal);
     Open sky = { mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.5 + 0.5 * normal.y), 1 };
-    SurfacePoint surface = surface_point(in.position, normal, textured_tint(model_texture, in.uv, in.tint));
+    SurfacePoint surface = surface_point(in.position, normal, textured_tint(model_texture, in.uv, float4(in.color, in.material)));
     return fogged(float4(lit_color(view, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface, sky), 1), fog, fog_levels, in.position) * in.opacity;
 }
 

@@ -132,7 +132,7 @@ let _ = app.renderer.instances.add(wall)
 
 ## Exposure
 
-- `app.renderer.auto_exposure` follows the average brightness of the picture. So a dark room and a sunny yard both read well.
+- `app.renderer.auto_exposure` follows the brightness of the lighter half of the picture. A black part, such as fog of war, does not count. So a dark room and a sunny yard both read well.
 - `min_exposure` and `max_exposure` are its limits. A lower `max_exposure` makes the nights darker. `middle_brightness` makes the whole picture brighter or darker.
 - `RenderSettings.exposure` multiplies the result. Use it for a fade or a flash.
 - Set `is_enabled` to false, and only `RenderSettings.exposure` counts.
