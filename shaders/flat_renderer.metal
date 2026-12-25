@@ -37,16 +37,16 @@ fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], c
         light += k.sun.rgb * facing * open;
         shine += k.sun.rgb * facing * open * gloss(n, to_eye, v.sun.xyz, rough);
     }
-    for (int i = 0; i < int(lamps.info.x); i++) {
-        constant Lamp& a = lamps.all[i];
-        float3 r = p - a.at.xyz;
+    for (int i = 0; i < int(lamps.count); i++) {
+        constant LightData& lamp = lamps.all[i];
+        float3 r = p - lamp.position_range.xyz;
         float far = length(r);
-        if (far >= a.at.w) continue;
-        float3 to_lamp = -r / max(far, 1e-4), c = a.color.rgb * lamps.info.y * lamp_falls(a, r, far);
+        if (far >= lamp.position_range.w) continue;
+        float3 to_lamp = -r / max(far, 1e-4), c = lamp.color.rgb * lamps.night * lamp_attenuation(lamp, r, far);
         float on = saturate(dot(n, to_lamp));
         light += c * within * 0.10 * (0.6 + 0.4 * dot(n, to_lamp)) / (far * far + 2);
         if (on <= 0) continue;
-        if (a.more.y >= 0) on *= lamp_open(lamps, a, lamp_map, r + n * (0.012 + 0.008 * far + 0.06 * sqrt(1 - on * on)));
+        if (lamp.first_shadow_cell >= 0) on *= lamp_open(lamps, lamp, lamp_map, r + n * (0.012 + 0.008 * far + 0.06 * sqrt(1 - on * on)));
         c *= on / (far * far + 0.15);
         light += c;
         shine += c * gloss(n, to_eye, to_lamp, rough);
