@@ -20,10 +20,22 @@ def source_files(creature, name):
     if (ASSETS / lesson).exists():
         files.append(lesson)
     text = (ASSETS / keyed).read_text()
+    if '"pose"' in text:
+        files.append("animation/arm_poses.json")
     props = sorted(path.stem for path in (ASSETS / "props").glob("*.json"))
     held = [f"props/{prop}.json" for prop in props if f'"{prop}"' in text or f'"{prop}.' in text]
     has_butt = any('"kind": "butt"' in (ASSETS / prop).read_text() for prop in held)
     return files + held + ([f"skeletons/{creature}.sites.json"] if has_butt else [])
+
+
+# Must match speed_name in modules/characters/authoring/gait_speeds.blood.
+def speed_name(gait, speed):
+    return f"{gait}_{float(speed)!r}".removesuffix(".0").replace(".", "_")
+
+
+def gait_clips(gait):
+    speeds = gait.get("speeds", [])
+    return [gait["name"], *(speed_name(gait["name"], speed) for speed in speeds[1:])]
 
 
 def record(creature, name, clip):
@@ -55,7 +67,7 @@ def faults():
         gaits = folder / "gaits.json"
         sources = {path.stem for path in (folder / "clips").glob("*.json")}
         if gaits.exists():
-            sources |= {gait["name"] for gait in json.loads(gaits.read_text())["gaits"]}
+            sources |= {name for gait in json.loads(gaits.read_text())["gaits"] for name in gait_clips(gait)}
         built = {path.stem for path in (folder / "built").glob("*.clip")}
         option = "" if creature == HUMAN else f" --creature {creature}"
         for name in sorted(sources | built):
