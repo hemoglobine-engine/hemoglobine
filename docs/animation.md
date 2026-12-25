@@ -133,6 +133,9 @@ The dog is the example. Its files are `assets/skeletons/dog.json`, `assets/anima
 These functions place a limb each frame, before `locomotion.solve_limb`:
 
 - `locomotion.bend_to_ground` gives the bend direction for a limb that lies on the ground. The knee or the elbow comes to the given height above the ground. If the limb is bent too much for that, the joint goes out to the given side.
+- `locomotion.LimbRanges.solve` is the last step for each arm and each leg of a game character. It keeps the limits of the skeleton file in the shoulder, elbow and wrist, or in the hip, knee and ankle. The elbow or the knee swings aside first. When that is not enough, the hand or the foot stays short of its target. No bone changes its length.
+- `Trunk.constrain` does the same for the spine: the trunk keeps its length, a bent trunk is shorter from end to end, and the chest stays inside the limits of the spine against the pelvis.
+- `Skeleton.joint_range` and `Skeleton.chain_range` give these limits for one joint or for a row of joints, for a body whose bones rest in another direction. `JointRange.excess` measures how far a turn is past them.
 - `locomotion.limit_knee_out` turns the bend direction of a leg back until the thigh is turned outward in the hip joint by 52 degrees at most.
 - `CrawlingLegs.hips_shift` gives the roll and the lift of the hips of a crawling person. The hips roll away from the leg that is drawn up, so that its thigh is bent in the hip and not only turned outward. When both knees are out, the hips rise.
 - `Stance.drag_share` is the part of a swing in which the foot is dragged behind the body before the leg is drawn up. So one leg is straight while the other one pushes.
