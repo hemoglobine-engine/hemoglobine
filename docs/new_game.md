@@ -655,6 +655,49 @@ if best_index is .Some(i) { use_thing(targets[i].kind) }
 - `raycast_targets(targets, ray, max_distance, building_id)` returns the index and the distance of the first target on a ray. Make the ray with `View.screen_to_ray`. It does not know the reach, so check `interactor.distance_to(target, reach)`.
 - `samples/room/interactions.blood` asks the ray first and then the nearest thing. The targets come from `metadata/interaction` in `room.tscn`.
 
+## Buttons, lists and windows
+
+`widgets` draws a control and answers for it in one call. A game keeps one `widgets.Widgets` in its state:
+
+```blood
+let screen = ui.ScreenContext.new(app.input, menu_actions, app.canvas.scale, now)
+game.widgets.begin(mut app.canvas, screen)
+if game.widgets.is_pointer_free_for_world() { game.handle_world_clicks(app.input) }
+
+if game.widgets.begin_window(mut app.canvas, BUILD_WINDOW, mut game.build_window, "Build") is .Some(content) {
+    let column = ui.Flow.column(content.area)
+    let rect = column.next_across(28.0)
+    if game.widgets.button(mut app.canvas, HOUSE_BUTTON, rect, "House", can_build) { game.start_building(.House) }
+    game.widgets.show_tooltip(mut app.canvas, HOUSE_BUTTON, rect) { ui.Card { title: "House", stat_rows: [ui.StatRow { name: "Price", value: "40 wood" }] } }
+    let _ = game.widgets.number_field(mut app.canvas, WORKERS_FIELD, column.next_across(28.0), mut game.worker_limit, 0, 20)
+    game.widgets.end_window(mut app.canvas, mut game.build_window, content, column.used_height())
+}
+game.widgets.end(mut app.canvas)
+```
+
+- Each control and each window has a number that is unique on the screen. Keep the numbers as constants.
+- A control with a value changes it and answers true when it changed. `text_field` answers with an event: `Changed`, `Confirmed` or `Cancelled`. After `Cancelled` the text is the old one again.
+- Call `begin` before the world reads the mouse. `is_pointer_free_for_world` is false over a panel, over a control and while a drag that began there goes on. A drag that began in the world stays with the world. The answer comes from the panels of the frame before.
+- While `is_typing` is true, a key writes text. Call `app.update_actions` with an empty list of contexts for the actions of the game.
+- The arrows and the stick move the focus. `Confirm` presses, and `Cancel` closes a drop-down or the top window. `NextPage` and `PreviousPage` go to the next window. When `is_cancel_used` is true, do not open the pause menu with the same press.
+- `panel` draws a background that belongs to the interface, for example a bar at the top. A control on no panel also keeps its clicks from the world.
+- A window is as high as the number that `end_window` gets. The player drags it by its title, and a click brings it to the front. The order of the calls does not matter.
+- `begin_list` gives the visible rows and their rectangles, and `end_list` ends the clip. `picked` is the row of a click or of `Confirm`, and `List.selected` is the chosen row.
+- `begin_table` takes a function that compares two items in a column. It sorts again while values change, and equal items keep the order of their numbers. `Table.item(row)` gives the item in a row, and `Table.selected` is an item, not a row.
+- `graph` shows the values of the last point in its legend, or of the point under the pointer. It takes one text for each point, or an empty list. `draw_sparkline` is a small graph for a cell.
+- `CardChoice.open` shows cards over everything, and `choose_card` answers with the index of the chosen one. For `input_delay` seconds it takes no click, because the player may still hold the fire button.
+- The function of a tooltip runs in each frame while the tooltip is open, so its numbers are never old. `ui.Popover.hover` does the same for a thing in the world.
+- The colours come from `AppConfig.ui_theme`. `Widgets.style` holds the sizes, and `Theme.card_style` holds the sizes of a card.
+- `samples/widget_gallery` shows all of it.
+
+## Size and layout of the interface
+
+- A canvas is measured in units. At 1280 by 800 points one unit is one point, and on a larger window all grows with it. Set `app.canvas.grows_with_window` to false, and a larger window gives more room instead.
+- `app.canvas.user_scale` is the size that the player picks. 1.25 makes all a quarter larger. The canvas never gets smaller than 900 by 600 units, so a large value has no effect in a small window.
+- `ui.Flow.row` and `ui.Flow.column` place things by their size. `next(width, height)` gives the next rectangle, and goes on in the next line when the line is full. `next_from_end` places from the other end of the line, and `next_across` fills the row or the column across. `used_width` and `used_height` tell the size of all.
+- `Widgets.button_width` gives the width for a label.
+- `Canvas.begin_layer` draws over all lower layers, whatever the order of the calls. `begin_clip` cuts what is outside of a rectangle. End both with `restore`.
+
 ## Saves
 
 A game derives `std.Json` for a struct with its state, and names its slots in `AppConfig.saves`:
@@ -701,6 +744,7 @@ save.Worker.release(move save_worker)
 | Things to use, their ranks and the ray of the mouse | `samples/room/interactions.blood` |
 | A level from a Godot scene, with walls and things to use | `samples/room/level.blood` |
 | A person who walks, runs and has a camera | `samples/room/game.blood`, `samples/room/rules.blood` |
+| Buttons, windows, a table, a graph | `samples/widget_gallery/gallery.blood` |
 | Keys, mouse and gamepad with contexts | `samples/room/commands.blood` |
 | One state for a save, and how to restore it | `samples/room/rules.blood`, `samples/room/session.blood` |
 | Settings in a file, and what each setting does | `samples/room/menu.blood` |
