@@ -1,10 +1,16 @@
 namespace tunes
 
 priv const STEP: f32 = 1.0 / 60.0
+priv const STEP_NANOSECONDS: u64 = 16_666_667
+priv const SONG_FOLDER: str = "samples/tunes/out/songs"
+priv const NOTES: [f32; 6] = [220.0, 261.63, 293.66, 329.63, 392.0, 440.0]
+priv const NOTE_INTERVAL: f32 = 0.4
 
 @derive(Copy) enum Deed { Radio, Tune(f32), Seek(bool), Tunnel(bool), Tape(u64), Play, Stop, Next, Back, Mix(u32), Waits }
 
 struct Cab { radio: radio.Radio, library: music.Library, player: music.Player, chance: rand.Pcg, hour: f64, tunnel: bool = false }
+
+struct Speakers { player: audio.Player, click: audio.SoundId, rain: audio.LoopId, tape: audio.StreamId }
 
 priv fn stations() -> Vec<radio.Channel> {
     [
@@ -21,10 +27,12 @@ priv fn stations() -> Vec<radio.Channel> {
     ]
 }
 
-priv fn tapes() -> Vec<music.Playlist> {
+priv fn make_song(name: str, seconds: f64, recorded: bool) -> music.Song { music.Song.new(name, if recorded { "$SONG_FOLDER/$name.wav" } else { "" }, seconds) }
+
+priv fn tapes(recorded: bool) -> Vec<music.Playlist> {
     [
-        music.Playlist.new("rain", "Rain on the Roof", [music.Song.new("Wipers", "", 21.0), music.Song.new("Wet Neon", "", 17.0), music.Song.new("Umbrella Waltz", "", 24.0)])
-        music.Playlist.new("dawn", "Home by Dawn", [music.Song.new("First Tram", "", 19.0), music.Song.new("Bakery Lights", "", 22.0)])
+        music.Playlist.new("rain", "Rain on the Roof", [make_song("Wipers", 21.0, recorded), make_song("Wet Neon", 17.0, recorded), make_song("Umbrella Waltz", 24.0, recorded)])
+        music.Playlist.new("dawn", "Home by Dawn", [make_song("First Tram", 19.0, recorded), make_song("Bakery Lights", 22.0, recorded)])
     ]
 }
 
@@ -35,9 +43,51 @@ priv fn evening() -> Vec<(f32, Deed)> {
     ]
 }
 
-priv fn Cab.new(folder: Option<str>) -> Cab needs { std.sys.Fs } {
+priv fn record_song(song: music.Song, seed: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dice = rand.Pcg.new(seed)
+    let samples: Vec<f32> = Vec.filled((song.duration.to_f32() * audio.SAMPLE_RATE).to_u64(), 0.0)
+    for i in 0..((song.duration.to_f32() - 2.0) / NOTE_INTERVAL).to_u64() {
+        let note = (dice.next() * NOTES.len().to_f64()).to_u64()
+        audio.add_ping(mut samples, (i.to_f32() * NOTE_INTERVAL * audio.SAMPLE_RATE).to_u64(), NOTES[note], 0.0, 0.3, 0.004, 0.2)
+    }
+    audio.normalize_loudness(mut samples, -22.0)
+    let stereo: Vec<f32> = Vec.with_capacity(samples.len() * 2)
+    for x in samples {
+        stereo.push(x)
+        stereo.push(x)
+    }
+    std.sys.Fs.write(song.path, audio.encode_wav(stereo))?
+}
+
+priv fn Speakers.open() -> Speakers needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.AudioError } {
+    let setup = audio.Setup.new(41)
+    let click = setup.add_sound(audio.SoundEffect {
+        variants: [.Knock(audio.KnockSynth { seed: 3, partials: [audio.Partial { frequency: 620.0, decay: 0.012, gain: 0.8 }, audio.Partial { frequency: 1450.0, decay: 0.006, gain: 0.5 }] })]
+        pitch_count: 3, pitch_spread: 0.04
+    })
+    let rain = setup.add_loop(audio.LoopedSound { source: .Leaves(audio.LeavesSynth { seed: 8, creak_count: 0 }), stereo: true })
+    let tape = setup.add_stream(audio.StreamConfig { low_pass_frequency: .Some(9000.0) })
+    let player = audio.Player.open(platform.AudioStartup.begin(true), setup)?
+    Speakers { player: move player, click, rain, tape }
+}
+
+priv fn Speakers.play_click(mut speakers: Speakers, deed: Deed) needs { platform.Rt } {
+    match deed {
+        .Tunnel(_) | .Waits => {}
+        _ => { let _ = speakers.player.play(audio.Cue { sound_effect: speakers.click, volume_db: -6.0 }) }
+    }
+}
+
+priv fn Speakers.step(mut speakers: Speakers, mut cab: Cab) needs { platform.Rt } {
+    cab.player.update_stream(mut speakers.player, speakers.tape)
+    speakers.player.set_stream(speakers.tape, cab.radio.voice.volume)
+    speakers.player.set_loop(speakers.rain, if cab.tunnel { 0.0 } else { audio.db_to_gain(-12.0) })
+    speakers.player.step(STEP)
+}
+
+priv fn Cab.new(folder: Option<str>, move tapes: Vec<music.Playlist>) -> Cab needs { std.sys.Fs } {
     let chance = rand.Pcg.new(41)
-    let library = music.Library.new(if folder is .Some(own) { [own.clone()] } else { [] }, "Loose songs", tapes())
+    let library = music.Library.new(if folder is .Some(own) { [own.clone()] } else { [] }, "Loose songs", move tapes)
     library.scan_all()
     let player = music.Player.new(library, music.PlayerConfig { seek_time: 0.6, loop_time: .None })
     let set = radio.Radio.new(stations(), radio.Dial { bandwidth: 0.8 }, radio.Voice.new([2.4, 3.1]), mut chance)
@@ -114,14 +164,61 @@ priv fn Cab.step(mut cab: Cab, mut said: Vec<radio.Event>, mut played: Vec<music
     played.clear()
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
-    let args = std.os.args()
-    let cab = Cab.new(if args.len() > 0 { .Some(args[0].clone()) } else { .None })
+priv fn drive(folder: Option<str>) needs { std.sys.Stdio, std.sys.Fs } {
+    let cab = Cab.new(folder, tapes(false))
     let said: Vec<radio.Event> = []
     let played: Vec<music.Event> = []
     for (seconds, deed) in evening() {
         cab.does(deed)
         for _ in 0..(seconds / STEP).to_u64() { cab.step(mut said, mut played) }
+    }
+}
+
+priv fn drive_with_sound(folder: Option<str>) needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, platform.AudioError } {
+    std.sys.Fs.make_dir_all(SONG_FOLDER)?
+    let recorded_tapes = tapes(true)
+    let seed: u64 = 1
+    for tape in recorded_tapes { for song in tape.songs {
+        record_song(song, seed)?
+        seed += 1
+    } }
+    let speakers = Speakers.open()?
+    let cab = Cab.new(folder, move recorded_tapes)
+    let said: Vec<radio.Event> = []
+    let played: Vec<music.Event> = []
+    let next_step = std.sys.Clock.now()
+    for (seconds, deed) in evening() {
+        cab.does(deed)
+        speakers.play_click(deed)
+        for _ in 0..(seconds / STEP).to_u64() {
+            cab.step(mut said, mut played)
+            speakers.step(mut cab)
+            next_step += STEP_NANOSECONDS
+            let now = std.sys.Clock.now()
+            if now < next_step { std.sys.Clock.sleep(std.time.nanos(next_step - now)) }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let has_sound = false
+    let folder: Option<str> = .None
+    for argument in std.os.args() { if argument == "--sound" { has_sound = true } else { folder = .Some(argument.clone()) } }
+    if !has_sound {
+        drive(folder)
+        return 0
+    }
+    provide { platform.Rt, std.tasks.PoolTasks } {
+        try { drive_with_sound(folder)? } catch {
+            platform.AudioError { message } => {
+                std.sys.Stdio.eprintln("tunes: $message")
+                return 1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("tunes: cannot read or write $path. Start it in the top folder of the engine")
+                return 1
+            }
+        }
     }
     0
 }
