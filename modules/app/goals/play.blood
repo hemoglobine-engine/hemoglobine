@@ -14,6 +14,8 @@ priv const MIDDLE: f32 = 0.1
 priv const TAKE_OFFS: [f32; 10] = [0.05, 0.2, 0.4, 0.6, 0.85, 1.1, 1.5, 2.0, 2.75, 3.5]
 priv const PROBE_STEPS: u64 = 20
 priv const JUMP_REST_SECONDS: f32 = 0.25
+// Rules can let the player crouch before the feet leave the ground.
+priv const TAKE_OFF_SECONDS: f64 = 0.5
 // A round that ends in the air goes on until the player stands again.
 priv const LANDING_SECONDS: f64 = 10.0
 
@@ -64,19 +66,22 @@ struct Watch {
     height: f32 = 0.0
     position: math.Vec3 = math.Vec3.ZERO
     moved: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    // What the player does not see now.
     hidden: Vec<u64> = []
     in_air: bool = false
     // Where the feet first came near a floor. They stand there when they stay, and fell past it when they do not.
     touch: Option<math.Vec3> = .None
     from: math.Vec3 = math.Vec3.ZERO
     peak: f32 = 0.0
-    best_gap: f32 = 0.0
-    best_height: f32 = 0.0
+    // Only a jump that ended counts. Without one there is nothing to measure, and that is not 0.
+    best_gap: Option<f32> = .None
+    best_height: Option<f32> = .None
     landings: u64 = 0
     reached: Vec<u64> = []
-    touched: Vec<u64> = []
     // What the player went to and came to: the side of a solid thing, and the middle of any other, because rules differ in how near is near enough.
     arrived: Vec<u64> = []
+    // The same since the part of the round that is played now began.
+    came_to: Vec<u64> = []
     flown_over: Vec<u64> = []
     stood_on: Vec<u64> = []
     outcome: game_rules.Outcome = .Open
@@ -88,7 +93,7 @@ priv fn note(mut ids: Vec<u64>, id: u64) { if !ids.contains(id) { ids.push(id) }
 fn Watch.look(mut watch: Watch, world: game_rules.World, shown: game_rules.Shown, seconds: f64) {
     watch.outcome = shown.outcome
     watch.seconds = seconds
-    for id in shown.hidden { note(mut watch.hidden, id) }
+    let hidden_before = std.mem.replace(mut watch.hidden, shown.hidden.clone())
     let .Some(index) = shown.actors.find_index({ actor => actor.name == "player" }) else { return }
     let actor: view game_rules.Actor = shown.actors[index]
     let is_first = !watch.has_player
@@ -105,11 +110,15 @@ fn Watch.look(mut watch: Watch, world: game_rules.World, shown: game_rules.Shown
         let is_gone = shown.hidden.contains(thing.id)
         let distance = flat_distance(thing, place)
         let is_level = feet <= top_of(thing) + TOUCH && feet + watch.height >= thing.position.y - TOUCH
-        // What the player takes is gone in the moment in which it is reached.
-        if distance <= watch.radius + TOUCH && is_level || is_gone && watch.hidden.contains(thing.id) && distance <= watch.radius + 1.0 { note(mut watch.touched, thing.id) }
+        let is_touching = !is_gone && is_level && distance <= watch.radius + TOUCH
+        // The rules decide from how far the player takes a thing. All that anybody sees of it is that the thing is gone.
+        let is_taken = is_gone && !is_first && !hidden_before.contains(thing.id)
         let (x, z, step) = (place.x - thing.position.x, place.y - thing.position.z, std.f32.abs(watch.moved.x) + std.f32.abs(watch.moved.y))
-        if watch.touched.contains(thing.id) && (thing.is_solid || is_gone || std.f32.sqrt(x * x + z * z) <= std.f32.max(step, MIDDLE)) { note(mut watch.arrived, thing.id) }
-        if thing.kind == watch.of && watch.touched.contains(thing.id) { note(mut watch.reached, thing.id) }
+        if is_taken || is_touching && (thing.is_solid || std.f32.sqrt(x * x + z * z) <= std.f32.max(step, MIDDLE)) {
+            note(mut watch.arrived, thing.id)
+            note(mut watch.came_to, thing.id)
+        }
+        if thing.kind == watch.of && (is_touching || is_taken) { note(mut watch.reached, thing.id) }
         if is_gone || !thing.is_solid || !is_over(thing, place, watch.radius) { continue }
         if top_of(thing) <= feet + FLOOR_REACH && top_of(thing) > floor {
             floor = top_of(thing)
@@ -130,10 +139,10 @@ fn Watch.look(mut watch: Watch, world: game_rules.World, shown: game_rules.Shown
     } else {
         if watch.in_air {
             watch.landings += 1
-            watch.best_height = std.f32.max(watch.best_height, watch.peak - watch.from.y)
+            watch.best_height = .Some(std.f32.max(watch.best_height ?? 0.0, watch.peak - watch.from.y))
             let landed = watch.touch ?? watch.position
             let (x, z) = (landed.x - watch.from.x, landed.z - watch.from.z)
-            if feet >= watch.from.y - FLOOR_REACH { watch.best_gap = std.f32.max(watch.best_gap, std.f32.sqrt(x * x + z * z)) }
+            if feet >= watch.from.y - FLOOR_REACH { watch.best_gap = .Some(std.f32.max(watch.best_gap ?? 0.0, std.f32.sqrt(x * x + z * z))) }
         }
         if stands_on is .Some(id) { note(mut watch.stood_on, id) }
     }
@@ -141,12 +150,12 @@ fn Watch.look(mut watch: Watch, world: game_rules.World, shown: game_rules.Shown
     if !is_free { watch.touch = .None }
 }
 
-priv fn nearest(world: game_rules.World, watch: Watch, kind: str, skips_arrived: bool) -> Option<u64> {
+priv fn nearest(world: game_rules.World, watch: Watch, kind: str, skipped: Vec<u64>) -> Option<u64> {
     let found: Option<u64> = .None
     let best = std.f32.INFINITY
     for i in 0..world.things.len() {
         let thing: view game_rules.Thing = world.things[i]
-        if thing.kind != kind || watch.hidden.contains(thing.id) || skips_arrived && watch.arrived.contains(thing.id) { continue }
+        if thing.kind != kind || watch.hidden.contains(thing.id) || skipped.contains(thing.id) { continue }
         let distance = flat_distance(thing, flat(watch.position))
         if distance < best {
             best = distance
@@ -154,6 +163,15 @@ priv fn nearest(world: game_rules.World, watch: Watch, kind: str, skips_arrived:
         }
     }
     found
+}
+
+// Where `run to KIND` goes: to the nearest one that is new, and only when the player has been at all of them to the nearest of all.
+priv fn next_goal(world: game_rules.World, watch: Watch, kind: str, known: Vec<u64>) -> Option<u64> { if nearest(world, watch, kind, known) is .Some(at) { .Some(at) } else { nearest(world, watch, kind, []) } }
+
+// The player has come to one of the kind in this part of the round. One from an earlier part counts again only when no new one is left.
+priv fn has_come_near(world: game_rules.World, watch: Watch, kind: str, known: Vec<u64>) -> bool {
+    let is_new_left = nearest(world, watch, kind, known).is_some()
+    world.things.any({ thing => thing.kind == kind && watch.came_to.contains(thing.id) && (!is_new_left || !known.contains(thing.id)) })
 }
 
 // The feet of the player are as high as the upper side of this thing.
@@ -239,16 +257,23 @@ priv fn play_from<S: std.Storable>(mut state: S, rules: game_rules.Rules<S>, wor
     let act_seconds: f64 = 0.0
     let landings = watch.landings
     let landing_until: Option<f64> = .None
+    let take_off_until: f64 = 0.0
+    // Where the player has been before this part of the round.
+    let known: Vec<u64> = []
     let waits_for_end = goal.measure == "round_seconds" || goal.measure == "won"
     while seconds < goal.seconds && watch.outcome == .Open {
         let input = game_rules.Input {}
+        let has_nowhere_to_go = false
         if index < acts.len {
             let act: view Act = acts[index]
             match act.way {
                 .Keep => ()
                 .Stay => { way = math.Vec2.ZERO }
                 .Heading(to) => { way = to }
-                .Toward(kind) => if nearest(world, watch, kind, act.until is .Each(_)) is .Some(at) { way = unit(math.Vec2 { x: world.things[at].position.x - watch.position.x, y: world.things[at].position.z - watch.position.z }) }
+                .Toward(kind) => {
+                    let goal_at = if act.until is .Each(_) { nearest(world, watch, kind, watch.arrived) } else { next_goal(world, watch, kind, known) }
+                    if goal_at is .Some(at) { way = unit(math.Vec2 { x: world.things[at].position.x - watch.position.x, y: world.things[at].position.z - watch.position.z }) } else { has_nowhere_to_go = act.until is .Near(_) }
+                }
             }
             input = steering.input(way)
             input.jumps = act.jumps
@@ -263,24 +288,26 @@ priv fn play_from<S: std.Storable>(mut state: S, rules: game_rules.Rules<S>, wor
         } else {
             // The round is played. A jump still comes to its end, and so does a game whose end is measured.
             if !waits_for_end {
-                if !watch.in_air { break }
+                if !watch.in_air && seconds >= take_off_until { break }
                 if seconds > (landing_until ?? (seconds + LANDING_SECONDS)) { break }
                 if landing_until.is_none() { landing_until = .Some(seconds + LANDING_SECONDS) }
                 input = steering.input(way)
             }
         }
+        if input.jumps && !watch.in_air { take_off_until = seconds + TAKE_OFF_SECONDS }
         step(mut state, world, numbers, input, step_seconds)
         seconds += step_seconds.to_f64()
         act_seconds += step_seconds.to_f64()
         rest -= step_seconds
         watch.look(world, show(state, world, numbers), seconds)
+        if watch.in_air { take_off_until = 0.0 }
         if index >= acts.len { continue }
         let is_done = match acts[index].until {
             .Moment => true
             .Seconds(wanted) => act_seconds >= wanted - 1.0e-6
             .Edge(kind) => is_at_edge(world, watch, kind)
             .Landed => watch.landings > landings && !watch.in_air
-            .Near(kind) => world.things.any({ thing => thing.kind == kind && watch.arrived.contains(thing.id) })
+            .Near(kind) => has_nowhere_to_go || has_come_near(world, watch, kind, known)
             .Each(kind) => !world.things.any({ thing => thing.kind == kind && !watch.arrived.contains(thing.id) })
             .Passed(kind) => has_passed(world, watch, kind, way)
             .Over => watch.outcome != .Open
@@ -290,19 +317,19 @@ priv fn play_from<S: std.Storable>(mut state: S, rules: game_rules.Rules<S>, wor
             if acts[index].until is .Landed || acts[index].jumps { landings = watch.landings }
             index += 1
             act_seconds = 0.0
+            known = watch.arrived.clone()
+            watch.came_to.clear()
         }
     }
     watch
 }
 
 priv fn Watch.measured(watch: Watch, world: game_rules.World, goal: Goal) -> Measured {
-    let count = world.things.any({ thing => thing.kind == goal.of })
     if !watch.has_player { return Measured { goal: goal.sentence.clone(), words: "The rules show no actor with the name player." } }
-    if (goal.measure == "reached" || goal.measure == "cleared") && !count { return Measured { goal: goal.sentence.clone(), words: "The level has no ${goal.of}." } }
     let is_over = watch.outcome != .Open
     let value: Option<f64> = match goal.measure {
-        "jump_gap" => .Some(watch.best_gap.to_f64())
-        "jump_height" => .Some(watch.best_height.to_f64())
+        "jump_gap" => if watch.best_gap is .Some(gap) { .Some(gap.to_f64()) } else { .None }
+        "jump_height" => if watch.best_height is .Some(height) { .Some(height.to_f64()) } else { .None }
         "reached" => .Some(watch.reached.len().to_f64())
         "cleared" => {
             let cleared: u64 = 0
@@ -314,18 +341,49 @@ priv fn Watch.measured(watch: Watch, world: game_rules.World, goal: Goal) -> Mea
         _ => .None
     }
     let words = match goal.measure {
-        "jump_gap" | "jump_height" => if watch.landings == 0 { "The player never left the ground in this round." } else { "" }
+        "jump_gap" | "jump_height" => if value.is_some() { "" } else if watch.landings > 0 { "No jump of this round landed as high as it began." } else if watch.in_air { "The player left the ground and did not land in this round." } else { "The player never left the ground in this round." }
         "round_seconds" => if is_over { if watch.outcome == .Won { "won" } else { "lost" } } else { "The round was neither won nor lost in ${number_text(goal.seconds)} s." }
         _ => ""
     }
     Measured { goal: goal.sentence.clone(), value, holds: goal.side(value) == .Inside, words }
 }
 
-// Plays the round of the goal in fixed steps, without a picture and without a clock, and says what came out. The same rules and numbers always give the same value.
-pub fn measure<S: std.Storable>(rules: game_rules.Rules<S>, world: game_rules.World, numbers: game_rules.Numbers, goal: Goal, step_seconds: f32) -> Measured {
-    if goal.problem() is .Some(reason) { return Measured { goal: goal.sentence.clone(), words: reason } }
+priv struct UnknownKind { words: str }
+
+// The kind as the level writes it. A person writes `run to every coin`, and the level may say `Coin`.
+priv fn kind_of_level(world: game_rules.World, name: str) -> str fails { UnknownKind } {
+    for thing in world.things { if thing.kind == name { return name.clone() } }
+    for thing in world.things { if std.text.lower(thing.kind) == std.text.lower(name) { return thing.kind.clone() } }
+    let kinds: Vec<str> = []
+    for thing in world.things { if !kinds.contains(thing.kind) { kinds.push(thing.kind.clone()) } }
+    fail UnknownKind { words: "The level has no $name. ${if kinds.len() == 0 { "It is empty." } else { "It has: ${std.text.join(kinds, ", ")}." }}" }
+}
+
+priv fn Act.for_level(act: Act, world: game_rules.World) -> Act fails { UnknownKind } {
+    let way: Way = match act.way { .Toward(kind) => .Toward(kind_of_level(world, kind)?), other => other.clone() }
+    let until: Until = match act.until {
+        .Edge(kind) if kind != "" => .Edge(kind_of_level(world, kind)?)
+        .Near(kind) => .Near(kind_of_level(world, kind)?)
+        .Each(kind) => .Each(kind_of_level(world, kind)?)
+        .Passed(kind) => .Passed(kind_of_level(world, kind)?)
+        other => other.clone()
+    }
+    Act { way, until, jumps: act.jumps, acts: act.acts, jumps_at: if act.jumps_at == "" { "" } else { kind_of_level(world, act.jumps_at)? } }
+}
+
+// The goal and the parts of its round, with the kinds of this level.
+priv fn Goal.for_level(goal: Goal, world: game_rules.World) -> (Goal, Vec<Act>) fails { UnknownKind } {
+    let known = goal.clone()
+    if goal.measure == "reached" || goal.measure == "cleared" { known.of = kind_of_level(world, goal.of)? }
     let acts: Vec<Act> = []
-    for words in goal.round { if read_act(words) is .Ok(act) { acts.push(act) } }
+    for words in goal.round { if read_act(words) is .Ok(act) { acts.push(act.for_level(world)?) } }
+    (known, acts)
+}
+
+// Plays the round of the goal in fixed steps, without a picture and without a clock, and says what came out. The same rules and numbers always give the same value.
+pub fn measure<S: std.Storable>(rules: game_rules.Rules<S>, world: game_rules.World, numbers: game_rules.Numbers, wanted: Goal, step_seconds: f32) -> Measured {
+    if wanted.problem() is .Some(reason) { return Measured { goal: wanted.sentence.clone(), words: reason } }
+    let (goal, acts) = wanted.for_level(world) catch { UnknownKind { words } => return Measured { goal: wanted.sentence.clone(), words } }
     let steering = find_steering(rules, world, numbers, step_seconds)
     let chooses = acts.any({ act => act.jumps_at != "" })
     let best = play_round(rules, world, numbers, goal, acts, steering, TAKE_OFFS[0], step_seconds).measured(world, goal)
