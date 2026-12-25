@@ -34,10 +34,10 @@ A new game needs the core modules. Take the others one by one when the game need
 | `controls` | Input actions, their key bindings, and key names for prompts | `platform` |
 | `settings` | Player settings: name, kind, default value, file | |
 | `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain` with height and slope, `SurfaceKinds`, `BlockedCells`, `RayTest`, `Navigator`, `Shape2D`, `StreamOutput`. The cell grid | |
-| `data_tables` | JSON data tables, with errors that name the file and the key | |
+| `data_tables` | JSON data tables, with errors that name the file and the key. A table reader refuses a wrong type and a key that nothing reads | |
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
 | `geometry` | Small maths that all modules share: angles and directions, interpolation, smooth steps | |
-| `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error | |
+| `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error. A saved row carries the id of its table row | |
 | `audio` | Loads and synthesises sounds, plays them by group and in 3D, loops, engine sounds, music with crossfades, streamed files, loudness. `Setup` gives a typed handle for each sound, and `Player.load_sound` adds one later | `interfaces`, `platform`, `rand` |
 | `fonts` | Font reader, rasteriser, glyph atlas | |
 | `models` | `.body` models and their levels of detail | |
@@ -63,7 +63,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `copy_on_write` | Arrays over a mapped file, with changes in blocks on top: one writer, many readers | |
 | `polygons` | 2D geometry: point in polygon, distance, clipping, rounded corners, triangulation, fast lookup | |
 | `scene_files` | Readers for scene files and config files, node transforms, and a cache that reads each file once | |
-| `asset_cache` | A mapped cache file for generated data: a key from its sources, groups that are built once, tables, words | |
+| `asset_cache` | A mapped cache file for generated data: a key from its sources and from the code that bakes it, groups that are built once, tables, words. A read of a missing entry or of another type stops the program | |
 | `placed_objects` | The instances in a level: lookup near a point, moved, hidden or changed instances, instance pools, and which instance belongs to which object | `polygons` |
 | `appearance` | The looks of a person: features from a name, equipment slots and what lies under them, clothes fitted to the body, one skinned mesh | `data_tables`, `models`, `rand` |
 | `pathfinding` | Path search on foot and on wheels, links such as jumps and ladders, search on a second task, cached paths, and all cells within a movement cost, on the ground and on floors | `asset_cache`, `interfaces` |
@@ -101,7 +101,7 @@ A new game needs the core modules. Take the others one by one when the game need
 |---|---|---|
 | `turns` | Turn order by initiative or by side: who joins and leaves, rounds, and the action budget of a turn | `interfaces` |
 | `command_queue` | Queued commands that run, fail or expire, and the one command that the player plans while the game is paused | `interfaces` |
-| `health` | Armour layers, body parts, wounds and treatment, bleeding, the downed state, morale as a bar with stages | `interfaces` |
+| `health` | Armour layers, body parts, wounds and treatment, bleeding, the downed state, morale as a bar with stages | `interfaces`, `save` |
 | `combat` | Hit chance from a list of modifiers, weighted choice of a body part, queued actions, throw arcs, shots, near misses, explosions and cover | `interfaces`, `rand` |
 | `traps` | Triggers, fuses, chain reactions, who is safe from a trap, and who detects it | |
 | `perception` | What an observer knows about a target, from unsure to certain to lost: sight, peripheral movement, hearing, smell, and the direction of a sound | `interfaces`, `rand` |
@@ -115,22 +115,22 @@ A new game needs the core modules. Take the others one by one when the game need
 | `power_grid` | Power sources, consumers and switches: who supplies whom, damage, and timed repairs | |
 | `fire` | Burning ground and objects: spread by wind and wetness, char, heat at a point | `interfaces` |
 | `dropped_items` | Items on the ground: a bounded list, a free spot, a thrown item that lands and rolls, a dragged load | `interfaces` |
-| `stats` | Skill ranks, points, costs, levels, experience, perks, and modifiers with a source and an end | `interfaces` |
-| `needs` | Meters that drain and fill, with stages: hunger, stamina, warmth, oxygen | `interfaces` |
+| `stats` | Skill ranks, points, costs, levels, experience, perks, and modifiers with a source and an end | `interfaces`, `save` |
+| `needs` | Meters that drain and fill, with stages: hunger, stamina, warmth, oxygen | `interfaces`, `save` |
 | `item_condition` | Item wear, faults, repair, spoiling, cooking | |
 | `crafting` | Recipes: ingredients, tools, stations, time, quality, what is missing, and a crafting queue | `interfaces` |
 | `loot` | Loot tables, rolled from a seed or a generator, and what is left in each opened container | `interfaces`, `rand` |
 | `gathering` | Resource spots that regrow: scattering, seasons, the spots near a person | `interfaces` |
 | `rest` | Time that passes fast, for sleep, for waiting and for long work, and what interrupts it | |
 | `ropes` | Ropes that a person ties and climbs: how a rope lies on the ground, where it can be anchored, why not, and the climbable part | `interfaces` |
-| `npc_schedule` | People with a daily schedule: the stop for each hour, free spots, patrols, crowd avoidance. `Npcs` updates them all with a `Navigator` | `interfaces`, `pathfinding`, `rand` |
+| `npc_schedule` | People with a daily schedule: the stop for each hour, free spots, patrols, crowd avoidance. `Npcs` updates them all with a `Navigator` | `interfaces`, `pathfinding`, `rand`, `save` |
 | `companions` | Companions that follow the trail of a leader: formation, short cuts, pace, orders, opinion. `Party` updates them all with a `Navigator` | `interfaces`, `pathfinding` |
 | `dialogue` | Dialogue graphs: lines, choices, conditions, actions, skill checks, memory | `data_tables`, `rand`, `save` |
 | `barks` | Short comments that a place, a surface, an hour or an event triggers, once or repeatedly, and that wait for a quiet moment | |
 | `music` | Playlists from folders and from the game, a library that scans a little in each step, and a player: order, load time, seek, broken files. `Player.update_stream` plays it through a stream of `audio` | `interfaces`, `rand` |
-| `radio` | Channels with random lines and hourly news, a dial that tunes and scans with signal strength, and a voice that lowers the music | `rand` |
+| `radio` | Channels with random lines and hourly news, a dial that tunes and scans with signal strength, and a voice that lowers the music | `rand`, `save` |
 | `journal` | Journal entries that the game adds or the player writes, edits and crosses out, changes since a version, and offers that wait for an answer | |
-| `map` | Marker layers, named places, routes, and picking a marker or a place at a point | |
+| `map` | Marker layers, named places, routes, and picking a marker or a place at a point | `save` |
 | `scope` | Aiming through a scope or binoculars: raise and lower, zoom, sway, recoil | `camera`, `camera_rig` |
 | `scope_view` | The picture of the scope around the view, with a reticle and glare | `platform`, `scope`, `shader_library` |
 | `dialogue_screen` | A dialogue panel: history, choices, scrolling, keys and mouse, the position of each row. `DefaultPainter` is a ready look | `dialogue`, `platform`, `ui` |
