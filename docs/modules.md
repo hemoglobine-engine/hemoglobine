@@ -51,7 +51,11 @@ A module is one folder with one concern. The folder name is its namespace.
 | `ik` | Goals, looks, contacts, balance and collision between capsules. A solver for one pose, a solver for a whole clip, a fast solver for one limb | `skeleton` |
 | `grip` | Props with shapes, points and grips. Fingers that touch a grip point or close until they touch, and gestures of an empty hand | `ik`, `records`, `skeleton` |
 | `contact_sheet` | Pictures without a graphics card: capsules, blocks, triangles, several views in one picture | `skeleton` |
+| `animation` | Clips of joint angles, events, root motion, blend spaces, masks, layers, a state machine, inertialization, foot IK, aim, recoil, the view of the first person | `ik`, `records`, `skeleton` |
+| `authoring` | Goals and contacts in time become clips: key poses, timing by a style, the solver over the whole clip | `animation`, `grip`, `ik`, `records`, `skeleton` |
+| `animation_check` | Measures a clip and names each fault: limits, speed, pops, sliding feet, missed goals, penetration, balance | `animation`, `grip`, `ik`, `skeleton` |
 | `body` | `.body` models and their levels of detail | |
+| `character` | Bare bodies as skinned meshes in four levels of detail, sliders for height, build and face, clothes that follow the skin, skin hidden under clothes | `body`, `records`, `skeleton` |
 | `man` | `.bdc` rigs, clips, and poses for models with joints | |
 | `dress` | How each person looks: features drawn by a name, pieces on slots and what lies under them, models fitted to the body, one mesh with bones | `body`, `rand`, `records` |
 | `ways` | Search over the ground on foot and on wheels, links such as jumps and ladders, search on a second task, kept ways, all places in reach of a price on ground and floors | `depot`, `roles` |
@@ -126,7 +130,8 @@ A module is one folder with one concern. The folder name is its namespace.
 | `weather` | Kinds of weather, change, wind, gusts, a forecast, wet and snowy ground | `rand` |
 | `weather_view` | What falls over the picture, gusts as lines, dry places, roofs that catch snow | `body`, `optics`, `rand`, `roles`, `weather` |
 | `solids` | Draws many models in few calls, for the eye and for each shadow map | `body`, `man`, `optics`, `plat`, `shading`, `shadows` |
-| `color` | A ready look in flat colours. It only joins the modules above | `body`, `lighting`, `optics`, `plat`, `resolution`, `shading`, `shadows`, `skylight`, `solids` |
+| `character_view` | Draws skinned characters and their shadows, picks their level of detail | `character`, `optics`, `plat`, `shading`, `shadows` |
+| `color` | A ready look in flat colours. It only joins the modules above | `body`, `character_view`, `lighting`, `optics`, `plat`, `resolution`, `shading`, `shadows`, `skylight`, `solids` |
 | `seen` | Ground never seen, seen before and seen now, the view area of each eye, reach, lit places | `easing`, `roles` |
 | `seen_view` | The mask of the seen ground, and the view areas as lists to draw | `plat`, `roles`, `seen`, `tiling` |
 | `start` | The core in one piece for a new game: window, picture in `color`, drawing over it, sound, fixed steps, frame counter | `body`, `color`, `fps`, `frames`, `optics`, `plat`, `rand`, `skylight`, `sound`, `text`, `timing`, `ui` |

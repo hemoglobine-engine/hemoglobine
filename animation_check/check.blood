@@ -1,0 +1,233 @@
+namespace animation_check
+
+@derive(Copy, Eq) pub enum Kind { Limit, Speed, Jerk, FootSlide, FootHeight, Reach, Penetration, Balance, Loop, Strain }
+
+pub struct Fault { pub kind: Kind, pub what: str, pub time: f32, pub value: f32, pub limit: f32, pub unit: str }
+
+@derive(std.Json) pub struct SpeedLimit { pub group: str, pub speed: f32, pub acceleration: f32 }
+@derive(std.Json) pub struct Limits {
+    pub speeds: Vec<SpeedLimit>
+    pub slide: f32 = 0.006
+    pub height: f32 = 0.006
+    pub body_depth: f32 = 0.012
+    pub prop_depth: f32 = 0.006
+    pub balance: f32 = 0.035
+    pub spike: f32 = 5.0
+    pub strain: f32 = 0.985
+    pub loop_gap: f32 = 0.004
+}
+
+pub struct Report { pub name: str, pub faults: Vec<Fault>, pub peaks: Vec<(str, f32)>, pub worst_slide: f32, pub worst_reach: f32, pub worst_depth: f32, pub worst_balance: f32 }
+
+pub fn Report.passed(report: Report) -> bool { report.faults.len() == 0 }
+
+pub fn Kind.name(kind: Kind) -> str {
+    match kind {
+        .Limit => "joint limit"
+        .Speed => "joint speed"
+        .Jerk => "pop"
+        .FootSlide => "foot slide"
+        .FootHeight => "foot height"
+        .Reach => "goal missed"
+        .Penetration => "penetration"
+        .Balance => "balance"
+        .Loop => "loop"
+        .Strain => "strained joint"
+    }
+}
+
+pub fn Report.text(report: Report) -> str {
+    let out = "${report.name}: ${if report.passed() { "passed" } else { "REFUSED, ${report.faults.len()} faults" }}"
+    out.push(". slide ${tenth(report.worst_slide * 1000.0)} mm, goal ${tenth(report.worst_reach * 1000.0)} mm, depth ${tenth(report.worst_depth * 1000.0)} mm, balance ${tenth(report.worst_balance * 100.0)} cm")
+    for f in report.faults { out.push("\n  ${f.kind.name()}: ${f.what} at ${tenth(f.time * 100.0) / 100.0} s, ${tenth(f.value)} ${f.unit}, limit ${tenth(f.limit)}") }
+    out
+}
+
+priv fn tenth(x: f32) -> f32 { std.f32.round(x * 10.0) / 10.0 }
+
+priv struct Worst { kind: Kind, what: str, time: f32, value: f32, limit: f32, unit: str, over: f32 }
+
+priv fn note(mut list: Vec<Worst>, kind: Kind, what: str, time: f32, value: f32, limit: f32, unit: str) {
+    if value <= limit { return }
+    let over = value / std.f32.max(limit, 1.0e-6)
+    for w in mut list { if w.kind == kind && w.what == what {
+        if over > w.over {
+            w.time = time
+            w.value = value
+            w.over = over
+        }
+        return
+    } }
+    list.push(Worst { kind, what: what.clone(), time, value, limit, unit: unit.clone(), over })
+}
+
+pub fn check(rig: skeleton.Skeleton, clip: animation.Clip, props: [grip.Prop], limits: Limits) -> Report {
+    let out = Report { name: clip.name.clone(), faults: [], peaks: [], worst_slide: 0.0, worst_reach: 0.0, worst_depth: 0.0, worst_balance: 0.0 }
+    let list: Vec<Worst> = []
+    joints(rig, clip, limits, mut list, mut out)
+    let poses: Vec<skeleton.Pose> = []
+    for f in 0..clip.count {
+        let pose = rig.rest_pose()
+        let angles = [x for x in clip.angles[f * clip.width..(f + 1) * clip.width]]
+        let at = clip.roots[f].point(math.Vec3.new(angles[0], angles[1], angles[2]))
+        angles[0] = at.x
+        angles[1] = at.y
+        angles[2] = at.z
+        let twist = rig.bones[0].dofs[2]
+        if twist != skeleton.NONE { angles[twist.to_u64()] += clip.roots[f].yaw }
+        rig.apply(angles, mut pose)
+        poses.push(move pose)
+    }
+    feet(rig, clip, poses, limits, mut list, mut out)
+    reaches(rig, clip, poses, mut list, mut out)
+    collisions(rig, clip, poses, props, limits, mut list, mut out)
+    balance(rig, clip, poses, limits, mut list, mut out)
+    list.sort_by { a, b => if a.over > b.over { .Less } else if a.over < b.over { .Greater } else { .Equal } }
+    out.faults = [Fault { kind: w.kind, what: w.what.clone(), time: w.time, value: w.value, limit: w.limit, unit: w.unit.clone() } for w in list]
+    out
+}
+
+priv fn joints(rig: skeleton.Skeleton, clip: animation.Clip, limits: Limits, mut list: Vec<Worst>, mut out: Report) {
+    let w = clip.width
+    let turn = 180.0 / std.f32.PI
+    for g in limits.speeds { out.peaks.push((g.group.clone(), 0.0)) }
+    for d in 3..w {
+        let dof = rig.dofs[d]
+        let name = rig.dof_name(d)
+        let group: view str = rig.bones[dof.bone.to_u64()].group
+        let speed: f32 = 1.0e6
+        let sharp: f32 = 1.0e6
+        for g in limits.speeds { if g.group == group {
+            speed = g.speed * clip.effort
+            sharp = g.acceleration * clip.effort * clip.effort
+        } }
+        let strained: u64 = 0
+        let last: f32 = 0.0
+        for f in 0..clip.count {
+            let t = f.to_f32() * clip.step
+            let x = clip.angles[f * w + d]
+            note(mut list, .Limit, name, t, std.f32.max(dof.lo - x, x - dof.hi) * turn, 0.5, "degrees")
+            let wide = dof.hi - dof.lo
+            if wide > 0.3 && (x > dof.hi - wide * (1.0 - limits.strain) || x < dof.lo + wide * (1.0 - limits.strain)) && dof.lo < -0.02 { strained += 1 }
+            if f == 0 { continue }
+            let v = (x - clip.angles[(f - 1) * w + d]) / clip.step
+            for p in mut out.peaks { if p.0 == group { p.1 = std.f32.max(p.1, std.f32.abs(v)) } }
+            note(mut list, .Speed, name, t, std.f32.abs(v), speed, "rad/s")
+            if f > 1 { note(mut list, .Jerk, name, t, std.f32.abs(v - last) / clip.step, sharp, "rad/s2") }
+            last = v
+        }
+        if group != "fingers" && strained * 2 > clip.count { note(mut list, .Strain, name, 0.0, strained.to_f32() / clip.count.to_f32() * 100.0, 50.0, "% of the clip at its limit") }
+        if clip.loops { note(mut list, .Loop, name, clip.duration(), std.f32.abs(clip.angles[(clip.count - 1) * w + d] - clip.angles[d]) * turn, 0.6, "degrees") }
+    }
+    for f in 0..clip.count { for bone in rig.bones {
+        let angles = clip.angles[f * w..(f + 1) * w]
+        note(mut list, .Limit, bone.name, f.to_f32() * clip.step, rig.swing_share(angles, bone), 1.03, "of the swing cone")
+    } }
+}
+
+priv fn feet(rig: skeleton.Skeleton, clip: animation.Clip, poses: Vec<skeleton.Pose>, limits: Limits, mut list: Vec<Worst>, mut out: Report) {
+    for foot in 0..rig.feet.len() {
+        let f: view skeleton.Foot = rig.feet[foot]
+        let name = rig.bones[f.bone.to_u64()].name.clone()
+        for c in clip.contacts {
+            if c.foot.to_u64() != foot { continue }
+            let first: Option<math.Vec3> = .None
+            let watched = if f.points.len() > 1 { f.points[1] } else { f.points[0] }
+            for i in 0..poses.len() {
+                let t = i.to_f32() * clip.step
+                if t < c.from - 1.0e-4 || t > c.to + 1.0e-4 { continue }
+                let low = std.f32.INFINITY
+                for k in 0..f.points.len() { low = std.f32.min(low, rig.site_at(poses[i], f.points[k]).p.y) }
+                note(mut list, .FootHeight, name, t, std.f32.abs(low) * 1000.0, limits.height * 1000.0, "mm")
+                let p = rig.site_at(poses[i], watched).p
+                if first is .Some(q) {
+                    let slide = std.f32.hypot(p.x - q.x, p.z - q.z)
+                    out.worst_slide = std.f32.max(out.worst_slide, slide)
+                    note(mut list, .FootSlide, name, t, slide * 1000.0, limits.slide * 1000.0, "mm")
+                } else { first = .Some(p) }
+            }
+        }
+        for i in 0..poses.len() { for k in 0..f.points.len() {
+            note(mut list, .FootHeight, "$name under the ground", i.to_f32() * clip.step, -rig.site_at(poses[i], f.points[k]).p.y * 1000.0, limits.height * 1500.0, "mm")
+        } }
+    }
+}
+
+priv fn anchor(rig: skeleton.Skeleton, bone: str, at: [f32], turn: [f32]) -> ik.Anchor {
+    let q = if turn.len() == 4 { math.Quat { x: turn[0], y: turn[1], z: turn[2], w: turn[3] } } else { math.Quat.IDENTITY }
+    ik.Anchor { bone: rig.find_bone(bone) ?? ik.NONE, local: skeleton.Transform { p: skeleton.vec3(at, math.Vec3.ZERO), q } }
+}
+
+priv fn reaches(rig: skeleton.Skeleton, clip: animation.Clip, poses: Vec<skeleton.Pose>, mut list: Vec<Worst>, mut out: Report) {
+    for r in clip.reaches {
+        let a = anchor(rig, r.bone, r.at, r.turn)
+        let b = anchor(rig, r.target, r.target_at, r.target_turn)
+        for i in 0..poses.len() {
+            let t = i.to_f32() * clip.step
+            if t < r.from - 1.0e-4 || t > r.to + 1.0e-4 { continue }
+            let own = a.at(poses[i])
+            let to = b.at(poses[i])
+            let off = to.inverse().point(own.p)
+            let gap = if r.free_depth { std.f32.hypot(off.x, off.y) } else { off.length() }
+            out.worst_reach = std.f32.max(out.worst_reach, gap)
+            note(mut list, .Reach, r.name, t, gap * 1000.0, r.position * 1000.0, "mm")
+            if r.rotation > 0.0 {
+                let off = if r.axis_only { std.f32.acos(std.f32.clamp(own.turn(math.Vec3.Z).dot(to.turn(math.Vec3.Z)), -1.0, 1.0)) } else { skeleton.to_rotation_vector(to.q.conjugate().mul(own.q)).length() }
+                note(mut list, .Reach, "turn of ${r.name}", t, off * 180.0 / std.f32.PI, r.rotation * 180.0 / std.f32.PI, "degrees")
+            }
+        }
+    }
+}
+
+priv fn collisions(rig: skeleton.Skeleton, clip: animation.Clip, poses: Vec<skeleton.Pose>, props: [grip.Prop], limits: Limits, mut list: Vec<Worst>, mut out: Report) {
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..rig.capsules.len() { for j in i + 1..rig.capsules.len() { if rig.collides(rig.capsules[i].layer, rig.capsules[j].layer) { pairs.push((i, j)) } } }
+    let head = rig.layers.find_index { name => name == "head" }
+    for f in 0..poses.len() {
+        let t = f.to_f32() * clip.step
+        for pair in pairs {
+            let a = rig.capsules[pair.0]
+            let b = rig.capsules[pair.1]
+            let depth = ik.touch(a, b, poses[f]).depth
+            if depth <= 0.0 { continue }
+            out.worst_depth = std.f32.max(out.worst_depth, depth)
+            if depth > limits.body_depth { note(mut list, .Penetration, "${rig.bones[a.bone.to_u64()].name} in ${rig.bones[b.bone.to_u64()].name}", t, depth * 1000.0, limits.body_depth * 1000.0, "mm") }
+        }
+        for h in clip.held {
+            if t < h.from - 1.0e-4 || t > h.to + 1.0e-4 { continue }
+            let hand = rig.hands[h.hand.to_u64()].bone
+            for prop in props {
+                if prop.name != h.prop { continue }
+                for own in prop.capsules(hand, h.transform(), 0) { for c in rig.capsules {
+                    if rig.under(c.bone, hand) || c.bone == rig.bones[hand.to_u64()].parent || prop.mass < 0.02 && head == .Some(c.layer.to_u64()) { continue }
+                    let depth = ik.touch(own, c, poses[f]).depth
+                    if depth > limits.prop_depth { note(mut list, .Penetration, "${prop.name} in ${rig.bones[c.bone.to_u64()].name}", t, depth * 1000.0, limits.prop_depth * 1000.0, "mm") }
+                } }
+            }
+        }
+    }
+}
+
+priv fn middle(a: Vec<math.Vec3>, b: Vec<math.Vec3>) -> Vec<math.Vec3> { [a[i].add(b[i]).scale(0.5) for i in 0..a.len()] }
+
+priv fn balance(rig: skeleton.Skeleton, clip: animation.Clip, poses: Vec<skeleton.Pose>, limits: Limits, mut list: Vec<Worst>, mut out: Report) {
+    if poses.len() < 5 { return }
+    let masses: Vec<Vec<math.Vec3>> = [rig.mass_points(p) for p in poses]
+    for f in 2..poses.len() - 2 {
+        let t = f.to_f32() * clip.step
+        let points: Vec<math.Vec3> = []
+        for foot in 0..rig.feet.len() {
+            if !clip.planted(foot, t) { continue }
+            let sites: view Vec<u32> = rig.feet[foot].points
+            for k in 0..sites.len() {
+                let p = rig.site_at(poses[f], sites[k]).p
+                if p.y < 0.015 { points.push(p) }
+            }
+        }
+        if points.len() < 2 { continue }
+        let ground = ik.pressure(rig, middle(masses[f - 2], masses[f - 1]), masses[f], middle(masses[f + 1], masses[f + 2]), clip.step * 1.5)
+        let off = ik.support_push(points, ground.at).length()
+        out.worst_balance = std.f32.max(out.worst_balance, off)
+        note(mut list, .Balance, "point of support outside of the feet", t, off * 100.0, limits.balance * 100.0 * std.f32.max(clip.effort, 1.0), "cm")
+    }
+}
