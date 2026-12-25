@@ -204,6 +204,7 @@ The next faults come from `animation_check.motion_faults`. It needs only a list 
 | | The bend of the carrying knee in that walk, as the legs pass and as the heel lands | 20 degrees |
 | | How far the hips turn and tilt from side to side. The two limits are for the turn and for the tilt (`MotionLimits.walk_hips_turn`, `walk_hips_tilt`, `run_hips_turn`, `run_hips_tilt`) | walk: 6 and 4 degrees, run: 10 and 6 degrees |
 | | The angle between the line from foot to foot and the way the hips face, at the longest point of a step of 35 cm or more. The feet of a walk, a run or a walk with fast turns must step along the hips (`MotionLimits.diagonal_step`, `GaitKind.Weave`) | 25 degrees |
+| | The angle between a leg with its foot down and the trunk, seen along the front of the hips, in a walk, a run or a walk with fast turns. The two limits are for one leg and for both legs that slant to the same side (`MotionLimits.leg_slant`, `both_legs_slant`) | 12 and 6 degrees |
 
 `animation_check.strap_faults` needs a list of `StrapMoment`: the points of a strap and the limbs near it, all in the space of the prop. It reports `strap through a limb` when a limb goes through the strap between two moments. A limb that leaves past its own end is no fault.
 
