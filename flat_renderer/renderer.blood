@@ -11,6 +11,7 @@ pub struct Renderer {
     pub view: camera.View
     pub dynamic_resolution: resolution_scale.DynamicResolution
     pub model_draws: model_renderer.Renderer
+    pub decals: Decals
     priv ambient_sky: skylight.Skylight
     priv sun_shadows: shadows.SunShadows
     priv dynamic_casters: shadows.DynamicCasters
@@ -19,6 +20,7 @@ pub struct Renderer {
     priv halo_pipeline: platform.Pipeline
     priv output_pipeline: platform.Pipeline
     priv transparent_pipeline: platform.Pipeline
+    priv textured_transparent_pipeline: platform.Pipeline
     priv glass_pipeline: platform.Pipeline
     priv scene_depth_state: platform.DepthState
     priv targets: Option<RenderTargets>
@@ -50,26 +52,37 @@ pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> 
     let spread = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "halo_fs", color_formats: [.Rgba16F] })?
     let shown = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "show_fs", color_formats: [.Bgra8] })?
     let transparent = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "transparent_vs", fragment_function: "transparent_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha })?
+    let textured_transparent = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "textured_transparent_vs", fragment_function: "textured_transparent_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha })?
     let glass = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "glass_vs", fragment_function: "glass_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha })?
     let scene_depth_state = gpu.create_depth_state(.GreaterEqual, false)
     let bodies = model_renderer.Renderer.new(gpu, shaders)?
+    let decals = Decals.new(gpu, library)?
     let sky = skylight.Skylight.new(gpu, shaders)?
     let lights = lighting.Lights.new(gpu)
     let shades = shadows.SunShadows.new(gpu)
     Renderer {
-        gpu, instances: model_renderer.Instances.new(), lights, view: camera.View.new(), dynamic_resolution: resolution_scale.DynamicResolution.new(1.0, .None), model_draws: bodies, ambient_sky: sky, sun_shadows: shades,
+        gpu, instances: model_renderer.Instances.new(), lights, view: camera.View.new(), dynamic_resolution: resolution_scale.DynamicResolution.new(1.0, .None), model_draws: bodies, decals, ambient_sky: sky, sun_shadows: shades,
         dynamic_casters: shadows.DynamicCasters.new(), shadow_view: camera.View.new(), lighting_pipeline: lit, halo_pipeline: spread, output_pipeline: shown,
-        transparent_pipeline: transparent, glass_pipeline: glass, scene_depth_state, targets: .None
+        transparent_pipeline: transparent, textured_transparent_pipeline: textured_transparent, glass_pipeline: glass, scene_depth_state, targets: .None
     }
 }
 
-pub fn Renderer.load_models(mut renderer: Renderer, group: str, move models: Vec<models.Model>) -> Vec<model_renderer.ModelHandle> needs { platform.Rt } fails { platform.GpuError } {
-    renderer.model_draws.load_models(renderer.gpu, group, move models)?
+pub fn Renderer.load_models(mut renderer: Renderer, group: str, move models: Vec<models.Model>, textures: Vec<model_renderer.TextureImage> = []) -> Vec<model_renderer.ModelHandle> needs { platform.Rt } fails { platform.GpuError } {
+    renderer.model_draws.load_models(renderer.gpu, group, move models, textures)?
 }
 
 pub fn Renderer.unload_models(mut renderer: Renderer, group: str) needs { platform.Rt } { renderer.model_draws.unload_models(group, mut renderer.instances) }
 
 pub fn Renderer.find_model(renderer: Renderer, group: str, name: str) -> Option<model_renderer.ModelHandle> { renderer.model_draws.find_model(group, name) }
+
+pub fn Renderer.load_decal_textures(mut renderer: Renderer, group: str, folder: str, files: [str]) -> Vec<DecalTexture> needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
+    let images = model_renderer.load_textures(folder, files, true)?
+    let textures: Vec<DecalTexture> = []
+    for texture_image in images { textures.push(renderer.decals.add_texture(group, texture_image.upload(renderer.gpu))) }
+    textures
+}
+
+pub fn Renderer.unload_decal_textures(mut renderer: Renderer, group: str) needs { platform.Rt } { renderer.decals.unload_textures(group) }
 
 priv fn Renderer.resize_targets(mut renderer: Renderer) -> RenderTargets needs { platform.Rt } {
     let w = renderer.view.w.to_u64()
@@ -107,6 +120,7 @@ pub fn Renderer.prepare(mut renderer: Renderer, sky: skylight.Sky, render_settin
     renderer.dynamic_casters.update_view(mut renderer.sun_shadows, renderer.view, renderer.shadow_view, sky.sun_direction)
     renderer.lights.update(renderer.view, focus, 1.0)
     renderer.ambient_sky.update_views(renderer.view, focus)
+    renderer.decals.prepare(renderer.view)
     let within = renderer.dynamic_casters.max_depth
     let eye = renderer.model_draws.cull(renderer.view.frustum(), .Visible, within, 0.0)
     let still = renderer.model_draws.cull(renderer.shadow_view.frustum(), .StaticCaster, within, MIN_CASTER_TEXELS * renderer.sun_shadows.texel_size())
@@ -154,6 +168,7 @@ pub fn Renderer.draw_opaque(renderer: Renderer, frame: platform.Frame, prepared:
     let pass = frame.begin_pass([platform.ColorTarget { texture: targets.normal, clear_color: .Some(none) }, platform.ColorTarget { texture: targets.tint, clear_color: .Some(none) }], .Some(targets.depth), .Some(0.0), "surface")
     renderer.model_draws.draw(pass, renderer.view, lists.camera, false)
     pass.end()
+    renderer.decals.draw(frame, renderer.view, targets.tint, targets.depth, targets.normal)
 
     renderer.ambient_sky.draw(frame, renderer.view, prepared.sky, targets.depth, targets.normal, targets.sky)
     let pass = shader_library.begin_fullscreen_pass(frame, renderer.lighting_pipeline, targets.light, [targets.depth, targets.normal, targets.tint, targets.sky], "lighting")
@@ -173,7 +188,7 @@ pub fn Renderer.bind_lighting(renderer: Renderer, pass: platform.RenderPass, pre
 pub fn Renderer.begin_scene_pass(renderer: Renderer, frame: platform.Frame, prepared: PreparedFrame) -> platform.RenderPass needs { platform.Rt } {
     let pass = frame.begin_pass([platform.ColorTarget { texture: prepared.targets.light }], .Some(prepared.targets.depth), .None, "scene")
     renderer.bind_lighting(pass, prepared)
-    renderer.model_draws.draw_transparent(pass, renderer.view, renderer.transparent_pipeline, renderer.glass_pipeline)
+    renderer.model_draws.draw_transparent(pass, renderer.view, renderer.transparent_pipeline, renderer.textured_transparent_pipeline, renderer.glass_pipeline)
     pass.set_depth_state(renderer.scene_depth_state)
     pass.set_cull_mode(.None)
     pass

@@ -7,9 +7,11 @@ priv const WHOLE_MODEL: u32 = 0xffffffff
 
 @derive(Copy, Eq) pub struct ModelHandle { priv index: u64, priv generation: u32 }
 
-@derive(Copy) priv struct GroupBuffers { id: u64, vertices: platform.Buffer, tints: platform.Buffer, indices: platform.Buffer, panes: platform.Buffer }
+@derive(Copy) priv struct GroupBuffers { id: u64, vertices: platform.Buffer, tints: platform.Buffer, indices: platform.Buffer, panes: platform.Buffer, texture_coordinates: Option<platform.Buffer> }
 
-priv struct ModelEntry { group: str, generation: u32, is_loaded: bool = true, model: models.Model, buffers: GroupBuffers, first_index: u64, first_pane: u32, first_lod_key: u32 = 0 }
+@derive(Copy) priv struct GroupTexture { group_id: u64, texture: platform.Texture }
+
+priv struct ModelEntry { group: str, generation: u32, is_loaded: bool = true, model: models.Model, buffers: GroupBuffers, first_index: u64, first_pane: u32, first_lod_key: u32 = 0, textures: Vec<platform.Texture> = [] }
 
 @derive(Copy) priv struct TransparentItem { distance: f32, instance: u32, pane: u32 }
 
@@ -17,17 +19,19 @@ priv struct ModelEntry { group: str, generation: u32, is_loaded: bool = true, mo
 
 @derive(Copy) priv struct CullEntry { lod_key: u32, model: u32, min: math.Vec3, max: math.Vec3, size: f32, distance: f32, opacity: f32, is_visible: bool, casts_shadow: bool, is_moving: bool, owner_id: u32 }
 
-@derive(Copy) priv struct DrawCall { model: u64, first_index: u64, index_count: u64, first_instance: u64, instance_count: u64 }
+@derive(Copy) priv struct DrawCall { model: u64, lod: u64, first_index: u64, index_count: u64, first_instance: u64, instance_count: u64 }
 
 @derive(Copy) pub enum DrawFilter { Visible, StaticCaster, DynamicCaster, AnyCaster, CasterNear(math.Vec3, f32, u32) }
 
 pub struct Renderer {
     priv surface_pipeline: platform.Pipeline
+    priv textured_pipeline: platform.Pipeline
     priv shadow_pipeline: platform.Pipeline
     priv depth_state: platform.DepthState
     priv transparent_depth_state: platform.DepthState
     priv next_group_id: u64 = 0
     priv entries: Vec<ModelEntry>
+    priv group_textures: Vec<GroupTexture> = []
     priv lod_key_count: u64
     priv instance_rows: Vec<f32>
     priv bone_rows: Vec<f32>
@@ -53,10 +57,11 @@ pub fn load_model(folder: str, name: str) -> models.Model needs { std.sys.Fs } f
 pub fn Renderer.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Renderer needs { platform.Rt } fails { platform.GpuError } {
     let library = shaders.library("model_renderer")?
     let faces = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "solid_vs", fragment_function: "solid_fs", color_formats: [.Rgba16F, .Rgba8], depth_format: .Some(.Depth32F) })?
+    let textured = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "textured_solid_vs", fragment_function: "textured_solid_fs", color_formats: [.Rgba16F, .Rgba8], depth_format: .Some(.Depth32F) })?
     let shade = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "solid_cast_vs", fragment_function: "", color_formats: [], depth_format: .Some(.Depth32F) })?
     let room: u64 = 4096
     Renderer {
-        surface_pipeline: faces, shadow_pipeline: shade, depth_state: gpu.create_depth_state(.Greater, true), transparent_depth_state: gpu.create_depth_state(.Greater, false), entries: [], lod_key_count: 0, instance_rows: [], bone_rows: [],
+        surface_pipeline: faces, textured_pipeline: textured, shadow_pipeline: shade, depth_state: gpu.create_depth_state(.Greater, true), transparent_depth_state: gpu.create_depth_state(.Greater, false), entries: [], lod_key_count: 0, instance_rows: [], bone_rows: [],
         cull_entries: [], key_starts: [], sorted_instances: [], visible_instances: [], draw_calls: [], transparent_items: [], transparent_draws: [], list_ends: [],
         instance_buffers: gpu.create_ring_buffer(room), bone_buffers: gpu.create_ring_buffer(room), visible_buffers: gpu.create_ring_buffer(room),
     }
@@ -67,31 +72,44 @@ pub fn Renderer.has_group(renderer: Renderer, group: str) -> bool {
     false
 }
 
-pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: str, move meshes: Vec<models.Model>) -> Vec<ModelHandle> needs { platform.Rt } fails { platform.GpuError } {
+pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: str, move meshes: Vec<models.Model>, textures: Vec<TextureImage> = []) -> Vec<ModelHandle> needs { platform.Rt } fails { platform.GpuError } {
     if renderer.has_group(group) { fail platform.GpuError { message: "the model group $group is loaded already" } }
     for i in 0..meshes.len() {
         if meshes[i].vertex_count() == 0 || meshes[i].lods.len() == 0 { fail platform.GpuError { message: "the model ${meshes[i].name} has no surface" } }
         for k in 0..i { if meshes[k].name == meshes[i].name { fail platform.GpuError { message: "the model group $group holds the model ${meshes[i].name} twice" } } }
+        for file in meshes[i].texture_files { if find_texture(textures, file).is_none() { fail platform.GpuError { message: "the model ${meshes[i].name} needs the texture $file: load it with model_renderer.load_model_textures" } } }
     }
     let vertices: Vec<u32> = []
     let tints: Vec<u32> = []
     let indices: Vec<u32> = []
     let panes: Vec<ModelPane> = []
-    let first_indices: Vec<u64> = []
-    let first_panes: Vec<u32> = []
-    for mesh in meshes {
+    let texture_coordinates: Vec<f32> = []
+    let first_indices: Vec<u64> = Vec.filled(meshes.len(), 0)
+    let first_panes: Vec<u32> = Vec.filled(meshes.len(), 0)
+    // The textured models come first, so a vertex and its texture coordinate have the same index.
+    for has_textures in [true, false] { for number in 0..meshes.len() {
+        let mesh: view models.Model = meshes[number]
+        if mesh.has_textures() != has_textures { continue }
         let first_vertex = (vertices.len() / models.VERTEX_STRIDE).to_u32()
-        first_indices.push(indices.len())
-        first_panes.push(panes.len().to_u32())
+        first_indices[number] = indices.len()
+        first_panes[number] = panes.len().to_u32()
         for i in mesh.indices { indices.push(i + first_vertex) }
         vertices.append_copy(mesh.vertices)
+        texture_coordinates.append_copy(mesh.texture_coordinates)
         for i in 0..mesh.vertex_count() { tints.push(if mesh.tints.len() > 0 { mesh.tints[i] } else { 0xffffff }) }
         for pane in mesh.panes { panes.push(ModelPane { a: platform.float4_from(pane.a, pane.lod_end), b: platform.float4_from(pane.b, pane.group.to_f32()), c: platform.float4_from(pane.c, 0.0) }) }
-    }
+    } }
     let buffers = GroupBuffers {
         id: renderer.next_group_id, vertices: gpu.create_buffer_u32(vertices), tints: gpu.create_buffer_u32(tints), indices: gpu.create_buffer_u32(indices), panes: gpu.create_buffer_of(panes)
+        texture_coordinates: if texture_coordinates.is_empty() { .None } else { .Some(gpu.create_buffer_f32(texture_coordinates)) }
     }
     renderer.next_group_id += 1
+    let uploaded: Vec<platform.Texture> = []
+    for texture_image in textures {
+        let texture = texture_image.upload(gpu)
+        uploaded.push(texture)
+        renderer.group_textures.push(GroupTexture { group_id: buffers.id, texture })
+    }
     let handles: Vec<ModelHandle> = []
     for mesh in move meshes {
         let number = handles.len()
@@ -99,7 +117,10 @@ pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: st
         model.vertices = []
         model.indices = []
         model.tints = []
-        let entry = ModelEntry { group: group.clone(), generation: 0, model: move model, buffers, first_index: first_indices[number], first_pane: first_panes[number] }
+        model.texture_coordinates = []
+        let model_textures: Vec<platform.Texture> = []
+        for file in model.texture_files { if find_texture(textures, file) is .Some(index) { model_textures.push(uploaded[index]) } }
+        let entry = ModelEntry { group: group.clone(), generation: 0, model: move model, buffers, first_index: first_indices[number], first_pane: first_panes[number], textures: move model_textures }
         let slot = renderer.find_free_entry()
         if slot is .Some(index) {
             entry.generation = renderer.entries[index].generation
@@ -114,6 +135,11 @@ pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: st
     handles
 }
 
+priv fn find_texture(textures: [TextureImage], file: str) -> Option<u64> {
+    for index in 0..textures.len() { if textures[index].file == file { return .Some(index) } }
+    .None
+}
+
 pub fn Renderer.unload_models(mut renderer: Renderer, group: str, mut instances: Instances) needs { platform.Rt } {
     let buffers_freed = false
     for index in 0..renderer.entries.len() {
@@ -124,6 +150,9 @@ pub fn Renderer.unload_models(mut renderer: Renderer, group: str, mut instances:
         if !buffers_freed {
             let buffers = renderer.entries[index].buffers
             for buffer in [buffers.vertices, buffers.tints, buffers.indices, buffers.panes] { buffer.free() }
+            if buffers.texture_coordinates is .Some(buffer) { buffer.free() }
+            for group_texture in renderer.group_textures { if group_texture.group_id == buffers.id { group_texture.texture.free() } }
+            renderer.group_textures.retain { group_texture => group_texture.group_id != buffers.id }
             buffers_freed = true
         }
     }
@@ -243,8 +272,9 @@ pub fn Renderer.cull(mut renderer: Renderer, frustum: camera.Frustum, draw_filte
         if seen.lod_key != last {
             last = seen.lod_key
             let model = seen.model.to_u64()
-            let level = renderer.entries[model].model.lods[(seen.lod_key - renderer.entries[model].first_lod_key).to_u64()]
-            renderer.draw_calls.push(DrawCall { model, first_index: renderer.entries[model].first_index + level.first_index, index_count: level.index_count, first_instance: renderer.visible_instances.len(), instance_count: 0 })
+            let lod = (seen.lod_key - renderer.entries[model].first_lod_key).to_u64()
+            let level = renderer.entries[model].model.lods[lod]
+            renderer.draw_calls.push(DrawCall { model, lod, first_index: renderer.entries[model].first_index + level.first_index, index_count: level.index_count, first_instance: renderer.visible_instances.len(), instance_count: 0 })
         }
         renderer.visible_instances.push(i)
         renderer.draw_calls[renderer.draw_calls.len() - 1].instance_count += 1
@@ -320,6 +350,21 @@ priv fn GroupBuffers.bind(buffers: GroupBuffers, pass: platform.RenderPass) need
     pass.set_vertex_buffer(VERTEX_SLOT, buffers.vertices, 0)
     pass.set_vertex_buffer(TINT_SLOT, buffers.tints, 0)
     pass.set_vertex_buffer(PANE_SLOT, buffers.panes, 0)
+    if buffers.texture_coordinates is .Some(buffer) { pass.set_vertex_buffer(TEXTURE_COORDINATE_SLOT, buffer, 0) }
+}
+
+priv fn Renderer.draw_texture_ranges(renderer: Renderer, pass: platform.RenderPass, model: u64, lod: u64, instance_count: u64, plain_pipeline: platform.Pipeline, textured_pipeline: platform.Pipeline) needs { platform.Rt } {
+    let entry: view ModelEntry = renderer.entries[model]
+    let range_count = entry.model.ranges_per_lod()
+    for number in lod * range_count..(lod + 1) * range_count {
+        let range = entry.model.texture_ranges[number]
+        if range.index_count == 0 { continue }
+        if range.texture is .Some(texture) {
+            pass.set_pipeline(textured_pipeline)
+            pass.set_fragment_texture(MODEL_TEXTURE_SLOT, entry.textures[texture])
+        } else { pass.set_pipeline(plain_pipeline) }
+        pass.draw_indexed(entry.buffers.indices, entry.first_index + range.first_index, range.index_count, instance_count)
+    }
 }
 
 pub fn Renderer.draw(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, shade: bool) needs { platform.Rt } {
@@ -336,11 +381,16 @@ pub fn Renderer.draw(renderer: Renderer, pass: platform.RenderPass, view: camera
             bound_group = .Some(buffers.id)
         }
         pass.set_vertex_buffer(VISIBLE_SLOT, renderer.visible_buffers.current_buffer(), call.first_instance * 4)
+        if !shade && renderer.entries[call.model].model.has_textures() {
+            renderer.draw_texture_ranges(pass, call.model, call.lod, call.instance_count, renderer.surface_pipeline, renderer.textured_pipeline)
+            pass.set_pipeline(renderer.surface_pipeline)
+            continue
+        }
         pass.draw_indexed(buffers.indices, call.first_index, call.index_count, call.instance_count)
     }
 }
 
-pub fn Renderer.draw_transparent(renderer: Renderer, pass: platform.RenderPass, view: camera.View, model_pipeline: platform.Pipeline, glass_pipeline: platform.Pipeline) needs { platform.Rt } {
+pub fn Renderer.draw_transparent(renderer: Renderer, pass: platform.RenderPass, view: camera.View, model_pipeline: platform.Pipeline, textured_pipeline: platform.Pipeline, glass_pipeline: platform.Pipeline) needs { platform.Rt } {
     if renderer.transparent_draws.len() == 0 { return }
     pass.set_depth_state(renderer.transparent_depth_state)
     renderer.bind_instances(pass, view)
@@ -359,7 +409,12 @@ pub fn Renderer.draw_transparent(renderer: Renderer, pass: platform.RenderPass, 
             continue
         }
         let instance = renderer.visible_instances[call.first].to_u64()
-        let level = renderer.entries[call.model].model.lods[(renderer.cull_entries[instance].lod_key - renderer.entries[call.model].first_lod_key).to_u64()]
+        let lod = (renderer.cull_entries[instance].lod_key - renderer.entries[call.model].first_lod_key).to_u64()
+        if renderer.entries[call.model].model.has_textures() {
+            renderer.draw_texture_ranges(pass, call.model, lod, 1, model_pipeline, textured_pipeline)
+            continue
+        }
+        let level = renderer.entries[call.model].model.lods[lod]
         pass.draw_indexed(buffers.indices, renderer.entries[call.model].first_index + level.first_index, level.index_count, 1)
     }
 }

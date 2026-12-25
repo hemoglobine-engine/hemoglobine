@@ -1,4 +1,5 @@
 #include "model_placement.metal"
+#include "model_textures.metal"
 
 struct SolidV { float4 at [[position]]; float3 n; float4 tint [[flat]]; };
 
@@ -25,4 +26,23 @@ fragment Surface solid_fs(SolidV in [[stage_in]]) {
     o.normal = float4(normalize(in.n), 0);
     o.tint = in.tint;
     return o;
+}
+
+struct TexturedVertex { float4 at [[position]]; float3 normal; float2 uv; float4 tint [[flat]]; };
+
+vertex TexturedVertex textured_solid_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& view [[buffer(0)]], MODEL_ARGS, MODEL_TINT_ARGS, MODEL_TEXTURE_COORDINATE_ARGS) {
+    constant Stand& instance = stands[shown[k]];
+    TexturedVertex out;
+    out.at = to_clip(view, placed(instance, bones, verts + i * 9, out.normal));
+    float4 tint = unpack_unorm4x8_to_float(tints[i]);
+    out.tint = float4(tint.rgb * unpack_unorm4x8_to_float(instance.tint).rgb, tint.a);
+    out.uv = texture_coordinates[i];
+    return out;
+}
+
+fragment Surface textured_solid_fs(TexturedVertex in [[stage_in]], MODEL_TEXTURE_ARGS) {
+    Surface out;
+    out.normal = float4(normalize(in.normal), 0);
+    out.tint = textured_tint(model_texture, in.uv, in.tint);
+    return out;
 }

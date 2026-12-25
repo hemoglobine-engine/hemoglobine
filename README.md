@@ -57,7 +57,7 @@ A game chooses one of two ways:
 
 ## Samples
 
-`samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. Its models are placeholders. Sparks fly when the lamp goes on or off. `static_world` holds its walls, floors and door. It also opens each screen of the engine in the ready look `DefaultPainter`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
+`samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. Its models are placeholders. The crate has a texture and comes from a `.glb`, the poster is a decal, and `samples/room/tools/make_pictures.py` makes both. Sparks fly when the lamp goes on or off. `static_world` holds its walls, floors and door. It also opens each screen of the engine in the ready look `DefaultPainter`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
 
 ```zsh
 samples/room/run.sh
@@ -91,7 +91,7 @@ mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/
 
 ## Models and rigs
 
-- `tools/models.sh FROM TO` makes `.body` files from Forma texts. Each file holds all levels of detail. Two colours in one plane would flicker, so the tool refuses such a model.
+- `tools/models.sh FROM TO` makes `.body` files from Forma texts and from `.glb` files of Blender or of a model pack. Each file holds all levels of detail. The base colour textures of a `.glb` go into `TO/textures`. Two colours in one plane would flicker, so the tool refuses such a Forma text and warns about such a `.glb`.
 - `tools/rigs.sh FROM TO` makes `.bdc` files from BoneDry texts.
 - [`docs/new_game.md`](docs/new_game.md) says where to get Forma and BoneDry.
 

@@ -1,4 +1,5 @@
 #include "model_placement.metal"
+#include "model_textures.metal"
 
 static inline float gloss(float3 n, float3 to_eye, float3 to_light, float rough) {
     float3 h = normalize(to_eye + to_light);
@@ -84,6 +85,67 @@ fragment float4 transparent_fs(TransparentV in [[stage_in]], constant View& v [[
     float3 n = normalize(in.n);
     Open sky = { mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.5 + 0.5 * n.y), 1 };
     return float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(in.p, n, in.tint), sky), 1) * in.opacity;
+}
+
+struct TexturedTransparentVertex { float4 at [[position]]; float3 position, normal; float2 uv; float4 tint [[flat]]; float opacity [[flat]]; };
+
+vertex TexturedTransparentVertex textured_transparent_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& view [[buffer(0)]], MODEL_ARGS, MODEL_TINT_ARGS, MODEL_TEXTURE_COORDINATE_ARGS) {
+    constant Stand& instance = stands[shown[k]];
+    TexturedTransparentVertex out;
+    out.position = placed(instance, bones, verts + i * 9, out.normal);
+    out.at = to_clip(view, out.position);
+    float4 tint = unpack_unorm4x8_to_float(tints[i]);
+    out.tint = float4(tint.rgb * unpack_unorm4x8_to_float(instance.tint).rgb, tint.a);
+    out.uv = texture_coordinates[i];
+    out.opacity = instance.more.x;
+    return out;
+}
+
+fragment float4 textured_transparent_fs(TexturedTransparentVertex in [[stage_in]], constant View& view [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, MODEL_TEXTURE_ARGS) {
+    float3 normal = normalize(in.normal);
+    Open sky = { mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.5 + 0.5 * normal.y), 1 };
+    SurfacePoint surface = surface_point(in.position, normal, textured_tint(model_texture, in.uv, in.tint));
+    return float4(lit_color(view, sky_colors, settings, sun, SUN_TEX, lamps, lamp_map, surface, sky), 1) * in.opacity;
+}
+
+// Each face must turn counterclockwise seen from outside, or a pixel gets the decal twice.
+constant uchar DECAL_BOX_CORNERS[36] = { 4, 5, 7, 4, 7, 6, 1, 0, 2, 1, 2, 3, 5, 1, 3, 5, 3, 7, 0, 4, 6, 0, 6, 2, 6, 7, 3, 6, 3, 2, 0, 1, 5, 0, 5, 4 };
+constant float DECAL_MIN_FACING = 0.4;
+
+struct DecalVertex { float4 at [[position]]; uint index [[flat]]; };
+
+vertex DecalVertex decal_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& view [[buffer(0)]], DECAL_ARGS) {
+    constant DecalData& decal = decals[k];
+    uint corner = DECAL_BOX_CORNERS[i];
+    float3 side = float3(corner & 1, corner >> 1 & 1, corner >> 2 & 1) - 0.5;
+    DecalVertex out;
+    out.at = to_clip(view, decal.center.xyz + decal.right_width.xyz * (side.x * decal.right_width.w) + decal.up_height.xyz * (side.y * decal.up_height.w) + decal.normal_depth.xyz * (side.z * decal.normal_depth.w));
+    out.index = k;
+    return out;
+}
+
+static inline float3 step_on_surface(constant View& view, float2 pixel, float depth, float3 position, float3 normal) {
+    float3 ray = point_at(view, pixel, depth) - view.eye.xyz;
+    return view.eye.xyz + ray * (dot(position - view.eye.xyz, normal) / min(dot(ray, normal), -1e-5)) - position;
+}
+
+fragment float4 decal_fs(DecalVertex in [[stage_in]], constant View& view [[buffer(0)]], DECAL_ARGS, depth2d<float> depths [[texture(0)]],
+                         texture2d<float> normals [[texture(1)]], DECAL_TEXTURE_ARGS, float4 surface_tint [[color(0)]]) {
+    uint2 pixel = uint2(in.at.xy);
+    float depth = depths.read(pixel);
+    if (depth <= 0) return surface_tint;
+    constant DecalData& decal = decals[in.index];
+    float3 position = point_at(view, in.at.xy, depth), normal = normals.read(pixel).xyz, offset = position - decal.center.xyz;
+    float3 right = decal.right_width.xyz / decal.right_width.w, up = decal.up_height.xyz / decal.up_height.w;
+    float2 place = float2(dot(offset, right), -dot(offset, up));
+    float2 inside = 0.5 - abs(place);
+    if (min(inside.x, inside.y) <= 0 || abs(dot(offset, decal.normal_depth.xyz)) > 0.5 * decal.normal_depth.w || dot(normal, decal.normal_depth.xyz) < DECAL_MIN_FACING) return surface_tint;
+    float3 step_x = step_on_surface(view, in.at.xy + float2(1, 0), depth, position, normal), step_y = step_on_surface(view, in.at.xy + float2(0, 1), depth, position, normal);
+    float2 uv_x = float2(dot(step_x, right), -dot(step_x, up)), uv_y = float2(dot(step_y, right), -dot(step_y, up));
+    float2 rim = saturate(inside / max(abs(uv_x) + abs(uv_y), 1e-6));
+    constexpr sampler clamped(filter::linear, mip_filter::linear, address::clamp_to_edge, max_anisotropy(8));
+    float4 color = decal_texture.sample(clamped, place + 0.5, gradient2d(uv_x, uv_y)) * (decal.tint.a * rim.x * rim.y);
+    return float4(to_srgb(to_linear(surface_tint.rgb) * (1 - color.a) + color.rgb * to_linear(decal.tint.rgb)), surface_tint.a);
 }
 
 struct GlassV { float4 at [[position]]; float3 p; float3 n [[flat]]; float opacity [[flat]]; };
