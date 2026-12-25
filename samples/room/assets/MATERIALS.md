@@ -5,3 +5,5 @@ The [brass vase](https://polyhaven.com/a/brass_vase_01) and [herringbone parquet
 The two thin, double-sided glass panes fit the openings in `models/house.forma`. The floor is a two-millimetre finish over the boards. Neither changes the collision shapes.
 
 Run `python3 -I samples/room/tools/furnish.py` from the engine root to rebuild. The script accepts an optional path to the Poly Haven source folder with `models/brass_vase_01` and `materials/herringbone_parquet`. It needs the same tools as `tools/models.sh`.
+
+The garland mesh uses an original braided cable, brass sockets and four opal bulbs per span. The four wall runs use 22 spans. Five shorter drops light the shelves. At four lamps per span, the room has 108 decorative lights plus the pendant and outside lantern. The wall switch still controls the pendant alone.

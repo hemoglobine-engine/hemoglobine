@@ -2,6 +2,7 @@
 """Build the room's finishes with the engine glTF importer. Source sizes and axes follow house.forma."""
 import argparse
 import json
+import math
 import shutil
 import struct
 import subprocess
@@ -80,6 +81,52 @@ def finishes(folder, sources):
     panes.save(folder, extensions=["KHR_materials_transmission"])
 
 
+def garland(folder):
+    """A metre of cable with four brass sockets. room.lights places a light inside each bulb."""
+    cable, sockets, glass = [], [], []
+
+    def hang(x):
+        return -0.40 * x * (1 - x)
+
+    def wire(x, angle):
+        return x, hang(x) + 0.003 * math.cos(angle), 0.003 * math.sin(angle)
+
+    def turn(x, height, radius, angle):
+        return x + radius * math.cos(angle), height, radius * math.sin(angle)
+
+    # Rings from the top to the bottom. At the poles only one triangle reaches the next ring.
+    def lathe(points, x, y, rings):
+        for (h, r), (k, s) in zip(rings, rings[1:]):
+            for i in range(10):
+                a, b = math.tau * i / 10, math.tau * (i + 1) / 10
+                p, q = turn(x, y + h, r, a), turn(x, y + h, r, b)
+                u, v = turn(x, y + k, s, a), turn(x, y + k, s, b)
+                if r:
+                    points.extend((p, q, v))
+                if s:
+                    points.extend((p, v, u))
+
+    for i in range(16):
+        x, u = i / 16, (i + 1) / 16
+        for j in range(6):
+            a, b = math.tau * j / 6, math.tau * (j + 1) / 6
+            cable.extend(quad(wire(x, a), wire(x, b), wire(u, b), wire(u, a)))
+    for i in range(4):
+        x = (i + 0.5) / 4
+        lathe(sockets, x, hang(x), [(0, 0), (0, 0.009), (-0.018, 0.011), (-0.022, 0.016), (-0.025, 0.016), (-0.025, 0)])
+        lathe(glass, x, hang(x) - 0.045, [(0.022 * math.cos(math.pi * j / 6), 0 if j in (0, 6) else 0.022 * math.sin(math.pi * j / 6)) for j in range(7)])
+
+    def finish(name, color, metallic, roughness, **options):
+        return dict(name=name, pbrMetallicRoughness=dict(baseColorFactor=[*color, 1], metallicFactor=metallic, roughnessFactor=roughness), **options)
+
+    strand = Mesh("garland", [finish("Braided cord", [0.024, 0.043, 0.035], 0, 0.8),
+                              finish("Brass", [0.87, 0.56, 0.24], 1, 0.32),
+                              finish("Opal", [1, 0.88, 0.68], 0, 0.25, emissiveFactor=[1, 0.53, 0.21])])
+    for material, triangles in enumerate([cable, sockets, glass]):
+        strand.triangles(material, triangles)
+    strand.save(folder)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sources", type=Path, nargs="?", default=Path.home() / ".local/share/hemoglobine/sources/polyhaven")
@@ -88,6 +135,7 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
         finishes(folder, sources)
+        garland(folder)
         subprocess.run([IMPORT, "--max-texture-size", "1024", folder, output], check=True)
         subprocess.run([IMPORT, "--max-texture-size", "1024", sources / "models" / VASE, output, VASE + "_2k"], check=True)
 
