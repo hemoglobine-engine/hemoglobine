@@ -1,16 +1,17 @@
 namespace animation_sample
 
 priv const HELP: str = """
-animation               one person in a yard, in a window
+animation               one person in a small level, in a window
   W A S D, mouse        walk and look. Shift runs, C crouches, Space jumps
   V                     first or third person
   1, 2, 3               smoke, finger pistol, throw a stone
-  4, left mouse         the rifle in the hands or away, shoot
+  4, left mouse         take or put away the rifle, shoot
   R                     reload
   U                     get up from the ground
-  Tab, B                the next body, bare or clothed
+  Tab, B                next body, clothes on or off
   G                     slow motion
-  Escape                ends
+  Escape                quit
+  A gamepad works too. The panel in the window shows its buttons
   --front               the window comes to the front. Without it the window stays behind the others
   --mute                no sound. The sample has no sound yet
   --hour H              the time of the day, 0 to 24
@@ -19,30 +20,34 @@ animation               one person in a yard, in a window
   --picture FILE        writes one picture as PNG and opens no window
     --do NAME           idle, walk, run, back, left, right, crouch, crouch_walk, turn, jump, run_jump, smoke, walk_smoke, pistol, throw,
                         rifle, rifle_walk, rifle_run, reload, get_up, shoot, look_up, look_down, ramp, steps or drop
-    --at SECONDS        the time after the start of it, 1 if you do not give it
+    --at SECONDS        the time after the start of the motion, 1 if you do not give it
     --view NAME         first, third, side, front or back, third if you do not give it
     --w W --h H         the size in pixels
   --creature NAME       with --picture: another creature than the human. dog does idle, walk, trot, turn or speed_up
-  --measure NAME        does it for the time of --at without a window and prints the worst jumps of joints and slides of feet
-  --stress SECONDS      gives fast and random input without a window and prints the worst jumps of joints and slides of feet
+  --measure NAME        plays a motion for the time of --at without a window and prints the largest joint jumps and foot slides
+  --stress SECONDS      gives fast random input without a window and prints the largest joint jumps and foot slides
     --tame              slower input and no actions
+  --trace SECONDS       with --measure: prints each step up to this time. With --stress: prints each step of the second that starts there
 """
 
 priv const TITLE: str = "Hemoglobine: animation"
-priv const START: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 2.6 }
-priv const LOOKS: f32 = 0.0011
-priv const SLOWER: u64 = 4
-priv const SETTLES: u64 = 40
+pub const START_POSITION: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 2.6 }
+pub const SETTLE_STEPS: u64 = 40
+pub const EXPOSURE: f32 = 0.85
+priv const MOUSE_SENSITIVITY: f32 = 0.0011
+priv const STICK_LOOK_SPEED: f32 = 2.6
+priv const SLOW_MOTION: f64 = 0.25
+priv const MAX_PICTURE_TIME: f64 = 60.0
 
 fn option(name: str) -> Option<str> needs { std.sys.Env } {
-    let a = std.os.args()
-    for i in 0..a.len() { if a[i] == name && i + 1 < a.len() { return .Some(a[i + 1].clone()) } }
+    let arguments = std.os.args()
+    for i in 0..arguments.len() { if arguments[i] == name && i + 1 < arguments.len() { return .Some(arguments[i + 1].clone()) } }
     .None
 }
 fn flag(name: str) -> bool needs { std.sys.Env } { std.os.args().contains(name) }
-fn number(name: str, other: f64) -> f64 needs { std.sys.Env } {
-    let .Some(s) = option(name) else { return other }
-    std.num.parse_f64(s) ?? other
+fn number_option(name: str, default: f64) -> f64 needs { std.sys.Env } {
+    let .Some(text) = option(name) else { return default }
+    std.num.parse_f64(text) ?? default
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -52,16 +57,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
     }
     provide { platform.Rt, std.tasks.PoolTasks } {
         try { run()? } catch {
-            platform.GpuError { message: what } | platform.AudioError { message: what } | fonts.FontError { message: what } | data_tables.DataError { message: what } | animation.BadClip { what } => {
-                std.sys.Stdio.eprintln("animation: $what")
+            platform.GpuError { message } | platform.AudioError { message } | fonts.FontError { message } | data_tables.DataError { message } | animation.BadClip { what: message } => {
+                std.sys.Stdio.eprintln("animation: $message")
                 return 1
             }
             std.sys.IoError { path, .. } => {
-                std.sys.Stdio.eprintln("animation: $path does not read. Start the sample in samples/animation, or give that folder in ANIMATION")
+                std.sys.Stdio.eprintln("animation: cannot read or write $path. Start the sample in samples/animation, or give that folder in ANIMATION")
                 return 1
             }
             _ => {
-                std.sys.Stdio.eprintln("animation: the picture could not be made")
+                std.sys.Stdio.eprintln("animation: could not encode the picture")
                 return 1
             }
         }
@@ -71,155 +76,177 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
 
 struct Game {
     actor: Actor
-    bodies: Bodies
-    yard: Yard
+    library: CharacterModels
+    model_index: u64
+    body: u64
+    is_clothed: bool
+    level: Level
     stones: Stones
-    scenery: Scenery
-    eye: View
-    shape: u64
-    clothed: bool
-    person: u64
+    instances: SceneInstances
+    view_camera: ViewCamera
     sky: skylight.Sky
+}
+
+fn sky_from_options() -> skylight.Sky needs { std.sys.Env } { skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour: number_option("--hour", 15.0), latitude: 47.0 }) }
+
+priv fn held_prop_names(library: animation.Library) -> Vec<str> {
+    let names: Vec<str> = []
+    for clip in library.clips { for held in clip.held { if !names.contains(held.prop) { names.push(held.prop.clone()) } } }
+    names
+}
+
+priv fn load_models(sample_folder: str, room_assets: str, prop_names: [str]) -> Vec<models.Model> needs { std.sys.Fs } fails { platform.GpuError, std.sys.IoError, data_tables.DataError } {
+    let folder = "$sample_folder/assets/models"
+    let loaded: Vec<models.Model> = []
+    for name in ["land", "tree", "barrel", "bench"] { loaded.push(model_renderer.load_model("$room_assets/models", name)?) }
+    for name in ["course", "crate"] { loaded.push(model_renderer.load_model(folder, name)?) }
+    for name in prop_names {
+        if !std.sys.Fs.exists("$folder/$name.body")? { fail data_tables.make_error("there is no model of the prop $name. Run ./models.sh") }
+        loaded.push(model_renderer.load_model(folder, name)?)
+    }
+    loaded
 }
 
 fn run() needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks }
         fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError, data_tables.DataError, animation.BadClip, image.Error } {
-    let home = std.sys.Env.var("ANIMATION") ?? "."
-    let assets = "$home/../../assets"
-    let room = "$home/../room/assets"
-    let bodies = Bodies.load(assets)?
-    let set = animation.AnimationSet.load(bodies.reference, "$assets/animation/built", "$assets/animation/humanoid.masks.json", "$assets/animation/humanoid.states.json")?
-    let props: Vec<str> = []
-    for clip in set.library.clips { for held in clip.held { if !props.contains(held.prop) { props.push(held.prop.clone()) } } }
-    let models: Vec<models.Model> = []
-    for name in ["land", "tree", "barrel", "bench"] { models.push(model_renderer.load_model("$room/models", name)?) }
-    for name in ["course", "crate", "stone"] { models.push(model_renderer.load_model("$home/assets/models", name)?) }
-    for name in props {
-        if name == "stone" { continue }
-        if std.sys.Fs.exists("$home/assets/models/$name.body")? { models.push(model_renderer.load_model("$home/assets/models", name)?) } else { std.sys.Stdio.eprintln("animation: there is no model of the prop $name. Run ./models.sh") }
+    let sample_folder = std.sys.Env.var("ANIMATION") ?? "."
+    let assets = "$sample_folder/../../assets"
+    let room_assets = "$sample_folder/../room/assets"
+    let library = CharacterModels.load(assets)?
+    let animations = animation.AnimationSet.load(library.reference_skeleton, "$assets/animation/built", "$assets/animation/humanoid.masks.json", "$assets/animation/humanoid.states.json")?
+    let prop_names = held_prop_names(animations.library)
+    let config = application.AppConfig { title: TITLE, shader_dirs: ["$sample_folder/../../shaders"], font: "$room_assets/fonts/IBMPlexSans.ttf", bring_to_front: flag("--front") }
+    let app = application.App.new(config)?
+    let _ = app.renderer.load_models(MODEL_GROUP, load_models(sample_folder, room_assets, prop_names)?)?
+    let level = Level.build(mut app.renderer)?
+    if option("--creature") is .Some(name) { return render_creature(mut app, level, assets, name)? }
+    let body = std.num.clamp(number_option("--body", BODY_COUNT.to_f64()), 1.0, BODY_COUNT.to_f64()).to_u64() - 1
+    let is_clothed = !flag("--bare")
+    let model_index = library.get_or_create(mut app.renderer, body, is_clothed)?
+    app.renderer.characters.push(character_renderer.CharacterInstance { model: library.models[model_index].draw_model, matrices: [] })
+    let stones = Stones.new()
+    let instances = SceneInstances.new(library.reference_skeleton, mut app.renderer, prop_names, stones.list.len())?
+    let actor = Actor.new(library.reference_skeleton, move animations, START_POSITION, 0.0)?
+    let game = Game {
+        actor: move actor, library: move library, model_index, body, is_clothed, level: move level, stones: move stones, instances: move instances
+        view_camera: ViewCamera.new(START_POSITION, 0.0), sky: sky_from_options()
     }
-    let plan = application.AppConfig { title: TITLE, shader_dirs: ["$home/../../shaders"], font: "$room/fonts/IBMPlexSans.ttf", bring_to_front: flag("--front") }
-    let app = application.App.new(plan)?
-    let _ = app.renderer.load_models(MODEL_GROUP, move models)?
-    let yard = Yard.build(mut app.renderer)?
-    if option("--creature") is .Some(name) { return creature_picture(mut app, yard, assets, name)? }
-    let shape = std.num.clamp(number("--body", SHAPES.to_f64()), 1.0, SHAPES.to_f64()).to_u64() - 1
-    let clothed = !flag("--bare")
-    let person = bodies.make(mut app.renderer, shape, clothed)?
-    app.renderer.characters.push(character_renderer.CharacterInstance { model: bodies.people[person].model, matrices: [] })
-    let scenery = Scenery.new(bodies.reference, mut app.renderer, props)?
-    let actor = Actor.new(bodies.reference, move set, START, 0.0)?
-    let day = time_of_day.Day { month: 6, day_of_month: 12, hour: number("--hour", 15.0), latitude: 47.0 }
-    let game = Game { actor: move actor, bodies: move bodies, yard: move yard, stones: Stones.new(), scenery: move scenery, eye: View.new(START, 0.0), shape, clothed, person, sky: skylight.Sky.from_day(day) }
-    if option("--measure") is .Some(name) { return measure(mut app, mut game, name, number("--at", 4.0))? }
-    if option("--stress") is .Some(_) { return stress(mut app, mut game, number("--stress", 60.0), flag("--tame"))? }
-    if option("--picture") is .Some(path) { picture(mut app, mut game, path)? } else { window(plan, mut app, mut game) }
+    if option("--measure") is .Some(name) { return measure_motion(mut app, mut game, name, number_option("--at", 4.0))? }
+    if option("--stress") is .Some(_) { return measure_random_input(mut app, mut game, number_option("--stress", 60.0), flag("--tame"))? }
+    if option("--picture") is .Some(path) { render_picture(mut app, mut game, path)? } else { run_window(config, mut app, mut game) }
 }
 
-fn Game.step(mut game: Game, command: Command) fails { data_tables.DataError } {
-    game.stones.step(game.yard, STEP)
-    game.actor.step(game.bodies.people[game.person], game.yard, command, mut game.stones)?
+fn Game.model(game: Game) -> view CharacterModel { game.library.models[game.model_index] }
+
+fn Game.step(mut game: Game, command: MoveCommand) fails { data_tables.DataError } {
+    game.stones.step(game.level, STEP_SECONDS)
+    game.actor.step(game.library.models[game.model_index], game.level, command, mut game.stones)?
 }
 
-fn Game.scene(mut game: Game, mut app: application.App, side: Side, t: f32, w: f32, h: f32, dt: f32) -> application.Scene {
-    let person: view Person = game.bodies.people[game.person]
-    let (seen, focus) = game.eye.frame(game.actor, person, game.yard, t, w, h, dt)
-    let (seen, focus) = if side == .None { (seen, focus) } else { beside(side, game.actor, person) }
-    game.scenery.show(mut app.renderer, game.actor, person, game.stones, game.eye, t)
-    let _ = app.begin_scene(seen)
-    application.Scene { focus_point: focus, sky: game.sky, render_settings: flat_renderer.RenderSettings { exposure: 0.85 } }
+fn Game.update_camera(mut game: Game, fraction: f32, width: f32, height: f32, dt: f32) -> (camera.Camera, math.Vec3) {
+    let body_scale = game.model().scale
+    game.view_camera.update(game.actor, body_scale, game.level, fraction, width, height, dt)
 }
 
-fn window(plan: application.AppConfig, mut app: application.App, mut game: Game) needs { std.sys.Fs, platform.Rt, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
-    let keys = key_map()
-    let actions = controls.Actions.new<PlayerAction>()
-    let help = Help.new(keys)
-    let run = app.open_window(plan)
-    let slow = false
-    let part: u64 = 0
+fn Game.begin_scene(mut game: Game, mut app: application.App, angle: ViewAngle, fraction: f32, width: f32, height: f32, dt: f32) -> application.Scene {
+    let (player_camera, player_focus) = game.update_camera(fraction, width, height, dt)
+    let (scene_camera, focus_point) = if angle == .Player { (player_camera, player_focus) } else { fixed_view(angle, game.actor, game.model().scale) }
+    game.instances.update(mut app.renderer, game.actor, game.library.models[game.model_index], game.stones, game.view_camera, fraction)
+    let _ = app.begin_scene(scene_camera)
+    application.Scene { focus_point, sky: game.sky, render_settings: flat_renderer.RenderSettings { exposure: EXPOSURE } }
+}
+
+fn Game.set_body(mut game: Game, mut renderer: flat_renderer.Renderer, body: u64, is_clothed: bool) needs { platform.Rt, std.tasks.Tasks } fails { data_tables.DataError } {
+    game.model_index = game.library.get_or_create(mut renderer, body, is_clothed)?
+    game.body = body
+    game.is_clothed = is_clothed
+}
+
+fn Game.apply_action(mut game: Game, mut app: application.App, action: PlayerAction) needs { platform.Rt, std.tasks.Tasks } fails { data_tables.DataError } {
+    match action {
+        .Jump => game.actor.start_action(.Jump, mut app.random)?
+        .Shoot => game.actor.start_action(.Shoot, mut app.random)?
+        .Reload => game.actor.start_action(.Reload, mut app.random)?
+        .ToggleRifle => game.actor.start_action(.ToggleRifle, mut app.random)?
+        .Smoke => game.actor.start_action(.Smoke, mut app.random)?
+        .FingerPistol => game.actor.start_action(.FingerPistol, mut app.random)?
+        .ThrowStone => game.actor.start_action(.ThrowStone, mut app.random)?
+        .GetUp => game.actor.start_action(.GetUp, mut app.random)?
+        .ToggleView => { game.actor.is_first_person = !game.actor.is_first_person }
+        .NextBody => {
+            let next_body = (game.body + 1) % BODY_COUNT
+            let is_clothed = game.is_clothed
+            game.set_body(mut app.renderer, next_body, is_clothed)?
+        }
+        .ToggleClothes => {
+            let body = game.body
+            let is_clothed = !game.is_clothed
+            game.set_body(mut app.renderer, body, is_clothed)?
+        }
+        _ => ()
+    }
+}
+
+fn run_window(config: application.AppConfig, mut app: application.App, mut game: Game) needs { platform.Rt, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let player_input = PlayerInput.new()
+    let help_panel = HelpPanel.new()
+    let runner = app.open_window(config)
+    let is_slow_motion = false
     while !app.input.quit_requested {
-        let .Some(context) = app.next_frame(mut run) else { continue }
-        actions.update(keys, app.input, [.Play], context.dt)
-        let told = ""
-        let shoots = app.input.left_pressed && run.is_mouse_locked()
-        if app.input.focus_lost { run.set_mouse_locked(false) } else if app.input.left_pressed { run.set_mouse_locked(true) }
-        if actions.is_pressed(.Quit) { break }
-        if run.is_mouse_locked() { game.eye.rig.rotate(app.input.mouse_delta_x.to_f32() * LOOKS, app.input.mouse_delta_y.to_f32() * LOOKS) }
+        let .Some(context) = app.next_frame(mut runner) else { continue }
+        player_input.update(app.input, context.dt)
+        let captures_mouse = app.input.left_pressed && !runner.is_mouse_locked()
+        if captures_mouse { player_input.actions.consume(.Shoot) }
+        if app.input.focus_lost { runner.set_mouse_locked(false) } else if captures_mouse { runner.set_mouse_locked(true) }
+        if player_input.actions.is_pressed(.Quit) { break }
+        if player_input.actions.is_pressed(.ToggleSlowMotion) {
+            is_slow_motion = !is_slow_motion
+            app.set_time_scale(if is_slow_motion { SLOW_MOTION } else { 1.0 })
+        }
+        if runner.is_mouse_locked() { game.view_camera.rig.rotate(app.input.mouse_delta_x.to_f32() * MOUSE_SENSITIVITY, app.input.mouse_delta_y.to_f32() * MOUSE_SENSITIVITY) }
+        let stick_turn = STICK_LOOK_SPEED * context.dt
+        game.view_camera.rig.rotate(player_input.actions.axis(.LookLeft, .LookRight) * stick_turn, player_input.actions.axis(.LookUp, .LookDown) * stick_turn)
+        let command = MoveCommand {
+            forward: player_input.actions.axis(.Back, .Forward), right: player_input.actions.axis(.Left, .Right), is_running: player_input.actions.is_held(.Run)
+            is_crouching: player_input.actions.is_held(.Crouch), yaw: game.view_camera.yaw(), pitch: game.view_camera.pitch()
+        }
+        let error_message = ""
         try {
-            for action in actions.pressed {
-                match action {
-                    .Jump => game.actor.start_action(.Jump, mut app.random)?
-                    .Smoke => game.actor.start_action(.Smoke, mut app.random)?
-                    .Pistol => game.actor.start_action(.Pistol, mut app.random)?
-                    .Throw => game.actor.start_action(.Throw, mut app.random)?
-                    .Rifle => game.actor.start_action(.Rifle, mut app.random)?
-                    .Reload => game.actor.start_action(.Reload, mut app.random)?
-                    .GetUp => game.actor.start_action(.GetUp, mut app.random)?
-                    .View => { game.actor.first_person = !game.actor.first_person }
-                    .Body => {
-                        game.shape = (game.shape + 1) % SHAPES
-                        game.person = game.bodies.make(mut app.renderer, game.shape, game.clothed)?
-                    }
-                    .Clothes => {
-                        if !game.bodies.has_clothes() { told = "There are no clothes" }
-                        game.clothed = !game.clothed
-                        game.person = game.bodies.make(mut app.renderer, game.shape, game.clothed)?
-                    }
-                    .SlowMotion => {
-                        slow = !slow
-                        part = 0
-                    }
-                    _ => ()
-                }
-            }
-            if shoots { game.actor.start_action(.Shoot, mut app.random)? }
-            let command = Command {
-                move_y: actions.axis(.Back, .Forward), move_x: actions.axis(.Left, .Right), run: actions.is_held(.Run), crouch: actions.is_held(.Crouch), yaw: game.eye.yaw(), pitch: game.eye.pitch()
-            }
-            for _ in 0..app.steps.count {
-                if slow {
-                    part = (part + 1) % SLOWER
-                    if part != 0 { continue }
-                }
-                game.step(command)?
-            }
-        } catch { data_tables.DataError { message } => { told = message.clone() } }
-        let t = if slow { (part.to_f32() + app.steps.fraction) / SLOWER.to_f32() } else { app.steps.fraction }
-        let scene = game.scene(mut app, .None, t, run.window.w.to_f32(), run.window.h.to_f32(), context.dt)
-        help.draw(mut app.canvas, told, context.total_time)
-        app.present(mut run, context, scene)
+            for action in player_input.actions.pressed { game.apply_action(mut app, action)? }
+            for _ in 0..app.steps.count { game.step(command)? }
+        } catch { data_tables.DataError { message } => { error_message = message.clone() } }
+        let scene = game.begin_scene(mut app, .Player, app.steps.fraction, runner.window.w.to_f32(), runner.window.h.to_f32(), context.dt)
+        help_panel.draw(mut app.canvas, player_input.map, app.input.last_device, error_message, context.total_time)
+        app.present(mut runner, context, scene)
     }
-    run.stop()
+    app.stop(mut runner)
 }
 
-fn side_of(given: str) -> Side fails { data_tables.DataError } {
-    match given { "first" | "third" => Side.None, "side" => Side.Right, "front" => Side.Front, "back" => Side.Back, _ => fail data_tables.make_error("a view is first, third, side, front or back, not $given") }
-}
+fn step_count(seconds: f64) -> u64 { std.f64.round(std.f64.max(seconds, 0.0) * 60.0).to_u64() }
 
-fn picture(mut app: application.App, mut game: Game, path: str) needs { std.sys.Clock, platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError, image.Error } {
-    let w = number("--w", 1280.0).to_u64()
-    let h = number("--h", 960.0).to_u64()
-    let name = option("--do") ?? "idle"
-    let given = option("--view") ?? "third"
-    let side = side_of(given)?
-    let play = Play.of(name)?
-    game.actor.first_person = given == "first"
-    play.begin(mut game)
-    let steps = SETTLES + (std.f64.clamp(number("--at", 1.0), 0.0, 60.0) * 60.0).round().to_u64()
-    for k in 0..steps {
-        let command = play.command(mut game, k, mut app.random)?
+fn render_picture(mut app: application.App, mut game: Game, path: str) needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, data_tables.DataError, image.Error } {
+    let width = number_option("--w", 1280.0).to_u64()
+    let height = number_option("--h", 960.0).to_u64()
+    let view_name = option("--view") ?? "third"
+    let angle = view_angle_from_name(view_name)?
+    let script = MotionScript.from_name(option("--do") ?? "idle")?
+    game.actor.is_first_person = view_name == "first"
+    script.place_actor(mut game)
+    let steps = SETTLE_STEPS + step_count(std.f64.min(number_option("--at", 1.0), MAX_PICTURE_TIME))
+    for step in 0..steps {
+        let command = script.command(mut game, step, mut app.random)?
         game.step(command)?
-        let _ = game.eye.frame(game.actor, game.bodies.people[game.person], game.yard, 1.0, w.to_f32(), h.to_f32(), STEP)
+        let _ = game.update_camera(1.0, width.to_f32(), height.to_f32(), STEP_SECONDS)
     }
-    let to = app.renderer.gpu.create_texture(.Bgra8, w, h, true, false)
-    app.begin_frame(w, h, 2.0, steps.to_f32() * STEP)
-    let scene = game.scene(mut app, side, 1.0, w.to_f32(), h.to_f32(), STEP)
-    save(mut app, to, path, w, h, scene)?
+    app.begin_frame(width, height, 2.0, steps.to_f32() * STEP_SECONDS)
+    let scene = game.begin_scene(mut app, angle, 1.0, width.to_f32(), height.to_f32(), STEP_SECONDS)
+    save_picture(mut app, path, width, height, scene)?
 }
 
-fn save(mut app: application.App, to: platform.Texture, path: str, w: u64, h: u64, scene: application.Scene) needs { std.sys.Clock, platform.Rt, std.sys.Fs } fails { std.sys.IoError, image.Error } {
+fn save_picture(mut app: application.App, path: str, width: u64, height: u64, scene: application.Scene) needs { platform.Rt, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, image.Error } {
+    let target = app.renderer.gpu.create_texture(.Bgra8, width, height, true, false)
     let frame = app.renderer.gpu.begin_frame()
-    app.draw(frame, to, scene)
+    app.draw(frame, target, scene)
     let _ = frame.commit_and_measure()
-    std.sys.Fs.write(path, image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: to.read_rgba() })?)?
+    std.sys.Fs.write(path, image.png_encode(image.Image { w: width.to_u32(), h: height.to_u32(), pixels: target.read_rgba() })?)?
 }
