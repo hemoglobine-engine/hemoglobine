@@ -7,7 +7,7 @@ constant float NEAR_FADE_START = 0.4, NEAR_FADE_END = 1.2;
 vertex FallFragment fall_vs(uint vertex_id [[vertex_id]], uint instance_id [[instance_id]], constant View& view [[buffer(VIEW_SLOT)]], FALL_ARGS, SKY_SHELTER_ARGS) {
     float seed = float(instance_id);
     float3 random = float3(hash21(float2(seed, 1.7)), hash21(float2(seed, 5.3)), hash21(float2(seed, 9.1))), extent = fall.extent.xyz;
-    float pace = 0.85 + 0.3 * hash21(float2(seed, 13.9)), angle = random.z * 6.2831853 + fall.seconds * (0.9 + random.x);
+    float pace = (14 + floor(5 * hash21(float2(seed, 13.9)))) / PACE_STEPS, angle = random.z * 6.2831853 + fall.seconds * (0.9 + random.x);
     float3 place = random * extent + fall.offset.xyz * pace + fall.flutter * float3(sin(angle), 0, cos(angle * 0.83));
     float3 share = fract((place - view.eye.xyz) / extent) - 0.5, end = view.eye.xyz + share * extent, start = end - fall.velocity.xyz * (pace * fall.streak_seconds);
     FallFragment out;
