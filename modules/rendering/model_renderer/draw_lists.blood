@@ -1,0 +1,139 @@
+namespace model_renderer
+
+priv const WHOLE_MODEL: u32 = 0xffffffff
+
+// `Transparent` takes the eye of the camera. Its list goes from back to front, and `Renderer.draw_transparent` draws it.
+@derive(Copy) pub enum DrawFilter { Visible, Emissive, Outlined, Transparent(math.Vec3), StaticCaster, DynamicCaster, AnyCaster, CasterNear(math.Vec3, f32, u32) }
+
+// One view of a frame, such as that of the camera or of one lamp. A moving caster up to the distance `within` is a `DynamicCaster`, and all others are a `StaticCaster`. The view leaves out models whose longest side has less than `min_size` meters.
+@derive(Copy) pub struct CullView { pub frustum: camera.Frustum, pub draw_filter: DrawFilter, pub within: f32 = 0.0, pub min_size: f32 = 0.0 }
+
+// Some draws of a list that follow each other, `end` excluded, for a worker that records one part of a pass. `Renderer.draw_count` says how many a list has.
+@derive(Copy) pub struct DrawRange { pub first: u64 = 0, pub end: u64 = std.u64.MAX }
+
+// A level of detail of a model. Its place in `Renderer.lod_draws` is the key that sorts the instances.
+@derive(Copy) struct LodDraw { model: u64, lod: u64, first_index: u64, index_count: u64 }
+
+@derive(Copy) struct DrawCall { level: LodDraw, first_instance: u64, instance_count: u64 }
+
+@derive(Copy) struct TransparentDraw { is_glass: bool, level: LodDraw, first: u64, count: u64 }
+
+@derive(Copy) priv struct TransparentItem { distance: i64, instance: u32, pane: u32 }
+
+// What one view draws. One worker fills it, and it keeps its memory for the next frame.
+struct DrawList {
+    draw_calls: Vec<DrawCall> = []
+    transparent_draws: Vec<TransparentDraw> = []
+    visible_instances: Vec<u32> = []
+    // Where `visible_instances` begins in the buffer that all lists share.
+    first_visible: u64 = 0
+    priv key_starts: Vec<u32> = []
+    priv transparent_items: Vec<TransparentItem> = []
+}
+
+// `rows` has a bit for each row that the view takes, one number for each block.
+fn DrawList.fill(mut list: DrawList, renderer: Renderer, draw_filter: DrawFilter, rows: [u64]) {
+    list.draw_calls.clear()
+    list.transparent_draws.clear()
+    list.visible_instances.clear()
+    if draw_filter is .Transparent(eye) { list.sort_by_distance(renderer, eye, rows) } else { list.sort_by_model(renderer, rows) }
+}
+
+// Counts the instances of each level of detail and then puts each instance into its place, so instances with the same key keep the order of their rows.
+priv fn DrawList.sort_by_model(mut list: DrawList, renderer: Renderer, rows: [u64]) {
+    let key_count = renderer.lod_draws.len()
+    list.key_starts.clear()
+    for _ in 0..key_count + 1 { list.key_starts.push(0) }
+    for number in 0..rows.len() {
+        let rest = rows[number]
+        while rest != 0 {
+            list.key_starts[renderer.blocks[number].lod_keys[rest.trailing_zeros()].to_u64() + 1] += 1
+            rest &= rest - 1
+        }
+    }
+    for key in 0..key_count { list.key_starts[key + 1] += list.key_starts[key] }
+    for _ in 0..list.key_starts[key_count] { list.visible_instances.push(0) }
+    for number in 0..rows.len() {
+        let rest = rows[number]
+        while rest != 0 {
+            let row = rest.trailing_zeros()
+            rest &= rest - 1
+            let key = renderer.blocks[number].lod_keys[row].to_u64()
+            list.visible_instances[list.key_starts[key].to_u64()] = (number * ROWS_PER_BLOCK + row).to_u32()
+            list.key_starts[key] += 1
+        }
+    }
+    let first: u64 = 0
+    for lod_key in 0..key_count {
+        // The start of a key has moved to its end.
+        let end = list.key_starts[lod_key].to_u64()
+        if end > first { list.draw_calls.push(DrawCall { level: renderer.lod_draws[lod_key], first_instance: first, instance_count: end - first }) }
+        first = end
+    }
+}
+
+priv fn DrawList.sort_by_distance(mut list: DrawList, renderer: Renderer, eye: math.Vec3, rows: [u64]) {
+    list.transparent_items.clear()
+    for number in 0..rows.len() {
+        let rest = rows[number]
+        while rest != 0 {
+            let row = rest.trailing_zeros()
+            rest &= rest - 1
+            list.add_transparent_items(renderer, eye, number, row)
+        }
+    }
+    // An unstable sort needs no memory. The instance and the pane decide between equal distances.
+    list.transparent_items.sort_unstable_by { a, b =>
+        if a.distance != b.distance { std.Ord.cmp(b.distance, a.distance) } else if a.instance != b.instance { std.Ord.cmp(a.instance, b.instance) } else { std.Ord.cmp(a.order_in_model(), b.order_in_model()) }
+    }
+    for item in list.transparent_items {
+        let level = renderer.instance_level(item.instance)
+        let first = list.visible_instances.len()
+        list.visible_instances.push(item.instance)
+        if item.pane == WHOLE_MODEL {
+            list.transparent_draws.push(TransparentDraw { is_glass: false, level, first, count: 1 })
+            continue
+        }
+        list.visible_instances.push(renderer.entries[level.model].first_pane + item.pane)
+        let last = list.transparent_draws.len()
+        if last > 0 && list.transparent_draws[last - 1].is_glass && renderer.entries[list.transparent_draws[last - 1].level.model].buffers.id == renderer.entries[level.model].buffers.id {
+            list.transparent_draws[last - 1].count += 1
+        } else {
+            list.transparent_draws.push(TransparentDraw { is_glass: true, level, first, count: 1 })
+        }
+    }
+}
+
+// The model comes before its glass.
+priv fn TransparentItem.order_in_model(item: TransparentItem) -> u64 { if item.pane == WHOLE_MODEL { 0 } else { item.pane.to_u64() + 1 } }
+
+priv fn DrawList.add_transparent_items(mut list: DrawList, renderer: Renderer, eye: math.Vec3, number: u64, row: u64) {
+    let block: view InstanceBlock = renderer.blocks[number]
+    let instance = (number * ROWS_PER_BLOCK + row).to_u32()
+    if block.bits.opaque >> row & 1 == 0 {
+        list.transparent_items.push(TransparentItem { distance: to_millimeters(block.low(row).lerp(block.high(row), 0.5).distance(eye)), instance, pane: WHOLE_MODEL })
+    }
+    let model: view models.Model = renderer.entries[block.models[row].to_u64()].model
+    let detail = block.detail(row)
+    for k in 0..model.panes.len() {
+        let pane = model.panes[k]
+        if detail >= pane.lod_end { continue }
+        let center = block.world_position(row, pane.a.add(pane.b).add(pane.c).scale(1.0 / 3.0), pane.group.to_u64())
+        list.transparent_items.push(TransparentItem { distance: to_millimeters(center.distance(eye)), instance, pane: k.to_u32() })
+    }
+}
+
+priv fn to_millimeters(distance: f32) -> i64 { (distance * 1000.0).to_i64() }
+
+priv fn transform_point(rows: [f32], first: u64, point: math.Vec3) -> math.Vec3 {
+    math.Vec3.new(
+        rows[first] * point.x + rows[first + 1] * point.y + rows[first + 2] * point.z + rows[first + 3],
+        rows[first + 4] * point.x + rows[first + 5] * point.y + rows[first + 6] * point.z + rows[first + 7],
+        rows[first + 8] * point.x + rows[first + 9] * point.y + rows[first + 10] * point.z + rows[first + 11]
+    )
+}
+
+priv fn InstanceBlock.world_position(block: InstanceBlock, row: u64, point: math.Vec3, bone: u64) -> math.Vec3 {
+    let posed = if block.bone_counts[row] > 0 { transform_point(block.bones, (block.first_bones[row].to_u64() + bone) * FLOATS_PER_BONE, point) } else { point }
+    transform_point(block.rows[0..block.rows.len()], row * models.INSTANCE_STRIDE, posed)
+}

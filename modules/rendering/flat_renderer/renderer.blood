@@ -33,6 +33,8 @@ pub struct Renderer {
     pub auto_exposure: AutoExposure
     priv model_pictures: ModelPictures
     priv probe: Probe = Probe {}
+    // The views of the frame, in the order of their lists. It keeps its memory.
+    priv model_views: Vec<model_renderer.CullView> = []
 }
 
 pub const SCENE_COLOR_FORMAT: platform.PixelFormat = .Rgba16F
@@ -60,7 +62,7 @@ priv fn RenderTargets.free(move targets: RenderTargets) needs { platform.Rt } {
     halo.free()
 }
 
-@derive(Copy) priv struct DrawLists { camera: u64, static_casters: u64, dynamic_casters: Option<u64>, skylight: [u64; 24], first_lamp: u64, emissive: Option<u64>, outlined: Option<u64>, probed: Option<ProbeLists> }
+@derive(Copy) priv struct DrawLists { camera: u64, static_casters: u64, dynamic_casters: Option<u64>, skylight: [u64; 24], first_lamp: u64, emissive: Option<u64>, outlined: Option<u64>, transparent: u64, probed: Option<ProbeLists> }
 
 @derive(Copy) pub struct PreparedFrame { priv lists: DrawLists, priv sky: skylight.SkyData, priv settings: RenderSettings }
 
@@ -150,12 +152,20 @@ pub fn Renderer.draw(mut renderer: Renderer, frame: platform.Frame, sky: skyligh
     renderer.draw_output(frame, prepared, to)
 }
 
+// The same as `prepare_on_workers`, on the thread of the caller alone, for a caller that has no workers.
 pub fn Renderer.prepare(
     mut renderer: Renderer, sky: skylight.Sky, render_settings: RenderSettings, focus: math.Vec3, ground_heights: Option<shadows.HeightRange> = .None
 ) -> PreparedFrame needs { platform.Rt } {
+    provide { std.tasks.Tasks.Deterministic } { renderer.prepare_on_workers(sky, render_settings, focus, ground_heights) }
+}
+
+// The workers measure, cull and sort all models of the frame and write their rows.
+pub fn Renderer.prepare_on_workers(
+    mut renderer: Renderer, sky: skylight.Sky, render_settings: RenderSettings, focus: math.Vec3, ground_heights: Option<shadows.HeightRange> = .None
+) -> PreparedFrame needs { platform.Rt, std.tasks.Tasks } {
     renderer.view.set_sun(sky.sun_direction, 1.0)
     renderer.resize_targets()
-    renderer.model_draws.begin_frame(renderer.instances, renderer.view, mut renderer.dynamic_casters)
+    renderer.model_draws.begin_frame_on_workers(renderer.instances, renderer.view, mut renderer.dynamic_casters)
     renderer.character_draws.begin_frame(renderer.characters, renderer.view, mut renderer.dynamic_casters)
     renderer.model_draws.prepare_outlines(renderer.view)
     let heights = renderer.model_draws.static_height_range(focus, shadows.static_reach(renderer.view, focus, SHADOW_FOCUS_RADIUS))
@@ -167,30 +177,46 @@ pub fn Renderer.prepare(
     renderer.decals.prepare(renderer.view)
     renderer.fog.prepare(renderer.view.time)
     let within = renderer.dynamic_casters.max_depth
-    let eye = renderer.model_draws.cull(renderer.view.frustum(), .Visible, within, 0.0)
-    renderer.character_draws.cull(renderer.view.frustum(), .Visible, within)
-    let still = renderer.model_draws.cull(renderer.shadow_view.frustum(), .StaticCaster, within, MIN_CASTER_TEXELS * renderer.sun_shadows.texel_size())
+    // `character_draws` draws the lists with the same numbers, so its views follow in the same order.
+    let views = std.mem.take(mut renderer.model_views)
+    views.clear()
+    let camera_frustum = renderer.view.frustum()
+    views.push(model_renderer.CullView { frustum: camera_frustum, draw_filter: .Visible, within })
+    renderer.character_draws.cull(camera_frustum, .Visible, within)
+    views.push(model_renderer.CullView { frustum: renderer.shadow_view.frustum(), draw_filter: .StaticCaster, within, min_size: MIN_CASTER_TEXELS * renderer.sun_shadows.texel_size() })
     renderer.character_draws.cull(renderer.shadow_view.frustum(), .StaticCaster, within)
-    let moving: Option<u64> = if within > 0.0 { .Some(renderer.model_draws.cull(renderer.dynamic_casters.view.frustum(), .DynamicCaster, within, 0.0)) } else { .None }
-    if within > 0.0 { renderer.character_draws.cull(renderer.dynamic_casters.view.frustum(), .DynamicCaster, within) }
+    let moving: Option<u64> = if within > 0.0 { .Some(views.len()) } else { .None }
+    if within > 0.0 {
+        views.push(model_renderer.CullView { frustum: renderer.dynamic_casters.view.frustum(), draw_filter: .DynamicCaster, within })
+        renderer.character_draws.cull(renderer.dynamic_casters.view.frustum(), .DynamicCaster, within)
+    }
     let above: [u64; 24] = [0; 24]
     for i in 0..skylight.DIRECTION_COUNT {
-        above[i] = renderer.model_draws.cull(renderer.ambient_sky.views[i].frustum(), .AnyCaster, within, MIN_CASTER_TEXELS * skylight.Skylight.texel_size())
+        above[i] = views.len()
+        views.push(model_renderer.CullView { frustum: renderer.ambient_sky.views[i].frustum(), draw_filter: .AnyCaster, within, min_size: MIN_CASTER_TEXELS * skylight.Skylight.texel_size() })
         renderer.character_draws.cull(renderer.ambient_sky.views[i].frustum(), .AnyCaster, within)
     }
+    let first_lamp = views.len()
     for i in 0..renderer.lights.used_cells {
         let cell = renderer.lights.shadow_cells[i]
-        renderer.model_draws.cull(cell.view.frustum(), .CasterNear(cell.position, cell.range, cell.owner_id), within, 0.0)
+        views.push(model_renderer.CullView { frustum: cell.view.frustum(), draw_filter: .CasterNear(cell.position, cell.range, cell.owner_id), within })
         renderer.character_draws.cull(cell.view.frustum(), .CasterNear(cell.position, cell.range, cell.owner_id), within)
     }
-    let emissive: Option<u64> = if renderer.model_draws.has_emission() { .Some(renderer.model_draws.cull(renderer.view.frustum(), .Emissive, within, 0.0)) } else { .None }
-    let outlined: Option<u64> = if renderer.model_draws.outline_count() > 0 { .Some(renderer.model_draws.cull(renderer.view.frustum(), .Outlined, within, 0.0)) } else { .None }
+    let emissive: Option<u64> = if renderer.model_draws.has_emission() { .Some(views.len()) } else { .None }
+    if emissive.is_some() { views.push(model_renderer.CullView { frustum: camera_frustum, draw_filter: .Emissive, within }) }
+    let outlined: Option<u64> = if renderer.model_draws.outline_count() > 0 { .Some(views.len()) } else { .None }
+    if outlined.is_some() { views.push(model_renderer.CullView { frustum: camera_frustum, draw_filter: .Outlined, within }) }
+    let transparent = views.len()
+    views.push(model_renderer.CullView { frustum: camera_frustum, draw_filter: .Transparent(renderer.view.cam.eye) })
+    // These are the first lists since `begin_frame_on_workers`, so the place of a view is the number of its list.
+    let first_list = renderer.model_draws.cull_views(views)
+    assert first_list == 0
+    renderer.model_views = move views
     let probed = renderer.list_probed()
-    renderer.model_draws.sort_transparent(renderer.view)
-    renderer.model_draws.upload()
+    renderer.model_draws.upload_on_workers()
     renderer.character_draws.upload()
     renderer.auto_exposure.prepare(renderer.view.time)
-    let lists = DrawLists { camera: eye, static_casters: still, dynamic_casters: moving, skylight: above, first_lamp: above[skylight.DIRECTION_COUNT - 1] + 1, emissive, outlined, probed }
+    let lists = DrawLists { camera: 0, static_casters: 1, dynamic_casters: moving, skylight: above, first_lamp, emissive, outlined, transparent, probed }
     PreparedFrame { lists, sky: sky.shader_data(), settings: render_settings }
 }
 
@@ -272,7 +298,7 @@ pub fn Renderer.begin_scene_pass(renderer: Renderer, frame: platform.Frame, prep
         pass.set_depth_state(renderer.scene_depth_state)
         renderer.model_draws.draw_shapes(pass, renderer.view, list, renderer.emission_pipeline)
     }
-    renderer.model_draws.draw_transparent(pass, renderer.view, renderer.transparent_pipeline, renderer.textured_transparent_pipeline, renderer.glass_pipeline)
+    renderer.model_draws.draw_transparent(pass, renderer.view, prepared.lists.transparent, renderer.transparent_pipeline, renderer.textured_transparent_pipeline, renderer.glass_pipeline)
     pass.set_depth_state(renderer.scene_depth_state)
     pass.set_cull_mode(.None)
     pass
