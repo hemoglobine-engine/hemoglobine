@@ -77,9 +77,10 @@ A new game needs the core modules. Take the others one by one when the game need
 | `destruction` | Hit points of objects, their damage stages, falling trees and bridges, a pool of destructible objects | `copy_on_write`, `interfaces` |
 | `collision` | Colliders, a compact store for thousands of upright cylinders with foliage, structures made of floors, walls, openings and a centre line, line of sight past them, and moving a point out of a collider | `asset_cache`, `copy_on_write`, `destruction`, `interfaces` |
 | `character_controller` | One body that walks, runs, follows a path, slides, falls, jumps, vaults and climbs over any ground that the game describes | |
-| `easing` | Values that follow a target smoothly | |
+| `easing` | Values that follow a target smoothly, and curves from 0 to 1 | |
 | `interaction` | Interactive objects: ray test, distance, mouse hover, the nearest object of each rank. Timed tasks with progress, a pause and a result | `camera` |
 | `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way | `camera`, `easing`, `geometry`, `interfaces` |
+| `cutscenes` | A timed sequence over the game: camera shots with cuts and blends, fades, black bars, events of the game at a time, a wait for a confirm, pause and skip. It gives values and draws nothing | `camera`, `easing`, `geometry` |
 | `static_world` | A level of boxes, cylinders, walls, floors and ramps on any ground. It answers `character_controller`, `camera_rig` and the shared ground traits: floor under a foot, push out, deep water, overlap, ray test. It makes the tiles for paths. Trigger volumes with enter and leave events | `camera_rig`, `character_controller`, `collision`, `interfaces`, `pathfinding` |
 | `ground_view` | A simple ground for `flat_renderer`: tiles with levels of detail from any `Terrain`, colours from the game, and a flat water surface | `flat_renderer`, `interfaces`, `model_renderer`, `models`, `platform` |
 | `line_renderer` | Lines and dashes in the scene with a width in pixels: in front of objects, faint behind them, or on top of all | `camera`, `platform`, `shader_library` |

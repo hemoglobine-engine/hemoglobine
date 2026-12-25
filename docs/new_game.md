@@ -280,6 +280,33 @@ for event in quest_log.take_events() {
 - The program stops when it asks for a quest that is not in the file.
 - `save_state` and `restore` hold the progress. `restore` gives no events.
 
+## Cutscenes
+
+```blood
+let harbor = cutscenes.Viewpoint { eye: math.Vec3.new(20.0, 9.0, 20.0), target: math.Vec3.ZERO }
+let mara = cutscenes.Viewpoint { eye: math.Vec3.new(3.0, 1.8, 4.0), target: math.Vec3.new(0.0, 1.4, 0.0), fov: 30.0 }
+let cutscene = cutscenes.Cutscene {
+    duration: 9.0, return_duration: 1.5, bar_height: 0.1
+    shots: [cutscenes.Shot { start: 0.0, duration: 5.0, from: harbor, to: mara }, cutscenes.Shot.still(5.0, mara)]
+    fades: [cutscenes.Fade { start: 0.0, duration: 0.0, darkness: 1.0 }, cutscenes.Fade { start: 0.0, duration: 1.5, darkness: 0.0 }]
+    events: [cutscenes.TimedEvent { time: 5.0, event: SceneEvent.Subtitle("My coins!") }, cutscenes.TimedEvent { time: 9.0, event: SceneEvent.StartQuest }]
+}
+player.play(move cutscene)
+player.step(app.steps.seconds)                                       // In each fixed step
+for played in player.take_events() { apply(played.event, played.is_skipped) }
+let scene_view = player.view(game_camera, app.steps.fraction)        // In each frame, also when nothing plays
+let _ = app.begin_scene(scene_view.camera)
+```
+
+- A shot moves from `from` to `to` within `duration` and then stays there. It lasts until the next shot starts. With `blend_duration` it blends from the picture before it, and without it is a cut. The first shot can blend from the camera of the game.
+- `return_duration` blends back to the camera of the game at the end. With 0 it is a cut.
+- The game draws the darkness and the bars. `bar_height` is a part of the height of the picture.
+- `skip` gives all events that are left, in their order, with `is_skipped`. Change the world for each event, but show texts and play sounds only when it is not skipped.
+- At each of `confirm_times` the time stands still until `confirm`. A camera that moves at that moment stops too, so end the shot before it.
+- Shots, fades, events and confirm times stand in the order of time and within `duration`. The program stops in `play` when they do not.
+- A blend keeps the horizon level.
+- `samples/short_story` shows quests, a cutscene and a talk together.
+
 ## Tools for development
 
 - Set `AppConfig.log_folder`, and `App.log` writes a file there with the name of the program. The log of the run before lies beside it as `.previous.log`. In an app bundle take `platform.data_folder("My Game")`, because the folder must be writable.
