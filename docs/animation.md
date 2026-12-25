@@ -41,6 +41,8 @@ An author never writes the angle of a joint. The author writes goals: which hand
 
 The first key names the whole body. In a loop, the last key names all that the keys between have named, so the body returns to the first pose. The breath moves only a bone that is named at both ends. The small noise does the same for the arms, the legs and the head, and never touches the hips or the spine.
 
+An arm that no key names still gives way to the ground: it lies down on it, and it never lifts the body.
+
 A hand goal never bends the spine. When the named bones cannot reach a goal, the build stops: `left hand misses magazine.base by 4.2 cm at 1.57 s: move the goal, or name the spine in this key with body.bend, side or twist`.
 
 1. Write `assets/animation/clips/NAME.json`. Copy `smoke.json` for one hand, `rifle_ready.json` for two hands, `throw_stone.json` for the whole body, `rifle_reload.json` for a thing that changes its place, `get_up.json` for a body on the ground, `death_forward.json` for a body that falls.
@@ -51,6 +53,7 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
    - `body`: `weight` on a foot, `bend`, `twist`, `side`, `turn`, `crouch`. A field that a key leaves out keeps the value of the last key that names it. Write 0 to end it. `"at": []` ends a place of the hips. `pitch` leans the whole body forward: 88 lies face down. `roll` leans it to the side.
      The spine and the hips take these numbers and nothing more. `bend`, `side` and `twist` are the angle of the chest against the hips, added to the posture. To lean the hips too, give `pitch`.
    - `airborne`: no foot carries the body at this key. Between two airborne keys the body stays in the air, so a long fall needs no key in the middle.
+   - `falls`: the body falls from this key to the next one. Nothing keeps its balance there, and the checker asks none.
    - `rests`: the parts of the body that lie on the ground and carry weight, such as `chest`, `hip_l` or `knee_r`, each with a place `at: [x, z]`. A part that rests in two keys at two places slides from one to the other.
    - `look`: where the eyes go. With `sight` the eye stands on the line of that point of a prop. `eye_side` picks the eye: 0.032 is the right one, 0 is the middle of the head.
    - `pass`: the motion goes through this key without a stop.
