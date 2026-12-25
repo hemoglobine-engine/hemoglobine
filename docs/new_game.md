@@ -348,21 +348,21 @@ for i in 0..cars.cars.len() { if cars.cars[i].is_active { draw_car(i, cars.pose(
 ## A minimap
 
 ```blood
-let map = minimap.Minimap.new(minimap.MinimapView { area: ui.Rect { x: 24.0, y: 24.0, w: 180.0, h: 180.0 }, center: math.Vec2.ZERO })
+let small_map = minimap.Minimap.new(minimap.MinimapView { area: ui.Rect { x: 24.0, y: 24.0, w: 180.0, h: 180.0 }, center: math.Vec2.ZERO })
 let lake = minimap.MapArea.new(shore)
 
-map.view.center = player_position                                    // In each frame
-map.view.ahead = look_direction
-map.draw_background(mut app.canvas, theme.surface)
-map.draw_area(mut app.canvas, lake, water_color)
-for edge in network.edges { map.draw_road(mut app.canvas, edge.line, edge.config.half_width, 2.0, theme.muted_text) }
+small_map.view.center = player_position                                    // In each frame
+small_map.view.ahead = look_direction
+small_map.draw_background(mut app.canvas, theme.surface)
+small_map.draw_area(mut app.canvas, lake, water_color)
+for edge in network.edges { small_map.draw_road(mut app.canvas, edge.line, edge.config.half_width, 2.0, theme.muted_text) }
 route_line.clear()
 route.append_rest(mut route_line)
-map.draw_line(mut app.canvas, route_line, 4.0, theme.accent)
-map.draw_dot(mut app.canvas, goal, 4.0, theme.accent, true)
-map.draw_arrow(mut app.canvas, player_position, look_direction, 8.0, theme.text)
-map.draw_frame(mut app.canvas, 2.0, theme.text)
-map.draw_north(mut app.canvas, "N", 12.0, theme.text)
+small_map.draw_line(mut app.canvas, route_line, 4.0, theme.accent)
+small_map.draw_dot(mut app.canvas, goal, 4.0, theme.accent, true)
+small_map.draw_arrow(mut app.canvas, player_position, look_direction, 8.0, theme.text)
+small_map.draw_frame(mut app.canvas, 2.0, theme.text)
+small_map.draw_north(mut app.canvas, "N", 12.0, theme.text)
 ```
 
 - `ahead` is the direction that points up on the map, with a length of 1. Leave it at its default for a map with north at the top.
@@ -709,16 +709,16 @@ A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`
 @derive(std.Json) struct Progress { finished_levels: u64 = 0, scores: save.ScoreTable = save.ScoreTable {} }
 
 let progress = save.DataFile.open(platform.data_folder("My Game"), "progress.json", Progress {})
-let levels = menus.ListPage.new<u64>(menus.ListTexts { title: "Levels" })
+let level_page = menus.ListPage.new<u64>(menus.ListTexts { title: "Levels" })
 let rows = [menus.ListRow { id: i, name: "Level ${i + 1}", is_enabled: i <= progress.value.finished_levels } for i in 0..LEVEL_COUNT]
-levels.open(move rows, now)
+level_page.open(move rows, now)
 
-levels.update(app.canvas, app.canvas.area(), frame_seconds)
-match levels.handle_input(context) {
+level_page.update(app.canvas, app.canvas.area(), frame_seconds)
+match level_page.handle_input(context) {
     .Picked(level) => start_level(level)
     .Back | .Nothing => ()
 }
-levels.draw(mut app.canvas, now)
+level_page.draw(mut app.canvas, now)
 ```
 
 - `Picked` leaves the page open. Call `close` when the level starts.
