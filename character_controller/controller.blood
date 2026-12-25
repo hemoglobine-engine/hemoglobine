@@ -1,12 +1,30 @@
 namespace character_controller
 
-@derive(Copy) priv enum Action { Walk, Jump(Jump, f32), Climb(ClimbState) }
+@derive(Copy) priv enum Action { Walk, Jump(Jump, f32), Climb(ClimbState), Hang(Ledge, f32), ClimbUp(Ledge, f32) }
 
-pub struct Controller { pub body: CharacterBody, pub move_config: MoveConfig, pub jump_config: JumpConfig = JumpConfig {}, pub flat_jump_range: f32 = 2.5, priv action: Action = .Walk }
+pub struct Controller {
+    pub body: CharacterBody
+    pub move_config: MoveConfig
+    pub jump_config: JumpConfig = JumpConfig {}
+    pub flat_jump_range: f32 = 2.5
+    pub ledge_config: Option<LedgeConfig> = .None
+    priv action: Action = .Walk
+    priv regrab_time: f32 = 0.0
+}
+
+priv const HANG_SETTLE_SECONDS: f32 = 0.25
+priv const LEDGE_INPUT_ALIGNMENT: f32 = 0.6
 
 pub fn Controller.new(at: math.Vec2, paces: MoveConfig) -> Controller { Controller { body: CharacterBody.new(at), move_config: paces } }
 
-pub fn Controller.is_busy(walker: Controller) -> bool { walker.action is .Jump(_, _) || walker.action is .Climb(_) }
+pub fn Controller.is_busy(walker: Controller) -> bool { match walker.action { .Walk => false, _ => true } }
+
+pub fn Controller.is_hanging(walker: Controller) -> bool { walker.action is .Hang(_, _) }
+
+pub fn Controller.ledge_climb_progress(walker: Controller) -> Option<f32> {
+    let .Some(by) = walker.ledge_config else { return .None }
+    if walker.action is .ClimbUp(_, seconds) { .Some(std.f32.min(seconds / by.climb_seconds, 1.0)) } else { .None }
+}
 
 pub fn Controller.jump_to<P: Environment + Obstacles>(mut walker: Controller, place: P, goal: math.Vec3) -> JumpBlocker {
     if walker.is_busy() || walker.body.in_air || walker.body.slide_state != .None { return .NoRoom }
@@ -37,10 +55,65 @@ priv fn Controller.move_body_to(mut walker: Controller, p: math.Vec3) {
     walker.body.is_moving = true
 }
 
-pub fn Controller.step<P: Environment>(mut walker: Controller, place: P, wish: Input, dt: f32) -> MoveEvent {
+priv fn Controller.walk<P: Environment + Obstacles>(mut walker: Controller, place: P, wish: Input, dt: f32) -> MoveEvent {
+    let config = walker.move_config
+    let did = walker.body.step(place, config, wish, dt)
+    walker.regrab_time = std.f32.max(walker.regrab_time - dt, 0.0)
+    let .Some(by) = walker.ledge_config else { return did }
+    if !walker.body.in_air || walker.body.vertical_velocity >= 0.0 || walker.regrab_time > 0.0 { return did }
+    let .Some(ledge) = find_ledge(place, by, config.radius, walker.body.position, walker.body.foot_height, wish.direction) else { return did }
+    walker.body.reset_motion()
+    walker.body.vertical_velocity = 0.0
+    walker.body.air_jumps_used = 0
+    walker.body.position = to_2d(ledge.hang_position)
+    walker.body.foot_height = ledge.hang_position.y
+    walker.body.facing = ledge.direction
+    walker.body.is_moving = false
+    walker.action = .Hang(ledge, 0.0)
+    did.grabbed_ledge = true
+    did
+}
+
+priv fn Controller.hold_ledge<P: Environment>(mut walker: Controller, place: P, by: LedgeConfig, held: Ledge, seconds: f32, wish: Input, dt: f32) {
+    let ledge = held.carried(place)
+    let now = seconds + dt
+    walker.move_body_to(ledge.hang_position)
+    walker.body.is_moving = false
+    walker.body.facing = ledge.direction
+    let toward = wish.direction.normalize_or_zero().dot(ledge.direction)
+    if toward < -LEDGE_INPUT_ALIGNMENT {
+        walker.regrab_time = by.regrab_seconds
+        walker.action = .Walk
+    } else if wish.jump || toward > LEDGE_INPUT_ALIGNMENT && now > HANG_SETTLE_SECONDS {
+        walker.action = .ClimbUp(ledge, 0.0)
+    } else { walker.action = .Hang(ledge, now) }
+}
+
+priv fn Controller.climb_ledge<P: Environment>(mut walker: Controller, place: P, by: LedgeConfig, held: Ledge, seconds: f32, dt: f32) -> MoveEvent {
+    let ledge = held.carried(place)
+    let now = seconds + dt
+    walker.move_body_to(ledge.position_at(now / by.climb_seconds))
+    walker.body.facing = ledge.direction
+    walker.action = if now >= by.climb_seconds { .Walk } else { .ClimbUp(ledge, now) }
+    if now >= by.climb_seconds {
+        walker.body.floor = ledge.floor
+        walker.body.in_air = false
+        walker.body.air_jumps_used = 0
+        walker.body.reset_motion()
+    }
+    MoveEvent { distance: walker.body.position.distance(walker.body.previous_position) }
+}
+
+pub fn Controller.step<P: Environment + Obstacles>(mut walker: Controller, place: P, wish: Input, dt: f32) -> MoveEvent {
     let doing = walker.action
+    let ledge_config = walker.ledge_config ?? LedgeConfig {}
     match doing {
-        .Walk => walker.body.step(place, walker.move_config, wish, dt)
+        .Walk => walker.walk(place, wish, dt)
+        .Hang(ledge, seconds) => {
+            walker.hold_ledge(place, ledge_config, ledge, seconds, wish, dt)
+            MoveEvent {}
+        }
+        .ClimbUp(ledge, seconds) => walker.climb_ledge(place, ledge_config, ledge, seconds, dt)
         .Jump(leap, t) => {
             let now = t + dt
             walker.move_body_to(leap.position_at(leap.air_progress(now)))

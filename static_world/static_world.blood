@@ -7,7 +7,7 @@ namespace static_world
     pub view_bounds: Option<(math.Vec2, math.Vec2)> = .None
 }
 
-pub struct StaticWorld<G: interfaces.Terrain> { pub ground: G, pub config: Config, solids: Vec<Solid>, enabled: Vec<bool>, index: CellIndex }
+pub struct StaticWorld<G: interfaces.Terrain> { pub ground: G, pub config: Config, solids: Vec<Solid>, previous_solids: Vec<Solid>, enabled: Vec<bool>, movers: Vec<u32>, index: CellIndex }
 
 @derive(Copy) pub struct RayHit { pub distance: f32, pub solid: Option<u64> }
 
@@ -18,7 +18,54 @@ const FLOOR_TOLERANCE: f32 = 0.001
 pub fn StaticWorld.new<G: interfaces.Terrain>(move solids: Vec<Solid>, move ground: G, config: Config = Config {}) -> StaticWorld<G> {
     let shapes = [solid.shape for solid in solids]
     let count = solids.len()
-    StaticWorld { ground: move ground, config, solids, enabled: Vec.filled(count, true), index: CellIndex.new(shapes, config.cell_size) }
+    let previous_solids = solids.clone()
+    StaticWorld { ground: move ground, config, solids, previous_solids, enabled: Vec.filled(count, true), movers: [], index: CellIndex.new(shapes, config.cell_size) }
+}
+
+pub fn StaticWorld.add_solid<G: interfaces.Terrain>(mut world: StaticWorld<G>, solid: Solid) -> u64 {
+    let i = world.solids.len()
+    world.solids.push(solid)
+    world.previous_solids.push(solid)
+    world.enabled.push(true)
+    world.movers.push(i.to_u32())
+    i
+}
+
+pub fn StaticWorld.solid_pose<G: interfaces.Terrain>(world: StaticWorld<G>, i: u64) -> SolidPose {
+    let shape = world.solids[i].shape
+    SolidPose { solid: i, position: math.Vec3.new(shape.center.x, shape.bottom, shape.center.y), yaw: std.f32.atan2(-shape.axis.y, shape.axis.x) }
+}
+
+priv fn StaticWorld.set_solid_pose<G: interfaces.Terrain>(mut world: StaticWorld<G>, pose: SolidPose) {
+    if !world.movers.contains(pose.solid.to_u32()) { world.movers.push(pose.solid.to_u32()) }
+    let moved = world.solids[pose.solid].at_pose(pose.position, pose.yaw)
+    world.solids[pose.solid] = moved
+}
+
+pub fn StaticWorld.move_solids<G: interfaces.Terrain>(mut world: StaticWorld<G>, poses: [SolidPose]) {
+    for k in 0..world.movers.len() {
+        let i = world.movers[k].to_u64()
+        let last = world.solids[i]
+        world.previous_solids[i] = last
+    }
+    for pose in poses { world.set_solid_pose(pose) }
+}
+
+pub fn StaticWorld.place_solid<G: interfaces.Terrain>(mut world: StaticWorld<G>, pose: SolidPose) {
+    world.set_solid_pose(pose)
+    let placed = world.solids[pose.solid]
+    world.previous_solids[pose.solid] = placed
+}
+
+fn StaticWorld.floor_motion_at<G: interfaces.Terrain>(world: StaticWorld<G>, i: u64, at: math.Vec3) -> character_controller.FloorMotion {
+    let (before, now) = (world.previous_solids[i].shape, world.solids[i].shape)
+    let surface_velocity = world.solids[i].surface_velocity
+    let rise = now.bottom - before.bottom
+    if before.center == now.center && before.axis == now.axis { return character_controller.FloorMotion { offset: math.Vec3.new(0.0, rise, 0.0), surface_velocity } }
+    let from = to_2d(at)
+    let shift = now.center.add(turned_with_axis(from.sub(before.center), before.axis, now.axis)).sub(from)
+    let turn = std.f32.atan2(before.axis.x * now.axis.y - before.axis.y * now.axis.x, before.axis.dot(now.axis))
+    character_controller.FloorMotion { offset: math.Vec3.new(shift.x, rise, shift.y), turn, surface_velocity }
 }
 
 pub fn StaticWorld.solid<G: interfaces.Terrain>(world: StaticWorld<G>, i: u64) -> Solid { world.solids[i] }
@@ -37,17 +84,18 @@ fn StaticWorld.contact<G: interfaces.Terrain>(world: StaticWorld<G>, i: u64, at:
 
 fn StaticWorld.nearest_contact<G: interfaces.Terrain>(world: StaticWorld<G>, at: math.Vec2, radius: f32, foot_height: f32, height: f32, step_height: f32) -> Option<Contact> {
     let best: Option<Contact> = .None
-    let nearest = radius
+    for item in world.movers { best = nearer_contact(best, world.contact(item.to_u64(), at, radius, foot_height, height, step_height)) }
     let range = world.index.range(math.Vec2.new(at.x - radius, at.y - radius), math.Vec2.new(at.x + radius, at.y + radius))
     for r in range.row_start..range.row_end { for c in range.col_start..range.col_end {
-        for item in world.index.items_at(c, r) {
-            let .Some(contact) = world.contact(item.to_u64(), at, radius, foot_height, height, step_height) else { continue }
-            if contact.gap >= nearest { continue }
-            nearest = contact.gap
-            best = .Some(contact)
-        }
+        for item in world.index.items_at(c, r) { best = nearer_contact(best, world.contact(item.to_u64(), at, radius, foot_height, height, step_height)) }
     } }
     best
+}
+
+priv fn nearer_contact(best: Option<Contact>, found: Option<Contact>) -> Option<Contact> {
+    let .Some(contact) = found else { return best }
+    if best is .Some(nearest) { if nearest.gap <= contact.gap { return best } }
+    .Some(contact)
 }
 
 /// Replaces `out` with each enabled solid that blocks movement in the cells of an area.
@@ -60,6 +108,13 @@ pub fn StaticWorld.find_in_area<G: interfaces.Terrain>(world: StaticWorld<G>, mi
             if world.enabled[i] && world.solids[i].shape.blocks_movement && !out.contains(i) { out.push(i) }
         }
     } }
+    for item in world.movers {
+        let i = item.to_u64()
+        let shape = world.solids[i].shape
+        let (low, high) = (shape.center.sub(shape.half_extents()), shape.center.add(shape.half_extents()))
+        if low.x > max.x || high.x < min.x || low.y > max.y || high.y < min.y { continue }
+        if world.enabled[i] && shape.blocks_movement && !out.contains(i) { out.push(i) }
+    }
 }
 
 pub fn StaticWorld.find_overlap<G: interfaces.Terrain>(world: StaticWorld<G>, body: Body) -> Option<u64> {
@@ -85,10 +140,20 @@ fn StaticWorld.nearest_hit<G: interfaces.Terrain>(world: StaticWorld<G>, from: m
     let origin = to_2d(from)
     let way = to_2d(direction)
     let speed = way.length()
-    let .Some((start, stop)) = world.index.clip_ray(origin, way, max_distance, radius) else { return .None }
-    let piece = if speed < 1.0e-6 { std.f32.INFINITY } else { world.index.grid.cell_size / speed }
-    let nearest = stop
+    let nearest = max_distance
     let best: Option<RayHit> = .None
+    for item in world.movers {
+        let i = item.to_u64()
+        let solid = world.solids[i]
+        if !world.enabled[i] || !counts(solid) { continue }
+        let .Some(distance) = solid.ray_distance(from, direction, nearest, radius) else { continue }
+        if distance >= nearest { continue }
+        nearest = distance
+        best = .Some(RayHit { distance, solid: .Some(i) })
+    }
+    let .Some((start, stop)) = world.index.clip_ray(origin, way, nearest, radius) else { return best }
+    let piece = if speed < 1.0e-6 { std.f32.INFINITY } else { world.index.grid.cell_size / speed }
+    nearest = std.f32.min(nearest, stop)
     let t = start
     loop {
         let next = std.f32.min(t + piece, nearest)

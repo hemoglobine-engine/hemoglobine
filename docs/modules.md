@@ -76,12 +76,12 @@ A new game needs the core modules. Take the others one by one when the game need
 | `effects` | Effects that change no rule: particles, droplets, surface marks, footprints, ripples, tracers, throws, ropes | `geometry`, `rand` |
 | `destruction` | Hit points of objects, their damage stages, falling trees and bridges, a pool of destructible objects | `copy_on_write`, `interfaces` |
 | `collision` | Colliders, a compact store for thousands of upright cylinders with foliage, structures made of floors, walls, openings and a centre line, line of sight past them, and moving a point out of a collider | `asset_cache`, `copy_on_write`, `destruction`, `interfaces` |
-| `character_controller` | One body that walks, runs, follows a path, slides, falls, jumps, vaults and climbs over any ground that the game describes | |
+| `character_controller` | One body that walks, runs, follows a path with round corners, slides, falls, jumps, vaults and climbs over any ground that the game describes. Momentum, jump height by key, air jumps, launches, ledges, and floors that move | |
 | `easing` | Values that follow a target smoothly, and curves from 0 to 1 | |
 | `interaction` | Things to use: ray test, distance, mouse hover, and `find_best_target` for the key. The game gives each thing a rank: 0 wins over 1, up to 15, and the nearest one wins in a rank. `None` as the rank means that the thing cannot be used now. The answer is the index in the list of targets, or `None`. Timed tasks with progress, a pause and a result | `camera` |
 | `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way | `camera`, `easing`, `geometry`, `interfaces` |
 | `cutscenes` | A timed sequence over the game: camera shots with cuts and blends, fades, black bars, events of the game at a time, a wait for a confirm, pause and skip. It gives values and draws nothing | `camera`, `easing`, `geometry` |
-| `static_world` | A level of boxes, cylinders, walls, floors and ramps on any ground. It answers `character_controller`, `camera_rig` and the shared ground traits: floor under a foot, push out, deep water, overlap, ray test. It makes the tiles for paths. Trigger volumes with enter and leave events | `camera_rig`, `character_controller`, `collision`, `interfaces`, `pathfinding` |
+| `static_world` | A level of boxes, cylinders, walls, floors and ramps on any ground. It answers `character_controller`, `camera_rig` and the shared ground traits: floor under a foot, push out, deep water, overlap, ray test. Solids that move and turn carry the bodies on them. It makes the tiles for paths. Trigger volumes with a value of the game and enter and leave events | `camera_rig`, `character_controller`, `collision`, `interfaces`, `pathfinding` |
 | `rigid_bodies` | Loose things that fall, bounce, roll, slide, tip over and come to rest: spheres, boxes, cylinders and capsules. They meet a ground, the solids of `static_world` or `collision`, and each other. Impulses, blasts, the push of a character, hits with their strength, bodies that sleep | `collision`, `interfaces`, `static_world` |
 | `ground_view` | A simple ground for `flat_renderer`: tiles with levels of detail from any `Terrain`, colours from the game, and a flat water surface | `flat_renderer`, `interfaces`, `model_renderer`, `models`, `platform` |
 | `line_renderer` | Lines and dashes in the scene with a width in pixels: in front of objects, faint behind them, or on top of all | `camera`, `platform`, `shader_library` |
@@ -154,7 +154,7 @@ A new game needs the core modules. Take the others one by one when the game need
 
 ## A level
 
-`static_world` holds what stands still. The game lists solids and gives a ground, and a cell grid finds the solids. The ground is any `interfaces.Terrain`, for example `interfaces.FlatGround` or `landscape.Terrain`.
+`static_world` holds what blocks a body: what stands still, and platforms and doors that the game moves. The game lists solids and gives a ground, and a cell grid finds the solids. The ground is any `interfaces.Terrain`, for example `interfaces.FlatGround` or `landscape.Terrain`.
 
 ```blood
 let solids = [
@@ -164,7 +164,7 @@ let solids = [
 ]
 let world = static_world.StaticWorld.new(move solids, interfaces.FlatGround { height: -0.2 })
 let place = world.for_body(move_config)
-let exits = static_world.TriggerVolumes.new([static_world.box_shape(math.Vec3.new(9.0, 2.0, 0.0), math.Vec3.new(1.0, 2.0, 2.0), 0.0)])
+let exits = static_world.TriggerVolumes.new([static_world.TriggerVolume { shape: static_world.box_shape(math.Vec3.new(9.0, 2.0, 0.0), math.Vec3.new(1.0, 2.0, 2.0), 0.0), value: "cellar" }])
 let tracker = static_world.TriggerTracker.new()
 let events: Vec<static_world.TriggerEvent> = []
 ```
@@ -184,7 +184,8 @@ tracker.update(exits, 0, static_world.Body { position: math.Vec3.new(body.positi
 - `place.build_tiles(grid)` makes a `pathfinding.TileGrid`. Deep water, steep ground and solids block a tile. After a change such as a closed door, `place.update_tiles(tiles, min, max)` looks at one area again.
 - The tiles hold one layer: the ground and what a body can step on from it. They do not lead to an upper storey.
 - A body walks into water up to `Config.max_wading_depth` and stops there. A floor or a ramp over the water carries it.
-- A body slides down ground that is steeper than `Config.max_slope`, in metres of rise for each metre of way.
+- `move_solids` moves platforms, lifts and sliding doors. `docs/new_game.md` has an example.
+- A body slides down ground and solids that are steeper than `Config.max_slope`, in metres of rise for each metre of way.
 - Each solid takes a material as its last argument. `SurfaceKinds.kind` answers it for steps on that solid.
 - `samples/room` builds its level on flat ground, and `samples/hills` on hills with water.
 
@@ -228,6 +229,11 @@ These traits ask a game about its ground. `static_world` answers all of them. A 
 | `character_controller.Environment.ground_height` | Sliding | The height of the ground without floors |
 | `character_controller.Environment.slope_excess` | Sliding | `.None` where a body can stand. Else how much too steep the ground is |
 | `character_controller.Environment.is_deep_water` | Sliding, the target of a jump, the next points of a path | True where a body cannot stand |
+| `character_controller.Environment.air_floor_at` | Each step in the air, ledges | Ready: `floor_at`. Better with a small step height, or a falling body snaps up to an edge |
+| `character_controller.Environment.push_out_in_air` | Each step in the air | Ready: `push_out`. It needs the same small step height |
+| `character_controller.Environment.headroom_at` | Each step of a rise, ledges | Ready: no ceiling. Else how far the body can rise |
+| `character_controller.Environment.floor_motion` | Each step on a floor, ledges | Ready: the floor stands still. Else how far it carried this point in this step, its turn, and the speed of a belt |
+| `character_controller.Environment.max_floor_slope` | Sliding | Ready: a body never slides on a floor with a `structure`. Else the steepest slope on which it stands |
 
 ## Screens
 
