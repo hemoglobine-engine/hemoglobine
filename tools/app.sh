@@ -66,7 +66,9 @@ if [ -n "$icon" ]; then
 fi
 if [ -n "$(find "$resources" -name '*.slang' -print -quit)" ]; then
 	# Only the program knows the whole source of its shaders. With this word it starts no game: it compiles them into its own app and ends.
-	"$app/Contents/MacOS/$(basename "$program")" --pack-shaders || { rm -r "$app"; fail 'the program cannot compile its shaders'; }
+	"$app/Contents/MacOS/$(basename "$program")" --pack-shaders || { rm -r "$app"; fail 'the program could not put its compiled shaders into the app'; }
+	# An older program does not know the word, runs as a game and can end with 0 too. One that knows it always makes this folder.
+	[ -d "$resources/compiled_shaders" ] || { rm -r "$app"; fail 'the program does not know --pack-shaders. Build it again, and let it call application.App.new'; }
 fi
 codesign --force --sign - "$app"
 du -sh "$app"

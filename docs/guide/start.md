@@ -184,7 +184,7 @@ Now `blood run my_game.main -- --script "wait 1; key SPACE; wait 0.5; shot jump"
 ## Files
 
 - `App.new` goes into the resources of the app bundle, if the program runs from one. So a path such as `assets/models` works from the shell and from Finder.
-- A game that reads files before `App.new` calls `platform.enter_bundle_resources` first.
+- A game that reads files before `App.new` calls `platform.enter_bundle_resources` first. `rules_game.run` does it itself.
 - `platform.data_folder("My Game")` gives the folder for saves and settings.
 - `Settings.save` makes the folder of its file. `Settings.load` fails with `NotFound` on the first start, and the default values stay.
 - `format.clock(day.hour)` gives the time as `07:05`.
