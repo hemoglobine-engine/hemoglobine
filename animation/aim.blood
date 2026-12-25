@@ -1,0 +1,159 @@
+namespace animation
+
+@derive(std.Json) pub struct AimBoneData { pub bone: str, pub yaw: f32 = 1.0, pub pitch: f32 = 1.0 }
+
+@derive(std.Json) pub struct AimData {
+    pub chest: Vec<AimBoneData> = []
+    pub head: Vec<AimBoneData> = []
+    pub yaw_limit: f32 = 75.0
+    pub pitch_up: f32 = 80.0
+    pub pitch_down: f32 = 75.0
+    pub halflife: f32 = 0.05
+    pub speed: f32 = 720.0
+    pub turn_at: f32 = 60.0
+    pub turn_delay: f32 = 0.12
+    pub look_yaw: f32 = 70.0
+    pub look_pitch: f32 = 40.0
+    pub look_release: f32 = 115.0
+    pub look_halflife: f32 = 0.12
+    pub look_speed: f32 = 260.0
+}
+
+@derive(Copy) pub struct AimJoint { pub bone: u32, pub yaw: f32, pub pitch: f32 }
+
+@derive(Copy, Eq) pub enum Turn { Left, Right }
+
+pub struct Aim {
+    pub data: AimData
+    pub chest: Vec<AimJoint>
+    pub head: Vec<AimJoint>
+    pub yaw: Spring = Spring {}
+    pub pitch: Spring = Spring {}
+    waited: f32 = 0.0
+    side: f32 = 0.0
+}
+
+priv fn joints_of(rig: skeleton.Skeleton, data: [AimBoneData], chain: [u32]) -> Vec<AimJoint> fails { records.BadRecord } {
+    let out: Vec<AimJoint> = []
+    if data.len() == 0 { for bone in chain { out.push(AimJoint { bone, yaw: 1.0, pitch: 1.0 }) } }
+    for own in data { out.push(AimJoint { bone: rig.bone(own.bone)?, yaw: std.f32.max(own.yaw, 0.0), pitch: std.f32.max(own.pitch, 0.0) }) }
+    out.sort_by { a, b => a.bone.cmp(b.bone) }
+    let yaw: f32 = 0.0
+    let pitch: f32 = 0.0
+    for i in 0..out.len() {
+        if i > 0 && !rig.under(out[i].bone, out[i - 1].bone) { fail records.bad("aim: ${rig.bones[out[i].bone.to_u64()].name} is not on the chain of the bone before it") }
+        yaw += out[i].yaw
+        pitch += out[i].pitch
+        out[i].yaw = yaw
+        out[i].pitch = pitch
+    }
+    if out.len() > 0 && (yaw <= 0.0 || pitch <= 0.0) { fail records.bad("aim: the weights must be above 0 in sum") }
+    for i in 0..out.len() {
+        out[i].yaw /= yaw
+        out[i].pitch /= pitch
+    }
+    out
+}
+
+pub fn Aim.new(rig: skeleton.Skeleton, data: AimData) -> Aim fails { records.BadRecord } {
+    let chains = Chains.of(rig)
+    let chest = joints_of(rig, data.chest, chains.trunk)?
+    let head = joints_of(rig, data.head, chains.neck)?
+    if chest.len() > 0 && head.len() > 0 && !rig.under(head[0].bone, chest[chest.len() - 1].bone) { fail records.bad("aim: the head must hang on the chest") }
+    Aim { data: data.clone(), chest: move chest, head: move head }
+}
+
+pub fn Aim.step(mut aim: Aim, yaw: f32, pitch: f32, root_turn: f32, dt: f32) -> Option<Turn> {
+    let wanted = wrap(yaw)
+    let size = std.f32.abs(wanted)
+    if size < 2.4 || aim.side == 0.0 { aim.side = if wanted < 0.0 { -1.0 } else { 1.0 } }
+    let limit = aim.data.yaw_limit * RADIANS
+    let clamped = std.f32.min(size, limit) * if size < 2.4 { std.f32.signum(wanted) } else { aim.side }
+    aim.yaw.at -= root_turn
+    aim.yaw.follow_within(clamped, aim.data.halflife, aim.data.speed * RADIANS, dt)
+    aim.yaw.at = std.f32.clamp(aim.yaw.at, -limit, limit)
+    aim.pitch.follow_within(std.f32.clamp(pitch, -aim.data.pitch_down * RADIANS, aim.data.pitch_up * RADIANS), aim.data.halflife, aim.data.speed * RADIANS, dt)
+    if size < aim.data.turn_at * RADIANS {
+        aim.waited = 0.0
+        return .None
+    }
+    aim.waited += dt
+    if aim.waited < aim.data.turn_delay { return .None }
+    .Some(if aim.side > 0.0 { Turn.Left } else { Turn.Right })
+}
+
+pub fn Aim.apply(aim: Aim, rig: skeleton.Skeleton, mut angles: [f32], weight: f32) {
+    if weight <= 0.0 { return }
+    let yaw = aim.yaw.at * weight
+    let pitch = aim.pitch.at * weight
+    let was = math.Quat.IDENTITY
+    let now = math.Quat.IDENTITY
+    let above = skeleton.NONE
+    for joint in aim.chest {
+        let b = joint.bone.to_u64()
+        let between = path_turn(rig, angles, rig.bones[b].parent, above)
+        was = was.mul(between).mul(rig.bones[b].turn(angles)).normalize_or_identity()
+        now = turn_bone(rig, mut angles, b, now.mul(between), view_turn(yaw * joint.yaw, pitch * joint.pitch).mul(was))
+        above = joint.bone
+    }
+    turn_head(rig, mut angles, aim.head, was, now, above, view_turn(yaw, pitch))
+}
+
+priv fn turn_head(rig: skeleton.Skeleton, mut angles: [f32], head: [AimJoint], was: math.Quat, now: math.Quat, above: u32, delta: math.Quat) {
+    let was = was
+    let now = now
+    let above = above
+    for joint in head {
+        let b = joint.bone.to_u64()
+        let between = path_turn(rig, angles, rig.bones[b].parent, above)
+        let own = rig.bones[b].turn(angles)
+        was = was.mul(between).mul(own).normalize_or_identity()
+        let parent = now.mul(between).normalize_or_identity()
+        let goal = parent.mul(own).slerp(delta.mul(was), joint.yaw).normalize_or_identity()
+        now = turn_bone(rig, mut angles, b, parent, goal)
+        above = joint.bone
+    }
+}
+
+pub struct LookAt { yaw: Spring = Spring {}, pitch: Spring = Spring {}, share: Spring = Spring {} }
+
+pub fn LookAt.step(mut look: LookAt, aim: Aim, rig: skeleton.Skeleton, pose: skeleton.Pose, target: Option<math.Vec3>, dt: f32) {
+    if aim.head.len() == 0 { return }
+    let chest = rig.bones[aim.head[0].bone.to_u64()].parent
+    let (front, level) = if chest == skeleton.NONE { (0.0f32, 0.0f32) } else { facing(pose.global[chest.to_u64()].q) }
+    let eye = rig.site_at(pose, rig.eye)
+    let seen = false
+    if target is .Some(at) {
+        let way = at.sub(eye.p)
+        let far = way.length()
+        let yaw = wrap(std.f32.atan2(-way.x, -way.z) - front)
+        if far > 0.05 && std.f32.abs(yaw) < aim.data.look_release * RADIANS {
+            seen = true
+            let most = aim.data.look_yaw * RADIANS
+            let steep = aim.data.look_pitch * RADIANS
+            let pitch = std.f32.asin(std.f32.clamp(way.y / far, -1.0, 1.0)) - level
+            if look.share.at < 0.02 {
+                let (own, up) = facing(eye.q)
+                look.yaw = Spring { at: wrap(own - front) }
+                look.pitch = Spring { at: up - level }
+            }
+            look.yaw.follow_within(std.f32.clamp(yaw, -most, most), aim.data.look_halflife, aim.data.look_speed * RADIANS, dt)
+            look.pitch.follow_within(std.f32.clamp(pitch, -steep, steep), aim.data.look_halflife, aim.data.look_speed * RADIANS, dt)
+        }
+    }
+    look.share.follow(if seen { 1.0 } else { 0.0 }, aim.data.look_halflife, dt)
+}
+
+pub fn LookAt.apply(look: LookAt, aim: Aim, rig: skeleton.Skeleton, mut angles: [f32], weight: f32) {
+    let share = std.f32.clamp(look.share.at * weight, 0.0, 1.0)
+    if share <= 1.0e-3 || aim.head.len() == 0 { return }
+    let chest = rig.bones[aim.head[0].bone.to_u64()].parent
+    let parent = path_turn(rig, angles, chest, skeleton.NONE)
+    let (front, level) = facing(parent)
+    let last = aim.head[aim.head.len() - 1].bone
+    let (yaw, pitch) = facing(path_turn(rig, angles, last, skeleton.NONE))
+    let to_yaw = yaw + wrap(front + look.yaw.at - yaw) * share
+    let to_pitch = std.f32.lerp(pitch, level + look.pitch.at, share)
+    let delta = view_turn(to_yaw, to_pitch).mul(view_turn(yaw, pitch).conjugate())
+    turn_head(rig, mut angles, aim.head, parent, parent, chest, delta)
+}
