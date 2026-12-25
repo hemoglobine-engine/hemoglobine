@@ -1,0 +1,138 @@
+namespace legged_locomotion
+
+priv const DT: f32 = 1.0 / 60.0
+priv const STEP_COUNT: u64 = 480
+priv const FIRST_PORTRAIT_STEP: u64 = 200
+priv const UNEQUIP_STEP: u64 = 240
+priv const WALK_SPEED: f32 = 1.2
+priv const TURN_SPEED: f32 = 0.2
+priv const ROBOT_ID: str = "KV-7"
+priv const ROCK: u64 = 1
+priv const DUST_PARTICLES: u64 = 0
+priv const LAYER_SYMBOLS: [str; 4] = ["|", "#", "=", "O"]
+
+@derive(Copy) struct MoonSurface {}
+
+impl interfaces.Terrain for MoonSurface {
+    fn height(moon: MoonSurface, position: math.Vec2) -> f32 { 0.2 * std.f32.sin(position.x * 0.7) * std.f32.cos(position.y * 0.5) }
+    fn slope(moon: MoonSurface, position: math.Vec2) -> math.Vec2 {
+        math.Vec2.new(0.14 * std.f32.cos(position.x * 0.7) * std.f32.cos(position.y * 0.5), -0.1 * std.f32.sin(position.x * 0.7) * std.f32.sin(position.y * 0.5))
+    }
+    fn kind(moon: MoonSurface, position: math.Vec2) -> u64 { if std.f32.sin(position.x * 1.7 + position.y) > 0.5 { ROCK } else { 0 } }
+}
+
+struct GroundEffects {
+    dust: effects.Particles
+    cracks: effects.Rings
+    footprints: effects.Trail<u64>
+    rng: rand.Pcg
+}
+
+priv fn GroundEffects.new() -> GroundEffects {
+    let dust = effects.ParticleKind { count: 5, rise_speed: effects.Range { min: 0.4, max: 0.9 }, lifetime: effects.Range { min: 1.0, max: 2.0 }, gravity: 1.6 }
+    GroundEffects { dust: effects.Particles.new([dust]), cracks: effects.Rings.new(16), footprints: effects.Trail.new(256), rng: rand.Pcg.new(7) }
+}
+
+priv fn GroundEffects.add_footstep(mut ground: GroundEffects, leg: u64, position: math.Vec3, heading: f32, is_rock: bool) {
+    ground.footprints.add(position, heading, leg)
+    if is_rock { ground.cracks.add(effects.Ring { position, start_radius: 0.1, end_radius: 0.7, lifetime: 1.5 }) } else { ground.dust.emit_burst(DUST_PARTICLES, position, .None, mut ground.rng) }
+}
+
+priv fn print(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+priv fn skin_point(bones: [f32], weights: appearance.BoneWeights, point: math.Vec3) -> math.Vec3 {
+    let result = math.Vec3.ZERO
+    for i in 0..4 {
+        let start = weights.bones[i].to_u64() * 12
+        let m = bones[start..start + 12]
+        let moved = [m[row * 4] * point.x + m[row * 4 + 1] * point.y + m[row * 4 + 2] * point.z + m[row * 4 + 3] for row in 0..3]
+        result = result.add(math.Vec3.new(moved[0], moved[1], moved[2]).scale(weights.weights[i]))
+    }
+    result
+}
+
+priv fn print_portrait(layers: [appearance.Layer], garments: appearance.GarmentLibrary, figure: appearance.LimbFigure, bones: [f32]) needs { std.sys.Stdio } {
+    let framing = portrait.Framing { heading: 35.0, pitch: 18.0, supersampling: 1, ..portrait.Framing.from_height_range(-0.3, 2.1, 72.0, 48.0) }
+    let view = camera.View.new()
+    framing.apply_to_view(mut view, math.Vec3.Y)
+    let canvas = TextCanvas.new(72, 24)
+    let legend: Vec<str> = []
+    for i in 0..layers.len() {
+        legend.push("${LAYER_SYMBOLS[i]} ${layers[i].model}")
+        for (_, mesh) in layers[i].fit_to(figure, garments).meshes {
+            let points = [skin_point(bones, mesh.weights[k], mesh.points[k]) for k in 0..mesh.points.len()]
+            for t in 0..mesh.indices.len() / 3 {
+                let corner = [points[mesh.indices[t * 3 + k].to_u64()] for k in 0..3]
+                canvas.draw_triangle(view, corner[0], corner[1], corner[2], LAYER_SYMBOLS[i])
+            }
+        }
+    }
+    print("Portrait (${std.text.join(legend, ", ")}):")
+    canvas.print()
+}
+
+priv fn print_footprints(footprints: effects.Trail<u64>) needs { std.sys.Stdio } {
+    print("${footprints.all.len()} footprints from above, each with its leg number:")
+    let canvas = TextCanvas.new(100, 24)
+    for footprint in footprints.all { canvas.draw_point((footprint.position.x + 1.5) * 9.0, (footprint.position.z + 1.5) * 3.0, -footprint.serial.to_f32(), "${footprint.data + 1}") }
+    canvas.print()
+}
+
+priv fn run() needs { std.sys.Stdio } fails { skeleton.RigError } {
+    let rig = build_robot_rig()?
+    let figure = build_robot_figure(rig)
+    let garments = build_robot_garments(rig)
+    let looks = robot_looks()
+    let look = looks.generate(ROBOT_ID)
+    print("The name $ROBOT_ID always gives the same look: paint ${looks.selected_feature(look, "paint")}, radio ${looks.selected_feature(look, "radio")}, ${look.trait_values[0]} scratches")
+    let parts: Vec<appearance.BodyPart> = [appearance.BodyPart { model: "frame" }]
+    for part in look.parts { parts.push(part.clone()) }
+    let outfit = appearance.Outfit {}
+    let _ = outfit.equip(appearance.EquippedItem { slot: "body", model: "armor", thickness: 0.05 })
+    let _ = outfit.equip(appearance.EquippedItem { slot: "back", model: "tank" })
+
+    let moon = MoonSurface {}
+    let ground = GroundEffects.new()
+    let robot = locomotion.LeggedBody.new(0.3)
+    let position = math.Vec2.ZERO
+    let heading: f32 = 0.0
+    let step_counts: Vec<u32> = Vec.filled(LEG_COUNT, 0)
+    print("The robot walks in a curve. Three legs step at a time:")
+    for step in 0..STEP_COUNT {
+        if step == UNEQUIP_STEP {
+            let _ = outfit.unequip("back")
+            print("The tank is unequipped, so the antenna under it becomes visible")
+        }
+        heading += TURN_SPEED * DT
+        position = position.add(geometry.direction_from_angle(heading).scale(WALK_SPEED * DT))
+        robot.step(rig, locomotion.GaitInput { position, heading }, [], moon, DT)
+        ground.dust.step(DT)
+        ground.cracks.step(DT)
+        let steps: Vec<str> = []
+        for leg in 0..LEG_COUNT {
+            if robot.feet[leg].step_count == step_counts[leg] { continue }
+            step_counts[leg] = robot.feet[leg].step_count
+            let foot = robot.feet[leg].position
+            let is_rock = moon.kind(geometry.xz(foot)) == ROCK
+            ground.add_footstep(leg, foot, heading, is_rock)
+            steps.push("${leg_name(leg)} on ${if is_rock { "rock" } else { "dust" }}")
+        }
+        if steps.len() > 0 { print("  ${format.decimal(step.to_f32() * DT, 2)} s: ${std.text.join(steps, ", ")}. Active effects: ${ground.dust.all.len()} dust particles, ${ground.cracks.all.len()} cracks") }
+        if step == FIRST_PORTRAIT_STEP || step + 1 == STEP_COUNT {
+            let bones: Vec<f32> = []
+            robot.write_bones(rig, mut bones)
+            print_portrait(appearance.build_layers(robot_slots(), parts, outfit), garments, figure, bones)
+        }
+    }
+    print_footprints(ground.footprints)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try { run()? } catch {
+        skeleton.RigError { message } => {
+            print("Invalid rig: $message")
+            return 1
+        }
+    }
+    0
+}
