@@ -43,7 +43,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `audio` | Loads and synthesises sounds, plays them by group and in 3D, loops, engine sounds, music with crossfades, streamed files, loudness. A sound has a priority, a shortest interval and a voice limit. `Setup` gives a typed handle for each sound, and `Player.load_sound` adds one later. `PrototypeSound` and `PrototypeLoop` have made sounds for a game with no recordings, and `Gearbox` makes the engine sound of a car | `interfaces`, `platform`, `rand` |
 | `fonts` | Font reader, fallback fonts for characters that the main font lacks, rasteriser, glyph atlas that drops the rows of glyphs which no frame has used for the longest time | |
 | `models` | `.body` models, their levels of detail, and texture coordinates for a model that has textures | |
-| `skeleton` | `.bdc` rigs, clips, and poses for jointed models | |
+| `skeleton` | `.bdc` rigs, clips, and poses for jointed models, from clips or from the places of the joints | |
 | `fps` | Frame counter: frames per second and the longest frame | |
 | `resolution_scale` | Render scale, fixed or by a target frame time | `platform` |
 | `time_of_day` | Date, hour and sun position. `Calendar` is a short year of four seasons, with an event at the end of each day and at each new season | |
@@ -52,7 +52,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `ui` | Canvas, shapes, text that stays sharp when it turns or grows, line breaks, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones. The shape of a screen: its input, its area, its fade, the focus for keys and gamepad, and the stack of open screens. Layers that draw over each other, a layout by content, and a size of the interface that the player sets | `controls`, `fonts`, `geometry`, `platform`, `shader_library` |
 | `debug` | For development: a panel of live values with buttons, sliders and lines of text, and a profiler. The profiler measures the time and the memory allocations of named parts of a frame on the CPU, takes the GPU time of each render pass, and draws both as a table | `platform`, `ui` |
 | `shadows` | Shadow maps of the sun, for static and for moving objects. With the heights of what takes shadows, the static map stays sharp under a low sun | `camera`, `platform` |
-| `lighting` | Lamps and their shadow maps | `camera`, `platform` |
+| `lighting` | Lamps and their shadow maps, with ready values for a lamp, a torch and a headlight | `camera`, `platform` |
 | `skylight` | Sky colours by hour, and light from the open sky. Clouds dim the sun and gray the sky | `camera`, `platform`, `shader_library`, `time_of_day` |
 | `model_renderer` | Loads groups of models, keeps their instances behind handles, each with a scale for each axis, a tint, light of its own, a flash and an outline, and draws them in few calls, for the camera and for each shadow map. `InstanceSet` shows a list of the game that grows and shrinks, and removes a whole level in one call. Sorts transparent models and glass. Reads the PNG and JPEG textures of the models on all cores and makes their mip levels | `camera`, `models`, `platform`, `shader_library`, `shadows`, `skeleton` |
 | `replay` | Scripts that press keys and gamepad buttons and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `platform`, `rand` |

@@ -669,6 +669,54 @@ app.renderer.instances.update(hovered) { mut instance => instance.outline = .Som
 - A frame without an outline costs nothing, and a frame without a flash and without emissive light costs nothing.
 - `samples/tactics` has outlines and a flash, and the lanterns of `samples/short_story` give light.
 
+## Lamps
+
+```blood
+app.renderer.lights.add_static("kitchen", lighting.Light.lamp(position))
+app.renderer.lights.add_dynamic(lighting.Light.torch(hand_position))
+app.renderer.lights.add_dynamic(lighting.Light { owner_id: CAR_OWNER, ..lighting.Light.headlight(position, direction) })
+```
+
+- A static light stays, and `set_enabled` turns it on and off by its id. A dynamic light lasts for one frame.
+- A surface that faces the light gets `color / (distance² + 0.15)`, so half as much at 1.4 times the distance. The sun at noon has about 3, and the moon less than 0.1.
+- `range` only ends the light: it takes about 12 % at the middle of the range and all at the end. A larger `range` makes a lamp reach farther, not brighter.
+- The colours of the three lights, for the brightest channel:
+
+| Light | `color` | At 1 m | At 3 m | At 10 m | `range` |
+|---|---|---|---|---|---|
+| `lamp`, for a room | 1.5 | 1.3 | 0.15 | | 7 m |
+| `torch`, a flame in the hand | 2.6 | 2.2 | 0.28 | | 9 m |
+| `headlight`, a beam | 16 | 14 | 1.7 | 0.16 | 45 m |
+
+- `cone_angle` is the angle from the middle of a beam to its rim, in radians. The beam gets weaker toward the rim. An angle of 0 gives light to all sides.
+- `is_omnidirectional` also gives shadows above the lamp. Leave it off for a lamp below a ceiling, and it needs less.
+- The nearest 12 lamps count. `app.renderer.lights.dropped_count` says how many were left out.
+
+## Posing a figure of rigid parts
+
+`skeleton.RigidSkin` moves the parts of a model that has one part for each joint, such as a door or a wooden figure:
+
+```blood
+let skin = skeleton.RigidSkin.new(rig, app.renderer.model_draws.part_names(model))?
+app.renderer.instances.update(figure) { mut instance => skin.pose(rig, [(walk_clip, seconds, 1.0)], mut instance.pose) }
+```
+
+A game that places the joints itself calls the two halves of `pose` and changes the joints between them:
+
+```blood
+let head = rig.get_bone("head")?
+skin.sample(rig, [(walk_clip, seconds, 1.0)])
+let neck = skin.joint(head)
+skin.set_joint(head, skeleton.BoneTransform { position: neck.position, rotation: neck.rotation.mul(look_rotation) })
+app.renderer.instances.update(figure) { mut instance => skin.write_pose(mut instance.pose) }
+```
+
+- A joint is a place and a rotation in the space of the model: metres from the origin of the model. So `joint` also says where a hand holds a tool.
+- Without a clip, `sample(rig, [])` gives the rest pose.
+- `set_joint` moves only this joint. Set the joints below it too, for example the hand after the arm.
+- `ModelInstance.pose` holds something else: how far each part moved from its rest pose. `write_pose` calculates that. Do not write joints into `pose` yourself.
+- A model without a rig file gets its rig from `skeleton.Rig.from_joints(joints, [])`, with one joint for each part.
+
 ## Exposure
 
 - `app.renderer.auto_exposure` follows the brightness of the lighter half of the picture. A black part, such as fog of war, does not count. So a dark room and a sunny yard both read well.
