@@ -95,7 +95,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `water_view` | The water surface as triangles, and marks that drift with the flow | `camera`, `landscape`, `platform`, `polygons`, `rand`, `water` |
 | `plants` | Plants from areas: density, clearings, sizes and species from a seed, turf with soft edges, row patterns, trunks as colliders | `asset_cache`, `interfaces`, `polygons`, `rand` |
 | `plants_view` | Plant rendering: chunks near the camera, fewer plants far away, trees sorted from front to back for the camera and for the sun | `asset_cache`, `camera`, `landscape`, `platform`, `polygons`, `tile_streaming` |
-| `weather` | Weather types, transitions, wind, gusts, a forecast, wet and snowy ground | `rand` |
+| `weather` | Weather types, transitions, wind, gusts, a saved forecast that picks the next weather, wet and snowy ground | `rand` |
 | `weather_view` | Rain and snow in the view, gusts as lines, dry areas, roofs that catch snow | `camera`, `interfaces`, `models`, `platform`, `rand`, `weather` |
 
 ### Genre: the rules and screens of role-playing, survival and tactics games
