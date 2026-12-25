@@ -35,7 +35,7 @@ mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/
 | `inventory_containers` | Puts the same items into a backpack with cells, a belt with slots and an unlimited chest. Then it equips a helmet and a rifle, and shrinks the backpack | `format`, `inventory` |
 | `dialogue_tree` | Plays two conversations with a guard from `dialogue.json`: conditions, a skill check, and flags that the second conversation remembers. `0,1` as argument picks the answers | `data_tables`, `dialogue` |
 | `save_and_replay` | Drills through ice. A script presses the keys, saves and loads a slot. Then an input bot plays at random and looks for faults. Script commands as argument replace the script, for example `"keys D 5; status"` | `format`, `menus`, `platform`, `replay`, `save`, `settings` |
-| `duel` | ROW | |
+| `turn_based_combat` | Five ships fight in turns by initiative, with two actions in each turn. It shows the turn order bar, target selection by keys, action points and the combat log | `hud`, `interfaces`, `platform`, `turns`, `turns_screen` |
 | `papers` | ROW | |
 | `harbour` | ROW | |
 | `island` | ROW | |
