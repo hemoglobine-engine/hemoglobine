@@ -411,3 +411,9 @@ The date, hour and latitude come from `time_of_day.Day`. The year defaults to 20
 With an atmosphere, set the cover from 0 to 1 with `Sky.with_clouds` or `RenderSettings.cloud_cover`. The larger value wins. `Air.cloud_wind` gives the velocity along x and z in meters per second. `Air.cloud_quality` chooses the samples along a ray. Low takes 16, Medium (the default) takes 32, High takes 64 and Highest takes 96. With no atmosphere, both cover controls work as before.
 
 Look for **cloud noise** and **cloud weather** in the profiler the first time the sky has clouds. **Cloud shadows** and **cloud view** run each frame with clouds. The cloud view covers the whole sky. Standalone pictures and the first frame trace every direction in the map. During continuous motion the renderer updates one texel in four and reuses the other three from the previous frame, allowing for wind and camera movement.
+
+## Inspect model files offline
+
+Build the inspector with `~/.blood/bin/blood build inspect_models.main --release -o out/inspect_models`. Pass the folder of model files and the model names without endings, for example `out/inspect_models samples/room/assets/models parquet windows`. For a scene that names models by instance or `metadata/model`, use `out/inspect_models samples/room/assets/models --scene samples/room/assets/room.tscn`.
+
+The inspector loads the models and decodes each distinct texture with the same readers as `App.load_models`. It reports the mesh sizes, material counts, texture dimensions and mip counts. It opens no window or graphics device.
