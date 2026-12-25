@@ -36,7 +36,7 @@ An author never writes the angle of a joint. The author writes goals: which hand
 | `feet` | that leg |
 | `look` | the neck and the head |
 | `body.bend`, `side`, `twist` | the spine |
-| `body.at`, `crouch`, `weight`, `pitch`, `roll`, `turn` | the hips, and the legs that keep the feet on their places |
+| `body.at`, `crouch`, `weight`, `pitch`, `roll`, `turn`, `firm` | the hips, and the legs that keep the feet on their places |
 | `rests` | the hips, the spine and the legs, because the ground decides how they lie |
 
 The first key names the whole body. In a loop, the last key names all that the keys between have named, so the body returns to the first pose. The breath moves only a bone that is named at both ends. The small noise does the same for the arms, the legs and the head, and never touches the hips or the spine.
@@ -50,25 +50,37 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
    - `hands`: which `point` of the hand or of the held prop goes `to` which site (`mouth`, `chest`, `world`), and `at` which place.
    - `out` and `up` of a hand turn it. `out` is where the point looks. For the `palm`, `out` is where the palm looks, and `up` is the side of the thumb, not the fingers.
      A wrist bends back by 68 degrees at most, so a flat palm cannot stay on the ground when the shoulder passes over it. Let the hand roll over its fingers: turn `out` back by the angle of the roll (25 degrees in `get_up.json`), raise `at` so that the knuckles stay in place, and name the gesture `push`, which bends the fingers back by 20 degrees at the knuckles.
-   - `feet`: the place and the angle of a foot. A foot that no key moves stays on the ground. A foot with `"free": true` has no goal, for example when the body lies.
-   - `body`: `weight` on a foot, `bend`, `twist`, `side`, `turn`, `crouch`. A field that a key leaves out keeps the value of the last key that names it. Write 0 to end it. `"at": []` ends a place of the hips. `pitch` leans the whole body forward: 88 lies face down. `roll` leans it to the side.
+     A hand on the ground carries weight only from a key to the next one with the same goal and the same gesture.
+   - `feet`: the place and the angle of a foot. A foot that no key moves stays on the ground. A foot with `"free": true` has no goal, for example when the body lies. With a `pitch` above 0 the toes stay level with the ground. In the air or in water give `toe` the same angle as `pitch`, and the toes go on in the line of the foot. `roll` tips the foot about its own length, for a leg that lies turned out, as in `crawl.json`.
+   - `body`: `weight` on a foot, `bend`, `twist`, `side`, `turn`, `crouch`. A field that a key leaves out keeps the value of the last key that names it. Write 0 to end it. The solver gives the trunk away first when goals disagree. `firm` 3 makes it hold the hips and the chest three times as hard, for a kneel or a sit that must stay upright. Name both feet in such a key: a leg that a key leaves out keeps its last angles, and the hips bend around it. `at` counts from the middle between the two feet, a free foot too, so a foot that moves takes the hips with it. `"at": []` ends a place of the hips. `pitch` leans the whole body forward: 88 lies face down. `roll` leans it to the side. On an animal with two pairs of legs, `roll` turns the body about its long axis: 90 lies on the right side, -90 on the left side.
      The spine and the hips take these numbers and nothing more. `bend`, `side` and `twist` are the angle of the chest against the hips, added to the posture. To lean the hips too, give `pitch`.
-   - `airborne`: no foot carries the body at this key. Between two airborne keys the body stays in the air, so a long fall needs no key in the middle.
+   - `airborne`: no foot carries the body at this key: he jumps, or water, a rope, a slope or another person carries him. Between two airborne keys the body stays in the air, so a long fall needs no key in the middle.
    - `falls`: the body falls from this key to the next one. Nothing keeps its balance there, and the checker asks none.
    - `rests`: the parts of the body that lie on the ground and carry weight, such as `chest`, `hip_l` or `knee_r`, each with a place `at: [x, z]`. A part that rests in two keys at two places slides from one to the other.
-   - `look`: where the eyes go. With `sight` the eye stands on the line of that point of a prop. `eye_side` picks the eye: 0.032 is the right one, 0 is the middle of the head.
+   - `look`: where the eyes go.
    - `pass`: the motion goes through this key without a stop.
 3. Name the held props in `held`, with a grip of the prop. Never write an angle of a finger. A hand comes to a prop along the normal of its palm, opens before the grip and closes at the grip. No key has to say that.
 4. Build and check it: `samples/studio/run.sh build NAME`. The command names each fault with its time and its limit. Below the faults of a refused clip it prints the six largest costs at the time of the first fault, each with the name of its rule. The rule with the largest cost is the one to change.
 5. Correct the goals until the check says `passed`. `samples/studio/run.sh keys NAME FILE` shows the key poses, and what each goal costs. Two large numbers are two goals that pull against each other.
-6. Look at the contact sheet `out/NAME.png`: three sides and the first person. The check cannot see that a motion is ugly.
-7. Copy the clip to `assets/animation/built`. Add it to `humanoid.states.json` as a state, or play it in a slot such as `upper_body`.
+6. Look at the contact sheet `out/NAME.png`: the front, the side and the back. A clip is made for the view from outside. The check cannot see that a motion is ugly.
+7. Copy `NAME.clip` and `NAME.sources` to `assets/animation/built`. The second file holds a hash of all sources of the clip, and `tools/modules.py` refuses a built clip whose sources have changed. Add it to `humanoid.states.json` as a state, or play it in a slot such as `upper_body`.
 8. To show a clip in your own code, call `Clip.pose_at(clip, rig, time, mut pose)`. It applies the root too. Never sample the angles and apply them by hand. `Clip.event_time(name)` gives the time of an event.
 9. Measure it in motion: `samples/animation/run.sh --measure NAME --at 4` prints the worst jump of a joint and the longest slide of a foot. `--stress 60` does this with random input. It counts each sole at the height of the ground, so toes that drag on purpose in `get_up` count as a slide.
 
 Never call a clip good before steps 4, 6 and 9. Never loosen a limit to pass the check.
 
-A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with its speed, its cycle and the share of time on the ground. For a walk, `stance_knee` gives the bend of the knee in degrees in the middle of the stance (5 to 10). The height of the hips follows from it. Then add it to a blend space in `humanoid.states.json`.
+A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with its speed, its cycle and the share of time on the ground. The arms follow the legs: a hand is most ahead when the foot of the other side is. `clearance` is the height of the foot in the air, and `clearance_pace` moves its highest point: below 0.8 it comes earlier. For a walk, `stance_knee` gives the bend of the knee in degrees in the middle of the stance (5 to 10). The height of the hips follows from it. Then add it to a blend space in `humanoid.states.json`.
+
+In a gait with a flight (`duty` below 0.5), the height of the body follows from the time when each foot lands and from its own `duty`. `pitch` rocks the trunk about the centre of mass once in each cycle: `middle` and `degrees` lean it forward, and `at` is the phase at which the chest is lowest. A gallop needs it: the chest is up when the hind legs push, and down when the fore legs carry. `rounds` (60) is the most rounds that the solver may take. The studio prints how many it took: at the limit the solve was cut off, so give a gallop more.
+
+A gait also makes the motions that repeat without a step. `swings` moves a joint by a cosine: `middle` and `degrees` give its range, `times` how often it goes in one cycle, and `at` the phase of its highest value.
+
+- `"duty": 1` with `"speed": 0` keeps all feet on the ground, for an animal that stands, grazes or beats its wings on the spot.
+- `"airborne": true` gives the feet no goal and the check no ground. The legs keep the angles of the posture, and `bounce` lifts the body once in each cycle. A wing beat, a glide and a swim are such gaits. A creature without feet needs it in all its gaits.
+- `look` is the weight of the look straight ahead (1). Give 0 when the posture says where the head is.
+- `hip_drop` lowers the hip of the leg that swings, in degrees.
+- `chest_side` leans the chest to his left all the time, in degrees.
+- `chest_sway` leans the chest over the foot that carries, in degrees.
 
 ## Correct an animation by hand
 
@@ -91,8 +103,8 @@ A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with it
    - A clip that changes a prop for a new one, such as `rifle_reload`, has six events: `NAME_out`, `NAME_at_opening`, `NAME_stored`, `NAME_taken`, `NAME_clear` and `NAME_in`. `retarget.PropSwap.from_clip` reads them.
    - `PropSwap.is_prop_hidden` is true from `NAME_stored` to `NAME_taken`. The game hides the prop then.
    - `Container.place_at` gives the place of the prop at a pocket. A long prop slides down through the hand until its top is below the opening. `Clip.event_time` gives the time of any event.
-   - `Retargeter.keep_prop_out_of_trunk` keeps a carried prop its own thickness away from the trunk, and tilts it when only one end is in the way. The end that goes into its `Container` is free. The opening lies on the clothes, so it also tells how thick they are.
-   - `Retargeter.carry_to_container` joins these rules for the whole way: out of the well (`PropWell`), clear of the trunk and the clothes, into the container and back with the new prop. The game gives the container and the prop in the rest pose of the body, and gets the place of the prop. It puts the hand on it. `CarriedProp.slide` is how far the prop has slid through the hand.
+   - `Retargeter.keep_prop_out_of_trunk` keeps a carried prop its own thickness away from the trunk, and tilts it when only one end is in the way. The end that goes into its `Container` is free. The opening lies on the clothes, so it also tells how thick they are there. `front_depth_at` tells how far the clothed front stands before the spine at any other point.
+   - `Retargeter.carry_to_container` joins these rules for the whole way: out of the well (`PropWell`), clear of the trunk and the clothes, into the container and back with the new prop. The game gives the container, the prop and the depth of the clothed front at each height in the rest pose of the body (0 where it does not know it), and gets the place of the prop. It puts the hand on it. `CarriedProp.slide` is how far the prop has slid through the hand.
    - `Retargeter.trunk_frame` gives the frame of the trunk at a height of the rest pose. A pocket on the hips goes with the hips, and one above `TargetBody.chest_height` goes with the chest.
    - `exit_well_straight` keeps a prop on its own axis until it is out of a deep well, such as the grip of a pistol. `clearance` is 0 inside the well and 1 outside.
 5. Add a model with the same name to `samples/animation/models`, or let `models.sh` make one from the shapes.
@@ -120,7 +132,7 @@ A person is a list of sliders between -1 and 1, such as `weight`, `muscle`, `sho
 
 ## Add a creature
 
-The dog is the example. Its files are `assets/skeletons/dog.json`, `assets/animation/dog/` and `assets/bodies/dog*`.
+The dog is the example. Its files are `assets/skeletons/dog.json`, `assets/animation/dog/` and `assets/bodies/dog*`. The goose is the example of a body with two legs and two wings. It has no body mesh. The bird hops: in its gait `hop` both feet have the same `lands`. The fish has no feet, so all its gaits are `airborne`. Its length is 1, and the game scales it.
 
 1. Write `assets/skeletons/NAME.json`: bones with `flex`, `side` and `twist` limits, the mass of each part, `feet`, `limbs`, `sites` with an eye, and capsules. The origin lies on the ground under the centre of mass.
 2. Write `assets/animation/NAME/`: `gaits.json`, `style.json` with one posture, `limits.json` for the checker, `states.json`, `masks.json`, `foot_ik.json` and `clips/`.
@@ -133,11 +145,74 @@ The dog is the example. Its files are `assets/skeletons/dog.json`, `assets/anima
 These functions place a limb each frame, before `locomotion.solve_limb`:
 
 - `locomotion.bend_to_ground` gives the bend direction for a limb that lies on the ground. The knee or the elbow comes to the given height above the ground. If the limb is bent too much for that, the joint goes out to the given side.
+- `locomotion.LimbRanges.solve` is the last step for each arm and each leg of a game character. It keeps the limits of the skeleton file in the shoulder, elbow and wrist, or in the hip, knee and ankle. The elbow or the knee swings aside first. When that is not enough, the hand or the foot stays short of its target. No bone changes its length.
+- `Trunk.constrain` does the same for the spine: the trunk keeps its length, a bent trunk is shorter from end to end, and the chest stays inside the limits of the spine against the pelvis.
+- `Skeleton.joint_range` and `Skeleton.chain_range` give these limits for one joint or for a row of joints, for a body whose bones rest in another direction. `JointRange.excess` measures how far a turn is past them.
 - `locomotion.limit_knee_out` turns the bend direction of a leg back until the thigh is turned outward in the hip joint by 52 degrees at most.
-- `CrawlingLegs.hips_shift` gives the roll and the lift of the hips of a crawling person. The hips roll away from the leg that is drawn up, so that its thigh is bent in the hip and not only turned outward. When both knees are out, the hips rise.
+- `locomotion.crawl_draws` gives how far each leg of a crawling person is drawn up, from the phase of the gait and the weight of the move. The legs are half a cycle apart, and both are straight at rest. `crawl_roll` gives the roll of the pelvis to the side of the straight leg, 25 degrees at most, so that the hip of the drawn leg comes up.
+- `CrawlingBody.leg` places a leg of a crawling person by its joint angles, from the hip joint to the foot: the thigh goes out to the side and turns outward, the knee lies on the ground, and each angle stays in the range of the skeleton. The leg follows the body and has no foot target in the world. The result holds the ankle, the bend direction for `solve_limb` and the turn of the foot.
 - `Stance.drag_share` is the part of a swing in which the foot is dragged behind the body before the leg is drawn up. So one leg is straight while the other one pushes.
 - `locomotion.kneeling_hip_height` gives the height of the hip joint of a person on one knee, whose rear knee and shin lie on the ground.
 - `skeleton.flat_hand_rotation` turns a hand from the direction of its fingers and the direction of its palm, for a palm on a surface.
+
+## Fit a clip to the situation
+
+`samples/warping/run.sh NAME` prints what each technique changes, as a number with it and without it.
+
+### End a motion on a target (motion warping)
+
+A clip source can name windows beside its `events`: `"warp_windows": [{"name": "landing", "from": 0.2, "to": 1.1}]`. The times are seconds of the clip. The build refuses a window that lies outside the clip.
+
+1. Play the clip in a slot with `root_motion: true`.
+2. After each `Animator.step`, call `Animator.warp_root(set, body, scale, targets)`. `body` is the place of the person in the world. An `animation.WarpTarget` gives a place and a turn for the name of a window.
+3. Move the person by the `RootStep` that comes back: `root` on the ground, already multiplied by `scale`, and `rise` in height.
+
+- At the end of the window the person stands exactly on the target. A target that moves is followed.
+- The correction grows with the way that the root travels, so a foot that stands is not pushed. In a window where the root does not travel, it grows with the time.
+- Without a target for the window, the clip plays as it is.
+- A window that is still open when the slot starts to blend out ends there, and the person is on the target at that time.
+- `Clip.warp_window(name)` fails when the clip has no such window. Call it once at load.
+
+### Play a clip by distance (distance matching)
+
+A start, a stop or a landing goes by the metres that are left, not by the time. A state with one `clip` and `"loops": false` says so in the states file: `"distance": {"by": "stop_distance", "kind": "stop"}`. `by` is a number parameter that the game sets before each step.
+
+| `kind` | What the parameter holds | What the clip does |
+|---|---|---|
+| `start` | The speed in metres a second | It goes on by the metres that the body covers. The play rate stays between `least_rate` (0.6) and `most_rate` (1.35) |
+| `stop` | The metres to the stopping point | It shows the pose that has as many metres left |
+| `land` | The metres down to the ground | It shows the pose whose lowest foot is as high above the ground |
+
+- `event` names the event of the arrival. Without it, the arrival is the end of the travel, or the first contact of a foot for `land`. After the arrival the clip plays by time.
+- The clip never plays backward. When the distance grows, it waits.
+- A value below 0 means that the distance is not known. The clip then plays by time. Give it when a person stops short of the point.
+- Divide each distance by the scale of the body.
+- For a slot, call `Animator.drive_slot(slot, time)` before each step. `DistanceCurve.of_travel` and `of_height` measure a clip once at load, and `DistanceCurve.time_at` gives the time for a distance.
+
+### Fit the stride to the speed (stride warping)
+
+`animation.PoseWarping` works on the joint angles after `Animator.step` and before aim, look and `FootIk`. Each leg goes through `ik.LimbSolvers`, so no joint passes its limit.
+
+```blood
+let warping = animation.PoseWarping.new(skeleton, animation.PoseWarpData {})
+// In each step. `angles` holds a copy of `animator.output()`.
+warping.step(skeleton, mut limbs, mut angles, mut pose, animation.WarpMotion { clip: animator.root, velocity, yaw, ground, weight }, seconds)
+```
+
+- `velocity` is the real speed to the right and forward, divided by the scale of the body. `yaw` is the turn of the body, and `ground` is the normal of the ground in the world.
+- `weight` is 1 for a person who walks, runs or crouches on the ground. Give 0 in the air, in water, on a ladder, in a seat and for a person who lies.
+- The blend space picks the clips first, then the play rate follows the speed. The stride takes what is left, 20 percent at most (`most_stride`). So it works at speeds that are too slow or too fast for the clips. Between two clips it changes nothing.
+- A longer stride lowers the hips, by 7 percent of the leg at most (`most_drop`).
+- Call `reset` after a teleport.
+
+### Turn the legs to the way of travel (orientation warping)
+
+`PoseWarping` also turns the hips and the legs when the person moves in another direction than the body faces, and it leans the body in a turn. Before `Animator.step`, set the parameters `velocity_x` and `velocity_y` to the result of `PoseWarping.clip_velocity(velocity)`. Up to 36 degrees (`most_turn`) off the front or the back, the blend space then plays only the clip that goes forward or backward, and the hips turn. Beyond that the clips to the side come in, and the turn ends at 90 degrees.
+
+- The hips turn as far as the spine can turn the chest back, and the legs do the rest. So the chest and the aim stay where they were, and the feet step along the hips.
+- In a turn the body leans about its ankles. The angle that the turn needs is the push to the side against the gravity, counted up to 15 degrees (`most_lean`). The body shows half of it (`lean_share`), so 7.5 degrees at most. `lean_halflife` sets how slowly the lean follows the turn.
+- The hips lean into a hill by a fifth of its slope (`slope_lean`), and the trunk by half of that. For the height of the hips on a slope set `FootIk.slope`.
+- The turn follows the speed that the game gives. Give a speed that grows and turns with a limit, not one that jumps.
 
 ## Place the hips of a person who stands or moves
 
@@ -158,7 +233,7 @@ The game gives the places on its own bodies and guns. The gun points along -Z.
 - `Trunk.shoulder_stock` gives the place of the gun whose butt sits in the pocket of the shoulder. The pocket is a place from the neck in the space of the chest. Use a pocket farther out for the carry than for the aim, so that the elbow stays outside and the eye still comes behind the sights. `Stock` holds the butt and half the size of its plate, so that the plate lies on the chest and not in it.
 - `SupportHand.step` holds the handguard with the other hand, between `SupportGrip.front` and `SupportGrip.rear`. When the arm does not reach, the hand slides back, and then `SupportHold.pull` brings the gun closer. Add `pull` to the place of the gun. With `aim` 1 the pull goes only along the barrel, so it never moves the sights away from the eye. `weight` is the share of the hand that holds the gun.
 - `Trunk.bring_sight_to_eye` moves an aimed gun until the point `SightFit.sight` is at the eye. That point is the top of the rear sight, or the middle of the scope when the gun has one. `play` says how far the gun may move to the side and up. A gun with `is_shouldered` slides along the chest, so the butt stays in the shoulder.
-- `Trunk.lay_cheek_on_stock` then turns the head by 15 degrees at most, until the eye is on the line of the sights. The game gives the place of the eye for a turn of the head.
+- `Trunk.lay_cheek_on_stock` then turns the head by 20 degrees at most, until the eye is on the line of the sights. The game gives the place of the eye for a turn of the head.
 - `GunElbow.TRIGGER_HAND` and `GunElbow.SUPPORT_HAND` give the direction of each elbow in the carry, in the aim and for a person who lies. They are for a person who shoots with the right hand.
 
 ## Known limits
@@ -194,6 +269,8 @@ The next faults come from `animation_check.motion_faults`. It needs only a list 
 | | A knee that bends 15 degrees or more, against the hips | 55 degrees |
 | | A foot against its knee, as a turn about the shin | 45 degrees |
 | | The foot of a straight leg against the hips, as a turn about the leg | 75 degrees |
+| `joint limit` | How far each joint of a character is past its range (`BodyMoment.joint_excesses`). The game gives the angles. A clip of the engine has its own check of the joints | 2 degrees |
+| `stretched bone` | The change of the length of a thigh or a shin from the first moment, and how much longer the trunk is than `BodyMoment.trunk_length` | 1 cm |
 | `floating prop` | The distance from the nearest palm to a grip | 6 cm |
 | `hand off the grip` | A palm that rests on a long prop for 0.2 s, away from its grips | 6 cm |
 | `eye off the sights` | The distance from the eye to the line of the sights for 0.2 s, in moments with a `sight_line` | 1.5 cm |
@@ -204,8 +281,29 @@ The next faults come from `animation_check.motion_faults`. It needs only a list 
 | | The bend of the carrying knee in that walk, as the legs pass and as the heel lands | 20 degrees |
 | | How far the hips turn and tilt from side to side. The two limits are for the turn and for the tilt (`MotionLimits.walk_hips_turn`, `walk_hips_tilt`, `run_hips_turn`, `run_hips_tilt`) | walk: 6 and 4 degrees, run: 10 and 6 degrees |
 | | The angle between the line from foot to foot and the way the hips face, at the longest point of a step of 35 cm or more. The feet of a walk, a run or a walk with fast turns must step along the hips (`MotionLimits.diagonal_step`, `GaitKind.Weave`) | 25 degrees |
+| | The angle between a leg with its foot down and the trunk, seen along the front of the hips, in a walk, a run or a walk with fast turns. The two limits are for one leg and for both legs that slant to the same side (`MotionLimits.leg_slant`, `both_legs_slant`) | 12 and 6 degrees |
 
-`animation_check.strap_faults` needs a list of `StrapMoment`: the points of a strap and the limbs near it, all in the space of the prop. It reports `strap through a limb` when a limb goes through the strap between two moments. A limb that leaves past its own end is no fault.
+A crawl (`GaitKind.Crawl`) has its own faults in place of those of the other gaits. `animation_check.lying_faults` measures a person who lies still. Heights count from `BodyMoment.ground`.
+
+| Fault | What it measures | Limit |
+|---|---|---|
+| `wrong gait` in a crawl | The height of the hips | 22 cm (`crawl_hips`) |
+| | The bend of the straighter leg at the best moment for each side. The drawn leg must bend 45 degrees more than the other (`crawl_draw`) | 30 degrees (`crawl_straight_knee`) |
+| | The median height of each elbow, and of each knee while its leg is drawn up, over its height at rest (`elbow_rest`, `knee_rest`) | 5 cm (`off_ground`) |
+| | The height of the lower ankle | 13 cm (`crawl_boots`) |
+| `wrong lying pose` | The height of the hips | 20 cm (`lying_hips`) |
+| | The median height of each elbow and each knee over its height at rest | 5 cm (`off_ground`) |
+| | The bend of each knee | 25 degrees (`lying_knee`) |
+
+`animation_check.strap_faults` needs a list of `StrapMoment`: the points of a strap, the limbs near it with their radius, other surfaces that can hold it up, the shape of the prop and the way down, all in the space of the prop. A moment without `surfaces` and `prop_shape` is allowed.
+
+| Fault | What it measures | Limit |
+|---|---|---|
+| `strap through a limb` | How often a limb goes through the strap between two moments. A limb that leaves past its own end is no fault | 0 times |
+| `hidden strap` | How long the lowest point of the strap hangs less than a third of its free depth below the lower end, with no limb and no surface under the strap that holds it up | 0.2 s |
+| | How long more than a third of the strap is inside the prop, held up or not | 0.2 s |
+
+The free depth is the depth at which a strap of that length hangs between those two ends. A strap that has less than 3 cm of free depth is never called hidden for its depth.
 
 - `hand off the grip` leaves out a hand that holds another prop, such as a magazine: `BodyMoment.holds_other_prop`. With `PropMoment.support_rear` the hand may rest anywhere between `support` and that point.
 - `sway` and `crooked stance` leave out 0.4 s before a foot lifts and after it lands. The weight must move there.
@@ -214,7 +312,7 @@ The next faults come from `animation_check.motion_faults`. It needs only a list 
 - `twisted body` counts for a body that lies or falls too.
 - The bend of a knee starts at the hip joint of the measured body: `BodyMoment.thighs`.
 - `wrong gait` counts only for a clip that loops, travels and holds no prop. `motion_faults` does not measure it.
-- A game measures the gait of its own characters with `GaitKind.faults`. `GaitKind` says which faults count: the swing of the hips in `Walk`, `Crouch` and `Run`, and the carrying knee only in `Walk`. A built clip on the body of a game has passed the check of the swing before: give `is_checked_clip`. `BodyMoment.feet_down` says which foot is on the ground, and `BodyMoment.planted` which foot stays on its place in the whole motion.
+- A game measures the gait of its own characters with `GaitKind.faults`. `GaitKind` says which faults count: the swing of the hips in `Walk`, `Crouch` and `Run`, a hand that swings with the foot of its own side in `Walk` and `Run` without a prop, and the carrying knee only in `Walk`. `Crawl` has only its own faults. A built clip on the body of a game has passed the check of the swing before: give `is_checked_clip`. `BodyMoment.feet_down` says which foot is on the ground, and `BodyMoment.planted` which foot stays on its place in the whole motion.
 - `GaitKind.carrying_knee` gives the bend of the knee as the legs pass and as the heel lands, and `animation_check.hip_move` gives how far the hips move and turn from the first moment. Use them for a report without a limit.
 - A shoulder at the butt holds a prop alone for 0.25 s, no longer.
 - A prop needs the points `muzzle` and `butt` for the last two faults.

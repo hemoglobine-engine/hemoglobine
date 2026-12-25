@@ -34,7 +34,7 @@ struct Waiting { call: agent_protocol.Call, wait: Wait, since: u64, reported: u6
 priv struct RememberedPicture { name: str, picture: inspection.Picture }
 
 // A picture that becomes a PNG at the end of the turn, beside all others of that turn.
-struct OpenPicture { call: agent_protocol.Call, picture: inspection.Picture, pixels: u64, words: str }
+struct OpenPicture { call: agent_protocol.Call, picture: inspection.Picture, pixels: u64, words: str, scope: AnswerScope }
 
 priv struct StaleNote { game: u64, checked: u64, note: str }
 
@@ -56,6 +56,9 @@ struct Server {
     last_game: u64 = 0
     replacements: Vec<Replacement> = []
     departures: Vec<Departure> = []
+    answers: Vec<OpenAnswer> = []
+    watches: Vec<LevelWatch> = []
+    game_levels: Vec<GameLevel> = []
 }
 
 fn Server.new(move connection: agent_protocol.Connection, move bench: workbench.Workbench) -> Server { Server { connection: move connection, bench: move bench } }
@@ -65,9 +68,9 @@ fn Server.wait_for(mut server: Server, call: agent_protocol.Call, move wait: Wai
     server.waiting.push(Waiting { call, wait: move wait, since: now, reported: now })
 }
 
-fn Server.say(mut server: Server, call: agent_protocol.Call, text: str) { server.connection.answer(call, [.Text("$text")]) }
+fn Server.say(mut server: Server, call: agent_protocol.Call, text: str, scope: AnswerScope = .Other) { server.answer(call, [.Text("$text")], scope) }
 
-fn Server.refuse(mut server: Server, call: agent_protocol.Call, text: str) { server.connection.answer(call, [.Text("$text")], true) }
+fn Server.refuse(mut server: Server, call: agent_protocol.Call, text: str, scope: AnswerScope = .Other) { server.answer(call, [.Text("$text")], scope, true) }
 
 fn Server.say_result(mut server: Server, call: agent_protocol.Call, result: Result<str, str>) {
     match result {
@@ -103,6 +106,7 @@ priv fn fields_without(value: std.json.Value, names: [str]) -> str {
 
 // Nobody waits for the call any more. A job that only served this call ends.
 priv fn Server.forget(mut server: Server, call: agent_protocol.Call) needs { std.sys.Process, std.sys.Fs } {
+    server.answers.retain({ answer => answer.call != call })
     let waiting = std.mem.take(mut server.waiting)
     let unwanted: Vec<u64> = []
     for item in move waiting {
@@ -132,6 +136,7 @@ fn Server.leave_folder(mut server: Server) needs { platform.Rt } {
     server.replacements.clear()
     server.pictures.clear()
     server.notes.clear()
+    server.game_levels.clear()
     server.turn_editors()
 }
 
@@ -181,6 +186,10 @@ fn Server.call_game(mut server: Server, call: agent_protocol.Call, given: std.js
         .Ok(target) => match target {
             .Game(found) => found
             .Project(index) => {
+                if server.level_refusal(.Some(index)) is .Some(reason) {
+                    server.refuse(call, reason)
+                    return
+                }
                 let started = server.bench.start_game(index, workbench.StartOptions {})
                 if server.bench.find_game(started) is .Some(at) { words = start_words(server.bench.games[at]) }
                 started
@@ -218,6 +227,10 @@ fn Server.start_game(mut server: Server, call: agent_protocol.Call, arguments: s
                 return
             }
         }
+    }
+    if server.level_refusal(.Some(index)) is .Some(reason) {
+        server.refuse(call, reason)
+        return
     }
     let options = workbench.StartOptions { has_window: data_flag(arguments, "window"), arguments: data_tables.optional_texts(arguments, "arguments") }
     options.width = data_tables.number_or(arguments, "width", 1600.0).to_u64()
@@ -268,6 +281,7 @@ fn Server.update(mut server: Server) needs { platform.Rt, std.sys.Process, std.s
     server.finish_lost_starts()
     for departure in std.mem.take(mut server.departures) { server.turn_to(departure.call, departure.root) }
     server.answer_pictures()
+    server.send_answers(replies)
 }
 
 // A game that hangs says nothing. One that only takes its time answers this question at once.
@@ -368,9 +382,9 @@ priv fn Server.answer_from(mut server: Server, call: agent_protocol.Call, replie
     match hear(replies, game, request) {
         .Says(value) => {
             let note = if data_tables.contains_name(WARNED_COMMANDS, command) { server.stale_note(game) } else { "" }
-            if command == "look" { server.answer_look(call, game, value, look, words, note) } else { server.say(call, "$words${show_reply(command, value)}$note") }
+            if command == "look" { server.answer_look(call, game, value, look, words, note) } else { server.say(call, "$words${show_reply(command, value)}$note", .Game(game)) }
         }
-        .Refuses(reason) => server.refuse(call, "$words$reason")
+        .Refuses(reason) => server.refuse(call, "$words$reason", .Game(game))
         .Waits => return false
     }
     true
@@ -398,7 +412,7 @@ priv fn Server.answer_look(mut server: Server, call: agent_protocol.Call, game: 
         server.pictures.retain({ old => old.name != look.remember })
         server.pictures.push(RememberedPicture { name: look.remember.clone(), picture: taken.clone() })
     }
-    server.open_pictures.push(OpenPicture { call, picture: move taken, pixels: look.pixels, words: "${"$words${reply.show()}$comparison$note".trim()}" })
+    server.open_pictures.push(OpenPicture { call, picture: move taken, pixels: look.pixels, words: "${"$words${reply.show()}$comparison$note".trim()}", scope: .Game(game) })
 }
 
 // Each core makes one PNG, so ten looks of one turn take little longer than one.
@@ -406,7 +420,7 @@ priv fn Server.answer_pictures(mut server: Server) needs { std.tasks.Tasks } {
     let open = std.mem.take(mut server.open_pictures)
     if open.len() == 0 { return }
     let files: Vec<Option<Vec<u8>>> = std.tasks.par_map(open.view_of(), { one => one.picture.to_png(one.pixels) })
-    for i in 0..open.len() { if files[i] is .Some(png) { server.connection.answer(open[i].call, [.Text(open[i].words.clone()), .Png(png.clone())]) } else { server.refuse(open[i].call, "the picture does not fit into a PNG") } }
+    for i in 0..open.len() { if files[i] is .Some(png) { server.answer(open[i].call, [.Text(open[i].words.clone()), .Png(png.clone())], open[i].scope) } else { server.refuse(open[i].call, "the picture does not fit into a PNG") } }
 }
 
 priv fn Server.compare(server: Server, picture: inspection.Picture, name: str) -> str {
@@ -422,6 +436,6 @@ fn Server.close(move server: Server) needs { platform.Rt, std.sys.Process, std.s
     let Server { bench, editors, own_editors, .. } = move server
     close_editors(move editors, move own_editors)
     let own: Vec<u64> = [game.number for game in bench.games if game.is_own && game.is_offscreen && game.state != .Ended]
-    for number in own { bench.quit_game(number) }
+    for number in own { let _ = bench.quit_game(number) }
     bench.close()
 }

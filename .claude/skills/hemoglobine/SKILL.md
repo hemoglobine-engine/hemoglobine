@@ -15,7 +15,8 @@ Hemoglobine is a game engine in Blood for macOS. The MCP server `hemoglobine` re
 | What are its calls? | `reference` with `modules`, or with `find` for one name |
 | How do the parts work together? | `guide`, first without arguments, then `page` and `section` |
 | Does my code compile? | `check_code`, after each change. It takes under a second |
-| Does my change work? | `start_game`, then `check`, then `look` at the one thing. See the skill `hemoglobine-verify` |
+| Are the levels right? | `check_levels`, first after each change of a level, its kinds or its models. It needs no game and takes milliseconds |
+| Does my change work? | `check_levels`, then `start_game` and `check` for what the files cannot know, and `look` only for a question of looks. See the skill `hemoglobine-verify` |
 | What is slow? | `profile` |
 | What does the game hold now? | `values`, `find`, `texts`, `log` |
 | What does the person see and mean by "this"? | `editor` with `state` or `look`. It says what they have open and selected |
@@ -38,4 +39,4 @@ A person works in the editor, `tools/editor.sh`. It shows the running game and w
 
 ## Before you say that it is done
 
-`check_code`, `lint_code`, `run_tests` for the files that you changed, `check_modules` for a change in the engine, and a `check` in the running game for everything that a player can see or feel. These calls overlap, so send them together.
+`check_code`, `lint_code`, `run_tests` for the files that you changed, `check_levels` for a change of a level or of what it is made of, `check_modules` for a change in the engine, and a `check` in the running game for everything that a player can see or feel and the files cannot know. These calls overlap, so send them together.

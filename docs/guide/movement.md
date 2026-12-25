@@ -144,8 +144,72 @@ app.renderer.characters[0].hidden_parts = character.head
 - `animator.play(animations, "upper_body", "smoke", animation.PlayOptions {})?` plays a clip over the walk.
 - Keep the poses of the last two steps and show the pose between them with `app.steps.fraction`. Otherwise the body stutters on a fast screen.
 - In third person, set `hidden_parts` back to 0. `animation.fit_view` turns the trunk and the arms with the camera, so that the hands show in first person.
-- A rifle sling or a bag strap is an `animation.Strap.new(path, animation.StrapData {})`. `path` goes from swivel to swivel in the space of the prop. In each rule step, `StrapSwing.step` takes the place of the prop, an extra swing in radians, the obstacles as `animation.StrapObstacle` capsules and the step time. The strap hangs down. A limb that comes near pushes it, and the strap stays on its side of that limb until the limb leaves its reach. It starts outside all limbs. Between two limbs with no free angle it lies flat along the prop until they leave. The first 16 capsules count, and each capsule must keep its place in the list. `StrapSwing.offset` is the place of the strap in the space of the prop. Before that place, apply `StrapSwing.stretch` to each point and axis of the strap: it holds the depth. `animation_check.strap_faults` reports a strap that passes through a limb. Call `StrapSwing.reset` when the strap appears.
+- A rifle sling or a bag strap is an `animation.Strap.new(path, prop_shape, animation.StrapData {})`. `path` goes from swivel to swivel in the space of the prop, and its length is the length of the strap. `prop_shape` is a list of capsules in that space that the strap must stay out of. The strap is a chain of 12 points with fixed ends. Keep one `animation.StrapMotion` for each strap and call `StrapMotion.step` in each frame, with the place of the prop in the world, the limbs as `animation.StrapObstacle` capsules in the world and the frame time. The chain runs at 60 steps a second whatever the frame time is, and the picture shows it at the time of the frame. A limb pushes the strap and never jumps through it, and a strap that is caught slides along the limb. Up to 16 capsules count, those of the prop included. Each capsule must keep its place in the list, and a capsule with a radius of 0 is left out. `StrapMotion.links` has one transform for each point, in the space of the prop: bind the mesh to them as bones, with `Strap.points` as the rest pose and `Strap.nearest_link` for the weights. Call `StrapMotion.reset` when the strap appears: the next step puts it at rest outside all limbs, on the side it would hang to. `animation_check.strap_faults` reports a strap that passes through a limb or that is hidden.
 - `samples/animation` does all of this, with jumps, stairs, props and four bodies.
+
+## A character that animates itself
+
+`character_animator` turns one request for each step into the finished pose. It plays the states and clips, turns the body in place, aims, looks, puts the feet on the ground and keeps hands and feet on their contacts. It works for people and for animals: an animal has only the parts that its skeleton and its files have.
+
+Tell it where the ground is:
+
+```blood
+impl character_animator.Ground for Level {
+    fn foot_ground(level: Level, probe: math.Vec3) -> animation.FootGround {
+        animation.FootGround { height: level.ground_height(probe.x, probe.z), normal: level.ground_normal(probe.x, probe.z) }
+    }
+}
+```
+
+Load the files once. A name that the files do not have is an error here, and not later in the game:
+
+```blood
+let assets = "engine/assets"
+let human = armature.Skeleton.load("$assets/skeletons/humanoid.json")?
+let set = animation.AnimationSet.load(human, "$assets/animation/built", "$assets/animation/humanoid.masks.json", "$assets/animation/humanoid.states.json")?
+let animations = character_animator.CharacterAnimations.new(human, move set, character_animator.Config {})?
+let throw_stone = character_animator.Action { clip: animations.clip("throw_stone")?, slot: animations.slot("upper_body")? }
+let body = character_animator.CharacterAnimator.new(human, animations, start, 0.0)
+let request = character_animator.Request {}
+let shown_pose = human.rest_pose()
+```
+
+In each fixed step, fill the request and call `step`:
+
+```blood
+request.position = position
+request.velocity = velocity
+request.facing = facing
+request.stance = if is_crouching { .Crouch } else { .Stand }
+request.actions.clear()
+if throws { request.actions.push(throw_stone) }
+body.step(human, animations, request, level, app.steps.seconds)
+```
+
+In each frame, show the pose between the last two steps:
+
+```blood
+body.output.pose_between(human, app.steps.fraction, mut shown_pose)
+```
+
+- An action plays as long as it stands in `request.actions`. Leave it out and it fades. Change its `serial` to play it again.
+- A `Contact` holds a hand, a foot or a site at a place in the world. Give the place anew in each step, and the hand follows it. When the place is out of reach, the hand stays behind and no bone gets longer.
+- With `root_motion`, an action moves the body. Read `body.position` after `step`.
+- `body.output.events` has the events of this step, and `body.output.props` has the place of each held prop.
+- `./run.sh --stress 60`, `--contacts 20` and `--states 4` in `samples/animation` print what slides and what breaks.
+
+Hits, falls and deaths go through the same object. The body moves by physics until it is back on its animation:
+
+```blood
+body.push(human, chest, impulse)
+body.go_limp(human, chest, impulse)
+if body.lies_still() {
+    let place = body.lying_place(human, animations, get_up, ground)
+    body.get_up(place)
+}
+```
+
+`push` is a shove that the body answers and recovers from. When it throws the hips more than half a meter off, the body falls. `go_limp` is a death or a knockout. For `get_up`, set the position and the facing of the request to those of `place`, and play the clip as an action from the same step on. While the body is limp, `Ground.touch_sphere` tells what it meets. Without your own version it knows only the height of the ground, so write one when the body must meet walls and furniture. `rigid_bodies.touch_solid` answers it for one solid.
 
 ## Crates, balls and barrels
 

@@ -30,58 +30,44 @@ pub fn CameraAnchor.step(mut anchor: CameraAnchor, rig: armature.Skeleton, pose:
 
 pub fn CameraAnchor.camera(anchor: CameraAnchor, yaw: f32, pitch: f32) -> armature.Transform { armature.Transform { p: anchor.at, q: view_turn(yaw, pitch).normalize_or_identity() } }
 
-pub struct ViewFit { pivot: u64, shares: Vec<f32>, arms: Vec<bool> }
+pub struct ViewFit { trunk: Vec<u32>, legs: Vec<u64>, feet: Vec<armature.Transform> }
 
 pub fn ViewFit.new(rig: armature.Skeleton) -> ViewFit {
     let chains = Chains.of(rig)
-    let shares: Vec<f32> = Vec.filled(rig.bones.len(), 0.0)
-    let arms: Vec<bool> = Vec.filled(rig.bones.len(), false)
-    let head = rig.sites[rig.eye.to_u64()].bone
-    let neck = if chains.neck.len() > 0 { chains.neck[0] } else { head }
-    for i in 0..rig.bones.len() {
-        let bone = i.to_u32()
-        let place = chains.trunk.find_index({ own => own == bone })
-        if place is .Some(k) {
-            shares[i] = (k + 1).to_f32() / chains.trunk.len().to_f32()
-            continue
-        }
-        let parent = rig.bones[i].parent
-        if rig.under(bone, neck) {
-            shares[i] = 1.0
-            continue
-        }
-        if parent == armature.NONE { continue }
-        shares[i] = shares[parent.to_u64()]
-        arms[i] = arms[parent.to_u64()] || shares[i] >= 1.0
-    }
-    ViewFit { pivot: neck.to_u64(), shares: move shares, arms: move arms }
+    let legs: Vec<u64> = []
+    for foot in rig.feet { if limb_of(rig, foot.bone) is .Some(leg) { legs.push(leg) } }
+    ViewFit { trunk: chains.trunk.clone(), feet: Vec.filled(legs.len(), armature.Transform.IDENTITY), legs: move legs }
 }
 
-pub fn fit_view(fit: ViewFit, rig: armature.Skeleton, mut pose: armature.Pose, from: armature.Transform, camera: armature.Transform, weight: f32, arms: armature.Transform) {
+pub fn fit_view(mut fit: ViewFit, rig: armature.Skeleton, mut limbs: ik.LimbSolvers, mut angles: [f32], mut pose: armature.Pose, from: armature.Transform, camera: armature.Transform, weight: f32) {
     let most = std.f32.clamp(weight, 0.0, 1.0)
-    if most <= 0.0 { return }
-    let pivot = pose.global[fit.pivot].p
+    if most <= 0.0 || fit.trunk.len() == 0 { return }
+    for k in 0..fit.legs.len() { fit.feet[k] = pose.global[rig.limbs[fit.legs[k]].end.to_u64()] }
+    let chest = fit.trunk[fit.trunk.len() - 1].to_u64()
+    let view_in_chest = pose.global[chest].inverse().mul(from)
     let turn = camera.q.mul(from.q.conjugate()).normalize_or_identity()
-    let shift = camera.p.sub(pivot).sub(turn.mul_vec3(from.p.sub(pivot)))
-    let framing = camera.mul(armature.Transform.IDENTITY.lerp(arms, most)).mul(camera.inverse())
-    for i in 0..fit.shares.len() {
-        let share = fit.shares[i] * most
-        let own = pose.global[i]
-        if share > 0.0 {
-            let part = math.Quat.IDENTITY.slerp(turn, share).normalize_or_identity()
-            let out = armature.Transform { p: pivot.add(part.mul_vec3(own.p.sub(pivot))).add(shift.scale(share)), q: part.mul(own.q).normalize_or_identity() }
-            pose.global[i] = if fit.arms[i] { framing.mul(out) } else { out }
-        }
-        let parent = rig.bones[i].parent
-        if parent != armature.NONE { pose.local[i] = pose.global[parent.to_u64()].q.conjugate().mul(pose.global[i].q).normalize_or_identity() }
+    let above = rig.bones[fit.trunk[0].to_u64()].parent
+    let now = if above == armature.NONE { math.Quat.IDENTITY } else { pose.global[above.to_u64()].q }
+    for k in 0..fit.trunk.len() {
+        let bone = fit.trunk[k]
+        let share = (k + 1).to_f32() / fit.trunk.len().to_f32() * most
+        now = turn_bone(rig, mut angles, bone.to_u64(), now, math.Quat.IDENTITY.slerp(turn, share).mul(pose.global[bone.to_u64()].q))
     }
+    rig.apply(angles, mut pose)
+    let shift = camera.p.sub(pose.global[chest].mul(view_in_chest).p).scale(most)
+    angles[0] += shift.x
+    angles[1] += shift.y
+    angles[2] += shift.z
+    rig.apply(angles, mut pose)
+    for k in 0..fit.legs.len() { reach_softly(rig, mut limbs, mut angles, mut pose, fit.legs[k], fit.feet[k], 1.0, 0.0, 0.02) }
+    rig.apply(angles, mut pose)
 }
 
 @derive(std.Json) pub struct FramingData { pub most_down: f32 = 23.0, pub nearest: f32 = 0.24, pub low: f32 = 0.46, pub high: f32 = 0.26 }
 
 @derive(Copy) pub struct Shown { pub hand: u32, pub at: math.Vec3 }
 
-pub fn frame_hands(data: FramingData, rig: armature.Skeleton, mut pose: armature.Pose, camera: armature.Transform, shown: [Shown], weight: f32) {
+pub fn frame_hands(data: FramingData, rig: armature.Skeleton, mut limbs: ik.LimbSolvers, mut angles: [f32], mut pose: armature.Pose, camera: armature.Transform, shown: [Shown], weight: f32) {
     if weight <= 0.0 { return }
     let back = camera.inverse()
     let slope = std.f32.tan(data.most_down * RADIANS)
@@ -104,7 +90,7 @@ pub fn frame_hands(data: FramingData, rig: armature.Skeleton, mut pose: armature
         if raised <= 0.0 || up <= 0.0 && ahead <= 0.0 { continue }
         let .Some(arm) = limb_of(rig, rig.hands[h].bone) else { continue }
         let shift = camera.turn(math.Vec3.new(0.0, up, -ahead).scale(weight))
-        reach_softly(rig, mut pose, arm, armature.Transform { p: hand.p.add(shift), q: hand.q }, 1.0, 0.0, 0.02)
-        rig.globals_under(mut pose, rig.limbs[arm].root)
+        reach_softly(rig, mut limbs, mut angles, mut pose, arm, armature.Transform { p: hand.p.add(shift), q: hand.q }, 1.0, 0.0, 0.02)
     }
+    rig.apply(angles, mut pose)
 }

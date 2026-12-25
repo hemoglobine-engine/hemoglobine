@@ -6,12 +6,15 @@ priv const LEVEL_HALF_SIZE: f32 = 30.0
 priv fn random_between(mut app: application.App, min: f32, max: f32) -> f32 { rand.random_range(mut app.random, min, max) }
 priv fn random_chance(mut app: application.App, probability: f32) -> bool { random_between(mut app, 0.0, 1.0) < probability }
 
-fn measure_random_input(mut app: application.App, mut game: Game, seconds: f64, is_calm: bool) needs { std.sys.Stdio, std.sys.Env } fails { data_tables.DataError } {
+fn measure_random_input(mut app: application.App, mut game: Game, seconds: f64, is_calm: bool) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { data_tables.DataError, std.sys.IoError } {
+    if flag("--pull") { return measure_random_pulls(seconds)? }
     let playback = animation_check.Playback {}
     let command = MoveCommand {}
     let steps_left: u64 = 0
     let turn_per_step: f32 = 0.0
     let trace_start = number_option("--trace", 1.0e9)
+    let trace_end = trace_start + number_option("--trace-for", 1.0)
+    if option("--seed").is_some() { app.random = rand.Pcg.new(number_option("--seed", 0.0).to_u64()) }
     for _ in 0..step_count(seconds) {
         if steps_left == 0 {
             steps_left = random_between(mut app, 6.0, if is_calm { 150.0 } else { 70.0 }).to_u64()
@@ -32,48 +35,94 @@ fn measure_random_input(mut app: application.App, mut game: Game, seconds: f64, 
         game.actor.position.x = std.f32.clamp(game.actor.position.x, -LEVEL_HALF_SIZE, LEVEL_HALF_SIZE)
         game.step(command)?
         let time = playback.time.to_f64()
-        if time > trace_start && time < trace_start + 1.0 { std.sys.Stdio.eprintln("$time ${game.actor.active_clips()} ${game.actor.foot_trace(game.library.reference_skeleton)}") }
         game.measure_step(mut playback)
+        if time > trace_start && time < trace_end { std.sys.Stdio.eprintln("$time ${game.actor.active_clips()} ${game.actor.foot_trace(game.library.reference_skeleton, playback)}") }
     }
     std.sys.Stdio.eprintln(playback.text())
+}
+
+priv const PULLED_SKELETONS: [str; 5] = ["humanoid", "dog", "deer", "hare", "bear"]
+
+fn measure_random_pulls(seconds: f64) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { data_tables.DataError, std.sys.IoError } {
+    let sample_folder = std.sys.Env.var("ANIMATION") ?? "."
+    let seed = number_option("--seed", 1.0).to_u64()
+    for name in PULLED_SKELETONS {
+        let skeleton = armature.Skeleton.load("$sample_folder/../../assets/skeletons/$name.json")?
+        let rest = skeleton.rest_angles()
+        for kind in [animation_check.PullKind.Near, .Anywhere] {
+            let pull = animation_check.LimbPull.new(skeleton, kind, seed)
+            let playback = animation_check.Playback {}
+            let steps = step_count(seconds)
+            for step in 0..steps {
+                pull.start(skeleton, rest)
+                pull.reach(skeleton)
+                playback.time = step.to_f32() * STEP_SECONDS
+                playback.measure_bones(skeleton, pull.pose, name)
+            }
+            std.sys.Stdio.eprintln("$name, ${if kind == .Near { "near" } else { "anywhere" }}: $steps steps, ${pull.text()}\n  ${playback.bones_text()}")
+            for own in playback.breaks { std.sys.Stdio.eprintln("  ${hundredths(own.angle * 57.295_78)} degrees  ${own.bone} at ${own.time} s, ${own.steps} steps") }
+        }
+    }
 }
 
 fn measure_motion(mut app: application.App, mut game: Game, name: str, seconds: f64) needs { std.sys.Stdio, std.sys.Env } fails { data_tables.DataError } {
     let playback = animation_check.Playback {}
     let script = MotionScript.from_name(name)?
     let trace_end = number_option("--trace", 0.0)
+    game.actor.animations.config.hips_follow_slope = !flag("--level-hips")
+    let (hips_low, hips_high) = (std.f32.INFINITY, -std.f32.INFINITY)
+    let steps_on_slope: u64 = 0
     script.place_actor(mut game)
     for step in 0..SETTLE_STEPS + step_count(seconds) {
         let command = script.command(mut game, step, mut app.random)?
+        let slope = game.level.foot_ground(game.actor.position).normal
         game.step(command)?
         if step < SETTLE_STEPS { continue }
-        if playback.time.to_f64() < trace_end { std.sys.Stdio.eprintln("${playback.time} ${game.actor.foot_trace(game.library.reference_skeleton)}") }
+        steps_on_slope = if slope.y < 0.999 { steps_on_slope + 1 } else { 0 }
+        if steps_on_slope > 60 {
+            hips_low = std.f32.min(hips_low, game.actor.body.joint_angles[1])
+            hips_high = std.f32.max(hips_high, game.actor.body.joint_angles[1])
+        }
         game.measure_step(mut playback)
+        if playback.time.to_f64() < trace_end { std.sys.Stdio.eprintln("${playback.time} ${game.actor.foot_trace(game.library.reference_skeleton, playback)}") }
     }
+    if hips_high > hips_low { std.sys.Stdio.eprintln("on the slope the hips rise and fall ${std.f32.round((hips_high - hips_low) * 1000.0).to_i64()} mm") }
     std.sys.Stdio.eprintln(playback.text())
 }
 
 priv fn Game.measure_step(game: Game, mut playback: animation_check.Playback) {
-    playback.step(game.model().character.skeleton, game.actor.current_pose, game.actor.active_clips(), STEP_SECONDS) { point => game.level.ground_height(point.x, point.z) }
+    playback.step(game.model().character.skeleton, game.actor.body.output.pose, game.actor.active_clips(), STEP_SECONDS) { point => game.level.ground_height(point.x, point.z) }
 }
 
 priv fn Actor.active_clips(actor: Actor) -> str {
-    let names = actor.animations.graph.states[actor.animator.machine.state.to_u64()].name.clone()
-    for slot in actor.animator.slots { if slot.is_playing() { names.push(" + ${actor.animations.library.clips[slot.clip.to_u64()].name}") } }
+    let names = actor.animations.set.graph.states[actor.body.animator.machine.state.to_u64()].name.clone()
+    for slot in actor.body.animator.slots { if slot.is_playing() { names.push(" + ${actor.animations.set.library.clips[slot.clip.to_u64()].name}") } }
     names
 }
 
+priv fn hundredths(value: f32) -> f32 { std.f32.round(value * 100.0) / 100.0 }
 priv fn thousandths(value: f32) -> i64 { std.f32.round(value * 1000.0).to_i64() }
 
-priv fn Actor.foot_trace(actor: Actor, skeleton: armature.Skeleton) -> str {
-    let line = "phase ${thousandths(actor.animator.machine.phase)} speed ${thousandths(actor.velocity.length())} yaw ${thousandths(actor.yaw)}"
+priv fn Actor.foot_trace(actor: Actor, skeleton: armature.Skeleton, playback: animation_check.Playback) -> str {
+    let line = "phase ${thousandths(actor.body.animator.machine.phase)} speed ${thousandths(actor.velocity.length())} yaw ${thousandths(actor.body.facing)} hips ${thousandths(actor.body.joint_angles[1])}"
     for i in 0..skeleton.feet.len() {
-        let foot: view animation.FootLock = actor.foot_ik.feet[i]
+        let foot: view animation.FootLock = actor.body.foot_ik.feet[i]
         let clearance = std.f32.INFINITY
-        for point in skeleton.feet[i].points { clearance = std.f32.min(clearance, skeleton.site_at(actor.current_pose, point).p.y - actor.foot_grounds[i * animation.PROBES].height) }
-        let position = actor.current_pose.global[skeleton.feet[i].bone.to_u64()].p
+        for point in skeleton.feet[i].points { clearance = std.f32.min(clearance, skeleton.site_at(actor.body.output.pose, point).p.y - actor.body.foot_grounds[i * animation.PROBES].height) }
+        let position = actor.body.output.pose.global[foot.bone].point(foot.contact)
         let state = if foot.locked { "locked" } else if foot.steps { "stepping" } else { "swinging" }
-        line.push(" | planted ${thousandths(actor.animator.planted[i])} $state x ${thousandths(position.x)} z ${thousandths(position.z)} clearance ${thousandths(clearance)} lift ${thousandths(foot.lift.at)} speed ${thousandths(foot.speed)}")
+        let own = actor.body.local_pose.global[foot.bone]
+        let turn_error = armature.to_rotation_vector(foot.goal.q.conjugate().mul(own.q).normalize_or_identity()).length() * 57.295_78
+        line.push("\n    slid ${hundredths(playback.moved[i] * 1000.0)} mm planted ${thousandths(actor.body.animator.planted[i])} $state x ${thousandths(position.x)} z ${thousandths(position.z)} clearance ${thousandths(clearance)} lift ${thousandths(foot.lift.at)} speed ${thousandths(foot.speed)}")
+        line.push(" misses ${thousandths(own.point(foot.contact).distance(foot.goal.point(foot.contact)))} mm ${std.f32.round(turn_error).to_i64()} deg")
+        let .Some(limb) = foot.limb else { continue }
+        for bone in [skeleton.limbs[limb].root, skeleton.limbs[limb].joint, skeleton.limbs[limb].end] { for dof in skeleton.bones[bone.to_u64()].dofs {
+            if dof == armature.NONE { continue }
+            let limit = skeleton.dofs[dof.to_u64()]
+            let angle = actor.body.joint_angles[dof.to_u64()]
+            let mark = if angle <= limit.lo + 0.001 || angle >= limit.hi - 0.001 { "!" } else { "" }
+            line.push(" ${std.f32.round(angle * 57.295_78).to_i64()}$mark")
+        } }
     }
     line
 }

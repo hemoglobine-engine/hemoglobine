@@ -7,11 +7,13 @@
 It refuses a module without a row, a use that the row does not name, a name in the row that the code does not use,
 and a use of a module that stands lower. The three tables count as one, in the order of the file.
 It also refuses an example with `module.name` when the module has no such public name, and a module that does not lie
-in the group folder that the table of the folders names.
+in the group folder that the table of the folders names, and a built clip whose sources have changed.
 """
 import pathlib
 import re
 import sys
+
+import built_clips
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ROW = re.compile(r"^\| `(\w+)` \|[^|]*\|([^|]*)\|$", re.M)
@@ -31,7 +33,7 @@ for path in sorted(ROOT.glob("modules/*/*/*.blood")):
     texts.setdefault(path.parent.name, []).append((path, QUIET.sub("", path.read_text())))
 public = {name: {word for _, text in files for word in PUBLIC.findall(text)} for name, files in texts.items()}
 
-wrong = []
+wrong = built_clips.faults()
 found = {(path.parent.parent.name, name) for name, files in texts.items() for path, _ in files}
 for group, name in found - folders:
     wrong.append(f"modules/{group}/{name}: the table of the folders in docs/modules.md does not name it there")
@@ -63,3 +65,5 @@ for path in [ROOT / "README.md", *sorted((ROOT / "docs").rglob("*.md"))]:
 if wrong:
     sys.exit("\n".join(sorted(wrong)))
 print(f"ok: {len(table)} modules")
+if unknown := built_clips.without_records():
+    print(f"not checked, because no built clip has a record of its sources: {', '.join(unknown)}")

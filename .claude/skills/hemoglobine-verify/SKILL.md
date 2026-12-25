@@ -1,24 +1,50 @@
 ---
 name: hemoglobine-verify
-description: Prove that a change works in a running Hemoglobine game, in seconds and without playing it by hand. Use after any change that a player can see, hear or feel, before you call it done, when somebody reports that something looks or behaves wrong, and whenever you are about to take a screenshot of a game.
+description: Prove that a change of a Hemoglobine game works, by computation on the files first and then in the running game, in seconds and without playing it by hand. Use after any change of a level or of something that a player can see, hear or feel, before you call it done, when somebody reports that something looks or behaves wrong, and whenever you are about to take a screenshot of a game.
 ---
 
-# Proving a change in the running game
+# Proving a change
+
+Take the quickest way that can answer. The files know where each thing of a level stands, so ask them first. Ask the running game only for what the files cannot know, and take a picture only when the question is how something looks.
 
 Never play a game in real time to reach a place, and never search a picture of the whole screen for a detail. The engine knows the answer as a number, and it can aim a camera at the detail.
 
 ## The order
 
-1. `start_game`. It builds only when the source is newer. The old build keeps answering until the new one is ready, so you can go on asking it.
-2. Get to the moment. `run` with `until` plays minutes in seconds: `{"until":[{"value":"points","above":2}],"seconds":120}`. `play` presses keys, `click` clicks on a text or an object by its name. A game may have commands of its own that jump there: see the answer of `start_game`.
-3. `check`, with all conditions in one call.
-4. `look` at each changed thing alone. Send the looks together.
-5. Report what each check measured. A failed check is a result: find the cause, and begin again at 1.
+1. `check_levels`. It computes from the files, in milliseconds and without a game: overlaps, things that float or sink or lie outside of the field, unknown kinds and wrong data. With `file` it takes only the levels that this file has a part in. If this answers the question, you are done.
+2. `start_game`. It refuses while a level of the game has a fault. It builds only when the source is newer. The old build keeps answering until the new one is ready, so you can go on asking it.
+3. Get to the moment. `run` with `until` plays minutes in seconds: `{"until":[{"value":"points","above":2}],"seconds":120}`. `play` presses keys, `click` clicks on a text or an object by its name. A game may have commands of its own that jump there: see the answer of `start_game`.
+4. `check`, with all conditions in one call.
+5. `look` only for a question of looks, at each changed thing alone. Send the looks together.
+6. Report what each check measured. A failed check is a result: find the cause, and begin again at 1.
+
+## Faults in the levels
+
+A line such as `FAIL overlap: Crate 26 stands 0.3 m deep in Pillar 6, and 0.05 m is allowed (samples/level_editor/level.json)` names the rule, the object with its number, what was measured, what is allowed, and the file. New faults come with the next answer of any tool, also for a level that you change inside of the running game and have not saved.
+
+Repair the cause. Do not write a fault into `known_faults.json`, and do not make a tolerance in `rules.json` or `kinds.json` larger to silence it: a person decides that. The server says it when that file accepts more than before.
+
+## Rules of one game
+
+`rules.json` beside the levels says what must be true in this game, and `check_levels` proves it from then on, also after the changes of others. Write the rule when you make the level:
+
+```json
+{
+  "walker": {"radius": 0.25, "height": 1.7, "step_height": 0.4},
+  "rules": [
+    {"rule": "reach", "from": "PlayerStart", "to": "Gem", "within": 0.8},
+    {"rule": "count", "of": "Gem", "at_least": 1}
+  ]
+}
+```
+
+`reach`: a walker of this size gets from a `from` to each `to`. `count`: there are `at_least` and `at_most` so many objects of this kind. There are no other rules yet.
 
 ## Turning a wish into checks
 
 | The change | The checks |
 |---|---|
+| A thing of the level stands somewhere else | `check_levels` |
 | A new object stands at the door | `{"object":"Lamp 3","visible":true,"min_pixels":400}`, `{"object":"Lamp 3","near":"Door","within":2}` |
 | It must not touch the wall | `{"object":"Lamp 3","apart_from":"Wall 8"}` |
 | The menu got a new button | `{"text":"Continue","shown":true}`, `{"clean_text":true}` for overlaps and cut words |
