@@ -25,7 +25,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | Module | Concern | Uses |
 |---|---|---|
 | `platform` | macOS layer: Metal, window, keyboard, mouse, audio output, memory and CPU usage | |
-| `timing` | Fixed time steps at a rate that the game picks, and frame pacing | |
+| `timing` | Fixed time steps at a rate that the game picks, a time scale, and frame pacing | |
 | `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit | `platform`, `timing` |
 | `controls` | Input actions, their key bindings, and key names for prompts | `platform` |
 | `settings` | Player settings: name, kind, default value, file | |
@@ -128,7 +128,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `flat_renderer` | A ready renderer in flat colours, built only from the modules above | `camera`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
 | `fog_of_war` | Unexplored, explored and visible ground, the view cone of each observer, light pools | `geometry`, `interfaces` |
 | `fog_of_war_view` | The fog texture, and the view cones as draw lists | `fog_of_war`, `interfaces`, `platform`, `tile_streaming` |
-| `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, audio, fixed steps, frame counter | `audio`, `camera`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `models`, `platform`, `rand`, `skylight`, `timing`, `ui` |
+| `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, audio, fixed steps with pause and time scale, frame counter | `audio`, `camera`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `model_renderer`, `models`, `platform`, `rand`, `skylight`, `timing`, `ui` |
 
 ## Items on the screen
 

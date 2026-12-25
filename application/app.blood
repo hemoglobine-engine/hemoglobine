@@ -6,6 +6,8 @@ pub struct AppConfig {
     pub title: str
     pub shader_dirs: Vec<str>
     pub font: str
+    pub model_folder: str
+    pub models: Vec<str>
     pub ui_theme: ui.Theme = ui.DEFAULT_THEME
     pub width: f64 = 1280.0
     pub height: f64 = 800.0
@@ -16,6 +18,10 @@ pub struct AppConfig {
     pub seed: u64 = 1
 }
 
+@derive(Copy) pub struct FixedSteps { pub count: u64 = 0, pub seconds: f32, pub fraction: f32 = 1.0 }
+
+@derive(Copy) priv struct FrameSize { width: u64 = 0, height: u64 = 0, scale: f32 = 1.0, seconds: f32 = 0.0 }
+
 pub struct App {
     pub renderer: flat_renderer.Renderer
     pub canvas: ui.Canvas
@@ -23,24 +29,32 @@ pub struct App {
     pub fps_counter: fps.Counter
     pub input: platform.Input
     pub random: rand.Pcg
-    pub step_fraction: f32 = 1.0
+    pub steps: FixedSteps
     priv step_clock: timing.FixedClock
+    priv paused: bool = false
+    priv skips_elapsed_time: bool = true
+    priv frame_size: FrameSize = FrameSize {}
+    priv has_view: bool = false
 }
 
-pub struct Scene { pub scene_camera: camera.Camera, pub focus_point: math.Vec3, pub sky: skylight.Sky, pub render_settings: flat_renderer.RenderSettings = flat_renderer.RenderSettings {} }
+pub struct Scene { pub focus_point: math.Vec3, pub sky: skylight.Sky, pub render_settings: flat_renderer.RenderSettings = flat_renderer.RenderSettings {} }
 
-pub fn App.new(config: AppConfig, move models: Vec<models.Model>) -> App needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+pub fn App.new(config: AppConfig) -> App needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
         fails { std.sys.IoError, platform.GpuError, platform.AudioError, fonts.FontError } {
+    let _ = platform.enter_bundle_resources()
     let gpu = platform.Gpu.open()
     let shaders = flat_renderer.load_shaders(config.shader_dirs)?
     shaders.precompile(gpu, SHADER_FILES)?
     let canvas = ui.Canvas.new(gpu, mut shaders, config.font, config.ui_theme)?
+    let models: Vec<models.Model> = []
+    for name in config.models { models.push(model_renderer.load_model(config.model_folder, name)?) }
     let world = flat_renderer.Renderer.new(move gpu, mut shaders, move models)?
     let sounds: Vec<audio.Player> = []
     if config.audio_config is .Some(all) { sounds.push(audio.Player.open(platform.AudioStartup.begin(true), all)?) }
+    let step_clock = timing.FixedClock.new(std.sys.Clock.now(), config.steps_per_second)
     App {
         renderer: move world, canvas: move canvas, audio_players: move sounds, fps_counter: fps.Counter.new(config.show_fps), input: platform.Input.new()
-        random: rand.Pcg.new(config.seed), step_clock: timing.FixedClock.new(std.sys.Clock.now(), config.steps_per_second)
+        random: rand.Pcg.new(config.seed), steps: FixedSteps { seconds: step_clock.step_seconds() }, step_clock: move step_clock
     }
 }
 
@@ -51,21 +65,54 @@ pub fn App.open_window(app: App, config: AppConfig) -> frame_loop.Runner needs {
 pub fn App.next_frame(mut app: App, mut runner: frame_loop.Runner) -> Option<frame_loop.FrameContext> needs { platform.Rt, std.sys.Clock } {
     let turn = runner.begin_frame(app.renderer.gpu, mut app.input)
     for player in mut app.audio_players { if runner.suspended { player.pause() } else { player.resume() } }
+    if runner.suspended { app.skips_elapsed_time = true }
     let turn = turn?
     let _ = app.renderer.dynamic_resolution.add_frame_time(turn.gpu_time)
     let _ = app.fps_counter.add_frame(turn.total_time)
-    app.canvas.begin(turn.drawable.texture.w, turn.drawable.texture.h, runner.window.scale.to_f32())
+    app.update_steps(turn.display_time)
+    app.begin_frame(turn.drawable.texture.w, turn.drawable.texture.h, runner.window.scale.to_f32(), turn.total_time.to_f32())
     .Some(turn)
 }
 
-pub fn App.steps_due(mut app: App, context: frame_loop.FrameContext) -> u64 {
-    let steps = app.step_clock.tick(context.display_time)
-    app.step_fraction = app.step_clock.interpolation()
-    steps
+priv fn App.update_steps(mut app: App, now: u64) {
+    if app.paused || app.skips_elapsed_time {
+        app.step_clock.skip_to(now)
+        app.skips_elapsed_time = false
+        app.steps.count = 0
+        return
+    }
+    app.steps.count = app.step_clock.tick(now)
+    app.steps.fraction = app.step_clock.interpolation()
 }
 
-pub fn App.draw(mut app: App, frame: platform.Frame, to: platform.Texture, scale: f32, seconds: f32, scene: Scene) needs { platform.Rt } {
-    app.renderer.draw(frame, scene.scene_camera, scene.sky, scene.render_settings, scene.focus_point, scale, seconds, to)
+pub fn App.set_paused(mut app: App, paused: bool) {
+    app.paused = paused
+    if paused { app.steps.count = 0 }
+}
+
+pub fn App.is_paused(app: App) -> bool { app.paused }
+
+pub fn App.set_time_scale(mut app: App, scale: f64) {
+    assert scale >= 0.0
+    app.step_clock.time_scale = scale
+}
+
+pub fn App.begin_frame(mut app: App, width: u64, height: u64, scale: f32, seconds: f32) {
+    app.frame_size = FrameSize { width, height, scale, seconds }
+    app.has_view = false
+    app.canvas.begin(width, height, scale)
+}
+
+pub fn App.begin_scene(mut app: App, camera: camera.Camera) -> view camera.View {
+    let size = app.frame_size
+    app.renderer.set_view(camera, size.width, size.height, size.scale, size.seconds)
+    app.has_view = true
+    app.renderer.view
+}
+
+pub fn App.draw(mut app: App, frame: platform.Frame, to: platform.Texture, scene: Scene) needs { platform.Rt } {
+    assert app.has_view
+    app.renderer.draw(frame, scene.sky, scene.render_settings, scene.focus_point, to)
     if app.fps_counter.enabled { let _ = app.canvas.draw_text(app.canvas.w - 12.0, 22.0, app.fps_counter.label(), 12.0, 600, 0.0, app.canvas.draw_list.theme.text, .Right) }
     let pass = frame.begin_pass([platform.ColorTarget { texture: to }], .None, .None)
     app.canvas.flush(app.renderer.gpu, pass, to.w, to.h)
@@ -73,7 +120,7 @@ pub fn App.draw(mut app: App, frame: platform.Frame, to: platform.Texture, scale
 }
 
 pub fn App.present(mut app: App, mut runner: frame_loop.Runner, context: frame_loop.FrameContext, scene: Scene) needs { platform.Rt } {
-    app.draw(context.frame, context.drawable.texture, runner.window.scale.to_f32(), context.total_time.to_f32(), scene)
+    app.draw(context.frame, context.drawable.texture, scene)
     for sound in mut app.audio_players { sound.step(context.dt, mut app.random) }
     runner.end_frame(context)
 }
