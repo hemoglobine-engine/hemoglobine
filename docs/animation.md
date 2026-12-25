@@ -134,7 +134,8 @@ These functions place a limb each frame, before `locomotion.solve_limb`:
 
 - `locomotion.bend_to_ground` gives the bend direction for a limb that lies on the ground. The knee or the elbow comes to the given height above the ground. If the limb is bent too much for that, the joint goes out to the given side.
 - `locomotion.limit_knee_out` turns the bend direction of a leg back until the thigh is turned outward in the hip joint by 52 degrees at most.
-- `CrawlingLegs.hips_shift` gives the roll and the lift of the hips of a crawling person. The hips roll away from the leg that is drawn up, so that its thigh is bent in the hip and not only turned outward. When both knees are out, the hips rise.
+- `locomotion.crawl_draws` gives how far each leg of a crawling person is drawn up, from the phase of the gait and the weight of the move. The legs are half a cycle apart, and both are straight at rest. `crawl_roll` gives the roll of the pelvis to the side of the straight leg, 25 degrees at most, so that the hip of the drawn leg comes up.
+- `CrawlingBody.leg` places a leg of a crawling person by its joint angles, from the hip joint to the foot: the thigh goes out to the side and turns outward, the knee lies on the ground, and each angle stays in the range of the skeleton. The leg follows the body and has no foot target in the world. The result holds the ankle, the bend direction for `solve_limb` and the turn of the foot.
 - `Stance.drag_share` is the part of a swing in which the foot is dragged behind the body before the leg is drawn up. So one leg is straight while the other one pushes.
 - `locomotion.kneeling_hip_height` gives the height of the hip joint of a person on one knee, whose rear knee and shin lie on the ground.
 - `skeleton.flat_hand_rotation` turns a hand from the direction of its fingers and the direction of its palm, for a palm on a surface.
