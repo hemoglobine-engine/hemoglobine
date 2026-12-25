@@ -1,0 +1,388 @@
+namespace widgets
+
+@derive(Copy, Eq) pub struct WidgetId { pub id: u64, pub part: u64 = 0 }
+
+@derive(Copy) pub struct Style {
+    pub text_size: f32 = 13.0
+    pub small_text_size: f32 = 11.0
+    pub row_height: f32 = 28.0
+    pub padding: f32 = 12.0
+    pub title_height: f32 = 32.0
+    pub scroll_bar_width: f32 = 8.0
+    pub panel_opacity: f32 = 0.96
+    pub max_drop_down_rows: u64 = 8
+}
+
+const WINDOW_LAYER: u32 = 1
+const MODAL_LAYER: u32 = 900
+const DROP_DOWN_LAYER: u32 = 1000
+const TOOLTIP_LAYER: u32 = 1100
+priv const POINTER_OUTSIDE: math.Vec2 = math.Vec2 { x: -100000.0, y: -100000.0 }
+priv const REPEAT_DELAY: f64 = 0.4
+priv const REPEAT_INTERVAL: f64 = 0.06
+priv const MAX_REPEATS_PER_FRAME: u64 = 8
+priv const MAX_FRAME_SECONDS: f64 = 0.1
+
+@derive(Copy) struct ClaimedDirections { up: bool = false, down: bool = false, left: bool = false, right: bool = false }
+
+const NO_DIRECTIONS: ClaimedDirections = ClaimedDirections {}
+const SIDEWAYS: ClaimedDirections = ClaimedDirections { left: true, right: true }
+
+priv fn ClaimedDirections.contains(claimed: ClaimedDirections, direction: ui.Direction) -> bool {
+    match direction { .Up => claimed.up, .Down => claimed.down, .Left => claimed.left, .Right => claimed.right }
+}
+
+@derive(Copy) struct Target { id: WidgetId, visible_rect: ui.Rect, layer: u32, window_id: Option<u64>, claimed_directions: ClaimedDirections, is_pointer_only: bool }
+
+@derive(Copy) struct Panel { rect: ui.Rect, layer: u32, window_id: Option<u64>, is_modal: bool, is_closable: bool }
+
+@derive(Copy, Eq) enum PointerOwner { Free, Widget(WidgetId), World, Ignored }
+
+@derive(Copy) struct Scope { layer: u32, window_id: Option<u64>, clip: Option<ui.Rect> }
+
+pub struct Widgets {
+    pub style: Style = Style {}
+    now: f64 = 0.0
+    seconds: f32 = 0.0
+    pointer: math.Vec2 = POINTER_OUTSIDE
+    scroll_points: f32 = 0.0
+    is_shift_held: bool = false
+    pointer_owner: PointerOwner = .Free
+    pointer_panel: Option<Panel> = .None
+    is_world_pointer: bool = true
+    hot: Option<WidgetId> = .None
+    pressed: Option<WidgetId> = .None
+    clicked: Option<WidgetId> = .None
+    next_repeat: f64 = 0.0
+    repeats_in_hold: u64 = 0
+    new_repeats: u64 = 0
+    is_by_key: bool = false
+    focused: Option<WidgetId> = .None
+    step_x: i64 = 0
+    step_y: i64 = 0
+    is_cancel_used: bool = false
+    closed_window: Option<u64> = .None
+    window_order: Vec<u64> = []
+    targets: Vec<Target> = []
+    previous_targets: Vec<Target> = []
+    panels: Vec<Panel> = []
+    previous_panels: Vec<Panel> = []
+    scope_state: Scope = Scope { layer: 0, window_id: .None, clip: .None }
+    hover_states: ui.HoverStates<WidgetId> = ui.HoverStates.new()
+    candidate_rects: Vec<ui.Rect> = []
+    candidate_ids: Vec<WidgetId> = []
+    text_edit: Option<TextEdit> = .None
+    requested_edit: Option<WidgetId> = .None
+    drop_down: Option<u64> = .None
+    drop_down_list: List = List {}
+    tooltip: ui.Popover<ui.Card> = ui.Popover.new()
+    has_tooltip: bool = false
+}
+
+pub fn Widgets.new() -> Widgets { Widgets {} }
+
+pub fn Widgets.begin(mut widgets: Widgets, mut canvas: ui.Canvas, context: ui.ScreenContext) needs { platform.Rt } {
+    widgets.seconds = std.f64.clamp(context.now - widgets.now, 0.0, MAX_FRAME_SECONDS).to_f32()
+    widgets.now = context.now
+    std.mem.swap(mut widgets.targets, mut widgets.previous_targets)
+    std.mem.swap(mut widgets.panels, mut widgets.previous_panels)
+    widgets.targets.clear()
+    widgets.panels.clear()
+    widgets.scope_state = Scope { layer: 0, window_id: .None, clip: .None }
+    widgets.pressed = .None
+    widgets.clicked = .None
+    widgets.new_repeats = 0
+    widgets.step_x = 0
+    widgets.step_y = 0
+    widgets.is_cancel_used = false
+    widgets.closed_window = .None
+    widgets.has_tooltip = false
+    let was_typing = widgets.is_typing()
+    widgets.update_pointer(context)
+    if was_typing { widgets.update_text_edit(mut canvas, context) } else { widgets.update_keys(context) }
+    let highlighted = widgets.highlighted_id()
+    widgets.hover_states.update(highlighted, context.now)
+}
+
+pub fn Widgets.end(mut widgets: Widgets, mut canvas: ui.Canvas) {
+    widgets.draw_tooltip(mut canvas)
+    if widgets.edited_id() is .Some(id) { if !widgets.has_target(id) { widgets.text_edit = .None } }
+    if widgets.requested_edit is .Some(id) { if !widgets.has_target(id) { widgets.requested_edit = .None } }
+    if widgets.drop_down is .Some(id) { if !widgets.has_target(WidgetId { id }) { widgets.drop_down = .None } }
+    for i in 0..widgets.window_order.len() {
+        let position = widgets.window_order.len() - 1 - i
+        let id = widgets.window_order[position]
+        if !widgets.panels.any({ panel => panel.window_id == .Some(id) }) { let _ = (try { widgets.window_order.remove(position)? }).ok() }
+    }
+}
+
+pub fn Widgets.show_tooltip(mut widgets: Widgets, mut canvas: ui.Canvas, id: u64, rect: ui.Rect, make_card: || -> ui.Card) {
+    if !widgets.is_hovered(id) || widgets.pointer_owner != .Free { return }
+    let now = widgets.now
+    widgets.has_tooltip = true
+    widgets.tooltip.hover(mut canvas, now, .Some(id), rect, .Bottom, make_card)
+}
+
+priv fn Widgets.draw_tooltip(mut widgets: Widgets, mut canvas: ui.Canvas) {
+    let now = widgets.now
+    if widgets.pressed.is_some() { widgets.tooltip.dismiss(now) } else if !widgets.has_tooltip { let _ = widgets.tooltip.update_hover(now, .None) }
+    let outer = canvas.begin_layer(TOOLTIP_LAYER)
+    widgets.tooltip.draw(mut canvas, now, false)
+    canvas.restore(outer)
+}
+
+pub fn Widgets.is_pointer_free_for_world(widgets: Widgets) -> bool { widgets.is_world_pointer }
+pub fn Widgets.is_typing(widgets: Widgets) -> bool { widgets.text_edit.is_some() }
+pub fn Widgets.is_cancel_used(widgets: Widgets) -> bool { widgets.is_cancel_used }
+pub fn Widgets.is_hovered(widgets: Widgets, id: u64) -> bool { if widgets.highlighted_id() is .Some(highlighted) { highlighted.id == id } else { false } }
+pub fn Widgets.focus(mut widgets: Widgets, id: u64) { widgets.focused = .Some(WidgetId { id }) }
+
+priv fn Widgets.highlighted_id(widgets: Widgets) -> Option<WidgetId> { if widgets.is_by_key { widgets.focused } else { widgets.hot } }
+
+priv fn Widgets.has_target(widgets: Widgets, id: WidgetId) -> bool { widgets.targets.any({ target => target.id == id }) }
+
+priv fn Widgets.update_pointer(mut widgets: Widgets, context: ui.ScreenContext) {
+    let input: view platform.Input = context.input
+    let has_pointer = context.has_pointer()
+    widgets.pointer = if has_pointer { context.pointer } else { POINTER_OUTSIDE }
+    widgets.scroll_points = if has_pointer { input.scroll_points() } else { 0.0 }
+    widgets.is_shift_held = input.shift
+    if context.is_pointer_used() { widgets.is_by_key = false }
+    widgets.pointer_panel = widgets.find_pointer_panel()
+    let target = widgets.find_pointer_target()
+    if has_pointer && input.left_pressed { widgets.press(target) }
+    let hot: Option<WidgetId> = if target is .Some(under_pointer) { .Some(under_pointer.id) } else { .None }
+    widgets.hot = match widgets.pointer_owner {
+        .Free => hot
+        .Widget(owner) => if hot == .Some(owner) { hot } else { .None }
+        .World | .Ignored => .None
+    }
+    widgets.is_world_pointer = match widgets.pointer_owner {
+        .Free => target.is_none() && widgets.pointer_panel.is_none()
+        .World => true
+        .Widget(_) | .Ignored => false
+    }
+    if widgets.pointer_owner is .Widget(owner) {
+        while input.left_held && widgets.hot == .Some(owner) && widgets.now >= widgets.next_repeat && widgets.new_repeats < MAX_REPEATS_PER_FRAME {
+            widgets.new_repeats += 1
+            widgets.next_repeat += REPEAT_INTERVAL
+        }
+        widgets.repeats_in_hold += widgets.new_repeats
+        if input.left_released && widgets.hot == .Some(owner) { widgets.clicked = .Some(owner) }
+    }
+    if !input.left_held { widgets.pointer_owner = .Free }
+    if !widgets.is_by_key { if target is .Some(under_pointer) { widgets.focused = .Some(under_pointer.focus_id()) } }
+}
+
+priv fn Target.focus_id(target: Target) -> WidgetId { if target.is_pointer_only { WidgetId { id: target.id.id } } else { target.id } }
+
+priv fn Widgets.press(mut widgets: Widgets, target: Option<Target>) {
+    widgets.next_repeat = widgets.now + REPEAT_DELAY
+    widgets.repeats_in_hold = 0
+    if widgets.drop_down is .Some(open_id) {
+        let is_inside = target is .Some(option) && option.id.id == open_id
+        if !is_inside {
+            widgets.drop_down = .None
+            widgets.pointer_owner = .Ignored
+            return
+        }
+    }
+    let pressed_id: Option<WidgetId> = if target is .Some(under_pointer) { .Some(under_pointer.id) } else { .None }
+    if pressed_id.is_none() || widgets.edited_id() != pressed_id { widgets.confirm_text_edit() }
+    widgets.pressed = pressed_id
+    if widgets.pointer_panel is .Some(panel) { if panel.window_id is .Some(window_id) { widgets.raise_window(window_id) } }
+    widgets.pointer_owner = if pressed_id is .Some(id) { .Widget(id) } else if widgets.pointer_panel.is_some() { .Ignored } else { .World }
+}
+
+priv fn Widgets.find_pointer_panel(widgets: Widgets) -> Option<Panel> {
+    let top: Option<Panel> = .None
+    for i in 0..widgets.previous_panels.len() {
+        let panel = widgets.previous_panels[i]
+        if !panel.rect.contains(widgets.pointer.x, widgets.pointer.y) { continue }
+        if top is .Some(other) { if panel.layer < other.layer { continue } }
+        top = .Some(panel)
+    }
+    top
+}
+
+priv fn Widgets.find_pointer_target(widgets: Widgets) -> Option<Target> {
+    let top: Option<Target> = .None
+    for i in 0..widgets.previous_targets.len() {
+        let target = widgets.previous_targets[i]
+        if !target.visible_rect.contains(widgets.pointer.x, widgets.pointer.y) { continue }
+        if widgets.pointer_panel is .Some(panel) { if target.layer < panel.layer { continue } }
+        if top is .Some(other) { if target.layer < other.layer { continue } }
+        top = .Some(target)
+    }
+    top
+}
+
+priv fn Widgets.update_keys(mut widgets: Widgets, context: ui.ScreenContext) {
+    let actions: view controls.Actions<controls.MenuAction> = context.actions
+    if context.input.last_device is .Gamepad(_) { if !context.is_pointer_used() { widgets.is_by_key = true } }
+    let lowest_layer = widgets.lowest_focus_layer()
+    if widgets.is_by_key && widgets.focused_target(lowest_layer).is_none() { widgets.focus_top_window(lowest_layer) }
+    for action in actions.repeated {
+        if action == .NextPage || action == .PreviousPage { widgets.focus_other_window(action == .NextPage, lowest_layer) }
+        let .Some(direction) = ui.Direction.from_action(action) else { continue }
+        widgets.is_by_key = true
+        widgets.step_or_move_focus(direction, lowest_layer)
+    }
+    if actions.is_pressed(.Confirm) && widgets.is_by_key { if widgets.focused_target(lowest_layer) is .Some(target) { widgets.clicked = .Some(target.id) } }
+    if actions.is_pressed(.Cancel) { widgets.cancel(lowest_layer) }
+}
+
+priv fn Widgets.cancel(mut widgets: Widgets, lowest_layer: u32) {
+    if widgets.drop_down is .Some(id) {
+        widgets.drop_down = .None
+        widgets.focused = .Some(WidgetId { id })
+        widgets.is_cancel_used = true
+        return
+    }
+    if lowest_layer > 0 || widgets.window_order.len() == 0 { return }
+    let top_id = widgets.window_order[widgets.window_order.len() - 1]
+    if !widgets.previous_panels.any({ panel => panel.window_id == .Some(top_id) && panel.is_closable }) { return }
+    widgets.closed_window = .Some(top_id)
+    widgets.is_cancel_used = true
+}
+
+priv fn Widgets.lowest_focus_layer(widgets: Widgets) -> u32 {
+    if widgets.drop_down.is_some() { return DROP_DOWN_LAYER }
+    let lowest: u32 = 0
+    for i in 0..widgets.previous_panels.len() { if widgets.previous_panels[i].is_modal { lowest = std.num.max(lowest, widgets.previous_panels[i].layer) } }
+    lowest
+}
+
+priv fn Target.can_focus(target: Target, lowest_layer: u32) -> bool { !target.is_pointer_only && target.layer >= lowest_layer && target.visible_rect.w > 0.0 && target.visible_rect.h > 0.0 }
+
+priv fn Widgets.focused_target(widgets: Widgets, lowest_layer: u32) -> Option<Target> {
+    let .Some(focused) = widgets.focused else { return .None }
+    for i in 0..widgets.previous_targets.len() {
+        let target = widgets.previous_targets[i]
+        if target.id == focused && target.can_focus(lowest_layer) { return .Some(target) }
+    }
+    .None
+}
+
+priv fn Widgets.focus_top_window(mut widgets: Widgets, lowest_layer: u32) {
+    let first: Option<Target> = .None
+    for i in 0..widgets.previous_targets.len() {
+        let target = widgets.previous_targets[i]
+        if !target.can_focus(lowest_layer) { continue }
+        if first is .Some(other) { if target.layer <= other.layer { continue } }
+        first = .Some(target)
+    }
+    if first is .Some(target) { widgets.focused = .Some(target.id) }
+}
+
+priv fn Widgets.focus_other_window(mut widgets: Widgets, is_next: bool, lowest_layer: u32) {
+    let .Some(current) = widgets.focused_target(lowest_layer) else { return widgets.focus_top_window(lowest_layer) }
+    let count = widgets.previous_targets.len()
+    let start: u64 = 0
+    for i in 0..count { if widgets.previous_targets[i].id == current.id { start = i } }
+    for distance in 1..count {
+        let target = widgets.previous_targets[(if is_next { start + distance } else { start + count - distance }) % count]
+        if !target.can_focus(lowest_layer) || target.window_id == current.window_id { continue }
+        widgets.is_by_key = true
+        widgets.focus_first_in_window(target.window_id, lowest_layer)
+        return
+    }
+}
+
+priv fn Widgets.focus_first_in_window(mut widgets: Widgets, window_id: Option<u64>, lowest_layer: u32) {
+    if window_id is .Some(id) { widgets.raise_window(id) }
+    for i in 0..widgets.previous_targets.len() {
+        let target = widgets.previous_targets[i]
+        if target.window_id != window_id || !target.can_focus(lowest_layer) { continue }
+        widgets.focused = .Some(target.id)
+        return
+    }
+}
+
+priv fn Widgets.step_or_move_focus(mut widgets: Widgets, direction: ui.Direction, lowest_layer: u32) {
+    let .Some(current) = widgets.focused_target(lowest_layer) else { return widgets.focus_top_window(lowest_layer) }
+    if current.claimed_directions.contains(direction) {
+        match direction {
+            .Up => { widgets.step_y -= 1 }
+            .Down => { widgets.step_y += 1 }
+            .Left => { widgets.step_x -= 1 }
+            .Right => { widgets.step_x += 1 }
+        }
+        return
+    }
+    widgets.candidate_rects.clear()
+    widgets.candidate_ids.clear()
+    let rect_focus = ui.RectFocus {}
+    for i in 0..widgets.previous_targets.len() {
+        let target = widgets.previous_targets[i]
+        if !target.can_focus(lowest_layer) || target.window_id != current.window_id { continue }
+        if target.id == current.id { rect_focus.index = .Some(widgets.candidate_ids.len()) }
+        widgets.candidate_rects.push(target.visible_rect)
+        widgets.candidate_ids.push(target.id)
+    }
+    rect_focus.move_in_direction(widgets.candidate_rects, direction)
+    if rect_focus.index is .Some(index) { widgets.focused = .Some(widgets.candidate_ids[index]) }
+}
+
+fn Widgets.raise_window(mut widgets: Widgets, id: u64) {
+    widgets.window_order.retain({ other => other != id })
+    widgets.window_order.push(id)
+}
+
+fn Widgets.add_target(mut widgets: Widgets, id: WidgetId, rect: ui.Rect, claimed_directions: ClaimedDirections = NO_DIRECTIONS, is_pointer_only: bool = false) {
+    let current = widgets.scope_state
+    let visible_rect = if current.clip is .Some(clip) { rect.intersect(clip) } else { rect }
+    widgets.targets.push(Target { id, visible_rect, layer: current.layer, window_id: current.window_id, claimed_directions, is_pointer_only })
+}
+
+fn Widgets.add_panel(mut widgets: Widgets, rect: ui.Rect, is_modal: bool = false, is_closable: bool = false) {
+    let current = widgets.scope_state
+    widgets.panels.push(Panel { rect, layer: current.layer, window_id: current.window_id, is_modal, is_closable })
+}
+
+fn Widgets.begin_scope(mut widgets: Widgets, layer: u32, window_id: Option<u64>) -> Scope {
+    let outer = widgets.scope_state
+    widgets.scope_state = Scope { layer, window_id, clip: .None }
+    outer
+}
+
+fn Widgets.begin_clip(mut widgets: Widgets, rect: ui.Rect) -> Scope {
+    let outer = widgets.scope_state
+    widgets.scope_state.clip = .Some(if outer.clip is .Some(clip) { rect.intersect(clip) } else { rect })
+    outer
+}
+
+fn Widgets.restore(mut widgets: Widgets, outer: Scope) { widgets.scope_state = outer }
+
+fn Widgets.is_pointer_in(widgets: Widgets, rect: ui.Rect) -> bool {
+    if !rect.contains(widgets.pointer.x, widgets.pointer.y) { return false }
+    if widgets.scope_state.clip is .Some(clip) { if !clip.contains(widgets.pointer.x, widgets.pointer.y) { return false } }
+    if widgets.pointer_panel is .Some(panel) { panel.layer <= widgets.scope_state.layer } else { true }
+}
+
+fn Widgets.is_clicked(widgets: Widgets, id: WidgetId) -> bool { widgets.clicked == .Some(id) }
+fn Widgets.is_dragged(widgets: Widgets, id: WidgetId) -> bool { widgets.pointer_owner == .Widget(id) || !widgets.is_by_key && widgets.is_clicked(id) }
+fn Widgets.is_focused_by_key(widgets: Widgets, id: WidgetId) -> bool { widgets.is_by_key && widgets.focused == .Some(id) }
+
+fn Widgets.press_count(widgets: Widgets, id: WidgetId) -> i64 {
+    let repeats = if widgets.pointer_owner == .Widget(id) { widgets.new_repeats.to_i64() } else { 0 }
+    if widgets.is_clicked(id) && (widgets.is_by_key || widgets.repeats_in_hold == 0) { repeats + 1 } else { repeats }
+}
+
+fn Widgets.highlight(widgets: Widgets, id: WidgetId) -> f32 { widgets.hover_states.blend(id, widgets.now) }
+
+fn Widgets.draw_box(widgets: Widgets, mut canvas: ui.Canvas, id: WidgetId, rect: ui.Rect, is_enabled: bool = true) {
+    let theme = canvas.draw_list.theme
+    let blend = if is_enabled { widgets.highlight(id) } else { 0.0 }
+    let held = if is_enabled && widgets.pointer_owner == .Widget(id) && widgets.hot == .Some(id) { 0.25f32 } else { 0.0 }
+    canvas.draw_list.draw_rect(rect.x, rect.y, rect.w, rect.h, theme.raised_surface.mix(theme.accent, 0.2 * blend + held).fade(if is_enabled { 1.0 } else { 0.5 }))
+    widgets.draw_focus(mut canvas, id, rect)
+}
+
+fn Widgets.draw_focus(widgets: Widgets, mut canvas: ui.Canvas, id: WidgetId, rect: ui.Rect) {
+    if !widgets.is_focused_by_key(id) { return }
+    let frame = rect.expand(2.0)
+    canvas.draw_list.draw_rect_outline(frame.x, frame.y, frame.w, frame.h, 2.0, canvas.draw_list.theme.accent)
+}
+
+fn text_baseline(rect: ui.Rect, text_size: f32) -> f32 { std.f32.round(rect.y + rect.h * 0.5 + text_size * 0.36) }

@@ -49,7 +49,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `time_of_day` | Date, hour and sun position | |
 | `camera` | Camera, frame constants, frustum culling, the ground point and the grid cell under the mouse | `interfaces`, `platform` |
 | `shader_library` | Loads shader sources, loads changed ones again, draws fullscreen passes | `file_watch`, `platform` |
-| `ui` | Canvas, shapes, text that stays sharp when it turns or grows, line breaks, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones. The shape of a screen: its input, its area, its fade, the focus for keys and gamepad, and the stack of open screens | `controls`, `fonts`, `geometry`, `platform`, `shader_library` |
+| `ui` | Canvas, shapes, text that stays sharp when it turns or grows, line breaks, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones. The shape of a screen: its input, its area, its fade, the focus for keys and gamepad, and the stack of open screens. Layers that draw over each other, a layout by content, and a size of the interface that the player sets | `controls`, `fonts`, `geometry`, `platform`, `shader_library` |
 | `debug` | For development: a panel of live values with buttons, sliders and lines of text, and a profiler. The profiler measures the time and the memory allocations of named parts of a frame on the CPU, takes the GPU time of each render pass, and draws both as a table | `platform`, `ui` |
 | `shadows` | Shadow maps of the sun, for static and for moving objects | `camera`, `platform` |
 | `lighting` | Lamps and their shadow maps | `camera`, `platform` |
@@ -64,6 +64,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | Module | Concern | Uses |
 |---|---|---|
 | `format` | Numbers, positions and the time of a day as text | |
+| `widgets` | Ready controls for mouse, keys and gamepad: buttons, toggles, tabs, sliders, number and text fields, drop-downs, progress bars, lists, sortable tables, graphs, tooltips, a choice between cards, and windows that lie over each other. It knows whether the pointer belongs to the interface or to the world | `controls`, `format`, `platform`, `ui` |
 | `localization` | The texts of the game from one JSON file for each language: plural forms, values in a text, the language that fits the player, and a list of the keys that a translation lacks | `data_tables` |
 | `copy_on_write` | Arrays over a mapped file, with changes in blocks on top: one writer, many readers | |
 | `polygons` | 2D geometry: point in polygon, distance, clipping, rounded corners, circles, the outline of a line with a width, triangulation, fast lookup | |

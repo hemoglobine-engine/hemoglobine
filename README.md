@@ -65,6 +65,12 @@ A game chooses one of two ways:
 samples/room/run.sh
 ```
 
+`samples/widget_gallery` shows each control of `widgets` on one screen: windows, a table, a graph, fields and a choice between cards.
+
+```zsh
+samples/widget_gallery/run.sh
+```
+
 `samples/hills` is a hilly ground with water and barrels. You walk over it in first person. It uses `ground_view` for the picture and `static_world` for the collision.
 
 ```zsh
