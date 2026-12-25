@@ -198,6 +198,19 @@ body.output.pose_between(human, app.steps.fraction, mut shown_pose)
 - `body.output.events` has the events of this step, and `body.output.props` has the place of each held prop.
 - `./run.sh --stress 60`, `--contacts 20` and `--states 4` in `samples/animation` print what slides and what breaks.
 
+Hits, falls and deaths go through the same object. The body moves by physics until it is back on its animation:
+
+```blood
+body.push(human, chest, impulse)
+body.go_limp(human, chest, impulse)
+if body.lies_still() {
+    let place = body.lying_place(human, animations, get_up, ground)
+    body.get_up(place)
+}
+```
+
+`push` is a shove that the body answers and recovers from. When it throws the hips more than half a meter off, the body falls. `go_limp` is a death or a knockout. For `get_up`, set the position and the facing of the request to those of `place`, and play the clip as an action from the same step on. While the body is limp, `Ground.touch_sphere` tells what it meets. Without your own version it knows only the height of the ground, so write one when the body must meet walls and furniture. `rigid_bodies.touch_solid` answers it for one solid.
+
 ## Crates, balls and barrels
 
 ```blood
