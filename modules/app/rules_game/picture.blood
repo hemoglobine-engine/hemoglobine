@@ -1,0 +1,119 @@
+namespace rules_game
+
+priv const GROUND_COLOR: u32 = 0x7d9a5b
+priv const ACTOR_COLOR: u32 = 0xc8553d
+priv const GROUND_THICKNESS: f32 = 1.0
+priv const SHADOW_SHARE: f32 = 0.6
+
+// The instances of a game: its ground, one for each thing of the level, and one for each actor of this picture.
+struct Picture { models: KindModels, fixed: model_renderer.InstanceSet, things: Vec<(u64, model_renderer.InstanceHandle)>, actors: model_renderer.InstanceSet }
+
+// The model of each kind, or nothing for a plain shape. Each load of the files has a number, so the models of two loads can be there at once.
+struct KindModels { number: u64, handles: Vec<Option<model_renderer.ModelHandle>> = [], priv groups: Vec<str> = [] }
+
+// It takes a moment. When a model has a fault, none of this load stays.
+fn KindModels.load(mut app: application.App, files: GameFiles, folder: str, number: u64) -> KindModels needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError } {
+    let models = KindModels { number }
+    for look in files.kinds.looks {
+        let handle: Option<model_renderer.ModelHandle> = match look.body {
+            .Shape { .. } => .None
+            .Model { file } => {
+                let path = "$folder/$file"
+                let parts = std.text.split(path, "/")
+                let name = parts[parts.len() - 1].replace(".body", "")
+                let group = "kind ${look.name} $number"
+                let loaded = app.load_models(group, std.text.join(["${parts[i]}" for i in 0..parts.len() - 1], "/"), [name]) catch {
+                    std.sys.IoError { kind, path: place } => {
+                        models.unload(mut app)
+                        fail std.sys.IoError { kind, path: place }
+                    }
+                    platform.GpuError { message } => {
+                        models.unload(mut app)
+                        fail platform.GpuError { message }
+                    }
+                }
+                models.groups.push(group)
+                .Some(loaded[0])
+            }
+        }
+        models.handles.push(handle)
+    }
+    models
+}
+
+priv fn KindModels.unload(mut models: KindModels, mut app: application.App) needs { platform.Rt } {
+    for group in models.groups { app.renderer.unload_models(group) }
+    models.groups.clear()
+}
+
+fn Picture.new(mut app: application.App, files: GameFiles, move models: KindModels) -> Picture {
+    let picture = Picture { models: move models, fixed: model_renderer.InstanceSet.new(), things: [], actors: model_renderer.InstanceSet.new() }
+    let shapes = app.renderer.shapes
+    let world: view game_rules.World = files.world
+    let size = world.max.sub(world.min)
+    let _ = picture.fixed.add(mut app.renderer.instances, model_renderer.ModelInstance {
+        model: shapes.box, position: math.Vec3.new((world.min.x + world.max.x) * 0.5, world.ground - GROUND_THICKNESS * 0.5, (world.min.y + world.max.y) * 0.5)
+        axis_scale: math.Vec3.new(size.x, GROUND_THICKNESS, size.y), tint: model_renderer.Tint.from_hex(GROUND_COLOR)
+    })
+    for placed in files.placed {
+        let instance = new_instance(files.kinds.looks[placed.look], picture.models.handles[placed.look], shapes, placed.position, placed.rotation, placed.scale)
+        let handle = picture.fixed.add(mut app.renderer.instances, move instance)
+        app.label(handle, placed.name)
+        picture.things.push((placed.id, handle))
+    }
+    picture
+}
+
+fn Picture.clear(mut picture: Picture, mut app: application.App) needs { platform.Rt } {
+    picture.fixed.clear(mut app.renderer.instances)
+    picture.actors.clear(mut app.renderer.instances)
+    picture.things.clear()
+    picture.models.unload(mut app)
+}
+
+priv fn new_instance(look: levels.KindLook, model: Option<model_renderer.ModelHandle>, shapes: flat_renderer.Shapes, position: math.Vec3, rotation: math.Quat, scale: math.Vec3) -> model_renderer.ModelInstance {
+    match look.body {
+        .Shape { shape, size } => {
+            let whole = size.mul(scale)
+            let handle = match shape { .Box => shapes.box, .Cylinder => shapes.cylinder, .Sphere => shapes.sphere }
+            model_renderer.ModelInstance { model: handle, position: position.add(rotation.mul_vec3(math.Vec3.new(0.0, whole.y * 0.5, 0.0))), rotation, axis_scale: whole, tint: model_renderer.Tint.from_hex(look.color) }
+        }
+        .Model { .. } => model_renderer.ModelInstance { model: model ?? shapes.box, position, rotation, axis_scale: scale }
+    }
+}
+
+// The actor as its kind or as a plain shape, in the size that the rules give it.
+priv fn Picture.actor_instance(picture: Picture, files: GameFiles, shapes: flat_renderer.Shapes, actor: game_rules.Actor, position: math.Vec3) -> model_renderer.ModelInstance {
+    let rotation = math.Quat.from_rotation_y(actor.turn * std.f32.PI / 180.0)
+    let .Some(kind) = files.kinds.find(actor.look) else {
+        let shape = if actor.look == "ball" { shapes.sphere } else if actor.look == "cylinder" { shapes.cylinder } else { shapes.box }
+        return model_renderer.ModelInstance { model: shape, position: position.add(math.Vec3.new(0.0, actor.size.y * 0.5, 0.0)), rotation, axis_scale: actor.size, tint: model_renderer.Tint.from_hex(ACTOR_COLOR), is_moving: true }
+    }
+    let bounds = files.boxes[kind]
+    let whole = bounds.max.sub(bounds.min)
+    let scale = math.Vec3.new(share(actor.size.x, whole.x), share(actor.size.y, whole.y), share(actor.size.z, whole.z))
+    let foot = math.Vec3.new((bounds.min.x + bounds.max.x) * 0.5, bounds.min.y, (bounds.min.z + bounds.max.z) * 0.5).mul(scale)
+    let instance = new_instance(files.kinds.looks[kind], picture.models.handles[kind], shapes, position.sub(rotation.mul_vec3(foot)), rotation, scale)
+    instance.is_moving = true
+    instance
+}
+
+priv fn share(part: f32, whole: f32) -> f32 { if whole > 0.0 { part / whole } else { 1.0 } }
+
+fn Picture.show<S: std.Storable>(mut picture: Picture, mut app: application.App, files: GameFiles, round: Round<S>, fraction: f32) {
+    for (id, handle) in picture.things {
+        let is_visible = !round.shown.hidden.contains(id)
+        if app.renderer.instances.get(handle).is_visible != is_visible { app.renderer.instances.update(handle) { mut thing => thing.is_visible = is_visible } }
+    }
+    let shapes = app.renderer.shapes
+    picture.actors.begin()
+    for i in 0..round.shown.actors.len() {
+        let actor: view game_rules.Actor = round.shown.actors[i]
+        let position = round.actor_position(i, fraction)
+        let instance = picture.actor_instance(files, shapes, actor, position)
+        app.label(picture.actors.show(mut app.renderer.instances, move instance), actor.name)
+        let height = std.f32.max(position.y - files.world.ground, 0.0)
+        app.renderer.decals.add_blob_shadow(flat_renderer.BlobShadow { ground_position: math.Vec3.new(position.x, files.world.ground, position.z), height, radius: std.f32.max(actor.size.x, actor.size.z) * SHADOW_SHARE })
+    }
+    picture.actors.end(mut app.renderer.instances)
+}

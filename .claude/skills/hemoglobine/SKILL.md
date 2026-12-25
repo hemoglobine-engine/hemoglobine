@@ -17,6 +17,10 @@ Hemoglobine is a game engine in Blood for macOS. The MCP server `hemoglobine` re
 | Does my code compile? | `check_code`, after each change. It takes under a second |
 | Are the levels right? | `check_levels`, first after each change of a level, its kinds or its models. It needs no game and takes milliseconds |
 | Does my change work? | `check_levels`, then `start_game` and `check` for what the files cannot know, and `look` only for a question of looks. See the skill `hemoglobine-verify` |
+| How do I change a level? | `place`, with what a thing stands on, against, beside or between. No tool takes a place in meters |
+| How do I change what happens in a game? | `read_rules`, then `write_rules`. A number is a name in `numbers.json`, and `solve_number` finds it for a goal of the person |
+| What does the person want? | `goals`. `propose_goal` offers one, and only the person accepts it |
+| The engine lacks a system | `request_system`. The person decides |
 | What is slow? | `profile` |
 | What does the game hold now? | `values`, `find`, `texts`, `log` |
 | What does the person see and mean by "this"? | `editor` with `state` or `look`. It says what they have open and selected |

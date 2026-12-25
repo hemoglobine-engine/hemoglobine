@@ -15,6 +15,8 @@ enum Wait {
     // `is_own` says that this call started the job. Another call may only wait for it.
     Job { number: u64, is_own: bool }
     Module { number: u64, about: str }
+    // The engine plays the rules for the goals of a project. `is_search` says that it looks for a number.
+    Measure { number: u64, project: u64, is_search: bool }
     // The running build says what it holds before a new one starts.
     Ask { old: u64, request: u64, order: StartOrder, until: u64 }
     Start { game: u64, words: str }
@@ -27,6 +29,7 @@ enum Wait {
     End { game: u64, request: u64, discards: bool, until: u64 }
     Leave { root: str, asked: Vec<AskedGame>, held: Vec<str>, discards: bool, until: u64 }
     Editor { order: EditorOrder, step: EditorStep }
+    Place { order: PlaceOrder, step: PlaceStep }
 }
 
 struct Waiting { call: agent_protocol.Call, wait: Wait, since: u64, reported: u64 }
@@ -98,7 +101,7 @@ fn Server.handle(mut server: Server, event: agent_protocol.Event) needs { platfo
 }
 
 // The JSON object without some of its fields.
-priv fn fields_without(value: std.json.Value, names: [str]) -> str {
+fn fields_without(value: std.json.Value, names: [str]) -> str {
     let fields: Vec<str> = []
     for key in data_tables.object_keys(value) { if !data_tables.contains_name(names, key) { if value.get_view(key) is .Some(field) { fields.push("${std.json.encode(key)}:${field.encode()}") } } }
     "{${std.text.join(fields, ",")}}"
@@ -115,6 +118,7 @@ priv fn Server.forget(mut server: Server, call: agent_protocol.Call) needs { std
             continue
         }
         if item.wait is .Job { number, is_own } { if is_own { unwanted.push(number) } }
+        if item.wait is .Measure { number, .. } { unwanted.push(number) }
         // The old build may already be gone, so the new one must take its place.
         if item.wait is .Swap { game, old, request, discards, until, words } { server.waiting.push(Waiting { call: NOBODY, wait: .Swap { game, old, request, discards, until, words: words.clone() }, since: item.since, reported: item.reported }) }
     }
@@ -190,7 +194,7 @@ fn Server.call_game(mut server: Server, call: agent_protocol.Call, given: std.js
                     server.refuse(call, reason)
                     return
                 }
-                let started = server.bench.start_game(index, workbench.StartOptions {})
+                let started = server.bench.start_game(index, workbench.StartOptions { ends_with_starter: true })
                 if server.bench.find_game(started) is .Some(at) { words = start_words(server.bench.games[at]) }
                 started
             }
@@ -232,12 +236,12 @@ fn Server.start_game(mut server: Server, call: agent_protocol.Call, arguments: s
         server.refuse(call, reason)
         return
     }
-    let options = workbench.StartOptions { has_window: data_flag(arguments, "window"), arguments: data_tables.optional_texts(arguments, "arguments") }
+    let options = workbench.StartOptions { has_window: data_flag(arguments, "window"), ends_with_starter: true }
     options.width = data_tables.number_or(arguments, "width", 1600.0).to_u64()
     options.height = data_tables.number_or(arguments, "height", 1000.0).to_u64()
     options.scale = data_tables.number_or(arguments, "scale", 2.0).to_f32()
     let has_default_size = arguments.get_view("width").is_none() && arguments.get_view("height").is_none() && arguments.get_view("scale").is_none()
-    let order = StartOrder { project: index, options: move options, is_plain: has_default_size && data_tables.optional_texts(arguments, "arguments").len() == 0, discards: data_flag(arguments, "discard_changes") }
+    let order = StartOrder { project: index, options: move options, is_plain: has_default_size, discards: data_flag(arguments, "discard_changes") }
     if server.join_start(call, order) { return }
     let name = server.bench.workspace.projects[index].name.clone()
     let old = server.newest_game(name, true)
@@ -297,12 +301,13 @@ priv fn Server.report(mut server: Server, item: Waiting, now: u64) -> u64 {
     if now - item.reported < REPORT_NANOSECONDS { return item.reported }
     let seconds = (now - item.since).to_f64() / 1.0e9
     let words = match item.wait {
-        .Job { number, .. } | .Module { number, .. } => if server.bench.find_job(number) is .Some(at) { server.bench.jobs[at].title.clone() } else { "" }
+        .Job { number, .. } | .Module { number, .. } | .Measure { number, .. } => if server.bench.find_job(number) is .Some(at) { server.bench.jobs[at].title.clone() } else { "" }
         .Start { game, .. } | .Command { game, .. } => if server.bench.find_game(game) is .Some(at) { if server.bench.games[at].state == .Building { "builds ${server.bench.games[at].name}" } else { "starts ${server.bench.games[at].name}" } } else { "" }
         .Reply { command, .. } => "waits for the answer of $command"
         .End { .. } => "waits for the end of the game"
         .Ask { .. } | .Leave { .. } => "asks what is not saved"
         .Swap { .. } => "ends the older build"
+        .Place { .. } => "waits for the game that edits the level"
         .Editor { step, .. } => if step is .Build { .. } { "builds the editor" } else { "waits for the editor" }
     }
     server.connection.report_progress(item.call, seconds, "$words, ${seconds_text(seconds)}")
@@ -323,7 +328,9 @@ priv fn Server.advance(mut server: Server, item: Waiting, replies: [workbench.Re
             let text = "$about\n\n${server.bench.jobs[at].output}"
             server.connection.answer_resource(item.call, .Some(text))
         }
+        .Measure { number, project, is_search } => if !server.advance_measure(item.call, number, project, is_search) { return .Some(.Measure { number, project, is_search }) }
         .Editor { order, step } => return server.advance_editor(item, order, step, now)
+        .Place { order, step } => return server.advance_place(item, order, step, replies, now)
         .Ask { old, request, order, until } => return server.advance_ask(item.call, replies, now, old, request, order, until)
         .Start { game, words } => return server.advance_start(item.call, now, game, words)
         .Swap { game, old, request, discards, until, words } => return server.advance_swap(item.call, replies, now, Replacement { game, old, discards }, request, until, words)
@@ -344,6 +351,10 @@ priv fn Server.advance(mut server: Server, item: Waiting, replies: [workbench.Re
                 return .None
             }
             if server.bench.games[at].state != .Running { return .Some(.Command { game, command: command.clone(), arguments: arguments.clone(), look: look.clone(), words: words.clone() }) }
+            if input_refusal(server.bench.games[at], command) is .Some(reason) {
+                server.refuse(item.call, reason, .Game(game))
+                return .None
+            }
             let .Some(request) = server.bench.send(game, command, arguments) else {
                 server.refuse(item.call, "the game does not listen")
                 return .None
@@ -358,13 +369,19 @@ priv fn Server.advance(mut server: Server, item: Waiting, replies: [workbench.Re
                 return .None
             }
             if now - item.since > SILENCE_NANOSECONDS && now - server.bench.games[at].heard_at > SILENCE_NANOSECONDS {
-                server.refuse(item.call, "${server.bench.games[at].name} has said nothing for ${seconds_text((now - server.bench.games[at].heard_at).to_f64() / 1.0e9)}: a frame of it does not end. `stop_game` with `discard_changes` ends it by force.")
+                server.refuse(item.call, "${server.bench.games[at].name} has said nothing for ${seconds_text((now - server.bench.games[at].heard_at).to_f64() / 1.0e9)}: a frame of it does not end. ${server.force_words(game)}")
                 return .None
             }
             return .Some(.Reply { game, request, command: command.clone(), look: look.clone(), words: words.clone() })
         }
     }
     .None
+}
+
+// The mouse and the keys of a level editor drag things to places that nobody has computed, so there an agent has neither.
+priv fn input_refusal(game: workbench.Game, command: str) -> Option<str> {
+    if command != "play" && command != "click" || !game.commands.any({ info => info.name == LEVEL_TEXT_COMMAND }) { return .None }
+    .Some("${game.name} edits a level, so only a person plays it with keys and mouse: they drag objects to places that no rule stands for. The commands of `game_command` change the level.")
 }
 
 fn Server.answer_job(mut server: Server, call: agent_protocol.Call, at: u64) {

@@ -1,0 +1,412 @@
+namespace workbench
+
+// The name of the MCP server in the names of its tools.
+priv const SERVER_NAME: str = "hemoglobine"
+priv const TOOL_START: str = "mcp__hemoglobine__"
+priv const SERVER_ENTRY: str = "agent_server.main"
+priv const SERVER_PROGRAM: str = "apps/agent_server/out/agent_server"
+// Where the program of the agent stands when no PATH names it.
+priv const AGENT_PLACES: [str; 4] = [".local/bin/claude", ".claude/local/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
+// An editor that an agent has started hands these on, and the new agent would take itself for a part of the old one.
+priv const FOREIGN_VARIABLES: [str; 9] = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_AGENT_SDK_MCP_NO_PREFIX", "AI_AGENT"]
+// So long an agent may take to end by itself. Its server ends the games in this time.
+priv const FAREWELL_NANOSECONDS: u64 = 5_000_000_000
+// So long an agent stays silent before an order counts as answered together with the one before it.
+priv const SILENCE_NANOSECONDS: u64 = 10_000_000_000
+priv const MAX_LINE_BYTES: u64 = 32_000_000
+priv const MAX_NOTES: u64 = 400
+priv const MAX_NOTE_LETTERS: u64 = 4000
+
+// The models that a person can choose. The first one leaves the choice to the program of the agent.
+pub const AGENT_MODELS: [str; 4] = ["", "opus", "sonnet", "haiku"]
+
+@derive(Copy, Eq) pub enum AgentState {
+    // Its tools are being built.
+    Preparing
+    // It works on an order.
+    Working
+    // It has answered, and waits for the next order.
+    Waiting
+    Ending
+    Ended
+}
+
+@derive(Copy, Eq) pub enum Voice { Person, Agent, Tool, Answer, Editor }
+
+pub fn Voice.name(voice: Voice) -> str { match voice { .Person => "Person", .Agent => "Agent", .Tool => "Call", .Answer => "Answer", .Editor => "Editor" } }
+
+// One thing that was said or done.
+pub struct AgentNote { pub voice: Voice, pub text: str, pub is_failure: bool = false }
+
+// An agent that this program has started. It has the tools of the engine and nothing else: the first message of its stream names its tools,
+// and one that is not from the server of the engine ends it before it can do anything.
+pub struct Agent {
+    pub state: AgentState = .Preparing
+    // The newest notes, and how many there have been in all.
+    pub notes: Vec<AgentNote> = []
+    pub note_count: u64 = 0
+    // Changes with the notes.
+    pub revision: u64 = 1
+    priv job: u64 = 0
+    priv words: Vec<str> = []
+    priv folder: str
+    // Orders that the program has not taken yet.
+    priv unsent: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv has_shown_tools: bool = false
+    // Orders without an answer, and the moment of the last answer while there are any. An order that comes during the work gets an answer
+    // of its own, or the program joins it with the one before and never says so.
+    priv open_orders: u64 = 0
+    priv answered_at: u64 = 0
+    priv end_by: u64 = 0
+    // One program while it runs, and none before and after.
+    priv child: Vec<std.sys.IoChild> = []
+}
+
+fn Agent.new(move words: Vec<str>, folder: str, job: u64) -> Agent { Agent { words: move words, folder: "$folder", job } }
+
+fn Agent.add(mut agent: Agent, voice: Voice, text: str, is_failure: bool = false) {
+    let words = text.trim()
+    if words == "" { return }
+    let end = words.floor_char_boundary(std.num.min(words.len(), MAX_NOTE_LETTERS))
+    agent.notes.push(AgentNote { voice, text: if end < words.len() { "${words[..end]}…" } else { "$words" }, is_failure })
+    agent.note_count += 1
+    if agent.notes.len() > MAX_NOTES { let _ = (try { agent.notes.remove(0)? }).ok() }
+    agent.revision += 1
+}
+
+pub fn Agent.is_there(agent: Agent) -> bool { agent.state != .Ended }
+
+priv fn order_line(order: str) -> str { "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(order)}}]}}" }
+
+// Gives the agent an order. It takes the order after what it does right now.
+fn Agent.tell(mut agent: Agent, order: str) {
+    agent.add(.Person, order)
+    agent.unsent.push_str("${order_line(order)}\n")
+    agent.open_orders += 1
+    agent.answered_at = 0
+    if agent.state == .Waiting { agent.state = .Working }
+}
+
+priv fn Agent.launch(mut agent: Agent) needs { std.sys.Process } {
+    let command = std.sys.command("/usr/bin/env")
+    for name in FOREIGN_VARIABLES {
+        std.sys.arg(mut command, "-u")
+        std.sys.arg(mut command, name)
+    }
+    for word in agent.words { std.sys.arg(mut command, word) }
+    std.sys.in_dir(mut command, agent.folder)
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
+    try {
+        let child = std.sys.spawn_io(command, options)?
+        agent.child.push(move child)
+        agent.state = .Working
+    } catch { std.sys.IoError { kind, .. } => agent.finish("The agent did not start: ${kind.message()}", true) }
+}
+
+// Ends the program at once, with everything that it started.
+priv fn Agent.finish(mut agent: Agent, reason: str, is_failure: bool) needs { std.sys.Process } {
+    let children = std.mem.take(mut agent.child)
+    for child in move children { child.abort() }
+    agent.unsent.clear()
+    agent.heard.clear()
+    agent.state = .Ended
+    agent.add(.Editor, reason, is_failure)
+}
+
+// Asks the agent to end. Its server ends the games of the agent then, so it gets a moment for that.
+fn Agent.stop(mut agent: Agent) needs { std.sys.Process, std.sys.Clock } {
+    if agent.state == .Ended || agent.state == .Ending { return }
+    if agent.child.len() == 0 {
+        agent.finish("Stopped", false)
+        return
+    }
+    agent.unsent.clear()
+    let interrupt = std.bytes.of_str("{\"type\":\"control_request\",\"request_id\":\"stop\",\"request\":{\"subtype\":\"interrupt\"}}\n")
+    // A program that does not listen any more ends by force below.
+    let _ = (try { agent.child[0].write_some(interrupt)? }).ok()
+    agent.child[0].close_stdin()
+    agent.state = .Ending
+    agent.end_by = std.sys.Clock.now() + FAREWELL_NANOSECONDS
+}
+
+// Starts the program when its tools are ready, gives it the orders and reads what it says.
+fn Agent.update(mut agent: Agent, jobs: [Job]) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if agent.state == .Ended { return }
+    if agent.state == .Preparing {
+        agent.wait_for_tools(jobs)
+        return
+    }
+    agent.send_orders()
+    for _ in 0..16 {
+        let count = agent.child[0].read_stdout_within(mut agent.heard, 0) catch { std.sys.IoError { .. } => 0 }
+        if count == 0 { break }
+    }
+    agent.read_lines()
+    if agent.state == .Ended { return }
+    agent.end_silence()
+    if agent.heard.len() > MAX_LINE_BYTES {
+        agent.finish("The agent wrote a message of more than ${MAX_LINE_BYTES / 1_000_000} MB, so it was ended.", true)
+        return
+    }
+    let exit = agent.child[0].try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+    if exit is .Some(end) {
+        // What it wrote after the last look.
+        while agent.heard.len() <= MAX_LINE_BYTES {
+            let count = agent.child[0].read_stdout_within(mut agent.heard, 1_000_000) catch { std.sys.IoError { .. } => 0 }
+            if count == 0 { break }
+        }
+        agent.read_lines()
+        if agent.state == .Ended { return }
+        let is_wanted = agent.state == .Ending
+        agent.finish(if is_wanted { "Stopped" } else { "The agent ${end_words(end)}. An order starts a new one." }, !is_wanted && end != .Code { code: 0 })
+        return
+    }
+    if agent.state == .Ending && std.sys.Clock.now() > agent.end_by { agent.finish("Stopped by force", false) }
+}
+
+priv fn Agent.wait_for_tools(mut agent: Agent, jobs: [Job]) needs { std.sys.Process, std.sys.Fs } {
+    if jobs.find_index({ job => job.number == agent.job }) is .Some(at) {
+        if jobs[at].is_running() { return }
+        // The last server that was built is good enough while the engine does not compile.
+        if jobs[at].state != .Passed {
+            if jobs[at].state == .Stopped || !exists(server_program(agent.words)) {
+                agent.finish("The tools of the engine do not build, so no agent starts.\n${jobs[at].output}", true)
+                return
+            }
+            agent.add(.Editor, "The engine does not compile, so the agent gets the tools of the last build.", true)
+        }
+    }
+    agent.launch()
+}
+
+// The program of the server, from the words that start the agent.
+priv fn server_program(words: [str]) -> str {
+    for i in 1..words.len { if words[i - 1] == "--mcp-config" { if (try { std.json.Value.parse(words[i])? }).ok() is .Some(config) { return data_tables.text_or(field(field(config, "mcpServers"), SERVER_NAME), "command", "") } } }
+    ""
+}
+
+priv fn Agent.send_orders(mut agent: Agent) {
+    while !agent.unsent.is_empty() {
+        let count = agent.child[0].write_some(agent.unsent.view_of()) catch { std.sys.IoError { .. } => 0 }
+        if count == 0 { return }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(agent.unsent.view_of()[count..])
+        agent.unsent = move rest
+    }
+}
+
+// The program works. It can also begin after it seemed to have answered everything, and that work ends with an answer too.
+priv fn Agent.note_work(mut agent: Agent) {
+    agent.answered_at = 0
+    if agent.state == .Waiting {
+        agent.state = .Working
+        agent.open_orders = 1
+    }
+}
+
+priv fn Agent.note_answer(mut agent: Agent) needs { std.sys.Clock } {
+    if agent.state != .Working { return }
+    if agent.open_orders > 1 {
+        agent.open_orders -= 1
+        agent.answered_at = std.sys.Clock.now()
+    } else { agent.wait_for_order() }
+}
+
+priv fn Agent.wait_for_order(mut agent: Agent) {
+    agent.state = .Waiting
+    agent.open_orders = 0
+    agent.answered_at = 0
+    agent.revision += 1
+}
+
+// The next order begins at once after an answer. When nothing comes, that answer was for all of them.
+priv fn Agent.end_silence(mut agent: Agent) needs { std.sys.Clock } {
+    if agent.state != .Working || agent.answered_at == 0 { return }
+    let now = std.sys.Clock.now()
+    if !agent.unsent.is_empty() { agent.answered_at = now } else if now - agent.answered_at > SILENCE_NANOSECONDS { agent.wait_for_order() }
+}
+
+priv fn Agent.read_lines(mut agent: Agent) needs { std.sys.Process, std.sys.Clock } {
+    let heard = agent.heard.view_of()
+    let end: u64 = 0
+    for i in 0..heard.len { if heard[i] == 10 { end = i + 1 } }
+    if end == 0 { return }
+    let lines = std.text.split(std.text.from_utf8_lossy(heard[..end]), "\n")
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(heard[end..])
+    agent.heard = move rest
+    for line in lines {
+        agent.read_line(line)
+        if agent.state == .Ended { return }
+    }
+}
+
+priv fn field(value: std.json.Value, key: str) -> std.json.Value { (try { value.get(key)? }).ok() ?? std.json.Value.from_u64(0) }
+
+priv fn is_engine_tool(name: str) -> bool { name.starts_with(TOOL_START) }
+
+// The tools of the first message that are not from the engine. Without a list nobody knows what the agent has, and that is as bad.
+priv fn foreign_tools(message: std.json.Value) -> Result<Vec<str>, str> {
+    let tools = field(message, "tools")
+    if !tools.is_array() { return .Err("The agent did not say which tools it has, so it was ended.") }
+    let foreign: Vec<str> = []
+    for i in 0..tools.len() {
+        let name = if tools.at_view(i) is .Some(tool) { tool.as_str() ?? tool.encode() } else { "" }
+        if !is_engine_tool(name) { foreign.push(name) }
+    }
+    .Ok(foreign)
+}
+
+priv fn Agent.read_line(mut agent: Agent, line: str) needs { std.sys.Process, std.sys.Clock } {
+    if line.trim() == "" { return }
+    // A program that complains writes plain words.
+    let .Some(message) = (try { std.json.Value.parse(line)? }).ok() else {
+        agent.add(.Editor, line, true)
+        return
+    }
+    let kind = data_tables.text_or(message, "type", "")
+    if kind == "system" && data_tables.text_or(message, "subtype", "") == "init" {
+        agent.check_tools(message)
+        agent.note_work()
+        return
+    }
+    if !agent.has_shown_tools && (kind == "assistant" || kind == "user") {
+        agent.finish("The agent began before it said which tools it has, so it was ended.", true)
+        return
+    }
+    match kind {
+        "assistant" => {
+            agent.note_work()
+            agent.read_words(field(message, "message"))
+        }
+        "user" => {
+            agent.note_work()
+            agent.read_answers(field(message, "message"))
+        }
+        "result" => {
+            if data_flag(message, "is_error") { agent.add(.Editor, data_tables.text_or(message, "result", "The agent failed: ${data_tables.text_or(message, "subtype", "it gave no reason")}"), true) }
+            agent.note_answer()
+            agent.revision += 1
+        }
+        _ => ()
+    }
+}
+
+priv fn data_flag(value: std.json.Value, key: str) -> bool { if value.get_view(key) is .Some(flag) { flag.as_bool() ?? false } else { false } }
+
+// This is the lock. The words that start the agent only see to it that an honest one passes.
+priv fn Agent.check_tools(mut agent: Agent, message: std.json.Value) needs { std.sys.Process } {
+    match foreign_tools(message) {
+        .Err(reason) => agent.finish(reason, true)
+        .Ok(foreign) => {
+            if foreign.len() > 0 {
+                agent.finish("The agent has ${if foreign.len() == 1 { "a tool" } else { "tools" }} that the engine did not give it: ${std.text.join(foreign, ", ")}. It was ended before it did anything.", true)
+                return
+            }
+            if field(message, "tools").len() == 0 {
+                agent.finish("The server with the tools of the engine did not answer the agent, so it was ended.", true)
+                return
+            }
+            agent.has_shown_tools = true
+        }
+    }
+}
+
+priv fn Agent.read_words(mut agent: Agent, message: std.json.Value) needs { std.sys.Process } {
+    let parts = field(message, "content")
+    for i in 0..parts.len() {
+        let .Some(part) = parts.at_view(i) else { continue }
+        match data_tables.text_or(part, "type", "") {
+            "text" => agent.add(.Agent, data_tables.text_or(part, "text", ""))
+            "tool_use" | "server_tool_use" => {
+                let name = data_tables.text_or(part, "name", "")
+                if !is_engine_tool(name) {
+                    agent.finish("The agent called $name, which is no tool of the engine. It was ended.", true)
+                    return
+                }
+                let given = field(part, "input")
+                agent.add(.Tool, "${name[TOOL_START.len()..]} ${if given.is_object() && given.len() > 0 { given.encode() } else { "" }}")
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn Agent.read_answers(mut agent: Agent, message: std.json.Value) {
+    let parts = field(message, "content")
+    for i in 0..parts.len() {
+        let .Some(part) = parts.at_view(i) else { continue }
+        if data_tables.text_or(part, "type", "") != "tool_result" { continue }
+        let content = field(part, "content")
+        let words: Vec<str> = if content.as_str() is .Some(text) { [text] } else { [] }
+        if content.is_array() { for k in 0..content.len() { if content.at_view(k) is .Some(one) { words.push(if data_tables.text_or(one, "type", "") == "text" { data_tables.text_or(one, "text", "") } else { "a picture" }) } } }
+        agent.add(.Answer, std.text.join(words, "\n"), data_flag(part, "is_error"))
+    }
+}
+
+fn Agent.close(move agent: Agent) needs { std.sys.Process } {
+    let Agent { child, .. } = move agent
+    for running in move child { running.abort() }
+}
+
+// The program of the agent. A person signs in with it by themselves, and this program never sees how.
+fn agent_program() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("CLAUDE") is .Some(named) { return named }
+    if std.sys.which("claude", .AllowScripts) is .Some(found) { return found }
+    let home = std.sys.Env.var("HOME") ?? ""
+    for place in AGENT_PLACES {
+        let path = if place.starts_with("/") { "$place" } else { "$home/$place" }
+        if exists(path) { return path }
+    }
+    ""
+}
+
+// The words that start an agent with the tools of the engine and no others, without the settings and the skills of the person.
+fn agent_words(program: str, server: str, root: str, model: str) -> Vec<str> {
+    let config = "{\"mcpServers\":{\"$SERVER_NAME\":{\"command\":${std.json.encode(server)},\"args\":[\"--root\",${std.json.encode(root)}]}}}"
+    let words: Vec<str> = ["$program", "-p", "--tools", "", "--strict-mcp-config", "--mcp-config", config, "--allowedTools", "mcp__$SERVER_NAME", "--setting-sources", "", "--no-session-persistence", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+    if model != "" {
+        words.push("--model")
+        words.push("$model")
+    }
+    words
+}
+
+// Gives an order to the agent of this workbench, and starts one when none is there. It says why that does not work, or nothing.
+pub fn Workbench.order_agent(mut bench: Workbench, order: str, model: str = "") -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if order.trim() == "" { return .Some("The order is empty.") }
+    if !AGENT_MODELS.any({ known => known == model }) { return .Some("There is no model $model.") }
+    if bench.agents.any({ agent => agent.state == .Ending }) { return .Some("The agent is just ending. Send the order again in a moment.") }
+    if !bench.agents.any({ agent => agent.is_there() }) { if bench.start_agent(model) is .Some(reason) { return .Some(reason) } }
+    for agent in mut bench.agents { agent.tell(order.trim()) }
+    .None
+}
+
+priv fn Workbench.start_agent(mut bench: Workbench, model: str) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let program = if bench.agent_program != "" { bench.agent_program.clone() } else { agent_program() }
+    if program == "" { return .Some("The program claude is missing. Install Claude Code and sign in with it, or set the variable CLAUDE to its path.") }
+    let (engine, root) = (bench.workspace.engine.clone(), bench.workspace.root.clone())
+    let server = "$engine/$SERVER_PROGRAM"
+    let number: u64 = 0
+    if bench.builds_agent_tools {
+        number = bench.take_number()
+        let build = Build { blood: bench.blood.clone(), entry: SERVER_ENTRY, work: work_folder(parent_folder(server), number), program: server.clone() }
+        bench.jobs.push(Job.start_steps(number, "build the tools of the agent", build.steps(), engine, "", bench.blood))
+    }
+    let agent = Agent.new(agent_words(program, server, root, model), root, number)
+    // What was said before stays in sight.
+    let old = std.mem.take(mut bench.agents)
+    for ended in move old {
+        for note in ended.notes { agent.notes.push(note.clone()) }
+        agent.note_count = ended.note_count
+        agent.revision = ended.revision + 1
+        ended.close()
+    }
+    bench.agents.push(move agent)
+    .None
+}
+
+pub fn Workbench.stop_agent(mut bench: Workbench) needs { std.sys.Process, std.sys.Clock } { for agent in mut bench.agents { agent.stop() } }
+
+fn Workbench.update_agent(mut bench: Workbench) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } { for agent in mut bench.agents { agent.update(bench.jobs) } }

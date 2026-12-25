@@ -1,0 +1,193 @@
+namespace workbench
+
+pub const GAME_RULES_FILE: str = "rules.blood"
+priv const LEVEL_FILE: str = "level.json"
+priv const TESTS_ENDING: str = "_tests.blood"
+priv const PACKAGE_NAMES: [str; 7] = ["std", "math", "image", "abi", "hemoglobine", "agent_server", "game_editor"]
+// The modules of which the answer for an agent holds the calls.
+priv const TOLD_MODULES: [str; 2] = ["app/game_rules", "physics/walker"]
+
+// One file of a game with the text that it had and the one that it gets.
+struct DraftFile { path: str, old: str, text: str }
+
+// New rules on their way into a game. `work` is the folder of the copy.
+struct RulesDraft { game: str, work: str, engine: str, toolchain: str, files: Vec<DraftFile> }
+
+// Writes the game with its new files into the work folder, without the tests of a person. A folder without code is a link, because a build only reads it. The engine is no link, because the
+// compiler takes a package only from a real folder: this makes the folder, and a step of the job copies the modules. It says what went wrong, or nothing.
+fn RulesDraft.write_copy(draft: RulesDraft) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let sources = source_files(draft.game)
+        for entry in std.sys.Fs.list(draft.game)? {
+            if entry.name.starts_with(".") || entry.name == "engine" || entry.name == "out" || entry.name == "workspace.blood" || entry.name.ends_with(".blood") && entry.name != "package.blood" { continue }
+            let (from, to) = ("${draft.game}/${entry.name}", "${draft.work}/${entry.name}")
+            if entry.kind != .Dir { std.sys.Fs.write(to, std.sys.Fs.read(from)?)? } else if !sources.any({ path => path.starts_with("$from/") }) { std.sys.Fs.symlink(from, to)? }
+        }
+        for path in sources {
+            let to = "${draft.work}${path[draft.game.len()..]}"
+            if (try { std.path.parent(to)? }).ok() is .Some(folder) { std.sys.Fs.make_dir_all(folder)? }
+            // The tests of a person come later, so rules that call something in them do not compile.
+            if !path.ends_with(TESTS_ENDING) && !path.ends_with("/package.blood") { std.sys.Fs.write(to, std.sys.Fs.read(path)?)? }
+        }
+        std.sys.Fs.make_dir_all("${draft.work}/engine")?
+        for name in ["package.blood", "package.lock"] { if exists("${draft.engine}/$name") { std.sys.Fs.write("${draft.work}/engine/$name", std.sys.Fs.read("${draft.engine}/$name")?)? } }
+        let package = std.sys.Fs.read_text("${draft.work}/package.blood")?
+        std.sys.write_text("${draft.work}/package.blood", package.replace("\"../..\"", "\"engine\""))?
+        std.sys.write_text("${draft.work}/workspace.blood", "Workspace { members: [\".\", \"engine\"], toolchain: \"${draft.toolchain}\" }\n")?
+        for file in draft.files { std.sys.write_text("${draft.work}/${last_part(file.path)}", file.text)? }
+    } catch {
+        std.sys.IoError { kind, path } => return .Some("$path: ${kind.message()}")
+        std.Malformed { .. } => return .Some("package.blood of the game is no text.")
+    }
+    .None
+}
+
+// Saves the files of the drafts whose checks have all passed.
+fn Workbench.take_drafts(mut bench: Workbench) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    for i in 0..bench.jobs.len() {
+        if bench.jobs[i].drafts.len() == 0 { continue }
+        let draft = bench.jobs[i].drafts[0].clone()
+        let problem = bench.take_draft(draft)
+        bench.jobs[i].finish_draft(problem)
+    }
+}
+
+// All files or none. A file that somebody changed in the meantime stays as it is, and so do the others.
+priv fn Workbench.take_draft(bench: Workbench, draft: RulesDraft) -> Option<str> needs { std.sys.Fs } {
+    for file in draft.files { if read_text(file.path) != .Some(file.old.clone()) { return .Some("${file.path} has changed while the new rules were checked, so nothing was written. Read the rules again.") } }
+    for i in 0..draft.files.len() {
+        let .Some(reason) = bench.save_whole(draft.files[i].path, draft.files[i].text) else { continue }
+        for file in draft.files[..i] { if bench.save_whole(file.path, file.old) is .Some(more) { return .Some("$reason. ${file.path} could not be put back: $more") } }
+        return .Some("$reason. Nothing was changed.")
+    }
+    .None
+}
+
+// The game with this name, or the only game of the workspace. It must be one that holds only rules.
+priv fn Workbench.rules_project(bench: Workbench, name: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let index = if name != "" { match bench.project_named(name) { .Ok(index) => index, .Err(reason) => return .Err(reason) } } else {
+        let own: Vec<u64> = [i for i in 0..bench.workspace.projects.len() if bench.workspace.projects[i].is_game && !bench.workspace.projects[i].is_sample]
+        if own.len() != 1 { return .Err("say which `game`: ${bench.workspace.names()}") }
+        own[0]
+    }
+    let folder: view str = bench.workspace.projects[index].folder
+    for file in [GAME_RULES_FILE, NUMBERS_FILE, LEVEL_FILE] { if !exists("$folder/$file") { return .Err("${bench.workspace.projects[index].name} has no $file. Only a game that the engine runs through `rules_game`, such as the starter or a new game, has rules to read and write.") } }
+    .Ok(index)
+}
+
+// The names that the compiler would find from a game although its package names none of them.
+priv fn Workbench.module_names(bench: Workbench) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = [name.clone() for name in PACKAGE_NAMES]
+    for project in bench.workspace.projects { names.push(project.package.clone()) }
+    for group in (try { std.sys.Fs.list("${bench.workspace.engine}/modules")? }).ok() ?? [] {
+        for module in (try { std.sys.Fs.list("${bench.workspace.engine}/modules/${group.name}")? }).ok() ?? [] { if module.kind == .Dir { names.push(module.name.clone()) } }
+    }
+    if read_text("${bench.workspace.engine}/workspace.blood") is .Some(page) { for member in quoted_texts(page) { names.push(last_part(member)) } }
+    names
+}
+
+priv fn read_number_table(path: str) -> Result<game_rules.Numbers, str> needs { std.sys.Fs } {
+    let .Some(text) = read_text(path) else { return .Err("$path cannot be read.") }
+    let table: game_rules.Numbers = std.json.decode(text) catch { std.json.Bad { .. } => return .Err("$path is no table of numbers.") }
+    .Ok(table)
+}
+
+// A number that an agent wants: its name with a unit and what it is. It has no value, because nobody has chosen one yet.
+@std.Json(deny_unknown_fields) @derive(std.Json) struct WantedNumber { name: str, unit: str = "", about: str = "" }
+
+// The text of the table with new rows at its end. Everything else in it stays as it is.
+priv fn add_numbers(text: str, wanted: [WantedNumber]) -> Result<str, str> {
+    let table: game_rules.Numbers = std.json.decode(text) catch { std.json.Bad { .. } => return .Err("$NUMBERS_FILE is no table of numbers.") }
+    let rows: Vec<str> = []
+    for number in wanted {
+        if !is_package_name(number.name) { return .Err("`${number.name}` is no name for a number. It has small letters, digits and _, and begins with a letter.") }
+        if number.unit == "" || number.about == "" { return .Err("the number ${number.name} needs its `unit`, such as m, s, m/s or count, and in `about` what it is.") }
+        if table.find(number.name).is_some() { return .Err("the table has a number ${number.name} already.") }
+        table.numbers.push(game_rules.Number { name: number.name.clone(), unit: number.unit.clone(), about: number.about.clone() })
+        rows.push("    {\"name\": ${std.json.encode(number.name)}, \"value\": 1, \"unit\": ${std.json.encode(number.unit)}, \"about\": ${std.json.encode(number.about)}, \"from\": \"\"}")
+    }
+    if rows.len() == 0 { return .Ok("$text") }
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) != ']' { end -= 1 }
+    if end == 0 { return .Err("$NUMBERS_FILE has no list of numbers.") }
+    let before = "${text[..end - 1]}"
+    let trimmed = "${before.trim()}"
+    let comma = if trimmed.ends_with("[") { "" } else { "," }
+    let out = "$trimmed$comma\n${std.text.join(rows, ",\n")}\n  ${text[end - 1..]}"
+    let read: game_rules.Numbers = std.json.decode(out) catch { std.json.Bad { .. } => return .Err("$NUMBERS_FILE has a form in which no number can be added.") }
+    if std.json.encode(read) != std.json.encode(table) { return .Err("$NUMBERS_FILE has a form in which no number can be added.") }
+    .Ok(out)
+}
+
+// Checks new rules on a copy of the game and puts them into the game when everything holds: the source, the compiler, the tests that a person
+// has written, and the level. It starts no game. It returns the number of the job, or why the source is refused.
+// `numbers` is a JSON list of the names that the rules need and the table lacks. No refusal changes a file.
+pub fn Workbench.write_rules(mut bench: Workbench, game: str, rules: str, numbers: str) -> Result<u64, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let index = match bench.rules_project(game) { .Ok(index) => index, .Err(reason) => return .Err(reason) }
+    let title = "new rules for ${bench.workspace.projects[index].name}"
+    if bench.jobs.any({ job => job.is_running() && job.title == title }) { return .Err("other new rules for this game are being checked. Wait for them with `job`.") }
+    let (folder, package) = (bench.workspace.projects[index].folder.clone(), bench.workspace.projects[index].package.clone())
+    let wanted: Vec<WantedNumber> = []
+    if numbers.trim() != "" {
+        wanted = std.json.decode(numbers) catch { std.json.Bad { .. } => return .Err("`numbers` must be a list such as [{\"name\": \"walk_speed\", \"unit\": \"m/s\", \"about\": \"How fast the player walks\"}]. It holds no value: a goal or a person chooses that.") }
+    }
+    let (Some(old_rules), Some(old_numbers)) = (read_text("$folder/$GAME_RULES_FILE"), read_text("$folder/$NUMBERS_FILE")) else { return .Err("the rules or the numbers of the game cannot be read.") }
+    let new_numbers = match add_numbers(old_numbers, wanted) { .Ok(text) => text.clone(), .Err(reason) => return .Err(reason) }
+    let table: game_rules.Numbers = std.json.decode(new_numbers) catch { std.json.Bad { .. } => return .Err("$NUMBERS_FILE is no table of numbers.") }
+    let law = SourceLaw { package: package.clone(), numbers: [number.name.clone() for number in table.numbers], modules: bench.module_names() }
+    let faults = check_rules_source(GAME_RULES_FILE, rules, law)
+    if faults.len() > 0 { return .Err("The rules were not written:\n${std.text.join([fault.words() for fault in faults], "\n")}") }
+    let number = bench.take_number()
+    let work = work_folder("$folder/out", number)
+    let engine = bench.workspace.engine.clone()
+    let toolchain = text_after(read_text("${bench.workspace.root}/workspace.blood") ?? "", "toolchain:") ?? BLOOD_VERSION.clone()
+    let files: Vec<DraftFile> = [DraftFile { path: "$folder/$GAME_RULES_FILE", old: old_rules, text: "$rules" }]
+    if new_numbers != old_numbers { files.push(DraftFile { path: "$folder/$NUMBERS_FILE", old: old_numbers, text: new_numbers }) }
+    let draft = RulesDraft { game: folder.clone(), work: work.clone(), engine: engine.clone(), toolchain, files }
+    // The store of the compiler stays, so that the next check is quick.
+    let (blood, store) = (bench.blood_path(), "$folder/out/.rules-store")
+    // With `-c` the copy shares the blocks of the disk, so it takes no time and no room.
+    let steps: Vec<Step> = [.MakeWorkFolder(work.clone()), .WriteDraft(draft.clone()), .Run { about: "Copying the modules", words: ["/bin/cp", "-Rc", "$engine/modules", "$work/engine/modules"], is_quiet: true }]
+    if !exists("$folder/package.lock") { steps.push(.Run { about: "Fixing the versions of the libraries", words: [blood.clone(), "pkg", "lock"], is_quiet: true }) }
+    // A build would pass over a function that nobody calls, and this reads all of them.
+    steps.push(.Run { about: "Compiling the rules", words: [blood.clone(), "--db", store.clone(), "check", "."], is_quiet: true })
+    // An agent writes no tests and cannot touch these.
+    let tests = [path.clone() for path in source_files(folder) if path.ends_with(TESTS_ENDING)]
+    for path in tests { steps.push(.Run { about: "Copying the tests of the person", words: ["/bin/cp", path.clone(), "$work${path[folder.len()..]}"], is_quiet: true }) }
+    if tests.len() > 0 { steps.push(.Run { about: "Running the tests of the person", words: [blood.clone(), "--db", store.clone(), "test", "--dev", "."], is_quiet: true }) }
+    steps.push(.Run { about: "Checking the level", words: ["$engine/tools/check_scenes.sh", LEVEL_FILE.clone()], is_quiet: true })
+    steps.push(.TakeDraft(draft))
+    let more = if wanted.len() == 0 { "" } else { "The new numbers are 1 until a goal or a person chooses them. " }
+    steps.push(.Say("The new rules are in $folder/$GAME_RULES_FILE. They compile, and the level holds. $more`start_game` shows them."))
+    bench.jobs.push(Job.start_steps(number, title, move steps, work, "", blood))
+    .Ok(number)
+}
+
+// Everything that somebody needs to write the rules of a game: their text, the numbers with who chose them, the calls that rules may use, and the laws of the check.
+pub fn Workbench.read_rules(bench: Workbench, game: str) -> Result<str, str> needs { std.sys.Fs } {
+    let index = match bench.rules_project(game) { .Ok(index) => index, .Err(reason) => return .Err(reason) }
+    let folder: view str = bench.workspace.projects[index].folder
+    let table = match read_number_table("$folder/$NUMBERS_FILE") { .Ok(table) => table.clone(), .Err(reason) => return .Err(reason) }
+    let parts: Vec<str> = ["# $GAME_RULES_FILE of ${bench.workspace.projects[index].name}\n${read_text("$folder/$GAME_RULES_FILE") ?? ""}"]
+    let rows = ["${number.name} = ${number.value} ${number.unit}: ${number.about}. Chosen by ${if number.from == "" { "nobody yet" } else { number.from }}." for number in table.numbers]
+    parts.push("# Numbers, which the rules ask with `numbers.get(\"name\")`\n${std.text.join(rows, "\n")}")
+    for path in source_files(folder) { if path.ends_with(TESTS_ENDING) { parts.push("# ${last_part(path)}, the tests of a person. New rules must pass them.\n${read_text(path) ?? ""}") } }
+    for module in TOLD_MODULES {
+        let lines: Vec<str> = []
+        for path in source_files("${bench.workspace.engine}/modules/$module") {
+            if path.ends_with(TESTS_ENDING) { continue }
+            for line in (read_text(path) ?? "").lines() { if ["pub ", "    pub ", "@derive", "//", "    //", "}"].any({ start => line.starts_with(start) }) { lines.push(call_line(line)) } }
+        }
+        parts.push("# Calls of `${last_part(module)}`\n${std.text.join(lines, "\n")}")
+    }
+    parts.push("# The laws of rules\nRules may use the modules ${std.text.join([module.clone() for module in RULE_MODULES], ", ")} and plain values of `std`. They hold no service, no foreign code, no test, and no number but 0 and 1. Each other number has a name in the table. The engine moves, draws, saves and publishes. `write_rules` takes the whole text of $GAME_RULES_FILE and changes nothing unless all checks pass.")
+    .Ok(std.text.join(parts, "\n\n"))
+}
+
+// A public call without its body, which stands in the same line when it is short.
+priv fn call_line(line: str) -> str {
+    if !line.starts_with("pub fn ") { return "$line" }
+    let parts = std.text.split(line, " { ")
+    let head = "${parts[0].trim()}"
+    if head.ends_with("{") { "${head[..head.len() - 1].trim()}" } else { head }
+}

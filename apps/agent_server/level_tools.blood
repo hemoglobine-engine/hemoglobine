@@ -1,0 +1,190 @@
+namespace agent_server
+
+// The one tool with which an agent changes a level. It takes names and a count, and no coordinate: the level computes each place.
+const PLACE_TOOL: str = "place"
+priv const PLACE_NANOSECONDS: u64 = 15_000_000_000
+
+// How far a change of a level is. Each running game of the project is asked first which level it edits, because it may hold changes that no file has.
+enum PlaceStep {
+    // The games that nobody has asked yet.
+    Open { games: Vec<u64> }
+    Asked { game: u64, request: u64, games: Vec<u64> }
+    Sent { game: u64, request: u64 }
+}
+
+struct PlaceOrder { level: str, arguments: str }
+
+@derive(std.Json) priv struct RunningLevel { file: str, is_saved: bool, text: Option<str> = .None }
+@derive(std.Json) priv struct PlaceReply { words: str, is_saved: bool }
+
+fn level_tools() -> Vec<agent_protocol.Tool> {
+    let parameters: Vec<harness.Parameter> = [parameter.clone() for parameter in level_commands.place_parameters()]
+    parameters.push(parameter("level", .Text, "The level file, such as `level.json`. Only needed when the project has several."))
+    [tool(PLACE_TOOL, "Place", "Changes a level by relations: puts a new thing `on`, `against`, `beside`, `between` or `in` something, arranges many, gives a thing that is there (`id`) new relations or properties, or removes it. The engine computes the place, keeps the relation in the file, and moves the thing along when its target moves. Before anything is saved, `check_levels` proves the result. When a relation cannot be kept, nothing changes, and the answer names it and what is in the way. A game that runs and edits the level makes the change itself, so that `undo` takes it back.", move parameters, false)]
+}
+
+fn Server.place(mut server: Server, call: agent_protocol.Call, arguments: std.json.Value) needs { platform.Rt, std.sys.Clock, std.sys.Fs } {
+    let level = match server.find_level(data_tables.text_or(arguments, "level", "")) {
+        .Ok(found) => found.clone()
+        .Err(reason) => {
+            server.refuse(call, reason)
+            return
+        }
+    }
+    let request = fields_without(arguments, ["level"])
+    if levels.PlaceRequest.read(request) is .Err(reason) {
+        server.refuse(call, reason)
+        return
+    }
+    server.bench.find_other_games()
+    let owner = server.owner_of(level)
+    let games: Vec<u64> = []
+    for i in 0..server.bench.games.len() {
+        if server.bench.games[i].state == .Ended || server.bench.games[i].state == .Building { continue }
+        if owner.is_some() && server.bench.workspace.find(server.bench.games[i].name) == owner { games.push(server.bench.games[i].number) }
+    }
+    for game in games { server.bench.connect_game(game) }
+    server.wait_for(call, .Place { order: PlaceOrder { level, arguments: request }, step: .Open { games } })
+}
+
+// The whole path of the level that a call means.
+priv fn Server.find_level(mut server: Server, name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let root = server.bench.workspace.root.clone()
+    let at = server.watch_index()
+    server.watches[at].refresh()
+    let known = server.watches[at].report.levels.clone()
+    let shown = std.text.join([level.replace("$root/", "") for level in known], ", ")
+    if known.len() == 0 { return .Err("this workspace has no level") }
+    if name == "" { return if known.len() == 1 { .Ok(known[0].clone()) } else { .Err("name the level in `level`: $shown") } }
+    let matching: Vec<str> = [level.clone() for level in known if level == name || level.ends_with("/$name")]
+    if matching.len() == 1 { .Ok(matching[0].clone()) } else if matching.len() == 0 { .Err("there is no level $name. The levels: $shown") } else { .Err("several levels are named $name: $shown") }
+}
+
+fn Server.advance_place(mut server: Server, item: Waiting, order: PlaceOrder, step: PlaceStep, replies: [workbench.Reply], now: u64) -> Option<Wait> needs { platform.Rt, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let is_late = now - item.since > PLACE_NANOSECONDS
+    match step {
+        .Open { games } => {
+            for k in 0..games.len() {
+                let game = games[k]
+                let at = server.bench.find_game(game)
+                let state = if at is .Some(i) { server.bench.games[i].state } else { workbench.GameState.Ended }
+                if state != .Running && state != .Ended {
+                    if !is_late { return .Some(.Place { order: order.clone(), step: .Open { games: games[k..].to_vec() } }) }
+                    server.refuse(item.call, "${server.name_of(game)} runs and does not say if it holds changes of the level, so nothing was changed. `stop_game` ends it.")
+                    return .None
+                }
+                let .Some(i) = at else { continue }
+                if state == .Ended || !server.bench.games[i].commands.any({ info => info.name == LEVEL_TEXT_COMMAND }) { continue }
+                let .Some(request) = server.bench.send(game, LEVEL_TEXT_COMMAND, "{}") else { continue }
+                return .Some(.Place { order: order.clone(), step: .Asked { game, request, games: games[k + 1..].to_vec() } })
+            }
+            server.place_in_file(item.call, order)
+        }
+        .Asked { game, request, games } => match hear(replies, game, request) {
+            .Says(value) => return server.place_in_game(item.call, order, game, games, value)
+            .Refuses(reason) => server.refuse(item.call, "${server.name_of(game)} does not give its level, so nothing was changed: $reason", .Game(game))
+            .Waits => {
+                if server.has_ended(game) { return .Some(.Place { order: order.clone(), step: .Open { games: games.clone() } }) }
+                if !is_late { return .Some(.Place { order: order.clone(), step: .Asked { game, request, games: games.clone() } }) }
+                server.refuse(item.call, "${server.name_of(game)} does not say if it holds changes of the level, so nothing was changed. `stop_game` ends it.")
+            }
+        }
+        .Sent { game, request } => match hear(replies, game, request) {
+            .Says(value) => {
+                let reply = (try { std.json.decode<PlaceReply>(value)? }).ok() ?? PlaceReply { words: value.clone(), is_saved: false }
+                let note = if reply.is_saved { "The game has saved it." } else { "The level of the game has other changes that are not saved, so this one is not saved either: `game_command` with `level_save` writes all of them." }
+                server.say(item.call, "${reply.words}. ${server.name_of(game)} runs and has made the change, and `undo` takes it back. $note", .Game(game))
+            }
+            .Refuses(reason) => server.refuse(item.call, "nothing was changed: $reason", .Game(game))
+            .Waits => {
+                if !server.has_ended(game) && !is_late { return .Some(.Place { order: order.clone(), step: .Sent { game, request } }) }
+                server.refuse(item.call, "${server.name_of(game)} did not say if it made the change. `check_levels` and `game_command` with `level` show the level.")
+            }
+        }
+    }
+    .None
+}
+
+// The game answered which level it holds. Another level is none of its business.
+priv fn Server.place_in_game(mut server: Server, call: agent_protocol.Call, order: PlaceOrder, game: u64, games: [u64], value: str) -> Option<Wait> needs { platform.Rt, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let .Some(at) = server.bench.find_game(game) else { return .Some(.Place { order: order.clone(), step: .Open { games: games.to_vec() } }) }
+    let name = server.bench.games[at].name.clone()
+    let .Some(running) = (try { std.json.decode<RunningLevel>(value)? }).ok() else {
+        server.refuse(call, "$name gave no level that this server understands, so nothing was changed", .Game(game))
+        return .None
+    }
+    let index = server.game_level_index(at)
+    let folder = server.game_levels[index].folder.clone()
+    if std.path.normalize(if running.file.starts_with("/") { running.file.clone() } else { "$folder/${running.file}" }) != order.level { return .Some(.Place { order: order.clone(), step: .Open { games: games.to_vec() } }) }
+    if !server.bench.games[at].commands.any({ info => info.name == level_commands.PLACE_COMMAND }) {
+        server.refuse(call, "$name runs and edits this level, and its build is older than this tool, so ${if running.is_saved { "it would later write its old level over the change" } else { "changes that are not saved would be lost" }}. Nothing was changed. `start_game` brings it up to date.", .Game(game))
+        return .None
+    }
+    let base = if running.text is .Some(text) { text.clone() } else {
+        match read_level_file(order.level) {
+            .Ok(text) => text.clone()
+            .Err(reason) => {
+                server.refuse(call, reason)
+                return .None
+            }
+        }
+    }
+    if server.prove_place(order, base) is .Err(reason) {
+        server.refuse(call, reason, .Game(game))
+        return .None
+    }
+    let .Some(request) = server.bench.send(game, level_commands.PLACE_COMMAND, order.arguments) else {
+        server.refuse(call, "$name does not listen, so nothing was changed")
+        return .None
+    }
+    .Some(.Place { order: order.clone(), step: .Sent { game, request } })
+}
+
+priv fn Server.place_in_file(mut server: Server, call: agent_protocol.Call, order: PlaceOrder) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let base = match read_level_file(order.level) {
+        .Ok(text) => text.clone()
+        .Err(reason) => {
+            server.refuse(call, reason)
+            return
+        }
+    }
+    match server.prove_place(order, base) {
+        .Ok((text, words)) => {
+            if server.bench.save_text(order.level, text) is .Some(reason) {
+                server.refuse(call, "nothing was changed: $reason")
+                return
+            }
+            for watch in mut server.watches { watch.is_fresh = false }
+            server.say(call, "$words. Saved in ${order.level.replace("${server.bench.workspace.root}/", "")}, and `check_levels` finds nothing new wrong with it.")
+        }
+        .Err(reason) => server.refuse(call, reason)
+    }
+}
+
+priv fn read_level_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => return .Err("nothing was changed: $path: ${kind.message()}") }
+    .Ok(std.text.from_utf8_lossy(bytes))
+}
+
+// The level with the change and a sentence about it. The checks compare it with the level as it was, so that an old fault does not stand in the way of a change that has nothing to do with it.
+priv fn Server.prove_place(server: Server, order: PlaceOrder, base: str) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Clock } {
+    let value = std.json.Value.parse(base) catch { std.json.Bad { .. } => return .Err("nothing was changed: ${order.level} is no JSON") }
+    let problems: Vec<levels.LevelProblem> = []
+    let level: levels.Level<str, std.json.Value> = levels.Level.read(value, order.level, mut problems)
+    if problems.len() > 0 { return .Err("nothing was changed, because the level is broken: ${problems[0].message}") }
+    level.layout = levels.Layout.load(order.level)
+    let request = match levels.PlaceRequest.read(order.arguments) {
+        .Ok(found) => found.clone()
+        .Err(reason) => return .Err(reason.clone())
+    }
+    let words = match level.place(request) {
+        .Ok(placement) => placement.words.clone()
+        .Err(reason) => return .Err("nothing was changed. $reason")
+    }
+    let text = level.to_json(base)
+    let checker = scene_checks.Checker.new(server.bench.workspace.root)
+    let _ = checker.check_text(order.level, base)
+    let faults = checker.check_text(order.level, text).new_faults()
+    if faults.len() > 0 { return .Err("nothing was changed, because the level would get ${if faults.len() == 1 { "a fault" } else { "faults" }}:\n${std.text.join([fault.line() for fault in faults], "\n")}") }
+    .Ok((text, words))
+}

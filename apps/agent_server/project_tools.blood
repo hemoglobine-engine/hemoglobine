@@ -1,7 +1,17 @@
 namespace agent_server
 
+// They write files of the project. While a change from outside waits for a person, nothing may take its place.
+priv const WRITING_TOOLS: [str; 3] = ["place", "write_rules", "solve_number"]
+priv const SAVE_COMMAND: str = "level_save"
+
+priv fn is_writing(tool: str, arguments: std.json.Value) -> bool { WRITING_TOOLS.any({ name => name == tool }) || tool == "game_command" && data_tables.text_or(arguments, "command", "") == SAVE_COMMAND }
+
 fn Server.call_project_tool(mut server: Server, call: agent_protocol.Call, tool: str, arguments: std.json.Value) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let engine = server.bench.workspace.engine.clone()
+    if is_writing(tool, arguments) { if server.bench.outside_refusal() is .Some(reason) {
+        server.refuse(call, reason)
+        return
+    } }
     match tool {
         "games" => {
             let games = server.list_games()
@@ -12,8 +22,13 @@ fn Server.call_project_tool(mut server: Server, call: agent_protocol.Call, tool:
         "stop_game" => server.stop_game(call, arguments)
         "game_command" => server.call_own_command(call, arguments)
         "check_levels" => server.check_levels(call, arguments)
+        "place" => server.place(call, arguments)
         "job" => server.show_job(call, arguments)
+        "read_rules" => server.read_rules(call, arguments)
+        "write_rules" => server.write_rules(call, arguments)
         "editor" => server.call_editor(call, arguments)
+        "solve_number" | "goals" | "propose_goal" => server.call_goal_tool(call, tool, arguments)
+        "request_system" => server.request_system(call, arguments)
         "modules" => server.say_result(call, answer_modules(engine, arguments))
         "guide" => server.say_result(call, answer_guide(engine, arguments))
         _ => {
@@ -21,7 +36,7 @@ fn Server.call_project_tool(mut server: Server, call: agent_protocol.Call, tool:
                 server.refuse(call, reason)
                 return
             }
-            match server.bench.start_task(tool, arguments) {
+            match server.bench.start_task(tool, arguments, .Agent) {
                 .Ok(number) => server.answer_with_job(call, number, arguments)
                 .Err(reason) => server.refuse(call, reason)
             }
@@ -59,13 +74,34 @@ fn Server.list_games(mut server: Server) -> str needs { platform.Rt, std.sys.Fs 
     std.text.join(lines, "\n")
 }
 
+// The commands with which a person puts something to a place, in the window of the editor. They take numbers for which nobody has a reason.
+const PERSON_COMMANDS: [str; 2] = ["level_add", "level_change"]
+
+// Why an agent cannot give this command to a game, or nothing.
+priv fn command_refusal(command: str) -> Option<str> {
+    if PERSON_COMMANDS.any({ name => name == command }) { return .Some("`$command` puts something to a place in numbers, and only a person does that, in the window of the editor.") }
+    if command == level_commands.PLACE_COMMAND { return .Some("`$command` is the tool `$PLACE_TOOL`. Call that: it proves the result before anything is saved.") }
+    if HIDDEN_COMMANDS.any({ name => name == command }) { return .Some("`$command` is for the programs of the engine and not for an agent.") }
+    if application.builtin_commands().any({ info => info.name == command }) { return .Some("`$command` is a tool of its own. Call that.") }
+    .None
+}
+
 priv fn Server.call_own_command(mut server: Server, call: agent_protocol.Call, arguments: std.json.Value) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let command = data_tables.text_or(arguments, "command", "")
     if data_flag(arguments, "command_list") || command == "" {
         server.call_game(call, arguments, "commands", "{}", LookWish {})
         return
     }
+    if command_refusal(command) is .Some(reason) {
+        server.refuse(call, reason)
+        return
+    }
     let given = if arguments.get_view("arguments") is .Some(value) { value.encode() } else { "{}" }
+    // With arguments the save writes over what somebody else has saved.
+    if command == SAVE_COMMAND && given != "{}" {
+        server.refuse(call, "`$command` takes no arguments from an agent. Only a person writes over a level that somebody else has saved, in the window of the editor.")
+        return
+    }
     server.call_game(call, arguments, command, given, LookWish {})
 }
 
@@ -83,47 +119,4 @@ fn Server.read_resource(mut server: Server, call: agent_protocol.Call, uri: str)
         return
     } }
     server.connection.answer_resource(call, .None)
-}
-
-// Hands a call of a tool to the server like a client. The text of all answers comes back.
-priv fn tell(mut server: Server, id: u64, tool: str, arguments: str) -> str needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
-    let line = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(tool)},\"arguments\":$arguments}}\n"
-    for event in server.connection.receive(std.bytes.of_str(line)) { server.handle(event) }
-    server.send_answers([])
-    std.text.from_utf8_lossy(server.connection.take_output())
-}
-
-test "a folder without a workspace is refused, and the server stays where it is" {
-    provide { platform.Rt, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
-        let root = platform.working_folder()
-        let .Some(bench) = workbench.Workbench.open(root) else { std.test.fail_msg("no workspace"); return }
-        let server = Server.new(agent_protocol.Connection.new(build_catalog(bench.workspace)), move bench)
-        server.last_game = 7
-        let answer = tell(mut server, 1, "open_folder", "{\"folder\":\"modules/../modules/\"}")
-        assert answer.contains("$root/modules is no folder of a game") && answer.contains("\"isError\":true")
-        assert tell(mut server, 2, "open_folder", "{}").contains("it needs `folder`")
-        assert server.bench.workspace.root == root && server.last_game == 7
-        server.close()
-    }
-}
-
-test "a server that turns to another folder leaves no call of the old one open" {
-    provide { platform.Rt, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
-        let folder = "/tmp/hemoglobine-turn-${std.sys.Process.pid()}"
-        try {
-            std.sys.Fs.make_dir_all("$folder/engine/modules")?
-            std.sys.Fs.write("$folder/workspace.blood", std.bytes.of_str("Workspace { members: [\".\"] }\n"))?
-        } catch { std.sys.IoError { .. } => { std.test.fail_msg("no folder"); return } }
-        let .Some(bench) = workbench.Workbench.open(platform.working_folder()) else { std.test.fail_msg("no workspace"); return }
-        let server = Server.new(agent_protocol.Connection.new(build_catalog(bench.workspace)), move bench)
-        let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"values\",\"arguments\":{}}}\n"
-        for event in server.connection.receive(std.bytes.of_str(line)) { if event is .ToolCall { call, .. } { server.wait_for(call, .Reply { game: 7, request: 1, command: "values", look: LookWish {}, words: "" }) } }
-        server.last_game = 7
-        let answers = std.text.split(tell(mut server, 2, "open_folder", "{\"folder\":${std.json.encode(folder)}}"), "\n")
-        assert answers[0].contains("\"id\":1,") && answers[0].contains("turned this server to $folder") && answers[0].contains("\"isError\":true")
-        assert answers[1].contains("\"id\":2,") && answers[1].contains("This server works in $folder now.") && answers[1].contains("\"isError\":false")
-        assert server.waiting.len() == 0 && server.last_game == 0 && server.bench.workspace.root == folder
-        server.close()
-        try { std.sys.Fs.remove_tree(folder)? } catch { std.sys.IoError { path, .. } => std.test.fail_msg("$path is still there") }
-    }
 }

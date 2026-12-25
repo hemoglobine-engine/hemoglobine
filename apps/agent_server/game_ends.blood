@@ -8,7 +8,7 @@ const NOBODY: agent_protocol.Call = agent_protocol.Call { number: 0 }
 // What a game or an editor said to one request.
 enum Heard { Waits, Says(str), Refuses(str) }
 
-// What `start_game` wants. `is_plain` means that the call names no size and no arguments.
+// What `start_game` wants. `is_plain` means that the call names no size.
 struct StartOrder { project: u64, options: workbench.StartOptions, is_plain: bool, discards: bool }
 
 // The new build of a game that takes the place of the running one when it is ready. `is_swapping` while the old one is asked to end.
@@ -42,6 +42,11 @@ fn late_words(game: workbench.Game) -> str { "${game.problem}\nIt goes on, and a
 
 fn Server.name_of(server: Server, game: u64) -> str { if server.bench.find_game(game) is .Some(at) { server.bench.games[at].name.clone() } else { "the game" } }
 
+fn Server.has_started(server: Server, game: u64) -> bool { if server.bench.find_game(game) is .Some(at) { server.bench.games[at].is_own } else { false } }
+
+// What helps when a game does not answer. A game of somebody else can hold their work, so an agent only waits for it.
+fn Server.force_words(server: Server, game: u64) -> str { if server.has_started(game) { "`stop_game` with `discard_changes` ends it by force." } else { "Somebody else started it, so only they end it by force." } }
+
 fn Server.has_ended(server: Server, game: u64) -> bool { if server.bench.find_game(game) is .Some(at) { server.bench.games[at].state == .Ended } else { true } }
 
 fn Server.stop_game(mut server: Server, call: agent_protocol.Call, arguments: std.json.Value) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs } {
@@ -50,6 +55,10 @@ fn Server.stop_game(mut server: Server, call: agent_protocol.Call, arguments: st
             .Project(index) => server.say(call, "${server.bench.workspace.projects[index].name} does not run.")
             .Game(number) => {
                 let discards = data_flag(arguments, "discard_changes")
+                if discards && !server.has_started(number) {
+                    server.refuse(call, "Somebody else started ${server.name_of(number)}, so only they throw its changes away. Without `discard_changes` it ends when it holds none.")
+                    return
+                }
                 server.bench.connect_game(number)
                 let request = server.ask_to_quit(number, discards)
                 let time = if request == 0 || discards { QUIT_NANOSECONDS } else { ANSWER_NANOSECONDS }
@@ -87,7 +96,7 @@ fn Server.advance_end(mut server: Server, call: agent_protocol.Call, replies: [w
         return .None
     }
     if now < end { return .Some(.End { game, request: open_request, discards, until: end }) }
-    if open_request != 0 && !discards { server.refuse(call, "${silent_words(server.name_of(game))} Without it the game still decides when it wakes: it ends if it holds nothing.") } else if server.bench.kill_game(game) {
+    if open_request != 0 && !discards { server.refuse(call, if server.has_started(game) { "${silent_words(server.name_of(game))} Without it the game still decides when it wakes: it ends if it holds nothing." } else { "${server.name_of(game)} does not answer. When it wakes, it ends if it holds nothing. ${server.force_words(game)}" }) } else if server.bench.kill_game(game) {
         server.say(call, "The game did not end by itself, so it was ended by force.")
     } else { server.refuse(call, "the game does not end, and somebody else started it") }
     .None
@@ -137,7 +146,7 @@ fn Server.join_start(mut server: Server, call: agent_protocol.Call, order: Start
     let coming = server.bench.games.find_index({ game => game.is_own && game.name == name && (game.state == .Building || game.state == .Starting) })
     let .Some(at) = coming else { return false }
     let is_same = order.is_plain && server.bench.games[at].is_offscreen != order.options.has_window
-    let words = if is_same { "Another call had begun to start it.\n" } else { "Another call had begun to start it, so the window, the size and the arguments of this call did not count. The same call with `fresh` starts it again with them.\n" }
+    let words = if is_same { "Another call had begun to start it.\n" } else { "Another call had begun to start it, so the window and the size of this call did not count. The same call with `fresh` starts it again with them.\n" }
     server.wait_for(call, .Start { game: server.bench.games[at].number, words })
     true
 }
@@ -209,9 +218,29 @@ fn Server.finish_lost_starts(mut server: Server) needs { std.sys.Clock } {
     for game in ready { server.wait_for(NOBODY, .Start { game, words: "" }) }
 }
 
-fn Server.open_folder(mut server: Server, call: agent_protocol.Call, arguments: std.json.Value) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+// The project that a person has open in a window of the editor. It is the one of this server if any window has that open.
+priv fn chosen_folder(root: str) -> Result<str, str> needs { platform.Rt, std.sys.Fs, std.sys.Env } {
+    let open: Vec<str> = []
+    for session in harness.running_sessions(harness.editor_folder()) { if !session.is_offscreen && !open.contains(session.title) { open.push(session.title.clone()) } }
+    if open.contains(root) { return .Ok("$root") }
+    if open.len() == 0 { return .Err("No window of the editor is open, so this server stays in $root. A person chooses the project: they open its folder in the editor.") }
+    if open.len() > 1 { return .Err("The person has several projects open, so this server stays in $root: ${std.text.join(open, ", ")}. Ask them to close the windows of the others.") }
     // Editors and games are found by the path of their folder, so it must be the short one.
-    let root = std.path.normalize(workbench.whole_path(data_tables.text_or(arguments, "folder", ""), server.bench.workspace.root))
+    .Ok(std.path.normalize(open[0]))
+}
+
+fn Server.open_folder(mut server: Server, call: agent_protocol.Call, arguments: std.json.Value) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let root = match chosen_folder(server.bench.workspace.root) {
+        .Ok(folder) => folder
+        .Err(reason) => {
+            server.refuse(call, reason)
+            return
+        }
+    }
+    if root == server.bench.workspace.root {
+        server.say(call, "This server works in $root already, which the person has open.")
+        return
+    }
     let discards = data_flag(arguments, "discard_changes")
     let asked: Vec<AskedGame> = []
     // No game ends for a folder that does not open.

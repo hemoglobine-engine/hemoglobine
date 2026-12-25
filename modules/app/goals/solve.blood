@@ -1,0 +1,211 @@
+namespace goals
+
+// The rules of a game move in steps of a 60th of a second.
+pub const STEP_SECONDS: f32 = 0.016666668
+// The search tries values from the smallest to the largest, each 20 percent above the one before. The table of a game holds lengths, speeds and times in meters and seconds.
+priv const SMALLEST: f64 = 0.02
+priv const LARGEST: f64 = 200.0
+priv const GROWTH: f64 = 1.2
+// How often the search halves the way between a value that fails and one that holds.
+priv const HALVINGS: u64 = 9
+// More above the bound than this makes a goal hold also when the rules move in other steps.
+priv const RESERVE: f64 = 1.02
+priv const ROOM: [f64; 5] = [0.05, 0.02, 0.005, 0.001, 0.0]
+
+// The answer for one entry of the table. Only when `is_solved`, all goals hold with `value`.
+@derive(std.Json) pub struct Solution {
+    pub entry: str
+    pub goal: str
+    pub is_solved: bool = false
+    pub value: f64 = 0.0
+    // How the value was found: by a formula or by playing.
+    pub how: str = ""
+    // The goals that no value of this entry holds together, by their sentences.
+    pub conflicts: Vec<str> = []
+    pub goals: Vec<Measured> = []
+    pub words: str = ""
+}
+
+fn measure_all<S: std.Storable>(rules: game_rules.Rules<S>, world: game_rules.World, numbers: game_rules.Numbers, goals: [Goal], step_seconds: f32) -> Vec<Measured> {
+    let found: Vec<Measured> = []
+    for goal in goals { found.push(measure(rules, world, numbers, goal, step_seconds)) }
+    found
+}
+
+priv fn round_nicely(value: f64) -> f64 {
+    // Three digits say enough, and a person reads them.
+    let scale: f64 = 1.0
+    while value * scale < 100.0 { scale *= 10.0 }
+    (value * scale).round() / scale
+}
+
+priv struct Trial { value: f64, found: Vec<Measured>, miss: f64 }
+
+// Plays the goals with one value. The goal of the order comes first, and the others only when it holds or `plays_all`, because each round takes time.
+priv fn try_value<S: std.Storable>(rules: game_rules.Rules<S>, world: game_rules.World, numbers: game_rules.Numbers, goals: [Goal], entry: str, value: f64, step_seconds: f32) -> Trial {
+    let found = measure_all(rules, world, numbers.with(entry, value), goals, step_seconds)
+    let miss: f64 = 0.0
+    for i in 0..goals.len { miss += goals[i].miss(found[i].value) }
+    Trial { value, found, miss }
+}
+
+priv fn Trial.holds(trial: Trial) -> bool { trial.found.all({ measured => measured.holds }) }
+
+// The jump of `character_controller` and of every game with even gravity: the height is reached in the time to the top, `gravity = 2 h / t^2` and `speed = 2 h / t`. From the values that the rules show now, the wanted height or gap follows without a search.
+priv fn guess(goal: Goal, now: f64, found: Option<f64>) -> Vec<(f64, str)> {
+    let guesses: Vec<(f64, str)> = []
+    let .Some(value) = found else { return guesses }
+    if value <= 0.0 || now <= 0.0 { return guesses }
+    let wanted = match (goal.at_least, goal.at_most) {
+        (.Some(low), .Some(high)) => (low + high) * 0.5
+        (.Some(low), .None) => low * RESERVE
+        (.None, .Some(high)) => high / RESERVE
+        (.None, .None) => return guesses
+    }
+    if wanted <= 0.0 { return guesses }
+    let ratio = wanted / value
+    match goal.measure {
+        // An entry that is a height or a time gives the value in proportion, one that is a speed gives the height with its square, and one that is a gravity gives it inversely.
+        "jump_height" => {
+            guesses.push((now * ratio, "formula: the height grows with the value"))
+            guesses.push((now * std.f64.sqrt(ratio), "formula: the height grows with the square of the speed"))
+            guesses.push((now / ratio, "formula: the height shrinks with the gravity"))
+        }
+        "jump_gap" => {
+            guesses.push((now * ratio, "formula: the gap grows with the speed or the time"))
+            guesses.push((now * ratio * ratio, "formula: the gap grows with the root of the height"))
+            guesses.push((now / ratio, "formula: the gap shrinks with the gravity"))
+        }
+        "round_seconds" => {
+            guesses.push((now * ratio, "formula: the round takes longer with the value"))
+            guesses.push((now / ratio, "formula: the round takes shorter with the speed"))
+        }
+        _ => ()
+    }
+    guesses
+}
+
+// Finds a value of one entry of the table with which all goals hold. It saves nothing: the caller does, and only when `is_solved`. The same order always gives the same answer.
+pub fn solve<S: std.Storable>(rules: game_rules.Rules<S>, world: game_rules.World, numbers: game_rules.Numbers, goals: [Goal], entry: str, sentence: str, step_seconds: f32) -> Solution {
+    let answer = Solution { entry: "$entry", goal: "$sentence" }
+    let .Some(at) = numbers.find(entry) else {
+        answer.words = "The table of the numbers has no entry $entry. It has ${std.text.join([number.name.clone() for number in numbers.numbers], ", ")}."
+        return answer
+    }
+    let .Some(main) = goals.find_index({ goal => goal.sentence == sentence }) else {
+        answer.words = "There is no goal `$sentence`. The goals are: ${std.text.join([goal.sentence.clone() for goal in goals], "; ")}."
+        return answer
+    }
+    for goal in goals {
+        if goal.problem() is .Some(reason) {
+            answer.words = "${goal.sentence}: $reason"
+            return answer
+        }
+    }
+    let now = numbers.numbers[at].value
+    let first = try_value(rules, world, numbers, goals, entry, now, step_seconds)
+    if first.holds() {
+        answer.is_solved = true
+        answer.value = now
+        answer.how = "the value that stands already"
+        answer.goals = first.found
+        answer.words = "$entry = ${number_text(now)} holds all goals already."
+        return answer
+    }
+    let guesses = guess(goals[main], now, first.found[main].value)
+    let trials: Vec<Trial> = []
+    trials.push(first)
+    for (value, how) in guesses {
+        let trial = try_value(rules, world, numbers, goals, entry, round_nicely(value), step_seconds)
+        if trial.holds() { return answer.solved(trial, how) }
+        trials.push(trial)
+    }
+    // No formula fits these rules, or the goals want more than the one of the order, so the whole range is played.
+    let value = SMALLEST
+    while value <= LARGEST {
+        trials.push(try_value(rules, world, numbers, goals, entry, round_nicely(value), step_seconds))
+        value *= GROWTH
+    }
+    trials.sort_by({ a, b => if a.value < b.value { .Less } else if a.value > b.value { .Greater } else { .Equal } })
+    // Between two values of the range a goal can change its side, or two goals can. There the ways meet, and there a value for all may lie.
+    let refined: Vec<Trial> = []
+    for i in 1..trials.len() {
+        if trials[i - 1].holds() || trials[i].holds() { continue }
+        for g in 0..goals.len {
+            let (low, high) = (trials[i - 1].value, trials[i].value)
+            let side = goals[g].side(trials[i - 1].found[g].value)
+            if goals[g].side(trials[i].found[g].value) == side { continue }
+            for _ in 0..HALVINGS {
+                let middle = (low + high) * 0.5
+                let trial = try_value(rules, world, numbers, goals, entry, middle, step_seconds)
+                let is_same = goals[g].side(trial.found[g].value) == side
+                let is_found = trial.holds()
+                refined.push(trial)
+                if is_found { break }
+                if is_same { low = middle } else { high = middle }
+            }
+        }
+    }
+    for trial in move refined { trials.push(trial) }
+    // Of the values that hold all goals, the nearest to the one that stands changes the game the least.
+    let best: Option<u64> = .None
+    for i in 0..trials.len() {
+        if !trials[i].holds() { continue }
+        if best is .Some(b) { if std.f64.abs(trials[i].value - now) >= std.f64.abs(trials[b].value - now) { continue } }
+        best = .Some(i)
+    }
+    if best is .Some(b) {
+        // A value at the very edge of what works leaves a player no room, so a little more goes first, and a number that a person can read.
+        let edge = trials[b].value
+        let direction: f64 = if edge >= now { 1.0 } else { -1.0 }
+        for part in ROOM {
+            let trial = try_value(rules, world, numbers, goals, entry, round_nicely(edge * (1.0 + part * direction)), step_seconds)
+            if trial.holds() { return answer.solved(trial, "playing") }
+        }
+        return answer.solved(trials[b], "playing")
+    }
+    let closest: u64 = 0
+    for i in 1..trials.len() { if trials[i].miss < trials[closest].miss { closest = i } }
+    answer.value = round_nicely(trials[closest].value)
+    answer.goals = trials[closest].found.clone()
+    answer.conflicts = conflicts(goals, trials, main)
+    // A goal that holds with no value is in nobody's way: this entry does not decide it.
+    let hopeless: Vec<str> = [goals[g].sentence.clone() for g in 0..goals.len if !trials.any({ trial => trial.found[g].holds })]
+    answer.words = if hopeless.len() > 0 {
+        "No value of $entry from ${number_text(SMALLEST)} to ${number_text(LARGEST)} holds ${std.text.join(["`$one`" for one in hopeless], " and ")}. Another number or the rules must change for that first. The closest value of $entry is ${number_text(answer.value)}. Nothing is saved."
+    } else {
+        "No value of $entry from ${number_text(SMALLEST)} to ${number_text(LARGEST)} holds these goals together: ${std.text.join(answer.conflicts, "; ")}. The closest value is ${number_text(answer.value)}. Nothing is saved."
+    }
+    answer
+}
+
+priv fn Solution.solved(answer: Solution, trial: Trial, how: str) -> Solution {
+    Solution { is_solved: true, value: trial.value, how: "$how", goals: trial.found.clone(), words: "${answer.entry} = ${number_text(trial.value)} holds all goals, found by $how.", ..answer.clone() }
+}
+
+// The goals that keep each other from holding. The goal of the order stands first. When some value holds it, each other goal that fails with every such value is in its way. When goals fail only in turn, all of these are.
+priv fn conflicts(goals: [Goal], trials: [Trial], main: u64) -> Vec<str> {
+    let holding: Vec<u64> = [i for i in 0..trials.len if trials[i].found[main].holds]
+    let found = [goals[main].sentence.clone()]
+    if holding.len() == 0 { return found }
+    for g in 0..goals.len { if g != main && !holding.any({ i => trials[i].found[g].holds }) { found.push(goals[g].sentence.clone()) } }
+    if found.len() == 1 { for g in 0..goals.len { if g != main && holding.any({ i => !trials[i].found[g].holds }) { found.push(goals[g].sentence.clone()) } } }
+    found
+}
+
+// An order to the program of a game: measure all goals, or solve one entry of the table for one goal.
+@std.Json(deny_unknown_fields) @derive(std.Json) pub struct Order { pub goals: Vec<Goal> = [], pub solve: str = "", pub goal: str = "", pub step_seconds: f32 = STEP_SECONDS }
+
+// What the program answers, in one line. `problem` says why it could not play.
+@derive(std.Json) pub struct Answer { pub measured: Vec<Measured> = [], pub solution: Option<Solution> = .None, pub problem: str = "" }
+
+// Takes an order as JSON and answers with JSON in one line. A game does this for its argument `--measure FILE`.
+pub fn answer<S: std.Storable>(rules: game_rules.Rules<S>, world: game_rules.World, numbers: game_rules.Numbers, order: str) -> str {
+    let wanted = std.json.decode<Order>(order) catch { bad => return std.json.encode(Answer { problem: json_problem("the order", bad) }) }
+    if !(wanted.step_seconds > 0.0 && wanted.step_seconds <= 0.1) { return std.json.encode(Answer { problem: "A step takes more than 0 and at most 0.1 seconds." }) }
+    if wanted.solve != "" {
+        let solution = solve(rules, world, numbers, wanted.goals, wanted.solve, wanted.goal, wanted.step_seconds)
+        return std.json.encode(Answer { measured: solution.goals.clone(), solution: .Some(solution) })
+    }
+    std.json.encode(Answer { measured: measure_all(rules, world, numbers, wanted.goals, wanted.step_seconds) })
+}

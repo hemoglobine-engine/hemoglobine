@@ -1,0 +1,239 @@
+namespace game_editor
+
+priv const ROUND_GAP: str = ";"
+
+@derive(Copy, Eq) enum GoalField { Sentence, Measure, Of, AtLeast, AtMost, Round, Seconds }
+
+// The goal that a person writes. `old` is the sentence of the goal that it takes the place of, and empty for a new one.
+struct GoalForm { old: str = "", sentence: str = "", measure: str, of: str = "", at_least: str = "", at_most: str = "", round: str = "", seconds: str = "60", problem: str = "" }
+
+// Only the window sends these. The session with an agent has no way to them, so no agent writes, accepts or deletes a goal.
+enum GoalMsg {
+    New
+    Open(str)
+    Edit { field: GoalField, text: str }
+    Save
+    Close
+    Delete(str)
+    Answer { goal: goals.Goal, accepts: bool }
+    Measure
+    EditNumber { name: str, text: str }
+    SaveNumber(str)
+}
+
+// What the page shows, read from the files once a second.
+struct GoalsPage { sheet: workbench.GoalSheet = workbench.GoalSheet {}, form: Option<GoalForm> = .None, drafts: Vec<Draft> = [] }
+
+// Takes the results of the engine, and measures again after each change of a project with goals.
+fn Editor.look_at_goals(mut editor: Editor, mut bench: workbench.Workbench) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    bench.finish_measuring()
+    let .Some(project) = editor.project else {
+        editor.goals.sheet = workbench.GoalSheet {}
+        return
+    }
+    // The editor of an agent only shows what stands in the files.
+    let sheet = if editor.is_headless { bench.goal_sheet(project) } else { bench.keep_measuring(project) }
+    let old: view workbench.GoalSheet = editor.goals.sheet
+    // A goal, a proposal or a line with a problem moves all rows below it.
+    let has_moved = sheet.goals != old.goals || sheet.proposals != old.proposals || sheet.problem != old.problem
+    editor.goals.sheet = move sheet
+    if has_moved { editor.rows_age = 0 }
+}
+
+priv fn bound_of(text: str, name: str) -> Result<Option<f64>, str> {
+    if text.trim() == "" { return .Ok(.None) }
+    if (try { std.num.parse_f64(text.trim())? }).ok() is .Some(value) { .Ok(.Some(value)) } else { .Err("$name must be a number.") }
+}
+
+priv fn GoalForm.goal(form: GoalForm) -> Result<goals.Goal, str> {
+    let at_least = match bound_of(form.at_least, "At least") {
+        .Ok(value) => value
+        .Err(reason) => return .Err(reason.clone())
+    }
+    let at_most = match bound_of(form.at_most, "At most") {
+        .Ok(value) => value
+        .Err(reason) => return .Err(reason.clone())
+    }
+    let .Some(seconds) = (try { std.num.parse_f64(form.seconds.trim())? }).ok() else { return .Err("The time of the round must be a number of seconds.") }
+    let round: Vec<str> = ["${part.trim()}" for part in std.text.split(form.round, ROUND_GAP) if part.trim() != ""]
+    let goal = goals.Goal { sentence: "${form.sentence.trim()}", measure: "${form.measure.trim()}", of: "${form.of.trim()}", at_least, at_most, round, seconds }
+    if goal.problem() is .Some(reason) { .Err(reason) } else { .Ok(goal) }
+}
+
+priv fn number_field(value: Option<f64>) -> str { if value is .Some(number) { goals.number_text(number) } else { "" } }
+
+fn Editor.receive_goal(mut editor: Editor, mut bench: workbench.Workbench, move msg: GoalMsg) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let .Some(project) = editor.project else { return }
+    match move msg {
+        .New => { editor.goals.form = .Some(GoalForm { measure: goals.measures()[0].name.clone() }) }
+        .Open(sentence) => {
+            let .Some(index) = editor.goals.sheet.goals.find_index({ goal => goal.sentence == sentence }) else { return }
+            let goal = editor.goals.sheet.goals[index].clone()
+            editor.goals.form = .Some(GoalForm {
+                old: goal.sentence.clone(), sentence: goal.sentence.clone(), measure: goal.measure.clone(), of: goal.of.clone(), at_least: number_field(goal.at_least), at_most: number_field(goal.at_most)
+                round: std.text.join(goal.round, "$ROUND_GAP "), seconds: goals.number_text(goal.seconds)
+            })
+        }
+        .Edit { field, text } => {
+            let .Some(taken) = editor.goals.form.take() else { return }
+            let form = move taken
+            match field {
+                .Sentence => { form.sentence = move text }
+                .Measure => { form.measure = move text }
+                .Of => { form.of = move text }
+                .AtLeast => { form.at_least = move text }
+                .AtMost => { form.at_most = move text }
+                .Round => { form.round = move text }
+                .Seconds => { form.seconds = move text }
+            }
+            form.problem = ""
+            editor.goals.form = .Some(move form)
+            return
+        }
+        .Save => editor.save_goal(bench, project)
+        .Close => { editor.goals.form = .None }
+        .Delete(sentence) => {
+            let warning = "Delete `$sentence`? Press Delete once more."
+            if editor.notice != warning {
+                editor.say(warning)
+                return
+            }
+            editor.notice = ""
+            if bench.delete_goal(project, sentence) is .Some(reason) { editor.refuse(reason) }
+        }
+        .Answer { goal, accepts } => {
+            if editor.has_moved_rows() { return }
+            if bench.answer_proposal(project, goal, accepts) is .Some(reason) { editor.refuse(reason) }
+        }
+        .Measure => if bench.measure_goals(project) is .Err(reason) { editor.refuse(reason) }
+        .EditNumber { name, text } => {
+            set_draft(mut editor.goals.drafts, name, text)
+            return
+        }
+        .SaveNumber(name) => {
+            let text = draft_or(editor.goals.drafts, name, "")
+            if text == "" { return }
+            let .Some(value) = (try { std.num.parse_f64(text.trim())? }).ok() else {
+                editor.refuse("$name must be a number.")
+                return
+            }
+            if bench.save_number(project, name, value, workbench.PERSON) is .Some(reason) { editor.refuse(reason) } else { editor.goals.drafts.retain({ draft => draft.name != name }) }
+        }
+    }
+    editor.look_at_goals(mut bench)
+}
+
+priv fn Editor.save_goal(mut editor: Editor, bench: workbench.Workbench, project: u64) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(taken) = editor.goals.form.take() else { return }
+    let form = move taken
+    match form.goal() {
+        .Ok(goal) => if bench.save_goal(project, form.old, goal) is .Some(reason) { form.problem = reason } else { return }
+        .Err(reason) => { form.problem = reason.clone() }
+    }
+    editor.goals.form = .Some(move form)
+}
+
+priv fn cell(mut v: ui.View<Msg>, key: str, width: f32, text: str, rgb: u32) { v.col(key, ui.Box { w: .Fixed { pt: width }, h: .Hug }) { mut v => line_of(mut v, "text", text, SMALL_SIZE, rgb) } }
+
+fn Editor.draw_goals(editor: Editor, mut v: ui.View<Msg>) {
+    if editor.project.is_none() {
+        note(mut v, "none", "Open a project. Its goals and its numbers show up here.")
+        return
+    }
+    let sheet: view workbench.GoalSheet = editor.goals.sheet
+    v.row("goals_head", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        word(mut v, "title", "Goals", TEXT_SIZE, INK, ui.FACE_SEMIBOLD)
+        line_of(mut v, "state", if sheet.is_measuring { "The engine is measuring…" } else if sheet.goals.len() > 0 && sheet.is_old { "Changed since the last measurement" } else { "" }, SMALL_SIZE, QUIET)
+        v.space()
+        if sheet.has_failed && !sheet.is_measuring && editor.outside_changes.is_empty() { text_button(mut v, "measure", "Measure again", .Plain, .Goal(.Measure)) }
+        text_button(mut v, "new", "New goal", .Plain, .Goal(.New))
+    }
+    if sheet.problem != "" { v.text("problem", sheet.problem, text_style(mut v, SMALL_SIZE, RED)) }
+    if sheet.goals.len() == 0 { note(mut v, "no_goals", "What must be true of this game, in numbers? The engine measures each goal by playing the rules, after every change.") }
+    for i in 0..sheet.goals.len() {
+        let goal: view goals.Goal = sheet.goals[i]
+        let (state, rgb, value, build) = if sheet.results[i] is .Some(result) {
+            (if result.measured.holds { "Holds" } else { "Fails" }, if result.measured.holds { GREEN } else { RED }, result.value_words(), workbench.build_words(result.built_at))
+        } else { ("Not measured", QUIET, "", "") }
+        v.col("goal ${goal.sentence}", ui.Box { h: .Hug }) { mut v => v.row("goal", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            cell(mut v, "state", 84.0, state, rgb)
+            v.col("sentence", ui.Box { w: .Fill, h: .Hug }) { mut v => line_of(mut v, "text", goal.sentence, SMALL_SIZE, INK) }
+            cell(mut v, "value", 70.0, value, rgb)
+            cell(mut v, "bound", 110.0, goal.bound_words(), QUIET)
+            cell(mut v, "build", 130.0, build, FAINT)
+            text_button(mut v, "edit", "Edit", .Quiet, .Goal(.Open(goal.sentence.clone())))
+            text_button(mut v, "delete", "Delete", .Quiet, .Goal(.Delete(goal.sentence.clone())))
+        } }
+    }
+    editor.draw_goal_form(mut v)
+    if sheet.proposals.len() > 0 { heading(mut v, "proposals_head", "Proposed by an agent", 0.0) }
+    v.col("proposals", ui.Box { h: .Hug, gap: 1.0 }) { mut v => for i in 0..sheet.proposals.len() {
+        let proposal: view workbench.Proposal = sheet.proposals[i]
+        let sentence: view str = proposal.goal.sentence
+        // The same sentence with another bound must not look like something new.
+        let old = sheet.goals.find_index({ goal => goal.sentence == sentence })
+        let change = if old is .Some(at) { " It takes the place of your goal with ${sheet.goals[at].bound_words()}." } else { "" }
+        v.row("proposal $sentence", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.col("sentence", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                line_of(mut v, "text", "$sentence, ${proposal.goal.bound_words()}", SMALL_SIZE, INK)
+                line_of(mut v, "round", "${std.text.join(proposal.goal.round, ", ")}.$change${if proposal.why == "" { "" } else { " ${proposal.why}" }}", SMALL_SIZE, QUIET)
+            }
+            text_button(mut v, "decline", "Decline", .Quiet, .Goal(.Answer { goal: proposal.goal.clone(), accepts: false }))
+            text_button(mut v, "accept", "Accept", .Plain, .Goal(.Answer { goal: proposal.goal.clone(), accepts: true }))
+        }
+    } }
+    heading(mut v, "numbers_head", "Numbers", 0.0)
+    if sheet.numbers.numbers.len() == 0 { note(mut v, "no_numbers", "This game has no table of numbers.") }
+    v.col("numbers", ui.Box { h: .Hug, gap: 1.0 }) { mut v => for i in 0..sheet.numbers.numbers.len() {
+        let number: view game_rules.Number = sheet.numbers.numbers[i]
+        let name = number.name.clone()
+        let text = draft_or(editor.goals.drafts, name, goals.number_text(number.value))
+        v.row("number $name", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            cell(mut v, "name", 150.0, name, INK)
+            v.col("value", ui.Box { w: .Fixed { pt: 80.0 }, h: .Hug }) { mut v =>
+                let spec = field_style(mut v, text, true)
+                v.field("field", name, text, spec) { move typed => .Goal(.EditNumber { name: name.clone(), text: typed }) }
+                v.on_key(.Enter, ui.Mods {}, .Goal(.SaveNumber(name.clone())))
+            }
+            cell(mut v, "unit", 40.0, number.unit, QUIET)
+            cell(mut v, "from", 220.0, workbench.chosen_words(number), if number.from == "" { AMBER } else { QUIET })
+            v.col("about", ui.Box { w: .Fill, h: .Hug }) { mut v => line_of(mut v, "text", number.about, SMALL_SIZE, QUIET) }
+        }
+    } }
+}
+
+priv fn goal_field(mut v: ui.View<Msg>, key: str, label: str, hint: str, text: str, field: GoalField) {
+    v.row(key, ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        cell(mut v, "label", 84.0, label, QUIET)
+        let spec = field_style(mut v, text)
+        v.field("field", hint, text, spec) { move typed => .Goal(.Edit { field, text: typed }) }
+        v.on_key(.Enter, ui.Mods {}, .Goal(.Save))
+        v.on_key(.Escape, ui.Mods {}, .Goal(.Close))
+    }
+}
+
+priv fn Editor.draw_goal_form(editor: Editor, mut v: ui.View<Msg>) {
+    let .Some(form) = editor.goals.form else { return }
+    v.col("form", ui.Box { style: filled(mut v, LIFTED, ui.Insets.all(10.0), 8.0), h: .Hug, gap: 6.0 }) { mut v =>
+        goal_field(mut v, "sentence", "Goal", "The jump clears a gap of 2 m", form.sentence, .Sentence)
+        v.row("measures", ui.Box { h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+            cell(mut v, "label", 84.0, "Measure", QUIET)
+            let known = goals.measures()
+            for i in 0..known.len() { v.col_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => text_button(mut v, "pick", known[i].name.replace("_", " "), if form.measure == known[i].name { .Strong } else { .Plain }, .Goal(.Edit { field: .Measure, text: known[i].name.clone() })) } }
+        }
+        if goals.find_measure(form.measure) is .Some(measure) {
+            note(mut v, "about", "The engine measures ${measure.about}.")
+            if measure.needs_kind { goal_field(mut v, "of", "Of the kind", "crate", form.of, .Of) }
+        }
+        goal_field(mut v, "at_least", "At least", "2", form.at_least, .AtLeast)
+        goal_field(mut v, "at_most", "At most", "", form.at_most, .AtMost)
+        goal_field(mut v, "round", "Round", "run east until edge; jump; run on until landed", form.round, .Round)
+        goal_field(mut v, "seconds", "Seconds", "60", form.seconds, .Seconds)
+        if form.problem != "" { v.text("problem", form.problem, text_style(mut v, SMALL_SIZE, RED)) }
+        v.row("buttons", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            text_button(mut v, "cancel", "Cancel", .Plain, .Goal(.Close))
+            text_button(mut v, "save", "Save goal", .Strong, .Goal(.Save))
+        }
+    }
+}

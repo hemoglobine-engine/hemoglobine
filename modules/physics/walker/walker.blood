@@ -1,0 +1,187 @@
+namespace walker
+
+priv const DEGREES: f32 = 180.0 / std.f32.PI
+// The body that `character_controller` moves pulls with this before a jump gives it its own fall.
+priv const PLAIN_GRAVITY: f32 = 9.8
+priv const AIR_STEP_HEIGHT: f32 = 0.05
+// So much of the body must lie over an edge to stand on it.
+priv const FOOT_SHARE: f32 = 0.6
+priv const FLOOR_TOLERANCE: f32 = 0.001
+priv const HEAD_CLEARANCE: f32 = 0.01
+priv const PUSH_PASSES: u64 = 3
+// A body that goes further than its own radius at once could come out on the other side of a thing.
+priv const THINNEST_RADIUS: f32 = 0.05
+priv const MOST_PARTS: f32 = 256.0
+
+// How a body goes. The rules of a game fill it from the numbers of the game, so they never write a speed, a time or a gravity themselves:
+// `walker.Movement { speed: numbers.get("walk_speed"), jump_height: numbers.get("jump_height"), jump_time: numbers.get("jump_time") }`.
+@derive(Copy) pub struct Movement {
+    // Meters in a second.
+    pub speed: f32
+    // How high a jump lifts the feet, in meters, and how many seconds it takes to the top. The fall takes as long. 0 is a body that does not jump.
+    pub jump_height: f32 = 0.0
+    pub jump_time: f32 = 0.0
+    // Half of its width, and its whole height.
+    pub radius: f32 = 0.25
+    pub height: f32 = 1.7
+    // The highest step that it takes without a jump.
+    pub step_height: f32 = 0.3
+}
+
+// A body that goes over the level: it stands on the solid things and on the ground, stops at their sides, jumps, falls and stays inside of the level.
+// It is plain data, so it can be part of the state of a game and of a save. `x`, `y` and `z` are the place of its feet, and `turn` holds degrees.
+@derive(Copy, std.Json) pub struct Walker { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0, pub turn: f32 = 0.0, pub climb_speed: f32 = 0.0, pub is_in_air: bool = false }
+
+// What happened in one step.
+@derive(Copy) pub struct Moved {
+    pub jumped: bool = false
+    pub landed: bool = false
+    pub hit_head: bool = false
+    // The way that it went over the ground, in meters.
+    pub distance: f32 = 0.0
+    // The id of the solid thing that it stands on, or nothing on the ground and in the air.
+    pub stands_on: Option<u64> = .None
+}
+
+// A body at a place of the level, such as `world.place_of("PlayerStart")`.
+pub fn Walker.new(at: math.Vec3) -> Walker { Walker { x: at.x, y: at.y, z: at.z } }
+
+pub fn Walker.position(walker: Walker) -> math.Vec3 { math.Vec3.new(walker.x, walker.y, walker.z) }
+
+// One step of the body that the player moves.
+pub fn Walker.step(mut walker: Walker, world: game_rules.World, movement: Movement, input: game_rules.Input, seconds: f32) -> Moved {
+    walker.go(world, movement, math.Vec2.new(input.across, -input.along), input.jumps, seconds)
+}
+
+// One step toward a place, for somebody whom the rules move. It stops within `reach` of the place, and goes around nothing.
+pub fn Walker.step_toward(mut walker: Walker, world: game_rules.World, movement: Movement, place: math.Vec3, reach: f32, seconds: f32) -> Moved {
+    let way = math.Vec2.new(place.x - walker.x, place.z - walker.z)
+    let left = way.length() - std.f32.max(reach, 0.0)
+    let stride = movement.speed * seconds
+    if left <= 0.0 || stride <= 0.0 { return walker.go(world, movement, math.Vec2.ZERO, false, seconds) }
+    walker.go(world, movement, way.normalize_or_zero().scale(std.f32.min(left / stride, 1.0)), false, seconds)
+}
+
+// True while the feet are inside of the box of a thing, such as an area of the level.
+pub fn Walker.is_inside(walker: Walker, thing: game_rules.Thing) -> bool {
+    let local = to_local(thing, math.Vec2.new(walker.x, walker.z))
+    local.x.abs() <= thing.size.x * 0.5 && local.y.abs() <= thing.size.z * 0.5 && walker.y >= thing.position.y - FLOOR_TOLERANCE && walker.y <= thing.position.y + thing.size.y
+}
+
+// `way` is the wish to go, and its length the share of the full speed, up to 1.
+priv fn Walker.go(mut walker: Walker, world: game_rules.World, movement: Movement, way: math.Vec2, jumps: bool, seconds: f32) -> Moved {
+    if seconds <= 0.0 { return Moved {} }
+    let can_jump = movement.jump_height > 0.0 && movement.jump_time > 0.0
+    let plain = character_controller.MoveConfig {
+        walk_speed: movement.speed, radius: std.f32.max(movement.radius, 0.0), step_height: std.f32.max(movement.step_height, 0.0), gravity: PLAIN_GRAVITY
+        air: character_controller.AirConfig { step_height: AIR_STEP_HEIGHT }
+    }
+    let config = if can_jump { plain.with_jump(movement.jump_height, movement.jump_time) } else { plain }
+    config.air.fall_gravity_scale = config.air.rise_gravity_scale
+    let place = Place { world, step_height: config.step_height, foot_radius: config.radius * FOOT_SHARE, body_height: std.f32.max(movement.height, 0.0) }
+    let body = character_controller.CharacterBody.new(math.Vec2.new(walker.x, walker.z))
+    body.foot_height = walker.y
+    body.floor = character_controller.Floor { height: walker.y }
+    body.in_air = walker.is_in_air
+    body.vertical_velocity = walker.climb_speed
+    let pace = std.f32.min(way.length(), 1.0)
+    let parts = std.f32.clamp(std.f32.ceil(movement.speed * seconds / std.f32.max(config.radius, THINNEST_RADIUS)), 1.0, MOST_PARTS).to_u64()
+    let moved = Moved {}
+    for part in 0..parts {
+        let did = body.step(place, config, character_controller.Input { direction: way, speed_scale: pace, jump: part == 0 && jumps && can_jump, jump_held: true }, seconds / parts.to_f32())
+        moved.jumped = moved.jumped || did.jumped
+        moved.landed = moved.landed || did.landed.is_some()
+        moved.hit_head = moved.hit_head || did.hit_head
+        moved.distance += did.distance
+    }
+    if pace > 0.001 { walker.turn = std.f32.atan2(way.x, way.y) * DEGREES }
+    walker.x = body.position.x
+    walker.z = body.position.y
+    walker.y = body.foot_height
+    walker.is_in_air = body.in_air
+    walker.climb_speed = if body.in_air { body.vertical_velocity } else { 0.0 }
+    if !body.in_air { moved.stands_on = body.floor.structure }
+    moved
+}
+
+// The level as `character_controller` asks for it.
+priv struct Place { world: view game_rules.World, step_height: f32, foot_radius: f32, body_height: f32 }
+
+// A point on the ground in the frame of a thing, from its middle.
+priv fn to_local(thing: game_rules.Thing, at: math.Vec2) -> math.Vec2 {
+    let (sin, cos) = std.f32.sin_cos(thing.turn / DEGREES)
+    let (x, z) = (at.x - thing.position.x, at.y - thing.position.z)
+    math.Vec2.new(x * cos - z * sin, x * sin + z * cos)
+}
+
+priv fn to_world_way(thing: game_rules.Thing, way: math.Vec2) -> math.Vec2 {
+    let (sin, cos) = std.f32.sin_cos(thing.turn / DEGREES)
+    math.Vec2.new(way.x * cos + way.y * sin, way.y * cos - way.x * sin)
+}
+
+// How far a point lies outside of the sides of a box, and the way out of it. The distance is below 0 inside.
+priv fn side_distance(thing: game_rules.Thing, at: math.Vec2) -> (f32, math.Vec2) {
+    let local = to_local(thing, at)
+    let (x, z) = (local.x.abs() - thing.size.x * 0.5, local.y.abs() - thing.size.z * 0.5)
+    let (x_side, z_side) = (if local.x < 0.0 { -1.0f32 } else { 1.0 }, if local.y < 0.0 { -1.0f32 } else { 1.0 })
+    if x <= 0.0 && z <= 0.0 { return if x > z { (x, to_world_way(thing, math.Vec2.new(x_side, 0.0))) } else { (z, to_world_way(thing, math.Vec2.new(0.0, z_side))) } }
+    let out = math.Vec2.new(std.f32.max(x, 0.0) * x_side, std.f32.max(z, 0.0) * z_side)
+    let length = out.length()
+    (length, to_world_way(thing, out.scale(1.0 / length)))
+}
+
+priv fn Place.support(place: Place, at: math.Vec2, foot: f32, step_height: f32) -> character_controller.Floor {
+    let world: view game_rules.World = place.world
+    let best = character_controller.Floor { height: world.ground }
+    for thing in world.things {
+        if !thing.is_solid { continue }
+        let top = thing.position.y + thing.size.y
+        if top <= best.height || top > foot + step_height + FLOOR_TOLERANCE || side_distance(thing, at).0 > place.foot_radius { continue }
+        best = character_controller.Floor { height: top, structure: .Some(thing.id) }
+    }
+    best
+}
+
+priv fn Place.push(place: Place, at: math.Vec2, foot: f32, step_height: f32, radius: f32) -> math.Vec2 {
+    let world: view game_rules.World = place.world
+    let free = at
+    for _ in 0..PUSH_PASSES {
+        let was_clear = true
+        for thing in world.things {
+            if !thing.is_solid || thing.position.y + thing.size.y <= foot + step_height + FLOOR_TOLERANCE || thing.position.y >= foot + place.body_height { continue }
+            let (gap, way) = side_distance(thing, free)
+            if gap >= radius || gap <= 0.0 && thing.position.y > foot + place.body_height * 0.5 { continue }
+            free = free.add(way.scale(radius - gap))
+            was_clear = false
+        }
+        let inside = math.Vec2.new(into(free.x, world.min.x + radius, world.max.x - radius), into(free.y, world.min.y + radius, world.max.y - radius))
+        if inside != free { was_clear = false }
+        free = inside
+        if was_clear { break }
+    }
+    free
+}
+
+// The middle when a body is wider than the level.
+priv fn into(value: f32, low: f32, high: f32) -> f32 { if low > high { (low + high) * 0.5 } else { std.f32.clamp(value, low, high) } }
+
+impl character_controller.Environment for Place {
+    fn floor_at(place: Place, at: math.Vec2, foot: f32) -> character_controller.Floor { place.support(at, foot, place.step_height) }
+    fn push_out(place: Place, at: math.Vec2, floor: character_controller.Floor, round: f32) -> math.Vec2 { place.push(at, floor.height, place.step_height, round) }
+    fn speed_factor(place: Place, at: math.Vec2, floor: character_controller.Floor, way: math.Vec2) -> f32 { 1.0 }
+    fn ground_height(place: Place, at: math.Vec2) -> f32 { place.world.ground }
+    fn slope_excess(place: Place, at: math.Vec2) -> Option<f32> { .None }
+    fn is_deep_water(place: Place, at: math.Vec2) -> bool { false }
+    fn air_floor_at(place: Place, at: math.Vec2, foot: f32) -> character_controller.Floor { place.support(at, foot, AIR_STEP_HEIGHT) }
+    fn push_out_in_air(place: Place, at: math.Vec2, foot: f32, round: f32) -> math.Vec2 { place.push(at, foot, AIR_STEP_HEIGHT, round) }
+    fn headroom_at(place: Place, at: math.Vec2, foot: f32, round: f32) -> f32 {
+        let world: view game_rules.World = place.world
+        let head = foot + place.body_height
+        let headroom = std.f32.INFINITY
+        for thing in world.things {
+            if !thing.is_solid || thing.position.y < foot + place.body_height * 0.5 || side_distance(thing, at).0 >= round { continue }
+            headroom = std.f32.min(headroom, std.f32.max(thing.position.y - head - HEAD_CLEARANCE, 0.0))
+        }
+        headroom
+    }
+}

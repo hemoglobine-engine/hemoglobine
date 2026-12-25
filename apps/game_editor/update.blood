@@ -43,6 +43,7 @@ fn Editor.receive(mut editor: Editor, mut bench: workbench.Workbench, move msg: 
         }
         .ShowSide(side) => { editor.side = side }
         .ShowPage(page) => { editor.page = page }
+        .Goal(change) => editor.receive_goal(mut bench, move change)
         .DragEdge { edge, by, is_start } => editor.drag_edge(edge, by, is_start)
         .Search(text) => {
             editor.search = move text
@@ -95,7 +96,7 @@ fn Editor.receive(mut editor: Editor, mut bench: workbench.Workbench, move msg: 
         .CommitItem { name } => editor.commit_item(name)
         .LevelCommand(name) => editor.run_level_command(name)
         .CopyItem => if editor.level_item() is .Some(id) {
-            editor.ask("level_change", "{\"ids\":[$id],\"copy\":true,\"move_by\":[1,0,1]}", .Quiet)
+            editor.ask("level_change", "{\"ids\":[$id],\"copy\":true}", .Quiet)
             editor.ask_for_level()
         }
         .Delete => if editor.level_item() is .Some(id) {
@@ -105,10 +106,18 @@ fn Editor.receive(mut editor: Editor, mut bench: workbench.Workbench, move msg: 
         }
         .Undo => editor.run_level_command("level_undo")
         .Redo => editor.run_level_command("level_redo")
-        .Save => editor.run_level_command("level_save")
+        .Save => editor.save_level()
         .ToggleAdd => { editor.is_adding = !editor.is_adding }
         .Profile => if !editor.has_asked({ purpose => purpose is .Profile }) { editor.ask("profile", "{\"seconds\":1}", .Profile) }
         .OpenPlace(place) => editor.open_place(mut bench, place)
+        .AgentOrder(text) => { editor.agent.order = move text }
+        .SendOrder => editor.send_order(mut bench)
+        .StopAgent => bench.stop_agent()
+        .PickModel(model) => { editor.agent.model = move model }
+        .DecideRequest { system, state } => editor.decide_request(bench, system, state)
+        .CopyOrder(order) => editor.copy_order(order)
+        .AnswerChanges { paths, accepts } => editor.answer_changes(bench, paths, accepts)
+        .StartRecord => editor.start_record(bench)
         .DropNotice => { editor.notice = "" }
         .OpenNewGame => {
             editor.open_new_game(bench)
@@ -122,6 +131,7 @@ fn Editor.receive(mut editor: Editor, mut bench: workbench.Workbench, move msg: 
         .OpenFolder(path) => { let _ = editor.open_folder(mut bench, path) }
     }
     editor.look_at_games(bench)
+    editor.look_at_agent(bench)
     editor.send_requests(mut bench)
 }
 
@@ -133,11 +143,15 @@ priv fn Editor.tick(mut editor: Editor, mut bench: workbench.Workbench) needs { 
     if editor.ticks % 10 == 1 {
         editor.look_at_files()
         editor.check_levels()
+        editor.look_at_goals(mut bench)
+        editor.look_at_requests(bench)
+        editor.look_at_outside_changes(bench)
     }
     editor.fit_picture()
     editor.poll()
     for draft in mut editor.drafts { draft.age += 1 }
     editor.drafts.retain({ draft => draft.age < 20 })
+    editor.rows_age += 1
     editor.notice_age += 1
     if editor.notice_age > NOTICE_TICKS { editor.notice = "" }
 }
@@ -157,6 +171,7 @@ priv fn Editor.turn_to(mut editor: Editor, index: u64) needs { std.sys.Fs, std.s
     editor.start_screen = .None
     if editor.project != .Some(index) || editor.checks.is_none() {
         editor.open_folders.clear()
+        editor.goals = GoalsPage {}
         editor.checks = .Some(LevelChecks.new(editor.projects[index].folder))
     }
     editor.project = .Some(index)
@@ -181,11 +196,6 @@ fn Editor.start(mut editor: Editor, mut bench: workbench.Workbench, has_window: 
         editor.refuse("Open a project first")
         return
     }
-    if editor.ticks < editor.agent_input_until && editor.has_fault_now() {
-        editor.page = .Problems
-        editor.refuse("The levels have faults, so an agent cannot start the game. The page Problems names them.")
-        return
-    }
     if !editor.projects[index].is_game {
         editor.open_form("run_program")
         editor.edit_argument("program", editor.projects[index].name.clone())
@@ -204,10 +214,10 @@ fn Editor.start(mut editor: Editor, mut bench: workbench.Workbench, has_window: 
     // A second press while the game still starts begins again. Two copies must not run.
     if editor.current() is .Some(at) { if !has_window && editor.games[at].is_own && (editor.games[at].state == .Building || editor.games[at].state == .Starting) { editor.end_game(mut bench, editor.game, false) } }
     editor.problems = ""
-    if editor.fault_lines().len() > 0 { editor.page = .Problems }
+    if editor.fault_lines().len() + editor.outside_changes.len() > 0 { editor.page = .Problems }
     let stage = editor.stage_area()
     let scale = std.f32.max(editor.window.scale, 1.0)
-    let number = bench.start_game(index, workbench.StartOptions { has_window, width: (stage.w * scale).to_u64(), height: (stage.h * scale).to_u64(), scale })
+    let number = bench.start_game(index, workbench.StartOptions { has_window, width: (stage.w * scale).to_u64(), height: (stage.h * scale).to_u64(), scale, ends_with_starter: editor.is_headless })
     if has_window { return }
     if editor.is_running() {
         editor.next_game = number
@@ -338,14 +348,17 @@ priv fn Editor.commit_item(mut editor: Editor, name: str) {
     editor.ask_for_level()
 }
 
-priv fn Editor.run_level_command(mut editor: Editor, name: str) {
+priv fn Editor.run_level_command(mut editor: Editor, name: str, arguments: str = "{}", move purpose: Use = .Quiet) {
     if !editor.has_command(name) {
         editor.refuse("This game has no level to change")
         return
     }
-    editor.ask(name, "{}", .Quiet)
+    editor.ask(name, arguments, move purpose)
     editor.ask_for_level()
 }
+
+// When somebody else has changed the file, the first click of a person says so, and the second one writes over it. An agent that presses the button never does.
+priv fn Editor.save_level(mut editor: Editor) { editor.run_level_command("level_save", if editor.serves_agent { "{}" } else { SAVE_BY_HAND }, .Saved) }
 
 // `place` is FILE:LINE:COLUMN from the compiler.
 priv fn Editor.open_place(mut editor: Editor, mut bench: workbench.Workbench, place: str) needs { std.sys.Process, std.sys.Clock } {

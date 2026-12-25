@@ -10,11 +10,7 @@ tools/editor.sh
 
 `tools/editor.sh --app` makes `out/Hemoglobine Editor.app`, which opens from Finder. The app begins with the start screen: the recent projects, the samples of the engine, "Open…" (⌘O) and "New project" (⌘N). "New project" asks for a name and a location. "Choose…" opens a folder dialog. "Create" makes the game, opens it and starts it. The button with four squares beside the name of the project, or ⇧⌘O, goes back to the start screen.
 
-An agent makes a game with the MCP server of the engine:
-
-1. `new_game` with `title`. `folder` is the path of the game. Without it, the game gets a folder beside the current one. `name` is the package. Without it, the package is made from the title.
-2. `open_folder` with `folder` turns the server to the new game.
-3. `start_game` starts it.
+Only a person makes a game. An agent has no tool for it: it works on the project that the person has open, and `open_folder` of the MCP server follows them there.
 
 The new game has its own Git repository with the engine at its last commit as a submodule in `engine/`, the starter code, a font in `assets/fonts`, a `package.lock` that Blood makes, `.mcp.json` and the skills of the engine. Changes of the engine that are not committed are not in the game, and the editor says so. If the last commit of the engine has no editor and no agent tools yet, no game is made: commit the engine first.
 
@@ -27,13 +23,19 @@ blood run my_game.main -- --script "wait 1"      # arguments for the game follow
 
 The editor command "Make app" (palette, ⌘K) and the MCP tool `make_app` make the macOS app.
 
-"Make web page" and the tool `make_web` build the game for a browser, into its folder `out/web`. The game needs two things: a struct `Game` with the calls that `web/frame.blood.txt` names, which draws rectangles, and a file `web.json`:
+"Make web page" and the tool `make_web` build the game for a browser, into its folder `out/web`. The game needs two things: a struct `Game` with the calls that `web/frame.blood.txt` names, which draws rectangles, and a file `web.json` with its title and the art that goes into the page:
 
 ```json
-{ "title": "snake", "files": ["assets/models/cell.body"] }
+{
+  "title": "snake",
+  "art": {
+    "models": ["assets/models/cell.body"],
+    "letters": { "font": "assets/fonts/PirataOne.ttf", "sizes": [30, 60], "texts": ["paused"], "signs": "0123456789" }
+  }
+}
 ```
 
-The new game is a copy of `samples/starter`: a ball that rolls, jumps and collects coins, with a main menu, a pause menu, settings and a save slot.
+The new game is a copy of `samples/starter`: a ball that rolls, jumps and collects coins, with a main menu, a pause menu, settings and a save slot. The engine owns the program and its frames: `main.blood` only calls `rules_game.run`. What happens in the game stands in `rules.blood`, as plain functions that hold no service. Its numbers stand in `numbers.json`, its level in `level.json`, the kinds of things in `kinds.json`, and what must be true of the level in `rules.json`. The numbers, the kinds and the level load again while the game runs.
 
 | File | What it holds |
 |---|---|
