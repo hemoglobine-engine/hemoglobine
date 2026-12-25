@@ -74,6 +74,7 @@ A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with it
 In a gait with a flight (`duty` below 0.5), the height of the body follows from the time when each foot lands and from its own `duty`. `pitch` rocks the trunk about the centre of mass once in each cycle: `middle` and `degrees` lean it forward, and `at` is the phase at which the chest is lowest. A gallop needs it: the chest is up when the hind legs push, and down when the fore legs carry. `rounds` (60) is the most rounds that the solver may take. The studio prints how many it took: at the limit the solve was cut off, so give a gallop more.
 
 - `hip_drop` lowers the hip of the leg that swings, in degrees.
+- `hands` keeps a hand on a part of the body in a gait, such as `{"hand": "l", "to": "lap_l", "at": [0, 0, 0.02]}` for a hand that presses the hurt thigh. That arm does not swing.
 - `chest_side` leans the chest to his left all the time, in degrees.
 - `chest_sway` leans the chest over the foot that carries, in degrees.
 
