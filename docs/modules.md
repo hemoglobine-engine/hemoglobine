@@ -70,7 +70,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `locomotion` | Procedural movement of any rig on legs, on wings or on wheels: gaits, foot planting, IK, joint limits, springs, additive layers | `interfaces`, `skeleton` |
 | `effects` | Effects that change no rule: particles, droplets, surface marks, footprints, ripples, tracers, throws, ropes | `rand` |
 | `destruction` | Hit points of objects, their damage stages, falling trees and bridges, a pool of destructible objects | `copy_on_write`, `interfaces` |
-| `collision` | Colliders, structures with floors and doors, line of sight past them, and moving a point out of a collider | `asset_cache`, `copy_on_write`, `destruction`, `interfaces` |
+| `collision` | Colliders, structures made of floors, walls, openings and a centre line, line of sight past them, and moving a point out of a collider | `asset_cache`, `copy_on_write`, `destruction`, `interfaces` |
 | `character_controller` | One body that walks, runs, follows a path, slides, falls, jumps, vaults and climbs over any ground that the game describes | |
 | `easing` | Values that follow a target smoothly | |
 | `interaction` | Interactive objects: ray test, distance, mouse hover, the nearest object of each rank. Timed tasks with progress, a pause and a result | `camera` |
