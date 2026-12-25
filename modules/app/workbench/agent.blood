@@ -11,6 +11,8 @@ priv const AGENT_PLACES: [str; 4] = [".local/bin/claude", ".claude/local/claude"
 priv const FOREIGN_VARIABLES: [str; 9] = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_AGENT_SDK_MCP_NO_PREFIX", "AI_AGENT"]
 // So long an agent may take to end by itself. Its server ends the games in this time.
 priv const FAREWELL_NANOSECONDS: u64 = 5_000_000_000
+// So long an agent stays silent before an order counts as answered together with the one before it.
+priv const SILENCE_NANOSECONDS: u64 = 10_000_000_000
 priv const MAX_LINE_BYTES: u64 = 32_000_000
 priv const MAX_NOTES: u64 = 400
 priv const MAX_NOTE_LETTERS: u64 = 4000
@@ -40,7 +42,9 @@ pub struct AgentNote { pub voice: Voice, pub text: str, pub is_failure: bool = f
 // and one that is not from the server of the engine ends it before it can do anything.
 pub struct Agent {
     pub state: AgentState = .Preparing
+    // The newest notes, and how many there have been in all.
     pub notes: Vec<AgentNote> = []
+    pub note_count: u64 = 0
     // Changes with the notes.
     pub revision: u64 = 1
     priv job: u64 = 0
@@ -50,6 +54,10 @@ pub struct Agent {
     priv unsent: std.bytes.Bytes = std.bytes.Bytes.new()
     priv heard: std.bytes.Bytes = std.bytes.Bytes.new()
     priv has_shown_tools: bool = false
+    // Orders without an answer, and the moment of the last answer while there are any. An order that comes during the work gets an answer
+    // of its own, or the program joins it with the one before and never says so.
+    priv open_orders: u64 = 0
+    priv answered_at: u64 = 0
     priv end_by: u64 = 0
     // One program while it runs, and none before and after.
     priv child: Vec<std.sys.IoChild> = []
@@ -62,6 +70,7 @@ fn Agent.add(mut agent: Agent, voice: Voice, text: str, is_failure: bool = false
     if words == "" { return }
     let end = words.floor_char_boundary(std.num.min(words.len(), MAX_NOTE_LETTERS))
     agent.notes.push(AgentNote { voice, text: if end < words.len() { "${words[..end]}…" } else { "$words" }, is_failure })
+    agent.note_count += 1
     if agent.notes.len() > MAX_NOTES { let _ = (try { agent.notes.remove(0)? }).ok() }
     agent.revision += 1
 }
@@ -74,6 +83,8 @@ priv fn order_line(order: str) -> str { "{\"type\":\"user\",\"message\":{\"role\
 fn Agent.tell(mut agent: Agent, order: str) {
     agent.add(.Person, order)
     agent.unsent.push_str("${order_line(order)}\n")
+    agent.open_orders += 1
+    agent.answered_at = 0
     if agent.state == .Waiting { agent.state = .Working }
 }
 
@@ -133,6 +144,7 @@ fn Agent.update(mut agent: Agent, jobs: [Job]) needs { std.sys.Process, std.sys.
     }
     agent.read_lines()
     if agent.state == .Ended { return }
+    agent.end_silence()
     if agent.heard.len() > MAX_LINE_BYTES {
         agent.finish("The agent wrote a message of more than ${MAX_LINE_BYTES / 1_000_000} MB, so it was ended.", true)
         return
@@ -184,7 +196,38 @@ priv fn Agent.send_orders(mut agent: Agent) {
     }
 }
 
-priv fn Agent.read_lines(mut agent: Agent) needs { std.sys.Process } {
+// The program works. It can also begin after it seemed to have answered everything, and that work ends with an answer too.
+priv fn Agent.note_work(mut agent: Agent) {
+    agent.answered_at = 0
+    if agent.state == .Waiting {
+        agent.state = .Working
+        agent.open_orders = 1
+    }
+}
+
+priv fn Agent.note_answer(mut agent: Agent) needs { std.sys.Clock } {
+    if agent.state != .Working { return }
+    if agent.open_orders > 1 {
+        agent.open_orders -= 1
+        agent.answered_at = std.sys.Clock.now()
+    } else { agent.wait_for_order() }
+}
+
+priv fn Agent.wait_for_order(mut agent: Agent) {
+    agent.state = .Waiting
+    agent.open_orders = 0
+    agent.answered_at = 0
+    agent.revision += 1
+}
+
+// The next order begins at once after an answer. When nothing comes, that answer was for all of them.
+priv fn Agent.end_silence(mut agent: Agent) needs { std.sys.Clock } {
+    if agent.state != .Working || agent.answered_at == 0 { return }
+    let now = std.sys.Clock.now()
+    if !agent.unsent.is_empty() { agent.answered_at = now } else if now - agent.answered_at > SILENCE_NANOSECONDS { agent.wait_for_order() }
+}
+
+priv fn Agent.read_lines(mut agent: Agent) needs { std.sys.Process, std.sys.Clock } {
     let heard = agent.heard.view_of()
     let end: u64 = 0
     for i in 0..heard.len { if heard[i] == 10 { end = i + 1 } }
@@ -215,7 +258,7 @@ priv fn foreign_tools(message: std.json.Value) -> Result<Vec<str>, str> {
     .Ok(foreign)
 }
 
-priv fn Agent.read_line(mut agent: Agent, line: str) needs { std.sys.Process } {
+priv fn Agent.read_line(mut agent: Agent, line: str) needs { std.sys.Process, std.sys.Clock } {
     if line.trim() == "" { return }
     // A program that complains writes plain words.
     let .Some(message) = (try { std.json.Value.parse(line)? }).ok() else {
@@ -225,6 +268,7 @@ priv fn Agent.read_line(mut agent: Agent, line: str) needs { std.sys.Process } {
     let kind = data_tables.text_or(message, "type", "")
     if kind == "system" && data_tables.text_or(message, "subtype", "") == "init" {
         agent.check_tools(message)
+        agent.note_work()
         return
     }
     if !agent.has_shown_tools && (kind == "assistant" || kind == "user") {
@@ -232,11 +276,17 @@ priv fn Agent.read_line(mut agent: Agent, line: str) needs { std.sys.Process } {
         return
     }
     match kind {
-        "assistant" => agent.read_words(field(message, "message"))
-        "user" => agent.read_answers(field(message, "message"))
+        "assistant" => {
+            agent.note_work()
+            agent.read_words(field(message, "message"))
+        }
+        "user" => {
+            agent.note_work()
+            agent.read_answers(field(message, "message"))
+        }
         "result" => {
             if data_flag(message, "is_error") { agent.add(.Editor, data_tables.text_or(message, "result", "The agent failed: ${data_tables.text_or(message, "subtype", "it gave no reason")}"), true) }
-            if agent.state == .Working && agent.unsent.is_empty() { agent.state = .Waiting }
+            agent.note_answer()
             agent.revision += 1
         }
         _ => ()
@@ -349,6 +399,7 @@ priv fn Workbench.start_agent(mut bench: Workbench, model: str) -> Option<str> n
     let old = std.mem.take(mut bench.agents)
     for ended in move old {
         for note in ended.notes { agent.notes.push(note.clone()) }
+        agent.note_count = ended.note_count
         agent.revision = ended.revision + 1
         ended.close()
     }

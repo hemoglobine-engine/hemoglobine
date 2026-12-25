@@ -58,9 +58,9 @@ The start screen (⇧⌘O) has the recent projects, the samples, and the games t
 
 ⌘K finds everything: buttons, projects, and each command that an agent has. A change of a level item goes into the level, with undo and a file. A change of another object only holds that object in the picture (`set_object`), until `free` gives it back to the game.
 
-Changes of a level live in the running game until Save writes the file. Start, Stop and opening another folder refuse while there are such changes; the same order once more throws them away. When a person closes the window, the changes go into the file of the level.
+Changes of a level live in the running game until Save writes the file. Start, Stop and opening another folder refuse while there are such changes; the same press of the person once more throws them away. An order of an agent through the tool `editor` never does. When a person closes the window, the changes go into the file of the level.
 
-Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. None of them drags, types or clicks at a place. With `own` an agent gets an editor without a window for itself.
+Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. None of them drags, types or clicks at a place. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
 
 ## An agent of the editor
 
@@ -72,13 +72,15 @@ From a shell the same goes with `tools/editor.sh --order TEXT`, once for each or
 
 | Work | The agent says | The engine |
 |---|---|---|
-| Level, `place` | what a thing stands on, against, beside, between or in, or a row, ring, grid or scatter with a count | computes each place from the sizes in `kinds.json` and the walker in `rules.json`, proves it with the checks of the levels, and saves the relation. The thing follows its wall. `position` in a level means that a person put it there |
+| Level, `place` | what a thing stands on, against, beside, between or in, or a row, ring, grid or scatter with a count | computes each place from the sizes in `kinds.json` and the walker in `rules.json`, proves it with the checks of the levels, and saves the relation. The thing follows its wall. A running game refuses it, and `level_save` too, when somebody else has changed the file of the level since the game read it. `position` in a level means that a person put it there |
 | Rules, `read_rules` and `write_rules` | the whole text of the rules, and names for numbers | checks the source, compiles a copy without the tests of the person, then runs those tests and checks the level. It replaces the files only when all of it passed, and starts no game |
-| Numbers, `solve_number` | a name of `numbers.json` and a goal | finds the value with a formula or by playing the rules, so that all goals hold, or names the goals that conflict |
+| Numbers, `solve_number` | a name of `numbers.json` and a goal | finds the value with a formula or by playing the rules, so that all goals hold, or names the goals that conflict. It tries values from 0.02 to 200, and saves none when a file of the game changed meanwhile |
 | Goals, `goals` and `propose_goal` | an offer | measures each goal of the person from what the player sees. Only a click on the page Goals writes one |
 | A missing system, `request_system` | what is missing and what for | names a module that does it already, or shows the request on the page Requests, where a person approves or declines |
 
-The engine remembers what it has saved in a project that New project of the editor made. A file that somebody changed with another program is listed on the page Problems, and no agent starts, builds or packs the game until a person has accepted it or taken it back. The person can start it all the same. The workspace of the engine has no such record, because people develop it by hand.
+The engine remembers what it has saved in a project that New project of the editor made. A file that somebody changed with another program is listed on the page Problems, and no agent changes, starts, builds or packs the game until a person has accepted it or taken it back. The person can start it all the same. The workspace of the engine has no such record, because people develop it by hand. What Take back removes, and what the engine saves over, stays in `.hemoglobine/taken_back`, each copy in a folder with a number. While such a file waits for an answer, the engine measures no goals either, because to measure is to run the code of the game.
+
+Two things stay possible, and a person should know them. The check for numbers reads the source of the rules. It follows names, constants, functions and lists, so a speed that is put together from 0 and 1 is refused, but it proves nothing about somebody who hides a number on purpose. And `apps/check_scenes --accept` is a program for the person: it writes `known_faults.json` without the engine, so in a project with a record the file shows up on the page Problems like any other change from outside, until the person accepts it.
 
 What an agent cannot do, whichever program it runs in:
 
@@ -86,7 +88,7 @@ What an agent cannot do, whichever program it runs in:
 |---|---|
 | make a game | only New project in the window of the editor does it |
 | leave a game behind | a game without a window ends two seconds after the server that started it is gone. One that holds changes which no file has, or that somebody else uses, goes on |
-| choose a folder, or name a path outside of the project | `open_folder` follows the window of the person, and tasks refuse such a path |
+| choose a folder, or name a path outside of the project | `open_folder` follows the window of the person, and tasks and `check_levels` refuse such a path |
 | pass options to a program or to the compiler | tasks refuse a word that begins with `-` |
 | move an object of a level by hand | `level_add` and `level_change` are for the window of the person, and a game that edits its level takes no keys and no mouse from an agent |
 | write a goal, approve a request, accept a file, write to the agent of the page | only a click in the window does it, and the session of the editor has no command for it |
@@ -123,6 +125,6 @@ The game then writes `~/Library/Caches/hemoglobine/sessions/PROCESS.json` with t
 
 A picture does not go through the socket. The answer of `look` names a shared surface of macOS, and the reader sends `release` with its number when it has read it.
 
-A game says with `app.note_unsaved_changes` what would be lost at its end. `quit` refuses then and names it, and goes on with `{"discard_changes":true}`. The MCP tools `stop_game`, `start_game` and `open_folder` do the same.
+A game says with `app.note_unsaved_changes` what would be lost at its end. `quit` refuses then and names it, and goes on with `{"discard_changes":true}`. The MCP tools `stop_game`, `start_game` and `open_folder` do the same, but only for a game that the agent started itself. Changes in a game of the editor belong to the person.
 
 A game without a window ends by itself when nobody asks it anything for ten minutes. One with unsaved changes sleeps until somebody asks. An app of a game, from `make_app` or `tools/app.sh`, has no harness: a player's app opens no socket.

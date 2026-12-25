@@ -5,7 +5,7 @@ namespace saved_files
 // overwrites what another one has just noted. To take a change back needs the content anyway.
 // The folder belongs into Git. A checkout then changes the files and their copies together, and nothing looks changed.
 priv const RECORD_FOLDER: str = ".hemoglobine/saved"
-// What a person has taken back goes here, so that a click never destroys work.
+// What a person has taken back goes here, and what a save has replaced, so that neither destroys work. Each copy lies in a folder with a number.
 priv const DROPPED_FOLDER: str = ".hemoglobine/taken_back"
 // The engine has a repository of its own, and what a build makes is no work of anybody.
 priv const FOREIGN_FOLDERS: [str; 3] = ["out", "engine", "node_modules"]
@@ -13,11 +13,13 @@ priv const FOREIGN_FOLDERS: [str; 3] = ["out", "engine", "node_modules"]
 priv const ASSET_FOLDER: str = "assets"
 // The rules with their tests and the package are `.blood`, and the levels, kinds, numbers and goals are `.json`.
 priv const WATCHED_ENDINGS: [str; 2] = [".blood", ".json"]
+// So many changes are named one by one.
+pub const MOST_NAMED: u64 = 20
 
 @derive(Copy, Eq) pub enum Difference { Changed, Added, Removed }
 
 // A file that is not as the engine has saved it. `path` begins in the root of the project.
-pub struct OutsideChange { pub path: str, pub difference: Difference }
+@derive(Eq) pub struct OutsideChange { pub path: str, pub difference: Difference }
 
 pub fn OutsideChange.line(change: OutsideChange) -> str {
     match change.difference {
@@ -25,6 +27,13 @@ pub fn OutsideChange.line(change: OutsideChange) -> str {
         .Added => "${change.path} was added outside of the editor"
         .Removed => "${change.path} was removed outside of the editor"
     }
+}
+
+// The changes as text. A checkout of another branch can change thousands of files, and nobody reads so many lines.
+pub fn change_lines(changes: [OutsideChange]) -> Vec<str> {
+    let lines: Vec<str> = [changes[i].line() for i in 0..std.num.min(changes.len, MOST_NAMED)]
+    if changes.len > MOST_NAMED { lines.push("and ${changes.len - MOST_NAMED} more") }
+    lines
 }
 
 priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try { std.sys.Fs.exists(path)? }).ok() ?? false }
@@ -42,6 +51,17 @@ priv fn write_whole(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys
     std.sys.Fs.make_dir_all(folder_of(path))?
     std.sys.Fs.write_atomic(path, bytes)?
 }
+
+// While one program saves, accepts or takes back, no other one does, and none compares a file with a copy that is not written yet.
+// The lock is on the folder of the record itself. The system frees it when a program ends, however it ends. A volume without locks works without one.
+// Who holds it writes a few files and nothing else, because the window of the editor waits for it. It must not ask for the lock again.
+priv fn hold_record(root: str, how: std.os.FlockMode) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let folder = std.sys.Fs.open("$root/$RECORD_FOLDER", .Read) catch { std.sys.IoError { .. } => return .None }
+    let _ = (try { std.sys.Fs.lock(folder, how)? }).ok()
+    .Some(move folder)
+}
+
+priv fn let_go(move held: Option<std.os.Fd>) needs { std.sys.Fs } { if move held is .Some(folder) { let _ = (try { std.sys.Fs.close(move folder)? }).ok() } }
 
 // The paths of all files below `inside` that pass, from the root of the project.
 priv fn files_below(root: str, passes: |str| -> bool) -> Vec<str> needs { std.sys.Fs } {
@@ -88,6 +108,8 @@ priv fn recorded_files(root: str) -> Vec<str> needs { std.sys.Fs } {
         at += 1
         let entries = std.sys.Fs.list("$root/$RECORD_FOLDER${if inside == "" { "" } else { "/$inside" }}") catch { std.sys.IoError { .. } => continue }
         for entry in entries {
+            // A copy that is just being written has such a name, and so has what Finder leaves behind.
+            if entry.name.starts_with(".") { continue }
             let path = if inside == "" { entry.name.clone() } else { "$inside/${entry.name}" }
             if entry.kind == .Dir { folders.push(path) } else { files.push(path) }
         }
@@ -96,10 +118,26 @@ priv fn recorded_files(root: str) -> Vec<str> needs { std.sys.Fs } {
     files
 }
 
+priv fn note_file(root: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } { write_whole("$root/$RECORD_FOLDER/$path", std.sys.Fs.read("$root/$path")?)? }
+
+// Keeps what stands in a file, under the first number that has no copy of it yet. So no copy takes the place of another one.
+priv fn keep_dropped(root: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_there("$root/$path") { return }
+    let bytes = std.sys.Fs.read("$root/$path")?
+    let number: u64 = 1
+    while is_there("$root/$DROPPED_FOLDER/$number/$path") {
+        if std.sys.Fs.read("$root/$DROPPED_FOLDER/$number/$path")? == bytes { return }
+        number += 1
+    }
+    write_whole("$root/$DROPPED_FOLDER/$number/$path", bytes)?
+}
+
 // Puts a project under the record, with its files as they are now.
 pub fn start_record(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("$root/$RECORD_FOLDER")?
-    for path in watched_files(root) { accept(root, path)? }
+    let held = hold_record(root, .Exclusive)
+    defer let_go(move held)
+    for path in watched_files(root) { note_file(root, path)? }
 }
 
 // The project with a record that holds this file, and the path of the file in it. The file need not be there yet, but its folder is.
@@ -116,13 +154,24 @@ priv fn record_of(path: str) -> Option<(str, str)> needs { std.sys.Fs } {
 }
 
 // Writes a file of a project for the engine, whole or not at all, and notes it in the record of the project if there is one.
-// A change from outside stays listed although the engine now saves over it, because only a person accepts it.
+// A change from outside stays listed although the engine now saves over it, because only a person accepts it. What stood there is kept.
 pub fn save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     if folder_of(path) != "" { std.sys.Fs.make_dir_all(folder_of(path))? }
     let place = record_of(path)
-    let is_ours = if place is .Some((root, inner)) { can_be_noted(inner) && difference_of(root, inner).is_none() } else { false }
+    let .Some((root, inner)) = place else {
+        std.sys.Fs.write_atomic(path, bytes)?
+        return
+    }
+    if !can_be_noted(inner) {
+        std.sys.Fs.write_atomic(path, bytes)?
+        return
+    }
+    let held = hold_record(root, .Exclusive)
+    defer let_go(move held)
+    let is_ours = compare(root, inner).is_none()
+    if !is_ours { keep_dropped(root, inner)? }
     std.sys.Fs.write_atomic(path, bytes)?
-    if is_ours { if place is .Some((root, inner)) { write_whole("$root/$RECORD_FOLDER/$inner", bytes)? } }
+    if is_ours { write_whole("$root/$RECORD_FOLDER/$inner", bytes)? }
 }
 
 // What is not as the engine has saved it. A project without a record has nothing to compare.
@@ -130,13 +179,22 @@ pub fn outside_changes(root: str) -> Vec<OutsideChange> needs { std.sys.Fs } {
     let changes: Vec<OutsideChange> = []
     if !has_record(root) { return changes }
     let recorded = recorded_files(root)
-    for path in recorded { if difference_of(root, path) is .Some(difference) { changes.push(OutsideChange { path: path.clone(), difference }) } }
-    for path in watched_files(root) { if !recorded.contains(path) { changes.push(OutsideChange { path: path.clone(), difference: .Added }) } }
+    let paths = recorded.clone()
+    for path in watched_files(root) { if !recorded.contains(path) { paths.push(path.clone()) } }
+    for path in paths { if difference_of(root, path) is .Some(difference) { changes.push(OutsideChange { path: path.clone(), difference }) } }
     changes
 }
 
 // How one file differs from the record, or nothing. It is also nothing when neither of the two is there.
 pub fn difference_of(root: str, path: str) -> Option<Difference> needs { std.sys.Fs } {
+    if compare(root, path).is_none() { return .None }
+    // Another program may have written the file and not yet its copy. Only a difference is worth the wait for that.
+    let held = hold_record(root, .Shared)
+    defer let_go(move held)
+    compare(root, path)
+}
+
+priv fn compare(root: str, path: str) -> Option<Difference> needs { std.sys.Fs } {
     if !has_record(root) { return .None }
     let now = (try { std.sys.Fs.read("$root/$path")? }).ok()
     let saved = (try { std.sys.Fs.read("$root/$RECORD_FOLDER/$path")? }).ok()
@@ -150,11 +208,19 @@ pub fn difference_of(root: str, path: str) -> Option<Difference> needs { std.sys
 
 // A person takes the file as it is now.
 pub fn accept(root: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if is_there("$root/$path") { write_whole("$root/$RECORD_FOLDER/$path", std.sys.Fs.read("$root/$path")?)? } else { std.sys.Fs.remove("$root/$RECORD_FOLDER/$path")? }
+    let held = hold_record(root, .Exclusive)
+    defer let_go(move held)
+    // Another window has answered already.
+    if compare(root, path).is_none() { return }
+    if is_there("$root/$path") { note_file(root, path)? } else { std.sys.Fs.remove("$root/$RECORD_FOLDER/$path")? }
 }
 
 // A person wants the file as the engine has saved it. What stood there goes to the folder for dropped files.
 pub fn take_back(root: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if is_there("$root/$path") { write_whole("$root/$DROPPED_FOLDER/$path", std.sys.Fs.read("$root/$path")?)? }
+    let held = hold_record(root, .Exclusive)
+    defer let_go(move held)
+    // Another window has answered already.
+    if compare(root, path).is_none() { return }
+    keep_dropped(root, path)?
     if is_there("$root/$RECORD_FOLDER/$path") { write_whole("$root/$path", std.sys.Fs.read("$root/$RECORD_FOLDER/$path")?)? } else { std.sys.Fs.remove("$root/$path")? }
 }
