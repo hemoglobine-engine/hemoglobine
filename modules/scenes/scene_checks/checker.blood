@@ -1,0 +1,340 @@
+namespace scene_checks
+
+// Faults that a person has accepted stand in this file beside the levels.
+pub const KNOWN_FILE: str = "known_faults.json"
+
+priv const LEVEL_MARK: str = "\"next_id\""
+priv const MODEL_ENDING: str = ".body"
+priv const SKIPPED_FOLDERS: [str; 4] = ["out", "engine", "node_modules", "target"]
+priv const MAX_DEPTH: u64 = 12
+// A fault that grows by less than this is still the same one.
+priv const SAME_EXCESS: f64 = 0.01
+
+@derive(Copy, Eq) priv struct Stamp { modified: i64, changed: i64, size: u64, inode: u64 }
+
+// `is_parsed` is false for a file of which nobody needed the content yet.
+priv struct JsonFile { stamp: Stamp, value: Option<std.json.Value>, problem: str, has_mark: bool, is_parsed: bool }
+
+// The names in a folder that can matter. A new, removed or renamed file changes the stamp of its folder.
+priv struct Folder { stamp: Stamp, json_names: Vec<str>, folder_names: Vec<str> }
+
+priv struct CachedResult { inputs: Vec<(str, Option<Stamp>)>, findings: Vec<Finding>, notes: Vec<str> }
+
+@derive(std.Json) priv struct KnownFault { level: str, rule: str, object: str = "", other: str = "", excess: f64 = 0.0 }
+@std.Json(deny_unknown_fields) @derive(std.Json) priv struct KnownFaults { faults: Vec<KnownFault> = [] }
+
+// Checks the level files below a folder. It keeps what it has read, and reads a file again only when it has changed.
+pub struct Checker {
+    pub folder: str
+    priv folders: Map<str, Folder> = Map.new()
+    priv json_files: Map<str, JsonFile> = Map.new()
+    priv model_stamps: Map<str, Option<Stamp>> = Map.new()
+    priv model_files: Map<str, ModelFile> = Map.new()
+    priv results: Map<str, CachedResult> = Map.new()
+    // The faults of each level when somebody looked the last time.
+    priv last_faults: Map<str, Vec<Finding>> = Map.new()
+}
+
+pub fn Checker.new(folder: str) -> Checker { Checker { folder: std.path.normalize(folder) } }
+
+// Every level below the folder.
+pub fn Checker.check_all(mut checker: Checker) -> Report needs { std.sys.Fs, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let report = Report {}
+    let folder = checker.folder.clone()
+    for path in checker.find_levels(folder) { checker.add_level(path, mut report) }
+    for path in checker.results.keys() { if read_stamp(path).is_none() { checker.forget(path, mut report) } }
+    if report.levels.len() == 0 { report.notes.push("there is no level file in $folder") }
+    report.finish(start)
+}
+
+// The levels that a file has a part in: a level itself, the kinds or the rules of a folder, or a model. Any other file changes nothing.
+pub fn Checker.check_file(mut checker: Checker, file: str) -> Report needs { std.sys.Fs, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let report = Report {}
+    let path = checker.path_of(file)
+    let name = last_part(path)
+    if name == levels.KINDS_FILE || name == RULES_FILE || name == KNOWN_FILE {
+        for level in checker.levels_in(parent_folder(path)) { checker.add_level(level, mut report) }
+    } else if name.ends_with(MODEL_ENDING) {
+        let folder = checker.folder.clone()
+        for level in checker.find_levels(folder) { if checker.uses_model(level, path) { checker.add_level(level, mut report) } }
+    } else if name.ends_with(".json") {
+        if checker.is_level(path) { checker.add_level(path, mut report) } else if checker.results.contains(path) { checker.forget(path, mut report) }
+    }
+    report.finish(start)
+}
+
+// A level as it would be with this text, for changes that no file has yet. What the file has now is what was there before.
+pub fn Checker.check_text(mut checker: Checker, file: str, text: str) -> Report needs { std.sys.Fs, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let report = Report {}
+    let path = checker.path_of(file)
+    if !checker.last_faults.contains(path) && checker.is_level(path) {
+        let before = Report {}
+        checker.add_level(path, mut before)
+    }
+    report.levels.push(path.clone())
+    let value: Option<std.json.Value> = (try { std.json.Value.parse(text)? }).ok()
+    let (findings, notes) = checker.check_level(path, value, "the text is no JSON")
+    checker.take_findings(path, findings, notes, mut report)
+    report.finish(start)
+}
+
+priv fn Report.finish(move report: Report, start: u64) -> Report needs { std.sys.Clock } {
+    report.milliseconds = std.f64.round((std.sys.Clock.now() - start).to_f64() / 1000.0) / 1000.0
+    report
+}
+
+fn path_from(folder: str, path: str) -> str { if path.starts_with("$folder/") { "${path[folder.len() + 1..]}" } else { path.clone() } }
+
+// The messages of `data_tables` begin with the path of the file, which each finding names already.
+fn without_path(message: str, path: str) -> str { if message.starts_with("$path: ") { "${message[path.len() + 2..]}" } else { message.clone() } }
+
+priv fn Report.add_note(mut report: Report, note: str) { if !report.notes.any({ known => known == note }) { report.notes.push(note.clone()) } }
+
+priv fn parent_folder(path: str) -> str { std.path.parent(path) catch { NotFound { .. } => "." } }
+
+priv fn read_stamp(path: str) -> Option<Stamp> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return .None }
+    .Some(Stamp { modified: stat.modified.ns, changed: stat.changed.ns, size: stat.len, inode: stat.inode })
+}
+
+// Keeps what is known of a JSON file up to date, and says if the file is there.
+priv fn Checker.refresh_json(mut checker: Checker, path: str, needs_content: bool = true) -> Option<Stamp> needs { std.sys.Fs } {
+    let .Some(stamp) = read_stamp(path) else {
+        let _ = checker.json_files.remove(path)
+        return .None
+    }
+    if checker.json_files.get_view(path) is .Some(known) { if known.stamp == stamp && (known.is_parsed || !needs_content) { return .Some(stamp) } }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => {
+        checker.json_files.insert("$path", JsonFile { stamp, value: .None, problem: "the file cannot be read: ${kind.message()}", has_mark: false, is_parsed: true })
+        return .Some(stamp)
+    } }
+    let has_mark = contains_text(bytes, LEVEL_MARK)
+    // Other data of the game can be large, so it is only read when somebody needs it.
+    let is_parsed = needs_content || has_mark
+    let value: Option<std.json.Value> = if is_parsed { (try { std.json.Value.parse_bytes(bytes)? }).ok() } else { .None }
+    checker.json_files.insert("$path", JsonFile { stamp, value: move value, problem: "the file is no JSON", has_mark, is_parsed })
+    .Some(stamp)
+}
+
+priv fn contains_text(bytes: [u8], text: str) -> bool { std.bytes.find(bytes, 0, bytes.len(), std.bytes.of_str(text)) < bytes.len() }
+
+// A file that was a level once stays one, so a damaged level cannot leave the report. Beside the kinds each broken file counts too.
+priv fn Checker.is_level(mut checker: Checker, path: str) -> bool needs { std.sys.Fs } {
+    let name = last_part(path)
+    if name == levels.KINDS_FILE || name == RULES_FILE || name == KNOWN_FILE || checker.refresh_json(path, false).is_none() { return false }
+    if checker.results.contains(path) { return true }
+    if checker.json_files.get_view(path) is .Some(file) { if file.has_mark { return true } }
+    if read_stamp("${parent_folder(path)}/${levels.KINDS_FILE}").is_none() { return false }
+    let _ = checker.refresh_json(path)
+    let .Some(file) = checker.json_files.get_view(path) else { return false }
+    let .Some(value) = file.value else { return true }
+    value.get_view("objects").is_some()
+}
+
+// A level that is gone gives a note once.
+priv fn Checker.forget(mut checker: Checker, path: str, mut report: Report) {
+    let _ = checker.results.remove(path)
+    let _ = checker.last_faults.remove(path)
+    report.notes.push("the level $path is gone since the last check")
+}
+
+priv fn Checker.levels_in(mut checker: Checker, folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let known = checker.read_folder(folder)
+    let paths: Vec<str> = []
+    for name in known.json_names {
+        let path = "$folder/$name"
+        if checker.is_level(path) { paths.push(move path) }
+    }
+    paths
+}
+
+// Lists a folder again only when it has changed.
+priv fn Checker.read_folder(mut checker: Checker, path: str) -> Folder needs { std.sys.Fs } {
+    let nothing = Stamp { modified: 0, changed: 0, size: 0, inode: 0 }
+    let .Some(stamp) = read_stamp(path) else {
+        let _ = checker.folders.remove(path)
+        return Folder { stamp: nothing, json_names: [], folder_names: [] }
+    }
+    if checker.folders.get_view(path) is .Some(known) { if known.stamp == stamp { return Folder { stamp, json_names: known.json_names.clone(), folder_names: known.folder_names.clone() } } }
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return Folder { stamp: nothing, json_names: [], folder_names: [] } }
+    let (json_names, folder_names): (Vec<str>, Vec<str>) = ([], [])
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        if entry.kind != .Dir { if entry.name.ends_with(".json") { json_names.push(entry.name.clone()) } } else if !SKIPPED_FOLDERS.any({ skipped => skipped == entry.name }) { folder_names.push(entry.name.clone()) }
+    }
+    json_names.sort()
+    checker.folders.insert("$path", Folder { stamp, json_names: json_names.clone(), folder_names: folder_names.clone() })
+    Folder { stamp, json_names, folder_names }
+}
+
+priv fn Checker.find_levels(mut checker: Checker, folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    let open: Vec<(str, u64)> = [("$folder", 0)]
+    while (try { open.pop()? }).ok() is .Some((next, depth)) {
+        for path in checker.levels_in(next) { paths.push("$path") }
+        if depth == MAX_DEPTH { continue }
+        let known = checker.read_folder(next)
+        for name in known.folder_names { open.push(("$next/$name", depth + 1)) }
+    }
+    paths.sort()
+    paths
+}
+
+// One file has one path, however the caller writes it.
+priv fn Checker.path_of(checker: Checker, file: str) -> str {
+    if file.starts_with("/") { std.path.normalize(file) } else { join_path(checker.folder, file) }
+}
+
+priv fn Checker.uses_model(mut checker: Checker, level: str, model: str) -> bool needs { std.sys.Fs } {
+    let folder = parent_folder(level)
+    let .Ok(table) = checker.read_kinds(folder) else { return false }
+    table.looks.any({ look => if look.body is .Model(file) { join_path(folder, file) == model } else { false } })
+}
+
+priv fn Checker.read_kinds(mut checker: Checker, folder: str) -> Result<levels.KindTable, str> needs { std.sys.Fs } {
+    let path = "$folder/${levels.KINDS_FILE}"
+    if checker.refresh_json(path).is_none() { return .Err("the file is missing beside the level, so nobody knows the size of a kind") }
+    let .Some(file) = checker.json_files.get_view(path) else { return .Err("the file cannot be read") }
+    let .Some(value) = file.value else { return .Err(file.problem.clone()) }
+    try { .Ok(levels.KindTable.read(value, path)?) } catch { data_tables.DataError { message } => .Err(without_path(message, path)) }
+}
+
+priv fn Checker.read_rules(mut checker: Checker, folder: str) -> Result<RuleSet, str> needs { std.sys.Fs } {
+    let path = "$folder/$RULES_FILE"
+    if checker.refresh_json(path).is_none() { return .Ok(RuleSet {}) }
+    let .Some(file) = checker.json_files.get_view(path) else { return .Err("the file cannot be read") }
+    let .Some(value) = file.value else { return .Err(file.problem.clone()) }
+    try { .Ok(RuleSet.read(value, path)?) } catch { data_tables.DataError { message } => .Err(without_path(message, path)) }
+}
+
+priv fn Checker.refresh_model(mut checker: Checker, path: str) -> Option<Stamp> needs { std.sys.Fs } {
+    let stamp = read_stamp(path)
+    if checker.model_stamps.get_view(path) is .Some(known) { if known == stamp { return stamp } }
+    let file = ModelFile { mesh: .None, problem: "the file is missing" }
+    if stamp.is_some() {
+        file.problem = "the file is damaged or no model"
+        if (try { std.sys.Fs.read(path)? }).ok() is .Some(bytes) { file.mesh = ModelMesh.decode(bytes) }
+    }
+    checker.model_stamps.insert("$path", stamp)
+    checker.model_files.insert("$path", move file)
+    stamp
+}
+
+// The files that a level is made of. With the same stamps the result is the same.
+priv fn Checker.read_inputs(mut checker: Checker, path: str) -> Vec<(str, Option<Stamp>)> needs { std.sys.Fs } {
+    let folder = parent_folder(path)
+    let inputs: Vec<(str, Option<Stamp>)> = []
+    for name in [last_part(path), "${levels.KINDS_FILE}", "$RULES_FILE"] {
+        let file = "$folder/$name"
+        let stamp = checker.refresh_json(file)
+        inputs.push((move file, stamp))
+    }
+    if checker.read_kinds(folder) is .Ok(table) { for look in table.looks { if look.body is .Model(file) {
+        let model = join_path(folder, file)
+        let stamp = checker.refresh_model(model)
+        inputs.push((move model, stamp))
+    } } }
+    inputs
+}
+
+priv fn Checker.add_level(mut checker: Checker, path: str, mut report: Report) needs { std.sys.Fs } {
+    report.levels.push("$path")
+    let inputs = checker.read_inputs(path)
+    if checker.results.get_cloned(path) is .Some(known) { if known.inputs == inputs {
+        checker.take_findings(path, known.findings, known.notes, mut report)
+        return
+    } }
+    let (value, problem): (Option<std.json.Value>, str) = if checker.json_files.get_view(path) is .Some(file) { (file.value.clone(), file.problem.clone()) } else { (.None, "the file is gone") }
+    let (findings, notes) = checker.check_level(path, value, problem)
+    checker.take_findings(path, findings, notes, mut report)
+    checker.results.insert("$path", CachedResult { inputs, findings, notes })
+}
+
+priv fn Checker.check_level(mut checker: Checker, path: str, move value: Option<std.json.Value>, problem: str) -> (Vec<Finding>, Vec<str>) needs { std.sys.Fs } {
+    let findings: Vec<Finding> = []
+    let notes: Vec<str> = []
+    let folder = parent_folder(path)
+    let name = last_part(path)
+    let .Some(content) = move value else {
+        findings.push(Finding { rule: "file", passed: false, file: path.clone(), level: path.clone(), object: name.clone(), text: "$name: $problem" })
+        return (findings, notes)
+    }
+    let subject = Subject.new(path, move content)
+    subject.check_numbers(mut findings)
+    let rules = match checker.read_rules(folder) {
+        .Ok(set) => set.clone()
+        .Err(message) => {
+            findings.push(Finding { rule: "rules_file", passed: false, file: "$folder/$RULES_FILE", level: path.clone(), object: RULES_FILE, text: "$RULES_FILE: $message" })
+            RuleSet {}
+        }
+    }
+    let table = match checker.read_kinds(folder) {
+        .Ok(found) => found.clone()
+        .Err(message) => {
+            findings.push(Finding { rule: "kinds_file", passed: false, file: "$folder/${levels.KINDS_FILE}", level: path.clone(), object: levels.KINDS_FILE, text: "${levels.KINDS_FILE}: $message" })
+            return (findings, notes)
+        }
+    }
+    let _ = checker.read_inputs(path)
+    if table.field.is_none() { notes.push("${table.file} has no `field`, so nobody knows the ground: float, sink, field and reach are not checked for $name") }
+    let scene = subject.build_scene(table, checker.model_files, folder, mut findings)
+    subject.check_places(scene, table, rules, mut findings)
+    (findings, notes)
+}
+
+// Marks what is new and what a person has accepted, and remembers the faults for the next time.
+priv fn Checker.take_findings(mut checker: Checker, path: str, findings: [Finding], notes: [str], mut report: Report) needs { std.sys.Fs } {
+    let folder = parent_folder(path)
+    let (known, known_problem) = checker.known_faults(folder)
+    if known_problem != "" { report.add_note("$folder/$KNOWN_FILE does not count, so all accepted faults are back: $known_problem") }
+    let before: Option<Vec<Finding>> = checker.last_faults.get_cloned(path)
+    let faults: Vec<Finding> = []
+    let name = last_part(path)
+    for found in findings {
+        let finding = found.clone()
+        finding.short_file = path_from(checker.folder, finding.file)
+        if !finding.passed {
+            finding.is_accepted = known.any({ fault => fault.level == name && fault.rule == finding.rule && fault.object == finding.object && fault.other == finding.other && finding.excess() <= fault.excess + SAME_EXCESS })
+            if before is .Some(last) { finding.is_new = !finding.is_accepted && !last.any({ fault => fault.is_same_fault(finding) && finding.excess() <= fault.excess() + SAME_EXCESS }) }
+            faults.push(finding.clone())
+        }
+        report.findings.push(move finding)
+    }
+    for note in notes { report.add_note(note) }
+    checker.last_faults.insert("$path", move faults)
+}
+
+// The accepted faults of a folder, and what is wrong with their file.
+priv fn Checker.known_faults(mut checker: Checker, folder: str) -> (Vec<KnownFault>, str) needs { std.sys.Fs } {
+    let path = "$folder/$KNOWN_FILE"
+    if checker.refresh_json(path).is_none() { return ([], "") }
+    let .Some(file) = checker.json_files.get_view(path) else { return ([], "") }
+    let .Some(value) = file.value else { return ([], file.problem.clone()) }
+    let known = std.json.decode<KnownFaults>(value.encode()) catch { std.json.Bad { field, expected, .. } => return ([], "${field ?? "the file"} is wrong, expected $expected") }
+    (known.faults.clone(), "")
+}
+
+// Writes the faults of a report into `known_faults.json` beside each level, so that only later ones count. That is for a person to decide.
+pub fn Checker.accept(mut checker: Checker, report: Report) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folders: Vec<str> = []
+    for level in report.levels {
+        let folder = parent_folder(level)
+        if !folders.any({ known => known == folder }) { folders.push(move folder) }
+    }
+    for folder in folders {
+        let checked: Vec<str> = [last_part(level) for level in report.levels if parent_folder(level) == folder]
+        let (accepted, _) = checker.known_faults(folder)
+        // The accepted faults of the levels that are not in the report stay.
+        let faults: Vec<KnownFault> = [fault.clone() for fault in accepted if !checked.any({ name => name == fault.level })]
+        for finding in report.findings { if !finding.passed && parent_folder(finding.level) == folder {
+            faults.push(KnownFault { level: last_part(finding.level), rule: finding.rule.clone(), object: finding.object.clone(), other: finding.other.clone(), excess: finding.excess() })
+        } }
+        let rows: Vec<str> = ["    ${std.json.encode(fault)}" for fault in faults]
+        let path = "$folder/$KNOWN_FILE"
+        let text = if rows.len() == 0 { "{\n  \"faults\": []\n}\n" } else { "{\n  \"faults\": [\n${std.text.join(rows, ",\n")}\n  ]\n}\n" }
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    }
+}
