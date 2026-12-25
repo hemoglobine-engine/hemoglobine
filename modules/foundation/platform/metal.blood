@@ -131,8 +131,16 @@ pub struct ShaderLibrary { priv id: Id, priv pipelines: Id }
 @derive(Copy) pub struct DepthState { priv id: Id }
 // Make it once: it lives as long as the program.
 @derive(Copy) pub struct Sampler { priv id: Id }
-pub linear struct Frame { priv command_buffer: Id, priv autorelease_pool: u64, priv pass_timer: Option<PassTimer> }
-pub linear struct RenderPass { priv encoder: Id }
+// The commands of one frame, as a list of command buffers that run in their order. The last one belongs to the frame itself and takes each pass that it begins. `reserve` puts the parts of the workers before it.
+pub linear struct Frame { priv commands: FrameCommands, priv part: Option<FramePart>, priv has_commands: std.sync.Atomic<bool>, priv autorelease_pool: u64, priv pass_timer: Option<PassTimer> }
+// Lists of Metal objects, because whoever borrows a frame can add to them. Only the thread that began the frame does so.
+@derive(Copy) priv struct FrameCommands { queue: Id, command_buffers: Id, drawables: Id }
+// A place in the order of a frame that one worker fills. The frame owns the command buffer.
+@derive(Copy) pub struct FramePart { priv command_buffer: Id, priv commands: FrameCommands, priv timer_section: Option<TimerSection> }
+// The last part of a pass that several workers record also ends the whole pass, and the part of a worker has the autorelease pool of that worker.
+pub linear struct RenderPass { priv encoder: Id, priv parallel_encoder: Option<Id> = .None, priv autorelease_pool: Option<u64> = .None }
+// A place in the order of a render pass that one worker fills.
+@derive(Copy) pub struct PassPart { priv encoder: Id }
 pub linear struct ComputePass { priv encoder: Id }
 
 pub struct PipelineDescriptor {
@@ -191,9 +199,12 @@ pub struct PipelineDescriptor {
     pub max_lod: f32 = std.f32.MAX
 }
 
+// A queue without a number takes 64 (Apple, `MTLDevice.makeCommandQueue`) and then stops the thread that asks for one more. A frame with a part for each worker needs more, and it would wait for itself. The number is that of wgpu-hal 29.0.2, `MAX_COMMAND_BUFFERS`.
+priv const MAX_COMMAND_BUFFERS: u64 = 4096
+
 pub fn Gpu.open() -> Gpu needs { Rt } {
     let dev = Rt.metal_device()
-    let queue = Rt.o(dev, Rt.sel(c"newCommandQueue"))
+    let queue = Rt.o_u(dev, Rt.sel(c"newCommandQueueWithMaxCommandBufferCount:"), MAX_COMMAND_BUFFERS)
     let name = Rt.cstr(Rt.o(dev, Rt.sel(c"name")), Rt.sel(c"UTF8String")).to_str() ?? "?"
     Gpu { device: dev, queue, name }
 }
@@ -504,8 +515,49 @@ pub fn Gpu.begin_frame(gpu: Gpu) -> Frame needs { Rt } { gpu.open_frame(.None) }
 // Opens an autorelease pool that `commit` closes.
 fn Gpu.open_frame(gpu: Gpu, pass_timer: Option<PassTimer>) -> Frame needs { Rt } {
     let autorelease_pool = Rt.pool_push()
-    Frame { command_buffer: Rt.o(gpu.queue, Rt.sel(c"commandBuffer")), autorelease_pool, pass_timer }
+    let commands = FrameCommands { queue: gpu.queue, command_buffers: Rt.o(Rt.cls(c"NSMutableArray"), Rt.sel(c"new")), drawables: Rt.o(Rt.cls(c"NSMutableArray"), Rt.sel(c"new")) }
+    commands.add_command_buffer()
+    Frame { commands, part: .None, has_commands: std.sync.Atomic.new(false), autorelease_pool, pass_timer }
 }
+
+priv fn FrameCommands.add_command_buffer(commands: FrameCommands) needs { Rt } { Rt.v_o(commands.command_buffers, Rt.sel(c"addObject:"), .Some(Rt.o(commands.queue, Rt.sel(c"commandBuffer")))) }
+
+// Takes the next commands of the frame.
+fn Frame.command_buffer(frame: Frame) -> Id needs { Rt } {
+    if frame.part is .Some(part) { return part.command_buffer }
+    frame.has_commands.store(true, .Relaxed)
+    Rt.o(frame.commands.command_buffers, Rt.sel(c"lastObject"))
+}
+
+priv fn Frame.timer_section(frame: Frame) -> Option<TimerSection> needs { Rt } {
+    if frame.part is .Some(part) { return part.timer_section }
+    if frame.pass_timer is .Some(timer) { .Some(timer.open_section()) } else { .None }
+}
+
+// Keeps `count` places in the order of the frame, after all that it has begun so far and before all that it begins later. An open pass stays open, so with 0 places a frame can have two open passes. `parts` keeps its memory from frame to frame.
+// The workers record and commit the parts in any order and at the same time, each part on one worker. All of them have committed before the frame is committed, which also commits the parts that nobody began.
+// The queue stands still at the first place that nobody has committed. So nobody waits for another frame of this `Gpu` before this frame is committed, and another frame that is committed in between runs after the parts.
+pub fn Frame.reserve(frame: Frame, count: u64, mut parts: Vec<FramePart>) needs { Rt } {
+    assert frame.part.is_none()
+    parts.clear()
+    let all = frame.commands.command_buffers
+    if frame.has_commands.load(.Relaxed) {
+        Rt.v(Rt.o(all, Rt.sel(c"lastObject")), Rt.sel(c"enqueue"))
+        frame.commands.add_command_buffer()
+        frame.has_commands.store(false, .Relaxed)
+    }
+    for _ in 0..count {
+        let command_buffer = Rt.o(frame.commands.queue, Rt.sel(c"commandBuffer"))
+        Rt.v(command_buffer, Rt.sel(c"enqueue"))
+        Rt.v_ou(all, Rt.sel(c"insertObject:atIndex:"), command_buffer, Rt.u(all, Rt.sel(c"count")) - 1)
+        let timer_section: Option<TimerSection> = if frame.pass_timer is .Some(timer) { .Some(timer.add_section()) } else { .None }
+        parts.push(FramePart { command_buffer, commands: frame.commands, timer_section })
+    }
+    if frame.pass_timer is .Some(timer) { let _ = timer.add_section() }
+}
+
+// Call it on the worker that records the part. It gives a frame that holds only this part, for everything that takes a frame. The same worker ends it with `commit(false)`.
+pub fn FramePart.begin(part: FramePart) -> Frame needs { Rt } { Frame { commands: part.commands, part: .Some(part), has_commands: std.sync.Atomic.new(false), autorelease_pool: Rt.pool_push(), pass_timer: .None } }
 
 priv fn StoreAction.code(store_action: StoreAction) -> u64 { match store_action { .Discard => 0, .Store => 1 } }
 
@@ -520,6 +572,31 @@ pub fn Frame.begin_pass(
     frame: Frame, targets: [ColorTarget], depth: Option<TextureRef>, depth_clear: Option<f64>, name: str = "pass", depth_store: StoreAction = .Store,
     depth_place: TexturePlace = TexturePlace {}
 ) -> RenderPass needs { Rt } {
+    let d = frame.describe_pass(targets, depth, depth_clear, name, depth_store, depth_place)
+    RenderPass { encoder: Rt.o_o(frame.command_buffer(), Rt.sel(c"renderCommandEncoderWithDescriptor:"), d) }
+}
+
+// Like `begin_pass`, but `count` workers record the first parts of the pass at the same time. The parts run in the order of `parts`, and what the caller draws into the pass that it gets runs after them.
+// A worker begins each part and ends it, also a part without a draw, and the caller ends the pass after all of them. Each part starts without a pipeline, buffers or textures, and so does the pass of the caller.
+// Metal starts and stores the targets once for the whole pass (Apple, `MTLParallelRenderCommandEncoder`).
+pub fn Frame.begin_parallel_pass(
+    frame: Frame, count: u64, mut parts: Vec<PassPart>, targets: [ColorTarget], depth: Option<TextureRef>, depth_clear: Option<f64>, name: str = "pass",
+    depth_store: StoreAction = .Store, depth_place: TexturePlace = TexturePlace {}
+) -> RenderPass needs { Rt } {
+    let d = frame.describe_pass(targets, depth, depth_clear, name, depth_store, depth_place)
+    let parallel_encoder = Rt.o_o(frame.command_buffer(), Rt.sel(c"parallelRenderCommandEncoderWithDescriptor:"), d)
+    parts.clear()
+    // The pool of the frame keeps the encoders until the frame is committed.
+    for _ in 0..count { parts.push(PassPart { encoder: Rt.o(parallel_encoder, Rt.sel(c"renderCommandEncoder")) }) }
+    RenderPass { encoder: Rt.o(parallel_encoder, Rt.sel(c"renderCommandEncoder")), parallel_encoder: .Some(parallel_encoder) }
+}
+
+// Call it on the worker that records the part, and end the pass on the same worker.
+pub fn PassPart.begin(part: PassPart) -> RenderPass needs { Rt } { RenderPass { encoder: part.encoder, autorelease_pool: .Some(Rt.pool_push()) } }
+
+priv fn Frame.describe_pass(
+    frame: Frame, targets: [ColorTarget], depth: Option<TextureRef>, depth_clear: Option<f64>, name: str, depth_store: StoreAction, depth_place: TexturePlace
+) -> Id needs { Rt } {
     let d = Rt.o(Rt.cls(c"MTLRenderPassDescriptor"), Rt.sel(c"renderPassDescriptor"))
     let all = Rt.o(d, Rt.sel(c"colorAttachments"))
     for i in 0..targets.len() {
@@ -550,8 +627,8 @@ pub fn Frame.begin_pass(
             Rt.v_u(a, Rt.sel(c"setLoadAction:"), 1)
         }
     }
-    if frame.pass_timer is .Some(timer) { timer.attach(d, name) }
-    RenderPass { encoder: Rt.o_o(frame.command_buffer, Rt.sel(c"renderCommandEncoderWithDescriptor:"), d) }
+    if frame.timer_section() is .Some(section) { section.attach(d, name) }
+    d
 }
 
 // The dispatches of a `Serial` pass run one after the other, and each one sees what the one before it wrote.
@@ -560,19 +637,19 @@ pub fn Frame.begin_pass(
 pub fn Frame.begin_compute_pass(frame: Frame, name: str = "compute", order: DispatchOrder = .Serial) -> ComputePass needs { Rt } {
     let d = Rt.o(Rt.cls(c"MTLComputePassDescriptor"), Rt.sel(c"computePassDescriptor"))
     Rt.v_u(d, Rt.sel(c"setDispatchType:"), match order { .Serial => 0, .Concurrent => 1 })
-    if frame.pass_timer is .Some(timer) { timer.attach_compute(d, name) }
-    ComputePass { encoder: Rt.o_o(frame.command_buffer, Rt.sel(c"computeCommandEncoderWithDescriptor:"), d) }
+    if frame.timer_section() is .Some(section) { section.attach_compute(d, name) }
+    ComputePass { encoder: Rt.o_o(frame.command_buffer(), Rt.sel(c"computeCommandEncoderWithDescriptor:"), d) }
 }
 
 pub fn Frame.generate_mipmaps<T: TextureSource>(frame: Frame, texture: T) needs { Rt } {
-    let b = Rt.o(frame.command_buffer, Rt.sel(c"blitCommandEncoder"))
+    let b = Rt.o(frame.command_buffer(), Rt.sel(c"blitCommandEncoder"))
     Rt.v_o(b, Rt.sel(c"generateMipmapsForTexture:"), .Some(texture.as_ref().id))
     Rt.v(b, Rt.sel(c"endEncoding"))
 }
 
 // Both textures have the same size and format.
 pub fn Frame.copy_texture<T: TextureSource>(frame: Frame, from: T, to: Texture) needs { Rt } {
-    let encoder = Rt.o(frame.command_buffer, Rt.sel(c"blitCommandEncoder"))
+    let encoder = Rt.o(frame.command_buffer(), Rt.sel(c"blitCommandEncoder"))
     Rt.v_oo(encoder, Rt.sel(c"copyFromTexture:toTexture:"), from.as_ref().id, to.id)
     Rt.v(encoder, Rt.sel(c"endEncoding"))
 }
@@ -586,8 +663,8 @@ pub fn Frame.upload_texture<T: TextureSource>(frame: Frame, texture: T, data: [u
     let destination = texture.as_ref()
     let format = destination.format
     assert destination.samples == 1 && data.len() > 0
-    let staging = Rt.o_bytes(Rt.o(frame.command_buffer, Rt.sel(c"device")), Rt.sel(c"newBufferWithBytes:length:options:"), data, data.len(), 0)
-    let encoder = Rt.o(frame.command_buffer, Rt.sel(c"blitCommandEncoder"))
+    let staging = Rt.o_bytes(Rt.o(frame.command_buffer(), Rt.sel(c"device")), Rt.sel(c"newBufferWithBytes:length:options:"), data, data.len(), 0)
+    let encoder = Rt.o(frame.command_buffer(), Rt.sel(c"blitCommandEncoder"))
     for part in parts {
         assert destination.has_place(part.to)
         let size = destination.level_size(part.to.level)
@@ -611,44 +688,85 @@ pub fn Frame.copy_buffer<T: BufferSource, U: BufferSource>(frame: Frame, from: T
     let destination = to.as_ref()
     assert from_off + bytes <= source.bytes && to_off + bytes <= destination.bytes
     if bytes == 0 { return }
-    let encoder = Rt.o(frame.command_buffer, Rt.sel(c"blitCommandEncoder"))
+    let encoder = Rt.o(frame.command_buffer(), Rt.sel(c"blitCommandEncoder"))
     Rt.v_ououu(encoder, Rt.sel(c"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"), source.id, from_off, destination.id, to_off, bytes)
     Rt.v(encoder, Rt.sel(c"endEncoding"))
 }
 
-pub fn Frame.commit(move frame: Frame, wait: bool) needs { Rt } {
-    let Frame { command_buffer, autorelease_pool, .. } = move frame
-    Rt.v(command_buffer, Rt.sel(c"commit"))
-    if wait { Rt.v(command_buffer, Rt.sel(c"waitUntilCompleted")) }
-    Rt.pool_pop(autorelease_pool)
-}
-
+priv const COMMITTED_STATUS: u64 = 2
 priv const COMPLETED_STATUS: u64 = 4
 
-pub linear struct PendingFrame { priv command_buffer: Id }
-
-pub fn Frame.commit_async(move frame: Frame) -> PendingFrame needs { Rt } {
-    let command_buffer = Rt.o(frame.command_buffer, Rt.sel(c"retain"))
-    frame.commit(false)
-    PendingFrame { command_buffer }
+// Nobody can wait for the part of a worker, because the command buffers before it may still lack their commit.
+pub fn Frame.commit(move frame: Frame, wait: bool) needs { Rt } {
+    if frame.part is .Some(part) {
+        assert !wait
+        let Frame { autorelease_pool, .. } = move frame
+        Rt.v(part.command_buffer, Rt.sel(c"commit"))
+        Rt.pool_pop(autorelease_pool)
+        return
+    }
+    let pending_frame = frame.commit_async()
+    if wait { pending_frame.wait_until_completed() }
+    let PendingFrame { command_buffers } = move pending_frame
+    Rt.v(command_buffers, Rt.sel(c"release"))
 }
 
+pub linear struct PendingFrame { priv command_buffers: Id }
+
+pub fn Frame.commit_async(move frame: Frame) -> PendingFrame needs { Rt } {
+    assert frame.part.is_none()
+    let Frame { commands, autorelease_pool, .. } = move frame
+    let FrameCommands { command_buffers, drawables, .. } = commands
+    // Metal shows a drawable when the work that it knows of is done (Apple, `MTLDrawable.present`), and it knows of all work only at the last command buffer.
+    let last = Rt.o(command_buffers, Rt.sel(c"lastObject"))
+    for i in 0..Rt.u(drawables, Rt.sel(c"count")) { Rt.v_o(last, Rt.sel(c"presentDrawable:"), .Some(Rt.o_u(drawables, Rt.sel(c"objectAtIndex:"), i))) }
+    for i in 0..Rt.u(command_buffers, Rt.sel(c"count")) {
+        let command_buffer = Rt.o_u(command_buffers, Rt.sel(c"objectAtIndex:"), i)
+        if Rt.u(command_buffer, Rt.sel(c"status")) < COMMITTED_STATUS { Rt.v(command_buffer, Rt.sel(c"commit")) }
+    }
+    Rt.v(drawables, Rt.sel(c"release"))
+    Rt.pool_pop(autorelease_pool)
+    PendingFrame { command_buffers }
+}
+
+// The time goes from the first start to the last end, with every gap between two command buffers. The error is the first one in their order.
 pub struct FrameResult { pub gpu_time: f64, pub error: Option<str> }
 
 pub fn PendingFrame.wait(move pending_frame: PendingFrame) -> FrameResult needs { Rt } {
-    let PendingFrame { command_buffer } = move pending_frame
-    Rt.v(command_buffer, Rt.sel(c"waitUntilCompleted"))
-    let gpu_time = Rt.f(command_buffer, Rt.sel(c"GPUEndTime")) - Rt.f(command_buffer, Rt.sel(c"GPUStartTime"))
-    let error = Rt.u(command_buffer, Rt.sel(c"error"))
-    let result = FrameResult { gpu_time, error: if error == 0 { .None } else { .Some(error_text(error)) } }
-    Rt.v(command_buffer, Rt.sel(c"release"))
-    result
+    let PendingFrame { command_buffers } = move pending_frame
+    let first_start = std.f64.MAX
+    let last_end = 0.0
+    let first_error: Option<str> = .None
+    for i in 0..Rt.u(command_buffers, Rt.sel(c"count")) {
+        let command_buffer = Rt.o_u(command_buffers, Rt.sel(c"objectAtIndex:"), i)
+        Rt.v(command_buffer, Rt.sel(c"waitUntilCompleted"))
+        let start = Rt.f(command_buffer, Rt.sel(c"GPUStartTime"))
+        // Metal gives 0 for a command buffer that never started.
+        if start > 0.0 {
+            first_start = std.f64.min(first_start, start)
+            last_end = std.f64.max(last_end, Rt.f(command_buffer, Rt.sel(c"GPUEndTime")))
+        }
+        let error = Rt.u(command_buffer, Rt.sel(c"error"))
+        if error != 0 && first_error.is_none() { first_error = .Some(error_text(error)) }
+    }
+    Rt.v(command_buffers, Rt.sel(c"release"))
+    FrameResult { gpu_time: std.f64.max(last_end - first_start, 0.0), error: first_error }
 }
 
 // Does not wait.
-pub fn PendingFrame.is_completed(pending_frame: PendingFrame) -> bool needs { Rt } { Rt.u(pending_frame.command_buffer, Rt.sel(c"status")) >= COMPLETED_STATUS }
+pub fn PendingFrame.is_completed(pending_frame: PendingFrame) -> bool needs { Rt } { are_completed(pending_frame.command_buffers) }
 
-fn PendingFrame.wait_until_completed(pending_frame: PendingFrame) needs { Rt } { Rt.v(pending_frame.command_buffer, Rt.sel(c"waitUntilCompleted")) }
+// The last command buffer of a frame is not committed before the frame is. So it comes first, and a frame that is still recorded is never taken for a finished one.
+fn are_completed(command_buffers: Id) -> bool needs { Rt } {
+    let count = Rt.u(command_buffers, Rt.sel(c"count"))
+    for i in 0..count { if Rt.u(Rt.o_u(command_buffers, Rt.sel(c"objectAtIndex:"), count - 1 - i), Rt.sel(c"status")) < COMPLETED_STATUS { return false } }
+    true
+}
+
+fn PendingFrame.wait_until_completed(pending_frame: PendingFrame) needs { Rt } {
+    let command_buffers = pending_frame.command_buffers
+    for i in 0..Rt.u(command_buffers, Rt.sel(c"count")) { Rt.v(Rt.o_u(command_buffers, Rt.sel(c"objectAtIndex:"), i), Rt.sel(c"waitUntilCompleted")) }
+}
 
 pub struct RingBuffer { priv buffers: Vec<Buffer>, priv index: u64 }
 
@@ -762,8 +880,10 @@ pub fn RenderPass.draw_indexed_indirect<T: BufferSource, U: BufferSource>(pass: 
 }
 
 pub fn RenderPass.end(move pass: RenderPass) needs { Rt } {
-    let RenderPass { encoder } = move pass
+    let RenderPass { encoder, parallel_encoder, autorelease_pool } = move pass
     Rt.v(encoder, Rt.sel(c"endEncoding"))
+    if parallel_encoder is .Some(whole_pass) { Rt.v(whole_pass, Rt.sel(c"endEncoding")) }
+    if autorelease_pool is .Some(pool) { Rt.pool_pop(pool) }
 }
 
 pub fn ComputePass.set_pipeline(pass: ComputePass, pipeline: ComputePipeline) needs { Rt } { Rt.v_o(pass.encoder, Rt.sel(c"setComputePipelineState:"), .Some(pipeline.state())) }
@@ -808,7 +928,7 @@ pub fn ComputePass.end(move pass: ComputePass) needs { Rt } {
 // - Inside one pass. A `Concurrent` compute pass needs `memory_barrier`, and no draw may read what an earlier draw of its pass wrote.
 // - For a resource that a shader reaches through an argument buffer and not through a slot of the pass.
 // - For a resource of a heap, unless the heap and the resource ask for tracking, as in `sparse_textures.blood`.
-// - Between the processor and the graphics card. There `RingBuffer` gives each frame its own memory.
+// - Between the processor and the graphics card. There `RingBuffer` and `UploadMemory` give each frame its own memory.
 // A `Fence` orders two passes in the second and the third place: the pass that writes updates it, and the pass that reads waits for it. The writer runs first on the queue.
 pub struct Fence { priv id: Id }
 

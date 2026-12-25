@@ -1,0 +1,99 @@
+namespace platform
+
+// The alignment of float4 and uint4, the largest types that `ShaderData` takes ("Metal Shading Language Specification", "Vector Data Types"). The offset of a constant buffer needs only 4 bytes on a chip of Apple ("Metal Feature Set Tables").
+priv const UPLOAD_ALIGNMENT: u64 = 16
+
+// Memory that the workers write and the graphics card reads in the same frame, such as rows of instances. Nobody waits for it, neither for another worker nor for the graphics card.
+pub struct UploadMemory {
+    // One for each worker of this frame, so `std.tasks.par_for_chunks_mut` can give each worker its own.
+    pub arenas: Vec<UploadArena>
+    priv device: Id
+    priv chunk_bytes: u64
+    // The command buffers of the frame that uses the arenas.
+    priv command_buffers: Option<Id> = .None
+    priv used: Vec<UsedArenas> = []
+}
+
+// What an older frame wrote. The graphics card can still read it.
+priv struct UsedArenas { arenas: Vec<UploadArena>, command_buffers: Id }
+
+pub struct UploadArena { priv device: Id, priv chunk_bytes: u64, priv chunks: Vec<Buffer> = [], priv chunk: u64 = 0, priv used_bytes: u64 = 0 }
+
+// Bind `buffer` at `offset`. It is good for the frame that `UploadMemory.begin_frame` got, and not for a later one.
+@derive(Copy) pub struct UploadSpace { pub buffer: BufferRef, pub offset: u64, pub bytes: u64, priv address: u64 }
+
+// An arena gets its memory in chunks of `chunk_bytes` when it needs them, and keeps them.
+pub fn Gpu.create_upload_memory(gpu: Gpu, workers: u64, chunk_bytes: u64) -> UploadMemory { UploadMemory { arenas: create_arenas(gpu.device, workers, chunk_bytes), device: gpu.device, chunk_bytes } }
+
+priv fn create_arenas(device: Id, workers: u64, chunk_bytes: u64) -> Vec<UploadArena> { [UploadArena { device, chunk_bytes } for _ in 0..workers] }
+
+// Call it once for each frame before a worker allocates. It takes arenas whose frame the graphics card has finished. If there are none it makes new ones, so in the end there is one set for each frame that waits for the graphics card, and one for the frame that is recorded.
+pub fn UploadMemory.begin_frame(mut memory: UploadMemory, frame: Frame) needs { Rt } {
+    let command_buffers = frame.commands.command_buffers
+    if memory.command_buffers is .Some(current) {
+        if current == command_buffers { return }
+        let workers = memory.arenas.len()
+        memory.used.push(UsedArenas { arenas: std.mem.replace(mut memory.arenas, []), command_buffers: current })
+        memory.arenas = memory.take_finished_arenas(workers)
+    }
+    memory.command_buffers = .Some(Rt.o(command_buffers, Rt.sel(c"retain")))
+}
+
+priv fn UploadMemory.take_finished_arenas(mut memory: UploadMemory, workers: u64) -> Vec<UploadArena> needs { Rt } {
+    for i in 0..memory.used.len() {
+        if !are_completed(memory.used[i].command_buffers) { continue }
+        let .Some(finished) = memory.used.try_remove(i) else { break }
+        let UsedArenas { arenas, command_buffers } = move finished
+        Rt.v(command_buffers, Rt.sel(c"release"))
+        for arena in mut arenas {
+            arena.chunk = 0
+            arena.used_bytes = 0
+        }
+        return arenas
+    }
+    create_arenas(memory.device, workers, memory.chunk_bytes)
+}
+
+pub fn UploadMemory.free(move memory: UploadMemory) needs { Rt } {
+    let UploadMemory { arenas, command_buffers, used, .. } = move memory
+    free_arenas(move arenas)
+    if command_buffers is .Some(current) { Rt.v(current, Rt.sel(c"release")) }
+    for older in move used {
+        let UsedArenas { arenas: older_arenas, command_buffers: older_buffers } = move older
+        free_arenas(move older_arenas)
+        Rt.v(older_buffers, Rt.sel(c"release"))
+    }
+}
+
+// A frame that already bound a chunk keeps it until the GPU is done.
+priv fn free_arenas(move arenas: Vec<UploadArena>) needs { Rt } {
+    for arena in move arenas {
+        let UploadArena { chunks, .. } = move arena
+        for chunk in move chunks { chunk.free() }
+    }
+}
+
+pub fn UploadArena.allocate(mut arena: UploadArena, bytes: u64) -> UploadSpace needs { Rt } {
+    // An empty space takes some bytes too, because Metal binds no buffer at its end.
+    let size = (std.num.max(bytes, 1) + UPLOAD_ALIGNMENT - 1) / UPLOAD_ALIGNMENT * UPLOAD_ALIGNMENT
+    while arena.chunk < arena.chunks.len() && arena.used_bytes + size > arena.chunks[arena.chunk].bytes {
+        arena.chunk += 1
+        arena.used_bytes = 0
+    }
+    if arena.chunk == arena.chunks.len() {
+        let chunk_bytes = std.num.max(size, arena.chunk_bytes)
+        let id = Rt.o_uu(arena.device, Rt.sel(c"newBufferWithLength:options:"), chunk_bytes, 0)
+        arena.chunks.push(Buffer { id, address: Rt.u(id, Rt.sel(c"contents")), bytes: chunk_bytes })
+    }
+    let offset = arena.used_bytes
+    arena.used_bytes += size
+    UploadSpace { buffer: arena.chunks[arena.chunk].as_ref(), offset, bytes, address: arena.chunks[arena.chunk].address + offset }
+}
+
+// `at` counts in bytes from the beginning of the space.
+pub fn UploadSpace.write_f32(space: UploadSpace, at: u64, data: [f32]) needs { Rt } { space.memory().write_f32(at, data) }
+pub fn UploadSpace.write_u32(space: UploadSpace, at: u64, data: [u32]) needs { Rt } { space.memory().write_u32(at, data) }
+pub fn UploadSpace.write_values<T: ShaderData>(space: UploadSpace, at: u64, values: [T]) needs { Rt } { space.memory().write_values(at, values) }
+
+// The space alone as a buffer, so no write leaves it.
+priv fn UploadSpace.memory(space: UploadSpace) -> Buffer { Buffer { id: space.buffer.id, address: space.address, bytes: space.bytes } }
