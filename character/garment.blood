@@ -1,0 +1,293 @@
+namespace character
+
+@derive(std.Json) pub struct MaterialData { pub group: u32 = 0, pub material: str = "cloth", pub color: Vec<f32> = [0.4, 0.4, 0.4], pub tone: f32 = 1.0 }
+@derive(std.Json) pub struct GarmentData {
+    pub name: str
+    pub model: str
+    pub slot: str
+    pub layer: i32 = 0
+    pub ease: f32 = 0.002
+    pub stiffness: f32 = 0.0
+    pub regions: Vec<str> = []
+    pub bones: Vec<str> = []
+    pub materials: Vec<MaterialData> = []
+    pub hides: bool = true
+    pub unit: f32 = 1.0
+}
+@derive(std.Json) pub struct GarmentsData { pub garments: Vec<GarmentData> }
+
+@derive(Copy, Eq) pub enum Slot { Feet, Legs, Torso, Outer, Hands, Head, Belt, Back }
+
+pub fn Slot.of(name: str) -> Option<Slot> {
+    let names = ["feet", "legs", "torso", "outer", "hands", "head", "belt", "back"]
+    let slots = [Slot.Feet, .Legs, .Torso, .Outer, .Hands, .Head, .Belt, .Back]
+    for i in 0..8 { if names[i] == name { return .Some(slots[i]) } }
+    .None
+}
+
+pub struct Cloth {
+    pub points: Vec<math.Vec3>
+    pub normals: Vec<math.Vec3>
+    pub outs: Vec<math.Vec3>
+    pub weights: Vec<Weights>
+    pub follows: Vec<Follow>
+    pub materials: Vec<u8>
+    pub triangles: Vec<u32>
+    pub twins: Vec<u32>
+}
+
+pub struct Garment { pub data: GarmentData, pub slot: Slot, pub levels: Vec<Cloth>, pub low: Vec<f32>, pub high: Vec<f32> }
+
+priv const HIDES_WITHIN: f32 = 0.05
+priv const INSIDE: f32 = 0.011
+priv const THICKEST: f32 = 0.03
+priv const FAR: f32 = 1.0e9
+priv const TRIANGLE_CELL: f32 = 0.03
+priv const SMOOTH_PASSES: u64 = 2
+priv const SPREAD_PASSES: u64 = 4
+
+pub fn garments(path: str, rig: skeleton.Skeleton, human: BodyMesh) -> Vec<Garment> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, records.BadRecord } {
+    let data: GarmentsData = records.load(path)?
+    let folder = std.path.parent(path) catch { std.NotFound { .. } => "." }
+    let out: Vec<Garment> = []
+    for row in data.garments {
+        let file = std.sys.Fs.read("$folder/${row.model}")?
+        out.push(Garment.new(row, file, rig, human)?)
+    }
+    out
+}
+
+pub fn Garment.new(data: GarmentData, file: [u8], rig: skeleton.Skeleton, human: BodyMesh) -> Garment needs { std.tasks.Tasks } fails { records.BadRecord } {
+    let .Some(slot) = Slot.of(data.slot) else { fail records.bad("${data.name}: there is no slot ${data.slot}") }
+    let bones: Vec<bool> = Vec.filled(rig.bones.len(), data.bones.len() == 0)
+    for name in data.bones { bones[rig.bone(name)?.to_u64()] = true }
+    let allowed: Vec<bool> = []
+    if data.regions.len() > 0 {
+        for group in data.regions { if !rig.bones.any({ b => b.group == group }) { fail records.bad("${data.name}: no bone has the group $group") } }
+        for w in human.guide.weights { allowed.push(data.regions.contains(rig.bones[w.strongest().to_u64()].group)) }
+        if !allowed.contains(true) { fail records.bad("${data.name}: no skin lies in its regions") }
+    }
+    let levels: Vec<Cloth> = []
+    for level in 0..human.levels.len() {
+        let .Some(raw) = body.Raw.read(file, level) else { fail records.bad("${data.name}: ${data.model} does not read") }
+        levels.push(Cloth.bind(data, raw.weld(data.unit), human.guide, allowed, bones))
+    }
+    let (low, high) = levels[0].heights(human.guide, allowed)
+    Garment { data: data.clone(), slot, levels: move levels, low: move low, high: move high }
+}
+
+priv fn Cloth.bind(data: GarmentData, welded: body.Welded, guide: Guide, allowed: [bool], bones: [bool]) -> Cloth needs { std.tasks.Tasks } {
+    let points = welded.points.clone()
+    let triangles: Vec<u32> = Vec.with_capacity(welded.corners.len())
+    for i in 0..welded.corners.len() / 3 { for k in [0u64, 2, 1] { triangles.push(welded.corners[i * 3 + k]) } }
+    let same = twins(points)
+    let normals = normals_of(points, triangles, same)
+    let follows = guide.follow(points, allowed)
+    let weights: Vec<Weights> = Vec.with_capacity(points.len())
+    let outs: Vec<math.Vec3> = Vec.with_capacity(points.len())
+    let whole: Vec<f32> = Vec.filled(bones.len(), 0.0)
+    for follow in follows {
+        let own = guide.weights_at(follow).of(bones)
+        for k in 0..4 { whole[own.bone[k].to_u64()] += own.share[k] }
+        weights.push(own)
+        outs.push(guide.normal_at(follow))
+    }
+    let main: u64 = 0
+    for b in 1..whole.len() { if whole[b] > whole[main] { main = b } }
+    if data.stiffness < 1.0 {
+        weights = smoothed(weights, triangles, same, SMOOTH_PASSES)
+        for own in mut weights { own = own.of(bones) }
+    }
+    if data.stiffness > 0.0 { for own in mut weights {
+        let mix = Mix.new()
+        mix.join(own, 1.0 - std.f32.min(data.stiffness, 1.0))
+        mix.add(main.to_u32(), std.f32.min(data.stiffness, 1.0))
+        own = mix.weights()
+    } }
+    let materials: Vec<u8> = Vec.with_capacity(points.len())
+    for group in welded.groups {
+        let own: u8 = 0
+        for m in 0..data.materials.len() { if data.materials[m].group == group { own = m.to_u8() } }
+        materials.push(own)
+    }
+    Cloth { points: move points, normals: move normals, outs: move outs, weights: move weights, follows: move follows, materials: move materials, triangles: move triangles, twins: move same }
+}
+
+priv struct TriangleGrid { lo: math.Vec3, size: [i64; 3], starts: Vec<u32>, order: Vec<u32> }
+
+priv fn cell_in(x: f32, lo: f32, size: i64) -> i64 { std.num.clamp(std.f32.floor((x - lo) / TRIANGLE_CELL).to_i64(), 0, size - 1) }
+
+priv fn TriangleGrid.cells(grid: TriangleGrid, lo: math.Vec3, hi: math.Vec3, mut out: Vec<u64>) {
+    out.clear()
+    for x in cell_in(lo.x, grid.lo.x, grid.size[0])..cell_in(hi.x, grid.lo.x, grid.size[0]) + 1 {
+        for y in cell_in(lo.y, grid.lo.y, grid.size[1])..cell_in(hi.y, grid.lo.y, grid.size[1]) + 1 {
+            for z in cell_in(lo.z, grid.lo.z, grid.size[2])..cell_in(hi.z, grid.lo.z, grid.size[2]) + 1 {
+                out.push(((y * grid.size[2] + z) * grid.size[0] + x).to_u64())
+            }
+        }
+    }
+}
+
+priv fn TriangleGrid.new(points: [math.Vec3], triangles: [u32]) -> TriangleGrid {
+    let (lo, hi) = body.box_of(points)
+    let span = hi.sub(lo).scale(1.0 / TRIANGLE_CELL)
+    let size: [i64; 3] = [span.x.to_i64() + 1, span.y.to_i64() + 1, span.z.to_i64() + 1]
+    let grid = TriangleGrid { lo, size, starts: Vec.filled((size[0] * size[1] * size[2]).to_u64() + 1, 0), order: [] }
+    let cells: Vec<u64> = []
+    let pairs: Vec<(u64, u32)> = []
+    for i in 0..triangles.len() / 3 {
+        let a = points[triangles[i * 3].to_u64()]
+        let b = points[triangles[i * 3 + 1].to_u64()]
+        let c = points[triangles[i * 3 + 2].to_u64()]
+        grid.cells(a.min(b).min(c), a.max(b).max(c), mut cells)
+        for cell in cells {
+            pairs.push((cell, i.to_u32()))
+            grid.starts[cell + 1] += 1
+        }
+    }
+    for i in 1..grid.starts.len() { grid.starts[i] += grid.starts[i - 1] }
+    let next = grid.starts.clone()
+    grid.order = Vec.filled(pairs.len(), 0)
+    for i in 0..pairs.len() {
+        let (cell, triangle) = pairs[i]
+        grid.order[next[cell].to_u64()] = triangle
+        next[cell] += 1
+    }
+    grid
+}
+
+priv fn hit(from: math.Vec3, way: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> f32 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let h = way.cross(ac)
+    let det = ab.dot(h)
+    if std.f32.abs(det) < 1.0e-12 { return FAR }
+    let s = from.sub(a)
+    let u = s.dot(h) / det
+    if u < 0.0 || u > 1.0 { return FAR }
+    let q = s.cross(ab)
+    let v = way.dot(q) / det
+    if v < 0.0 || u + v > 1.0 { return FAR }
+    ac.dot(q) / det
+}
+
+priv fn Cloth.heights(cloth: Cloth, guide: Guide, allowed: [bool]) -> (Vec<f32>, Vec<f32>) needs { std.tasks.Tasks } {
+    if cloth.points.len() == 0 { return (Vec.filled(guide.points.len(), FAR), Vec.filled(guide.points.len(), 0.0)) }
+    let grid = TriangleGrid.new(cloth.points, cloth.triangles)
+    let work = chunks(guide.points.len())
+    let lots = std.tasks.par_map_dynamic(work, 1, { part => cloth.heights_part(grid, guide, allowed, part.0, part.1) })
+    let low: Vec<f32> = Vec.with_capacity(guide.points.len())
+    let high: Vec<f32> = Vec.with_capacity(guide.points.len())
+    for lot in lots { for pair in lot {
+        low.push(pair.0)
+        high.push(pair.1)
+    } }
+    (low, high)
+}
+
+priv fn Cloth.heights_part(cloth: Cloth, grid: TriangleGrid, guide: Guide, allowed: [bool], from: u64, to: u64) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = Vec.with_capacity(to - from)
+    let cells: Vec<u64> = []
+    let hits: Vec<f32> = []
+    for i in from..to {
+        if allowed.len() > 0 && !allowed[i] {
+            out.push((FAR, 0.0))
+            continue
+        }
+        let p = guide.points[i]
+        let n = guide.normals[i]
+        let a = p.sub(n.scale(INSIDE))
+        let b = p.add(n.scale(HIDES_WITHIN + THICKEST))
+        hits.clear()
+        grid.cells(a.min(b), a.max(b), mut cells)
+        let low = FAR
+        for cell in cells { for k in grid.starts[cell].to_u64()..grid.starts[cell + 1].to_u64() {
+            let t = grid.order[k].to_u64() * 3
+            let d = hit(p, n, cloth.points[cloth.triangles[t].to_u64()], cloth.points[cloth.triangles[t + 1].to_u64()], cloth.points[cloth.triangles[t + 2].to_u64()])
+            if d < -INSIDE || d > HIDES_WITHIN + THICKEST { continue }
+            hits.push(d)
+            low = std.f32.min(low, d)
+        } }
+        if low > HIDES_WITHIN {
+            out.push((FAR, 0.0))
+            continue
+        }
+        let high = low
+        for d in hits { if d <= low + THICKEST { high = std.f32.max(high, d) } }
+        out.push((low, high))
+    }
+    out
+}
+
+pub struct Layer { pub garment: u64, pub push: Vec<f32>, pub covered: Vec<bool> }
+
+pub struct Outfit { pub layers: Vec<Layer>, pub covered: Vec<bool> }
+
+priv fn spread(mut values: Vec<f32>, guide: Guide) {
+    for _ in 0..SPREAD_PASSES {
+        let sums: Vec<f32> = Vec.filled(values.len(), 0.0)
+        let counts: Vec<f32> = Vec.filled(values.len(), 0.0)
+        for i in 0..guide.triangles.len() {
+            let a = guide.triangles[i].to_u64()
+            let b = guide.triangles[if i % 3 == 2 { i - 2 } else { i + 1 }].to_u64()
+            let ta = guide.twins[a].to_u64()
+            let tb = guide.twins[b].to_u64()
+            sums[ta] += values[b]
+            counts[ta] += 1.0
+            sums[tb] += values[a]
+            counts[tb] += 1.0
+        }
+        for i in 0..values.len() {
+            let t = guide.twins[i].to_u64()
+            if counts[t] > 0.0 { values[i] = std.f32.max(values[i], sums[t] / counts[t]) }
+        }
+    }
+}
+
+pub fn Outfit.new(guide: Guide, wardrobe: [Garment], worn: [u64]) -> Outfit {
+    let count = guide.points.len()
+    let order = [i for i in worn]
+    order.sort_by { a, b => std.Ord.cmp(wardrobe[a].data.layer, wardrobe[b].data.layer) }
+    let top: Vec<f32> = Vec.filled(count, 0.0)
+    let layers: Vec<Layer> = []
+    for garment in order {
+        let own: view Garment = wardrobe[garment]
+        let push: Vec<f32> = Vec.filled(count, 0.0)
+        let moves = false
+        for i in 0..count { if own.low[i] < FAR {
+            push[i] = std.f32.max(top[i] + own.data.ease - own.low[i], 0.0)
+            moves = moves || push[i] > 0.0
+        } }
+        if moves { spread(mut push, guide) }
+        for i in 0..count { if own.low[i] < FAR { top[i] = std.f32.max(top[i], own.high[i] + push[i]) } }
+        layers.push(Layer { garment, push: move push, covered: [] })
+    }
+    let covered: Vec<bool> = Vec.filled(count, false)
+    let k = layers.len()
+    while k > 0 {
+        k -= 1
+        layers[k].covered = covered.clone()
+        let own: view Garment = wardrobe[layers[k].garment]
+        if !own.data.hides { continue }
+        for i in 0..count { if own.low[i] < FAR { covered[i] = true } }
+    }
+    Outfit { layers: move layers, covered: move covered }
+}
+
+pub fn shown(triangles: [u32], same: [u32], follows: [Follow], covered: [bool]) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(triangles.len() / 3, true)
+    if !covered.any({ c => c }) { return out }
+    let hidden: Vec<bool> = Vec.with_capacity(follows.len())
+    for follow in follows { hidden.push(follow.covered(covered)) }
+    let rim: Vec<bool> = Vec.filled(follows.len(), false)
+    for i in 0..out.len() {
+        let corners = triangles[i * 3..i * 3 + 3]
+        if hidden[corners[0].to_u64()] && hidden[corners[1].to_u64()] && hidden[corners[2].to_u64()] { continue }
+        for corner in corners { rim[same[corner.to_u64()].to_u64()] = true }
+    }
+    for i in 0..out.len() {
+        out[i] = false
+        for corner in triangles[i * 3..i * 3 + 3] { if rim[same[corner.to_u64()].to_u64()] { out[i] = true } }
+    }
+    out
+}
