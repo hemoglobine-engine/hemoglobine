@@ -32,9 +32,11 @@ pub struct Game {
     pub door_open: bool = false
     pub lamp_on: bool = true
     pub rest: f32 = 100.0
-    pub door: u64
+    pub door: model_renderer.InstanceHandle
     priv door_solid: u64
-    pub figure: u64
+    pub figure: model_renderer.InstanceHandle
+    pub sparks: Sparks
+    priv lamp: math.Vec3
     priv body: skeleton.Rig
     priv moves: skeleton.RigidSkin
     priv idle: skeleton.Clip
@@ -45,31 +47,32 @@ pub struct Game {
     priv swings: skeleton.Clip
 }
 
-pub fn Game.new(stage: Stage, mut renderer: flat_renderer.Renderer, assets: str) -> Game needs { std.sys.Fs } fails { BadStage, skeleton.RigError, std.sys.IoError } {
+pub fn Game.new(stage: Stage, mut renderer: flat_renderer.Renderer, shaders: shader_library.Shaders, assets: str) -> Game needs { platform.Rt, std.sys.Fs }
+        fails { BadStage, skeleton.RigError, std.sys.IoError, platform.GpuError } {
     let body = skeleton.Rig.load("$assets/rigs/figure.bdc")?
     let hinge = skeleton.Rig.load("$assets/rigs/door.bdc")?
-    let model = renderer.model_draws.find_model("figure") ?? fail BadStage { what: "there is no model figure" }
-    let door = stage.thing("Door")?
-    let door_solid = stage.solid_of(door)?
-    let figure = renderer.instances.len()
-    renderer.instances.push(model_renderer.ModelInstance { model, position: stage.start, is_moving: true })
-    renderer.instances[door].is_moving = true
+    let model = renderer.find_model(MODEL_GROUP, "figure") ?? fail BadStage { what: "there is no model figure" }
+    let door_index = stage.thing("Door")?
+    let door_solid = stage.solid_of(door_index)?
+    let door = stage.instances[door_index]
+    let figure = renderer.instances.add(model_renderer.ModelInstance { model, position: stage.start, is_moving: true })
+    renderer.instances.update(door) { mut instance => instance.is_moving = true }
     let walker = Walker { at: stage.start, facing: stage.heading }
     let moves = skeleton.RigidSkin.new(body, renderer.model_draws.part_names(model))?
-    let leaf = skeleton.RigidSkin.new(hinge, renderer.model_draws.part_names(renderer.instances[door].model))?
+    let leaf = skeleton.RigidSkin.new(hinge, renderer.model_draws.part_names(renderer.instances.get(door).model))?
     let idle = body.get_clip("idle")?
     let walk = body.get_clip("walk")?
     let run = body.get_clip("run")?
     let swings = hinge.get_clip("open")?
     let rig = camera_rig.Rig.new_third_person(views(), math.Vec2.new(stage.start.x, stage.start.z), stage.heading * 57.29578)
     rig.set_first_person(true)
-    Game { now: walker, before: walker, rig, walker: body_at(stage.start), eye: stage.start, door, door_solid, figure, body, moves, idle, walk, run, hinge, leaf, swings }
+    Game { now: walker, before: walker, rig, walker: body_at(stage.start), eye: stage.start, door, door_solid, figure, sparks: Sparks.new(renderer.gpu, shaders)?, lamp: stage.lamp, body, moves, idle, walk, run, hinge, leaf, swings }
 }
 
 priv fn views() -> camera_rig.Config {
     camera_rig.Config {
         close_pitch: 3.5
-        third_person: camera_rig.ThirdPersonConfig { fov: 55.0, min_distance: 1.0, max_distance: camera_rig.Range { min: BOOM, max: BOOM }, shoulder_offset: 0.28, collision_radius: 0.14, min_pitch: -77.0, max_pitch: 77.0, near: 0.04 }
+        third_person: camera_rig.ThirdPersonConfig { fov: 55.0, min_distance: 1.0, max_distance: geometry.Range { min: BOOM, max: BOOM }, shoulder_offset: 0.28, collision_radius: 0.14, min_pitch: -77.0, max_pitch: 77.0, near: 0.04 }
         first_person: camera_rig.FirstPersonConfig { fov: 63.6, min_pitch: -77.0, max_pitch: 77.0, near: 0.04 }
     }
 }
@@ -91,19 +94,21 @@ pub fn Game.put(mut game_state: Game, stood: Stood) {
 }
 
 pub fn Game.use_door(mut game_state: Game, renderer: flat_renderer.Renderer) {
-    let hinge = renderer.instances[game_state.door].position
+    let hinge = renderer.instances.get(game_state.door).position
     if math.Vec2.new(game_state.now.at.x - hinge.x - 0.5, game_state.now.at.z - hinge.z).length() < DOOR_REACH { game_state.door_open = !game_state.door_open }
 }
 
 pub fn Game.use_lamp(mut game_state: Game, mut renderer: flat_renderer.Renderer) {
     game_state.lamp_on = !game_state.lamp_on
     renderer.lights.set_enabled("PendantLight", game_state.lamp_on)
+    game_state.sparks.burst(game_state.lamp)
 }
 
 priv fn gap(a: f32, b: f32) -> f32 { std.f32.rem_euclid(b - a + std.f32.PI, std.f32.TAU) - std.f32.PI }
 
 pub fn Game.step(mut game_state: Game, orders: Orders, mut stage: Stage, step_seconds: f32) {
     game_state.before = game_state.now
+    game_state.sparks.particles.step(step_seconds)
     let (sin, cos) = std.f32.sin_cos(game_state.rig.yaw)
     let wish = math.Vec2.new(orders.aside * cos - orders.ahead * sin, -orders.aside * sin - orders.ahead * cos)
     stage.world.set_enabled(game_state.door_solid, game_state.now.swing <= 0.5)
@@ -145,21 +150,22 @@ pub fn Game.show(mut game_state: Game, stage: Stage, mut renderer: flat_renderer
     let speed = a.way.lerp(b.way, t).length()
     let run = std.f32.clamp((speed - WALK) / (RUN - WALK), 0.0, 1.0)
     let move_share = std.f32.clamp(speed / WALK, 0.0, 1.0)
-    game_state.moves.pose(
-        game_state.body,
-        [
-            (game_state.idle, walker.seconds, 1.0 - move_share), (game_state.walk, walker.phase * game_state.body.duration(game_state.walk), move_share * (1.0 - run)),
-            (game_state.run, walker.phase * game_state.body.duration(game_state.run), move_share * run)
-        ],
-        mut renderer.instances[game_state.figure].pose
-    )
-    game_state.leaf.pose(game_state.hinge, [(game_state.swings, walker.swing, 1.0)], mut renderer.instances[game_state.door].pose)
-    renderer.instances[game_state.figure].position = walker.at
-    renderer.instances[game_state.figure].rotation = math.Quat.from_rotation_y(walker.facing)
+    let clips = [
+        (game_state.idle, walker.seconds, 1.0 - move_share), (game_state.walk, walker.phase * game_state.body.duration(game_state.walk), move_share * (1.0 - run)),
+        (game_state.run, walker.phase * game_state.body.duration(game_state.run), move_share * run)
+    ]
+    let (door_handle, figure_handle) = (game_state.door, game_state.figure)
+    renderer.instances.update(door_handle) { mut door => game_state.leaf.pose(game_state.hinge, [(game_state.swings, walker.swing, 1.0)], mut door.pose) }
     let him = camera_rig.FollowTarget { position: math.Vec2.new(at.x, at.z), foot_height: at.y, eye_height: EYE, move_direction: a.way.lerp(b.way, t), steering: .Keys }
     let seen = game_state.rig.update(stage.world.at_height(at.y), him, width, height, dt)
     game_state.eye = seen.eye
-    renderer.instances[game_state.figure].is_visible = !game_state.rig.should_hide_target()
+    let is_visible = !game_state.rig.should_hide_target()
+    renderer.instances.update(figure_handle) { mut figure =>
+        game_state.moves.pose(game_state.body, clips, mut figure.pose)
+        figure.position = walker.at
+        figure.rotation = math.Quat.from_rotation_y(walker.facing)
+        figure.is_visible = is_visible
+    }
     let focus = game_state.rig.focus_point()
     (seen, if game_state.rig.is_first_person() { focus.sub(seen.back.scale(3.0)) } else { focus }, walker.dim)
 }

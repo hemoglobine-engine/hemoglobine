@@ -6,6 +6,9 @@ priv const MARGIN_POINTS: f32 = 24.0
 priv const BACKDROP_STRIDE: f32 = 4.0
 priv const CLIFF_DISTANCE: f32 = 1700.0
 priv const FLOOR_MARGIN: f32 = 52.0
+priv const TILE_FLOATS: u64 = 4096
+priv const MAX_KEPT_TILES: u64 = 64
+priv const BACKDROP_BORDER_COUNT: u64 = 4
 
 struct StreamedTextures {
     heights: tile_streaming.SparseTexture
@@ -18,6 +21,9 @@ struct StreamedTextures {
     priv backdrop_mips: Vec<Vec<f32>>
     priv tile_has_cliff: Vec<bool>
     priv last_regions: [tile_streaming.TileRegion; 8]
+    priv last_cliff_region: tile_streaming.TileRegion = tile_streaming.EMPTY_REGION
+    priv last_backdrop_regions: [tile_streaming.TileRegion; 11] = [tile_streaming.EMPTY_REGION; 11]
+    priv staging: Vec<f32> = []
     priv changed_regions: Vec<landscape.GridRegion> = []
     priv is_initialized: bool = false
 }
@@ -212,64 +218,100 @@ priv fn StreamedTextures.required_regions(textures: StreamedTextures, terrain: l
 fn StreamedTextures.update(
     mut textures: StreamedTextures, gpu: platform.Gpu, frame: platform.Frame, terrain: landscape.Terrain, eye: math.Vec2, second: Option<(math.Vec2, math.Vec2)>
 ) needs { platform.Rt, std.tasks.Tasks } {
-    let boxes = textures.required_regions(terrain, eye, second)
-    let same = textures.is_initialized && textures.changed_regions.len() == 0
-    for i in 0..boxes.len() { if boxes[i] != textures.last_regions[i] { same = false } }
-    if same { return }
-    let news = std.mem.take(mut textures.changed_regions)
+    let changed_regions = std.mem.take(mut textures.changed_regions)
+    textures.update_heights(gpu, frame, terrain, eye, second, changed_regions)
+    textures.update_cliffs(gpu, frame, terrain, eye)
+    if !textures.is_initialized || changed_regions.len() > 0 { textures.update_floors(gpu, frame, terrain, changed_regions) }
+    if textures.backdrop_mips.len() > 0 { textures.update_backdrop(gpu, frame, terrain, eye) }
+    textures.is_initialized = true
+}
 
-    let has_changed = textures.heights.update_residency(frame, boxes, { _ => true })
-    let old: Vec<tile_streaming.TileRegion> = []
-    for part in news { for k in 0..textures.heights.tail_mip {
+priv fn regions_match(a: [tile_streaming.TileRegion], b: [tile_streaming.TileRegion]) -> bool {
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn StreamedTextures.take_staging(mut textures: StreamedTextures, tile_count: u64) -> Vec<f32> {
+    let staging = std.mem.take(mut textures.staging)
+    let count = tile_count * TILE_FLOATS
+    if count > MAX_KEPT_TILES * TILE_FLOATS { return Vec.filled(count, 0.0) }
+    staging.truncate(count)
+    while staging.len() < count { staging.push(0.0) }
+    staging
+}
+
+priv fn StreamedTextures.return_staging(mut textures: StreamedTextures, move staging: Vec<f32>) {
+    if staging.len() <= MAX_KEPT_TILES * TILE_FLOATS { textures.staging = move staging }
+}
+
+priv fn StreamedTextures.update_heights(
+    mut textures: StreamedTextures, gpu: platform.Gpu, frame: platform.Frame, terrain: landscape.Terrain, eye: math.Vec2, second: Option<(math.Vec2, math.Vec2)>, changed_regions: [landscape.GridRegion]
+) needs { platform.Rt, std.tasks.Tasks } {
+    let regions = textures.required_regions(terrain, eye, second)
+    if textures.is_initialized && changed_regions.len() == 0 && regions_match(regions, textures.last_regions) { return }
+    textures.last_regions = regions
+    let tiles = textures.heights.update_residency(frame, regions, { _ => true })
+    let changed_tiles: Vec<tile_streaming.TileRegion> = []
+    for part in changed_regions { for k in 0..textures.heights.tail_mip {
         let s = (1u64 << k.to_u32()).to_f32()
-        old.push(textures.heights.region_for(k, part.first_col.to_f32() / s, part.first_row.to_f32() / s, part.last_col.to_f32() / s, part.last_row.to_f32() / s))
+        changed_tiles.push(textures.heights.region_for(k, part.first_col.to_f32() / s, part.first_row.to_f32() / s, part.last_col.to_f32() / s, part.last_row.to_f32() / s))
     } }
-    for tile in textures.heights.resident_in(old) { if !has_changed.contains(tile) { has_changed.push(tile) } }
-    let data: Vec<f32> = Vec.filled(has_changed.len() * 4096, 0.0)
-    let me: view StreamedTextures = textures
-    std.tasks.par_for_chunks_mut(mut data, 4096, { i, mut out => me.fill_tile(terrain, has_changed[i], mut out) })
-    textures.heights.upload_f32(gpu, frame, has_changed, data)
-    if !textures.is_initialized || news.len() > 0 { textures.upload_mip_tail(gpu, frame, !textures.is_initialized) }
+    for tile in textures.heights.resident_in(changed_tiles) { if !tiles.contains(tile) { tiles.push(tile) } }
+    if tiles.len() > 0 {
+        let staging = textures.take_staging(tiles.len())
+        let source: view StreamedTextures = textures
+        std.tasks.par_for_chunks_mut(mut staging, TILE_FLOATS, { i, mut out => source.fill_tile(terrain, tiles[i], mut out) })
+        textures.heights.upload_f32(gpu, frame, tiles, staging)
+        textures.return_staging(move staging)
+    }
+    if !textures.is_initialized || changed_regions.len() > 0 { textures.upload_mip_tail(gpu, frame, !textures.is_initialized) }
+}
 
+priv fn StreamedTextures.update_cliffs(mut textures: StreamedTextures, gpu: platform.Gpu, frame: platform.Frame, terrain: landscape.Terrain, eye: math.Vec2) needs { platform.Rt, std.tasks.Tasks } {
     let step = terrain.spacing
-    let far = textures.cliffs.region_for(0, (eye.x - CLIFF_DISTANCE) / step, (eye.y - CLIFF_DISTANCE) / step, (eye.x + CLIFF_DISTANCE) / step, (eye.y + CLIFF_DISTANCE) / step)
+    let tile_range = textures.cliffs.region_for(0, (eye.x - CLIFF_DISTANCE) / step, (eye.y - CLIFF_DISTANCE) / step, (eye.x + CLIFF_DISTANCE) / step, (eye.y + CLIFF_DISTANCE) / step)
+    if textures.is_initialized && tile_range == textures.last_cliff_region { return }
+    textures.last_cliff_region = tile_range
     let across = (terrain.cols + 63) / 64
     let steeps = std.mem.take(mut textures.tile_has_cliff)
-    let fresh = textures.cliffs.update_residency(frame, [far], { t => steeps[t.y * across + t.x] })
+    let tiles = textures.cliffs.update_residency(frame, [tile_range], { t => steeps[t.y * across + t.x] })
     textures.tile_has_cliff = move steeps
-    let data: Vec<f32> = Vec.filled(fresh.len() * 4096, 0.0)
-    std.tasks.par_for_chunks_mut(mut data, 4096, { i, mut out =>
+    if tiles.len() == 0 { return }
+    let staging = textures.take_staging(tiles.len())
+    std.tasks.par_for_chunks_mut(mut staging, TILE_FLOATS, { i, mut out =>
         for r in 0..32 { for c in 0..64 {
-            let (x, z) = (fresh[i].x * 64 + c, fresh[i].y * 32 + r)
+            let (x, z) = (tiles[i].x * 64 + c, tiles[i].y * 32 + r)
             if x >= terrain.cols || z >= terrain.rows { continue }
             out[(r * 64 + c) * 2] = terrain.cliffs[(z * terrain.cols + x) * 2]
             out[(r * 64 + c) * 2 + 1] = terrain.cliffs[(z * terrain.cols + x) * 2 + 1]
         } }
     })
-    textures.cliffs.upload_f32(gpu, frame, fresh, data)
+    textures.cliffs.upload_f32(gpu, frame, tiles, staging)
+    textures.return_staging(move staging)
+}
 
-    let near: Vec<tile_streaming.TileRegion> = []
+priv fn StreamedTextures.update_floors(mut textures: StreamedTextures, gpu: platform.Gpu, frame: platform.Frame, terrain: landscape.Terrain, changed_regions: [landscape.GridRegion]) needs { platform.Rt, std.tasks.Tasks } {
+    let step = terrain.spacing
+    let regions: Vec<tile_streaming.TileRegion> = []
     for floor in terrain.floors {
-        near.push(textures.floors.region_for(
+        regions.push(textures.floors.region_for(
             0, (floor.min.x - FLOOR_MARGIN) / step, (floor.min.y - FLOOR_MARGIN) / step, (floor.max.x + FLOOR_MARGIN) / step, (floor.max.y + FLOOR_MARGIN) / step
         ))
     }
-    let fresh = textures.floors.update_residency(frame, near, { _ => true })
-    let old: Vec<tile_streaming.TileRegion> = []
-    for part in news { old.push(textures.floors.region_for(0, part.first_col.to_f32(), part.first_row.to_f32(), part.last_col.to_f32(), part.last_row.to_f32())) }
-    for tile in textures.floors.resident_in(old) { if !fresh.contains(tile) { fresh.push(tile) } }
-    let data: Vec<f32> = Vec.filled(fresh.len() * 4096, 0.0)
-    std.tasks.par_for_chunks_mut(mut data, 4096, { i, mut out =>
+    let tiles = textures.floors.update_residency(frame, regions, { _ => true })
+    let changed_tiles: Vec<tile_streaming.TileRegion> = []
+    for part in changed_regions { changed_tiles.push(textures.floors.region_for(0, part.first_col.to_f32(), part.first_row.to_f32(), part.last_col.to_f32(), part.last_row.to_f32())) }
+    for tile in textures.floors.resident_in(changed_tiles) { if !tiles.contains(tile) { tiles.push(tile) } }
+    if tiles.len() == 0 { return }
+    let staging = textures.take_staging(tiles.len())
+    std.tasks.par_for_chunks_mut(mut staging, TILE_FLOATS, { i, mut out =>
         for r in 0..64 { for c in 0..64 {
-            let (x, z) = (fresh[i].x * 64 + c, fresh[i].y * 64 + r)
+            let (x, z) = (tiles[i].x * 64 + c, tiles[i].y * 64 + r)
             if x < terrain.cols && z < terrain.rows { out[r * 64 + c] = terrain.floor_height_at(z * terrain.cols + x) }
         } }
     })
-    textures.floors.upload_f32(gpu, frame, fresh, data)
-
-    if textures.backdrop_mips.len() > 0 { textures.update_backdrop(gpu, frame, terrain, eye) }
-    textures.last_regions = boxes
-    textures.is_initialized = true
+    textures.floors.upload_f32(gpu, frame, tiles, staging)
+    textures.return_staging(move staging)
 }
 
 priv fn StreamedTextures.fill_tile(textures: StreamedTextures, terrain: landscape.Terrain, tile: platform.Tile, mut out: [f32]) {
@@ -294,43 +336,52 @@ priv fn StreamedTextures.upload_mip_tail(textures: StreamedTextures, gpu: platfo
 
 priv fn StreamedTextures.update_backdrop(mut textures: StreamedTextures, gpu: platform.Gpu, frame: platform.Frame, terrain: landscape.Terrain, eye: math.Vec2) needs { platform.Rt, std.tasks.Tasks } {
     let far: view landscape.Backdrop = terrain.backdrop
-    let boxes: Vec<tile_streaming.TileRegion> = []
+    let boxes: [tile_streaming.TileRegion; 11] = [tile_streaming.EMPTY_REGION; 11]
     for k in 0..textures.backdrop.tail_mip {
         let s = (1u64 << k.to_u32()).to_f32()
         let step = far.spacing * s
         let r = NEAR_DISTANCE * BACKDROP_STRIDE * s + MARGIN_POINTS * step
         let (x, z) = (eye.x - far.origin_x, eye.y - far.origin_z)
-        boxes.push(textures.backdrop.region_for(k, (x - r) / step, (z - r) / step, (x + r) / step, (z + r) / step))
+        boxes[k] = textures.backdrop.region_for(k, (x - r) / step, (z - r) / step, (x + r) / step, (z + r) / step)
     }
     let (x0, z0, x1, z1) = (-far.origin_x / far.spacing, -far.origin_z / far.spacing, (terrain.width() - far.origin_x) / far.spacing, (terrain.depth() - far.origin_z) / far.spacing)
+    let next = boxes.len() - BACKDROP_BORDER_COUNT
     for (a, b, c, d) in [
         (x0 - 5.0, z0 - 5.0, x1 + 5.0, z0 + 3.0), (x0 - 5.0, z1 - 3.0, x1 + 5.0, z1 + 5.0), (x0 - 5.0, z0 - 5.0, x0 + 3.0, z1 + 5.0),
         (x1 - 3.0, z0 - 5.0, x1 + 5.0, z1 + 5.0)
     ] {
-        boxes.push(textures.backdrop.region_for(0, a, b, c, d))
+        boxes[next] = textures.backdrop.region_for(0, a, b, c, d)
+        next += 1
     }
+    if textures.is_initialized && regions_match(boxes, textures.last_backdrop_regions) { return }
+    textures.last_backdrop_regions = boxes
     let fresh = textures.backdrop.update_residency(frame, boxes, { t =>
         let s = (1u64 << t.level.to_u32()).to_f32()
         let (a, b) = ((t.x * 64).to_f32() * s, (t.y * 64).to_f32() * s)
         let more = 6.0 * s
         a < x0 + more || b < z0 + more || a + 64.0 * s > x1 - more || b + 64.0 * s > z1 - more
     })
-    let data: Vec<f32> = Vec.filled(fresh.len() * 4096, 0.0)
-    let (wide, high) = (padded_size(far.cols), padded_size(far.rows))
-    let from: view Vec<Vec<f32>> = textures.backdrop_mips
-    std.tasks.par_for_chunks_mut(mut data, 4096, { i, mut out =>
-        let tile = fresh[i]
-        let (n, m) = (wide >> tile.level.to_u32(), high >> tile.level.to_u32())
-        for r in 0..std.num.min(64u64, m - tile.y * 64) {
-            for c in 0..std.num.min(64u64, n - tile.x * 64) { out[r * 64 + c] = from[tile.level][(tile.y * 64 + r) * n + tile.x * 64 + c] }
-        }
-    })
-    textures.backdrop.upload_f32(gpu, frame, fresh, data)
+    if fresh.len() > 0 {
+        let staging = textures.take_staging(fresh.len())
+        let (wide, high) = (padded_size(far.cols), padded_size(far.rows))
+        let from: view Vec<Vec<f32>> = textures.backdrop_mips
+        std.tasks.par_for_chunks_mut(mut staging, TILE_FLOATS, { i, mut out =>
+            let tile = fresh[i]
+            let (n, m) = (wide >> tile.level.to_u32(), high >> tile.level.to_u32())
+            for r in 0..std.num.min(64u64, m - tile.y * 64) {
+                for c in 0..std.num.min(64u64, n - tile.x * 64) { out[r * 64 + c] = from[tile.level][(tile.y * 64 + r) * n + tile.x * 64 + c] }
+            }
+        })
+        textures.backdrop.upload_f32(gpu, frame, fresh, staging)
+        textures.return_staging(move staging)
+    }
     if !textures.is_initialized && textures.backdrop.tail_mip < MIP_COUNT {
         let data: Vec<f32> = []
         for k in textures.backdrop.tail_mip..MIP_COUNT { for y in textures.backdrop_mips[k] { data.push(y) } }
         textures.backdrop.upload_tail_f32(gpu, frame, data, true)
     }
 }
+
+fn StreamedTextures.dropped_tiles(textures: StreamedTextures) -> u64 { textures.heights.dropped_tiles + textures.cliffs.dropped_tiles + textures.floors.dropped_tiles + textures.backdrop.dropped_tiles }
 
 fn StreamedTextures.tile_usage(textures: StreamedTextures) -> [(u64, u64); 4] { [textures.heights.usage(), textures.cliffs.usage(), textures.floors.usage(), textures.backdrop.usage()] }

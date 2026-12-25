@@ -1,14 +1,31 @@
 namespace shader_library
 
-priv struct CompiledShader { name: str, result: Result<platform.ShaderLibrary, platform.GpuError> }
+priv struct CompiledShader { name: str, result: Result<platform.ShaderLibrary, platform.GpuError>, source: str }
 
-pub struct Shaders { priv directories: Vec<str>, priv headers: Vec<platform.ShaderHeader>, priv shared_sources: Vec<str>, priv compiled: Vec<CompiledShader> }
+pub struct Shaders {
+    priv directories: Vec<str>
+    priv headers: Vec<platform.ShaderHeader>
+    priv shared_names: Vec<str>
+    priv shared_sources: Vec<str>
+    priv compiled: Vec<CompiledShader>
+    priv watcher: file_watch.FileWatcher = file_watch.FileWatcher.new()
+}
+
+pub struct ReloadReport { pub reloaded: Vec<str> = [], pub errors: Vec<str> = [] }
+
+priv const FIRST_LINES: str = "#include <metal_stdlib>\nusing namespace metal;"
 
 pub fn Shaders.open(dirs: [str], shared: [str], move headers: Vec<platform.ShaderHeader>) -> Shaders needs { std.sys.Fs } fails { std.sys.IoError } {
-    let shaders = Shaders { directories: [], headers: move headers, shared_sources: ["#include <metal_stdlib>\nusing namespace metal;"], compiled: [] }
+    let shaders = Shaders { directories: [], headers: move headers, shared_names: [name.clone() for name in shared], shared_sources: [], compiled: [] }
     for dir in dirs { shaders.directories.push(dir.clone()) }
-    for name in shared { shaders.shared_sources.push(shaders.read_with_includes(name)?) }
+    shaders.shared_sources = shaders.read_shared_sources()?
     shaders
+}
+
+priv fn Shaders.read_shared_sources(shaders: Shaders) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sources: Vec<str> = [FIRST_LINES.clone()]
+    for name in shaders.shared_names { sources.push(shaders.read_with_includes(name)?) }
+    sources
 }
 
 priv fn Shaders.find(shaders: Shaders, name: str) -> Option<u64> {
@@ -66,7 +83,65 @@ pub fn Shaders.precompile(mut shaders: Shaders, gpu: platform.Gpu, names: [str])
     let results = std.tasks.par_map_dynamic(sources, 1, { source => gpu.try_compile_library(source) })
     let index: u64 = 0
     for result in move results {
-        shaders.compiled.push(CompiledShader { name: new_names[index].clone(), result: move result })
+        shaders.compiled.push(CompiledShader { name: new_names[index].clone(), result: move result, source: if shaders.watcher.is_empty() { "" } else { sources[index].clone() } })
         index += 1
     }
+}
+
+/// For development. `reload_changed` then finds the shader files that change.
+pub fn Shaders.enable_reload(mut shaders: Shaders) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for directory in shaders.directories { shaders.watcher.add_folder(directory, ".metal")? }
+    for i in 0..shaders.compiled.len() { shaders.compiled[i].source = shaders.full_source(shaders.compiled[i].name)? }
+}
+
+/// Call it between two frames, with `now` in seconds. A shader with an error keeps its old form, and the report holds the error.
+pub fn Shaders.reload_changed(mut shaders: Shaders, gpu: platform.Gpu, now: f64) -> ReloadReport needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
+    let report = ReloadReport {}
+    if shaders.watcher.take_changed_files(now).is_empty() { return report }
+    let indexes: Vec<u64> = []
+    let sources: Vec<str> = []
+    try { shaders.collect_changed_sources(mut indexes, mut sources)? } catch {
+        std.sys.IoError { path, .. } => {
+            report.errors.push("cannot read $path")
+            return report
+        }
+    }
+    let results = std.tasks.par_map_dynamic(sources, 1, { source => gpu.try_compile_library(source) })
+    let position: u64 = 0
+    for result in move results {
+        let index = indexes[position]
+        let name = shaders.compiled[index].name.clone()
+        shaders.compiled[index].source = sources[position].clone()
+        position += 1
+        try {
+            shaders.replace_library(gpu, index, result)?
+            report.reloaded.push(name.clone())
+        } catch { platform.GpuError { message } => report.errors.push("$name.metal: $message") }
+    }
+    report
+}
+
+priv fn Shaders.collect_changed_sources(mut shaders: Shaders, mut indexes: Vec<u64>, mut sources: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    shaders.shared_sources = shaders.read_shared_sources()?
+    for i in 0..shaders.compiled.len() {
+        let source = shaders.full_source(shaders.compiled[i].name)?
+        if source == shaders.compiled[i].source { continue }
+        indexes.push(i)
+        sources.push(move source)
+    }
+}
+
+priv fn Shaders.replace_library(mut shaders: Shaders, gpu: platform.Gpu, index: u64, result: Result<platform.ShaderLibrary, platform.GpuError>) needs { platform.Rt } fails { platform.GpuError } {
+    let new_library = match result {
+        .Ok(compiled) => compiled
+        .Err(error) => fail platform.GpuError { message: error.message.clone() }
+    }
+    let library = shaders.library(shaders.compiled[index].name)?
+    let replaced = gpu.replace_library(library, new_library) catch {
+        platform.GpuError { message } => {
+            new_library.free()
+            fail platform.GpuError { message: message.clone() }
+        }
+    }
+    shaders.compiled[index].result = .Ok(replaced)
 }

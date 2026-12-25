@@ -9,10 +9,12 @@ room                    a room and its yard, in a window
   I, J, M, C            the pack, the notes, the map, the values
   T, N, Y, G, Z         a talk, the tapes, the radio, a water fight with turns, the sofa
   Escape                closes a screen, or opens the menu. Command Q ends
+  a gamepad             the sticks walk and look, A the door, X the lamp, Y the pack, Menu the menu
   --hour H              the time of the day, 0 to 24
   --share P             draws at P percent of the resolution
   --goal MS             lowers the resolution when a frame takes longer than MS on the graphics card
   --fps                 shows the frame counter
+  --develop             shows the time of each part of a frame, and loads shaders and talk.json again when they change
   --behind              the window stays behind the others
   --seconds N           ends after N seconds
   --shot FILE           writes one picture as PNG and opens no window
@@ -27,12 +29,10 @@ room                    a room and its yard, in a window
 
 priv const TITLE: str = "Hemoglobine: a room"
 priv const LOOK_SENSITIVITY: f32 = 0.0022
-priv const HOURS: [f64; 4] = [8.5, 12.5, 17.6, 22.5]
-priv const KEYS: [u64; 4] = [18, 19, 20, 21]
+const HOURS: [f64; 4] = [8.5, 12.5, 17.6, 22.5]
 priv const SETTLES: f64 = 90.0
 priv const EACH: u64 = 30
-priv const ARROWS: [u64; 4] = [UP, DOWN, LEFT, RIGHT]
-priv const SIGNS: [str; 4] = ["\u{f700}", "\u{f701}", "\u{f702}", "\u{f703}"]
+priv const STICK_LOOK_SPEED: f32 = 2.6
 
 fn option(name: str) -> Option<str> needs { std.sys.Env } {
     let a = std.os.args()
@@ -56,8 +56,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
                 std.sys.Stdio.eprintln("room: $what")
                 return 1
             }
-            scene_files.ParseError { message: what, line } => {
-                std.sys.Stdio.eprintln("room: room.tscn:$line: $what")
+            scene_files.ParseError { file, line, message: what } => {
+                std.sys.Stdio.eprintln("room: $file, line $line: $what")
                 return 1
             }
             std.sys.IoError { path, .. } => {
@@ -77,17 +77,19 @@ fn run() needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cl
         fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError, scene_files.ParseError, skeleton.RigError, data_tables.DataError, BadStage, image.Error } {
     let home = std.sys.Env.var("ROOM") ?? "."
     let assets = "$home/assets"
-    let page = scene_files.parse(std.sys.Fs.read("$assets/room.tscn")?)?
-    let names = models_of(page)
+    let page = scene_files.load("$assets/room.tscn")?
+    let names = models_of(page)?
     names.push("figure")
     let plan = application.AppConfig {
-        title: TITLE, shader_dirs: ["$home/../../shaders"], shader_files: ["portrait"], shader_headers: [portrait.shader_header()], font: "$assets/fonts/IBMPlexSans.ttf", model_folder: "$assets/models", models: move names, bring_to_front: !flag("--behind"), show_fps: flag("--fps")
+        title: TITLE, shader_dirs: ["$home/../../shaders"], shader_files: ["portrait", "effects_view"], shader_headers: [portrait.shader_header(), effects_view.shader_header()], font: "$assets/fonts/IBMPlexSans.ttf", bring_to_front: !flag("--behind"), show_fps: flag("--fps")
+        log_folder: if option("--shot") is .None { .Some("$home/out") } else { .None }, is_development: flag("--develop"), watched_files: ["$assets/talk.json"]
     }
     let core = application.App.new(plan)?
-    let likeness = Likeness.new(core.renderer.gpu, core.shaders, model_renderer.load_model(plan.model_folder, "figure")?)?
+    let _ = core.load_models(MODEL_GROUP, "$assets/models", names)?
+    let likeness = Likeness.new(core.renderer.gpu, core.shaders, model_renderer.load_model("$assets/models", "figure")?)?
     core.renderer.dynamic_resolution = resolution_scale.DynamicResolution.new(number("--share", 100.0).to_f32() / 100.0, if option("--goal") is .Some(_) { .Some(number("--goal", 8.0) / 1000.0) } else { .None })
     let stage = Stage.put(page, mut core.renderer)?
-    let game = Game.new(stage, mut core.renderer, assets)?
+    let game = Game.new(stage, mut core.renderer, core.shaders, assets)?
     let screens = Screens.new(mut core.canvas, move likeness, assets, game.stood())?
     let day = time_of_day.Day { month: 6, day_of_month: 12, hour: number("--hour", HOURS[0]), latitude: 47.0 }
     if option("--shot") is .Some(path) { shot(mut core, mut game, mut screens, mut stage, mut day, path)? } else { window(plan, mut core, mut game, mut screens, mut stage, mut day) }
@@ -96,7 +98,7 @@ fn run() needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cl
 fn around(game_state: Game, stage: Stage, day: time_of_day.Day, dt: f32, now: f64) -> Moment {
     let stood = game_state.stood()
     Moment {
-        stood, heading: hud.wrap_degrees(-game_state.rig.heading()), day, inside: stage.inside(stood.at.add(math.Vec3.new(0.0, 1.0, 0.0))), lamp: game_state.lamp_on, rest: game_state.rest, dt, now
+        stood, heading: geometry.wrap_degrees(-game_state.rig.heading()), day, inside: stage.inside(stood.at.add(math.Vec3.new(0.0, 1.0, 0.0))), lamp: game_state.lamp_on, rest: game_state.rest, dt, now
     }
 }
 
@@ -143,9 +145,10 @@ fn shot(mut app: application.App, mut game_state: Game, mut screens: Screens, mu
     let named = option("--screen") ?? "walk"
     let leaf = Leaf.named(named) ?? Leaf.Walk
     let click = option("--click") ?? ""
-    let press = [std.num.parse_u64(key) ?? 0 for key in (option("--press") ?? "").split(",") if key != ""]
+    let press = [platform.Key.from_code(std.num.parse_u64(key) ?? 0) for key in (option("--press") ?? "").split(",") if key != ""]
     let least = if option("--screen").is_some() { SETTLES + EACH.to_f64() * press.len().to_f64() } else { 1.0 }
     let times: Vec<f64> = []
+    let commands = Commands.new()
     for k in 0..std.num.max(number("--frames", least), 1.0).to_u64() {
         let frame = app.renderer.gpu.begin_frame()
         app.begin_frame(w, h, scale, game_state.now.seconds)
@@ -153,22 +156,20 @@ fn shot(mut app: application.App, mut game_state: Game, mut screens: Screens, mu
         if option("--screen").is_some() {
             let now = around(game_state, stage, day, 1.0 / 60.0, 1.0 + k.to_f64() / 60.0)
             app.input.pressed.clear()
-            app.input.typed_text = ""
-            if k > 0 && k % EACH == 0 && k / EACH <= press.len() {
-                let key = press[k / EACH - 1]
-                app.input.pressed.push(key)
-                if ARROWS.find_index({ own => own == key }) is .Some(i) { app.input.typed_text = SIGNS[i].clone() }
-            }
+            if k > 0 && k % EACH == 0 && k / EACH <= press.len() { app.input.pressed.push(press[k / EACH - 1]) }
+            commands.update(app.input, screens.leaf, 1.0 / 60.0)
             app.input.left_pressed = click == "left" && k == EACH
             app.input.right_pressed = click == "right" && k == EACH
             if k == 0 { screens.open(mut app.canvas, leaf, now) } else {
-                let deed = screens.event(mut app.canvas, app.input, now)
+                let deed = screens.event(mut app.canvas, app.input, commands, now)
                 does(mut app, mut game_state, mut screens, deed, now.now)
             }
             show(mut app, game_state, mut screens, frame, now)
             day.advance(screens.passes.to_f64())
         }
-        app.draw(frame, to, scene)
+        let scene_pass = app.begin_scene_pass(frame, scene)
+        game_state.sparks.draw(scene_pass.pass, app.renderer.view, 0.0)
+        app.finish_scene(frame, to, scene_pass)
         times.push(frame.commit_and_measure())
     }
     if times.len() > 4 {
@@ -181,7 +182,7 @@ fn shot(mut app: application.App, mut game_state: Game, mut screens: Screens, mu
 fn show(mut app: application.App, game_state: Game, mut screens: Screens, frame: platform.Frame, moment: Moment) needs { platform.Rt } {
     screens.step(mut app.canvas, app.renderer.view, moment)
     let back = app.canvas.draw_list.theme.surface
-    screens.paint(app.renderer.gpu, frame, app.renderer.instances[game_state.figure].pose, back)
+    screens.paint(app.renderer.gpu, frame, app.renderer.instances.get(game_state.figure).pose, back)
     screens.draw(mut app.canvas, moment.now)
 }
 
@@ -205,51 +206,73 @@ fn does(mut app: application.App, mut game_state: Game, mut screens: Screens, de
 }
 
 fn window(config: application.AppConfig, mut app: application.App, mut game_state: Game, mut screens: Screens, mut stage: Stage, mut day: time_of_day.Day)
-        needs { platform.Rt, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+        needs { platform.Rt, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     let run = app.open_window(config)
+    app.show_profiler(mut run, flag("--develop"))
     let seconds = number("--seconds", 0.0)
     run.run_when_hidden = seconds > 0.0
+    let commands = Commands.new()
     while !app.input.quit_requested {
         let .Some(turn) = app.next_frame(mut run) else { continue }
         let walks = screens.leaf == .Walk
         if app.input.focus_lost || !walks { run.set_mouse_locked(false) } else if app.input.left_pressed { run.set_mouse_locked(true) }
         let now = around(game_state, stage, day, turn.dt, turn.total_time)
-        let deed = screens.event(mut app.canvas, app.input, now)
+        for path in std.mem.take(mut app.changed_files) { reload_talk(mut app, mut screens, path, now) }
+        app.profiler.begin("Input")
+        commands.update(app.input, screens.leaf, turn.dt)
+        let deed = screens.event(mut app.canvas, app.input, commands, now)
+        app.profiler.end()
         if deed == .Quit { break }
         does(mut app, mut game_state, mut screens, deed, turn.total_time)
-        if walks { for key in app.input.pressed {
-            match key {
-                E => does(mut app, mut game_state, mut screens, .Door, turn.total_time)
-                F => does(mut app, mut game_state, mut screens, .Lamp, turn.total_time)
-                V => does(mut app, mut game_state, mut screens, .View, turn.total_time)
-                R => {
+        if walks { for command in commands.room.pressed {
+            match command {
+                .Door => does(mut app, mut game_state, mut screens, .Door, turn.total_time)
+                .Lamp => does(mut app, mut game_state, mut screens, .Lamp, turn.total_time)
+                .View => does(mut app, mut game_state, mut screens, .View, turn.total_time)
+                .Resolution => {
                     let share = screens.choices.integer(PICTURE)
                     let _ = screens.choices.set(PICTURE, ((share + 2) % 3).to_f32())
                     does(mut app, mut game_state, mut screens, .Set, turn.total_time)
                 }
-                P => {
+                .FrameCounter => {
                     let _ = screens.choices.set_enabled(COUNTER, !app.fps_counter.enabled)
                     app.fps_counter.toggle()
                 }
-                _ => { for k in 0..KEYS.len() { if KEYS[k] == key { day.hour = HOURS[k] } } }
+                .Hour(i) => { day.hour = HOURS[i] }
+                _ => ()
             }
         } }
         if run.is_mouse_locked() { game_state.rig.rotate(app.input.mouse_delta_x.to_f32() * LOOK_SENSITIVITY, app.input.mouse_delta_y.to_f32() * LOOK_SENSITIVITY) }
+        if walks { game_state.rig.rotate(commands.room.axis(.LookLeft, .LookRight) * STICK_LOOK_SPEED * turn.dt, commands.room.axis(.LookUp, .LookDown) * STICK_LOOK_SPEED * turn.dt) }
         app.set_paused(screens.takes())
-        let orders = Orders { ahead: axis(app.input, W, S), aside: axis(app.input, D, A), fast: app.input.shift }
+        let orders = Orders { ahead: commands.room.axis(.Back, .Forward), aside: commands.room.axis(.Left, .Right), fast: commands.room.is_held(.Run) }
+        app.profiler.begin("Rules")
         for _ in 0..app.steps.count { game_state.step(orders, mut stage, app.steps.seconds) }
+        app.profiler.end()
         let between = app.steps.fraction
         let scene = seen(mut app, mut game_state, stage, day, (run.window.w.to_f32(), run.window.h.to_f32()), between, turn.dt)
+        app.profiler.begin("Screens")
         show(mut app, game_state, mut screens, turn.frame, around(game_state, stage, day, turn.dt, turn.total_time))
+        app.profiler.end()
         day.advance(screens.passes.to_f64())
         game_state.rest = std.f32.min(game_state.rest + screens.passes * 12.0, 100.0)
-        app.present(mut run, turn, scene)
+        let scene_pass = app.begin_scene_pass(turn.frame, scene)
+        game_state.sparks.draw(scene_pass.pass, app.renderer.view, (1.0 - between) * app.steps.seconds)
+        app.present_scene(mut run, turn, scene_pass)
         if seconds > 0.0 && turn.total_time > seconds {
             std.sys.Stdio.eprintln("${run.frame_index} frames in $seconds s, ${app.fps_counter.label()}, ${(app.renderer.dynamic_resolution.scale * 100.0).round().to_u64()} % of the resolution")
             break
         }
     }
-    run.stop()
+    app.stop(mut run)
 }
 
-fn axis(input: platform.Input, more: u64, less: u64) -> f32 { (if input.is_down(more) { 1.0f32 } else { 0.0 }) - (if input.is_down(less) { 1.0f32 } else { 0.0 }) }
+fn reload_talk(mut app: application.App, mut screens: Screens, path: str, now: Moment) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        screens.reload_talk(mut app.canvas, path, now)?
+        app.log.write(.Info, "Reloaded $path")
+    } catch {
+        std.sys.IoError { path: missing, .. } => app.log.write(.Error, "cannot read $missing")
+        data_tables.DataError { message: what } => app.log.write(.Error, what)
+    }
+}

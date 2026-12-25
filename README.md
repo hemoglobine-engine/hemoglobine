@@ -7,10 +7,11 @@ Hemoglobine is a game engine in the Blood language. It runs on macOS on Apple si
 `samples/hello` opens a window with a model, a camera and a key. Its file has less than 60 lines. This is the main part:
 
 ```blood
-fn run() needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError } {
-    let config = application.AppConfig { title: TITLE, shader_dirs: [SHADERS], font: "assets/fonts/IBMPlexSans.ttf", model_folder: "assets/models", models: ["barrel"] }
+fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError } {
+    let config = application.AppConfig { title: TITLE, shader_dirs: [SHADERS], font: "assets/fonts/IBMPlexSans.ttf" }
     let app = application.App.new(config)?
-    app.renderer.instances.push(model_renderer.ModelInstance { model: 0, position: math.Vec3.ZERO, is_moving: true })
+    let models = app.load_models("start", "assets/models", ["barrel"])?
+    let barrel = app.renderer.instances.add(model_renderer.ModelInstance { model: models[0], position: math.Vec3.ZERO, is_moving: true })
     let sky = skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour: 9.0, latitude: 47.0 })
     let orbit = camera.Camera.orbit(math.Vec3.new(0.0, 0.5, 0.0), 30.0, 15.0, 4.0, 40.0)
     let runner = app.open_window(config)
@@ -18,20 +19,21 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails
     let angle: f32 = 0.0
     while !app.input.quit_requested {
         let .Some(context) = app.next_frame(mut runner) else { continue }
-        let paused = app.is_paused() != app.input.pressed.contains(SPACE)
+        let paused = app.is_paused() != app.input.pressed.contains(.Space)
         app.set_paused(paused)
         for _ in 0..app.steps.count {
             previous_angle = angle
             angle += TURN_SPEED * app.steps.seconds
         }
-        app.renderer.instances[0].rotation = math.Quat.from_rotation_y(std.f32.lerp(previous_angle, angle, app.steps.fraction))
+        let rotation = math.Quat.from_rotation_y(std.f32.lerp(previous_angle, angle, app.steps.fraction))
+        app.renderer.instances.update(barrel) { mut instance => instance.rotation = rotation }
         let top = app.begin_scene(orbit).world_to_screen(math.Vec3.new(0.0, 1.1, 0.0))
         let x = top.x / app.renderer.view.w * app.canvas.w
         let y = top.y / app.renderer.view.h * app.canvas.h
         let _ = app.canvas.draw_text(x, y, if paused { "Paused" } else { "Press Space to pause" }, 16.0, 600, 0.0, app.canvas.draw_list.theme.text, .Center)
         app.present(mut runner, context, application.Scene { focus_point: math.Vec3.ZERO, sky })
     }
-    runner.stop()
+    app.stop(mut runner)
 }
 ```
 
@@ -50,12 +52,12 @@ Each folder is one module with one concern. [`docs/modules.md`](docs/modules.md)
 
 A game chooses one of two ways:
 
-- It uses `flat_renderer.Renderer`. It gives models and a list of instances, and gets a finished picture.
+- It uses `flat_renderer.Renderer`. It loads groups of models, adds instances, and gets a finished picture. It can draw particles, lines and its own things into the scene.
 - It writes its own passes on `camera`, `shadows`, `lighting`, `shader_library` and `tile_streaming`. It can add its own fields to `View` with `camera.shader_header(fields)`.
 
 ## Samples
 
-`samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. Its models are placeholders. `static_world` holds its walls, floors and door. It also opens each screen of the engine in the ready look `DefaultPainter`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
+`samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. Its models are placeholders. Sparks fly when the lamp goes on or off. `static_world` holds its walls, floors and door. It also opens each screen of the engine in the ready look `DefaultPainter`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
 
 ```zsh
 samples/room/run.sh
@@ -82,11 +84,11 @@ mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/
 |---|---|---|
 | `inventory_containers` | Puts the same items into a backpack with cells, a belt with slots and an unlimited chest. Then it equips a helmet and a rifle, and shrinks the backpack | `format`, `inventory` |
 | `dialogue_tree` | Plays two conversations with a guard from `dialogue.json`: conditions, a skill check, and flags that the second conversation remembers. `0,1` as argument picks the answers | `data_tables`, `dialogue` |
-| `save_and_replay` | Drills through ice. A script presses the keys, saves and loads a slot. Then an input bot plays at random and looks for faults. Script commands as argument replace the script, for example `"keys D 5; status"` | `format`, `menus`, `platform`, `replay`, `save`, `settings` |
-| `turn_based_combat` | Five ships fight in turns by initiative, with two actions in each turn. It shows the turn order bar, target selection by keys, action points and the combat log | `hud`, `interfaces`, `platform`, `turns`, `turns_screen` |
+| `save_and_replay` | Drills through ice. A script presses the keys, saves and loads a slot. Then an input bot plays at random and looks for faults. Script commands as argument replace the script, for example `"keys D 5; status"` | `controls`, `format`, `menus`, `platform`, `replay`, `save`, `settings` |
+| `turn_based_combat` | Five ships fight in turns by initiative, with two actions in each turn. It shows the turn order bar, target selection by menu actions, action points and the combat log | `controls`, `hud`, `interfaces`, `platform`, `turns`, `turns_screen` |
 | `journal_and_map` | A ship sails along a route. The journal gets game entries and player notes, the map reveals places and markers near the ship, and a saved game brings both back | `format`, `interfaces`, `journal`, `map` |
-| `scene_objects` | Reads crates from a scene file, moves them, changes a skin and places buoys from a pool. It prints which instances changed, then resets and restores them | `format`, `geometry`, `placed_objects`, `scene_files` |
-| `landscape_and_weather` | Generates an island with a hill, a river, two groves and a hut, and prints it as a map. Then a day of weather passes: storms fell trees, and snow covers the ground | `copy_on_write`, `format`, `geometry`, `landscape`, `plants`, `polygons`, `rand`, `water`, `weather` |
+| `scene_objects` | Reads crates from a scene file, moves them, changes a skin and places buoys from a pool that grows. It prints which instances changed, then resets and restores them | `format`, `geometry`, `placed_objects`, `scene_files` |
+| `landscape_and_weather` | Generates an island with a hill, a river, two groves and a hut, and prints it as a map. Then a day of weather passes: storms fell trees, and snow covers the ground | `format`, `landscape`, `plants`, `polygons`, `rand`, `water`, `weather` |
 | `town_simulation` | A small town for 90 seconds: a generated house, two people who walk to work and home, street lamps on a generator, and a grass fire that spreads with the wind and burns a barn | `destruction`, `dropped_items`, `fire`, `fog_of_war`, `format`, `geometry`, `house_generator`, `interfaces`, `pathfinding`, `power_grid` |
 | `survival_systems` | Four days on a space station: loot, algae tanks that regrow, crafting, a worn air filter, needs, experience, a welding task, a crew with a schedule, a cat that follows, a climbing rope, and a night of sleep | `companions`, `crafting`, `format`, `gathering`, `interaction`, `interfaces`, `item_condition`, `loot`, `needs`, `npc_schedule`, `rand`, `rest`, `ropes`, `stats` |
 | `animal_behavior` | Sheep flee from a running child, and a goose guards its goslings and charges. Then night comes, and a saved state brings the animals back | `animals`, `format`, `interfaces` |

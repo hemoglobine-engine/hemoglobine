@@ -6,7 +6,7 @@ priv const MIN_CASTER_TEXELS: f32 = 3.0
 
 pub struct Renderer {
     pub gpu: platform.Gpu
-    pub instances: Vec<model_renderer.ModelInstance>
+    pub instances: model_renderer.Instances
     pub characters: Vec<character_renderer.CharacterInstance>
     pub lights: lighting.Lights
     pub view: camera.View
@@ -20,10 +20,20 @@ pub struct Renderer {
     priv lighting_pipeline: platform.Pipeline
     priv halo_pipeline: platform.Pipeline
     priv output_pipeline: platform.Pipeline
+    priv transparent_pipeline: platform.Pipeline
+    priv glass_pipeline: platform.Pipeline
+    priv scene_depth_state: platform.DepthState
     priv targets: Option<RenderTargets>
 }
 
+pub const SCENE_COLOR_FORMAT: platform.PixelFormat = .Rgba16F
+pub const SCENE_DEPTH_FORMAT: platform.PixelFormat = .Depth32F
+
 @derive(Copy) priv struct RenderTargets { depth: platform.Texture, normal: platform.Texture, tint: platform.Texture, light: platform.Texture, sky: platform.Texture, halo: platform.Texture }
+
+@derive(Copy) priv struct DrawLists { camera: u64, static_casters: u64, dynamic_casters: Option<u64>, skylight: [u64; 24], first_lamp: u64 }
+
+@derive(Copy) pub struct PreparedFrame { priv targets: RenderTargets, priv lists: DrawLists, priv sky: skylight.SkyData, priv settings: RenderSettings }
 
 /// `headers` belong to the other modules whose shaders the game loads from the same library.
 pub fn load_shaders(dirs: [str], move headers: Vec<platform.ShaderHeader>) -> shader_library.Shaders needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -37,22 +47,33 @@ pub fn load_shaders(dirs: [str], move headers: Vec<platform.ShaderHeader>) -> sh
     shader_library.Shaders.open(dirs, SHARED_SHADERS, move headers)?
 }
 
-pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders, move models: Vec<models.Model>) -> Renderer needs { platform.Rt }
-        fails { platform.GpuError } {
+pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> Renderer needs { platform.Rt } fails { platform.GpuError } {
     let library = shaders.library("flat_renderer")?
     let lit = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "light_fs", color_formats: [.Rgba16F] })?
     let spread = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "halo_fs", color_formats: [.Rgba16F] })?
     let shown = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "show_fs", color_formats: [.Bgra8] })?
-    let bodies = model_renderer.Renderer.new(gpu, shaders, move models)?
+    let transparent = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "transparent_vs", fragment_function: "transparent_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha })?
+    let glass = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "glass_vs", fragment_function: "glass_fs", color_formats: [SCENE_COLOR_FORMAT], depth_format: .Some(SCENE_DEPTH_FORMAT), blend: .PremultipliedAlpha })?
+    let scene_depth_state = gpu.create_depth_state(.GreaterEqual, false)
+    let bodies = model_renderer.Renderer.new(gpu, shaders)?
     let characters = character_renderer.Renderer.new(gpu, shaders)?
     let sky = skylight.Skylight.new(gpu, shaders)?
     let lights = lighting.Lights.new(gpu)
     let shades = shadows.SunShadows.new(gpu)
     Renderer {
-        gpu, instances: [], characters: [], lights, view: camera.View.new(), dynamic_resolution: resolution_scale.DynamicResolution.new(1.0, .None), model_draws: bodies, character_draws: characters, ambient_sky: sky, sun_shadows: shades,
-        dynamic_casters: shadows.DynamicCasters.new(), shadow_view: camera.View.new(), lighting_pipeline: lit, halo_pipeline: spread, output_pipeline: shown, targets: .None
+        gpu, instances: model_renderer.Instances.new(), characters: [], lights, view: camera.View.new(), dynamic_resolution: resolution_scale.DynamicResolution.new(1.0, .None), model_draws: bodies, character_draws: characters, ambient_sky: sky, sun_shadows: shades,
+        dynamic_casters: shadows.DynamicCasters.new(), shadow_view: camera.View.new(), lighting_pipeline: lit, halo_pipeline: spread, output_pipeline: shown,
+        transparent_pipeline: transparent, glass_pipeline: glass, scene_depth_state, targets: .None
     }
 }
+
+pub fn Renderer.load_models(mut renderer: Renderer, group: str, move models: Vec<models.Model>) -> Vec<model_renderer.ModelHandle> needs { platform.Rt } fails { platform.GpuError } {
+    renderer.model_draws.load_models(renderer.gpu, group, move models)?
+}
+
+pub fn Renderer.unload_models(mut renderer: Renderer, group: str) needs { platform.Rt } { renderer.model_draws.unload_models(group, mut renderer.instances) }
+
+pub fn Renderer.find_model(renderer: Renderer, group: str, name: str) -> Option<model_renderer.ModelHandle> { renderer.model_draws.find_model(group, name) }
 
 priv fn Renderer.resize_targets(mut renderer: Renderer) -> RenderTargets needs { platform.Rt } {
     let w = renderer.view.w.to_u64()
@@ -78,9 +99,15 @@ pub fn Renderer.set_view(mut renderer: Renderer, camera: camera.Camera, width: u
 pub fn Renderer.depth_texture(renderer: Renderer) -> Option<platform.Texture> { if renderer.targets is .Some(targets) { .Some(targets.depth) } else { .None } }
 
 pub fn Renderer.draw(mut renderer: Renderer, frame: platform.Frame, sky: skylight.Sky, render_settings: RenderSettings, focus: math.Vec3, to: platform.Texture) needs { platform.Rt } {
+    let prepared = renderer.prepare(sky, render_settings, focus)
+    renderer.draw_opaque(frame, prepared)
+    renderer.begin_scene_pass(frame, prepared).end()
+    renderer.draw_output(frame, prepared, to)
+}
+
+pub fn Renderer.prepare(mut renderer: Renderer, sky: skylight.Sky, render_settings: RenderSettings, focus: math.Vec3) -> PreparedFrame needs { platform.Rt } {
     renderer.view.set_sun(sky.sun_direction, 1.0)
-    let sheets = renderer.resize_targets()
-    let sky_data = sky.shader_data()
+    let targets = renderer.resize_targets()
     renderer.sun_shadows.update_static_view(mut renderer.shadow_view, renderer.view, sky.sun_direction, focus, SHADOW_FOCUS_RADIUS)
     renderer.model_draws.begin_frame(renderer.instances, renderer.view, mut renderer.dynamic_casters)
     renderer.character_draws.begin_frame(renderer.characters, renderer.view, mut renderer.dynamic_casters)
@@ -99,65 +126,89 @@ pub fn Renderer.draw(mut renderer: Renderer, frame: platform.Frame, sky: skyligh
         above[i] = renderer.model_draws.cull(renderer.ambient_sky.views[i].frustum(), .AnyCaster, within, MIN_CASTER_TEXELS * skylight.Skylight.texel_size())
         renderer.character_draws.cull(renderer.ambient_sky.views[i].frustum(), .AnyCaster, within)
     }
-    let lamp = above[skylight.DIRECTION_COUNT - 1] + 1
     for i in 0..renderer.lights.used_cells {
         let cell = renderer.lights.shadow_cells[i]
         renderer.model_draws.cull(cell.view.frustum(), .CasterNear(cell.position, cell.range, cell.owner_id), within, 0.0)
         renderer.character_draws.cull(cell.view.frustum(), .CasterNear(cell.position, cell.range, cell.owner_id), within)
     }
+    renderer.model_draws.sort_transparent(renderer.view)
     renderer.model_draws.upload()
     renderer.character_draws.upload()
+    let lists = DrawLists { camera: eye, static_casters: still, dynamic_casters: moving, skylight: above, first_lamp: above[skylight.DIRECTION_COUNT - 1] + 1 }
+    PreparedFrame { targets, lists, sky: sky.shader_data(), settings: render_settings }
+}
 
-    let pass = frame.begin_pass([], .Some(renderer.sun_shadows.static_map), .Some(0.0))
-    renderer.model_draws.draw(pass, renderer.shadow_view, still, true)
-    renderer.character_draws.draw(pass, renderer.shadow_view, still, true)
+pub fn Renderer.draw_opaque(renderer: Renderer, frame: platform.Frame, prepared: PreparedFrame) needs { platform.Rt } {
+    let lists = prepared.lists
+    let targets = prepared.targets
+    let pass = frame.begin_pass([], .Some(renderer.sun_shadows.static_map), .Some(0.0), "sun shadows")
+    renderer.model_draws.draw(pass, renderer.shadow_view, lists.static_casters, true)
+    renderer.character_draws.draw(pass, renderer.shadow_view, lists.static_casters, true)
     pass.end()
-    frame.begin_pass([], .Some(renderer.sun_shadows.tree_map), .Some(0.0)).end()
-    let pass = frame.begin_pass([], .Some(renderer.sun_shadows.dynamic_map), .Some(0.0))
-    if moving is .Some(list) {
+    frame.begin_pass([], .Some(renderer.sun_shadows.tree_map), .Some(0.0), "sun shadows").end()
+    let pass = frame.begin_pass([], .Some(renderer.sun_shadows.dynamic_map), .Some(0.0), "moving shadows")
+    if lists.dynamic_casters is .Some(list) {
         renderer.model_draws.draw(pass, renderer.dynamic_casters.view, list, true)
         renderer.character_draws.draw(pass, renderer.dynamic_casters.view, list, true)
     }
     pass.end()
-    let pass = frame.begin_pass([], .Some(renderer.ambient_sky.depth_atlas), .Some(0.0))
+    let pass = frame.begin_pass([], .Some(renderer.ambient_sky.depth_atlas), .Some(0.0), "sky shadows")
     for i in 0..skylight.DIRECTION_COUNT {
         let (x, y) = skylight.Skylight.atlas_origin(i)
         pass.set_viewport(x, y, skylight.DEPTH_MAP_SIZE, skylight.DEPTH_MAP_SIZE)
-        renderer.model_draws.draw(pass, renderer.ambient_sky.views[i], above[i], true)
-        renderer.character_draws.draw(pass, renderer.ambient_sky.views[i], above[i], true)
+        renderer.model_draws.draw(pass, renderer.ambient_sky.views[i], lists.skylight[i], true)
+        renderer.character_draws.draw(pass, renderer.ambient_sky.views[i], lists.skylight[i], true)
     }
     pass.end()
     if renderer.lights.used_cells > 0 {
-        let pass = frame.begin_pass([], .Some(renderer.lights.shadow_map), .Some(0.0))
+        let pass = frame.begin_pass([], .Some(renderer.lights.shadow_map), .Some(0.0), "lamp shadows")
         for i in 0..renderer.lights.used_cells {
             pass.set_viewport(renderer.lights.shadow_cells[i].x, renderer.lights.shadow_cells[i].y, lighting.SHADOW_CELL_SIZE, lighting.SHADOW_CELL_SIZE)
-            renderer.model_draws.draw(pass, renderer.lights.shadow_cells[i].view, lamp + i, true)
-            renderer.character_draws.draw(pass, renderer.lights.shadow_cells[i].view, lamp + i, true)
+            renderer.model_draws.draw(pass, renderer.lights.shadow_cells[i].view, lists.first_lamp + i, true)
+            renderer.character_draws.draw(pass, renderer.lights.shadow_cells[i].view, lists.first_lamp + i, true)
         }
         pass.end()
     }
 
     let none = platform.ClearColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
-    let pass = frame.begin_pass([platform.ColorTarget { texture: sheets.normal, clear_color: .Some(none) }, platform.ColorTarget { texture: sheets.tint, clear_color: .Some(none) }], .Some(sheets.depth), .Some(0.0))
-    renderer.model_draws.draw(pass, renderer.view, eye, false)
-    renderer.character_draws.draw(pass, renderer.view, eye, false)
+    let pass = frame.begin_pass([platform.ColorTarget { texture: targets.normal, clear_color: .Some(none) }, platform.ColorTarget { texture: targets.tint, clear_color: .Some(none) }], .Some(targets.depth), .Some(0.0), "surface")
+    renderer.model_draws.draw(pass, renderer.view, lists.camera, false)
+    renderer.character_draws.draw(pass, renderer.view, lists.camera, false)
     pass.end()
 
-    renderer.ambient_sky.draw(frame, renderer.view, sky_data, sheets.depth, sheets.normal, sheets.sky)
-    let pass = shader_library.begin_fullscreen_pass(frame, renderer.lighting_pipeline, sheets.light, [sheets.depth, sheets.normal, sheets.tint, sheets.sky])
+    renderer.ambient_sky.draw(frame, renderer.view, prepared.sky, targets.depth, targets.normal, targets.sky)
+    let pass = shader_library.begin_fullscreen_pass(frame, renderer.lighting_pipeline, targets.light, [targets.depth, targets.normal, targets.tint, targets.sky], "lighting")
+    renderer.bind_lighting(pass, prepared)
+    shader_library.draw_fullscreen(pass)
+}
+
+pub fn Renderer.bind_lighting(renderer: Renderer, pass: platform.RenderPass, prepared: PreparedFrame) needs { platform.Rt } {
     pass.set_fragment_data(0, renderer.view.constants)
-    pass.set_fragment_value(skylight.SKY_SLOT, sky_data)
-    pass.set_fragment_value(SETTINGS_SLOT, render_settings)
+    pass.set_fragment_value(skylight.SKY_SLOT, prepared.sky)
+    pass.set_fragment_value(SETTINGS_SLOT, prepared.settings)
     renderer.sun_shadows.bind(pass)
     renderer.lights.bind(pass)
-    shader_library.draw_fullscreen(pass)
-    frame.generate_mipmaps(sheets.light)
-    let pass = shader_library.begin_fullscreen_pass(frame, renderer.halo_pipeline, sheets.halo, [sheets.light])
+}
+
+/// The caller ends the pass.
+pub fn Renderer.begin_scene_pass(renderer: Renderer, frame: platform.Frame, prepared: PreparedFrame) -> platform.RenderPass needs { platform.Rt } {
+    let pass = frame.begin_pass([platform.ColorTarget { texture: prepared.targets.light }], .Some(prepared.targets.depth), .None, "scene")
+    renderer.bind_lighting(pass, prepared)
+    renderer.model_draws.draw_transparent(pass, renderer.view, renderer.transparent_pipeline, renderer.glass_pipeline)
+    pass.set_depth_state(renderer.scene_depth_state)
+    pass.set_cull_mode(.None)
+    pass
+}
+
+pub fn Renderer.draw_output(renderer: Renderer, frame: platform.Frame, prepared: PreparedFrame, to: platform.Texture) needs { platform.Rt } {
+    let targets = prepared.targets
+    frame.generate_mipmaps(targets.light)
+    let pass = shader_library.begin_fullscreen_pass(frame, renderer.halo_pipeline, targets.halo, [targets.light], "halo")
     pass.set_fragment_data(0, renderer.view.constants)
     shader_library.draw_fullscreen(pass)
-    let pass = shader_library.begin_fullscreen_pass(frame, renderer.output_pipeline, to, [sheets.light, sheets.halo])
+    let pass = shader_library.begin_fullscreen_pass(frame, renderer.output_pipeline, to, [targets.light, targets.halo], "output")
     pass.set_fragment_data(0, renderer.view.constants)
-    pass.set_fragment_value(SETTINGS_SLOT, render_settings)
+    pass.set_fragment_value(SETTINGS_SLOT, prepared.settings)
     pass.set_fragment_data(OUTPUT_SLOT, [to.w.to_f32(), to.h.to_f32(), 1.0 / to.w.to_f32(), 1.0 / to.h.to_f32()])
     shader_library.draw_fullscreen(pass)
 }
