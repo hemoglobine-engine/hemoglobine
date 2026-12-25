@@ -22,6 +22,7 @@ git clone -q "$engine" "$folder/engine"
 git -C "$folder/engine" remote set-url origin "$url"
 git -C "$folder" submodule --quiet add "$url" engine
 cp -RL "$engine/samples/hello/assets" "$folder/assets"
+cp "$engine/package.lock" "$folder/package.lock"
 sed -e "s/^namespace hello\$/namespace $name/" -e "s/\"Hello\"/\"$title\"/" -e 's#"../../shaders"#"engine/shaders"#' "$engine/samples/hello/main.blood" > "$folder/main.blood"
 sed -e "s/\"hello\"/\"$name\"/" -e "s/\"hello\.main\"/\"$name.main\"/" -e 's#"../.."#"engine"#' "$engine/samples/hello/package.blood" > "$folder/package.blood"
 cat > "$folder/workspace.blood" <<END
