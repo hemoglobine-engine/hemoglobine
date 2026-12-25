@@ -1,0 +1,7 @@
+# Room materials
+
+The [brass vase](https://polyhaven.com/a/brass_vase_01) and [herringbone parquet](https://polyhaven.com/a/herringbone_parquet) come from Poly Haven under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/). The vase uses the supplied glTF mesh. Both use the colour, occlusion, roughness, metallic and OpenGL normal maps from the local 2K sources. The importer packs the largest 1024 × 1024 mip and all smaller levels. The filenames retain the source resolution.
+
+The two thin, double-sided glass panes fit the openings in `models/house.forma`. The floor is a two-millimetre finish over the boards. Neither changes the collision shapes.
+
+Run `python3 -I samples/room/tools/furnish.py` from the engine root to rebuild. The script accepts an optional path to the Poly Haven source folder with `models/brass_vase_01` and `materials/herringbone_parquet`. It needs the same tools as `tools/models.sh`.
