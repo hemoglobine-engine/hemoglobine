@@ -102,6 +102,14 @@ The dog is the example. Its files are `assets/skeletons/dog.json`, `assets/anima
 4. Make a body mesh with the same bone names. `assets/bodies/source/make.sh WORK dog` makes the one of the dog.
 5. Look at it: `samples/animation/run.sh --creature dog --do trot --view side --picture FILE`.
 
+## Put a limb on the ground in a game
+
+These functions place a limb each frame, before `locomotion.solve_limb`:
+
+- `locomotion.bend_to_ground` gives the bend direction for a limb that lies on the ground. The knee or the elbow comes to the given height above the ground. If the limb is bent too much for that, the joint goes out to the given side.
+- `locomotion.kneeling_hip_height` gives the height of the hip joint of a person on one knee, whose rear knee and shin lie on the ground.
+- `skeleton.flat_hand_rotation` turns a hand from the direction of its fingers and the direction of its palm, for a palm on a surface.
+
 ## Known limits
 
 - The first person shows no arms in a walk or a run with empty hands.
