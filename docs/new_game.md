@@ -274,6 +274,7 @@ levels.draw(mut app.canvas, now)
 - `Picked` leaves the page open. Call `close` when the level starts.
 - `DataFile` holds one struct outside the save slots. Change `value` and call `save()?`. Keep the struct small, because `save` writes the file in the frame.
 - Without a file `value` is the default value. If the file does not read, `load_error` names the file and the field, and the next `save` keeps the old file as `progress.json.damaged`.
+- A field that you add later needs `@std.Json(default: true)`. Without it an old file does not read.
 - `scores.add(save.ScoreRow { name, value })` returns the place in the table, from 0, or `.None` if the score is too low. For a race pass `.LowestFirst`, both to `add` and to `find_place`.
 
 The ready HUD takes plain values. Each part shows when its value is set:

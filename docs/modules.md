@@ -282,7 +282,6 @@ These texts have a default value. A game in another language sets all of them:
 
 A game without saves leaves `slot_names` out, has no `Save` and `Load` row, and passes `save.SlotList.new(0)`.
 
-
 - `open` shows the main menu. `open_paused` shows the pause menu over the game. There `Resume` and `Cancel` close the menu and return `Closed`.
 - `Save` and `Load` open a page with the slots. `MenuEvent.Save(slot)` and `MenuEvent.Load(slot)` name the slot. The save page stays open and shows the new save as soon as the `save.SlotList` holds it. The menu asks before it saves over an old save.
 - The load page also shows the autosave slots of the `save.SlotList`. The save page does not.
