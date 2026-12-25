@@ -13,6 +13,8 @@ pub struct Npc<D: Copy> {
     pub stops: Vec<ScheduleStop<D>>
     pub position: math.Vec2
     pub previous_position: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    // The game sets it to the floor under the person. People on different floors do not get in each other's way.
+    pub feet_height: f32 = 0.0
     pub facing: f32 = 0.0
     pub speed: f32 = 1.4
     pub stop_index: u64 = 0
@@ -37,36 +39,42 @@ pub struct Npcs<D: Copy> {
     pub goal_tolerance: f32 = 1.0
     pub teleport_minutes: f32 = 15.0
     pub minute: f32 = -1.0
-    priv neighbors: Vec<Neighbor> = []
+    priv neighbors: Neighbors
 }
 
 priv const STUCK_TIMEOUT: f32 = 1.0
 priv const SIDESTEP_SPEED: f32 = 0.95
 priv const MAX_STEP: f32 = 0.1
 
-pub fn Npcs.new<D: Copy>() -> Npcs<D> { Npcs {} }
+// The grid covers the area where people walk, as in `Neighbors.new`.
+pub fn Npcs.new<D: Copy>(grid: interfaces.Grid) -> Npcs<D> { Npcs { neighbors: Neighbors.new(grid) } }
 
 pub fn Npcs.add<D: Copy>(mut npcs: Npcs<D>, who: u64, at: math.Vec2, move stops: Vec<ScheduleStop<D>>) {
     npcs.list.push(Npc { id: who, stops: move stops, position: at, previous_position: at, goal: at })
 }
 
-pub fn Npcs.update<D: Copy, G: interfaces.Navigator, S: rand.Generator>(mut npcs: Npcs<D>, mut guide: G, mut dice: S, more: [Neighbor], minute: f32, dt: f32) {
+// `push_out` takes a position, the height of the feet and a radius, and gives the nearest position that is free of walls.
+pub fn Npcs.update<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
+    mut npcs: Npcs<D>, mut guide: G, mut dice: S, more: [Neighbor], minute: f32, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2
+) {
     let jumps = npcs.minute < 0.0 || minutes_between(npcs.minute, minute).abs() > npcs.teleport_minutes
     npcs.minute = minute
     if jumps { return npcs.teleport_all() }
     for person in mut npcs.list { person.previous_position = person.position }
     let step_count = std.f32.ceil(dt / MAX_STEP).to_u64()
-    for _ in 0..step_count { npcs.step(mut guide, mut dice, more, dt / step_count.to_f32()) }
+    for _ in 0..step_count { npcs.step(mut guide, mut dice, more, dt / step_count.to_f32(), push_out) }
 }
 
-priv fn Npcs.step<D: Copy, G: interfaces.Navigator, S: rand.Generator>(mut npcs: Npcs<D>, mut guide: G, mut dice: S, more: [Neighbor], dt: f32) {
+priv fn Npcs.step<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
+    mut npcs: Npcs<D>, mut guide: G, mut dice: S, more: [Neighbor], dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2
+) {
     npcs.collect_neighbors(more)
     for i in 0..npcs.list.len() {
         let want = npcs.scheduled_stop(i)
         npcs.list[i].moving = false
         if want != npcs.list[i].stop_index { npcs.depart(i, want) }
-        if npcs.list[i].has_arrived { npcs.idle(mut dice, i, dt) } else { npcs.travel(mut guide, i, dt) }
-        npcs.neighbors[i].position = npcs.list[i].position
+        if npcs.list[i].has_arrived { npcs.idle(mut guide, mut dice, i, dt, push_out) } else { npcs.travel(mut guide, i, dt, push_out) }
+        npcs.neighbors.move_to(i, npcs.list[i].position)
     }
 }
 
@@ -74,9 +82,10 @@ priv fn Npcs.collect_neighbors<D: Copy>(mut npcs: Npcs<D>, more: [Neighbor]) {
     npcs.neighbors.clear()
     for person in npcs.list {
         let way = if person.moving { geometry.direction_from_angle(person.facing) } else { math.Vec2.ZERO }
-        npcs.neighbors.push(Neighbor { position: person.position, radius: npcs.avoidance.radius, direction: way })
+        npcs.neighbors.add(Neighbor { position: person.position, feet_height: person.feet_height, radius: npcs.avoidance.radius, direction: way })
     }
-    for other in more { npcs.neighbors.push(other) }
+    for other in more { npcs.neighbors.add(other) }
+    npcs.neighbors.build()
 }
 
 priv fn Npcs.scheduled_stop<D: Copy>(npcs: Npcs<D>, i: u64) -> u64 { scheduled_index(npcs.list[i].stops.len(), npcs.minute) { k => npcs.list[i].stops[k].start_minute } }
@@ -123,11 +132,11 @@ priv fn Npcs.arrive<D: Copy>(mut npcs: Npcs<D>, i: u64) {
     if npcs.list[i].stops[npcs.list[i].stop_index].facing is .Some(heading) { npcs.list[i].facing = heading }
 }
 
-priv fn Npcs.travel<D: Copy, G: interfaces.Navigator>(mut npcs: Npcs<D>, mut guide: G, i: u64, dt: f32) {
+priv fn Npcs.travel<D: Copy, G: interfaces.Navigator>(mut npcs: Npcs<D>, mut guide: G, i: u64, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2) {
     npcs.list[i].wait_time -= dt
     if npcs.list[i].wait_time > 0.0 { return }
     match guide.next_step(npcs.list[i].id, npcs.list[i].position, npcs.list[i].goal) {
-        .MoveTo(to) => npcs.walk_to(i, to, dt)
+        .MoveTo(to) => npcs.walk_to(i, to, dt, push_out)
         .Arrived => npcs.arrive(i)
         .ArrivedNear(goal_distance) => if goal_distance <= npcs.goal_tolerance { npcs.arrive(i) } else { npcs.retry_goal(i) }
         .Wait => ()
@@ -144,15 +153,30 @@ priv fn Npcs.retry_goal<D: Copy>(mut npcs: Npcs<D>, i: u64) {
     npcs.list[i].goal = npcs.find_goal(i)
 }
 
-priv fn Npcs.walk_to<D: Copy>(mut npcs: Npcs<D>, i: u64, to: math.Vec2, dt: f32) {
+// A person never moves further at once than the body is wide, so nobody jumps over a thin wall.
+priv fn move_past_walls(from: math.Vec2, to: math.Vec2, feet_height: f32, radius: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2) -> math.Vec2 {
+    let distance = to.distance(from)
+    if distance <= radius || radius <= 0.0 { return push_out(to, feet_height, radius) }
+    let step_count = std.f32.ceil(distance / radius).to_u64()
+    let step = to.sub(from).scale(1.0 / step_count.to_f32())
+    let at = from
+    for _ in 0..step_count { at = push_out(at.add(step), feet_height, radius) }
+    at
+}
+
+priv fn Npcs.walk_to<D: Copy>(mut npcs: Npcs<D>, i: u64, to: math.Vec2, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2) {
     let at = npcs.list[i].position
+    let feet_height = npcs.list[i].feet_height
     let distance = to.distance(at)
     if distance < 1.0e-4 { return }
     let way = to.sub(at).scale(1.0 / distance)
-    let (side, keep) = npcs.avoidance.steer(npcs.neighbors, AvoidingAgent { index: i, position: at }, way)
     let meant = npcs.list[i].speed * dt
+    let own = npcs.neighbors.find_near(i, npcs.avoidance.walking_reach(meant + SIDESTEP_SPEED * dt))
+    let agent = AvoidingAgent { index: own, position: at, feet_height }
+    let (side, keep) = npcs.avoidance.steer(npcs.neighbors.nearby, agent, way)
     let on = at.add(way.scale(std.f32.min(meant * keep, distance))).add(geometry.perpendicular(way).scale(side * SIDESTEP_SPEED * dt))
-    on = npcs.avoidance.separate(npcs.neighbors, AvoidingAgent { index: i, position: on }, npcs.avoidance.radius * 2.0, 1.0)
+    on = npcs.avoidance.separate(npcs.neighbors.nearby, AvoidingAgent { position: on, ..agent }, npcs.avoidance.radius * 2.0, 1.0)
+    on = move_past_walls(at, on, feet_height, npcs.avoidance.radius, push_out)
     npcs.list[i].position = on
     npcs.list[i].facing = std.f32.atan2(way.y, way.x)
     npcs.list[i].moving = true
@@ -160,21 +184,30 @@ priv fn Npcs.walk_to<D: Copy>(mut npcs: Npcs<D>, i: u64, to: math.Vec2, dt: f32)
     if npcs.list[i].stuck_time > STUCK_TIMEOUT { npcs.retry_goal(i) }
 }
 
-priv fn Npcs.idle<D: Copy, S: rand.Generator>(mut npcs: Npcs<D>, mut dice: S, i: u64, dt: f32) {
+priv fn Npcs.idle<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
+    mut npcs: Npcs<D>, mut guide: G, mut dice: S, i: u64, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2
+) {
     npcs.list[i].time_at_stop += dt
-    if npcs.list[i].stops[npcs.list[i].stop_index].patrol is .Some(r) { return npcs.patrol(mut dice, i, r, dt) }
-    let agent = AvoidingAgent { index: i, position: npcs.list[i].position }
-    let aside = npcs.avoidance.step_aside(npcs.neighbors, agent, npcs.list[i].goal, npcs.list[i].yield_offset, (i % 7).to_f32() / 7.0, dt)
+    if npcs.list[i].stops[npcs.list[i].stop_index].patrol is .Some(r) { return npcs.patrol(mut guide, mut dice, i, r, dt, push_out) }
+    let (at, goal) = (npcs.list[i].position, npcs.list[i].goal)
+    let own = npcs.neighbors.find_near(i, npcs.avoidance.resting_reach(at.distance(goal)))
+    let agent = AvoidingAgent { index: own, position: at, feet_height: npcs.list[i].feet_height }
+    let aside = npcs.avoidance.step_aside(npcs.neighbors.nearby, agent, goal, npcs.list[i].yield_offset, (i % 7).to_f32() / 7.0, dt)
     let .Some(to) = aside else { return }
-    npcs.list[i].yield_offset = to
-    npcs.list[i].position = npcs.list[i].goal.add(to)
+    let on = move_past_walls(at, goal.add(to), agent.feet_height, npcs.avoidance.radius, push_out)
+    npcs.list[i].yield_offset = on.sub(goal)
+    npcs.list[i].position = on
 }
 
-priv fn Npcs.patrol<D: Copy, S: rand.Generator>(mut npcs: Npcs<D>, mut dice: S, i: u64, r: u64, dt: f32) {
+priv fn Npcs.patrol<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
+    mut npcs: Npcs<D>, mut guide: G, mut dice: S, i: u64, r: u64, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2
+) {
     let ahead = find_ahead(npcs.list.len(), i) { j => if npcs.list[j].stops[npcs.list[j].stop_index].patrol == .Some(r) { .Some(0) } else { .None } }
     if ahead is .Some(j) {
         let to = npcs.list[j].position
-        if to.distance(npcs.list[i].position) > npcs.follow_distance { npcs.walk_to(i, to, dt) }
+        if to.distance(npcs.list[i].position) <= npcs.follow_distance { return }
+        // A wall can stand on the straight line to the person in front, for example at a corner.
+        if guide.next_step(npcs.list[i].id, npcs.list[i].position, to) is .MoveTo(next) { npcs.walk_to(i, next, dt, push_out) }
         return
     }
     let _ = npcs.patrols[r].take_lead(npcs.list[i].id, npcs.list[i].position)
@@ -187,14 +220,17 @@ priv fn Npcs.patrol<D: Copy, S: rand.Generator>(mut npcs: Npcs<D>, mut dice: S, 
     }
 }
 
-@derive(Copy, std.Json) pub struct NpcSaveState { pub id: u64, pub x: f32, pub y: f32, pub goal_x: f32, pub goal_y: f32, pub facing: f32, pub start_minute: f32, pub has_arrived: bool, pub time_at_stop: f32 }
+@derive(Copy, std.Json) pub struct NpcSaveState { pub id: u64, pub x: f32, pub y: f32, pub goal_x: f32, pub goal_y: f32, pub facing: f32, pub start_minute: f32, pub has_arrived: bool, pub time_at_stop: f32, pub feet_height: f32 = 0.0 }
 @derive(std.Json) pub struct SaveState { pub minute: f32, pub list: Vec<NpcSaveState>, pub patrols: Vec<save.SavedRow<u64>> }
 
 pub fn Npcs.save_state<D: Copy>(npcs: Npcs<D>) -> SaveState {
     SaveState {
         minute: npcs.minute
         list: [
-            NpcSaveState { id: p.id, x: p.position.x, y: p.position.y, goal_x: p.goal.x, goal_y: p.goal.y, facing: p.facing, start_minute: p.stops[p.stop_index].start_minute, has_arrived: p.has_arrived, time_at_stop: p.time_at_stop }
+            NpcSaveState {
+                id: p.id, x: p.position.x, y: p.position.y, goal_x: p.goal.x, goal_y: p.goal.y, facing: p.facing, start_minute: p.stops[p.stop_index].start_minute, has_arrived: p.has_arrived, time_at_stop: p.time_at_stop
+                feet_height: p.feet_height
+            }
             for p in npcs.list
         ]
         patrols: [save.SavedRow { id: patrol.id.clone(), value: patrol.point_index } for patrol in npcs.patrols]
@@ -217,5 +253,6 @@ pub fn Npcs.restore<D: Copy>(mut npcs: Npcs<D>, saved: SaveState) {
         p.stop_index = stop_index
         p.has_arrived = was.has_arrived
         p.time_at_stop = was.time_at_stop
+        p.feet_height = was.feet_height
     } }
 }

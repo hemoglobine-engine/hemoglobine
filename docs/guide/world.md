@@ -235,6 +235,8 @@ for i in 0..cars.cars.len() { if cars.cars[i].is_active { draw_car(i, cars.pose(
 - With a search on a second task, use `create_request` and `accept_result`, and call `update_changes(ground)` once in each step.
 - `Arrived` means that the person stands at the goal. `ArrivedNear(distance)` means that the way ends that many metres before it, for example at a wall. Then do not start the work at the goal.
 - Call `remove(id)` when a person dies or leaves.
+- `npc_schedule.Npcs` walks people through their day with such a `Navigator`. `Npcs.new(grid)` takes a grid over the area where they walk, with cells of a few metres. `crew.update(mut followers, mut random, others, minute, seconds, { position, feet_height, radius => place.push_out_of_solids(position, feet_height, radius) })` keeps them out of walls when they make room for each other.
+- In a house with several floors, set `feet_height` of each person in `crew.list` to the floor under the person. Otherwise people make room for somebody who stands a floor above.
 - For your own paths, `pathfinding.PathChanges` answers the same question: `update(ground)` tells whether the world changed, and `blocks_path` whether a path is cut.
 
 ## A short year
