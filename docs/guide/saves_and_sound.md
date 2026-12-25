@@ -51,3 +51,9 @@ save.Worker.release(move save_worker)
 - For a moving file, give `game_audio.StreamConfig` a space or a group with a space. Call `app.place_stream(stream, place)` before `app.play_stream(stream, path)` and as it moves. `app.set_stream` changes the gain, speed and low pass. A stereo file stays stereo unless it has a place in space.
 - Pass `true` as the last argument of `app.play_stream(stream, path, position, true)` to loop a file. For an exact region use `app.prepare_stream` with a `game_audio.FileLoop` in frames of the original file. The first frame is included and the end frame is excluded. A region shorter than `platform.AUDIO_BLOCK_FRAMES` plays once.
 - Without an audio setup these calls do nothing. So the rules can call them in a run without sound.
+
+### Timing a stream
+
+`app.sound_frame()` gives the first sample the mixer can still change. There are 48,000 frames per second. Call `app.prepare_stream` for each layer, wait until all report `app.is_stream_ready`, then pass the same frame to each `app.start_stream_at`. An order can fail if the queue is full. Retry with the original frame to stay in sync. A late voice skips ahead by the missed time. `app.stop_stream_at` starts its fade on the requested frame.
+
+`game_audio.BeatClock.new(meter, first_frame)` returns a clock for a valid `game_audio.Meter`. Its tempo counts the beat units per minute. Call `clock.next(frame, .Beat)` or `clock.next(frame, .Bar)` to find the first boundary at or after a frame. Allow time to send the orders before the mixer reaches it. `app.read_beats(mut clock, mut events)` appends each newly rendered beat, counting beats and bars from zero. On live output, `event.heard_time` estimates the time in seconds of `platform.system_uptime` when the beat reaches the device. This includes the limiter and output latency.
