@@ -1,3 +1,4 @@
+// sky.slang holds the same for the shaders in Slang: change both.
 struct Open { float3 light; float all; };
 
 static inline float3 sky_to(constant View& view, constant SkyData& sky_colors, float3 direction) {

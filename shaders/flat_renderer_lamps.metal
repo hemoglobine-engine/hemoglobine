@@ -1,4 +1,4 @@
-// The lamps and their shadows. `lighting.metal` says how much of one lamp reaches a point.
+// The lamps and their shadows. `lighting.metal` says how much of one lamp reaches a point. flat_renderer_lamps.slang holds the same for the shaders in Slang: change both.
 
 struct Lamps { constant LightList& list; depth2d<float> shadow_map; };
 #define LAMPS (Lamps{ lamps, lamp_map })

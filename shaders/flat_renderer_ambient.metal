@@ -1,4 +1,4 @@
-// Light that comes from all sides: from the open sky, and back from the ground and the walls.
+// Light that comes from all sides: from the open sky, and back from the ground and the walls. flat_renderer_ambient.slang holds the same for the shaders in Slang: change both.
 
 static inline Open open_sky_at(constant View& view, texture2d<float> skylight, SurfaceTargets targets, float2 pixel, SurfacePoint surface) {
     return sky_filled(view, skylight, targets.depth, targets.normal, pixel, surface.position, surface.normal, length(surface.position - view.eye.xyz));

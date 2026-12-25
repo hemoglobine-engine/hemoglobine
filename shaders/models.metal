@@ -1,3 +1,4 @@
+// models.slang holds the same for the shaders in Slang: change both.
 constant float FINEST_GROW = 0.8;
 
 // The last three are x, y and z of the last frame.

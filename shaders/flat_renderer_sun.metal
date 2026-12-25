@@ -1,4 +1,4 @@
-// The sun and its shadow. `shadows.metal` says how much of the sun reaches a point.
+// The sun and its shadow. `shadows.metal` says how much of the sun reaches a point. flat_renderer_sun.slang holds the same for the shaders in Slang: change both.
 
 struct SunShadows { constant SunShadowData& data; SunShadowMaps maps; };
 #define SUN_SHADOWS (SunShadows{ sun, SUN_SHADOW_MAPS })

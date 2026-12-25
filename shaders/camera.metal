@@ -1,3 +1,4 @@
+// camera.slang holds the same for the shaders in Slang, and fullscreen.slang holds `full_vs`: change both.
 static inline float4 to_clip(constant View& view, float3 position) { return view.clip[0] * position.x + view.clip[1] * position.y + view.clip[2] * position.z + view.clip[3]; }
 
 static inline float3 point_at(constant View& view, float2 pixel, float depth) {

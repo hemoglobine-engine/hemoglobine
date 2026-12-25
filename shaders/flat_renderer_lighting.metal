@@ -1,4 +1,4 @@
-// The sum of all light at a surface. Each light has a file of its own, and this one only adds them up.
+// The sum of all light at a surface. Each light has a file of its own, and this one only adds them up. flat_renderer_lighting.slang holds the same for the shaders in Slang: change both.
 #include "flat_renderer_data.metal"
 #include "flat_renderer_surface.metal"
 #include "flat_renderer_reflection.metal"

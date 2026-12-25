@@ -1,3 +1,4 @@
+// lighting.slang holds the same for the shaders in Slang: change both.
 [[gnu::noinline]] static float lamp_open(constant LightList& lamps, constant LightData& light, depth2d<float> shadow_map, float3 from_light) {
     float3 forward = light.direction_cone.xyz, right = light.side.xyz, magnitude = abs(from_light);
     float cell = light.first_shadow_cell;

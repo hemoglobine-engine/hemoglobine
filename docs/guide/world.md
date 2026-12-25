@@ -149,7 +149,7 @@ app.present_scene(mut runner, move context, move scene_pass)
 - `Grass` keeps chunks near the camera, up to 46 m away. Call `reset` after a change of the ground.
 - With a `Lake`, set `ground_view.Config.has_flat_water` to `false`.
 - Rain and snow fall only where the sky is open, up to about 16 m from `focus_point`. Under a roof the ground stays dry.
-- `App.begin_surface_pass` is for solid things that are no models. A pipeline for it needs `flat_renderer.SURFACE_COLOR_FORMATS` and `SCENE_DEPTH_FORMAT`, and its shader includes `flat_renderer_surface.metal`. `surface_output` is for what stands still. `moving_surface_output` also takes the movement on the screen, which `screen_motion` gives.
+- `App.begin_surface_pass` is for solid things that are no models. A pipeline for it needs `flat_renderer.SURFACE_COLOR_FORMATS` and `SCENE_DEPTH_FORMAT`, and its shader includes `flat_renderer_surface.slang`, or `flat_renderer_surface.metal` if it is written in Metal. `surface_output` is for what stands still. `moving_surface_output` also takes the movement on the screen, which `screen_motion` gives.
 - `samples/forest` shows all of this.
 
 `ground_view` makes its whole mesh at the load, which is good for a few hundred metres. A ground of several kilometres takes `landscape_view.LandscapeGround`, which loads the heights near the camera:

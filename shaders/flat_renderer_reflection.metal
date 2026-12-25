@@ -1,4 +1,4 @@
-// How a surface answers to a light that arrives.
+// How a surface answers to a light that arrives. flat_renderer_reflection.slang holds the same for the shaders in Slang: change both.
 
 // `direction` leads to the light. `color` is what reaches the surface, so the distance, the shadow and the angle are in it already.
 struct ArrivingLight { float3 direction, color; };

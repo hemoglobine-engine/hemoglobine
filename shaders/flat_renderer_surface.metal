@@ -1,4 +1,4 @@
-// What a surface is: what solid things write into the targets, and what the light reads from them.
+// What a surface is: what solid things write into the targets, and what the light reads from them. flat_renderer_surface.slang holds the same for the shaders in Slang: change both.
 
 // `material` holds the occlusion, the roughness, the metallic part and the flags, and `motion` is what `screen_motion` gives. A flag says that something of it is set.
 // Without a flag everything is as in the first two targets: the light takes the shine from the alpha of `tint`, and the point has moved only because the camera has. The cleared targets say the same, for people, who write only the first two.

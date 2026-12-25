@@ -43,25 +43,26 @@ These files must compile without an edit. So every public call that they use kee
 - `flat_renderer` grows. There is no second renderer. A model without maps looks as it did.
 - People are drawn first into the surface targets, in a pass with the two old targets only: normal `Rgba16F` and tint `Rgba8`. Everything else follows with the new targets for material and motion. Their cleared value means "as before".
 - A slot of a shader has one owner. The table of slots stands here, and a new slot is added to it in the same commit.
-- The light has one file for each concern, so that several people can change it side by side. A new input goes into the struct and the `ARGS` of its own file, and no shader that lights a surface has to change.
+- The light has one file for each concern, so that several people can change it side by side. A new input is declared once, in its own file or in the header of its module, and no shader that lights a surface has to change.
+- The renderer is written in Slang. A file with a star has a twin in Metal for the shaders of other modules that are still in Metal. Both change together, until the last of these shaders has moved. A new concern gets no twin.
 
 | Concern | File in `shaders/` | What it gives |
 |---|---|---|
-| What a surface is | `flat_renderer_surface.metal` | `SurfaceOutput` for the targets, `SurfacePoint` for the light, `read_surface`, `surface_point` |
-| How it answers to light | `flat_renderer_reflection.metal` | `ArrivingLight`, `ReflectedLight`, `add_light`, `gloss`, `fresnel` |
-| The sun and its shadow | `flat_renderer_sun.metal`, `shadows.metal` | `SunShadows`, `add_sun` |
-| Lamps and their shadows | `flat_renderer_lamps.metal`, `lighting.metal` | `Lamps`, `add_lamps` |
-| Light of the sky, and what the ground and the walls throw back | `flat_renderer_ambient.metal`, `skylight.metal` | `open_sky_at`, `open_sky_over`, `ambient_light`, `lamp_light_from_walls`, `mirrored_sky` |
-| The haze of the air | `flat_renderer_mist.metal` | `mist_kept`, `misted` |
-| The picture of the sky and the clouds | `flat_renderer_sky.metal`, `sky.metal` | `sky_behind`, `sky_with_sun` |
-| Rain and snow on a surface | `flat_renderer_weather.metal` | `weathered` |
-| Fog of war | `flat_renderer_fog.metal` | `fogged` |
-| The light and the flash of an instance | `flat_renderer_instance_light.metal` | `instance_light`, `with_instance_light` |
-| The sum | `flat_renderer_lighting.metal` | `Lighting`, `LIGHTING_ARGS`, `LIGHTING`, `lit_color` |
+| What a surface is | `flat_renderer_surface.slang`* | `SurfaceOutput` for the targets, `SurfacePoint` for the light, `read_surface`, `surface_point` |
+| How it answers to light | `flat_renderer_reflection.slang`* | `ArrivingLight`, `ReflectedLight`, `add_light`, `gloss`, `fresnel` |
+| The sun and its shadow | `flat_renderer_sun.slang`*, `shadows.slang`* | `add_sun`, `sunlight` |
+| Lamps and their shadows | `flat_renderer_lamps.slang`*, `lighting.slang`* | `add_lamps`, `lamp_open` |
+| Light of the sky, and what the ground and the walls throw back | `flat_renderer_ambient.slang`*, `skylight.slang` | `open_sky_at`, `open_sky_over`, `ambient_light`, `lamp_light_from_walls`, `mirrored_sky` |
+| The haze of the air | `flat_renderer_mist.slang`* | `mist_kept`, `misted` |
+| The picture of the sky and the clouds | `flat_renderer_sky.slang`, `sky.slang`* | `sky_behind`, `sky_with_sun` |
+| Rain and snow on a surface | `flat_renderer_weather.slang` | `weathered` |
+| Fog of war | `flat_renderer_fog.slang`* | `fogged` |
+| The light and the flash of an instance | `flat_renderer_instance_light.slang` | `instance_light`, `with_instance_light` |
+| The sum | `flat_renderer_lighting.slang`* | `lit_color` |
 
 ### Slots of the shaders
 
-These tables hold every slot of `shaders/`. There is no compute shader yet, so no slot for compute is in use. No sampler has a slot either: each stands in its shader as a `constexpr sampler`.
+These tables hold every slot of `shaders/`. There is no compute shader yet, so no slot for compute is in use. On Metal no sampler has a slot either: each stands in its shader as a `constexpr sampler`.
 
 One function can have 31 buffers, 128 textures and 16 samplers, and a `constexpr sampler` counts too (Apple, Metal Feature Set Tables, October 2026, page 6). The light pass has 2 of them, and the textured transparent models have 3.
 
@@ -124,7 +125,7 @@ Fragment textures:
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
 | 0, 1, 2, 4 | Depth, normal, tint, material of the surfaces | `flat_renderer` | `flat_renderer_surface`, for the light pass |
-| 3 | Light of the sky | `flat_renderer` | `flat_renderer`, for the light pass |
+| 3 | Light of the sky | `flat_renderer` | `flat_renderer_ambient`, for the light pass |
 | 0, 1, 2 | Depth, normal, picture of a decal | `flat_renderer` | `flat_renderer`, for decals |
 | 0, 1, 2 | Depth, normal, depth maps of the sky | `skylight` | `skylight` |
 | 0, 1, 2 | Light, halo, exposure | `flat_renderer` | `flat_renderer`, for halo and output |
@@ -138,6 +139,23 @@ Fragment textures:
 | 15, 17 | Static and moving shadows of the sun | `shadows` | `flat_renderer`, `lake` |
 | 19 | Shadows of the lamps | `lighting` | `flat_renderer` |
 | 20 | Exposure of the last frame | `flat_renderer` | `flat_renderer` |
+
+Targets of the pass that a fragment shader reads. The number is that of the target:
+
+| Slot | What | Owner | Files in `shaders/` |
+|---|---|---|---|
+| 0 | Tint of the surfaces | `flat_renderer` | `flat_renderer`, for decals |
+
+Samplers of `samplers.slang`. They have a slot on Vulkan only, where the pipeline holds each as an immutable sampler. All clamp to the edge, but for the last one:
+
+| Slot | What | Filter |
+|---|---|---|
+| 8 | Shadow maps | Linear, compares with greater or equal |
+| 9 | Depths without a filter | Nearest |
+| 10 | Pictures without mip levels | Linear |
+| 11 | Pictures with mip levels | Linear, also between the levels |
+| 12 | Decals | As 11, with an anisotropy of 8 |
+| 13 | Colour textures of models | As 12, and repeats |
 
 The game picks the numbers for `fog_of_war_view.FanRenderer`, `water_view.Surface`, `water_view.FlowMarks`, `plants_view.TreeRenderer` and `plants_view.InstanceStreamer`. The shaders of `samples/studio` take fragment buffers 0 and 1 and fragment textures 0 to 2.
 
@@ -153,7 +171,7 @@ These ranges are reserved, with the same numbers for vertex, fragment and comput
 | Fog volumes | 26, 27 | 52 to 55 | 6 |
 | Ambient occlusion | 28 | 56, 57 | 7 |
 
-Buffers 11, 29 and 30 and the textures 21 to 23 and from 58 on are free. Samplers 8 to 15 stay without a slot, as room for the `constexpr` ones.
+Buffers 11, 29 and 30 and the textures 21 to 23 and from 58 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
 
 ## The editor
 
@@ -175,13 +193,15 @@ One line cannot do all of this, because Blood has no trait objects and a method 
 
 ## Shaders
 
-New shaders are written in Slang, in `shaders/NAME.slang`. `shader_library` gives Metal its text and Vulkan its SPIR-V. A `.metal` file loads by the same calls as before, and `character_renderer.metal` stays one. `area_fill.slang` is the smallest example.
+New shaders are written in Slang, in `shaders/NAME.slang`. `shader_library` gives Metal its text and Vulkan its SPIR-V. A `.metal` file loads by the same calls as before, and `character_renderer.metal` stays one. `area_fill.slang` is the smallest example, and `flat_renderer.slang` the largest.
 
 ### A file
 
 - `Shaders.precompile`, `library` and `enable_reload` take a name without its ending. The first folder that has a file of this name decides, so a file of the game wins. If one folder has both, the `.slang` file wins, and the `.metal` file serves only a start that has neither `slangc` nor the text in the cache. `Shaders.spirv(name, entry_point)` gives the bytes for Vulkan.
 - A file names each engine file that it uses with `#include "camera.slang"`, at the start of a row. The library puts the text there, and only once. `slangc` itself finds no file: it runs in an empty folder, because the cache and the reload would not see a change of what it reads. So an `import` of a file, or an `#include` with a blank in front of it, is an error. The shared files of `Shaders.open` go only before `.metal` files.
 - An entry point has `[shader("vertex")]`, `[shader("fragment")]` or `[shader("compute")]` in front of it. The library compiles each one alone. A pipeline finds it by its plain name, also when two of them have helpers of the same name.
+- `samplers.slang` has a function for each way to read a texture with a filter. A new sampler goes there. `fullscreen.slang` has `full_vs`, the triangle over the whole picture. It stands alone, because each file that includes an entry point compiles it.
+- `camera`, `shadows`, `lighting`, `sky`, `models` and the files with a star in the table of the light exist in both languages. Who changes one changes its twin too. `sky.metal` and `models.metal` also hold `is_sheltered` and `skinned`, which no Slang shader needs yet.
 - The structs of Blood come through `platform.ShaderHeader`. Its field `slang` stands before the `.slang` file, and `text` before the `.metal` file. Both take `platform.shader_struct<T>()`. The library checks the size of each struct again in the Metal text. No struct of `ShaderData` has a gap, so an equal size means equal places.
 - Write helpers as `[ForceInline]`. Without it Slang puts all slots into a struct in the memory of the thread.
 - Use `SV_VulkanVertexID` and `SV_VulkanInstanceID`. They count as `[[vertex_id]]` and `[[instance_id]]` do. `SV_InstanceID` leaves out the first instance of the draw.
@@ -194,10 +214,12 @@ A slot is declared at the level of the file, never on a parameter of an entry po
 |---|---|---|---|
 | Constants | `platform.slang_constants("View", "view", 0)` writes `[[vk::binding(0, 0)]] ConstantBuffer<View> view : register(b0);` | `buffer(0)` | set 0 |
 | Rows | `platform.slang_buffer("Line", "lines", 1)` writes `[[vk::binding(1, 0)]] StructuredBuffer<Line> lines : register(t1);` | `buffer(1)` | set 0 |
-| Texture | `[[vk::binding(2, 1)]] Texture2D<float4> tints : register(t2);` | `texture(2)` | set 1 |
-| Depth map | `[[vk::binding(3, 1)]] DepthTexture2D sun_map : register(t3);` | `texture(3)`, as `depth2d` | set 1 |
-| Sampler | `[[vk::binding(0, 2)]] SamplerState smooth : register(s0);` | `sampler(0)`, which `platform` does not bind | set 2 |
+| Texture | `platform.slang_texture("Texture2D<float4>", "tints", 2)` writes `[[vk::binding(2, 1)]] Texture2D<float4> tints : register(t2);` | `texture(2)` | set 1 |
+| Depth map | `platform.slang_texture("DepthTexture2D", "sun_map", 3)` writes `[[vk::binding(3, 1)]] DepthTexture2D sun_map : register(t3);` | `texture(3)`, as `depth2d` | set 1 |
+| Sampler | `platform.slang_sampler("SamplerState", "smooth", 0)` writes `[[vk::binding(0, 2)]] SamplerState smooth : register(s0);` | `sampler(0)`, which `platform` does not bind | set 2 |
+| Target of the pass | `[[vk::input_attachment_index(0)]] [[vk::binding(0, 3)]] SubpassInput<float4> tint_below;` | `color(0)` | set 3 |
 
+- The header writes a slot whose number is a constant of the module. A texture that `shader_library.begin_fullscreen_pass` binds by its order has no such constant, so its slot stands in the `.slang` file itself.
 - Without `register` Metal takes any free number and nothing says so. Without `vk::binding` the compiler stops with an error.
 - A storage texture (`RWTexture2D`, `WTexture2D`) ignores every number on Metal. It takes the first free texture number in the order of the declarations. Look at the Metal text in the cache before you bind one.
 - Two things in one slot of one entry point stop the compiler of Metal. Nothing finds them for Vulkan.
@@ -207,6 +229,7 @@ A slot is declared at the level of the file, never on a parameter of an entry po
 - Structs of Blood lie equally on both targets, because SPIR-V is made with `-fvk-use-scalar-layout`. The Vulkan device needs `scalarBlockLayout`, and `spirv-val` needs `--scalar-block-layout`.
 - Never put a `float3` into a constant buffer: the next field lies at 16 on Metal and at 12 on Vulkan. `ShaderData` refuses it.
 - Write a matrix as `float4 name[4]`, as the headers do.
+- Give a row of several words a struct, such as `VertexWords` in `models.slang`. With a buffer of `uint` and an index `first + 3` the graphics card adds in 32 bits for each read, and the code of a vertex shader grows by a sixth.
 
 ### What works on one target only
 
@@ -216,7 +239,7 @@ These come from trials with Slang 2026.24.2 on an M5. SPIR-V was checked with `s
 |---|---|---|
 | `AppendStructuredBuffer` | Binds the wrong buffers without a word | `RWStructuredBuffer` and an `Atomic<uint>` in the arguments of the draw |
 | Size of a compute group | The Metal text does not hold it, and `ComputePipeline.threads_per_group` gives another one | The caller passes the numbers of `[numthreads]` |
-| Samplers in the shader | `SamplerState { Filter = ... }` is refused | `__target_switch` with `__requirePrelude("constexpr sampler ...;")` and `__intrinsic_asm "$0.sample_compare(name, $1, $2)"` for Metal |
+| Samplers in the shader | `SamplerState { Filter = ... }` is refused | `__target_switch` with `__requirePrelude("constexpr sampler ...;")` and `__intrinsic_asm "$0.sample_compare(name, $1, $2)"` for Metal, as `samplers.slang` does |
 | `Gather` on a `DepthTexture2D` | Does not compile | `__intrinsic_asm "$0.gather(name, $1)"` for Metal |
 | `Texture2D all[]`, `ResourceDescriptorHeap` | Does not compile | `DescriptorHandle<Texture2D<float4>>` in the rows of a buffer, 8 bytes on both targets |
 | `RayDesc` beside a `DescriptorHandle` | Does not compile | Declare the struct with `__requirePrelude` |
@@ -233,14 +256,14 @@ A storage texture that a shader only writes is a `WTexture2D` with `.Store` and 
 
 - The engine is checked with Slang 2026.24.2. `shader_library` takes `slangc` from `SLANGC`, then from the `PATH`, then from `~/.local/slang/bin`.
 - What it writes lies in `~/Library/Caches/hemoglobine/shaders`, under a hash of the options, the entry point and the whole source, the version of `slangc`, and a hash of the content. A damaged file does not fit its name, so it is compiled again. Any number of programs can use the folder at once. If it cannot be written, each start compiles again. It is safe to delete, and nothing cleans it.
-- Without `slangc` the cache answers for each source that it knows. For another one the `.metal` file beside it serves, and without such a file `Shaders.library` fails and says what to install. Packing does not put the compiled text into an app yet. Until it does, each `.slang` file that an app for another Mac needs keeps a `.metal` file beside it that draws the same, as `area_fill` does.
+- Without `slangc` the cache answers for each source that it knows. For another one the `.metal` file beside it serves, and without such a file `Shaders.library` fails and says what to install. Packing does not put the compiled text into an app yet. The files of the renderer have no `.metal` file to serve instead, so until packing does it, an app starts only on a Mac with `slangc` or with their text in its cache.
 - An error names the `.slang` file and its row, also when the compiler of Metal finds it. A running game keeps its last good shader.
 - A reload waits for `slangc` in the frame, for 10 seconds at most. Then the shader has an error. `platform.run_program` takes the limit.
 - The ways around in the table use calls that are internal to Slang. Check them again before you take another version.
 
 ## Names of shared files
 
-One worker at a time changes these, in the order of the plan: `docs/modules.md`, `package.blood`, `workspace.blood`, `modules/foundation/platform/{metal,objc_rt}.blood`, `modules/rendering/flat_renderer/renderer.blood`, `shaders/flat_renderer*.metal`, `modules/sound/game_audio/player.blood`, `apps/game_editor/{root,state,panel}.blood`.
+One worker at a time changes these, in the order of the plan: `docs/modules.md`, `package.blood`, `workspace.blood`, `modules/foundation/platform/{metal,objc_rt}.blood`, `modules/rendering/flat_renderer/renderer.blood`, `shaders/flat_renderer*.{slang,metal}`, `modules/sound/game_audio/player.blood`, `apps/game_editor/{root,state,panel}.blood`.
 
 An iteration that adds a module or a dependency writes the needed rows for `docs/modules.md` into its commit message. The person who merges puts them into the tables.
 

@@ -1,3 +1,4 @@
+// shadows.slang holds the same for the shaders in Slang: change both.
 #define SUN_SHADOW_MAPS (SunShadowMaps{ sun_static_map, sun_dynamic_map })
 
 struct SunShadowMaps { depth2d<float> static_map, dynamic_map; };
