@@ -4,7 +4,7 @@ A module is one folder with one concern. The folder name is its namespace.
 
 ## Rules
 
-1. A module uses only modules that stand above it in the table. `tools/modules.py` refuses anything else.
+1. A module uses only modules that stand above it in the tables. So a core module never uses a common one, and a common one never uses a genre one. `tools/modules.py` refuses anything else.
 2. There is no engine object, no base class, no object tree and no event bus. A module gives plain values. The game owns them and calls them.
 3. A module never calls the game back. It returns what happened, and the game decides what that means.
 4. The game brings its own types. A module asks them only for what it needs, through a small trait.
@@ -18,13 +18,15 @@ A module is one folder with one concern. The folder name is its namespace.
 12. A switch that only one game needs shows a wrong split. Move the split, and do not add the switch.
 13. A name says what the thing is, in the usual words of game development. Shorten nothing that a new reader must guess.
 
-## Table
+## Tables
 
-`tools/modules.py` reads this table. The column Uses must name exactly what the code uses.
+A new game needs the core modules. Take the others one by one when the game needs them. `tools/modules.py` reads the three tables in this order as one. The column Uses must name exactly what the code uses.
+
+### Core: `application` and what each game needs beside it
 
 | Module | Concern | Uses |
 |---|---|---|
-| `platform` | macOS layer: Metal, window, keyboard, mouse, audio output, memory and CPU usage | |
+| `platform` | macOS layer: Metal, window, keyboard, mouse, audio output, the files of the app, the folder for saves, memory and CPU usage | |
 | `timing` | Fixed time steps at a rate that the game picks, a time scale, and frame pacing | |
 | `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit | `platform`, `timing` |
 | `controls` | Input actions, their key bindings, and key names for prompts | `platform` |
@@ -33,25 +35,34 @@ A module is one folder with one concern. The folder name is its namespace.
 | `data_tables` | JSON data tables, with errors that name the file and the key | |
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
 | `geometry` | Small maths that all modules share: angles and directions, interpolation, smooth steps | |
-| `format` | Numbers and positions as text | |
 | `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error | |
-| `turns` | Turn order by initiative or by side: who joins and leaves, rounds, and the action budget of a turn | `interfaces` |
-| `command_queue` | Queued commands that run, fail or expire, and the one command that the player plans while the game is paused | `interfaces` |
-| `copy_on_write` | Arrays over a mapped file, with changes in blocks on top: one writer, many readers | |
-| `polygons` | 2D geometry: point in polygon, distance, clipping, rounded corners, triangulation, fast lookup | |
-| `health` | Armour layers, body parts, wounds and treatment, bleeding, the downed state, morale as a bar with stages | `interfaces` |
-| `combat` | Hit chance from a list of modifiers, weighted choice of a body part, queued actions, throw arcs, shots, near misses, explosions and cover | `interfaces`, `rand` |
-| `traps` | Triggers, fuses, chain reactions, who is safe from a trap, and who detects it | |
-| `perception` | What an observer knows about a target, from unsure to certain to lost: sight, peripheral movement, hearing, smell, and the direction of a sound | `interfaces`, `rand` |
-| `squads` | Group behaviour: alert levels, shouts, radio calls for help, missions with advances, patrol routes, search, prisoners | |
-| `utility_ai` | Utility scoring of actions and positions over several frames, plans of several actions, think time, cover positions | `interfaces` |
-| `scene_files` | Readers for scene files and config files, node transforms, and a cache that reads each file once | |
 | `audio` | Loads and synthesises sounds, plays them by group and in 3D, loops, engine sounds, music with crossfades, streamed files, loudness | `platform`, `rand` |
-| `asset_cache` | A mapped cache file for generated data: a key from its sources, groups that are built once, tables, words | |
-| `placed_objects` | The instances in a level: lookup near a point, moved, hidden or changed instances, instance pools, and which instance belongs to which object | `polygons` |
 | `fonts` | Font reader, rasteriser, glyph atlas | |
 | `models` | `.body` models and their levels of detail | |
 | `skeleton` | `.bdc` rigs, clips, and poses for jointed models | |
+| `fps` | Frame counter: frames per second and the longest frame | |
+| `resolution_scale` | Render scale, fixed or by a target frame time | `platform` |
+| `time_of_day` | Date, hour and sun position | |
+| `camera` | Camera, frame constants, frustum culling | |
+| `shader_library` | Loads shader sources, draws fullscreen passes | `platform` |
+| `ui` | Canvas, shapes, text, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones | `fonts`, `geometry`, `platform`, `shader_library` |
+| `shadows` | Shadow maps of the sun, for static and for moving objects | `camera`, `platform` |
+| `lighting` | Lamps and their shadow maps | `camera`, `platform` |
+| `skylight` | Sky colours by hour, and light from the open sky | `camera`, `platform`, `shader_library`, `time_of_day` |
+| `model_renderer` | Draws many models in few calls, for the camera and for each shadow map | `camera`, `models`, `platform`, `shader_library`, `shadows`, `skeleton` |
+| `flat_renderer` | A ready renderer in flat colours, built only from the modules above | `camera`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
+| `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, audio, fixed steps with pause and time scale, frame counter | `audio`, `camera`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `model_renderer`, `models`, `platform`, `rand`, `skylight`, `timing`, `ui` |
+
+### Common: worlds, bodies, cameras and tools for many kinds of games
+
+| Module | Concern | Uses |
+|---|---|---|
+| `format` | Numbers and positions as text | |
+| `copy_on_write` | Arrays over a mapped file, with changes in blocks on top: one writer, many readers | |
+| `polygons` | 2D geometry: point in polygon, distance, clipping, rounded corners, triangulation, fast lookup | |
+| `scene_files` | Readers for scene files and config files, node transforms, and a cache that reads each file once | |
+| `asset_cache` | A mapped cache file for generated data: a key from its sources, groups that are built once, tables, words | |
+| `placed_objects` | The instances in a level: lookup near a point, moved, hidden or changed instances, instance pools, and which instance belongs to which object | `polygons` |
 | `appearance` | The looks of a person: features from a name, equipment slots and what lies under them, clothes fitted to the body, one skinned mesh | `data_tables`, `models`, `rand` |
 | `pathfinding` | Path search on foot and on wheels, links such as jumps and ladders, search on a second task, cached paths, and all cells within a movement cost, on the ground and on floors | `asset_cache`, `interfaces` |
 | `locomotion` | Procedural movement of any rig on legs, on wings or on wheels: gaits, foot planting, IK, joint limits, springs, additive layers | `interfaces`, `skeleton` |
@@ -60,6 +71,39 @@ A module is one folder with one concern. The folder name is its namespace.
 | `collision` | Colliders, structures with floors and doors, line of sight past them, and moving a point out of a collider | `asset_cache`, `copy_on_write`, `destruction`, `interfaces` |
 | `character_controller` | One body that walks, runs, follows a path, slides, falls, jumps, vaults and climbs over any ground that the game describes | |
 | `easing` | Values that follow a target smoothly | |
+| `interaction` | Interactive objects: ray test, distance, mouse hover, the nearest object of each rank. Timed tasks with progress, a pause and a result | `camera` |
+| `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way | `camera`, `easing`, `geometry` |
+| `line_renderer` | Lines and dashes in the scene with a width in pixels: in front of objects, faint behind them, or on top of all | `camera`, `platform`, `shader_library` |
+| `indicators` | Marks that show what a click does: paths, paths with a cost, rings, throw arcs, view cones, arrows, label placement, and a cursor that says why not | `camera`, `line_renderer`, `ui` |
+| `portrait` | Pictures of a person for a screen: framing, light, size, and when to redraw. `DefaultPainter` is a ready look for a mesh of `appearance` | `appearance`, `camera`, `platform`, `shader_library` |
+| `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, compass, toasts, animated lists, a log, a focus panel, segmented bars, banners. `DefaultPainter` is a ready HUD | `platform`, `ui` |
+| `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd | `camera`, `ui` |
+| `effects_view` | Turns `effects` into instance lists for one view, with no look of its own | `camera`, `effects` |
+| `debug` | A debug panel of live values: buttons, sliders, lines of text | `platform`, `ui` |
+| `replay` | Scripts that press keys and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `controls`, `platform`, `rand` |
+| `menus` | Menus around a game: main menu, save slots, options, loading screen, confirm dialog, end screen, and transitions. `DefaultPainter` is a ready look | `platform`, `save`, `settings`, `ui` |
+| `tile_streaming` | Sparse textures, masks and buffers that follow the camera | `platform` |
+| `landscape` | Terrain from heights or from terraces: height, slope and ground type at a point, cliffs, roads, tunnels, trenches, pits, backdrop hills. It builds all that on all cores and caches it | `asset_cache`, `copy_on_write`, `interfaces`, `polygons` |
+| `landscape_view` | Terrain rendering: height tiles that follow the camera, patches with a level of detail, sun and lamps, holes | `asset_cache`, `camera`, `copy_on_write`, `landscape`, `platform`, `polygons`, `tile_streaming` |
+| `water` | Rivers, lakes and streams from their shores: the water at a point, its depth, its flow, the course of a river | `asset_cache`, `interfaces`, `polygons` |
+| `water_view` | The water surface as triangles, and marks that drift with the flow | `camera`, `landscape`, `platform`, `polygons`, `rand`, `water` |
+| `plants` | Plants from areas: density, clearings, sizes and species from a seed, turf with soft edges, row patterns, trunks as colliders | `asset_cache`, `interfaces`, `polygons`, `rand` |
+| `plants_view` | Plant rendering: chunks near the camera, fewer plants far away, trees sorted from front to back for the camera and for the sun | `asset_cache`, `camera`, `landscape`, `platform`, `polygons`, `tile_streaming` |
+| `weather` | Weather types, transitions, wind, gusts, a forecast, wet and snowy ground | `rand` |
+| `weather_view` | Rain and snow in the view, gusts as lines, dry areas, roofs that catch snow | `camera`, `interfaces`, `models`, `rand`, `weather` |
+
+### Genre: the rules and screens of role-playing, survival and tactics games
+
+| Module | Concern | Uses |
+|---|---|---|
+| `turns` | Turn order by initiative or by side: who joins and leaves, rounds, and the action budget of a turn | `interfaces` |
+| `command_queue` | Queued commands that run, fail or expire, and the one command that the player plans while the game is paused | `interfaces` |
+| `health` | Armour layers, body parts, wounds and treatment, bleeding, the downed state, morale as a bar with stages | `interfaces` |
+| `combat` | Hit chance from a list of modifiers, weighted choice of a body part, queued actions, throw arcs, shots, near misses, explosions and cover | `interfaces`, `rand` |
+| `traps` | Triggers, fuses, chain reactions, who is safe from a trap, and who detects it | |
+| `perception` | What an observer knows about a target, from unsure to certain to lost: sight, peripheral movement, hearing, smell, and the direction of a sound | `interfaces`, `rand` |
+| `squads` | Group behaviour: alert levels, shouts, radio calls for help, missions with advances, patrol routes, search, prisoners | |
+| `utility_ai` | Utility scoring of actions and positions over several frames, plans of several actions, think time, cover positions | `interfaces` |
 | `vehicles` | Vehicle kinds, driving on a road, suspension, jumps, impacts, seats and doors, fuel, damage, keys, and a driver AI that follows a path | `geometry`, `interfaces` |
 | `vehicles_view` | The rig of a moving vehicle: wheels, doors, steering, lamps, and the hands and feet of each rider | `locomotion`, `skeleton`, `vehicles` |
 | `animals` | Herds that graze and flee, animals that guard a den, young that follow, steering around obstacles, bird flocks, and poultry with a leader | `easing`, `geometry`, `interfaces`, `rand`, `save` |
@@ -84,25 +128,8 @@ A module is one folder with one concern. The folder name is its namespace.
 | `radio` | Channels with random lines and hourly news, a dial that tunes and scans with signal strength, and a voice that lowers the music | `rand` |
 | `journal` | Journal entries that the game adds or the player writes, edits and crosses out, changes since a version, and offers that wait for an answer | |
 | `map` | Marker layers, named places, routes, and picking a marker or a place at a point | |
-| `fps` | Frame counter: frames per second and the longest frame | |
-| `resolution_scale` | Render scale, fixed or by a target frame time | `platform` |
-| `time_of_day` | Date, hour and sun position | |
-| `camera` | Camera, frame constants, frustum culling | |
-| `interaction` | Interactive objects: ray test, distance, mouse hover, the nearest object of each rank. Timed tasks with progress, a pause and a result | `camera` |
-| `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way | `camera`, `easing`, `geometry` |
-| `shader_library` | Loads shader sources, draws fullscreen passes | `platform` |
-| `line_renderer` | Lines and dashes in the scene with a width in pixels: in front of objects, faint behind them, or on top of all | `camera`, `platform`, `shader_library` |
-| `ui` | Canvas, shapes, text, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones | `fonts`, `geometry`, `platform`, `shader_library` |
 | `scope` | Aiming through a scope or binoculars: raise and lower, zoom, sway, recoil | `camera`, `camera_rig` |
 | `scope_view` | The picture of the scope around the view, with a reticle and glare | `platform`, `scope`, `shader_library` |
-| `indicators` | Marks that show what a click does: paths, paths with a cost, rings, throw arcs, view cones, arrows, label placement, and a cursor that says why not | `camera`, `line_renderer`, `ui` |
-| `portrait` | Pictures of a person for a screen: framing, light, size, and when to redraw. `DefaultPainter` is a ready look for a mesh of `appearance` | `appearance`, `camera`, `platform`, `shader_library` |
-| `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, compass, toasts, animated lists, a log, a focus panel, segmented bars, banners. `DefaultPainter` is a ready HUD | `platform`, `ui` |
-| `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd | `camera`, `ui` |
-| `effects_view` | Turns `effects` into instance lists for one view, with no look of its own | `camera`, `effects` |
-| `debug` | A debug panel of live values: buttons, sliders, lines of text | `platform`, `ui` |
-| `replay` | Scripts that press keys and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `controls`, `platform`, `rand` |
-| `menus` | Menus around a game: main menu, save slots, options, loading screen, confirm dialog, end screen, and transitions. `DefaultPainter` is a ready look | `platform`, `save`, `settings`, `ui` |
 | `dialogue_screen` | A dialogue panel: history, choices, scrolling, keys and mouse, the position of each row. `DefaultPainter` is a ready look | `dialogue`, `platform`, `ui` |
 | `inventory_screen` | Items on the screen that move, lift, shake and follow the mouse over grids and slots. It reports what the player wants | `platform`, `ui` |
 | `stats_screen` | Stats and perks on the screen: hover, a second press to buy, a perk tree that opens and fills. `DefaultPainter` is a ready look | `platform`, `stats`, `ui` |
@@ -112,23 +139,8 @@ A module is one folder with one concern. The folder name is its namespace.
 | `rest_screen` | A dialog that picks the hours, with the daylight of each hour, and an overlay while time passes | `platform`, `ui` |
 | `music_screen` | A music player: songs and playlists as rows, buttons, a volume wheel, a disc tray, a toast with the new song. `DefaultPainter` is a ready look | `geometry`, `music`, `platform`, `ui` |
 | `radio_screen` | A radio: power switch, knob, tuning scale, a needle, and a message feed. `DefaultPainter` is a ready look | `geometry`, `platform`, `radio`, `ui` |
-| `tile_streaming` | Sparse textures, masks and buffers that follow the camera | `platform` |
-| `shadows` | Shadow maps of the sun, for static and for moving objects | `camera`, `platform` |
-| `lighting` | Lamps and their shadow maps | `camera`, `platform` |
-| `skylight` | Sky colours by hour, and light from the open sky | `camera`, `platform`, `shader_library`, `time_of_day` |
-| `landscape` | Terrain from heights or from terraces: height, slope and ground type at a point, cliffs, roads, tunnels, trenches, pits, backdrop hills. It builds all that on all cores and caches it | `asset_cache`, `copy_on_write`, `interfaces`, `polygons` |
-| `landscape_view` | Terrain rendering: height tiles that follow the camera, patches with a level of detail, sun and lamps, holes | `asset_cache`, `camera`, `copy_on_write`, `landscape`, `platform`, `polygons`, `tile_streaming` |
-| `water` | Rivers, lakes and streams from their shores: the water at a point, its depth, its flow, the course of a river | `asset_cache`, `interfaces`, `polygons` |
-| `water_view` | The water surface as triangles, and marks that drift with the flow | `camera`, `landscape`, `platform`, `polygons`, `rand`, `water` |
-| `plants` | Plants from areas: density, clearings, sizes and species from a seed, turf with soft edges, row patterns, trunks as colliders | `asset_cache`, `interfaces`, `polygons`, `rand` |
-| `plants_view` | Plant rendering: chunks near the camera, fewer plants far away, trees sorted from front to back for the camera and for the sun | `asset_cache`, `camera`, `landscape`, `platform`, `polygons`, `tile_streaming` |
-| `weather` | Weather types, transitions, wind, gusts, a forecast, wet and snowy ground | `rand` |
-| `weather_view` | Rain and snow in the view, gusts as lines, dry areas, roofs that catch snow | `camera`, `interfaces`, `models`, `rand`, `weather` |
-| `model_renderer` | Draws many models in few calls, for the camera and for each shadow map | `camera`, `models`, `platform`, `shader_library`, `shadows`, `skeleton` |
-| `flat_renderer` | A ready renderer in flat colours, built only from the modules above | `camera`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
 | `fog_of_war` | Unexplored, explored and visible ground, the view cone of each observer, light pools | `geometry`, `interfaces` |
 | `fog_of_war_view` | The fog texture, and the view cones as draw lists | `fog_of_war`, `interfaces`, `platform`, `tile_streaming` |
-| `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, audio, fixed steps with pause and time scale, frame counter | `audio`, `camera`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `model_renderer`, `models`, `platform`, `rand`, `skylight`, `timing`, `ui` |
 
 ## Items on the screen
 

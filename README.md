@@ -2,15 +2,55 @@
 
 Hemoglobine is a game engine in the Blood language. It runs on macOS on Apple silicon and draws with Metal. It has no C, C++ or Objective-C source.
 
+## Start
+
+`samples/hello` opens a window with a model, a camera and a key. Its file has less than 60 lines. This is the main part:
+
+```blood
+fn run() needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError } {
+    let config = application.AppConfig { title: TITLE, shader_dirs: [SHADERS], font: "assets/fonts/IBMPlexSans.ttf", model_folder: "assets/models", models: ["barrel"] }
+    let app = application.App.new(config)?
+    app.renderer.instances.push(model_renderer.ModelInstance { model: 0, position: math.Vec3.ZERO, is_moving: true })
+    let sky = skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour: 9.0, latitude: 47.0 })
+    let orbit = camera.Camera.orbit(math.Vec3.new(0.0, 0.5, 0.0), 30.0, 15.0, 4.0, 40.0)
+    let runner = app.open_window(config)
+    let previous_angle: f32 = 0.0
+    let angle: f32 = 0.0
+    while !app.input.quit_requested {
+        let .Some(context) = app.next_frame(mut runner) else { continue }
+        let paused = app.is_paused() != app.input.pressed.contains(SPACE)
+        app.set_paused(paused)
+        for _ in 0..app.steps.count {
+            previous_angle = angle
+            angle += TURN_SPEED * app.steps.seconds
+        }
+        app.renderer.instances[0].rotation = math.Quat.from_rotation_y(std.f32.lerp(previous_angle, angle, app.steps.fraction))
+        let top = app.begin_scene(orbit).world_to_screen(math.Vec3.new(0.0, 1.1, 0.0))
+        let x = top.x / app.renderer.view.w * app.canvas.w
+        let y = top.y / app.renderer.view.h * app.canvas.h
+        let _ = app.canvas.draw_text(x, y, if paused { "Paused" } else { "Press Space to pause" }, 16.0, 600, 0.0, app.canvas.draw_list.theme.text, .Center)
+        app.present(mut runner, context, application.Scene { focus_point: math.Vec3.ZERO, sky })
+    }
+    runner.stop()
+}
+```
+
+```zsh
+samples/hello/run.sh                                  # shows it
+tools/new_game.sh my_game ../my_game "My Game"        # starts a game of your own from it
+```
+
+[`docs/new_game.md`](docs/new_game.md) explains the frame, the units and axes, the pixels, the files, and which renderer each module needs.
+
 ## Modules
 
-Each folder is one module with one concern. [`docs/modules.md`](docs/modules.md) lists them, with what each one uses, and holds the rules that they follow.
+Each folder is one module with one concern. [`docs/modules.md`](docs/modules.md) lists them in three tables: core, common and genre. It says what each one uses, and holds the rules that they follow.
 
 ## Look
 
 A game chooses one of two ways:
 
-- It uses `flat_renderer.Renderer`. It gives models and a list of instances, and gets a finished picture.
+- It uses `flat_renderer.Renderer`. It gives models and a list of instances, and gets a finished picture. `application.App` does this. The modules that draw terrain, plants, water, weather or lines need the other way.
 - It writes its own passes on `camera`, `shadows`, `lighting`, `shader_library` and `tile_streaming`. It can add its own numbers to `View` in the macro `VIEW_OF_GAME`.
 
 ## Samples
@@ -111,13 +151,14 @@ mkdir -p samples/harbour/out && blood build harbour.main -o samples/harbour/out/
 
 - `tools/models.sh FROM TO` makes `.body` files from Forma texts. Each file holds all levels of detail. Two colours in one plane would flicker, so the tool refuses such a model.
 - `tools/rigs.sh FROM TO` makes `.bdc` files from BoneDry texts.
+- [`docs/new_game.md`](docs/new_game.md) says where to get Forma and BoneDry.
 
 ## Rules
 
 - The engine never names a game, or an object, a place or a file of a game.
 - The engine holds no look of a game. The game gives its colours, fonts, shaders and paths.
 - The game owns the main loop and calls the engine. `application.App.next_frame` gives it one frame at a time.
-- A module uses only modules above it in the table.
+- A module uses only modules above it in the tables.
 - A name says what the thing is, in the usual words of game development.
 - Nothing depends on the frame rate.
 
@@ -131,6 +172,8 @@ tools/modules.py
 ```
 
 ## Use it in a game
+
+`tools/new_game.sh` does all of this for a new game. For a game that exists:
 
 1. Add this repository to the game as a Git submodule in `engine/`.
 2. Write `workspace.blood` in the top folder of the game:

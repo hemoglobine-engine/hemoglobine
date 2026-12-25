@@ -1,0 +1,79 @@
+# A new game
+
+## Start
+
+```zsh
+tools/new_game.sh my_game ../my_game "My Game"
+../my_game/run.sh
+../my_game/app.sh
+```
+
+The first line makes the folder `../my_game` with its own Git repository, the engine in `engine/`, one model, a font and `main.blood`. It does not touch a folder that exists. `run.sh` builds and starts the game. `app.sh` makes `out/My Game.app`.
+
+`tools/app.sh` makes the app for any game. Its first lines list the options.
+
+## The frame
+
+A game on `application.App` calls these in each frame, in this order:
+
+```blood
+while !app.input.quit_requested {
+    let .Some(context) = app.next_frame(mut runner) else { continue }
+    // 1. Read app.input.
+    for _ in 0..app.steps.count { game.step(app.steps.seconds) }
+    // 2. Place app.renderer.instances between the last two steps with app.steps.fraction.
+    let _ = app.begin_scene(camera)
+    // 3. Draw the HUD on app.canvas and pick with the mouse. app.renderer.view is the view of this frame.
+    app.present(mut runner, context, application.Scene { focus_point, sky })
+}
+runner.stop()
+```
+
+- `next_frame` answers `.None` while the window is hidden. Skip the frame then.
+- `steps` holds the number of rule steps that are due, the length of one step in seconds, and how far the picture lies between the last two steps.
+- `set_paused(true)` stops the steps. `set_time_scale(0.5)` gives slow motion. At most eight steps run in one frame.
+- Time that passes while the game is paused or hidden is dropped.
+- `context.dt` and `context.total_time` go on during a pause. Use them for the camera and the screens.
+- `begin_scene` must come before `present` in each frame.
+- For a picture without a window, call `begin_frame` with the size, then `begin_scene`, then `draw`.
+
+## Units and axes
+
+- One unit is one metre. Time is in seconds.
+- x points east, y up and z south. The axes are right-handed.
+- A camera looks against its `back`. With heading 0, `Camera.orbit` looks north.
+- `Camera.orbit` and the field of view take degrees. `Quat.from_rotation_y` and the yaw of a `camera_rig.Rig` take radians.
+
+## Pixels
+
+| Space | What it is | Who uses it |
+|---|---|---|
+| Window pixels | Real pixels of the window. A Retina screen has two for each point | `Input.mouse_x`, `Input.mouse_y`, `Window.w`, `Window.h` |
+| Points | The same size on each screen | `Input.mouse_delta_x`, `Input.mouse_delta_y`, `AppConfig.width`, `AppConfig.height` |
+| Render pixels | Window pixels times `View.render_scale` | `View.w`, `View.h`, `View.world_to_screen`, `View.screen_to_ray` |
+| Canvas units | Window pixels divided by `Canvas.scale` | `Canvas.w`, `Canvas.h`, all of `ui` and the screens |
+
+To drag a thing with the mouse in window pixels, multiply the movement by `Canvas.window_scale`. To pick with the mouse, multiply its position by `View.render_scale`.
+
+## Files
+
+- `App.new` goes into the resources of the app bundle, if the program runs from one. So a path such as `assets/models` works from the shell and from Finder.
+- A game that reads files before `App.new` calls `platform.enter_bundle_resources` first.
+- `platform.data_folder("My Game")` gives the folder for saves and settings. Make it with `make_dir_all` before you write.
+
+## Which renderer a module needs
+
+`flat_renderer` draws models, lamps, the sun and the sky. It takes no passes from outside.
+
+| Module | With `App` and `flat_renderer` | With your own passes |
+|---|---|---|
+| `camera_rig`, `world_markers`, `hud`, `portrait`, each module with `_screen` in its name | yes | yes |
+| `vehicles_view` | yes, as poses of model instances | yes |
+| `line_renderer`, the lines of `indicators`, `effects_view`, `scope_view` | no | yes |
+| `landscape_view`, `water_view`, `plants_view`, `weather_view`, `fog_of_war_view`, `tile_streaming` | no | yes |
+
+## Tools for models and rigs
+
+- Forma makes the models: <https://github.com/wrong-nebula/forma>, version 0.4.6. Give its path in `FORMA`.
+- BoneDry makes the rigs: <https://github.com/wrong-nebula/bonedry>. The engine reads version 2 of `.bdc`. Commit `a2cc208` of BoneDry does not write that version without changes. Give the path of a BoneDry that writes it in `BONEDRY`.
+- `uv` runs the Python scripts.
