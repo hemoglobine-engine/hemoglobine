@@ -71,7 +71,7 @@ mkdir -p samples/station/out && blood build station.main -o samples/station/out/
 mkdir -p samples/town/out && blood build town.main -o samples/town/out/town && samples/town/out/town
 ```
 
-`samples/tunes` is a night in a taxi, in the terminal: a radio with three stations, a dial, a tunnel, and two tapes. A folder after the name adds the music files in it.
+`samples/tunes` is a night in a taxi, in the terminal: a radio with three stations, a dial, a tunnel, and two tapes. A folder after the name adds the music files in it. With `--sound` the night runs in real time, and you hear the tapes, the rain and the keys.
 
 ```zsh
 mkdir -p samples/tunes/out && blood build tunes.main -o samples/tunes/out/tunes && samples/tunes/out/tunes
