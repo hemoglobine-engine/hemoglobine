@@ -65,13 +65,13 @@ samples/room/run.sh
 
 `run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
 
-`samples/animation` is one person in a yard with a ramp, steps and crates, in first and third person. It walks, runs, crouches, jumps, smokes, throws a stone, holds and reloads a rifle and gets up from the ground, in four bodies. `--creature dog --picture FILE` shows a dog. It needs the clips that `samples/studio` writes to `assets/animation/built`. `samples/animation/models.sh` makes its models, also one for each prop of `assets/props`.
+`samples/animation` is one person in a small level with a ramp, steps and crates, in first and third person, with keyboard and mouse or a gamepad. It walks, runs, crouches, jumps, smokes, throws a stone, holds and reloads a rifle and gets up from the ground, in four bodies. `--creature dog --picture FILE` shows a dog. It needs the clips that `samples/studio` writes to `assets/animation/built`. `samples/animation/models.sh` makes its models, also one for each prop of `assets/props`.
 
 ```zsh
 samples/animation/run.sh
 ```
 
-`samples/studio/run.sh live [NAME]` opens the animation studio. It plays each clip, shows its keys, foot contacts and faults, and changes the source with the mouse. A clip, a prop or a style that changes on disk is loaded again at once. [`docs/animation.md`](docs/animation.md) explains how to add an animation, a creature or a piece of clothing.
+`samples/studio/run.sh live [NAME]` opens the animation studio. It plays each clip, shows its keyframes, foot contacts and issues, and changes the source with the mouse. A clip, a prop or a style that changes on disk is loaded again at once. [`docs/animation.md`](docs/animation.md) explains how to add an animation, a creature or a piece of clothing.
 
 The other samples run in the terminal. This command builds and runs one of them. Put its name in the first line, and arguments at the end of the second line.
 

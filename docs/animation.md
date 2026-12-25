@@ -49,9 +49,9 @@ A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with it
 
 ## Correct an animation by hand
 
-`samples/studio/run.sh live NAME --front` opens the window. `/` shows the keys.
+`samples/studio/run.sh live NAME --front` opens the window. `/` shows or hides the shortcuts.
 
-1. Drag a blue point: a hand, an elbow, a foot, the hips or the look. Drag a key on the timeline.
+1. Drag a blue control: a hand, an elbow, a foot, the hips or the look target. Drag a keyframe on the timeline.
 2. A draft shows at once. The whole clip and its check follow after some seconds.
 3. Press A when the clip is good. The studio approves it as soon as it passes the check. The clip becomes an example, and it keeps the style of that moment for ever.
 4. Run `samples/studio/run.sh learn`. It compares the first version of each approved clip with the approved one. It changes the numbers of `style.json` that explain the difference: delays, ease, stiffness of each group, the relaxed posture.

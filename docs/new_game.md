@@ -90,6 +90,79 @@ let spark_styles = [effects_view.ParticleStyle { color: math.Vec3.new(14.0, 7.0,
 
 A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`, `draw_opaque`, `begin_scene_pass`, `draw_output`. `draw` calls all four.
 
+## A character with clothes
+
+The body, the clothes and the clips of the engine lie in `engine/assets`. Add this folder to the last line of the `app.sh` of your game, so that the app bundle holds it too.
+
+Load the character once. It needs no model group:
+
+```blood
+let assets = "engine/assets"
+let skeleton = armature.Skeleton.load("$assets/skeletons/humanoid.json")?
+let body_mesh = character_mesh.BodyMesh.load("$assets/bodies/human.mesh", skeleton)?
+let features = character_mesh.Features.load("$assets/bodies/human.features.json", skeleton)?
+let wardrobe = character_mesh.garments("$assets/clothes/clothes.json", skeleton, body_mesh)?
+let outfit: Vec<u64> = []
+for i in 0..wardrobe.len() { if ["field_jacket", "trousers", "boots"].any({ name => name == wardrobe[i].data.name }) { outfit.push(i) } }
+let character = character_mesh.Character.new(skeleton, body_mesh, features, character_mesh.Shape {}, wardrobe, outfit)?
+let model = app.renderer.character_draws.add(app.renderer.gpu, character)
+app.renderer.characters.push(character_renderer.CharacterInstance { model, matrices: [] })
+
+let animations = animation.AnimationSet.load(skeleton, "$assets/animation/built", "$assets/animation/humanoid.masks.json", "$assets/animation/humanoid.states.json")?
+let animator = animation.Animator.new(skeleton, animations)
+let foot_ik = animation.FootIk.new(skeleton, animation.FootIkData {})
+let camera_anchor = animation.CameraAnchor.new(animation.CameraData {})
+let pose = skeleton.rest_pose()
+let world_pose = skeleton.rest_pose()
+let foot_probes: Vec<math.Vec3> = []
+let foot_grounds: Vec<animation.FootGround> = []
+```
+
+The game owns `position`, `velocity` and `yaw`. In each rule step it moves them, then it poses the body:
+
+```blood
+let (sine, cosine) = std.f32.sin_cos(yaw)
+animator.parameters.set_number("velocity_x", velocity.x * cosine - velocity.y * sine)?
+animator.parameters.set_number("velocity_y", -velocity.x * sine - velocity.y * cosine)?
+animator.parameters.set_number("speed", velocity.length())?
+animator.parameters.set_bool("grounded", true)?
+animator.step(skeleton, animations, app.steps.seconds)
+skeleton.apply(animator.output(), mut pose)
+
+let root = armature.Transform { p: position, q: math.Quat.from_rotation_y(yaw) }
+foot_ik.probes(pose, root, mut foot_probes)
+foot_grounds.clear()
+for probe in foot_probes { foot_grounds.push(animation.FootGround { height: level.ground_height(probe.x, probe.z), normal: math.Vec3.Y }) }
+foot_ik.step(skeleton, mut pose, root, foot_grounds, animator.planted, 1.0, app.steps.seconds)
+camera_anchor.step(skeleton, pose, app.steps.seconds)
+for i in 0..pose.global.len() { world_pose.global[i] = root.mul(pose.global[i]) }
+```
+
+In each frame it gives the pose to the renderer. `rig` is a `camera_rig.Rig.new_third_person(camera_rig.Config {}, ground_position, heading)`, and `rig.rotate` turns it with the mouse or the stick:
+
+```blood
+character.matrices(world_pose, mut app.renderer.characters[0].matrices)
+let target = camera_rig.FollowTarget { position: math.Vec2.new(position.x, position.z), foot_height: position.y, move_direction: velocity, steering: .Keys }
+let view = rig.update(level, target, app.canvas.w, app.canvas.h, context.dt)
+let _ = app.begin_scene(view)
+```
+
+For first person, the camera sits at the eyes and the head is hidden:
+
+```blood
+let back = camera_rig.backward_direction(rig.yaw, rig.third_person.pitch)
+let view = camera_rig.camera_from_yaw(root.point(camera_anchor.at), back, rig.yaw, 0.62, 0.03)
+app.renderer.characters[0].hidden_parts = character.head
+```
+
+- `level` is a struct of your game. `level.ground_height` is your own function. For the camera, `level` implements `interfaces.Terrain`, `interfaces.RayTest`, `camera_rig.ViewBounds` and `camera_rig.CollisionQuery`. `samples/animation/level.blood` shows all of them.
+- `velocity` lies on the ground: its `x` is east and its `y` is south. The parameters `velocity_x` and `velocity_y` are the speed to the right and forward, as the body sees it.
+- The names of the parameters come from `humanoid.states.json`. `crouch`, `fall_speed` and the trigger `jump` are there too. `animator.parameters.fire("jump")?` fires a trigger.
+- `animator.play(animations, "upper_body", "smoke", animation.PlayOptions {})?` plays a clip over the walk.
+- Keep the poses of the last two steps and show the pose between them with `app.steps.fraction`. Otherwise the body stutters on a fast screen.
+- In third person, set `hidden_parts` back to 0. `animation.fit_view` turns the trunk and the arms with the camera, so that the hands show in first person.
+- `samples/animation` does all of this, with jumps, stairs, props and four bodies.
+
 ## Tools for development
 
 - Set `AppConfig.log_folder`, and `App.log` writes a file there with the name of the program. The log of the run before lies beside it as `.previous.log`. In an app bundle take `platform.data_folder("My Game")`, because the folder must be writable.
