@@ -70,7 +70,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `asset_cache` | A mapped cache file for generated data: a key from its sources and from the code that bakes it, groups that are built once, tables, words. A read of a missing entry or of another type stops the program | |
 | `placed_objects` | The instances in a level: lookup near a point, moved, hidden or changed instances, pools that grow when the game places more, and which instance belongs to which object | `polygons` |
 | `appearance` | The looks of a person: features from a name, equipment slots and what lies under them, clothes fitted to the body, one skinned mesh | `data_tables`, `models`, `rand` |
-| `pathfinding` | Path search on foot and on wheels, links such as jumps and ladders, search on a second task, cached paths, and all cells within a movement cost, on a flat map or on the ground and on floors | `asset_cache`, `interfaces` |
+| `pathfinding` | Path search on foot and on wheels, links such as jumps and ladders, search on a second task, cached paths, the trail that a leader walked, and all cells within a movement cost, on a flat map or on the ground and on floors | `asset_cache`, `interfaces` |
 | `locomotion` | Procedural movement of any rig on legs, on wings or on wheels: gaits, foot planting, IK, joint limits, springs, additive layers | `interfaces`, `skeleton` |
 | `effects` | Effects that change no rule: particles, droplets, surface marks, footprints, ripples, tracers, throws, ropes | `geometry`, `rand` |
 | `destruction` | Hit points of objects, their damage stages, falling trees and bridges, a pool of destructible objects | `copy_on_write`, `interfaces` |
