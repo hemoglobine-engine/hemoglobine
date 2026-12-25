@@ -16,7 +16,7 @@ The new game is a copy of `samples/starter`: a ball that rolls, jumps and collec
 |---|---|
 | `rules.blood` | The state that a save holds, and one fixed step |
 | `commands.blood` | The actions and their keys |
-| `menu.blood` | The texts of the menus and the settings |
+| `menu.blood` | The texts of the menus, the settings and the page with the keys |
 | `game.blood` | One frame: saves, input, menu, steps, scene |
 | `main.blood` | The window, a script without a window, and the save worker |
 
@@ -267,6 +267,8 @@ All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.
 - A game without `App` calls `Actions.update` with `keeps_for_steps: true` when its steps read presses.
 - `ActionMap.key_label(action, app.input.last_device)` gives the name of the key for a hint on the screen. `last_device` is the keyboard or the gamepad, whichever the player used last.
 - The screens of the engine take `controls.Actions<controls.MenuAction>`. Give the game one action `Menu(controls.MenuAction)`, bind it with `controls.default_menu_bindings`, and read it with `Actions.select`. `samples/room/keys.blood` shows this.
+- `menus.BindingsPage` is a ready page where the player changes the keys. A game with its own look gives rectangles to `menus.BindingEditor` and draws them itself. When the new key belongs to another action, the two actions swap their keys.
+- `ActionMap.save` writes only the bindings that the player changed, and `ActionMap.load` reads them at the start. `ActionMap.reset` gives the default ones back. `samples/starter` shows the page and the file.
 - `Window.rumble` shakes the gamepad.
 
 ## Saves

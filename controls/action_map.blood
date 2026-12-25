@@ -9,9 +9,13 @@ pub struct Action<A, C> {
     pub bindings: Vec<Binding>
 }
 
-pub struct ActionMap<A, C> { pub actions: Vec<Action<A, C>> }
+pub struct ActionMap<A, C> { pub actions: Vec<Action<A, C>>, defaults: Vec<Vec<Binding>> }
 
-pub fn ActionMap.new<A: Eq + std.Clone + std.Storable, C: Eq + std.Clone + std.Storable>(move actions: Vec<Action<A, C>>) -> ActionMap<A, C> { ActionMap { actions: move actions } }
+/// The bindings of `actions` are the default ones.
+pub fn ActionMap.new<A: Eq + std.Clone + std.Storable, C: Eq + std.Clone + std.Storable>(move actions: Vec<Action<A, C>>) -> ActionMap<A, C> {
+    let defaults: Vec<Vec<Binding>> = [action.bindings.clone() for action in actions]
+    ActionMap { actions: move actions, defaults: move defaults }
+}
 
 priv fn Action.shares_context<A: Eq + std.Clone + std.Storable, C: Eq + std.Clone + std.Storable>(action: Action<A, C>, other: Action<A, C>) -> bool {
     for context in action.contexts { if other.contexts.contains(context) { return true } }
@@ -32,17 +36,50 @@ pub fn ActionMap.find_name<A: Eq + std.Clone + std.Storable, C: Eq + std.Clone +
     .None
 }
 
-/// Gives an entry a new binding in place of its bindings on the same device. Returns the entry that lost this binding.
+/// The first entry of an action.
+pub fn ActionMap.find_action<A: Eq + std.Clone + std.Storable, C: Eq + std.Clone + std.Storable>(map: ActionMap<A, C>, id: A) -> Option<u64> {
+    for i in 0..map.actions.len() { if map.actions[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Action.first_binding<A: Eq + std.Clone + std.Storable, C: Eq + std.Clone + std.Storable>(action: Action<A, C>, is_gamepad: bool) -> Option<Binding> {
+    for binding in action.bindings { if binding.is_gamepad() == is_gamepad { return .Some(binding) } }
+    .None
+}
+
+priv fn ActionMap.is_taken<A: Eq + std.Clone + std.Storable, C: Eq + std.Clone + std.Storable>(map: ActionMap<A, C>, entry: u64, binding: Binding) -> bool {
+    for i in 0..map.actions.len() { if i != entry && map.actions[i].bindings.contains(binding) && map.actions[i].shares_context(map.actions[entry]) { return true } }
+    false
+}
+
+/// Gives an entry a new binding in place of its bindings on the same device. An entry that loses its last binding this way gets the old one in exchange. Returns the entry that lost this binding.
 pub fn ActionMap.bind<A: Eq + std.Clone + std.Storable, C: Eq + std.Clone + std.Storable>(mut map: ActionMap<A, C>, entry: u64, binding: Binding) -> Option<u64> {
+    let old = map.actions[entry].first_binding(binding.is_gamepad())
+    map.actions[entry].bindings.retain({ other => other.is_gamepad() != binding.is_gamepad() })
+    map.actions[entry].bindings.push(binding)
     let lost: Option<u64> = .None
     for i in 0..map.actions.len() {
         if i == entry || !map.actions[i].bindings.contains(binding) || !map.actions[i].shares_context(map.actions[entry]) { continue }
         map.actions[i].bindings.retain({ other => other != binding })
         lost = .Some(i)
+        if map.actions[i].first_binding(binding.is_gamepad()).is_some() { continue }
+        if old is .Some(free) { if !map.is_taken(i, free) { map.actions[i].bindings.push(free) } }
     }
-    map.actions[entry].bindings.retain({ other => other.is_gamepad() != binding.is_gamepad() })
-    map.actions[entry].bindings.push(binding)
     lost
+}
+
+/// Gives each entry its default bindings.
+pub fn ActionMap.reset<A: Eq + std.Clone + std.Storable, C: Eq + std.Clone + std.Storable>(mut map: ActionMap<A, C>) { for i in 0..map.actions.len() { map.actions[i].bindings = map.defaults[i].clone() } }
+
+priv fn is_same(bindings: [Binding], others: [Binding]) -> bool {
+    if bindings.len() != others.len() { return false }
+    for i in 0..bindings.len() { if bindings[i] != others[i] { return false } }
+    true
+}
+
+pub fn ActionMap.is_default<A: Eq + std.Clone + std.Storable, C: Eq + std.Clone + std.Storable>(map: ActionMap<A, C>) -> bool {
+    for i in 0..map.actions.len() { if !is_same(map.actions[i].bindings, map.defaults[i]) { return false } }
+    true
 }
 
 /// The label of the first binding on the device, or of the first binding at all when the device has none.
@@ -73,30 +110,51 @@ pub fn ActionMap.find_conflict<A: Eq + std.Clone + std.Storable, C: Eq + std.Clo
     .None
 }
 
-/// Reads the player's own bindings over the default ones. No file means the default bindings.
+/// Reads the player's own bindings over the default ones. No file means the default bindings, and so does a file with a fault.
+/// A default binding that the player gave to another action goes away, so a new version of the game can add actions.
 pub fn ActionMap.load<A: Eq + std.Clone + std.Storable, C: Eq + std.Clone + std.Storable>(mut map: ActionMap<A, C>, path: str) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    map.reset()
     let value = data_tables.read_json(path) catch { std.sys.IoError { kind: .NotFound, .. } => return, _ => ? }
+    let is_own: Vec<bool> = Vec.filled(map.actions.len(), false)
+    let own_bindings: Vec<(u64, Vec<Binding>)> = []
     for name in data_tables.object_keys(value) {
         let .Some(entry) = map.find_name(name) else { fail data_tables.make_error("$path: unknown action $name") }
         let .Some(list) = value.get_view(name) else { continue }
-        if !list.is_array() { fail data_tables.make_error("$path: $name needs a list of bindings") }
-        let bindings: Vec<Binding> = []
-        for i in 0..list.len() {
-            let text = if list.at_view(i) is .Some(item) { item.as_str() ?? "" } else { "" }
-            let .Some(binding) = Binding.from_text(text) else { fail data_tables.make_error("$path: $name has the unknown binding \"$text\"") }
-            bindings.push(binding)
-        }
-        map.actions[entry].bindings = move bindings
+        own_bindings.push((entry, read_bindings(list, "$path: $name")?))
+        is_own[entry] = true
     }
-    if map.find_conflict() is .Some((first, second)) { fail data_tables.make_error("$path: ${map.actions[first].name} and ${map.actions[second].name} have the same binding") }
+    for i in 0..own_bindings.len() { map.actions[own_bindings[i].0].bindings = own_bindings[i].1.clone() }
+    for i in 0..map.actions.len() {
+        if is_own[i] { continue }
+        for own in own_bindings { if map.actions[i].shares_context(map.actions[own.0]) { map.actions[i].bindings.retain({ binding => !own.1.contains(binding) }) } }
+    }
+    if map.find_conflict() is .Some((first, second)) {
+        let message = "$path: ${map.actions[first].name} and ${map.actions[second].name} have the same binding"
+        map.reset()
+        fail data_tables.make_error(message)
+    }
 }
 
+priv fn read_bindings(list: std.json.Value, place: str) -> Vec<Binding> fails { data_tables.DataError } {
+    if !list.is_array() { fail data_tables.make_error("$place needs a list of bindings") }
+    let bindings: Vec<Binding> = []
+    for i in 0..list.len() {
+        let text = if list.at_view(i) is .Some(item) { item.as_str() ?? "" } else { "" }
+        let .Some(binding) = Binding.from_text(text) else { fail data_tables.make_error("$place has the unknown binding \"$text\"") }
+        bindings.push(binding)
+    }
+    bindings
+}
+
+/// Writes the bindings that differ from the default ones.
 pub fn ActionMap.save<A: Eq + std.Clone + std.Storable, C: Eq + std.Clone + std.Storable>(map: ActionMap<A, C>, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let rows: Vec<str> = []
-    for action in map.actions {
+    for i in 0..map.actions.len() {
+        if is_same(map.actions[i].bindings, map.defaults[i]) { continue }
         let bindings: Vec<str> = []
-        for binding in action.bindings { bindings.push(if binding == .Key(.Backslash) { "\"key:\\\\\"" } else { "\"${binding.to_text()}\"" }) }
-        rows.push("  \"${action.name}\": [${std.text.join(bindings, ", ")}]")
+        for binding in map.actions[i].bindings { bindings.push(if binding == .Key(.Backslash) { "\"key:\\\\\"" } else { "\"${binding.to_text()}\"" }) }
+        rows.push("  \"${map.actions[i].name}\": [${std.text.join(bindings, ", ")}]")
     }
+    if (try std.path.parent(path)).ok() is .Some(folder) { if folder != "" { std.sys.Fs.make_dir_all(folder)? } }
     std.sys.Fs.write_atomic(path, std.bytes.of_str("{\n${std.text.join(rows, ",\n")}\n}\n"))?
 }
