@@ -13,6 +13,7 @@ pub struct KeyState {
     pub rests: Vec<Rest> = []
     pub steps: Vec<(f32, f32)>
     pub hands: Vec<Option<HandGoal>>
+    pub loose: Vec<bool>
     pub gestures: Vec<str>
     pub body: BodyState
     pub look: LookKey
@@ -26,7 +27,7 @@ pub struct HeldPose { pub prop: u64, pub hand: u64, pub from: f32, pub to: f32, 
 
 pub struct TakenGrip { pub name: str, pub pose: grip.HandPose }
 
-pub struct Plan { pub keys: Vec<KeyState>, pub held: Vec<HeldPose>, pub taken: Vec<TakenGrip>, pub length: f32, pub posture: Vec<f32>, pub crouch: f32, pub loops: bool = false, pub parts: Vec<u64> = [] }
+pub struct Plan { pub keys: Vec<KeyState>, pub held: Vec<HeldPose>, pub taken: Vec<TakenGrip>, pub length: f32, pub posture: Vec<f32>, pub crouch: f32, pub loops: bool = false, pub parts: Vec<u64> = [], pub travel: Travel = Travel {} }
 
 const DEGREE: f32 = 0.017453292
 priv const KEY_PRIOR: f32 = 3.5
@@ -53,13 +54,14 @@ fn same_numbers(a: [f32], b: [f32]) -> bool {
 
 pub fn Plan.new(kit: Kit, source: ClipSource) -> Plan fails { data_tables.DataError } {
     if source.keys.len() == 0 { fail data_tables.make_error("${source.name} has no keys") }
+    if !source.moves && (source.speed_at_start != 0.0 || source.speed_at_end != 0.0) { fail data_tables.make_error("${source.name}: a speed at the start or at the end needs \"moves\": true") }
     let posture: view Posture = kit.style.postures[find_posture(kit, source.posture)?]
     let angles = kit.rig.rest_angles()
     for a in posture.angles { angles[kit.rig.dof(a.dof)?.to_u64()] = a.degrees * DEGREE }
     angles[1] -= posture.crouch
     let now = KeyState {
         time: 0.0, leaves: 0.0, pass: false, airborne: false, lag: 1.0, feet: [FootPose { x: 0.0, z: station(kit.rig, f), yaw: 0.0, pitch: 0.0, lift: 0.0 } for f in 0..kit.rig.feet.len()],
-        steps: [(0.12, 0.92) for _ in 0..kit.rig.feet.len()], hands: [Option<HandGoal>.None for _ in 0..kit.rig.hands.len()], gestures: ["relaxed" for _ in 0..kit.rig.hands.len()],
+        steps: [(0.12, 0.92) for _ in 0..kit.rig.feet.len()], hands: [Option<HandGoal>.None for _ in 0..kit.rig.hands.len()], loose: [false for _ in 0..kit.rig.hands.len()], gestures: ["relaxed" for _ in 0..kit.rig.hands.len()],
         body: BodyState {}, look: LookKey { at: [0.0, eye_level(kit.rig), -12.0], weight: 0.5 }, angles: [a for a in angles], named: Vec.filled(part_count(kit.rig), true)
     }
     place_feet(kit, posture.feet, mut now)?
@@ -82,13 +84,15 @@ pub fn Plan.new(kit: Kit, source: ClipSource) -> Plan fails { data_tables.DataEr
         now.rests = [Rest.new(kit.rig, rest)? for rest in key.rests]
         for hand in key.hands {
             let h = kit.hand(hand.hand)?
-            if hand.gesture != "" { now.gestures[h] = hand.gesture.clone() }
+            if hand.gesture != "" { now.gestures[h] = hand.gesture.clone() } else if hand.free { now.gestures[h] = "relaxed" } else if hand.lies_flat() { now.gestures[h] = "push" }
+            if hand.free || !gesture_only(hand) { now.loose[h] = hand.free }
             if hand.free { now.hands[h] = .None } else if !gesture_only(hand) { 
                 let first = i
                 if now.hands[h] is .Some(old) { if old.data.same_place(hand) { first = old.key } }
                 now.hands[h] = .Some(HandGoal { key: first, data: hand.clone() })
             }
         }
+        for h in 0..now.loose.len() { if now.loose[h] { now.named[LIMB_PARTS + h] = true } }
         if key.body is .Some(body) { now.body.follow(body) }
         if key.look is .Some(look) { now.look = look.clone() }
         keys.push(now.clone())
@@ -122,7 +126,8 @@ pub fn Plan.new(kit: Kit, source: ClipSource) -> Plan fails { data_tables.DataEr
         let h = kit.hand(hand.hand)?
         taken.push(TakenGrip { name: hand.grip.clone(), pose: grip.fit(kit.rig, h, kit.props[kit.prop(prop)?], name, kit.gestures)?.pose.clone() })
     } }
-    let plan = Plan { keys: move keys, held: move held, taken: move taken, length, posture: move angles, crouch: posture.crouch, loops: source.loops, parts: dof_parts(kit.rig)? }
+    let travel = Travel.of(keys[keys.len() - 1], source)
+    let plan = Plan { keys: move keys, held: move held, taken: move taken, length, posture: move angles, crouch: posture.crouch, loops: source.loops, parts: dof_parts(kit.rig)?, travel }
     plan.solve_keys(kit)?
     plan
 }
@@ -159,6 +164,8 @@ priv fn HandKey.offset(key: HandKey) -> armature.Transform {
     armature.Transform { p: armature.vec3(key.at, math.Vec3.ZERO), q: turn }
 }
 
+fn HandKey.lies_flat(key: HandKey) -> bool { key.contact && key.point == "palm" && key.to == "world" && key.out.len() == 0 }
+
 pub struct Target { pub from: ik.Anchor, pub to: ik.Anchor, pub full: bool, pub aims: bool, pub turn: Option<math.Quat> = .None, pub firm: f32 = 1.0 }
 
 priv fn split(name: str) -> (str, str) fails { data_tables.DataError } {
@@ -182,6 +189,9 @@ pub fn Plan.target(plan: Plan, kit: Kit, hand: u64, key: HandKey, time: f32) -> 
     let from = plan.point(kit, hand, key.point, time)?
     let base = if key.to == "world" { ik.Anchor.world(armature.Transform.IDENTITY) } else if key.to.contains(".") { plan.point(kit, 1 - hand, key.to, time)? } else {
         ik.Anchor.site(kit.rig, kit.rig.site(key.to)?)
+    }
+    if key.lies_flat() {
+        return Target { from, to: base.with(key.offset()), full: false, aims: false, firm: CONTACT }
     }
     if key.world_turn {
         let turn = key.offset().q

@@ -8,7 +8,7 @@ An author never writes the angle of a joint. The author writes goals: which hand
 2. **Sources are JSON.** A key of a bone in a `.bd` file is the thing that goes wrong, and a `.bd` file cannot see a prop. The studio must also write its corrections back into the source. A `.bdc` clip can still be converted and must pass the same checker.
 3. **Bone names of the Unreal mannequin**: `pelvis`, `spine_01` to `spine_05`, `clavicle_l`, `upperarm_l`, `lowerarm_l`, `hand_l`, `index_01_l`, `thigh_l`, `calf_l`, `foot_l`, `ball_l`, and twist bones. Clips from other tools fit without a table.
 4. **Joint limits in one form.** Each joint has three axes: flex, side and twist. Each axis has a lowest and a highest angle. A hinge has only flex. The solver works directly with these angles, so a pose outside the limits cannot come out.
-5. **The clip is solved as one piece**, not frame by frame. First a plan moves the centre of mass over the feet, the hands or the knees that carry it. Then the solver holds the contacts, keeps the balance and keeps the motion smooth over all frames at the same time. So the weight shifts before a foot leaves the ground. This happens only between keys that name the hips.
+5. **The clip is solved as one piece**, not frame by frame. First a plan moves the centre of mass over the feet, the hands or the knees that carry it. Then the solver holds the contacts, keeps the balance and keeps the motion smooth over all frames at the same time. So the weight shifts before a foot leaves the ground. This happens only between keys that name the hips. In a clip that does not loop and in which nobody lies, the build then measures the pressure under the feet again with the swinging limbs in it, moves the hips and solves again, four times at most, and keeps the pass with the least pressure outside the feet.
 6. **Style is data.** Delay from the trunk to the fingers, ease, overshoot, the spread of a bend over the spine and the lead of the head are numbers in `style.json`. The studio learns them from the clips that a person has corrected, and each other clip gets them at the next build.
 
 ## Modules
@@ -48,6 +48,8 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
 1. Write `assets/animation/clips/NAME.json`. Copy `smoke.json` for one hand, `rifle_ready.json` for two hands, `throw_stone.json` for the whole body, `rifle_reload.json` for a thing that changes its place, `get_up.json` for a body on the ground, `death_forward.json` for a body that falls.
 2. Write keys, not poses. A key has a `time` in seconds and only what changes at that time:
    - `hands`: which `point` of the hand or of the held prop goes `to` which site (`mouth`, `chest`, `world`), and `at` which place.
+   - A hand with `free` has no place. Its arm hangs from the shoulder by its weight, and swings with the motion of the body like a damped pendulum (`hanging_arms.blood`). It stays free until a key gives the hand a goal.
+   - A palm with `contact` and without `out` lies flat on its surface, with the fingers forward. When the shoulder stands too high above the hand for the wrist, the hand rolls over its knuckles.
    - `out` and `up` of a hand turn it. `out` is where the point looks. For the `palm`, `out` is where the palm looks, and `up` is the side of the thumb, not the fingers.
      A wrist bends back by 68 degrees at most, so a flat palm cannot stay on the ground when the shoulder passes over it. Let the hand roll over its fingers: turn `out` back by the angle of the roll (25 degrees in `get_up.json`), raise `at` so that the knuckles stay in place, and name the gesture `push`, which bends the fingers back by 20 degrees at the knuckles.
      A hand on the ground carries weight only from a key to the next one with the same goal and the same gesture.
@@ -59,6 +61,7 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
    - `rests`: the parts of the body that lie on the ground and carry weight, such as `chest`, `hip_l` or `knee_r`, each with a place `at: [x, z]`. A part that rests in two keys at two places slides from one to the other.
    - `look`: where the eyes go.
    - `pass`: the motion goes through this key without a stop.
+   - A clip with `"moves": true` can begin or end while the body moves. `speed_at_start` and `speed_at_end` beside `moves` name the speed in metres a second along the way of the clip. Give `pass` to the first or the last key then. The root and the hips begin or end at that speed, and a foot in the air goes through its keys without a stop. Without a speed the clip begins and ends at rest, and a foot in the air stops at each key.
 3. Name the held props in `held`, with a grip of the prop. Never write an angle of a finger. A hand comes to a prop along the normal of its palm, opens before the grip and closes at the grip. No key has to say that.
 4. Build and check it: `samples/studio/run.sh build NAME`. The command names each fault with its time and its limit. Below the faults of a refused clip it prints the six largest costs at the time of the first fault, each with the name of its rule. The rule with the largest cost is the one to change.
 5. Correct the goals until the check says `passed`. `samples/studio/run.sh keys NAME FILE` shows the key poses, and what each goal costs. Two large numbers are two goals that pull against each other.
@@ -69,13 +72,21 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
 
 Never call a clip good before steps 4, 6 and 9. Never loosen a limit to pass the check.
 
-A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with its speed, its cycle and the share of time on the ground. The arms follow the legs: a hand is most ahead when the foot of the other side is. `clearance` is the height of the foot in the air, and `clearance_pace` moves its highest point: below 0.8 it comes earlier. The height of the hips has no field: the generator computes it from the legs, for each body. In a walk the hips ride as high as the carrying leg allows. The knee is almost straight at the landing, gives way under the load, and has the bend `stance_knee` in the middle of the stance. The foot that leaves rolls further off the ground when its leg is too short for that height. `stance_knee` counts in degrees from the leg at rest (8). Only a crouched gait needs its own. Then add it to a blend space in `humanoid.states.json`.
+A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with its speed and its cycle. The legs give the time on the ground, and `duty` in the file is an error. The arms follow the legs: a hand is most ahead when the foot of the other side is. `clearance` is the height of the foot in the air, and `clearance_pace` moves its highest point: below 0.8 it comes earlier. The height of the hips has no field: the generator computes it from the legs, for each body. In a walk the hips ride as high as the carrying leg allows. The knee is almost straight at the landing, gives way under the load, and has the bend `stance_knee` in the middle of the stance. The foot that leaves rolls further off the ground when its leg is too short for that height. `stance_knee` counts in degrees from the leg at rest (8). Only a crouched gait needs its own. Then add it to a blend space in `humanoid.states.json`.
 
-In a gait with a flight (`duty` below 0.5), the height of the body follows from the time when each foot lands and from its own `duty`. `pitch` rocks the trunk about the centre of mass once in each cycle: `middle` and `degrees` lean it forward, and `at` is the phase at which the chest is lowest. A gallop needs it: the chest is up when the hind legs push, and down when the fore legs carry. `rounds` (60) is the most rounds that the solver may take. The studio prints how many it took: at the limit the solve was cut off, so give a gallop more.
+The time that a foot stays on the ground is the length of its sweep divided by the speed (`ground_time.blood`). The sweep is the farthest that the ankle reaches ahead at the landing (`strike`) and behind at the lift (`push`), inside the limits of the hip and the knee. The leg must stay out of the trunk. A fore leg and a hind leg on the same line meet at most in the middle between them. The rest of the cycle must be enough to swing the leg forward: 1.2 times the root of its length over gravity.
+
+- `"flight": true` is a gait with a flight: a run, a trot, a hop. All feet leave the ground, each foot stays down for at most 0.44 of the cycle, and the legs together carry at most 2.5 times the weight. In a gait without it a foot stays down for 0.52 to 0.64 of the cycle.
+- When the cycle does not fit, the generator changes it. When no cycle fits, it refuses the speed and names the highest one.
+- `load_share` of a foot makes its time shorter, for a limp.
+- `forward` moves the middle of the sweep, as far as the reach allows.
+- `samples/studio/run.sh strides --creature NAME` prints the sweep, the time, the cycle and the highest speed of each gait.
+
+In a gait with a flight, the height of the body follows from the time when each foot lands and lifts. `pitch` rocks the trunk about the centre of mass once in each cycle: `middle` and `degrees` lean it forward, and `at` is the phase at which the chest is lowest. A gallop needs it: the chest is up when the hind legs push, and down when the fore legs carry. `rounds` (60) is the most rounds that the solver may take. The studio prints how many it took: at the limit the solve was cut off, so give a gallop more.
 
 A gait also makes the motions that repeat without a step. `swings` moves a joint by a cosine: `middle` and `degrees` give its range, `times` how often it goes in one cycle, and `at` the phase of its highest value.
 
-- `"duty": 1` with `"speed": 0` keeps all feet on the ground, for an animal that stands, grazes or beats its wings on the spot.
+- `"speed": 0` without a flight keeps all feet on the ground, for an animal that stands, grazes or beats its wings on the spot.
 - `"airborne": true` gives the feet no goal and the check no ground. The legs keep the angles of the posture, and the body keeps its height. A wing beat, a glide and a swim are such gaits. A creature without feet needs it in all its gaits.
 - `look` is the weight of the look straight ahead (1). Give 0 when the posture says where the head is.
 - `hip_drop` lowers the hip of the leg that swings, in degrees.
@@ -134,7 +145,7 @@ A person is a list of sliders between -1 and 1, such as `weight`, `muscle`, `sho
 
 The dog is the example. Its files are `assets/skeletons/dog.json`, `assets/animation/dog/` and `assets/bodies/dog*`. The goose is the example of a body with two legs and two wings. It has no body mesh. The bird hops: in its gait `hop` both feet have the same `lands`. The fish has no feet, so all its gaits are `airborne`. Its length is 1, and the game scales it.
 
-1. Write `assets/skeletons/NAME.json`: bones with `flex`, `side` and `twist` limits, the mass of each part, `feet`, `limbs`, `sites` with an eye, and capsules. The origin lies on the ground under the centre of mass.
+1. Write `assets/skeletons/NAME.json`: bones with `flex`, `side` and `twist` limits, the mass of each part, `feet`, `limbs`, `sites` with an eye, and capsules. The origin lies on the ground under the centre of mass. A body with collarbones also gets `shoulders`: `{"collarbone": "clavicle_l", "arm": "upperarm_l", "from": 30, "share": 0.33, "weight": 2}`. The collarbone then stays down until the upper arm is raised `from` degrees from hanging, and takes `share` of each degree above that. An arm that cannot reach its goal otherwise may still raise it, inside the joint limit. A live reach of an arm moves the collarbone by the same rule.
 2. Write `assets/animation/NAME/`: `gaits.json`, `style.json` with one posture, `limits.json` for the checker, `states.json`, `masks.json`, `foot_ik.json` and `clips/`.
 3. Build the clips: `samples/studio/run.sh build --creature NAME`. Look at the sheets. Without a body the sheet draws the capsules.
 4. Make a body mesh with the same bone names. `assets/bodies/source/make.sh WORK dog` makes the one of the dog.
@@ -214,6 +225,12 @@ warping.step(skeleton, mut limbs, mut angles, mut pose, animation.WarpMotion { c
 - The hips lean into a hill by a fifth of its slope (`slope_lean`), and the trunk by half of that. For the height of the hips on a slope set `FootIk.slope`.
 - The turn follows the speed that the game gives. Give a speed that grows and turns with a limit, not one that jumps.
 
+## The stance of an aim
+
+The game asks for an aim in the slot `upper_body`, and never says what the feet do. The slot has `"aim_stance": "full_body"` in the states file. While the person stands still, the animator plays the clip in that slot instead, so the feet, the hips and the legs of the clip are used. When a step, a turn or another stance begins, the clip goes back to the upper body at the same time of the clip. Both ways blend with the `blend_in` of the action.
+
+The rule holds for a clip that holds a prop and keeps both feet on the ground from its first frame to its last. The request must have an `aim`, or the action must play once, such as a reload. A looped clip without an aim, such as `rifle_ready`, stays on the upper body.
+
 ## Place the hips of a person who stands or moves
 
 The game gives the hips that its stance wants, and gets the place back:
@@ -246,7 +263,7 @@ The game gives the places on its own bodies and guns. The gun points along -Z.
 
 ## What the check refuses
 
-`animation_check.check` measures each frame of a clip. The limits are in `limits.json`. `motion` in that file changes a limit of the second table. A limit that the file leaves out has the value below.
+`animation_check.check` measures a clip at 240 poses a second, whatever its own rate is. Between two frames it bends the joints as the game does. It measures the speed of a joint and the balance over 1/60 of a second. The slide of a foot counts only inside its contact, and the contact of a keyed clip begins and ends on a frame. A gait writes the exact times. `samples/studio/run.sh check [NAME ...] --creature NAME` checks the built clips without a new build. The limits are in `limits.json`. `motion` in that file changes a limit of the second table. A limit that the file leaves out has the value below.
 
 | Fault | What it means |
 |---|---|

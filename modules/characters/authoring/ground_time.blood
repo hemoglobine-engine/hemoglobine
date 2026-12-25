@@ -1,0 +1,166 @@
+namespace authoring
+
+priv const MOST_SINK: f32 = 0.06
+priv const SWING_PACE: f32 = 1.2
+priv const LEAST_WALK_DUTY: f32 = 0.52
+priv const MOST_WALK_DUTY: f32 = 0.64
+priv const MOST_FLIGHT_DUTY: f32 = 0.44
+priv const MOST_DEPTH: f32 = 0.006
+priv const MOST_LOAD: f32 = 2.5
+priv const MOST_REACH: f32 = 1.6
+priv const REACH_STEPS: u64 = 160
+priv const REACHED: f32 = 0.002
+
+@derive(Copy) pub struct LegSweep { pub ahead: f32, pub behind: f32, pub swing_time: f32 }
+
+pub fn LegSweep.length(sweep: LegSweep) -> f32 { sweep.ahead + sweep.behind }
+
+pub struct FootTime { pub foot: str, pub sweep: LegSweep, pub seconds: f32, pub duty: f32, pub forward: f32 }
+
+pub struct Stride { pub cycle: f32, pub top_speed: f32, pub fits: bool, pub feet: Vec<FootTime> }
+
+@derive(Copy) priv struct Track { front: f32, back: f32, line: f32, radius: f32 }
+
+priv fn is_named(rig: armature.Skeleton, foot: u64, name: str) -> bool {
+    let own: view str = rig.bones[rig.feet[foot].bone.to_u64()].name
+    name == "" || own.ends_with("_$name") || own.ends_with("_${name}_l") || own.ends_with("_${name}_r")
+}
+
+priv fn GaitSource.track_of(source: GaitSource, rig: armature.Skeleton, name: str) -> Track {
+    let pose = rig.rest_pose()
+    let out = Track { front: std.f32.INFINITY, back: std.f32.NEG_INFINITY, line: source.width, radius: 0.0 }
+    for foot in 0..rig.feet.len() {
+        if !is_named(rig, foot, name) { continue }
+        let f: view armature.Foot = rig.feet[foot]
+        for k in 0..f.points.len() {
+            let z = rig.site_at(pose, f.points[k]).p.z
+            out.front = std.f32.min(out.front, z)
+            out.back = std.f32.max(out.back, z)
+        }
+        let shin = rig.bones[f.bone.to_u64()].parent
+        for capsule in rig.capsules { if rig.under(capsule.bone, shin) { out.radius = std.f32.max(out.radius, std.f32.max(capsule.ra, capsule.rb)) } }
+    }
+    out
+}
+
+priv fn is_clear_of_trunk(rig: armature.Skeleton, pose: armature.Pose, limb: armature.Limb) -> bool {
+    for a in rig.capsules {
+        if !rig.under(a.bone, limb.joint) { continue }
+        for b in rig.capsules {
+            if rig.is_limb(b.bone) || !rig.collides(a.layer, b.layer) { continue }
+            if ik.touch(a, b, pose).depth > MOST_DEPTH { return false }
+        }
+    }
+    true
+}
+
+priv fn armature.Skeleton.is_limb(rig: armature.Skeleton, bone: u32) -> bool { rig.limbs.any({ limb => rig.under(bone, limb.root) }) }
+
+priv fn GaitSource.far_reach(source: GaitSource, rig: armature.Skeleton, foot: u64, limb: u64, way: f32) -> f32 {
+    let direction = math.Quat.from_rotation_y(source.direction * DEGREE)
+    let side: f32 = if rig.bones[rig.feet[foot].bone.to_u64()].rest.x < 0.0 { -1.0 } else { 1.0 }
+    let left = direction.mul_vec3(math.Vec3.NEG_X)
+    let line = left.scale(source.foot_line(side, left))
+    let angles = rig.rest_angles()
+    let pose = rig.rest_pose()
+    animation.Root { yaw: source.hips * DEGREE }.place(rig, mut angles)
+    let height = rig.bones[rig.limbs[limb].root.to_u64()].rest.y
+    angles[1] = source.standing_height(rig) - if source.flight { 0.0 } else { MOST_SINK * height }
+    rig.apply(angles, mut pose)
+    let limbs = ik.LimbSolvers.new(rig)
+    let step = height * MOST_REACH / REACH_STEPS.to_f32()
+    let pitch = if way > 0.0 { source.strike } else { source.push }
+    let far = -height * MOST_REACH * 0.5
+    for k in 0..REACH_STEPS * 3 / 2 {
+        let along = (k.to_f32() - REACH_STEPS.to_f32() * 0.5) * step
+        let at = line.add(direction.mul_vec3(math.Vec3.NEG_Z).scale(along * way))
+        let goal = sole(rig, foot, FootPose { x: at.x, z: at.z + station(rig, foot), yaw: (source.hips - side * source.toe_out) * DEGREE, pitch: pitch * DEGREE, lift: 0.0 }).foot
+        limbs.reach(rig, limb, mut angles, mut pose, goal, 1.0)
+        if pose.global[rig.limbs[limb].end.to_u64()].p.distance(goal.p) > REACHED { continue }
+        rig.apply(angles, mut pose)
+        if is_clear_of_trunk(rig, pose, rig.limbs[limb]) { far = along }
+    }
+    far
+}
+
+priv fn leg_length(rig: armature.Skeleton, limb: armature.Limb) -> f32 {
+    let joint = rig.bones[limb.joint.to_u64()].rest
+    joint.distance(rig.bones[limb.root.to_u64()].rest) + joint.distance(rig.bones[limb.end.to_u64()].rest)
+}
+
+priv fn GaitSource.sweep_of(source: GaitSource, rig: armature.Skeleton, name: str) -> LegSweep {
+    let out = LegSweep { ahead: std.f32.INFINITY, behind: std.f32.INFINITY, swing_time: 0.0 }
+    for foot in 0..rig.feet.len() { for limb in 0..rig.limbs.len() {
+        if rig.limbs[limb].end != rig.feet[foot].bone || !is_named(rig, foot, name) { continue }
+        out.ahead = std.f32.min(out.ahead, source.far_reach(rig, foot, limb, 1.0))
+        out.behind = std.f32.min(out.behind, source.far_reach(rig, foot, limb, -1.0))
+        out.swing_time = std.f32.max(out.swing_time, SWING_PACE * std.f32.sqrt(leg_length(rig, rig.limbs[limb]) / G))
+    } }
+    out
+}
+
+pub fn stride_of(source: GaitSource, rig: armature.Skeleton) -> Stride {
+    source.stride(rig)
+}
+
+priv fn GaitSource.stride(source: GaitSource, rig: armature.Skeleton) -> Stride {
+    let feet: Vec<FootTime> = []
+    let shares: Vec<f32> = []
+    if source.feet.len() == 0 {
+        feet.push(FootTime { foot: "", sweep: source.sweep_of(rig, ""), seconds: 0.0, duty: 0.0, forward: source.forward })
+        shares.push(1.0)
+    }
+    for own in source.feet {
+        let whole = source.for_foot(own)
+        feet.push(FootTime { foot: own.foot.clone(), sweep: whole.sweep_of(rig, own.foot), seconds: 0.0, duty: 0.0, forward: whole.forward })
+        shares.push(own.load_share)
+    }
+    let tracks: Vec<Track> = [source.for_foot(own).track_of(rig, own.foot) for own in source.feet]
+    for hind in 0..tracks.len() { for fore in 0..tracks.len() {
+        let (a, b) = (tracks[hind], tracks[fore])
+        if a.front <= b.back || std.f32.abs(a.line - b.line) >= a.radius + b.radius { continue }
+        let half = (a.front - b.back) * 0.5
+        feet[hind].sweep.ahead = std.f32.min(feet[hind].sweep.ahead, half)
+        feet[fore].sweep.behind = std.f32.min(feet[fore].sweep.behind, half)
+    } }
+    let swing: f32 = 0.0
+    let shortest = std.f32.INFINITY
+    let sum: f32 = 0.0
+    for foot in feet {
+        swing = std.f32.max(swing, foot.sweep.swing_time)
+        shortest = std.f32.min(shortest, foot.sweep.length())
+        sum += foot.sweep.length()
+    }
+    let legs = rig.feet.len().to_f32()
+    let mean = sum / feet.len().to_f32()
+    let speed = std.f32.max(source.speed, 1.0e-6)
+    let (least_cycle, most_cycle) = if source.flight { (swing / (1.0 - 1.0 / (legs * MOST_LOAD)), MOST_LOAD * legs * mean / speed) } else { (swing / (1.0 - LEAST_WALK_DUTY), shortest / (speed * LEAST_WALK_DUTY)) }
+    let cycle = std.f32.max(std.f32.min(source.cycle, most_cycle), least_cycle)
+    let most_duty = if source.flight { MOST_FLIGHT_DUTY } else { MOST_WALK_DUTY }
+    for i in 0..feet.len() {
+        let sweep = feet[i].sweep
+        let seconds = std.f32.min(std.f32.min(sweep.length() / speed, cycle - sweep.swing_time), most_duty * cycle) * shares[i]
+        let half = seconds * source.speed * 0.5
+        feet[i].seconds = seconds
+        feet[i].duty = seconds / cycle
+        feet[i].forward = std.f32.max(std.f32.min(feet[i].forward, sweep.ahead - half), half - sweep.behind)
+    }
+    Stride { cycle, top_speed: speed * most_cycle / least_cycle, fits: most_cycle >= least_cycle, feet: move feet }
+}
+
+fn GaitSource.with_ground_time(source: GaitSource, rig: armature.Skeleton) -> GaitSource fails { data_tables.DataError } {
+    if source.duty != 0.0 || source.feet.any({ foot => foot.duty.is_some() }) { fail data_tables.make_error("${source.name}: the legs and the speed give the time on the ground, take duty out") }
+    if source.airborne { return GaitSource { duty: 0.5, ..source.clone() } }
+    if source.speed == 0.0 && !source.flight { return GaitSource { duty: 1.0, ..source.clone() } }
+    let stride = source.stride(rig)
+    if !stride.fits { fail data_tables.make_error("${source.name}: the legs of ${rig.name} do not go ${source.speed} m/s in this gait, ${stride.top_speed} m/s is the highest speed") }
+    let out = GaitSource { cycle: stride.cycle, ..source.clone() }
+    out.duty = stride.feet.fold(0.0f32, { sum, foot => sum + foot.duty }) / stride.feet.len().to_f32()
+    if source.feet.len() == 0 { out.forward = stride.feet[0].forward }
+    for i in 0..out.feet.len() {
+        out.feet[i].duty = .Some(stride.feet[i].duty)
+        out.feet[i].forward = .Some(stride.feet[i].forward)
+    }
+    if stride.feet.all({ foot => foot.duty == stride.feet[0].duty }) { out.duty = stride.feet[0].duty }
+    out
+}
