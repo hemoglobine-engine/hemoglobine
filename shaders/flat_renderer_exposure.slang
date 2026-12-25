@@ -19,14 +19,19 @@ static const float LEAST_BRIGHTNESS = log2(0.001), MOST_BRIGHTNESS = 3;
     return float4(exp2(lerp(log2(previous_exposure[uint2(0)].r), log2(wanted), exposure_data.blend)));
 }
 
+[ForceInline] float brightness_at(int i, float mip) {
+    float2 uv = (float2(i % EXPOSURE_COLUMNS, i / EXPOSURE_COLUMNS) + 0.5) / float2(EXPOSURE_COLUMNS, EXPOSURE_ROWS);
+    return measured_brightness(sample_mip(measured_light, uv, mip).rgb);
+}
+
 [shader("fragment")]
 float4 exposure_fs(Full in) : SV_Target {
     uint width, height;
     measured_light.GetDimensions(width, height);
     float mip = max(log2(float(width) / EXPOSURE_COLUMNS), 0.0), sorted[EXPOSURE_SAMPLES];
-    for (int i = 0; i < EXPOSURE_SAMPLES; i++) {
-        float3 color = sample_mip(measured_light, (float2(i % EXPOSURE_COLUMNS, i / EXPOSURE_COLUMNS) + 0.5) / float2(EXPOSURE_COLUMNS, EXPOSURE_ROWS), mip).rgb;
-        float brightness = measured_brightness(color);
+    sorted[0] = brightness_at(0, mip);
+    for (int i = 1; i < EXPOSURE_SAMPLES; i++) {
+        float brightness = brightness_at(i, mip);
         int place = i;
         for (; place > 0 && sorted[place - 1] > brightness; place--) sorted[place] = sorted[place - 1];
         sorted[place] = brightness;
