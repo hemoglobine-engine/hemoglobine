@@ -306,6 +306,79 @@ let spark_styles = [effects_view.ParticleStyle { color: math.Vec3.new(14.0, 7.0,
 
 A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`, `draw_opaque`, `begin_scene_pass`, `draw_output`. `draw` calls all four.
 
+## A page of levels, best scores and counters
+
+`menus.ListPage` shows rows that the player can pick. A row with `is_enabled: false` is dim and gives no event. The same page is a shop or a job board: put the price in `value`.
+
+```blood
+@derive(std.Json) struct Progress { finished_levels: u64 = 0, scores: save.ScoreTable = save.ScoreTable {} }
+
+let progress = save.DataFile.open(platform.data_folder("My Game"), "progress.json", Progress {})
+let levels = menus.ListPage.new<u64>(menus.ListTexts { title: "Levels" })
+let rows = [menus.ListRow { id: i, name: "Level ${i + 1}", is_enabled: i <= progress.value.finished_levels } for i in 0..LEVEL_COUNT]
+levels.open(move rows, now)
+
+levels.update(app.canvas, app.canvas.area(), frame_seconds)
+match levels.handle_input(context) {
+    .Picked(level) => start_level(level)
+    .Back | .Nothing => ()
+}
+levels.draw(mut app.canvas, now)
+```
+
+- `Picked` leaves the page open. Call `close` when the level starts.
+- `DataFile` holds one struct outside the save slots. Change `value` and call `save()?`. Keep the struct small, because `save` writes the file in the frame.
+- Without a file `value` is the default value. If the file does not read, `load_error` names the file and the field, and the next `save` keeps the old file as `progress.json.damaged`.
+- A field that you add later needs `@std.Json(default: true)`. Without it an old file does not read.
+- `scores.add(save.ScoreRow { name, value })` returns the place in the table, from 0, or `.None` if the score is too low. For a race pass `.LowestFirst`, both to `add` and to `find_place`.
+
+The ready HUD takes plain values. Each part shows when its value is set:
+
+```blood
+let hud_state = hud.State {
+    counters: [hud.CounterState { label: "MONEY", value: money, prefix: "$" }]
+    tracker: .Some(hud.TrackerState { title: "Deliver the parcel", seconds_left: .Some(95.0), objectives: [hud.ObjectiveState { text: "Collect the boxes", progress: "2/5" }] })
+    combo: .Some(hud.ComboState { text: "x4", fraction_left: 0.6 })
+    boss: .Some(hud.BossState { name: "THE WARDEN", level: 60.0, max_value: 100.0, phase_fractions: [0.5] })
+}
+```
+
+- The combo meter and the boss bar fade out when the value is `.None`.
+- `level` and `max_value` have one unit. `phase_fractions` are marks on the boss bar from 0 to 1.
+
+## Many units and alerts
+
+`interaction.BoxSelection` selects targets with the mouse. A target is known by its `kind` and its `index`, so use the kind of the unit as `kind`.
+
+```blood
+let selection = interaction.BoxSelection.new<UnitKind>()
+
+if selection.update(context, app.renderer.view, own_units) { show_orders(selection.selected) }
+selection.draw(mut app.canvas)
+```
+
+- A click selects one target, and a box selects each target that it touches. Shift adds, and Command turns a target on or off. A double click selects all targets of that kind on the screen.
+- The left button belongs to the selection. The list holds only what the game passes, so pass only the units of the player.
+- When a unit dies, call `selection.remove(kind, index)`.
+
+`hud.Alerts` is a list with the most important alert on top:
+
+```blood
+let alerts = hud.Alerts.new<AlertKey>()
+
+alerts.set(.HungryPeople, .Warning, "People are hungry", hungry_count, now)
+alerts.add(.Raid, .Critical, "Raid", now, place: .Some(raid_position))
+alerts.update(20.0, 120.0, 260.0, now)
+if alerts.handle_input(context) is .Some(key) { if alerts.find(key) is .Some(alert) { if alert.place is .Some(place) { look_at(place) } } }
+alerts.draw(mut app.canvas, now)
+```
+
+- `set` gives the count of a state, and 0 takes the alert away. Call it in each step. `add` counts one more event of the same key.
+- A `Notice` goes away after `notice_duration` seconds. A `Warning` and a `Critical` stay until `resolve`.
+- `is_pointer_over` tells that a click belongs to the alerts.
+
+`save.IdList` keeps things that point at each other, such as people and beds. `add` returns an id that is never used again. `get`, `update` and `remove` take the id, and `rows` has all of them in the order of their ids. The list saves itself.
+
 ## A tactics game on a grid
 
 All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.cols`, plus its column.
@@ -323,6 +396,7 @@ All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.
 | Coloured cells | `indicators.AreaRenderer` and `indicators.draw_area_outline`, in the scene pass |
 | The unit under the pointer and the active unit | `ModelInstance.outline` |
 | Damage texts and health bars | `world_markers.FloatingTexts` and `world_markers.draw_health_bar` |
+| Damage texts and health bars | `world_markers.FloatingTexts` and `world_markers.draw_health_bar`. `add_amount` adds the number to the one that still shows at that place |
 | Clicks that belong to the HUD | `is_pointer_over` of `hud.Screen` and `turns_screen.Screen` |
 | Sounds with no recordings | `audio.PrototypeSound.sound_effect(.Shot)`, for `Setup.add_sound` |
 
@@ -545,6 +619,7 @@ save.Worker.release(move save_worker)
 - `app.take_save_events()` tells what is done: `Saved`, `Loaded` with the state, or `SaveFailed` and `LoadFailed` with the reason. Read the state with `state.decode<GameState>()`. The log also gets each error.
 - A number of the state must be below 100 million, because a larger one is mostly a fault of the game. Save a full u64, such as a seed or a time in milliseconds, as `save.JsonU64`. `rand.Pcg` and `rand.GameRandom` save themselves.
 - `app.saves.slot_list` is the list of slots for `menus.Screen`. `app.saves.has_unsaved_progress()` tells whether steps ran since the last save.
+- `save.SlotFiles.add_autosave_slots(count)` and `save.Manager.new(slot_count, autosave_count)` add slots for autosaves after the slots of the player. `Manager.is_autosave_due(interval_seconds)` tells when to save, and `slot_list.next_autosave_slot()` gives the unused slot or the oldest one.
 - `samples/starter` shows all of it with a small state. `samples/room` shows it with the save states of the journal, the map, the stats, the dialogue, the music, the radio and the camera.
 - `app.save` makes the text of the state in the frame. A game with a state of many megabytes uses `save.Manager` with its own type, as `samples/save_and_replay` does. Then the worker makes the text.
 
@@ -603,6 +678,8 @@ To drag a thing with the mouse in window pixels, multiply the movement by `Canva
 - `platform.data_folder("My Game")` gives the folder for saves and settings.
 - `Settings.save` makes the folder of its file. `Settings.load` fails with `NotFound` on the first start, and the default values stay.
 - `format.clock(day.hour)` gives the time as `07:05`.
+- `format.duration(seconds)` gives `2:05` or `1:02:05`, and `format.duration(seconds, 2)` gives `1:05.30` for a race. Round a countdown up first, so that it shows `0:00` only at its end.
+- `format.grouped(12400)` gives `12,400`, `format.short(12400.0)` gives `12.4k`, and `format.signed(3.0)` gives `+3`.
 
 ## Fonts and languages
 
