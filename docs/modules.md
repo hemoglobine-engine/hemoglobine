@@ -30,7 +30,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `controls` | Input actions, their key bindings, and key names for prompts | `platform` |
 | `settings` | Player settings: name, kind, default value, file | |
 | `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain`, `Navigator`, `Shape2D`. The cell grid | |
-| `data_tables` | JSON data tables, with errors that name the file and the key | |
+| `data_tables` | JSON data tables, with errors that name the file and the key. A table reader refuses a wrong type and a key that nothing reads | |
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
 | `geometry` | Small maths that all modules share: angles and directions, interpolation, smooth steps | |
 | `format` | Numbers and positions as text | |
