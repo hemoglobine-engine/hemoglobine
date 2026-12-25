@@ -314,9 +314,9 @@ A game paints the items from `ItemView.pose` and the panels from `SlotPanel.high
 
 Call `next_buffer` once a frame and write the data at once: the buffer is only lent. `current_buffer` gives a `platform.BufferRef` to bind in the same frame. A frame that bound a buffer keeps it until the GPU is done, also when the ring frees it to grow.
 
-## Owners of GPU memory
+## Owners of GPU and sound memory
 
-`platform.Buffer` and `platform.Texture` have one owner, and `free` takes them. Another place that needs the same resource keeps a `BufferRef` or a `TextureRef` from `as_ref`. `replace` frees the old resource and stores the new one. `ui.CachedMesh` and `ui.CachedImage` work in the same way.
+`platform.Buffer`, `RingBuffer`, `Texture`, `SparseHeap`, `ShaderLibrary`, `AudioClip` and `AudioFile` have one owner, and `free` takes them. Another place that needs the same buffer or texture keeps a `BufferRef` or a `TextureRef` from `as_ref`. `replace` frees the old resource and stores the new one. `Shaders.library` only lends a library. `ui.CachedMesh` and `ui.CachedImage` work in the same way.
 
 ## Shaders
 
