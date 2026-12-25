@@ -70,7 +70,7 @@ def public_fields(text):
 
 
 def entries(module):
-    for path in sorted((ROOT / module).glob("*.blood")):
+    for path in sorted(ROOT.glob(f"modules/*/{module}/*.blood")):
         if path.name.endswith("_test.blood"):
             continue
         lines, notes, position = path.read_text().split("\n"), [], 0
@@ -90,7 +90,7 @@ def entries(module):
                 if kind == "struct":
                     text = public_fields(text)
                 documents = [note for note in notes if note.startswith("//")]
-                yield kind, name, "\n".join([*documents, text]), f"{module}/{path.name}:{position + 1}"
+                yield kind, name, "\n".join([*documents, text]), f"{path.relative_to(ROOT)}:{position + 1}"
             notes = []
             position = end + 1
 

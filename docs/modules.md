@@ -1,6 +1,6 @@
 # Modules
 
-A module is one folder with one concern. The folder name is its namespace.
+A module is one folder with one concern. The folder name is its namespace. The folder lies in a group, for example `modules/rendering/camera`. The group is only for finding a module: code writes `camera.Camera`, without the group.
 
 ## Rules
 
@@ -19,6 +19,28 @@ A module is one folder with one concern. The folder name is its namespace.
 13. A name says what the thing is, in the usual words of game development. Shorten nothing that a new reader must guess.
 14. A world may lie anywhere, also at negative x and z. `interfaces.Grid.origin` is the corner with the smallest x and z. `landscape.HeightGrid.centered` lays a terrain around 0. Only the backdrop of `landscape`, `landscape_view`, `water_view.Surface`, `plants.plant_groves` and the ambient field of `audio` start at x 0 and z 0.
 15. A question about the ground that several modules ask stands in `interfaces`. A module keeps an own trait only for what no other module asks.
+
+## Folders
+
+A group holds modules of one subject. It says nothing about which module may use which: the tables below do. A new module needs a place here too, and `tools/modules.py` checks it.
+
+| Folder | Modules |
+|---|---|
+| `modules/foundation/` | `platform`, `interfaces`, `geometry`, `rand`, `easing`, `format`, `polygons`, `spatial_index`, `copy_on_write`, `file_watch`, `data_tables`, `asset_cache` |
+| `modules/app/` | `application`, `frame_loop`, `timing`, `fps`, `settings`, `controls`, `save`, `localization`, `log`, `debug`, `replay` |
+| `modules/rendering/` | `camera`, `camera_rig`, `shader_library`, `resolution_scale`, `shadows`, `lighting`, `skylight`, `models`, `model_renderer`, `character_renderer`, `flat_renderer`, `line_renderer`, `tile_streaming`, `portrait`, `effects`, `effects_view` |
+| `modules/characters/` | `armature`, `skeleton`, `ik`, `grip`, `contact_sheet`, `animation`, `authoring`, `animation_check`, `character_mesh`, `appearance`, `locomotion`, `retarget` |
+| `modules/sound/` | `audio`, `music`, `radio` |
+| `modules/interface/` | `ui`, `fonts`, `widgets`, `hud`, `world_markers`, `indicators`, `minimap`, `brand` |
+| `modules/screens/` | `menus`, `dialogue_screen`, `inventory_screen`, `stats_screen`, `turns_screen`, `journal_screen`, `map_screen`, `rest_screen`, `music_screen`, `radio_screen` |
+| `modules/environment/` | `time_of_day`, `landscape`, `landscape_view`, `ground_view`, `water`, `water_view`, `plants`, `plants_view`, `weather`, `weather_view`, `roads`, `fire` |
+| `modules/scenes/` | `scene_files`, `levels`, `level_editor`, `level_editor_view`, `placed_objects`, `static_world`, `house_generator`, `grid_placement`, `power_grid` |
+| `modules/physics/` | `collision`, `rigid_bodies`, `character_controller`, `destruction`, `ropes`, `vehicles`, `vehicles_view` |
+| `modules/ai/` | `pathfinding`, `crowds`, `traffic`, `perception`, `utility_ai`, `squads`, `npc_schedule`, `companions`, `animals`, `jobs` |
+| `modules/battle/` | `combat`, `waves`, `traps`, `turns`, `command_queue`, `fog_of_war`, `fog_of_war_view`, `scope`, `scope_view` |
+| `modules/survival/` | `health`, `needs`, `stats`, `rest` |
+| `modules/items/` | `inventory`, `item_condition`, `dropped_items`, `loot`, `crafting`, `gathering`, `interaction` |
+| `modules/story/` | `dialogue`, `quests`, `barks`, `journal`, `map`, `cutscenes` |
 
 ## Tables
 

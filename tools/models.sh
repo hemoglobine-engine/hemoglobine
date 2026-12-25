@@ -11,7 +11,7 @@ fail() { echo "models.sh: error: $1" >&2; exit 1; }
 from=$1 to=$2; shift 2
 here=$(cd "$(dirname "$0")" && pwd)
 forma=${FORMA:-forma}
-levels=$(cat "$here/levels.py"; grep "DETAIL_PIXELS:" "$here/../model_renderer/shader_data.blood")
+levels=$(cat "$here/levels.py"; grep "DETAIL_PIXELS:" "$here/../modules/rendering/model_renderer/shader_data.blood")
 forma_tool=
 names=("$@")
 [ ${#names[@]} -gt 0 ] || names=($(cd "$from" && find . -maxdepth 1 \( -name '*.forma' -o -name '*.glb' \) | sed 's/^\.\///; s/\.[a-z]*$//' | LC_ALL=C sort))
