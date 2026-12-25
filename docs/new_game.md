@@ -145,8 +145,13 @@ A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`
 
 - `app.input` holds the raw keys, mouse and gamepad of the frame. A small program can read them there: `app.input.pressed.contains(.Space)`.
 - A game makes an enum of its actions and an enum of its contexts, and binds them in a `controls.ActionMap`.
-- Call `Actions.update` once in each frame, before the steps. The last context in the list lies on top: it takes its bindings away from the ones below. Two actions may have the same key when they have no context in common.
+- Call `app.update_actions(mut actions, map, contexts)` once in each frame, before the steps. The last context in the list lies on top: it takes its bindings away from the ones below. Two actions may have the same key when they have no context in common.
 - `is_pressed`, `is_held`, `is_released`, `value`, `axis` and `direction` answer for the keyboard and the gamepad alike.
+- A frame can have no step, one step or several steps. So read a press for the rules with `actions.is_pressed_in_step(.Jump)`, and call `actions.begin_step()` at the start of each step. A press waits until a step takes it, and only one step gets it.
+- Read a press for a screen or the camera with `is_pressed`, once in the frame. The frame and the step both see the same press.
+- A press does not wait while the game is paused. `consume` takes a press away from the frame and from the steps.
+- A game without `App` calls `Actions.update` with `keeps_for_steps: true` when its steps read presses.
+- `ActionMap.key_label(action, app.input.last_device)` gives the name of the key for a hint on the screen. `last_device` is the keyboard or the gamepad, whichever the player used last.
 - The screens of the engine take `controls.Actions<controls.MenuAction>`. Give the game one action `Menu(controls.MenuAction)`, bind it with `controls.default_menu_bindings`, and read it with `Actions.select`. `samples/room/keys.blood` shows this.
 - `Window.rumble` shakes the gamepad.
 
