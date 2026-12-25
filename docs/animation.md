@@ -72,7 +72,7 @@ A hand goal never bends the spine. When the named bones cannot reach a goal, the
 
 Never call a clip good before steps 4, 6 and 9. Never loosen a limit to pass the check.
 
-A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with its speed and its cycle. The legs give the time on the ground, and `duty` in the file is an error. The arms follow the legs: a hand is most ahead when the foot of the other side is. `clearance` is the height of the foot in the air, and `clearance_pace` moves its highest point: below 0.8 it comes earlier. For a walk, `stance_knee` gives the bend of the knee in degrees in the middle of the stance (5 to 10). The height of the hips follows from it. Then add it to a blend space in `humanoid.states.json`.
+A walk or a run has no keys. Add a line to `assets/animation/gaits.json` with its `speeds`, or with one `speed` and its `cycle`. The legs give the time on the ground, and `duty` in the file is an error. The arms follow the legs: a hand is most ahead when the foot of the other side is. `clearance` is the height of the foot in the air, and `clearance_pace` moves its highest point: below 0.8 it comes earlier. For a walk, `stance_knee` gives the bend of the knee in degrees in the middle of the stance (5 to 10). The height of the hips follows from it. Then add it to a blend space in `humanoid.states.json`.
 
 The time that a foot stays on the ground is the length of its sweep divided by the speed (`ground_time.blood`). The sweep is the farthest that the ankle reaches ahead at the landing (`strike`) and behind at the lift (`push`), inside the limits of the hip and the knee. The leg must stay out of the trunk. A fore leg and a hind leg on the same line meet at most in the middle between them. The rest of the cycle must be enough to swing the leg forward: 1.2 times the root of its length over gravity.
 
@@ -80,7 +80,12 @@ The time that a foot stays on the ground is the length of its sweep divided by t
 - When the cycle does not fit, the generator changes it. When no cycle fits, it refuses the speed and names the highest one.
 - `load_share` of a foot makes its time shorter, for a limp.
 - `forward` moves the middle of the sweep, as far as the reach allows.
-- `samples/studio/run.sh strides --creature NAME` prints the sweep, the time, the cycle and the highest speed of each gait.
+- `samples/studio/run.sh strides --creature NAME` prints the sweep, the time, the cycle, the natural cycle and the highest speed of each gait.
+
+`"speeds": [1.6, 3, 6, 12]` makes one clip for each speed from the same line (`gait_speeds.blood`). The first clip has the name of the gait. The others have the speed after it: `trot_f`, `trot_f_3`, `trot_f_6`, `trot_f_12`, and `gallop_f_9_4` for 9.4 m/s. The order is free, so the first speed can be the one that other code plays by name. Such a gait has no `speed` and no `cycle`:
+
+- The cycle follows from the speed and the legs by the dynamic similarity of Alexander: the stride is 2.3 times the height of the hind hip, times the Froude number to the power 0.3. The Froude number is the square of the speed over gravity and that height. The limits above still hold.
+- A foot is on the ground for four frames or more, so a fast clip has up to 240 frames a second. `rate` is then the lowest rate.
 
 In a gait with a flight, the height of the body follows from the time when each foot lands and lifts. `pitch` rocks the trunk about the centre of mass once in each cycle: `middle` and `degrees` lean it forward, and `at` is the phase at which the chest is lowest. A gallop needs it: the chest is up when the hind legs push, and down when the fore legs carry. `rounds` (60) is the most rounds that the solver may take. The studio prints how many it took: at the limit the solve was cut off, so give a gallop more.
 
