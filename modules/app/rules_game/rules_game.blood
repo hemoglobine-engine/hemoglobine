@@ -1,0 +1,285 @@
+namespace rules_game
+
+priv const SETTINGS_FILE: str = "settings.json"
+priv const CONTROLS_FILE: str = "controls.json"
+priv const AUTOSAVE_SECONDS: f64 = 120.0
+priv const TAKE_FREEZE_SECONDS: f32 = 0.05
+priv const TAKE_SHAKE_DEGREES: f32 = 0.4
+priv const HOURS_IN_DAY: f64 = 24.0
+
+// Everything that a game says about its program. The rules, the level and the numbers lie in files of their own.
+pub struct GameConfig {
+    pub title: str
+    pub shaders: str
+    pub font: str
+    // The folder with `level.json`, `kinds.json` and `numbers.json`.
+    pub folder: str = "."
+    pub view: ViewConfig = ViewConfig {}
+    // The sun stands at this hour at the start of a round, and moves on.
+    pub start_hour: f64 = 9.0
+    pub hours_per_second: f64 = 0.02
+}
+
+// The camera looks at the player from above: how steeply in degrees, from how far in meters, and with which field of view in degrees.
+@derive(Copy) pub struct ViewConfig { pub pitch: f32 = 35.0, pub distance: f32 = 14.0, pub field_of_view: f32 = 40.0 }
+
+// The whole program of a game: its window, menu, settings, saves, camera, light and picture. The rules say what happens, and hold no service.
+// It returns the exit code for `main`.
+pub fn run<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules: game_rules.Rules<S>) -> u8 needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    try { return start(config, rules)? } catch {
+        platform.GpuError { message } | platform.AudioError { message } | fonts.FontError { message } | application.ScriptError { message } | data_tables.DataError { message } => std.sys.Stdio.eprintln("${config.title}: $message")
+        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("${config.title}: $path: ${kind.message()}")
+    }
+    1
+}
+
+priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules: game_rules.Rules<S>) -> u8 needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+        fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError, application.ScriptError, data_tables.DataError } {
+    let files = GameFiles.load(config.folder)?
+    let arguments = std.os.args()
+    if arguments.contains(TRY_ARGUMENT) {
+        if try_round(rules, files) is .Some(fault) {
+            std.sys.Stdio.eprintln(fault)
+            return 1
+        }
+        return 0
+    }
+    if measured_file(arguments) is .Some(goals_path) {
+        let (words, code) = measure_goals(rules, files, goals_path)
+        std.sys.Stdio.eprintln(words)
+        return code
+    }
+    let script = application.ScriptConfig.from_arguments()
+    let folder_name = if script.is_some() { "${config.title} Script" } else { config.title.clone() }
+    let data_folder = platform.data_folder(folder_name)
+    let saves = application.SaveConfig { folder_name: folder_name.clone(), slot_names: ["slot_1"], autosave: .Some(application.AutosaveConfig { interval_seconds: AUTOSAVE_SECONDS }) }
+    let save_files = saves.files()
+    let watched: Vec<str> = []
+    for path in file_paths(config.folder) { watched.push(path.clone()) }
+    let app_config = application.AppConfig {
+        title: config.title.clone(), shader_dirs: [config.shaders.clone()], font: config.font.clone(), log_folder: data_folder.clone(), saves: .Some(move saves), script: move script, watched_files: move watched
+    }
+    let app = application.App.new(app_config)?
+    let game = Game.new(mut app, config, rules, move files, move data_folder)?
+    let splash = brand.SplashScreen.new()
+    if app_config.script.is_some() { splash.end() }
+    let save_worker = application.new_save_worker()
+    let runner = app.start(app_config)
+    scope {
+        let save_task = fork { save_worker.run(save_files) }
+        play(mut app, mut runner, mut game, config, rules, mut splash, save_worker)
+        save_worker.stop()
+        let _ = std.tasks.Task.join(move save_task)
+    }
+    save.Worker.release(move save_worker)
+    app.stop(move runner)?
+    0
+}
+
+priv fn play<S: std.Json + std.Clone + std.Storable>(mut app: application.App, mut runner: application.Runner, mut game: Game<S>, config: GameConfig, rules: game_rules.Rules<S>, mut splash: brand.SplashScreen, save_worker: save.Worker<save.EncodedState>)
+        needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    app.update_saves(save_worker)
+    app.finish_saves(save_worker)
+    game.menu.screen.open(app.saves.slot_list, 0.0, true)
+    while !app.input.quit_requested {
+        let .Some(context) = app.next_frame(mut runner) else { continue }
+        app.update_saves(save_worker)
+        splash.take_input(mut app.input)
+        splash.update(context.dt)
+        let scene_pass = game.update(mut app, config, rules, context.frame)
+        splash.draw(mut app.canvas)
+        app.present_scene(mut runner, move context, move scene_pass)
+    }
+    app.finish_saves(save_worker)
+}
+
+struct Game<S: std.Storable> {
+    files: GameFiles
+    round: Round<S>
+    picture: Picture
+    shake: camera.Shake
+    commands: Commands
+    menu: Menu
+    data_folder: Option<str>
+    // Why the last save failed.
+    save_notice: str = ""
+    // What is wrong with a data file that changed while the game ran.
+    file_notice: str = ""
+}
+
+priv fn Game.new<S: std.Json + std.Clone + std.Storable>(mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>, move files: GameFiles, move data_folder: Option<str>) -> Game<S>
+        needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError, data_tables.DataError } {
+    let picture = Picture.new(mut app, files, config.folder)?
+    let commands = Commands.new()
+    let menu = Menu.new(config.title, commands.map)
+    if data_folder is .Some(folder) {
+        try { menu.settings.load("$folder/$SETTINGS_FILE")? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => ()
+            std.sys.IoError { kind, path } => app.log.write(.Error, "$path: ${kind.message()}")
+            std.json.Bad { .. } => app.log.write(.Error, "$SETTINGS_FILE is not valid JSON, so the default settings stay")
+        }
+        try { commands.map.load("$folder/$CONTROLS_FILE")? } catch {
+            std.sys.IoError { kind, path } => app.log.write(.Error, "$path: ${kind.message()}")
+            data_tables.DataError { message } => app.log.write(.Error, message)
+        }
+    }
+    let .Some(round) = begin_round(rules, files.world, files.numbers) else { fail data_tables.make_error(NO_SAVED_FORM) }
+    let game = Game { files: move files, round: move round, picture: move picture, shake: camera.Shake.new(), commands: move commands, menu: move menu, data_folder: move data_folder }
+    game.apply_settings(mut app)
+    game
+}
+
+priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>, frame: platform.Frame) -> application.ScenePass
+        needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let now = app.frame_time.total_seconds
+    for event in app.take_save_events() { game.handle_save_event(mut app, rules, event, now) }
+    if app.changed_files.len() > 0 { game.reload_files(mut app, config) }
+    game.commands.update(app, game.menu.screen.is_open())
+    if game.menu.screen.is_open() { game.handle_menu(mut app, config, rules, now) } else if game.commands.play.is_pressed(.OpenMenu) || app.has_lost_input() { game.menu.screen.open_paused(app.saves.slot_list, now) }
+    app.set_paused(game.menu.screen.is_open())
+    let hidden_count = game.round.shown.hidden.len()
+    for _ in 0..app.steps.count { game.round.step(rules, game.files.world, game.files.numbers, game.commands.take_input(), app.steps.seconds) }
+    if game.round.shown.hidden.len() > hidden_count {
+        app.rumble(0.5, 0.15)
+        app.freeze(TAKE_FREEZE_SECONDS)
+        game.shake.add(TAKE_SHAKE_DEGREES)
+    }
+    let _ = app.autosave(game.save_title(config), SavedRound { state: game.round.state.clone(), seconds: game.round.seconds })
+    game.shake.update(app.frame_time.seconds)
+    game.picture.show(mut app, game.files, game.round, app.steps.fraction)
+    let focus_point = game.focus_point(app.steps.fraction)
+    let _ = app.begin_scene(game.shake.apply(camera.Camera.orbit(focus_point, 0.0, config.view.pitch, config.view.distance, config.view.field_of_view)))
+    game.publish(mut app, focus_point)
+    game.draw_texts(mut app)
+    game.menu.draw(mut app.canvas, app.saves.slot_list, game.commands.map, app.input.last_device, app.frame_time.seconds, now)
+    let hour = std.f64.rem_euclid(config.start_hour + config.hours_per_second * game.round.seconds, HOURS_IN_DAY)
+    let sky = skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour, latitude: 47.0 })
+    let render_settings = flat_renderer.RenderSettings { exposure: std.f32.lerp(0.5, 1.5, game.menu.settings.fraction(BRIGHTNESS)) }
+    app.begin_scene_pass(frame, application.Scene { focus_point, sky, render_settings })
+}
+
+// The middle of the player, or the middle of the level without one.
+priv fn Game.focus_point<S: std.Storable>(game: Game<S>, fraction: f32) -> math.Vec3 {
+    if game.round.shown.actors.find_index({ actor => actor.name == PLAYER }) is .Some(index) { return game.round.actor_position(index, fraction).add(math.Vec3.new(0.0, game.round.shown.actors[index].size.y * 0.5, 0.0)) }
+    let world: view game_rules.World = game.files.world
+    math.Vec3.new((world.min.x + world.max.x) * 0.5, world.ground, (world.min.y + world.max.y) * 0.5)
+}
+
+priv const PLAYER: str = "player"
+
+// The harness reads each value of the rules under its own name.
+priv fn Game.publish<S: std.Storable>(game: Game<S>, mut app: application.App, focus_point: math.Vec3) {
+    if !app.has_harness() { return }
+    for (name, value) in game.round.shown.values { app.publish(name, value) }
+    app.publish("outcome", game.round.shown.outcome.name())
+    app.publish("words", game.round.shown.words)
+    app.publish("round_seconds", game.round.seconds)
+    if game.round.shown.player().is_some() { app.publish_point("player_position", focus_point) }
+}
+
+fn game_rules.Outcome.name(outcome: game_rules.Outcome) -> str { match outcome { .Open => "open", .Won => "won", .Lost => "lost" } }
+
+// `coins_left` and 3 are "Coins left 3".
+fn value_text(name: str, value: f64) -> str {
+    let words = name.replace("_", " ")
+    let title = if words == "" { words } else { "${std.text.upper("${words[..1]}")}${words[1..]}" }
+    let number = if value == std.f64.floor(value) && std.f64.abs(value) < 1.0e15 { "${value.to_i64()}" } else { "${std.f64.round(value * 100.0) / 100.0}" }
+    "$title $number"
+}
+
+priv fn Game.draw_texts<S: std.Storable>(game: Game<S>, mut app: application.App) {
+    let color = app.canvas.draw_list.theme.text
+    let line: f32 = 36.0
+    for (name, value) in game.round.shown.values {
+        let _ = app.canvas.draw_text(24.0, line, value_text(name, value), game_ui.semibold(18.0), color, .Left)
+        line += 26.0
+    }
+    if game.round.shown.words != "" { let _ = app.canvas.draw_text(24.0, line, game.round.shown.words, game_ui.semibold(18.0), color, .Left) }
+    let notice = if game.file_notice != "" { game.file_notice.clone() } else { game.save_notice.clone() }
+    if notice != "" { let _ = app.canvas.draw_text(24.0, app.canvas.h - 24.0, notice, game_ui.semibold(14.0), app.canvas.draw_list.theme.error, .Left) }
+}
+
+priv fn Game.save_title<S: std.Storable>(game: Game<S>, config: GameConfig) -> str {
+    let parts = [value_text(value.0, value.1) for value in game.round.shown.values]
+    if parts.len() == 0 { config.title.clone() } else { std.text.join(parts, ", ") }
+}
+
+// The round goes on with the new level and the new numbers. With a file that has a fault, the old ones stay.
+priv fn Game.reload_files<S: std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        let files = GameFiles.load(config.folder)?
+        game.picture.clear(mut app)
+        game.picture = Picture.new(mut app, files, config.folder)?
+        game.files = move files
+        game.file_notice = ""
+        app.log.write(.Info, "Reloaded the level, the kinds and the numbers")
+    } catch {
+        data_tables.DataError { message } | platform.GpuError { message } => game.refuse_files(mut app, message)
+        std.sys.IoError { kind, path } => game.refuse_files(mut app, "$path: ${kind.message()}")
+    }
+}
+
+priv fn Game.refuse_files<S: std.Storable>(mut game: Game<S>, mut app: application.App, reason: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    game.file_notice = "$reason"
+    app.log.write(.Error, reason)
+}
+
+priv fn Game.handle_menu<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>, now: f64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if game.menu.bindings_page.is_open {
+        let context = game_ui.ScreenContext.new(app.input, game.commands.menu, app.canvas.scale, now)
+        let event = game.menu.bindings_page.handle_input(mut game.commands.map, context)
+        if event is .Changed(_) || event == .Reset { game.save_controls(mut app) }
+        return
+    }
+    match game.menu.handle_input(mut app.canvas, app.input, game.commands.menu, app.saves.slot_list, now) {
+        .NewGame => {
+            if begin_round(rules, game.files.world, game.files.numbers) is .Some(round) { game.round = round }
+            app.renderer.auto_exposure.reset()
+        }
+        .Save(slot) => app.save(slot, game.save_title(config), SavedRound { state: game.round.state.clone(), seconds: game.round.seconds })
+        .Load(slot) => app.load(slot)
+        .MainMenu => game.menu.screen.open(app.saves.slot_list, now)
+        .Quit => { app.input.quit_requested = true }
+        .Changed | .Stepped(_, _) | .Pressed(_) => {
+            game.apply_settings(mut app)
+            game.save_settings(mut app)
+        }
+        .Custom(_) => game.menu.bindings_page.open(now)
+        .Closed | .Nothing => ()
+    }
+}
+
+priv fn Game.handle_save_event<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, mut app: application.App, rules: game_rules.Rules<S>, event: application.SaveEvent, now: f64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match event {
+        .Saved(_) => { game.save_notice = "" }
+        .Loaded(slot, state) => {
+            try {
+                let saved: SavedRound<S> = state.decode<SavedRound<S>>()?
+                game.round = resume_round(rules, game.files.world, game.files.numbers, saved.state.clone(), saved.seconds)
+                app.renderer.auto_exposure.reset()
+            } catch {
+                std.json.Bad { .. } => {
+                    app.log.write(.Error, "slot ${slot + 1} holds another kind of state")
+                    game.menu.screen.main_menu.show_load_failure(app.saves.slot_list, now)
+                }
+            }
+        }
+        .LoadFailed(_, _) => game.menu.screen.main_menu.show_load_failure(app.saves.slot_list, now)
+        .SaveFailed(slot, reason) => { game.save_notice = "Slot ${slot + 1} could not be saved: $reason" }
+    }
+}
+
+priv fn Game.apply_settings<S: std.Storable>(game: Game<S>, mut app: application.App) {
+    if app.fps_counter.enabled != game.menu.settings.is_enabled(FPS_COUNTER) { app.fps_counter.toggle() }
+    app.set_fullscreen(game.menu.settings.is_enabled(FULLSCREEN))
+}
+
+priv fn Game.save_settings<S: std.Storable>(game: Game<S>, mut app: application.App) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(folder) = game.data_folder else { return }
+    try { game.menu.settings.save("$folder/$SETTINGS_FILE")? } catch { std.sys.IoError { kind, path } => app.log.write(.Error, "$path: ${kind.message()}") }
+}
+
+priv fn Game.save_controls<S: std.Storable>(game: Game<S>, mut app: application.App) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(folder) = game.data_folder else { return }
+    try { game.commands.map.save("$folder/$CONTROLS_FILE")? } catch { std.sys.IoError { kind, path } => app.log.write(.Error, "$path: ${kind.message()}") }
+}

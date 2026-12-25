@@ -27,7 +27,7 @@ A group holds modules of one subject. It says nothing about which module may use
 | Folder | Modules |
 |---|---|
 | `modules/foundation/` | `platform`, `interfaces`, `geometry`, `rand`, `easing`, `format`, `polygons`, `spatial_index`, `copy_on_write`, `file_watch`, `data_tables`, `asset_cache` |
-| `modules/app/` | `application`, `frame_loop`, `timing`, `fps`, `settings`, `controls`, `save`, `localization`, `game_log`, `debug`, `replay`, `harness`, `inspection`, `agent_protocol`, `workbench`, `game_rules` |
+| `modules/app/` | `application`, `frame_loop`, `timing`, `fps`, `settings`, `controls`, `save`, `localization`, `game_log`, `debug`, `replay`, `harness`, `inspection`, `agent_protocol`, `workbench`, `game_rules`, `rules_game` |
 | `modules/rendering/` | `camera`, `camera_rig`, `shader_library`, `resolution_scale`, `shadows`, `lighting`, `skylight`, `models`, `model_renderer`, `character_renderer`, `flat_renderer`, `line_renderer`, `tile_streaming`, `portrait`, `effects`, `effects_view` |
 | `modules/characters/` | `armature`, `skeleton`, `ik`, `grip`, `contact_sheet`, `animation`, `authoring`, `animation_check`, `ragdoll`, `character_animator`, `character_mesh`, `appearance`, `locomotion`, `retarget` |
 | `modules/sound/` | `game_audio`, `music`, `radio` |
@@ -35,7 +35,7 @@ A group holds modules of one subject. It says nothing about which module may use
 | `modules/screens/` | `menus`, `dialogue_screen`, `inventory_screen`, `stats_screen`, `turns_screen`, `journal_screen`, `map_screen`, `rest_screen`, `music_screen`, `radio_screen` |
 | `modules/environment/` | `time_of_day`, `landscape`, `landscape_view`, `ground_view`, `water`, `water_view`, `plants`, `plants_view`, `weather`, `weather_view`, `roads`, `fire` |
 | `modules/scenes/` | `scene_files`, `levels`, `level_editor`, `level_editor_view`, `level_commands`, `placed_objects`, `static_world`, `scene_checks`, `house_generator`, `grid_placement`, `power_grid` |
-| `modules/physics/` | `collision`, `rigid_bodies`, `character_controller`, `destruction`, `ropes`, `vehicles`, `vehicles_view` |
+| `modules/physics/` | `collision`, `rigid_bodies`, `character_controller`, `walker`, `destruction`, `ropes`, `vehicles`, `vehicles_view` |
 | `modules/ai/` | `pathfinding`, `crowds`, `traffic`, `perception`, `utility_ai`, `squads`, `npc_schedule`, `companions`, `animals`, `jobs` |
 | `modules/battle/` | `combat`, `waves`, `traps`, `turns`, `command_queue`, `fog_of_war`, `fog_of_war_view`, `scope`, `scope_view` |
 | `modules/survival/` | `health`, `needs`, `stats`, `rest` |
@@ -125,6 +125,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `destruction` | Hit points of objects, their damage stages, falling trees and bridges, a pool of destructible objects | `copy_on_write`, `interfaces` |
 | `collision` | Colliders, a compact store for thousands of upright cylinders with foliage, structures made of floors, walls, openings and a centre line, line of sight past them, and moving a point out of a collider | `asset_cache`, `copy_on_write`, `destruction`, `geometry`, `interfaces` |
 | `character_controller` | One body that walks, runs, follows a path with round corners, slides, falls, jumps, vaults and climbs over any ground that the game describes. Momentum, jump height by key, air jumps, launches, ledges, and floors that move. `PathMotion` gives the smooth motion on a path to people without a body | `interfaces` |
+| `walker` | The movement that the rules of a game call: a body that walks, jumps, falls, stands on the solid things of a `game_rules.World` and stops at them, from named numbers and without a picture. It is plain data for a save | `character_controller`, `game_rules` |
 | `easing` | Values that follow a target smoothly, and curves from 0 to 1 | |
 | `interaction` | Things to use: ray test, distance, mouse hover, and `find_best_target` for the key. The game gives each thing a rank: 0 wins over 1, up to 15, and the nearest one wins in a rank. `None` as the rank means that the thing cannot be used now. The answer is the index in the list of targets, or `None`. Timed tasks with progress, a pause and a result. `BoxSelection` selects targets with a click or a box | `camera`, `game_ui` |
 | `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way, a free camera without a target, a zoom to a point, a chase camera with speed | `camera`, `easing`, `geometry`, `interfaces` |
@@ -142,6 +143,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `level_editor_view` | The picture of `level_editor` with mouse and keys: palette, tools, properties, handles, grid, names and the camera of the editor | `camera`, `game_ui`, `indicators`, `interfaces`, `level_editor`, `levels`, `line_renderer`, `platform`, `polygons`, `world_markers` |
 | `effects_view` | Turns `effects` into instance lists for one view, and draws them as soft streaks and rings in the colours of the game | `camera`, `effects`, `platform`, `shader_library` |
 | `menus` | Menus around a game: main menu, pause menu, a page to save and to load, a page of rows that can be locked, a list screen for a shop or a job board, options, a page that changes the keys, loading screen, confirm dialog, end screen, and transitions. `Screen` is a ready main menu and pause menu | `controls`, `game_ui`, `geometry`, `platform`, `save`, `settings`, `widgets` |
+| `rules_game` | The whole program of a game that brings only rules, a level and numbers: window, menu, settings, saves, camera, light, picture, values for the harness, files that reload. It calls the rules from functions without a service | `application`, `brand`, `camera`, `controls`, `data_tables`, `flat_renderer`, `fonts`, `game_rules`, `game_ui`, `levels`, `menus`, `model_renderer`, `models`, `platform`, `save`, `settings`, `skylight`, `time_of_day` |
 | `tile_streaming` | Sparse textures, masks and buffers that follow the camera | `platform` |
 | `landscape` | Terrain from heights or from terraces: height, slope and ground type at a point, a water level, cliffs, roads, tunnels, trenches, pits, backdrop hills. It takes the roads of `roads` and fills the ground types under them. It builds all that on all cores and caches it | `asset_cache`, `copy_on_write`, `geometry`, `interfaces`, `polygons`, `roads` |
 | `landscape_view` | Terrain rendering: height tiles that follow the camera, patches with a level of detail, sun and lamps, holes. Also a ready ground for `flat_renderer`, whose hills cast shadows | `asset_cache`, `camera`, `copy_on_write`, `flat_renderer`, `landscape`, `platform`, `polygons`, `shader_library`, `shadows`, `tile_streaming` |
