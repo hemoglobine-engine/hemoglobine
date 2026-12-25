@@ -1,0 +1,160 @@
+namespace levels
+
+// What somebody wants from a level without a single coordinate: a new thing by its relations, other relations for a thing that is there, other words in its data, or its end.
+pub struct PlaceRequest { pub item: str = "", pub id: Option<u64> = .None, pub removes: bool = false, pub count: Option<u64> = .None, pub pattern: Option<object_relations.Pattern> = .None, pub relations: Option<object_relations.Relations> = .None, pub properties: Option<std.json.Value> = .None }
+
+// The things that have changed, and a sentence about them.
+pub struct Placement { pub ids: Vec<ItemId>, pub words: str }
+
+pub fn PlaceRequest.read(text: str) -> Result<PlaceRequest, str> {
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("the arguments are no JSON") }
+    try {
+        let row = data_tables.TableReader.new(value, "the request", "the request")?
+        let request = PlaceRequest { item: row.text_or("item", "")?, removes: row.flag_or("remove", false)?, relations: object_relations.Relations.read(mut row)? }
+        if row.contains("id") { request.id = .Some(row.count("id")?) }
+        if row.contains("count") { request.count = .Some(row.count("count")?) }
+        if row.contains("arrange") {
+            let name = row.text("arrange")?
+            request.pattern = object_relations.find_pattern(name)
+            if request.pattern.is_none() { fail row.make_error("arrange", "is $name. It can be: ${std.text.join(object_relations.pattern_names(), ", ")}") }
+        }
+        if row.contains("set") { request.properties = .Some(row.decode<std.json.Value>("set")?) }
+        row.finish()?
+        .Ok(move request)
+    } catch { data_tables.DataError { message } => .Err(message) }
+}
+
+// The objects whose relations name one of these items, without the items themselves.
+pub fn Level.followers<K: std.Json, D>(level: Level<K, D>, ids: [ItemId]) -> Vec<ItemId> {
+    let targets: Vec<str> = []
+    for id in ids {
+        let .Some(place) = level.find(id) else { continue }
+        match place.section {
+            .Objects => targets.push(level.object_name(id))
+            .Points => targets.push(level.points[place.index].name.clone())
+            .Areas => targets.push(level.areas[place.index].name.clone())
+            .Paths => ()
+        }
+    }
+    let found: Vec<ItemId> = []
+    for object in level.objects {
+        let .Some(relations) = object.relations else { continue }
+        if !ids.any({ id => id == object.id }) && targets.any({ target => relations.names(target) }) { found.push(object.id) }
+    }
+    found
+}
+
+// Why these items cannot go, or nothing.
+pub fn Level.removal_refusal<K: std.Json, D>(level: Level<K, D>, ids: [ItemId]) -> Option<str> {
+    let followers = level.followers(ids)
+    if followers.len() == 0 { return .None }
+    .Some("${std.text.join([level.object_name(id) for id in followers], ", ")} ${if followers.len() == 1 { "stands" } else { "stand" }} there by a relation to it. Give other relations first, or remove that first")
+}
+
+// Does what the request says, or gives the reason why not. After a refusal the level is in between, so call it on a copy.
+pub fn Level.place<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(mut level: Level<K, D>, request: PlaceRequest) -> Result<Placement, str> {
+    if level.layout.problem != "" { return .Err("nobody knows the size of a kind: ${level.layout.problem}") }
+    let old_faults = level.arrange()
+    let done = if request.id is .Some(number) { level.change_object(request, ItemId { number }) } else { level.add_objects(request) }
+    match done {
+        .Err(reason) => .Err(reason.clone())
+        .Ok(placement) => {
+            for fault in level.arrange() {
+                let is_known = old_faults.any({ old => old.id == fault.id }) && !placement.ids.any({ id => id == fault.id })
+                if !is_known { return .Err("${level.object_name(fault.id)}: ${fault.message}") }
+            }
+            .Ok(placement.clone())
+        }
+    }
+}
+
+priv fn Level.add_objects<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(mut level: Level<K, D>, request: PlaceRequest) -> Result<Placement, str> {
+    let kinds = std.text.join([size.name.clone() for size in level.layout.sizes], ", ")
+    if request.item == "" { return .Err("name a kind in `item` for a new thing, or a number in `id` for one that is there. The kinds: $kinds") }
+    if request.removes { return .Err("`remove` needs the `id` of the thing") }
+    let wanted = std.text.lower(request.item.trim())
+    let .Some(at) = level.layout.sizes.find_index({ size => std.text.lower(size.name) == wanted }) else { return .Err("there is no kind ${request.item}. The kinds: $kinds") }
+    let .Some(relations) = request.relations else { return .Err("say where it stands: ${std.text.join(object_relations.KEYS.to_vec(), ", ")}") }
+    if relations.slot.is_some() { return .Err("`arrange` with `count` gives each thing its number in a row, a ring, a grid or a scatter") }
+    let count = request.count ?? 1
+    if count == 0 || count > object_relations.MAX_COUNT { return .Err("`count` goes from 1 to ${object_relations.MAX_COUNT}") }
+    if count > 1 && request.pattern.is_none() { return .Err("`count` needs `arrange`: ${std.text.join(object_relations.pattern_names(), ", ")}") }
+    let name = level.layout.sizes[at].name.clone()
+    let kind: K = std.json.decode<K>(std.json.encode(name)) catch { std.json.Bad { .. } => return .Err("the game has no kind $name") }
+    let data = match changed_data<D>(level.layout.sizes[at].data, level.layout.sizes[at].data, request.properties) {
+        .Ok(found) => found.clone()
+        .Err(reason) => return .Err(reason.clone())
+    }
+    let ids: Vec<ItemId> = []
+    for i in 0..count {
+        let own = relations.clone()
+        if request.pattern is .Some(pattern) { own.slot = .Some(object_relations.Slot { pattern, number: i + 1, count }) }
+        let id = level.take_id()
+        level.objects.push(LevelObject { id, kind: kind.clone(), position: math.Vec3.ZERO, data: data.clone(), relations: .Some(move own) })
+        ids.push(id)
+    }
+    let names = if count == 1 { "$name ${ids[0].number}" } else { "$name ${ids[0].number} to $name ${ids[ids.len() - 1].number}, a ${if request.pattern is .Some(pattern) { pattern.name() } else { "" }} of $count" }
+    .Ok(Placement { ids, words: "$names: ${relations.describe()}" })
+}
+
+priv fn Level.change_object<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(mut level: Level<K, D>, request: PlaceRequest, id: ItemId) -> Result<Placement, str> {
+    let .Some(at) = level.find_object(id) else { return .Err("the level has no object ${id.number}") }
+    let name = level.object_name(id)
+    if request.item != "" { return .Err("`item` is for a new thing, and `id` for one that is there. $name is there") }
+    if request.count.is_some() || request.pattern.is_some() { return .Err("`arrange` and `count` are for new things. Remove $name first") }
+    if request.removes {
+        if request.relations.is_some() || request.properties.is_some() { return .Err("`remove` stands alone with the `id`") }
+        if level.removal_refusal([id]) is .Some(reason) { return .Err("$name: $reason") }
+        let _ = (try { level.objects.remove(at)? }).ok()
+        return .Ok(Placement { ids: [id], words: "$name is removed" })
+    }
+    if request.relations.is_none() && request.properties.is_none() { return .Err("say what becomes of $name: new relations, `set` or `remove`") }
+    let words: Vec<str> = []
+    if request.relations is .Some(relations) {
+        // One of a row keeps its number in it only when nobody gives it a place of its own.
+        level.objects[at].relations = .Some(relations.clone())
+        words.push(relations.describe())
+    }
+    if request.properties is .Some(properties) {
+        let kind = kind_name(level.objects[at].kind)
+        let known = if level.layout.sizes.find_index({ size => size.name == kind }) is .Some(i) { level.layout.sizes[i].data.clone() } else { "{}" }
+        match changed_data<D>(std.json.encode(level.objects[at].data), known, .Some(properties.clone())) {
+            .Ok(data) => { level.objects[at].data = data.clone() }
+            .Err(reason) => return .Err("$name: $reason")
+        }
+        words.push("set ${std.text.join(data_tables.object_keys(properties), ", ")}")
+    }
+    .Ok(Placement { ids: [id], words: "$name: ${std.text.join(words, ", ")}" })
+}
+
+priv fn holds_number(value: std.json.Value) -> bool {
+    if value.is_number() { return true }
+    if value.is_array() { for i in 0..value.len() { if value.at_view(i) is .Some(item) { if holds_number(item) { return true } } } }
+    if value.is_object() { for key in data_tables.object_keys(value) { if value.get_view(key) is .Some(item) { if holds_number(item) { return true } } } }
+    false
+}
+
+// The data with other words in it. A number is refused, because nobody has computed it.
+priv fn changed_data<D: std.Json>(old: str, known: str, properties: Option<std.json.Value>) -> Result<D, str> {
+    let members: Vec<str> = []
+    let (Some(old_data), Some(known_data)) = ((try { std.json.Value.parse(old)? }).ok(), (try { std.json.Value.parse(known)? }).ok()) else { return .Err("its data is no table") }
+    let changes: Vec<(str, str)> = []
+    if properties is .Some(wanted) {
+        if !wanted.is_object() { return .Err("`set` must be a table of names and values") }
+        for key in data_tables.object_keys(wanted) {
+            let .Some(value) = wanted.get_view(key) else { continue }
+            let example: Option<std.json.Value> = (try { if old_data.get_view(key).is_some() { old_data.get(key)? } else { known_data.get(key)? } }).ok()
+            let .Some(present) = example else { return .Err("it has no property $key. It has: ${std.text.join(data_tables.object_keys(known_data), ", ")}") }
+            if holds_number(value) || holds_number(present) { return .Err("$key is a number, and no agent types a number into a level. A person sets it in the editor, or the kind has it in $KINDS_FILE") }
+            if !present.is_null() && !value.is_null() && present.kind() != value.kind() { return .Err("$key ${value.encode()} should be like ${present.encode()}") }
+            changes.push((key.clone(), value.encode()))
+        }
+    }
+    for key in data_tables.object_keys(old_data) {
+        let .Some(value) = old_data.get_view(key) else { continue }
+        members.push("${std.json.encode(key)}: ${if changes.find_index({ change => change.0 == key }) is .Some(i) { changes[i].1.clone() } else { value.encode() }}")
+    }
+    for (key, value) in changes { if old_data.get_view(key).is_none() { members.push("${std.json.encode(key)}: $value") } }
+    let data = decode_data<D>("{${std.text.join(members, ", ")}}") catch { DataProblem { key, problem } => return .Err("$key $problem") }
+    .Ok(move data)
+}

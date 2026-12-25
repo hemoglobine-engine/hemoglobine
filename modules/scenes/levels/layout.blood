@@ -1,0 +1,111 @@
+namespace levels
+
+// The file beside the levels of a folder that says who walks there and what must be true.
+pub const RULES_FILE: str = "rules.json"
+
+// The size of a kind at scale 1, around the position of its object, and the data of a new one.
+pub struct KindSize { pub name: str, pub bounds: math.Aabb, pub is_round: bool = false, pub data: str = "{}" }
+
+// What the places of related objects are computed from. `problem` says why there are no sizes.
+pub struct Layout { pub walker: object_relations.Walker = object_relations.Walker {}, pub field: Option<Field> = .None, pub sizes: Vec<KindSize> = [], pub problem: str = "" }
+
+// An object whose relations cannot be kept.
+pub struct RelationFault { pub id: ItemId, pub is_broken: bool, pub message: str }
+
+// `model_bounds` gives the box of a model file, or nothing when the file is damaged.
+pub fn Layout.new(table: KindTable, walker: object_relations.Walker, model_bounds: str -> Option<math.Aabb>) -> Layout {
+    let layout = Layout { walker, field: table.field }
+    for look in table.looks {
+        match look.body {
+            .Shape { shape, size } => layout.sizes.push(KindSize { name: look.name.clone(), bounds: shape_bounds(size), is_round: shape != .Box, data: look.data.clone() })
+            .Model { file } => if model_bounds(file) is .Some(bounds) { layout.sizes.push(KindSize { name: look.name.clone(), bounds, data: look.data.clone() }) }
+        }
+    }
+    layout
+}
+
+// Reads the kinds, the models and the walker of a folder. A level without relations does without them, so a missing file is only a problem for who wants a relation.
+pub fn Layout.load(folder: str) -> Layout needs { std.sys.Fs } {
+    try {
+        let table = KindTable.load("$folder/$KINDS_FILE")?
+        let walker = object_relations.Walker {}
+        let rules = "$folder/$RULES_FILE"
+        if std.sys.Fs.exists(rules)? { walker = read_walker(mut data_tables.open_table(rules)?)? }
+        let models: Map<str, math.Aabb> = Map.new()
+        for look in table.looks { if look.body is .Model(file) { if read_model_bounds(std.sys.Fs.read("$folder/$file")?) is .Some(bounds) { models.insert(file.clone(), bounds) } } }
+        Layout.new(table, walker, { file => models.get_cloned(file) })
+    } catch {
+        std.sys.IoError { kind, path } => Layout { problem: "$path: ${kind.message()}" }
+        data_tables.DataError { message } => Layout { problem: message }
+    }
+}
+
+priv fn read_model_bounds(file: [u8]) -> Option<math.Aabb> {
+    let mesh = models.RawMesh.decode(file)?
+    if mesh.vertex_count() == 0 { return .None }
+    let bounds = math.Aabb.EMPTY
+    for i in 0..mesh.vertex_count() { bounds = bounds.expand(mesh.point(i)) }
+    .Some(bounds)
+}
+
+// The walker of `rules.json`. The rest of that file is for the checks.
+pub fn read_walker(mut file: data_tables.TableReader) -> object_relations.Walker fails { data_tables.DataError } {
+    let plain = object_relations.Walker {}
+    object_relations.Walker { radius: read_length(mut file, "walker.radius", plain.radius)?, height: read_length(mut file, "walker.height", plain.height)?, step_height: read_length(mut file, "walker.step_height", plain.step_height)? }
+}
+
+pub fn read_length(mut row: data_tables.TableReader, key: str, default_value: f32) -> f32 fails { data_tables.DataError } {
+    let length = row.number_or(key, default_value.to_f64())?.to_f32()
+    if length <= 0.0 { fail row.make_error(key, "must be above 0") }
+    length
+}
+
+pub fn Level.has_relations<K, D>(level: Level<K, D>) -> bool { level.objects.any({ object => object.relations.is_some() }) }
+
+// The name of a kind as the files have it.
+pub fn kind_name<K: std.Json>(kind: K) -> str {
+    let text = std.json.encode(kind)
+    (try { std.json.decode<str>(text)? }).ok() ?? text
+}
+
+// The kind and the number of an object, as relations name it.
+pub fn Level.object_name<K: std.Json, D>(level: Level<K, D>, id: ItemId) -> str { if level.find_object(id) is .Some(i) { "${kind_name(level.objects[i].kind)} ${id.number}" } else { "${id.number}" } }
+
+// Computes the place of each object with relations, always the same for the same level. Call it after each change of the level.
+pub fn Level.arrange<K: std.Json, D>(mut level: Level<K, D>) -> Vec<RelationFault> {
+    let faults: Vec<RelationFault> = []
+    if !level.has_relations() { return faults }
+    let site = object_relations.Site { walker: level.layout.walker }
+    if level.layout.field is .Some(field) {
+        site.field = .Some(object_relations.Field { min: field.min, max: field.max })
+        site.ground_height = field.height
+    }
+    for area in level.areas {
+        match area.shape {
+            .Box { size, heading } => site.zones.push(object_relations.Zone { name: area.name.clone(), position: area.position, half: size.scale(0.5), turn: heading })
+            .Circle(radius) => site.zones.push(object_relations.Zone { name: area.name.clone(), position: area.position, half: math.Vec2.new(radius, radius), is_round: true })
+        }
+    }
+    for point in level.points { site.marks.push(object_relations.Mark { name: point.name.clone(), position: point.position }) }
+    for object in level.objects {
+        let kind = kind_name(object.kind)
+        let bounds = math.Aabb.new(math.Vec3.ZERO, math.Vec3.ZERO)
+        let is_round = false
+        if level.layout.sizes.find_index({ size => size.name == kind }) is .Some(i) {
+            bounds = level.layout.sizes[i].bounds
+            is_round = level.layout.sizes[i].is_round
+        } else if object.relations.is_some() { faults.push(RelationFault { id: object.id, is_broken: true, message: if level.layout.problem == "" { "$KINDS_FILE gives no size for the kind $kind, so its place cannot be computed" } else { level.layout.problem.clone() } }) }
+        site.bodies.push(object_relations.Body {
+            id: object.id.number, name: "$kind ${object.id.number}", bounds: math.Aabb.new(bounds.min.mul(object.scale), bounds.max.mul(object.scale)), is_round, position: object.position, rotation: object.rotation
+            relations: object.relations.clone()
+        })
+    }
+    if faults.len() > 0 { return faults }
+    for fault in site.solve() { faults.push(RelationFault { id: ItemId { number: fault.id }, is_broken: fault.is_broken, message: fault.message.clone() }) }
+    for i in 0..level.objects.len() {
+        if level.objects[i].relations.is_none() { continue }
+        level.objects[i].position = site.bodies[i].position
+        level.objects[i].rotation = site.bodies[i].rotation
+    }
+    faults
+}
