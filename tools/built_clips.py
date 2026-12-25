@@ -20,6 +20,8 @@ def source_files(creature, name):
     if (ASSETS / lesson).exists():
         files.append(lesson)
     text = (ASSETS / keyed).read_text()
+    if '"pose"' in text:
+        files.append("animation/arm_poses.json")
     props = sorted(path.stem for path in (ASSETS / "props").glob("*.json"))
     held = [f"props/{prop}.json" for prop in props if f'"{prop}"' in text or f'"{prop}.' in text]
     has_butt = any('"kind": "butt"' in (ASSETS / prop).read_text() for prop in held)
