@@ -34,12 +34,12 @@ A module is one folder with one concern. The folder name is its namespace.
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
 | `geometry` | Small maths that all modules share: angles and directions, interpolation, smooth steps | |
 | `format` | Numbers and positions as text | |
-| `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error | |
+| `save` | Save slots with a title and a time, one game struct in each. A second task writes them, and a damaged file gives an error. A saved row carries the id of its table row | |
 | `turns` | Turn order by initiative or by side: who joins and leaves, rounds, and the action budget of a turn | `interfaces` |
 | `command_queue` | Queued commands that run, fail or expire, and the one command that the player plans while the game is paused | `interfaces` |
 | `copy_on_write` | Arrays over a mapped file, with changes in blocks on top: one writer, many readers | |
 | `polygons` | 2D geometry: point in polygon, distance, clipping, rounded corners, triangulation, fast lookup | |
-| `health` | Armour layers, body parts, wounds and treatment, bleeding, the downed state, morale as a bar with stages | `interfaces` |
+| `health` | Armour layers, body parts, wounds and treatment, bleeding, the downed state, morale as a bar with stages | `interfaces`, `save` |
 | `combat` | Hit chance from a list of modifiers, weighted choice of a body part, queued actions, throw arcs, shots, near misses, explosions and cover | `interfaces`, `rand` |
 | `traps` | Triggers, fuses, chain reactions, who is safe from a trap, and who detects it | |
 | `perception` | What an observer knows about a target, from unsure to certain to lost: sight, peripheral movement, hearing, smell, and the direction of a sound | `interfaces`, `rand` |
@@ -68,22 +68,22 @@ A module is one folder with one concern. The folder name is its namespace.
 | `power_grid` | Power sources, consumers and switches: who supplies whom, damage, and timed repairs | |
 | `fire` | Burning ground and objects: spread by wind and wetness, char, heat at a point | `interfaces` |
 | `dropped_items` | Items on the ground: a bounded list, a free spot, a thrown item that lands and rolls, a dragged load | `interfaces` |
-| `stats` | Skill ranks, points, costs, levels, experience, perks, and modifiers with a source and an end | `interfaces` |
-| `needs` | Meters that drain and fill, with stages: hunger, stamina, warmth, oxygen | `interfaces` |
+| `stats` | Skill ranks, points, costs, levels, experience, perks, and modifiers with a source and an end | `interfaces`, `save` |
+| `needs` | Meters that drain and fill, with stages: hunger, stamina, warmth, oxygen | `interfaces`, `save` |
 | `item_condition` | Item wear, faults, repair, spoiling, cooking | |
 | `crafting` | Recipes: ingredients, tools, stations, time, quality, what is missing, and a crafting queue | `interfaces` |
 | `loot` | Loot tables, rolled from a seed or a generator, and what is left in each opened container | `interfaces`, `rand` |
 | `gathering` | Resource spots that regrow: scattering, seasons, the spots near a person | `interfaces` |
 | `rest` | Time that passes fast, for sleep, for waiting and for long work, and what interrupts it | |
 | `ropes` | Ropes that a person ties and climbs: how a rope lies on the ground, where it can be anchored, why not, and the climbable part | |
-| `npc_schedule` | People with a daily schedule: the stop for each hour, free spots, patrols, crowd avoidance. `Npcs` updates them all with a `Navigator` | `interfaces`, `pathfinding`, `rand` |
+| `npc_schedule` | People with a daily schedule: the stop for each hour, free spots, patrols, crowd avoidance. `Npcs` updates them all with a `Navigator` | `interfaces`, `pathfinding`, `rand`, `save` |
 | `companions` | Companions that follow the trail of a leader: formation, short cuts, pace, orders, opinion. `Party` updates them all with a `Navigator` | `interfaces`, `pathfinding` |
 | `dialogue` | Dialogue graphs: lines, choices, conditions, actions, skill checks, memory | `data_tables`, `rand`, `save` |
 | `barks` | Short comments that a place, a surface, an hour or an event triggers, once or repeatedly, and that wait for a quiet moment | |
 | `music` | Playlists from folders and from the game, a library that scans a little in each step, and a player: order, load time, seek, broken files | `rand` |
-| `radio` | Channels with random lines and hourly news, a dial that tunes and scans with signal strength, and a voice that lowers the music | `rand` |
+| `radio` | Channels with random lines and hourly news, a dial that tunes and scans with signal strength, and a voice that lowers the music | `rand`, `save` |
 | `journal` | Journal entries that the game adds or the player writes, edits and crosses out, changes since a version, and offers that wait for an answer | |
-| `map` | Marker layers, named places, routes, and picking a marker or a place at a point | |
+| `map` | Marker layers, named places, routes, and picking a marker or a place at a point | `save` |
 | `fps` | Frame counter: frames per second and the longest frame | |
 | `resolution_scale` | Render scale, fixed or by a target frame time | `platform` |
 | `time_of_day` | Date, hour and sun position | |
