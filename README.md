@@ -7,7 +7,7 @@ Hemoglobine is a game engine in the Blood language. It runs on macOS on Apple si
 `samples/hello` opens a window with a model, a camera and a key. Its file has less than 60 lines. This is the main part:
 
 ```blood
-fn run() needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError } {
+fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError } {
     let config = application.AppConfig { title: TITLE, shader_dirs: [SHADERS], font: "assets/fonts/IBMPlexSans.ttf", model_folder: "assets/models", models: ["barrel"] }
     let app = application.App.new(config)?
     app.renderer.instances.push(model_renderer.ModelInstance { model: 0, position: math.Vec3.ZERO, is_moving: true })
@@ -31,7 +31,7 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails
         let _ = app.canvas.draw_text(x, y, if paused { "Paused" } else { "Press Space to pause" }, 16.0, 600, 0.0, app.canvas.draw_list.theme.text, .Center)
         app.present(mut runner, context, application.Scene { focus_point: math.Vec3.ZERO, sky })
     }
-    runner.stop()
+    app.stop(mut runner)
 }
 ```
 

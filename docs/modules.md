@@ -29,8 +29,10 @@ A new game needs the core modules. Take the others one by one when the game need
 | Module | Concern | Uses |
 |---|---|---|
 | `platform` | macOS layer: Metal, GPU time of each render pass, window, keyboard, mouse, audio output, the files of the app, the folder for saves, the languages that the player prefers, memory and CPU usage | |
+| `log` | A log file with levels, and the log of the last run beside it. It tells if the last run crashed, and finds the crash report of macOS | `platform` |
+| `file_watch` | Tells which files changed, so that a game can load them again while it runs | |
 | `timing` | Fixed time steps at a rate that the game picks, a time scale, and frame pacing | |
-| `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit | `platform`, `timing` |
+| `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit, errors of the GPU | `platform`, `timing` |
 | `controls` | Input actions, their key bindings, and key names for prompts | `platform` |
 | `settings` | Player settings: name, kind, default value, file | |
 | `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain` with height and slope, `SurfaceKinds`, `BlockedCells`, `RayTest`, `Navigator`, `Shape2D`, `StreamOutput`. The cell grid | |
@@ -46,14 +48,14 @@ A new game needs the core modules. Take the others one by one when the game need
 | `resolution_scale` | Render scale, fixed or by a target frame time | `platform` |
 | `time_of_day` | Date, hour and sun position | |
 | `camera` | Camera, frame constants, frustum culling | `platform` |
-| `shader_library` | Loads shader sources, draws fullscreen passes | `platform` |
+| `shader_library` | Loads shader sources, loads changed ones again, draws fullscreen passes | `file_watch`, `platform` |
 | `ui` | Canvas, shapes, text, line breaks, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones | `fonts`, `geometry`, `platform`, `shader_library` |
 | `shadows` | Shadow maps of the sun, for static and for moving objects | `camera`, `platform` |
 | `lighting` | Lamps and their shadow maps | `camera`, `platform` |
 | `skylight` | Sky colours by hour, and light from the open sky | `camera`, `platform`, `shader_library`, `time_of_day` |
 | `model_renderer` | Draws many models in few calls, for the camera and for each shadow map | `camera`, `models`, `platform`, `shader_library`, `shadows`, `skeleton` |
 | `flat_renderer` | A ready renderer in flat colours, built only from the modules above | `camera`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
-| `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, audio, fixed steps with pause and time scale, frame counter | `audio`, `camera`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `model_renderer`, `models`, `platform`, `rand`, `shader_library`, `skylight`, `timing`, `ui` |
+| `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, audio, fixed steps with pause and time scale, frame counter, log, profiler, reload of changed files | `audio`, `camera`, `debug`, `file_watch`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `log`, `model_renderer`, `models`, `platform`, `rand`, `shader_library`, `skylight`, `timing`, `ui` |
 
 ### Common: worlds, bodies, cameras and tools for many kinds of games
 
@@ -83,7 +85,6 @@ A new game needs the core modules. Take the others one by one when the game need
 | `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, compass, toasts, animated lists, a log, a focus panel, segmented bars, banners. `DefaultPainter` is a ready HUD | `geometry`, `platform`, `ui` |
 | `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd | `camera`, `ui` |
 | `effects_view` | Turns `effects` into instance lists for one view, with no look of its own | `camera`, `effects` |
-| `debug` | A debug panel of live values: buttons, sliders, lines of text | `platform`, `ui` |
 | `replay` | Scripts that press keys and take screenshots, an input bot, a fault log, corrupted saves, frame time statistics | `controls`, `platform`, `rand` |
 | `menus` | Menus around a game: main menu, save slots, options, loading screen, confirm dialog, end screen, and transitions. `DefaultPainter` is a ready look | `geometry`, `platform`, `save`, `settings`, `ui` |
 | `tile_streaming` | Sparse textures, masks and buffers that follow the camera | `platform` |
@@ -202,3 +203,5 @@ A shader file belongs to the module of the same name. `models.metal` and `sky.me
 `Shaders.precompile` compiles the named files on all cores. `Shaders.library` gives a compiled file, and it fails with the name of the file if `precompile` did not get that name. `App` compiles its own files and the files in `AppConfig.shader_files`, and keeps them in `App.shaders`.
 
 A shader can hold `#include "name.metal"`. A file of the game wins over a file of the engine. So a game adds its own icons to `ui` with its own `ui_icons.metal`, and sets the depth of `line_renderer` with its own `line_renderer_style.metal`.
+
+`Shaders.enable_reload` is for development. After it, `Shaders.reload_changed` compiles the files that changed and gives their pipelines the new functions. A `platform.Pipeline` that a module keeps draws with the new shader, so no module does anything for it. If a shader has an error, its old form stays and the report holds the text of the error. Structs that Blood shares with a shader come from the program, so a change there needs a build.
