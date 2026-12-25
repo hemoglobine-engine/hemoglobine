@@ -28,7 +28,7 @@ An author never writes the angle of a joint. The author writes goals: which hand
 
 ## Add an animation
 
-1. Write `assets/animation/clips/NAME.json`. Copy `smoke.json` for one hand, `rifle_ready.json` for two hands, `throw_stone.json` for the whole body, `rifle_reload.json` for a thing that changes its place, `get_up.json` for a body on the ground.
+1. Write `assets/animation/clips/NAME.json`. Copy `smoke.json` for one hand, `rifle_ready.json` for two hands, `throw_stone.json` for the whole body, `rifle_reload.json` for a thing that changes its place, `get_up.json` for a body on the ground, `death_forward.json` for a body that falls.
 2. Write keys, not poses. A key has a `time` in seconds and only what changes at that time:
    - `hands`: which `point` of the hand or of the held prop goes `to` which site (`mouth`, `chest`, `world`), and `at` which place.
    - `out` and `up` of a hand turn it. `out` is where the point looks. For the `palm`, `out` is where the palm looks, and `up` is the side of the thumb, not the fingers.
@@ -104,5 +104,6 @@ The dog is the example. Its files are `assets/skeletons/dog.json`, `assets/anima
 - The first person shows no arms in a walk or a run with empty hands.
 - The studio cannot change a gait with the mouse. It shows only the human live.
 - The clips have no motion of the face.
+- `airborne` counts at a key and its hold, not between two keys. A long fall needs a key in the middle.
 - The dog has no run, no sit and no jump. The sample shows it only as a picture.
 - No clip has two people who touch each other, such as one who drags the other.
