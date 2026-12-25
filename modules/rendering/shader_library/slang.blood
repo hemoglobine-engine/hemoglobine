@@ -11,10 +11,10 @@ priv const EMPTY_FOLDER: str = "/var/empty"
 // A game waits for slangc in the frame of a reload. An entry point of the engine takes about 0.1 s on an M5. No source for the limit.
 priv const MAX_SECONDS: f64 = 10.0
 
-@derive(Copy, Eq) enum SlangTarget { Metal, SpirV }
+@derive(Copy, Eq) pub enum SlangTarget { Metal, SpirV }
 
 priv fn SlangTarget.options(target: SlangTarget) -> str { match target { .Metal => "-target metal", .SpirV => "-target spirv -fvk-use-scalar-layout -fvk-use-entrypoint-name" } }
-priv fn SlangTarget.extension(target: SlangTarget) -> str { match target { .Metal => "metal", .SpirV => "spv" } }
+fn SlangTarget.ending(target: SlangTarget) -> str { match target { .Metal => ".metal", .SpirV => ".spv" } }
 
 struct SlangJob { name: str, source: str, entry_point: str, target: SlangTarget }
 
@@ -22,15 +22,11 @@ struct SlangJob { name: str, source: str, entry_point: str, target: SlangTarget 
 struct ShaderFailure { message: str, is_judged: bool = true }
 
 // `path` is the program slangc. Without it only the cache answers, and `problem` says what is missing.
-struct SlangCompiler { priv path: Option<str>, priv problem: str, priv version: str, priv cache_folder: Option<str>, priv cached_names: Vec<str> = [] }
+struct SlangCompiler { priv path: Option<str>, priv problem: str, priv version: str, priv cache: CompiledFolder }
 
 fn SlangCompiler.find() -> SlangCompiler needs { platform.Rt, std.sys.Fs } {
     let home = platform.environment_value("HOME")
-    let cache_folder: Option<str> = if home is .Some(folder) { .Some("$folder/Library/Caches/hemoglobine/shaders") } else { .None }
-    // Without the folder each shader is compiled again at each start.
-    if cache_folder is .Some(folder) { let _ = try std.sys.Fs.make_dir_all(folder) }
-    let compiler = SlangCompiler { path: .None, problem: "", version: "", cache_folder }
-    if compiler.cache_folder is .Some(folder) { compiler.cached_names = file_names(folder) }
+    let compiler = SlangCompiler { path: .None, problem: "", version: "", cache: open_cache(home) }
     let .Some(path) = find_slangc(home) else {
         compiler.problem = if platform.environment_value("SLANGC") is .Some(path) { "SLANGC names $path, and there is no such file" } else { "unpack Slang $SLANG_VERSION for macOS from github.com/shader-slang/slang/releases into ~/.local/slang, put slangc on the PATH, or name it in SLANGC" }
         return compiler
@@ -44,9 +40,12 @@ fn SlangCompiler.find() -> SlangCompiler needs { platform.Rt, std.sys.Fs } {
     compiler
 }
 
-priv fn file_names(folder: str) -> Vec<str> needs { std.sys.Fs } {
-    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return [] }
-    [entry.name.clone() for entry in entries]
+// Without the folder each shader is compiled again at each start.
+priv fn open_cache(home: Option<str>) -> CompiledFolder needs { std.sys.Fs } {
+    let .Some(folder) = home else { return CompiledFolder {} }
+    let path = "$folder/Library/Caches/hemoglobine/shaders"
+    let _ = try std.sys.Fs.make_dir_all(path)
+    CompiledFolder.open(path)
 }
 
 priv fn find_slangc(home: Option<str>) -> Option<str> needs { platform.Rt, std.sys.Fs } {
@@ -68,7 +67,7 @@ priv fn followed(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { (try 
 priv fn SlangCompiler.read_version(compiler: SlangCompiler, path: str) -> Option<str> needs { platform.Rt, std.sys.Fs } {
     let .Some(stat) = followed(path) else { return .None }
     let name = "version-${stat.len}-${stat.modified.ns}-"
-    if compiler.read_cached(name, "") is .Some(bytes) { return .Some(std.text.from_utf8_lossy(bytes)) }
+    if compiler.cache.read(name, "") is .Some(bytes) { return .Some(std.text.from_utf8_lossy(bytes)) }
     let .Some(answer) = platform.run_program(path, ["-v"], [], EMPTY_FOLDER, MAX_SECONDS) else { return .None }
     let version = std.text.from_utf8_lossy(answer.errors).trim()
     if answer.status != 0 || version.is_empty() || version.contains("/") { return .None }
@@ -76,43 +75,26 @@ priv fn SlangCompiler.read_version(compiler: SlangCompiler, path: str) -> Option
     .Some(version)
 }
 
-// The name of each file in the cache ends with the hash of its content. A loss of power can leave a file that is cut short or full of zeros: such a file is no answer, and the next compile writes it again.
-priv fn SlangCompiler.read_cached(compiler: SlangCompiler, start: str, ending: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let .Some(folder) = compiler.cache_folder else { return .None }
-    for name in compiler.cached_names {
-        if !name.starts_with(start) || !name.ends_with(ending) { continue }
-        let bytes = std.sys.Fs.read("$folder/$name") catch { std.sys.IoError { .. } => continue }
-        if name.ends_with("-${hash_text(bytes)}$ending") { return .Some(bytes) }
-    }
-    .None
-}
-
 // A full disk only means that the next start compiles again.
 priv fn SlangCompiler.write_cached(compiler: SlangCompiler, start: str, ending: str, bytes: [u8]) needs { std.sys.Fs } {
-    let .Some(folder) = compiler.cache_folder else { return }
-    let _ = try std.sys.Fs.write_atomic("$folder/$start${hash_text(bytes)}$ending", bytes)
+    if compiler.cache.path.is_empty() { return }
+    let _ = try compiler.cache.write(start, ending, bytes)
 }
 
 // Without slangc nobody knows its version, so the output of any version serves.
-priv fn SlangCompiler.find_cached(compiler: SlangCompiler, key: str, target: SlangTarget) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    compiler.read_cached(if compiler.path.is_some() { "$key-${compiler.version}-" } else { "$key-" }, ".${target.extension()}")
-}
+priv fn SlangCompiler.find_cached(compiler: SlangCompiler, job: SlangJob) -> Option<Vec<u8>> needs { std.sys.Fs } { if compiler.path.is_some() { compiler.cache.read("${job.key()}-${compiler.version}-", job.target.ending()) } else { compiler.cache.find(job) } }
 
-// Says if slangc or the cache can answer for all these jobs.
-fn SlangCompiler.can_compile(compiler: SlangCompiler, jobs: [SlangJob]) -> bool needs { std.sys.Fs } {
-    compiler.path.is_some() || jobs.all({ job => compiler.find_cached(job.key(without_checks(job.source)), job.target).is_some() })
-}
-
-priv fn SlangJob.key(job: SlangJob, source: str) -> str {
+fn SlangJob.key(job: SlangJob) -> str {
+    let source = without_checks(job.source)
     let data = std.bytes.Bytes.with_capacity(source.len() + 256)
-    for part in [SLANG_OPTIONS.clone(), job.target.options(), job.entry_point.clone(), source.clone()] {
+    for part in [SLANG_OPTIONS.clone(), job.target.options(), job.entry_point.clone(), move source] {
         data.push_u64_le(part.len())
         data.push_str(part)
     }
     hash_text(data.view_of())
 }
 
-priv fn hash_text(bytes: [u8]) -> str {
+fn hash_text(bytes: [u8]) -> str {
     let text = std.bytes.Bytes.with_capacity(64)
     for byte in std.hash.blake3(bytes) { text.push_hex(byte.to_u64(), 2, .Lower) }
     std.bytes.Bytes.into_str_lossy(move text)
@@ -120,17 +102,15 @@ priv fn hash_text(bytes: [u8]) -> str {
 
 // slangc reads the source from a pipe and answers through one, so nothing but the cache needs the disk.
 fn SlangCompiler.compile(compiler: SlangCompiler, job: SlangJob) -> Vec<u8> needs { platform.Rt, std.sys.Fs } fails { ShaderFailure } {
-    let source = without_checks(job.source)
-    let key = job.key(source)
-    if compiler.find_cached(key, job.target) is .Some(bytes) { return bytes }
-    let .Some(path) = compiler.path else { fail ShaderFailure { message: "${job.name}.slang is not in the cache, and there is no slangc to compile it: ${compiler.problem}", is_judged: false } }
+    if compiler.find_cached(job) is .Some(bytes) { return bytes }
+    let .Some(path) = compiler.path else { fail ShaderFailure { message: "${job.name}.slang is compiled neither in this app nor in the cache, and there is no slangc to compile it: ${compiler.problem}", is_judged: false } }
     let arguments: Vec<str> = []
     for options in [job.target.options(), SLANG_OPTIONS] { for option in options.split(" ") { arguments.push(option.clone()) } }
     for argument in ["-entry", job.entry_point.clone(), "-lang", "slang", "--", "-"] { arguments.push(argument.clone()) }
-    let .Some(result) = platform.run_program(path, arguments, std.bytes.of_str(source), EMPTY_FOLDER, MAX_SECONDS) else { fail ShaderFailure { message: "$path does not start", is_judged: false } }
+    let .Some(result) = platform.run_program(path, arguments, std.bytes.of_str(without_checks(job.source)), EMPTY_FOLDER, MAX_SECONDS) else { fail ShaderFailure { message: "$path does not start", is_judged: false } }
     if result.is_late { fail ShaderFailure { message: "shader: slangc did not finish ${job.entry_point} in ${MAX_SECONDS} seconds" } }
     if result.status != 0 || result.output.is_empty() { fail ShaderFailure { message: "shader: ${error_rows(std.text.from_utf8_lossy(result.errors))}" } }
-    compiler.write_cached("$key-${compiler.version}-", ".${job.target.extension()}", result.output)
+    compiler.write_cached("${job.key()}-${compiler.version}-", job.target.ending(), result.output)
     result.output
 }
 
