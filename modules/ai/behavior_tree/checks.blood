@@ -1,0 +1,214 @@
+namespace behavior_tree
+
+// Finds what a change on the blackboard can touch. The nodes further up are looked at first, because they can stop those below.
+fn Agent.find_checks(mut agent: Agent, plan: Plan, changed: u64) {
+    let i = plan.watchers.len()
+    while i > 0 {
+        i -= 1
+        let n = plan.watchers[i]
+        let node = plan.nodes[n]
+        if agent.statuses[n] != .Running || node.keys & changed == 0 { continue }
+        match node.rule {
+            .Selector => {
+                let first = agent.checks.len()
+                let child = n + 1
+                while child != NONE && agent.statuses[child] != .Running {
+                    if plan.nodes[child].wake_keys & changed != 0 { agent.checks.push(.Probe { child, at: child }) }
+                    child = plan.nodes[child].next_sibling
+                }
+                // The last check is the next one, and the first child has to be it.
+                let last = agent.checks.len()
+                while first + 1 < last {
+                    last -= 1
+                    agent.checks.swap(first, last)
+                    first += 1
+                }
+            }
+            .UtilitySelector { .. } => {
+                // A child that has failed gets another chance when something that counts for it has changed.
+                let child = n + 1
+                while child != NONE {
+                    if plan.nodes[child].wake_keys & changed != 0 { agent.allow_again(child) }
+                    child = plan.nodes[child].next_sibling
+                }
+                agent.checks.push(.Choose(n))
+            }
+            _ => agent.checks.push(.Guard(n))
+        }
+    }
+}
+
+priv fn Agent.allow_again(mut agent: Agent, child: u64) { if agent.statuses[child] == .Failed || agent.statuses[child] == .Blocked { agent.statuses[child] = .Idle } }
+
+// A cooldown is over, and its selector may want to come back to it.
+fn Agent.wake(mut agent: Agent, plan: Plan, gate: u64) {
+    let child = plan.gate_head(gate)
+    let owner = plan.nodes[child].parent
+    if agent.statuses[owner] != .Running || agent.statuses[child] == .Running { return }
+    if plan.nodes[owner].rule is .Selector {
+        // The gate was closed until now, whatever happened to its child before.
+        if agent.statuses[child] == .Failed { agent.statuses[child] = .Blocked }
+        agent.checks.push(.Probe { child, at: child })
+    } else {
+        agent.allow_again(child)
+        agent.checks.push(.Choose(owner))
+    }
+}
+
+priv fn Agent.running_child(agent: Agent, plan: Plan, n: u64) -> u64 {
+    let child = n + 1
+    while child != NONE && agent.statuses[child] != .Running { child = plan.nodes[child].next_sibling }
+    child
+}
+
+// `.None` means that the game must answer first. Whoever has asked then puts its work back and gets the answer in the next call.
+fn Agent.test(mut agent: Agent, plan: Plan, gate: u64) -> Option<bool> {
+    let node = plan.nodes[gate]
+    match node.rule {
+        .Compare { key, comparison, value, .. } => .Some(comparison.is_met(agent.board.value(key), value))
+        .Cooldown { .. } => .Some(agent.time >= agent.slots[node.slot])
+        .Condition { .. } => {
+            if agent.asked == .Some(gate) {
+                agent.asked = .None
+                return .Some(agent.is_met)
+            }
+            agent.asked = .Some(gate)
+            agent.is_met = false
+            .None
+        }
+        _ => .Some(true)
+    }
+}
+
+fn Agent.why_closed(agent: Agent, plan: Plan, gate: u64) -> Cause {
+    let node = plan.nodes[gate]
+    match node.rule {
+        .Compare { key, .. } => .NotMet(agent.board.value(key))
+        .Cooldown { .. } => .CoolingDown(agent.slots[node.slot] - agent.time)
+        _ => .GameSaidNo
+    }
+}
+
+// Gives the condition that the game has to test before the check can go on.
+fn Agent.run_check(mut agent: Agent, plan: Plan, check: Check) -> Option<u64> {
+    match check {
+        .Guard(n) => {
+            if agent.statuses[n] != .Running { return .None }
+            let .Some(is_open) = agent.test(plan, n) else {
+                agent.checks.push(check)
+                return .Some(n)
+            }
+            if is_open { return .None }
+            let why = agent.why_closed(plan, n)
+            agent.halt(plan, n, plan.nodes[n].end, n)
+            agent.finish(plan, n, .Blocked, why)
+            .None
+        }
+        .Choose(owner) => {
+            if agent.statuses[owner] != .Running { return .None }
+            let running = agent.running_child(plan, owner)
+            if running == NONE { return .None }
+            if agent.better_child(plan, owner, running) is .Some(child) { agent.checks.push(.Probe { child, at: child }) }
+            .None
+        }
+        .Probe { child, at } => agent.probe(plan, child, at)
+    }
+}
+
+// Tests all gates of a child. If they are open, the child takes the place of the one that runs.
+priv fn Agent.probe(mut agent: Agent, plan: Plan, child: u64, at: u64) -> Option<u64> {
+    let owner = plan.nodes[child].parent
+    if agent.statuses[owner] != .Running { return .None }
+    let running = agent.running_child(plan, owner)
+    let is_ordered = plan.nodes[owner].rule is .Selector
+    if running == NONE || running == child || is_ordered && child > running { return .None }
+    let gate = at
+    while gate < plan.nodes[child].end && plan.nodes[gate].rule.is_gate() {
+        let .Some(is_open) = agent.test(plan, gate) else {
+            agent.checks.push(.Probe { child, at: gate })
+            return .Some(gate)
+        }
+        if !is_open {
+            agent.statuses[child] = .Blocked
+            agent.note(child, .Blocked, if gate == child { agent.why_closed(plan, gate) } else { .Child(gate) })
+            if gate != child { agent.note(gate, .Blocked, agent.why_closed(plan, gate)) }
+            if !is_ordered { agent.checks.push(.Choose(owner)) }
+            return .None
+        }
+        gate += 1
+    }
+    // The gates were open before and the child has failed, so it does not come back until they have been closed.
+    if is_ordered && agent.statuses[child] != .Blocked { return .None }
+    agent.halt(plan, running, plan.nodes[running].end, child)
+    agent.begin(plan, child)
+    .None
+}
+
+// The weight times all factors, each of them from 0 to 1, as in Lewis, "Choosing Effective Utility-Based Considerations", Game AI Pro 3, 2017, chapter 13.
+priv fn Agent.worth(agent: Agent, plan: Plan, n: u64) -> f32 {
+    let node = plan.nodes[n]
+    let worth = node.weight
+    for i in node.first_factor..node.first_factor + node.factor_count {
+        let factor = plan.factors[i]
+        let value: f32 = match agent.board.value(factor.key) {
+            .Some(.Number(number)) => number
+            .Some(.Truth(truth)) => if truth { 1.0 } else { 0.0 }
+            _ => return 0.0
+        }
+        worth *= std.f32.clamp((value - factor.low) / (factor.high - factor.low), 0.0, 1.0)
+    }
+    worth
+}
+
+priv fn Agent.can_begin(agent: Agent, n: u64) -> bool { agent.statuses[n] == .Idle || agent.statuses[n] == .Stopped }
+
+priv fn Agent.best_child(agent: Agent, plan: Plan, owner: u64) -> Option<(u64, utility_ai.GradedScore)> {
+    let choice: utility_ai.Selector<u64, utility_ai.GradedScore> = utility_ai.Selector.new()
+    let child = owner + 1
+    while child != NONE {
+        let score = if agent.can_begin(child) { agent.worth(plan, child) } else { 0.0 }
+        if score > 0.0 { let _ = choice.consider(child, utility_ai.GradedScore { grade: plan.nodes[child].grade, score }) }
+        child = plan.nodes[child].next_sibling
+    }
+    let best = choice.best_option ?? return .None
+    let score = choice.best_utility ?? return .None
+    .Some((best, score))
+}
+
+priv fn Agent.better_child(agent: Agent, plan: Plan, owner: u64, running: u64) -> Option<u64> {
+    let .Some((best, score)) = agent.best_child(plan, owner) else { return .None }
+    let .UtilitySelector { min_advantage } = plan.nodes[owner].rule else { return .None }
+    let present = utility_ai.GradedScore { grade: plan.nodes[running].grade, score: agent.worth(plan, running) }
+    let challenger = utility_ai.GradedScore { min_advantage, ..score }
+    if present.score <= 0.0 || challenger.is_better_than(present) { .Some(best) } else { .None }
+}
+
+fn Agent.begin_best_child(mut agent: Agent, plan: Plan, owner: u64) -> bool {
+    let .Some((best, _)) = agent.best_child(plan, owner) else { return false }
+    agent.begin(plan, best)
+    true
+}
+
+// Takes one of the children that had no turn yet, by their weights.
+fn Agent.begin_random_child(mut agent: Agent, plan: Plan, owner: u64) -> bool {
+    let total: f32 = 0.0
+    let child = owner + 1
+    while child != NONE {
+        if agent.can_begin(child) { total += plan.nodes[child].weight }
+        child = plan.nodes[child].next_sibling
+    }
+    if total <= 0.0 { return false }
+    let left = agent.random.next_fraction() * total
+    let chosen = NONE
+    child = owner + 1
+    while child != NONE {
+        if agent.can_begin(child) {
+            chosen = child
+            if left < plan.nodes[child].weight { break }
+            left -= plan.nodes[child].weight
+        }
+        child = plan.nodes[child].next_sibling
+    }
+    agent.begin(plan, chosen)
+    true
+}
