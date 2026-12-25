@@ -142,7 +142,7 @@ mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/
 
 ## Models and rigs
 
-- `tools/models.sh FROM TO` makes `.body` files from Forma texts and from `.glb` and `.gltf` files of Blender or of a model pack. Each file holds all levels of detail, and that of a `.glb` or a `.gltf` its materials too. Their textures go into `TO/textures`. Two colours in one plane would flicker, so the tool refuses such a Forma text and warns about such a `.glb`. [`docs/model_format.md`](docs/model_format.md) describes the files.
+- `tools/models.sh FROM TO` makes `.body` files from Forma texts and from `.glb` and `.gltf` files of Blender or of a model pack. Each file holds all levels of detail, and that of a `.glb` or a `.gltf` its materials too. Their textures go into `TO/textures`, compressed by `basisu` (`brew install basis_universal`). Two colours in one plane would flicker, so the tool refuses such a Forma text and warns about such a `.glb`. [`docs/model_format.md`](docs/model_format.md) describes the files.
 - `tools/rigs.sh FROM TO` makes `.bdc` files from BoneDry texts.
 - [`docs/guide/picture.md`](docs/guide/picture.md) says where to get Forma and BoneDry.
 

@@ -3,15 +3,15 @@
 #   tools/models.sh FROM TO [name ...]
 # All named parts of a text make its model. A name that starts with _ is a help and makes nothing by itself.
 # An error or a warning of Forma stops the work.
-# A .glb or a .gltf comes from Blender or from a model pack. Its textures go into TO/textures. docs/guide/picture.md says what the engine reads of it.
-# It needs uv, and for a .forma also Forma ($FORMA, or forma on the PATH). A model is made again only when its file, a file that a .gltf names, Forma, tools/levels.py or what that imports changed.
+# A .glb or a .gltf comes from Blender or from a model pack. Its textures go into TO/textures, compressed as .dds. docs/guide/picture.md says what the engine reads of it.
+# It needs uv, for a .forma also Forma ($FORMA, or forma on the PATH), and for textures basisu (brew install basis_universal). A model is made again only when its file, a file that a .gltf names, Forma, tools/levels.py or what that imports changed.
 set -euo pipefail
 fail() { echo "models.sh: error: $1" >&2; exit 1; }
 [ $# -ge 2 ] || fail "FROM TO [name ...]"
 from=$1 to=$2; shift 2
 here=$(cd "$(dirname "$0")" && pwd)
 forma=${FORMA:-forma}
-levels=$(cat "$here/levels.py" "$here/gltf_model.py" "$here/tangents.py"; grep "DETAIL_PIXELS:" "$here/../modules/rendering/model_renderer/shader_data.blood")
+levels=$(cat "$here/levels.py" "$here/gltf_model.py" "$here/tangents.py" "$here/textures.py"; grep "DETAIL_PIXELS:" "$here/../modules/rendering/model_renderer/shader_data.blood")
 forma_tool=
 names=("$@")
 [ ${#names[@]} -gt 0 ] || names=($(cd "$from" && find . -maxdepth 1 \( -name '*.forma' -o -name '*.glb' -o -name '*.gltf' \) | sed 's/^\.\///; s/\.[a-z]*$//' | LC_ALL=C sort))

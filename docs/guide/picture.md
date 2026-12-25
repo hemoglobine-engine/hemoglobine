@@ -280,7 +280,7 @@ A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`
 
 1. In Blender, export the model as glTF Binary (`.glb`) with normals and texture coordinates, with images and without compression. A `.glb` or a `.gltf` of a model pack needs no change. A `.gltf` reads its other files from its own folder.
 2. Put it into a folder with your model sources, for example `models/crate.glb`. The file name is the name of the model.
-3. Run `engine/tools/models.sh models assets/models`. It writes `assets/models/crate.body` and the pictures in `assets/models/textures`.
+3. Run `engine/tools/models.sh models assets/models`. It writes `assets/models/crate.body`, and the textures as `.dds` files into `assets/models/textures`. For them it needs `basisu`: `brew install basis_universal`.
 4. Load it like each other model: `app.load_models("start", "assets/models", ["crate"])`.
 
 The model file takes over these parts of the glTF file:
@@ -300,7 +300,7 @@ The model file takes over these parts of the glTF file:
 - glTF says that a material without a word about metal is metal. A model pack that forgets it looks dark.
 - [The model file](../model_format.md) says what each number means.
 - `ModelInstance.tint` multiplies the texture. `model_renderer.Tint.from_hex(0xff8000)` takes red, green and blue as on the web, and `Tint.new` takes them from 0 to 1. `opacity` works as for each other model.
-- Models with the same picture share one texture file, and a group loads it once.
+- Models with the same picture share one texture file, and a group loads it once. The files are compressed for the graphics card, with mip levels that keep the leaves of a tree dense and a rough surface dull in the distance.
 - A game that loads on another task calls `model_renderer.load_model`, then `model_renderer.load_model_textures`, and gives both to `app.renderer.load_models`.
 
 ## Pixels

@@ -77,9 +77,27 @@ A map multiplies the number of its name. It has these parts:
 
 - The base colour is in red, green and blue as sRGB, and the opacity in alpha. The emission is sRGB too. All other maps are linear.
 - Roughness is in green, metal in blue, occlusion in red, and transmission in red. One picture can hold several of them.
-- In a normal map green points up on the picture, which is the way of OpenGL and of glTF.
+- In a normal map green points up on the picture, which is the way of OpenGL and of glTF. A shader computes z, see below.
 - v grows downwards, from the upper edge of the picture.
 - `KHR_texture_transform` is already in the texture coordinates of the model, so most transforms change nothing. Only a map that moves in another way than the first map of its set has a transform. The base colour never has one, and it always takes set 0.
+
+## Textures
+
+The pictures of version 3 are `.dds` files with the header of DirectX 10 and all mip levels. The graphics card reads their blocks as they are, so the engine only copies them. `tools/textures.py` makes them, and `basisu` packs the blocks. A model of version 2 has PNG or JPEG files, and the engine makes their mip levels when it loads them.
+
+| Content | Format | Each smaller mip level |
+|---|---|---|
+| Base colour with opacity, emission | BC7, sRGB | The average of the light. A transparent point counts as much as it covers |
+| Occlusion, roughness and metal in one picture | BC7 | The average. The roughness is averaged as its fourth power, which is the square of alpha |
+| Normal map | BC5, x in red and y in green | The average of the normals, with the length 1 again |
+| Occlusion or transmission alone | BC4, in red | The average |
+
+- A shader computes the third number of a normal: `n.xy = 2 * texel.rg - 1`, then `n.z = sqrt(saturate(1 - dot(n.xy, n.xy)))`. The scale of the normal map comes after that.
+- A picture that is cut out keeps its coverage: on each level the same share of the points is above the cutoff as on the largest one (Castano, "Computing Alpha Mipmaps", 2010). The opacity in the material counts too.
+- An opaque material has no opacity in its texture.
+- The bumps that a smaller level of the normal map has lost make the same level of the surface rougher (Toksvig, "Mipmapping Normal Maps", 2005). The factor for the roughness and the scale of the normal map are then already in the texture, and the factor in the material is 1. A material with a normal map and no picture for the roughness gets one for this, unless its roughness is 1 everywhere. If the two maps lie differently on the model, nothing of this happens, and the tool says so.
+- Occlusion joins the picture of roughness and metal if both lie equally on the model. Then two maps of the material name one picture.
+- The name of a file has a hash of everything that made it. So several models can share a file, and the tool makes no texture twice. It deletes no old ones.
 
 ## Normals and tangents
 

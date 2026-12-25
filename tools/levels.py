@@ -1,11 +1,11 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["numpy", "meshoptimizer", "shapely"]
+# dependencies = ["numpy", "meshoptimizer", "shapely", "pillow"]
 # ///
 """Makes one model, NAME.body, from a GLB of Forma, or from a .glb or .gltf of Blender or of a model pack. tools/models.sh runs it.
 
 gltf_model.py reads the file. A model of Forma has colours: of each material it takes the base colour, the roughness as shine and the emissive factor as glow.
-Each other model has materials with all that glTF says about them, and tangents. It names what it leaves out. The pictures go into textures/ beside the model.
+Each other model has materials with all that glTF says about them, and tangents. It names what it leaves out. textures.py compresses the pictures into textures/ beside the model.
 A model has levels of detail. A level misses at most half a pixel at the distance where the engine begins to draw it, so no
 change of level shows. Two colours in one plane would flicker, so such a model of Forma is an error. Each point has a colour, and either a shine or a glow. The points of each named part of the scene have
 its number, so that a rig can move the parts apart. docs/model_format.md says how the file is built, and modules/rendering/models reads it.
@@ -27,6 +27,7 @@ from meshoptimizer._loader import lib
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
 import gltf_model
+import textures
 
 SHADER_DATA = Path(__file__).resolve().parent.parent / "modules/rendering/model_renderer/shader_data.blood"
 DETAIL_PIXELS = float(re.search(r"DETAIL_PIXELS: f32 = ([\d.]+)", SHADER_DATA.read_text())[1])
@@ -294,13 +295,11 @@ def main(source, out, made_of, kind="forma"):
         print("\n".join(f"levels.py: {'error' if is_forma else 'warning'}: {model}: {a} and {b} share {area * 1e4:.1f} cm2 of one plane and would flicker" for a, b, area in flat), file=sys.stderr)
         if is_forma:
             sys.exit(1)
+    if not is_forma:
+        m.pictures = textures.compress(m, Path(out).parent / "textures", model)
     version, b, counts = with_colours(m) if is_forma else with_materials(m)
     if m.left_out:
         print(f"levels.py: {model}: left out: {', '.join(sorted(m.left_out))}", file=sys.stderr)
-    if m.pictures:
-        (Path(out).parent / "textures").mkdir(exist_ok=True)
-    for name, data in m.pictures.items():
-        (Path(out).parent / "textures" / name).write_bytes(data)
     Path(out).write_bytes(version + made_of.encode() + struct.pack("<i", len(b)) + zlib.compress(b, 9))
     print(f"{model}: {len(m.names)} parts, {' '.join(str(k // 3) for k in counts)} triangles" + ("" if is_forma else f", {len(m.materials)} materials, {len(m.pictures)} textures"))
 
