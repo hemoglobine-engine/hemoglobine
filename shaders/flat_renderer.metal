@@ -1,5 +1,6 @@
 #include "model_placement.metal"
 #include "model_textures.metal"
+#include "flat_renderer_fog.metal"
 
 static inline float gloss(float3 n, float3 to_eye, float3 to_light, float rough) {
     float3 h = normalize(to_eye + to_light);
@@ -55,7 +56,7 @@ static inline SurfacePoint surface_point(float3 p, float3 n, float4 tint) {
 
 fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS,
                          depth2d<float> depth [[texture(0)]], texture2d<float> normals [[texture(1)]], texture2d<float> tints [[texture(2)]],
-                         texture2d<float> skylight [[texture(3)]], SUN_ARGS, LAMP_ARGS) {
+                         texture2d<float> skylight [[texture(3)]], SUN_ARGS, LAMP_ARGS, FOG_ARGS) {
     uint2 at = uint2(in.at.xy);
     float z = depth.read(at);
     if (z <= 0) {
@@ -65,7 +66,7 @@ fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], S
     }
     float3 p = point_at(v, in.at.xy, z), n = normals.read(at).xyz;
     Open sky = sky_filled(v, skylight, depth, normals, in.at.xy, p, n, length(p - v.eye.xyz));
-    return float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(p, n, tints.read(at)), sky), 1);
+    return fogged(float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(p, n, tints.read(at)), sky), 1), fog, fog_levels, p);
 }
 
 struct TransparentV { float4 at [[position]]; float3 p, n; float4 tint [[flat]]; float opacity [[flat]]; };
@@ -81,10 +82,10 @@ vertex TransparentV transparent_vs(uint i [[vertex_id]], uint k [[instance_id]],
     return o;
 }
 
-fragment float4 transparent_fs(TransparentV in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS) {
+fragment float4 transparent_fs(TransparentV in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, FOG_ARGS) {
     float3 n = normalize(in.n);
     Open sky = { mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.5 + 0.5 * n.y), 1 };
-    return float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(in.p, n, in.tint), sky), 1) * in.opacity;
+    return fogged(float4(lit_color(v, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface_point(in.p, n, in.tint), sky), 1), fog, fog_levels, in.p) * in.opacity;
 }
 
 struct TexturedTransparentVertex { float4 at [[position]]; float3 position, normal; float2 uv; float4 tint [[flat]]; float opacity [[flat]]; };
@@ -101,11 +102,11 @@ vertex TexturedTransparentVertex textured_transparent_vs(uint i [[vertex_id]], u
     return out;
 }
 
-fragment float4 textured_transparent_fs(TexturedTransparentVertex in [[stage_in]], constant View& view [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, MODEL_TEXTURE_ARGS) {
+fragment float4 textured_transparent_fs(TexturedTransparentVertex in [[stage_in]], constant View& view [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, SUN_ARGS, LAMP_ARGS, FOG_ARGS, MODEL_TEXTURE_ARGS) {
     float3 normal = normalize(in.normal);
     Open sky = { mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.5 + 0.5 * normal.y), 1 };
     SurfacePoint surface = surface_point(in.position, normal, textured_tint(model_texture, in.uv, in.tint));
-    return float4(lit_color(view, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface, sky), 1) * in.opacity;
+    return fogged(float4(lit_color(view, sky_colors, settings, sun, SUN_SHADOW_MAPS, lamps, lamp_map, surface, sky), 1), fog, fog_levels, in.position) * in.opacity;
 }
 
 // Each face must turn counterclockwise seen from outside, or a pixel gets the decal twice.
@@ -164,13 +165,13 @@ vertex GlassV glass_vs(uint i [[vertex_id]], uint k [[instance_id]], constant Vi
 
 constant float GLASS_ABSORPTION = 0.08;
 
-fragment float4 glass_fs(GlassV in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS) {
+fragment float4 glass_fs(GlassV in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, FOG_ARGS) {
     float3 ray = in.p - v.eye.xyz;
     float dist = length(ray);
     float3 to_eye = -ray / dist, n = dot(in.n, to_eye) < 0 ? -in.n : in.n, mirrored = reflect(-to_eye, n);
     float fresnel = 0.04 + 0.96 * pow(1 - saturate(dot(n, to_eye)), 5.0), kept = exp(-dist * settings.mist_density);
     float3 c = sky_to(v, sky_colors, mirrored) + sky_colors.sun.rgb * 20 * smoothstep(0.9995, 0.9999, dot(mirrored, v.sun.xyz));
-    return float4(c * fresnel, fresnel + GLASS_ABSORPTION * (1 - fresnel)) * in.opacity * kept;
+    return fogged(float4(c * fresnel, fresnel + GLASS_ABSORPTION * (1 - fresnel)), fog, fog_levels, in.p) * in.opacity * kept;
 }
 
 static inline float3 fits(float3 c) {
