@@ -18,7 +18,7 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails
     let angle: f32 = 0.0
     while !app.input.quit_requested {
         let .Some(context) = app.next_frame(mut runner) else { continue }
-        let paused = app.is_paused() != app.input.pressed.contains(SPACE)
+        let paused = app.is_paused() != app.input.pressed.contains(.Space)
         app.set_paused(paused)
         for _ in 0..app.steps.count {
             previous_angle = angle
@@ -74,8 +74,8 @@ mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/
 |---|---|---|
 | `inventory_containers` | Puts the same items into a backpack with cells, a belt with slots and an unlimited chest. Then it equips a helmet and a rifle, and shrinks the backpack | `format`, `inventory` |
 | `dialogue_tree` | Plays two conversations with a guard from `dialogue.json`: conditions, a skill check, and flags that the second conversation remembers. `0,1` as argument picks the answers | `data_tables`, `dialogue` |
-| `save_and_replay` | Drills through ice. A script presses the keys, saves and loads a slot. Then an input bot plays at random and looks for faults. Script commands as argument replace the script, for example `"keys D 5; status"` | `format`, `menus`, `platform`, `replay`, `save`, `settings` |
-| `turn_based_combat` | Five ships fight in turns by initiative, with two actions in each turn. It shows the turn order bar, target selection by keys, action points and the combat log | `hud`, `interfaces`, `platform`, `turns`, `turns_screen` |
+| `save_and_replay` | Drills through ice. A script presses the keys, saves and loads a slot. Then an input bot plays at random and looks for faults. Script commands as argument replace the script, for example `"keys D 5; status"` | `controls`, `format`, `menus`, `platform`, `replay`, `save`, `settings` |
+| `turn_based_combat` | Five ships fight in turns by initiative, with two actions in each turn. It shows the turn order bar, target selection by menu actions, action points and the combat log | `controls`, `hud`, `interfaces`, `platform`, `turns`, `turns_screen` |
 | `journal_and_map` | A ship sails along a route. The journal gets game entries and player notes, the map reveals places and markers near the ship, and a saved game brings both back | `format`, `interfaces`, `journal`, `map` |
 | `scene_objects` | Reads crates from a scene file, moves them, changes a skin and places buoys from a pool. It prints which instances changed, then resets and restores them | `format`, `geometry`, `placed_objects`, `scene_files` |
 | `landscape_and_weather` | Generates an island with a hill, a river, two groves and a hut, and prints it as a map. Then a day of weather passes: storms fell trees, and snow covers the ground | `copy_on_write`, `format`, `geometry`, `landscape`, `plants`, `polygons`, `rand`, `water`, `weather` |

@@ -37,6 +37,15 @@ runner.stop()
 - `begin_scene` must come before `present` in each frame.
 - For a picture without a window, call `begin_frame` with the size, then `begin_scene`, then `draw`.
 
+## Input
+
+- `app.input` holds the raw keys, mouse and gamepad of the frame. A small program can read them there: `app.input.pressed.contains(.Space)`.
+- A game makes an enum of its actions and an enum of its contexts, and binds them in a `controls.ActionMap`.
+- Call `Actions.update` once in each frame, before the steps. The last context in the list lies on top: it takes its bindings away from the ones below. Two actions may have the same key when they have no context in common.
+- `is_pressed`, `is_held`, `is_released`, `value`, `axis` and `direction` answer for the keyboard and the gamepad alike.
+- The screens of the engine take `controls.Actions<controls.MenuAction>`. Give the game one action `Menu(controls.MenuAction)`, bind it with `controls.default_menu_bindings`, and read it with `Actions.select`. `samples/room/keys.blood` shows this.
+- `Window.rumble` shakes the gamepad.
+
 ## Units and axes
 
 - One unit is one metre. Time is in seconds.
