@@ -205,7 +205,7 @@ warping.step(skeleton, mut limbs, mut angles, mut pose, animation.WarpMotion { c
 `PoseWarping` also turns the hips and the legs when the person moves in another direction than the body faces, and it leans the body in a turn. Before `Animator.step`, set the parameters `velocity_x` and `velocity_y` to the result of `PoseWarping.clip_velocity(velocity)`. Up to 36 degrees (`most_turn`) off the front or the back, the blend space then plays only the clip that goes forward or backward, and the hips turn. Beyond that the clips to the side come in, and the turn ends at 90 degrees.
 
 - The hips turn as far as the spine can turn the chest back, and the legs do the rest. So the chest and the aim stay where they were, and the feet step along the hips.
-- In a turn the body leans about its ankles by the angle that the turn needs: the push to the side against the gravity, 15 degrees at most (`most_lean`).
+- In a turn the body leans about its ankles. The angle that the turn needs is the push to the side against the gravity, counted up to 15 degrees (`most_lean`). The body shows half of it (`lean_share`), so 7.5 degrees at most. `lean_halflife` sets how slowly the lean follows the turn.
 - The hips lean into a hill by a fifth of its slope (`slope_lean`), and the trunk by half of that. For the height of the hips on a slope set `FootIk.slope`.
 - The turn follows the speed that the game gives. Give a speed that grows and turns with a limit, not one that jumps.
 
