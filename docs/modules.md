@@ -17,6 +17,8 @@ A module is one folder with one concern. The folder name is its namespace.
 11. Each state can save itself as a plain struct.
 12. A switch that only one game needs shows a wrong split. Move the split, and do not add the switch.
 13. A name says what the thing is, in the usual words of game development. Shorten nothing that a new reader must guess.
+14. A world may lie anywhere, also at negative x and z. `interfaces.Grid.origin` is the corner with the smallest x and z. Only `landscape`, `plants` and the ambient field of `audio` start at x 0 and z 0.
+15. A question about the ground that several modules ask stands in `interfaces`. A module keeps an own trait only for what no other module asks.
 
 ## Tables
 
@@ -31,7 +33,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit | `platform`, `timing` |
 | `controls` | Input actions, their key bindings, and key names for prompts | `platform` |
 | `settings` | Player settings: name, kind, default value, file | |
-| `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain`, `Navigator`, `Shape2D`. The cell grid | |
+| `interfaces` | Traits that let modules know each other: `Damageable`, `Actor`, `ItemOwner`, `ValueSource`, `StimulusSource`, `Terrain` with height and slope, `SurfaceKinds`, `BlockedCells`, `RayTest`, `Navigator`, `Shape2D`. The cell grid | |
 | `data_tables` | JSON data tables, with errors that name the file and the key | |
 | `rand` | Random number generators, and hashes that give each name a fixed number | |
 | `geometry` | Small maths that all modules share: angles and directions, interpolation, smooth steps | |
@@ -72,7 +74,8 @@ A new game needs the core modules. Take the others one by one when the game need
 | `character_controller` | One body that walks, runs, follows a path, slides, falls, jumps, vaults and climbs over any ground that the game describes | |
 | `easing` | Values that follow a target smoothly | |
 | `interaction` | Interactive objects: ray test, distance, mouse hover, the nearest object of each rank. Timed tasks with progress, a pause and a result | `camera` |
-| `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way | `camera`, `easing`, `geometry` |
+| `camera_rig` | Overhead, third-person and first-person camera: zoom levels, rotation, panning, group framing, walls in the way | `camera`, `easing`, `geometry`, `interfaces` |
+| `static_world` | A level of boxes, walls, floors and ramps. It answers `character_controller`, `camera_rig` and the shared ground traits: floor under a foot, push out, overlap, ray test. Trigger volumes with enter and leave events | `camera_rig`, `character_controller`, `collision`, `interfaces` |
 | `line_renderer` | Lines and dashes in the scene with a width in pixels: in front of objects, faint behind them, or on top of all | `camera`, `platform`, `shader_library` |
 | `indicators` | Marks that show what a click does: paths, paths with a cost, rings, throw arcs, view cones, arrows, label placement, and a cursor that says why not | `camera`, `line_renderer`, `ui` |
 | `portrait` | Pictures of a person for a screen: framing, light, size, and when to redraw. `DefaultPainter` is a ready look for a mesh of `appearance` | `appearance`, `camera`, `platform`, `shader_library` |
@@ -119,7 +122,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `loot` | Loot tables, rolled from a seed or a generator, and what is left in each opened container | `interfaces`, `rand` |
 | `gathering` | Resource spots that regrow: scattering, seasons, the spots near a person | `interfaces` |
 | `rest` | Time that passes fast, for sleep, for waiting and for long work, and what interrupts it | |
-| `ropes` | Ropes that a person ties and climbs: how a rope lies on the ground, where it can be anchored, why not, and the climbable part | |
+| `ropes` | Ropes that a person ties and climbs: how a rope lies on the ground, where it can be anchored, why not, and the climbable part | `interfaces` |
 | `npc_schedule` | People with a daily schedule: the stop for each hour, free spots, patrols, crowd avoidance. `Npcs` updates them all with a `Navigator` | `interfaces`, `pathfinding`, `rand` |
 | `companions` | Companions that follow the trail of a leader: formation, short cuts, pace, orders, opinion. `Party` updates them all with a `Navigator` | `interfaces`, `pathfinding` |
 | `dialogue` | Dialogue graphs: lines, choices, conditions, actions, skill checks, memory | `data_tables`, `rand`, `save` |
@@ -141,6 +144,35 @@ A new game needs the core modules. Take the others one by one when the game need
 | `radio_screen` | A radio: power switch, knob, tuning scale, a needle, and a message feed. `DefaultPainter` is a ready look | `geometry`, `platform`, `radio`, `ui` |
 | `fog_of_war` | Unexplored, explored and visible ground, the view cone of each observer, light pools | `geometry`, `interfaces` |
 | `fog_of_war_view` | The fog texture, and the view cones as draw lists | `fog_of_war`, `interfaces`, `platform`, `tile_streaming` |
+
+## A level
+
+`static_world` holds what stands still. The game lists solids, and a cell grid finds them.
+
+```blood
+let solids = [
+    static_world.Solid.floor(math.Vec2.new(-5.0, -5.0), math.Vec2.new(5.0, 5.0), 0.0, 0.2),
+    static_world.Solid.wall(math.Vec2.new(-5.0, -5.0), math.Vec2.new(5.0, -5.0), 0.2, 0.0, 3.0),
+    static_world.Solid.ramp(math.Vec3.new(5.0, 0.0, 0.0), math.Vec3.new(9.0, 2.0, 0.0), 2.0)
+]
+let world = static_world.StaticWorld.new(move solids, static_world.Config { ground_height: -0.2 })
+let exits = static_world.TriggerVolumes.new([static_world.box_shape(math.Vec3.new(9.0, 2.0, 0.0), math.Vec3.new(1.0, 2.0, 2.0), 0.0)])
+let tracker = static_world.TriggerTracker.new()
+let events: Vec<static_world.TriggerEvent> = []
+```
+
+One step of the game:
+
+```blood
+let _ = body.step(world, move_config, input, dt)
+events.clear()
+tracker.update(exits, 0, static_world.Body { position: math.Vec3.new(body.position.x, body.foot_height, body.position.y) }, mut events)
+```
+
+- The camera asks for one storey: `rig.update(world.at_height(body.foot_height), target, width, height, dt)`.
+- `set_enabled` takes a solid out of the world, for example an open door.
+- `step_height`, `body_radius` and `body_height` in `Config` must fit the bodies of the game.
+- `samples/room` builds its level this way.
 
 ## Items on the screen
 
