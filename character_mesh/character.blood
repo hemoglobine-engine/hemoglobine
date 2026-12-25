@@ -1,0 +1,240 @@
+namespace character_mesh
+
+@derive(Copy, Eq) pub enum Material { Skin, Hair, Nail, Eye, Cloth, Leather, Metal }
+
+pub fn Material.of(name: str) -> Option<Material> {
+    let names = ["skin", "hair", "nail", "eye", "cloth", "leather", "metal"]
+    let kinds = [Material.Skin, .Hair, .Nail, .Eye, .Cloth, .Leather, .Metal]
+    for i in 0..7 { if names[i] == name { return .Some(kinds[i]) } }
+    .None
+}
+
+pub fn Material.gloss(material: Material) -> f32 {
+    match material {
+        Material.Skin => 0.30
+        Material.Hair => 0.35
+        Material.Nail => 0.50
+        Material.Eye => 0.90
+        Material.Cloth => 0.05
+        Material.Leather => 0.40
+        Material.Metal => 0.70
+    }
+}
+
+pub struct Part { pub name: str, pub mark: u32, pub first: u64, pub count: u64 }
+
+pub struct Level { pub vertices: Vec<u32>, pub indices: Vec<u32>, pub parts: Vec<Part> }
+
+pub struct Character {
+    pub skeleton: armature.Skeleton
+    pub levels: Vec<Level>
+    pub colors: Vec<u32>
+    pub marks: Vec<str>
+    pub head: u32
+}
+
+// Must match `VERTEX` and `character_point` in `shaders/character_renderer.metal`.
+pub const VERTEX: u64 = 5
+priv const LOWEST: math.Vec3 = math.Vec3 { x: -2.0, y: -1.0, z: -2.0 }
+priv const STEPS: f32 = 16383.75
+priv const HEAD_PARTS: [str; 5] = ["head", "eyes", "hair", "eyebrows", "teeth"]
+
+priv const SKIN_LAYER: u64 = 0xffff_ffff
+priv const MOST_MARKS: u64 = 32
+priv const MOST_COLORS: u64 = 255
+priv const NEUTRAL: u8 = 128
+
+@derive(Copy) priv struct Job { level: u64, layer: u64 }
+priv struct Palette { colors: Vec<u32>, marks: Vec<str>, head: u32 }
+
+priv fn on_head(part: str) -> bool {
+    for name in HEAD_PARTS { if part.starts_with(name) { return true } }
+    false
+}
+
+priv fn byte(x: f32) -> u32 { std.f32.round(std.f32.clamp(x, 0.0, 1.0) * 255.0).to_u32() }
+
+pub fn packed_color(color: [f32], gloss: f32) -> u32 {
+    let c = armature.vec3(color, math.Vec3.ONE.scale(0.5))
+    byte(c.x) | byte(c.y) << 8 | byte(c.z) << 16 | std.f32.round(std.f32.clamp(gloss, 0.0, 1.0) * 127.0).to_u32() << 24
+}
+
+pub fn Shape.color(shape: Shape, material: Material) -> u32 {
+    if material == Material.Hair { return packed_color(shape.hair, material.gloss()) }
+    if material == Material.Eye { return packed_color(shape.eyes, material.gloss()) }
+    packed_color(shape.skin, material.gloss())
+}
+
+priv fn Palette.color(mut palette: Palette, color: u32) -> u8 {
+    if palette.colors.find_index({ c => c == color }) is .Some(at) { return at.to_u8() }
+    if palette.colors.len() < MOST_COLORS { palette.colors.push(color) }
+    (palette.colors.len() - 1).to_u8()
+}
+
+priv fn Palette.mark(mut palette: Palette, name: str, on_head: bool) -> u32 {
+    let at = palette.marks.find_index({ m => m == name }) ?? palette.marks.len()
+    if at == palette.marks.len() && at < MOST_MARKS { palette.marks.push(name.clone()) }
+    let bit = 1u32 << std.num.min(at, MOST_MARKS - 1).to_u32()
+    if on_head { palette.head = palette.head | bit }
+    bit
+}
+
+pub fn Character.new(rig: armature.Skeleton, human: BodyMesh, features: Features, shape: Shape, wardrobe: [Garment], worn: [u64]) -> Character
+        needs { std.tasks.Tasks } fails { data_tables.DataError } {
+    let (fitted, deformer) = Deformer.new(rig, features, shape)
+    let outfit = Outfit.new(human.guide, wardrobe, worn)
+    let palette = Palette { colors: [], marks: [], head: 0 }
+    let skins: Vec<Vec<u8>> = []
+    for level in human.levels {
+        let own: Vec<u8> = []
+        for part in level.parts {
+            let .Some(material) = Material.of(part.material) else { fail data_tables.make_error("the part ${part.name} has the unknown material ${part.material}") }
+            own.push(palette.color(shape.color(material)))
+            palette.mark(part.name, on_head(part.name))
+        }
+        skins.push(move own)
+    }
+    let cloths: Vec<Vec<u8>> = []
+    for layer in outfit.layers {
+        let garment: view Garment = wardrobe[layer.garment]
+        let own: Vec<u8> = []
+        for row in garment.data.materials {
+            let .Some(material) = Material.of(row.material) else { fail data_tables.make_error("${garment.data.name} has the unknown material ${row.material}") }
+            own.push(palette.color(packed_color([x * row.tone for x in row.color], material.gloss())))
+        }
+        if own.len() == 0 { own.push(palette.color(packed_color([], Material.Cloth.gloss()))) }
+        cloths.push(move own)
+        palette.mark(garment.data.name, garment.slot == Slot.Head)
+    }
+    let jobs: Vec<Job> = []
+    for level in 0..human.levels.len() {
+        jobs.push(Job { level, layer: SKIN_LAYER })
+        for layer in 0..outfit.layers.len() { jobs.push(Job { level, layer }) }
+    }
+    let marks: view Vec<str> = palette.marks
+    let made = std.tasks.par_map_dynamic(jobs, 1, { job => job.make(human, wardrobe, outfit, deformer, skins, cloths, marks) })
+    let levels: Vec<Level> = []
+    for i in 0..made.len() {
+        if jobs[i].layer == SKIN_LAYER { levels.push(Level { vertices: [], indices: [], parts: [] }) }
+        let last = levels.len() - 1
+        levels[last].join(made[i])
+    }
+    Character { skeleton: move fitted, levels: move levels, colors: palette.colors.clone(), marks: palette.marks.clone(), head: palette.head }
+}
+
+priv fn Job.make(job: Job, human: BodyMesh, wardrobe: [Garment], outfit: Outfit, deformer: Deformer, skins: Vec<Vec<u8>>, cloths: Vec<Vec<u8>>, marks: Vec<str>) -> Level {
+    if job.layer == SKIN_LAYER { return skin_level(human.levels[job.level], deformer, outfit.covered, skins[job.level], marks) }
+    let layer: view Layer = outfit.layers[job.layer]
+    garment_level(wardrobe[layer.garment], layer, job.level, deformer, cloths[job.layer], marks)
+}
+
+priv fn Level.join(mut level: Level, more: Level) {
+    let base = (level.vertices.len() / VERTEX).to_u32()
+    let first = level.indices.len()
+    level.vertices.append_copy(more.vertices)
+    level.indices.reserve(more.indices.len())
+    for i in more.indices { level.indices.push(i + base) }
+    for part in more.parts { if part.count > 0 { level.parts.push(Part { name: part.name.clone(), mark: part.mark, first: part.first + first, count: part.count }) } }
+}
+
+priv fn mark_of(marks: [str], name: str) -> u32 { 1u32 << std.num.min(marks.find_index({ m => m == name }) ?? 0, MOST_MARKS - 1).to_u32() }
+
+priv fn turned(authored: math.Vec3, before: math.Vec3, after: math.Vec3) -> math.Vec3 {
+    if before.dot(after) > 0.99999 { return authored }
+    if before.dot(after) < -0.99 { return after }
+    math.Quat.from_rotation_arc(before, after).mul_vec3(authored).normalize_or_zero()
+}
+
+priv fn skin_level(surface: Surface, deformer: Deformer, covered: [bool], materials: [u8], marks: [str]) -> Level {
+    let points: Vec<math.Vec3> = Vec.with_capacity(surface.points.len())
+    for i in 0..surface.points.len() { points.push(deformer.point(surface.points[i], surface.smooth[i], surface.weights[i])) }
+    let smooth = normals_of(points, surface.triangles, surface.twins)
+    let shows = shown(surface.triangles, surface.twins, surface.follows, covered)
+    let out = Level { vertices: [], indices: [], parts: [] }
+    let place: Vec<u32> = Vec.filled(points.len(), armature.NONE)
+    for p in 0..surface.parts.len() {
+        let part: view PartData = surface.parts[p]
+        let first = out.indices.len()
+        for t in part.first..part.first + part.count {
+            if !shows[t] { continue }
+            for corner in surface.triangles[t * 3..t * 3 + 3] {
+                let i = corner.to_u64()
+                if place[i] == armature.NONE {
+                    place[i] = (out.vertices.len() / VERTEX).to_u32()
+                    pack(mut out.vertices, points[i], turned(surface.normals[i], surface.smooth[i], smooth[i]), surface.weights[i], materials[p], surface.tones[i])
+                }
+                out.indices.push(place[i])
+            }
+        }
+        out.parts.push(Part { name: part.name.clone(), mark: mark_of(marks, part.name), first, count: out.indices.len() - first })
+    }
+    out
+}
+
+priv fn garment_level(garment: Garment, layer: Layer, level: u64, deformer: Deformer, materials: [u8], marks: [str]) -> Level {
+    let cloth: view Cloth = garment.levels[level]
+    let points: Vec<math.Vec3> = Vec.with_capacity(cloth.points.len())
+    let pushes = cloth.pushes(layer.push)
+    for i in 0..cloth.points.len() {
+        points.push(deformer.point(cloth.points[i].add(cloth.outs[i].scale(pushes[i])), cloth.outs[i], cloth.weights[i]))
+    }
+    let normals = normals_of(points, cloth.triangles, cloth.twins)
+    let shows = shown(cloth.triangles, cloth.twins, cloth.follows, layer.covered)
+    let out = Level { vertices: [], indices: [], parts: [] }
+    let place: Vec<u32> = Vec.filled(points.len(), armature.NONE)
+    for t in 0..shows.len() {
+        if !shows[t] { continue }
+        for corner in cloth.triangles[t * 3..t * 3 + 3] {
+            let i = corner.to_u64()
+            if place[i] == armature.NONE {
+                place[i] = (out.vertices.len() / VERTEX).to_u32()
+                pack(mut out.vertices, points[i], normals[i], cloth.weights[i], materials[cloth.materials[i].to_u64()], NEUTRAL)
+            }
+            out.indices.push(place[i])
+        }
+    }
+    out.parts.push(Part { name: garment.data.name.clone(), mark: mark_of(marks, garment.data.name), first: 0, count: out.indices.len() })
+    out
+}
+
+priv fn steps(x: f32, lowest: f32) -> u32 { std.f32.round(std.f32.clamp((x - lowest) * STEPS, 0.0, 65535.0)).to_u32() }
+priv fn signed(x: f32) -> u32 { std.f32.round((std.f32.clamp(x, -1.0, 1.0) + 1.0) * 32767.0).to_u32() }
+
+priv fn pack(mut out: Vec<u32>, p: math.Vec3, n: math.Vec3, weights: Weights, material: u8, tone: u8) {
+    out.push(steps(p.x, LOWEST.x) | steps(p.y, LOWEST.y) << 16)
+    out.push(steps(p.z, LOWEST.z) | material.to_u32() << 16 | tone.to_u32() << 24)
+    let sum = std.f32.max(std.f32.abs(n.x) + std.f32.abs(n.y) + std.f32.abs(n.z), 1.0e-6)
+    let x = n.x / sum
+    let y = n.y / sum
+    if n.z < 0.0 {
+        let folded = (1.0 - std.f32.abs(y)) * if x >= 0.0 { 1.0f32 } else { -1.0f32 }
+        y = (1.0 - std.f32.abs(x)) * if y >= 0.0 { 1.0f32 } else { -1.0f32 }
+        x = folded
+    }
+    out.push(signed(x) | signed(y) << 16)
+    let shares: [u32; 4] = [0; 4]
+    let left: u32 = 255
+    for k in 1..4 {
+        shares[k] = std.num.min(byte(weights.share[k]), left)
+        left -= shares[k]
+    }
+    shares[0] = left
+    out.push(weights.bone[0] | weights.bone[1] << 8 | weights.bone[2] << 16 | weights.bone[3] << 24)
+    out.push(shares[0] | shares[1] << 8 | shares[2] << 16 | shares[3] << 24)
+}
+
+pub fn Character.mask(character: Character, names: [str]) -> u32 {
+    let mask: u32 = 0
+    for i in 0..character.marks.len() { if names.any({ name => name == character.marks[i] }) { mask = mask | 1u32 << std.num.min(i, MOST_MARKS - 1).to_u32() } }
+    mask
+}
+
+pub fn Character.matrices(character: Character, pose: armature.Pose, mut out: Vec<f32>) {
+    out.clear()
+    for i in 0..character.skeleton.bones.len() {
+        let rest = character.skeleton.bones[i].rest
+        let own = pose.global[i]
+        let turn = own.q.to_mat3()
+        models.write_transform(mut out, turn, own.p.sub(turn.mul_vec3(rest)))
+    }
+}

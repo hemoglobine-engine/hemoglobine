@@ -1,0 +1,159 @@
+namespace character_mesh
+
+@derive(std.Json) pub struct PartData { pub name: str, pub material: str = "skin", pub first: u64, pub count: u64 }
+@derive(std.Json) pub struct LevelData { pub points: u64, pub triangles: u64, pub parts: Vec<PartData> }
+@derive(std.Json) pub struct BodyHeader { pub bones: Vec<str>, pub levels: Vec<LevelData> }
+
+pub struct Surface {
+    pub points: Vec<math.Vec3>
+    pub normals: Vec<math.Vec3>
+    pub weights: Vec<Weights>
+    pub tones: Vec<u8>
+    pub triangles: Vec<u32>
+    pub parts: Vec<PartData>
+    pub twins: Vec<u32>
+    pub smooth: Vec<math.Vec3>
+    pub follows: Vec<Follow>
+}
+
+pub struct BodyMesh { pub levels: Vec<Surface>, pub guide: Guide }
+
+priv const POINT_BYTES: u64 = 36
+priv const TRIANGLE_BYTES: u64 = 12
+priv const CHUNK: u64 = 512
+priv const LEAST_OPEN: f32 = 0.8
+
+pub fn BodyMesh.load(path: str, rig: armature.Skeleton) -> BodyMesh needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, data_tables.DataError } {
+    let file = std.sys.Fs.read(path)?
+    BodyMesh.decode(file, rig, path)?
+}
+
+priv fn read_header(file: [u8], rig: armature.Skeleton, name: str) -> (BodyHeader, Vec<u32>, u64) fails { data_tables.DataError } {
+    if file.len() < 8 || file[0] != 'B' || file[1] != 'D' || file[2] != 'M' || file[3] != '1' { fail data_tables.make_error("$name is no body mesh") }
+    let size = std.bytes.load_u32_le(file, 4).to_u64()
+    if 8 + size > file.len() { fail data_tables.make_error("$name ends too early") }
+    let header = std.json.decode_bytes<BodyHeader>(file[8..8 + size]) catch { std.json.Bad { field, .. } => fail data_tables.make_error("$name: ${field ?? "the header"} does not read") }
+    let bones: Vec<u32> = []
+    for bone in header.bones { bones.push(rig.bone(bone)?) }
+    (move header, move bones, (8 + size + 3) / 4 * 4)
+}
+
+priv fn LevelData.bytes(level: LevelData) -> u64 { level.points * POINT_BYTES + level.triangles * TRIANGLE_BYTES }
+
+pub fn BodyMesh.decode(file: [u8], rig: armature.Skeleton, name: str) -> BodyMesh needs { std.tasks.Tasks } fails { data_tables.DataError } {
+    let (header, bones, at) = read_header(file, rig, name)?
+    let levels: Vec<Surface> = []
+    for level in header.levels {
+        levels.push(Surface.decode(file, at, level, bones, name)?)
+        at += level.bytes()
+    }
+    if levels.len() == 0 { fail data_tables.make_error("$name has no level") }
+    let guide = Guide.new(levels[0].points, levels[0].normals, levels[0].weights, levels[0].triangles, levels[0].twins)
+    for i in 0..levels.len() {
+        let follows = guide.follow(levels[i].points, [])
+        levels[i].follows = move follows
+    }
+    BodyMesh { levels: move levels, guide: move guide }
+}
+
+pub fn Surface.load(path: str, rig: armature.Skeleton, level: u64) -> Surface needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let file = std.sys.Fs.read(path)?
+    let (header, bones, at) = read_header(file, rig, path)?
+    if level >= header.levels.len() { fail data_tables.make_error("$path has no level $level") }
+    for before in 0..level { at += header.levels[before].bytes() }
+    Surface.decode(file, at, header.levels[level], bones, path)?
+}
+
+priv fn vectors(file: [u8], at: u64, count: u64) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = Vec.with_capacity(count)
+    for i in 0..count {
+        let o = at + i * 12
+        out.push(math.Vec3.new(
+            std.f32.from_bits(std.bytes.load_u32_le(file, o)), std.f32.from_bits(std.bytes.load_u32_le(file, o + 4)), std.f32.from_bits(std.bytes.load_u32_le(file, o + 8))
+        ))
+    }
+    out
+}
+
+priv fn Surface.decode(file: [u8], from: u64, level: LevelData, bones: [u32], name: str) -> Surface fails { data_tables.DataError } {
+    let n = level.points
+    if n == 0 || from + level.bytes() > file.len() { fail data_tables.make_error("$name ends too early") }
+    let points = vectors(file, from, n)
+    let normals = vectors(file, from + n * 12, n)
+    let ids = from + n * 24
+    let shares = ids + n * 4
+    let colors = shares + n * 4
+    let corners = colors + n * 4
+    let weights: Vec<Weights> = Vec.with_capacity(n)
+    let tones: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        let mix = Mix.new()
+        for k in 0..4 {
+            let share = file[shares + i * 4 + k]
+            if share == 0 { continue }
+            let bone = file[ids + i * 4 + k].to_u64()
+            if bone >= bones.len() { fail data_tables.make_error("$name: a point follows a bone that is not in the list") }
+            mix.add(bones[bone], share.to_f32() / 255.0)
+        }
+        weights.push(mix.weights())
+        let tone = file[colors + i * 4].to_f32() * (LEAST_OPEN + (1.0 - LEAST_OPEN) * file[colors + i * 4 + 1].to_f32() / 255.0)
+        tones.push(std.f32.min(tone + 0.5, 255.0).to_u8())
+    }
+    let triangles: Vec<u32> = Vec.with_capacity(level.triangles * 3)
+    for i in 0..level.triangles * 3 {
+        let corner = std.bytes.load_u32_le(file, corners + i * 4)
+        if corner >= n { fail data_tables.make_error("$name: a triangle has a corner that is not there") }
+        triangles.push(corner)
+    }
+    for part in level.parts { if part.first + part.count > level.triangles { fail data_tables.make_error("$name: the part ${part.name} has too many triangles") } }
+    let same = twins(points)
+    let smooth = normals_of(points, triangles, same)
+    Surface { points: move points, normals: move normals, weights: move weights, tones: move tones, triangles: move triangles, parts: level.parts.clone(), twins: move same, smooth: move smooth, follows: [] }
+}
+
+priv fn place_bits(x: f32) -> u64 { std.f32.round(std.f32.clamp(x + 4.0, 0.0, 7.99) * 131072.0).to_u64() }
+
+pub fn twins(points: [math.Vec3]) -> Vec<u32> {
+    let index: Map<u64, u32> = Map.with_capacity(points.len())
+    let out: Vec<u32> = Vec.with_capacity(points.len())
+    for i in 0..points.len() {
+        let p = points[i]
+        let key = place_bits(p.x) | place_bits(p.y) << 20 | place_bits(p.z) << 40
+        if index.lookup(key) is .Some(first) { out.push(first) } else {
+            index.insert(key, i.to_u32())
+            out.push(i.to_u32())
+        }
+    }
+    out
+}
+
+pub fn normals_of(points: [math.Vec3], triangles: [u32], same: [u32]) -> Vec<math.Vec3> {
+    let sums: Vec<math.Vec3> = Vec.filled(points.len(), math.Vec3.ZERO)
+    for i in 0..triangles.len() / 3 {
+        let a = triangles[i * 3].to_u64()
+        let b = triangles[i * 3 + 1].to_u64()
+        let c = triangles[i * 3 + 2].to_u64()
+        let n = points[b].sub(points[a]).cross(points[c].sub(points[a]))
+        for k in [a, b, c] {
+            let t = same[k].to_u64()
+            sums[t] = sums[t].add(n)
+        }
+    }
+    let out: Vec<math.Vec3> = Vec.with_capacity(points.len())
+    for i in 0..points.len() {
+        let n = sums[same[i].to_u64()]
+        out.push(if n.length_sq() > 1.0e-24 { n.scale(1.0 / n.length()) } else { math.Vec3.Y })
+    }
+    out
+}
+
+pub fn chunks(count: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < count {
+        let end = std.num.min(at + CHUNK, count)
+        out.push((at, end))
+        at = end
+    }
+    out
+}

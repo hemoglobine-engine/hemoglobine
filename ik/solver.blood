@@ -1,0 +1,368 @@
+namespace ik
+
+priv const FAR: f32 = 0.35
+
+// A joint leaves the last part of its range free as long as another joint can do the work.
+priv const COMFORT: f32 = 0.85
+priv const CONE: f32 = 60.0
+priv const CONE_FROM: f32 = 0.97
+
+pub struct Solver {
+    pub free: Vec<u32>
+    pub column: Vec<u32>
+    pub pairs: Vec<(u32, u32)>
+    priv eased: Vec<u64>
+    pub com: Vec<f64>
+    pub com_at: math.Vec3
+    pub swing: Vec<f64>
+    priv affects: Vec<bool>
+    priv axis: Vec<math.Vec3>
+    priv pivot: Vec<math.Vec3>
+    priv shift: Vec<math.Vec3>
+    priv below: Vec<f32>
+    priv below_at: Vec<math.Vec3>
+    priv spread: Vec<[f32; 6]>
+    priv bones: u64
+}
+
+pub fn Solver.new(rig: armature.Skeleton, free: [bool]) -> Solver {
+    let columns: Vec<u32> = Vec.filled(rig.dofs.len(), NONE)
+    let list: Vec<u32> = []
+    for i in 0..rig.dofs.len() { if free[i] {
+        columns[i] = list.len().to_u32()
+        list.push(i.to_u32())
+    } }
+    let affects: Vec<bool> = Vec.filled(rig.bones.len() * list.len(), false)
+    for b in 0..rig.bones.len() { for k in 0..list.len() { affects[b * list.len() + k] = rig.under(b.to_u32(), rig.dofs[list[k].to_u64()].bone) } }
+    let pairs: Vec<(u32, u32)> = []
+    for i in 0..rig.capsules.len() { for j in i + 1..rig.capsules.len() {
+        if rig.collides(rig.capsules[i].layer, rig.capsules[j].layer) { pairs.push((i.to_u32(), j.to_u32())) }
+    } }
+    let n = list.len()
+    let body = body_dofs(rig)
+    let eased = [k for k in 0..n if body[list[k].to_u64()]]
+    Solver {
+        eased: move eased, free: move list, column: move columns, pairs: move pairs, com: Vec.filled(n * 3, 0.0), com_at: math.Vec3.ZERO, swing: Vec.filled(n * 2, 0.0), affects: move affects, axis: Vec.filled(n, math.Vec3.ZERO),
+        pivot: Vec.filled(n, math.Vec3.ZERO), shift: Vec.filled(n, math.Vec3.ZERO), below: Vec.filled(rig.bones.len(), 0.0), below_at: Vec.filled(rig.bones.len(), math.Vec3.ZERO), spread: Vec.filled(rig.bones.len(), [0.0; 6]), bones: rig.bones.len()
+    }
+}
+
+pub fn body_dofs(rig: armature.Skeleton) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(rig.dofs.len(), true)
+    for i in 0..rig.dofs.len() { for hand in rig.hands { if rig.dofs[i].bone != hand.bone && rig.under(rig.dofs[i].bone, hand.bone) { out[i] = false } } }
+    out
+}
+
+pub fn Solver.count(solver: Solver) -> u64 { solver.free.len() }
+
+priv fn left(v: math.Vec3, x: math.Vec3) -> math.Vec3 {
+    let angle = v.length()
+    if angle < 1.0e-4 { return x.add(v.cross(x).scale(0.5)) }
+    let (s, c) = std.f32.sin_cos(angle)
+    let once = v.cross(x)
+    x.add(once.scale((1.0 - c) / (angle * angle))).add(v.cross(once).scale((angle - s) / (angle * angle * angle)))
+}
+
+pub fn Solver.frame(mut solver: Solver, rig: armature.Skeleton, angles: [f32], pose: armature.Pose) {
+    for k in 0..solver.free.len() {
+        let dof = rig.dofs[solver.free[k].to_u64()]
+        let b = dof.bone.to_u64()
+        let bone: view armature.Bone = rig.bones[b]
+        solver.pivot[k] = pose.global[b].p
+        solver.shift[k] = math.Vec3.ZERO
+        let up = if bone.parent == NONE { math.Quat.IDENTITY } else { pose.global[bone.parent.to_u64()].q }
+        let axis = match dof.axis {
+            .MoveX => {
+                solver.shift[k] = math.Vec3.X
+                math.Vec3.ZERO
+            }
+            .MoveY => {
+                solver.shift[k] = math.Vec3.Y
+                math.Vec3.ZERO
+            }
+            .MoveZ => {
+                solver.shift[k] = math.Vec3.Z
+                math.Vec3.ZERO
+            }
+            .Flex | .Side => {
+                let v = bone.flex.scale(armature.angle(angles, bone.dofs[0])).add(bone.side.scale(armature.angle(angles, bone.dofs[1])))
+                let a = left(v, if dof.axis == .Flex { bone.flex } else { bone.side })
+                if bone.twist_first { math.Quat.from_axis_angle(bone.aim, armature.angle(angles, bone.dofs[2])).mul_vec3(a) } else { a }
+            }
+            .Twist => if bone.twist_first { bone.aim } else {
+                armature.from_rotation_vector(bone.flex.scale(armature.angle(angles, bone.dofs[0])).add(bone.side.scale(armature.angle(angles, bone.dofs[1])))).mul_vec3(bone.aim)
+            }
+        }
+        solver.axis[k] = up.mul_vec3(axis)
+    }
+    solver.center(rig, pose)
+}
+
+priv fn Solver.center(mut solver: Solver, rig: armature.Skeleton, pose: armature.Pose) {
+    for i in 0..solver.bones {
+        solver.below[i] = rig.bones[i].mass
+        let mass = rig.bones[i].mass
+        let p = pose.global[i].point(rig.bones[i].end.scale(0.5))
+        solver.below_at[i] = p.scale(mass)
+        solver.spread[i] = [mass * p.x * p.x, mass * p.y * p.y, mass * p.z * p.z, mass * p.x * p.y, mass * p.y * p.z, mass * p.z * p.x]
+    }
+    for back in 0..solver.bones {
+        let i = solver.bones - 1 - back
+        let parent = rig.bones[i].parent
+        if parent == NONE { continue }
+        solver.below[parent.to_u64()] += solver.below[i]
+        solver.below_at[parent.to_u64()] = solver.below_at[parent.to_u64()].add(solver.below_at[i])
+        for e in 0..6 { solver.spread[parent.to_u64()][e] += solver.spread[i][e] }
+    }
+    solver.com_at = solver.below_at[0]
+    for k in 0..solver.free.len() {
+        let b = rig.dofs[solver.free[k].to_u64()].bone.to_u64()
+        let d = solver.shift[k].scale(solver.below[b]).add(solver.axis[k].cross(solver.below_at[b].sub(solver.pivot[k].scale(solver.below[b]))))
+        solver.com[k * 3] = d.x.to_f64()
+        solver.com[k * 3 + 1] = d.y.to_f64()
+        solver.com[k * 3 + 2] = d.z.to_f64()
+        let a = solver.axis[k]
+        let s = solver.spread[b]
+        let m = solver.below_at[b].cross(solver.shift[k].sub(a.cross(solver.pivot[k])))
+        solver.swing[k * 2] = ((s[1] + s[2]) * a.x - s[3] * a.y - s[5] * a.z + m.x).to_f64()
+        solver.swing[k * 2 + 1] = ((s[0] + s[1]) * a.z - s[5] * a.x - s[4] * a.y + m.z).to_f64()
+    }
+}
+
+@inline pub fn Solver.moves(solver: Solver, k: u64, p: math.Vec3) -> math.Vec3 { solver.shift[k].add(solver.axis[k].cross(p.sub(solver.pivot[k]))) }
+
+@inline pub fn Solver.sign(solver: Solver, k: u64, from: u32, to: u32) -> f32 {
+    let n = solver.free.len()
+    let a = from != NONE && solver.affects[from.to_u64() * n + k]
+    let b = to != NONE && solver.affects[to.to_u64() * n + k]
+    if a == b { 0.0 } else if a { 1.0 } else { -1.0 }
+}
+
+priv fn axis_of(k: u64) -> math.Vec3 { if k == 0 { math.Vec3.X } else if k == 1 { math.Vec3.Y } else { math.Vec3.Z } }
+@inline fn part(v: math.Vec3, k: u64) -> f32 { if k == 0 { v.x } else if k == 1 { v.y } else { v.z } }
+
+priv const FLOOR: f32 = 140.0
+
+priv fn Solver.keep_above(solver: Solver, mut system: System, bone: u32, at: math.Vec3, radius: f32, floor: f32) {
+    let off = at.y - radius - floor
+    if off >= 0.0 { return }
+    for k in 0..solver.free.len() { if solver.sign(k, bone, NONE) != 0.0 { system.put(k.to_u32(), (FLOOR * solver.moves(k, at).y).to_f64()) } }
+    system.finish((FLOOR * off).to_f64())
+}
+
+pub fn Solver.gather(mut solver: Solver, mut system: System, rig: armature.Skeleton, problem: Problem, angles: [f32], pose: armature.Pose) {
+    solver.frame(rig, angles, pose)
+    let n = solver.free.len()
+    for goal in problem.goals {
+        let from = goal.from.at(pose)
+        let to = goal.to.at(pose)
+        let back = to.q.conjugate()
+        if goal.position.length_sq() > 0.0 {
+            let off = back.mul_vec3(from.p.sub(to.p))
+            for r in 0..3 {
+                let w = part(goal.position, r)
+                if w == 0.0 { continue }
+                let along = to.q.mul_vec3(axis_of(r))
+                for k in 0..n {
+                    let s = solver.sign(k, goal.from.bone, goal.to.bone)
+                    if s != 0.0 { system.put(k.to_u32(), (s * w * solver.moves(k, from.p).dot(along)).to_f64()) }
+                }
+                system.finish((w * part(off, r)).to_f64())
+            }
+        }
+        if goal.rotation.length_sq() > 0.0 {
+            let off = armature.to_rotation_vector(back.mul(from.q))
+            for r in 0..3 {
+                let w = part(goal.rotation, r)
+                if w == 0.0 { continue }
+                let along = to.q.mul_vec3(axis_of(r))
+                for k in 0..n {
+                    let s = solver.sign(k, goal.from.bone, goal.to.bone)
+                    if s != 0.0 { system.put(k.to_u32(), (s * w * solver.axis[k].dot(along)).to_f64()) }
+                }
+                system.finish((w * part(off, r)).to_f64())
+            }
+        }
+    }
+    for look in problem.looks {
+        let eye = look.from.at(pose)
+        let at = look.at.at(pose).p
+        let d = at.sub(eye.p)
+        let far = std.f32.max(d.length(), 0.05)
+        let local = eye.q.conjugate().mul_vec3(d.scale(1.0 / far))
+        let behind = local.z > 0.0
+        let long = std.f32.sqrt(local.x * local.x + local.y * local.y)
+        for r in 0..2 {
+            let along = eye.q.mul_vec3(axis_of(r))
+            let x = part(local, r)
+            let x = if behind { if long < 1.0e-3 { if r == 0 { 1.0 } else { 0.0 } } else { x / long } } else { x }
+            for k in 0..n {
+                let s = solver.sign(k, look.from.bone, look.at.bone)
+                if s != 0.0 { system.put(k.to_u32(), (-s * look.weight * solver.moves(k, at).dot(along) / far).to_f64()) }
+            }
+            system.finish((look.weight * x).to_f64())
+        }
+    }
+    if problem.collision > 0.0 {
+        for pair in solver.pairs {
+            solver.push_apart(mut system, rig.capsules[pair.0.to_u64()], rig.capsules[pair.1.to_u64()], pose, problem)
+        }
+        for held in problem.held { for c in rig.capsules {
+            if held.gripped_by != NONE && rig.under(c.bone, held.gripped_by) { continue }
+            if c.layer == held.ignore || rig.under(c.bone, held.capsule.bone) || c.bone == rig.bones[held.capsule.bone.to_u64()].parent { continue }
+            solver.push_apart(mut system, held.capsule, c, pose, problem)
+        } }
+    }
+    if problem.floor is .Some(floor) {
+        for foot in rig.feet { for p in foot.points { solver.keep_above(mut system, rig.sites[p.to_u64()].bone, rig.site_at(pose, p).p, 0.0, floor) } }
+        for c in rig.capsules {
+            let slack: f32 = if rig.is_foot(c.bone) { 0.004 } else { 0.0 }
+            let own = pose.global[c.bone.to_u64()]
+            solver.keep_above(mut system, c.bone, own.point(c.a), c.ra - slack, floor)
+            solver.keep_above(mut system, c.bone, own.point(c.b), c.rb - slack, floor)
+        }
+    }
+    if problem.balance > 0.0 && problem.support.len() > 0 {
+        let push = support_push(problem.support, solver.com_at)
+        let long = push.length()
+        if long > 1.0e-5 {
+            let out = push.scale(1.0 / long)
+            for k in 0..n { system.put(k.to_u32(), problem.balance.to_f64() * (out.x.to_f64() * solver.com[k * 3] + out.z.to_f64() * solver.com[k * 3 + 2])) }
+            system.finish((problem.balance * long).to_f64())
+        }
+        if problem.center > 0.0 {
+            let off = solver.com_at.sub(problem.center_at ?? center_of(problem.support))
+            for r in 0..2 {
+                for k in 0..n { system.put(k.to_u32(), problem.center.to_f64() * solver.com[k * 3 + r * 2]) }
+                system.finish((problem.center * if r == 0 { off.x } else { off.z }).to_f64())
+            }
+        }
+    }
+    for k in 0..n {
+        let i = solver.free[k].to_u64()
+        let w = 0.06 * rig.dofs[i].stiffness * if problem.prior.len() > 0 { problem.prior[i] } else { 1.0 }
+        system.put(k.to_u32(), w.to_f64())
+        system.finish((w * (angles[i] - problem.reference[i])).to_f64())
+    }
+    if problem.ease > 0.0 { for k in solver.eased {
+        let i = solver.free[k].to_u64()
+        let limit = rig.dofs[i]
+        let far = if angles[i] > problem.reference[i] { limit.hi - problem.reference[i] } else { problem.reference[i] - limit.lo }
+        if far < 0.12 || far > 7.0 { continue }
+        let x = (angles[i] - problem.reference[i]) / far
+        let over = std.f32.abs(x) - COMFORT
+        if over <= 0.0 { continue }
+        let w = problem.ease / (1.0 - COMFORT)
+        system.put(k.to_u32(), (w * std.f32.signum(x) / far).to_f64())
+        system.finish((w * over).to_f64())
+    } }
+    for c in rig.couplings {
+        let a = solver.column[c.dof.to_u64()]
+        if a == NONE { continue }
+        let b = solver.column[c.of.to_u64()]
+        let w = (problem.coupling * c.weight).to_f64()
+        system.put(a, w)
+        if b != NONE { system.put(b, -w * c.share.to_f64()) }
+        system.finish(w * (angles[c.dof.to_u64()] - c.share * angles[c.of.to_u64()]).to_f64())
+    }
+    for bone in rig.bones {
+        let f = bone.dofs[0]
+        let s = bone.dofs[1]
+        if f == NONE || s == NONE || solver.column[f.to_u64()] == NONE || bone.parent == NONE { continue }
+        let share = rig.swing_share(angles, bone)
+        if share <= CONE_FROM { continue }
+        for d in [f, s] {
+            let limit = rig.dofs[d.to_u64()]
+            let x = angles[d.to_u64()]
+            let most = if x >= 0.0 { limit.hi } else { -limit.lo }
+            system.put(solver.column[d.to_u64()], (CONE * x / (most * most * share)).to_f64())
+        }
+        system.finish((CONE * (share - CONE_FROM)).to_f64())
+    }
+}
+
+priv fn Solver.push_apart(solver: Solver, mut system: System, a: armature.Capsule, b: armature.Capsule, pose: armature.Pose, problem: Problem) {
+    let t = touch(a, b, pose)
+    let depth = t.depth + problem.margin
+    if depth <= 0.0 { return }
+    let at_a = t.at_a.sub(t.normal.scale(a.ra))
+    let at_b = t.at_b.add(t.normal.scale(b.ra))
+    for k in 0..solver.free.len() {
+        let s = solver.sign(k, a.bone, b.bone)
+        if s != 0.0 { system.put(k.to_u32(), (-s * problem.collision * solver.moves(k, if s > 0.0 { at_a } else { at_b }).dot(t.normal)).to_f64()) }
+    }
+    system.finish((problem.collision * depth).to_f64())
+}
+
+pub struct Result { pub cost: f64, pub rounds: u64 }
+
+pub fn Solver.solve(mut solver: Solver, rig: armature.Skeleton, problem: Problem, mut angles: [f32], mut pose: armature.Pose, most: u64 = 60) -> Result {
+    solver.solve_with(rig, problem, mut angles, mut pose, most) { _, _, _ => }
+}
+
+pub fn Solver.solve_with(mut solver: Solver, rig: armature.Skeleton, problem: Problem, mut angles: [f32], mut pose: armature.Pose, most: u64, more: (mut System, Solver, armature.Pose) -> ()) -> Result {
+    let n = solver.free.len()
+    let system = System.new(n)
+    let best: Vec<f32> = [x for x in angles]
+    let h: Vec<f64> = Vec.filled(n * n, 0.0)
+    let g: Vec<f64> = Vec.filled(n, 0.0)
+    let cost = std.f64.INFINITY
+    let damp = 1.0e-3
+    let rounds: u64 = 0
+    for round in 0..most {
+        rounds = round + 1
+        rig.apply(angles, mut pose)
+        system.clear()
+        solver.gather(mut system, rig, problem, angles, pose)
+        more(mut system, solver, pose)
+        if system.cost <= cost {
+            let gain = cost - system.cost
+            cost = system.cost
+            for i in 0..best.len() { best[i] = angles[i] }
+            for i in 0..h.len() { h[i] = system.h[i] }
+            for i in 0..n { g[i] = system.g[i] }
+            damp = std.f64.max(damp * 0.3, 1.0e-7)
+            if gain < 1.0e-7 * (1.0 + cost) { break }
+        } else {
+            damp *= 6.0
+            if damp > 1.0e4 { break }
+        }
+        let step = system.step(solver, rig, best, h, g, damp) ?? break
+        for i in 0..best.len() { angles[i] = best[i] }
+        for k in 0..n {
+            let i = solver.free[k].to_u64()
+            let limit = rig.dofs[i]
+            angles[i] = std.f32.clamp(best[i] + step[k], limit.lo, limit.hi)
+        }
+    }
+    for i in 0..best.len() { angles[i] = best[i] }
+    rig.clamp(mut angles)
+    rig.apply(angles, mut pose)
+    Result { cost, rounds }
+}
+
+priv fn System.step(mut system: System, solver: Solver, rig: armature.Skeleton, best: [f32], h: [f64], g: [f64], damp: f64) -> Option<Vec<f32>> {
+    let n = system.n
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..h.len() { system.h[i] = h[i] }
+    for k in 0..n {
+        x[k] = -g[k]
+        system.h[k * n + k] += damp * (h[k * n + k] + 1.0e-3)
+        let i = solver.free[k].to_u64()
+        let limit = rig.dofs[i]
+        let stuck = best[i] <= limit.lo + 1.0e-6 && g[k] > 0.0 || best[i] >= limit.hi - 1.0e-6 && g[k] < 0.0
+        if !stuck { continue }
+        for j in 0..n {
+            system.h[k * n + j] = 0.0
+            system.h[j * n + k] = 0.0
+        }
+        system.h[k * n + k] = 1.0
+        x[k] = 0.0
+    }
+    if !cholesky(mut system.h, n) { return .None }
+    cholesky_solve(system.h, n, mut x)
+    let most = 0.0
+    for v in x { most = std.f64.max(most, std.f64.abs(v)) }
+    let k = if most > FAR.to_f64() { FAR.to_f64() / most } else { 1.0 }
+    .Some([(v * k).to_f32() for v in x])
+}

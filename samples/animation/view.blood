@@ -1,0 +1,101 @@
+namespace animation_sample
+
+priv const RADIANS: f32 = 0.017_453_293
+priv const BLEND_TIME: f32 = 0.22
+priv const FIRST_PERSON_FOV: f32 = 64.0
+priv const FIRST_PERSON_NEAR: f32 = 0.03
+
+@derive(Copy, Eq) pub enum Side { None, Right, Front, Back }
+
+pub struct View { pub rig: camera_rig.Rig, blend: f32 = 0.0, stance: animation.Spring = animation.Spring { at: 1.62 } }
+
+pub fn View.new(at: math.Vec3, yaw: f32) -> View {
+    let plan = camera_rig.Config {
+        close_pitch: 6.0
+        third_person: camera_rig.ThirdPersonConfig { fov: 52.0, min_distance: 1.2, max_distance: camera_rig.Range { min: 2.6, max: 2.6 }, shoulder_offset: 0.42, collision_radius: 0.16, min_pitch: -75.0, max_pitch: 75.0, near: 0.05 }
+    }
+    View { rig: camera_rig.Rig.new_third_person(plan, math.Vec2.new(at.x, at.z), yaw / RADIANS) }
+}
+
+pub fn View.yaw(eye: View) -> f32 { eye.rig.yaw }
+pub fn View.pitch(eye: View) -> f32 { -eye.rig.third_person.pitch }
+
+pub fn View.frame(mut eye: View, actor: Actor, person: Person, yard: Yard, t: f32, w: f32, h: f32, dt: f32) -> (camera.Camera, math.Vec3) {
+    let foot = actor.position_previous.lerp(actor.position_current, t)
+    eye.stance.follow((if actor.is_crouching { 1.15f32 } else { 1.62 }) * person.scale, 0.1, dt)
+    let subject = camera_rig.FollowTarget { position: math.Vec2.new(foot.x, foot.z), foot_height: foot.y, eye_height: eye.stance.at, move_direction: actor.velocity, steering: .Keys }
+    let behind = eye.rig.update(yard, subject, w, h, dt)
+    eye.blend = std.f32.clamp(eye.blend + (if actor.first_person { dt } else { -dt }) / BLEND_TIME, 0.0, 1.0)
+    if eye.blend <= 0.0 { return (behind, eye.rig.focus_point()) }
+    let e = std.f32.smoothstep(0.0, 1.0, eye.blend)
+    let at = actor.eye_previous.lerp(actor.eye_current, t)
+    let tan_half = std.f32.lerp(behind.tan_half_fov, std.f32.tan(FIRST_PERSON_FOV * 0.5 * RADIANS), e)
+    let back = behind.back.lerp(camera_rig.backward_direction(eye.rig.yaw, eye.rig.third_person.pitch), e).normalize_or_zero()
+    let seen = camera_rig.camera_from_yaw(behind.eye.lerp(at, e), back, eye.rig.yaw, tan_half, std.f32.lerp(behind.near, FIRST_PERSON_NEAR, e))
+    (seen, at.sub(back.scale(2.0)))
+}
+
+pub fn beside(side: Side, actor: Actor, person: Person) -> (camera.Camera, math.Vec3) {
+    let turn = match side { .Right => 90.0f32, .Front => 180.0, _ => 0.0 }
+    let target = actor.position_current.add(math.Vec3.new(0.0, 0.92 * person.scale, 0.0))
+    (camera.Camera.orbit(target, actor.yaw / RADIANS + turn, 4.0, 4.3, 30.0), target)
+}
+
+pub struct Scenery { props: Vec<(str, u64)>, stones: Vec<u64>, shown: armature.Pose, points: Vec<animation.Shown> = [] }
+
+pub fn Scenery.new(rig: armature.Skeleton, mut renderer: flat_renderer.Renderer, props: [str]) -> Scenery fails { data_tables.DataError } {
+    let out = Scenery { props: [], stones: [], shown: rig.rest_pose() }
+    for name in props {
+        let .Some(model) = renderer.model_draws.find_model(name) else { continue }
+        out.props.push((name.clone(), renderer.instances.len()))
+        renderer.instances.push(model_renderer.ModelInstance { model, position: math.Vec3.ZERO, is_moving: true, is_visible: false, casts_shadow: false })
+    }
+    let stone = renderer.model_draws.find_model("stone") ?? fail data_tables.make_error("there is no model stone")
+    for _ in 0..Stones.new().all.len() {
+        out.stones.push(renderer.instances.len())
+        renderer.instances.push(model_renderer.ModelInstance { model: stone, position: math.Vec3.ZERO, is_moving: true, is_visible: false, casts_shadow: false })
+    }
+    out
+}
+
+pub fn Scenery.show(mut scenery: Scenery, mut renderer: flat_renderer.Renderer, actor: Actor, person: Person, stones: Stones, eye: View, t: f32) {
+    let rig: view armature.Skeleton = person.character.skeleton
+    for i in 0..scenery.shown.global.len() { scenery.shown.global[i] = actor.previous.global[i].lerp(actor.current.global[i], t) }
+    let e = std.f32.smoothstep(0.0, 1.0, eye.blend)
+    if e > 0.0 {
+        let camera = armature.Transform { p: actor.eye_previous.lerp(actor.eye_current, t), q: animation.view_turn(eye.yaw(), eye.pitch()).normalize_or_identity() }
+        let from = actor.view_previous.lerp(actor.view_current, t)
+        animation.fit_view(actor.fit, rig, mut scenery.shown, from, camera, e, armature.Transform.IDENTITY)
+        scenery.points.clear()
+        for hold in actor.animator.held {
+            let held: view animation.Held = actor.set.library.clips[hold.clip.to_u64()].held[hold.held.to_u64()]
+            scenery.points.push(animation.Shown { hand: held.hand, at: held.transform().p })
+        }
+        animation.frame_hands(animation.FramingData {}, rig, mut scenery.shown, camera, scenery.points, e * (1.0 - actor.sight_share()))
+    }
+    renderer.characters[0].model = person.model
+    renderer.characters[0].hidden_parts = if eye.blend > 0.6 { person.character.head } else { 0 }
+    person.character.matrices(scenery.shown, mut renderer.characters[0].matrices)
+
+    for prop in scenery.props {
+        renderer.instances[prop.1].is_visible = false
+        renderer.instances[prop.1].casts_shadow = false
+    }
+    for hold in actor.animator.held {
+        let held: view animation.Held = actor.set.library.clips[hold.clip.to_u64()].held[hold.held.to_u64()]
+        let .Some(k) = scenery.props.find_index({ prop => prop.0 == held.prop }) else { continue }
+        let at = scenery.shown.global[rig.hands[held.hand.to_u64()].bone.to_u64()].mul(held.transform())
+        place(mut renderer.instances[scenery.props[k].1], at)
+    }
+    for k in 0..scenery.stones.len() {
+        let stone = stones.all[k]
+        if stone.shown { place(mut renderer.instances[scenery.stones[k]], armature.Transform { p: stone.previous.lerp(stone.at, t), q: stone.turn_previous.slerp(stone.turn, t).normalize_or_identity() }) }
+    }
+}
+
+priv fn place(mut thing: model_renderer.ModelInstance, at: armature.Transform) {
+    thing.position = at.p
+    thing.rotation = at.q
+    thing.is_visible = true
+    thing.casts_shadow = true
+}

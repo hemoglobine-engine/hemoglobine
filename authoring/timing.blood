@@ -1,0 +1,129 @@
+namespace authoring
+
+pub fn minimum_jerk(u: f32) -> f32 {
+    let x = std.f32.clamp(u, 0.0, 1.0)
+    x * x * x * (10.0 + x * (6.0 * x - 15.0))
+}
+
+fn quintic(a: f32, b: f32, va: f32, vb: f32, long: f32, u: f32) -> f32 {
+    let d = b - a
+    let p = va * long
+    let q = vb * long
+    a + u * (p + u * u * ((10.0 * d - 6.0 * p - 4.0 * q) + u * ((-15.0 * d + 8.0 * p + 7.0 * q) + u * (6.0 * d - 3.0 * p - 3.0 * q))))
+}
+
+@derive(Copy) priv struct Knot { arrive: f32, leave: f32, value: f32, speed: f32 }
+
+priv fn knots_of(plan: Plan, group: GroupStyle, longest: f32, settle: f32, dof: u64, loops: bool) -> Vec<Knot> {
+    let n = plan.keys.len()
+    let out: Vec<Knot> = []
+    for k in 0..n {
+        let key: view KeyState = plan.keys[k]
+        let before = if k > 0 { key.time - plan.keys[k - 1].leaves } else { 1.0 }
+        let after = if k + 1 < n { plan.keys[k + 1].time - key.leaves } else { 1.0 }
+        let near = key.lag * std.f32.min(1.0, std.f32.min(before, after) * 0.35 / longest)
+        let early = key.lag * std.f32.min(1.0, before * 0.35 / longest)
+        let late = key.lag * std.f32.min(1.0, after * 0.35 / longest)
+        if key.pass {
+            let at = key.time + (group.delay - longest) * near
+            out.push(Knot { arrive: at, leave: at, value: key.angles[dof], speed: 0.0 })
+        } else {
+            let edge = loops && (k == 0 || k + 1 == n)
+            out.push(Knot {
+                arrive: if edge { key.time } else { key.time - (longest - group.delay) * early * settle }, leave: if edge { key.leaves } else { key.leaves + std.f32.max(group.delay, 0.0) * late }, value: key.angles[dof], speed: 0.0
+            })
+        }
+    }
+    for k in 0..n {
+        if !plan.keys[k].pass { continue }
+        let wraps = loops && (k == 0 || k + 1 == n)
+        if (k == 0 || k + 1 == n) && !wraps { continue }
+        let (a, b) = if wraps { (out[n - 2], out[1]) } else { (out[k - 1], out[k + 1]) }
+        let gone = if wraps { out[n - 1].arrive - a.leave } else { out[k].arrive - a.leave }
+        let left = if wraps { b.arrive - out[0].leave } else { b.arrive - out[k].leave }
+        let s0 = (out[k].value - a.value) / std.f32.max(gone, 0.01)
+        let s1 = (b.value - out[k].value) / std.f32.max(left, 0.01)
+        if s0 * s1 <= 0.0 { continue }
+        let v = (s0 * left + s1 * gone) / std.f32.max(gone + left, 0.01)
+        let most = 1.8 * std.f32.min(std.f32.abs(s0), std.f32.abs(s1))
+        out[k].speed = std.f32.clamp(v, -most, most)
+    }
+    out
+}
+
+priv fn value_at(knots: [Knot], t: f32, warp: f32) -> f32 {
+    let n = knots.len()
+    if t <= knots[0].leave { return knots[0].value }
+    for k in 1..n {
+        let a = knots[k - 1]
+        let b = knots[k]
+        if t >= b.arrive {
+            if t <= b.leave || k + 1 == n { return b.value }
+            continue
+        }
+        let long = std.f32.max(b.arrive - a.leave, 1.0e-3)
+        let u = std.f32.clamp((t - a.leave) / long, 0.0, 1.0)
+        let still = a.speed == 0.0 && b.speed == 0.0
+        return quintic(a.value, b.value, a.speed, b.speed, long, if still { std.f32.pow(u, warp) } else { u })
+    }
+    knots[n - 1].value
+}
+
+pub fn Plan.timeline(plan: Plan, kit: Kit, loops: bool, step: f32, count: u64) -> Vec<Vec<f32>> {
+    let rig: view armature.Skeleton = kit.rig
+    let frames: Vec<Vec<f32>> = [Vec.filled(rig.dofs.len(), 0.0) for _ in 0..count]
+    let longest: f32 = 0.05
+    for g in kit.style.groups { longest = std.f32.max(longest, g.delay) }
+    let warp = std.f32.ln(0.5) / std.f32.ln(kit.style.peak)
+    let length = plan.length
+    for d in 0..rig.dofs.len() {
+        let group = kit.style.group(rig.bones[rig.dofs[d].bone.to_u64()].group)
+        if group.group == "head" || group.group == "neck" { group.delay = -kit.style.look_lead * 0.5 }
+        let knots = knots_of(plan, group, longest, kit.style.settle, d, loops)
+        let omega = group.frequency * std.f32.TAU
+        let ahead = 2.0 * group.damping / omega
+        let first = value_at(knots, if loops { 0.0 } else { plan.keys[0].time }, warp)
+        let x = first
+        let v: f32 = 0.0
+        let h = step / 4.0
+        let rounds: u64 = if loops { 3 } else { 1 }
+        for round in 0..rounds { for f in 0..count {
+            let write = round + 1 == rounds
+            if write { frames[f][d] = x }
+            for s in 0..4 {
+                let t = (f * 4 + s).to_f32() * h + ahead
+                let to = value_at(knots, if loops { std.f32.rem_euclid(t, std.f32.max(length, 1.0e-3)) } else { t }, warp)
+                if loops && f + 1 == count { break }
+                v += (omega * omega * (to - x) - 2.0 * group.damping * omega * v) * h
+                x += v * h
+            }
+        } }
+        plan.add_noise(kit, group, d, loops, step, mut frames)
+    }
+    plan.breathe(kit, loops, step, mut frames)
+    plan.shape_grasps(kit, step, mut frames)
+    frames
+}
+
+priv fn rate_for(rate: f32, length: f32, loops: bool) -> f32 { if loops { std.f32.max(1.0, std.f32.round(rate * length)) / std.f32.max(length, 0.01) } else { rate } }
+
+pub fn noise(seed: u64, t: f32, length: f32, loops: bool) -> f32 {
+    let p = seed.to_f32()
+    0.5 * std.f32.sin(std.f32.TAU * (rate_for(0.21, length, loops) * t + p * 0.37)) + 0.32 * std.f32.sin(std.f32.TAU * (rate_for(0.47, length, loops) * t + p * 0.71))
+        + 0.18 * std.f32.sin(std.f32.TAU * (rate_for(0.93, length, loops) * t + p * 0.13))
+}
+
+priv fn Plan.add_noise(plan: Plan, kit: Kit, group: GroupStyle, dof: u64, loops: bool, step: f32, mut frames: Vec<Vec<f32>>) {
+    if group.noise <= 0.0 || dof < 3 { return }
+    let k = group.noise * DEGREE * 1.6
+    for f in 0..frames.len() { frames[f][dof] += k * noise(dof, f.to_f32() * step, plan.length, loops) }
+}
+
+priv fn Plan.breathe(plan: Plan, kit: Kit, loops: bool, step: f32, mut frames: Vec<Vec<f32>>) {
+    let rate = rate_for(kit.style.breath_rate, plan.length, loops)
+    let moves: [(str, f32); 6] = [("spine_04.flex", -0.55), ("spine_05.flex", -0.75), ("neck_01.flex", 0.7), ("clavicle_l.side", 0.9), ("clavicle_r.side", 0.9), ("spine_02.flex", 0.25)]
+    for m in moves {
+        let d = kit.rig.dof(m.0) catch { _ => continue }
+        for f in 0..frames.len() { frames[f][d.to_u64()] += kit.style.breath * m.1 * DEGREE * std.f32.sin(std.f32.TAU * rate * f.to_f32() * step) }
+    }
+}

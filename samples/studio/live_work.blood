@@ -1,0 +1,169 @@
+namespace studio
+
+enum Work { Draft, Whole, Built(str) }
+
+struct Job { name: str, revision: u64, batch: u64, motion: Motion, work: Work, kit: authoring.Kit, limits: animation_check.Limits }
+
+struct Mark { time: f32, text: str }
+
+struct Done { name: str, revision: u64, draft: bool, plan: Option<authoring.Plan>, clip: Option<animation.Clip>, marks: Vec<Mark>, error: str }
+
+struct ChangedFile { path: str, text: str }
+
+struct Queue {
+    drafts: std.sync.Channel<Job>
+    whole: std.sync.Channel<Job>
+    later: std.sync.Channel<Job>
+    done: std.sync.Channel<Done>
+    changed: std.sync.Channel<ChangedFile>
+    batch: std.sync.Atomic<u64>
+    stop: std.sync.WaitFlag
+}
+
+priv const QUEUED: u64 = 0
+priv const WATCH_TIME: u64 = 150_000_000
+priv const FOLDERS: [str; 4] = ["animation/clips", "animation", "props", ""]
+
+priv fn shown(x: f32) -> f64 { std.f64.round(x.to_f64() * 10.0) / 10.0 }
+
+fn Job.run(job: Job) -> Done needs { std.sys.Fs } {
+    let out = Done { name: job.name.clone(), revision: job.revision, draft: job.work is Work.Draft, plan: .None, clip: .None, marks: [], error: "" }
+    job.fill(mut out) catch { data_tables.DataError { message: what } => { out.error = what.clone() } }
+    out
+}
+
+priv fn Job.fill(job: Job, mut out: Done) needs { std.sys.Fs } fails { data_tables.DataError } {
+    if job.motion is Motion.Keys(source) {
+        if job.work is Work.Draft {
+            let plan = authoring.Plan.new(job.kit, source)?
+            out.clip = .Some(draft_clip(job.kit, source, plan)?)
+            out.plan = .Some(move plan)
+            return
+        }
+        if job.work is Work.Built(path) {
+            let clip = animation.Clip.load(path) catch { _ => fail data_tables.make_error("$path does not read") }
+            out.plan = .Some(authoring.Plan.new(job.kit, source)?)
+            out.put(job, move clip)
+            return
+        }
+    } else if job.work is Work.Built(path) {
+        out.put(job, animation.Clip.load(path) catch { _ => fail data_tables.make_error("$path does not read") })
+        return
+    }
+    let authoring.Compiled { plan, clip, .. } = job.motion.compiled(job.kit)?
+    out.plan = .Some(move plan)
+    out.put(job, move clip)
+}
+
+priv fn Done.put(mut done: Done, job: Job, move clip: animation.Clip) {
+    let report = animation_check.check(job.kit.rig, clip, job.kit.props, job.limits)
+    done.marks = [Mark { time: f.time, text: "${f.kind.name()}: ${f.what}, ${shown(f.value)} ${f.unit}, limit ${shown(f.limit)}" } for f in report.faults]
+    done.clip = .Some(move clip)
+}
+
+// The key poses with the timing of the style, without the solver over the whole clip.
+fn draft_clip(kit: authoring.Kit, source: authoring.ClipSource, plan: authoring.Plan) -> animation.Clip fails { data_tables.DataError } {
+    let step = 1.0 / source.rate
+    let count = std.num.max(std.f32.round(plan.length / step).to_u64(), 1) + 1
+    let frames = plan.timeline(kit, source.loops, step, count)
+    let width = kit.rig.dofs.len()
+    let clip = animation.Clip {
+        name: source.name.clone(), skeleton: kit.rig.name.clone(), loops: source.loops, step, width, count, angles: Vec.with_capacity(width * count), roots: [animation.Root {} for _ in 0..count]
+        events: source.events.clone(), contacts: [], held: [], reaches: [], effort: source.effort
+    }
+    for frame in mut frames {
+        kit.rig.clamp(mut frame)
+        for x in frame { clip.angles.push(x) }
+    }
+    for foot in 0..kit.rig.feet.len() {
+        let from: Option<f32> = .None
+        for f in 0..=count {
+            let t = std.num.min(f, count - 1).to_f32() * step
+            let planted = f < count && plan.foot_at(kit, foot, t).planted
+            if planted && from.is_none() { from = .Some(t) }
+            if planted { continue }
+            if from is .Some(start) { clip.contacts.push(animation.Contact { foot: foot.to_u32(), from: start, to: t }) }
+            from = .None
+        }
+    }
+    for h in plan.held {
+        let (p, q) = (h.pose.held.p, h.pose.held.q)
+        clip.held.push(animation.Held { prop: kit.props[h.prop].name.clone(), hand: h.hand.to_u32(), from: std.f32.max(h.from, 0.0), to: std.f32.min(h.to, plan.length), at: [p.x, p.y, p.z], turn: [q.x, q.y, q.z, q.w], sight: plan.eye_of(kit, h.prop)? })
+    }
+    clip
+}
+
+fn Queue.new() -> Queue {
+    Queue {
+        drafts: std.sync.Channel.new<Job>(QUEUED), whole: std.sync.Channel.new<Job>(QUEUED), later: std.sync.Channel.new<Job>(QUEUED), done: std.sync.Channel.new<Done>(QUEUED)
+        changed: std.sync.Channel.new<ChangedFile>(QUEUED), batch: std.sync.Atomic.new(0u64), stop: std.sync.WaitFlag.new()
+    }
+}
+
+fn Queue.close(queue: Queue) {
+    queue.drafts.close()
+    queue.whole.close()
+    queue.later.close()
+    queue.stop.notify_all()
+}
+
+fn Queue.release(move queue: Queue) {
+    let Queue { drafts, whole, later, done, changed, stop, .. } = move queue
+    std.sync.Channel.release(move drafts)
+    std.sync.Channel.release(move whole)
+    std.sync.Channel.release(move later)
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move changed)
+    std.sync.WaitFlag.close(move stop)
+}
+
+// While somebody drags a handle, only the newest state of a clip is worth the work.
+fn Queue.serve(queue: Queue, jobs: std.sync.Channel<Job>) needs { std.sys.Fs } {
+    let waiting: Vec<Job> = []
+    loop {
+        if waiting.len() == 0 { waiting.push(try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }) }
+        while jobs.try_recv() is .Ok(job) {
+            if waiting.find_index({ own => own.name == job.name }) is .Some(i) { waiting[i] = move job } else { waiting.push(move job) }
+        }
+        if queue.stop.is_set() { return }
+        let job = waiting.pop() catch { _ => continue }
+        let _ = queue.done.send(job.run())
+    }
+}
+
+fn Queue.serve_later(queue: Queue) needs { std.sys.Fs } {
+    loop {
+        let job = try { queue.later.recv()? } catch { std.sync.ChannelClosed {} => return }
+        if queue.stop.is_set() { return }
+        if job.batch < queue.batch.load(.Acquire) { continue }
+        let _ = queue.done.send(job.run())
+    }
+}
+
+fn source_files(home: str) -> Vec<ChangedFile> needs { std.sys.Fs } {
+    let out: Vec<ChangedFile> = []
+    for folder in FOLDERS {
+        let at = if folder == "" { home.clone() } else { "$home/$folder" }
+        let entries = std.sys.Fs.list(at) catch { _ => continue }
+        for entry in entries {
+            if !entry.name.ends_with(".json") { continue }
+            let path = "$at/${entry.name}"
+            let text = std.sys.Fs.read_text(path) catch { _ => continue }
+            out.push(ChangedFile { path: move path, text: move text })
+        }
+    }
+    out
+}
+
+fn Queue.watch(queue: Queue, home: str) needs { std.sys.Fs } {
+    let known = source_files(home)
+    while !queue.stop.wait_timeout(WATCH_TIME) {
+        for file in source_files(home) {
+            if known.find_index({ own => own.path == file.path }) is .Some(i) {
+                if known[i].text == file.text { continue }
+                known[i].text = file.text.clone()
+            } else { known.push(file.clone()) }
+            let _ = queue.changed.send(file.clone())
+        }
+    }
+}

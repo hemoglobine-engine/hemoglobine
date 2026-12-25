@@ -1,0 +1,273 @@
+namespace authoring
+
+const PAD: u64 = 18
+priv const TRAJECTORY_PRIOR: f32 = 8.0
+
+pub struct Compiled { pub plan: Plan, pub clip: animation.Clip, pub rounds: u64, pub cost: f64, pub problems: Vec<ik.Problem>, pub frames: Vec<Vec<f32>> }
+
+// What each rule costs at one time of the clip: two large numbers are two rules that pull against each other.
+pub fn Compiled.explain(made: Compiled, kit: Kit, t: f32) -> Vec<(str, f64)> {
+    let pad = (made.frames.len() - made.clip.count) / 2
+    let f = pad + std.num.min(std.f32.round(std.f32.max(t, 0.0) / made.clip.step).to_u64(), made.clip.count - 1)
+    let solver = ik.Solver.new(kit.rig, ik.body_dofs(kit.rig))
+    let pose = kit.rig.rest_pose()
+    kit.rig.apply(made.frames[f], mut pose)
+    solver.parts(kit.rig, made.problems[f], made.frames[f], pose)
+}
+
+fn spans_of(plan: Plan) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for h in 0..plan.keys[0].hands.len() {
+        for i in 0..plan.keys.len() {
+            if plan.keys[i].hands[h] is .Some(goal) {
+                let joined = false
+                for s in mut out { if s.hand == h && s.key == goal.key && s.last + 1 == i {
+                    s.to = plan.keys[i].leaves
+                    s.last = i
+                    joined = true
+                } }
+                if !joined { out.push(Span { hand: h, key: goal.key, last: i, from: plan.keys[i].time, to: plan.keys[i].leaves, before: 1.0e6, after: 1.0e6, data: goal.data.clone() }) }
+            }
+        }
+    }
+    for i in 0..out.len() { for j in 0..out.len() { if out[i].hand == out[j].hand && out[j].to < out[i].from {
+        let gap = std.f32.max(out[i].from - out[j].to, 0.01)
+        out[i].before = std.f32.min(out[i].before, gap)
+        out[j].after = std.f32.min(out[j].after, gap)
+    } } }
+    out
+}
+
+priv fn ramp(t: f32, span: Span, wide: f32, begins: bool, ends: bool) -> f32 {
+    let a = if begins { 1.0 } else { std.f32.smoothstep(span.from - std.f32.min(wide, span.before), span.from, t) }
+    let b = if ends { 1.0 } else { 1.0 - std.f32.smoothstep(span.to, span.to + std.f32.min(wide, span.after), t) }
+    std.f32.min(a, b)
+}
+
+pub struct FootAt { pub pose: FootPose, pub planted: bool, pub weight: f32 = 0.45 }
+
+fn FootAt.goal_weight(at: FootAt) -> f32 { if at.planted { 1.0 } else if at.pose.free { 0.0 } else { at.weight } }
+
+pub fn Plan.foot_at(plan: Plan, kit: Kit, foot: u64, t: f32) -> FootAt {
+    let n = plan.keys.len()
+    for k in 1..n {
+        let a: view KeyState = plan.keys[k - 1]
+        let b: view KeyState = plan.keys[k]
+        if t <= a.leaves { return FootAt { pose: a.feet[foot], planted: a.feet[foot].planted() } }
+        if t >= b.time { continue }
+        let from = a.feet[foot]
+        let to = b.feet[foot]
+        if from.same(to) { return FootAt { pose: to, planted: to.planted() } }
+        let long = b.time - a.leaves
+        let still = !from.free && !to.free && std.f32.abs(from.x - to.x) + std.f32.abs(from.z - to.z) + std.f32.abs(from.yaw - to.yaw) + from.lift + to.lift < 1.0e-4
+        if still { return FootAt { pose: from.lerp(to, minimum_jerk((t - a.leaves) / long)), planted: true } }
+        let (s0, s1) = b.steps[foot]
+        let t0 = if from.planted() { a.leaves + long * s0 } else { a.leaves }
+        let t1 = if to.planted() { a.leaves + long * s1 } else { b.time }
+        if t <= t0 { return FootAt { pose: from, planted: from.planted() } }
+        if t >= t1 { return FootAt { pose: to, planted: to.planted() } }
+        let u = (t - t0) / (t1 - t0)
+        let s = minimum_jerk(u)
+        let out = from.lerp(to, s)
+        let far = std.f32.hypot(to.x - from.x, to.z - from.z)
+        let high = kit.style.step_height + 0.10 * std.f32.min(far, 1.0)
+        let hump = 16.0 * u * u * (1.0 - u) * (1.0 - u)
+        if from.planted() || to.planted() { out.lift += high * hump * if from.planted() && to.planted() { 1.0 } else { 0.4 } }
+        let ahead = -(to.x - from.x) * std.f32.sin(to.yaw) - (to.z - from.z) * std.f32.cos(to.yaw)
+        let reach = std.f32.clamp(ahead / 0.7, -1.0, 1.0)
+        let off = std.f32.sin(std.f32.PI * std.f32.clamp(u / 0.55, 0.0, 1.0))
+        let land = std.f32.sin(std.f32.PI * std.f32.clamp((u - 0.55) / 0.45, 0.0, 1.0))
+        if from.planted() { out.pitch += 0.65 * std.f32.max(reach, 0.15) * off }
+        if to.planted() { out.pitch -= 0.30 * reach * land }
+        return FootAt { pose: out, planted: false, weight: 0.45 * if from.free && to.free { 0.0 } else if from.free { std.f32.smoothstep(0.55, 1.0, u) } else if to.free { 1.0 - std.f32.smoothstep(0.0, 0.45, u) } else { 1.0 } }
+    }
+    FootAt { pose: plan.keys[n - 1].feet[foot], planted: plan.keys[n - 1].feet[foot].planted() }
+}
+
+priv fn Plan.key_at(plan: Plan, t: f32) -> u64 {
+    let out: u64 = 0
+    for k in 0..plan.keys.len() { if t >= plan.keys[k].time - 1.0e-4 { out = k } }
+    out
+}
+
+priv fn drift(kit: Kit, seed: u64, t: f32, length: f32, loops: bool) -> math.Vec3 {
+    math.Vec3.new(noise(seed + 1, t, length, loops), noise(seed + 5, t, length, loops), noise(seed + 9, t, length, loops) * 0.6).scale(kit.style.drift)
+}
+
+pub fn compile(kit: Kit, source: ClipSource) -> Compiled fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let plan = Plan.new(kit, source)?
+    let step = 1.0 / source.rate
+    let count = std.num.max(std.f32.round(plan.length / step).to_u64(), 1) + 1
+    let timeline = plan.timeline(kit, source.loops, step, count)
+    let pad: u64 = if source.loops { std.num.min(PAD, count - 1) } else { 0 }
+    let spans = spans_of(plan)
+    plan.find_approaches(kit, mut spans)
+    let total = count + pad * 2
+    let ends = plan.keys.len() - 1
+    let frames: Vec<Vec<f32>> = []
+    let problems: Vec<ik.Problem> = []
+    for f in 0..total {
+        let own = if pad > 0 { (f + (count - 1) * 4 - pad) % (count - 1) } else { f }
+        let t = own.to_f32() * step
+        let first = [x for x in timeline[own]]
+        rig.clamp(mut first)
+        let problem = ik.Problem { reference: [x for x in first], balance: 0.0, coupling: 0.15, ease: 0.0, prior: [TRAJECTORY_PRIOR for _ in 0..rig.dofs.len()] }
+        let k = plan.key_at(t)
+        let next = std.num.min(k + 1, ends)
+        let airborne = plan.keys[k].airborne && t <= plan.keys[k].leaves
+        let planted: u64 = 0
+        for foot in 0..rig.feet.len() {
+            let at = plan.foot_at(kit, foot, t)
+            add_foot(rig, foot, at.pose, mut problem, at.goal_weight())
+            if at.planted {
+                support_of(rig, foot, at.pose, mut problem.support)
+                planted += 1
+            }
+        }
+        for at in plan.rests_at(k, t, kit.style.ramp) {
+            at.rest.add(mut problem, at.weight)
+            if at.weight >= 1.0 {
+                at.rest.support(mut problem.support)
+                planted += 1
+            }
+        }
+        if planted == 0 || airborne { problem.support.clear() }
+        problem.floor = .Some(0.0)
+        for s in spans {
+            let w = ramp(t, s, kit.style.ramp, s.from <= plan.keys[0].time + 1.0e-4 || source.loops && s.from <= 1.0e-4, s.to >= plan.length - 1.0e-4)
+            let approach = s.approach(t)
+            if approach.weight >= 0.0 { w = approach.weight }
+            if w <= 0.0 { continue }
+            let near = std.f32.clamp(t, s.from, s.to)
+            let target = plan.target(kit, s.hand, s.data, near)?
+            if approach.away > 0.0 { target.move_away(rig, s.hand, approach.away) }
+            if !s.data.contact { target.to.local.p = target.to.local.p.add(drift(kit, s.hand * 17, t, plan.length, source.loops)) }
+            target.add(mut problem, w * s.data.weight)
+            if t >= s.from - 1.0e-4 && t <= s.to + 1.0e-4 { target.support(s.data.contact, mut problem.support) }
+            if s.data.extension >= 0.0 { extend(rig, s.hand, s.data, w, mut problem) }
+        }
+        if plan.keys[k].look.weight > 0.0 {
+            let u = if next == k { 1.0 } else { minimum_jerk((t - plan.keys[k].leaves) / std.f32.max(plan.keys[next].time - kit.style.look_lead - plan.keys[k].leaves, 0.05)) }
+            problem.looks.push(look_of(rig, plan.keys[k].look, 0.8 * (1.0 - u))?)
+            problem.looks.push(look_of(rig, plan.keys[next].look, 0.8 * u)?)
+            plan.add_sight(kit, plan.keys[k].look, t, 1.0 - u, mut problem)?
+            plan.add_sight(kit, plan.keys[next].look, t, u, mut problem)?
+        }
+        plan.add_props(kit, t, mut problem)
+        frames.push(move first)
+        problems.push(move problem)
+    }
+    let solver = ik.Solver.new(rig, ik.body_dofs(rig))
+    let trajectory = ik.Trajectory { problems: move problems, step, loops: source.loops }
+    if !source.loops {
+        carry_mass(rig, step, mut trajectory.problems, mut frames)
+    }
+    let result = trajectory.solve(mut solver, rig, mut frames)
+    let own: Vec<Vec<f32>> = [frames[pad + f].clone() for f in 0..count]
+    if source.loops { close_loop(rig, mut own) }
+    let clip = written(plan, kit, source, own, spans, step)?
+    if source.moves { plan.carry(rig, mut clip) }
+    Compiled { plan: move plan, clip: move clip, rounds: result.rounds, cost: result.cost, problems: move trajectory.problems, frames: move frames }
+}
+
+// A body cannot shift its weight at once, so the way of its mass is planned before the pose of each frame is solved.
+priv fn carry_mass(rig: armature.Skeleton, step: f32, mut problems: Vec<ik.Problem>, mut frames: Vec<Vec<f32>>) {
+    let count = frames.len()
+    if count < 3 { return }
+    let pose = rig.rest_pose()
+    let masses: Vec<Vec<math.Vec3>> = []
+    for f in 0..count {
+        rig.apply(frames[f], mut pose)
+        masses.push(rig.mass_points(pose))
+    }
+    let stances: Vec<ik.Stance> = []
+    for f in 0..count {
+        let mid = std.num.clamp(f, 1, count - 2)
+        let (a, c) = if mid == f { (f - 1, f + 1) } else { (f, f) }
+        stances.push(ik.Stance.new(rig, masses[a], masses[f], masses[c], step, [p for p in problems[f].support]))
+    }
+    let shift = ik.shift_mass(stances, step)
+    for f in 0..count {
+        frames[f][0] += shift[f].x
+        frames[f][2] += shift[f].y
+        problems[f].reference[0] += shift[f].x
+        problems[f].reference[2] += shift[f].y
+    }
+}
+
+// Moves the whole way of the clip out of the hips and into the root.
+priv fn Plan.carry(plan: Plan, rig: armature.Skeleton, mut clip: animation.Clip) {
+    let last: view KeyState = plan.keys[plan.keys.len() - 1]
+    let share = 1.0 / last.feet.len().to_f32()
+    let whole = animation.Root { x: last.feet.fold(0.0f32, { a, f => a + f.x * share }), z: last.feet.fold(0.0f32, { a, f => a + f.z * share }), yaw: last.body.turn * DEGREE }
+    let first = plan.keys[0].leaves
+    for f in 0..clip.count {
+        let u = minimum_jerk((f.to_f32() * clip.step - first) / std.f32.max(last.time - first, 0.01))
+        let root = animation.Root { x: whole.x * u, z: whole.z * u, yaw: whole.yaw * u }
+        clip.roots[f] = root
+        let row = f * clip.width
+        root.inverse().place(rig, mut clip.angles[row..row + clip.width])
+    }
+}
+
+priv fn written(plan: Plan, kit: Kit, source: ClipSource, frames: Vec<Vec<f32>>, spans: [Span], step: f32) -> animation.Clip fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let count = frames.len()
+    let clip = animation.Clip {
+        name: source.name.clone(), skeleton: rig.name.clone(), loops: source.loops, step, width: rig.dofs.len(), count, angles: Vec.with_capacity(rig.dofs.len() * count),
+        roots: [animation.Root {} for _ in 0..count], events: source.events.clone(), contacts: [], held: [], reaches: [], effort: source.effort
+    }
+    for f in 0..count { for x in frames[f] { clip.angles.push(x) } }
+    for foot in 0..rig.feet.len() {
+        let from: Option<f32> = .None
+        for f in 0..=count {
+            let t = std.num.min(f, count - 1).to_f32() * step
+            let planted = f < count && plan.foot_at(kit, foot, t).planted
+            if planted && from.is_none() { from = .Some(t) }
+            if !planted { if from is .Some(start) {
+                clip.contacts.push(animation.Contact { foot: foot.to_u32(), from: start, to: if f == count { t } else { t - step } })
+                from = .None
+            } }
+        }
+    }
+    for h in plan.held {
+        let q = h.pose.held.q
+        clip.held.push(animation.Held {
+            prop: kit.props[h.prop].name.clone(), hand: h.hand.to_u32(), from: std.f32.max(h.from, 0.0), to: std.f32.min(h.to, plan.length),
+            at: [h.pose.held.p.x, h.pose.held.p.y, h.pose.held.p.z], turn: [q.x, q.y, q.z, q.w], sight: plan.eye_of(kit, h.prop)?
+        })
+    }
+    for k in 0..plan.keys.len() {
+        let look: view LookKey = plan.keys[k].look
+        if look.sight == "" { continue }
+        let eye = ik.Anchor.site(rig, rig.eye)
+        let to = plan.sight_anchor(kit, look, plan.keys[k].time)?
+        clip.reaches.push(animation.Reach {
+            name: "eye behind ${look.sight}", from: plan.keys[k].time, to: plan.keys[k].leaves, position: 0.006, rotation: 0.0, bone: rig.bones[eye.bone.to_u64()].name.clone(), at: [eye.local.p.x, eye.local.p.y, eye.local.p.z],
+            turn: [], target: rig.bones[to.bone.to_u64()].name.clone(), target_at: [to.local.p.x, to.local.p.y, to.local.p.z], target_turn: [to.local.q.x, to.local.q.y, to.local.q.z, to.local.q.w], axis_only: false, free_depth: true
+        })
+    }
+    for span in plan.rest_spans() {
+        let to = span.rest.ground()
+        clip.reaches.push(animation.Reach {
+            name: "${rig.sites[span.rest.site.to_u64()].name} on the ground", from: span.from, to: span.to, position: 0.012, rotation: 0.0, bone: rig.bones[span.rest.bone.to_u64()].name.clone()
+            at: [span.rest.center.x, span.rest.center.y, span.rest.center.z], turn: [], target: "", target_at: [to.x, to.y, to.z], target_turn: [], axis_only: false, free_depth: false
+        })
+    }
+    for s in spans {
+        let target = plan.target(kit, s.hand, s.data, s.from)?
+        let a = target.from.local
+        let b = target.to.local
+        clip.reaches.push(animation.Reach {
+            name: "${s.data.point} to ${s.data.to}", from: s.from, to: s.to, position: if s.data.contact || s.data.grip != "" { 0.004 } else if plan.keys[s.key].pass { 0.05 } else { 0.012 }, rotation: if target.turn.is_some() { 0.0 } else if s.data.grip != "" { 0.05 } else if target.full || target.aims { 0.14 } else { 0.0 },
+            bone: rig.bones[target.from.bone.to_u64()].name.clone(), at: [a.p.x, a.p.y, a.p.z], turn: [a.q.x, a.q.y, a.q.z, a.q.w],
+            target: if target.to.bone == ik.NONE { "" } else { rig.bones[target.to.bone.to_u64()].name.clone() }, target_at: [b.p.x, b.p.y, b.p.z], target_turn: [b.q.x, b.q.y, b.q.z, b.q.w], axis_only: target.aims, free_depth: s.data.extension >= 0.0
+        })
+        if target.turn is .Some(q) { clip.reaches.push(animation.Reach {
+            name: "${s.data.point} in the world", from: s.from, to: s.to, position: 0.0, rotation: 0.06, bone: rig.bones[target.from.bone.to_u64()].name.clone(), at: [a.p.x, a.p.y, a.p.z],
+            turn: [a.q.x, a.q.y, a.q.z, a.q.w], target: "", target_at: [0.0, 0.0, 0.0], target_turn: [q.x, q.y, q.z, q.w], axis_only: false, free_depth: false
+        }) }
+    }
+    clip
+}

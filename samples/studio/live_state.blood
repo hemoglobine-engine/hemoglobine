@@ -1,0 +1,554 @@
+namespace studio
+
+@derive(Copy, Eq) enum Handle { Hand(u64), Elbow(u64), Foot(u64), Hips, Look }
+
+@derive(Copy) enum Grab { Nothing, Orbit, Scrub, KeyMark(u64), Value(authoring.Number), Point(Handle) }
+
+struct Drag {
+    grab: Grab = .Nothing
+    x: f32 = 0.0
+    y: f32 = 0.0
+    moved: bool = false
+    k: u64 = 0
+    value: f32 = 0.0
+    before: Option<authoring.ClipSource> = .None
+    source: Option<authoring.ClipSource> = .None
+    pose: Option<armature.Pose> = .None
+    point: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+struct Row {
+    name: str
+    path: str
+    text: str = ""
+    source: Option<authoring.ClipSource> = .None
+    gait: Option<authoring.GaitSource> = .None
+    asked: u64 = 0
+    shown: u64 = 0
+    checked: u64 = 0
+    unchecked: bool = false
+    plan: Option<authoring.Plan> = .None
+    clip: Option<animation.Clip> = .None
+    marks: Vec<Mark> = []
+    error: str = ""
+    undo: Vec<authoring.ClipSource> = []
+    redo: Vec<authoring.ClipSource> = []
+    first: Option<authoring.ClipSource> = .None
+    lesson: Option<authoring.Lesson> = .None
+    approves: bool = false
+    dirty: bool = false
+    changed_at: f64 = 0.0
+}
+
+struct Studio {
+    assets: str
+    kit: authoring.Kit
+    limits: animation_check.Limits
+    rows: Vec<Row>
+    at: u64 = 0
+    key: Option<u64> = .None
+    time: f32 = 0.0
+    laps: f32 = 0.0
+    plays: bool = true
+    speed: f32 = 1.0
+    eye: Eye = Eye {}
+    clothed: bool = true
+    handles: bool = true
+    pose: armature.Pose
+    drag: Drag = Drag {}
+    told: str = ""
+    told_bad: bool = false
+    revision: u64 = 0
+    batch: u64 = 0
+    whole: bool = false
+    scroll: f32 = 0.0
+    now: f64 = 0.0
+}
+
+const NEAR_KEY: f32 = 0.12
+priv const SAVE_TIME: f64 = 0.3
+priv const REST_TIME: f32 = 0.6
+priv const MOST_UNDO: u64 = 200
+priv const LEAST_DRAG: f32 = 3.0
+const HANDLE_FORWARD: f32 = 0.25
+
+fn Row.passed(row: Row) -> bool { row.error == "" && row.marks.len() == 0 && row.checked > 0 }
+fn Row.approved(row: Row) -> bool {
+    if row.lesson is .Some(lesson) { if row.source is .Some(source) { return lesson.fits(source) } }
+    false
+}
+fn Row.waits(row: Row) -> bool { row.checked < row.asked }
+fn Row.draws(row: Row) -> bool { row.unchecked && row.shown < row.asked }
+fn Row.duration(row: Row) -> f32 { if row.clip is .Some(clip) { std.f32.max(clip.duration(), 0.01) } else { 1.0 } }
+
+fn Studio.load(assets: str) -> Studio needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let kit = authoring.Kit.load(assets, "humanoid")?
+    let pose = kit.rig.rest_pose()
+    let rows: Vec<Row> = []
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list("$assets/animation/clips")? { if entry.name.ends_with(".json") { names.push(entry.name[0..entry.name.len() - 5].clone()) } }
+    names.sort()
+    let studio = Studio { assets: assets.clone(), limits: data_tables.load("$assets/animation/limits.json")?, kit: move kit, rows: move rows, pose: move pose }
+    for name in names { studio.add_clip("$assets/animation/clips/$name.json", name)? }
+    studio.read_gaits()?
+    studio
+}
+
+priv fn Studio.add_clip(mut studio: Studio, path: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        std.Malformed { .. } => fail data_tables.make_error("$path is no text")
+    }
+    let row = Row { name: name.clone(), path: path.clone() }
+    row.read(text) catch { data_tables.DataError { message: what } => { row.error = what.clone() } }
+    row.lesson = authoring.read_lesson(studio.assets, name)?
+    studio.rows.push(move row)
+}
+
+priv fn Row.read(mut row: Row, text: str) fails { data_tables.DataError } {
+    let source: authoring.ClipSource = std.json.decode_bytes(std.bytes.of_str(text)) catch { std.json.Bad { field, .. } => fail data_tables.make_error("${row.name}.json does not read: ${field ?? "no valid JSON"}") }
+    row.text = text.clone()
+    row.first = .Some(source.clone())
+    row.source = .Some(move source)
+}
+
+priv fn Studio.read_gaits(mut studio: Studio) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let table: authoring.GaitsData = data_tables.load("${studio.assets}/animation/gaits.json")?
+    for gait in table.gaits {
+        if studio.rows.find_index({ row => row.name == gait.name }) is .Some(i) { studio.rows[i].gait = .Some(gait.clone()) } else {
+            studio.rows.push(Row { name: gait.name.clone(), path: "${studio.assets}/animation/gaits.json", gait: .Some(gait.clone()) })
+        }
+    }
+}
+
+priv fn Studio.kit_of(studio: Studio, i: u64) -> authoring.Kit { if studio.rows[i].source is .Some(source) { studio.kit.kit_for(source, studio.rows[i].lesson) } else { studio.kit.clone() } }
+
+// A person says that the clip is good. It becomes an example for the style of all other clips.
+fn Studio.approve(mut studio: Studio, queue: Queue) needs { std.sys.Fs } {
+    studio.save(queue, true)
+    let i = studio.at
+    let name = studio.rows[i].name.clone()
+    if studio.rows[i].source.is_none() {
+        studio.tell("$name has no keys, so there is nothing to learn from it", true)
+        return
+    }
+    if studio.rows[i].approved() {
+        studio.tell("$name is already approved", false)
+        return
+    }
+    studio.rows[i].approves = true
+    if studio.rows[i].waits() { studio.tell("$name is approved when it passes the check", false) }
+}
+
+fn Studio.finish_approvals(mut studio: Studio) needs { std.sys.Fs } {
+    for i in 0..studio.rows.len() { if studio.rows[i].approves && !studio.rows[i].waits() && studio.rows[i].checked > 0 {
+        studio.rows[i].approves = false
+        studio.finish_approval(i)
+    } }
+}
+
+priv fn Studio.finish_approval(mut studio: Studio, i: u64) needs { std.sys.Fs } {
+    let name = studio.rows[i].name.clone()
+    let .Some(source) = studio.rows[i].source.clone() else { return }
+    if !studio.rows[i].passed() {
+        studio.tell("$name does not pass the check yet", true)
+        return
+    }
+    let first = if studio.rows[i].lesson is .Some(own) { own.first.clone() } else { source.clone() }
+    studio.teach(i, authoring.Lesson { first: move first, corrected: move source, style: studio.kit.style.clone(), approved: true })
+    if !studio.told_bad { studio.tell("$name is approved. The command learn takes its style over to the other clips", false) }
+}
+
+priv fn Studio.teach(mut studio: Studio, i: u64, lesson: authoring.Lesson) needs { std.sys.Fs } {
+    studio.told_bad = false
+    lesson.write(studio.assets) catch { std.sys.IoError { path, .. } => studio.tell("$path could not be written", true) }
+    studio.rows[i].lesson = .Some(lesson.clone())
+}
+
+// The version before the first correction of a person stays in the lesson.
+priv fn Studio.note_correction(mut studio: Studio, i: u64) needs { std.sys.Fs } {
+    let (.Some(first), .Some(source)) = (studio.rows[i].first.clone(), studio.rows[i].source.clone()) else { return }
+    if studio.rows[i].lesson is .Some(own) { first = own.first.clone() }
+    studio.teach(i, authoring.Lesson { first: move first, corrected: move source, style: studio.kit.style.clone() })
+}
+
+fn Studio.job(mut studio: Studio, i: u64, work: Work) -> Option<Job> {
+    let motion = if studio.rows[i].source is .Some(source) { Motion.Keys(source.clone()) } else if studio.rows[i].gait is .Some(gait) { Motion.Gait(gait.clone()) } else { return .None }
+    studio.revision += 1
+    studio.rows[i].asked = studio.revision
+    if work is Work.Whole { studio.rows[i].unchecked = false }
+    .Some(Job { name: studio.rows[i].name.clone(), revision: studio.revision, batch: studio.batch, motion: move motion, work: work.clone(), kit: studio.kit_of(i), limits: studio.limits.clone() })
+}
+
+// A draft shows at once. The whole clip and its check come some seconds later.
+fn Studio.ask(mut studio: Studio, queue: Queue, i: u64) {
+    if studio.rows[i].source.is_some() { if studio.job(i, .Draft) is .Some(job) { let _ = queue.drafts.send(job.clone()) } }
+    if studio.job(i, .Whole) is .Some(job) { let _ = queue.whole.send(job.clone()) }
+}
+
+fn Studio.ask_all(mut studio: Studio, queue: Queue) needs { std.sys.Fs } {
+    studio.batch = queue.batch.fetch_add(1, .AcqRel) + 1
+    let at = studio.at
+    let work = studio.work_for(at)
+    if work is Work.Whole { studio.ask(queue, at) } else if studio.job(at, work) is .Some(job) { let _ = queue.whole.send(job.clone()) }
+    for i in 0..studio.rows.len() {
+        if i == at { continue }
+        let work = studio.work_for(i)
+        if studio.job(i, work) is .Some(job) { let _ = queue.later.send(job.clone()) }
+    }
+}
+
+priv fn newer(path: str, than: str) -> bool needs { std.sys.Fs } {
+    let a = std.sys.Fs.stat(path) catch { _ => return true }
+    let b = std.sys.Fs.stat(than) catch { _ => return true }
+    a.modified.ns > b.modified.ns
+}
+
+// A built clip that is newer than all its sources needs no solver.
+fn Studio.work_for(studio: Studio, i: u64) -> Work needs { std.sys.Fs } {
+    if studio.whole { return .Whole }
+    let row: view Row = studio.rows[i]
+    let built = "${studio.assets}/animation/built/${row.name}.clip"
+    if newer(row.path, built) { return .Whole }
+    for name in ["animation/style.json", "gestures.json", "skeletons/humanoid.json"] { if newer("${studio.assets}/$name", built) { return .Whole } }
+    if row.source is .Some(source) { for own in source.held { if newer("${studio.assets}/props/${own.prop}.json", built) { return .Whole } } }
+    .Built(built)
+}
+
+fn Studio.take(mut studio: Studio, move done: Done) {
+    let .Some(i) = studio.rows.find_index({ row => row.name == done.name }) else { return }
+    if done.revision <= studio.rows[i].shown { return }
+    let Done { revision, draft, plan, clip, marks, error, .. } = move done
+    studio.rows[i].shown = revision
+    if plan.is_some() { studio.rows[i].plan = move plan }
+    if clip.is_some() { studio.rows[i].clip = move clip }
+    if draft && error == "" { return }
+    studio.rows[i].checked = revision
+    studio.rows[i].marks = move marks
+    studio.rows[i].error = move error
+}
+
+fn Studio.hear(mut studio: Studio, queue: Queue) needs { std.sys.Fs } {
+    while queue.done.try_recv() is .Ok(done) { studio.take(move done) }
+    while queue.changed.try_recv() is .Ok(file) { studio.reload(queue, file) }
+}
+
+priv fn Studio.reload(mut studio: Studio, queue: Queue, file: ChangedFile) needs { std.sys.Fs } {
+    if file.path.contains("/animation/clips/") {
+        let i = studio.rows.find_index({ row => row.path == file.path }) ?? studio.rows.len()
+        if i == studio.rows.len() {
+            let from = "${studio.assets}/animation/clips/".len()
+            studio.rows.push(Row { name: file.path[from..file.path.len() - 5].clone(), path: file.path.clone() })
+        }
+        let text = std.sys.Fs.read_text(file.path) catch { _ => return }
+        if studio.rows[i].text == text { return }
+        if studio.rows[i].source is .Some(old) { studio.rows[i].undo.push(old.clone()) }
+        studio.rows[i].read(text) catch { data_tables.DataError { message: what } => {
+            studio.tell(what, true)
+            return
+        } }
+        studio.rows[i].dirty = false
+        if i == studio.at {
+            studio.drag = Drag {}
+            studio.keep_key()
+        }
+        studio.tell("${studio.rows[i].name}.json changed on disk", false)
+        studio.ask(queue, i)
+        return
+    }
+    try {
+        if file.path.ends_with("/gaits.json") { studio.read_gaits()? } else if file.path.ends_with("/limits.json") { studio.limits = data_tables.load(file.path)? } else if file.path.contains("/props/") || file.path.ends_with("/gestures.json") || file.path.ends_with("/style.json") {
+            studio.kit = authoring.Kit.load(studio.assets, "humanoid")?
+        } else { return }
+        studio.tell("${file.path[studio.assets.len() + 1..file.path.len()]} changed on disk", false)
+        studio.ask_all(queue)
+    } catch {
+        data_tables.DataError { message: what } => studio.tell(what, true)
+        std.sys.IoError { path, .. } => studio.tell("$path does not read", true)
+    }
+}
+
+fn Studio.tell(mut studio: Studio, what: str, bad: bool) {
+    studio.told = what.clone()
+    studio.told_bad = bad
+}
+
+fn Studio.keep_key(mut studio: Studio) {
+    let count = if studio.rows[studio.at].source is .Some(source) { source.keys.len() } else { 0 }
+    if studio.key is .Some(k) { if k >= count { studio.key = .None } }
+}
+
+fn Studio.choose(mut studio: Studio, i: u64) {
+    if i == studio.at || i >= studio.rows.len() { return }
+    studio.at = i
+    studio.key = .None
+    studio.time = 0.0
+    studio.laps = 0.0
+    studio.drag = Drag {}
+}
+
+fn Studio.step(mut studio: Studio, dt: f32) {
+    if !studio.plays { return }
+    let row: view Row = studio.rows[studio.at]
+    let .Some(clip) = row.clip else { return }
+    let long = std.f32.max(clip.duration(), 0.01)
+    studio.time += dt * studio.speed
+    if clip.loops {
+        while studio.time >= long {
+            studio.time -= long
+            studio.laps += 1.0
+        }
+    } else if studio.time > long + REST_TIME * studio.speed { studio.time = 0.0 }
+}
+
+fn Studio.shown_time(studio: Studio) -> f32 { std.f32.clamp(studio.time, 0.0, studio.rows[studio.at].duration()) }
+
+fn Studio.go(mut studio: Studio, time: f32) {
+    studio.time = std.f32.clamp(time, 0.0, studio.rows[studio.at].duration())
+    studio.plays = false
+}
+
+// The floor repeats after each metre, so a walk stays near the middle and moves by whole metres only.
+fn Studio.sample(mut studio: Studio) -> math.Vec3 {
+    let row: view Row = studio.rows[studio.at]
+    let .Some(clip) = row.clip else {
+        studio.pose = studio.kit.rig.rest_pose()
+        return math.Vec3.new(0.0, HIPS_HIGH, 0.0)
+    }
+    let time = studio.shown_time()
+    let angles = studio.kit.rig.rest_angles()
+    clip.sample(time, mut angles)
+    let root = clip.root_at(if clip.loops { std.f32.min(time, clip.duration() * 0.99999) } else { time })
+    if clip.loops {
+        let whole = clip.roots[clip.count - 1]
+        root.x = std.f32.rem_euclid(root.x + whole.x * studio.laps, 1.0)
+        root.z = std.f32.rem_euclid(root.z + whole.z * studio.laps, 1.0)
+        if whole.x == 0.0 && whole.z == 0.0 { root = clip.root_at(time) }
+    }
+    root.place(studio.kit.rig, mut angles)
+    studio.kit.rig.apply(angles, mut studio.pose)
+    math.Vec3.new(root.x, HIPS_HIGH, root.z)
+}
+
+// The eye looks straight ahead, or along the sights while the clip aims with them.
+fn Studio.first_person(studio: Studio) -> armature.Transform {
+    let row: view Row = studio.rows[studio.at]
+    let rig: view armature.Skeleton = studio.kit.rig
+    let time = studio.shown_time()
+    let turn = if row.clip is .Some(clip) { clip.root_at(time).yaw } else { 0.0 }
+    let own = armature.Transform { p: rig.site_at(studio.pose, rig.eye).p, q: math.Quat.from_rotation_y(turn) }
+    let aims = false
+    if row.source is .Some(source) { for key in source.keys { if key.time <= time + 1.0e-4 { if key.look is .Some(look) { aims = look.sight != "" } } } }
+    if !aims { return own }
+    if row.clip is .Some(clip) { for held in clip.held {
+        if time < held.from || time > held.to { continue }
+        if held.eye() is .Some(sight) { return studio.pose.global[rig.hands[held.hand.to_u64()].bone.to_u64()].mul(sight) }
+    } }
+    own
+}
+
+fn Studio.held(studio: Studio) -> Vec<animation.Held> { if studio.rows[studio.at].clip is .Some(clip) { clip.held.clone() } else { [] } }
+
+fn Handle.label(handle: Handle, kit: authoring.Kit) -> str {
+    match handle {
+        .Hand(h) => if kit.hand_side(h) == "l" { "Left hand" } else { "Right hand" }
+        .Elbow(h) => if kit.hand_side(h) == "l" { "Left elbow" } else { "Right elbow" }
+        .Foot(f) => if kit.foot_side(f) == "l" { "Left foot" } else { "Right foot" }
+        .Hips => "Hips"
+        .Look => "Head"
+    }
+}
+
+fn handle_points(rig: armature.Skeleton, pose: armature.Pose) -> Vec<(Handle, math.Vec3)> {
+    let out: Vec<(Handle, math.Vec3)> = []
+    for h in 0..rig.hands.len() {
+        out.push((Handle.Hand(h), rig.site_at(pose, rig.hands[h].palm).p))
+        for limb in rig.limbs { if limb.end == rig.hands[h].bone { out.push((Handle.Elbow(h), pose.global[limb.joint.to_u64()].p)) } }
+    }
+    for f in 0..rig.feet.len() { out.push((Handle.Foot(f), pose.global[rig.feet[f].bone.to_u64()].p)) }
+    out.push((Handle.Hips, pose.global[0].p))
+    out.push((Handle.Look, rig.site_at(pose, rig.eye).point(math.Vec3.new(0.0, 0.0, -HANDLE_FORWARD))))
+    out
+}
+
+fn Studio.press_handle(mut studio: Studio, handle: Handle, point: math.Vec3, x: f32, y: f32) {
+    studio.plays = false
+    studio.time = studio.shown_time()
+    if studio.rows[studio.at].source.is_none() {
+        studio.tell("This clip is a gait. Its numbers are in gaits.json", true)
+        return
+    }
+    if studio.rows[studio.at].plan.is_none() {
+        studio.tell("This clip has no pose yet", true)
+        return
+    }
+    let source = studio.rows[studio.at].source.clone()
+    if source is .Some(own) { if own.nearest_key(studio.time, NEAR_KEY) is .Some(k) { studio.key = .Some(k) } }
+    studio.drag = Drag { grab: .Point(handle), x, y, before: source.clone(), source: move source, pose: .Some(studio.pose.clone()), point }
+}
+
+// The key is found, or added, when the pointer first moves.
+priv fn Studio.start_point(mut studio: Studio) fails { data_tables.DataError } {
+    let .Some(source) = studio.drag.before else { return }
+    if source.nearest_key(studio.time, NEAR_KEY) is .Some(k) { studio.drag.k = k } else {
+        let own = source.clone()
+        studio.drag.k = own.add_key(studio.kit, studio.time, studio.pose)?
+        studio.drag.source = .Some(move own)
+    }
+    studio.key = .Some(studio.drag.k)
+}
+
+priv fn Studio.moved_point(studio: Studio, handle: Handle, by: math.Vec3) -> authoring.ClipSource fails { data_tables.DataError } {
+    let .Some(first) = studio.drag.source else { fail data_tables.make_error("This clip has no key") }
+    let .Some(pose) = studio.drag.pose else { fail data_tables.make_error("This clip has no pose yet") }
+    let .Some(plan) = studio.rows[studio.at].plan else { fail data_tables.make_error("This clip has no pose yet") }
+    let source = first.clone()
+    let k = studio.drag.k
+    match handle {
+        .Hand(h) => source.move_hand(studio.kit, plan, k, h, pose, by)?
+        .Elbow(h) => source.move_elbow(studio.kit, k, h, pose, by)?
+        .Foot(f) => source.move_foot(studio.kit, k, f, by)?
+        .Hips => source.move_hips(studio.kit, k, pose, by)?
+        .Look => source.move_look(studio.kit, k, pose, by)?
+    }
+    source
+}
+
+fn Studio.drag_point(mut studio: Studio, queue: Queue, handle: Handle, by: math.Vec3) {
+    try {
+        if !studio.drag.moved {
+            studio.start_point()?
+            studio.drag.moved = true
+        }
+        let source = studio.moved_point(handle, by)?
+        studio.put(queue, source)
+    } catch { data_tables.DataError { message: what } => {
+        studio.tell(what, true)
+        studio.drag = Drag {}
+    } }
+}
+
+fn Drag.starts(drag: Drag, x: f32, y: f32) -> bool { drag.moved || std.f32.hypot(x - drag.x, y - drag.y) >= LEAST_DRAG }
+
+fn Studio.press_value(mut studio: Studio, grab: Grab, k: u64, value: f32, x: f32, y: f32) {
+    let source = studio.rows[studio.at].source.clone()
+    studio.plays = false
+    studio.key = .Some(k)
+    studio.drag = Drag { grab, x, y, k, value, before: source.clone(), source: move source }
+}
+
+fn Studio.drag_value(mut studio: Studio, queue: Queue, number: authoring.Number, value: f32) {
+    let .Some(first) = studio.drag.source else { return }
+    let source = first.clone()
+    source.set_number(studio.drag.k, number, value)
+    studio.drag.moved = true
+    studio.put(queue, source)
+}
+
+priv fn Studio.put(mut studio: Studio, queue: Queue, source: authoring.ClipSource) {
+    let i = studio.at
+    studio.rows[i].source = .Some(source.clone())
+    studio.rows[i].dirty = true
+    studio.rows[i].changed_at = studio.now
+    studio.rows[i].unchecked = true
+    if studio.job(i, .Draft) is .Some(job) { let _ = queue.drafts.send(job.clone()) }
+}
+
+priv fn Row.remember(mut row: Row, before: authoring.ClipSource) {
+    row.undo.push(before.clone())
+    row.approves = false
+    if row.undo.len() > MOST_UNDO { let _ = row.undo.remove(0) catch { _ => return } }
+    row.redo.clear()
+}
+
+fn Studio.drop(mut studio: Studio) {
+    if studio.drag.moved { if studio.drag.before is .Some(before) { studio.rows[studio.at].remember(before) } }
+    studio.drag = Drag {}
+}
+
+fn Studio.change(mut studio: Studio, queue: Queue, source: authoring.ClipSource) {
+    if studio.rows[studio.at].source is .Some(before) {
+        let old = before.clone()
+        studio.rows[studio.at].remember(old)
+    }
+    studio.put(queue, source)
+    studio.keep_key()
+}
+
+fn Studio.go_back(mut studio: Studio, queue: Queue, again: bool) {
+    let i = studio.at
+    let .Some(now) = studio.rows[i].source.clone() else { return }
+    let from = if again { studio.rows[i].redo.pop() catch { _ => return } } else { studio.rows[i].undo.pop() catch { _ => return } }
+    let next = now.clone()
+    next.keys = from.keys.clone()
+    if again { studio.rows[i].undo.push(move now) } else { studio.rows[i].redo.push(move now) }
+    studio.put(queue, next)
+    studio.keep_key()
+}
+
+fn Studio.new_key(mut studio: Studio, queue: Queue) {
+    studio.go(studio.shown_time())
+    let .Some(source) = studio.rows[studio.at].source.clone() else { return }
+    let k = source.add_key(studio.kit, studio.time, studio.pose) catch { data_tables.DataError { message: what } => {
+        studio.tell(what, true)
+        return
+    } }
+    studio.change(queue, source)
+    studio.key = .Some(k)
+}
+
+fn Studio.delete_key(mut studio: Studio, queue: Queue) {
+    let (.Some(k), .Some(source)) = (studio.key, studio.rows[studio.at].source.clone()) else { return }
+    source.remove_key(studio.kit, k) catch { data_tables.DataError { message: what } => {
+        studio.tell(what, true)
+        return
+    } }
+    studio.key = .None
+    studio.change(queue, source)
+}
+
+fn Studio.switch_pass(mut studio: Studio, queue: Queue) {
+    let (.Some(k), .Some(source)) = (studio.key, studio.rows[studio.at].source.clone()) else { return }
+    source.keys[k].pass = !source.keys[k].pass
+    studio.change(queue, source)
+}
+
+fn Studio.next_key(mut studio: Studio, by: i64) {
+    let .Some(source) = studio.rows[studio.at].source else { return }
+    let now = studio.shown_time()
+    let found: Option<u64> = .None
+    for k in 0..source.keys.len() {
+        let t = source.keys[k].time
+        if by > 0 && t > now + 1.0e-3 && found.is_none() { found = .Some(k) }
+        if by < 0 && t < now - 1.0e-3 { found = .Some(k) }
+    }
+    if found is .Some(k) {
+        let t = source.keys[k].time
+        studio.go(t)
+        studio.key = .Some(k)
+    }
+}
+
+fn Studio.save(mut studio: Studio, queue: Queue, at_once: bool) needs { std.sys.Fs } {
+    if !at_once && studio.drag.moved { return }
+    for i in 0..studio.rows.len() {
+        if studio.rows[i].unchecked && !at_once && studio.now - studio.rows[i].changed_at >= SAVE_TIME { if studio.job(i, .Whole) is .Some(job) { let _ = queue.whole.send(job.clone()) } }
+        if !studio.rows[i].dirty || !at_once && studio.now - studio.rows[i].changed_at < SAVE_TIME { continue }
+        studio.rows[i].dirty = false
+        studio.rows[i].write() catch {
+            data_tables.DataError { message: what } => studio.tell(what, true)
+            std.sys.IoError { path, .. } => studio.tell("$path could not be written", true)
+        }
+        studio.note_correction(i)
+    }
+}
+
+priv fn Row.write(mut row: Row) needs { std.sys.Fs } fails { data_tables.DataError, std.sys.IoError } {
+    let .Some(source) = row.source else { return }
+    let text = authoring.with_keys(row.text, source.keys)?
+    if text == row.text { return }
+    let disk = std.sys.Fs.read_text(row.path) catch { _ => row.text.clone() }
+    if disk != row.text { fail data_tables.make_error("${row.name}.json changed on disk at the same time. Your change is not written") }
+    std.sys.Fs.write_atomic(row.path, std.bytes.of_str(text))?
+    row.text = move text
+}

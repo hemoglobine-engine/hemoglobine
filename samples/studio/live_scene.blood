@@ -1,0 +1,224 @@
+namespace studio
+
+@derive(Copy, Eq) enum Side { Front, SideOn, Back, Quarter, First }
+
+priv const FOV: f32 = 30.0
+priv const FIRST_FOV: f32 = 78.0
+priv const RADIAN: f32 = 57.29578
+const HIPS_HIGH: f32 = 0.92
+priv const TURN_TIME: f32 = 0.045
+priv const NEAREST: f32 = 0.6
+priv const FARTHEST: f32 = 14.0
+const PREVIEWS: [(Side, str); 3] = [(.Front, "Front"), (.SideOn, "Side"), (.Back, "Back")]
+
+fn Side.of(name: str) -> Option<Side> {
+    match name {
+        "front" => .Some(.Front)
+        "side" => .Some(.SideOn)
+        "back" => .Some(.Back)
+        "quarter" => .Some(.Quarter)
+        "first" => .Some(.First)
+        _ => .None
+    }
+}
+
+fn Side.heading(side: Side) -> f32 { match side { .Front => 180.0, .SideOn => 90.0, .Back => 0.0, _ => 145.0 } }
+
+struct Eye {
+    first_person: bool = false
+    heading: f32 = 145.0
+    pitch: f32 = 8.0
+    far: f32 = 5.0
+    pan: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    heading_to: f32 = 145.0
+    pitch_to: f32 = 8.0
+    far_to: f32 = 5.0
+    look_yaw: f32 = 0.0
+    look_pitch: f32 = 0.0
+}
+
+fn Eye.look_from(mut eye: Eye, side: Side) {
+    eye.first_person = side == .First
+    if side == .First {
+        eye.look_yaw = 0.0
+        eye.look_pitch = 0.0
+        return
+    }
+    let turn = side.heading() - eye.heading
+    eye.heading += std.f32.round(turn / 360.0) * 360.0
+    eye.heading_to = side.heading()
+    eye.pitch_to = if side == .Quarter { 8.0 } else { 2.0 }
+    eye.pan = math.Vec3.ZERO
+}
+
+fn Eye.orbit(mut eye: Eye, x: f32, y: f32) {
+    if eye.first_person {
+        eye.look_yaw -= x * 0.2
+        eye.look_pitch = std.f32.clamp(eye.look_pitch - y * 0.2, -85.0, 85.0)
+        return
+    }
+    eye.heading_to -= x * 0.4
+    eye.pitch_to = std.f32.clamp(eye.pitch_to + y * 0.3, -8.0, 88.0)
+}
+
+fn Eye.zoom(mut eye: Eye, by: f32) { eye.far_to = std.f32.clamp(eye.far_to * std.f32.exp(-by), NEAREST, FARTHEST) }
+
+fn Eye.step(mut eye: Eye, dt: f32) {
+    eye.heading = ui.smooth_toward(eye.heading, eye.heading_to, TURN_TIME, dt)
+    eye.pitch = ui.smooth_toward(eye.pitch, eye.pitch_to, TURN_TIME, dt)
+    eye.far = ui.smooth_toward(eye.far, eye.far_to, TURN_TIME, dt)
+}
+
+// The middle of the free part of the window lies beside the middle of the window by `off`, a share of its height.
+fn Eye.camera(eye: Eye, from: armature.Transform, at: math.Vec3, off: math.Vec2, fit: f32) -> camera.Camera {
+    if eye.first_person {
+        let turn = from.q.mul(math.Quat.from_rotation_y(eye.look_yaw / RADIAN)).mul(math.Quat.from_rotation_x(eye.look_pitch / RADIAN))
+        let head = armature.Transform { p: from.p, q: turn.normalize_or_identity() }
+        return camera.Camera { eye: head.p, right: head.turn(math.Vec3.X), up: head.turn(math.Vec3.Y), back: head.turn(math.Vec3.Z), tan_half_fov: std.f32.tan(FIRST_FOV * 0.5 / RADIAN), near: 0.03 }
+    }
+    let far = eye.far * fit
+    let seen = camera.Camera.orbit(at.add(eye.pan), eye.heading, eye.pitch, far, FOV)
+    let high = 2.0 * far * seen.tan_half_fov
+    seen.eye = seen.eye.sub(seen.right.scale(off.x * high)).add(seen.up.scale(off.y * high))
+    seen
+}
+
+struct PropModel { name: str, model: Option<u64>, thing: u64 }
+
+struct Stage {
+    dressed: Vec<u64>
+    head: u32
+    person: character_mesh.Character
+    props: Vec<PropModel>
+    grid: platform.Pipeline
+    preview: Preview
+    view: camera.View
+}
+
+struct Preview {
+    model_draws: model_renderer.Renderer
+    character_draws: character_renderer.Renderer
+    instances: Vec<model_renderer.ModelInstance>
+    dynamic_casters: shadows.DynamicCasters
+    pipe: platform.Pipeline
+    views: Vec<camera.View>
+    normal: Option<platform.Texture> = .None
+    tint: Option<platform.Texture> = .None
+    depth: Option<platform.Texture> = .None
+    pictures: Vec<platform.Texture> = []
+}
+
+fn stage_models(home: str, kit: authoring.Kit) -> Vec<models.Model> needs { std.sys.Fs } fails { std.sys.IoError, platform.GpuError } {
+    let out: Vec<models.Model> = [model_renderer.load_model("$home/assets/models", "floor")?]
+    let folder = "$home/../animation/assets/models"
+    for prop in kit.props { if std.sys.Fs.exists("$folder/${prop.name}.body")? { out.push(model_renderer.load_model(folder, prop.name)?) } }
+    out
+}
+
+fn Stage.new(home: str, assets: str, kit: authoring.Kit, mut renderer: flat_renderer.Renderer) -> Stage needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError, data_tables.DataError } {
+    let human = character_mesh.BodyMesh.load("$assets/bodies/human.mesh", kit.rig)?
+    let features = character_mesh.Features.load("$assets/bodies/human.features.json", kit.rig)?
+    let wardrobe = character_mesh.garments("$assets/clothes/clothes.json", kit.rig, human)?
+    let worn: Vec<u64> = []
+    for i in 0..wardrobe.len() { if !worn.any({ own => wardrobe[own].slot == wardrobe[i].slot }) { worn.push(i) } }
+    let bare = character_mesh.Character.new(kit.rig, human, features, character_mesh.Shape {}, wardrobe, [])?
+    let clothed = character_mesh.Character.new(kit.rig, human, features, character_mesh.Shape {}, wardrobe, worn)?
+    let shaders = flat_renderer.load_shaders(["$home/../../shaders", "$home/shaders"], [])?
+    shaders.precompile(renderer.gpu, ["studio", "model_renderer", "character_renderer"])?
+    let library = shaders.library("studio")?
+    let grid = renderer.gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "grid_fs", color_formats: [.Bgra8], blend: .Alpha })?
+    let pipe = renderer.gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "preview_fs", color_formats: [.Bgra8] })?
+    let preview = Preview {
+        model_draws: model_renderer.Renderer.new(renderer.gpu, shaders, stage_models(home, kit)?)?, character_draws: character_renderer.Renderer.new(renderer.gpu, shaders)?, instances: [], dynamic_casters: shadows.DynamicCasters.new(), pipe
+        views: [camera.View.new() for _ in PREVIEWS]
+    }
+    let dressed: Vec<u64> = []
+    dressed.push(renderer.character_draws.add(renderer.gpu, bare))
+    dressed.push(renderer.character_draws.add(renderer.gpu, clothed))
+    let _ = preview.character_draws.add(renderer.gpu, bare)
+    let _ = preview.character_draws.add(renderer.gpu, clothed)
+    renderer.characters.push(character_renderer.CharacterInstance { model: dressed[1], matrices: [] })
+    let floor = renderer.model_draws.find_model("floor") ?? fail data_tables.make_error("there is no floor")
+    renderer.instances.push(model_renderer.ModelInstance { model: floor, position: math.Vec3.ZERO, casts_shadow: false })
+    let props: Vec<PropModel> = []
+    for p in kit.props {
+        let model = renderer.model_draws.find_model(p.name)
+        props.push(PropModel { name: p.name.clone(), model, thing: renderer.instances.len() })
+        let thing = model_renderer.ModelInstance { model: model ?? floor, position: math.Vec3.ZERO, is_moving: true, is_visible: false, casts_shadow: false }
+        renderer.instances.push(thing.clone())
+        preview.instances.push(move thing)
+    }
+    let head = clothed.head
+    Stage { dressed: move dressed, head, person: move clothed, props: move props, grid, preview: move preview, view: camera.View.new() }
+}
+
+fn Stage.place(mut stage: Stage, mut renderer: flat_renderer.Renderer, rig: armature.Skeleton, pose: armature.Pose, held: [animation.Held], time: f32, clothed: bool, first_person: bool) {
+    renderer.characters[0].model = stage.dressed[if clothed { 1u64 } else { 0u64 }]
+    renderer.characters[0].hidden_parts = if first_person { stage.head } else { 0 }
+    stage.person.matrices(pose, mut renderer.characters[0].matrices)
+    for prop in stage.props {
+        renderer.instances[prop.thing].is_visible = false
+        renderer.instances[prop.thing].casts_shadow = false
+    }
+    for own in held {
+        if time < own.from - 1.0e-4 || time > own.to + 1.0e-4 { continue }
+        let .Some(k) = stage.props.find_index({ p => p.name == own.prop }) else { continue }
+        if stage.props[k].model.is_none() { continue }
+        let at = pose.global[rig.hands[own.hand.to_u64()].bone.to_u64()].mul(own.transform())
+        let i = stage.props[k].thing
+        renderer.instances[i].position = at.p
+        renderer.instances[i].rotation = at.q
+        renderer.instances[i].is_visible = true
+        renderer.instances[i].casts_shadow = true
+    }
+    for k in 0..stage.props.len() { stage.preview.instances[k] = renderer.instances[stage.props[k].thing].clone() }
+}
+
+fn Stage.draw_grid(stage: Stage, frame: platform.Frame, renderer: flat_renderer.Renderer, to: platform.Texture, scale: f32) needs { platform.Rt } {
+    let .Some(depth) = renderer.depth_texture() else { return }
+    let pass = frame.begin_pass([platform.ColorTarget { texture: to }], .None, .None)
+    pass.set_pipeline(stage.grid)
+    pass.set_fragment_texture(0, depth)
+    pass.set_fragment_data(0, renderer.view.constants)
+    pass.set_fragment_data(1, [scale, 0.0, 0.0, 0.0])
+    shader_library.draw_fullscreen(pass)
+}
+
+priv fn Preview.fit(mut preview: Preview, gpu: platform.Gpu, w: u64, h: u64) needs { platform.Rt } {
+    if preview.pictures.len() > 0 && preview.pictures[0].w == w && preview.pictures[0].h == h { return }
+    for tex in [preview.normal, preview.tint, preview.depth] { if tex is .Some(old) { old.free() } }
+    for tex in preview.pictures { tex.free() }
+    preview.normal = .Some(gpu.create_texture(.Rgba16F, w, h, true, false))
+    preview.tint = .Some(gpu.create_texture(.Rgba8, w, h, true, false))
+    preview.depth = .Some(gpu.create_texture(.Depth32F, w, h, true, false))
+    preview.pictures = [gpu.create_texture(.Bgra8, w, h, true, false) for _ in PREVIEWS]
+}
+
+fn Preview.draw(mut preview: Preview, gpu: platform.Gpu, frame: platform.Frame, character: character_renderer.CharacterInstance, at: math.Vec3, w: u64, h: u64, scale: f32) needs { platform.Rt } {
+    preview.fit(gpu, w, h)
+    let (.Some(normal), .Some(tint), .Some(depth)) = (preview.normal, preview.tint, preview.depth) else { return }
+    for k in 0..PREVIEWS.len() {
+        let seen = camera.Camera.orbit(at, PREVIEWS[k].0.heading(), 3.0, std.f32.max(5.0, 4.0 * h.to_f32() / w.to_f32()), FOV)
+        preview.views[k].set(seen, math.Vec3.Y, 0.0, w, h, scale, 0.0)
+    }
+    preview.model_draws.begin_frame(preview.instances, preview.views[0], mut preview.dynamic_casters)
+    preview.character_draws.begin_frame([character_renderer.CharacterInstance { model: character.model, matrices: character.matrices.clone() }], preview.views[0], mut preview.dynamic_casters)
+    let lists: Vec<(u64, u64)> = []
+    for k in 0..PREVIEWS.len() {
+        let frustum = preview.views[k].frustum()
+        lists.push((preview.model_draws.cull(frustum, .Visible, 0.0, 0.0), preview.character_draws.cull(frustum, .Visible, 0.0)))
+    }
+    preview.model_draws.upload()
+    preview.character_draws.upload()
+    let none = platform.ClearColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    for k in 0..PREVIEWS.len() {
+        let pass = frame.begin_pass([platform.ColorTarget { texture: normal, clear_color: .Some(none) }, platform.ColorTarget { texture: tint, clear_color: .Some(none) }], .Some(depth), .Some(0.0))
+        preview.model_draws.draw(pass, preview.views[k], lists[k].0, false)
+        preview.character_draws.draw(pass, preview.views[k], lists[k].1, false)
+        pass.end()
+        let pass = shader_library.begin_fullscreen_pass(frame, preview.pipe, preview.pictures[k], [depth, normal, tint])
+        pass.set_fragment_data(0, preview.views[k].constants)
+        pass.set_fragment_data(1, [scale, 0.0, 0.0, 0.0])
+        shader_library.draw_fullscreen(pass)
+    }
+}

@@ -1,0 +1,209 @@
+namespace animation
+
+pub struct AnimationSet { pub library: Library, pub masks: Masks, pub graph: StateGraph }
+
+pub fn AnimationSet.load(rig: armature.Skeleton, clips: str, masks: str, states: str) -> AnimationSet needs { std.sys.Fs } fails { std.sys.IoError, BadClip, data_tables.DataError } {
+    let library = Library.load(clips)?
+    library.add_mirrored(rig)
+    library.check(rig)?
+    let list = Masks.load(masks, rig)?
+    let graph = StateGraph.load(states, library, list)?
+    AnimationSet { library: move library, masks: move list, graph: move graph }
+}
+
+@derive(Copy) priv struct Request { mask: u32, time: f32, root: bool }
+
+pub struct Animator {
+    pub parameters: Parameters
+    pub machine: StateMachine
+    pub slots: Vec<SlotState>
+    pub events: Vec<str> = []
+    pub held: Vec<Hold> = []
+    pub planted: Vec<f32>
+    pub root: Root = Root {}
+    pub switched: Option<Switch> = .None
+    chains: Chains
+    pose: armature.Pose
+    feet_at: Vec<math.Vec3>
+    feet_rate: Vec<math.Vec3>
+    feet_next: Vec<math.Vec3>
+    feet_before: Vec<math.Vec3>
+    inertializer: Inertializer
+    tracks: Vec<Track> = []
+    requests: Vec<Request> = []
+    rest: Vec<f32>
+    layer: Vec<f32>
+    reference: Vec<f32>
+    before: Vec<f32>
+    angles: Vec<f32>
+}
+
+pub fn Animator.new(rig: armature.Skeleton, set: AnimationSet) -> Animator {
+    let n = rig.dofs.len()
+    let inertializer = Inertializer.new(rig)
+    inertializer.scale = set.graph.blend_scale.clone()
+    Animator {
+        parameters: set.graph.parameters.clone(), machine: StateMachine.new(set.graph), slots: [SlotState {} for _ in 0..set.graph.slots.len()], planted: Vec.filled(rig.feet.len(), 0.0),
+        chains: Chains.of(rig), pose: rig.rest_pose(), feet_at: Vec.filled(rig.feet.len(), math.Vec3.ZERO), feet_rate: Vec.filled(rig.feet.len(), math.Vec3.ZERO), feet_next: Vec.filled(rig.feet.len(), math.Vec3.ZERO)
+        feet_before: Vec.filled(rig.feet.len(), math.Vec3.ZERO), inertializer: move inertializer, rest: rig.rest_angles(), layer: Vec.filled(n, 0.0), reference: Vec.filled(n, 0.0), before: Vec.filled(n, 0.0), angles: rig.rest_angles()
+    }
+}
+
+pub fn Animator.output(animator: Animator) -> [f32] { animator.angles.view_of() }
+
+pub fn Animator.is_state(animator: Animator, set: AnimationSet, name: str) -> bool { set.graph.states.len() > 0 && set.graph.states[animator.machine.state.to_u64()].name == name }
+
+pub fn Animator.has_event(animator: Animator, name: str) -> bool { data_tables.contains_name(animator.events, name) }
+
+pub fn Animator.play(mut animator: Animator, set: AnimationSet, slot: str, clip: str, move options: PlayOptions) -> bool fails { data_tables.DataError } {
+    let k = set.graph.slot(slot)?
+    let index = set.library.index(clip)?.to_u32()
+    let reference = if options.reference == "" { armature.NONE } else { set.library.index(options.reference)?.to_u32() }
+    if animator.is_blocked(set, k) { return false }
+    let start = std.f32.clamp(options.start, 0.0, 1.0) * set.library.clips[index.to_u64()].duration()
+    let own = move options
+    own.speed = std.f32.max(own.speed, 0.0)
+    let root = own.root_motion || animator.slots[k].is_playing() && animator.slots[k].options.root_motion
+    animator.requests.push(Request { mask: set.graph.slots[k].mask, time: own.blend_in, root })
+    animator.slots[k] = SlotState { clip: index, reference, from: start, to: start, options: move own }
+    true
+}
+
+pub fn Animator.stop(mut animator: Animator, set: AnimationSet, slot: str) fails { data_tables.DataError } {
+    let k = set.graph.slot(slot)?
+    animator.stop_slot(set, k)
+}
+
+priv fn Animator.stop_slot(mut animator: Animator, set: AnimationSet, k: u64) {
+    if animator.slots[k].is_playing() {
+        animator.requests.push(Request { mask: set.graph.slots[k].mask, time: animator.slots[k].options.blend_out, root: animator.slots[k].options.root_motion })
+    }
+    animator.slots[k].clip = armature.NONE
+}
+
+pub fn Animator.is_playing(animator: Animator, set: AnimationSet, slot: str) -> bool fails { data_tables.DataError } { animator.slots[set.graph.slot(slot)?].is_playing() }
+
+pub fn Animator.time(animator: Animator, set: AnimationSet, slot: str) -> f32 fails { data_tables.DataError } {
+    let k = set.graph.slot(slot)?
+    if animator.slots[k].is_playing() { animator.slots[k].to } else { 0.0 }
+}
+
+pub fn Animator.is_blocked(animator: Animator, set: AnimationSet, k: u64) -> bool {
+    if set.graph.states.len() == 0 { return false }
+    set.graph.states[animator.machine.state.to_u64()].blocks.contains(k.to_u32())
+}
+
+pub fn Animator.step(mut animator: Animator, rig: armature.Skeleton, set: AnimationSet, dt: f32) {
+    animator.events.clear()
+    animator.held.clear()
+    let switched = animator.machine.decide(set.graph, mut animator.parameters, dt)
+    if switched is .Some(switch) { if switch.match_pose { animator.match_phase(rig, set) } }
+    animator.machine.play(set.graph, set.library, animator.parameters, dt, mut animator.tracks, mut animator.events)
+    animator.switched = switched
+    if switched is .Some(switch) {
+        animator.requests.push(Request { mask: 0, time: switch.blend, root: true })
+        for k in 0..animator.slots.len() { if animator.is_blocked(set, k) { animator.stop_slot(set, k) } }
+    }
+    for k in 0..animator.slots.len() {
+        if animator.slots[k].clip == armature.NONE { continue }
+        let clip: view Clip = set.library.clips[animator.slots[k].clip.to_u64()]
+        let ends = animator.slots[k].advance(clip, dt)
+        clip.crossed(animator.slots[k].from, animator.slots[k].to, mut animator.events)
+        if ends { animator.requests.push(Request { mask: set.graph.slots[k].mask, time: animator.slots[k].options.blend_out, root: animator.slots[k].options.root_motion }) }
+        if animator.slots[k].is_over(clip) { animator.slots[k].clip = armature.NONE }
+    }
+    compose(rig, set, animator.tracks, animator.slots, true, animator.chains.trunk, animator.rest, mut animator.layer, mut animator.reference, mut animator.angles)
+    animator.root = animator.root_step(set)
+    if animator.requests.len() > 0 {
+        compose(rig, set, animator.tracks, animator.slots, false, animator.chains.trunk, animator.rest, mut animator.layer, mut animator.reference, mut animator.before)
+        for i in 0..animator.requests.len() {
+            let request = animator.requests[i]
+            animator.inertializer.request(animator.before, animator.angles, set.masks.list[request.mask.to_u64()], dt, request.time)
+            if request.root { animator.inertializer.request_root(animator.root, dt, request.time) }
+        }
+        animator.requests.clear()
+    }
+    animator.inertializer.apply(rig, mut animator.angles, dt)
+    animator.root = animator.inertializer.apply_root(animator.root, dt)
+    animator.find_contacts(rig, set)
+    animator.note_feet(rig, dt)
+}
+
+priv const PHASES: u64 = 32
+priv const RATE_SHARE: f32 = 0.03
+
+priv fn feet_of(rig: armature.Skeleton, pose: armature.Pose, mut out: [math.Vec3]) {
+    let root = pose.global[0]
+    for f in 0..rig.feet.len() { out[f] = pose.global[rig.feet[f].bone.to_u64()].p.sub(root.p) }
+}
+
+// The cycle begins at the phase where the feet are nearest to their places and speeds of now, so a walk out of a stand begins with one foot under the body.
+priv fn Animator.match_phase(mut animator: Animator, rig: armature.Skeleton, set: AnimationSet) {
+    let count = rig.feet.len()
+    let best: f32 = 0.0
+    let least = std.f32.INFINITY
+    let step = 1.0 / PHASES.to_f32()
+    let long: f32 = 0.0
+    for k in 0..PHASES + 1 {
+        animator.machine.preview(set.graph, set.library, animator.parameters, (k % PHASES).to_f32() * step, mut animator.tracks)
+        if !sample_tracks(set.library, rig, animator.tracks, true, mut animator.reference, mut animator.layer) { return }
+        if k == 0 { for track in animator.tracks { long += track.weight * set.library.clips[track.clip.to_u64()].duration() } }
+        rig.apply(animator.layer, mut animator.pose)
+        std.mem.swap(mut animator.feet_next, mut animator.feet_before)
+        feet_of(rig, animator.pose, mut animator.feet_next)
+        if k == 0 { continue }
+        let cost: f32 = 0.0
+        for f in 0..count {
+            let rate = animator.feet_next[f].sub(animator.feet_before[f]).scale(1.0 / std.f32.max(step * long, 1.0e-3))
+            cost += animator.feet_next[f].distance_sq(animator.feet_at[f]) + rate.sub(animator.feet_rate[f]).length_sq() * RATE_SHARE * RATE_SHARE
+        }
+        if cost < least {
+            least = cost
+            best = (k % PHASES).to_f32() * step
+        }
+    }
+    animator.machine.start_at(best)
+}
+
+priv fn Animator.note_feet(mut animator: Animator, rig: armature.Skeleton, dt: f32) {
+    rig.apply(animator.angles, mut animator.pose)
+    std.mem.swap(mut animator.feet_at, mut animator.feet_before)
+    feet_of(rig, animator.pose, mut animator.feet_at)
+    for f in 0..rig.feet.len() { animator.feet_rate[f] = animator.feet_at[f].sub(animator.feet_before[f]).scale(1.0 / std.f32.max(dt, 1.0e-4)) }
+}
+
+priv fn compose(rig: armature.Skeleton, set: AnimationSet, tracks: [Track], slots: [SlotState], after: bool, trunk: [u32], rest: [f32], mut layer: [f32], mut reference: [f32], mut out: [f32]) {
+    if !sample_tracks(set.library, rig, tracks, after, mut layer, mut out) { for i in 0..out.len() { out[i] = rest[i] } }
+    for k in 0..slots.len() { apply_slot(rig, set, slots[k], set.graph.slots[k], after, trunk, mut layer, mut reference, mut out) }
+}
+
+priv fn Animator.root_step(animator: Animator, set: AnimationSet) -> Root {
+    let root = tracks_root(set.library, animator.tracks)
+    for slot in animator.slots { if slot.is_playing() && slot.options.root_motion { root = set.library.clips[slot.clip.to_u64()].root_between(slot.from, slot.to) } }
+    root
+}
+
+priv fn Animator.find_contacts(mut animator: Animator, rig: armature.Skeleton, set: AnimationSet) {
+    for foot in 0..rig.feet.len() {
+        let bone = rig.feet[foot].bone.to_u64()
+        let planted = tracks_planted(set.library, animator.tracks, foot)
+        for k in 0..animator.slots.len() {
+            let slot: view SlotState = animator.slots[k]
+            if !slot.is_playing() || slot.options.additive { continue }
+            let share = set.masks.list[set.graph.slots[k].mask.to_u64()].bones[bone] * std.f32.clamp(slot.options.weight, 0.0, 1.0)
+            let own: f32 = if set.library.clips[slot.clip.to_u64()].planted(foot, slot.to) { 1.0 } else { 0.0 }
+            planted = std.f32.lerp(planted, own, share)
+        }
+        animator.planted[foot] = planted
+    }
+    if leading_track(animator.tracks) is .Some(track) { set.library.clips[track.clip.to_u64()].holds(track.clip, track.to, mut animator.held) }
+    for k in 0..animator.slots.len() {
+        if animator.slots[k].clip == armature.NONE { continue }
+        let clip = animator.slots[k].clip
+        if animator.slots[k].is_playing() && !animator.slots[k].options.additive {
+            let mask: view Mask = set.masks.list[set.graph.slots[k].mask.to_u64()]
+            animator.held.retain({ hold => mask.bones[rig.hands[set.library.clips[hold.clip.to_u64()].held[hold.held.to_u64()].hand.to_u64()].bone.to_u64()] < 0.5 })
+        }
+        set.library.clips[clip.to_u64()].holds(clip, animator.slots[k].to, mut animator.held)
+    }
+}

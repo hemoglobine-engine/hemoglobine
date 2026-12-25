@@ -44,6 +44,14 @@ A new game needs the core modules. Take the others one by one when the game need
 | `fonts` | Font reader, fallback fonts for characters that the main font lacks, rasteriser, glyph atlas that drops the rows of glyphs which no frame has used for the longest time | |
 | `models` | `.body` models and their levels of detail | |
 | `skeleton` | `.bdc` rigs, clips, and poses for jointed models | |
+| `armature` | A skeleton as data: bones, joint limits, poses from angles, mirror, proportions, sites such as a mouth | `data_tables` |
+| `ik` | Goals, looks, contacts, balance and collision between capsules. A solver for one pose, a solver for a whole clip, a fast solver for one limb | `armature` |
+| `grip` | Props with shapes, points and grips. Fingers that touch a grip point or close until they touch, and gestures of an empty hand | `armature`, `data_tables`, `ik` |
+| `contact_sheet` | Pictures without a graphics card: capsules, blocks, triangles, several views in one picture | `armature` |
+| `animation` | Clips of joint angles, events, root motion, blend spaces, masks, layers, a state machine, inertialization, foot IK, aim, recoil, the view of the first person | `armature`, `data_tables`, `ik` |
+| `authoring` | Goals and contacts in time become clips: key poses, timing by a style, the solver over the whole clip | `animation`, `armature`, `data_tables`, `grip`, `ik` |
+| `animation_check` | Measures a clip and names each fault: limits, speed, pops, sliding feet, missed goals, penetration, balance | `animation`, `armature`, `grip`, `ik` |
+| `character_mesh` | Bare bodies as skinned meshes in four levels of detail, sliders for height, build and face, clothes that follow the skin, skin hidden under clothes | `armature`, `data_tables`, `models` |
 | `fps` | Frame counter: frames per second and the longest frame | |
 | `resolution_scale` | Render scale, fixed or by a target frame time | `platform` |
 | `time_of_day` | Date, hour and sun position | |
@@ -55,7 +63,8 @@ A new game needs the core modules. Take the others one by one when the game need
 | `lighting` | Lamps and their shadow maps | `camera`, `platform` |
 | `skylight` | Sky colours by hour, and light from the open sky | `camera`, `platform`, `shader_library`, `time_of_day` |
 | `model_renderer` | Loads groups of models, keeps their instances behind handles, and draws them in few calls, for the camera and for each shadow map. Sorts transparent models and glass | `camera`, `models`, `platform`, `shader_library`, `shadows`, `skeleton` |
-| `flat_renderer` | A ready renderer in flat colours, built only from the modules above. The game can draw into its scene pass | `camera`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
+| `character_renderer` | Draws skinned characters and their shadows, picks their level of detail | `camera`, `character_mesh`, `platform`, `shader_library`, `shadows` |
+| `flat_renderer` | A ready renderer in flat colours, built only from the modules above. The game can draw into its scene pass | `camera`, `character_renderer`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
 | `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, audio, fixed steps with pause and time scale, frame counter, log, profiler, reload of changed files | `audio`, `camera`, `debug`, `file_watch`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `log`, `model_renderer`, `models`, `platform`, `rand`, `shader_library`, `skylight`, `timing`, `ui` |
 
 ### Common: worlds, bodies, cameras and tools for many kinds of games
