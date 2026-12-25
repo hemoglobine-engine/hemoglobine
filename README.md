@@ -57,7 +57,7 @@ A game chooses one of two ways:
 
 ## Samples
 
-`samples/starter` is the game that `tools/new_game.sh` copies: a ball that rolls, jumps and collects coins. It has a main menu, a pause menu, settings, a save slot and a script that plays it without a window. It needs no model file.
+`samples/starter` is the game that `tools/new_game.sh` copies: a ball that rolls, jumps and collects coins. It has the splash screen of the engine, a main menu, a pause menu, settings, a save slot and a script that plays it without a window. It needs no model file.
 
 `samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. Its models are placeholders. The crate has a texture and comes from a `.glb`, the poster is a decal, and `samples/room/tools/make_pictures.py` makes both. Sparks fly when the lamp goes on or off. `static_world` holds its walls, floors and door. It also opens each ready screen of the engine, all with the same calls and one `ui.ScreenStack`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
 
@@ -81,7 +81,7 @@ samples/hills/run.sh
 
 `samples/mountains` is a mountain range of two kilometres. You fly over it, and T passes the time, so the shadows of the ridges move. It uses `landscape`, `landscape_view` and `asset_cache`. `samples/mountains/run.sh` starts it.
 
-`samples/country_roads` is a road network with crossings, 40 cars, a route and a round minimap. The ground loads behind a loading page. It uses `roads`, `traffic`, `minimap`, `ground_view` and `menus`. The roads are in `roads.json`. `samples/country_roads/run.sh` starts it.
+`samples/country_roads` is a road network with crossings, 40 cars, a route and a round minimap. The ground loads behind the splash screen of the engine and a loading page. It uses `brand`, `roads`, `traffic`, `minimap`, `ground_view` and `menus`. The roads are in `roads.json`. `samples/country_roads/run.sh` starts it.
 
 `samples/room/run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
 
