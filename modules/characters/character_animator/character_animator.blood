@@ -1,0 +1,305 @@
+namespace character_animator
+
+pub trait Ground { fn foot_ground(ground: Self, probe: math.Vec3) -> animation.FootGround }
+
+pub struct CharacterAnimator {
+    pub position: math.Vec3
+    pub facing: f32
+    pub scale: f32 = 1.0
+    pub output: Output
+    pub animator: animation.Animator
+    pub foot_ik: animation.FootIk
+    aim: animation.Aim
+    look_at: animation.LookAt = animation.LookAt {}
+    limbs: ik.LimbSolvers
+    camera_anchor: animation.CameraAnchor
+    recoil: animation.Recoil
+    sway: animation.Sway
+    pub joint_angles: Vec<f32>
+    pub local_pose: armature.Pose
+    planted: Vec<f32>
+    probes: Vec<math.Vec3> = []
+    pub foot_grounds: Vec<animation.FootGround> = []
+    slot_actions: Vec<SlotAction>
+    contacts: Vec<ContactState> = []
+    contact_root: armature.Transform = armature.Transform.IDENTITY
+    hold: PropHold = PropHold {}
+    aim_weight: animation.Spring = animation.Spring {}
+    height: animation.Spring
+    lying_normal: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    lean_x: animation.Spring = animation.Spring {}
+    lean_z: animation.Spring = animation.Spring {}
+    fall_speed: f32 = 0.0
+    previous_facing: f32
+    previous_aim: Option<Aim> = .None
+    is_turning: bool = false
+    is_first_step: bool = true
+}
+
+pub fn CharacterAnimator.new(skeleton: armature.Skeleton, animations: CharacterAnimations, position: math.Vec3, facing: f32) -> CharacterAnimator {
+    let config: view Config = animations.config
+    CharacterAnimator {
+        position, facing, previous_facing: facing, height: animation.Spring { at: position.y }
+        output: Output { previous_pose: skeleton.rest_pose(), pose: skeleton.rest_pose() }
+        animator: animation.Animator.new(skeleton, animations.set), foot_ik: animation.FootIk.new(skeleton, config.foot_ik), aim: animations.aim.clone(), limbs: ik.LimbSolvers.new(skeleton)
+        camera_anchor: animation.CameraAnchor.new(config.camera), recoil: animation.Recoil.new(config.recoil), sway: animation.Sway.new(config.sway)
+        joint_angles: skeleton.rest_angles(), local_pose: skeleton.rest_pose(), planted: Vec.filled(skeleton.feet.len(), 0.0)
+        slot_actions: Vec.filled(animations.set.graph.slots.len(), SlotAction {})
+    }
+}
+
+pub fn CharacterAnimator.teleport(mut body: CharacterAnimator, position: math.Vec3, facing: f32) {
+    body.position = position
+    body.facing = facing
+    body.previous_facing = facing
+    body.height = animation.Spring { at: position.y }
+    body.lying_normal = math.Vec3.Y
+    body.is_turning = false
+    body.is_first_step = true
+    body.foot_ik.reset()
+    body.camera_anchor.reset()
+    body.contacts.clear()
+}
+
+pub fn CharacterAnimator.step<G: Ground>(mut body: CharacterAnimator, skeleton: armature.Skeleton, animations: CharacterAnimations, request: Request, ground: G, dt: f32) {
+    body.advance(skeleton, animations, request, dt)
+    body.pose(skeleton, animations, request, ground, dt)
+}
+
+pub fn CharacterAnimator.advance(mut body: CharacterAnimator, skeleton: armature.Skeleton, animations: CharacterAnimations, request: Request, dt: f32) {
+    body.position = request.position
+    body.previous_facing = body.facing
+    if request.mount is .Some(mount) {
+        body.position = mount.p
+        let (yaw, _) = animation.facing(mount.q)
+        body.facing = yaw
+    }
+    body.start_actions(animations, request.actions, dt)
+    body.turn(animations, request, dt)
+    body.set_parameters(animations, request)
+    body.animator.step(skeleton, animations.set, dt)
+    body.apply_root_motion(animations, request)
+    body.output.events.clear()
+    for name in body.animator.events { if animations.events.find_index({ event => event == name }) is .Some(i) { body.output.events.push(EventId { index: i.to_u32() }) } }
+}
+
+pub fn CharacterAnimator.pose<G: Ground>(mut body: CharacterAnimator, skeleton: armature.Skeleton, animations: CharacterAnimations, request: Request, ground: G, dt: f32) {
+    let config: view Config = animations.config
+    let root = body.place_root(config, request, ground, dt)
+    let animated = body.animator.output()
+    for i in 0..animated.len() { body.joint_angles[i] = if i < 3 { animated[i] * body.scale } else { animated[i] } }
+    body.aim_and_look(skeleton, animations, request, root, dt)
+    skeleton.apply(body.joint_angles, mut body.local_pose)
+    body.lean(skeleton, config.lean, request.lean, root, dt)
+    body.follow_contacts(skeleton, request.contacts, root, dt)
+    body.move_trunk_to_contacts(skeleton, root)
+    body.stand_on_ground(skeleton, request, ground, root, dt)
+    body.reach_contacts(skeleton, root)
+    body.hold.choose(skeleton, request.props, config.prop_halflife, dt)
+    let view_place = body.view_from(skeleton)
+    body.move_prop(request, dt)
+    body.hold_prop(skeleton)
+    body.camera_anchor.step(skeleton, body.local_pose, dt)
+    body.store(skeleton, root, view_place)
+    body.place_props(skeleton, animations, request.props)
+}
+
+priv fn Request.is_on_feet(request: Request) -> bool {
+    let stands = match request.stance { .Stand | .Crouch | .Sit => true, .Prone | .Swim | .Climb | .Ride => false }
+    stands && request.is_grounded && request.mount.is_none()
+}
+
+priv fn Request.is_supported(request: Request) -> bool {
+    let is_carried = match request.stance { .Swim | .Climb | .Sit | .Ride => true, .Stand | .Crouch | .Prone => false }
+    is_carried || request.is_grounded || request.mount is .Some(_)
+}
+
+priv fn CharacterAnimator.is_in_state(body: CharacterAnimator, state: Option<u32>) -> bool { if state is .Some(index) { body.animator.machine.state == index } else { false } }
+
+priv fn CharacterAnimator.is_in_turn_state(body: CharacterAnimator, animations: CharacterAnimations) -> bool { body.is_in_state(animations.states.turn_left) || body.is_in_state(animations.states.turn_right) }
+
+priv fn CharacterAnimator.wanted_facing(request: Request) -> f32 { if request.aim is .Some(aim) { aim.yaw } else { request.facing } }
+
+priv fn CharacterAnimator.turn(mut body: CharacterAnimator, animations: CharacterAnimations, request: Request, dt: f32) {
+    if request.mount is .Some(_) { return }
+    let config = animations.config.turn
+    if body.moving_action() is .Some(action) {
+        if action.turns_to_facing { body.turn_at_rate(request.facing, config.standing_rate, dt) }
+        return
+    }
+    let is_free = match request.stance { .Swim | .Climb | .Sit | .Ride => true, .Stand | .Crouch | .Prone => !request.is_grounded || request.velocity.length() > config.moving_speed * body.scale }
+    if is_free && request.stance != .Prone {
+        let most = config.fastest * dt
+        body.facing += std.f32.clamp(animation.wrap(request.facing - body.facing) * (1.0 - std.f32.exp(-config.sharpness * dt)), -most, most)
+        body.is_turning = false
+        return
+    }
+    if request.stance == .Prone {
+        body.turn_at_rate(request.facing, config.lying_rate, dt)
+        return
+    }
+    if body.is_in_turn_state(animations) { return }
+    if body.is_turning {
+        body.turn_at_rate(CharacterAnimator.wanted_facing(request), config.standing_rate, dt)
+        body.is_turning = std.f32.abs(animation.wrap(CharacterAnimator.wanted_facing(request) - body.facing)) > TURN_DONE
+        return
+    }
+    if request.aim is .Some(_) { return }
+    let difference = animation.wrap(request.facing - body.facing)
+    if std.f32.abs(difference) > animations.config.aim.turn_at * RADIANS && body.start_turn_clip(animations, if difference > 0.0 { .Left } else { .Right }) { return }
+    body.turn_at_rate(request.facing, config.standing_rate, dt)
+}
+
+priv const RADIANS: f32 = 0.017_453_293
+priv const TURN_DONE: f32 = 0.05
+
+priv fn CharacterAnimator.turn_at_rate(mut body: CharacterAnimator, to: f32, rate: f32, dt: f32) { body.facing += std.f32.clamp(animation.wrap(to - body.facing), -rate * dt, rate * dt) }
+
+priv fn CharacterAnimator.start_turn_clip(mut body: CharacterAnimator, animations: CharacterAnimations, turn: animation.Turn) -> bool {
+    let state = if turn == .Left { animations.states.turn_left } else { animations.states.turn_right }
+    let trigger = if turn == .Left { animations.parameters.turn_left } else { animations.parameters.turn_right }
+    if state is .None || trigger is .None || !body.is_in_state(animations.states.idle) && !body.is_in_turn_state(animations) { return false }
+    body.fire_trigger(trigger)
+    true
+}
+
+priv fn CharacterAnimator.set_number(mut body: CharacterAnimator, parameter: Option<u64>, value: f32) { if parameter is .Some(index) { body.animator.parameters.list[index].value = value } }
+priv fn CharacterAnimator.set_bool(mut body: CharacterAnimator, parameter: Option<u64>, is_on: bool) { body.set_number(parameter, if is_on { 1.0 } else { 0.0 }) }
+priv fn CharacterAnimator.fire_trigger(mut body: CharacterAnimator, parameter: Option<u64>) { if parameter is .Some(index) { body.animator.parameters.list[index].value = body.animator.parameters.list[index].lasts } }
+
+priv fn CharacterAnimator.set_parameters(mut body: CharacterAnimator, animations: CharacterAnimations, request: Request) {
+    let (sine, cosine) = std.f32.sin_cos(body.facing)
+    let right_speed = (request.velocity.x * cosine - request.velocity.y * sine) / body.scale
+    let forward_speed = (-request.velocity.x * sine - request.velocity.y * cosine) / body.scale
+    if !request.is_supported() { body.fall_speed = std.f32.max(-request.vertical_speed, 0.0) }
+    let own = animations.parameters
+    body.set_number(own.velocity_x, right_speed)
+    body.set_number(own.velocity_y, forward_speed)
+    body.set_number(own.speed, std.f32.hypot(right_speed, forward_speed))
+    body.set_number(own.fall_speed, body.fall_speed)
+    body.set_number(own.climb_speed, if request.stance == .Climb { request.vertical_speed / body.scale } else { 0.0 })
+    body.set_bool(own.grounded, request.is_supported())
+    body.set_bool(own.crouch, request.stance == .Crouch)
+    body.set_bool(own.prone, request.stance == .Prone)
+    body.set_bool(own.swimming, request.stance == .Swim)
+    body.set_bool(own.climbing, request.stance == .Climb)
+    body.set_bool(own.sitting, request.stance == .Sit)
+    body.set_bool(own.riding, request.stance == .Ride)
+    if request.jumps { body.fire_trigger(own.jump) }
+    for value in request.parameters { body.animator.parameters.list[value.parameter.index.to_u64()].value = value.value }
+}
+
+priv fn CharacterAnimator.apply_root_motion(mut body: CharacterAnimator, animations: CharacterAnimations, request: Request) {
+    body.output.root_motion = animation.Root {}
+    if request.mount is .Some(_) { return }
+    let motion = body.animator.root
+    if body.moving_action() is .Some(_) {
+        let step = animation.Root { x: motion.x * body.scale, z: motion.z * body.scale, yaw: motion.yaw }
+        let target = animation.Root { x: body.position.x, z: body.position.z, yaw: body.facing }.mul(step)
+        body.position.x = target.x
+        body.position.z = target.z
+        body.facing = target.yaw
+        body.output.root_motion = step
+    } else if body.is_in_turn_state(animations) {
+        let yaw = motion.yaw * body.turn_correction(animations, animation.wrap(CharacterAnimator.wanted_facing(request) - body.facing))
+        body.facing += yaw
+        body.output.root_motion = animation.Root { yaw }
+    }
+}
+
+priv fn CharacterAnimator.turn_correction(body: CharacterAnimator, animations: CharacterAnimations, wanted: f32) -> f32 {
+    let machine: view animation.StateMachine = body.animator.machine
+    let space: view animation.BlendSpace = animations.set.graph.spaces[animations.set.graph.states[machine.state.to_u64()].space.to_u64()]
+    let clip: view animation.Clip = animations.set.library.clips[space.samples[0].clip.to_u64()]
+    let left = clip.root_between(machine.phase * clip.duration(), clip.duration()).yaw + body.animator.root.yaw
+    if std.f32.abs(left) < TURN_DONE { return 1.0 }
+    let most = animations.config.turn.most_correction
+    std.f32.clamp(wanted / left, 1.0 - most, 1.0 + most)
+}
+
+priv fn CharacterAnimator.place_root<G: Ground>(mut body: CharacterAnimator, config: Config, request: Request, ground: G, dt: f32) -> armature.Transform {
+    if request.mount is .Some(mount) {
+        body.height = animation.Spring { at: mount.p.y }
+        body.lying_normal = math.Vec3.Y
+        return mount
+    }
+    if body.is_first_step { body.height = animation.Spring { at: body.position.y } }
+    body.height.follow(body.position.y, if request.is_supported() { config.ground_halflife } else { config.air_halflife }, dt)
+    let at = math.Vec3.new(body.position.x, body.height.at, body.position.z)
+    let turn = math.Quat.from_rotation_y(body.facing)
+    let slope = config.lying_slope
+    let normal = if request.stance == .Prone && request.is_grounded { ground_normal(ground, at, turn, slope, body.scale) } else { math.Vec3.Y }
+    let ease = if body.is_first_step { 1.0 } else { 1.0 - std.f32.exp2(-dt / std.f32.max(slope.halflife, 1.0e-3)) }
+    body.lying_normal = body.lying_normal.lerp(normal, ease).normalize_or_zero()
+    armature.Transform { p: at, q: math.Quat.from_rotation_arc(math.Vec3.Y, body.lying_normal).mul(turn).normalize_or_identity() }
+}
+
+priv fn ground_normal<G: Ground>(ground: G, at: math.Vec3, turn: math.Quat, slope: SlopeConfig, scale: f32) -> math.Vec3 {
+    let long = slope.half_length * scale
+    let wide = slope.half_width * scale
+    let ahead = turn.mul_vec3(math.Vec3.NEG_Z)
+    let right = turn.mul_vec3(math.Vec3.X)
+    let most = std.f32.tan(slope.steepest * RADIANS)
+    let rise = std.f32.clamp((ground.foot_ground(at.add(ahead.scale(long))).height - ground.foot_ground(at.sub(ahead.scale(long))).height) / (2.0 * long), -most, most)
+    let bank = std.f32.clamp((ground.foot_ground(at.add(right.scale(wide))).height - ground.foot_ground(at.sub(right.scale(wide))).height) / (2.0 * wide), -most, most)
+    math.Vec3.Y.sub(ahead.scale(rise)).sub(right.scale(bank)).normalize_or_zero()
+}
+
+priv fn CharacterAnimator.aim_and_look(mut body: CharacterAnimator, skeleton: armature.Skeleton, animations: CharacterAnimations, request: Request, root: armature.Transform, dt: f32) {
+    let turned = animation.wrap(body.facing - body.previous_facing)
+    let (yaw, pitch) = if request.aim is .Some(aim) { (animation.wrap(aim.yaw - body.facing), aim.pitch) } else { (0.0f32, 0.0f32) }
+    let turn = body.aim.step(yaw, pitch, turned, dt)
+    let stands = request.is_on_feet() && request.stance != .Sit && request.velocity.length() <= animations.config.turn.moving_speed * body.scale && body.moving_action().is_none()
+    if request.aim is .Some(_) && stands { if turn is .Some(direction) { if !body.start_turn_clip(animations, direction) { body.is_turning = true } } }
+    body.aim_weight.follow(if request.aim is .Some(_) { 1.0 } else { 0.0 }, animations.config.aim_halflife, dt)
+    body.aim.apply(skeleton, mut body.joint_angles, body.aim_weight.at)
+    let target = if request.look_at is .Some(at) { Option<math.Vec3>.Some(root.inverse().point(at)) } else { Option<math.Vec3>.None }
+    body.look_at.step(body.aim, skeleton, body.local_pose, target, dt)
+    body.look_at.apply(body.aim, skeleton, mut body.joint_angles, 1.0 - body.aim_weight.at)
+}
+
+priv fn CharacterAnimator.lean(mut body: CharacterAnimator, skeleton: armature.Skeleton, config: LeanConfig, wanted: math.Vec2, root: armature.Transform, dt: f32) {
+    let to = root.q.conjugate().mul_vec3(math.Vec3.new(wanted.x, 0.0, wanted.y))
+    let size = std.f32.max(std.f32.hypot(to.x, to.z), 1.0)
+    body.lean_x.follow(to.x / size, config.halflife, dt)
+    body.lean_z.follow(to.z / size, config.halflife, dt)
+    let share = std.f32.hypot(body.lean_x.at, body.lean_z.at)
+    let count = body.aim.chest.len()
+    if share < 1.0e-3 || count == 0 { return }
+    let tilt = math.Quat.from_axis_angle(math.Vec3.new(body.lean_z.at / share, 0.0, -body.lean_x.at / share), config.angle * RADIANS * share)
+    let above = skeleton.bones[body.aim.chest[0].bone.to_u64()].parent
+    let parent = if above == armature.NONE { math.Quat.IDENTITY } else { body.local_pose.global[above.to_u64()].q }
+    let last = above
+    for k in 0..count {
+        let bone = body.aim.chest[k].bone
+        let between = animation.path_turn(skeleton, body.joint_angles, skeleton.bones[bone.to_u64()].parent, last)
+        let goal = math.Quat.IDENTITY.slerp(tilt, (k + 1).to_f32() / count.to_f32()).mul(body.local_pose.global[bone.to_u64()].q).normalize_or_identity()
+        parent = animation.turn_bone(skeleton, mut body.joint_angles, bone.to_u64(), parent.mul(between).normalize_or_identity(), goal)
+        last = bone
+    }
+    body.joint_angles[0] += body.lean_x.at * config.shift * body.scale
+    body.joint_angles[2] += body.lean_z.at * config.shift * body.scale
+    skeleton.apply(body.joint_angles, mut body.local_pose)
+}
+
+priv fn CharacterAnimator.stand_on_ground<G: Ground>(mut body: CharacterAnimator, skeleton: armature.Skeleton, request: Request, ground: G, root: armature.Transform, dt: f32) {
+    let stands = request.is_on_feet()
+    body.foot_ik.probes(body.local_pose, root, mut body.probes)
+    body.foot_grounds.clear()
+    for probe in body.probes { body.foot_grounds.push(if stands { ground.foot_ground(probe) } else { animation.FootGround { height: root.p.y, normal: math.Vec3.Y } }) }
+    for i in 0..body.planted.len() { body.planted[i] = body.animator.planted[i] * (1.0 - body.contact_share(skeleton.feet[i].bone)) }
+    body.foot_ik.step(skeleton, mut body.limbs, mut body.joint_angles, mut body.local_pose, root, body.foot_grounds, body.planted, if stands { 1.0 } else { 0.0 }, dt)
+}
+
+priv fn CharacterAnimator.move_prop(mut body: CharacterAnimator, request: Request, dt: f32) {
+    let (yaw_rate, pitch_rate) = if request.aim is .Some(now) && body.previous_aim is .Some(before) { (animation.wrap(now.yaw - before.yaw) / dt, (now.pitch - before.pitch) / dt) } else { (0.0f32, 0.0f32) }
+    body.previous_aim = request.aim
+    body.recoil.step(dt)
+    body.sway.step(yaw_rate, pitch_rate, body.animator.machine.phase, request.velocity.length(), request.effort, false, dt)
+}
+
+priv fn CharacterAnimator.store(mut body: CharacterAnimator, skeleton: armature.Skeleton, root: armature.Transform, view_place: armature.Transform) {
+    body.output.sight_weight = body.hold.sight_weight.at
+    body.output.store(skeleton, body.local_pose, root, root.point(body.camera_anchor.at), root.mul(view_place), body.is_first_step)
+    body.is_first_step = false
+}
