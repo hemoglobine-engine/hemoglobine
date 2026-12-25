@@ -1,0 +1,166 @@
+namespace game_editor
+
+// The chosen things as the handles and the boxes in the picture see them.
+
+// `turn` holds the axes of the thing itself, and `scale` how large it is shown. `name` is the one that `set_object` takes.
+struct Thing { id: u64 = 0, name: str = "", item: level_editor.ItemBox, turn: math.Quat = math.Quat.IDENTITY, scale: f32 = 1.0, is_locked: bool = false, was_held: bool = false }
+
+fn turn_of(degrees: [f32]) -> math.Quat {
+    if degrees.len < 3 { return math.Quat.IDENTITY }
+    math.Quat.from_euler(math.EulerRot.Yxz, degrees[1] / DEGREES, degrees[0] / DEGREES, degrees[2] / DEGREES)
+}
+
+// A game that was built before the rows had a box gives only the place.
+fn row_box(row: LevelRow) -> level_editor.ItemBox {
+    let box: view Vec<f32> = row.box
+    let bounds = if box.len() < 6 { math.Aabb.new(math.Vec3.ZERO, math.Vec3.ZERO) } else { math.Aabb.new(math.Vec3.new(box[0], box[1], box[2]), math.Vec3.new(box[3], box[4], box[5])) }
+    level_editor.ItemBox { bounds, turn: turn_of(row.rotation), position: inspection.to_point(row.position) }
+}
+
+// The game says how far an object reaches along the axes of the world, and not along its own.
+priv fn report_box(object: inspection.ObjectReport, position: math.Vec3) -> level_editor.ItemBox {
+    let (middle, half) = (inspection.to_point(object.center).sub(position), inspection.to_point(object.size).scale(0.5))
+    level_editor.ItemBox { bounds: math.Aabb.new(middle.sub(half), middle.add(half)), position }
+}
+
+fn report_bounds(object: inspection.ObjectReport) -> math.Aabb { report_box(object, math.Vec3.ZERO).bounds }
+
+// Everything that is chosen, with the active thing last. When that is an item of the level, the objects that no level has are left out, and the other way round.
+fn Editor.chosen_things(editor: Editor) -> Vec<Thing> {
+    let things: Vec<Thing> = []
+    if editor.level_item().is_some() {
+        let .Some(level) = editor.panels.level.list else { return things }
+        for i in editor.panels.level.chosen_rows {
+            let row: view LevelRow = level.items[i]
+            let item = row_box(row)
+            things.push(Thing { id: row.id, item, turn: item.turn, is_locked: row.is_locked ?? false })
+        }
+        return things
+    }
+    for object in editor.stage.other_objects { if object.position is .Some(position) { things.push(editor.object_thing(object, inspection.to_point(position))) } }
+    if editor.object is .Some(object) { if object.position is .Some(position) { things.push(editor.object_thing(object, inspection.to_point(position))) } }
+    things
+}
+
+priv fn Editor.object_thing(editor: Editor, object: inspection.ObjectReport, position: math.Vec3) -> Thing {
+    let turn = if object.turn is .Some(degrees) { turn_of(degrees) } else { math.Quat.IDENTITY }
+    Thing { name: object.name.clone(), item: report_box(object, position), turn, scale: object.scale ?? 1.0, was_held: editor.held.any({ name => name == object.name }) }
+}
+
+// How the thing stands after a change.
+fn Thing.pose(thing: Thing, change: level_editor.Transformation) -> level_editor.Pose { change.apply(level_editor.Pose { position: thing.item.position, turn: thing.turn, scale: math.Vec3.splat(thing.scale) }) }
+
+fn Thing.moved_box(thing: Thing, change: level_editor.Transformation) -> level_editor.ItemBox {
+    let pose = change.apply(level_editor.Pose { position: thing.item.position, turn: thing.turn })
+    level_editor.ItemBox { bounds: math.Aabb.new(thing.item.bounds.min.mul(pose.scale), thing.item.bounds.max.mul(pose.scale)), turn: pose.turn.mul(thing.turn.conjugate()).mul(thing.item.turn), position: pose.position }
+}
+
+// Where a point of the thing goes with it, such as a corner of an area.
+fn Thing.moved_point(thing: Thing, change: level_editor.Transformation, point: math.Vec3) -> math.Vec3 {
+    let whole = level_editor.Transformation { axes: .Some(change.axes ?? thing.turn), pivot: .Some(change.pivot ?? thing.item.position), ..change }
+    whole.apply(level_editor.Pose { position: point }).position
+}
+
+// With a `radius` it is a circle around `from`.
+priv struct Stroke { from: (f32, f32), to: (f32, f32), rgb: u32, width: f32, alpha: f32, radius: f32 = 0.0 }
+
+// One canvas draws 256 lines, so many lines take several. Boxes beyond the last one are left out, and the list still marks their rows. No source.
+priv const CANVAS_LINES: u64 = 250
+priv const MOST_LINES: u64 = 2000
+priv const BOX_EDGES: [(u64, u64); 12] = [(0, 1), (1, 3), (3, 2), (2, 0), (4, 5), (5, 7), (7, 6), (6, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
+
+priv fn Editor.add_line(editor: Editor, mut lines: Vec<Stroke>, a: math.Vec3, b: math.Vec3, rgb: u32, width: f32, alpha: f32) {
+    if lines.len() >= MOST_LINES { return }
+    if editor.project(a) is .Some(from) { if editor.project(b) is .Some(to) { lines.push(Stroke { from, to, rgb, width, alpha }) } }
+}
+
+priv fn Editor.add_circle(editor: Editor, mut lines: Vec<Stroke>, center: math.Vec3, rgb: u32, width: f32, alpha: f32) { if lines.len() < MOST_LINES { if editor.project(center) is .Some(place) { lines.push(Stroke { from: place, to: place, rgb, width, alpha, radius: 7.0 }) } } }
+
+priv fn Editor.add_box(editor: Editor, mut lines: Vec<Stroke>, item: level_editor.ItemBox, rgb: u32, alpha: f32) {
+    let corners = item.corners()
+    for (a, b) in BOX_EDGES { editor.add_line(mut lines, corners[a], corners[b], rgb, 1.5, alpha) }
+}
+
+// The boxes around what is chosen, which run ahead of the game while a handle moves. The active thing is the bright one.
+priv fn Editor.add_chosen_boxes(editor: Editor, mut lines: Vec<Stroke>) {
+    let change = if editor.stage.drag is .Some(drag) { drag.change } else { level_editor.Transformation {} }
+    let things = if editor.stage.drag.is_some() { editor.stage.things.clone() } else { editor.chosen_things() }
+    let i = things.len()
+    while i > 0 {
+        i -= 1
+        editor.add_box(mut lines, if things[i].is_locked { things[i].item } else { things[i].moved_box(change) }, if things[i].is_locked { AMBER } else { RED }, if i + 1 == things.len() { 0.95 } else { 0.55 })
+    }
+    // The rules of a running game can have taken the model away from where the level has it.
+    if editor.stage.drag.is_none() && things.len() == 1 && editor.level_item().is_some() { if editor.object is .Some(object) { if !things[0].item.world_bounds().contains(inspection.to_point(object.center)) { editor.add_box(mut lines, report_box(object, math.Vec3.ZERO), RED, 0.55) } } }
+    // A character has no place of its own that a handle could move, but one sees which one it is.
+    if things.len() == 0 { if editor.object is .Some(object) { editor.add_box(mut lines, report_box(object, math.Vec3.ZERO), RED, 0.95) } }
+}
+
+// Points, areas and paths have no model, so the editor draws them: all of them beside the list of the level, else only the chosen ones.
+fn Editor.shows_mark(editor: Editor, row: LevelRow) -> bool { row.outline.len() > 0 && row.is_hidden != .Some(true) && editor.is_open(LEVEL) }
+
+priv fn Editor.add_level_marks(editor: Editor, mut lines: Vec<Stroke>) {
+    let .Some(level) = editor.panels.level.list else { return }
+    let chosen: Set<u64> = Set.new()
+    for i in editor.panels.level.chosen_rows {
+        let _ = chosen.insert(i)
+        let row: view LevelRow = level.items[i]
+        if row.outline.len() == 0 { continue }
+        let item = row_box(row)
+        let thing = Thing { item, turn: item.turn }
+        let change = if editor.stage.drag is .Some(drag) { if row.is_locked == .Some(true) { level_editor.Transformation {} } else { drag.change } } else { level_editor.Transformation {} }
+        for k in 1..row.outline.len() { editor.add_line(mut lines, thing.moved_point(change, inspection.to_point(row.outline[k - 1])), thing.moved_point(change, inspection.to_point(row.outline[k])), RED, 2.5, 1.0) }
+        if row.section == "point" { editor.add_circle(mut lines, thing.moved_point(change, item.position), RED, 2.5, 1.0) }
+    }
+    if !editor.is_open(LEVEL) { return }
+    for i in 0..level.items.len() {
+        let row: view LevelRow = level.items[i]
+        if chosen.contains(i) || !editor.shows_mark(row) { continue }
+        let rgb = match row.section { "point" => AMBER, "area" => BLUE, _ => GREEN }
+        for k in 1..row.outline.len() { editor.add_line(mut lines, inspection.to_point(row.outline[k - 1]), inspection.to_point(row.outline[k]), rgb, 1.5, 0.9) }
+        if row.section == "point" { editor.add_circle(mut lines, inspection.to_point(row.position), rgb, 1.5, 0.9) }
+    }
+}
+
+fn Editor.draw_marks(editor: Editor, mut v: ui.View<Msg>, place: ui.StyleId, size: ui.Size) {
+    let lines: Vec<Stroke> = []
+    // What is chosen comes first, so that a level with many marks does not use up its lines.
+    if editor.selected != "" { editor.add_chosen_boxes(mut lines) }
+    editor.add_level_marks(mut lines)
+    if editor.stage.frame_box() is .Some((left, top, right, bottom)) {
+        for (from, to) in [((left, top), (right, top)), ((right, top), (right, bottom)), ((right, bottom), (left, bottom)), ((left, bottom), (left, top))] { lines.push(Stroke { from, to, rgb: INK, width: 1.0, alpha: 0.9 }) }
+    }
+    v.stack("marks", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let first = 0u64
+        while first < lines.len() {
+            let last = std.num.min(first + CANVAS_LINES, lines.len())
+            v.col_ix(first / CANVAS_LINES, ui.Box { style: place, w: .Fill, h: .Fill }) { mut v => v.canvas("canvas", size) { mut canvas, _ => for i in first..last {
+                let ink = stroke(lines[i].rgb, lines[i].width, lines[i].alpha)
+                if lines[i].radius > 0.0 { canvas.arc(point(lines[i].from), lines[i].radius, 0.0, 6.2831, ink) } else { canvas.line(point(lines[i].from), point(lines[i].to), ink) }
+            } } }
+            first = last
+        }
+    }
+}
+
+// The point, area or path whose line lies under the pointer.
+fn Editor.mark_under_pointer(editor: Editor) -> Option<u64> {
+    let .Some(level) = editor.panels.level.list else { return .None }
+    let (x, y) = (editor.stage.pointer.x, editor.stage.pointer.y)
+    let nearest = GRAB_POINTS
+    let found: Option<u64> = .None
+    for i in 0..level.items.len() {
+        let row: view LevelRow = level.items[i]
+        if row.is_locked == .Some(true) || !editor.shows_mark(row) { continue }
+        for k in 1..row.outline.len() {
+            let .Some(from) = editor.project(inspection.to_point(row.outline[k - 1])) else { continue }
+            let .Some(to) = editor.project(inspection.to_point(row.outline[k])) else { continue }
+            let distance = distance_to_line(x, y, from, to)
+            if distance < nearest {
+                nearest = distance
+                found = .Some(i)
+            }
+        }
+    }
+    found
+}

@@ -1,0 +1,175 @@
+namespace game_editor
+
+// What the level panel does with many items at once.
+
+priv fn Editor.has_level_choice(editor: Editor) -> bool { editor.panels.level.list.is_some() && (editor.selected == "" || editor.level_item().is_some()) }
+
+// The names of the rows that match. What is hidden or locked joins no choice that names nothing.
+priv fn Editor.row_names(editor: Editor, wants: (u64, LevelRow) -> bool) -> Vec<str> {
+    let .Some(level) = editor.panels.level.list else { return [] }
+    let names: Vec<str> = []
+    for i in 0..level.items.len() {
+        let row: view LevelRow = level.items[i]
+        if row.is_hidden != .Some(true) && row.is_locked != .Some(true) && wants(i, row) { names.push(editor.panels.level.labels[i].clone()) }
+    }
+    names
+}
+
+// The active one stays it, so that its axes go on to count.
+priv fn Editor.choose_with_active(mut editor: Editor, move names: Vec<str>) {
+    if names.find_index({ name => name == editor.selected }) is .Some(at) { names.swap(at, names.len() - 1) }
+    editor.choose(move names)
+    editor.show_choice_in_game()
+}
+
+fn Editor.choose_all(mut editor: Editor) { if editor.has_level_choice() { editor.choose_with_active(editor.row_names({ _, _ => true })) } else { editor.wish(Wish {}) } }
+
+// All objects of the same kind, or all points, areas or paths.
+fn Editor.choose_kind(mut editor: Editor) {
+    if editor.has_level_choice() {
+        let .Some(level) = editor.panels.level.list else { return }
+        let .Some(at) = editor.panels.level.chosen else {
+            editor.say("Choose one item first. The others of its kind join it.")
+            return
+        }
+        let (name, section) = (level.items[at].name.clone(), level.items[at].section.clone())
+        editor.choose_with_active(editor.row_names({ i, row => i == at || row.section == section && (section != "object" || row.name == name) }))
+    } else if editor.object is .Some(object) { editor.wish(Wish { model: object.model.clone() }) }
+}
+
+fn Editor.invert_choice(mut editor: Editor) {
+    if editor.has_level_choice() {
+        let chosen: Set<u64> = Set.new()
+        for i in editor.panels.level.chosen_rows { let _ = chosen.insert(i) }
+        editor.choose_with_active(editor.row_names({ i, _ => !chosen.contains(i) }))
+        return
+    }
+    editor.choose([object.name.clone() for object in editor.panels.scene.objects if object.is_shown && object.position.is_some() && !editor.is_chosen(object.name)])
+}
+
+// Every row whose middle lies in this part of the picture.
+fn Editor.choose_in_area(mut editor: Editor, area: (f32, f32, f32, f32), is_added: bool) {
+    if editor.panels.level.list.is_none() {
+        editor.wish(Wish { area: .Some(area), is_added })
+        return
+    }
+    let names = editor.row_names({ _, row =>
+        let item = row_box(row)
+        editor.is_in_area(item.turn.mul_vec3(item.bounds.center()).add(item.position), area)
+    })
+    editor.choose_more(move names, is_added)
+    editor.show_choice_in_game()
+}
+
+priv fn Editor.send_mark(mut editor: Editor, ids: [u64], mark: str, is_on: bool) { editor.run_level_command("level_mark", "{\"ids\":${std.json.encode(ids.to_vec())},\"$mark\":$is_on}") }
+
+// Hides or locks what is chosen, or takes that back when the active item has it already.
+fn Editor.mark_chosen(mut editor: Editor, mark: str) {
+    let ids = editor.chosen_ids()
+    let .Some(level) = editor.panels.level.list else { return }
+    let .Some(at) = editor.panels.level.chosen else { return }
+    let is_on = if mark == "hide" { level.items[at].is_hidden == .Some(true) } else { level.items[at].is_locked == .Some(true) }
+    editor.send_mark(ids, mark, !is_on)
+}
+
+fn Editor.clear_marks(mut editor: Editor, mark: str) {
+    let .Some(level) = editor.panels.level.list else { return }
+    let ids: Vec<u64> = [row.id for row in level.items if (if mark == "hide" { row.is_hidden } else { row.is_locked }) == .Some(true)]
+    if ids.len() == 0 { editor.say(if mark == "hide" { "No item is hidden." } else { "No item is locked." }) } else { editor.send_mark(ids, mark, false) }
+}
+
+// The offset that stands in the fields, as the inside of a JSON object. Empty when the game finds a place beside the old ones.
+priv fn Editor.offset_words(editor: Editor, name: str) -> str {
+    let texts = editor.panels.level.offset
+    if texts[0].trim() == "" && texts[1].trim() == "" && texts[2].trim() == "" { return "" }
+    ",\"$name\":${row_text(math.Vec3.new(number_of(texts[0]) ?? 0.0, number_of(texts[1]) ?? 0.0, number_of(texts[2]) ?? 0.0))}"
+}
+
+fn Editor.copy_beside(mut editor: Editor) {
+    let ids = editor.chosen_ids()
+    if ids.len() == 0 { return }
+    let offset = if editor.takes_parameter("level_change", "copy_offset") { editor.offset_words("copy_offset") } else { "" }
+    editor.run_level_command("level_change", "{\"ids\":${std.json.encode(ids)},\"copy\":true$offset}", .Panel { name: LEVEL, about: MADE })
+}
+
+fn Editor.keep_copies(mut editor: Editor) {
+    let ids = editor.chosen_ids()
+    if ids.len() > 0 { editor.run_level_command("level_copy", "{\"ids\":${std.json.encode(ids)}}", .Panel { name: LEVEL, about: COPIED }) }
+}
+
+fn Editor.paste_copies(mut editor: Editor) {
+    if editor.panels.level.copied == "" {
+        editor.say("Nothing is copied yet.")
+        return
+    }
+    editor.run_level_command("level_paste", "{\"text\":${std.json.encode(editor.panels.level.copied)}${editor.offset_words("offset")}}", .Panel { name: LEVEL, about: MADE })
+}
+
+@derive(std.Json) priv struct CopiedText { text: str }
+@derive(std.Json) priv struct MadeItems { ids: Vec<u64> = [] }
+
+fn Editor.take_copies(mut editor: Editor, answer: Answer) {
+    if answer.about == COPIED {
+        let .Some(copied) = (try { std.json.decode<CopiedText>(answer.text)? }).ok() else { return }
+        editor.panels.level.copied = copied.text.clone()
+        editor.say("Copied. ⌘V puts it into the level.")
+        return
+    }
+    if (try { std.json.decode<MadeItems>(answer.text)? }).ok() is .Some(made) { editor.panels.level.awaited = made.ids.clone() }
+}
+
+// The new items become the choice, so that one can move them on at once.
+fn Editor.choose_awaited(mut editor: Editor) {
+    if editor.panels.level.awaited.len() == 0 { return }
+    let awaited: Set<u64> = Set.new()
+    for id in editor.panels.level.awaited { let _ = awaited.insert(id) }
+    let .Some(level) = editor.panels.level.list else { return }
+    let names: Vec<str> = [editor.panels.level.labels[i].clone() for i in 0..level.items.len() if awaited.contains(level.items[i].id)]
+    if names.len() == 0 { return }
+    editor.panels.level.awaited = []
+    editor.choose(move names)
+    editor.show_choice_in_game()
+}
+
+fn Editor.align_chosen(mut editor: Editor, axis: str, to: str) {
+    let ids = editor.chosen_ids()
+    if ids.len() == 0 { editor.say("Choose the items first. The last one stays, and the others go to its line.") } else { editor.run_level_command("level_align", "{\"ids\":${std.json.encode(ids)},\"axis\":\"$axis\",\"to\":\"$to\"}") }
+}
+
+// The words of `level_align`, with the ones of the buttons.
+const SIDES: [(str, str); 4] = [("low", "Low"), ("middle", "Middle"), ("high", "High"), ("even", "Even")]
+
+fn Editor.draw_level_tools(editor: Editor, mut v: ui.View<Msg>) {
+    v.col("tools", ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0) }), h: .Hug, gap: 4.0 }) { mut v =>
+        let row: view Option<LevelRow> = editor.chosen_row()
+        let (is_hidden, is_locked) = if row is .Some(item) { (item.is_hidden == .Some(true), item.is_locked == .Some(true)) } else { (false, false) }
+        v.row("choose", ui.Box { h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            editor.draw_choice(mut v, "all", "All", false, .Level(.All))
+            editor.draw_choice(mut v, "kind", "Same kind", false, .Level(.SameKind))
+            editor.draw_choice(mut v, "invert", "Invert", false, .Level(.Invert))
+        }
+        v.row("marks", ui.Box { h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            editor.draw_choice(mut v, "hide", "Hide", is_hidden, .Level(.Hide))
+            editor.draw_choice(mut v, "lock", "Lock", is_locked, .Level(.Lock))
+            editor.draw_choice(mut v, "show_all", "Show all", false, .Level(.ShowAll))
+            editor.draw_choice(mut v, "unlock_all", "Unlock all", false, .Level(.UnlockAll))
+        }
+        for axis in ["x", "y", "z"] { v.row("align_$axis", ui.Box { h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            v.col("name", ui.Box { w: .Fixed { pt: 44.0 }, h: .Hug }) { mut v => line_of(mut v, "text", "Align ${std.text.upper(axis)}", SMALL_SIZE, QUIET) }
+            for (to, label) in SIDES { editor.draw_choice(mut v, to, label, false, .Level(.Align { axis: "$axis", to: "$to" })) }
+        } }
+        v.row("copies", ui.Box { h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            v.col("name", ui.Box { w: .Fixed { pt: 44.0 }, h: .Hug }) { mut v => line_of(mut v, "text", "Copies", SMALL_SIZE, QUIET) }
+            for axis in 0..3u64 {
+                let text = editor.panels.level.offset[axis].clone()
+                let spec = field_style(mut v, text, true)
+                v.field("offset$axis", ["+ x", "+ y", "+ z"][axis], text, spec) { move text => .Level(.Offset { axis, text }) }
+            }
+        }
+        v.row("texts", ui.Box { h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            editor.draw_choice(mut v, "copy", "Copy  ⌘C", false, .Level(.CopyText))
+            editor.draw_choice(mut v, "paste", "Paste  ⌘V", false, .Level(.Paste))
+        }
+    }
+    hairline(mut v, "under_tools")
+}
