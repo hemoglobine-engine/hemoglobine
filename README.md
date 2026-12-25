@@ -168,7 +168,7 @@ An agent that opens a picture must review it before it works on. [`docs/picture_
 
 ## Use it in a game
 
-"New project" in the editor and the MCP tool `new_game` do all of this for a new game. For a game that exists:
+"New project" in the editor does all of this for a new game. For a game that exists:
 
 1. Add this repository to the game as a Git submodule in `engine/`.
 2. Write `workspace.blood` in the top folder of the game:

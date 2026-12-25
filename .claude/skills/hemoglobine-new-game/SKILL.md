@@ -7,10 +7,10 @@ description: Make a new game on the Hemoglobine engine, from an idea to somethin
 
 1. Say the game in three sentences: what the player does, what stands in the way, how it ends. Decide the rest yourself unless a choice would change the whole game.
 2. Read `guide` with `page` `start`. Then call `modules` with `find` once for each part of the game, all at once: movement, camera, items, enemies, menus, sound, saves. Take what is there.
-3. `new_game` with a `title`, and a `folder` outside of the engine if it should not lie beside the current one. `name` sets the package; without it, the package is made from the title. It copies the starter: a figure that moves, a menu, settings, a save slot, and an `.mcp.json`, so that an agent in the new folder has these tools too. The game holds the engine at its last commit, without changes that are not committed. Then call `open_folder` with the `folder` of the game.
-4. Write the rules in files without a picture, with tests beside them (`rules_tests.blood`). `run_tests` plays them.
-5. Write the picture and the input. Call `app.label` for each thing with a role and `app.publish` for each number of the rules.
-6. After each step: `check_code`, `start_game`, `check`, `look`. See the skill `hemoglobine-verify`.
+3. Only a person makes a game: they press New project in the editor. No agent has a tool for it, and you make no game to try something. The game lies beside the engine, holds the engine at its last commit, and begins as the starter: a ball that rolls, jumps and takes coins. `open_folder` follows the person to it.
+4. Ask the person for the goals, or offer them with `propose_goal`: a sentence, a measure and a bound, such as a jump that clears a gap of 2 m. Only what the person accepts on the page Goals counts.
+5. Write the rules with `write_rules`, after `read_rules`. They hold no service and no number except 0 and 1. Give each other number a name with its unit, and let `solve_number` find its value for a goal. The engine owns the window, the menu, the saves, the camera and the frame. What the player needs and no module does is a `request_system`.
+6. Build the level with `place`: say what a thing stands on, against, beside or between. After each step: `check_levels`, `start_game`, `check`, and `look` only for looks. See the skill `hemoglobine-verify`.
 7. Play it to its end with `run`, `play` and `until`, once to win and once to lose.
 8. Show it to the person with `start_game` and `window` true. `make_app` packs it for others.
 

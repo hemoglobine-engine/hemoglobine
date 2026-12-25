@@ -8,7 +8,7 @@ A person and an agent work on the same game at the same time. The person sets th
 
 ## Start
 
-`.mcp.json` names the server, so an agent that opens this repository or the folder of a game made in the editor or with `new_game` has its tools at once. By hand:
+`.mcp.json` names the server, so an agent that opens this repository or the folder of a game made in the editor has its tools at once. By hand:
 
 ```zsh
 tools/agent_server.sh
@@ -68,14 +68,28 @@ On the page Agents a person writes an order. The editor starts `claude` with the
 
 From a shell the same goes with `tools/editor.sh --order TEXT`, once for each order, and `--model NAME`. With `--headless` no window opens, the words of the agent go to the shell, and the editor ends after the last answer. `CLAUDE` names the program if it does not lie on the `PATH`.
 
+## What an agent says, and what the engine computes
+
+| Work | The agent says | The engine |
+|---|---|---|
+| Level, `place` | what a thing stands on, against, beside, between or in, or a row, ring, grid or scatter with a count | computes each place from the sizes in `kinds.json` and the walker in `rules.json`, proves it with the checks of the levels, and saves the relation. The thing follows its wall. `position` in a level means that a person put it there |
+| Rules, `read_rules` and `write_rules` | the whole text of the rules, and names for numbers | checks the source, compiles a copy, plays a round, and replaces the files only when all of it passed |
+| Numbers, `solve_number` | a name of `numbers.json` and a goal | finds the value with a formula or by playing the rules, so that all goals hold, or names the goals that conflict |
+| Goals, `goals` and `propose_goal` | an offer | measures each goal of the person from what the player sees. Only a click on the page Goals writes one |
+| A missing system, `request_system` | what is missing and what for | names a module that does it already, or shows the request on the page Requests, where a person approves or declines |
+
+The engine remembers what it has saved in a project that New project of the editor made. A file that somebody changed with another program is listed on the page Problems, and no agent starts, builds or packs the game until a person has accepted it or taken it back. The person can start it all the same. The workspace of the engine has no such record, because people develop it by hand.
+
 What an agent cannot do, whichever program it runs in:
 
 | It cannot | Because |
 |---|---|
+| make a game | only New project in the window of the editor does it |
+| leave a game behind | a game without a window ends two seconds after the server that started it is gone. One that holds changes which no file has, or that somebody else uses, goes on |
 | choose a folder, or name a path outside of the project | `open_folder` follows the window of the person, and tasks refuse such a path |
 | pass options to a program or to the compiler | tasks refuse a word that begins with `-` |
 | move an object of a level by hand | `level_add` and `level_change` are for the window of the person, and a game that edits its level takes no keys and no mouse from an agent |
-| write to the agent of the page, or press a button that is for the person | the session of the editor has no command for it |
+| write a goal, approve a request, accept a file, write to the agent of the page | only a click in the window does it, and the session of the editor has no command for it |
 
 ## A game for agents
 
