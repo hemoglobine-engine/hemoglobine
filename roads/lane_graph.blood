@@ -1,0 +1,160 @@
+namespace roads
+
+@derive(Copy) pub struct LaneConfig {
+    pub lateral_acceleration: f32 = 2.5
+    pub braking: f32 = 2.5
+    pub min_curve_speed: f32 = 2.0
+    pub conflict_distance: f32 = 2.4
+}
+
+@derive(Copy, Eq) pub enum TurnKind { Straight, NearSide, FarSide, Back }
+
+pub struct LanePath {
+    pub edge: u64
+    pub line: Vec<math.Vec2>
+    pub distances: Vec<f32>
+    pub speeds: Vec<f32>
+    pub next: Vec<u64> = []
+    pub turn: Option<TurnKind> = .None
+    pub right_of_way: u32 = 0
+    pub conflicts: Vec<u64> = []
+    pub min: math.Vec2
+    pub max: math.Vec2
+}
+
+pub struct LaneGraph { pub paths: Vec<LanePath>, pub lane_count: u64 }
+
+@derive(Copy) priv struct LaneInfo { edge: u64, index: u64, lane_count: u64 }
+
+priv struct NodeLanes { arriving: Vec<u64>, leaving: Vec<u64> }
+
+priv const STRAIGHT_ANGLE: f32 = 0.5
+priv const TURN_POINT_SPACING: f32 = 0.8
+priv const MAX_TURN_POINTS: u64 = 32
+
+pub fn LaneGraph.is_turn(graph: LaneGraph, path: u64) -> bool { path >= graph.lane_count }
+pub fn LanePath.length(path: LanePath) -> f32 { path.distances[path.distances.len() - 1] }
+pub fn LanePath.position_at(path: LanePath, distance: f32) -> math.Vec2 { position_on_line(path.line, path.distances, distance) }
+pub fn LanePath.direction_at(path: LanePath, distance: f32) -> math.Vec2 { direction_on_line(path.line, path.distances, distance) }
+pub fn LanePath.speed_at(path: LanePath, distance: f32) -> f32 { value_on_line(path.speeds, path.distances, distance) }
+pub fn LanePath.distance_to_bounds(path: LanePath, at: math.Vec2) -> f32 { box_distance(path.min, path.max, at) }
+
+pub fn LaneGraph.new(network: RoadNetwork, config: LaneConfig = LaneConfig {}) -> LaneGraph {
+    let graph = LaneGraph { paths: [], lane_count: 0 }
+    let lanes: Vec<LaneInfo> = []
+    let nodes: Vec<NodeLanes> = Vec.from_fn(network.nodes.len(), { _ => NodeLanes { arriving: [], leaving: [] } })
+    for index in 0..network.edges.len() {
+        let edge: view Edge = network.edges[index]
+        let (low, high) = network.trimmed_range(index)
+        for is_forward in [true, false] {
+            if !is_forward && edge.config.is_one_way { continue }
+            for lane in 0..edge.config.lanes_per_direction {
+                let middle: Vec<math.Vec2> = []
+                append_part(edge.line, edge.distances, if is_forward { low } else { high }, if is_forward { high } else { low }, mut middle)
+                let line = offset_line(middle, network.lane_offset(index, lane))
+                nodes[if is_forward { edge.from } else { edge.to }].leaving.push(graph.paths.len())
+                nodes[if is_forward { edge.to } else { edge.from }].arriving.push(graph.paths.len())
+                lanes.push(LaneInfo { edge: index, index: lane, lane_count: edge.config.lanes_per_direction })
+                graph.paths.push(LanePath.new(index, move line, edge.config.speed_limit, std.f32.INFINITY, config))
+            }
+        }
+    }
+    graph.lane_count = graph.paths.len()
+    for node in 0..nodes.len() { graph.add_junction(network, node, nodes[node], lanes, config) }
+    graph
+}
+
+priv fn LanePath.new(edge: u64, move line: Vec<math.Vec2>, speed_limit: f32, end_speed: f32, config: LaneConfig) -> LanePath {
+    if line.len() == 1 { line.push(line[0].add(math.Vec2.new(0.01, 0.0))) }
+    let count = line.len()
+    let distances = polygons.cumulative_lengths(line)
+    let speeds: Vec<f32> = Vec.filled(count, speed_limit)
+    for i in 1..count - 1 {
+        let (before, after) = (line[i].sub(line[i - 1]), line[i + 1].sub(line[i]))
+        let bend = geometry.wrap_angle(geometry.angle_from_direction(after) - geometry.angle_from_direction(before)).abs()
+        if bend < 1.0e-3 { continue }
+        let radius = (before.length() + after.length()) * 0.5 / bend
+        speeds[i] = std.f32.clamp(std.f32.sqrt(config.lateral_acceleration * radius), std.f32.min(config.min_curve_speed, speed_limit), speed_limit)
+    }
+    speeds[count - 1] = std.f32.min(speeds[count - 1], end_speed)
+    for k in 1..count {
+        let i = count - 1 - k
+        speeds[i] = std.f32.min(speeds[i], std.f32.sqrt(speeds[i + 1] * speeds[i + 1] + 2.0 * config.braking * (distances[i + 1] - distances[i])))
+    }
+    let (min, max) = polygons.bounds(line)
+    LanePath { edge, line: move line, distances, speeds: move speeds, min, max }
+}
+
+priv fn classify_turn(network: RoadNetwork, node: u64, from: LanePath, to: LanePath) -> TurnKind {
+    let road_count = network.node_edges[node].len()
+    if from.edge == to.edge && road_count == 1 { return .Back }
+    if road_count == 2 { return .Straight }
+    let angle = geometry.wrap_angle(geometry.angle_from_direction(to.direction_at(0.0)) - geometry.angle_from_direction(from.direction_at(from.length())))
+    if angle.abs() < STRAIGHT_ANGLE { return .Straight }
+    if (angle > 0.0) != network.drives_on_left { .NearSide } else { .FarSide }
+}
+
+priv fn is_lane_match(turn: TurnKind, from: LaneInfo, to: LaneInfo) -> bool {
+    match turn {
+        .Straight => to.index == std.num.min(from.index, to.lane_count - 1)
+        .NearSide => from.index + 1 == from.lane_count && to.index + 1 == to.lane_count
+        .FarSide | .Back => from.index == 0 && to.index == 0
+    }
+}
+
+priv fn turn_line(from: LanePath, to: LanePath, turn: TurnKind) -> Vec<math.Vec2> {
+    let start = from.position_at(from.length())
+    let end = to.position_at(0.0)
+    let gap = start.distance(end)
+    let reach = gap * (if turn == .Back { 0.66 } else { 0.4 })
+    let first_handle = start.add(from.direction_at(from.length()).scale(reach))
+    let last_handle = end.sub(to.direction_at(0.0).scale(reach))
+    let count = std.num.clamp((gap / TURN_POINT_SPACING).ceil().to_u64(), 4, MAX_TURN_POINTS)
+    let line: Vec<math.Vec2> = Vec.with_capacity(count + 1)
+    for i in 0..count + 1 {
+        let share = i.to_f32() / count.to_f32()
+        let middle = first_handle.lerp(last_handle, share)
+        line.push(start.lerp(first_handle, share).lerp(middle, share).lerp(middle.lerp(last_handle.lerp(end, share), share), share))
+    }
+    line
+}
+
+priv fn turn_rank(turn: TurnKind) -> u32 { match turn { .Straight => 2, .NearSide => 1, .FarSide | .Back => 0 } }
+
+priv fn LaneGraph.add_junction(mut graph: LaneGraph, network: RoadNetwork, node: u64, lanes_at_node: NodeLanes, lanes: [LaneInfo], config: LaneConfig) {
+    let turns: Vec<(u64, u64)> = []
+    for from in lanes_at_node.arriving {
+        let count_before = turns.len()
+        for obeys_lanes in [true, false] {
+            if turns.len() > count_before { continue }
+            for to in lanes_at_node.leaving {
+                if graph.paths[from].edge == graph.paths[to].edge && network.node_edges[node].len() > 1 { continue }
+                let turn = classify_turn(network, node, graph.paths[from], graph.paths[to])
+                if obeys_lanes && !is_lane_match(turn, lanes[from], lanes[to]) { continue }
+                let (from_road, to_road) = (network.edges[graph.paths[from].edge].config, network.edges[graph.paths[to].edge].config)
+                let line = turn_line(graph.paths[from], graph.paths[to], turn)
+                let path = LanePath.new(graph.paths[to].edge, move line, std.f32.min(from_road.speed_limit, to_road.speed_limit), graph.paths[to].speeds[0], config)
+                path.next.push(to)
+                path.turn = .Some(turn)
+                path.right_of_way = from_road.priority * 3 + turn_rank(turn)
+                let turn_index = graph.paths.len()
+                turns.push((from, turn_index))
+                graph.paths[from].next.push(turn_index)
+                graph.paths.push(move path)
+            }
+        }
+    }
+    if network.node_edges[node].len() < 3 { return }
+    for i in 0..turns.len() {
+        for k in i + 1..turns.len() {
+            if turns[i].0 == turns[k].0 || !is_near(graph.paths[turns[i].1].line, graph.paths[turns[k].1].line, config.conflict_distance) { continue }
+            graph.paths[turns[i].1].conflicts.push(turns[k].1)
+            graph.paths[turns[k].1].conflicts.push(turns[i].1)
+        }
+    }
+}
+
+priv fn is_near(first: [math.Vec2], second: [math.Vec2], distance: f32) -> bool {
+    for point in first { for other in second { if point.distance_sq(other) < distance * distance { return true } } }
+    false
+}

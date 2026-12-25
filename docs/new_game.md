@@ -190,6 +190,7 @@ let _ = body.step(place, move_config, input, app.steps.seconds)
 - `ground_view` draws the ground, and `static_world` lets bodies, rays, paths and the camera meet it. Give both the same ground.
 - The ground casts shadows and takes them. The water is transparent, and it takes shadows but casts none.
 - `load_ground` reads the ground once. After a change of the ground, call `app.renderer.unload_models("ground")` and then `load_ground` again.
+- `load_ground` uses all cores, but the frame waits for it. For a large ground use a `ground_view.GroundLoader`, as the next part shows.
 - The game gives the colour of each point. `ground_view.GroundColors` is a ready choice by height, steepness and water.
 - For a ground from data, use `landscape.Terrain`. `landscape.HeightGrid.centered(width, depth, step)` lies around 0, `build_heights` fills it, and `water_level` sets the water.
 - A walking body stops at deep water by itself. `static_world.Config.max_wading_depth` sets the depth.
@@ -257,6 +258,118 @@ ground.draw(surface_pass.pass, app.renderer.view)
 - `terrain` is a `landscape.Terrain` that starts at x 0 and z 0. `cache_key` must change with the heights.
 - The config needs the shader file `landscape_ground` and the header `landscape_view.shader_header()`, and `main` provides `asset_cache.Pages` too.
 - This ground takes shadows, but its hills cast none.
+
+### A large ground behind a loading page
+
+```blood
+let loader = ground_view.GroundLoader.new("ground", config)?
+// In each frame, until loader.is_done()
+loader.load_next(mut app.renderer, Hills {}, 16, { point => colors.color_at(point) })?
+menu.set_load_progress(loader.progress())
+```
+
+- One call loads up to 16 tiles. A tile has 32 cells on each side. More tiles in a call load sooner, and make the frame longer.
+- Between `next_frame` and `present`, catch the error instead of passing it on. `samples/country_roads` shows it.
+- `menu` is a `menus.MainMenu` on its loading page. When the game loads more than the ground, give each part a share of the bar.
+- `loader.unload(mut app.renderer)` takes the ground away, also when it is only half loaded.
+
+## Roads
+
+```blood
+let network = roads.RoadNetwork.new()
+let farm = network.add_node(math.Vec2.new(-80.0, 0.0))
+let bridge = network.add_node(math.Vec2.new(20.0, 10.0))
+let village = network.add_node(math.Vec2.new(90.0, -30.0))
+let highway = roads.RoadConfig { kind: PAVED, half_width: 3.5, speed_limit: 20.0, priority: 1 }
+let _ = network.add_road(farm, bridge, [math.Vec2.new(-30.0, 18.0)], highway)
+let _ = network.add_road(bridge, village, [], highway)
+
+let route = network.find_route_between(player_position, village_position, .Fastest)
+if route is .Some(found) { show_distance(found.remaining_distance()) }
+```
+
+- `roads.RoadNetwork.load(path, ["dirt", "paved"])` reads the same from a JSON file with `nodes` and `roads`. The place of a name in the list is the `kind` of the road.
+- `roads.RoadNetwork.from_lines(lines, join_distance)` makes a network from loose lines. It joins ends that lie close together. It cuts a line where another line ends on it. It does not cut two lines that only cross.
+- `find_nearest(position, max_distance)` returns the edge, the distance along it and the offset from its middle.
+- Call `route.follow(position)` as the player moves. It sets `progress`, and `offset` is the distance from the route. Find a new route when `offset` grows too large.
+- `route.lane_line(network)` is the line of the lane along the route. Give it to `vehicles.Driver`.
+- A road with a higher `priority` has the right of way.
+- A road with `is_on_ground: false` is a bridge or a tunnel. It has routes and lanes, but it gets no surface on the ground.
+
+### The surface of a road
+
+```blood
+ground_view.load_roads(mut app.renderer, "roads", Hills {}, config, network, { kind =>
+    if kind == PAVED { ground_view.RoadLook { center_line: .Dashed, has_edge_lines: true } } else { ground_view.RoadLook { color: DIRT_COLOR } }
+})?
+```
+
+- Each road is a mesh of its own on the ground, so its edge is sharp at each distance. Give it the same `config` and the same ground as `load_ground`.
+- The junctions and the round ends come by themselves. The markings stop before a junction, and they go away far from the camera.
+- The surface is 3 cm above the ground. It does not change the height at a point.
+- `app.renderer.unload_models("roads")` takes the roads away.
+
+### Roads in a `landscape`
+
+```blood
+let plan = landscape.LandscapePlan { width: 400.0, depth: 400.0, origin: math.Vec2.new(-200.0, -200.0), kind_cell_size: .Some(0.5), heights }
+plan.add_network(network, { edge, mut road => road.verge_width = 2.0 })
+let landscape.BuildResult { terrain, road_weights, holes } = plan.build()
+let ground_type = terrain.kinds.at(x, z)
+```
+
+- `origin` is the corner with the lowest x and z. The rings, the roads and the shores of the plan are places in the world.
+- `add_network` adds each road that lies on the ground. The function changes the `landscape.Road` of an edge before the plan takes it.
+- With `kind_cell_size` the plan fills `terrain.kinds`. A cell under a road holds the `kind` of the road, and each other cell holds 0. So start the kinds of your roads at 1. The road with the higher `rank` wins.
+- Without `kind_cell_size` the kinds stay empty, and the game fills its own `KindGrid`.
+- `KindGrid.fill_line(line, half, keep, put, spares, hidden)` paints a line that is `2 * half` metres wide. A new cell is `(old & keep) | put`. A cell with one of the bits of `spares` stays as it is. A cell for which `hidden(x, z)` is true stays too, for example above a tunnel.
+- `road_weights` has one value for each point of the height grid, from 0 beside a road to 1 on it. Use it to mix the colour of the ground.
+- `holes` are the outlines of the tunnel mouths. The ground has no surface there. Give them to `landscape_view`.
+
+## Traffic
+
+```blood
+let lanes = roads.LaneGraph.new(network)
+let cars = traffic.Traffic.new(lanes, traffic.TrafficConfig { car_count: 30 }, [traffic.CarSize {}, traffic.CarSize { length: 7.5, width: 2.3 }], seed)
+cars.fill(lanes, player_position)
+
+let obstacles = [traffic.Obstacle { position: player_position, radius: 0.5 }]                        // In each fixed step
+cars.step(lanes, player_position, obstacles, app.steps.seconds, { position => is_in_view(position) })
+for i in 0..cars.cars.len() { if cars.cars[i].is_active { draw_car(i, cars.pose(i, app.steps.fraction)) } }   // In each frame
+```
+
+- The car at index `i` always has the size at `i % sizes.len()`. So the game can keep one model for each index.
+- `variation` is a random number that a car gets when it appears. Pick the paint with it.
+- A car appears only between `min_spawn_distance` and `max_spawn_distance` from the player, and only where the last argument returns false. Beyond `remove_distance` it goes away.
+- `CarPose.angle` is 0 along x and grows toward z, as in `vehicles`. `travelled_distance` turns the wheels.
+- For a car near the player that must drive with real physics, call `set_guided(i, true)`. Then drive it with `vehicles.Driver` along `append_path_ahead`, and report its place with `guide` in each step. The other cars keep their distance to it.
+- A save does not need the cars. Call `fill` after a load.
+
+## A minimap
+
+```blood
+let map = minimap.Minimap.new(minimap.MinimapView { area: ui.Rect { x: 24.0, y: 24.0, w: 180.0, h: 180.0 }, center: math.Vec2.ZERO })
+let lake = minimap.MapArea.new(shore)
+
+map.view.center = player_position                                    // In each frame
+map.view.ahead = look_direction
+map.draw_background(mut app.canvas, theme.surface)
+map.draw_area(mut app.canvas, lake, water_color)
+for edge in network.edges { map.draw_road(mut app.canvas, edge.line, edge.config.half_width, 2.0, theme.muted_text) }
+route_line.clear()
+route.append_rest(mut route_line)
+map.draw_line(mut app.canvas, route_line, 4.0, theme.accent)
+map.draw_dot(mut app.canvas, goal, 4.0, theme.accent, true)
+map.draw_arrow(mut app.canvas, player_position, look_direction, 8.0, theme.text)
+map.draw_frame(mut app.canvas, 2.0, theme.text)
+map.draw_north(mut app.canvas, "N", 12.0, theme.text)
+```
+
+- `ahead` is the direction that points up on the map, with a length of 1. Leave it at its default for a map with north at the top.
+- `shape` is `.Round` or `.Square`. `meters_across` is the zoom.
+- Things are drawn in the order of the calls.
+- The last argument of `draw_dot` keeps the dot at the edge when its place is outside the map.
+- `view.to_world(position)` turns a click into a place in the world, and `view.contains(position)` says whether the click is on the map.
 
 ## Crates, balls and barrels
 
@@ -1054,6 +1167,7 @@ save.Worker.release(move save_worker)
 | Workers with jobs, and buildings that the player places | `samples/outpost` |
 | Hills and water | `samples/hills` |
 | A car, a loose load and a chase camera | `samples/driving` |
+| Roads, traffic, a minimap, and a ground that loads behind a loading page | `samples/country_roads` |
 
 ## Units and axes
 
@@ -1098,7 +1212,7 @@ To drag a thing with the mouse in window pixels, multiply the movement by `Canva
 
 | Module | With `App` and `flat_renderer` | With your own passes |
 |---|---|---|
-| `camera_rig`, `world_markers`, `hud`, `portrait`, each module with `_screen` in its name | yes | yes |
+| `camera_rig`, `world_markers`, `hud`, `minimap`, `portrait`, each module with `_screen` in its name | yes | yes |
 | `ground_view` | yes | no |
 | `vehicles_view` | yes, as poses of model instances | yes |
 | `line_renderer`, `indicators`, `effects_view` | yes, in the scene pass | yes |

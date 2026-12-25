@@ -79,6 +79,8 @@ samples/hills/run.sh
 
 `samples/forest` is a hilly forest with grass and a lake. A figure walks through it with the camera behind it. R starts and ends rain, F does the same with snow, and N changes between day and night. It needs no model file, and it uses `plants_view`, `water_view`, `weather_view`, `ground_view` and `application`. `samples/forest/run.sh` starts it.
 
+`samples/country_roads` is a road network with crossings, 40 cars, a route and a round minimap. The ground loads behind a loading page. It uses `roads`, `traffic`, `minimap`, `ground_view` and `menus`. The roads are in `roads.json`. `samples/country_roads/run.sh` starts it.
+
 `samples/room/run.sh --help` lists the keys and the options. `--shot FILE` writes a picture and opens no window. `--shot FILE --screen map` writes a picture of one screen.
 
 `samples/tactics` is a small turn-based tactics game on a grid: two sides, the cells that a unit can reach, a path with its length, cover, fog of war, and one shot in each turn. The active unit and the unit under the pointer have an outline. Click a blue cell to walk and an enemy to shoot. Its rules are in `game.blood`, and its window is in `main.blood`. `samples/tactics/run.sh` starts it.

@@ -1,0 +1,277 @@
+namespace traffic
+
+@derive(Copy) pub struct TrafficConfig {
+    pub car_count: u64 = 24
+    pub min_spawn_distance: f32 = 90.0
+    pub max_spawn_distance: f32 = 220.0
+    pub remove_distance: f32 = 260.0
+    pub acceleration: f32 = 2.0
+    pub braking: f32 = 3.0
+    pub max_braking: f32 = 8.0
+    pub min_gap: f32 = 2.0
+    pub time_gap: f32 = 1.3
+    pub speed_spread: f32 = 0.12
+}
+
+@derive(Copy) pub struct CarSize { pub length: f32 = 4.3, pub width: f32 = 1.8 }
+
+@derive(Copy) pub struct Obstacle { pub position: math.Vec2, pub radius: f32 = 1.0, pub velocity: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 } }
+
+@derive(Copy) pub struct CarPose { pub position: math.Vec2, pub angle: f32 }
+
+@derive(Copy) pub struct Car {
+    pub is_active: bool = false
+    pub is_guided: bool = false
+    pub size: CarSize
+    pub variation: u32 = 0
+    pub speed: f32 = 0.0
+    pub acceleration: f32 = 0.0
+    pub travelled_distance: f32 = 0.0
+    pub path: u64 = 0
+    pub distance: f32 = 0.0
+    previous_path: Option<u64> = .None
+    next_turn: Option<u64> = .None
+    reserved_turn: Option<u64> = .None
+    request_number: Option<u64> = .None
+    speed_factor: f32 = 1.0
+    pose: CarPose = CarPose { position: math.Vec2 { x: 0.0, y: 0.0 }, angle: 0.0 }
+    previous_pose: CarPose = CarPose { position: math.Vec2 { x: 0.0, y: 0.0 }, angle: 0.0 }
+}
+
+pub struct Traffic {
+    pub config: TrafficConfig
+    pub cars: Vec<Car>
+    random: rand.GameRandom
+    path_count: u64
+    nearby_lanes: Vec<u64>
+    nearby_center: Option<math.Vec2> = .None
+    car_order: Vec<u64>
+    car_places: Vec<u64>
+    first_on_path: Vec<u64>
+    reservation_counts: Vec<u32>
+    is_claimed: Vec<bool>
+    requests: Vec<u64>
+    next_request_number: u64 = 0
+}
+
+const NO_CAR: u64 = 0xFFFF_FFFF
+priv const CAR_BITS: u64 = 16
+priv const DISTANCE_BITS: u64 = 28
+priv const DISTANCE_STEPS_PER_METER: f32 = 64.0
+priv const NEARBY_REFRESH_DISTANCE: f32 = 25.0
+priv const SPAWN_ATTEMPTS: u64 = 6
+priv const SPAWN_CLEARANCE: f32 = 14.0
+priv const SPAWN_END_MARGIN: f32 = 10.0
+priv const FILL_MIN_DISTANCE: f32 = 25.0
+priv const FILL_ATTEMPTS_PER_CAR: u64 = 20
+priv const ENDED_SPEED: f32 = 0.5
+priv const AXLE_SHARE: f32 = 0.3
+
+pub fn Traffic.new(graph: roads.LaneGraph, config: TrafficConfig, sizes: [CarSize], seed: u64) -> Traffic {
+    assert config.car_count < (1 << CAR_BITS) && sizes.len() > 0
+    let path_count = graph.paths.len()
+    Traffic {
+        config, cars: Vec.from_fn(config.car_count, { i => Car { size: sizes[i % sizes.len()] } }), random: rand.GameRandom.new(seed), path_count, nearby_lanes: Vec.with_capacity(graph.lane_count)
+        car_order: Vec.with_capacity(config.car_count), car_places: Vec.filled(config.car_count, NO_CAR), first_on_path: Vec.filled(path_count, NO_CAR)
+        reservation_counts: Vec.filled(path_count, 0), is_claimed: Vec.filled(path_count, false), requests: Vec.with_capacity(config.car_count)
+    }
+}
+
+pub fn Traffic.fill(mut traffic: Traffic, graph: roads.LaneGraph, focus: math.Vec2) {
+    traffic.refresh_nearby_lanes(graph, focus)
+    for _ in 0..traffic.config.car_count * FILL_ATTEMPTS_PER_CAR { let _ = traffic.try_spawn(graph, focus, FILL_MIN_DISTANCE, { _ => false }) }
+}
+
+pub fn Traffic.step(mut traffic: Traffic, graph: roads.LaneGraph, focus: math.Vec2, obstacles: [Obstacle], seconds: f32, is_seen: math.Vec2 -> bool) {
+    assert graph.paths.len() == traffic.path_count
+    traffic.refresh_nearby_lanes(graph, focus)
+    traffic.remove_distant_cars(focus)
+    traffic.remove_ended_cars(graph, is_seen)
+    for _ in 0..SPAWN_ATTEMPTS { if traffic.try_spawn(graph, focus, traffic.config.min_spawn_distance, is_seen) { break } }
+    traffic.sort_cars()
+    traffic.reserve_junctions(graph)
+    for i in 0..traffic.cars.len() { if traffic.cars[i].is_active { traffic.cars[i].acceleration = traffic.choose_acceleration(graph, i, obstacles) } }
+    for i in 0..traffic.cars.len() { if traffic.cars[i].is_active { traffic.move_car(graph, i, seconds) } }
+}
+
+pub fn Traffic.pose(traffic: Traffic, index: u64, fraction: f32) -> CarPose {
+    let car = traffic.cars[index]
+    CarPose {
+        position: car.previous_pose.position.lerp(car.pose.position, fraction)
+        angle: car.previous_pose.angle + geometry.wrap_angle(car.pose.angle - car.previous_pose.angle) * fraction
+    }
+}
+
+pub fn Traffic.remove(mut traffic: Traffic, index: u64) {
+    if traffic.cars[index].reserved_turn is .Some(turn) { traffic.reservation_counts[turn] -= 1 }
+    traffic.cars[index] = Car { size: traffic.cars[index].size }
+}
+
+pub fn Traffic.set_guided(mut traffic: Traffic, index: u64, is_guided: bool) { traffic.cars[index].is_guided = is_guided }
+
+pub fn Traffic.guide(mut traffic: Traffic, graph: roads.LaneGraph, index: u64, pose: CarPose, speed: f32) {
+    let car = traffic.cars[index]
+    assert car.is_active && car.is_guided
+    let (ahead, _) = car.project_ahead(graph, pose.position, car.size.length * 2.0)
+    car.previous_pose = car.pose
+    car.pose = pose
+    car.speed = std.f32.max(speed, 0.0)
+    car.distance += ahead
+    car.travelled_distance += ahead
+    traffic.cars[index] = car
+    traffic.pass_path_ends(graph, index)
+}
+
+pub fn Traffic.append_path_ahead(traffic: Traffic, graph: roads.LaneGraph, index: u64, reach: f32, mut out: Vec<math.Vec2>) {
+    let car = traffic.cars[index]
+    let path = car.path
+    let start = car.distance
+    let left = reach
+    while left > 0.0 {
+        let lane: view roads.LanePath = graph.paths[path]
+        for i in 0..lane.line.len() { if lane.distances[i] > start && lane.distances[i] - start <= left { out.push(lane.line[i]) } }
+        left -= lane.length() - start
+        start = 0.0
+        path = car.path_after(graph, path) ?? return
+    }
+}
+
+priv fn Traffic.refresh_nearby_lanes(mut traffic: Traffic, graph: roads.LaneGraph, focus: math.Vec2) {
+    if traffic.nearby_center is .Some(center) { if center.distance(focus) < NEARBY_REFRESH_DISTANCE { return } }
+    traffic.nearby_center = .Some(focus)
+    traffic.nearby_lanes.clear()
+    let reach = traffic.config.max_spawn_distance + NEARBY_REFRESH_DISTANCE
+    for lane in 0..graph.lane_count { if graph.paths[lane].distance_to_bounds(focus) <= reach && graph.paths[lane].next.len() > 0 { traffic.nearby_lanes.push(lane) } }
+}
+
+priv fn Traffic.remove_distant_cars(mut traffic: Traffic, focus: math.Vec2) {
+    let limit = traffic.config.remove_distance
+    for i in 0..traffic.cars.len() { if traffic.cars[i].is_active && !traffic.cars[i].is_guided && traffic.cars[i].pose.position.distance(focus) > limit { traffic.remove(i) } }
+}
+
+priv fn Traffic.remove_ended_cars(mut traffic: Traffic, graph: roads.LaneGraph, is_seen: math.Vec2 -> bool) {
+    for i in 0..traffic.cars.len() {
+        let car = traffic.cars[i]
+        if !car.is_active || car.is_guided || graph.is_turn(car.path) || car.next_turn.is_some() || car.speed > ENDED_SPEED { continue }
+        if graph.paths[car.path].length() - car.distance < car.size.length + SPAWN_END_MARGIN && !is_seen(car.pose.position) { traffic.remove(i) }
+    }
+}
+
+priv fn Traffic.try_spawn(mut traffic: Traffic, graph: roads.LaneGraph, focus: math.Vec2, min_distance: f32, is_seen: math.Vec2 -> bool) -> bool {
+    let free_slot: Option<u64> = .None
+    for i in 0..traffic.cars.len() { if !traffic.cars[i].is_active { free_slot = .Some(i) } }
+    let .Some(index) = free_slot else { return false }
+    let lane_count = traffic.nearby_lanes.len()
+    if lane_count == 0 { return false }
+    let pick = traffic.random.next_below(lane_count)
+    let path = traffic.nearby_lanes[pick]
+    let length = graph.paths[path].length()
+    if length < SPAWN_END_MARGIN * 2.0 { return false }
+    let distance = traffic.random.range(SPAWN_END_MARGIN, length - SPAWN_END_MARGIN)
+    let position = graph.paths[path].position_at(distance)
+    let focus_distance = position.distance(focus)
+    if focus_distance < min_distance || focus_distance > traffic.config.max_spawn_distance || is_seen(position) { return false }
+    for car in traffic.cars { if car.is_active && car.pose.position.distance(position) < SPAWN_CLEARANCE { return false } }
+    let spread = traffic.config.speed_spread
+    let speed_factor = traffic.random.range(1.0 - spread, 1.0 + spread)
+    let variation = (traffic.random.next_bits() & 0xFFFF_FFFF).to_u32()
+    let next_turn = traffic.choose_turn(graph, path)
+    let car = Car { size: traffic.cars[index].size, is_active: true, variation, speed: graph.paths[path].speed_at(distance) * speed_factor * 0.8, path, distance, next_turn, speed_factor }
+    car.pose = car.find_pose(graph)
+    car.previous_pose = car.pose
+    traffic.cars[index] = car
+    true
+}
+
+priv fn Traffic.choose_turn(mut traffic: Traffic, graph: roads.LaneGraph, lane: u64) -> Option<u64> {
+    let count = graph.paths[lane].next.len()
+    if count == 0 { return .None }
+    .Some(graph.paths[lane].next[traffic.random.next_below(count)])
+}
+
+priv fn Traffic.sort_cars(mut traffic: Traffic) {
+    traffic.car_order.clear()
+    for i in 0..traffic.cars.len() {
+        traffic.car_places[i] = NO_CAR
+        let car = traffic.cars[i]
+        if !car.is_active { continue }
+        traffic.car_order.push((car.path << (CAR_BITS + DISTANCE_BITS)) | ((car.distance * DISTANCE_STEPS_PER_METER).to_u64() << CAR_BITS) | i)
+    }
+    traffic.car_order.sort_u64()
+    for i in 0..traffic.first_on_path.len() { traffic.first_on_path[i] = NO_CAR }
+    for place in 0..traffic.car_order.len() {
+        let index = traffic.car_order[place] & ((1 << CAR_BITS) - 1)
+        traffic.car_order[place] = index
+        traffic.car_places[index] = place
+        let path = traffic.cars[index].path
+        if traffic.first_on_path[path] == NO_CAR { traffic.first_on_path[path] = index }
+    }
+}
+
+fn Car.path_after(car: Car, graph: roads.LaneGraph, path: u64) -> Option<u64> {
+    if graph.is_turn(path) { return .Some(graph.paths[path].next[0]) }
+    if path == car.path { car.next_turn } else { .None }
+}
+
+fn Car.point_near(car: Car, graph: roads.LaneGraph, offset: f32) -> math.Vec2 {
+    let distance = car.distance + offset
+    if distance < 0.0 {
+        if car.previous_path is .Some(previous) { return graph.paths[previous].position_at(graph.paths[previous].length() + distance) }
+    }
+    let length = graph.paths[car.path].length()
+    if distance > length { if car.path_after(graph, car.path) is .Some(next) { return graph.paths[next].position_at(distance - length) } }
+    graph.paths[car.path].position_at(distance)
+}
+
+priv fn Car.find_pose(car: Car, graph: roads.LaneGraph) -> CarPose {
+    let axle_offset = car.size.length * AXLE_SHARE
+    let (front, back) = (car.point_near(graph, axle_offset), car.point_near(graph, -axle_offset))
+    CarPose { position: front.lerp(back, 0.5), angle: geometry.angle_from_direction(front.sub(back)) }
+}
+
+priv fn Traffic.move_car(mut traffic: Traffic, graph: roads.LaneGraph, index: u64, seconds: f32) {
+    let car = traffic.cars[index]
+    if car.is_guided { return }
+    let moved = std.f32.max(car.speed + car.acceleration * seconds * 0.5, 0.0) * seconds
+    car.speed = std.f32.max(car.speed + car.acceleration * seconds, 0.0)
+    car.distance += moved
+    car.travelled_distance += moved
+    traffic.cars[index] = car
+    traffic.pass_path_ends(graph, index)
+    let pose = traffic.cars[index].find_pose(graph)
+    traffic.cars[index].previous_pose = car.pose
+    traffic.cars[index].pose = pose
+}
+
+priv fn Traffic.pass_path_ends(mut traffic: Traffic, graph: roads.LaneGraph, index: u64) {
+    let car = traffic.cars[index]
+    loop {
+        let length = graph.paths[car.path].length()
+        if car.distance <= length { break }
+        let next = car.path_after(graph, car.path)
+        let may_enter = if next is .Some(path) { graph.is_turn(car.path) || car.is_guided || graph.paths[path].conflicts.len() == 0 || car.reserved_turn == next } else { false }
+        let .Some(path) = next else {
+            car.distance = length
+            car.speed = 0.0
+            break
+        }
+        if !may_enter {
+            car.distance = length
+            car.speed = 0.0
+            break
+        }
+        car.previous_path = .Some(car.path)
+        car.distance -= length
+        car.path = path
+        car.next_turn = if graph.is_turn(path) { .None } else { traffic.choose_turn(graph, path) }
+        car.request_number = .None
+    }
+    if car.reserved_turn is .Some(turn) {
+        let has_left = car.path != turn && car.next_turn != .Some(turn) && (car.previous_path != .Some(turn) || car.distance > std.f32.min(car.size.length * 0.5, graph.paths[car.path].length() * 0.5))
+        if has_left {
+            traffic.reservation_counts[turn] -= 1
+            car.reserved_turn = .None
+        }
+    }
+    traffic.cars[index] = car
+}
