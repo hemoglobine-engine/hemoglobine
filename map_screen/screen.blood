@@ -1,0 +1,203 @@
+namespace map_screen
+
+pub trait Named { fn name(named: Self) -> str }
+
+@derive(Copy, Eq) pub enum HitTarget { Marker(u64, u64), Place(u64), LegendRow(u64) }
+
+impl Hoverable for HitTarget {
+    fn key(hot: Self) -> u64 {
+        match hot { .LegendRow(i) => 1 + i, .Place(id) => (1 << 20) + id, .Marker(layer, id) => ((layer + 2) << 20) + id }
+    }
+    fn is_on_map(hot: Self) -> bool { match hot { .LegendRow(_) => false, _ => true } }
+}
+
+@derive(Copy, Eq) pub enum Event { Nothing, MarkersChanged, LayersChanged, Closed }
+
+pub struct Screen<M> {
+    pub view: MapView
+    pub hover: HoverState<HitTarget, ui.Card>
+    pub marker_fades: MarkerFades<M>
+    pub labels: LabelLayer
+    pub legend: Legend = Legend {}
+    pub scale_bar: ScaleBar
+    pub layer_names: Vec<str>
+    pub player_layer: u64
+    area: ui.Rect = ui.EMPTY_RECT
+    only_layer: Option<u64> = .None
+    events: Vec<MapEvent> = []
+    fade: ui.ScreenFade = ui.ScreenFade {}
+}
+
+priv const MAX_ZOOM_FACTOR: f32 = 16.0
+
+pub fn Screen.new<M: std.Clone + std.Storable, P>(world_map: map.WorldMap<M, P>, move layer_names: Vec<str>, player_layer: u64) -> Screen<M> {
+    Screen {
+        view: MapView.new(ui.EMPTY_RECT, world_map.size, 1.0, 1.0), hover: HoverState.new(), marker_fades: MarkerFades.new(), labels: LabelLayer.new([]), scale_bar: ScaleBar.new([], 120.0)
+        layer_names: move layer_names, player_layer
+    }
+}
+
+pub fn Screen.open<M: std.Clone + std.Storable, P>(mut screen: Screen<M>, world_map: map.WorldMap<M, P>, home: math.Vec2, now: f64) {
+    screen.fade.open(now)
+    screen.view.home_position = home
+    screen.view.open(now)
+    screen.marker_fades.reset(world_map.layers[screen.player_layer])
+}
+
+pub fn Screen.close<M>(mut screen: Screen<M>, now: f64) {
+    screen.fade.close(now)
+    screen.view.close()
+    screen.hover.popover.hide(now)
+}
+
+pub fn Screen.is_open<M>(screen: Screen<M>) -> bool { screen.fade.is_open }
+pub fn Screen.is_visible<M>(screen: Screen<M>, now: f64) -> bool { screen.fade.is_visible(now) }
+
+priv fn Screen.set_area<M, P>(mut screen: Screen<M>, mut canvas: ui.Canvas, area: ui.Rect, world_map: map.WorldMap<M, P>) {
+    let before = screen.area
+    if area.x == before.x && area.y == before.y && area.w == before.w && area.h == before.h { return }
+    let is_first = before.w <= 0.0
+    screen.area = area
+    let side = std.f32.min(160.0, area.w * 0.25)
+    let window = ui.Rect { x: area.x, y: area.y, w: area.w - side - 12.0, h: area.h }
+    let whole_map_zoom = std.f32.min(window.w / world_map.size.x, window.h / world_map.size.y)
+    if is_first {
+        screen.view.target_zoom = whole_map_zoom
+        let labels: Vec<Label> = []
+        for i in 0..world_map.places.list.len() {
+            let place: view map.Place<P> = world_map.places.list[i]
+            let label_width = canvas.text_width(place.name, 10.0, 600, 0.0) + 8.0
+            labels.push(Label { id: i, position: place.position, bounds: ui.Rect { x: -label_width * 0.5, y: -24.0, w: label_width, h: 18.0 } })
+        }
+        screen.labels = LabelLayer.new(move labels)
+    }
+    screen.view.set_window(window, whole_map_zoom * MAX_ZOOM_FACTOR)
+    screen.legend = Legend.new(ui.Rect { x: area.x + area.w - side, y: area.y + 10.0, w: side, h: area.h }, [screen.layer_names.len()], 22.0, 6.0)
+}
+
+priv fn Screen.show_next_layer<M, P>(mut screen: Screen<M>, mut world_map: map.WorldMap<M, P>) {
+    let next = if screen.only_layer is .Some(layer) { layer + 1 } else { 0 }
+    screen.only_layer = if next < world_map.layers.len() { .Some(next) } else { .None }
+    for i in 0..world_map.layers.len() { world_map.layers[i].visible = screen.only_layer.is_none() || screen.only_layer == .Some(i) }
+}
+
+pub fn Screen.handle_input<M: std.Clone + std.Storable, P>(mut screen: Screen<M>, context: ui.ScreenContext, mut world_map: map.WorldMap<M, P>, new_marker: () -> M) -> Event {
+    if !screen.fade.is_open { return .Nothing }
+    let result: Event = .Nothing
+    screen.events.clear()
+    screen.view.handle_input(context, mut screen.events)
+    for i in 0..screen.events.len() {
+        let event = screen.events[i]
+        match event {
+            .Closed => {
+                screen.close(context.now)
+                return .Closed
+            }
+            .MarkerToggled(at) => {
+                let _ = world_map.layers[screen.player_layer].toggle_marker(new_marker(), at, screen.view.zoom)
+                result = .MarkersChanged
+            }
+            .DragStarted => screen.hover.popover.hide(context.now)
+            .PressedOutside => { if screen.hover.hovered is .Some(.LegendRow(row)) {
+                world_map.layers[row].visible = !world_map.layers[row].visible
+                result = .LayersChanged
+            } }
+            .NextOptionRequested => {
+                screen.show_next_layer(mut world_map)
+                result = .LayersChanged
+            }
+            .NumberKeyPressed(row) => { if row < world_map.layers.len() {
+                world_map.layers[row].visible = !world_map.layers[row].visible
+                result = .LayersChanged
+            } }
+        }
+    }
+    result
+}
+
+priv fn Screen.hit_test<M, P>(screen: Screen<M>, world_map: map.WorldMap<M, P>) -> (Option<HitTarget>, math.Vec2) {
+    if !screen.fade.is_open { return (.None, screen.view.mouse_position) }
+    if screen.view.position_under_pointer() is .Some(at) {
+        return match world_map.pick(at, screen.view.zoom) {
+            .Marker(layer, near) => (.Some(.Marker(layer, near.id)), near.position)
+            .Place(near) => (.Some(.Place(near.id)), near.position)
+            .Nothing => (.None, at)
+        }
+    }
+    (if screen.legend.hit_test(screen.view.mouse_position) is .Some(i) { .Some(.LegendRow(i)) } else { .None }, screen.view.mouse_position)
+}
+
+pub fn Screen.update<M: Named + std.Clone + std.Storable, P>(mut screen: Screen<M>, mut canvas: ui.Canvas, area: ui.Rect, world_map: map.WorldMap<M, P>, now: f64) {
+    if !screen.is_visible(now) { return }
+    screen.set_area(mut canvas, area, world_map)
+    screen.view.update(now)
+    screen.labels.arrange(mut canvas, screen.view.zoom, now)
+    screen.marker_fades.update(world_map.layers[screen.player_layer], now)
+    let _ = screen.scale_bar.update(screen.view.zoom, now)
+    if !screen.view.is_dragging {
+        let (hot, at) = screen.hit_test(world_map)
+        screen.hover.set_target(hot, at, now)
+    }
+    let .Some(hot) = screen.hover.update(screen.view, now) else { return }
+    let title = match hot {
+        .LegendRow(_) => { return }
+        .Place(id) => world_map.places.list[id - 1].name.clone()
+        .Marker(layer, id) => {
+            let .Some(i) = world_map.layers[layer].index_of(id) else { return }
+            world_map.layers[layer].markers[i].data.name()
+        }
+    }
+    let at = screen.view.to_canvas(screen.hover.rising.position)
+    let thing = ui.Rect { x: at.x - 8.0, y: at.y - 8.0, w: 16.0, h: 16.0 }
+    screen.hover.popover.show(mut canvas, now, hot.key(), ui.Card { title: move title, fixed_width: 140.0 }, thing, .Top, canvas.h)
+}
+
+pub fn Screen.draw<M: Named, P>(screen: Screen<M>, mut canvas: ui.Canvas, world_map: map.WorldMap<M, P>, now: f64) {
+    let was = canvas.draw_list.alpha
+    let shown = screen.fade.opacity(now)
+    if shown <= 0.0 { return }
+    canvas.draw_list.alpha = was * shown
+    let theme = canvas.draw_list.theme
+    let window = screen.view.window
+    canvas.draw_list.draw_rect(window.x, window.y, window.w, window.h, theme.surface)
+    canvas.set_clip(window.x, window.y, window.w, window.h)
+    for route in world_map.routes { screen.view.for_each_dash(route, 6.0, 6.0, { a, b => canvas.draw_list.draw_line(a.x, a.y, b.x, b.y, 1.5, theme.muted_text) }) }
+    for place in world_map.places.list {
+        let at = screen.view.to_canvas(place.position)
+        if place.discovered { canvas.draw_list.draw_ring(at.x, at.y, 5.0, 1.5, if place.visited { theme.text } else { theme.muted_text }) }
+    }
+    for i in 0..world_map.layers.len() {
+        let layer: view map.Layer<M> = world_map.layers[i]
+        for k in 0..layer.markers.len() {
+            if !layer.is_visible(k, screen.view.zoom) { continue }
+            let at = screen.view.to_canvas(layer.markers[k].position_at_zoom(screen.view.zoom))
+            let share = if i == screen.player_layer { screen.marker_fades.opacity(layer.markers[k].id, now) } else { 1.0 }
+            canvas.draw_list.draw_circle(at.x, at.y, 4.0 * share, if i == screen.player_layer { theme.accent } else { theme.hostile })
+        }
+    }
+    for leaving in screen.marker_fades.fading_out {
+        let at = screen.view.to_canvas(leaving.position)
+        canvas.draw_list.draw_circle(at.x, at.y, 4.0 * leaving.opacity(now), theme.accent)
+    }
+    for label in screen.labels.labels {
+        let place: view map.Place<P> = world_map.places.list[label.id]
+        let at = screen.view.to_canvas(label.position)
+        if place.discovered { let _ = canvas.draw_text(at.x, at.y + label.bounds.y + 12.0, place.name, 10.0, 600, 0.0, theme.text.fade(label.opacity(now)), .Center) }
+    }
+    let home = screen.view.to_canvas(screen.view.home_position)
+    canvas.draw_list.draw_circle(home.x, home.y, 5.0, theme.text)
+    screen.view.draw_crosshair(mut canvas, theme.text)
+    canvas.clear_clip()
+    for i in 0..screen.layer_names.len() {
+        let row = screen.legend.row_rects[i]
+        let hot = screen.hover.hovered == .Some(.LegendRow(i))
+        let ink = if world_map.layers[i].visible { theme.text } else { theme.muted_text }
+        canvas.draw_list.draw_rect(row.x, row.y, row.w, row.h, if hot { theme.raised_surface } else { theme.surface })
+        let _ = canvas.draw_text(row.x + 8.0, screen.legend.row_center_y(i) + 4.0, screen.layer_names[i], 11.0, 600, 0.0, ink, .Left)
+    }
+    let bar = screen.scale_bar.bar.current * screen.view.zoom
+    canvas.draw_list.draw_rect(window.x + 12.0, window.y + window.h - 12.0, bar, 2.0, theme.text)
+    let _ = canvas.draw_text(window.x + 12.0, window.y + window.h - 18.0, if screen.scale_bar.bar.current >= 1.0 { "${screen.scale_bar.bar.current.round().to_u64()}" } else { "${screen.scale_bar.bar.current}" }, 9.0, 600, 0.0, theme.muted_text, .Left)
+    screen.hover.popover.draw(mut canvas, now, false)
+    canvas.draw_list.alpha = was
+}
