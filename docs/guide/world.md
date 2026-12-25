@@ -163,17 +163,23 @@ ground.draw(surface_pass.pass, app.renderer.view)
 
 - `terrain` is a `landscape.Terrain` that starts at x 0 and z 0. `cache_key` must change with the heights.
 - The config needs the shader file `landscape_ground` and the header `landscape_view.shader_header()`, and `main` provides `asset_cache.Pages` too.
-- The hills cast shadows when the game draws them into the shadow map of the sun. `Scene.ground_heights` keeps the map sharp under a low sun:
+- The hills cast shadows when the game draws them into the shadow maps of the sun. There are four, one for each distance from the camera, and each has a pass of its own. `Scene.ground_heights` tells the renderer where the ground is, so that the maps fit it:
 
 ```blood
 let ground_heights = landscape_view.ground_heights_near(terrain, app.renderer.view, focus_point)
 let scene = application.Scene { focus_point, sky, ground_heights: .Some(ground_heights) }
+if ground.take_shape_change() { app.renderer.renew_shadows() }
 let shadow_pass = app.begin_shadow_pass(context.frame, scene)
-ground.draw_shadows(shadow_pass.pass, app.renderer.sun_view(), app.renderer.view, terrain)
+for cascade in 0..shadows.CASCADE_COUNT {
+    let .Some(pass) = app.begin_cascade(mut shadow_pass, cascade) else { continue }
+    ground.draw_shadows(pass, app.renderer.sun_view(cascade), app.renderer.view, terrain, cascade)
+    pass.end()
+}
 let surface_pass = app.draw_surfaces(context.frame, move shadow_pass)
 ```
 
-- The shadows reach 1.6 times the distance from the camera to the focus point, and at most 420 metres.
+- A map stays as it is until the camera has moved far enough, the sun has moved, or a still model has changed. `begin_cascade` gives a pass only for a map that is drawn again. So the game draws only still things there. When one of them changes that only the game knows, it calls `app.renderer.renew_shadows()`.
+- The shadows reach 100 metres from the camera, or 1.6 times the distance from the camera to the focus point if that is more, up to 420. `app.renderer.shadow_distance` sets another distance. `ground_heights_near` takes the same number.
 - `samples/mountains` shows all of this on a ground of two kilometres.
 
 ### A large ground behind a loading page

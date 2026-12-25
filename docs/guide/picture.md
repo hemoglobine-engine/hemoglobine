@@ -172,7 +172,18 @@ app.renderer.lights.add_dynamic(lighting.Light { owner_id: CAR_OWNER, ..lighting
 
 - `cone_angle` is the angle from the middle of a beam to its rim, in radians. The beam gets weaker toward the rim. An angle of 0 gives light to all sides.
 - `is_omnidirectional` also gives shadows above the lamp. Leave it off for a lamp below a ceiling, and it needs less.
-- The nearest 12 lamps count. `app.renderer.lights.dropped_count` says how many were left out.
+- A scene can hold any number of lamps. A frame lights with the 1024 most important ones in view, and `app.renderer.lights.dropped_count` says how many it left out. A pixel only pays for the lamps whose range reaches its part of the view, so keep `range` short.
+- `falloff: .InverseSquare` gives `color / distance²`, as a real lamp does. It is much brighter close to the lamp than the ready lights, which have `.Soft`.
+- `radius` is the size of a round lamp and `tube` the way from one end of a long lamp to the other, in meters. A smooth surface then mirrors the lamp as large as it is. The shadow does not get softer from it:
+
+```blood
+let ceiling_light = lighting.Light { radius: 0.02, tube: math.Vec3.X.scale(1.2), falloff: .InverseSquare, ..lighting.Light.lamp(position) }
+```
+
+- Every lamp but one with `is_fire` can cast shadows. It gets room in the shadow map by its size on the screen, and none when its shadow would be too small to see. A lamp that gets or loses its room fades its shadow in or out.
+- The shadows of still things are drawn again only when the lamp or something still in its light has changed. The renderer notices this itself. A frame draws them for two lamps that shine to all sides, or for 12 beams, and the others wait for the next frames with their old shadows. So many lamps that move at once have late shadows. A lamp that has just come into the view does not wait, and neither does one near a thing whose `is_moving` has changed.
+- Characters and instances with `is_moving` get a new shadow in each frame, from every lamp that they come near. An instance that moves without `is_moving` counts as a changed still thing, so it can meet its own late shadow.
+- An instance that belongs to a lamp takes the `owner_id` of the lamp. With `is_moving` its moves do not count as a change either.
 
 ## Posing a figure of rigid parts
 

@@ -17,7 +17,7 @@ struct Lighting { constant View& view; constant SkyData& sky_colors; constant Re
 static inline ReflectedLight reflected_light(Lighting light, SurfacePoint surface, float3 to_eye, Open sky) {
     ReflectedLight around = light_from_all_sides(light.view, light.sky_colors, light.settings, light.around, surface, to_eye, sky), sum = { around.diffuse, float3(0) };
     add_sun(sum, light.view, light.sky_colors, light.sun, surface, to_eye);
-    add_lamps(sum, light.lamps, light.around, surface, to_eye, sky);
+    add_lamps(sum, light.view, light.lamps, light.around, surface, to_eye, sky);
     if (surface.has_material) sum.shine *= all_bounces(light.around, surface, to_eye);
     sum.shine += around.shine;
     return sum;

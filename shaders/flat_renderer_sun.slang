@@ -6,8 +6,7 @@
 [ForceInline] void add_sun(inout ReflectedLight sum, SurfacePoint surface, float3 to_eye) {
     float facing = dot(surface.normal, view.sun.xyz);
     if (facing <= 0) return;
-    float3 receiver = surface.position + surface.normal * (1.5 * sun.static_texel * (1 - facing));
-    float open = sunlight(receiver, surface.normal, view_depth(surface.position)) * smoothstep(0.0, 0.08, facing);
+    float open = sunlight(surface.position, surface.normal, view_depth(surface.position)) * smoothstep(0.0, 0.08, facing);
     ArrivingLight light = { view.sun.xyz, sky_colors.sun.rgb * facing * open };
     add_light(sum, surface, to_eye, light);
 }

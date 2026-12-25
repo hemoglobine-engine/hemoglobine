@@ -25,6 +25,25 @@
     }
 }
 
+// The same for one layer of an array.
+[ForceInline] float compare_layer_depth(DepthTexture2DArray depth_maps, float2 place, int layer, float depth) {
+    __target_switch {
+    case metal:
+        __requirePrelude("constexpr sampler shadow_sampler(filter::linear, address::clamp_to_edge, compare_func::greater_equal);");
+        __intrinsic_asm "$0.sample_compare(shadow_sampler, $1, uint($2), $3)";
+    default: return depth_maps.SampleCmpLevelZero(shadow_sampler_slot, float3(place, layer), depth);
+    }
+}
+
+[ForceInline] float4 gather_layer_depths(DepthTexture2DArray depth_maps, float2 place, int layer) {
+    __target_switch {
+    case metal:
+        __requirePrelude("constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);");
+        __intrinsic_asm "$0.gather(nearest_sampler, $1, uint($2))";
+    default: return depth_maps.Gather(nearest_sampler_slot, float3(place, layer));
+    }
+}
+
 // Only the largest mip level.
 [ForceInline] float4 sample_linear(Texture2D<float4> image, float2 place) {
     __target_switch {

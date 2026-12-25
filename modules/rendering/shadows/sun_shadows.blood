@@ -1,79 +1,121 @@
 namespace shadows
 
-pub const SHADOW_MAP_SIZE: u64 = 2048
-priv const MIN_HALF_EXTENT: f32 = 4.0
-priv const EDGE_TEXELS: f32 = 24.0
-// The size changes in steps, so the shadows do not flicker while the camera moves.
-priv const SIZE_STEP: f32 = 0.05
-priv const CENTER_STEP_TEXELS: f32 = 32.0
+// The maps of the cascades nearer than this one are renewed in the frame that asks for it. The others take turns, one in each frame, while their old maps still cover what the camera sees. No source.
+priv const FIRST_WAITING_CASCADE: u64 = 2
 
-@derive(Copy) pub struct HeightRange { pub min: f32, pub max: f32 }
-
-pub fn HeightRange.join(range: HeightRange, other: HeightRange) -> HeightRange { HeightRange { min: std.f32.min(range.min, other.min), max: std.f32.max(range.max, other.max) } }
-
+// The shadows of the sun, in cascades: each has a map for what stands still and one for what moves, and each reaches further from the camera with larger texels.
+// The map of the still things stays from frame to frame. It is drawn again when its place, the sun or a still thing has changed.
 pub struct SunShadows {
-    pub static_map: platform.Texture
-    pub dynamic_map: platform.Texture
+    pub still_maps: platform.Texture
+    pub moving_maps: platform.Texture
+    priv cascades: Vec<Cascade>
     priv data: SunShadowData
 }
 
+priv struct Cascade {
+    // What draws into the maps of the cascade. It lies at the place of the drawn map.
+    view: camera.View
+    // Nothing is drawn yet without it.
+    drawn: Option<CascadePlace> = .None
+    has_change: bool = false
+    // It may not wait for its turn.
+    is_urgent: bool = false
+    is_renewed: bool = false
+    waiting_frames: u64 = 0
+}
+
 pub fn SunShadows.new(gpu: platform.Gpu) -> SunShadows needs { platform.Rt } {
+    let maps = platform.TextureDescriptor { format: .Depth32F, w: SHADOW_MAP_SIZE, h: SHADOW_MAP_SIZE, shape: .Array(CASCADE_COUNT), target: true }
     SunShadows {
-        static_map: gpu.create_texture(.Depth32F, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, true, false, .Private),
-        dynamic_map: gpu.create_texture(.Depth32F, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, true, false, .Private),
+        still_maps: gpu.create_texture_with(maps), moving_maps: gpu.create_texture_with(maps), cascades: [Cascade { view: camera.View.new() } for _ in 0..CASCADE_COUNT]
         data: SunShadowData {
-            static_matrix: NO_MATRIX, static_texel: 0.0, static_bias: 0.0, static_range: 0.0, uv_texel: 1.0 / SHADOW_MAP_SIZE.to_f32(),
-            dynamic_matrix: NO_MATRIX, dynamic_texel: 0.0, dynamic_depth: 0.0, dynamic_bias: 0.0, has_dynamic: 0.0
+            cascades: [NO_CASCADE; 4], far_distances: std.simd.f32x4.splat(0.0), blend_starts: std.simd.f32x4.splat(0.0), uv_texel: 1.0 / SHADOW_MAP_SIZE.to_f32(), spare: 0.0, reserved: std.simd.f32x2.splat(0.0)
         }
     }
 }
 
 pub fn SunShadows.bind(sun_shadows: SunShadows, pass: platform.RenderPass) needs { platform.Rt } {
     pass.set_fragment_value(DATA_SLOT, sun_shadows.data)
-    pass.set_fragment_texture(STATIC_MAP_SLOT, sun_shadows.static_map)
-    pass.set_fragment_texture(DYNAMIC_MAP_SLOT, sun_shadows.dynamic_map)
+    pass.set_fragment_texture(STILL_MAPS_SLOT, sun_shadows.still_maps)
+    pass.set_fragment_texture(MOVING_MAPS_SLOT, sun_shadows.moving_maps)
 }
 
-pub fn static_reach(view: camera.View, focus: math.Vec3, min_reach: f32) -> f32 {
-    round_up_size(std.f32.clamp(1.6 * view.cam.eye.sub(focus).length(), min_reach, 420.0))
-}
+pub fn SunShadows.view(sun_shadows: SunShadows, cascade: u64) -> view camera.View { sun_shadows.cascades[cascade].view }
 
-priv fn round_up_size(size: f32) -> f32 { std.f32.exp((std.f32.ln(size) / SIZE_STEP).ceil() * SIZE_STEP) }
+pub fn SunShadows.texel_size(sun_shadows: SunShadows, cascade: u64) -> f32 { sun_shadows.data.cascades[cascade].texel }
 
-pub fn SunShadows.update_static_view(mut sun_shadows: SunShadows, mut out: camera.View, view: camera.View, sun: math.Vec3, focus: math.Vec3, min_reach: f32 = 60.0, heights: Option<HeightRange> = .None) {
-    let reach = static_reach(view, focus, min_reach)
-    let radius = 0.74 * reach
-    let step = radius / 8.0
-    let half = radius + step
-    let back = sun
-    let right = math.Vec3.Y.cross(back).normalize_or_zero()
-    let up = back.cross(right)
-    let cx = (focus.dot(right) / step).round() * step
-    let cy = (focus.dot(up) / step).round() * step
-    let stretch: f32 = 1.0
-    if heights is .Some(range) {
-        let low = std.f32.clamp(range.min - focus.y, -radius, 0.0) * up.y
-        let high = std.f32.clamp(range.max - focus.y, 0.0, radius) * up.y
-        let center_step = CENTER_STEP_TEXELS / SHADOW_MAP_SIZE.to_f32()
-        let needed_half = (radius * std.f32.abs(sun.y) + (high - low) * 0.5) / (1.0 - center_step)
-        let vertical_half = std.f32.min(round_up_size(needed_half), half)
-        let vertical_step = 2.0 * vertical_half * center_step
-        cy = ((focus.dot(up) + (low + high) * 0.5) / vertical_step).round() * vertical_step
-        stretch = half / vertical_half
+// Tells if `update` wants the map of the still things drawn again in this frame.
+pub fn SunShadows.is_renewed(sun_shadows: SunShadows, cascade: u64) -> bool { sun_shadows.cascades[cascade].is_renewed }
+
+// A still thing in the maps of the cascade has changed.
+pub fn SunShadows.mark_changed(mut sun_shadows: SunShadows, cascade: u64) { sun_shadows.cascades[cascade].has_change = true }
+
+// A thing in the maps of the cascade has come to rest or has begun to move. The moving map follows at once, so the still one may not wait for its turn.
+pub fn SunShadows.mark_urgent(mut sun_shadows: SunShadows, cascade: u64) { sun_shadows.cascades[cascade].is_urgent = true }
+
+// The next `update` renews all cascades at once.
+pub fn SunShadows.renew_all(mut sun_shadows: SunShadows) { for cascade in mut sun_shadows.cascades { cascade.is_urgent = true } }
+
+pub fn SunShadows.set_moving(mut sun_shadows: SunShadows, cascade: u64, has_moving: bool) { sun_shadows.data.cascades[cascade].has_moving = if has_moving { 1.0 } else { 0.0 } }
+
+// Fits the cascades to what the camera sees up to `reach` meters, and decides which maps are drawn again. `heights` holds everything that takes or throws a shadow there.
+pub fn SunShadows.update(mut sun_shadows: SunShadows, view: camera.View, sun: math.Vec3, reach: f32, heights: Option<HeightRange>) {
+    let top: Option<f32> = if heights is .Some(range) { .Some(range.max) } else { .None }
+    let near = nearest_depth(view, reach, top)
+    let ends = split_distances(near, reach)
+    let blends = blend_distances(near, ends)
+    sun_shadows.data.far_distances = std.simd.f32x4.from_array(ends)
+    sun_shadows.data.blend_starts = std.simd.f32x4.from_array(blends)
+    let places: [Option<CascadePlace>; 4] = [.None; 4]
+    let next_turn: Option<u64> = .None
+    let longest: u64 = 0
+    let has_late_cascade = false
+    for i in 0..CASCADE_COUNT {
+        let slice = fit_slice(view, if i == 0 { near } else { blends[i - 1] }, ends[i])
+        let room = room_towards_sun(slice, sun, reach, heights)
+        let cascade: view Cascade = sun_shadows.cascades[i]
+        let place = CascadePlace.new(slice, sun, room, cascade.drawn)
+        places[i] = .Some(place)
+        let is_needed = if cascade.drawn is .Some(drawn) { cascade.is_urgent || !drawn.covers(slice, room) } else { true }
+        let is_wanted = if cascade.drawn is .Some(drawn) { cascade.has_change || !place.is_same(drawn) } else { true }
+        let is_renewed = is_needed || (is_wanted && i < FIRST_WAITING_CASCADE)
+        let waiting_frames = if is_wanted && !is_renewed { cascade.waiting_frames + 1 } else { 0 }
+        if is_renewed && i >= FIRST_WAITING_CASCADE { has_late_cascade = true }
+        if waiting_frames > longest {
+            longest = waiting_frames
+            next_turn = .Some(i)
+        }
+        sun_shadows.cascades[i].is_renewed = is_renewed
+        sun_shadows.cascades[i].waiting_frames = waiting_frames
     }
-    let room = radius * 2.0 + 60.0
-    let cz = (focus.dot(back) / step).round() * step
-    let texel = 2.0 * half / SHADOW_MAP_SIZE.to_f32()
+    if next_turn is .Some(i) && !has_late_cascade {
+        sun_shadows.cascades[i].is_renewed = true
+        sun_shadows.cascades[i].waiting_frames = 0
+    }
+    for i in 0..CASCADE_COUNT { sun_shadows.place_cascade(i, view, places[i]) }
+}
+
+priv fn SunShadows.place_cascade(mut sun_shadows: SunShadows, i: u64, view: camera.View, wanted: Option<CascadePlace>) {
+    if sun_shadows.cascades[i].is_renewed {
+        sun_shadows.cascades[i].drawn = wanted
+        sun_shadows.cascades[i].has_change = false
+        sun_shadows.cascades[i].is_urgent = false
+    }
+    let .Some(place) = sun_shadows.cascades[i].drawn else { return }
+    let to_map = place.set_view(mut sun_shadows.cascades[i].view, view)
+    sun_shadows.data.cascades[i] = CascadeData { to_map, texel: place.texel(), depth: place.depth(), ..sun_shadows.data.cascades[i] }
+}
+
+// The shaders of a shadow pass also read the time and the camera, so the view is new in each frame.
+priv fn CascadePlace.set_view(place: CascadePlace, mut out: camera.View, view: camera.View) -> [simd<f32, 4>; 4] {
     out.cam = view.cam
     out.w = SHADOW_MAP_SIZE.to_f32()
     out.h = SHADOW_MAP_SIZE.to_f32()
-    sun_shadows.data.static_matrix = shadow_map_matrix(out.set_orthographic(view, camera.OrthographicVolume {
-        right, up: up.scale(stretch), back, center: math.Vec2.new(cx, cy * stretch), half_size: half, depth: 2.0 * room, depth_offset: 0.5 - cz / (2.0 * room)
+    let half = place.half_size()
+    let depth = place.depth()
+    shadow_map_matrix(out.set_orthographic(view, camera.OrthographicVolume {
+        right: place.right, up: place.up, back: place.back, center: math.Vec2.new(place.center.x, place.center.y), half_size: half, depth, depth_offset: (half - place.center.z) / depth
     }))
-    let k = std.f32.clamp(0.5 / std.f32.max(sun.y, 0.001), 1.0, 4.0)
-    sun_shadows.data.static_texel = texel
-    sun_shadows.data.static_bias = 0.03 * k / 100.0 * (2.0 * radius + 20.0) * 1.5 / (2.0 * room)
-    sun_shadows.data.static_range = reach
 }
 
 priv fn shadow_map_matrix(rows: [[f32; 4]; 4]) -> [simd<f32, 4>; 4] {
@@ -83,63 +125,4 @@ priv fn shadow_map_matrix(rows: [[f32; 4]; 4]) -> [simd<f32, 4>; 4] {
         columns[c] = platform.float4(rows[0][c] * 0.5 + one, rows[1][c] * -0.5 + one, rows[2][c], rows[3][c])
     }
     columns
-}
-
-pub fn SunShadows.texel_size(sun_shadows: SunShadows) -> f32 { sun_shadows.data.static_texel }
-
-pub struct DynamicCasters {
-    pub view: camera.View
-    pub max_depth: f32
-    priv spheres: Vec<(f32, math.Vec4)>
-}
-
-pub fn DynamicCasters.new() -> DynamicCasters { DynamicCasters { view: camera.View.new(), max_depth: -1.0e9, spheres: Vec.with_capacity(256) } }
-
-pub fn DynamicCasters.clear(mut dynamic_casters: DynamicCasters) { dynamic_casters.spheres.clear() }
-
-pub fn DynamicCasters.add(mut dynamic_casters: DynamicCasters, center: math.Vec3, radius: f32, depth: f32) {
-    dynamic_casters.spheres.push((depth, math.Vec4.new(center.x, center.y, center.z, radius)))
-}
-
-pub fn DynamicCasters.update_view(mut dynamic_casters: DynamicCasters, mut sun_shadows: SunShadows, view: camera.View, light: camera.View, sun: math.Vec3) {
-    dynamic_casters.max_depth = -1.0e9
-    dynamic_casters.view.cam = view.cam
-    dynamic_casters.view.w = SHADOW_MAP_SIZE.to_f32()
-    dynamic_casters.view.h = SHADOW_MAP_SIZE.to_f32()
-    sun_shadows.data.has_dynamic = 0.0
-    if dynamic_casters.spheres.len() == 0 || sun.y <= 0.0 { return }
-    dynamic_casters.spheres.sort_by { a, b => std.Ord.cmp((a.0 * 1000.0).to_i64(), (b.0 * 1000.0).to_i64()) }
-    let right = math.Vec3.Y.cross(sun).normalize_or_zero()
-    let up = sun.cross(right)
-    let lo = math.Vec3.new(1.0e9, 1.0e9, 1.0e9)
-    let hi = lo.scale(-1.0)
-    let half: f32 = 0.0
-    let free = 1.0 - 2.0 * EDGE_TEXELS / SHADOW_MAP_SIZE.to_f32()
-    for i in 0..dynamic_casters.spheres.len() {
-        let (depth, b) = dynamic_casters.spheres[i]
-        let c = math.Vec3.new(b.x, b.y, b.z)
-        let p = math.Vec3.new(c.dot(right), c.dot(up), c.dot(sun))
-        let r = math.Vec3.new(b.w, b.w, b.w)
-        let a = lo.min(p.sub(r))
-        let z = hi.max(p.add(r))
-        let need = std.f32.max(std.f32.max(z.x - a.x, z.y - a.y) * 0.5 / free, MIN_HALF_EXTENT)
-        let most = std.f32.max(0.01, 1.0 / view.pixels_per_meter(std.f32.max(dynamic_casters.spheres[0].0, 0.5))) * SHADOW_MAP_SIZE.to_f32() * 0.5
-        if i > 0 && need > most { break }
-        lo = a
-        hi = z
-        half = need
-        dynamic_casters.max_depth = depth
-    }
-    half = std.f32.exp((std.f32.ln(half) / 0.1735).ceil() * 0.1735)
-    let texel = 2.0 * half / SHADOW_MAP_SIZE.to_f32()
-    let cx = ((lo.x + hi.x) * 0.5 / texel).round() * texel
-    let cy = ((lo.y + hi.y) * 0.5 / texel).round() * texel
-    let depth = hi.z - lo.z
-    sun_shadows.data.dynamic_matrix = shadow_map_matrix(dynamic_casters.view.set_orthographic(light, camera.OrthographicVolume {
-        right, up, back: sun, center: math.Vec2.new(cx, cy), half_size: half, depth, depth_offset: -lo.z / depth
-    }))
-    sun_shadows.data.dynamic_texel = texel
-    sun_shadows.data.dynamic_depth = depth
-    sun_shadows.data.dynamic_bias = 0.015 + texel * std.f32.clamp(1.0 / std.f32.max(sun.y, 0.001), 1.0, 6.0)
-    sun_shadows.data.has_dynamic = 1.0
 }

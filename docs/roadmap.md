@@ -52,7 +52,7 @@ These files must compile without an edit. So every public call that they use kee
 | What a surface is | `flat_renderer_surface.slang`* | `SurfaceOutput` for the targets, `SurfacePoint` for the light, `read_surface`, `surface_point` |
 | How it answers to light | `flat_renderer_reflection.slang`* | `ArrivingLight`, `ReflectedLight`, `add_light`, `gloss`, `fresnel`. For a real material `diffuse_color`, `material_gloss`, `mirrored_share`, `all_bounces`, `mirrored_opening` |
 | The sun and its shadow | `flat_renderer_sun.slang`*, `shadows.slang`* | `add_sun`, `sunlight` |
-| Lamps and their shadows | `flat_renderer_lamps.slang`*, `lighting.slang`* | `add_lamps`, `lamp_open` |
+| Lamps and their shadows | `flat_renderer_lamps.slang`*, `lighting.slang`* | `add_lamps`, `lamps_in_glass`, `lamp_open`, `lamp_reflection` |
 | Light of the sky, and what the ground and the walls throw back | `flat_renderer_ambient.slang`*, `skylight.slang` | `open_sky_at`, `open_sky_over`, `ambient_light`, `lamp_light_from_walls`, `mirrored_sky`. For a real material `light_from_surroundings` |
 | What a point in the open sees around it, for real materials | `surroundings.slang`*, `environment_light.slang`, `flat_renderer_surroundings.slang` | `light_from`, `light_onto`, `reflectance_parts`, and the entry points that make what they read |
 | The haze of the air | `flat_renderer_mist.slang`* | `mist_kept`, `misted` |
@@ -142,10 +142,11 @@ Fragment buffers:
 | 9 | Outlines | `model_renderer` | `flat_renderer_outlines` |
 | 10 | The ground | `landscape_view` | `landscape_ground` |
 | 11 | Settings of the picture | `flat_renderer` | `flat_renderer`, `lake`, `falling_weather` |
-| 12 | Shadow of the sun | `shadows` | `flat_renderer`, `lake` |
-| 13 | Lamps | `lighting` | `flat_renderer` |
+| 13 | The clusters of the lamps | `lighting` | `flat_renderer` |
 | 14, 15 | Fog of war, its levels | `flat_renderer` | `flat_renderer`, `lake`, `falling_weather` |
 | 16 | Numbers of a material | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
+| 18 | Cascades of the sun | `shadows` | `flat_renderer`, `lake` |
+| 20, 21, 22 | Lamps, the list of each cluster, the shadow tiles of the lamps | `lighting` | `flat_renderer` |
 | 23 | Light from the surroundings on a matt surface | `environment_light` | `surroundings`, for `flat_renderer` |
 | 24 | The face of the cube map that is drawn | `flat_renderer` | `flat_renderer_surroundings` |
 | 29 | Size of the output | `flat_renderer` | `flat_renderer`, `flat_renderer_outlines` |
@@ -166,11 +167,11 @@ Fragment textures:
 | 0 | Colours of the ground | `landscape_view` | `landscape_ground` |
 | 0 to 3 | Glyphs, grain, picture, glyphs as distances | `game_ui` | `ui` |
 | 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
-| 15, 17 | Static and moving shadows of the sun | `shadows` | `flat_renderer`, `lake` |
-| 19 | Shadows of the lamps | `lighting` | `flat_renderer` |
+| 19, 36 | Still and moving shadows of the lamps, with a layer for each page of tiles | `lighting` | `flat_renderer` |
 | 20 | Exposure of the last frame | `flat_renderer` | `flat_renderer` |
 | 24 to 29 | Maps of a material: base colour, normal, surface, occlusion, emission, transmission | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
 | 30 | Smaller mip levels of the light, behind rough glass | `model_renderer`, bound by `flat_renderer` | `flat_renderer_materials` |
+| 32, 33 | Still and moving shadows of the sun, with a layer for each cascade | `shadows` | `flat_renderer`, `lake` |
 | 40, 41 | What a surface mirrors of its surroundings, the table of its reflectance | `environment_light` | `surroundings`, for `flat_renderer` |
 
 Compute buffers:
@@ -218,14 +219,14 @@ These ranges are reserved, with the same numbers for vertex, fragment and comput
 | For | Buffers | Textures | Samplers |
 |---|---|---|---|
 | Materials | 16, 17 | 24 to 31 | 0, 1 |
-| Cascades | 18, 19 | 32 to 35 | 2 |
-| Clustered lamps | 20 to 22 | 36 to 39 | 3 |
+| Cascades, beside the slots above | 19 | 34, 35 | 2 |
+| Clustered lamps, beside the slots above | | 37 to 39 | 3 |
 | Probes | 23, 24 | 40 to 47 | 4 |
 | Atmosphere | 25 | 48 to 51 | 5 |
 | Fog volumes | 26, 27 | 52 to 55 | 6 |
 | Ambient occlusion | 28 | 56, 57 | 7 |
 
-Buffer 30 and the textures 21 to 23 and from 58 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
+Buffers 12 and 30 and the textures 15, 17, 21 to 23 and from 58 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
 
 ## The editor
 
@@ -297,7 +298,7 @@ These come from trials with Slang 2026.24.2 on an M5. SPIR-V was checked with `s
 | `AppendStructuredBuffer` | Binds the wrong buffers without a word | `RWStructuredBuffer` and an `Atomic<uint>` in the arguments of the draw |
 | Size of a compute group | The Metal text does not hold it, and `ComputePipeline.threads_per_group` gives another one | The caller passes the numbers of `[numthreads]` |
 | Samplers in the shader | `SamplerState { Filter = ... }` is refused | `__target_switch` with `__requirePrelude("constexpr sampler ...;")` and `__intrinsic_asm "$0.sample_compare(name, $1, $2)"` for Metal, as `samplers.slang` does |
-| `Gather` on a `DepthTexture2D` | Does not compile | `__intrinsic_asm "$0.gather(name, $1)"` for Metal |
+| `Gather` on a `DepthTexture2D` or a `DepthTexture2DArray` | Does not compile | `__intrinsic_asm "$0.gather(name, $1)"` for Metal. On an array the layer follows as `uint($2)`, in `sample_compare` too |
 | `Texture2D all[]`, `ResourceDescriptorHeap` | Does not compile | `DescriptorHandle<Texture2D<float4>>` in the rows of a buffer, 8 bytes on both targets |
 | `RayDesc` beside a `DescriptorHandle` | Does not compile | Declare the struct with `__requirePrelude` |
 | `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH` | Ignored without a word | `accept_any_intersection(true)` in a function for Metal |

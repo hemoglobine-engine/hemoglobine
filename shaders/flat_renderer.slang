@@ -158,7 +158,7 @@ float4 glass_fs(GlassV in) : SV_Target {
     float3 to_eye = direction_to_eye(in.p), n = dot(in.n, to_eye) < 0 ? -in.n : in.n;
     float mirrored = fresnel(saturate(dot(n, to_eye)));
     float3 c = sky_with_sun(reflect(-to_eye, n), SUN_DISC_IN_GLASS);
-    float4 glass = float4(c * mirrored, mirrored + GLASS_ABSORPTION * (1 - mirrored)) * mist_kept(length(in.p - view.eye.xyz));
+    float4 glass = float4(c * mirrored + lamps_in_glass(in.p, n, to_eye), mirrored + GLASS_ABSORPTION * (1 - mirrored)) * mist_kept(length(in.p - view.eye.xyz));
     return fogged(with_instance_light(glass, instance_light(in.p, in.emissive, in.flash)), in.p) * in.opacity;
 }
 
