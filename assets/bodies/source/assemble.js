@@ -6,7 +6,7 @@ import { cuts, put, LEVELS } from './build.js';
 const D = bpy.data, C = bpy.context;
 const flip = p => [-p[0], p[1], p[2]];
 
-function decimated(bulk, name, triangles) {
+export function decimated(bulk, name, triangles) {
   const ob = D.objects.get(name);
   const old = ob.modifiers.get('less');
   if (old) ob.modifiers.remove(old);
@@ -50,7 +50,7 @@ function zip(pos, a, b) {
   return out;
 }
 
-function sphere(center, radius, rings) {
+export function sphere(center, radius, rings) {
   const pos = [], tris = [], n = rings * 2;
   for (let i = 0; i <= rings; i++) for (let k = 0; k < n; k++) {
     const u = Math.PI * i / rings, v = 2 * Math.PI * k / n;
