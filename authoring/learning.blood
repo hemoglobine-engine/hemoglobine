@@ -1,0 +1,377 @@
+namespace authoring
+
+// A clip that a person corrected: the source before the first correction, the source of now, and the style with which it was built then.
+@derive(std.Json) pub struct Lesson { pub first: ClipSource, pub corrected: ClipSource, pub style: Style, pub approved: bool = false }
+
+pub fn Lesson.fits(lesson: Lesson, source: ClipSource) -> bool { lesson.approved && std.json.encode(lesson.corrected) == std.json.encode(source) }
+
+pub fn lesson_path(assets: str, name: str) -> str { "$assets/animation/lessons/$name.json" }
+
+pub fn read_lesson(assets: str, name: str) -> Option<Lesson> needs { std.sys.Fs } fails { std.sys.IoError, records.BadRecord } {
+    let path = lesson_path(assets, name)
+    if !std.sys.Fs.exists(path)? { return .None }
+    .Some(records.load(path)?)
+}
+
+pub fn Lesson.write(lesson: Lesson, assets: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$assets/animation/lessons")?
+    std.sys.Fs.write_atomic(lesson_path(assets, lesson.corrected.name), std.bytes.of_str(std.json.encode(lesson)))?
+}
+
+pub fn approved_lessons(assets: str) -> Vec<Lesson> needs { std.sys.Fs } fails { std.sys.IoError, records.BadRecord } {
+    let out: Vec<Lesson> = []
+    if !std.sys.Fs.exists("$assets/animation/lessons")? { return out }
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list("$assets/animation/lessons")? { if entry.name.ends_with(".json") { names.push(entry.name.clone()) } }
+    names.sort()
+    for name in names {
+        let lesson: Lesson = records.load("$assets/animation/lessons/$name")?
+        if lesson.approved { out.push(move lesson) }
+    }
+    out
+}
+
+// An approved clip is always built with the style of its approval, so learning never changes what a person approved.
+pub fn Kit.kit_for(kit: Kit, source: ClipSource, lesson: Option<Lesson>) -> Kit {
+    if lesson is .Some(own) { if own.fits(source) { return kit.with_style(own.style) } }
+    kit.clone()
+}
+
+@derive(Copy, Eq) pub enum Place { Peak, Settle, LookLead, Delay(u64), Frequency(u64), Damping(u64), Stiffness(u64), Crouch(u64), Angle(u64, u64) }
+
+// A number of the style that learning may change. `spread` is how far it plausibly lies from its value of now.
+pub struct Trait { pub name: str, pub place: Place, pub spread: f32, pub least: f32, pub most: f32 }
+
+pub struct Change { pub name: str, pub from: f32, pub to: f32 }
+pub struct Learned { pub style: Style, pub changes: Vec<Change>, pub before: Vec<f32>, pub after: Vec<f32>, pub unseen: Vec<(f32, f32)>, pub tempo: f32 }
+
+priv const SAMPLES: u64 = 32
+priv const RATE: f32 = 60.0
+priv const NOISE: f32 = 0.01
+priv const EVIDENCE: f32 = 200.0
+priv const ROUNDS: u64 = 3
+priv const TOO_SMALL: f32 = 0.12
+priv const LEAST_ROOT: f64 = 1.0e-9
+priv const LOOK_ARM: f32 = 0.5
+
+pub fn Style.get(style: Style, place: Place) -> f32 {
+    match place {
+        .Peak => style.peak
+        .Settle => style.settle
+        .LookLead => style.look_lead
+        .Delay(g) => style.groups[g].delay
+        .Frequency(g) => style.groups[g].frequency
+        .Damping(g) => style.groups[g].damping
+        .Stiffness(g) => style.groups[g].stiffness
+        .Crouch(p) => style.postures[p].crouch
+        .Angle(p, a) => style.postures[p].angles[a].degrees
+    }
+}
+
+pub fn Style.set(mut style: Style, place: Place, value: f32) {
+    match place {
+        .Peak => { style.peak = value }
+        .Settle => { style.settle = value }
+        .LookLead => { style.look_lead = value }
+        .Delay(g) => { style.groups[g].delay = value }
+        .Frequency(g) => { style.groups[g].frequency = value }
+        .Damping(g) => { style.groups[g].damping = value }
+        .Stiffness(g) => { style.groups[g].stiffness = value }
+        .Crouch(p) => { style.postures[p].crouch = value }
+        .Angle(p, a) => { style.postures[p].angles[a].degrees = value }
+    }
+}
+
+pub fn Style.toward(style: Style, other: Style, share: f32) -> Style {
+    let out = style.clone()
+    for t in style.traits([p.name.clone() for p in style.postures]) { out.set(t.place, std.f32.lerp(style.get(t.place), other.get(t.place), share)) }
+    out
+}
+
+pub fn Style.traits(style: Style, postures: [str]) -> Vec<Trait> {
+    let out: Vec<Trait> = [
+        Trait { name: "peak", place: .Peak, spread: 0.05, least: 0.3, most: 0.6 }
+        Trait { name: "settle", place: .Settle, spread: 0.2, least: 0.0, most: 1.0 }
+        Trait { name: "look_lead", place: .LookLead, spread: 0.08, least: 0.0, most: 0.4 }
+    ]
+    for g in 0..style.groups.len() {
+        let group: view GroupStyle = style.groups[g]
+        out.push(Trait { name: "${group.group}.delay", place: .Delay(g), spread: 0.025, least: 0.0, most: 0.25 })
+        out.push(Trait { name: "${group.group}.frequency", place: .Frequency(g), spread: 1.0, least: 2.0, most: 12.0 })
+        out.push(Trait { name: "${group.group}.damping", place: .Damping(g), spread: 0.1, least: 0.45, most: 1.0 })
+        out.push(Trait { name: "${group.group}.stiffness", place: .Stiffness(g), spread: 0.3, least: 0.3, most: 3.0 })
+    }
+    for p in 0..style.postures.len() {
+        let posture: view Posture = style.postures[p]
+        if !records.among(postures, posture.name) { continue }
+        out.push(Trait { name: "${posture.name}.crouch", place: .Crouch(p), spread: 0.01, least: 0.0, most: 0.6 })
+        for a in 0..posture.angles.len() {
+            let own = posture.angles[a].degrees
+            out.push(Trait { name: "${posture.name}.${posture.angles[a].dof}", place: .Angle(p, a), spread: 6.0, least: own - 40.0, most: own + 40.0 })
+        }
+    }
+    out
+}
+
+pub fn Kit.with_style(kit: Kit, style: Style) -> Kit { Kit { rig: kit.rig.clone(), style: style.clone(), gestures: kit.gestures.clone(), props: kit.props.clone() } }
+
+// The places of the joints and of the gaze at some moments, in the key poses with their timing. The solver over the whole clip adds no style.
+priv fn trace_of(kit: Kit, source: ClipSource, times: [f32]) -> Vec<math.Vec3> fails { records.BadRecord } {
+    let rig: view skeleton.Skeleton = kit.rig
+    let plan = Plan.new(kit, source)?
+    let step = 1.0 / RATE
+    let count = std.num.max(std.f32.round(plan.length / step).to_u64(), 1) + 1
+    let frames = plan.timeline(kit, source.loops, step, count)
+    let pose = rig.rest_pose()
+    let out: Vec<math.Vec3> = []
+    for t in times {
+        let f = std.num.min((t / step).to_u64(), count - 2)
+        let u = std.f32.clamp(t / step - f.to_f32(), 0.0, 1.0)
+        let angles: Vec<f32> = [std.f32.lerp(frames[f][d], frames[f + 1][d], u) for d in 0..rig.dofs.len()]
+        rig.clamp(mut angles)
+        rig.apply(angles, mut pose)
+        for limb in rig.limbs { for bone in [limb.root, limb.joint, limb.end] { out.push(pose.global[bone.to_u64()].p) } }
+        out.push(pose.global[0].p)
+        let eye = rig.site_at(pose, rig.eye)
+        out.push(eye.p)
+        out.push(eye.p.add(eye.turn(math.Vec3.NEG_Z).scale(LOOK_ARM)))
+        for hand in rig.hands {
+            let palm = rig.site_at(pose, hand.palm)
+            out.push(palm.p.add(palm.turn(math.Vec3.NEG_Z).scale(0.1)))
+        }
+    }
+    out
+}
+
+priv fn length_of(source: ClipSource) -> f32 {
+    let last: view Key = source.keys[source.keys.len() - 1]
+    last.time + last.hold
+}
+
+priv fn marks_of(source: ClipSource) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for key in source.keys {
+        out.push(key.time)
+        out.push(key.time + key.hold)
+    }
+    out
+}
+
+// The same moments of both versions: key by key when they have the same keys, else by the share of the whole length.
+priv fn moments(first: ClipSource, corrected: ClipSource) -> (Vec<f32>, Vec<f32>) {
+    let long = length_of(corrected)
+    let there: Vec<f32> = [long * (i.to_f32() + 0.5) / SAMPLES.to_f32() for i in 0..SAMPLES]
+    if first.keys.len() != corrected.keys.len() { return ([t * length_of(first) / std.f32.max(long, 0.01) for t in there], move there) }
+    let a = marks_of(corrected)
+    let b = marks_of(first)
+    let here: Vec<f32> = []
+    for t in there {
+        let k: u64 = 1
+        while k + 1 < a.len() && a[k] < t { k += 1 }
+        let u = std.f32.clamp((t - a[k - 1]) / std.f32.max(a[k] - a[k - 1], 1.0e-4), 0.0, 1.0)
+        here.push(std.f32.lerp(b[k - 1], b[k], u))
+    }
+    (move here, move there)
+}
+
+struct Task { example: u64, style: Style }
+
+priv fn traces(kit: Kit, examples: [Lesson], times: [Vec<f32>], tasks: [Task]) -> Vec<Vec<math.Vec3>> needs { std.tasks.Tasks } fails { records.BadRecord } {
+    let made = std.tasks.par_map_dynamic(tasks, 1, { task => trace_of(kit.with_style(task.style), examples[task.example].first, times[task.example]) catch { _ => [] } })
+    for own in made { if own.len() == 0 { fail records.bad("a clip does not build with a style that learning tried") } }
+    made
+}
+
+priv fn mean_error(a: [math.Vec3], b: [math.Vec3]) -> f32 {
+    let sum: f64 = 0.0
+    for i in 0..a.len() { sum += a[i].sub(b[i]).length_sq().to_f64() }
+    std.f64.sqrt(sum / std.num.max(a.len(), 1).to_f64()).to_f32()
+}
+
+// What one example says about the traits: the normal equations of its error.
+priv struct Evidence { h: Vec<f64>, g: Vec<f64> }
+
+priv fn Evidence.of(base: [math.Vec3], goal: [math.Vec3], moved: [Vec<math.Vec3>], widths: [f32]) -> Evidence {
+    let n = moved.len()
+    let out = Evidence { h: Vec.filled(n * n, 0.0), g: Vec.filled(n, 0.0) }
+    let weight = (EVIDENCE / (NOISE * NOISE) / base.len().to_f32()).to_f64()
+    let row: Vec<math.Vec3> = Vec.filled(n, math.Vec3.ZERO)
+    for i in 0..base.len() {
+        for k in 0..n { row[k] = moved[k][i].sub(base[i]).scale(1.0 / widths[k]) }
+        let miss = goal[i].sub(base[i])
+        for a in 0..n {
+            out.g[a] += weight * row[a].dot(miss).to_f64()
+            for b in 0..=a { out.h[a * n + b] += weight * row[a].dot(row[b]).to_f64() }
+        }
+    }
+    for a in 0..n { for b in 0..a { out.h[b * n + a] = out.h[a * n + b] } }
+    out
+}
+
+// The change of the traits that explains the examples best and stays near the style of now. All in units of the spread.
+priv fn best_change(evidence: [Evidence], skip: u64, firm: f64, gone: [f32]) -> Vec<f32> {
+    let n = gone.len()
+    let h: Vec<f64> = Vec.filled(n * n, 0.0)
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+    for e in 0..evidence.len() {
+        if e == skip { continue }
+        for i in 0..h.len() { h[i] += evidence[e].h[i] }
+        for i in 0..n { x[i] += evidence[e].g[i] }
+    }
+    for i in 0..n {
+        h[i * n + i] += firm + LEAST_ROOT
+        x[i] -= firm * gone[i].to_f64()
+    }
+    if !ik.cholesky(mut h, n) { return Vec.filled(n, 0.0) }
+    ik.cholesky_solve(h, n, mut x)
+    [v.to_f32() for v in x]
+}
+
+priv fn styled(style: Style, traits: [Trait], gone: [f32]) -> Style {
+    let out = style.clone()
+    for k in 0..traits.len() {
+        if gone[k] == 0.0 { continue }
+        out.set(traits[k].place, std.f32.clamp(style.get(traits[k].place) + gone[k] * traits[k].spread, traits[k].least, traits[k].most))
+    }
+    out
+}
+
+priv fn middle_of(mut values: Vec<f32>) -> f32 {
+    if values.len() == 0 { return 1.0 }
+    // No ratio is negative, so the bits sort like the numbers.
+    values.sort_by { a, b => std.Ord.cmp(a.to_bits(), b.to_bits()) }
+    values[values.len() / 2]
+}
+
+// How much longer the ways between two keys became. Each author can use this number, no clip gets it by itself.
+priv fn tempo_of(examples: [Lesson]) -> f32 {
+    let ratios: Vec<f32> = []
+    for own in examples {
+        if own.first.keys.len() != own.corrected.keys.len() { continue }
+        for k in 1..own.first.keys.len() {
+            let before = own.first.keys[k].time - own.first.keys[k - 1].time - own.first.keys[k - 1].hold
+            let after = own.corrected.keys[k].time - own.corrected.keys[k - 1].time - own.corrected.keys[k - 1].hold
+            if before > 0.05 { ratios.push(after / before) }
+        }
+    }
+    middle_of(mut ratios)
+}
+
+pub fn learn(kit: Kit, examples: [Lesson]) -> Learned needs { std.tasks.Tasks } fails { records.BadRecord } {
+    if examples.len() == 0 { fail records.bad("there is no corrected clip to learn from") }
+    let postures: Vec<str> = [own.first.posture.clone() for own in examples]
+    let traits = kit.style.traits(postures)
+    let here: Vec<Vec<f32>> = []
+    let goals: Vec<Vec<math.Vec3>> = []
+    for own in examples {
+        let (a, b) = moments(own.first, own.corrected)
+        goals.push(trace_of(kit.with_style(own.style), own.corrected, b)?)
+        here.push(move a)
+    }
+    let widths: Vec<f32> = [0.5 for _ in traits]
+    let gone: Vec<f32> = Vec.filled(traits.len(), 0.0)
+    let firm: f64 = 4.0
+    let before: Vec<f32> = []
+    let after: Vec<f32> = []
+    let unseen: Vec<(f32, f32)> = []
+    for round in 0..ROUNDS {
+        let now = styled(kit.style, traits, gone)
+        let tasks: Vec<Task> = []
+        for e in 0..examples.len() {
+            tasks.push(Task { example: e, style: now.clone() })
+            for k in 0..traits.len() {
+                let moved = now.clone()
+                moved.set(traits[k].place, now.get(traits[k].place) + widths[k] * traits[k].spread)
+                tasks.push(Task { example: e, style: move moved })
+            }
+        }
+        let made = traces(kit, examples, here, tasks)?
+        let wide = traits.len() + 1
+        let evidence: Vec<Evidence> = [Evidence.of(made[e * wide], goals[e], made[e * wide + 1..(e + 1) * wide], widths) for e in 0..examples.len()]
+        let errors: Vec<f32> = [mean_error(made[e * wide], goals[e]) for e in 0..examples.len()]
+        if round == 0 {
+            before = errors.clone()
+            if examples.len() > 1 { firm = firmness(kit, examples, here, goals, traits, evidence, before, mut unseen)? }
+        }
+        after = move errors
+        let change = best_change(evidence, examples.len(), firm, gone)
+        let tries: Vec<Task> = []
+        for size in [1.0f32, 0.5, 0.25] {
+            let next = styled(kit.style, traits, [gone[k] + size * change[k] for k in 0..gone.len()])
+            for e in 0..examples.len() { tries.push(Task { example: e, style: next.clone() }) }
+        }
+        let tried = traces(kit, examples, here, tries)?
+        let best = middle(after)
+        let size: f32 = 0.0
+        for s in 0..3 {
+            let own: Vec<f32> = [mean_error(tried[s * examples.len() + e], goals[e]) for e in 0..examples.len()]
+            if middle(own) < best * 0.995 {
+                best = middle(own)
+                size = [1.0f32, 0.5, 0.25][s]
+                after = move own
+            }
+        }
+        if size == 0.0 { break }
+        for k in 0..gone.len() { gone[k] += size * change[k] }
+    }
+    for own in mut gone { if std.f32.abs(own) < TOO_SMALL { own = 0.0 } }
+    let style = styled(kit.style, traits, gone)
+    let changes: Vec<Change> = []
+    for t in traits { if style.get(t.place) != kit.style.get(t.place) { changes.push(Change { name: t.name.clone(), from: kit.style.get(t.place), to: style.get(t.place) }) } }
+    Learned { style: move style, changes: move changes, before: move before, after: move after, unseen: move unseen, tempo: tempo_of(examples) }
+}
+
+priv fn middle(values: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for v in values { sum += v }
+    sum / std.num.max(values.len(), 1).to_f32()
+}
+
+// How firmly the style holds on to what it is. The best firmness is the one that helps most on a clip which learning did not see.
+priv fn firmness(
+    kit: Kit, examples: [Lesson], here: [Vec<f32>], goals: [Vec<math.Vec3>], traits: [Trait], evidence: [Evidence], before: [f32], mut unseen: Vec<(f32, f32)>
+) -> f64 needs { std.tasks.Tasks } fails { records.BadRecord } {
+    let choices: [f64; 4] = [1.0, 4.0, 16.0, 64.0]
+    let start: Vec<f32> = Vec.filled(traits.len(), 0.0)
+    let tasks: Vec<Task> = []
+    for firm in choices { for e in 0..examples.len() { tasks.push(Task { example: e, style: styled(kit.style, traits, best_change(evidence, e, firm, start)) }) } }
+    let made = traces(kit, examples, here, tasks)?
+    let out = choices[3]
+    let least = std.f32.INFINITY
+    for c in 0..4 {
+        let own: Vec<f32> = [mean_error(made[c * examples.len() + e], goals[e]) for e in 0..examples.len()]
+        if middle(own) >= least { continue }
+        least = middle(own)
+        out = choices[c]
+        unseen.clear()
+        for e in 0..own.len() { unseen.push((before[e], own[e])) }
+    }
+    out
+}
+
+priv fn neat(x: f32) -> f32 { std.f32.round(x * 1000.0) / 1000.0 }
+
+// The style as text, one group or five angles on a line.
+pub fn Style.text(style: Style) -> str {
+    let out = "{\n  \"peak\": ${neat(style.peak)}, \"settle\": ${neat(style.settle)}, \"look_lead\": ${neat(style.look_lead)}, \"ramp\": ${neat(style.ramp)}, \"step_height\": ${neat(style.step_height)},\n"
+    out.push("  \"breath_rate\": ${neat(style.breath_rate)}, \"breath\": ${neat(style.breath)}, \"drift\": ${style.drift},\n  \"groups\": [\n")
+    for i in 0..style.groups.len() {
+        let g: view GroupStyle = style.groups[i]
+        out.push("    {\"group\": \"${g.group}\", \"delay\": ${neat(g.delay)}, \"frequency\": ${neat(g.frequency)}, \"damping\": ${neat(g.damping)}, \"noise\": ${neat(g.noise)}, \"stiffness\": ${neat(g.stiffness)}}")
+        out.push(if i + 1 < style.groups.len() { ",\n" } else { "\n" })
+    }
+    out.push("  ],\n  \"postures\": [\n")
+    for i in 0..style.postures.len() {
+        let p: view Posture = style.postures[i]
+        out.push("    {\"name\": \"${p.name}\", \"crouch\": ${neat(p.crouch)},\n     \"feet\": [")
+        for f in 0..p.feet.len() { out.push("${if f > 0 { ", " } else { "" }}${std.json.encode(p.feet[f])}") }
+        out.push("],\n     \"angles\": [")
+        for a in 0..p.angles.len() {
+            out.push(if a == 0 { "\n       " } else if a % 5 == 0 { ",\n       " } else { ", " })
+            out.push("{\"dof\": \"${p.angles[a].dof}\", \"degrees\": ${neat(p.angles[a].degrees)}}")
+        }
+        out.push(if i + 1 < style.postures.len() { "\n     ]},\n" } else { "\n     ]}\n" })
+    }
+    out.push("  ]\n}\n")
+    out
+}
