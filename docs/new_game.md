@@ -120,10 +120,24 @@ let _ = body.step(place, move_config, input, app.steps.seconds)
 - `ground_view` draws the ground, and `static_world` lets bodies, rays, paths and the camera meet it. Give both the same ground.
 - The ground casts shadows and takes them. The water is transparent, and it takes shadows but casts none.
 - `load_ground` reads the ground once. After a change of the ground, call `app.renderer.unload_models("ground")` and then `load_ground` again.
+- `load_ground` uses all cores, but the frame waits for it. For a large ground use a `ground_view.GroundLoader`, as the next part shows.
 - The game gives the colour of each point. `ground_view.GroundColors` is a ready choice by height, steepness and water.
 - For a ground from data, use `landscape.Terrain`. `landscape.HeightGrid.centered(width, depth, step)` lies around 0, `build_heights` fills it, and `water_level` sets the water.
 - A walking body stops at deep water by itself. `static_world.Config.max_wading_depth` sets the depth.
 - `samples/hills` is a small program with all of this. `docs/modules.md` lists each question about the ground.
+
+### A large ground behind a loading page
+
+```blood
+let loader = ground_view.GroundLoader.new("ground", config)?
+// In each frame, until loader.is_done()
+loader.load_next(mut app.renderer, Hills {}, 16, { point => colors.color_at(point) })?
+menu.set_load_progress(loader.progress())
+```
+
+- One call loads up to 16 tiles. A tile has 32 cells on each side. More tiles in a call load sooner, and make the frame longer.
+- `menu` is a `menus.MainMenu` on its loading page. When the game loads more than the ground, give each part a share of the bar.
+- `loader.unload(mut app.renderer)` takes the ground away, also when it is only half loaded.
 
 ## Roads
 
@@ -147,6 +161,19 @@ if route is .Some(found) { show_distance(found.remaining_distance()) }
 - `route.lane_line(network)` is the line of the lane along the route. Give it to `vehicles.Driver`.
 - A road with a higher `priority` has the right of way.
 - A road with `is_on_ground: false` is a bridge or a tunnel. It has routes and lanes, but it gets no surface on the ground.
+
+### The surface of a road
+
+```blood
+ground_view.load_roads(mut app.renderer, "roads", Hills {}, config, network, { kind =>
+    if kind == PAVED { ground_view.RoadLook { center_line: .Dashed, has_edge_lines: true } } else { ground_view.RoadLook { color: DIRT_COLOR } }
+})?
+```
+
+- Each road is a mesh of its own on the ground, so its edge is sharp at each distance. Give it the same `config` and the same ground as `load_ground`.
+- The junctions and the round ends come by themselves. The markings stop before a junction, and they go away far from the camera.
+- The surface is 3 cm above the ground. It does not change the height at a point.
+- `app.renderer.unload_models("roads")` takes the roads away.
 
 ### Roads in a `landscape`
 

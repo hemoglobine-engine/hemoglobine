@@ -1,0 +1,230 @@
+namespace ground_view
+
+@derive(Copy, Eq) pub enum CenterLine { None, Solid, Dashed }
+
+@derive(Copy) pub struct RoadLook {
+    pub color: math.Vec3 = math.Vec3 { x: 0.27, y: 0.27, z: 0.28 }
+    pub roughness: f32 = 0.9
+    pub line_color: math.Vec3 = math.Vec3 { x: 0.86, y: 0.86, z: 0.82 }
+    pub line_width: f32 = 0.12
+    pub center_line: CenterLine = .None
+    pub has_edge_lines: bool = false
+}
+
+@derive(Copy) priv enum RoadPiece { Strip(u64, f32, f32), Junction(u64) }
+
+@derive(Copy) priv struct SurfacePoint { position: math.Vec3, normal: math.Vec3, tint: u32 }
+
+priv struct RoadSurface { points: Vec<SurfacePoint> = [], indices: Vec<u32> = [], line_indices: Vec<u32> = [] }
+
+priv const ROAD_LIFT: f32 = 0.03
+priv const JUNCTION_LIFT: f32 = 0.02
+priv const LINE_LIFT: f32 = 0.012
+priv const FAR_LIFT: f32 = 0.35
+priv const FAR_LIFT_DETAIL: f32 = 4.0
+priv const LINE_END_DETAIL: f32 = 1.2
+priv const ROAD_SKIRT_DEPTH: f32 = 0.25
+priv const STRIP_LENGTH: f32 = 32.0
+priv const ROW_SPACING: f32 = 1.0
+priv const STRIP_COLUMNS: u64 = 5
+priv const EDGE_LINE_INSET: f32 = 0.25
+priv const DASH_LENGTH: f32 = 3.0
+priv const DASH_PERIOD: f32 = 7.5
+priv const CORNER_POINTS: u64 = 6
+priv const DISC_POINTS: u64 = 20
+priv const JUNCTION_RINGS: u64 = 4
+
+pub fn load_roads<G: interfaces.Terrain>(mut renderer: flat_renderer.Renderer, group: str, ground: G, config: Config, network: roads.RoadNetwork, look: u64 -> RoadLook)
+        needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
+    let grid = TileGrid.new(group, config)?
+    let looks: Vec<RoadLook> = []
+    for edge in network.edges { looks.push(look(edge.config.kind)) }
+    let pieces = list_pieces(network)
+    if pieces.len() == 0 { return }
+    let built = std.tasks.par_map_dynamic(pieces, 2, { piece => build_piece(ground, grid, network, looks, piece) })
+    let handles = renderer.load_models(group, move built)?
+    for handle in handles { let _ = renderer.instances.add(model_renderer.ModelInstance { model: handle, position: math.Vec3.ZERO, casts_shadow: false }) }
+}
+
+priv fn list_pieces(network: roads.RoadNetwork) -> Vec<RoadPiece> {
+    let pieces: Vec<RoadPiece> = []
+    for index in 0..network.edges.len() {
+        let edge: view roads.Edge = network.edges[index]
+        if !edge.config.is_on_ground { continue }
+        let (low, high) = network.trimmed_range(index)
+        let start = if network.node_edges[edge.from].len() > 2 { low } else { 0.0 }
+        let end = if network.node_edges[edge.to].len() > 2 { high } else { edge.length() }
+        let count = std.num.max(((end - start) / STRIP_LENGTH).ceil().to_u64(), 1)
+        for i in 0..count { pieces.push(.Strip(index, geometry.lerp(start, end, i.to_f32() / count.to_f32()), geometry.lerp(start, end, (i + 1).to_f32() / count.to_f32()))) }
+    }
+    for node in 0..network.nodes.len() { if network.main_road_at(node) is .Some(_) { pieces.push(.Junction(node)) } }
+    pieces
+}
+
+priv fn build_piece<G: interfaces.Terrain>(ground: G, grid: TileGrid, network: roads.RoadNetwork, looks: [RoadLook], piece: RoadPiece) -> models.Model {
+    let surface = RoadSurface {}
+    match piece {
+        .Strip(index, start, end) => {
+            surface.add_strip(ground, grid, network.edges[index], start, end, looks[index])
+            surface.into_model("road $index ${start.round().to_u64()}")
+        }
+        .Junction(node) => {
+            surface.add_junction(ground, grid, network, node, looks)
+            surface.into_model("junction $node")
+        }
+    }
+}
+
+priv fn RoadSurface.into_model(surface: RoadSurface, name: str) -> models.Model {
+    let bounds_min = surface.points[0].position
+    let bounds_max = bounds_min
+    for point in surface.points {
+        bounds_min = bounds_min.min(point.position)
+        bounds_max = bounds_max.max(point.position)
+    }
+    bounds_max.y += FAR_LIFT
+    let mesh = MeshBuilder { center: bounds_min.lerp(bounds_max, 0.5) }
+    for point in surface.points { mesh.add_vertex(point.position, point.normal, point.tint, point.position.y + FAR_LIFT, FAR_LIFT_DETAIL) }
+    mesh.indices.append_copy(surface.indices)
+    mesh.indices.append_copy(surface.line_indices)
+    let lods: Vec<models.Lod> = [models.Lod { start: 0.0, first_index: 0, index_count: surface.indices.len() + surface.line_indices.len() }]
+    if surface.line_indices.len() > 0 { lods.push(models.Lod { start: LINE_END_DETAIL, first_index: 0, index_count: surface.indices.len() }) }
+    build_model(move mesh, name, bounds_min, bounds_max, move lods)
+}
+
+priv fn RoadSurface.add_point<G: interfaces.Terrain>(mut surface: RoadSurface, ground: G, grid: TileGrid, at: math.Vec2, lift: f32, tint: u32) -> u32 {
+    let slope = ground.slope(at)
+    let height = std.f32.max(ground.height(at), grid.mesh_height(ground, at)) + lift
+    surface.points.push(SurfacePoint { position: math.Vec3.new(at.x, height, at.y), normal: math.Vec3.new(-slope.x, 1.0, -slope.y).normalize_or_zero(), tint })
+    (surface.points.len() - 1).to_u32()
+}
+
+priv fn RoadSurface.add_skirt_point(mut surface: RoadSurface, top: u32) -> u32 {
+    let point = surface.points[top.to_u64()]
+    point.position.y -= ROAD_SKIRT_DEPTH
+    surface.points.push(point)
+    (surface.points.len() - 1).to_u32()
+}
+
+priv fn push_quad(mut indices: Vec<u32>, back_left: u32, front_left: u32, back_right: u32, front_right: u32) {
+    for index in [back_left, front_left, back_right, front_right, back_right, front_left] { indices.push(index) }
+}
+
+priv fn RoadSurface.add_strip<G: interfaces.Terrain>(mut surface: RoadSurface, ground: G, grid: TileGrid, edge: roads.Edge, start: f32, end: f32, look: RoadLook) {
+    let tint = pack_tint(look.color, look.roughness)
+    let row_count = std.num.max(((end - start) / ROW_SPACING).ceil().to_u64(), 1)
+    let half_width = edge.config.half_width
+    let last_row: [u32; 7] = [0; 7]
+    for row in 0..row_count + 1 {
+        let distance = geometry.lerp(start, end, row.to_f32() / row_count.to_f32())
+        let middle = edge.position_at(distance)
+        let right = geometry.perpendicular(edge.smooth_direction_at(distance))
+        let this_row: [u32; 7] = [0; 7]
+        for column in 0..STRIP_COLUMNS {
+            let offset = half_width * (column.to_f32() / (STRIP_COLUMNS - 1).to_f32() * 2.0 - 1.0)
+            this_row[column + 1] = surface.add_point(ground, grid, middle.add(right.scale(offset)), ROAD_LIFT, tint)
+        }
+        this_row[0] = surface.add_skirt_point(this_row[1])
+        this_row[STRIP_COLUMNS + 1] = surface.add_skirt_point(this_row[STRIP_COLUMNS])
+        if row > 0 { for column in 0..STRIP_COLUMNS + 1 { push_quad(mut surface.indices, last_row[column], this_row[column], last_row[column + 1], this_row[column + 1]) } }
+        last_row = this_row
+    }
+    surface.add_lines(ground, grid, edge, start, end, look)
+}
+
+priv fn RoadSurface.add_lines<G: interfaces.Terrain>(mut surface: RoadSurface, ground: G, grid: TileGrid, edge: roads.Edge, start: f32, end: f32, look: RoadLook) {
+    let config = edge.config
+    if look.has_edge_lines { for side in [-1.0f32, 1.0] { surface.add_line(ground, grid, edge, start, end, side * (config.half_width - EDGE_LINE_INSET), look) } }
+    if look.center_line == .None { return }
+    let lanes = config.lanes_per_direction * (if config.is_one_way { 1u64 } else { 2 })
+    for i in 1..lanes {
+        let offset = config.half_width * (i.to_f32() / lanes.to_f32() * 2.0 - 1.0)
+        let is_center = !config.is_one_way && i == config.lanes_per_direction
+        if is_center && look.center_line == .Solid {
+            surface.add_line(ground, grid, edge, start, end, offset, look)
+            continue
+        }
+        let dash = (start / DASH_PERIOD).floor() * DASH_PERIOD
+        while dash < end {
+            let (dash_start, dash_end) = (std.f32.max(dash, start), std.f32.min(dash + DASH_LENGTH, end))
+            if dash_end - dash_start > 0.05 { surface.add_line(ground, grid, edge, dash_start, dash_end, offset, look) }
+            dash += DASH_PERIOD
+        }
+    }
+}
+
+priv fn RoadSurface.add_line<G: interfaces.Terrain>(mut surface: RoadSurface, ground: G, grid: TileGrid, edge: roads.Edge, start: f32, end: f32, offset: f32, look: RoadLook) {
+    let tint = pack_tint(look.line_color, look.roughness)
+    let row_count = std.num.max(((end - start) / ROW_SPACING).ceil().to_u64(), 1)
+    let last: (u32, u32) = (0, 0)
+    for row in 0..row_count + 1 {
+        let distance = geometry.lerp(start, end, row.to_f32() / row_count.to_f32())
+        let right = geometry.perpendicular(edge.smooth_direction_at(distance))
+        let middle = edge.position_at(distance)
+        let left_point = surface.add_point(ground, grid, middle.add(right.scale(offset - look.line_width * 0.5)), ROAD_LIFT + LINE_LIFT, tint)
+        let right_point = surface.add_point(ground, grid, middle.add(right.scale(offset + look.line_width * 0.5)), ROAD_LIFT + LINE_LIFT, tint)
+        if row > 0 { push_quad(mut surface.line_indices, last.0, left_point, last.1, right_point) }
+        last = (left_point, right_point)
+    }
+}
+
+priv fn RoadSurface.add_junction<G: interfaces.Terrain>(mut surface: RoadSurface, ground: G, grid: TileGrid, network: roads.RoadNetwork, node: u64, looks: [RoadLook]) {
+    let look = looks[network.main_road_at(node) ?? 0]
+    let tint = pack_tint(look.color, look.roughness)
+    let center = network.nodes[node]
+    let is_crossing = network.node_edges[node].len() > 2
+    let lift = if is_crossing { ROAD_LIFT } else { JUNCTION_LIFT }
+    let outline = if is_crossing { crossing_outline(network, node) } else { polygons.circle(center, network.widest_at(node), DISC_POINTS) }
+    let middle = surface.add_point(ground, grid, center, lift, tint)
+    let count = outline.len().to_u32()
+    for ring in 1..JUNCTION_RINGS + 1 { for point in outline { let _ = surface.add_point(ground, grid, center.lerp(point, ring.to_f32() / JUNCTION_RINGS.to_f32()), lift, tint) } }
+    let outer = middle + 1 + (JUNCTION_RINGS.to_u32() - 1) * count
+    for i in 0..count { let _ = surface.add_skirt_point(outer + i) }
+    for i in 0..count {
+        let next = (i + 1) % count
+        for index in [middle, middle + 1 + i, middle + 1 + next] { surface.indices.push(index) }
+        for ring in 0..JUNCTION_RINGS.to_u32() {
+            let first = middle + 1 + ring * count
+            push_quad(mut surface.indices, first + i, first + count + i, first + next, first + count + next)
+        }
+    }
+}
+
+@derive(Copy) priv struct RoadArm { angle: f32, outward: math.Vec2, low_side: math.Vec2, high_side: math.Vec2 }
+
+priv fn crossing_outline(network: roads.RoadNetwork, node: u64) -> Vec<math.Vec2> {
+    let arms: Vec<RoadArm> = []
+    for index in network.node_edges[node] {
+        let edge: view roads.Edge = network.edges[index]
+        let (low, high) = network.trimmed_range(index)
+        if edge.from == node { arms.push(new_arm(network.nodes[node], edge.position_at(low), edge.smooth_direction_at(low), edge.config.half_width)) }
+        if edge.to == node { arms.push(new_arm(network.nodes[node], edge.position_at(high), edge.smooth_direction_at(high).neg(), edge.config.half_width)) }
+    }
+    arms.sort_by({ a, b => if a.angle < b.angle { .Less } else if a.angle > b.angle { .Greater } else { .Equal } })
+    let outline: Vec<math.Vec2> = []
+    for i in 0..arms.len() {
+        let (arm, next) = (arms[i], arms[(i + 1) % arms.len()])
+        outline.push(arm.low_side)
+        let corner = corner_between(arm, next)
+        for step in 0..CORNER_POINTS {
+            let share = step.to_f32() / CORNER_POINTS.to_f32()
+            outline.push(arm.high_side.lerp(corner, share).lerp(corner.lerp(next.low_side, share), share))
+        }
+    }
+    outline
+}
+
+priv fn new_arm(center: math.Vec2, position: math.Vec2, outward: math.Vec2, half_width: f32) -> RoadArm {
+    let side = geometry.perpendicular(outward).scale(half_width)
+    RoadArm { angle: geometry.angle_from_direction(position.sub(center)), outward, low_side: position.sub(side), high_side: position.add(side) }
+}
+
+priv fn corner_between(arm: RoadArm, next: RoadArm) -> math.Vec2 {
+    let middle = arm.high_side.lerp(next.low_side, 0.5)
+    let cross = polygons.cross(arm.outward, next.outward)
+    if cross < 0.2 { return middle }
+    let gap = next.low_side.sub(arm.high_side)
+    let along = polygons.cross(gap, next.outward) / cross
+    if along >= 0.0 { return middle }
+    arm.high_side.add(arm.outward.scale(along))
+}
