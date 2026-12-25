@@ -1,0 +1,182 @@
+namespace collision
+
+// How far a shape is from a solid, and the way out of the solid. Below zero the shape is inside, and the normal is its shortest way out.
+@derive(Copy) pub struct Gap { pub distance: f32, pub normal: math.Vec3 }
+
+// Where a moved shape first touches: the distance on its way, and the normal of what it touches.
+@derive(Copy) pub struct Touch { pub distance: f32, pub normal: math.Vec3 }
+
+// Both come from `b2ShapeCast` of Box2D (src/distance.c): it takes 20 steps, and its tolerance is a quarter of what counts as a touch.
+priv const MAX_STEPS: u64 = 20
+priv const STEP_TOLERANCE_SHARE: f32 = 0.25
+
+priv fn Gap.closing_speed(gap: Gap, direction: math.Vec3) -> f32 { -gap.normal.dot(direction) }
+
+@inline priv fn Gap.or_wider(gap: Gap, other: Gap) -> Gap { if other.distance > gap.distance { other } else { gap } }
+
+// The gap between two convex things is a convex function of the way. So a step along its tangent, which is Newton's method, never passes the first touch.
+// `gap_at` gives the gap after a distance on the way. A shape has to go in by `TOUCH_TOLERANCE`, or by that much more than at its start.
+// The answer is the place where it began to, and for a shape that starts inside it is 0.
+pub fn first_touch(direction: math.Vec3, max_distance: f32, is_ray: bool, gap_at: f32 -> Gap) -> Option<Touch> {
+    let tolerance = interfaces.TOUCH_TOLERANCE * STEP_TOLERANCE_SHARE
+    let way: f32 = 0.0
+    let gap = gap_at(way)
+    if is_ray && gap.distance <= 0.0 { return .None }
+    let entry = if is_ray { 0.0f32 } else { interfaces.TOUCH_TOLERANCE - std.f32.min(gap.distance, 0.0) }
+    for _ in 0..MAX_STEPS {
+        let speed = gap.closing_speed(direction)
+        if speed < interfaces.PARALLEL_LIMIT { return .None }
+        let distance = std.f32.max(way + gap.distance / speed, 0.0)
+        let next = way + (gap.distance + entry) / speed
+        // Far away a step can be smaller than what an `f32` tells apart.
+        let is_there = gap.distance + entry <= tolerance || next == way
+        if (if is_there { distance } else { next }) > max_distance { return .None }
+        if is_there {
+            let seen = gap_at(distance)
+            return .Some(Touch { distance, normal: if seen.closing_speed(direction) < interfaces.PARALLEL_LIMIT { gap.normal } else { seen.normal } })
+        }
+        way = next
+        let ahead = gap_at(way)
+        // A solid can be so thin that the ray already sees its other side.
+        if is_ray && ahead.distance <= tolerance && ahead.closing_speed(direction) < interfaces.PARALLEL_LIMIT { return .Some(Touch { distance, normal: gap.normal }) }
+        gap = ahead
+    }
+    .None
+}
+
+// The layers that a collider has from its own flags.
+pub fn Collider.layers(collider: Collider) -> u32 {
+    interfaces.SOLID_LAYER | (if collider.blocks_movement { interfaces.MOVEMENT_LAYER } else { 0 }) | (if collider.blocks_camera { interfaces.CAMERA_LAYER } else { 0 })
+        | (if collider.see_through { 0 } else { interfaces.SIGHT_LAYER })
+}
+
+// In the calls below `slope` is the rise of the top for each metre along x and z. Only a collider with sides has one, and `top` is then the height of its middle.
+pub fn Collider.gap_to(collider: Collider, slope: math.Vec2, shape: interfaces.QueryShape, at: math.Vec3) -> Gap { collider.gap_from_top(slope, shape, at.sub(collider.top_center())) }
+
+pub fn Collider.first_touch(collider: Collider, slope: math.Vec2, shape: interfaces.QueryShape, from: math.Vec3, direction: math.Vec3, max_distance: f32) -> Option<Touch> {
+    let offset = from.sub(collider.top_center())
+    first_touch(direction, max_distance, shape.is_point(), { way => collider.gap_from_top(slope, shape, offset.add(direction.scale(way))) })
+}
+
+// The point on the surface that belongs to a gap of `gap_to` with the same shape at the same place.
+pub fn Collider.touched_point(collider: Collider, slope: math.Vec2, shape: interfaces.QueryShape, at: math.Vec3, gap: Gap) -> math.Vec3 {
+    let origin = collider.top_center()
+    let near = at.sub(origin).add(shape.support(gap.normal.neg())).sub(gap.normal.scale(gap.distance))
+    let place = math.Vec2.new(near.x, near.z)
+    let (side, out) = collider.side_gap(place)
+    if side > 0.0 { place = place.sub(out.scale(side)) }
+    let height = std.f32.max(std.f32.min(near.y, slope.dot(place)), collider.bottom - collider.top)
+    origin.add(math.Vec3.new(place.x, height, place.y))
+}
+
+priv fn Collider.top_center(collider: Collider) -> math.Vec3 { math.Vec3.new(collider.center.x, collider.top, collider.center.y) }
+
+priv fn level(direction: math.Vec2) -> math.Vec3 { math.Vec3.new(direction.x, 0.0, direction.y) }
+
+priv fn Collider.gap_from_top(collider: Collider, slope: math.Vec2, shape: interfaces.QueryShape, offset: math.Vec3) -> Gap {
+    match shape {
+        .Sphere(radius) => if radius > 0.0 { collider.gap_of_round(slope, radius, 0.0, offset) } else { collider.gap_of_box(slope, math.Vec3.ZERO, math.Vec2.X, offset) }
+        .Capsule { radius, height } => collider.gap_of_round(slope, radius, interfaces.capsule_half_line(radius, height), offset)
+        .Box { half_size, axis } => collider.gap_of_box(slope, half_size, axis, offset)
+    }
+}
+
+// How far a shape with this half height is above the top or below the bottom, for a flat top.
+priv fn Collider.level_gap(collider: Collider, half_height: f32, height: f32) -> Gap {
+    let half_depth = (collider.top - collider.bottom) * 0.5
+    let from_middle = height + half_depth
+    Gap { distance: from_middle.abs() - half_depth - half_height, normal: if from_middle < 0.0 { math.Vec3.NEG_Y } else { math.Vec3.Y } }
+}
+
+// An upright capsule touches a solid where a ball touches the same solid with the straight part of the capsule added to its height.
+priv fn Collider.gap_of_round(collider: Collider, slope: math.Vec2, radius: f32, half_line: f32, offset: math.Vec3) -> Gap {
+    if slope != math.Vec2.ZERO && collider.half_size != math.Vec2.ZERO { return collider.gap_of_round_on_slope(slope, radius, half_line, offset) }
+    let (side, out) = collider.side_gap(math.Vec2.new(offset.x, offset.z))
+    let over = collider.level_gap(half_line, offset.y)
+    if side <= 0.0 || over.distance <= 0.0 {
+        let widest = over.or_wider(Gap { distance: side, normal: level(out) })
+        return Gap { distance: widest.distance - radius, normal: widest.normal }
+    }
+    let distance = std.f32.hypot(side, over.distance)
+    Gap { distance: distance - radius, normal: level(out).scale(side / distance).add(over.normal.scale(over.distance / distance)) }
+}
+
+priv fn Collider.gap_of_round_on_slope(collider: Collider, slope: math.Vec2, radius: f32, half_line: f32, offset: math.Vec3) -> Gap {
+    let across = geometry.perpendicular(collider.axis)
+    let half = collider.half_size.add(math.Vec2.splat(collider.radius))
+    let place = math.Vec2.new(offset.x, offset.z)
+    let (x, z) = (place.dot(collider.axis), place.dot(across))
+    let (rise_x, rise_z) = (slope.dot(collider.axis), slope.dot(across))
+    let (near_x, near_z) = (std.f32.clamp(x, -half.x, half.x), std.f32.clamp(z, -half.y, half.y))
+    let near_y = std.f32.max(offset.y, collider.bottom - collider.top - half_line)
+    let away = math.Vec3.new(x - near_x, offset.y - near_y, z - near_z)
+    if near_y > half_line + rise_x * near_x + rise_z * near_z {
+        // Without the slope the nearest point would lie above the top. So it lies on the top itself.
+        let above = offset.y - half_line
+        let share = 1.0 / (1.0 + rise_x * rise_x + rise_z * rise_z)
+        let excess = above - rise_x * x - rise_z * z
+        if (x + rise_x * excess * share).abs() <= half.x && (z + rise_z * excess * share).abs() <= half.y {
+            return Gap { distance: excess * std.f32.sqrt(share) - radius, normal: interfaces.ground_normal(slope) }
+        }
+        let nearest = std.f32.INFINITY
+        for sign in [-1.0f32, 1.0] {
+            let edge_x = half.x * sign
+            let along_z = std.f32.clamp((z + rise_z * (above - rise_x * edge_x)) / (1.0 + rise_z * rise_z), -half.y, half.y)
+            let edge_z = half.y * sign
+            let along_x = std.f32.clamp((x + rise_x * (above - rise_z * edge_z)) / (1.0 + rise_x * rise_x), -half.x, half.x)
+            for (on_x, on_z) in [(edge_x, along_z), (along_x, edge_z)] {
+                let way = math.Vec3.new(x - on_x, above - rise_x * on_x - rise_z * on_z, z - on_z)
+                if way.length_sq() >= nearest { continue }
+                nearest = way.length_sq()
+                away = way
+            }
+        }
+    }
+    let distance = away.length()
+    if distance > 0.0 {
+        let out = level(collider.axis.scale(away.x).add(across.scale(away.z))).add(math.Vec3.Y.scale(away.y))
+        return Gap { distance: distance - radius, normal: out.scale(1.0 / distance) }
+    }
+    let inside = collider.gap_of_box(slope, math.Vec3.new(0.0, half_line, 0.0), math.Vec2.X, offset)
+    Gap { distance: inside.distance - radius, normal: inside.normal }
+}
+
+// The widest gap along all directions in which two boxes can lie apart (the separating axis theorem). A ray asks with a box of no size, and then these are the sides of the collider.
+// A box takes the round ends of a wall as square.
+priv fn Collider.gap_of_box(collider: Collider, slope: math.Vec2, half_size: math.Vec3, axis: math.Vec2, offset: math.Vec3) -> Gap {
+    let place = math.Vec2.new(offset.x, offset.z)
+    let flat_size = math.Vec2.new(half_size.x, half_size.z)
+    if collider.half_size == math.Vec2.ZERO {
+        let (side, out) = Collider { center: math.Vec2.ZERO, axis, half_size: flat_size, radius: collider.radius, bottom: 0.0, top: 0.0 }.side_gap(place.neg())
+        return collider.level_gap(half_size.y, offset.y).or_wider(Gap { distance: side, normal: level(out.neg()) })
+    }
+    let across = geometry.perpendicular(collider.axis)
+    let own_across = geometry.perpendicular(axis)
+    let has_size = flat_size != math.Vec2.ZERO
+    let widest = collider.gap_along(slope, half_size, axis, offset, math.Vec3.NEG_Y)
+    for (side, counts) in [(collider.axis, true), (across, true), (axis, has_size), (own_across, has_size)] {
+        if counts { widest = widest.or_wider(collider.gap_along(slope, half_size, axis, offset, level(if side.dot(place) < 0.0 { side.neg() } else { side }))) }
+    }
+    if slope == math.Vec2.ZERO || has_size { widest = widest.or_wider(collider.gap_along(slope, half_size, axis, offset, math.Vec3.Y)) }
+    if slope == math.Vec2.ZERO { return widest }
+    widest = widest.or_wider(collider.gap_along(slope, half_size, axis, offset, interfaces.ground_normal(slope)))
+    if !has_size { return widest }
+    for own_edge in [axis, own_across] { for edge in [collider.axis, across] {
+        let between = level(own_edge).cross(math.Vec3.new(edge.x, slope.dot(edge), edge.y)).normalize_or_zero()
+        if between == math.Vec3.ZERO { continue }
+        widest = widest.or_wider(collider.gap_along(slope, half_size, axis, offset, if between.y < 0.0 { between.neg() } else { between }))
+    } }
+    widest
+}
+
+priv fn Collider.gap_along(collider: Collider, slope: math.Vec2, half_size: math.Vec3, axis: math.Vec2, offset: math.Vec3, direction: math.Vec3) -> Gap {
+    let flat = math.Vec2.new(direction.x, direction.z)
+    let own_reach = flat.dot(axis).abs() * half_size.x + flat.dot(geometry.perpendicular(axis)).abs() * half_size.z + direction.y.abs() * half_size.y
+    let top_reach = collider.reach_along(flat.add(slope.scale(direction.y)))
+    let bottom_reach = collider.reach_along(flat) - direction.y * (collider.top - collider.bottom)
+    Gap { distance: direction.dot(offset) - own_reach - std.f32.max(top_reach, bottom_reach), normal: direction }
+}
+
+priv fn Collider.reach_along(collider: Collider, direction: math.Vec2) -> f32 {
+    direction.dot(collider.axis).abs() * (collider.half_size.x + collider.radius) + direction.dot(geometry.perpendicular(collider.axis)).abs() * (collider.half_size.y + collider.radius)
+}

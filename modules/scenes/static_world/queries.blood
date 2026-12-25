@@ -1,0 +1,121 @@
+namespace static_world
+
+// A shape on its way through the world. With `gives_way` it is a sphere that starts next to a wall without standing still there, as a camera or a shot has to.
+@derive(Copy) struct Sweep { shape: interfaces.QueryShape, from: math.Vec3, direction: math.Vec3, gives_way: bool = false }
+
+@derive(Copy) struct SolidTouch { solid: u64, touch: collision.Touch }
+
+// No source: the share of its distance to a surface that a sphere takes when it gives way.
+priv const ROOM_SHARE: f32 = 0.999
+
+// `gap` is the gap of the whole shape at its start.
+priv fn Sweep.shape_with_room(sweep: Sweep, gap: f32) -> Option<interfaces.QueryShape> {
+    let .Sphere(radius) = sweep.shape else { return .Some(sweep.shape) }
+    if !sweep.gives_way { return .Some(sweep.shape) }
+    let room = gap + radius
+    if room <= 0.0 { .None } else { .Some(.Sphere { radius: std.f32.min(radius, room * ROOM_SHARE) }) }
+}
+
+fn Solid.first_touch(solid: Solid, sweep: Sweep, max_distance: f32) -> Option<collision.Touch> {
+    let shape = if sweep.gives_way { sweep.shape_with_room(solid.shape.gap_to(solid.slope, sweep.shape, sweep.from).distance)? } else { sweep.shape }
+    solid.shape.first_touch(solid.slope, shape, sweep.from, sweep.direction, max_distance)
+}
+
+// The ground is known by its height and its slope. So a shape meets it with the point that lies deepest against the slope below its middle.
+priv fn StaticWorld.ground_gap<G: interfaces.Terrain>(world: StaticWorld<G>, shape: interfaces.QueryShape, at: math.Vec3) -> collision.Gap {
+    let lowest = at.add(shape.support(interfaces.ground_normal(world.ground.slope(to_2d(at))).neg()))
+    let normal = interfaces.ground_normal(world.ground.slope(to_2d(lowest)))
+    collision.Gap { distance: (lowest.y - world.ground.height(to_2d(lowest))) * normal.y, normal }
+}
+
+fn StaticWorld.ground_touch<G: interfaces.Terrain>(world: StaticWorld<G>, sweep: Sweep, max_distance: f32) -> Option<collision.Touch> {
+    let from = sweep.from
+    if sweep.shape.is_point() {
+        if from.y <= world.ground.height(to_2d(from)) { return .None }
+        let distance = world.ground.ray_distance(from, sweep.direction, max_distance)?
+        return .Some(collision.Touch { distance, normal: interfaces.ground_normal(world.ground.slope(to_2d(from.add(sweep.direction.scale(distance))))) })
+    }
+    let start = world.ground_gap(sweep.shape, from)
+    let shape = sweep.shape_with_room(start.distance)?
+    if sweep.gives_way { start = world.ground_gap(shape, from) }
+    if start.distance <= interfaces.TOUCH_TOLERANCE {
+        let goes_in = -start.normal.dot(sweep.direction) * max_distance > interfaces.TOUCH_TOLERANCE
+        if goes_in { return .Some(collision.Touch { distance: 0.0, normal: start.normal }) }
+        // A shape that slides over the ground can still meet a hill on its way.
+        from = from.add(start.normal.scale(interfaces.TOUCH_TOLERANCE - start.distance))
+    }
+    let distance = world.ground.shape_distance(shape, from, sweep.direction, max_distance)?
+    .Some(collision.Touch { distance, normal: world.ground_gap(shape, from.add(sweep.direction.scale(distance))).normal })
+}
+
+priv fn StaticWorld.solid_hit<G: interfaces.Terrain>(world: StaticWorld<G>, i: u64, shape: interfaces.QueryShape, at: math.Vec3, gap: collision.Gap, distance: f32) -> interfaces.WorldHit {
+    let solid = world.solids[i]
+    interfaces.WorldHit { distance, point: solid.shape.touched_point(solid.slope, shape, at, gap), normal: gap.normal, id: .Some(i), material: solid.shape.material.to_u64() }
+}
+
+priv fn StaticWorld.ground_hit<G: interfaces.Terrain + interfaces.SurfaceKinds>(world: StaticWorld<G>, shape: interfaces.QueryShape, at: math.Vec3, normal: math.Vec3, distance: f32) -> interfaces.WorldHit {
+    let place = to_2d(at.add(shape.support(normal.neg())))
+    interfaces.WorldHit { distance, point: math.Vec3.new(place.x, world.ground.height(place), place.y), normal, material: world.ground.kind(place) }
+}
+
+priv fn StaticWorld.first_hit<G: interfaces.Terrain + interfaces.SurfaceKinds>(world: StaticWorld<G>, sweep: Sweep, max_distance: f32, mask: u32) -> Option<interfaces.WorldHit> {
+    let found = world.nearest_touch(sweep, max_distance, { solid => (solid.layers() & mask) != 0 })
+    let reach = if found is .Some(nearest) { nearest.touch.distance } else { max_distance }
+    if (mask & interfaces.GROUND_LAYER) != 0 {
+        if world.ground_touch(sweep, reach) is .Some(touch) { return .Some(world.ground_hit(sweep.shape, sweep.from.add(sweep.direction.scale(touch.distance)), touch.normal, touch.distance)) }
+    }
+    let nearest = found?
+    let at = sweep.from.add(sweep.direction.scale(nearest.touch.distance))
+    let solid = world.solids[nearest.solid]
+    let gap = collision.Gap { normal: nearest.touch.normal, ..solid.shape.gap_to(solid.slope, sweep.shape, at) }
+    .Some(world.solid_hit(nearest.solid, sweep.shape, at, gap, nearest.touch.distance))
+}
+
+priv fn StaticWorld.add_overlap<G: interfaces.Terrain>(world: StaticWorld<G>, i: u64, shape: interfaces.QueryShape, at: math.Vec3, mask: u32, mut out: Vec<interfaces.WorldHit>) {
+    let solid = world.solids[i]
+    if !world.enabled[i] || (solid.layers() & mask) == 0 { return }
+    let gap = solid.shape.gap_to(solid.slope, shape, at)
+    if gap.distance > 0.0 { return }
+    for hit in out { if hit.id == .Some(i) { return } }
+    out.push(world.solid_hit(i, shape, at, gap, gap.distance))
+}
+
+impl<G: interfaces.Terrain + interfaces.SurfaceKinds> interfaces.WorldQueries for StaticWorld<G> {
+    fn find_ray_hit(world: StaticWorld<G>, from: math.Vec3, direction: math.Vec3, max_distance: f32, mask: u32) -> Option<interfaces.WorldHit> {
+        world.first_hit(Sweep { shape: .Sphere { radius: 0.0 }, from, direction }, max_distance, mask)
+    }
+
+    fn find_shape_hit(world: StaticWorld<G>, shape: interfaces.QueryShape, from: math.Vec3, direction: math.Vec3, max_distance: f32, mask: u32) -> Option<interfaces.WorldHit> {
+        world.first_hit(Sweep { shape, from, direction }, max_distance, mask)
+    }
+
+    fn find_overlaps(world: StaticWorld<G>, shape: interfaces.QueryShape, at: math.Vec3, mask: u32, mut out: Vec<interfaces.WorldHit>) {
+        out.clear()
+        let half = to_2d(shape.half_extents())
+        let range = world.index.range(to_2d(at).sub(half), to_2d(at).add(half))
+        for r in range.row_start..range.row_end { for c in range.col_start..range.col_end {
+            for item in world.index.items_at(c, r) { world.add_overlap(item.to_u64(), shape, at, mask, mut out) }
+        } }
+        for item in world.movers { world.add_overlap(item.to_u64(), shape, at, mask, mut out) }
+        if (mask & interfaces.GROUND_LAYER) == 0 { return }
+        let gap = world.ground_gap(shape, at)
+        if gap.distance <= 0.0 { out.push(world.ground_hit(shape, at, gap.normal, gap.distance)) }
+    }
+
+    // It takes the floors from the same place as a walking body, so a point that a foot stands on has this ground.
+    fn find_ground(world: StaticWorld<G>, at: math.Vec3, max_drop: f32, mask: u32) -> Option<interfaces.WorldHit> {
+        let place = to_2d(at)
+        let limit = at.y + FLOOR_TOLERANCE
+        let best = character_controller.Floor { height: std.f32.NEG_INFINITY }
+        if (mask & interfaces.GROUND_LAYER) != 0 {
+            let height = world.ground.height(place)
+            if height <= limit { best = character_controller.Floor { height, slope: world.ground.slope(place) } }
+        }
+        let floor = world.highest_support(best, place, limit, 0.0, mask)
+        if floor.height == std.f32.NEG_INFINITY || floor.height < at.y - max_drop { return .None }
+        let material = if floor.structure is .Some(i) { world.solids[i].shape.material.to_u64() } else { world.ground.kind(place) }
+        .Some(interfaces.WorldHit {
+            distance: std.f32.max(at.y - floor.height, 0.0), point: math.Vec3.new(at.x, floor.height, at.z), normal: interfaces.ground_normal(floor.slope), id: floor.structure, material
+        })
+    }
+}

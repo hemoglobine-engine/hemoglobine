@@ -67,6 +67,27 @@ let _ = body.step(place, move_config, input, app.steps.seconds)
 - A walking body stops at deep water by itself. `static_world.Config.max_wading_depth` sets the depth.
 - `samples/hills` is a small program with all of this. `docs/modules.md` lists each question about the ground.
 
+## What is at a place
+
+`interfaces.WorldQueries` is one set of questions for each world. `static_world.StaticWorld` answers it:
+
+```blood
+use_hit(world.find_ray_hit(eye, direction, 80.0, interfaces.SIGHT_LAYER | interfaces.GROUND_LAYER))
+let body = interfaces.QueryShape.Capsule { radius: 0.3, height: 1.8 }
+let blocked = world.find_shape_hit(body, middle, direction, 2.0, interfaces.MOVEMENT_LAYER | interfaces.GROUND_LAYER)
+let touched: Vec<interfaces.WorldHit> = []
+world.find_overlaps(interfaces.QueryShape.box(math.Vec3.new(1.0, 1.0, 1.0), yaw), middle, interfaces.ALL_LAYERS, mut touched)
+let ground = world.find_ground(feet, 3.0, interfaces.MOVEMENT_LAYER | interfaces.GROUND_LAYER)
+```
+
+- A `WorldHit` has the distance, the point, the normal out of the thing, its `id` in the asked world and its material. The `id` of the ground is `.None`, and the `id` of a solid is its index.
+- A shape stands with its middle at the point. A capsule and a box are always upright. A direction has the length 1.
+- A ray that starts inside of a thing does not hit it. A shape that starts in a thing hits it at distance 0, unless it moves out or along its surface.
+- The distance of an overlap is not above zero. The shape is free when it moves that far along the normal.
+- The layers of a solid come from the flags of its shape: `blocks_movement`, `blocks_camera` and `see_through`. `Solid.game_layers` adds layers of the game, from `interfaces.FIRST_GAME_LAYER` on.
+- The ground of the world has to answer `interfaces.SurfaceKinds` too. `impl interfaces.SurfaceKinds for Hills {}` is enough.
+- A question changes nothing, so several workers may ask the same world at the same time.
+
 ## Trees, grass, a lake and weather
 
 These parts work with `App`. Name their shaders in the config:
