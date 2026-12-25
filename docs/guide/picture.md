@@ -118,7 +118,7 @@ let _ = app.renderer.instances.add(wall)
 ```blood
 let pixels = std.f32.round(64.0 * app.canvas.scale).to_u64()
 let picture = app.renderer.model_picture(flat_renderer.ModelPicture { model: crate_model, width: pixels, height: pixels })
-app.canvas.draw_image(picture, ui.Rect { x, y, w: 64.0, h: 64.0 })
+app.canvas.draw_image(picture, game_ui.Rect { x, y, w: 64.0, h: 64.0 })
 ```
 
 - Ask for the picture in each frame that shows it, between `begin_scene` and `present`. The renderer draws it once and keeps it.
@@ -305,7 +305,7 @@ The engine reads these parts of the file:
 | Window pixels | Real pixels of the window. A Retina screen has two for each point | `Input.mouse_x`, `Input.mouse_y`, `Window.w`, `Window.h` |
 | Points | The same size on each screen | `Input.mouse_delta_x`, `Input.mouse_delta_y`, `AppConfig.width`, `AppConfig.height` |
 | Render pixels | Window pixels times `View.render_scale` | `View.w`, `View.h`, `View.world_to_screen`, `View.screen_to_ray` |
-| Canvas units | Window pixels divided by `Canvas.scale` | `Canvas.w`, `Canvas.h`, all of `ui` and the screens |
+| Canvas units | Window pixels divided by `Canvas.scale` | `Canvas.w`, `Canvas.h`, all of `game_ui` and the screens |
 
 To drag a thing with the mouse in window pixels, multiply the movement by `Canvas.window_scale`. To pick with the mouse, multiply its position by `View.render_scale`.
 

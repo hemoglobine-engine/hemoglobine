@@ -30,7 +30,7 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
         let top = app.begin_scene(orbit).world_to_screen(math.Vec3.new(0.0, 1.1, 0.0))
         let x = top.x / app.renderer.view.w * app.canvas.w
         let y = top.y / app.renderer.view.h * app.canvas.h
-        let _ = app.canvas.draw_text(x, y, if paused { "Paused" } else { "Press Space to pause" }, ui.semibold(16.0), app.canvas.draw_list.theme.text, .Center)
+        let _ = app.canvas.draw_text(x, y, if paused { "Paused" } else { "Press Space to pause" }, game_ui.semibold(16.0), app.canvas.draw_list.theme.text, .Center)
         app.present(mut runner, move context, application.Scene { focus_point: math.Vec3.ZERO, sky })
     }
     app.stop(move runner)?
@@ -39,10 +39,21 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
 
 ```zsh
 samples/hello/run.sh                                  # shows it
-tools/new_game.sh my_game ../my_game "My Game"        # starts a game of your own from samples/starter
+tools/editor.sh                                       # "New project" makes a game of your own from samples/starter
 ```
 
 [`docs/new_game.md`](docs/new_game.md) leads to the pages of the guide. The first page explains the frame, the units and axes and the files.
+
+## Agents and the editor
+
+An AI agent and a person work on the same running game:
+
+```zsh
+tools/editor.sh                                       # the editor: a native window with the running game in it
+tools/agent_server.sh                                 # the MCP server of the engine, which .mcp.json starts for an agent
+```
+
+The editor shows the game that runs, its objects with handles to move them, its level, its light, its log, its speed, and what agents do in it. All its buttons are commands of the engine, and an agent has the same ones. [`docs/harness.md`](docs/harness.md) explains both.
 
 ## Modules
 
@@ -57,9 +68,9 @@ A game chooses one of two ways:
 
 ## Samples
 
-`samples/starter` is the game that `tools/new_game.sh` copies: a ball that rolls, jumps and collects coins. It has the splash screen of the engine, a main menu, a pause menu, settings, a save slot and a script that plays it without a window. It needs no model file.
+`samples/starter` is the game that a new game starts from: a ball that rolls, jumps and collects coins. It has the splash screen of the engine, a main menu, a pause menu, settings, a save slot and a script that plays it without a window. It needs no model file.
 
-`samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. Its models are placeholders. The crate has a texture and comes from a `.glb`, the poster is a decal, and `samples/room/tools/make_pictures.py` makes both. Sparks fly when the lamp goes on or off. `static_world` holds its walls, floors and door. It also opens each ready screen of the engine, all with the same calls and one `ui.ScreenStack`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
+`samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. Its models are placeholders. The crate has a texture and comes from a `.glb`, the poster is a decal, and `samples/room/tools/make_pictures.py` makes both. Sparks fly when the lamp goes on or off. `static_world` holds its walls, floors and door. It also opens each ready screen of the engine, all with the same calls and one `game_ui.ScreenStack`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
 
 ```zsh
 samples/room/run.sh
@@ -117,7 +128,7 @@ mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/
 | `inventory_containers` | Puts the same items into a backpack with cells, a belt with slots and an unlimited chest. Then it equips a helmet and a rifle, and shrinks the backpack | `format`, `inventory` |
 | `dialogue_tree` | Plays two conversations with a guard from `dialogue.json`: conditions, a skill check, and flags that the second conversation remembers. `0,1` as argument picks the answers | `data_tables`, `dialogue` |
 | `save_and_replay` | Drills through ice. A script presses the keys, saves and loads a slot. Then an input bot plays at random and looks for faults. Script commands as argument replace the script, for example `"keys D 5; status"` | `controls`, `format`, `menus`, `platform`, `replay`, `save`, `settings` |
-| `turn_based_combat` | Five ships fight in turns by initiative, with two actions in each turn. It shows the turn order bar, target selection by menu actions, action points and the combat log | `controls`, `hud`, `interfaces`, `platform`, `turns`, `turns_screen`, `ui` |
+| `turn_based_combat` | Five ships fight in turns by initiative, with two actions in each turn. It shows the turn order bar, target selection by menu actions, action points and the combat log | `controls`, `hud`, `interfaces`, `platform`, `turns`, `turns_screen`, `game_ui` |
 | `journal_and_map` | A ship sails along a route. The journal gets game entries and player notes, the map reveals places and markers near the ship, and a saved game brings both back | `format`, `interfaces`, `journal`, `map` |
 | `scene_objects` | Reads crates from a scene file, moves them, changes a skin and places buoys from a pool that grows. It prints which instances changed, then resets and restores them | `format`, `geometry`, `placed_objects`, `scene_files` |
 | `landscape_and_weather` | Generates an island with a hill, a river, two groves and a hut, and prints it as a map. Then a day of weather passes: storms fell trees, and snow covers the ground | `data_tables`, `format`, `landscape`, `plants`, `polygons`, `rand`, `water`, `weather` |
@@ -157,7 +168,7 @@ An agent that opens a picture must review it before it works on. [`docs/picture_
 
 ## Use it in a game
 
-`tools/new_game.sh` does all of this for a new game. For a game that exists:
+"New project" in the editor and the MCP tool `new_game` do all of this for a new game. For a game that exists:
 
 1. Add this repository to the game as a Git submodule in `engine/`.
 2. Write `workspace.blood` in the top folder of the game:

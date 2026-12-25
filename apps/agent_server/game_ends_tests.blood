@@ -1,0 +1,265 @@
+namespace agent_server
+
+priv const WARNING: str = "The level caves.json has changes that are not saved. `level_save` writes them."
+
+// The program of the toy game. It lists itself with the socket of the played game in the folder that `next` names, and ends when that folder has `stop`.
+priv const PROGRAM: str = "#!/bin/sh
+folder=ROOT/$$(cat ROOT/next)
+listed=ROOT/Library/Caches/hemoglobine/sessions/$$$$
+while [ -d $$folder ] && [ ! -e $$folder/stop ]; do
+	if [ ! -e $$listed.json ] && [ -e $$folder/PID.json ]; then
+		sed \"s/\\\"process\\\":[0-9]*/\\\"process\\\":$$$$/\" $$folder/PID.json > $$listed.part
+		mv $$listed.part $$listed.json
+	fi
+	sleep 0.02
+done
+"
+
+// The caches and the compiler of the tests stand in the folder of the toy.
+layer ToyEnv(move toy: str): std.sys.Env needs { std.sys.Env, std.sys.Process } {
+    fn var(name: str) -> Option<str> {
+        if name == "HOME" { return .Some(toy_root(toy)) }
+        if name == "BLOOD" { return .Some("/bin/sh") }
+        std.sys.Env.var(name)
+    }
+    ..
+}
+
+// This test plays the game behind the socket. The process of the toy only stands for its life.
+priv struct PlayedGame { folder: str, line: harness.Server, changes: str }
+
+priv struct Toy { root: str, server: Server, games: Vec<PlayedGame>, answers: Vec<str> }
+
+priv fn toy_root(name: str) -> str needs { std.sys.Process } { "/tmp/hemoglobine-$name-${std.sys.Process.pid()}/toy" }
+
+// The game has the name of its folder, so that one is `toy` inside of a folder for the test.
+priv fn remove_folder(root: str) needs { std.sys.Fs } { let _ = (try { std.sys.Fs.remove_tree(root.replace("/toy", ""))? }).ok() }
+
+priv fn make_folder(root: str) needs { platform.Rt, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(root)?
+    for folder in ["engine/modules", "Library/Caches/hemoglobine/sessions", "first", "second"] { std.sys.Fs.make_dir_all("$root/$folder")? }
+    std.sys.write_text("$root/workspace.blood", "Workspace { members: [\".\", \"engine\"], toolchain: \"0.0.22\" }\n")?
+    std.sys.write_text("$root/package.blood", "Package {\n    name: \"toy\"\n    entry: \"toy.main\"\n}\n")?
+    std.sys.write_text("$root/main.blood", "let app = engine.App.new(config)?\n")?
+    std.sys.write_text("$root/program", PROGRAM.replace("ROOT", root).replace("PID", "${platform.process_id()}"))?
+    std.sys.write_text("$root/build", "cp $root/program \"$$3\" && chmod +x \"$$3\"\n")?
+    std.sys.write_text("$root/next", "first")?
+}
+
+priv fn open_toy(root: str) -> Option<Toy> needs { platform.Rt, std.sys.Fs, std.sys.Env } {
+    if (try { make_folder(root)? }).ok().is_none() { return .None }
+    let .Some(bench) = workbench.Workbench.open(root) else { return .None }
+    let server = Server.new(agent_protocol.Connection.new(build_catalog(bench.workspace)), move bench)
+    .Some(Toy { root: "$root", server: move server, games: [], answers: [] })
+}
+
+// From now on the game behind `name` answers.
+priv fn Toy.play(mut toy: Toy, name: str) needs { platform.Rt, std.sys.Fs } {
+    let folder = "${toy.root}/$name"
+    if harness.Server.open(folder, "Toy", true) is .Some(line) { toy.games.push(PlayedGame { folder, line: move line, changes: "" }) }
+}
+
+priv fn PlayedGame.serve(mut game: PlayedGame) needs { platform.Rt, std.sys.Fs } {
+    let commands: Vec<harness.Command> = []
+    game.line.receive(mut commands)
+    for command in commands {
+        match command.name {
+            "commands" => game.line.answer(command.ticket, "[]")
+            "describe" => game.line.answer(command.ticket, "{\"title\":\"Toy\",\"unsaved_changes\":${std.json.encode(game.changes)}}")
+            "quit" => if game.changes != "" && !command.arguments.contains("true") { game.line.refuse(command.ticket, "${game.changes} `discard_changes` throws them away.") } else {
+                game.line.answer(command.ticket, "true")
+                let _ = (try { std.sys.write_text("${game.folder}/stop", "")? }).ok()
+            }
+            _ => game.line.answer(command.ticket, "{}")
+        }
+    }
+}
+
+priv fn Toy.step(mut toy: Toy) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    for game in mut toy.games { game.serve() }
+    toy.server.update()
+    for line in std.text.split(std.text.from_utf8_lossy(toy.server.connection.take_output()), "\n") { if line != "" { toy.answers.push("$line") } }
+    std.sys.Clock.sleep(std.time.millis(2))
+}
+
+priv fn Toy.call(mut toy: Toy, id: u64, tool: str, arguments: str) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(tool)},\"arguments\":$arguments}}\n"
+    for event in toy.server.connection.receive(std.bytes.of_str(line)) { toy.server.handle(event) }
+}
+
+priv fn Toy.find_answer(toy: Toy, id: u64) -> Option<str> {
+    for line in toy.answers { if line.contains("\"id\":$id,") { return .Some(line.clone()) } }
+    .None
+}
+
+// The answer to the call, or what is still open after ten seconds.
+priv fn Toy.wait_for_answer(mut toy: Toy, id: u64) -> str needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < 10_000_000_000 {
+        toy.step()
+        if toy.find_answer(id) is .Some(answer) { return answer }
+    }
+    "no answer to $id"
+}
+
+priv fn Toy.wait_for_state(mut toy: Toy, index: u64, state: workbench.GameState) -> bool needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < 10_000_000_000 {
+        if index < toy.server.bench.games.len() { if toy.server.bench.games[index].state == state { return true } }
+        toy.step()
+    }
+    false
+}
+
+priv fn Toy.name_next(toy: Toy, name: str) needs { std.sys.Fs } { let _ = (try { std.sys.write_text("${toy.root}/next", name)? }).ok() }
+
+priv fn Toy.close(move toy: Toy) needs { platform.Rt, std.sys.Process, std.sys.Fs } {
+    let Toy { root, server, games, .. } = move toy
+    for name in ["first", "second"] { let _ = (try { std.sys.write_text("$root/$name/stop", "")? }).ok() }
+    for game in move games {
+        let PlayedGame { folder, line, .. } = move game
+        line.close(folder)
+    }
+    server.close()
+    remove_folder(root)
+}
+
+test "a game that holds changes ends only when they are saved or thrown away" {
+    provide { platform.Rt, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, ToyEnv("stop"), std.tasks.PoolTasks } {
+        let .Some(toy) = open_toy(toy_root("stop")) else { std.test.fail_msg("no toy"); return }
+        toy.play("first")
+        toy.call(1, "start_game", "{}")
+        assert toy.wait_for_answer(1).contains("toy runs without a window")
+        toy.games[0].changes = WARNING
+        toy.call(2, "stop_game", "{}")
+        let refusal = toy.wait_for_answer(2)
+        assert refusal.contains("toy goes on. $WARNING `discard_changes` throws them away.") && refusal.contains("\"isError\":true")
+        assert toy.server.bench.games[0].state == .Running && platform.is_process_running(toy.server.bench.games[0].process)
+        toy.call(3, "stop_game", "{\"discard_changes\":true}")
+        assert toy.wait_for_answer(3).contains("\"isError\":false") && toy.server.bench.games[0].state == .Ended
+        toy.close()
+    }
+}
+
+test "a new build takes the place of a game only when that one holds nothing" {
+    provide { platform.Rt, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, ToyEnv("replace"), std.tasks.PoolTasks } {
+        let .Some(toy) = open_toy(toy_root("replace")) else { std.test.fail_msg("no toy"); return }
+        toy.play("first")
+        toy.call(1, "start_game", "{}")
+        assert toy.wait_for_answer(1).contains("toy runs without a window")
+        let first = toy.server.bench.games[0].number
+        toy.name_next("second")
+        toy.play("second")
+        toy.games[0].changes = WARNING
+        toy.call(2, "start_game", "{\"fresh\":true}")
+        let refusal = toy.wait_for_answer(2)
+        assert refusal.contains("no new one was started. $WARNING") && refusal.contains("\"isError\":true") && toy.server.bench.games.len() == 1
+        // The changes come after the question and before the new build runs.
+        toy.games[0].changes = ""
+        toy.call(3, "start_game", "{\"fresh\":true}")
+        assert toy.wait_for_state(1, .Starting)
+        toy.games[0].changes = WARNING
+        assert toy.wait_for_answer(3).contains("toy goes on in its older build. It got changes while the new build was made. $WARNING")
+        assert toy.server.bench.games[0].state == .Running && toy.server.bench.games[1].state == .Ended
+        assert toy.server.last_game == first && toy.server.replacements.len() == 0
+        toy.call(4, "start_game", "{\"fresh\":true,\"discard_changes\":true}")
+        assert toy.wait_for_answer(4).contains("It took the place of the older build.") && toy.wait_for_state(0, .Ended)
+        assert toy.server.bench.games[2].state == .Running && toy.server.last_game == toy.server.bench.games[2].number && toy.server.replacements.len() == 0
+        toy.close()
+    }
+}
+
+test "the server turns to another folder only when its games hold nothing" {
+    provide { platform.Rt, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, ToyEnv("leave"), std.tasks.PoolTasks } {
+        let .Some(toy) = open_toy(toy_root("leave")) else { std.test.fail_msg("no toy"); return }
+        let other = toy_root("other")
+        assert (try { make_folder(other)? }).is_ok()
+        toy.play("first")
+        toy.call(1, "start_game", "{}")
+        assert toy.wait_for_answer(1).contains("toy runs without a window")
+        toy.games[0].changes = WARNING
+        toy.call(2, "open_folder", "{\"folder\":\"$other\"}")
+        let refusal = toy.wait_for_answer(2)
+        assert refusal.contains("This server stays in ${toy.root}") && refusal.contains("toy: $WARNING") && refusal.contains("\"isError\":true")
+        // A folder that does not open costs no changes.
+        toy.call(3, "open_folder", "{\"folder\":\"$other/engine\",\"discard_changes\":true}")
+        assert toy.wait_for_answer(3).contains("is no folder of a game")
+        assert toy.server.bench.workspace.root == toy.root && toy.server.bench.games[0].state == .Running
+        toy.call(4, "open_folder", "{\"folder\":\"$other\",\"discard_changes\":true}")
+        assert toy.wait_for_answer(4).contains("This server works in $other now.") && toy.server.bench.workspace.root == other && toy.server.waiting.len() == 0
+        assert (try { std.sys.Fs.exists("${toy.root}/first/stop")? }).ok() == .Some(true)
+        toy.close()
+        remove_folder(other)
+    }
+}
+
+test "a call on a late game comes back, and the game works when it answers later" {
+    provide { platform.Rt, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, ToyEnv("late"), std.tasks.PoolTasks } {
+        let .Some(toy) = open_toy(toy_root("late")) else { std.test.fail_msg("no toy"); return }
+        toy.call(1, "start_game", "{}")
+        assert toy.wait_for_state(0, .Starting)
+        // The workbench writes this after a minute without an answer.
+        toy.server.bench.games[0].problem = "toy still loads or hangs."
+        assert toy.server.bench.games[0].is_late()
+        let start = toy.wait_for_answer(1)
+        assert start.contains("toy still loads or hangs.") && start.contains("`stop_game` with `game` ${toy.server.bench.games[0].process} ends it") && start.contains("\"isError\":true")
+        toy.call(2, "values", "{}")
+        assert toy.wait_for_answer(2).contains("a later call works when it has answered")
+        toy.play("first")
+        assert toy.wait_for_state(0, .Running)
+        toy.call(3, "values", "{}")
+        assert toy.wait_for_answer(3).contains("\"isError\":false") && toy.server.bench.games.len() == 1
+        toy.close()
+    }
+}
+
+test "`stop_game` ends a game that never answers" {
+    provide { platform.Rt, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, ToyEnv("never"), std.tasks.PoolTasks } {
+        let .Some(toy) = open_toy(toy_root("never")) else { std.test.fail_msg("no toy"); return }
+        toy.call(1, "start_game", "{}")
+        assert toy.wait_for_state(0, .Starting)
+        toy.server.bench.games[0].problem = "toy still loads or hangs."
+        assert toy.wait_for_answer(1).contains("\"isError\":true")
+        let process = toy.server.bench.games[0].process
+        assert platform.is_process_running(process)
+        toy.call(2, "stop_game", "{\"game\":\"$process\"}")
+        assert toy.wait_for_answer(2).contains("\"isError\":false") && toy.server.bench.games[0].state == .Ended && !platform.is_process_running(process)
+        toy.close()
+    }
+}
+
+test "a late new build takes its place when it answers after its call has gone" {
+    provide { platform.Rt, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, ToyEnv("lost"), std.tasks.PoolTasks } {
+        let .Some(toy) = open_toy(toy_root("lost")) else { std.test.fail_msg("no toy"); return }
+        toy.play("first")
+        toy.call(1, "start_game", "{}")
+        assert toy.wait_for_answer(1).contains("toy runs without a window")
+        toy.name_next("second")
+        toy.call(2, "start_game", "{\"fresh\":true}")
+        assert toy.wait_for_state(1, .Starting)
+        toy.server.bench.games[1].problem = "toy still loads or hangs."
+        assert toy.wait_for_answer(2).contains("The build from before still runs and answers.") && toy.server.last_game == toy.server.bench.games[0].number
+        toy.play("second")
+        assert toy.wait_for_state(1, .Running) && toy.wait_for_state(0, .Ended)
+        assert toy.server.last_game == toy.server.bench.games[1].number && toy.server.replacements.len() == 0
+        toy.close()
+    }
+}
+
+test "a game that says nothing is not ended without `discard_changes`" {
+    provide { platform.Rt, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, ToyEnv("silent"), std.tasks.PoolTasks } {
+        let .Some(toy) = open_toy(toy_root("silent")) else { std.test.fail_msg("no toy"); return }
+        toy.play("first")
+        toy.call(1, "start_game", "{}")
+        assert toy.wait_for_answer(1).contains("toy runs without a window")
+        let game = toy.server.bench.games[0].number
+        let now = std.sys.Clock.now()
+        for event in toy.server.connection.receive(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"stop_game\",\"arguments\":{}}}\n")) { if event is .ToolCall { call, .. } {
+            assert toy.server.advance_end(call, [], now, game, 99, false, now + ANSWER_NANOSECONDS).is_some()
+            assert toy.server.advance_end(call, [], now + ANSWER_NANOSECONDS, game, 99, false, now + ANSWER_NANOSECONDS).is_none()
+        } }
+        let answer = toy.wait_for_answer(2)
+        assert answer.contains("nobody can say if it holds changes") && answer.contains("\"isError\":true") && toy.server.bench.games[0].state == .Running
+        toy.close()
+    }
+}

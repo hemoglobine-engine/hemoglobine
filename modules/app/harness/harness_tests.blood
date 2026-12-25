@@ -1,0 +1,122 @@
+namespace harness
+
+@derive(Copy, std.Json) priv struct MoveArguments { x: f32, steps: u64 = 3 }
+
+priv fn wait_for_commands(mut server: Server, count: u64) -> Vec<Command> needs { platform.Rt, std.sys.Clock } {
+    let commands: Vec<Command> = []
+    for _ in 0..200 {
+        server.receive(mut commands)
+        if commands.len() >= count { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    commands
+}
+
+priv fn wait_for_messages(mut client: Client, count: u64) -> Vec<Message> needs { platform.Rt, std.sys.Clock } {
+    let messages: Vec<Message> = []
+    for _ in 0..200 {
+        if !client.receive(mut messages) || messages.len() >= count { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    messages
+}
+
+test "two clients get their own answers, in any order" {
+    provide { platform.Rt, std.sys.SystemFs, std.sys.Clock.Live } {
+        let folder = "/tmp/hemoglobine-test-answers-${platform.process_id()}"
+        let server = Server.open(folder, "Test", true) ?? { assert false; return }
+        let sessions = running_sessions(folder)
+        assert sessions.len() == 1
+        assert sessions[0].title == "Test"
+        let first = Client.open(sessions[0]) ?? { assert false; return }
+        let second = Client.open(sessions[0]) ?? { assert false; return }
+        let slow = first.send("slow")
+        let quick = second.send("move", "{\"x\":1.5}")
+        let commands = wait_for_commands(mut server, 2)
+        assert commands.len() == 2
+        for command in commands {
+            if command.name == "move" {
+                let arguments: Result<MoveArguments, str> = command.decode()
+                assert arguments is .Ok(value) && value.x == 1.5 && value.steps == 3
+                server.answer(command.ticket, "{\"done\":true}")
+            }
+        }
+        let quick_messages = wait_for_messages(mut second, 1)
+        assert quick_messages[0] is .Result { request, value } && request == quick && value == "{\"done\":true}"
+        for command in commands { if command.name == "slow" { server.refuse(command.ticket, "too \"slow\"") } }
+        let slow_messages = wait_for_messages(mut first, 1)
+        assert slow_messages[0] is .Failure { request, text } && request == slow && text == "too \"slow\""
+        first.close()
+        second.close()
+        server.close(folder)
+        assert running_sessions(folder).len() == 0
+        std.sys.Fs.remove_tree(folder)?
+    }
+}
+
+test "an event reaches only the clients that watch it" {
+    provide { platform.Rt, std.sys.SystemFs, std.sys.Clock.Live } {
+        let folder = "/tmp/hemoglobine-test-events-${platform.process_id()}"
+        let server = Server.open(folder, "Test", true) ?? { assert false; return }
+        let sessions = running_sessions(folder)
+        let watcher = Client.open(sessions[0]) ?? { assert false; return }
+        let other = Client.open(sessions[0]) ?? { assert false; return }
+        let _ = watcher.send("watch")
+        for command in wait_for_commands(mut server, 1) { server.watch_event(command.ticket, "frame") }
+        assert server.has_watcher("frame")
+        server.send_event("frame", "7")
+        assert wait_for_messages(mut watcher, 1)[0] is .Event { name, value } && name == "frame" && value == "7"
+        let nothing: Vec<Message> = []
+        assert other.receive(mut nothing) && nothing.len() == 0
+        watcher.close()
+        other.close()
+        server.close(folder)
+        std.sys.Fs.remove_tree(folder)?
+    }
+}
+
+test "the files of a crashed program go away, and what stays behind is said" {
+    provide { platform.Rt, std.sys.SystemFs, std.sys.Clock.Live } {
+        let folder = "/tmp/hemoglobine-test-files-${platform.process_id()}"
+        // No process has these numbers. The socket of the second one is a folder with a file in it, which nobody can remove like a file.
+        for process in [99_999_998u64, 99_999_999] {
+            let crashed = Session { process, title: "Crashed", program: "crashed", working_folder: "/", is_offscreen: true, socket: "$folder/$process.sock" }
+            std.sys.Fs.make_dir_all(folder)?
+            std.sys.Fs.write(crashed.info_path(folder), std.bytes.of_str(std.json.encode(crashed)))?
+        }
+        std.sys.Fs.make_dir_all("$folder/99999999.sock/full")?
+        assert running_sessions(folder).len() == 0
+        let server = Server.open(folder, "Test", true) ?? { assert false; return }
+        let problems = server.take_problems()
+        assert problems.len() == 1 && problems[0].contains("$folder/99999999.sock stays behind")
+        assert !std.sys.Fs.exists("$folder/99999998.json")? && !std.sys.Fs.exists("$folder/99999999.json")?
+        assert running_sessions(folder).len() == 1 && server.take_problems().len() == 0
+        server.leave_list(folder)
+        assert running_sessions(folder).len() == 0 && server.take_problems().len() == 0
+        std.sys.Fs.remove_tree(folder)?
+        server.set_title(folder, "Other")
+        let lost = server.take_problems()
+        assert lost.len() == 1 && lost[0].contains("Others do not find this program as Other")
+        server.close(folder)
+    }
+}
+
+test "a line that arrives in parts is one message" {
+    let buffer = LineBuffer {}
+    buffer.bytes.push_bytes(std.bytes.of_str("{\"id\":1,\"resu"))
+    assert buffer.take_lines().len() == 0
+    buffer.bytes.push_bytes(std.bytes.of_str("lt\":2}\n{\"id\""))
+    assert buffer.take_lines() == ["{\"id\":1,\"result\":2}"]
+    assert buffer.bytes.len() == 5
+}
+
+test "wrong arguments say what is wrong" {
+    let arguments: Result<MoveArguments, str> = decode_arguments("{\"x\":\"far\"}")
+    assert arguments is .Err(text) && text.contains("`x` must be")
+    let unknown: Result<StrictArguments, str> = decode_arguments("{\"y\":1}")
+    assert unknown is .Err(name) && name.contains("no field `y`")
+    let missing: Result<StrictArguments, str> = decode_arguments("{}")
+    assert missing is .Err(gap) && gap.contains("`x` is missing")
+}
+
+@std.Json(deny_unknown_fields) @derive(std.Json, Copy) priv struct StrictArguments { x: u64 }

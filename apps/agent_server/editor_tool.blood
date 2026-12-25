@@ -1,0 +1,414 @@
+namespace agent_server
+
+priv const EDITOR_START_NANOSECONDS: u64 = 30_000_000_000
+priv const EDITOR_SILENCE_NANOSECONDS: u64 = 45_000_000_000
+priv const OWN_ACTIONS: [str; 4] = ["state", "look", "click", "type"]
+priv const NOT_FOR_EDITOR: [str; 6] = ["action", "picture", "area", "pixels", "own", "window"]
+
+// What an agent wants from the window of the editor.
+struct EditorOrder { command: str, arguments: str, has_picture: bool, area: Vec<f32> = [], pixels: u64, is_own: bool, has_window: bool }
+
+// Where the order stands.
+enum EditorStep {
+    Build { job: u64 }
+    Connect { since: u64 }
+    // The editor without a window opens the folder of this server first.
+    Turn { editor: u64, since: u64 }
+    // `editor` is the process that got the request, and `since` the moment when it was sent.
+    Act { editor: u64, request: u64, since: u64 }
+    Look { editor: u64, request: u64, state: str, since: u64 }
+}
+
+// The folder in which an editor stands. `title` is what its session file said last, and `turn` the open request for the folder `wish`, or 0.
+struct EditorPlace { folder: str, title: str, turn: u64 = 0, wish: str = "", refusal: str = "" }
+
+// A window of the editor that this server talks to. One without a window belongs to this server and ends with it.
+struct EditorLink { client: harness.Client, is_own: bool, place: EditorPlace, heard: Vec<harness.Message> = [], is_gone: bool = false }
+
+// Editors that this server started without a window.
+struct OwnEditor { child: std.sys.IoChild }
+
+fn editor_tool() -> agent_protocol.Tool {
+    let actions: Vec<str> = [action.clone() for action in OWN_ACTIONS]
+    for action in workbench.EDITOR_ACTIONS { actions.push(action.clone()) }
+    tool("editor", "Editor", "Sees and drives the editor, the window in which a person builds games with this engine. It takes the window that the person has open, so the person sees each step. If none is open, one without a window starts. Use it to show something to the person, to see what they have selected, or to test the editor itself. To ask a game something, the other tools are faster.", [
+        parameter("action", .Text, "`state` says what is open and selected. `look` adds a picture. `click` takes `at` and, for a drag, `to`. `type` takes `text` or `key`. The others press the button of that name, and `name` says which game, object, panel (objects, level, object, light, commands, log, problems, values, agents, speed), command or field they mean. `start_screen` shows the recent projects and the samples, and `open` or `open_folder` opens one. `open_file` with a folder from the list of files shows its inside, and with a file opens it for the person. `new_game` opens the page of a new game. `new_game_name` and `new_game_folder` take `text`: its name, and the folder in which it gets a folder of its own. `create_game` makes it, opens it and starts it, and `cancel_game` closes the page. `open_folder` takes the path of a game as `name`. The next calls reach the editor there only after the tool `open_folder` has turned this server to that folder too.", true, move actions)
+        parameter("name", .Text, "The game, object, panel, command, field or path."), parameter("text", .Text, "The new value, or the text to type.")
+        parameter("at", .Any, "[x, y] in points from the upper left corner of the window. A picture without `area` and with 2880 `pixels` has two pixels for each point."), parameter("to", .Any, "[x, y] where a drag ends."), parameter("button", .Text, "The button of the mouse.", false, ["left", "right"])
+        parameter("key", .Text, "A key, such as Enter, Escape, Down or k."), parameter("with_command", .Boolean, "Holds the ⌘ key.")
+        parameter("picture", .Boolean, "Adds a picture of the window after the action."), parameter("area", .Any, "[left, top, width, height] of the window for the picture, each from 0 to 1. It zooms in with full detail."), parameter("pixels", .Integer, "The longest side of the picture, $DEFAULT_PIXELS without this.")
+        parameter("own", .Boolean, "Takes an editor without a window that only you have, and leaves the window of the person alone."), parameter("window", .Boolean, "Opens a window for the person if none is open.")
+    ], false)
+}
+
+priv fn read_order(arguments: std.json.Value) -> Result<EditorOrder, str> {
+    let action = data_tables.text_or(arguments, "action", "state")
+    let is_command = OWN_ACTIONS.any({ own => own == action })
+    if !is_command && !workbench.EDITOR_ACTIONS.any({ known => known == action }) { return .Err("the editor has no action $action. It has: ${std.text.join([own.clone() for own in OWN_ACTIONS], ", ")}, ${std.text.join([known.clone() for known in workbench.EDITOR_ACTIONS], ", ")}") }
+    let command = if action == "look" { "state" } else if is_command { action.clone() } else { "do" }
+    let fields = fields_without(arguments, NOT_FOR_EDITOR)
+    let given = if command == "do" { "{\"action\":${std.json.encode(action)}${if fields == "{}" { "}" } else { ",${fields[1..]}" }}" } else if command == "state" { "{}" } else { fields }
+    if data_flag(arguments, "own") && data_flag(arguments, "window") { return .Err("`own` is an editor without a window, so it does not go with `window`") }
+    let area: Vec<f32> = []
+    if arguments.get_view("area") is .Some(value) {
+        area = (try { std.json.decode<Vec<f32>>(value.encode())? }).ok() ?? []
+        if area.len() != 4 || area[0] < 0.0 || area[1] < 0.0 || area[2] <= 0.0 || area[3] <= 0.0 || area[0] + area[2] > 1.001 || area[1] + area[3] > 1.001 { return .Err("area is [left, top, width, height] with numbers from 0 to 1") }
+    }
+    let pixels = std.num.max(data_tables.number_or(arguments, "pixels", DEFAULT_PIXELS.to_f64()).to_u64(), 16)
+    .Ok(EditorOrder { command, arguments: given, has_picture: action == "look" || data_flag(arguments, "picture"), area, pixels, is_own: data_flag(arguments, "own"), has_window: data_flag(arguments, "window") })
+}
+
+fn Server.call_editor(mut server: Server, call: agent_protocol.Call, arguments: std.json.Value) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let order = match read_order(arguments) {
+        .Ok(order) => order
+        .Err(problem) => {
+            server.refuse(call, problem)
+            return
+        }
+    }
+    if server.find_editor(order) is .Some(at) {
+        let step = server.send_order(at, order, std.sys.Clock.now())
+        server.wait_for(call, .Editor { order, step: move step })
+        return
+    }
+    if server.is_editor_coming(order.has_window, std.sys.Clock.now()) {
+        server.wait_for(call, .Editor { order, step: .Connect { since: std.sys.Clock.now() } })
+        return
+    }
+    // Two calls at the same time wait for the same editor.
+    for item in server.waiting {
+        if item.wait is .Editor { order: other, step } { if other.has_window == order.has_window {
+            if step is .Build { job } {
+                server.wait_for(call, .Editor { order, step: .Build { job } })
+                return
+            }
+        } }
+    }
+    let engine = server.bench.workspace.engine.clone()
+    let job = server.bench.start_job("build the editor", ["/bin/bash", "$engine/tools/editor.sh", "--build"])
+    server.wait_for(call, .Editor { order, step: .Build { job } })
+}
+
+// An open editor for this order. `own` never takes the window of the person, and `window` takes nothing else.
+priv fn Server.find_editor(mut server: Server, order: EditorOrder) -> Option<u64> needs { platform.Rt, std.sys.Fs, std.sys.Env } {
+    server.drop_lost_editors()
+    if server.open_editor(order.is_own) is .Some(index) { return .Some(index) }
+    if order.is_own || order.has_window { .None } else { server.open_editor(true) }
+}
+
+// The title of the session of an editor is the folder of its workspace. An editor without a window of another agent stays theirs.
+// An own one may stand in another folder, and then it turns to this one. The window of a person never turns for a call.
+priv fn Server.open_editor(mut server: Server, is_own: bool) -> Option<u64> needs { platform.Rt, std.sys.Fs, std.sys.Env } {
+    let root = server.bench.workspace.root.clone()
+    let own: Vec<u64> = [editor.child.pid().to_u64() for editor in server.own_editors]
+    for session in harness.running_sessions(harness.editor_folder()) {
+        let is_kind = if is_own { own.contains(session.process) } else { !session.is_offscreen }
+        if !is_kind { continue }
+        let known = server.editors.find_index({ link => link.client.session.process == session.process })
+        if known is .Some(index) { server.editors[index].place.read_title(session.title) }
+        let folder = if known is .Some(index) { server.editors[index].place.folder.clone() } else { session.title.clone() }
+        if !is_own && folder != root { continue }
+        let at = server.editors.len()
+        if known is .Some(index) { at = index } else {
+            let .Some(client) = harness.Client.open(session) else { continue }
+            server.editors.push(EditorLink { client: move client, is_own, place: EditorPlace { folder, title: session.title.clone() } })
+        }
+        if server.editors[at].place.wants_turn(root) { turn_editor(mut server.editors[at], root) }
+        if is_own { server.own_launch = 0 } else { server.window_launch = 0 }
+        return .Some(at)
+    }
+    .None
+}
+
+// An editor that this server has just started and that does not listen yet.
+priv fn Server.is_editor_coming(server: Server, has_window: bool, now: u64) -> bool {
+    let launch = if has_window { server.window_launch } else { server.own_launch }
+    launch != 0 && now - launch < EDITOR_START_NANOSECONDS
+}
+
+priv fn turn_editor(mut link: EditorLink, root: str) needs { platform.Rt } {
+    link.place.turn = link.client.send("do", "{\"action\":\"open_folder\",\"name\":${std.json.encode(root)}}")
+    link.place.wish = "$root"
+    link.place.refusal = ""
+}
+
+// The editor takes the same order a second time as the word to throw unsaved changes away.
+// So after a refusal only the tool `open_folder` asks again, and never a call that wants something else.
+priv fn EditorPlace.wants_turn(place: EditorPlace, root: str) -> bool { place.turn == 0 && place.folder != root && (place.wish != root || place.refusal == "") }
+
+// The session file follows a person who opens another folder in the window.
+priv fn EditorPlace.read_title(mut place: EditorPlace, title: str) {
+    if place.title == title { return }
+    place.title = "$title"
+    place.folder = "$title"
+}
+
+// Each state that an editor answers names its folder.
+priv fn EditorPlace.hear(mut place: EditorPlace, message: harness.Message) {
+    match message {
+        .Result { request, value } => {
+            let answered = if (try { std.json.Value.parse(value)? }).ok() is .Some(state) { data_tables.text_or(state, "folder", "") } else { "" }
+            if request != place.turn {
+                if answered != "" { place.folder = answered }
+                return
+            }
+            let has_stayed = answered != "" && answered != place.wish && answered == place.folder
+            if has_stayed { place.refusal = "It gave no reason." } else { place.folder = place.wish.clone() }
+            place.turn = 0
+        }
+        .Failure { request, text } => if request == place.turn {
+            place.refusal = "$text"
+            place.turn = 0
+        }
+        .Event { .. } => ()
+    }
+}
+
+// The own editors follow this server to its folder. The window of a person stays, and the next call looks for one in the new folder.
+fn Server.turn_editors(mut server: Server) needs { platform.Rt } {
+    let root = server.bench.workspace.root.clone()
+    let links = std.mem.take(mut server.editors)
+    for open_link in move links {
+        let link = move open_link
+        if link.is_own {
+            // While an older turn is on its way, the next call waits for it and then turns the editor here.
+            if link.place.turn == 0 && link.place.folder != root { turn_editor(mut link, root) }
+            server.editors.push(move link)
+        } else { link.client.close() }
+    }
+    server.window_launch = 0
+}
+
+priv fn Server.send_order(mut server: Server, at: u64, order: EditorOrder, now: u64) -> EditorStep needs { platform.Rt } {
+    if server.editors[at].place.turn != 0 || server.editors[at].place.folder != server.bench.workspace.root { return .Turn { editor: server.editors[at].client.session.process, since: now } }
+    let request = server.editors[at].client.send(order.command, order.arguments)
+    .Act { editor: server.editors[at].client.session.process, request, since: now }
+}
+
+priv fn Server.drop_lost_editors(mut server: Server) needs { platform.Rt } {
+    let links = std.mem.take(mut server.editors)
+    for link in move links { if link.is_gone { link.client.close() } else { server.editors.push(move link) } }
+}
+
+fn Server.editor_files(server: Server) -> Vec<i32> { [link.client.file_number() for link in server.editors] }
+
+// Reads what the editors have said since the last turn.
+fn Server.hear_editors(mut server: Server) needs { platform.Rt } {
+    for link in mut server.editors {
+        let heard: Vec<harness.Message> = []
+        if !link.client.receive(mut heard) { link.is_gone = true }
+        for message in heard { link.place.hear(message) }
+        link.heard = move heard
+    }
+}
+
+priv fn Server.launch_editor(mut server: Server, has_window: bool) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let folder = "${std.sys.Env.var("HOME") ?? "/tmp"}/Library/Caches/hemoglobine/logs"
+    let command = std.sys.command("${server.bench.workspace.engine}/apps/game_editor/out/editor")
+    for word in ["--root", server.bench.workspace.root.clone()] { std.sys.arg(mut command, word) }
+    if !has_window { std.sys.arg(mut command, "--headless") }
+    std.sys.in_dir(mut command, server.bench.workspace.root)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: "$folder/editor-${std.sys.Process.pid()}.txt" }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true }
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        let child = std.sys.spawn_io(command, options)?
+        if has_window { let_go(move child) } else { server.own_editors.push(OwnEditor { child: move child }) }
+        .None
+    } catch { std.sys.IoError { kind, path } => .Some("$path did not start: ${kind.message()}") }
+}
+
+fn Server.advance_editor(mut server: Server, item: Waiting, order: EditorOrder, step: EditorStep, now: u64) -> Option<Wait> needs { platform.Rt, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    match step {
+        .Build { job } => {
+            let .Some(at) = server.bench.find_job(job) else { return .None }
+            if server.bench.jobs[at].is_running() { return .Some(.Editor { order: order.clone(), step: .Build { job } }) }
+            if server.bench.jobs[at].state != .Passed {
+                server.refuse(item.call, "The editor does not build.\n${shorten(server.bench.jobs[at].output)}")
+                return .None
+            }
+            // Another call or the person may have opened one during the build.
+            if server.find_editor(order) is .Some(open) { return .Some(.Editor { order: order.clone(), step: server.send_order(open, order, now) }) }
+            if !server.is_editor_coming(order.has_window, now) {
+                if server.launch_editor(order.has_window) is .Some(problem) {
+                    server.refuse(item.call, problem)
+                    return .None
+                }
+                if order.has_window { server.window_launch = now } else { server.own_launch = now }
+            }
+            .Some(.Editor { order: order.clone(), step: .Connect { since: now } })
+        }
+        .Connect { since } => {
+            if server.find_editor(order) is .Some(at) { return .Some(.Editor { order: order.clone(), step: server.send_order(at, order, now) }) }
+            if now - since > EDITOR_START_NANOSECONDS {
+                server.refuse(item.call, "the editor started but does not listen")
+                return .None
+            }
+            .Some(.Editor { order: order.clone(), step: .Connect { since } })
+        }
+        .Turn { editor, since } => {
+            let found = server.editors.find_index({ link => link.client.session.process == editor && !link.is_gone })
+            let .Some(at) = found else {
+                server.refuse(item.call, "the editor was closed")
+                return .None
+            }
+            let root = server.bench.workspace.root.clone()
+            if server.editors[at].place.wants_turn(root) { turn_editor(mut server.editors[at], root) }
+            if server.editors[at].place.turn != 0 { return server.keep_waiting(item, order, .Turn { editor, since }, since, now) }
+            if server.editors[at].place.folder != root {
+                server.refuse(item.call, "The editor without a window did not open $root, so nothing was done. ${server.editors[at].place.refusal} It is still in ${server.editors[at].place.folder}: turn this server there with `open_folder`, and save or undo its changes with `editor` and `own`.")
+                return .None
+            }
+            .Some(.Editor { order: order.clone(), step: server.send_order(at, order, now) })
+        }
+        .Act { editor, request, since } => match server.editor_reply(editor, request) {
+            .Waits => server.keep_waiting(item, order, .Act { editor, request, since }, since, now)
+            .Says(answer) => {
+                let state = "$answer${server.moved_note(editor)}"
+                if !order.has_picture {
+                    server.say(item.call, state)
+                    return .None
+                }
+                let file = std.json.encode(picture_path(editor, item.call))
+                let area = if order.area.len() == 0 { "" } else { ",\"area\":${std.json.encode(order.area)}" }
+                let next = 0u64
+                for link in mut server.editors { if link.client.session.process == editor { next = link.client.send("look", "{\"file\":$file,\"raw\":true$area}") } }
+                .Some(.Editor { order: order.clone(), step: .Look { editor, request: next, state, since: now } })
+            }
+            .Refuses(problem) => {
+                server.refuse(item.call, problem)
+                .None
+            }
+        }
+        .Look { editor, request, state, since } => match server.editor_reply(editor, request) {
+            .Waits => server.keep_waiting(item, order, .Look { editor, request, state: state.clone(), since }, since, now)
+            .Says(text) => {
+                match take_picture(text) {
+                    .Ok(taken) => server.open_pictures.push(OpenPicture { call: item.call, picture: taken.picture.clone(), pixels: order.pixels, words: "$state${taken.note}" })
+                    .Err(reason) => server.refuse(item.call, reason)
+                }
+                .None
+            }
+            .Refuses(problem) => {
+                server.refuse(item.call, problem)
+                .None
+            }
+        }
+    }
+}
+
+priv fn Server.keep_waiting(mut server: Server, item: Waiting, order: EditorOrder, move step: EditorStep, since: u64, now: u64) -> Option<Wait> {
+    if now - since > EDITOR_SILENCE_NANOSECONDS {
+        server.refuse(item.call, "the editor does not answer")
+        return .None
+    }
+    .Some(.Editor { order: order.clone(), step: move step })
+}
+
+// Words for an answer after which the editor stands in another folder than this server.
+priv fn Server.moved_note(server: Server, editor: u64) -> str {
+    let .Some(at) = server.editors.find_index({ link => link.client.session.process == editor }) else { return "" }
+    let (folder, root) = (server.editors[at].place.folder.clone(), server.bench.workspace.root.clone())
+    if folder == root { "" } else { "\nNOTE: this editor is in $folder now, and this server still works in $root. The tool `open_folder` turns the server there, and until then `editor` does not reach that folder." }
+}
+
+priv fn Server.editor_reply(server: Server, editor: u64, request: u64) -> Heard {
+    let .Some(at) = server.editors.find_index({ link => link.client.session.process == editor }) else { return .Refuses("the editor was closed") }
+    for message in server.editors[at].heard {
+        match message {
+            .Result { request: answered, value } => if answered == request { return .Says(value.clone()) }
+            .Failure { request: answered, text } => if answered == request { return .Refuses(text.clone()) }
+            .Event { .. } => ()
+        }
+    }
+    if server.editors[at].is_gone { .Refuses("the editor was closed") } else { .Waits }
+}
+
+priv fn picture_path(process: u64, call: agent_protocol.Call) -> str needs { std.sys.Env, std.sys.Process } { "${harness.editor_folder()}/look-$process-${std.sys.Process.pid()}-${call.number}.bgra" }
+
+@derive(std.Json) priv struct RawPicture { file: str, width: u64, height: u64 }
+
+// `note` says that the file of the picture stays behind.
+priv struct TakenPicture { picture: inspection.Picture, note: str }
+
+// The editor writes the pixels for this server alone, so the file goes away again.
+priv fn take_picture(answer: str) -> Result<TakenPicture, str> needs { std.sys.Fs } {
+    let .Some(raw) = (try { std.json.decode<RawPicture>(answer)? }).ok() else { return .Err("the editor gave no picture: $answer") }
+    let bytes = std.sys.Fs.read(raw.file) catch { std.sys.IoError { kind, path } => return .Err("the picture of the editor cannot be read: $path: ${kind.message()}") }
+    let note = try {
+        std.sys.Fs.remove(raw.file)?
+        ""
+    } catch { std.sys.IoError { kind, path } => if kind == .NotFound { "" } else { "\nNOTE: $path stays behind, because it cannot be removed: ${kind.message()}" } }
+    if bytes.len() != raw.width * raw.height * 4 { return .Err("the picture of the editor has ${bytes.len()} bytes and not ${raw.width}x${raw.height} pixels$note") }
+    .Ok(TakenPicture { picture: inspection.Picture { w: raw.width, h: raw.height, bytes }, note })
+}
+
+priv fn let_go(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match child.detach() {
+        .Ok(_) => ()
+        .Err(refused) => {
+            let std.sys.IoDetachError { child: kept, .. } = move refused
+            kept.abort()
+        }
+    }
+}
+
+// Ends the editors without a window that this server started. The window of a person stays.
+fn close_editors(move links: Vec<EditorLink>, move own: Vec<OwnEditor>) needs { platform.Rt, std.sys.Process } {
+    for link in move links {
+        if link.is_own { let _ = link.client.send("quit", "{}") }
+        link.client.close()
+    }
+    // It quits by itself, and its games end with it.
+    for editor in move own {
+        let OwnEditor { child } = move editor
+        let_go(move child)
+    }
+}
+
+priv fn order_of(text: str) -> Result<EditorOrder, str> { if (try { std.json.Value.parse(text)? }).ok() is .Some(value) { read_order(value) } else { .Err("no JSON") } }
+
+test "an order for the editor becomes one of its commands" {
+    assert order_of("{\"action\":\"select\",\"name\":\"box#3\",\"picture\":true}") is .Ok(press) && press.command == "do" && press.arguments == "{\"action\":\"select\",\"name\":\"box#3\"}" && press.has_picture
+    assert order_of("{\"action\":\"look\",\"area\":[0,0,0.5,0.5]}") is .Ok(look) && look.command == "state" && look.has_picture && look.area.len() == 4
+    assert order_of("{\"action\":\"click\",\"at\":[10,20],\"own\":true}") is .Ok(click) && click.command == "click" && click.arguments == "{\"at\":[10,20]}" && click.is_own
+    assert order_of("{\"action\":\"dance\"}") is .Err(text) && text.contains("dance")
+    assert order_of("{\"action\":\"look\",\"area\":[0,0,2,1]}") is .Err(_)
+    assert order_of("{\"action\":\"state\",\"own\":true,\"window\":true}") is .Err(_)
+}
+
+test "an editor that refuses another folder still counts as standing in the old one" {
+    let place = EditorPlace { folder: "/a", title: "/a", turn: 3, wish: "/b" }
+    place.hear(.Result { request: 2, value: "{\"folder\":\"/a\"}" })
+    assert place.turn == 3 && place.folder == "/a"
+    place.hear(.Failure { request: 3, text: "not saved" })
+    assert place.turn == 0 && place.folder == "/a" && place.refusal == "not saved"
+    assert !place.wants_turn("/b") && !place.wants_turn("/a") && place.wants_turn("/c")
+    place.turn = 4
+    place.hear(.Result { request: 4, value: "{\"folder\":\"/b\"}" })
+    assert place.turn == 0 && place.folder == "/b"
+    place.read_title("/a")
+    assert place.folder == "/b"
+    place.read_title("/c")
+    assert place.folder == "/c"
+}
+
+// Reads and writes, but removes nothing.
+priv layer StuckFs: std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+    ..
+}
+
+test "a picture of the editor that cannot be read or removed says why" {
+    let answer = "{\"file\":\"/picture\",\"width\":2,\"height\":1}"
+    provide { std.sys.MemFs } {
+        assert take_picture(answer) is .Err(reason) && reason.starts_with("the picture of the editor cannot be read: /picture: ")
+        std.sys.Fs.write("/picture", [1, 2, 3, 4, 5, 6, 7, 8])?
+        assert take_picture(answer) is .Ok(taken) && taken.note == "" && taken.picture.bytes.len() == 8 && !std.sys.Fs.exists("/picture")?
+        std.sys.Fs.write("/picture", [1, 2, 3])?
+        assert take_picture(answer) is .Err(reason) && reason == "the picture of the editor has 3 bytes and not 2x1 pixels"
+    }
+    provide { std.sys.MemFs, StuckFs } {
+        std.sys.Fs.write("/picture", [1, 2, 3, 4, 5, 6, 7, 8])?
+        assert take_picture(answer) is .Ok(taken) && taken.note.starts_with("\nNOTE: /picture stays behind, because it cannot be removed: ")
+    }
+}

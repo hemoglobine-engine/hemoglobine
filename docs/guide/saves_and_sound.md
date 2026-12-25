@@ -33,13 +33,13 @@ save.Worker.release(move save_worker)
 
 ## Sound
 
-- `AppConfig.audio_setup` lists the sounds. `audio.Setup` gives a handle for each group, sound, loop and playlist.
+- `AppConfig.audio_setup` lists the sounds. `game_audio.Setup` gives a handle for each group, sound, loop and playlist.
 - `app.play_sound(cue)` plays a sound, and `app.play_sound_at(cue, position)` plays it at a place in the world.
 - `app.set_sound_loop`, `app.set_engine_sounds` and `app.set_music` set what goes on. `app.set_volume` and `app.set_group_volume` take a volume from 0 to 1.
 - `Cue.priority` protects a sound. When many sounds play, one of a higher priority keeps its loudness, and the others go down. It also keeps its voice.
 - `Cue.min_interval` and `Cue.max_voices` limit one sound, for example the hits of a shotgun or the steps of a crowd. Without them a sound has no limit of its own.
-- `audio.PrototypeSound` has made sounds for a first version: click, step, shot, hit, alarm, jump, bounce, pickup, success and fail. `audio.ToneSynth` makes others from a list of notes.
-- `audio.PrototypeLoop` has loops for an engine, a skid and rain. Give the engine to `Setup.add_engine_sound` with `PrototypeLoop.engine_sound()`, and the others to `Setup.add_loop` as `audio.LoopedSound { source: audio.PrototypeLoop.source(.Rain) }`.
-- `audio.Gearbox` makes an engine sound like a car. Call `gearbox.step(speed, throttle, seconds)` in each step, and pass `gearbox.engine_state(vehicle, sound, position)` to `app.set_engine_sounds`.
+- `game_audio.PrototypeSound` has made sounds for a first version: click, step, shot, hit, alarm, jump, bounce, pickup, success and fail. `game_audio.ToneSynth` makes others from a list of notes.
+- `game_audio.PrototypeLoop` has loops for an engine, a skid and rain. Give the engine to `Setup.add_engine_sound` with `PrototypeLoop.engine_sound()`, and the others to `Setup.add_loop` as `game_audio.LoopedSound { source: game_audio.PrototypeLoop.source(.Rain) }`.
+- `game_audio.Gearbox` makes an engine sound like a car. Call `gearbox.step(speed, throttle, seconds)` in each step, and pass `gearbox.engine_state(vehicle, sound, position)` to `app.set_engine_sounds`.
 - The player hears from the camera of `begin_scene`. `app.set_listener` sets another place, for example the head of the hero.
 - Without an audio setup these calls do nothing. So the rules can call them in a run without sound.

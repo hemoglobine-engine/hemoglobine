@@ -1,0 +1,427 @@
+namespace agent_server
+
+const DEFAULT_PIXELS: u64 = 1200
+priv const SILENCE_NANOSECONDS: u64 = 15_000_000_000
+priv const QUESTION_NANOSECONDS: u64 = 5_000_000_000
+priv const REPORT_NANOSECONDS: u64 = 2_000_000_000
+priv const STALE_NANOSECONDS: u64 = 100_000_000
+// An old build leads to wrong conclusions in the answers to these.
+priv const WARNED_COMMANDS: [str; 9] = ["check", "look", "find", "texts", "values", "run", "play", "click", "describe"]
+
+struct LookWish { remember: str = "", compare_with: str = "", pixels: u64 = 1200 }
+
+// What an open call waits for.
+enum Wait {
+    // `is_own` says that this call started the job. Another call may only wait for it.
+    Job { number: u64, is_own: bool }
+    Module { number: u64, about: str }
+    // The running build says what it holds before a new one starts.
+    Ask { old: u64, request: u64, order: StartOrder, until: u64 }
+    Start { game: u64, words: str }
+    // The new build runs, and the old one was asked to end.
+    Swap { game: u64, old: u64, request: u64, discards: bool, until: u64, words: str }
+    // The game is on its way, and the command goes to it when it runs.
+    Command { game: u64, command: str, arguments: str, look: LookWish, words: str }
+    Reply { game: u64, request: u64, command: str, look: LookWish, words: str }
+    // `request` is 0 when the game has agreed to end.
+    End { game: u64, request: u64, discards: bool, until: u64 }
+    Leave { root: str, asked: Vec<AskedGame>, held: Vec<str>, discards: bool, until: u64 }
+    Editor { order: EditorOrder, step: EditorStep }
+}
+
+struct Waiting { call: agent_protocol.Call, wait: Wait, since: u64, reported: u64 }
+
+priv struct RememberedPicture { name: str, picture: inspection.Picture }
+
+// A picture that becomes a PNG at the end of the turn, beside all others of that turn.
+struct OpenPicture { call: agent_protocol.Call, picture: inspection.Picture, pixels: u64, words: str }
+
+priv struct StaleNote { game: u64, checked: u64, note: str }
+
+struct Server {
+    connection: agent_protocol.Connection
+    bench: workbench.Workbench
+    waiting: Vec<Waiting> = []
+    priv pictures: Vec<RememberedPicture> = []
+    priv notes: Vec<StaleNote> = []
+    open_pictures: Vec<OpenPicture> = []
+    priv editors: Vec<EditorLink> = []
+    priv own_editors: Vec<OwnEditor> = []
+    // When this server started an editor that has not listened yet, or 0.
+    priv own_launch: u64 = 0
+    priv window_launch: u64 = 0
+    // Opened for the first look.
+    priv gpu: Option<platform.Gpu> = .None
+    priv asked: u64 = 0
+    last_game: u64 = 0
+    replacements: Vec<Replacement> = []
+    departures: Vec<Departure> = []
+}
+
+fn Server.new(move connection: agent_protocol.Connection, move bench: workbench.Workbench) -> Server { Server { connection: move connection, bench: move bench } }
+
+fn Server.wait_for(mut server: Server, call: agent_protocol.Call, move wait: Wait) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    server.waiting.push(Waiting { call, wait: move wait, since: now, reported: now })
+}
+
+fn Server.say(mut server: Server, call: agent_protocol.Call, text: str) { server.connection.answer(call, [.Text("$text")]) }
+
+fn Server.refuse(mut server: Server, call: agent_protocol.Call, text: str) { server.connection.answer(call, [.Text("$text")], true) }
+
+fn Server.say_result(mut server: Server, call: agent_protocol.Call, result: Result<str, str>) {
+    match result {
+        .Ok(text) => server.say(call, text)
+        .Err(text) => server.refuse(call, text)
+    }
+}
+
+fn Server.handle(mut server: Server, event: agent_protocol.Event) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    match event {
+        .ToolCall { call, tool, arguments } => {
+            let .Some(given) = (try { std.json.Value.parse(arguments)? }).ok() else { return }
+            if application.builtin_commands().any({ info => info.name == tool }) {
+                let look = LookWish { remember: data_tables.text_or(given, "remember", ""), compare_with: data_tables.text_or(given, "compare_with", ""), pixels: std.num.max(data_tables.number_or(given, "pixels", DEFAULT_PIXELS.to_f64()).to_u64(), 16) }
+                server.call_game(call, given, tool, fields_without(given, ["game", "remember", "compare_with", "pixels"]), look)
+            } else { server.call_project_tool(call, tool, given) }
+        }
+        .ResourceRead { call, uri } => server.read_resource(call, uri)
+        .PromptWanted { call, prompt, arguments } => {
+            let empty = std.json.Value.parse("{}") catch { std.json.Bad { .. } => return }
+            server.connection.answer_prompt(call, prompt_text(prompt, (try { std.json.Value.parse(arguments)? }).ok() ?? empty))
+        }
+        .Cancelled(call) => server.forget(call)
+    }
+}
+
+// The JSON object without some of its fields.
+priv fn fields_without(value: std.json.Value, names: [str]) -> str {
+    let fields: Vec<str> = []
+    for key in data_tables.object_keys(value) { if !data_tables.contains_name(names, key) { if value.get_view(key) is .Some(field) { fields.push("${std.json.encode(key)}:${field.encode()}") } } }
+    "{${std.text.join(fields, ",")}}"
+}
+
+// Nobody waits for the call any more. A job that only served this call ends.
+priv fn Server.forget(mut server: Server, call: agent_protocol.Call) needs { std.sys.Process, std.sys.Fs } {
+    let waiting = std.mem.take(mut server.waiting)
+    let unwanted: Vec<u64> = []
+    for item in move waiting {
+        if item.call != call {
+            server.waiting.push(move item)
+            continue
+        }
+        if item.wait is .Job { number, is_own } { if is_own { unwanted.push(number) } }
+        // The old build may already be gone, so the new one must take its place.
+        if item.wait is .Swap { game, old, request, discards, until, words } { server.waiting.push(Waiting { call: NOBODY, wait: .Swap { game, old, request, discards, until, words: words.clone() }, since: item.since, reported: item.reported }) }
+    }
+    for number in unwanted {
+        let is_wanted = server.waiting.any({ item => if item.wait is .Job { number: other, .. } { other == number } else { false } })
+        if !is_wanted { server.bench.stop_job(number) }
+    }
+}
+
+// Gives up what belongs to the folder that this server has turned away from. A job goes on, and its call waits for it.
+fn Server.leave_folder(mut server: Server) needs { platform.Rt } {
+    let root = server.bench.workspace.root.clone()
+    let waiting = std.mem.take(mut server.waiting)
+    for item in move waiting {
+        let is_job = match item.wait { .Job { .. } | .Module { .. } => true, _ => false }
+        if is_job { server.waiting.push(move item) } else { server.refuse(item.call, "`open_folder` turned this server to $root before the answer came") }
+    }
+    server.last_game = 0
+    server.replacements.clear()
+    server.pictures.clear()
+    server.notes.clear()
+    server.turn_editors()
+}
+
+fn Server.answer_with_job(mut server: Server, call: agent_protocol.Call, number: u64, arguments: std.json.Value) needs { std.sys.Clock } {
+    if data_flag(arguments, "background") { server.say(call, "Job $number runs. `job` with this number gives the result.") } else { server.wait_for(call, .Job { number, is_own: true }) }
+}
+
+fn data_flag(value: std.json.Value, key: str) -> bool { if value.get_view(key) is .Some(flag) { flag.as_bool() ?? false } else { false } }
+
+@derive(Copy) enum Target { Game(u64), Project(u64) }
+
+// While a new build of a game is on its way, the running one answers.
+fn Server.newest_game(server: Server, name: str, is_own: bool) -> Option<u64> {
+    let (running, coming) = (Option<u64>.None, Option<u64>.None)
+    for game in server.bench.games {
+        if game.state == .Ended || game.is_own != is_own { continue }
+        if name != "" && game.name != name && "${game.process}" != name { continue }
+        let is_ready = game.state == .Running && !server.replacements.any({ one => one.game == game.number && !one.is_swapping })
+        if is_ready { running = .Some(game.number) } else { coming = .Some(game.number) }
+    }
+    if running.is_some() { running } else { coming }
+}
+
+// Which game a call means. A game of this agent comes first, then one that somebody else started, then one that can start now.
+fn Server.find_target(mut server: Server, arguments: std.json.Value) -> Result<Target, str> needs { platform.Rt, std.sys.Fs } {
+    server.bench.find_other_games()
+    let given = data_tables.text_or(arguments, "game", "")
+    let project = server.bench.workspace.find(given)
+    let name = if project is .Some(index) { server.bench.workspace.projects[index].name.clone() } else { given.clone() }
+    if name == "" && server.bench.find_game(server.last_game) is .Some(index) { if server.bench.games[index].state != .Ended { return .Ok(.Game(server.last_game)) } }
+    if server.newest_game(name, true) is .Some(game) { return .Ok(.Game(game)) }
+    let others: Vec<str> = [other.name.clone() for other in server.bench.games if !other.is_own && other.state != .Ended]
+    if name != "" || others.len() == 1 { if server.newest_game(name, false) is .Some(game) { return .Ok(.Game(game)) } }
+    if project is .Some(index) { return if server.bench.workspace.projects[index].is_game { .Ok(.Project(index)) } else { .Err("$name is no game: it writes text and ends. Use `run_program`") } }
+    if name != "" { return .Err("there is no game $name. The games: ${server.bench.workspace.names()}") }
+    let own: Vec<u64> = [i for i in 0..server.bench.workspace.projects.len() if !server.bench.workspace.projects[i].is_sample && server.bench.workspace.projects[i].is_game]
+    if own.len() == 1 { return .Ok(.Project(own[0])) }
+    .Err("no game runs. Name one in `game`: ${server.bench.workspace.names()}")
+}
+
+priv fn start_words(game: workbench.Game) -> str { if game.state == .Building { "${game.name} was built and started for this call.\n" } else { "${game.name} was started for this call.\n" } }
+
+// Sends a command to a game, and starts the game first when it does not run.
+fn Server.call_game(mut server: Server, call: agent_protocol.Call, given: std.json.Value, command: str, arguments: str, look: LookWish) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let words = ""
+    let number = match server.find_target(given) {
+        .Ok(target) => match target {
+            .Game(found) => found
+            .Project(index) => {
+                let started = server.bench.start_game(index, workbench.StartOptions {})
+                if server.bench.find_game(started) is .Some(at) { words = start_words(server.bench.games[at]) }
+                started
+            }
+        }
+        .Err(problem) => {
+            server.refuse(call, problem)
+            return
+        }
+    }
+    server.last_game = number
+    server.bench.connect_game(number)
+    server.wait_for(call, .Command { game: number, command: "$command", arguments: "$arguments", look: look.clone(), words })
+}
+
+fn Server.start_game(mut server: Server, call: agent_protocol.Call, arguments: std.json.Value) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let given = data_tables.text_or(arguments, "game", "")
+    let index: u64 = 0
+    let named = server.bench.workspace.find(given)
+    if named is .Some(found) && server.bench.workspace.projects[found].is_game { index = found } else {
+        match server.find_target(arguments) {
+            .Ok(target) => match target {
+                .Project(found) => { index = found }
+                .Game(number) => {
+                    let name = if server.bench.find_game(number) is .Some(at) { server.bench.games[at].name.clone() } else { "" }
+                    let .Some(found) = server.bench.workspace.find(name) else {
+                        server.refuse(call, "$name is no game of this workspace")
+                        return
+                    }
+                    index = found
+                }
+            }
+            .Err(problem) => {
+                server.refuse(call, problem)
+                return
+            }
+        }
+    }
+    let options = workbench.StartOptions { has_window: data_flag(arguments, "window"), arguments: data_tables.optional_texts(arguments, "arguments") }
+    options.width = data_tables.number_or(arguments, "width", 1600.0).to_u64()
+    options.height = data_tables.number_or(arguments, "height", 1000.0).to_u64()
+    options.scale = data_tables.number_or(arguments, "scale", 2.0).to_f32()
+    let has_default_size = arguments.get_view("width").is_none() && arguments.get_view("height").is_none() && arguments.get_view("scale").is_none()
+    let order = StartOrder { project: index, options: move options, is_plain: has_default_size && data_tables.optional_texts(arguments, "arguments").len() == 0, discards: data_flag(arguments, "discard_changes") }
+    if server.join_start(call, order) { return }
+    let name = server.bench.workspace.projects[index].name.clone()
+    let old = server.newest_game(name, true)
+    if old is .Some(number) { if server.bench.find_game(number) is .Some(at) {
+        let is_newest = server.bench.missing_changes(at).len() == 0
+        let is_wanted = server.bench.games[at].is_offscreen != order.options.has_window && !data_flag(arguments, "fresh") && order.is_plain
+        if is_newest && is_wanted {
+            server.last_game = number
+            server.wait_for(call, .Start { game: number, words: "It ran already with the newest source.\n" })
+            return
+        }
+    } }
+    server.order_start(call, order, old)
+}
+
+// Words for the answer of a game whose source is newer.
+priv fn Server.stale_note(mut server: Server, game: u64) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    if server.notes.find_index({ note => note.game == game && now - note.checked < STALE_NANOSECONDS }) is .Some(index) { return server.notes[index].note.clone() }
+    let .Some(at) = server.bench.find_game(game) else { return "" }
+    let files = server.bench.missing_changes(at)
+    let shown: Vec<str> = [files[i].clone() for i in 0..std.num.min(files.len(), 3)]
+    let note = if files.len() == 0 { "" } else { "\nNOTE: this game is older than its source, so this answer does not show the newest change. Changed after its build: ${std.text.join(shown, ", ")}${if files.len() > 3 { " and ${files.len() - 3} more" } else { "" }}. `start_game` brings it up to date." }
+    server.notes.retain({ old => old.game != game })
+    server.notes.push(StaleNote { game, checked: now, note: note.clone() })
+    note
+}
+
+// Moves the games, the jobs and each open call on.
+fn Server.update(mut server: Server) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    server.bench.update()
+    let replies = server.bench.take_replies()
+    let now = std.sys.Clock.now()
+    server.question_silent_games(now)
+    server.hear_editors()
+    let waiting = std.mem.take(mut server.waiting)
+    for item in move waiting {
+        let next = server.advance(item, replies, now)
+        if move next is .Some(wait) { server.waiting.push(Waiting { call: item.call, wait: move wait, since: item.since, reported: server.report(item, now) }) }
+    }
+    server.finish_lost_starts()
+    for departure in std.mem.take(mut server.departures) { server.turn_to(departure.call, departure.root) }
+    server.answer_pictures()
+}
+
+// A game that hangs says nothing. One that only takes its time answers this question at once.
+priv fn Server.question_silent_games(mut server: Server, now: u64) needs { platform.Rt } {
+    if now - server.asked < QUESTION_NANOSECONDS { return }
+    server.asked = now
+    let games: Vec<u64> = []
+    for item in server.waiting { if item.wait is .Reply { game, .. } { if !games.contains(game) { games.push(game) } } }
+    for game in games { let _ = server.bench.send(game, "commands", "{}") }
+}
+
+priv fn Server.report(mut server: Server, item: Waiting, now: u64) -> u64 {
+    if now - item.reported < REPORT_NANOSECONDS { return item.reported }
+    let seconds = (now - item.since).to_f64() / 1.0e9
+    let words = match item.wait {
+        .Job { number, .. } | .Module { number, .. } => if server.bench.find_job(number) is .Some(at) { server.bench.jobs[at].title.clone() } else { "" }
+        .Start { game, .. } | .Command { game, .. } => if server.bench.find_game(game) is .Some(at) { if server.bench.games[at].state == .Building { "builds ${server.bench.games[at].name}" } else { "starts ${server.bench.games[at].name}" } } else { "" }
+        .Reply { command, .. } => "waits for the answer of $command"
+        .End { .. } => "waits for the end of the game"
+        .Ask { .. } | .Leave { .. } => "asks what is not saved"
+        .Swap { .. } => "ends the older build"
+        .Editor { step, .. } => if step is .Build { .. } { "builds the editor" } else { "waits for the editor" }
+    }
+    server.connection.report_progress(item.call, seconds, "$words, ${seconds_text(seconds)}")
+    now
+}
+
+// Answers a call when its time has come. What comes back is still to wait for.
+priv fn Server.advance(mut server: Server, item: Waiting, replies: [workbench.Reply], now: u64) -> Option<Wait> needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    match item.wait {
+        .Job { number, is_own } => {
+            let .Some(at) = server.bench.find_job(number) else { return .None }
+            if server.bench.jobs[at].is_running() { return .Some(.Job { number, is_own }) }
+            server.answer_job(item.call, at)
+        }
+        .Module { number, about } => {
+            let .Some(at) = server.bench.find_job(number) else { return .None }
+            if server.bench.jobs[at].is_running() { return .Some(.Module { number, about: about.clone() }) }
+            let text = "$about\n\n${server.bench.jobs[at].output}"
+            server.connection.answer_resource(item.call, .Some(text))
+        }
+        .Editor { order, step } => return server.advance_editor(item, order, step, now)
+        .Ask { old, request, order, until } => return server.advance_ask(item.call, replies, now, old, request, order, until)
+        .Start { game, words } => return server.advance_start(item.call, now, game, words)
+        .Swap { game, old, request, discards, until, words } => return server.advance_swap(item.call, replies, now, Replacement { game, old, discards }, request, until, words)
+        .End { game, request, discards, until } => return server.advance_end(item.call, replies, now, game, request, discards, until)
+        .Leave { root, asked, held, discards, until } => return server.advance_leave(item.call, replies, now, root, asked, held, discards, until)
+        .Command { game, command, arguments, look, words } => {
+            let .Some(at) = server.bench.find_game(game) else { return .None }
+            if server.bench.games[at].state == .Ended {
+                server.refuse(item.call, server.bench.games[at].problem)
+                return .None
+            }
+            if server.bench.games[at].is_late() {
+                server.refuse(item.call, late_words(server.bench.games[at]))
+                return .None
+            }
+            if server.bench.games[at].state != .Running && !server.bench.games[at].is_own && now - item.since > SILENCE_NANOSECONDS {
+                server.refuse(item.call, "${server.bench.games[at].name} does not answer, and somebody else started it")
+                return .None
+            }
+            if server.bench.games[at].state != .Running { return .Some(.Command { game, command: command.clone(), arguments: arguments.clone(), look: look.clone(), words: words.clone() }) }
+            let .Some(request) = server.bench.send(game, command, arguments) else {
+                server.refuse(item.call, "the game does not listen")
+                return .None
+            }
+            return .Some(.Reply { game, request, command: command.clone(), look: look.clone(), words: words.clone() })
+        }
+        .Reply { game, request, command, look, words } => {
+            if server.answer_from(item.call, replies, game, request, command, look, words) { return .None }
+            let .Some(at) = server.bench.find_game(game) else { return .None }
+            if server.bench.games[at].state == .Ended {
+                server.refuse(item.call, "the game ended before it answered. ${server.bench.games[at].problem}")
+                return .None
+            }
+            if now - item.since > SILENCE_NANOSECONDS && now - server.bench.games[at].heard_at > SILENCE_NANOSECONDS {
+                server.refuse(item.call, "${server.bench.games[at].name} has said nothing for ${seconds_text((now - server.bench.games[at].heard_at).to_f64() / 1.0e9)}: a frame of it does not end. `stop_game` with `discard_changes` ends it by force.")
+                return .None
+            }
+            return .Some(.Reply { game, request, command: command.clone(), look: look.clone(), words: words.clone() })
+        }
+    }
+    .None
+}
+
+fn Server.answer_job(mut server: Server, call: agent_protocol.Call, at: u64) {
+    let (state, title, seconds) = (server.bench.jobs[at].state, server.bench.jobs[at].title.clone(), seconds_text(server.bench.jobs[at].seconds))
+    let output = shorten(server.bench.jobs[at].output)
+    match state {
+        .Running => server.say(call, "$title still runs, $seconds")
+        .Passed => server.say(call, "$title passed in $seconds\n$output")
+        .Failed => server.refuse(call, "$title FAILED after $seconds\n$output")
+        .Stopped => server.say(call, "$title was stopped after $seconds\n$output")
+    }
+}
+
+priv fn Server.answer_from(mut server: Server, call: agent_protocol.Call, replies: [workbench.Reply], game: u64, request: u64, command: str, look: LookWish, words: str) -> bool needs { platform.Rt, std.sys.Clock, std.sys.Fs } {
+    match hear(replies, game, request) {
+        .Says(value) => {
+            let note = if data_tables.contains_name(WARNED_COMMANDS, command) { server.stale_note(game) } else { "" }
+            if command == "look" { server.answer_look(call, game, value, look, words, note) } else { server.say(call, "$words${show_reply(command, value)}$note") }
+        }
+        .Refuses(reason) => server.refuse(call, "$words$reason")
+        .Waits => return false
+    }
+    true
+}
+
+// Reads the picture from the memory that the game shares, and gives that memory back.
+priv fn Server.answer_look(mut server: Server, call: agent_protocol.Call, game: u64, value: str, look: LookWish, words: str, note: str) needs { platform.Rt } {
+    let .Some(reply) = (try { std.json.decode<LookReply>(value)? }).ok() else {
+        server.refuse(call, "the game gave no picture: $value")
+        return
+    }
+    if server.gpu.is_none() { server.gpu = .Some(platform.Gpu.open()) }
+    let picture: Option<inspection.Picture> = .None
+    if server.gpu is .Some(gpu) { if gpu.open_shared_texture(reply.surface) is .Some(shared) {
+        if reply.crop.len() == 4 { picture = .Some(inspection.Picture { w: reply.crop[2], h: reply.crop[3], bytes: shared.texture.read_region(reply.crop[0], reply.crop[1], reply.crop[2], reply.crop[3]) }) }
+        shared.free()
+    } }
+    let _ = server.bench.send(game, "release", "{\"surface\":${reply.surface}}")
+    let .Some(taken) = picture else {
+        server.refuse(call, "the picture of the game is gone")
+        return
+    }
+    let comparison = if look.compare_with == "" { "" } else { "\n${server.compare(taken, look.compare_with)}" }
+    if look.remember != "" {
+        server.pictures.retain({ old => old.name != look.remember })
+        server.pictures.push(RememberedPicture { name: look.remember.clone(), picture: taken.clone() })
+    }
+    server.open_pictures.push(OpenPicture { call, picture: move taken, pixels: look.pixels, words: "${"$words${reply.show()}$comparison$note".trim()}" })
+}
+
+// Each core makes one PNG, so ten looks of one turn take little longer than one.
+priv fn Server.answer_pictures(mut server: Server) needs { std.tasks.Tasks } {
+    let open = std.mem.take(mut server.open_pictures)
+    if open.len() == 0 { return }
+    let files: Vec<Option<Vec<u8>>> = std.tasks.par_map(open.view_of(), { one => one.picture.to_png(one.pixels) })
+    for i in 0..open.len() { if files[i] is .Some(png) { server.connection.answer(open[i].call, [.Text(open[i].words.clone()), .Png(png.clone())]) } else { server.refuse(open[i].call, "the picture does not fit into a PNG") } }
+}
+
+priv fn Server.compare(server: Server, picture: inspection.Picture, name: str) -> str {
+    let .Some(index) = server.pictures.find_index({ old => old.name == name }) else { return "No picture was remembered as $name, so nothing was compared." }
+    let old: view inspection.Picture = server.pictures[index].picture
+    if old.w != picture.w || old.h != picture.h { return "$name has ${old.w}x${old.h} pixels and this picture ${picture.w}x${picture.h}, so they do not compare." }
+    show_difference(name, old.differences(picture), picture.w, picture.h)
+}
+
+// Ends the games without a window that this agent started. One in a window belongs to the person who plays it.
+// A game that holds changes that no file has refuses. It goes on, and another agent finds it in `games`.
+fn Server.close(move server: Server) needs { platform.Rt, std.sys.Process, std.sys.Fs } {
+    let Server { bench, editors, own_editors, .. } = move server
+    close_editors(move editors, move own_editors)
+    let own: Vec<u64> = [game.number for game in bench.games if game.is_own && game.is_offscreen && game.state != .Ended]
+    for number in own { bench.quit_game(number) }
+    bench.close()
+}

@@ -1,0 +1,41 @@
+---
+name: hemoglobine
+description: Work on the Hemoglobine engine, its samples or a game made with it. Use for any task that touches `.blood` files that import engine modules, `.metal` shaders of the engine, a level, a model, or a running game. Says which tool of the `hemoglobine` MCP server answers which question, and the rules that code of the engine follows.
+---
+
+# Working with Hemoglobine
+
+Hemoglobine is a game engine in Blood for macOS. The MCP server `hemoglobine` reaches all of it: the documents, the compiler, the running games. Follow the skill `blood` for the language itself.
+
+## Which tool answers what
+
+| You want to know | Call |
+|---|---|
+| Is there a module for this? | `modules` with `find` |
+| What are its calls? | `reference` with `modules`, or with `find` for one name |
+| How do the parts work together? | `guide`, first without arguments, then `page` and `section` |
+| Does my code compile? | `check_code`, after each change. It takes under a second |
+| Does my change work? | `start_game`, then `check`, then `look` at the one thing. See the skill `hemoglobine-verify` |
+| What is slow? | `profile` |
+| What does the game hold now? | `values`, `find`, `texts`, `log` |
+| What does the person see and mean by "this"? | `editor` with `state` or `look`. It says what they have open and selected |
+
+If the server is not there, `tools/agent_server.sh` starts it, and `tools/reference.py`, `tools/modules.py` and `docs/` hold the same knowledge.
+
+## The editor
+
+A person works in the editor, `tools/editor.sh`. It shows the running game and what you do in it. The tool `editor` presses the same buttons: open something there when words are not enough, and leave their selection alone otherwise. With `own` you get an editor without a window for yourself. For facts of a game ask the game, not the editor: that is faster and exact.
+
+## Rules
+
+- Look for a module before you write anything. The engine has more than 130, and a second version of one is a mistake.
+- A module uses only the modules that stand above it in the tables of `docs/modules.md`. There is no engine object, no callback into the game, and only `platform` talks to macOS. `check_modules` proves it.
+- The game owns its loop. It calls the modules; they never call it.
+- Rules of a game have no picture in them, so that tests can play them. The picture reads the state of the rules.
+- Units are meters, seconds and degrees. Y points up.
+- In the main loop, call `app.publish(name, value)` for each number that matters and `app.label(instance, name)` for each object that matters. Checks find them by these names. Both cost nothing while no agent is connected.
+- A value that somebody tunes belongs into a data file. The game loads it again while it runs, like the shaders.
+
+## Before you say that it is done
+
+`check_code`, `lint_code`, `run_tests` for the files that you changed, `check_modules` for a change in the engine, and a `check` in the running game for everything that a player can see or feel. These calls overlap, so send them together.

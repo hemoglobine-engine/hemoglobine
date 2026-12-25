@@ -1,0 +1,174 @@
+namespace inspection
+
+@derive(Copy, Eq) pub enum ObjectRef { Model(model_renderer.InstanceHandle), Character(u64) }
+
+// A thing that a person would name: one instance, or all instances with the same label.
+pub struct FoundObject { pub name: str, pub model: str, pub parts: Vec<ObjectRef>, pub bounds: math.Aabb, pub is_shown: bool }
+
+priv struct ModelLabel { handle: Option<model_renderer.InstanceHandle> = .None, text: str = "" }
+
+// The names that the game gives its objects. An object without one has the name of its model and its number.
+pub struct Labels { priv models: Vec<ModelLabel> = [], priv characters: Vec<str> = [] }
+
+pub fn Labels.new() -> Labels { Labels {} }
+
+pub fn Labels.set(mut labels: Labels, object: ObjectRef, text: str) {
+    match object {
+        .Model(handle) => {
+            while labels.models.len() <= handle.number() { labels.models.push(ModelLabel {}) }
+            if labels.models[handle.number()].handle != .Some(handle) || labels.models[handle.number()].text != text { labels.models[handle.number()] = ModelLabel { handle: .Some(handle), text: "$text" } }
+        }
+        .Character(index) => {
+            while labels.characters.len() <= index { labels.characters.push("") }
+            labels.characters[index] = "$text"
+        }
+    }
+}
+
+// Empty for an object without a label. Another instance in the place of a removed one does not take over its label.
+pub fn Labels.find(labels: Labels, object: ObjectRef) -> str {
+    match object {
+        .Model(handle) => if handle.number() < labels.models.len() && labels.models[handle.number()].handle == .Some(handle) { labels.models[handle.number()].text.clone() } else { "" }
+        .Character(index) => if index < labels.characters.len() { labels.characters[index].clone() } else { "" }
+    }
+}
+
+@std.Json(deny_unknown_fields) @derive(std.Json) pub struct ObjectQuery {
+    pub name: str = ""
+    pub near: Option<Vec<f32>> = .None
+    pub within: f32 = 10.0
+    pub only_on_screen: bool = false
+    pub limit: u64 = 40
+}
+
+@derive(std.Json) pub struct ObjectReport {
+    pub name: str
+    pub model: str
+    pub center: Vec<f32>
+    pub size: Vec<f32>
+    pub is_shown: bool
+    pub is_on_screen: bool
+    pub screen_area: Option<Vec<f32>>
+    pub distance: f32
+    // The place of the model itself in meters, its turn in degrees and its scale. `set_object` takes the same numbers.
+    pub position: Option<Vec<f32>>
+    pub turn: Option<Vec<f32>>
+    pub scale: Option<f32>
+}
+
+@derive(std.Json) pub struct ObjectList { pub objects: Vec<ObjectReport>, pub total: u64 }
+
+pub fn to_point(values: [f32]) -> math.Vec3 { if values.len() < 3 { math.Vec3.ZERO } else { math.Vec3.new(values[0], values[1], values[2]) } }
+
+pub fn from_point(point: math.Vec3) -> Vec<f32> { [point.x, point.y, point.z] }
+
+// `name` is a label, a model, one instance such as `crate#12`, or a part of one of them. An exact name wins over a part.
+pub fn find_objects(renderer: flat_renderer.Renderer, labels: Labels, name: str) -> Vec<FoundObject> {
+    let search = Search { wanted: std.text.lower(name) }
+    for handle in renderer.instances.handles() {
+        let instance: view model_renderer.ModelInstance = renderer.instances.get(handle)
+        let object = ObjectRef.Model(handle)
+        search.add("${renderer.model_draws.model_name(instance.model)}", handle.number(), labels.find(object), object, renderer.model_draws.instance_bounds(instance), instance.is_visible && instance.opacity > 0.0)
+    }
+    for index in 0..renderer.characters.len() {
+        let character: view character_renderer.CharacterInstance = renderer.characters[index]
+        let .Some(bounds) = renderer.character_draws.character_bounds(character) else { continue }
+        let object = ObjectRef.Character(index)
+        search.add("character", index, labels.find(object), object, bounds, character.is_visible)
+    }
+    let Search { exact, partial, .. } = move search
+    if exact.found.len() > 0 { exact.found.clone() } else { partial.found.clone() }
+}
+
+priv struct Group { found: Vec<FoundObject> = [], places: Map<str, u64> = Map.new() }
+
+priv struct Search { wanted: str, exact: Group = Group {}, partial: Group = Group {} }
+
+priv fn Search.add(mut search: Search, model: str, number: u64, label: str, object: ObjectRef, bounds: math.Aabb, is_shown: bool) {
+    let instance_name = "$model#$number"
+    let (lower_name, lower_label) = (std.text.lower(instance_name), std.text.lower(label))
+    if search.wanted != "" && search.wanted == lower_name {
+        search.exact.found.push(FoundObject { name: instance_name, model: "$model", parts: [object], bounds, is_shown })
+        return
+    }
+    if search.wanted == "" || lower_label == search.wanted || std.text.lower(model) == search.wanted {
+        search.exact.add(instance_name, model, label, object, bounds, is_shown)
+    } else if lower_name.contains(search.wanted) || lower_label.contains(search.wanted) { search.partial.add(instance_name, model, label, object, bounds, is_shown) }
+}
+
+priv fn Group.add(mut group: Group, instance_name: str, model: str, label: str, object: ObjectRef, bounds: math.Aabb, is_shown: bool) {
+    if label != "" { if (try { group.places.get(label)? }).ok() is .Some(place) {
+        let found = group.found[place].clone()
+        found.parts.push(object)
+        found.bounds = found.bounds.expand(bounds.min).expand(bounds.max)
+        found.is_shown = found.is_shown || is_shown
+        group.found[place] = move found
+        return
+    } }
+    if label != "" { group.places.insert("$label", group.found.len()) }
+    group.found.push(FoundObject { name: if label == "" { "$instance_name" } else { "$label" }, model: "$model", parts: [object], bounds, is_shown })
+}
+
+pub fn is_on_screen(view: camera.View, bounds: math.Aabb) -> bool { view.frustum().intersects_box(bounds.min, bounds.max) }
+
+// Left, top, width and height in shares of the picture, from 0 to 1. `.None` when the object lies outside.
+pub fn screen_area(view: camera.View, bounds: math.Aabb) -> Option<game_ui.Rect> {
+    if !is_on_screen(view, bounds) { return .None }
+    let (low, high) = view.screen_bounds(bounds.min, bounds.max)
+    if high.x <= low.x || high.y <= low.y { return .None }
+    .Some(game_ui.Rect { x: low.x, y: low.y, w: high.x - low.x, h: high.y - low.y })
+}
+
+// Degrees around x, y and z of a turn around y, then x, then z.
+fn turn_degrees(rotation: math.Quat) -> Vec<f32> {
+    let (right, up, forward) = (rotation.mul_vec3(math.Vec3.X), rotation.mul_vec3(math.Vec3.Y), rotation.mul_vec3(math.Vec3.Z))
+    let radians = [std.f32.asin(std.f32.clamp(-forward.y, -1.0, 1.0)), std.f32.atan2(forward.x, forward.z), std.f32.atan2(right.y, up.y)]
+    // Adding zero takes the sign from a negative zero.
+    [angle * 180.0 / std.f32.PI + 0.0 for angle in radians]
+}
+
+pub fn FoundObject.report(found: FoundObject, renderer: flat_renderer.Renderer) -> ObjectReport {
+    let view: view camera.View = renderer.view
+    let area = screen_area(view, found.bounds)
+    let (position, turn, scale) = (Option<Vec<f32>>.None, Option<Vec<f32>>.None, Option<f32>.None)
+    if found.parts.len() == 1 { if found.parts[0] is .Model(handle) { if renderer.instances.contains(handle) {
+        let instance: view model_renderer.ModelInstance = renderer.instances.get(handle)
+        position = .Some(from_point(instance.position))
+        turn = .Some(turn_degrees(instance.rotation))
+        scale = .Some(instance.scale)
+    } } }
+    ObjectReport {
+        name: found.name.clone(), model: found.model.clone(), center: from_point(found.bounds.center()), size: from_point(found.bounds.max.sub(found.bounds.min)), is_shown: found.is_shown
+        is_on_screen: area.is_some(), screen_area: if area is .Some(rect) { .Some([rect.x, rect.y, rect.w, rect.h]) } else { .None }, distance: view.cam.eye.distance(found.bounds.center()), position: move position, turn: move turn, scale
+    }
+}
+
+// The nearest objects come first.
+pub fn list_objects(renderer: flat_renderer.Renderer, labels: Labels, query: ObjectQuery) -> ObjectList {
+    let reports: Vec<ObjectReport> = []
+    let near: Option<math.Vec3> = if query.near is .Some(values) { .Some(to_point(values)) } else { .None }
+    for found in find_objects(renderer, labels, query.name) {
+        if near is .Some(point) { if point.max(found.bounds.min).min(found.bounds.max).distance(point) > query.within { continue } }
+        let report = found.report(renderer)
+        if query.only_on_screen && !(report.is_on_screen && report.is_shown) { continue }
+        reports.push(move report)
+    }
+    reports.sort_by_key { report => (report.distance * 1000.0).to_u64() }
+    let total = reports.len()
+    reports.truncate(query.limit)
+    ObjectList { objects: move reports, total }
+}
+
+// The nearest shown object whose box the ray hits.
+pub fn object_at(renderer: flat_renderer.Renderer, labels: Labels, ray: math.Ray) -> Option<(str, f32)> {
+    let nearest: Option<(str, f32)> = .None
+    let best = std.f32.INFINITY
+    for found in find_objects(renderer, labels, "") {
+        if !found.is_shown { continue }
+        let .Some(distance) = ray.intersect_aabb(found.bounds) else { continue }
+        if distance >= best { continue }
+        best = distance
+        nearest = .Some((found.name.clone(), distance))
+    }
+    nearest
+}

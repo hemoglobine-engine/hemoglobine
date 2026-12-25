@@ -1,0 +1,153 @@
+namespace game_editor
+
+@derive(Copy, Eq) enum Pane { Main }
+
+priv const FIRST_SIZE: ui.app.Size = ui.app.Size { w: 1440.0, h: 900.0 }
+
+// `make_editor_app` writes this file into the resources of the app. It holds the folder of the engine that the app was made from.
+priv const ENGINE_FILE: str = "engine_folder"
+
+// `--root` is the folder of the workspace, `--open` a game, `--headless` draws into memory for agents, and `--make-app` only packs the editor as an app.
+priv struct Start { root: Option<str> = .None, project: str = "", is_headless: bool = false, makes_app: bool = false }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    provide { platform.Rt, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host.Live } { return run() }
+}
+
+priv fn read_start() -> Start needs { std.sys.Env } {
+    let arguments = std.os.args()
+    let start = Start {}
+    for i in 0..arguments.len() {
+        let next = if i + 1 < arguments.len() { arguments[i + 1].clone() } else { "" }
+        match arguments[i] { "--root" => { start.root = .Some(next) }, "--open" => { start.project = next }, "--headless" => { start.is_headless = true }, "--make-app" => { start.makes_app = true }, _ => () }
+    }
+    start
+}
+
+// An app from Finder gets no folder. The last project of the person tells it where the engine is, or else the engine that it was made from.
+priv fn folders_to_open(start: Start) -> Vec<str> needs { platform.Rt, std.sys.Fs, std.sys.Env } {
+    if start.root is .Some(root) { return ["$root"] }
+    if !platform.enter_bundle_resources() { return [platform.working_folder()] }
+    let folders: Vec<str> = []
+    for project in read_recent() { if workbench.workspace_folder(project) is .Some(root) { folders.push(root) } }
+    if (try { std.sys.Fs.read_text(ENGINE_FILE)? }).ok() is .Some(engine) { folders.push("${engine.trim()}") }
+    folders
+}
+
+// Asks until the person has chosen a folder with games or cancels.
+priv fn ask_for_first_folder() -> Option<workbench.Workbench> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, ui.desktop.Host } {
+    let title = "Open the folder of a game, or of the engine"
+    loop {
+        let options = ui.desktop.OpenFileOptions { title: .Some("$title"), prompt: .Some("Open"), directory: std.sys.Env.var("HOME"), can_choose_files: false, can_choose_directories: true }
+        let picked = ui.desktop.open_files(options) catch { error => {
+            std.sys.Stdio.eprintln("editor: macOS did not open the dialog for the folder: ${error}")
+            return .None
+        } }
+        let .Some(paths) = picked else { return .None }
+        if paths.len() == 0 { return .None }
+        if workbench.Workbench.open(paths[0]) is .Some(bench) { return .Some(move bench) }
+        title = "${paths[0]} has no workspace.blood. Open the folder of a game, or of the engine"
+    }
+}
+
+priv fn open_first(start: Start, folders: [str]) -> Option<workbench.Workbench> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, ui.desktop.Host } {
+    for folder in folders { if workbench.Workbench.open(folder) is .Some(bench) { return .Some(move bench) } }
+    // Only a person who opened the app without a folder can answer a dialog.
+    if start.root.is_some() || start.is_headless || start.makes_app { .None } else { ask_for_first_folder() }
+}
+
+// Packs the editor and says what happened, for `tools/editor.sh --app`.
+priv fn make_app(move bench: workbench.Workbench) -> u8 needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let code = match bench.start_task("make_editor_app", json_value("{}")) {
+        .Ok(number) => {
+            loop {
+                bench.update()
+                let .Some(at) = bench.find_job(number) else { break 1u8 }
+                if !bench.jobs[at].is_running() {
+                    std.sys.Stdio.eprintln(bench.jobs[at].output)
+                    break if bench.jobs[at].state == .Passed { 0u8 } else { 1u8 }
+                }
+                bench.wait([])
+            }
+        }
+        .Err(reason) => {
+            std.sys.Stdio.eprintln("editor: $reason")
+            1u8
+        }
+    }
+    bench.close()
+    code
+}
+
+priv fn run() -> u8 needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host } {
+    let start = read_start()
+    let folders = folders_to_open(start)
+    let .Some(bench) = open_first(start, folders) else {
+        std.sys.Stdio.eprintln("editor: ${std.text.join(folders, ", ")} has no workspace.blood. Give the folder of the workspace with --root")
+        return 1
+    }
+    if start.makes_app { return make_app(move bench) }
+    std.sys.Process.ignore_sigpipe()
+    let editor = Editor.new(bench.workspace)
+    editor.is_headless = start.is_headless
+    editor.recent = read_recent()
+    editor.window = ui.WindowInfo { w: FIRST_SIZE.w, h: FIRST_SIZE.h, scale: 2.0 }
+    // A person who opens the app chooses a project first. A folder on the command line is that choice.
+    let first = if start.project != "" { editor.find_project(start.project) } else if start.root is .Some(root) { editor.project_at(root) } else { Option<u64>.None }
+    if first is .Some(index) { editor.open_project(mut bench, index) } else { editor.open_start_screen(bench) }
+    let runner = if start.is_headless { ui.app.Runner.open_headless<Pane, Msg>() } else { ui.app.Runner.open<Pane, Msg>() }
+    defer runner.close()
+    // Without a session the window works, but agents cannot see it.
+    let sessions: Vec<EditorSession> = []
+    if EditorSession.open(bench.workspace.root, start.is_headless) is .Some(session) { sessions.push(move session) }
+    while runner.next(mut editor, { editor, mut shell => editor.declare(mut shell) }, { _, editor, mut v => editor.draw(mut v) }, { mut editor, move msg, mut commands => editor.receive(mut bench, move msg, mut commands) }) {
+        editor.show_new_frame(mut runner)
+        if editor.wanted_folder.is_some() {
+            editor.ask_for_folder(mut bench)
+            runner.invalidate(.Main)
+        }
+        editor.session_files.clear()
+        for session in mut sessions {
+            session.serve(mut editor, mut bench, mut runner)
+            editor.session_files = session.server.wait_files()
+        }
+    }
+    for session in move sessions { session.close() }
+    editor.free_pictures()
+    // A game that this editor started ends with it. The games of others go on.
+    let ending = [game.number for game in bench.games if game.is_own && game.is_offscreen]
+    for number in ending {
+        // Nobody can answer a question any more when a person closes the window, so the changes of the level go into its file.
+        if !editor.is_headless && editor.has_unsaved(number) { let _ = bench.send(number, "level_save", "{}") }
+        bench.quit_game(number)
+    }
+    bench.close()
+    0
+}
+
+priv fn Editor.declare(editor: Editor, mut shell: ui.app.Shell<Pane, Msg>) {
+    shell.window_with(.Main, "Hemoglobine", ui.app.WindowSpec { kind: .Standard { initial_size: FIRST_SIZE, min: .Some(ui.app.Size { w: 960.0, h: 600.0 }), toolbar: .Unified {} }, theme: .Dark, capacity: 4096 })
+    shell.on_change({ info => .Resized(info) })
+    for file in editor.wake_files { shell.fd(file, .Wake) }
+    for file in editor.session_files { shell.fd(file, .Wake) }
+    shell.every("tick", std.time.millis(100), .Tick)
+}
+
+// Puts the newest picture of the game into the window. The game and the window share its memory.
+priv fn Editor.show_new_frame(mut editor: Editor, mut runner: ui.app.Runner<Pane, Msg>) needs { platform.Rt, ui.WindowHost, ui.MacUnsafeHost } {
+    if !editor.is_new_frame { return }
+    editor.is_new_frame = false
+    let found: Vec<platform.SharedSurface> = []
+    if editor.frame is .Some(frame) { if platform.SharedSurface.find(frame.surface) is .Some(surface) { found.push(move surface) } }
+    let old = std.mem.replace(mut editor.surface, move found)
+    if editor.surface.len() > 0 {
+        let address = editor.surface[0].address()
+        runner.with_window(.Main) { mut window =>
+            let _ = window.bind_external(picture_slot(), .Surface, address, true)
+        }
+    }
+    for surface in move old { surface.free() }
+    runner.invalidate(.Main)
+}
+
+priv fn Editor.free_pictures(mut editor: Editor) needs { platform.Rt } { for surface in std.mem.take(mut editor.surface) { surface.free() } }

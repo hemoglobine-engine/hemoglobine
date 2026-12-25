@@ -1,0 +1,268 @@
+namespace level_commands
+
+priv const NAMES: [str; 9] = ["level", "level_item", "level_add", "level_change", "level_select", "level_delete", "level_undo", "level_redo", "level_save"]
+priv const CIRCLE_PARTS: u64 = 32
+priv const PLAIN_ITEMS: [(str, level_editor.NewItem); 4] = [("Point", .Point), ("Box Area", .BoxArea), ("Circle Area", .CircleArea), ("Path", .Path)]
+
+@std.Json(deny_unknown_fields) @derive(std.Json) priv struct ListArguments { name: str = "", limit: u64 = 200 }
+@std.Json(deny_unknown_fields) @derive(Copy, std.Json) priv struct ItemArguments { id: u64 }
+@std.Json(deny_unknown_fields) @derive(std.Json) priv struct AddArguments { item: str, at: Vec<f32>, values: Option<std.json.Value> = .None }
+@std.Json(deny_unknown_fields) @derive(std.Json) priv struct ChangeArguments { ids: Vec<u64>, move_by: Option<Vec<f32>> = .None, turn: Option<f32> = .None, grow: Option<f32> = .None, copy: bool = false, to_ground: bool = false, values: Option<std.json.Value> = .None }
+@std.Json(deny_unknown_fields) @derive(std.Json) priv struct IdsArguments { ids: Vec<u64> }
+@std.Json(deny_unknown_fields) @derive(Copy, std.Json) priv struct StepArguments { steps: u64 = 1 }
+
+// `outline` is a line through the world for what has no model: the way that a point looks, the border of an area, a path.
+@derive(std.Json) priv struct ItemRow { id: u64, name: str, section: str, position: Vec<f32>, is_selected: bool, outline: Vec<Vec<f32>> }
+@derive(std.Json) priv struct LevelAnswer { file: str, revision: u64, has_unsaved_changes: bool, can_undo: bool, can_redo: bool, can_add: Vec<str>, total: u64, items: Vec<ItemRow> }
+@derive(std.Json) priv struct PropertyRow { name: str, value: str, kind: str }
+@derive(std.Json) priv struct ItemAnswer { id: u64, name: str, properties: Vec<PropertyRow> }
+@derive(std.Json) priv struct ChangeAnswer { ids: Vec<u64>, undo_steps: u64 }
+
+priv fn parameter(name: str, kind: harness.ParameterKind, about: str, is_required: bool = false) -> harness.Parameter { harness.Parameter { name: "$name", kind, about: "$about", is_required } }
+
+priv fn info(name: str, about: str, move parameters: Vec<harness.Parameter>, changes_game: bool = true) -> harness.CommandInfo { harness.CommandInfo { name: "$name", about: "$about", parameters: move parameters, changes_game } }
+
+// Give them to `App.offer_commands`. `run` answers them.
+pub fn command_infos() -> Vec<harness.CommandInfo> {
+    [
+        info("level", "The items of the level with their numbers and places, and what can be added.", [parameter("name", .Text, "Only items whose name contains this."), parameter("limit", .Integer, "The most items in the answer.")], false)
+        info("level_item", "Each property of one item.", [parameter("id", .Integer, "The number of the item.", true)], false)
+        info("level_add", "Adds an item to the level.", [
+            parameter("item", .Text, "A name from `can_add` in the answer of `level`.", true), parameter("at", .Any, "[x, z] in meters. The item stands on the ground there.", true)
+            parameter("values", .Any, "Properties to set at once, such as {\"Rotation Y\": 45}.")
+        ])
+        info("level_change", "Moves, turns, resizes, copies or sets properties of items. Undo takes each part back.", [
+            parameter("ids", .Any, "The numbers of the items.", true), parameter("move_by", .Point, "Meters."), parameter("turn", .Number, "Degrees around the vertical axis."), parameter("grow", .Number, "2 makes them twice as large.")
+            parameter("copy", .Boolean, "Changes copies and leaves the items as they are."), parameter("to_ground", .Boolean, "Puts them on the ground."), parameter("values", .Any, "Properties by name, as `level_item` lists them, such as {\"Position X\": 3, \"color\": \"Red\"}.")
+        ])
+        info("level_select", "Selects items in the editor of the game.", [parameter("ids", .Any, "The numbers of the items.", true)])
+        info("level_delete", "Deletes items.", [parameter("ids", .Any, "The numbers of the items.", true)])
+        info("level_undo", "Takes changes back.", [parameter("steps", .Integer, "How many.")])
+        info("level_redo", "Makes undone changes again.", [parameter("steps", .Integer, "How many.")])
+        info("level_save", "Writes the level to its file.", [])
+    ]
+}
+
+pub fn is_level_command(command: harness.Command) -> bool { NAMES.any({ name => name == command.name }) }
+
+// What would be lost if the game ended now, for `App.note_unsaved_changes`. Nothing when the file has everything.
+pub fn unsaved_changes<K, D>(editor: level_editor.Editor<K, D>) -> str { if editor.has_unsaved_changes() || editor.is_dragging() { "The level ${editor.level.file} has changes that are not saved. `level_save` writes them." } else { "" } }
+
+// Runs one command on the editor. The answer is JSON, and a failure is a sentence for the one who asked.
+pub fn run<K: Copy + Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable, T: interfaces.Terrain>(mut editor: level_editor.Editor<K, D>, command: harness.Command, land: T) -> Result<str, str> needs { std.sys.Fs } {
+    if editor.is_dragging() && command.name != "level" && command.name != "level_item" { return .Err("a person drags an item right now. Try again") }
+    match command.name {
+        "level" => match command.decode<ListArguments>() {
+            .Ok(arguments) => .Ok(std.json.encode(list_items(editor, arguments)))
+            .Err(reason) => .Err(reason)
+        }
+        "level_item" => match command.decode<ItemArguments>() {
+            .Ok(arguments) => describe_item(mut editor, arguments.id)
+            .Err(reason) => .Err(reason)
+        }
+        "level_add" => match command.decode<AddArguments>() {
+            .Ok(arguments) => add_item(mut editor, arguments, land)
+            .Err(reason) => .Err(reason)
+        }
+        "level_change" => match command.decode<ChangeArguments>() {
+            .Ok(arguments) => change_items(mut editor, arguments, land)
+            .Err(reason) => .Err(reason)
+        }
+        "level_select" => match command.decode<IdsArguments>() {
+            .Ok(arguments) => match known_ids(editor, arguments.ids) {
+                .Ok(ids) => {
+                    editor.select(ids, .Replace)
+                    .Ok("true")
+                }
+                .Err(reason) => .Err(reason)
+            }
+            .Err(reason) => .Err(reason)
+        }
+        "level_delete" => match command.decode<IdsArguments>() {
+            .Ok(arguments) => delete_items(mut editor, arguments.ids)
+            .Err(reason) => .Err(reason)
+        }
+        "level_undo" | "level_redo" => match command.decode<StepArguments>() {
+            .Ok(arguments) => {
+                let done: u64 = 0
+                while done < arguments.steps && (if command.name == "level_undo" { editor.undo() } else { editor.redo() }) { done += 1 }
+                .Ok("{\"steps\":$done}")
+            }
+            .Err(reason) => .Err(reason)
+        }
+        "level_save" => {
+            try { editor.save()? } catch { std.sys.IoError { kind, path } => return .Err("$path: ${kind.message()}") }
+            .Ok("true")
+        }
+        _ => .Err("${command.name} is no command of the level")
+    }
+}
+
+priv fn section_name(section: levels.Section) -> str { match section { .Objects => "object", .Points => "point", .Areas => "area", .Paths => "path" } }
+
+priv fn row_of(point: math.Vec3) -> Vec<f32> { [point.x, point.y, point.z] }
+
+priv fn outline_of<K, D>(level: levels.Level<K, D>, place: levels.ItemPlace) -> Vec<Vec<f32>> {
+    match place.section {
+        .Objects => []
+        .Points => {
+            let point: view levels.Point = level.points[place.index]
+            let (sin, cos) = std.f32.sin_cos(point.heading * std.f32.PI / 180.0)
+            [row_of(point.position), row_of(point.position.add(math.Vec3.new(sin, 0.0, cos)))]
+        }
+        .Areas => {
+            let area: view levels.Area = level.areas[place.index]
+            match area.shape {
+                .Box { size, .. } => [row_of(area.to_world(math.Vec3.new(size.x * x, 0.0, size.y * z))) for (x, z) in [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5), (-0.5, -0.5)]]
+                .Circle(radius) => {
+                    let border: Vec<Vec<f32>> = []
+                    for i in 0..CIRCLE_PARTS + 1 {
+                        let (sin, cos) = std.f32.sin_cos(i.to_f32() * std.f32.TAU / CIRCLE_PARTS.to_f32())
+                        border.push(row_of(area.position.add(math.Vec3.new(cos * radius, 0.0, sin * radius))))
+                    }
+                    border
+                }
+            }
+        }
+        .Paths => {
+            let path: view levels.Path = level.paths[place.index]
+            let line: Vec<Vec<f32>> = [row_of(point) for point in path.points]
+            if path.is_closed && path.points.len() > 2 { line.push(row_of(path.points[0])) }
+            line
+        }
+    }
+}
+
+priv fn list_items<K: Copy + Eq + std.Json, D>(editor: level_editor.Editor<K, D>, arguments: ListArguments) -> LevelAnswer {
+    let ids: Vec<levels.ItemId> = [object.id for object in editor.level.objects]
+    for point in editor.level.points { ids.push(point.id) }
+    for area in editor.level.areas { ids.push(area.id) }
+    for path in editor.level.paths { ids.push(path.id) }
+    let wanted = std.text.lower(arguments.name)
+    let items: Vec<ItemRow> = []
+    let total: u64 = 0
+    for id in ids {
+        let name = editor.item_name(id)
+        if wanted != "" && !std.text.lower(name).contains(wanted) { continue }
+        total += 1
+        if items.len() >= arguments.limit { continue }
+        let (Some(place), Some(position)) = (editor.level.find(id), editor.item_position(id)) else { continue }
+        items.push(ItemRow { id: id.number, name, section: section_name(place.section), position: [position.x, position.y, position.z], is_selected: editor.is_selected(id), outline: outline_of(editor.level, place) })
+    }
+    let can_add: Vec<str> = [entry.name.clone() for entry in editor.palette]
+    for (name, _) in PLAIN_ITEMS { can_add.push(name.clone()) }
+    LevelAnswer { file: editor.level.file.clone(), revision: editor.revision, has_unsaved_changes: editor.has_unsaved_changes(), can_undo: editor.can_undo(), can_redo: editor.can_redo(), can_add: move can_add, total, items: move items }
+}
+
+priv fn known_ids<K, D>(editor: level_editor.Editor<K, D>, numbers: [u64]) -> Result<Vec<levels.ItemId>, str> {
+    let ids: Vec<levels.ItemId> = []
+    for number in numbers {
+        let id = levels.ItemId { number }
+        if editor.level.find(id).is_none() { return .Err("the level has no item $number") }
+        ids.push(id)
+    }
+    if ids.len() == 0 { return .Err("`ids` is empty") }
+    .Ok(ids)
+}
+
+priv fn kind_name(kind: level_editor.PropertyKind) -> str { match kind { .Text => "text", .Number => "number", .Flag => "flag", .Json => "json" } }
+
+// The selection of the person at the editor stays as it is.
+priv fn describe_item<K: Copy + Eq + std.Json, D: std.Json>(mut editor: level_editor.Editor<K, D>, number: u64) -> Result<str, str> {
+    match known_ids(editor, [number]) {
+        .Ok(ids) => {
+            let selection = editor.selection.clone()
+            let point = editor.active_path_point
+            editor.select(ids, .Replace)
+            let properties: Vec<PropertyRow> = [PropertyRow { name: property.name.clone(), value: property.value.clone(), kind: kind_name(property.kind) } for property in editor.properties()]
+            editor.select(selection, .Replace)
+            editor.active_path_point = point
+            .Ok(std.json.encode(ItemAnswer { id: number, name: editor.item_name(ids[0]), properties: move properties }))
+        }
+        .Err(reason) => .Err(reason)
+    }
+}
+
+// Sets the properties of the selected item. A problem comes back as a sentence.
+priv fn set_values<K: std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(mut editor: level_editor.Editor<K, D>, values: std.json.Value) -> Option<str> {
+    for key in data_tables.object_keys(values) {
+        let .Some(value) = values.get_view(key) else { continue }
+        let text = if value.is_str() { value.as_str() ?? "" } else { value.encode() }
+        let properties = editor.properties()
+        let wanted = std.text.lower(key)
+        let .Some(index) = properties.find_index({ property => std.text.lower(property.name) == wanted }) else {
+            let names: Vec<str> = [property.name.clone() for property in properties]
+            return .Some("the item has no property $key. It has: ${std.text.join(names, ", ")}")
+        }
+        if editor.set_property(properties[index].id, text) is .Some(problem) { return .Some("$key: $problem") }
+    }
+    .None
+}
+
+priv fn undo_to<K: std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: level_editor.Editor<K, D>, count: u64) { while editor.undo_count() > count && editor.undo() {} }
+
+priv fn add_item<K: Copy + Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable, T: interfaces.Terrain>(mut editor: level_editor.Editor<K, D>, arguments: AddArguments, land: T) -> Result<str, str> {
+    if arguments.at.len() < 2 { return .Err("`at` needs x and z") }
+    let wanted = std.text.lower(arguments.item)
+    let new_item: Option<level_editor.NewItem> = .None
+    for i in 0..editor.palette.len() { if std.text.lower(editor.palette[i].name) == wanted { new_item = .Some(.Object(i)) } }
+    for (name, item) in PLAIN_ITEMS { if std.text.lower(name) == wanted { new_item = .Some(item) } }
+    let .Some(item) = new_item else { return .Err("nothing here has the name ${arguments.item}. `level` lists what can be added") }
+    let selection = editor.selection.clone()
+    let snapping = editor.snapping
+    let count = editor.undo_count()
+    editor.snapping.is_enabled = false
+    let added = editor.add(item, math.Vec2.new(arguments.at[0], arguments.at[arguments.at.len() - 1]), land)
+    editor.snapping = snapping
+    let .Some(id) = added else { return .Err("the item cannot be added now") }
+    let problem = if arguments.values is .Some(values) { set_values(mut editor, values) } else { Option<str>.None }
+    if problem.is_some() { undo_to(mut editor, count) }
+    editor.select(selection, .Replace)
+    if problem is .Some(reason) { return .Err(reason) }
+    .Ok(std.json.encode(ChangeAnswer { ids: [id.number], undo_steps: editor.undo_count() - count }))
+}
+
+priv fn delete_items<K: Copy + Eq + std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: level_editor.Editor<K, D>, numbers: [u64]) -> Result<str, str> {
+    match known_ids(editor, numbers) {
+        .Ok(ids) => {
+            let selection = editor.selection.clone()
+            editor.select(ids, .Replace)
+            let is_deleted = editor.delete()
+            selection.retain({ id => editor.level.find(id).is_some() })
+            editor.select(selection, .Replace)
+            if is_deleted { .Ok(std.json.encode(ChangeAnswer { ids: numbers.to_vec(), undo_steps: 1 })) } else { .Err("the items cannot be deleted now") }
+        }
+        .Err(reason) => .Err(reason)
+    }
+}
+
+priv fn change_items<K: Copy + Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable, T: interfaces.Terrain>(mut editor: level_editor.Editor<K, D>, arguments: ChangeArguments, land: T) -> Result<str, str> {
+    let ids: Vec<levels.ItemId> = match known_ids(editor, arguments.ids) {
+        .Ok(known) => known.clone()
+        .Err(reason) => return .Err(reason)
+    }
+    let selection = editor.selection.clone()
+    let snapping = editor.snapping
+    let count = editor.undo_count()
+    editor.snapping.is_enabled = false
+    editor.select(ids, .Replace)
+    if arguments.copy && editor.duplicate() { ids = editor.selection.clone() }
+    if arguments.move_by is .Some(offset) { if offset.len() >= 3 {
+        if offset[0] != 0.0 || offset[2] != 0.0 { editor.move_by(.Ground, math.Vec3.new(offset[0], 0.0, offset[2]), land) }
+        if offset[1] != 0.0 { editor.move_by(.Along(.Y), math.Vec3.new(0.0, offset[1], 0.0), land) }
+    } }
+    if arguments.turn is .Some(degrees) { editor.rotate_by(.Y, degrees) }
+    if arguments.grow is .Some(factor) { editor.scale_by(.None, factor) }
+    if arguments.to_ground { editor.drop_to_ground(land) }
+    let problem: Option<str> = .None
+    if arguments.values is .Some(values) { for id in ids {
+        editor.select([id], .Replace)
+        problem = set_values(mut editor, values)
+        if problem.is_some() { break }
+    } }
+    editor.snapping = snapping
+    if problem.is_some() { undo_to(mut editor, count) }
+    editor.select(selection, .Replace)
+    if problem is .Some(reason) { return .Err(reason) }
+    .Ok(std.json.encode(ChangeAnswer { ids: [id.number for id in ids], undo_steps: editor.undo_count() - count }))
+}

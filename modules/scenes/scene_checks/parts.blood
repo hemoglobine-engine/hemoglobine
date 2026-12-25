@@ -1,0 +1,132 @@
+namespace scene_checks
+
+priv const SHORTEST_AXIS_SQ: f32 = 1.0e-8
+priv const REFINEMENTS: u64 = 24
+priv const FALL_PASSES: u64 = 24
+// How much of the way out points up when one part stands on another.
+priv const STANDING_SHARE: f32 = 0.7
+
+@derive(Copy, Eq) enum PartKind { Box, Cylinder, Ball, Triangle }
+
+// One convex piece of an object in the world. `x`, `y` and `z` reach from the middle to the sides. For a triangle they are its corners.
+@derive(Copy) struct Part { kind: PartKind, center: math.Vec3, x: math.Vec3, y: math.Vec3, z: math.Vec3 }
+
+// How deep two parts stand in each other, and the way that brings the second one out of the first. A negative depth is a gap between them.
+@derive(Copy) struct Overlap { depth: f32, direction: math.Vec3 }
+
+priv fn towards(axis: math.Vec3, direction: math.Vec3) -> math.Vec3 { if axis.dot(direction) < 0.0 { axis.neg() } else { axis } }
+
+// The point of the part that lies furthest in a direction.
+fn Part.support(part: Part, direction: math.Vec3) -> math.Vec3 {
+    match part.kind {
+        .Box => part.center.add(towards(part.x, direction)).add(towards(part.y, direction)).add(towards(part.z, direction))
+        .Cylinder => part.center.add(towards(part.y, direction)).add(round_support(part.x, math.Vec3.ZERO, part.z, direction))
+        .Ball => part.center.add(round_support(part.x, part.y, part.z, direction))
+        .Triangle => {
+            let (x, y, z) = (part.x.dot(direction), part.y.dot(direction), part.z.dot(direction))
+            part.center.add(if x >= y && x >= z { part.x } else if y >= z { part.y } else { part.z })
+        }
+    }
+}
+
+priv fn round_support(x: math.Vec3, y: math.Vec3, z: math.Vec3, direction: math.Vec3) -> math.Vec3 {
+    let (a, b, c) = (x.dot(direction), y.dot(direction), z.dot(direction))
+    let length = std.f32.sqrt(a * a + b * b + c * c)
+    if length < 1.0e-9 { return math.Vec3.ZERO }
+    x.scale(a / length).add(y.scale(b / length)).add(z.scale(c / length))
+}
+
+fn Part.bounds(part: Part) -> math.Aabb {
+    let min = math.Vec3.new(part.support(math.Vec3.NEG_X).x, part.support(math.Vec3.NEG_Y).y, part.support(math.Vec3.NEG_Z).z)
+    math.Aabb.new(min, math.Vec3.new(part.support(math.Vec3.X).x, part.support(math.Vec3.Y).y, part.support(math.Vec3.Z).z))
+}
+
+fn Part.lowest(part: Part) -> f32 { part.support(math.Vec3.NEG_Y).y }
+fn Part.highest(part: Part) -> f32 { part.support(math.Vec3.Y).y }
+
+fn Part.moved_down(part: Part, distance: f32) -> Part { Part { center: part.center.sub(math.Vec3.Y.scale(distance)), ..part } }
+
+priv fn Part.is_round(part: Part) -> bool { part.kind == .Cylinder || part.kind == .Ball }
+
+// The directions of the flat sides, and then those of the edges.
+priv fn Part.normals(part: Part) -> ([math.Vec3; 3], u64) {
+    match part.kind {
+        .Box => ([part.x, part.y, part.z], 3)
+        .Cylinder => ([part.y, math.Vec3.ZERO, math.Vec3.ZERO], 1)
+        .Ball => ([math.Vec3.ZERO; 3], 0)
+        .Triangle => ([part.y.sub(part.x).cross(part.z.sub(part.x)), math.Vec3.ZERO, math.Vec3.ZERO], 1)
+    }
+}
+
+priv fn Part.edges(part: Part) -> ([math.Vec3; 3], u64) {
+    if part.kind == .Triangle { return ([part.y.sub(part.x), part.z.sub(part.y), part.x.sub(part.z)], 3) }
+    part.normals()
+}
+
+priv fn push_out(first: Part, second: Part, direction: math.Vec3) -> math.Vec3 { first.support(direction).sub(second.support(direction.neg())) }
+
+priv fn Overlap.try_direction(mut best: Overlap, first: Part, second: Part, direction: math.Vec3) {
+    let depth = push_out(first, second, direction).dot(direction)
+    if depth < best.depth { best = Overlap { depth, direction } }
+}
+
+priv fn Overlap.try_axis(mut best: Overlap, first: Part, second: Part, axis: math.Vec3) {
+    let length_sq = axis.length_sq()
+    if length_sq < SHORTEST_AXIS_SQ { return }
+    let direction = axis.scale(1.0 / std.f32.sqrt(length_sq))
+    best.try_direction(first, second, direction)
+    best.try_direction(first, second, direction.neg())
+}
+
+// Looks for the direction with the shortest way out. The first gap ends the search, so a negative depth is no measure of the gap.
+fn find_overlap(first: Part, second: Part) -> Overlap {
+    let best = Overlap { depth: std.f32.INFINITY, direction: math.Vec3.Y }
+    for part in [first, second] {
+        let (normals, count) = part.normals()
+        for i in 0..count { best.try_axis(first, second, normals[i]) }
+        if best.depth <= 0.0 { return best }
+    }
+    let ((edges, count), (other_edges, other_count)) = (first.edges(), second.edges())
+    for i in 0..count { for k in 0..other_count {
+        let axis = edges[i].cross(other_edges[k])
+        // The edges of a small triangle give short axes, so the length counts against that of the edges.
+        if axis.length_sq() < 1.0e-6 * edges[i].length_sq() * other_edges[k].length_sq() { continue }
+        best.try_axis(first, second, axis.normalize_or_zero())
+        if best.depth <= 0.0 { return best }
+    } }
+    if first.is_round() || second.is_round() {
+        best.try_axis(first, second, second.center.sub(first.center))
+        best.refine(first, second)
+    }
+    best
+}
+
+// A round part has no list of directions to try. So the best one turns until it gives no shorter way.
+priv fn Overlap.refine(mut best: Overlap, first: Part, second: Part) {
+    let turn: f32 = 1.0
+    for _ in 0..REFINEMENTS {
+        let way = push_out(first, second, best.direction)
+        let side = way.sub(best.direction.scale(way.dot(best.direction)))
+        let length = side.length()
+        if length < 1.0e-6 || turn < 1.0e-4 { return }
+        let direction = best.direction.sub(side.scale(turn / std.f32.max(way.length(), length))).normalize_or_zero()
+        let depth = push_out(first, second, direction).dot(direction)
+        if direction != math.Vec3.ZERO && depth < best.depth { best = Overlap { depth, direction } } else { turn *= 0.5 }
+    }
+}
+
+// How far a part can fall before it stands on another one, or nothing when it falls past. The two touch when they are `skin` deep in each other.
+fn fall_distance(upper: Part, lower: Part, skin: f32) -> Option<f32> {
+    let now = find_overlap(upper, lower)
+    // A neighbour at the side carries nothing.
+    if now.depth > skin { return if now.direction.y < -STANDING_SHARE { .Some(0.0) } else { .None } }
+    // The two are deepest in each other when their middles are at one height.
+    let middle = (upper.highest() + upper.lowest() - lower.highest() - lower.lowest()) * 0.5
+    if middle <= 0.0 || find_overlap(upper.moved_down(middle), lower).depth <= skin { return .None }
+    let (free, stands) = (0.0f32, middle)
+    for _ in 0..FALL_PASSES {
+        let half = (free + stands) * 0.5
+        if find_overlap(upper.moved_down(half), lower).depth > skin { stands = half } else { free = half }
+    }
+    .Some(std.f32.max(stands - skin, 0.0))
+}

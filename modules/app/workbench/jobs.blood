@@ -1,0 +1,305 @@
+namespace workbench
+
+priv const MAX_OUTPUT_BYTES: u64 = 4_000_000
+// How long one update may copy files. The window of an editor waits for it.
+priv const COPY_NANOSECONDS: u64 = 4_000_000
+priv const BLOOD_VERSION: str = "0.0.22"
+priv const MAX_TRIES: u64 = 8
+// The compiler says this when another build of the same workspace read newer source in the meantime. The next try goes through.
+priv const OTHER_BUILD: str = "source was superseded by a newer owner"
+
+@derive(Copy, Eq) pub enum JobState { Running, Passed, Failed, Stopped }
+
+// One part of a job. `about` says what it does while it runs.
+enum Step {
+    // A quiet program says something only when it fails.
+    Run { about: str, words: Vec<str>, is_quiet: bool = false }
+    // Fails with its reason when one of the paths is not there.
+    Need { paths: Vec<str>, reason: str }
+    // Makes a folder for the work of the job. It goes away when the job ends.
+    MakeWorkFolder(str)
+    // Puts the program that the step before has built to its place.
+    TakeProgram { from: str, to: str }
+    WriteGame(NewGame)
+    WriteApp(AppPlan)
+    PlaceApp(AppPlan)
+    Say(str)
+}
+
+// Work that runs beside everything else, such as a build or a run of tests. Its steps run one after the other.
+pub struct Job {
+    pub number: u64
+    pub title: str
+    pub state: JobState = .Running
+    pub output: str = ""
+    pub seconds: f64 = 0.0
+    // What the job does right now.
+    pub doing: str = ""
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    // The moment at which its last program began. A build does not hold later changes.
+    pub began: std.time.Timestamp
+    priv started: u64
+    // Where the Blood compiler should be, for the words about a missing one.
+    priv blood: str
+    priv words: Vec<str> = []
+    priv is_quiet: bool = false
+    priv steps: Vec<Step> = []
+    // The files that the step of right now still has to copy.
+    priv copies: Vec<FileCopy> = []
+    // A folder that the job makes for somebody. It goes away again unless the job passes.
+    priv own_folder: str = ""
+    priv work_folder: str = ""
+    priv folder: str = ""
+    priv tries: u64 = 1
+    // One program while it runs, and none after its end.
+    priv child: Vec<std.sys.IoChild> = []
+}
+
+fn Job.start(number: u64, title: str, words: [str], folder: str, blood: str = "") -> Job needs { std.sys.Process, std.sys.Clock } {
+    let job = Job { number, title: "$title", began: std.sys.Clock.wall(), started: std.sys.Clock.now(), blood: "$blood", words: [word.clone() for word in words], folder: "$folder" }
+    if job.launch() is .Some(reason) {
+        job.say(reason)
+        job.state = .Failed
+    }
+    job
+}
+
+fn Job.start_steps(number: u64, title: str, move steps: Vec<Step>, folder: str, own_folder: str = "", blood: str = "") -> Job needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let job = Job { number, title: "$title", began: std.sys.Clock.wall(), started: std.sys.Clock.now(), blood: "$blood", steps: move steps, folder: "$folder", own_folder: "$own_folder" }
+    job.next_step()
+    job
+}
+
+// Goes on to the next program or to files that take their time. Without another step, the job has passed.
+priv fn Job.next_step(mut job: Job) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    loop {
+        let .Some(step) = (try { job.steps.remove(0)? }).ok() else {
+            job.state = .Passed
+            job.clean_up()
+            return
+        }
+        let problem: Option<str> = match move step {
+            .Run { about, words, is_quiet } => {
+                job.doing = move about
+                job.words = move words
+                job.is_quiet = is_quiet
+                job.tries = 1
+                let refusal = job.launch()
+                if refusal.is_none() { return }
+                move refusal
+            }
+            .Need { paths, reason } => if paths.any({ path => !exists(path) }) { .Some(move reason) } else { .None }
+            .MakeWorkFolder(path) => job.make_work_folder(path)
+            .TakeProgram { from, to } => {
+                // The compiler names the place where it built.
+                job.output = job.output.replace(from, to)
+                take_program(from, to, job.began)
+            }
+            .WriteGame(game) => {
+                job.doing = "Writing the game"
+                game.write()
+            }
+            .WriteApp(plan) => {
+                job.doing = "Copying the files"
+                match plan.write() {
+                    .Ok(copies) => {
+                        job.copies = move copies
+                        return
+                    }
+                    .Err(reason) => .Some(move reason)
+                }
+            }
+            .PlaceApp(plan) => match plan.place() {
+                .Ok(words) => {
+                    job.say(words)
+                    .None
+                }
+                .Err(reason) => .Some(move reason)
+            }
+            .Say(text) => {
+                job.say(text)
+                .None
+            }
+        }
+        if problem is .Some(reason) {
+            job.fail(reason)
+            return
+        }
+    }
+}
+
+// Each text begins on a line of its own.
+priv fn Job.say(mut job: Job, text: str) {
+    let gap = if job.output == "" || text == "" || job.output.ends_with("\n") { "" } else { "\n" }
+    job.output = "${job.output}$gap$text"
+}
+
+priv fn Job.fail(mut job: Job, reason: str) needs { std.sys.Fs } {
+    job.say(reason)
+    job.state = .Failed
+    job.clean_up()
+}
+
+priv fn Job.clean_up(mut job: Job) needs { std.sys.Fs } {
+    job.steps.clear()
+    job.copies.clear()
+    for folder in [job.work_folder.clone(), if job.state == .Passed { "" } else { job.own_folder.clone() }] {
+        if folder == "" { continue }
+        try { std.sys.Fs.remove_tree(folder)? } catch { std.sys.IoError { kind, path } => job.say("$path is still there: ${kind.message()}") }
+    }
+    job.work_folder = ""
+    job.own_folder = ""
+}
+
+// The name of a work folder has the number of this process, so what lies there is left over from a process that is gone.
+priv fn Job.make_work_folder(mut job: Job, path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        std.sys.Fs.make_dir_all(path)?
+    } catch { std.sys.IoError { kind, .. } => return .Some("The folder $path cannot be made: ${kind.message()}") }
+    job.work_folder = "$path"
+    .None
+}
+
+// Starts the program of this step, or says why it does not start.
+priv fn Job.launch(mut job: Job) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let command = std.sys.command(job.words[0])
+    for word in job.words[1..] { std.sys.arg(mut command, word) }
+    std.sys.in_dir(mut command, job.folder)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
+    job.began = std.sys.Clock.wall()
+    try {
+        let child = std.sys.spawn_io(command, options)?
+        job.child.push(move child)
+    } catch { std.sys.IoError { kind, .. } => {
+        if kind != .NotFound { return .Some("${job.words[0]} did not start: ${kind.message()}") }
+        return .Some(if can_run_in(job.folder) { missing_program(job.words[0], job.blood) } else { "The folder ${job.folder} is not there." })
+    } }
+    .None
+}
+
+// macOS gives the same error for a missing program and for a missing folder.
+priv fn can_run_in(folder: str) -> bool needs { std.sys.Process } {
+    let command = std.sys.command("/usr/bin/true")
+    std.sys.in_dir(mut command, folder)
+    (try { std.sys.run_bytes(command, 1)? }).ok().is_some()
+}
+
+// Says what to do about a program that is not there. An app that starts from Finder does not have the PATH of the shell.
+fn missing_program(program: str, blood: str) -> str {
+    let place = if program.contains("/") { "It is not at $program." } else { "No folder of PATH has it." }
+    if program != blood { return "The program ${last_part(program)} is missing. $place" }
+    "The Blood compiler is missing. $place Hemoglobine needs Blood $BLOOD_VERSION. Install it there, or set the variable BLOOD to the path of the compiler and start this program again."
+}
+
+pub fn Job.is_running(job: Job) -> bool { job.state == .Running }
+
+// Reads what the program wrote, and notices its end.
+fn Job.update(mut job: Job) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if job.state != .Running { return }
+    job.seconds = (std.sys.Clock.now() - job.started).to_f64() / 1.0e9
+    if job.child.len() == 0 {
+        job.copy_files()
+        return
+    }
+    for _ in 0..16 {
+        let count = job.child[0].read_stdout_within(mut job.bytes, 0) catch { std.sys.IoError { .. } => 0 }
+        if count == 0 { break }
+    }
+    let exit = job.child[0].try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+    if exit.is_some() { job.finish() } else if job.bytes.len() > MAX_OUTPUT_BYTES {
+        job.end_program()
+        job.fail("${job.words[0]} wrote more than ${MAX_OUTPUT_BYTES / 1_000_000} MB, so it was stopped.")
+    }
+}
+
+priv fn Job.copy_files(mut job: Job) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < COPY_NANOSECONDS {
+        let .Some(copy) = (try { job.copies.pop()? }).ok() else {
+            job.next_step()
+            return
+        }
+        if copy.run() is .Some(reason) {
+            job.fail(reason)
+            return
+        }
+    }
+}
+
+priv fn Job.finish(mut job: Job) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let end = std.sys.Exit.Unknown
+    let children = std.mem.take(mut job.child)
+    for child in move children {
+        // A program can leave another one behind that writes into the same pipe for ever.
+        while job.bytes.len() <= MAX_OUTPUT_BYTES {
+            let count = child.read_stdout_within(mut job.bytes, 1_000_000) catch { std.sys.IoError { .. } => 0 }
+            if count == 0 { break }
+        }
+        end = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    }
+    let has_passed = if end is .Code { code } { code == 0 } else { false }
+    let text = std.text.from_utf8_lossy(job.bytes.view_of())
+    job.bytes.clear()
+    if !has_passed && job.tries < MAX_TRIES && text.contains(OTHER_BUILD) {
+        job.tries += 1
+        if job.launch() is .Some(reason) { job.fail(reason) }
+        return
+    }
+    if !has_passed || !job.is_quiet { job.say(text) }
+    if has_passed { job.next_step() } else { job.fail(if text.trim() == "" { "${job.words[0]} ${end_words(end)}" } else { "" }) }
+}
+
+fn end_words(end: std.sys.Exit) -> str {
+    match end {
+        .Code { code } => "ended with the code $code"
+        .Signal { number } => "crashed with the signal $number"
+        .Unknown => "ended"
+    }
+}
+
+// Ends the program with everything that it started, and keeps what it wrote.
+priv fn Job.end_program(mut job: Job) needs { std.sys.Process } {
+    let children = std.mem.take(mut job.child)
+    for child in move children { child.abort() }
+    let text = std.text.from_utf8_lossy(job.bytes.view_of())
+    job.bytes.clear()
+    job.say(text)
+}
+
+fn Job.stop(mut job: Job) needs { std.sys.Process, std.sys.Fs } {
+    if job.state != .Running { return }
+    job.end_program()
+    job.state = .Stopped
+    job.clean_up()
+}
+
+fn Job.drop(move job: Job) needs { std.sys.Process, std.sys.Fs } {
+    job.stop()
+    let Job { child, .. } = move job
+    for running in move child { running.abort() }
+}
+
+// Makes a program from its entry. `blood` is the compiler, and all paths are whole.
+struct Build { blood: str, entry: str, program: str, work: str }
+
+// Builds in the work folder and then puts the program to its place. A build that fails or is stopped leaves the old program as it is.
+fn Build.steps(build: Build) -> Vec<Step> {
+    let fresh = "${build.work}/${last_part(build.program)}"
+    [
+        .MakeWorkFolder(build.work.clone())
+        .Run { about: "Building", words: [build.blood.clone(), "build", build.entry.clone(), "-o", fresh.clone()] }
+        .TakeProgram { from: fresh, to: build.program.clone() }
+    ]
+}
+
+// The program gets the time at which its build began and not the time of its end. So a change that came while it was built is newer than
+// the program, and every workbench sees that, also after a restart.
+priv fn take_program(from: str, to: str, began: std.time.Timestamp) -> Option<str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.set_times(from, .Omit, .At { value: began })?
+        std.sys.Fs.make_dir_all(parent_folder(to))?
+        std.sys.Fs.rename(from, to)?
+    } catch { std.sys.IoError { kind, path } => return .Some("$path: ${kind.message()}") }
+    .None
+}

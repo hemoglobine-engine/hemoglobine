@@ -37,15 +37,15 @@ let is_pointer_shown = game.stick_pointer.update(mut app.input, controls.StickPo
 `widgets` draws a control and answers for it in one call. A game keeps one `widgets.Widgets` in its state:
 
 ```blood
-let screen = ui.ScreenContext.new(app.input, menu_actions, app.canvas.scale, now)
+let screen = game_ui.ScreenContext.new(app.input, menu_actions, app.canvas.scale, now)
 game.widgets.begin(mut app.canvas, screen)
 if game.widgets.is_pointer_free_for_world() { game.handle_world_clicks(app.input) }
 
 if game.widgets.begin_window(mut app.canvas, BUILD_WINDOW, mut game.build_window, "Build") is .Some(content) {
-    let column = ui.Flow.column(content.area)
+    let column = game_ui.Flow.column(content.area)
     let rect = column.next_across(28.0)
     if game.widgets.button(mut app.canvas, HOUSE_BUTTON, rect, "House", can_build) { game.start_building(.House) }
-    game.widgets.show_tooltip(mut app.canvas, HOUSE_BUTTON, rect) { ui.Card { title: "House", stat_rows: [ui.StatRow { name: "Price", value: "40 wood" }] } }
+    game.widgets.show_tooltip(mut app.canvas, HOUSE_BUTTON, rect) { game_ui.Card { title: "House", stat_rows: [game_ui.StatRow { name: "Price", value: "40 wood" }] } }
     let _ = game.widgets.number_field(mut app.canvas, WORKERS_FIELD, column.next_across(28.0), mut game.worker_limit, 0, 20)
     game.widgets.end_window(mut app.canvas, mut game.build_window, content, column.used_height())
 }
@@ -64,7 +64,7 @@ game.widgets.end(mut app.canvas)
 - `graph` shows the values of the last point in its legend, or of the point under the pointer. It takes one text for each point, or an empty list. `draw_sparkline` is a small graph for a cell.
 - `CardChoice.open` shows cards over everything, and `choose_card` answers with the index of the chosen one. For `input_delay` seconds it takes no click, because the player may still hold the fire button.
 - `ActionWheel` puts many actions on one button. Call `open` when the button is held, `point` with the direction of a stick in each frame, and `close` when the button is let go. `close` answers with the index of the chosen item, and `cancel` chooses nothing. The first item is at the top, and the others follow clockwise. `draw` has the colours of the theme. A game with its own look draws the items itself, with `WheelLayout.item_center` and `highlights`.
-- The function of a tooltip runs in each frame while the tooltip is open, so its numbers are never old. `ui.Popover.hover` does the same for a thing in the world.
+- The function of a tooltip runs in each frame while the tooltip is open, so its numbers are never old. `game_ui.Popover.hover` does the same for a thing in the world.
 - The colours come from `AppConfig.ui_theme`. `Widgets.style` holds the sizes, and `Theme.card_style` holds the sizes of a card.
 - `samples/widget_gallery` shows all of it.
 
@@ -72,7 +72,7 @@ game.widgets.end(mut app.canvas)
 
 - A canvas is measured in units. At 1280 by 800 points one unit is one point, and on a larger window all grows with it. Set `app.canvas.grows_with_window` to false, and a larger window gives more room instead.
 - `app.canvas.user_scale` is the size that the player picks. 1.25 makes all a quarter larger. The canvas never gets smaller than 900 by 600 units, so a large value has no effect in a small window.
-- `ui.Flow.row` and `ui.Flow.column` place things by their size. `next(width, height)` gives the next rectangle, and goes on in the next line when the line is full. `next_from_end` places from the other end of the line, and `next_across` fills the row or the column across. `used_width` and `used_height` tell the size of all.
+- `game_ui.Flow.row` and `game_ui.Flow.column` place things by their size. `next(width, height)` gives the next rectangle, and goes on in the next line when the line is full. `next_from_end` places from the other end of the line, and `next_across` fills the row or the column across. `used_width` and `used_height` tell the size of all.
 - `Widgets.button_width` gives the width for a label.
 - `Canvas.begin_layer` draws over all lower layers, whatever the order of the calls. `begin_clip` cuts what is outside of a rectangle. End both with `restore`.
 
@@ -188,7 +188,7 @@ alerts.draw(mut app.canvas, now)
 ## A minimap
 
 ```blood
-let small_map = minimap.Minimap.new(minimap.MinimapView { area: ui.Rect { x: 24.0, y: 24.0, w: 180.0, h: 180.0 }, center: math.Vec2.ZERO })
+let small_map = minimap.Minimap.new(minimap.MinimapView { area: game_ui.Rect { x: 24.0, y: 24.0, w: 180.0, h: 180.0 }, center: math.Vec2.ZERO })
 let lake = minimap.MapArea.new(shore)
 
 small_map.view.center = player_position                                    // In each frame
@@ -214,7 +214,7 @@ small_map.draw_north(mut app.canvas, "N", 12.0, theme.text)
 ## Fonts and languages
 
 - `AppConfig.font` is the main font. `AppConfig.fallback_fonts` lists the fonts that give the characters which the main font lacks. The first font with the character wins. Each font is a TrueType file with a `glyf` table.
-- `ui` measures and breaks text with the same fonts. Chinese and Japanese text also breaks between two characters.
+- `game_ui` measures and breaks text with the same fonts. Chinese and Japanese text also breaks between two characters.
 - `localization.load<Texts>(folder, code, "en")` reads `en.json` into a struct of your game. For another language it puts the texts of that file over the English ones. `Texts` derives `std.Json`.
 - A plural is a table of forms, for example `{ "one": "{count} save", "other": "{count} saves" }`. Its field in the struct is a `localization.PluralText`. `Localization.count_text` picks the form.
 - An unknown key, a wrong type or an unknown value in braces stops the load with the file and the key. `Localization.missing_keys` lists the keys that the translation lacks. The game shows the English text for them.

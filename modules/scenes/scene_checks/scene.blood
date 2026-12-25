@@ -1,0 +1,132 @@
+namespace scene_checks
+
+// Triangles of the plain shapes of `flat_renderer` in the finest level of detail.
+priv const BOX_TRIANGLES: u64 = 12
+priv const CYLINDER_TRIANGLES: u64 = 252
+priv const BALL_TRIANGLES: u64 = 4096
+priv const LARGEST_NUMBER: f32 = 100_000.0
+
+// An object of a level as boxes and triangles. `look` is the index of its kind.
+struct Thing {
+    id: u64
+    name: str
+    look: u64
+    position: math.Vec3
+    turn: math.Quat
+    scale: math.Vec3
+    size: math.Vec3
+    bounds: math.Aabb
+    parts: Vec<Part>
+    is_mesh: bool
+    triangle_count: u64
+}
+
+struct Scene { things: Vec<Thing> = [], ground_height: f32 = 0.0 }
+
+fn is_usable(value: math.Vec3) -> bool { value.is_finite() && value.x.abs() <= LARGEST_NUMBER && value.y.abs() <= LARGEST_NUMBER && value.z.abs() <= LARGEST_NUMBER }
+
+fn object_name(object: levels.LevelObject<str, std.json.Value>) -> str { "${object.kind} ${object.id.number}" }
+
+fn new_shape_thing(object: levels.LevelObject<str, std.json.Value>, look: u64, shape: levels.KindShape, plain_size: math.Vec3) -> Thing {
+    let size = plain_size.mul(object.scale)
+    let turn = object.orientation()
+    let (x, y, z) = (turn.mul_vec3(math.Vec3.X.scale(size.x * 0.5)), turn.mul_vec3(math.Vec3.Y.scale(size.y * 0.5)), turn.mul_vec3(math.Vec3.Z.scale(size.z * 0.5)))
+    let (kind, triangle_count) = match shape {
+        .Box => (PartKind.Box, BOX_TRIANGLES)
+        .Cylinder => (PartKind.Cylinder, CYLINDER_TRIANGLES)
+        .Sphere => (PartKind.Ball, BALL_TRIANGLES)
+    }
+    let part = Part { kind, center: object.position.add(y), x, y, z }
+    Thing { id: object.id.number, name: object_name(object), look, position: object.position, turn, scale: object.scale, size, bounds: part.bounds(), parts: [part], is_mesh: false, triangle_count }
+}
+
+fn new_model_thing(object: levels.LevelObject<str, std.json.Value>, look: u64, mesh: ModelMesh) -> Thing {
+    let turn = object.orientation()
+    let bounds = math.Aabb.EMPTY
+    let parts: Vec<Part> = Vec.with_capacity(mesh.corners.len() / 3)
+    for i in 0..mesh.corners.len() / 3 {
+        let corners = [object.position.add(turn.mul_vec3(mesh.corners[i * 3 + k].mul(object.scale))) for k in 0..3]
+        let center = corners[0].add(corners[1]).add(corners[2]).scale(1.0 / 3.0)
+        for corner in corners { bounds = bounds.expand(corner) }
+        parts.push(Part { kind: .Triangle, center, x: corners[0].sub(center), y: corners[1].sub(center), z: corners[2].sub(center) })
+    }
+    // The lowest come first, so that the search for the ground below can end early.
+    parts.sort_by({ first, second => if first.lowest() < second.lowest() { .Less } else if first.lowest() > second.lowest() { .Greater } else { .Equal } })
+    Thing {
+        id: object.id.number, name: object_name(object), look, position: object.position, turn, scale: object.scale, size: mesh.bounds.max.sub(mesh.bounds.min).mul(object.scale)
+        bounds, parts, is_mesh: true, triangle_count: mesh.triangle_count
+    }
+}
+
+fn Thing.is_upright(thing: Thing) -> bool { thing.turn.mul_vec3(math.Vec3.Y).y > 0.9999 }
+
+priv fn overlap_in_ground(first: math.Aabb, second: math.Aabb) -> bool { first.min.x <= second.max.x && second.min.x <= first.max.x && first.min.z <= second.max.z && second.min.z <= first.max.z }
+
+// How deep two objects stand in each other. A model counts by its surface, so what stands inside of a hollow one does not touch it.
+fn Thing.overlap_with(first: Thing, second: Thing) -> Overlap {
+    let deepest = Overlap { depth: 0.0, direction: math.Vec3.Y }
+    if !first.bounds.intersects(second.bounds) { return deepest }
+    let near = second.parts_near(first.bounds)
+    if near.len() == 0 { return deepest }
+    for (part, bounds) in first.parts_near(second.bounds) {
+        for (other, other_bounds) in near {
+            if !bounds.intersects(other_bounds) { continue }
+            let found = find_overlap(part, other)
+            if found.depth > deepest.depth { deepest = found }
+        }
+    }
+    deepest
+}
+
+priv fn Thing.parts_near(thing: Thing, area: math.Aabb) -> Vec<(Part, math.Aabb)> {
+    let near: Vec<(Part, math.Aabb)> = []
+    for part in thing.parts {
+        let bounds = part.bounds()
+        if bounds.intersects(area) { near.push((part, bounds)) }
+    }
+    near
+}
+
+// Each pair of objects of which one lies over, under or in the other.
+fn Scene.near_pairs(scene: Scene) -> Vec<(u64, u64)> {
+    let order: Vec<u64> = [i for i in 0..scene.things.len()]
+    order.sort_by_key({ i => scene.things[i].bounds.min.x.to_f64() })
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..order.len() {
+        let bounds = scene.things[order[i]].bounds
+        for k in i + 1..order.len() {
+            if scene.things[order[k]].bounds.min.x > bounds.max.x { break }
+            if overlap_in_ground(bounds, scene.things[order[k]].bounds) { pairs.push((order[i], order[k])) }
+        }
+    }
+    pairs
+}
+
+// How far an object can fall before it stands on another one. `limit` is what is known already.
+fn Thing.fall_onto(upper: Thing, lower: Thing, limit: f32, skin: f32) -> f32 {
+    let best = limit
+    for part in upper.parts {
+        let lowest = part.lowest()
+        if lowest - lower.bounds.max.y >= best { break }
+        let bounds = part.bounds()
+        for other in lower.parts {
+            if lowest - other.highest() >= best || !overlap_in_ground(bounds, other.bounds()) { continue }
+            if fall_distance(part, other, skin) is .Some(distance) { best = std.f32.min(best, distance) }
+        }
+    }
+    best
+}
+
+// The way that two boxes run beside each other in one line, and 0 when they meet at an angle.
+fn shared_length(first: Thing, second: Thing) -> f32 {
+    if first.parts[0].kind != .Box || second.parts[0].kind != .Box { return 0.0 }
+    let (along, other) = (first.long_side(), second.long_side())
+    let direction = along.normalize_or_zero()
+    if direction.dot(other.normalize_or_zero()).abs() < 0.985 { return 0.0 }
+    let (middle, other_middle) = (first.parts[0].center.dot(direction), second.parts[0].center.dot(direction))
+    std.f32.min(middle + along.length(), other_middle + other.length()) - std.f32.max(middle - along.length(), other_middle - other.length())
+}
+
+priv fn Thing.long_side(thing: Thing) -> math.Vec3 { if thing.size.x >= thing.size.z { thing.parts[0].x } else { thing.parts[0].z } }
+
+fn Thing.thickness(thing: Thing) -> f32 { std.f32.min(thing.size.x, thing.size.z) }

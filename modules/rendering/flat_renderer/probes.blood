@@ -1,0 +1,111 @@
+namespace flat_renderer
+
+priv const MAX_READ_PIXELS: u64 = 600_000
+priv const MAX_COVER_POINTS: u64 = 48
+priv const DEPTH_MARGIN_SHARE: f32 = 0.004
+priv const DEPTH_MARGIN: f32 = 0.01
+
+@derive(Copy) struct ProbeLists { models: u64, characters: u64 }
+
+// Asks how much of some objects the next frame shows, and what stands in front of them. The frame draws the objects
+// alone into a depth texture of their own and compares it with the depth of the picture.
+pub struct ProbeTarget { pub instances: Vec<model_renderer.InstanceHandle>, pub characters: Vec<u64>, pub bounds: math.Aabb }
+
+// `alone_pixels` counts the pixels that the objects would fill with nothing in front of them.
+pub struct ProbeResult { pub alone_pixels: u64, pub visible_pixels: u64, pub visible_low: math.Vec2, pub visible_high: math.Vec2, pub cover_points: Vec<math.Vec3> }
+
+priv struct ProbeTextures { drawn: platform.Texture, alone: platform.Texture, scene: platform.Texture }
+
+@derive(Copy) priv struct DrawnProbe { camera: camera.Camera, bounds: math.Aabb }
+
+struct Probe { priv target: Option<ProbeTarget> = .None, priv drawn: Option<DrawnProbe> = .None, priv textures: Option<ProbeTextures> = .None }
+
+pub fn Renderer.set_probe(mut renderer: Renderer, move target: Option<ProbeTarget>) { renderer.probe.target = target }
+
+fn Renderer.list_probed(mut renderer: Renderer) -> Option<ProbeLists> {
+    let .Some(target) = renderer.probe.target.take() else { return .None }
+    renderer.probe.drawn = .Some(DrawnProbe { camera: renderer.view.cam, bounds: target.bounds })
+    let frustum = renderer.view.frustum()
+    .Some(ProbeLists { models: renderer.model_draws.list_instances(renderer.instances, target.instances, frustum), characters: renderer.character_draws.list_characters(target.characters, frustum) })
+}
+
+priv fn ProbeTextures.new(gpu: platform.Gpu, w: u64, h: u64) -> ProbeTextures needs { platform.Rt } {
+    ProbeTextures { drawn: gpu.create_texture(.Depth32F, w, h, true, false, .Private), alone: gpu.create_texture(.Depth32F, w, h, false, false), scene: gpu.create_texture(.Depth32F, w, h, false, false) }
+}
+
+priv fn ProbeTextures.free(move textures: ProbeTextures) needs { platform.Rt } {
+    let ProbeTextures { drawn, alone, scene } = move textures
+    drawn.free()
+    alone.free()
+    scene.free()
+}
+
+// Call it when the depth of the picture is complete. It draws nothing in a frame without a probe.
+pub fn Renderer.draw_probe(mut renderer: Renderer, frame: platform.Frame, prepared: PreparedFrame) needs { platform.Rt } {
+    let .Some(lists) = prepared.lists.probed else { return }
+    let (w, h) = (renderer.targets.depth.w, renderer.targets.depth.h)
+    let is_same_size = if renderer.probe.textures is .Some(textures) { textures.drawn.w == w && textures.drawn.h == h } else { false }
+    if !is_same_size { if std.mem.replace(mut renderer.probe.textures, .Some(ProbeTextures.new(renderer.gpu, w, h))) is .Some(previous) { previous.free() } }
+    let .Some(textures) = renderer.probe.textures else { return }
+    let pass = frame.begin_pass([], .Some(textures.drawn.as_ref()), .Some(0.0), "probe")
+    renderer.model_draws.draw(pass, renderer.view, lists.models, true)
+    renderer.character_draws.draw(pass, renderer.view, lists.characters, true)
+    pass.end()
+    frame.copy_texture(textures.drawn, textures.alone)
+    frame.copy_texture(renderer.targets.depth, textures.scene)
+}
+
+// The caller makes sure that the graphics processor has finished the frame of the probe.
+pub fn Renderer.read_probe(mut renderer: Renderer) -> Option<ProbeResult> needs { platform.Rt } {
+    let .Some(drawn) = renderer.probe.drawn.take() else { return .None }
+    let .Some(textures) = renderer.probe.textures else { return .None }
+    let view = camera.View.new()
+    view.set(drawn.camera, math.Vec3.ZERO, 1.0, textures.alone.w, textures.alone.h, 1.0, 0.0)
+    let result = ProbeResult { alone_pixels: 0, visible_pixels: 0, visible_low: math.Vec2.ZERO, visible_high: math.Vec2.ZERO, cover_points: [] }
+    if !view.frustum().intersects_box(drawn.bounds.min, drawn.bounds.max) { return .Some(result) }
+    let (low, high) = view.screen_bounds(drawn.bounds.min, drawn.bounds.max)
+    let (left, top) = ((low.x * view.w).to_u64(), (low.y * view.h).to_u64())
+    let right = std.num.min((high.x * view.w).to_u64() + 1, textures.alone.w)
+    let bottom = std.num.min((high.y * view.h).to_u64() + 1, textures.alone.h)
+    if right <= left || bottom <= top { return .Some(result) }
+    let (w, h) = (right - left, bottom - top)
+    let alone = textures.alone.read_depth(left, top, w, h)
+    let scene = textures.scene.read_depth(left, top, w, h)
+    // A large object needs no count of each pixel.
+    let step: u64 = 1
+    while w * h / (step * step) > MAX_READ_PIXELS { step += 1 }
+    let (first_x, first_y, last_x, last_y) = (w, h, 0u64, 0u64)
+    let covered: Vec<(u64, u64)> = []
+    for row in 0..h / step {
+        for column in 0..w / step {
+            let (x, y) = (column * step, row * step)
+            let depth = alone[y * w + x]
+            if depth <= 0.0 { continue }
+            result.alone_pixels += step * step
+            let distance = view.cam.near / depth
+            let scene_depth = scene[y * w + x]
+            let is_covered = scene_depth > 0.0 && view.cam.near / scene_depth < distance * (1.0 - DEPTH_MARGIN_SHARE) - DEPTH_MARGIN
+            if is_covered {
+                covered.push((x, y))
+                continue
+            }
+            result.visible_pixels += step * step
+            first_x = std.num.min(first_x, x)
+            first_y = std.num.min(first_y, y)
+            last_x = std.num.max(last_x, x + step)
+            last_y = std.num.max(last_y, y + step)
+        }
+    }
+    if result.visible_pixels > 0 {
+        result.visible_low = math.Vec2.new((left + first_x).to_f32() / view.w, (top + first_y).to_f32() / view.h)
+        result.visible_high = math.Vec2.new((left + last_x).to_f32() / view.w, (top + last_y).to_f32() / view.h)
+    }
+    let stride = covered.len() / MAX_COVER_POINTS + 1
+    for i in 0..covered.len() / stride {
+        let (x, y) = covered[i * stride]
+        let ray = view.screen_to_ray((left + x).to_f32() + 0.5, (top + y).to_f32() + 0.5)
+        let along = -ray.dir.dot(view.cam.back)
+        result.cover_points.push(ray.origin.add(ray.dir.scale(view.cam.near / scene[y * w + x] / along)))
+    }
+    .Some(result)
+}

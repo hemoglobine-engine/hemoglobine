@@ -1,0 +1,121 @@
+namespace application
+
+priv const MAX_LOOK_OBJECTS: u64 = 12
+
+priv struct LookSubject { name: str, others: u64, target: flat_renderer.ProbeTarget }
+
+// A picture that the graphics processor still draws.
+struct DrawnLook { ticket: harness.Ticket, pending: platform.PendingFrame, surface: u64, crop: Vec<u64>, eye: math.Vec3, objects: Vec<inspection.ObjectReport>, subject: Option<LookSubject> }
+
+@derive(std.Json) priv struct SubjectReport { name: str, others_with_this_name: u64, visible_pixels: u64, visible_share: f64, summary: str }
+
+@derive(std.Json) priv struct LookAnswer { surface: u32, width: u64, height: u64, crop: Vec<u64>, eye: Vec<f32>, subject: Option<SubjectReport>, objects: Vec<inspection.ObjectReport> }
+
+fn DrawnLook.drop(move look: DrawnLook) needs { platform.Rt } {
+    let DrawnLook { pending, .. } = move look
+    let _ = pending.wait()
+}
+
+// Begins an extra frame of the game with no time in it. `.None` when the look has to wait or was refused.
+fn App.begin_look(mut app: App, mut run: HarnessRun, now: u64) -> Option<FrameContext> needs { platform.Rt } {
+    let .Some(player) = app.link.player_camera else { return .None }
+    let (width, height) = (app.link.last_width, app.link.last_height)
+    let .Some(surface) = run.find_surface(app.renderer.gpu, width, height) else { return .None }
+    let .Some(job) = (try { run.looks.remove(0)? }).ok() else { return .None }
+    let options = job.options
+    let (w, h) = (width.to_f32(), height.to_f32())
+    let subject: Option<LookSubject> = .None
+    let camera = player
+    let crop: Vec<u64> = [0, 0, width, height]
+    if options.object is .Some(name) {
+        let found = inspection.find_objects(app.renderer, app.link.labels, name)
+        if found.len() == 0 {
+            run.server.refuse(job.ticket, "there is no object named $name")
+            return .None
+        }
+        let nearest: u64 = 0
+        for i in 0..found.len() { if player.eye.distance(found[i].bounds.center()) < player.eye.distance(found[nearest].bounds.center()) { nearest = i } }
+        let .Some(target) = probe_target(found[nearest..nearest + 1]) else { return .None }
+        if !options.with_interface { camera = inspection.look_camera(app.renderer.view, target.bounds.center(), inspection.radius_of(target.bounds), options) }
+        subject = .Some(LookSubject { name: found[nearest].name.clone(), others: found.len() - 1, target })
+    } else if options.at is .Some(values) { if !options.with_interface { camera = inspection.look_camera(app.renderer.view, inspection.to_point(values), options.radius, options) } }
+    let is_aimed = !options.with_interface && (options.object.is_some() || options.at.is_some())
+    if is_aimed && width > height { crop = [(width - height) / 2, 0, height, height] }
+    if options.area is .Some(area) && !is_aimed {
+        if area.len() < 4 || area[2] <= 0.0 || area[3] <= 0.0 {
+            run.server.refuse(job.ticket, "`area` needs left, top, width and height, each from 0 to 1")
+            return .None
+        }
+        if options.with_interface { crop = share_of_picture(area, width, height) } else {
+            // The middle of the area becomes the middle of the picture, at the size that lets the whole area fit.
+            let ray = app.renderer.view.screen_to_ray((area[0] + area[2] * 0.5) * app.renderer.view.w, (area[1] + area[3] * 0.5) * app.renderer.view.h)
+            let zoom = std.f32.clamp(std.f32.max(area[2], area[3]), 0.002, 1.0)
+            camera = inspection.camera_towards(player.eye, ray.dir.scale(-1.0), player.tan_half_fov * zoom)
+            let (part_w, part_h) = (area[2] / zoom, area[3] / zoom)
+            crop = share_of_picture([0.5 - part_w * 0.5, 0.5 - part_h * 0.5, part_w, part_h], width, height)
+        }
+    }
+    run.surfaces[surface].holder = .Some(job.ticket)
+    run.surfaces[surface].since = now
+    app.link.look_camera = .Some(camera)
+    app.link.hides_interface = !options.with_interface
+    if subject is .Some(chosen) {
+        app.renderer.set_probe(.Some(chosen.target.clone()))
+        run.probe_use = .Look
+        if options.alone { app.link.shown_alone = .Some(chosen.target.clone()) }
+    }
+    app.link.look = .Some(LookDraft { ticket: job.ticket, surface, crop: move crop, subject: move subject })
+    app.input.begin_frame()
+    app.steps.count = 0
+    app.frame_time.seconds = 0.0
+    app.begin_frame(width, height, app.link.last_scale, app.frame_time.total_seconds.to_f32())
+    .Some(FrameContext { frame: app.renderer.gpu.begin_frame(), target: run.surfaces[surface].shared.texture.as_ref(), dt: 0.0, total_time: app.frame_time.total_seconds })
+}
+
+struct LookDraft { ticket: harness.Ticket, surface: u64, crop: Vec<u64>, subject: Option<LookSubject> }
+
+priv fn share_of_picture(area: [f32], width: u64, height: u64) -> Vec<u64> {
+    let (w, h) = (width.to_f32(), height.to_f32())
+    let left = std.num.min((std.f32.clamp(area[0], 0.0, 1.0) * w).to_u64(), width - 1)
+    let top = std.num.min((std.f32.clamp(area[1], 0.0, 1.0) * h).to_u64(), height - 1)
+    [left, top, std.num.clamp((area[2] * w).to_u64(), 1, width - left), std.num.clamp((area[3] * h).to_u64(), 1, height - top)]
+}
+
+// Sends the frame of a look away and gives the game its own camera back.
+fn App.end_look(mut app: App, mut run: HarnessRun, move frame: platform.Frame) needs { platform.Rt } {
+    let pending = frame.commit_async()
+    let objects = inspection.list_objects(app.renderer, app.link.labels, inspection.ObjectQuery { only_on_screen: true, limit: MAX_LOOK_OBJECTS }).objects
+    let eye = app.renderer.view.cam.eye
+    app.link.look_camera = .None
+    app.link.shown_alone = .None
+    app.link.hides_interface = false
+    if app.link.player_camera is .Some(player) { app.restore_view(player) }
+    let .Some(draft) = app.link.look.take() else {
+        let _ = pending.wait()
+        return
+    }
+    let LookDraft { ticket, surface, crop, subject } = move draft
+    run.set_drawn_look(DrawnLook { ticket, pending: move pending, surface, crop: move crop, eye, objects: move objects, subject: move subject })
+}
+
+fn App.finish_look(mut app: App, mut run: HarnessRun, waits: bool) needs { platform.Rt } {
+    let .Some(taken) = run.drawn_look.take() else { return }
+    let look = move taken
+    if !waits && !look.pending.is_completed() {
+        run.set_drawn_look(move look)
+        return
+    }
+    let DrawnLook { ticket, pending, surface, crop, eye, objects, subject } = move look
+    let _ = pending.wait()
+    let report: Option<SubjectReport> = .None
+    if subject is .Some(chosen) {
+        run.free_probe()
+        if app.renderer.read_probe() is .Some(result) {
+            let share = if result.alone_pixels == 0 { 0.0 } else { result.visible_pixels.to_f64() / result.alone_pixels.to_f64() }
+            report = .Some(SubjectReport { name: chosen.name.clone(), others_with_this_name: chosen.others, visible_pixels: result.visible_pixels, visible_share: share, summary: app.describe_probe(result, chosen.name) })
+        }
+    }
+    let shared: view platform.SharedTexture = run.surfaces[surface].shared
+    let answer = LookAnswer { surface: shared.surface_id, width: shared.texture.w, height: shared.texture.h, crop: crop.clone(), eye: inspection.from_point(eye), subject: report, objects: objects.clone() }
+    run.server.answer(ticket, std.json.encode(answer))
+}

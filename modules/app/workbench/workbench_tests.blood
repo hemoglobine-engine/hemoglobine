@@ -1,0 +1,300 @@
+namespace workbench
+
+test "the workspace of the engine lists its games and its text programs" {
+    provide { std.sys.SystemFs } {
+        let .Some(workspace) = Workspace.open(".") else { std.test.fail_msg("no workspace"); return }
+        assert workspace.engine == "."
+        let .Some(hello) = workspace.find("hello") else { std.test.fail_msg("no hello"); return }
+        assert workspace.projects[hello].is_game && workspace.projects[hello].is_sample && workspace.projects[hello].program == "./samples/hello/out/hello"
+        let .Some(gait) = workspace.find("gait") else { std.test.fail_msg("no gait"); return }
+        assert !workspace.projects[gait].is_game && !workspace.names().contains("gait")
+        // The folder and the package of this sample have different names, and both find it.
+        assert workspace.find("level_editor") == workspace.find("level_editor_sample")
+        assert workspace.find("agent_server").is_none() && workspace.find("nothing").is_none()
+        let changed = workspace.changed_files(workspace.projects[hello], std.time.Timestamp { ns: 0 })
+        assert changed.any({ path => path.ends_with("samples/hello/main.blood") }) && !changed.any({ path => path.ends_with("_tests.blood") })
+        assert Workspace.open("modules").is_none()
+    }
+}
+
+priv fn finish(mut job: Job) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let started = std.sys.Clock.now()
+    while job.is_running() && std.sys.Clock.now() - started < 10_000_000_000 { job.update() }
+}
+
+test "a job gives the words of its program and says how it ended" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs } {
+        let good = Job.start(1, "good", ["/bin/sh", "-c", "echo one; echo two >&2"], ".")
+        finish(mut good)
+        assert good.state == .Passed && good.output == "one\ntwo\n"
+        good.drop()
+        let bad = Job.start(2, "bad", ["/bin/sh", "-c", "echo no; exit 3"], ".")
+        finish(mut bad)
+        assert bad.state == .Failed && bad.output == "no\n"
+        bad.drop()
+        let mute = Job.start(5, "mute", ["/bin/sh", "-c", "exit 3"], ".")
+        finish(mut mute)
+        assert mute.state == .Failed && mute.output == "/bin/sh ended with the code 3"
+        mute.drop()
+        let missing = Job.start(3, "missing", ["/nothing/here"], ".")
+        finish(mut missing)
+        assert missing.state == .Failed && missing.output == "The program here is missing. It is not at /nothing/here."
+        missing.drop()
+        let slow = Job.start(4, "slow", ["/bin/sh", "-c", "echo begun; sleep 60"], ".")
+        slow.update()
+        assert slow.is_running()
+        slow.stop()
+        assert slow.state == .Stopped
+        slow.drop()
+    }
+}
+
+test "a build that another build got in the way of tries again by itself" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs } {
+        // The folder says that the first try has been made.
+        let mark = "/tmp/hemoglobine-second-try-${std.sys.Process.pid()}"
+        let job = Job.start(1, "build", ["/bin/sh", "-c", "if mkdir $mark 2>/dev/null; then echo 'error: source was superseded by a newer owner (pid 7, build)'; exit 1; fi; rmdir $mark; echo built"], ".")
+        finish(mut job)
+        assert job.state == .Passed && job.output == "built\n"
+        job.drop()
+    }
+}
+
+test "a title gives the name of the package" {
+    for (title, name) in [("My Game", "my_game"), ("  Rock & Roll!  ", "rock_roll"), ("3 Ships", "game_3_ships"), ("Été", "t"), ("???", ""), ("snake", "snake")] { assert package_name(title) == name }
+    assert parent_folder("/a/b/c") == "/a/b" && parent_folder("/a") == "/"
+}
+
+test "the steps of a job run in their order, and a job that fails takes its folder away" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs } {
+        let folder = "/tmp/hemoglobine-steps-${std.sys.Process.pid()}"
+        try { std.sys.Fs.make_dir_all(folder)? } catch { std.sys.IoError { .. } => { std.test.fail_msg("no folder"); return } }
+        let good = Job.start_steps(1, "good", [.Run { about: "First", words: ["/bin/sh", "-c", "echo one > file; echo a"] }, .Run { about: "Second", words: ["/bin/cat", "file"] }, .Say("done")], folder, folder)
+        assert good.doing == "First" && good.is_running()
+        finish(mut good)
+        assert good.state == .Passed && good.output == "a\none\ndone" && good.doing == "Second" && exists("$folder/file")
+        good.drop()
+        assert exists(folder)
+        let bad = Job.start_steps(2, "bad", [.Run { about: "First", words: ["/bin/sh", "-c", "echo no; exit 1"] }, .Say("never")], folder, folder)
+        finish(mut bad)
+        assert bad.state == .Failed && bad.output == "no\n" && !exists(folder)
+        bad.drop()
+    }
+}
+
+test "a new game needs a free name and a free folder outside of the engine" {
+    provide { platform.Rt, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let .Some(bench) = Workbench.open(platform.working_folder()) else { std.test.fail_msg("no workspace"); return }
+        let root = bench.workspace.root.clone()
+        let place = "${parent_folder(root)}/no_such_folder_here"
+        assert bench.check_new_game(NewGame { name: "my_game", title: "My Game", folder: place.clone() }).is_none()
+        for (name, title, folder, reason) in [("", "", place.clone(), "needs a name"), ("a", "A\"b", place.clone(), "cannot contain"), ("Big", "Big", place.clone(), "is no package name"), ("math", "Math", place.clone(), "part of the engine"), ("workbench", "Workbench", place.clone(), "part of the engine"), ("samples", "Samples", place.clone(), "part of the engine"), ("my_game", "My Game", root.clone(), "is there already"), ("my_game", "My Game", "$root/my_game", "inside of")] {
+            let answer = bench.check_new_game(NewGame { name: "$name", title: "$title", folder: "$folder" }) ?? "nothing"
+            if !answer.contains(reason) { std.test.fail_msg("$name: $answer") }
+        }
+        assert whole_path("~/games/", "/base") == "${std.sys.Env.var("HOME") ?? ""}/games" && whole_path("a/b", "/base") == "/base/a/b" && whole_path("/x/", "/base") == "/x"
+        assert whole_path("../my_game", "/a/base") == "/a/my_game" && whole_path("./b/../c", "/a") == "/a/c" && whole_path("/../..", "/a") == "/"
+        assert bench.check_new_game(NewGame { name: "my_game", title: "My Game", folder: whole_path("../no_such_folder_here", root) }).is_none()
+        bench.close()
+    }
+}
+
+test "a start after a change does not take the build from before it" {
+    provide { platform.Rt, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let .Some(bench) = Workbench.open(platform.working_folder()) else { std.test.fail_msg("no workspace"); return }
+        bench.blood = "/usr/bin/true"
+        let index = bench.workspace.find("hello") ?? 0
+        let slow = Job.start(90, build_title(bench.workspace.projects[index]), ["/bin/sleep", "20"], ".")
+        bench.jobs.push(move slow)
+        assert bench.build(index) == 90
+        bench.jobs[0].began = std.time.Timestamp { ns: 0 }
+        assert bench.build(index) != 90
+        bench.close()
+    }
+}
+
+test "a job that misses a file fails with its reason and takes its folder away" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs } {
+        let folder = "/tmp/hemoglobine-need-${std.sys.Process.pid()}"
+        try { std.sys.Fs.make_dir_all(folder)? } catch { std.sys.IoError { .. } => { std.test.fail_msg("no folder"); return } }
+        let job = Job.start_steps(1, "need", [.Run { about: "First", words: ["/usr/bin/touch", "here"] }, .Need { paths: ["$folder/here"], reason: "wrong" }, .Need { paths: ["$folder/here", "$folder/missing"], reason: "a file is missing" }, .Say("never")], folder, folder)
+        finish(mut job)
+        assert job.state == .Failed && job.output == "a file is missing" && !exists(folder)
+        job.drop()
+    }
+}
+
+test "a job that writes without an end is stopped and says why" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs } {
+        let endless = Job.start(1, "endless", ["/usr/bin/yes"], ".")
+        finish(mut endless)
+        assert endless.state == .Failed && endless.output.ends_with("\n/usr/bin/yes wrote more than 4 MB, so it was stopped.")
+        endless.drop()
+        // The program itself ends, and what it leaves behind writes on.
+        let left = Job.start(2, "left", ["/bin/sh", "-c", "yes & exit 0"], ".")
+        finish(mut left)
+        assert left.state == .Passed
+        left.drop()
+    }
+}
+
+// The path of a new folder with one game. The tests run `/bin/sh` in the place of Blood, so the script `build` of the folder builds the game.
+// It gets the name of the entry, `-o` and the path of the program.
+fn make_toy(name: str, script: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let root = "/tmp/hemoglobine-$name-${std.sys.Process.pid()}"
+    std.sys.Fs.remove_tree(root)?
+    std.sys.Fs.make_dir_all("$root/engine/modules")?
+    std.sys.write_text("$root/workspace.blood", "Workspace { members: [\".\", \"engine\"], toolchain: \"0.0.22\" }\n")?
+    std.sys.write_text("$root/package.blood", "Package {\n    name: \"toy\"\n    entry: \"toy.main\"\n}\n")?
+    std.sys.write_text("$root/main.blood", "let app = engine.App.new(config)?\n")?
+    std.sys.write_text("$root/build", script)?
+    root
+}
+
+fn open_toy(root: str) -> Option<Workbench> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(bench) = Workbench.open(root) else { return .None }
+    bench.blood = "/bin/sh"
+    bench.log_folder = "$root/logs"
+    bench.session_folder = "$root/sessions"
+    .Some(move bench)
+}
+
+fn finish_jobs(mut bench: Workbench) needs { platform.Rt, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let started = std.sys.Clock.now()
+    while bench.jobs.any({ job => job.is_running() }) && std.sys.Clock.now() - started < 20_000_000_000 {
+        bench.update()
+        bench.wait([])
+    }
+}
+
+fn names_in(folder: str) -> str needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return "no folder" }
+    std.text.join([entry.name.clone() for entry in entries], " ")
+}
+
+test "a change that came while the game was built makes a new build, also after a restart of the workbench" {
+    provide { platform.Rt, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = make_toy("late-change", "echo program > \"$$3\"; sleep 0.3; echo program >> \"$$3\"; echo built \"$$3\"\n")?
+        let .Some(bench) = open_toy(root) else { std.test.fail_msg("no workspace"); return }
+        let game = bench.start_game(0, StartOptions {})
+        assert bench.games[0].state == .Building && !exists("$root/out/toy")
+        let is_written = (try { std.sys.write_text("$root/main.blood", "let app = engine.App.new(config)? // changed\n")? }).is_ok()
+        finish_jobs(mut bench)
+        assert is_written && bench.jobs[0].state == .Passed && names_in("$root/out") == "toy" && bench.jobs[0].output == "built $root/out/toy\n"
+        assert bench.find_game(game) == .Some(0) && std.text.join(bench.missing_changes(0), " ") == "main.blood"
+        bench.close()
+        let .Some(second) = open_toy(root) else { std.test.fail_msg("no workspace"); return }
+        let _ = second.start_game(0, StartOptions {})
+        assert second.games[0].state == .Building
+        finish_jobs(mut second)
+        second.close()
+        // Now the program has everything, so the next start needs no build.
+        let .Some(third) = open_toy(root) else { std.test.fail_msg("no workspace"); return }
+        let _ = third.start_game(0, StartOptions {})
+        assert third.games[0].state != .Building && third.jobs.len() == 0 && third.missing_changes(0).len() == 0
+        third.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a build that fails or cannot make its folder says why and leaves the old program" {
+    provide { platform.Rt, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = make_toy("bad-build", "echo half > \"$$3\"; echo wrong type; exit 1\n")?
+        std.sys.Fs.make_dir_all("$root/out")?
+        std.sys.write_text("$root/out/toy", "old")?
+        let .Some(bench) = open_toy(root) else { std.test.fail_msg("no workspace"); return }
+        let _ = bench.build(0)
+        finish_jobs(mut bench)
+        assert bench.jobs[0].state == .Failed && bench.jobs[0].output == "wrong type\n" && names_in("$root/out") == "toy"
+        assert (try { std.sys.Fs.read_text("$root/out/toy")? }).ok() == .Some("old")
+        let is_blocked = (try {
+            std.sys.Fs.remove_tree("$root/out")?
+            std.sys.write_text("$root/out", "a file in the place of the folder")?
+        }).is_ok()
+        let _ = bench.start_game(0, StartOptions {})
+        bench.update()
+        assert is_blocked && bench.games[0].state == .Ended && bench.games[0].has_failed
+        assert bench.games[0].problem.contains("does not build:\nThe folder $root/out/.work-") && bench.games[0].problem.contains(" cannot be made: ")
+        bench.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a missing compiler gives words that help, and one that comes later counts without a restart" {
+    provide { platform.Rt, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = make_toy("no-blood", "")?
+        let .Some(bench) = open_toy(root) else { std.test.fail_msg("no workspace"); return }
+        bench.blood = "$root/blood"
+        let words = "The Blood compiler is missing. It is not at $root/blood. Hemoglobine needs Blood 0.0.22. Install it there, or set the variable BLOOD to the path of the compiler and start this program again."
+        let _ = bench.start_blood("check", ["check"])
+        let _ = bench.start_game(0, StartOptions {})
+        bench.update()
+        assert bench.jobs[0].state == .Failed && bench.jobs[0].output == words
+        assert bench.games[0].state == .Ended && bench.games[0].problem.ends_with(words) && names_in("$root/out") == ""
+        let is_installed = (try { std.sys.Fs.symlink("/usr/bin/true", "$root/blood")? }).is_ok()
+        let _ = bench.start_blood("check", ["check"])
+        finish_jobs(mut bench)
+        assert is_installed && bench.jobs[2].state == .Passed
+        assert missing_program("git", "") == "The program git is missing. No folder of PATH has it."
+        bench.close()
+        let lost = Job.start(1, "lost", ["/usr/bin/true"], "$root/nothing")
+        assert lost.state == .Failed && lost.output == "The folder $root/nothing is not there."
+        lost.drop()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+// Moves the start of a game into the past.
+priv fn make_late(mut game: Game) needs { std.sys.Clock } { game.started = std.sys.Clock.now() - LATE_NANOSECONDS - 1 }
+
+test "a game that is silent for long goes on, says so, and ends when somebody stops it" {
+    provide { platform.Rt, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = make_toy("silent", "printf '#!/bin/sh\\necho loading\\nsleep 30\\n' > \"$$3\"; chmod +x \"$$3\"\n")?
+        let .Some(bench) = open_toy(root) else { std.test.fail_msg("no workspace"); return }
+        let game = bench.start_game(0, StartOptions {})
+        finish_jobs(mut bench)
+        bench.update()
+        let process = bench.games[0].process
+        assert bench.games[0].state == .Starting && !bench.games[0].is_late() && bench.is_busy() && platform.is_process_running(process)
+        for _ in 0..1000 { if bench.games[0].last_words() == "" { bench.wait([]) } }
+        make_late(mut bench.games[0])
+        for _ in 0..3 { bench.update() }
+        assert bench.games[0].state == .Starting && bench.games[0].is_late() && !bench.is_busy() && platform.is_process_running(process)
+        assert bench.games[0].problem == "${bench.games[0].name} has not answered for a minute. It still loads, or it hangs. Does its loop call `app.next_frame`? Its last words:\nloading"
+        bench.quit_game(game)
+        assert bench.games[0].state == .Ended && !platform.is_process_running(process)
+        bench.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a late game runs when it answers, and a game of somebody else waits for its connection" {
+    provide { platform.Rt, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = make_toy("answers", "")?
+        let folder = "$root/sessions"
+        let .Some(bench) = open_toy(root) else { std.test.fail_msg("no workspace"); return }
+        // This test itself is the game.
+        let .Some(server) = harness.Server.open(folder, "Toy", true) else { bench.close(); std.test.fail_msg("no server"); return }
+        bench.find_other_games()
+        for _ in 0..3 { bench.update() }
+        assert bench.games.len() == 1 && bench.games[0].state == .Starting && !bench.games[0].is_connected() && !bench.games[0].is_late()
+        bench.games[0].is_own = true
+        make_late(mut bench.games[0])
+        bench.update()
+        // It has a socket, but no frame has read it yet.
+        assert bench.games[0].is_connected() && bench.games[0].is_late()
+        let commands: Vec<harness.Command> = []
+        for _ in 0..500 {
+            server.receive(mut commands)
+            for command in commands { if command.name == "commands" { server.answer(command.ticket, "[]") } }
+            commands.clear()
+            bench.update()
+            if bench.games[0].state == .Running { break }
+            server.wait(1)
+        }
+        assert bench.games[0].state == .Running && !bench.games[0].is_late() && bench.games[0].problem == ""
+        server.close(folder)
+        bench.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}

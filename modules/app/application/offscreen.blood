@@ -1,0 +1,114 @@
+namespace application
+
+priv const SURFACE_COUNT: u64 = 3
+priv const FRAME_NANOSECONDS: u64 = 16_666_667
+
+priv struct ShownFrame { pending: platform.PendingFrame, surface: u64, seconds: f64, eye: ShownCamera }
+
+// Draws a game without a window into textures that the editor shows.
+struct OffscreenRun { size: Size, due: u64, priv surfaces: Vec<platform.SharedTexture> = [], priv next: u64 = 0, priv shown: Option<ShownFrame> = .None, priv gpu_time: f64 = 0.0 }
+
+// The camera that drew a frame, so that another program can draw over the picture.
+@derive(std.Json) pub struct ShownCamera { pub eye: Vec<f32>, pub right: Vec<f32>, pub up: Vec<f32>, pub back: Vec<f32>, pub tan_half_fov: f32, pub near: f32 }
+
+@derive(std.Json) pub struct FrameEvent { pub surface: u32, pub width: u64, pub height: u64, pub scale: f32, pub seconds: f64, pub frames_per_second: f64, pub is_held: bool, pub camera: ShownCamera }
+
+pub fn ShownCamera.to_camera(shown: ShownCamera) -> camera.Camera { camera.Camera { eye: inspection.to_point(shown.eye), right: inspection.to_point(shown.right), up: inspection.to_point(shown.up), back: inspection.to_point(shown.back), tan_half_fov: shown.tan_half_fov, near: shown.near } }
+
+fn shown_camera(cam: camera.Camera) -> ShownCamera { ShownCamera { eye: inspection.from_point(cam.eye), right: inspection.from_point(cam.right), up: inspection.from_point(cam.up), back: inspection.from_point(cam.back), tan_half_fov: cam.tan_half_fov, near: cam.near } }
+
+fn OffscreenRun.has_pending(screen: OffscreenRun) -> bool { screen.shown.is_some() }
+
+fn OffscreenRun.last_gpu_time(screen: OffscreenRun) -> f64 { screen.gpu_time }
+
+fn OffscreenRun.free(move screen: OffscreenRun) needs { platform.Rt } {
+    let OffscreenRun { surfaces, shown, .. } = move screen
+    if move shown is .Some(frame) {
+        let ShownFrame { pending, .. } = move frame
+        let _ = pending.wait()
+    }
+    for shared in move surfaces { shared.free() }
+}
+
+priv fn OffscreenRun.set_shown(mut screen: OffscreenRun, move frame: ShownFrame) needs { platform.Rt } {
+    if std.mem.replace(mut screen.shown, .Some(move frame)) is .Some(previous) {
+        let ShownFrame { pending, .. } = move previous
+        let _ = pending.wait()
+    }
+}
+
+// Tells the watchers about the last frame when the graphics processor has finished it.
+fn App.finish_shown_frame(app: App, mut run: HarnessRun, waits: bool) needs { platform.Rt } {
+    let .Some(taken) = run.offscreen.take() else { return }
+    let screen = move taken
+    if screen.shown.take() is .Some(shown) {
+        let frame = move shown
+        if waits || frame.pending.is_completed() {
+            let ShownFrame { pending, surface, seconds, eye } = move frame
+            screen.gpu_time = pending.wait().gpu_time
+            let shared: view platform.SharedTexture = screen.surfaces[surface]
+            let event = FrameEvent { surface: shared.surface_id, width: shared.texture.w, height: shared.texture.h, scale: screen.size.scale, seconds, frames_per_second: app.link.frame_rate(), is_held: run.is_clock_held(), camera: move eye }
+            if run.server.has_watcher("frame") { run.server.send_event("frame", std.json.encode(event)) }
+        } else { screen.set_shown(move frame) }
+    }
+    run.set_offscreen(move screen)
+}
+
+fn OffscreenRun.next_target(mut screen: OffscreenRun, gpu: platform.Gpu) -> Option<platform.TextureRef> needs { platform.Rt } {
+    let is_right_size = screen.surfaces.len() > 0 && screen.surfaces[0].texture.w == screen.size.width && screen.surfaces[0].texture.h == screen.size.height
+    if !is_right_size {
+        for shared in std.mem.take(mut screen.surfaces) { shared.free() }
+        for _ in 0..SURFACE_COUNT {
+            let .Some(shared) = gpu.create_shared_texture(screen.size.width, screen.size.height) else { return .None }
+            screen.surfaces.push(move shared)
+        }
+    }
+    screen.next = (screen.next + 1) % SURFACE_COUNT
+    .Some(screen.surfaces[screen.next].texture.as_ref())
+}
+
+fn App.begin_offscreen_frame(mut app: App, mut run: HarnessRun) -> Option<FrameContext> needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    app.finish_shown_frame(mut run, true)
+    let .Some(taken) = run.offscreen.take() else { return .None }
+    let screen = move taken
+    let now = std.sys.Clock.now()
+    let since = std.num.min(now - std.num.min(app.link.last_frame_start, now), 100_000_000)
+    app.link.last_frame_start = now
+    // Frames of a fast run come early, and must not hold up the ones after it.
+    screen.due = std.num.clamp(screen.due + FRAME_NANOSECONDS, now, now + FRAME_NANOSECONDS)
+    let target = screen.next_target(app.renderer.gpu)
+    let size = screen.size
+    let gpu_time = screen.gpu_time
+    run.set_offscreen(move screen)
+    let .Some(texture) = target else {
+        app.log.write(.Error, "Cannot create a picture of ${size.width} by ${size.height} pixels")
+        app.input.quit_requested = true
+        return .None
+    }
+    app.input.begin_frame()
+    app.input.focused = true
+    let time = app.link.advance(since.to_f64() * 1.0e-9)
+    app.play_harness_input(mut run, time.seconds)
+    app.input.update_last_device()
+    let _ = app.fps_counter.add_frame(now.to_f64() * 1.0e-9)
+    app.profiler.begin_frame(now.to_f64() * 1.0e-9, since.to_f64() * 1.0e-9, gpu_time, [])
+    app.reload_shaders(now.to_f64() * 1.0e-9)
+    app.log_decal_limit()
+    app.changed_files = app.watcher.take_changed_files(now.to_f64() * 1.0e-9)
+    app.frame_time = time
+    app.update_steps(app.link.clock_time())
+    app.begin_frame(texture.w, texture.h, size.scale, time.total_seconds.to_f32())
+    .Some(FrameContext { frame: app.renderer.gpu.begin_frame(), target: texture, dt: time.seconds, total_time: time.total_seconds })
+}
+
+fn HarnessRun.show_frame(mut run: HarnessRun, move frame: platform.Frame, seconds: f64, move eye: ShownCamera) needs { platform.Rt } {
+    let pending = frame.commit_async()
+    let .Some(taken) = run.offscreen.take() else {
+        let _ = pending.wait()
+        return
+    }
+    let screen = move taken
+    let surface = screen.next
+    screen.set_shown(ShownFrame { pending: move pending, surface, seconds, eye: move eye })
+    run.set_offscreen(move screen)
+}

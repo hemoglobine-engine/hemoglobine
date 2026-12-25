@@ -19,7 +19,7 @@ All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.
 | Damage texts and health bars | `world_markers.FloatingTexts` and `world_markers.draw_health_bar` |
 | Damage texts and health bars | `world_markers.FloatingTexts` and `world_markers.draw_health_bar`. `add_amount` adds the number to the one that still shows at that place |
 | Clicks that belong to the HUD | `is_pointer_over` of `hud.Screen` and `turns_screen.Screen` |
-| Sounds with no recordings | `audio.PrototypeSound.sound_effect(.Shot)`, for `Setup.add_sound` |
+| Sounds with no recordings | `game_audio.PrototypeSound.sound_effect(.Shot)`, for `Setup.add_sound` |
 
 - The outer cells of a `TileGrid` are always blocked. Make the grid one cell larger on each side.
 - The start cell of a movement range is always allowed, also when it is blocked.
