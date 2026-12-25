@@ -735,11 +735,13 @@ let hud_state = hud.State {
     tracker: .Some(hud.TrackerState { title: "Deliver the parcel", seconds_left: .Some(95.0), objectives: [hud.ObjectiveState { text: "Collect the boxes", progress: "2/5" }] })
     combo: .Some(hud.ComboState { text: "x4", fraction_left: 0.6 })
     boss: .Some(hud.BossState { name: "THE WARDEN", level: 60.0, max_value: 100.0, phase_fractions: [0.5] })
+    dial: .Some(hud.DialState { value: speed * 3.6, max_value: 160.0, unit: "km/h", danger_from: .Some(120.0) })
 }
 ```
 
 - The combo meter and the boss bar fade out when the value is `.None`.
 - `level` and `max_value` have one unit. `phase_fractions` are marks on the boss bar from 0 to 1.
+- The dial has a tick and a number at each `tick_step`. The part from `danger_from` to the end is red, and so is the large number there. `DialState.draw` also draws it without `hud.Screen`.
 
 The compass shows when `bearing` is set. A marker has its offset from the player in metres, an icon, a name and a colour:
 
