@@ -43,9 +43,27 @@ These files must compile without an edit. So every public call that they use kee
 - People are drawn first into the surface targets, in a pass with the two old targets only: normal `Rgba16F` and tint `Rgba8`. Everything else follows with the new targets for material and motion. Their cleared value means "as before".
 - A slot of a shader has one owner. The table of slots stands here, and a new slot is added to it in the same commit.
 
+## The editor
+
+`apps/game_editor` has one file or folder for each panel, in `panels/`. It holds the state of the panel, its messages, its update and its view. `root.blood` is the only file that names all panels, and it only passes messages on. The picture of the game is in `stage/`. What several parts share is in `state.blood`, `games.blood`, `selection.blood` and `asks.blood`.
+
+A new panel `Sound` is one new file and at most four lines in `root.blood`:
+
+1. Write `panels/sound.blood` with `const SOUND: str = "sound"` and `fn sound_panel() -> Panel`. The struct `Panel` in `panel.blood` says what a panel can give: its edge, the words on its tab, its `draw`, and when the window calls it. All fields but the first four have a default.
+2. Add `sound_panel()` to `every_panel`. A panel without state and without messages of its own is done now: it has its tab, and `show` of an agent opens it by its name. Without this line the compiler says nothing, and the tab is missing.
+3. If the panel remembers something, write `struct SoundPanel` with a default for each field, and add `sound: SoundPanel = SoundPanel {}` to `Panels`. The panel finds it in `editor.panels.sound`.
+4. If it has buttons or fields, write `enum SoundMsg` and `Editor.receive_sound`, and add `Sound(SoundMsg)` to `Msg` and its line to `pass_on`. The compiler names the line that is missing.
+
+One line cannot do all of this, because Blood has no trait objects and a method of a trait reaches no service.
+
+- A panel asks the game with `editor.ask_for_panel(SOUND, about, command, arguments)`, and its `take` gets the answer or the refusal. `editor.has_asked_for(SOUND, about)` is true until then.
+- A panel does not change the state of another one. It calls a function of that panel, such as `show_problem`, or sends its message.
+- Two workers can add panels at the same time. They meet only in the lists of `root.blood`, where both lines stay.
+- `apps/agent_server/editor_tool.blood` tells agents the names of the panels in a text. A new name goes there too.
+
 ## Names of shared files
 
-One worker at a time changes these, in the order of the plan: `docs/modules.md`, `package.blood`, `workspace.blood`, `modules/foundation/platform/{metal,objc_rt}.blood`, `modules/rendering/flat_renderer/renderer.blood`, `shaders/flat_renderer*.metal`, `modules/sound/game_audio/player.blood`, `apps/game_editor/{state,update}.blood`.
+One worker at a time changes these, in the order of the plan: `docs/modules.md`, `package.blood`, `workspace.blood`, `modules/foundation/platform/{metal,objc_rt}.blood`, `modules/rendering/flat_renderer/renderer.blood`, `shaders/flat_renderer*.metal`, `modules/sound/game_audio/player.blood`, `apps/game_editor/{root,state,panel}.blood`.
 
 An iteration that adds a module or a dependency writes the needed rows for `docs/modules.md` into its commit message. The person who merges puts them into the tables.
 
