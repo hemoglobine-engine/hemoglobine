@@ -1,14 +1,25 @@
 namespace rigid_bodies
 
 // What the contacts of one step are worked out in. It is filled again for each part of a body.
-priv struct Scratch { first: Form, second: Form, triangle: collision.ConvexHull, surface: SurfaceContacts }
+struct Scratch { first: Form, second: Form, triangle: collision.ConvexHull, surface: SurfaceContacts }
 
 pub fn RigidBodies.step<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, seconds: f32, mut hits: Vec<Hit>) {
     assert seconds > 0.0
     bodies.start_moving_solids(seconds)
-    if bodies.awake_count() == 0 { return }
-    bodies.begin_step(seconds)
+    bodies.contact_events.clear()
+    bodies.sensor_events.clear()
+    let is_resting = bodies.awake_count() == 0
+    if is_resting && !bodies.is_changed { return }
     let scratch = Scratch { first: Form.new(), second: Form.new(), triangle: collision.ConvexHull.empty(), surface: SurfaceContacts.new() }
+    if is_resting {
+        // Something is gone or was put elsewhere while all bodies sleep.
+        bodies.swept_slots.clear()
+        bodies.update_contacts(false)
+        bodies.update_sensors(mut scratch)
+        bodies.is_changed = false
+        return
+    }
+    bodies.begin_step(seconds)
     loop {
         bodies.find_pairs()
         if !bodies.wake_touched(mut scratch) { break }
@@ -19,17 +30,20 @@ pub fn RigidBodies.step<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodie
     let config = bodies.config
     bodies.solver.run(config, seconds)
     bodies.store_motions()
+    bodies.update_contacts(true)
     for i in 0..bodies.slots.len() {
         if !bodies.is_active(i) { continue }
         if bodies.is_dynamic(i) { bodies.stop_at_world(ground, solids, i, mut scratch) }
         bodies.refresh_convex(i)
         bodies.refresh_bounds(i, 0.0)
     }
+    bodies.stop_at_bodies(ground, solids, mut scratch)
+    bodies.update_sensors(mut scratch)
+    bodies.fit_swept_leaves()
+    bodies.is_changed = false
     bodies.report_hits(mut hits)
     bodies.update_sleep(seconds)
 }
-
-priv fn RigidBodies.is_active(bodies: RigidBodies, index: u64) -> bool { bodies.slots[index].is_used && bodies.slots[index].body.is_awake }
 
 priv fn RigidBodies.is_dynamic(bodies: RigidBodies, index: u64) -> bool { bodies.is_active(index) && !bodies.slots[index].body.is_moving_solid }
 
@@ -49,7 +63,7 @@ priv fn RigidBodies.start_moving_solids(mut bodies: RigidBodies, seconds: f32) {
     }
 }
 
-priv fn turn_between(from: math.Quat, to: math.Quat) -> math.Vec3 {
+fn turn_between(from: math.Quat, to: math.Quat) -> math.Vec3 {
     let turn = to.mul(from.conjugate())
     let axis = math.Vec3.new(turn.x, turn.y, turn.z)
     let size = axis.length()
@@ -64,60 +78,35 @@ priv fn RigidBodies.begin_step(mut bodies: RigidBodies, seconds: f32) {
         bodies.slots[i].body.previous_rotation = bodies.slots[i].body.rotation
         bodies.refresh_bounds(i, seconds)
     }
-    bodies.sort_order()
 }
 
-// The order runs along x. A push and a blast between two steps use it too.
-fn RigidBodies.sort_order(mut bodies: RigidBodies) {
-    if bodies.is_order_sorted { return }
-    bodies.is_order_sorted = true
-    for i in 1..bodies.order.len() {
-        let index = bodies.order[i]
-        let start = bodies.bounds[index].min.x
-        let place = i
-        while place > 0 {
-            let other = bodies.order[place - 1]
-            let other_start = bodies.bounds[other].min.x
-            if other_start < start || other_start == start && other < index { break }
-            bodies.order[place] = other
-            place -= 1
-        }
-        bodies.order[place] = index
-    }
-    bodies.max_width = 0.0
-    for index in bodies.order { bodies.max_width = std.f32.max(bodies.max_width, bodies.bounds[index].max.x - bodies.bounds[index].min.x) }
-}
-
-// The place in the sorted order of the first body that can reach `x`. No body before it is wide enough.
-fn RigidBodies.first_reaching(bodies: RigidBodies, x: f32) -> u64 {
-    let from: u64 = 0
-    let to = bodies.order.len()
-    while from < to {
-        let middle = (from + to) / 2
-        if bodies.bounds[bodies.order[middle]].min.x < x - bodies.max_width { from = middle + 1 } else { to = middle }
-    }
-    from
-}
-
+// The pairs stand in the order of their places along x. The order of the tree depends on how it has grown, and the solver must not see that.
 priv fn RigidBodies.find_pairs(mut bodies: RigidBodies) {
-    bodies.pairs.clear()
-    for i in 0..bodies.order.len() {
-        let index = bodies.order[i]
+    bodies.pair_places.clear()
+    for index in 0..bodies.slots.len() {
+        if !bodies.is_active(index) || bodies.slots[index].body.is_sensor { continue }
         let bounds = bodies.bounds[index]
-        let is_awake = bodies.slots[index].body.is_awake
-        for k in i + 1..bodies.order.len() {
-            let other = bodies.order[k]
-            if bodies.bounds[other].min.x > bounds.max.x { break }
-            if bodies.slots[index].body.is_moving_solid && bodies.slots[other].body.is_moving_solid { continue }
-            if !is_awake && !bodies.slots[other].body.is_awake || !bodies.bounds[other].overlaps(bounds.min, bounds.max) { continue }
-            bodies.pairs.push(BodyPair { first: std.num.min(index, other), second: std.num.max(index, other) })
+        let (filter, is_moving_solid) = (bodies.slots[index].body.filter, bodies.slots[index].body.is_moving_solid)
+        let place = bodies.place_key(index)
+        for other in bodies.tree.search(math.Aabb { min: bounds.min, max: bounds.max }, filter.search_mask()) {
+            // Two bodies that are awake find each other twice.
+            if other == index || other < index && bodies.slots[other].body.is_awake || is_moving_solid && bodies.slots[other].body.is_moving_solid { continue }
+            if !bodies.bounds[other].overlaps(bounds.min, bounds.max) || !filter.meets(bodies.slots[other].body.filter) { continue }
+            let other_place = bodies.place_key(other)
+            bodies.pair_places.push((std.num.min(place, other_place), std.num.max(place, other_place)))
         }
+    }
+    bodies.pair_places.sort_unstable_by { a, b => if a.0 == b.0 { std.Ord.cmp(a.1, b.1) } else { std.Ord.cmp(a.0, b.0) } }
+    bodies.pairs.clear()
+    for i in 0..bodies.pair_places.len() {
+        let (one, other) = (slot_in_key(bodies.pair_places[i].0), slot_in_key(bodies.pair_places[i].1))
+        bodies.pairs.push(BodyPair { first: std.num.min(one, other), second: std.num.max(one, other) })
     }
 }
 
 priv fn RigidBodies.pair_margin(bodies: RigidBodies, pair: BodyPair) -> f32 { std.f32.max(bodies.bounds[pair.first].margin, bodies.bounds[pair.second].margin) }
 
-priv fn RigidBodies.set_form(bodies: RigidBodies, index: u64, part: u64, mut form: Form) {
+fn RigidBodies.set_form(bodies: RigidBodies, index: u64, part: u64, mut form: Form) {
     let body = bodies.slots[index].body
     if body.shape.is_simple() { form.set_convex(bodies.convexes[index]) } else { form.set_part(bodies.shapes, bodies.shapes.part(body.as_part(), part)) }
 }
@@ -180,14 +169,16 @@ priv fn RigidBodies.add_world_contacts<G: interfaces.Terrain, S: Solids>(mut bod
     let config = bodies.config
     let body = bodies.slots[index].body.as_part()
     let bounds = bodies.bounds[index]
+    let mask = bodies.slots[index].body.filter.mask
     let part_count = bodies.shapes.part_count(body.shape)
-    // For a body of one part the first form then stays right for all of its solids.
-    for i in 0..part_count { bodies.add_ground_contacts(ground, index, i, mut scratch) }
+    // For a body of one part the first form stays right for all of its solids.
+    bodies.set_form(index, 0, mut scratch.first)
+    if (mask & interfaces.GROUND_LAYER) != 0 { for i in 0..part_count { bodies.add_ground_contacts(ground, index, i, mut scratch) } }
     solids.find_solids(math.Vec2.new(bounds.min.x, bounds.min.z), math.Vec2.new(bounds.max.x, bounds.max.z), mut bodies.nearby_solids)
     for k in 0..bodies.nearby_solids.len() {
         let id = bodies.nearby_solids[k]
         let solid = solids.solid(id)
-        if solid.highest_top() < bounds.min.y || solid.shape.bottom > bounds.max.y { continue }
+        if (solid.layers() & mask) == 0 || solid.highest_top() < bounds.min.y || solid.shape.bottom > bounds.max.y { continue }
         for i in 0..part_count {
             let part = bodies.shapes.part(body, i)
             if part_count > 1 { bodies.set_form(index, i, mut scratch.first) }
@@ -237,6 +228,7 @@ priv fn RigidBodies.add_shape_contacts(mut bodies: RigidBodies, shapes: collisio
     for k in 0..bodies.nearby_shapes.len() {
         let id = bodies.nearby_shapes[k]
         let still = shapes.get(id)
+        if (still.layers & bodies.slots[index].body.filter.mask) == 0 { continue }
         for i in 0..bodies.shapes.part_count(body.shape) {
             let part = bodies.shapes.part(body, i)
             let (parts, surface) = (PartPair { second: i.to_u32() }, part.surface_on_world(config))
@@ -309,7 +301,7 @@ priv fn RigidBodies.store_motions(mut bodies: RigidBodies) {
 }
 
 // Only what moves by half of its thinnest size in one step can pass through a thing. It keeps its turn, but not the rest of its way.
-priv fn RigidBodies.stop_at_world<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, index: u64, mut scratch: Scratch) {
+fn RigidBodies.stop_at_world<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, index: u64, mut scratch: Scratch) {
     let config = bodies.config
     let body = bodies.slots[index].body
     let previous = body.previous_center()
@@ -327,7 +319,7 @@ priv fn RigidBodies.stop_at_world<G: interfaces.Terrain, S: Solids>(mut bodies: 
     solids.find_solids(math.Vec2.new(min.x, min.z), math.Vec2.new(max.x, max.z), mut bodies.nearby_solids)
     for k in 0..bodies.nearby_solids.len() {
         let solid = solids.solid(bodies.nearby_solids[k])
-        if solid.highest_top() < min.y || solid.shape.bottom > max.y { continue }
+        if (solid.layers() & body.filter.mask) == 0 || solid.highest_top() < min.y || solid.shape.bottom > max.y { continue }
         for i in 0..part_count {
             scratch.first.set_part(bodies.shapes, bodies.shapes.part(start, i))
             scratch.second.set_convex(solid_convex(solid))
@@ -338,6 +330,7 @@ priv fn RigidBodies.stop_at_world<G: interfaces.Terrain, S: Solids>(mut bodies: 
         shapes.find_in_box(math.Aabb { min, max }, interfaces.MOVEMENT_LAYER, mut bodies.nearby_shapes)
         for k in 0..bodies.nearby_shapes.len() {
             let still = shapes.get(bodies.nearby_shapes[k])
+            if (still.layers & body.filter.mask) == 0 { continue }
             for i in 0..part_count {
                 scratch.first.set_part(bodies.shapes, bodies.shapes.part(start, i).seen_from(still))
                 fraction = std.f32.min(fraction, scratch.free_shape_way(shapes, still, still.rotation.conjugate().mul_vec3(travel), config))
@@ -345,7 +338,7 @@ priv fn RigidBodies.stop_at_world<G: interfaces.Terrain, S: Solids>(mut bodies: 
         }
     }
     let lowest = previous.sub(math.Vec3.Y.scale(body.inner_radius))
-    if lowest.y - ground.height(math.Vec2.new(lowest.x, lowest.z)) > config.allowed_overlap {
+    if (body.filter.mask & interfaces.GROUND_LAYER) != 0 && lowest.y - ground.height(math.Vec2.new(lowest.x, lowest.z)) > config.allowed_overlap {
         if ground.ray_distance(lowest, travel.scale(1.0 / distance), distance) is .Some(reach) { fraction = std.f32.min(fraction, reach / distance) }
     }
     if fraction < 1.0 { bodies.slots[index].body.set_center(previous.add(travel.scale(fraction))) }
@@ -381,13 +374,13 @@ priv fn RigidBodies.report_hits(bodies: RigidBodies, mut hits: Vec<Hit>) {
             let is_harder = if hardest is .Some(other) { contact.start_speed < other.start_speed } else { true }
             if is_harder { hardest = .Some(contact) }
         }
-        let is_last = i + 1 == bodies.solver.contacts.len() || bodies.solver.contacts[i + 1].second != contact.second || bodies.solver.contacts[i + 1].target != contact.target
-        if !is_last { continue }
+        if !bodies.solver.is_last_of_pair(i) { continue }
         if hardest is .Some(hit) {
             let speed = -hit.start_speed
+            let (part, target_part) = bodies.parts_of(hit)
             hits.push(Hit {
                 body: bodies.handle_at(hit.second - 1), target: hit.target, position: hit.position, normal: hit.normal, speed, impulse: speed * hit.normal_mass
-                part: hit.parts.second.to_u64(), target_part: hit.parts.first.to_u64()
+                part, target_part
             })
         }
         hardest = .None
