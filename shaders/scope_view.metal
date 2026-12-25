@@ -13,7 +13,7 @@ static float reticle_coverage(float2 from_center, float reach, float pixel_size,
     return max(hair_coverage, dot_coverage) * smoothstep(0.75, 1.0, scope.size.w);
 }
 
-fragment float4 lens_fs(Full in [[stage_in]], constant ScopeData& scope [[buffer(0)]]) {
+fragment float4 lens_fs(Full in [[stage_in]], SCOPE_ARGS) {
     float2 from_center = in.at.xy - 0.5 * scope.size.xy, from_lens = lens_offset(in.at.xy, scope);
     float radius = scope.lens.x, lens_radius = radius * lens_radius_scale(scope), pixel_size = scope.size.z;
     float lens_distance = length(from_lens), edge_distance = lens_distance - lens_radius, softness = max(radius * 0.022, 3.0 * pixel_size);

@@ -29,7 +29,7 @@ static inline Open sky_at(constant View& view, constant SkyData& sky_colors, con
     return out;
 }
 
-fragment float4 sky_fs(Full in [[stage_in]], constant View& view [[buffer(0)]], SKY_ARGS, SKYLIGHT_ARGS,
+fragment float4 sky_fs(Full in [[stage_in]], constant View& view [[buffer(VIEW_SLOT)]], SKY_ARGS, SKYLIGHT_ARGS,
                        depth2d<float> depth [[texture(0)]], texture2d<float> normals [[texture(1)]], depth2d<float> sky_map [[texture(2)]]) {
     uint2 pixel = min(2 * uint2(in.at.xy), uint2(view.size.xy) - 1);
     float pixel_depth = depth.read(pixel);

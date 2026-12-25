@@ -1,5 +1,4 @@
-// Lifts what lies on a surface toward the eye, so that the two do not flicker.
-constant float DEPTH_SCALE = 1.002;
+constant float Z_FIGHTING_DEPTH_SCALE = 1.002;
 
 struct StreakFragment { float4 position [[position]]; float2 start [[flat]]; float2 end [[flat]]; float4 color [[flat]]; float half_width [[flat]]; float softness [[flat]]; };
 
@@ -9,7 +8,7 @@ static inline float soft_coverage(float distance, float half_width, float softne
     return 1 - smoothstep(half_width * (1 - softness) - 0.5 * pixel, half_width + 0.5 * pixel, distance);
 }
 
-vertex StreakFragment streak_vs(uint vertex_id [[vertex_id]], uint instance_id [[instance_id]], constant View& view [[buffer(0)]], STREAK_ARGS) {
+vertex StreakFragment streak_vs(uint vertex_id [[vertex_id]], uint instance_id [[instance_id]], constant View& view [[buffer(VIEW_SLOT)]], STREAK_ARGS) {
     const device StreakData& streak = streaks[instance_id];
     float4 start_clip = to_clip(view, streak.start.xyz), end_clip = to_clip(view, streak.end.xyz);
     float near_limit = 1.01 * view.near_distance;
@@ -25,7 +24,7 @@ vertex StreakFragment streak_vs(uint vertex_id [[vertex_id]], uint instance_id [
     float overhang = (streak.flags & (at_end ? FLAT_END : FLAT_START)) != 0 ? 0.0 : (at_end ? margin : -margin);
     float2 pixel = (at_end ? out.end : out.start) + direction * overhang + normal * ((vertex_id & 2) != 0 ? margin : -margin);
     float4 clip = at_end ? end_clip : start_clip;
-    out.position = float4((pixel.x * view.size.z * 2 - 1) * clip.w, (1 - pixel.y * view.size.w * 2) * clip.w, clip.z * DEPTH_SCALE, clip.w);
+    out.position = float4((pixel.x * view.size.z * 2 - 1) * clip.w, (1 - pixel.y * view.size.w * 2) * clip.w, clip.z * Z_FIGHTING_DEPTH_SCALE, clip.w);
     out.color = streak.color;
     out.half_width = streak.half_width;
     out.softness = streak.softness;
@@ -40,13 +39,13 @@ fragment float4 streak_fs(StreakFragment in [[stage_in]]) {
 
 struct RingFragment { float4 position [[position]]; float2 offset; float4 color [[flat]]; float radius [[flat]]; float half_width [[flat]]; float softness [[flat]]; };
 
-vertex RingFragment ring_vs(uint vertex_id [[vertex_id]], uint instance_id [[instance_id]], constant View& view [[buffer(0)]], RING_ARGS) {
+vertex RingFragment ring_vs(uint vertex_id [[vertex_id]], uint instance_id [[instance_id]], constant View& view [[buffer(VIEW_SLOT)]], RING_ARGS) {
     const device RingData& ring = rings[instance_id];
     float extent = ring.center_radius.w + 3 * ring.half_width;
     RingFragment out;
     out.offset = float2((vertex_id & 1) != 0 ? extent : -extent, (vertex_id & 2) != 0 ? extent : -extent);
     out.position = to_clip(view, ring.center_radius.xyz + float3(out.offset.x, 0, out.offset.y));
-    out.position.z *= DEPTH_SCALE;
+    out.position.z *= Z_FIGHTING_DEPTH_SCALE;
     out.color = ring.color;
     out.radius = ring.center_radius.w;
     out.half_width = ring.half_width;

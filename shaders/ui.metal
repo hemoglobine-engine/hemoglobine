@@ -15,9 +15,7 @@ vertex UiFragment ui_vs(uint vertex_id [[vertex_id]], UI_ARGS) {
 
 #include "ui_icons.metal"
 
-fragment float4 ui_fs(UiFragment in [[stage_in]], texture2d<float> glyphs [[texture(0)]], texture2d<float> grain [[texture(1)]],
-                      texture2d<float> picture [[texture(2)]], texture2d<float> distance_field [[texture(3)]],
-                      float4 background [[color(0)]]) {
+fragment float4 ui_fs(UiFragment in [[stage_in]], UI_TEXTURE_ARGS, float4 background [[color(0)]]) {
     constexpr sampler nearest_sampler(coord::pixel, filter::nearest), linear_sampler(coord::pixel, filter::linear), repeat_sampler(filter::linear, address::repeat), image_sampler(filter::linear, mip_filter::linear, address::clamp_to_edge), tile_sampler(filter::linear, mip_filter::linear, address::repeat);
     float4 color = in.color;
     float coverage = 1;

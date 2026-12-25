@@ -2,7 +2,7 @@
 
 struct LineFragment { float4 position [[position]]; uint index [[flat]]; };
 
-vertex LineFragment line_vs(uint vertex_id [[vertex_id]], uint instance_id [[instance_id]], constant View& view [[buffer(0)]], LINE_LIST) {
+vertex LineFragment line_vs(uint vertex_id [[vertex_id]], uint instance_id [[instance_id]], constant View& view [[buffer(VIEW_SLOT)]], LINE_LIST) {
     constant Line& line = lines[instance_id];
     float2 delta = line.end - line.start;
     float line_length = length(delta);
@@ -29,13 +29,13 @@ static inline float4 line_color(constant View& view, constant LineStyle& style, 
     return float4(colors[line.color].rgb, coverage * line.opacity);
 }
 
-fragment float4 line_fs(LineFragment in [[stage_in]], constant View& view [[buffer(0)]], LINE_LIST, LINE_STYLE) {
+fragment float4 line_fs(LineFragment in [[stage_in]], constant View& view [[buffer(VIEW_SLOT)]], LINE_LIST, LINE_STYLE) {
     float4 color = line_color(view, style, colors, lines[in.index], in.position.xy);
     if (color.a <= 0) discard_fragment();
     return color;
 }
 
-fragment float4 line_xray_fs(LineFragment in [[stage_in]], constant View& view [[buffer(0)]], LINE_LIST, LINE_STYLE) {
+fragment float4 line_xray_fs(LineFragment in [[stage_in]], constant View& view [[buffer(VIEW_SLOT)]], LINE_LIST, LINE_STYLE) {
     if ((lines[in.index].flags & XRAY) == 0) discard_fragment();
     if (style.xray_hatch_spacing > 0 && fract((in.position.x + in.position.y) / style.xray_hatch_spacing) >= 0.5) discard_fragment();
     float4 color = line_color(view, style, colors, lines[in.index], in.position.xy);
