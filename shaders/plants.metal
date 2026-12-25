@@ -1,4 +1,4 @@
-static inline float wind_gust(float4 wind, float time, float2 p) { return gust_share((time - dot(p, wind.xy) / 260) * wind.w); }
+static inline float wind_gust(float4 wind, float time, float2 p) { return gust_share((time - dot(p, wind.xy) / (16 * GUST_SPEED)) * wind.w); }
 static inline float wind_push(float4 wind, float time, float2 p, float gust) {
     return wind.z * (0.45 + 0.3 * noise2(p / 240 - wind.xy * time * 0.35) + 0.75 * gust + 0.18 * sin(time * 4.7 + hash21(floor(p / 9)) * 6.2831853));
 }
