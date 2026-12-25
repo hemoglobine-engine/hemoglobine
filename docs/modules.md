@@ -49,7 +49,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `time_of_day` | Date, hour and sun position | |
 | `camera` | Camera, frame constants, frustum culling | `platform` |
 | `shader_library` | Loads shader sources, loads changed ones again, draws fullscreen passes | `file_watch`, `platform` |
-| `ui` | Canvas, shapes, text, line breaks, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones | `fonts`, `geometry`, `platform`, `shader_library` |
+| `ui` | Canvas, shapes, text, line breaks, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones. The shape of a screen: its input, its area, its fade, the focus for keys and gamepad, and the stack of open screens | `controls`, `fonts`, `geometry`, `platform`, `shader_library` |
 | `debug` | For development: a panel of live values with buttons, sliders and lines of text, and a profiler. The profiler measures named parts of a frame on the CPU, takes the GPU time of each render pass, and draws both as a table | `platform`, `ui` |
 | `shadows` | Shadow maps of the sun, for static and for moving objects | `camera`, `platform` |
 | `lighting` | Lamps and their shadow maps | `camera`, `platform` |
@@ -142,9 +142,9 @@ A new game needs the core modules. Take the others one by one when the game need
 | `turns_screen` | The screen of a turn-based fight: turn order bar, action points, the end turn button, target selection. `DefaultPainter` is a ready look | `controls`, `hud`, `platform`, `turns`, `ui` |
 | `journal_screen` | Journal pages that turn, text input, crossed out entries and a pile of offers. It reports what the player did. `DefaultPainter` is a ready look | `controls`, `journal`, `platform`, `ui` |
 | `map_screen` | A map view that pans and zooms, hover, labels that do not overlap, a legend and a scale bar. `DefaultPainter` is a ready look | `controls`, `geometry`, `map`, `platform`, `ui` |
-| `rest_screen` | A dialog that picks the hours, with the daylight of each hour, and an overlay while time passes | `controls`, `platform`, `ui` |
+| `rest_screen` | A dialog that picks the hours, with the daylight of each hour, and an overlay while time passes | `ui` |
 | `music_screen` | A music player: songs and playlists as rows, buttons, a volume wheel, a disc tray, a toast with the new song. `DefaultPainter` is a ready look | `controls`, `geometry`, `music`, `platform`, `ui` |
-| `radio_screen` | A radio: power switch, knob, tuning scale, a needle, and a message feed. `DefaultPainter` is a ready look | `geometry`, `platform`, `radio`, `ui` |
+| `radio_screen` | A radio: power switch, knob, tuning scale, a needle, and a message feed. `Screen` is a ready screen, `ScreenState` is the same without a look | `geometry`, `platform`, `radio`, `ui` |
 | `fog_of_war` | Unexplored, explored and visible ground, the view cone of each observer, light pools | `geometry`, `interfaces` |
 | `fog_of_war_view` | The fog texture, and the view cones as draw lists | `fog_of_war`, `interfaces`, `platform`, `tile_streaming` |
 
@@ -176,6 +176,34 @@ tracker.update(exits, 0, static_world.Body { position: math.Vec3.new(body.positi
 - `set_enabled` takes a solid out of the world, for example an open door.
 - `step_height`, `body_radius` and `body_height` in `Config` must fit the bodies of the game.
 - `samples/room` builds its level this way.
+
+## Screens
+
+Every ready screen of the engine has the name `Screen` in its module and the same shape. So a game that knows one of them knows all.
+
+| Function | What it does |
+|---|---|
+| `Screen.new(...)` | Takes the words and the look. It takes no position |
+| `open(..., now)` | Shows the screen |
+| `handle_input(context, ...) -> Event` | Reads one frame of input. `context` is a `ui.ScreenContext`, and the model of the screen follows it. The answer says what the player wants. `Event.Closed` says that the player closed the screen |
+| `update(canvas, area, ..., now)` | Runs once in each frame, before `draw`. `area` is where the screen lies in this frame, so the screen follows the window |
+| `draw(canvas, ..., now)` | Draws the screen, also while it fades out. It changes nothing |
+| `close(now)` | Closes the screen from outside |
+| `is_open()`, `is_visible(now)` | An open screen takes input. A visible screen is open or still fades out |
+
+- `ui.ScreenContext.new(input, actions, canvas.scale, now)` holds the input of the frame, the menu actions, and the pointer in points of the canvas. If a part of the game above the screen has the pointer, pass `false` for `is_pointer_free`.
+- Every screen works with the direction keys, `Confirm` and `Cancel` of `controls.MenuAction`, so also with a gamepad. `ui.RectFocus` moves a selection between rectangles by direction.
+- `ui.Rect` gives the areas: `canvas.area()` is the whole window, `place` puts a size at an anchor with a margin, and `row`, `column` and `grid_cell` divide an area.
+- When two screens are open, only the one on top gets input. `ui.ScreenStack` holds the open screens of a game, and `top` tells which one it is. The others still get `update` and `draw`.
+- A game with its own art takes the part without a look, for example `radio_screen.ScreenState`, and draws it.
+
+```blood
+if screens.top() == .Some(.Radio) && radio_view.handle_input(context, mut radio, hour) is .Closed { screens.close(.Radio) }
+radio_view.update(mut canvas, canvas.area().place(460.0, 300.0), radio, radio_events, now, dt)
+radio_view.draw(mut canvas, radio, hour, now)
+```
+
+`samples/room` opens every screen this way.
 
 ## Items on the screen
 
