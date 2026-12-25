@@ -51,7 +51,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `skylight` | Sky colours by hour, and light from the open sky | `camera`, `platform`, `shader_library`, `time_of_day` |
 | `model_renderer` | Draws many models in few calls, for the camera and for each shadow map | `camera`, `models`, `platform`, `shader_library`, `shadows`, `skeleton` |
 | `flat_renderer` | A ready renderer in flat colours, built only from the modules above | `camera`, `lighting`, `model_renderer`, `models`, `platform`, `resolution_scale`, `shader_library`, `shadows`, `skylight` |
-| `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, audio, fixed steps with pause and time scale, frame counter | `audio`, `camera`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `model_renderer`, `models`, `platform`, `rand`, `skylight`, `timing`, `ui` |
+| `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, audio, fixed steps with pause and time scale, frame counter | `audio`, `camera`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `model_renderer`, `models`, `platform`, `rand`, `shader_library`, `skylight`, `timing`, `ui` |
 
 ### Common: worlds, bodies, cameras and tools for many kinds of games
 
@@ -165,5 +165,7 @@ A game paints the items from `ItemView.pose` and the panels from `SlotPanel.high
 ## Shaders
 
 A shader file belongs to the module of the same name. `models.metal` and `sky.metal` hold what other shaders share about models and the sky. A game names the files that all its shaders share in `shader_library.Shaders.open`.
+
+`Shaders.precompile` compiles the named files on all cores. `Shaders.library` gives a compiled file, and it fails with the name of the file if `precompile` did not get that name. `App` compiles its own files and the files in `AppConfig.shader_files`, and keeps them in `App.shaders`.
 
 A shader can hold `#include "name.metal"`. A file of the game wins over a file of the engine. So a game adds its own icons to `ui` with its own `ui_icons.metal`, and sets the depth of `line_renderer` with its own `line_renderer_style.metal`.
