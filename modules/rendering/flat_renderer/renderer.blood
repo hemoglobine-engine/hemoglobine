@@ -1,6 +1,6 @@
 namespace flat_renderer
 
-priv const SHARED_SHADERS: [str; 5] = ["camera", "shadows", "lighting", "sky", "models"]
+priv const SHARED_SHADERS: [str; 6] = ["camera", "shadows", "lighting", "atmosphere", "sky", "models"]
 priv const MIN_CASTER_TEXELS: f32 = 3.0
 // It only sets the pipeline and the states of a list.
 priv const NO_DRAWS: model_renderer.DrawRange = model_renderer.DrawRange { end: 0 }
@@ -20,6 +20,9 @@ pub struct Renderer {
     priv surroundings: Surroundings
     // How far from the camera the sun throws shadows, in meters. Without a number it is 100, or 1.6 times the distance from the camera to the focus point if that is more, up to 420.
     pub shadow_distance: Option<f32> = .None
+    atmosphere: atmosphere.Atmosphere
+    night_sky: Option<NightSky> = .None
+    night_pipelines: NightPipelines
     priv sun_shadows: shadows.SunShadows
     priv dynamic_casters: shadows.DynamicCasters
     priv lamp_shadows: LampShadows
@@ -78,7 +81,7 @@ priv fn RenderTargets.free(move targets: RenderTargets) needs { platform.Rt } {
 
 // What the passes of the engine draw. Nothing of it changes after `prepare`, so the workers can record all of them at once.
 // `is_smoothed` says that the antialiasing joins this frame with the ones before it. Without `shutter` the motion is not blurred.
-@derive(Copy) struct FrameData { lists: DrawLists, sky: skylight.SkyData, settings: RenderSettings, is_smoothed: bool, shutter: Option<ShutterData> }
+@derive(Copy) struct FrameData { lists: DrawLists, sky: skylight.SkyData, lit_air: Option<atmosphere.LitAir>, settings: RenderSettings, is_smoothed: bool, shutter: Option<ShutterData> }
 
 // Everything that the engine draws before the picture is lit is recorded already. The passes are open for what the game adds, and each of them is good for one call. There is a shadow pass for each cascade whose map is drawn again in this frame.
 @derive(Copy) pub struct PreparedFrame { priv data: FrameData, priv shadow_passes: [Option<platform.OpenPass>; 4], priv surface_pass: platform.OpenPass, priv scene_pass: platform.OpenPass }
@@ -93,6 +96,8 @@ pub fn load_shaders(dirs: [str], move headers: Vec<platform.ShaderHeader>) -> sh
     headers.push(skylight.shader_header())
     headers.push(environment_light.shader_header())
     headers.push(environment_light.filter_shader_header())
+    headers.push(atmosphere.shader_header())
+    headers.push(night_shader_header())
     headers.push(shader_header())
     headers.push(surroundings_shader_header())
     headers.push(picture_shader_header())
@@ -115,6 +120,8 @@ pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> 
     let fog = Fog.new(gpu)
     let sky = skylight.Skylight.new(gpu, shaders)?
     let surroundings = Surroundings.new(gpu, shaders)?
+    let air = atmosphere.Atmosphere.new(gpu, shaders)?
+    let night_pipelines = NightPipelines.new(gpu, shaders)?
     let lights = lighting.Lights.new(gpu)
     let lamp_shadows = LampShadows.new(gpu, library)?
     let shades = shadows.SunShadows.new(gpu)
@@ -126,7 +133,7 @@ pub fn Renderer.new(move gpu: platform.Gpu, shaders: shader_library.Shaders) -> 
     let targets = RenderTargets.new(gpu, 16, 16)
     let graph = render_graph.Graph.new<EnginePass>(gpu, UPLOAD_CHUNK_BYTES)
     Renderer {
-        gpu, instances: model_renderer.Instances.new(), characters: [], lights, view: camera.View.new(), dynamic_resolution: resolution_scale.DynamicResolution.new(1.0, .None), model_draws: bodies, character_draws: characters, decals, fog, ambient_sky: sky, surroundings, sun_shadows: shades,
+        gpu, instances: model_renderer.Instances.new(), characters: [], lights, view: camera.View.new(), dynamic_resolution: resolution_scale.DynamicResolution.new(1.0, .None), model_draws: bodies, character_draws: characters, decals, fog, ambient_sky: sky, atmosphere: move air, night_pipelines, surroundings, sun_shadows: shades,
         dynamic_casters: shadows.DynamicCasters.new(), lamp_shadows, lighting_pipeline: lit,
         transparent_pipeline: transparent, textured_transparent_pipeline: textured_transparent, glass_pipeline: glass, emission_pipeline: emission, material_pipelines, outlines, scene_depth_state, targets
         shapes, auto_exposure, antialiasing, finishing, model_pictures, graph: .Some(move graph)
@@ -199,6 +206,8 @@ pub fn Renderer.prepare(
     renderer.update_cascades(sky.sun_direction, focus, ground_heights)
     renderer.update_lamps(focus)
     renderer.ambient_sky.update_views(renderer.view, focus)
+    let cover = std.f32.clamp(std.f32.max(sky.cloud_cover, render_settings.cloud_cover), 0.0, 1.0)
+    renderer.atmosphere.prepare(sky.air_data(cover), renderer.gpu, renderer.view, sky.lit_air, cover)
     if !follows_last_frame { renderer.surroundings.light.hurry() }
     renderer.plan_surroundings(sky, render_settings)
     renderer.decals.prepare(renderer.view)
@@ -234,7 +243,7 @@ pub fn Renderer.prepare(
     renderer.character_draws.upload()
     renderer.auto_exposure.prepare(renderer.view.time)
     let lists = DrawLists { camera: 0, cascades, skylight: above, lamps, emissive, outlined, transparent, has_rough_glass: renderer.model_draws.has_rough_glass(transparent), probed }
-    let prepared = renderer.record_until_scene(frame, FrameData { lists, sky: sky.shader_data(), settings: render_settings, is_smoothed, shutter })
+    let prepared = renderer.record_until_scene(frame, FrameData { lists, sky: sky.shader_data(), lit_air: sky.lit_air, settings: render_settings.in_air(sky), is_smoothed, shutter })
     if follows_last_frame { renderer.view.finish_frame() }
     prepared
 }
@@ -259,13 +268,16 @@ pub fn Renderer.bind_lighting(renderer: Renderer, pass: platform.RenderPass, pre
 
 fn Renderer.bind_frame_lighting(renderer: Renderer, pass: platform.RenderPass, data: FrameData) needs { platform.Rt } {
     pass.set_fragment_data(0, renderer.view.constants)
-    pass.set_fragment_value(skylight.SKY_SLOT, data.sky)
+    skylight.bind_sky(pass, data.sky, renderer.measured_sky())
+    renderer.atmosphere.bind(pass)
     pass.set_fragment_value(SETTINGS_SLOT, data.settings.shader_data())
     renderer.sun_shadows.bind(pass)
     renderer.lights.bind(pass)
     renderer.surroundings.light.bind(pass)
     renderer.fog.bind(pass)
 }
+
+fn Renderer.measured_sky(renderer: Renderer) -> Option<platform.BufferRef> { if renderer.atmosphere.is_on() { .Some(renderer.atmosphere.colors()) } else { .None } }
 
 // The caller ends the pass.
 pub fn Renderer.begin_scene_pass(renderer: Renderer, frame: platform.Frame, prepared: PreparedFrame) -> platform.RenderPass needs { platform.Rt } {

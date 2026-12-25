@@ -23,9 +23,9 @@ static inline float3 ambient_light(constant View& view, constant SkyData& sky_co
 static inline float share_of_room(Open sky) { return saturate(1 - 2.2 * sky.all); }
 static inline float3 lamp_light_from_walls(float3 color, float within, float facing, float distance) { return color * within * 0.10 * (0.6 + 0.4 * facing) / (distance * distance + 2); }
 
-static inline float3 mirrored_sky(constant View& view, constant SkyData& sky_colors, SurfacePoint surface, float3 to_eye, Open sky) {
+static inline float3 mirrored_sky(constant View& view, constant SkyData& sky_colors, Air air, SurfacePoint surface, float3 to_eye, Open sky) {
     float smoothness = 1 - surface.roughness, edge = pow(1 - saturate(dot(surface.normal, to_eye)), 5.0) * smoothness * smoothness;
-    return sky_to(view, sky_colors, reflect(-to_eye, surface.normal)) * sky.all * (0.04 * smoothness + 0.6 * edge);
+    return sky_to(view, sky_colors, air, reflect(-to_eye, surface.normal)) * sky.all * (0.04 * smoothness + 0.6 * edge);
 }
 
 // How much of what a surface sees in the open it still sees from its place. `Open.all` is the share of the upper half of the sky that is free, and in the open the surface itself hides the rest: a plane leaves free 1 - angle / pi, with the angle between its normal and the zenith.
@@ -52,7 +52,7 @@ static inline ReflectedLight light_from_surroundings(constant View& view, consta
 }
 
 // What a surface gets from all sides, without the sun and the lamps.
-static inline ReflectedLight light_from_all_sides(constant View& view, constant SkyData& sky_colors, constant RenderSettings& settings, Surroundings around, SurfacePoint surface, float3 to_eye, Open sky) {
+static inline ReflectedLight light_from_all_sides(constant View& view, constant SkyData& sky_colors, Air air, constant RenderSettings& settings, Surroundings around, SurfacePoint surface, float3 to_eye, Open sky) {
     if (surface.has_material) return light_from_surroundings(view, sky_colors, settings, around, surface, to_eye, sky);
-    return { ambient_light(view, sky_colors, settings, surface, sky) * surface.occlusion, mirrored_sky(view, sky_colors, surface, to_eye, sky) };
+    return { ambient_light(view, sky_colors, settings, surface, sky) * surface.occlusion, mirrored_sky(view, sky_colors, air, surface, to_eye, sky) };
 }

@@ -1,0 +1,101 @@
+namespace atmosphere
+
+// The noise volume holds both the large shapes and the fine edges. These sizes are quality choices with no source.
+priv const NOISE_SIZE: u64 = 64
+priv const WEATHER_SIZE: u64 = 256
+priv const SHADOW_SIZE: u64 = 256
+// The number of meters across the ground under the map. No source.
+const SHADOW_WIDTH: f32 = 8192.0
+// In shaders/clouds.slang the noise fills a volume, and the other passes each fill one plane.
+priv const NOISE_GROUP: platform.Extent = platform.Extent { w: 4, h: 4, d: 4 }
+priv const MAP_GROUP: platform.Extent = platform.Extent { w: 8, h: 8 }
+priv const NOISE_OUTPUT: u64 = 0
+priv const MAP_OUTPUT: u64 = 1
+priv const NOISE_INPUT: u64 = 2
+priv const WEATHER_INPUT: u64 = 3
+priv const CLOUD_DATA: u64 = 2
+
+pub struct CloudMaps {
+    pub noise: platform.Texture
+    pub weather: platform.Texture
+    pub shadows: platform.Texture
+}
+
+struct Clouds {
+    noise_pipeline: platform.ComputePipeline
+    weather_pipeline: platform.ComputePipeline
+    shadow_pipeline: platform.ComputePipeline
+    maps: Option<CloudMaps> = .None
+    offset: math.Vec2 = math.Vec2.ZERO
+    last_time: f32 = 0.0
+    enabled: bool = false
+    is_new: bool = false
+}
+
+fn Clouds.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Clouds needs { platform.Rt } fails { platform.GpuError } {
+    let library = shaders.library("clouds")?
+    Clouds {
+        noise_pipeline: gpu.create_compute_pipeline(library, "cloud_noise_cs")?
+        weather_pipeline: gpu.create_compute_pipeline(library, "cloud_weather_cs")?
+        shadow_pipeline: gpu.create_compute_pipeline(library, "cloud_shadow_cs")?
+    }
+}
+
+fn Clouds.prepare(mut clouds: Clouds, gpu: platform.Gpu, view: camera.View, air: Option<LitAir>, cover: f32) needs { platform.Rt } {
+    clouds.enabled = false
+    let .Some(lit) = air else { return }
+    if cover <= 0.0 { return }
+    clouds.enabled = true
+    clouds.is_new = clouds.maps.is_none()
+    if clouds.is_new {
+        clouds.maps = .Some(CloudMaps {
+            noise: gpu.create_texture_with(platform.TextureDescriptor { format: .Rgba16F, w: NOISE_SIZE, h: NOISE_SIZE, shape: .Volume(NOISE_SIZE), shader_write: true })
+            weather: new_table(gpu, [WEATHER_SIZE, WEATHER_SIZE]), shadows: new_table(gpu, [SHADOW_SIZE, SHADOW_SIZE])
+        })
+    }
+    // Integrate wind so a change of direction does not move the clouds by a day of travel in one frame.
+    clouds.offset = clouds.offset.add(lit.air.cloud_wind.scale(view.time - clouds.last_time))
+    clouds.last_time = view.time
+}
+
+pub fn Atmosphere.needs_cloud_noise(atmosphere: Atmosphere) -> bool { atmosphere.clouds.is_new }
+
+pub fn Atmosphere.cloud_maps(atmosphere: Atmosphere) -> Option<view CloudMaps> {
+    if atmosphere.clouds.enabled && atmosphere.clouds.maps is .Some(maps) { return .Some(maps) }
+    .None
+}
+
+// The shader needs a valid binding even when the branch that reads it is off.
+pub fn Atmosphere.cloud_shadows(atmosphere: Atmosphere) -> platform.TextureRef {
+    if atmosphere.cloud_maps() is .Some(maps) { maps.shadows.as_ref() } else { atmosphere.sky_view.as_ref() }
+}
+
+pub fn Atmosphere.record_cloud_noise(atmosphere: Atmosphere, pass: platform.ComputePass) needs { platform.Rt } {
+    let .Some(maps) = atmosphere.cloud_maps() else { return }
+    pass.set_pipeline(atmosphere.clouds.noise_pipeline)
+    pass.set_texture(NOISE_OUTPUT, maps.noise)
+    pass.dispatch_threads(platform.Extent { w: NOISE_SIZE, h: NOISE_SIZE, d: NOISE_SIZE }, NOISE_GROUP)
+}
+
+pub fn Atmosphere.record_cloud_weather(atmosphere: Atmosphere, pass: platform.ComputePass) needs { platform.Rt } {
+    let .Some(maps) = atmosphere.cloud_maps() else { return }
+    pass.set_pipeline(atmosphere.clouds.weather_pipeline)
+    pass.set_texture(MAP_OUTPUT, maps.weather)
+    pass.dispatch_threads(platform.Extent { w: WEATHER_SIZE, h: WEATHER_SIZE }, MAP_GROUP)
+}
+
+pub fn Atmosphere.record_cloud_shadows(atmosphere: Atmosphere, pass: platform.ComputePass, view: camera.View) needs { platform.Rt } {
+    let .Some(maps) = atmosphere.cloud_maps() else { return }
+    pass.set_pipeline(atmosphere.clouds.shadow_pipeline)
+    atmosphere.bind_cloud_fields(pass, view, maps)
+    pass.set_texture(MAP_OUTPUT, maps.shadows)
+    pass.dispatch_threads(platform.Extent { w: SHADOW_SIZE, h: SHADOW_SIZE }, MAP_GROUP)
+}
+
+priv fn Atmosphere.bind_cloud_fields(atmosphere: Atmosphere, pass: platform.ComputePass, view: camera.View, maps: CloudMaps) needs { platform.Rt } {
+    pass.set_data(camera.VIEW_SLOT, view.constants)
+    pass.set_value(AIR_SLOT, atmosphere.data ?? NO_AIR)
+    pass.set_data(CLOUD_DATA, [atmosphere.clouds.offset.x, atmosphere.clouds.offset.y, 0.0, 0.0])
+    pass.set_texture(NOISE_INPUT, maps.noise)
+    pass.set_texture(WEATHER_INPUT, maps.weather)
+}

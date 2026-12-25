@@ -397,3 +397,11 @@ To drag a thing with the mouse in window pixels, multiply the movement by `Canva
 Run `tools/pack_shaders.sh` at the root of the engine. It builds the shader packer, reads the same headers as the renderer, and writes both Metal and SPIR-V to a new folder under `out/`. Give the script a new directory name to choose where the files go. It does not open a GPU or start a sample.
 
 The `compiled_shaders` folder holds the entries that `Shaders.use_packed` reads. The `libraries` folder holds the complete Metal libraries with layout checks. The script compiles those with the Metal compiler and validates each SPIR-V file. A game with extra shader files must still pack its own headers and sources. When a module adds a library, include it in `tools/shader_pack/main.blood` as well.
+
+## Sun, air, stars and moon
+
+Use `skylight.Sky.from_day(day, .Some(atmosphere.Air {}))` or pass the same last argument to `weather_view.sky_in` to compute daylight, haze and the night sky. With no air argument the sky uses its original colors. The atmosphere uses kilometers internally. Give `Air.height_above_sea` in meters and set `Air.haze` to 1 for a clear day or 0 for clean air.
+
+Set `AppConfig.night_sky_folder` to `.Some("../../assets/sky")` when launching from a sample folder. Include the two [night sky assets](../../assets/sky/SOURCES.md) at the configured path when packing the app. A game can also call `app.renderer.load_night_sky(folder)?` after startup. Without those files, leave the folder unset to keep the moonlight without drawing the disc and stars.
+
+The date, hour and latitude come from `time_of_day.Day`. The year defaults to 2026. The time is local solar time at the prime meridian. The existing calendar still has 365 days.

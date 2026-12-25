@@ -1,9 +1,17 @@
 // sky.metal holds the same for the shaders in Metal, and `is_sheltered` for falling_weather.metal: change both.
 #include "camera.slang"
+#include "atmosphere.slang"
 
 struct Open { float3 light; float all; };
 
+// The last numbers of `zenith` and `horizon` say how much of the sky the clouds cover and how bright they are. atmosphere_tables.slang writes them.
+[ForceInline] float3 sky_with_air(float3 direction) {
+    float3 clouds = CLOUD_COLOR * (sky_colors.horizon.w * lerp(1.0, 0.8, 1 - pow(1 - saturate(direction.y), 2.6)));
+    return lerp(lerp(clear_sky(direction), clouds, sky_colors.zenith.w), sky_colors.horizon.rgb * sky_colors.ground.rgb * 2, smoothstep(0.0, 0.3, -direction.y));
+}
+
 [ForceInline] float3 sky_to(float3 direction) {
+    if (has_air()) return sky_with_air(direction);
     float elevation = saturate(direction.y), sun_cosine = saturate(dot(direction, view.sun.xyz));
     float3 color = lerp(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 1 - pow(1 - elevation, 2.6));
     color += sky_colors.sun.rgb * (0.05 * pow(sun_cosine, 10.0) + 0.12 * pow(sun_cosine, 160.0));

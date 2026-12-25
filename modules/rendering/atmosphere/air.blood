@@ -1,0 +1,140 @@
+namespace atmosphere
+
+// The air of the earth, in kilometres. The numbers are those of the program that Hillaire published with "A Scalable and Production Ready Sky and Atmosphere Rendering Technique" (2020), SkyAtmosphereCommon.cpp.
+// The shaders get them from `shader_header`.
+const GROUND_RADIUS: f64 = 6360.0
+const AIR_HEIGHT: f64 = 100.0
+const RAYLEIGH_SCATTERING: [f64; 3] = [0.005802, 0.013558, 0.033100]
+const RAYLEIGH_SCALE_HEIGHT: f64 = 8.0
+const MIE_SCATTERING: f64 = 0.003996
+const MIE_EXTINCTION: f64 = 0.004440
+const MIE_SCALE_HEIGHT: f64 = 1.2
+const MIE_FORWARD_SHARE: f64 = 0.8
+const OZONE_ABSORPTION: [f64; 3] = [0.000650, 0.001881, 0.000085]
+const OZONE_HEIGHT: f64 = 25.0
+const OZONE_HALF_WIDTH: f64 = 15.0
+const TRANSMITTANCE_STEPS: u64 = 40
+
+// Half of what the sun takes up of the view, in radians: 959.63 seconds of arc (Astronomical Almanac).
+const SUN_RADIUS: f64 = 959.63 / 3600.0 * std.f64.PI / 180.0
+
+// The light of the sun above the air, in the units of a picture, where a white surface that faces a light has its colour.
+// With it the sun at 60 degrees reaches the ground as bright as in the brightest colours that a day has without this module, so both need the same exposure.
+priv const SUN_LIGHT: f64 = 3.53
+
+// How bright it is outside, in thousands of lux, from the height of the sun (US patent 5343121, for a clear sky).
+priv const SUN_ILLUMINANCE: f64 = 127.5
+priv const STARLIGHT_ILLUMINANCE: f64 = 3.014e-7
+priv const HORIZON_ILLUMINANCE: f64 = 0.8
+// The sun at 60 degrees, by the same formulas. There the eye counts as adapted to the picture.
+priv const DAY_ILLUMINANCE: f64 = 101.9
+
+// What the eye sees grows with this power of the light (Stevens, "To Honor Fechner and Repeal His Law", 1961, for a field of 5 degrees).
+priv const EYE_EXPONENT: f64 = 0.33
+// A moon with a full disc is 0.12 times as bright as white paper in the sun (NASA, Moon Fact Sheet, geometric albedo).
+priv const MOON_REFLECTANCE: f64 = 0.12
+priv const LUMINANCE: math.Vec3 = math.Vec3 { x: 0.2126, y: 0.7152, z: 0.0722 }
+
+// The air of a game. `haze` multiplies what lies in the air besides its gases: 1 is a clear day, and 0 is clean air. `height_above_sea` is that of y = 0, in metres.
+@derive(Copy) pub struct Air {
+    pub haze: f32 = 1.0
+    pub height_above_sea: f32 = 0.0
+    // Meters per second along x and z. The default follows the clouds of flat_renderer_sky.slang.
+    pub cloud_wind: math.Vec2 = math.Vec2 { x: -9.0, y: 0.0 }
+}
+
+// The air at one moment, with what shines into it. The lights are those above the air.
+@derive(Copy) pub struct LitAir {
+    pub air: Air
+    pub heavens: time_of_day.Heavens
+    pub sun_light: math.Vec3
+    pub moon_light: math.Vec3
+    // From the stars and the high air, equal in each direction.
+    pub night_light: math.Vec3
+    // How bright a full moon looks in the sky, without the air.
+    pub moon_brightness: f32
+    // The eye sees stars up to this magnitude, and `star_light` is how bright one of them is.
+    pub star_limit: f32
+    pub star_light: f32
+}
+
+pub fn Air.at(air: Air, day: time_of_day.Day) -> LitAir {
+    let heavens = day.heavens()
+    let (sun_height, moon_height) = (heavens.sun_direction.y.to_f64(), heavens.moon_direction.y.to_f64())
+    let moon_share = moon_to_sun(heavens.moon_phase.to_f64())
+    let from_sky = light_of_sky(sun_height) + moon_share * light_of_sky(moon_height)
+    let illuminance = from_sky + light_of_disc(sun_height) + moon_share * light_of_disc(moon_height)
+    let eye = std.f64.pow(illuminance / DAY_ILLUMINANCE, EYE_EXPONENT - 1.0)
+    let light = night_tint(illuminance).scale((SUN_LIGHT * eye).to_f32())
+    LitAir {
+        air, heavens, sun_light: light, moon_light: light.scale(moon_share.to_f32()), night_light: light.scale((STARLIGHT_ILLUMINANCE / SUN_ILLUMINANCE).to_f32())
+        // The eye that looks at the moon adapts to the moon, so the disc is as bright as by day. No source.
+        moon_brightness: (SUN_LIGHT * MOON_REFLECTANCE).to_f32(), star_limit: faintest_star(from_sky).to_f32(), star_light: (SUN_LIGHT * eye * from_sky / SUN_ILLUMINANCE).to_f32()
+    }
+}
+
+// Where the light comes from that casts the shadows, and its colour on the ground. It is the sun or the moon, whichever is brighter there.
+pub fn LitAir.brightest(lit: LitAir) -> (math.Vec3, math.Vec3) {
+    let sun = lit.light_on_ground(lit.heavens.sun_direction, lit.sun_light, SUN_RADIUS)
+    let moon = lit.light_on_ground(lit.heavens.moon_direction, lit.moon_light, lit.heavens.moon_radius.to_f64())
+    if sun.dot(LUMINANCE) >= moon.dot(LUMINANCE) { (lit.heavens.sun_direction, sun) } else { (lit.heavens.moon_direction, moon) }
+}
+
+// `sine` is that of the height of the sun above the horizon.
+priv fn light_of_disc(sine: f64) -> f64 { if sine > 0.0 { SUN_ILLUMINANCE * sine * std.f64.exp(-0.21 / (sine + std.f64.exp(-11.0 * sine))) } else { 0.0 } }
+
+// The patent multiplies the exponent below the horizon by 1.017, which leaves a step of 7 % at the horizon. Here both parts meet.
+priv fn light_of_sky(sine: f64) -> f64 {
+    if sine > 0.0 { return HORIZON_ILLUMINANCE + 15.5 * std.f64.sqrt(sine) }
+    STARLIGHT_ILLUMINANCE * std.f64.exp(std.f64.ln(HORIZON_ILLUMINANCE / STARLIGHT_ILLUMINANCE) * std.f64.exp(-25.59 * sine * (sine - 0.058)))
+}
+
+// The moon has the magnitude -12.73 when it is full, and the sun -26.74 (Krisciunas and Schaefer, "A Model of the Brightness of Moonlight", 1991).
+priv fn moon_to_sun(phase: f64) -> f64 { std.f64.pow(10.0, -0.4 * (26.74 - 12.73)) * moon_phase_share(phase) }
+
+pub fn moon_phase_share(phase: f64) -> f64 {
+    let degrees = phase * 180.0 / std.f64.PI
+    std.f64.pow(10.0, -0.4 * (0.026 * degrees + 4.0e-9 * degrees * degrees * degrees * degrees))
+}
+
+// In weak light the eye sees blue instead of colours: Jensen and others, "Night Rendering" (University of Utah, UUCS-00-016, 2000). Their blue has the place 0.25, 0.25 in CIE xy, and here it has the brightness 1.
+priv const NIGHT_BLUE: math.Vec3 = math.Vec3 { x: 0.706, y: 0.990, z: 1.966 }
+// A surface of middle gray gives 18 % of the light back.
+priv const MIDDLE_GRAY: f64 = 0.18
+
+priv fn night_tint(illuminance: f64) -> math.Vec3 {
+    let brightness = std.f64.log10(MIDDLE_GRAY * illuminance * 1000.0 / std.f64.PI)
+    NIGHT_BLUE.lerp(math.Vec3.ONE, std.f64.smoothstep(-2.0, 0.6, brightness).to_f32())
+}
+
+// Schaefer, "Telescopic Limiting Magnitudes" (1990), for the naked eye. The brightness of the sky counts in magnitudes for a square second of arc, where 0 is 108000 candela for a square metre.
+priv fn faintest_star(from_sky: f64) -> f64 {
+    let sky_brightness = -2.5 * std.f64.log10(from_sky * 1000.0 / std.f64.PI / 108000.0)
+    7.93 - 5.0 * std.f64.log10(std.f64.pow(10.0, 4.316 - sky_brightness / 5.0) + 1.0)
+}
+
+// The disc sinks behind the horizon over its own size.
+priv fn LitAir.light_on_ground(lit: LitAir, direction: math.Vec3, light: math.Vec3, radius: f64) -> math.Vec3 {
+    let height = std.f64.clamp(lit.air.height_above_sea.to_f64() / 1000.0, 0.0, AIR_HEIGHT)
+    let sine = direction.y.to_f64()
+    let share = std.f64.smoothstep(-radius, radius, sine)
+    if share <= 0.0 { return math.Vec3.ZERO }
+    light.mul(transmittance(height, std.f64.max(sine, 0.0), lit.air.haze.to_f64())).scale(share.to_f32())
+}
+
+// The share of the light that comes through all of the air above `height`. The table of the graphics card holds the same.
+fn transmittance(height: f64, sine: f64, haze: f64) -> math.Vec3 {
+    let along = (GROUND_RADIUS + height) * sine
+    let step = (std.f64.sqrt(along * along + (AIR_HEIGHT - height) * (2.0 * GROUND_RADIUS + AIR_HEIGHT + height)) - along) / TRANSMITTANCE_STEPS.to_f64()
+    let depth: [f64; 3] = [0.0; 3]
+    for i in 0..TRANSMITTANCE_STEPS {
+        let distance = (i.to_f64() + 0.5) * step
+        let rise = height * (2.0 * GROUND_RADIUS + height) + distance * (2.0 * along + distance)
+        let place = rise / (std.f64.sqrt(GROUND_RADIUS * GROUND_RADIUS + rise) + GROUND_RADIUS)
+        let gases = std.f64.exp(-place / RAYLEIGH_SCALE_HEIGHT)
+        let dust = MIE_EXTINCTION * haze * std.f64.exp(-place / MIE_SCALE_HEIGHT)
+        let ozone = std.f64.max(1.0 - std.f64.abs(place - OZONE_HEIGHT) / OZONE_HALF_WIDTH, 0.0)
+        for k in 0..3 { depth[k] += (RAYLEIGH_SCATTERING[k] * gases + dust + OZONE_ABSORPTION[k] * ozone) * step }
+    }
+    math.Vec3.new(std.f64.exp(-depth[0]).to_f32(), std.f64.exp(-depth[1]).to_f32(), std.f64.exp(-depth[2]).to_f32())
+}
