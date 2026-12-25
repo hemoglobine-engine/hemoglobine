@@ -741,6 +741,21 @@ let hud_state = hud.State {
 - The combo meter and the boss bar fade out when the value is `.None`.
 - `level` and `max_value` have one unit. `phase_fractions` are marks on the boss bar from 0 to 1.
 
+The compass shows when `bearing` is set. A marker has its offset from the player in metres, an icon, a name and a colour:
+
+```blood
+bearing: .Some(camera_bearing), compass_labels: ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+compass_markers: [
+    hud.CompassMarker { offset: garage.sub(position), icon: hud.CompassIcon.Square, name: "Garage" }
+    hud.CompassMarker { offset: parcel.sub(position), icon: hud.CompassIcon.Diamond, name: "Parcel", color: .Some(PARCEL_COLOR) }
+]
+```
+
+- The bearing is in degrees. North is -y of the offset, and 90 is +x.
+- The line below the strip has the name and the distance of the marker in the middle.
+- Without a colour a marker has the accent colour of the theme. `CompassIcon.Image(texture, uv)` draws a picture of the game, and the colour tints it.
+- A game with its own look takes `CompassStrip` for the places on the strip, and `CompassMarker` with an icon type of its own. `CompassStrip.nearest_marker` finds the marker under the pointer.
+
 ## Many units and alerts
 
 `interaction.BoxSelection` selects targets with the mouse. A target is known by its `kind` and its `index`, so use the kind of the unit as `kind`.

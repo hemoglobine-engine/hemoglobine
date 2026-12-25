@@ -63,7 +63,7 @@ A new game needs the core modules. Take the others one by one when the game need
 
 | Module | Concern | Uses |
 |---|---|---|
-| `format` | Numbers, large numbers, durations, positions and the time of a day as text | |
+| `format` | Numbers, large numbers, durations, distances, positions and the time of a day as text | |
 | `widgets` | Ready controls for mouse, keys and gamepad: buttons, toggles, tabs, sliders, number and text fields, drop-downs, progress bars, lists, sortable tables, graphs, tooltips, a choice between cards, and windows that lie over each other. It knows whether the pointer belongs to the interface or to the world | `controls`, `format`, `platform`, `ui` |
 | `localization` | The texts of the game from one JSON file for each language: plural forms, values in a text, the language that fits the player, and a list of the keys that a translation lacks | `data_tables` |
 | `copy_on_write` | Arrays over a mapped file, with changes in blocks on top: one writer, many readers | |
@@ -93,7 +93,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `line_renderer` | Lines and dashes in the scene with a width in pixels: in front of objects, faint behind them, or on top of all | `camera`, `platform`, `shader_library` |
 | `indicators` | Marks that show what a click does: paths, paths with a cost, areas of grid cells, rings, throw arcs, view cones, arrows, label placement, and a cursor that says why not | `camera`, `interfaces`, `line_renderer`, `platform`, `shader_library`, `ui` |
 | `portrait` | Pictures of a person for a screen: framing, light, size, and when to redraw. `DefaultPainter` is a ready look for a mesh of `appearance` | `appearance`, `camera`, `platform`, `shader_library` |
-| `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, compass, toasts, animated lists, a log, a focus panel, segmented bars, banners, counters, a combo meter, a boss bar, a tracker with objectives and time left. `Alerts` is a list of alerts with a weight and a place. `Screen` is a ready HUD, and says when the pointer is over it | `format`, `geometry`, `ui` |
+| `hud` | HUD parts: a layout with no overlap, gauges, badges, slots, actions, prompts, a compass with markers, toasts, animated lists, a log, a focus panel, segmented bars, banners, counters, a combo meter, a boss bar, a tracker with objectives and time left. `Alerts` is a list of alerts with a weight and a place. `Screen` is a ready HUD, and says when the pointer is over it | `format`, `geometry`, `platform`, `ui` |
 | `world_markers` | Markers that follow objects of the world: over a head, or at the edge of the screen when the object is outside. Markers merge when they crowd. Floating texts that add up amounts at one place, and health bars | `camera`, `ui` |
 | `ground_view` | A simple ground for `flat_renderer`: tiles with levels of detail from any `Terrain`, colours from the game, and a flat water surface. It loads the ground in one call or in steps with a progress value. Road surfaces with sharp edges, markings and junctions | `flat_renderer`, `interfaces`, `model_renderer`, `models`, `platform`, `polygons`, `roads` |
 | `minimap` | A small map, round or square, that turns with the player or has north at the top: areas, roads, a route, markers that stay at the edge, arrows, a frame. It cuts all of that at its own edge | `polygons`, `ui` |
