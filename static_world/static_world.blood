@@ -1,0 +1,222 @@
+namespace static_world
+
+@derive(Copy) pub struct Config {
+    pub cell_size: f32 = 4.0
+    pub ground_height: f32 = 0.0
+    pub ground_material: u8 = 0
+    pub body_radius: f32 = 0.25
+    pub body_height: f32 = 1.9
+    pub step_height: f32 = 0.4
+    pub view_bounds: Option<(math.Vec2, math.Vec2)> = .None
+}
+
+pub struct StaticWorld { pub config: Config, solids: Vec<Solid>, enabled: Vec<bool>, index: CellIndex }
+
+@derive(Copy) pub struct RayHit { pub distance: f32, pub solid: Option<u64> }
+
+@derive(Copy) struct Contact { solid: u64, gap: f32, normal: math.Vec2, top: f32 }
+
+@derive(Copy) pub struct WorldView { pub world: view StaticWorld, pub foot_height: f32 }
+
+priv const PUSH_PASSES: u64 = 3
+priv const FLOOR_TOLERANCE: f32 = 0.001
+
+pub fn StaticWorld.new(move solids: Vec<Solid>, config: Config) -> StaticWorld {
+    let shapes = [solid.shape for solid in solids]
+    let count = solids.len()
+    StaticWorld { config, solids, enabled: Vec.filled(count, true), index: CellIndex.new(shapes, config.cell_size) }
+}
+
+pub fn StaticWorld.solid(world: StaticWorld, i: u64) -> Solid { world.solids[i] }
+pub fn StaticWorld.solid_count(world: StaticWorld) -> u64 { world.solids.len() }
+pub fn StaticWorld.is_enabled(world: StaticWorld, i: u64) -> bool { world.enabled[i] }
+pub fn StaticWorld.set_enabled(mut world: StaticWorld, i: u64, enabled: bool) { world.enabled[i] = enabled }
+pub fn StaticWorld.at_height(world: StaticWorld, foot_height: f32) -> WorldView { WorldView { world, foot_height } }
+
+pub fn StaticWorld.find_floor(world: StaticWorld, at: math.Vec2, foot_height: f32) -> character_controller.Floor {
+    let best = character_controller.Floor { height: world.config.ground_height }
+    let limit = (if foot_height.is_nan() { best.height } else { foot_height }) + world.config.step_height + FLOOR_TOLERANCE
+    for item in world.index.items_at(world.index.grid.col(at.x), world.index.grid.row(at.y)) {
+        let i = item.to_u64()
+        let solid = world.solids[i]
+        if !world.enabled[i] || !solid.shape.blocks_movement { continue }
+        let top = solid.top_at(at)
+        if top > limit || top <= best.height || solid.shape.distance_to(at).0 > 0.0 { continue }
+        best = character_controller.Floor { height: top, slope: solid.slope, structure: .Some(i) }
+    }
+    best
+}
+
+pub fn StaticWorld.push_out_of_solids(world: StaticWorld, at: math.Vec2, foot_height: f32, radius: f32) -> math.Vec2 {
+    let p = at
+    for _ in 0..PUSH_PASSES {
+        let was_clear = true
+        let range = world.index.range(math.Vec2.new(p.x - radius, p.y - radius), math.Vec2.new(p.x + radius, p.y + radius))
+        for r in range.row_start..range.row_end { for c in range.col_start..range.col_end {
+            for item in world.index.items_at(c, r) {
+                let .Some(contact) = world.contact(item.to_u64(), p, radius, foot_height, world.config.body_height, world.config.step_height) else { continue }
+                p = p.add(contact.normal.scale(radius - contact.gap))
+                was_clear = false
+            }
+        } }
+        if was_clear { break }
+    }
+    p
+}
+
+priv fn StaticWorld.contact(world: StaticWorld, i: u64, at: math.Vec2, radius: f32, foot_height: f32, height: f32, step_height: f32) -> Option<Contact> {
+    let solid = world.solids[i]
+    if !world.enabled[i] || !solid.shape.blocks_movement || solid.shape.bottom >= foot_height + height { return .None }
+    let (gap, normal) = solid.shape.distance_to(at)
+    if gap >= radius { return .None }
+    let top = solid.top_at(at.sub(normal.scale(std.f32.max(gap, 0.0))))
+    if top <= foot_height + step_height + FLOOR_TOLERANCE { .None } else { .Some(Contact { solid: i, gap, normal, top }) }
+}
+
+priv fn StaticWorld.nearest_contact(world: StaticWorld, at: math.Vec2, radius: f32, foot_height: f32, height: f32, step_height: f32) -> Option<Contact> {
+    let best: Option<Contact> = .None
+    let nearest = radius
+    let range = world.index.range(math.Vec2.new(at.x - radius, at.y - radius), math.Vec2.new(at.x + radius, at.y + radius))
+    for r in range.row_start..range.row_end { for c in range.col_start..range.col_end {
+        for item in world.index.items_at(c, r) {
+            let .Some(contact) = world.contact(item.to_u64(), at, radius, foot_height, height, step_height) else { continue }
+            if contact.gap >= nearest { continue }
+            nearest = contact.gap
+            best = .Some(contact)
+        }
+    } }
+    best
+}
+
+pub fn StaticWorld.find_overlap(world: StaticWorld, body: Body) -> Option<u64> {
+    let contact = world.nearest_contact(to_2d(body.position), body.radius, body.position.y, body.height, 0.0)?
+    .Some(contact.solid)
+}
+
+pub fn StaticWorld.cast_ray(world: StaticWorld, from: math.Vec3, direction: math.Vec3, max_distance: f32, radius: f32) -> Option<RayHit> {
+    let hit = world.nearest_hit(from, direction, max_distance, radius, { _ => true })
+    let above = from.y - radius - world.config.ground_height
+    if direction.y >= 0.0 || above < 0.0 { return hit }
+    let ground = above / -direction.y
+    let reach = if hit is .Some(solid_hit) { solid_hit.distance } else { max_distance }
+    if ground < reach { .Some(RayHit { distance: ground, solid: .None }) } else { hit }
+}
+
+priv fn StaticWorld.nearest_hit(world: StaticWorld, from: math.Vec3, direction: math.Vec3, max_distance: f32, radius: f32, counts: Solid -> bool) -> Option<RayHit> {
+    let origin = to_2d(from)
+    let way = to_2d(direction)
+    let speed = way.length()
+    let .Some((start, stop)) = world.index.clip_ray(origin, way, max_distance, radius) else { return .None }
+    let piece = if speed < 1.0e-6 { std.f32.INFINITY } else { world.index.grid.cell_size / speed }
+    let nearest = stop
+    let best: Option<RayHit> = .None
+    let t = start
+    loop {
+        let next = std.f32.min(t + piece, nearest)
+        let a = origin.add(way.scale(t))
+        let b = if speed < 1.0e-6 { a } else { origin.add(way.scale(next)) }
+        let (low, high) = (a.min(b), a.max(b))
+        let range = world.index.range(math.Vec2.new(low.x - radius, low.y - radius), math.Vec2.new(high.x + radius, high.y + radius))
+        for r in range.row_start..range.row_end { for c in range.col_start..range.col_end {
+            for item in world.index.items_at(c, r) {
+                let i = item.to_u64()
+                let solid = world.solids[i]
+                if !world.enabled[i] || !counts(solid) { continue }
+                let .Some(distance) = solid.ray_distance(from, direction, nearest, radius) else { continue }
+                if distance >= nearest { continue }
+                nearest = distance
+                best = .Some(RayHit { distance, solid: .Some(i) })
+            }
+        } }
+        if next >= nearest { break }
+        t = next
+    }
+    best
+}
+
+priv fn CellIndex.clip_ray(index: CellIndex, origin: math.Vec2, way: math.Vec2, max_distance: f32, radius: f32) -> Option<(f32, f32)> {
+    let low = index.grid.origin
+    let high = index.grid.max_corner()
+    let start: f32 = 0.0
+    let stop = max_distance
+    for (at, rate, from, to) in [(origin.x, way.x, low.x - radius, high.x + radius), (origin.y, way.y, low.y - radius, high.y + radius)] {
+        if rate.abs() < 1.0e-6 {
+            if at < from || at > to { return .None }
+            continue
+        }
+        let (a, b) = ((from - at) / rate, (to - at) / rate)
+        start = std.f32.max(start, std.f32.min(a, b))
+        stop = std.f32.min(stop, std.f32.max(a, b))
+    }
+    if start >= stop { .None } else { .Some((start, stop)) }
+}
+
+impl character_controller.Environment for StaticWorld {
+    fn floor_at(world: StaticWorld, at: math.Vec2, foot: f32) -> character_controller.Floor { world.find_floor(at, foot) }
+    fn push_out(world: StaticWorld, at: math.Vec2, floor: character_controller.Floor, round: f32) -> math.Vec2 { world.push_out_of_solids(at, floor.height, round) }
+    fn speed_factor(world: StaticWorld, at: math.Vec2, floor: character_controller.Floor, way: math.Vec2) -> f32 { 1.0 }
+    fn ground_height(world: StaticWorld, at: math.Vec2) -> f32 { world.config.ground_height }
+    fn slope_excess(world: StaticWorld, at: math.Vec2) -> Option<f32> { .None }
+    fn is_deep_water(world: StaticWorld, at: math.Vec2) -> bool { false }
+}
+
+impl character_controller.Obstacles for StaticWorld {
+    fn can_stand(world: StaticWorld, at: math.Vec2, foot: f32) -> bool {
+        world.nearest_contact(at, world.config.body_radius, world.find_floor(at, foot).height, world.config.body_height, world.config.step_height).is_none()
+    }
+
+    fn is_firm(world: StaticWorld, at: math.Vec2) -> bool { true }
+
+    fn highest_top(world: StaticWorld, at: math.Vec2, round: f32, low: f32, tall: f32) -> f32 {
+        let best = std.f32.NEG_INFINITY
+        let range = world.index.range(math.Vec2.new(at.x - round, at.y - round), math.Vec2.new(at.x + round, at.y + round))
+        for r in range.row_start..range.row_end { for c in range.col_start..range.col_end {
+            for item in world.index.items_at(c, r) {
+                let .Some(contact) = world.contact(item.to_u64(), at, round, low, tall, world.config.step_height) else { continue }
+                let solid = world.solids[contact.solid]
+                if !solid.is_platform { best = if solid.shape.see_through { std.f32.INFINITY } else { std.f32.max(best, contact.top) } }
+                if best == std.f32.INFINITY { return best }
+            }
+        } }
+        best
+    }
+
+    fn find_obstacle(world: StaticWorld, from: math.Vec2, at: math.Vec2, round: f32, foot: f32, tall: f32) -> Option<character_controller.Obstacle> {
+        let contact = world.nearest_contact(at, round, foot, tall, world.config.step_height)?
+        let shape = world.solids[contact.solid].shape
+        .Some(character_controller.Obstacle { top: contact.top, normal: shape.distance_to(from).1, see_through: shape.see_through })
+    }
+}
+
+impl interfaces.RayTest for StaticWorld {
+    fn free_distance(world: StaticWorld, from: math.Vec3, direction: math.Vec3, max_distance: f32, radius: f32) -> f32 {
+        if world.cast_ray(from, direction, max_distance, radius) is .Some(hit) { hit.distance } else { max_distance }
+    }
+}
+
+impl interfaces.Terrain for WorldView {
+    fn height(world_view: WorldView, at: math.Vec2) -> f32 { world_view.world.find_floor(at, world_view.foot_height).height }
+    fn slope(world_view: WorldView, at: math.Vec2) -> math.Vec2 { world_view.world.find_floor(at, world_view.foot_height).slope }
+}
+
+impl interfaces.SurfaceKinds for WorldView {
+    fn kind(world_view: WorldView, at: math.Vec2) -> u64 {
+        let floor = world_view.world.find_floor(at, world_view.foot_height)
+        if floor.structure is .Some(i) { world_view.world.solids[i].shape.material.to_u64() } else { world_view.world.config.ground_material.to_u64() }
+    }
+}
+
+impl interfaces.RayTest for WorldView {
+    fn free_distance(world_view: WorldView, from: math.Vec3, direction: math.Vec3, max_distance: f32, radius: f32) -> f32 {
+        let floor_limit = world_view.foot_height + world_view.world.config.step_height
+        let hit = world_view.world.nearest_hit(from, direction, max_distance, radius, { solid => solid.shape.blocks_camera && solid.highest_top() > floor_limit })
+        if hit is .Some(wall) { wall.distance } else { max_distance }
+    }
+}
+
+impl camera_rig.ViewBounds for WorldView { fn bounds(world_view: WorldView) -> Option<(math.Vec2, math.Vec2)> { world_view.world.config.view_bounds } }
+
+impl camera_rig.CollisionQuery for WorldView {
+    fn floor_height(world_view: WorldView, at: math.Vec2, soft: bool) -> Option<f32> { .Some(world_view.world.find_floor(at, world_view.foot_height).height) }
+    fn free_distance_outside(world_view: WorldView, from: math.Vec3, way: math.Vec3, far: f32, room: f32) -> f32 { far }
+}

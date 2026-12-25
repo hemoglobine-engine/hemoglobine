@@ -95,6 +95,7 @@ A module is one folder with one concern. The folder name is its namespace.
 | `shader_library` | Loads shader sources, draws fullscreen passes | `platform` |
 | `line_renderer` | Lines and dashes in the scene with a width in pixels: in front of objects, faint behind them, or on top of all | `camera`, `platform`, `shader_library` |
 | `ui` | Canvas, shapes, text, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones | `fonts`, `geometry`, `platform`, `shader_library` |
+| `static_world` | A level of boxes, walls, floors and ramps. It answers `character_controller`, `camera_rig` and the shared ground traits: floor under a foot, push out, overlap, ray test. Trigger volumes with enter and leave events | `camera_rig`, `character_controller`, `collision`, `interfaces` |
 | `scope` | Aiming through a scope or binoculars: raise and lower, zoom, sway, recoil | `camera`, `camera_rig` |
 | `scope_view` | The picture of the scope around the view, with a reticle and glare | `platform`, `scope`, `shader_library` |
 | `indicators` | Marks that show what a click does: paths, paths with a cost, rings, throw arcs, view cones, arrows, label placement, and a cursor that says why not | `camera`, `line_renderer`, `ui` |
@@ -131,6 +132,35 @@ A module is one folder with one concern. The folder name is its namespace.
 | `fog_of_war` | Unexplored, explored and visible ground, the view cone of each observer, light pools | `geometry`, `interfaces` |
 | `fog_of_war_view` | The fog texture, and the view cones as draw lists | `fog_of_war`, `interfaces`, `platform`, `tile_streaming` |
 | `application` | A new game in one call: window, `flat_renderer`, a 2D overlay, audio, fixed steps, frame counter | `audio`, `camera`, `flat_renderer`, `fonts`, `fps`, `frame_loop`, `models`, `platform`, `rand`, `skylight`, `timing`, `ui` |
+
+## A level
+
+`static_world` holds what stands still. The game lists solids, and a cell grid finds them.
+
+```blood
+let solids = [
+    static_world.Solid.floor(math.Vec2.new(-5.0, -5.0), math.Vec2.new(5.0, 5.0), 0.0, 0.2),
+    static_world.Solid.wall(math.Vec2.new(-5.0, -5.0), math.Vec2.new(5.0, -5.0), 0.2, 0.0, 3.0),
+    static_world.Solid.ramp(math.Vec3.new(5.0, 0.0, 0.0), math.Vec3.new(9.0, 2.0, 0.0), 2.0)
+]
+let world = static_world.StaticWorld.new(move solids, static_world.Config { ground_height: -0.2 })
+let exits = static_world.TriggerVolumes.new([static_world.box_shape(math.Vec3.new(9.0, 2.0, 0.0), math.Vec3.new(1.0, 2.0, 2.0), 0.0)])
+let tracker = static_world.TriggerTracker.new()
+let events: Vec<static_world.TriggerEvent> = []
+```
+
+One step of the game:
+
+```blood
+let _ = body.step(world, move_config, input, dt)
+events.clear()
+tracker.update(exits, 0, static_world.Body { position: math.Vec3.new(body.position.x, body.foot_height, body.position.y) }, mut events)
+```
+
+- The camera asks for one storey: `rig.update(world.at_height(body.foot_height), target, width, height, dt)`.
+- `set_enabled` takes a solid out of the world, for example an open door.
+- `step_height`, `body_radius` and `body_height` in `Config` must fit the bodies of the game.
+- `samples/room` builds its level this way.
 
 ## Items on the screen
 
