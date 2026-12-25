@@ -28,7 +28,7 @@ A new game needs the core modules. Take the others one by one when the game need
 
 | Module | Concern | Uses |
 |---|---|---|
-| `platform` | macOS layer: Metal, GPU time of each render pass, window, keyboard, mouse, audio output, the files of the app, the folder for saves, the languages that the player prefers, memory and CPU usage | |
+| `platform` | macOS layer: Metal, GPU time of each render pass, pipelines that take a new shader, window, keyboard, mouse, audio output, the files of the app, the folder for saves, the languages that the player prefers, memory and CPU usage | |
 | `log` | A log file with levels, and the log of the last run beside it. It tells if the last run crashed, and finds the crash report of macOS | `platform` |
 | `file_watch` | Tells which files changed, so that a game can load them again while it runs | |
 | `timing` | Fixed time steps at a rate that the game picks, a time scale, and frame pacing | |
@@ -50,6 +50,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `camera` | Camera, frame constants, frustum culling | `platform` |
 | `shader_library` | Loads shader sources, loads changed ones again, draws fullscreen passes | `file_watch`, `platform` |
 | `ui` | Canvas, shapes, text, line breaks, cards, text input, scrolling, hover states, key icons, tweens, and buttons and dials that move like real ones | `fonts`, `geometry`, `platform`, `shader_library` |
+| `debug` | For development: a panel of live values with buttons, sliders and lines of text, and a profiler. The profiler measures named parts of a frame on the CPU, takes the GPU time of each render pass, and draws both as a table | `platform`, `ui` |
 | `shadows` | Shadow maps of the sun, for static and for moving objects | `camera`, `platform` |
 | `lighting` | Lamps and their shadow maps | `camera`, `platform` |
 | `skylight` | Sky colours by hour, and light from the open sky | `camera`, `platform`, `shader_library`, `time_of_day` |
