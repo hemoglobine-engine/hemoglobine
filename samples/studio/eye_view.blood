@@ -1,0 +1,84 @@
+namespace studio
+
+const EYE_FIELD: f32 = 66.0
+const EYE_WIDTH: u64 = 1600
+const EYE_HEIGHT: u64 = 900
+const FILM_WIDTH: u64 = 2560
+const FILM_HEIGHT: u64 = 1440
+const GUN_COLOR: math.Vec3 = math.Vec3 { x: 0.16, y: 0.17, z: 0.18 }
+const PART_COLOR: math.Vec3 = math.Vec3 { x: 0.30, y: 0.31, z: 0.32 }
+
+priv struct PropMesh { name: str, points: Vec<math.Vec3>, normals: Vec<math.Vec3>, triangles: Vec<u32>, colors: Vec<math.Vec3> }
+
+// What the player sees: the body from its own eye, without its head, and the props that the clip holds.
+priv struct EyeView { rig: armature.Skeleton, character: character_mesh.Character, playing: Playing, props: Vec<PropMesh> }
+
+priv fn PropMesh.load(assets: str, name: str, color: math.Vec3) -> PropMesh needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let path = "$assets/../samples/animation/assets/models/$name.body"
+    let raw = models.RawMesh.decode(std.sys.Fs.read(path)?) ?? fail data_tables.make_error("$path is not a model")
+    let mesh = raw.weld()
+    PropMesh { name: name.clone(), normals: models.compute_normals(mesh.points, mesh.indices), colors: Vec.filled(mesh.points.len(), color), triangles: mesh.indices.clone(), points: mesh.points.clone() }
+}
+
+priv fn EyeView.load(assets: str, name: str) -> EyeView needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, data_tables.DataError } {
+    let rig = armature.Skeleton.load("$assets/skeletons/$HUMAN.json")?
+    let body_mesh = character_mesh.BodyMesh.load("$assets/bodies/human.mesh", rig)?
+    let features = character_mesh.Features.load("$assets/bodies/human.features.json", rig)?
+    let wardrobe = character_mesh.garments("$assets/clothes/clothes.json", rig, body_mesh)?
+    let worn: Vec<u64> = []
+    for i in 0..wardrobe.len() { if !worn.any({ garment => wardrobe[garment].slot == wardrobe[i].slot }) { worn.push(i) } }
+    let character = character_mesh.Character.new(rig, body_mesh, features, character_mesh.Shape {}, wardrobe, worn)?
+    let playing = Playing.of(load_human_clip(assets, name)?, LEAST_RATE)
+    let props: Vec<PropMesh> = []
+    for held in playing.clip.held { if !props.any({ own => own.name == held.prop }) { props.push(PropMesh.load(assets, held.prop, if props.len() == 0 { GUN_COLOR } else { PART_COLOR })?) } }
+    EyeView { rig: move rig, character: move character, playing: move playing, props: move props }
+}
+
+priv fn EyeView.seconds(shown: EyeView, frame: u64) -> f64 { shown.playing.clip.duration().to_f64() * frame.to_f64() / shown.playing.spans.to_f64() }
+
+priv fn EyeView.draw(shown: EyeView, mut picture: contact_sheet.Picture, cell: contact_sheet.Cell, frame: u64) {
+    let pose = shown.rig.rest_pose()
+    shown.playing.pose(shown.rig, frame, mut pose)
+    let eye = contact_sheet.Eye.through(animation.eye(shown.rig, pose).p, math.Quat.IDENTITY, std.f32.tan(EYE_FIELD * 0.5 * std.f32.PI / 180.0))
+    let body = shown.character.posed(0, pose, shown.character.head)
+    picture.mesh(cell, eye, body.points, body.normals, body.colors, body.triangles)
+    let time = shown.seconds(frame).to_f32()
+    let end = shown.playing.clip.duration()
+    for held in shown.playing.clip.held {
+        if time < held.from || time >= held.to && held.to < end { continue }
+        let place = pose.global[shown.rig.hands[held.hand.to_u64()].bone.to_u64()].mul(armature.Transform { p: armature.vec3(held.at, math.Vec3.ZERO), q: math.Quat { x: held.turn[0], y: held.turn[1], z: held.turn[2], w: held.turn[3] } })
+        for mesh in shown.props {
+            if mesh.name != held.prop { continue }
+            let points = [place.point(p) for p in mesh.points]
+            let normals = [place.turn(n) for n in mesh.normals]
+            picture.mesh(cell, eye, points, normals, mesh.colors, mesh.triangles)
+        }
+    }
+}
+
+// Ten moments of WORK-7 from the eye of the player, each with its time in seconds.
+fn write_eye_sheet(assets: str, name: str, path: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, data_tables.DataError, image.Error } {
+    let own = EyeView.load(assets, name)?
+    let moments = telling_frames(own.rig, compendium_run.Body.of(own.rig)?, own.playing, ["wrist_l", "elbow_l", "wrist_r", "elbow_r", "wrist_l"], own.playing.spans / 20)
+    let picture = contact_sheet.Picture.new(SHEET_COLUMNS * EYE_WIDTH, SHEET_ROWS * EYE_HEIGHT, SHEET_BACKGROUND)
+    for i in 0..moments.len() {
+        let (frame, why) = moments[i]
+        let cell = contact_sheet.Cell { x: i % SHEET_COLUMNS * EYE_WIDTH, y: i / SHEET_COLUMNS * EYE_HEIGHT, w: EYE_WIDTH, h: EYE_HEIGHT }
+        own.draw(mut picture, cell, frame)
+        draw_time(mut picture, cell.x + 24, cell.y + 24, std.f64.round(own.seconds(frame) * 1000.0).to_u64())
+        std.sys.Stdio.eprintln("${two_decimals(own.seconds(frame) * 100.0) / 100.0} s, frame $frame: $why")
+    }
+    write_picture(picture, path)?
+}
+
+fn write_eye_film(assets: str, name: str, folder: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, data_tables.DataError, image.Error } {
+    let own = EyeView.load(assets, name)?
+    let step = std.num.max(number_option("--step", 1.0).to_u64(), 1)
+    let frame = number_option("--first", 0.0).to_u64()
+    while frame < own.playing.frames {
+        let picture = contact_sheet.Picture.new(FILM_WIDTH, FILM_HEIGHT, SHEET_BACKGROUND)
+        own.draw(mut picture, contact_sheet.Cell { x: 0, y: 0, w: FILM_WIDTH, h: FILM_HEIGHT }, frame)
+        write_picture(picture, "$folder/${10000 + frame}.png")?
+        frame += step
+    }
+}

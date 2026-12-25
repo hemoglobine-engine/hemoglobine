@@ -17,6 +17,9 @@ def source_files(creature, name):
     folder = "animation" if creature == HUMAN else f"animation/{creature}"
     if creature == HUMAN and (ASSETS / f"{folder}/compendium/{name}.json").exists():
         body = json.loads((ASSETS / f"skeletons/{creature}.json").read_text())["body"]
+        source = json.loads((ASSETS / f"{folder}/compendium/{name}.json").read_text())
+        if source["kind"] == "first_person_reload":
+            return [f"{folder}/compendium/{name}.json", f"{folder}/style.json", "gestures.json", f"props/{source['gun']}.json", f"props/{source['part']}.json", f"skeletons/{creature}.json", f"skeletons/{body}"]
         return [f"{folder}/compendium/{name}.json", f"{folder}/compendium/human.json", f"skeletons/{creature}.json", f"skeletons/{body}"]
     keyed = f"{folder}/clips/{name}.json"
     is_keyed = (ASSETS / keyed).exists()

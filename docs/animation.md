@@ -408,3 +408,10 @@ The free depth is the depth at which a strap of that length hangs between those 
 - `samples/studio/run.sh motion CLIP FILE` writes the joints of any built human clip as `motion.json` for `code/check.py` of the compendium. `CLIP` is a name in `assets/animation/built/` or the path of a `.clip` file. A relative path counts from `samples/studio/`.
 - `samples/studio/run.sh questions CLIP FOLDER` draws the two pictures for its questions: ten moments of one loop with their times.
 - `samples/studio/run.sh rig` prints the rig sheet.
+
+`rifle_reload_first_person.json` is a clip for the view from the eye only. It names the gun, the magazine, their grips and the place of the pouch, and holds no time and no angle.
+
+- `samples/studio/run.sh build rifle_reload_first_person --out FOLDER` computes the clip and prints what it found: the stance, the time of each reach, how far each hand misses its place, and how deep it goes into a thing.
+- The hand is exact where it touches the gun or a magazine that slides in the gun or the pouch. In the air the target gives way, never the joint.
+- The compendium has no numbers for a reload. The places of the grips and the clearance of a hand come from the engine. The largest distance between two magazines in the pouch has no source.
+- `samples/studio/run.sh eye CLIP FILE` draws ten moments from the eye of the player, and `film CLIP FOLDER` draws each frame.

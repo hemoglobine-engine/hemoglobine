@@ -1,0 +1,127 @@
+namespace first_person_reload
+
+const WAY_STEPS: u64 = 64
+const SPACING_STEP: f32 = 0.02
+const MOST_SPACING: f32 = 0.2
+
+// UPPER-3: the magazine leaves the well along its own axis, goes in one curve to the place above the pouch and down into it.
+struct MagazineWay { well: armature.Transform, axis: math.Vec3, clear: f32, pouch: armature.Transform, depth: f32, swing: f32 = 1.0 }
+
+@derive(Copy) priv struct Leg { from: math.Vec3, to: math.Vec3, leaves: math.Vec3, arrives: math.Vec3 }
+
+// TIME-11
+priv fn Leg.at(leg: Leg, x: f32) -> math.Vec3 {
+    let (x2, x3) = (x * x, x * x * x)
+    leg.from.scale(2.0 * x3 - 3.0 * x2 + 1.0).add(leg.to.scale(3.0 * x2 - 2.0 * x3)).add(leg.leaves.scale(x3 - 2.0 * x2 + x)).add(leg.arrives.scale(x3 - x2))
+}
+
+priv fn MagazineWay.leg(way: MagazineWay, gun: armature.Transform) -> Leg {
+    let out = gun.mul(way.well)
+    let down = gun.turn(way.axis)
+    let from = out.p.add(down.scale(way.clear))
+    let to = way.pouch.p.add(math.Vec3.Y.scale(way.depth))
+    let far = from.distance(to)
+    Leg { from, to, leaves: down.scale(far * way.swing), arrives: math.Vec3.NEG_Y.scale(far * way.swing) }
+}
+
+priv fn Leg.lengths(leg: Leg) -> Vec<f32> {
+    let out: Vec<f32> = [0.0]
+    let last = leg.from
+    for k in 1..=WAY_STEPS {
+        let next = leg.at(k.to_f32() / WAY_STEPS.to_f32())
+        out.push(out[k - 1] + last.distance(next))
+        last = next
+    }
+    out
+}
+
+fn MagazineWay.length(way: MagazineWay, gun: armature.Transform) -> f32 { way.clear + way.leg(gun).lengths()[WAY_STEPS] + way.depth }
+
+// The magazine slides in the gun or in the pouch, so its place is exact there. Between them it follows the hand.
+fn MagazineWay.slides(way: MagazineWay, gun: armature.Transform, share: f32) -> bool {
+    let long = way.length(gun)
+    share * long <= way.clear || share * long >= long - way.depth
+}
+
+// The place of the magazine after a share of its way from the well (0) to the pouch (1).
+fn MagazineWay.at(way: MagazineWay, gun: armature.Transform, share: f32) -> armature.Transform {
+    let own = gun.mul(way.well)
+    let leg = way.leg(gun)
+    let lengths = leg.lengths()
+    let middle = lengths[WAY_STEPS]
+    let far = share * (way.clear + middle + way.depth)
+    if far <= way.clear { return armature.Transform { p: own.p.add(gun.turn(way.axis).scale(far)), q: own.q } }
+    if far >= way.clear + middle { return armature.Transform { p: way.pouch.p.add(math.Vec3.Y.scale(way.clear + middle + way.depth - far)), q: way.pouch.q } }
+    let gone = far - way.clear
+    let k: u64 = 1
+    while k < WAY_STEPS && lengths[k] < gone { k += 1 }
+    let x = (k.to_f32() - 1.0 + (gone - lengths[k - 1]) / std.f32.max(lengths[k] - lengths[k - 1], 1.0e-6)) / WAY_STEPS.to_f32()
+    armature.Transform { p: leg.at(x), q: own.q.slerp(way.pouch.q, minimum_jerk(gone / middle)).normalize_or_identity() }
+}
+
+// The magazine stands in the pouch with its broad side on the body, and goes in until the hand meets the edge of the pouch.
+fn pouch_place(at: armature.Transform, magazine: grip.Prop, lug_down: bool, held_at: f32) -> armature.Transform {
+    let shape = magazine.shapes[0]
+    let out = at.turn(math.Vec3.NEG_Z)
+    let level = math.Vec3.new(out.x, 0.0, out.z).normalize_or_zero()
+    let along = shape.b.sub(shape.a).normalize_or_zero()
+    let own = armature.from_basis(math.Vec3.X, along, math.Vec3.X.cross(along))
+    let down = if lug_down { math.Vec3.Y } else { math.Vec3.NEG_Y }
+    let stands = armature.from_basis(level.neg(), down, level.neg().cross(down))
+    let q = stands.mul(own.conjugate()).normalize_or_identity()
+    armature.Transform { p: at.p.add(level.scale(shape.radius)).sub(q.mul_vec3(shape.a.add(along.scale(held_at)))), q }
+}
+
+struct Pouch { old: armature.Transform, next: armature.Transform, depth: f32, lug_down: bool }
+
+// How far apart two magazines stand, so that the hand goes from one to the other and touches neither of them on the way, or goes into them least.
+fn pouch_spacing(kit: authoring.Kit, hand: u64, magazine: u64, hold: Hold, in_front: bool) -> f32 {
+    let shape = kit.props[magazine].shapes[0]
+    let along = shape.b.sub(shape.a).normalize_or_zero()
+    let side = math.Vec3.X.cross(along).scale(if in_front { 1.0 } else { -1.0 })
+    let free = fingers_of(kit.rig, hand)
+    let out = 2.0 * std.f32.max(shape.half.x, shape.half.y)
+    let best = (std.f32.INFINITY, out)
+    while out <= MOST_SPACING {
+        let next = armature.Transform { p: side.scale(out), q: math.Quat.IDENTITY }
+        let things: Vec<Thing> = [Thing { place: armature.Transform.IDENTITY, prop: magazine }, Thing { place: next, prop: magazine }]
+        let way = HandWay.between(kit.rig, hand, hold.hand, next.mul(hold.hand), MOST_CLEARANCE)
+        let seconds = reach_seconds(out, hold.width) + OPENING
+        way.wait = OPENING / seconds
+        for backs_out in BACKS_OUT {
+            way.backs_out = backs_out
+            let deep = depth_on_way(kit, hand, free, hold, hold, way, seconds, things)
+            if deep < best.0 { best = (deep, out) }
+            if deep <= PALM_SKIN { return out }
+        }
+        out += SPACING_STEP
+    }
+    best.1
+}
+
+// How deep a magazine lies in the gun.
+fn magazine_depth(magazine: grip.Prop, place: armature.Transform, gun: grip.Prop, gun_place: armature.Transform) -> f32 {
+    let into = gun_place.inverse().mul(place)
+    let shape = magazine.shapes[0]
+    let middle = shape.a.lerp(shape.b, 0.5)
+    let out: f32 = 0.0
+    for x in [-1.0f32, 1.0] { for y in [-1.0f32, 0.0, 1.0] { for z in 0..=6 {
+        let at = middle.add(shape.turn.mul_vec3(math.Vec3.new(x * shape.half.x, y * shape.half.y, (z.to_f32() / 3.0 - 1.0) * shape.half.z)))
+        out = std.f32.max(out, -gun.distance(into.point(at)))
+    } } }
+    out
+}
+
+// The new magazine stands beside the old one.
+fn Pouch.of(rig: armature.Skeleton, hand: u64, at: armature.Transform, magazine: grip.Prop, held: armature.Transform, spacing: f32, lug_down: bool, in_front: bool) -> Option<Pouch> {
+    let shape = magazine.shapes[0]
+    let along = shape.b.sub(shape.a).normalize_or_zero()
+    let palm = palm_at(rig, hand, held).sub(shape.a).dot(along)
+    let half = 0.5 * grip.hand_width(rig, hand)
+    let edge = if lug_down { palm - half } else { palm + half }
+    let depth = if lug_down { edge } else { shape.a.distance(shape.b) - edge }
+    if depth <= 0.0 { return .None }
+    let old = pouch_place(at, magazine, lug_down, edge)
+    let beside = old.turn(math.Vec3.X.cross(along)).scale(if in_front { spacing } else { -spacing })
+    .Some(Pouch { old, next: armature.Transform { p: old.p.add(beside), q: old.q }, depth, lug_down })
+}

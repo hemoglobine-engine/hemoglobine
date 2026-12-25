@@ -1,0 +1,307 @@
+namespace first_person_reload
+
+@derive(std.Json) pub struct ReloadSource { pub kind: str, pub gun: str, pub part: str, pub support: str, pub trigger: str, pub hold: str, pub pouch: str }
+
+pub struct Reload { pub clip: animation.Clip, pub eye: math.Vec3, pub report: Vec<str>, pub is_solved: bool }
+
+const BEFORE_AND_AFTER: f32 = 0.5 // WORK-5, POSE-6
+const BREATHS_A_SECOND: f32 = 0.266_666_7 // UPPER-6: 16 a minute at rest
+const BREATHING_IN: f32 = 0.41 // UPPER-6
+const CHEST_RISE: f32 = 0.002 // UPPER-6
+
+@derive(Copy) priv struct Timeline { raise: Span, grasp: Span, remove: Span, swap: Span, insert: Span, lower: Span, regrip: Span, length: f32 }
+
+priv struct Work {
+    rig: armature.Skeleton
+    left: u64
+    gun: u64
+    magazine: u64
+    stance: Stance
+    tilt: math.Vec3
+    time: Timeline
+    fire: armature.Transform
+    well: armature.Transform
+    support: Hold
+    hold: Hold
+    fingers: Vec<bool>
+    to_magazine: HandWay
+    to_new: HandWay
+    to_support: HandWay
+    old: MagazineWay
+    fresh: MagazineWay
+    on_gun: Vec<Thing>
+    in_pouch: Vec<Thing>
+}
+
+// The hand touches a thing that has its own place, or it is in the air.
+priv struct Wanted { hand: armature.Transform, touches: bool, things: Vec<Thing> }
+
+// UPPER-9: the support hand holds the gun or the magazine, and its place always comes from the thing that it holds.
+priv fn Work.left_hand(work: Work, kit: authoring.Kit, gun: armature.Transform, time: f32, mut angles: [f32], mut pose: armature.Pose) -> Wanted {
+    let t = work.time
+    if time < t.grasp.to() {
+        let u = t.grasp.share(time)
+        let place = work.to_magazine.at(u)
+        shape_on_way(kit, work.left, work.fingers, work.support, work.hold, t.grasp.seconds, u, place, work.on_gun, mut angles, mut pose)
+        return Wanted { hand: gun.mul(place), touches: u <= 0.0 || u >= 1.0, things: [Thing { place: gun, prop: work.gun }, Thing { place: gun.mul(work.well), prop: work.magazine }] }
+    }
+    if time < t.remove.to() {
+        put_fingers(work.fingers, work.support, work.hold, 1.0, 1.0, mut angles)
+        let share = reach_share(t.remove.share(time))
+        return Wanted { hand: work.old.at(gun, share).mul(work.hold.hand), touches: work.old.slides(gun, share), things: [Thing { place: gun, prop: work.gun }] }
+    }
+    if time < t.swap.to() {
+        let u = t.swap.share(time)
+        let place = work.to_new.at(u)
+        shape_on_way(kit, work.left, work.fingers, work.hold, work.hold, t.swap.seconds, u, place, work.in_pouch, mut angles, mut pose)
+        return Wanted { hand: place, touches: false, things: work.in_pouch.clone() }
+    }
+    if time < t.insert.to() {
+        put_fingers(work.fingers, work.support, work.hold, 1.0, 1.0, mut angles)
+        let share = 1.0 - reach_share(t.insert.share(time))
+        return Wanted { hand: work.fresh.at(gun, share).mul(work.hold.hand), touches: work.fresh.slides(gun, share), things: [Thing { place: gun, prop: work.gun }] }
+    }
+    let u = t.regrip.share(time)
+    let place = work.to_support.at(u)
+    shape_on_way(kit, work.left, work.fingers, work.hold, work.support, t.regrip.seconds, u, place, work.on_gun, mut angles, mut pose)
+    Wanted { hand: gun.mul(place), touches: u <= 0.0 || u >= 1.0, things: [Thing { place: gun, prop: work.gun }, Thing { place: gun.mul(work.well), prop: work.magazine }] }
+}
+
+struct ClearWay { way: HandWay, seconds: f32, deepest: f32 }
+
+// The shortest wait and the smallest clearance, from the bow of POSE-7 to that of the engine, at which the hand stays out of the gun and the magazines.
+priv fn clear_way(kit: authoring.Kit, left: u64, fingers: [bool], from: (armature.Transform, view Hold), to: (armature.Transform, view Hold), seconds: f32, things: [Thing]) -> ClearWay {
+    let rig: view armature.Skeleton = kit.rig
+    let least = LEAST_BOW * palm_at(rig, left, from.0).distance(palm_at(rig, left, to.0))
+    let best = ClearWay { way: HandWay.between(rig, left, from.0, to.0, least), seconds, deepest: std.f32.INFINITY }
+    let wait: f32 = 0.0
+    while wait <= OPENING + 1.0e-4 {
+        for backs_out in BACKS_OUT {
+            let clearance = least
+            loop {
+                let way = HandWay.between(rig, left, from.0, to.0, clearance)
+                way.wait = wait / (seconds + wait)
+                way.backs_out = backs_out
+                let deepest = depth_on_way(kit, left, fingers, from.1, to.1, way, seconds + wait, things)
+                if deepest < best.deepest { best = ClearWay { way, seconds: seconds + wait, deepest } }
+                if deepest <= PALM_SKIN { return best }
+                if clearance >= MOST_CLEARANCE { break }
+                clearance = std.f32.min(clearance + CLEARANCE_STEP, MOST_CLEARANCE)
+            }
+        }
+        wait += WAIT_STEP
+    }
+    best
+}
+
+priv fn mm(x: f32) -> f32 { std.f32.round(x * 10000.0) / 10.0 }
+priv fn tenth(x: f32) -> f32 { std.f32.round(x * 10.0) / 10.0 }
+priv fn ms(x: f32) -> f32 { std.f32.round(x * 1000.0) }
+
+// UPPER-6: the breath moves the chest. The hands and the head stay, because their places come from the gun and the view.
+priv fn breath(time: f32) -> f32 {
+    let phase = std.f32.rem_euclid(time * BREATHS_A_SECOND, 1.0)
+    if phase < BREATHING_IN { minimum_jerk(phase / BREATHING_IN) } else { 1.0 - minimum_jerk((phase - BREATHING_IN) / (1.0 - BREATHING_IN)) }
+}
+
+fn style_of(kit: authoring.Kit, group: str) -> authoring.GroupStyle { kit.style.group(group) }
+
+const FIELD: f32 = 66.0 // FirstPersonConfig.fov
+const WIDTH_OF_VIEW: f32 = 1.777_778
+
+priv fn is_seen(rig: armature.Skeleton, hand: u64, pose: armature.Pose, eye: math.Vec3) -> bool {
+    let up = std.f32.tan(FIELD * 0.5 * DEGREE)
+    for c in rig.capsules {
+        if !rig.under(c.bone, rig.hands[hand].bone) { continue }
+        for end in [c.a, c.b] {
+            let off = pose.global[c.bone.to_u64()].point(end).sub(eye)
+            if off.z < 0.0 && std.f32.abs(off.y) - c.ra < -off.z * up && std.f32.abs(off.x) - c.ra < -off.z * up * WIDTH_OF_VIEW { return true }
+        }
+    }
+    false
+}
+
+priv fn hand_covers_aim(rig: armature.Skeleton, pose: armature.Pose, eye: math.Vec3) -> bool {
+    for hand in rig.hands { for c in rig.capsules {
+        if !rig.under(c.bone, hand.bone) { continue }
+        let own = pose.global[c.bone.to_u64()]
+        for k in 0..5 {
+            let share = k.to_f32() / 4.0
+            let off = own.point(c.a.lerp(c.b, share)).sub(eye)
+            if off.z < 0.0 && std.f32.hypot(off.x, off.y) <= std.f32.lerp(c.ra, c.rb, share) { return true }
+        }
+    } }
+    false
+}
+
+// UPPER-8: the tops in the speed of the palm, each at least a tenth of the highest one above the valley before it.
+priv fn tops_of(palms: [math.Vec3], span: Span, step: f32) -> u64 {
+    let speeds: Vec<f32> = []
+    for f in 1..palms.len() { if f.to_f32() * step > span.from && f.to_f32() * step <= span.to() + step { speeds.push(palms[f].distance(palms[f - 1]) / step) } }
+    let most: f32 = 0.0
+    for v in speeds { most = std.f32.max(most, v) }
+    let (tops, low, high, rising): (u64, f32, f32, bool) = (0, std.f32.INFINITY, 0.0, true)
+    for v in speeds {
+        if rising {
+            high = std.f32.max(high, v)
+            if v < high - 0.1 * most { tops += 1; rising = false; low = v }
+        } else {
+            low = std.f32.min(low, v)
+            if v > low + 0.1 * most { rising = true; high = v }
+        }
+    }
+    tops
+}
+
+pub fn compile(kit: authoring.Kit, source: ReloadSource, name: str) -> Reload fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let body = compendium_run.Body.of(rig)?
+    let (left, right) = (kit.hand("l")?, kit.hand("r")?)
+    let (gun, magazine) = (kit.prop(source.gun)?, kit.prop(source.part)?)
+    let arms = Arms.of(rig, left, right)?
+    let own: view grip.Prop = kit.props[gun]
+    let attached = own.attachments.find_index({ part => part.prop == source.part }) ?? fail data_tables.make_error("${source.gun} has no ${source.part}")
+    let well = own.attachments[attached].at
+    let trigger = grip.fit(rig, right, own, source.trigger, kit.gestures)?.pose.clone()
+    let fire = trigger.held.inverse()
+    let supports = GripChoice.of(kit, left, gun, source.support)?
+    let holds = GripChoice.of(kit, left, magazine, source.hold)?
+
+    let axis = well.turn(kit.props[magazine].point("base")?.p.sub(kit.props[magazine].point("lug")?.p).normalize_or_zero())
+    let clear = own.point("below_well")?.p.sub(well.p).dot(axis)
+    let spacing: Vec<f32> = []
+    for own_hold in holds.holds { for in_front in [false, true] { spacing.push(pouch_spacing(kit, left, magazine, own_hold, in_front)) } }
+    let hands = Hands { fire, well, axis, clear, supports: move supports.holds, holds: move holds.holds, spacing: move spacing }
+    let ready = Stance.of(kit, body, mut arms, left, gun, magazine, source.pouch, hands)?
+    let stance = ready.stance.clone()
+    for d in 0..trigger.dofs.len() { stance.angles[trigger.dofs[d].to_u64()] = trigger.angles[d] }
+    let raised = ready.raised.clone()
+    let pouch = raised.pouch.clone()
+    let support = hands.supports[ready.support].clone()
+    let hold = hands.holds[raised.hold].clone()
+    let up = stance.tilted(raised.tilt, 1.0)
+    let fingers = fingers_of(rig, left)
+    let on_magazine = well.mul(hold.hand)
+    let far = palm_at(rig, left, support.hand).distance(palm_at(rig, left, on_magazine))
+    let on_gun: Vec<Thing> = [Thing { place: armature.Transform.IDENTITY, prop: gun }, Thing { place: well, prop: magazine }]
+    let to_magazine = clear_way(kit, left, fingers, (support.hand, support), (on_magazine, hold), reach_seconds(far, hold.width), on_gun)
+    let to_support = clear_way(kit, left, fingers, (on_magazine, hold), (support.hand, support), reach_seconds(far, support.width), on_gun)
+    let in_pouch: Vec<Thing> = [Thing { place: pouch.old, prop: magazine }, Thing { place: pouch.next, prop: magazine }]
+    let beside = pouch.old.p.distance(pouch.next.p)
+    let to_new = clear_way(kit, left, fingers, (pouch.old.mul(hold.hand), hold), (pouch.next.mul(hold.hand), hold), reach_seconds(beside, hold.width), in_pouch)
+    let old = MagazineWay { well, axis, clear, pouch: pouch.old, depth: pouch.depth, swing: raised.swing }
+    let fresh = MagazineWay { well, axis, clear, pouch: pouch.next, depth: pouch.depth, swing: raised.swing }
+
+    let raise_way = stance.gun.mul(well).p.distance(up.mul(well).p)
+    let raise = Span { from: BEFORE_AND_AFTER, seconds: reach_seconds(raise_way, 2.0 * own.shapes[1].radius) }
+    let grasp = Span { from: raise.from + NEXT_PART_LATER, seconds: to_magazine.seconds }
+    let remove = Span { from: grasp.to(), seconds: reach_seconds(old.length(up), hold.width) }
+    let swap = Span { from: remove.to(), seconds: to_new.seconds }
+    let insert = Span { from: swap.to(), seconds: reach_seconds(fresh.length(up), hold.width) }
+    let lower = Span { from: insert.to(), seconds: raise.seconds }
+    let regrip = Span { from: lower.from + NEXT_PART_LATER, seconds: to_support.seconds }
+    let time = Timeline { raise, grasp, remove, swap, insert, lower, regrip, length: std.f32.max(regrip.to(), lower.to()) + BEFORE_AND_AFTER }
+
+    let work = Work {
+        rig: kit.rig.clone(), left, gun, magazine, stance: move stance, tilt: raised.tilt, time, fire, well, support: move support, hold: move hold, fingers: move fingers
+        to_magazine: to_magazine.way, to_new: to_new.way, to_support: to_support.way, old: move old, fresh: move fresh, on_gun: move on_gun, in_pouch: move in_pouch
+    }
+    let steps = std.f32.ceil(time.length * FRAMES_A_SECOND).to_u64()
+    let step = STEP
+    let end = steps.to_f32() * step
+    let held_gun = trigger.held
+    let seated = held_gun.mul(well)
+    let in_hand = work.hold.hand.inverse()
+    let held: Vec<animation.Held> = [
+        held_prop(source.gun, right, 0.0, end, held_gun), held_prop(source.part, right, 0.0, grasp.to(), seated), held_prop(source.part, left, grasp.to(), remove.to(), in_hand)
+        held_prop(source.part, left, swap.to(), insert.to(), in_hand), held_prop(source.part, right, insert.to(), end, seated)
+    ]
+    let part = source.part
+    let events: Vec<animation.Event> = [
+        animation.Event { time: grasp.to(), name: "${part}_out" }, animation.Event { time: remove.to(), name: "${part}_at_opening" }, animation.Event { time: remove.to(), name: "${part}_stored" }
+        animation.Event { time: swap.to(), name: "${part}_taken" }, animation.Event { time: swap.to(), name: "${part}_clear" }, animation.Event { time: insert.to(), name: "${part}_in" }
+    ]
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false, step, width: rig.dofs.len(), count: steps + 1, angles: [], roots: [], held: move held, events: move events
+        contacts: [animation.Contact { foot: 0, from: 0.0, to: end }, animation.Contact { foot: 1, from: 0.0, to: end }]
+    }
+
+    let hand_style = style_of(kit, "hand")
+    let spring = animation.Spring {}
+    let pose = rig.rest_pose()
+    let ribs = rig.bones[body.spine[2].to_u64()].dofs[0].to_u64()
+    let neck = rig.bones[body.neck.to_u64()].dofs[0].to_u64()
+    let chest = rig.sites[rig.site("chest")?.to_u64()].local.p.y + rig.bones[rig.bone("spine_05")?.to_u64()].rest.y - rig.bones[body.spine[2].to_u64()].rest.y
+    let (worst_left, worst_air, worst_right, tops): ((f32, f32), (f32, f32), (f32, f32), f32) = ((0.0, 0.0), (0.0, 0.0), (0.0, 0.0), 0.0)
+    let own_pose = rig.rest_pose()
+    let (deepest, unseen, covered): ((f32, f32), (f32, f32), bool) = ((0.0, 0.0), (0.0, 0.0), false)
+    let palms: Vec<math.Vec3> = []
+    let things: Vec<Vec<Thing>> = []
+    let guns: Vec<armature.Transform> = []
+    let elbows: (f32, f32) = (0.0, 0.0)
+    for f in 0..=steps {
+        let t = f.to_f32() * step
+        let wanted = reach_share(raise.share(t)) - reach_share(lower.share(t))
+        if f > 0 { spring.swing(wanted, hand_style.frequency, hand_style.damping, step) }
+        tops = std.f32.max(tops, spring.at)
+        let now = work.stance.tilted(work.tilt, spring.at)
+        let angles = work.stance.angles.clone()
+        let lift = breath(t) * CHEST_RISE / chest
+        angles[ribs] -= lift
+        angles[neck] += lift
+        let goal = work.left_hand(kit, now, t, mut angles, mut pose)
+        rig.apply(angles, mut pose)
+        let off_right = arms.reach(rig, arms.right, mut angles, mut pose, now.mul(work.fire))
+        let off_left = arms.reach(rig, arms.left, mut angles, mut pose, goal.hand)
+        elbows = (std.f32.max(elbows.0, arms.elbow_off(rig, arms.left, pose)), std.f32.max(elbows.1, arms.elbow_off(rig, arms.right, pose)))
+        if off_right > worst_right.0 { worst_right = (off_right, t) }
+        if goal.touches { if off_left > worst_left.0 { worst_left = (off_left, t) } } else if off_left > worst_air.0 { worst_air = (off_left, t) }
+        things.push(goal.things.clone())
+        guns.push(now)
+        for a in angles { clip.angles.push(a) }
+        clip.roots.push(animation.Root {})
+    }
+
+    open_ahead(rig, left, work.fingers, work.support, work.hold, grasp, step, mut clip.angles)
+    open_ahead(rig, left, work.fingers, work.hold, work.hold, swap, step, mut clip.angles)
+    open_ahead(rig, left, work.fingers, work.hold, work.support, regrip, step, mut clip.angles)
+
+    for f in 0..=steps {
+        let angles = clip.angles[f * clip.width..(f + 1) * clip.width]
+        rig.apply(angles, mut pose)
+        let place = pose.global[rig.hands[left].bone.to_u64()]
+        for thing in things[f] {
+            let deep = depth_in(rig, left, angles, thing.place.inverse().mul(place), kit.props[thing.prop], mut own_pose)
+            if is_seen(rig, left, pose, work.stance.eye) { if deep > deepest.0 { deepest = (deep, f.to_f32() * step) } } else if deep > unseen.0 { unseen = (deep, f.to_f32() * step) }
+        }
+        palms.push(palm_at(rig, left, place))
+        covered = covered || covers_aim(work.stance.eye, guns[f], kit.props[gun]) || hand_covers_aim(rig, pose, work.stance.eye)
+    }
+
+    let feet = work.stance.turn - std.f32.min(work.stance.turn, TRUNK_TURN)
+    let turned = armature.to_rotation_vector(armature.from_rotation_vector(work.tilt)).scale(1.0 / DEGREE)
+    let report: Vec<str> = [
+        "the chest turns ${work.stance.turn} degrees to the right, ${feet} of them with the feet, and the collarbone of the trigger hand goes back by ${work.stance.drawn} degrees (UPPER-1)"
+        "the gun turns ${tenth(work.tilt.length() / DEGREE)} degrees about its stock: muzzle up ${tenth(turned.x)}, rolled ${tenth(turned.z)}, and goes past it by ${tenth((tops - 1.0) * 100.0)} % (C39, frame_hands, POSE-5)"
+        "gun up ${ms(raise.seconds)} ms over ${mm(raise_way)} mm"
+        "hand to the ${source.part} ${ms(grasp.seconds)} ms over ${mm(far)} mm, ${mm(to_magazine.way.clearance)} mm clear, ${mm(to_magazine.deepest)} mm in the gun or the ${source.part}, opens ${mm(work.hold.gap)} mm for ${mm(work.hold.width)} mm"
+        "${source.part} to the pouch ${ms(remove.seconds)} ms over ${mm(work.old.length(up))} mm, ${mm(work.old.depth)} mm into the pouch, swing ${raised.swing}, ${if pouch.lug_down { "upside down" } else { "upright" }}"
+        "hand to the new ${source.part} ${ms(swap.seconds)} ms over ${mm(beside)} mm, ${mm(to_new.way.clearance)} mm clear, ${mm(to_new.deepest)} mm in a ${source.part}"
+        "new ${source.part} to the gun ${ms(insert.seconds)} ms over ${mm(work.fresh.length(up))} mm"
+        "hand back to the gun ${ms(regrip.seconds)} ms, ${mm(to_support.way.clearance)} mm clear, ${mm(to_support.deepest)} mm in the gun or the ${source.part}, opens ${mm(work.support.gap)} mm for ${mm(work.support.width)} mm"
+        "from the first movement to the last hold ${ms(regrip.to() - raise.from)} ms"
+        "right hand misses its hold by ${mm(worst_right.0)} mm at most, at ${worst_right.1} s"
+        "left hand misses what it touches by ${mm(worst_left.0)} mm at most, at ${worst_left.1} s"
+        "the hand waits ${ms(to_magazine.way.wait * to_magazine.seconds)}, ${ms(to_new.way.wait * to_new.seconds)} and ${ms(to_support.way.wait * to_support.seconds)} ms until its fingers let go, and is clear after ${to_magazine.way.backs_out}, ${to_new.way.backs_out} and ${to_support.way.backs_out} of the way"
+        "left hand goes ${mm(deepest.0)} mm into a thing at most where the player sees it, at ${deepest.1} s, and ${mm(unseen.0)} mm out of view, at ${unseen.1} s"
+        "the point of aim is ${if covered { "covered" } else { "free in each frame" }} (C39)"
+        "tops in the speed of the left palm: ${tops_of(palms, grasp, step)} to the ${source.part}, ${tops_of(palms, remove, step)} to the pouch, ${tops_of(palms, insert, step)} to the gun, ${tops_of(palms, regrip, step)} back (UPPER-8: 1, at most 2)"
+        "the elbows are at most ${tenth(elbows.0)} (left) and ${tenth(elbows.1)} (right) degrees from the direction of UPPER-2"
+        "left hand gives way by ${mm(worst_air.0)} mm at most in the air, at ${worst_air.1} s"
+    ]
+    Reload { clip: move clip, eye: work.stance.eye, report: move report, is_solved: worst_left.0 <= EXACT && worst_right.0 <= EXACT }
+}
+
+priv fn held_prop(prop: str, hand: u64, from: f32, to: f32, at: armature.Transform) -> animation.Held {
+    animation.Held { prop: prop.clone(), hand: hand.to_u32(), from, to, at: [at.p.x, at.p.y, at.p.z], turn: [at.q.x, at.q.y, at.q.z, at.q.w] }
+}
