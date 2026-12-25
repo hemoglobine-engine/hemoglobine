@@ -1,0 +1,268 @@
+namespace navigation_mesh
+
+// A corner of an outline, in cells from the first corner of the tile.
+@derive(Copy) struct Corner { x: i32, z: i32, height: f32 }
+
+// The start of one side of a cell on the way around a layer. `across` is the layer on the other side: 0 is a wall, and from `NEXT_TILE` on it is the tile on that side.
+@derive(Copy) priv struct EdgePoint { corner: Corner, across: u32 }
+
+const NEXT_TILE: u32 = 0xFFFF_FFF0
+
+struct ContourBuilder {
+    // The outline of the layer that `trace_layer` has walked last, with its holes cut open.
+    outline: Vec<Corner> = []
+    priv open_sides: Vec<u8> = []
+    priv points: Vec<EdgePoint> = []
+    priv kept: Vec<u32> = []
+    priv holes: Vec<Hole> = []
+    priv hole_corners: Vec<Corner> = []
+    priv joined: Vec<Corner> = []
+}
+
+@derive(Copy) priv struct Hole { first: u32, end: u32, least_x: i32, is_joined: bool = false }
+
+// Twice the area of a triangle in cells. It is above zero when `c` lies on the inner side of the way from `a` to `b`, for the direction in which `trace` walks.
+fn turn(a: Corner, b: Corner, c: Corner) -> i64 { (c.x - a.x).to_i64() * (b.z - a.z).to_i64() - (b.x - a.x).to_i64() * (c.z - a.z).to_i64() }
+
+fn is_same_place(a: Corner, b: Corner) -> bool { a.x == b.x && a.z == b.z }
+
+fn ContourBuilder.begin(mut builder: ContourBuilder, floors: Floors) {
+    reset(mut builder.open_sides, floors.layers.len(), 0)
+    for row in floors.border..floors.border + floors.inner { for col in floors.border..floors.border + floors.inner {
+        let (first, end) = floors.floors_in(col, row)
+        for floor in first..end {
+            if floors.layers[floor] == 0 { continue }
+            let sides: u8 = 0
+            for side in 0..4 { if floors.layer_across(floor, col, row, side) != floors.layers[floor] { sides = sides | 1u8 << side.to_u8() } }
+            builder.open_sides[floor] = sides
+        }
+    } }
+}
+
+priv fn Floors.layer_across(floors: Floors, floor: u64, col: u64, row: u64, side: u64) -> u32 {
+    let next = floors.neighbor(floor, side)
+    if !floors.is_open(next) { return 0 }
+    if floors.leaves_tile(col, row, side) { NEXT_TILE | side.to_u32() } else { floors.layers[next.to_u64()] }
+}
+
+// Walks around one layer: the outer outline, and each hole joined to it by a cut. The outline is empty if nothing of the layer is left.
+fn ContourBuilder.trace_layer(mut builder: ContourBuilder, floors: Floors, layer: u32, config: MeshConfig) {
+    builder.outline.clear()
+    builder.holes.clear()
+    builder.hole_corners.clear()
+    let largest: i64 = 0
+    for row in floors.border..floors.border + floors.inner { for col in floors.border..floors.border + floors.inner {
+        let (first, end) = floors.floors_in(col, row)
+        for floor in first..end {
+            if floors.layers[floor] != layer { continue }
+            while builder.open_sides[floor] != 0 {
+                builder.trace(floors, floor, col, row)
+                builder.simplify(config)
+                let area = builder.kept_area()
+                if area > largest {
+                    largest = area
+                    builder.outline.clear()
+                    for k in builder.kept { builder.outline.push(builder.points[k.to_u64()].corner) }
+                } else if area < 0 { builder.add_hole() }
+            }
+        }
+    } }
+    if builder.outline.len() > 0 { builder.join_holes() }
+}
+
+// Follows the sides that are not open to the same layer: along a side it turns one way, and through an open one it steps on and turns back.
+priv fn ContourBuilder.trace(mut builder: ContourBuilder, floors: Floors, start: u64, start_col: u64, start_row: u64) {
+    builder.points.clear()
+    let (floor, col, row) = (start, start_col, start_row)
+    let side: u64 = 0
+    while (builder.open_sides[start] >> side.to_u8() & 1) == 0 { side += 1 }
+    let start_side = side
+    loop {
+        let bit = 1u8 << side.to_u8()
+        if (builder.open_sides[floor] & bit) != 0 {
+            builder.points.push(EdgePoint { corner: floors.side_start(floor, col, row, side), across: floors.layer_across(floor, col, row, side) })
+            builder.open_sides[floor] = builder.open_sides[floor] & ~bit
+            side = (side + 1) & 3
+        } else if floors.layer_across(floor, col, row, side) != floors.layers[floor] {
+            // This side is done, so the walk is back at a place that it has passed.
+            break
+        } else {
+            floor = floors.neighbor(floor, side).to_u64()
+            col = (col.to_i64() + SIDE_COLS[side]).to_u64()
+            row = (row.to_i64() + SIDE_ROWS[side]).to_u64()
+            side = (side + 3) & 3
+        }
+        if floor == start && side == start_side { break }
+    }
+}
+
+// The corner has the mean height of the floors that meet there.
+priv fn Floors.side_start(floors: Floors, floor: u64, col: u64, row: u64, side: u64) -> Corner {
+    let before = (side + 3) & 3
+    let (total, count) = (floors.surfaces[floor], 1.0f32)
+    let (beside, behind) = (floors.neighbor(floor, side), floors.neighbor(floor, before))
+    let across = if beside != NONE { floors.neighbor(beside.to_u64(), before) } else { NONE }
+    if across == NONE && behind != NONE { across = floors.neighbor(behind.to_u64(), side) }
+    for other in [beside, behind, across] { if other != NONE {
+        total += floors.surfaces[other.to_u64()]
+        count += 1.0
+    } }
+    let (x, z) = ((col - floors.border).to_i32(), (row - floors.border).to_i32())
+    Corner { x: if side >= 2 { x + 1 } else { x }, z: if side == 1 || side == 2 { z + 1 } else { z }, height: total / count }
+}
+
+priv fn squared_distance_to_line(p: Corner, a: Corner, b: Corner) -> f32 {
+    let (along_x, along_z) = ((b.x - a.x).to_f32(), (b.z - a.z).to_f32())
+    let (x, z) = ((p.x - a.x).to_f32(), (p.z - a.z).to_f32())
+    let length_sq = along_x * along_x + along_z * along_z
+    let share = if length_sq > 0.0 { std.f32.clamp((x * along_x + z * along_z) / length_sq, 0.0, 1.0) } else { 0.0 }
+    let (off_x, off_z) = (x - along_x * share, z - along_z * share)
+    off_x * off_x + off_z * off_z
+}
+
+priv fn comes_first(a: Corner, b: Corner) -> bool { a.x < b.x || a.x == b.x && a.z < b.z }
+
+// Ramer, Douglas and Peucker: a line stays straight until a point lies too far from it. Where the layer on the other side changes, a corner always stays.
+// Both layers at a border walk it in opposite directions, so the search for the farthest point begins at the same end for both. Else they would keep different corners.
+priv fn ContourBuilder.simplify(mut builder: ContourBuilder, config: MeshConfig) {
+    let count = builder.points.len()
+    builder.kept.clear()
+    for k in 0..count { if builder.points[k].across != builder.points[(k + count - 1) % count].across { builder.kept.push(k.to_u32()) } }
+    if builder.kept.len() < 2 {
+        let (low, high) = (0u64, 0u64)
+        for k in 1..count {
+            if comes_first(builder.points[k].corner, builder.points[low].corner) { low = k }
+            if comes_first(builder.points[high].corner, builder.points[k].corner) { high = k }
+        }
+        builder.kept.clear()
+        builder.kept.push(std.num.min(low, high).to_u32())
+        builder.kept.push(std.num.max(low, high).to_u32())
+    }
+    let at: u64 = 0
+    while at < builder.kept.len() { if builder.farthest_point(at, config.max_edge_error) is .Some(k) { builder.keep(at + 1, k) } else { at += 1 } }
+    at = 0
+    while at < builder.kept.len() { if builder.middle_of_long_wall(at, config.max_edge_cells) is .Some(k) { builder.keep(at + 1, k) } else { at += 1 } }
+    let left: u64 = 0
+    for k in 0..builder.kept.len() {
+        let next = builder.kept[(k + 1) % builder.kept.len()]
+        if is_same_place(builder.points[builder.kept[k].to_u64()].corner, builder.points[next.to_u64()].corner) { continue }
+        builder.kept[left] = builder.kept[k]
+        left += 1
+    }
+    builder.kept.truncate(left)
+}
+
+priv fn ContourBuilder.keep(mut builder: ContourBuilder, at: u64, point: u32) {
+    builder.kept.push(point)
+    let k = builder.kept.len() - 1
+    while k > at {
+        builder.kept[k] = builder.kept[k - 1]
+        k -= 1
+    }
+    builder.kept[at] = point
+}
+
+// The points between two corners that stay, as the first one and how many there are to the second one.
+priv fn ContourBuilder.stretch(builder: ContourBuilder, at: u64) -> (u64, u64) {
+    let count = builder.points.len()
+    let first = builder.kept[at].to_u64()
+    (first, (builder.kept[(at + 1) % builder.kept.len()].to_u64() + count - first) % count)
+}
+
+priv fn ContourBuilder.farthest_point(builder: ContourBuilder, at: u64, max_error: f32) -> Option<u32> {
+    let count = builder.points.len()
+    let (first, length) = builder.stretch(at)
+    if length < 2 { return .None }
+    let (a, b) = (builder.points[first].corner, builder.points[(first + length) % count].corner)
+    let goes_back = comes_first(b, a)
+    let farthest = max_error * max_error
+    let found: Option<u32> = .None
+    for step in 1..length {
+        let k = (first + (if goes_back { length - step } else { step })) % count
+        let distance = if goes_back { squared_distance_to_line(builder.points[k].corner, b, a) } else { squared_distance_to_line(builder.points[k].corner, a, b) }
+        if distance <= farthest { continue }
+        farthest = distance
+        found = .Some(k.to_u32())
+    }
+    found
+}
+
+priv fn ContourBuilder.middle_of_long_wall(builder: ContourBuilder, at: u64, max_length: f32) -> Option<u32> {
+    let count = builder.points.len()
+    let (first, length) = builder.stretch(at)
+    if max_length <= 0.0 || length < 2 || builder.points[first].across != 0 { return .None }
+    let (a, b) = (builder.points[first].corner, builder.points[(first + length) % count].corner)
+    let (x, z) = ((b.x - a.x).to_f32(), (b.z - a.z).to_f32())
+    if x * x + z * z <= max_length * max_length { return .None }
+    .Some(((first + length / 2) % count).to_u32())
+}
+
+// Twice the area. An outer outline is above zero, and a hole below.
+priv fn ContourBuilder.kept_area(builder: ContourBuilder) -> i64 {
+    if builder.kept.len() < 3 { return 0 }
+    let start = builder.points[builder.kept[0].to_u64()].corner
+    let area: i64 = 0
+    for k in 1..builder.kept.len() - 1 { area += turn(start, builder.points[builder.kept[k].to_u64()].corner, builder.points[builder.kept[k + 1].to_u64()].corner) }
+    area
+}
+
+priv fn ContourBuilder.add_hole(mut builder: ContourBuilder) {
+    let first = builder.hole_corners.len().to_u32()
+    let least_x = std.i32.MAX
+    for k in builder.kept {
+        let corner = builder.points[k.to_u64()].corner
+        builder.hole_corners.push(corner)
+        least_x = std.num.min(least_x, corner.x)
+    }
+    builder.holes.push(Hole { first, end: builder.hole_corners.len().to_u32(), least_x })
+}
+
+// From the hole with the smallest x to the others, each one gets the shortest cut to the outline that crosses nothing. A hole without such a cut would leave a floor inside of a wall,
+// but this only happens if the simpler outline runs through the hole.
+priv fn ContourBuilder.join_holes(mut builder: ContourBuilder) {
+    builder.holes.sort_unstable_by { (a: Hole, b: Hole) -> Ordering => if a.least_x == b.least_x { a.first.cmp(b.first) } else { a.least_x.cmp(b.least_x) } }
+    for n in 0..builder.holes.len() {
+        let hole = builder.holes[n]
+        let found: Option<(u64, u64)> = .None
+        let shortest = std.i64.MAX
+        for k in hole.first.to_u64()..hole.end.to_u64() {
+            let corner = builder.hole_corners[k]
+            for at in 0..builder.outline.len() {
+                let start = builder.outline[at]
+                let (x, z) = ((corner.x - start.x).to_i64(), (corner.z - start.z).to_i64())
+                let length = x * x + z * z
+                if length >= shortest || !is_inside_corner(builder.outline, at, corner) || builder.crosses_something(start, corner) { continue }
+                shortest = length
+                found = .Some((at, k))
+            }
+        }
+        builder.holes[n].is_joined = true
+        let .Some((at, first)) = found else { continue }
+        builder.cut_to_hole(at, hole, first)
+    }
+}
+
+priv fn ContourBuilder.crosses_something(builder: ContourBuilder, a: Corner, b: Corner) -> bool {
+    if crosses_outline(builder.outline, a, b) { return true }
+    for hole in builder.holes { if !hole.is_joined && crosses_outline(builder.hole_corners.view_of()[hole.first.to_u64()..hole.end.to_u64()], a, b) { return true } }
+    false
+}
+
+priv fn crosses_outline(outline: [Corner], a: Corner, b: Corner) -> bool {
+    for k in 0..outline.len() {
+        let (c, d) = (outline[k], outline[(k + 1) % outline.len()])
+        if is_same_place(a, c) || is_same_place(a, d) || is_same_place(b, c) || is_same_place(b, d) { continue }
+        if touches(a, b, c, d) { return true }
+    }
+    false
+}
+
+// The outline to the cut, over it once around the hole, and back over it.
+priv fn ContourBuilder.cut_to_hole(mut builder: ContourBuilder, at: u64, hole: Hole, first: u64) {
+    builder.joined.clear()
+    for k in 0..at + 1 { builder.joined.push(builder.outline[k]) }
+    let (start, count) = (hole.first.to_u64(), (hole.end - hole.first).to_u64())
+    for k in 0..count + 1 { builder.joined.push(builder.hole_corners[start + (first - start + k) % count]) }
+    for k in at..builder.outline.len() { builder.joined.push(builder.outline[k]) }
+    std.mem.swap(mut builder.outline, mut builder.joined)
+}
