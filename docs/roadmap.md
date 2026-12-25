@@ -116,9 +116,9 @@ Fragment buffers:
 | 4 | Exposure | `flat_renderer` | `flat_renderer_exposure` |
 | 9 | Outlines | `model_renderer` | `flat_renderer_outlines` |
 | 10 | The ground | `landscape_view` | `landscape_ground` |
-| 12 | Shadow of the sun | `shadows` | `flat_renderer`, `lake` |
 | 13 | Lamps | `lighting` | `flat_renderer` |
 | 14, 15 | Fog of war, its levels | `flat_renderer` | `flat_renderer`, `lake`, `falling_weather` |
+| 18 | Cascades of the sun | `shadows` | `flat_renderer`, `lake` |
 
 Fragment textures:
 
@@ -136,9 +136,9 @@ Fragment textures:
 | 0 | Colours of the ground | `landscape_view` | `landscape_ground` |
 | 0 to 3 | Glyphs, grain, picture, glyphs as distances | `game_ui` | `ui` |
 | 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
-| 15, 17 | Static and moving shadows of the sun | `shadows` | `flat_renderer`, `lake` |
 | 19 | Shadows of the lamps | `lighting` | `flat_renderer` |
 | 20 | Exposure of the last frame | `flat_renderer` | `flat_renderer` |
+| 32, 33 | Still and moving shadows of the sun, with a layer for each cascade | `shadows` | `flat_renderer`, `lake` |
 
 Targets of the pass that a fragment shader reads. The number is that of the target:
 
@@ -164,14 +164,14 @@ These ranges are reserved, with the same numbers for vertex, fragment and comput
 | For | Buffers | Textures | Samplers |
 |---|---|---|---|
 | Materials | 16, 17 | 24 to 31 | 0, 1 |
-| Cascades | 18, 19 | 32 to 35 | 2 |
+| Cascades, beside the slots above | 19 | 34, 35 | 2 |
 | Clustered lamps | 20 to 22 | 36 to 39 | 3 |
 | Probes | 23, 24 | 40 to 47 | 4 |
 | Atmosphere | 25 | 48 to 51 | 5 |
 | Fog volumes | 26, 27 | 52 to 55 | 6 |
 | Ambient occlusion | 28 | 56, 57 | 7 |
 
-Buffers 11, 29 and 30 and the textures 21 to 23 and from 58 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
+Buffers 11, 12, 29 and 30 and the textures 15, 17, 21 to 23 and from 58 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
 
 ## The editor
 
@@ -240,7 +240,7 @@ These come from trials with Slang 2026.24.2 on an M5. SPIR-V was checked with `s
 | `AppendStructuredBuffer` | Binds the wrong buffers without a word | `RWStructuredBuffer` and an `Atomic<uint>` in the arguments of the draw |
 | Size of a compute group | The Metal text does not hold it, and `ComputePipeline.threads_per_group` gives another one | The caller passes the numbers of `[numthreads]` |
 | Samplers in the shader | `SamplerState { Filter = ... }` is refused | `__target_switch` with `__requirePrelude("constexpr sampler ...;")` and `__intrinsic_asm "$0.sample_compare(name, $1, $2)"` for Metal, as `samplers.slang` does |
-| `Gather` on a `DepthTexture2D` | Does not compile | `__intrinsic_asm "$0.gather(name, $1)"` for Metal |
+| `Gather` on a `DepthTexture2D` or a `DepthTexture2DArray` | Does not compile | `__intrinsic_asm "$0.gather(name, $1)"` for Metal. On an array the layer follows as `uint($2)`, in `sample_compare` too |
 | `Texture2D all[]`, `ResourceDescriptorHeap` | Does not compile | `DescriptorHandle<Texture2D<float4>>` in the rows of a buffer, 8 bytes on both targets |
 | `RayDesc` beside a `DescriptorHandle` | Does not compile | Declare the struct with `__requirePrelude` |
 | `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH` | Ignored without a word | `accept_any_intersection(true)` in a function for Metal |

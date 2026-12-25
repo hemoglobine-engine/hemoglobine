@@ -9,30 +9,31 @@ priv const TREE_BLOCK_SIZE: u64 = 4
 
 priv struct InstanceList { buffers: platform.RingBuffer, ids: Vec<u32>, count: u64 }
 
+// The trees in the map of one cascade of the sun.
+priv struct ShadowList { trees: InstanceList, mask: LightMask, matrix: [f32; 16], is_current: bool = false }
+
 pub struct TreeRenderer {
     store: TreeStore
     pool: tile_streaming.BufferPool
     bounds: TreeBounds
     heights: Vec<f32>
     visible: InstanceList
-    shadow_casters: InstanceList
+    // One list for each cascade.
+    shadow_lists: Vec<ShadowList>
     chunks: Vec<u32> = []
     block_visible: Vec<bool> = []
     sort_keys: Vec<f32>
     found_ids: Vec<u32>
     bucket_starts: Vec<u32>
     felled: Vec<(u64, f32)> = []
-    shadow_mask: LightMask
-    shadow_matrix: [f32; 16]
-    shadow_map_is_current: bool = false
 }
 
 pub fn TreeRenderer.new(gpu: platform.Gpu, move trees: TreeStore, move highs: Vec<f32>, tree_bounds: TreeBounds) -> TreeRenderer needs { platform.Rt } {
     assert platform.shader_size<TreeData>() == FLOATS_PER_TREE * 4
     let most = std.num.max(trees.trees.len() / FLOATS_PER_TREE, 1)
     TreeRenderer {
-        pool: tile_streaming.BufferPool.new(gpu, FLOATS_PER_TREE * 4, trees.offsets.len(), 16384), store: trees, bounds: tree_bounds, heights: highs, visible: InstanceList.new(gpu, most), shadow_casters: InstanceList.new(gpu, most)
-        shadow_mask: LightMask { rows: [0; 64], matrix: [0.0; 12] }, shadow_matrix: [0.0; 16],
+        pool: tile_streaming.BufferPool.new(gpu, FLOATS_PER_TREE * 4, trees.offsets.len(), 16384), store: trees, bounds: tree_bounds, heights: highs, visible: InstanceList.new(gpu, most)
+        shadow_lists: [ShadowList { trees: InstanceList.new(gpu, most), mask: LightMask { rows: [0; 64], matrix: [0.0; 12] }, matrix: [0.0; 16] } for _ in 0..shadows.CASCADE_COUNT]
         sort_keys: Vec.filled(most, 0.0), found_ids: Vec.filled(most, 0), bucket_starts: Vec.filled(SORT_BUCKETS + 1, 0),
     }
 }
@@ -44,33 +45,36 @@ pub fn TreeRenderer.update_visible(mut tree_renderer: TreeRenderer, gpu: platfor
     tree_renderer.visible.upload(n)
 }
 
+// Once for each cascade whose pass is open. `light` is the view of the sun for the same cascade.
+// The trees fill the whole map, and not only the part that the camera sees now, because the map stays when the camera turns.
 pub fn TreeRenderer.update_shadow_casters(
-    mut tree_renderer: TreeRenderer, gpu: platform.Gpu, view: camera.View, light: camera.View, sun: math.Vec3, terrain: landscape.Terrain, redraw: bool, hidden: (math.Vec2, math.Vec2) -> bool
+    mut tree_renderer: TreeRenderer, gpu: platform.Gpu, view: camera.View, light: camera.View, sun: math.Vec3, terrain: landscape.Terrain, redraw: bool, hidden: (math.Vec2, math.Vec2) -> bool, cascade: u64 = 0
 ) needs { platform.Rt } {
-    let needed = LightMask.new(view, light, terrain, tree_renderer.bounds.height)
-    if tree_renderer.shadow_map_is_current && !redraw && tree_renderer.has_shadow_matrix(light) && tree_renderer.shadow_mask.contains(needed) { return }
+    let needed = LightMask.new(light, light, terrain, tree_renderer.bounds.height)
+    if tree_renderer.shadow_lists[cascade].is_current && !redraw && tree_renderer.shadow_lists[cascade].has_matrix(light) && tree_renderer.shadow_lists[cascade].mask.contains(needed) { return }
     let lit = needed.grown()
     let n = tree_renderer.collect_shadow_casters(gpu, view.cam.eye, hidden, lit, sun)
-    bucket_sort(tree_renderer.found_ids, tree_renderer.sort_keys, mut tree_renderer.bucket_starts, n, SORT_BUCKETS / 16, mut tree_renderer.shadow_casters.ids)
-    tree_renderer.shadow_casters.upload(n)
-    for i in 0..16 { tree_renderer.shadow_matrix[i] = light.constants[i] }
-    tree_renderer.shadow_mask = move lit
-    tree_renderer.shadow_map_is_current = false
+    bucket_sort(tree_renderer.found_ids, tree_renderer.sort_keys, mut tree_renderer.bucket_starts, n, SORT_BUCKETS / 16, mut tree_renderer.shadow_lists[cascade].trees.ids)
+    tree_renderer.shadow_lists[cascade].trees.upload(n)
+    for i in 0..16 { tree_renderer.shadow_lists[cascade].matrix[i] = light.constants[i] }
+    tree_renderer.shadow_lists[cascade].mask = move lit
+    tree_renderer.shadow_lists[cascade].is_current = false
 }
 
-priv fn TreeRenderer.has_shadow_matrix(tree_renderer: TreeRenderer, light: camera.View) -> bool {
-    for i in 0..16 { if tree_renderer.shadow_matrix[i] != light.constants[i] { return false } }
+priv fn ShadowList.has_matrix(list: ShadowList, light: camera.View) -> bool {
+    for i in 0..16 { if list.matrix[i] != light.constants[i] { return false } }
     true
 }
 
-pub fn TreeRenderer.needs_shadow_draw(tree_renderer: TreeRenderer) -> bool { !tree_renderer.shadow_map_is_current }
-pub fn TreeRenderer.mark_shadow_map_drawn(mut tree_renderer: TreeRenderer) { tree_renderer.shadow_map_is_current = true }
+// True after `fell` and `regrow` too. The renderer does not know these trees, so the game calls its `renew_shadows` then.
+pub fn TreeRenderer.needs_shadow_draw(tree_renderer: TreeRenderer, cascade: u64 = 0) -> bool { !tree_renderer.shadow_lists[cascade].is_current }
+pub fn TreeRenderer.mark_shadow_map_drawn(mut tree_renderer: TreeRenderer, cascade: u64 = 0) { tree_renderer.shadow_lists[cascade].is_current = true }
 
-pub fn TreeRenderer.count(tree_renderer: TreeRenderer, tree_pass: TreePass) -> u64 { if tree_pass == .Camera { tree_renderer.visible.count } else { tree_renderer.shadow_casters.count } }
+pub fn TreeRenderer.count(tree_renderer: TreeRenderer, tree_pass: TreePass, cascade: u64 = 0) -> u64 { if tree_pass == .Camera { tree_renderer.visible.count } else { tree_renderer.shadow_lists[cascade].trees.count } }
 pub fn TreeRenderer.usage(tree_renderer: TreeRenderer) -> (u64, u64) { tree_renderer.pool.usage() }
 
-pub fn TreeRenderer.bind_vertex(tree_renderer: TreeRenderer, pass: platform.RenderPass, tree_pass: TreePass, ids: u64, list: u64) needs { platform.Rt } {
-    pass.set_vertex_buffer(ids, if tree_pass == .Camera { tree_renderer.visible.buffers.current_buffer() } else { tree_renderer.shadow_casters.buffers.current_buffer() }, 0)
+pub fn TreeRenderer.bind_vertex(tree_renderer: TreeRenderer, pass: platform.RenderPass, tree_pass: TreePass, ids: u64, list: u64, cascade: u64 = 0) needs { platform.Rt } {
+    pass.set_vertex_buffer(ids, if tree_pass == .Camera { tree_renderer.visible.buffers.current_buffer() } else { tree_renderer.shadow_lists[cascade].trees.buffers.current_buffer() }, 0)
     pass.set_vertex_buffer(list, tree_renderer.pool.buffer, 0)
 }
 
@@ -249,7 +253,7 @@ priv fn TreeRenderer.set_scale(mut tree_renderer: TreeRenderer, i: u64, k: f32) 
     let foot = std.simd.f32x4.to_array(tree.foot)
     let scaled = TreeData { foot: platform.float4(foot[0], foot[1], foot[2], k), ..tree }
     let _ = scaled.write_floats(i * FLOATS_PER_TREE, mut tree_renderer.store.trees)
-    tree_renderer.shadow_map_is_current = false
+    for shadow_list in mut tree_renderer.shadow_lists { shadow_list.is_current = false }
     let q = tree_renderer.store.chunk_at(foot[0], foot[2])
     if tree_renderer.pool.find(q) is .Some(at) {
         tree_renderer.pool.buffer.write_values((at.to_u64() + i - tree_renderer.store.offsets[q].to_u64()) * FLOATS_PER_TREE * 4, [scaled])
