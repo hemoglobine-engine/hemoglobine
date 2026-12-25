@@ -169,6 +169,38 @@ app.renderer.unload_models("harbor")
 - The glass in a Forma model is transparent without any setting.
 - The renderer sorts transparent models and glass from far to near. Two transparent things that cross each other can show in the wrong order.
 
+### Things that come and go
+
+A game keeps its enemies, coins and buildings in lists that grow and shrink. An `InstanceSet` shows such a list without any handle in the game:
+
+```blood
+let enemy_models = model_renderer.InstanceSet.new()
+
+enemy_models.begin()
+for enemy in game.enemies {
+    let _ = enemy_models.show(mut app.renderer.instances, model_renderer.ModelInstance { model: enemy_model, position: enemy.position.at(app.steps.fraction), is_moving: true })
+}
+enemy_models.end(mut app.renderer.instances)
+```
+
+- `show` puts one instance into the picture. `end` removes what this frame did not show. So a dead enemy, a sold building or a loaded save needs no code of its own.
+- Each `show` gives the whole instance: nothing stays from the frame before. A hidden thing is a thing that the game does not show.
+- One thing may show several instances, for example a body and a head.
+- `show` returns a handle for this frame, for example to pose a figure: `app.renderer.instances.update(handle) { mut instance => skin.pose(rig, clips, mut instance.pose) }`. The next frame can give the same handle to another thing.
+- The set uses its instances again. After the first frames `show` and `end` ask for no memory, and neither do `instances.add` and `instances.remove`.
+
+The same set also holds a level that stays the same:
+
+```blood
+let level_models = model_renderer.InstanceSet.new()
+let door = level_models.add(mut app.renderer.instances, model_renderer.ModelInstance { model: shapes.box, position })
+level_models.clear(mut app.renderer.instances)
+```
+
+- An instance from `add` stays until `clear`, and its handle is valid that long. `begin` and `end` do not touch it.
+- `clear` removes everything of the set. Use one set for each level, and the next level can use the same models.
+- `samples/outpost` shows its buildings and workers this way, `samples/crates` its loose things, and `samples/starter` its coins.
+
 ## Ground and water
 
 ```blood
@@ -612,6 +644,24 @@ let _ = app.renderer.instances.add(wall)
 - The plane is flat and shows only its upper side.
 - `axis_scale` works for each model and comes on top of `scale`.
 
+## A picture of a model for a button
+
+`model_picture` draws one model into a picture for a build menu, an inventory or a shop:
+
+```blood
+let pixels = std.f32.round(64.0 * app.canvas.scale).to_u64()
+let picture = app.renderer.model_picture(flat_renderer.ModelPicture { model: crate_model, width: pixels, height: pixels })
+app.canvas.draw_image(picture, x, y, 64.0, 64.0, [0.0, 0.0, 1.0, 1.0], ui.Color { r: 1.0, g: 1.0, b: 1.0 })
+```
+
+- Ask for the picture in each frame that shows it, between `begin_scene` and `present`. The renderer draws it once and keeps it.
+- `width` and `height` are window pixels. Multiply canvas units by `Canvas.scale`, and the picture is sharp on each screen.
+- The model always fits into the picture, and the background is transparent. The light comes from the upper left and does not depend on the scene.
+- `heading` and `pitch` are the direction of the camera in degrees, as in `Camera.orbit`. `tint` and `axis_scale` work as for an instance.
+- `turn` turns the model, in degrees. A new `turn` draws the same picture again, so a model can turn all the time: `turn: app.frame_time.total_seconds.to_f32() * 40.0`. A new value of another field makes one more picture.
+- Do not keep the texture: a picture that nobody asks for goes away after some time, and also when its model is unloaded.
+- `samples/outpost` shows its buildings this way.
+
 ## Light, flash and outline of an instance
 
 These fields of `ModelInstance` say "this thing here". Each one works for each model, also for a transparent one.
@@ -633,6 +683,54 @@ app.renderer.instances.update(hovered) { mut instance => instance.outline = .Som
 - Instances with the same `owner_id` share one line, for example the body and the head of a figure. With `owner_id` 0 each instance has its own line.
 - A frame without an outline costs nothing, and a frame without a flash and without emissive light costs nothing.
 - `samples/tactics` has outlines and a flash, and the lanterns of `samples/short_story` give light.
+
+## Lamps
+
+```blood
+app.renderer.lights.add_static("kitchen", lighting.Light.lamp(position))
+app.renderer.lights.add_dynamic(lighting.Light.torch(hand_position))
+app.renderer.lights.add_dynamic(lighting.Light { owner_id: CAR_OWNER, ..lighting.Light.headlight(position, direction) })
+```
+
+- A static light stays, and `set_enabled` turns it on and off by its id. A dynamic light lasts for one frame.
+- A surface that faces the light gets `color / (distance² + 0.15)`, so half as much at 1.4 times the distance. The sun at noon has about 3, and the moon less than 0.1.
+- `range` only ends the light: it takes about 12 % at the middle of the range and all at the end. A larger `range` makes a lamp reach farther, not brighter.
+- The colours of the three lights, for the brightest channel:
+
+| Light | `color` | At 1 m | At 3 m | At 10 m | `range` |
+|---|---|---|---|---|---|
+| `lamp`, for a room | 1.5 | 1.3 | 0.15 | | 7 m |
+| `torch`, a flame in the hand | 2.6 | 2.2 | 0.28 | | 9 m |
+| `headlight`, a beam | 16 | 14 | 1.7 | 0.16 | 45 m |
+
+- `cone_angle` is the angle from the middle of a beam to its rim, in radians. The beam gets weaker toward the rim. An angle of 0 gives light to all sides.
+- `is_omnidirectional` also gives shadows above the lamp. Leave it off for a lamp below a ceiling, and it needs less.
+- The nearest 12 lamps count. `app.renderer.lights.dropped_count` says how many were left out.
+
+## Posing a figure of rigid parts
+
+`skeleton.RigidSkin` moves the parts of a model that has one part for each joint, such as a door or a wooden figure:
+
+```blood
+let skin = skeleton.RigidSkin.new(rig, app.renderer.model_draws.part_names(model))?
+app.renderer.instances.update(figure) { mut instance => skin.pose(rig, [(walk_clip, seconds, 1.0)], mut instance.pose) }
+```
+
+A game that places the joints itself calls the two halves of `pose` and changes the joints between them:
+
+```blood
+let head = rig.get_bone("head")?
+skin.sample(rig, [(walk_clip, seconds, 1.0)])
+let neck = skin.joint(head)
+skin.set_joint(head, skeleton.BoneTransform { position: neck.position, rotation: neck.rotation.mul(look_rotation) })
+app.renderer.instances.update(figure) { mut instance => skin.write_pose(mut instance.pose) }
+```
+
+- A joint is a place and a rotation in the space of the model: metres from the origin of the model. So `joint` also says where a hand holds a tool.
+- Without a clip, `sample(rig, [])` gives the rest pose.
+- `set_joint` moves only this joint. Set the joints below it too, for example the hand after the arm.
+- `ModelInstance.pose` holds something else: how far each part moved from its rest pose. `write_pose` calculates that. Do not write joints into `pose` yourself.
+- A model without a rig file gets its rig from `skeleton.Rig.from_joints(joints, [])`, with one joint for each part.
 
 ## Exposure
 
@@ -671,6 +769,7 @@ A decal is a picture on a wall or on the ground: a poster, a sign, a stain, a bu
 ```blood
 let textures = app.renderer.load_decal_textures("harbor", "assets/pictures", ["poster.png"])?
 let poster = app.renderer.decals.add(flat_renderer.Decal { texture: textures[0], position, normal, width: 0.6, height: 0.8 })
+app.renderer.decals.update(poster, flat_renderer.Decal { texture: textures[0], position: new_position, normal, width: 0.6, height: 0.8 })
 app.renderer.decals.remove(poster)
 app.renderer.unload_decal_textures("harbor")
 ```
@@ -679,9 +778,25 @@ app.renderer.unload_decal_textures("harbor")
 - A decal lies on all solid models within `depth`, so it follows uneven ground. It does not lie on transparent models and glass. Keep `depth` small where people walk, because it also lies on what moves through it.
 - It gets the light, the shadows and the shine of the surface. The transparent parts of the picture show the surface.
 - On a wall the top of the picture is up, and on the ground it is north. `rotation` turns it around `normal`, in radians.
-- A later decal covers an earlier one.
+- A later decal covers an earlier one. `update` moves or changes a decal and keeps its place in this order.
 - `unload_decal_textures` also removes each decal that shows a picture of the group.
 - A frame draws the nearest 256 decals in view. `app.renderer.decals.dropped_count` says how many it left out, and `App` writes one warning into the log.
+
+### A round shadow below a figure
+
+The shadow of the sun lies to the side, so in a jump nobody sees where the figure will land. A soft round shadow straight below it shows the place:
+
+```blood
+app.renderer.decals.add_blob_shadow(flat_renderer.BlobShadow { ground_position, height: feet.y - ground_position.y, radius: 0.4 })
+```
+
+- Call it in each frame before `present`. It lasts for one frame, like `lights.add_dynamic`.
+- `ground_position` is the point of the ground straight below the figure. `height` is how high the feet are above it.
+- The shadow is strongest on the ground, with `opacity`. It gets weaker with the height and is gone at `fade_height`. Take a `fade_height` well above the highest jump.
+- On a slope, `ground_normal` tilts it.
+- It lies on what is within 15 cm above and below `ground_position`, so it does not darken the figure in the air.
+- These shadows do not count for the limit of 256 decals.
+- `samples/starter` has one below the ball.
 
 ## Particles, lines and your own drawing in the scene
 
