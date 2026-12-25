@@ -29,6 +29,8 @@ samples/room/run.sh
 samples/animation/run.sh
 ```
 
+`samples/studio/run.sh live [NAME]` opens the animation studio. It plays each clip, shows its keys, foot contacts and faults, and changes the source with the mouse. A clip, a prop or a style that changes on disk is loaded again at once. `samples/studio/run.sh --help` lists the options.
+
 `samples/bags` shows four kinds of inventory in the terminal: a case with cells, a belt with slots, a heap, and places on a body.
 
 ```zsh
