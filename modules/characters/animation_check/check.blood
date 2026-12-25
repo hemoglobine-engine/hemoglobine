@@ -80,7 +80,40 @@ fn sorted_faults(mut list: Vec<Worst>) -> Vec<Fault> {
     [Fault { kind: w.kind, what: w.what.clone(), time: w.time, value: w.value, limit: w.limit, unit: w.unit.clone() } for w in list]
 }
 
+priv const SAMPLE_RATE: f32 = 240.0
+priv const MOTION_WINDOW: u64 = 4
+
+priv fn animation.Clip.sampled(clip: animation.Clip) -> animation.Clip {
+    if clip.count < 2 { return clip.clone() }
+    let last = clip.count - 1
+    let spans = std.num.max(std.f32.round(clip.duration() * SAMPLE_RATE).to_u64(), 1)
+    let out = animation.Clip { step: clip.duration() / spans.to_f32(), count: spans + 1, angles: Vec.with_capacity((spans + 1) * clip.width), roots: Vec.with_capacity(spans + 1), ..clip.clone() }
+    for f in 0..=spans {
+        let at = f.to_f32() * last.to_f32() / spans.to_f32()
+        let a = std.num.min(std.f32.floor(at).to_u64(), last - 1)
+        let share = at - a.to_f32()
+        for i in 0..clip.width { out.angles.push(std.f32.lerp(clip.angles[a * clip.width + i], clip.angles[(a + 1) * clip.width + i], share)) }
+        out.roots.push(clip.roots[a].lerp(clip.roots[a + 1], share))
+    }
+    out
+}
+
+// A contact ends on a frame, but the foot can carry up to half a frame longer.
+priv fn animation.Clip.with_wide_contacts(clip: animation.Clip, rim: f32) -> animation.Clip {
+    let out = clip.clone()
+    let long = clip.duration()
+    for contact in clip.contacts { if clip.loops && contact.from <= 1.0e-4 { out.contacts.push(animation.Contact { foot: contact.foot, from: long - rim, to: long }) } }
+    for contact in mut out.contacts {
+        contact.from = std.f32.max(contact.from - rim, 0.0)
+        contact.to = std.f32.min(contact.to + rim, long)
+    }
+    out
+}
+
 pub fn check(rig: armature.Skeleton, clip: animation.Clip, props: [grip.Prop], limits: Limits) -> Report {
+    let rim = clip.step * 0.5
+    let clip = clip.sampled()
+    let carried = clip.with_wide_contacts(rim)
     let out = Report { name: clip.name.clone(), faults: [], peaks: [], worst_slide: 0.0, worst_reach: 0.0, worst_depth: 0.0, worst_balance: 0.0 }
     let list: Vec<Worst> = []
     joints(rig, clip, limits, mut list, mut out)
@@ -96,9 +129,9 @@ pub fn check(rig: armature.Skeleton, clip: animation.Clip, props: [grip.Prop], l
     reaches(rig, clip, poses, mut list, mut out)
     collisions(rig, clip, poses, props, limits, mut list, mut out)
     if !clip.airborne { ground(rig, clip, poses, limits, mut list) }
-    balance(rig, clip, poses, limits, mut list, mut out)
+    balance(rig, carried, poses, limits, mut list, mut out)
     let motion = if clip.hips_move { limits.motion.without_standing() } else { limits.motion }
-    let moments = body_moments(rig, clip, poses, props)
+    let moments = body_moments(rig, carried, poses, props)
     note_motion(moments, motion, mut list)
     if clip.loops { note_gait(moments, clip, limits.motion, mut list) }
     out.faults = sorted_faults(mut list)
@@ -108,6 +141,7 @@ pub fn check(rig: armature.Skeleton, clip: animation.Clip, props: [grip.Prop], l
 priv fn joints(rig: armature.Skeleton, clip: animation.Clip, limits: Limits, mut list: Vec<Worst>, mut out: Report) {
     let w = clip.width
     let turn = 180.0 / std.f32.PI
+    let window = clip.step * MOTION_WINDOW.to_f32()
     for g in limits.speeds { out.peaks.push((g.group.clone(), 0.0)) }
     for d in 3..w {
         let dof = rig.dofs[d]
@@ -120,19 +154,19 @@ priv fn joints(rig: armature.Skeleton, clip: animation.Clip, limits: Limits, mut
             sharp = g.acceleration * clip.effort * clip.effort
         } }
         let strained: u64 = 0
-        let last: f32 = 0.0
+        let speeds: Vec<f32> = []
         for f in 0..clip.count {
             let t = f.to_f32() * clip.step
             let x = clip.angles[f * w + d]
             note(mut list, .Limit, name, t, std.f32.max(dof.lo - x, x - dof.hi) * turn, 0.5, "degrees")
             let wide = dof.hi - dof.lo
             if wide > 0.3 && (x > dof.hi - wide * (1.0 - limits.strain) || x < dof.lo + wide * (1.0 - limits.strain)) && dof.lo < -0.02 { strained += 1 }
-            if f == 0 { continue }
-            let v = (x - clip.angles[(f - 1) * w + d]) / clip.step
+            if f < MOTION_WINDOW { continue }
+            let v = (x - clip.angles[(f - MOTION_WINDOW) * w + d]) / window
             for p in mut out.peaks { if p.0 == group { p.1 = std.f32.max(p.1, std.f32.abs(v)) } }
             note(mut list, .Speed, name, t, std.f32.abs(v), speed, "rad/s")
-            if f > 1 { note(mut list, .Jerk, name, t, std.f32.abs(v - last) / clip.step, sharp, "rad/s2") }
-            last = v
+            if speeds.len() >= MOTION_WINDOW { note(mut list, .Jerk, name, t, std.f32.abs(v - speeds[speeds.len() - MOTION_WINDOW]) / window, sharp, "rad/s2") }
+            speeds.push(v)
         }
         if group != "fingers" && strained * 2 > clip.count { note(mut list, .Strain, name, 0.0, strained.to_f32() / clip.count.to_f32() * 100.0, 50.0, "% of the clip at its limit") }
         if clip.loops { note(mut list, .Loop, name, clip.duration(), std.f32.abs(clip.angles[(clip.count - 1) * w + d] - clip.angles[d]) * turn, 0.6, "degrees") }
@@ -276,9 +310,10 @@ priv fn ground(rig: armature.Skeleton, clip: animation.Clip, poses: Vec<armature
 }
 
 priv fn balance(rig: armature.Skeleton, clip: animation.Clip, poses: Vec<armature.Pose>, limits: Limits, mut list: Vec<Worst>, mut out: Report) {
-    if poses.len() < 5 { return }
+    let reach = MOTION_WINDOW * 2
+    if poses.len() < reach * 2 + 1 { return }
     let masses: Vec<Vec<math.Vec3>> = [rig.mass_points(p) for p in poses]
-    for f in 2..poses.len() - 2 {
+    for f in reach..poses.len() - reach {
         let t = f.to_f32() * clip.step
         if clip.is_falling(t) || !clip.stays_grounded(t) { continue }
         let points: Vec<math.Vec3> = []
@@ -299,7 +334,8 @@ priv fn balance(rig: armature.Skeleton, clip: animation.Clip, poses: Vec<armatur
             }
         }
         if points.len() < 2 { continue }
-        let ground = ik.steady_pressure(rig, masses, f, clip.step)
+        let around: Vec<Vec<math.Vec3>> = [masses[f - reach + k * MOTION_WINDOW].clone() for k in 0..5]
+        let ground = ik.steady_pressure(rig, around, 2, clip.step * MOTION_WINDOW.to_f32())
         let push = ik.support_push(points, ground.at)
         let off = push.length() * ground.share()
         out.worst_balance = std.f32.max(out.worst_balance, off)

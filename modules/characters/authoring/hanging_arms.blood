@@ -1,0 +1,147 @@
+namespace authoring
+
+priv const GRAVITY: f32 = 9.81
+priv const ARM_PENDULUM: f32 = 0.43
+priv const ARM_TONE: f32 = 8.0
+priv const ARM_DAMPING: f32 = 6.0
+priv const STRONGEST_PULL: f32 = 12.0
+priv const FASTEST_SWING: f32 = 6.0
+priv const LEVEL_SHOULDERS: f32 = 0.3
+priv const PENDULUM_STEPS: u64 = 4
+
+priv struct Hanging { pub shoulders: Vec<math.Vec3>, pub headings: Vec<math.Quat>, pub touched: Vec<Option<math.Vec3>>, pub share: Vec<f32> }
+
+priv fn heading_of(chest: math.Quat, last: math.Quat) -> math.Quat {
+    let right = chest.mul_vec3(math.Vec3.X)
+    if std.f32.hypot(right.x, right.z) < LEVEL_SHOULDERS { last } else { math.Quat.from_rotation_y(std.f32.atan2(-right.z, right.x)) }
+}
+
+priv fn pull_at(points: [math.Vec3], f: u64, step: f32) -> math.Vec3 {
+    if points.len() < 3 { return math.Vec3.ZERO }
+    let mid = std.num.clamp(f, 1, points.len() - 2)
+    let bend = points[mid - 1].sub(points[mid].scale(2.0)).add(points[mid + 1]).scale(1.0 / (step * step))
+    let size = bend.length()
+    if size > STRONGEST_PULL { bend.scale(STRONGEST_PULL / size) } else { bend }
+}
+
+priv fn Hanging.directions(hanging: Hanging, step: f32, loops: bool) -> Vec<math.Vec3> {
+    let count = hanging.shoulders.len()
+    let out: Vec<math.Vec3> = Vec.filled(count, math.Vec3.NEG_Y)
+    let way = math.Vec3.NEG_Y
+    let speed = math.Vec3.ZERO
+    let h = step / PENDULUM_STEPS.to_f32()
+    let rounds: u64 = if loops { 3 } else { 1 }
+    for _ in 0..rounds { for f in 0..count {
+        if hanging.touched[f] is .Some(place) {
+            let toward = place.sub(hanging.shoulders[f]).normalize_or_zero()
+            speed = if f == 0 { math.Vec3.ZERO } else { toward.sub(way).scale(1.0 / step) }
+            if speed.length() > FASTEST_SWING { speed = speed.scale(FASTEST_SWING / speed.length()) }
+            way = toward
+        } else {
+            let pull = pull_at(hanging.shoulders, f, step)
+            let force = math.Vec3.new(-pull.x, -GRAVITY - pull.y, -pull.z).scale(1.0 / ARM_PENDULUM).add(math.Vec3.NEG_Y.scale(ARM_TONE))
+            for _ in 0..PENDULUM_STEPS {
+                speed = speed.add(force.sub(way.scale(force.dot(way))).sub(speed.scale(ARM_DAMPING)).scale(h))
+                speed = speed.sub(way.scale(speed.dot(way)))
+                way = way.add(speed.scale(h)).normalize_or_zero()
+            }
+        }
+        out[f] = way
+    } }
+    out
+}
+
+fn Plan.loose_share(plan: Plan, hand: u64, t: f32) -> f32 {
+    let k = plan.key_at(t)
+    let next = std.num.min(k + 1, plan.keys.len() - 1)
+    let (now, then) = (plan.keys[k].loose[hand], plan.keys[next].loose[hand])
+    if now == then { return if now { 1.0 } else { 0.0 } }
+    if plan.keys[k].hands[hand].is_some() || plan.keys[next].hands[hand].is_some() { return 1.0 }
+    let u = std.f32.smoothstep(plan.keys[k].leaves, plan.keys[next].time, t)
+    if then { u } else { 1.0 - u }
+}
+
+fn Plan.hang_arms(plan: Plan, kit: Kit, spans: [Span], times: [f32], step: f32, mut problems: Vec<ik.Problem>, mut frames: Vec<Vec<f32>>) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let chest = rig.sites[rig.site("chest")?.to_u64()].bone.to_u64()
+    let body = ik.body_dofs(rig)
+    let pose = rig.rest_pose()
+    rig.apply(plan.posture, mut pose)
+    let standing = [own.q for own in pose.global]
+    for hand in 0..rig.hands.len() {
+        if !plan.keys.any({ key => key.loose[hand] }) { continue }
+        for limb in rig.limbs {
+            if limb.end != rig.hands[hand].bone { continue }
+            let root = limb.root.to_u64()
+            let hanging = Hanging { shoulders: [], headings: [], touched: [], share: [] }
+            let heading = math.Quat.IDENTITY
+            for f in 0..frames.len() {
+                rig.apply(frames[f], mut pose)
+                heading = heading_of(pose.global[chest].q, heading)
+                let held: f32 = 0.0
+                let place: Option<math.Vec3> = .None
+                for s in spans { if s.hand == hand {
+                    let w = plan.pull_of(s, times[f], kit.style.ramp)
+                    held = std.f32.max(held, w)
+                    if w >= 1.0 {
+                        let to = plan.target(kit, hand, s.data, std.f32.clamp(times[f], s.from, s.to))?.to
+                        place = .Some(if to.bone == ik.NONE { to.local.p } else { pose.global[to.bone.to_u64()].point(to.local.p) })
+                    }
+                } }
+                hanging.shoulders.push(pose.global[root].p)
+                hanging.headings.push(heading)
+                hanging.touched.push(place)
+                hanging.share.push((1.0 - held) * plan.loose_share(hand, times[f]))
+            }
+            let ways = hanging.directions(step, plan.loops)
+            for f in 0..frames.len() {
+                let share = hanging.share[f]
+                if share <= 0.0 { continue }
+                let angles = frames[f].clone()
+                for d in 0..angles.len() { if body[d] && plan.parts[d] == LIMB_PARTS + hand { angles[d] = plan.posture[d] } }
+                rig.apply(angles, mut pose)
+                let parent = pose.global[rig.bones[root].parent.to_u64()].q
+                let hangs = math.Quat.from_rotation_arc(math.Vec3.NEG_Y, ways[f]).mul(hanging.headings[f]).mul(standing[root])
+                rig.bones[root].angles(parent.conjugate().mul(hangs).normalize_or_identity(), mut angles)
+                rig.clamp_bone(mut angles, root)
+                for d in 0..angles.len() { if body[d] && plan.parts[d] == LIMB_PARTS + hand {
+                    frames[f][d] = std.f32.lerp(frames[f][d], angles[d], share)
+                    problems[f].reference[d] = frames[f][d]
+                } }
+            }
+        }
+    }
+}
+
+priv const FLAT_WRIST: f32 = 1.05
+priv const MOST_ROLL: f32 = 0.6
+
+fn Plan.lay_palms(plan: Plan, kit: Kit, spans: [Span], times: [f32], frames: Vec<Vec<f32>>, mut problems: Vec<ik.Problem>) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let chest = rig.sites[rig.site("chest")?.to_u64()].bone.to_u64()
+    let pose = rig.rest_pose()
+    for s in spans {
+        if !s.data.lies_flat() { continue }
+        let own: view armature.Hand = rig.hands[s.hand]
+        let palm = rig.sites[own.palm.to_u64()].local
+        let knuckle = rig.bones[own.fingers[0].bones[0].to_u64()].rest.sub(rig.bones[own.bone.to_u64()].rest).sub(palm.p).length()
+        let inward = if palm.q.mul_vec3(math.Vec3.NEG_Z).x > 0.0 { 1.0 } else { -1.0 }
+        for limb in rig.limbs {
+            if limb.end != own.bone { continue }
+            let heading = math.Quat.IDENTITY
+            for f in 0..frames.len() {
+                let w = plan.pull_of(s, times[f], kit.style.ramp)
+                if w <= 0.0 { continue }
+                rig.apply(frames[f], mut pose)
+                heading = heading_of(pose.global[chest].q, heading)
+                let place = armature.vec3(s.data.at, math.Vec3.ZERO)
+                let line = pose.global[limb.root.to_u64()].p.sub(place).normalize_or_zero()
+                let roll = std.f32.clamp(std.f32.asin(std.f32.clamp(line.y, -1.0, 1.0)) - FLAT_WRIST, 0.0, MOST_ROLL)
+                let flat = armature.frame_of(math.Vec3.NEG_Y, heading.mul_vec3(math.Vec3.X.scale(inward)))
+                let rolled = math.Quat.from_axis_angle(heading.mul_vec3(math.Vec3.X), -roll).mul(flat)
+                let high = place.add(math.Vec3.Y.scale(knuckle * std.f32.sin(roll) + s.approach(times[f]).away))
+                problems[f].goals.push(ik.Goal.new(ik.Anchor.site(rig, own.palm), ik.Anchor.world(armature.Transform { p: high, q: rolled }), 90.0 * w * CONTACT, 4.0 * w * CONTACT))
+            }
+        }
+    }
+}
