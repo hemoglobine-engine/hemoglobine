@@ -46,7 +46,7 @@ A new game needs the core modules. Take the others one by one when the game need
 | `ik` | Goals, looks, contacts, balance and collision between capsules. A solver for one pose, a solver for a whole clip, a fast solver for one limb | `armature` |
 | `grip` | Props with shapes, points and grips. Fingers that touch a grip point or close until they touch, and gestures of an empty hand | `armature`, `data_tables`, `ik` |
 | `contact_sheet` | Pictures without a graphics card: capsules, blocks, triangles, several views in one picture | `armature` |
-| `animation` | Clips of joint angles, events, root motion, blend spaces, masks, layers, a state machine, inertialization, foot IK, aim, recoil, the view of the first person | `armature`, `data_tables`, `ik` |
+| `animation` | Clips of joint angles, events, root motion, blend spaces, masks, layers, a state machine, inertialization, foot IK, aim, recoil, the view of the first person, a strap that hangs between two points of a prop and turns clear of arms and props | `armature`, `data_tables`, `ik` |
 | `authoring` | Goals and contacts in time become clips: key poses, timing by a style, the solver over the whole clip | `animation`, `armature`, `data_tables`, `grip`, `ik` |
 | `animation_check` | Measures a clip and names each fault: limits, speed, pops, sliding feet, missed goals, penetration, balance | `animation`, `armature`, `grip`, `ik` |
 | `models` | `.body` models, their levels of detail, and texture coordinates for a model that has textures | |

@@ -1,0 +1,148 @@
+namespace animation
+
+@derive(Copy) pub struct StrapObstacle { pub from: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, pub to: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, pub radius: f32 = 0.0 }
+
+@derive(std.Json) pub struct StrapData {
+    pub half_width: f32 = 0.0125
+    pub thickness: f32 = 0.005
+    pub most_turn: f32 = 110.0
+    pub halflife: f32 = 0.035
+}
+
+pub struct Strap { pub data: StrapData, points: Vec<math.Vec3>, frame: armature.Transform, length: f32, reach: f32 }
+
+@derive(std.Json, Copy) pub struct StrapSwing { pub turn: Spring = Spring {}, pub settled: bool = false }
+
+pub const MAX_STRAP_OBSTACLES: u64 = 16
+priv const STRAP_ANGLES: u64 = 31
+priv const STRAP_REFINEMENTS: u64 = 6
+priv const FULL_WEIGHT_TILT: f32 = 0.75
+priv const OVERLAP_COST: f32 = 400.0
+priv const CROSSING_COST: f32 = 30.0
+
+pub fn StrapObstacle.transformed(obstacle: StrapObstacle, by: armature.Transform) -> StrapObstacle {
+    StrapObstacle { from: by.point(obstacle.from), to: by.point(obstacle.to), radius: obstacle.radius }
+}
+
+pub fn Strap.new(path: [math.Vec3], data: StrapData) -> Strap {
+    let start = path[0]
+    let line = path[path.len() - 1].sub(start)
+    let axis = line.normalize_or_zero()
+    let sag = math.Vec3.ZERO
+    for p in path {
+        let out = p.sub(start)
+        sag = sag.add(out.sub(axis.scale(out.dot(axis))))
+    }
+    let frame = armature.Transform { p: start, q: armature.frame_of(axis.neg(), axis.cross(sag)) }
+    let into = frame.inverse()
+    let length = line.length()
+    let points: Vec<math.Vec3> = []
+    let reach: f32 = 0.0
+    for p in path {
+        let point = into.point(p)
+        reach = std.f32.max(reach, point.distance(math.Vec3.new(0.0, 0.0, std.f32.clamp(point.z, 0.0, length))))
+        points.push(point)
+    }
+    Strap { data: data.clone(), points: move points, frame, length, reach }
+}
+
+priv fn Strap.clearance(strap: Strap) -> f32 { strap.data.half_width + strap.data.thickness }
+
+priv fn turned_back(p: math.Vec3, sine: f32, cosine: f32) -> math.Vec3 { math.Vec3.new(p.x * cosine + p.y * sine, p.y * cosine - p.x * sine, p.z) }
+
+priv fn Strap.overlap(strap: Strap, obstacles: [StrapObstacle], angle: f32) -> f32 {
+    let (sine, cosine) = std.f32.sin_cos(angle)
+    let total: f32 = 0.0
+    for obstacle in obstacles {
+        let from = turned_back(obstacle.from, sine, cosine)
+        let to = turned_back(obstacle.to, sine, cosine)
+        let room = obstacle.radius + strap.clearance()
+        let low = std.f32.min(from.z, to.z) - room
+        let high = std.f32.max(from.z, to.z) + room
+        let deepest: f32 = 0.0
+        for i in 1..strap.points.len() {
+            let a = strap.points[i - 1]
+            let b = strap.points[i]
+            if std.f32.max(a.z, b.z) < low || std.f32.min(a.z, b.z) > high { continue }
+            let (s, t) = ik.closest(a, b, from, to)
+            deepest = std.f32.max(deepest, room - a.lerp(b, s).distance(from.lerp(to, t)))
+        }
+        total += deepest
+    }
+    total
+}
+
+priv fn turn_cost(overlap: f32, angle: f32, hang: f32) -> f32 { overlap * OVERLAP_COST + std.f32.abs(angle - hang) }
+
+priv fn Strap.free_angle(strap: Strap, obstacles: [StrapObstacle], hang: f32, now: f32, crossing_cost: f32) -> f32 {
+    if obstacles.len() == 0 { return hang }
+    let most = strap.data.most_turn * RADIANS
+    let step = 2.0 * most / (STRAP_ANGLES - 1).to_f32()
+    let overlaps: [f32; 31] = [0.0; 31]
+    for k in 0..STRAP_ANGLES { overlaps[k] = strap.overlap(obstacles, k.to_f32() * step - most) }
+    let start = std.num.min(std.f32.floor(std.f32.max((now + most) / step + 0.5, 0.0)).to_u64(), STRAP_ANGLES - 1)
+    let best = start.to_f32() * step - most
+    let least = turn_cost(overlaps[start], best, hang)
+    let crossed: f32 = 0.0
+    for k in start + 1..STRAP_ANGLES {
+        crossed += overlaps[k - 1] * step * crossing_cost
+        let angle = k.to_f32() * step - most
+        let cost = turn_cost(overlaps[k], angle, hang) + crossed
+        if cost < least {
+            least = cost
+            best = angle
+        }
+    }
+    crossed = 0.0
+    for i in 1..start + 1 {
+        let k = start - i
+        crossed += overlaps[k + 1] * step * crossing_cost
+        let angle = k.to_f32() * step - most
+        let cost = turn_cost(overlaps[k], angle, hang) + crossed
+        if cost < least {
+            least = cost
+            best = angle
+        }
+    }
+    if std.f32.abs(best - hang) <= step && strap.overlap(obstacles, hang) <= 0.0 { return hang }
+    let low = std.f32.max(best - step, -most)
+    let high = std.f32.min(best + step, most)
+    for _ in 0..STRAP_REFINEMENTS {
+        let third = (high - low) / 3.0
+        let a = low + third
+        let b = high - third
+        if turn_cost(strap.overlap(obstacles, a), a, hang) <= turn_cost(strap.overlap(obstacles, b), b, hang) { high = b } else { low = a }
+    }
+    (low + high) * 0.5
+}
+
+pub fn StrapSwing.reset(mut swing: StrapSwing) { swing.settled = false }
+
+pub fn StrapSwing.step(mut swing: StrapSwing, strap: Strap, prop: armature.Transform, sway: f32, obstacles: [StrapObstacle], dt: f32) {
+    if !swing.settled { swing.turn = Spring {} }
+    let into = prop.mul(strap.frame).inverse()
+    let down = into.turn(math.Vec3.NEG_Y)
+    let most = strap.data.most_turn * RADIANS
+    let now = swing.turn.at
+    let weight = std.f32.min(std.f32.sqrt(down.x * down.x + down.y * down.y) / FULL_WEIGHT_TILT, 1.0)
+    let hang = std.f32.clamp(now + wrap(std.f32.atan2(down.y, down.x) - now) * weight + sway, -most, most)
+    let end = math.Vec3.new(0.0, 0.0, strap.length)
+    let near: [StrapObstacle; 16] = [StrapObstacle {}; 16]
+    let count: u64 = 0
+    for obstacle in obstacles {
+        if count == MAX_STRAP_OBSTACLES { break }
+        let local = obstacle.transformed(into)
+        let (s, t) = ik.closest(math.Vec3.ZERO, end, local.from, local.to)
+        if end.scale(s).distance(local.from.lerp(local.to, t)) > strap.reach + local.radius + strap.clearance() { continue }
+        near[count] = local
+        count += 1
+    }
+    let goal = strap.free_angle(near[0..count], hang, now, if swing.settled { CROSSING_COST } else { 0.0 })
+    if swing.settled { swing.turn.follow(goal, strap.data.halflife, dt) } else { swing.turn = Spring { at: goal } }
+    swing.settled = true
+}
+
+pub fn StrapSwing.offset(swing: StrapSwing, strap: Strap) -> armature.Transform {
+    let turn = armature.Transform { p: math.Vec3.ZERO, q: math.Quat.from_rotation_z(swing.turn.at) }
+    strap.frame.mul(turn).mul(strap.frame.inverse())
+}
