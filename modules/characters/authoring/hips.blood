@@ -1,0 +1,239 @@
+namespace authoring
+
+priv const GRAVITY: f32 = 9.81
+priv const KNEE_ANGLES: u64 = 48
+priv const LYING_HEIGHT: f32 = 0.12
+priv const LEG_SMOOTH: u64 = 6
+
+@derive(Copy) pub struct HipRange { pub high: f32, pub low: f32 }
+
+pub fn HipRange.height(range: HipRange, crouch: f32) -> f32 { std.f32.lerp(range.high, range.low, std.f32.clamp(crouch, 0.0, 1.0)) }
+
+pub fn HipRange.crouch(range: HipRange, height: f32) -> f32 { std.f32.clamp((range.high - height) / std.f32.max(range.high - range.low, 0.01), 0.0, 1.0) }
+
+@derive(Copy) pub struct Leg { pub root: u32, pub joint: u32, pub straight: f32, pub folded: f32, pub thigh: f32, pub kneel: f32 }
+
+pub fn leg_of(rig: armature.Skeleton, foot: u64) -> Option<Leg> {
+    for limb in rig.limbs {
+        if limb.end != rig.feet[foot].bone || rig.bones[limb.root.to_u64()].parent != 0 { continue }
+        let knee: view armature.Bone = rig.bones[limb.joint.to_u64()]
+        let thigh = knee.rest.sub(rig.bones[limb.root.to_u64()].rest)
+        let shin = rig.bones[limb.end.to_u64()].rest.sub(knee.rest)
+        let out = Leg { root: limb.root, joint: limb.joint, straight: 0.0, folded: std.f32.INFINITY, thigh: thigh.length(), kneel: 0.0 }
+        let dof = knee.dofs[0]
+        if dof == armature.NONE { return .None }
+        let limit = rig.dofs[dof.to_u64()]
+        for k in 0..=KNEE_ANGLES {
+            let angle = std.f32.lerp(limit.lo, limit.hi, k.to_f32() / KNEE_ANGLES.to_f32())
+            let far = thigh.add(armature.from_rotation_vector(knee.flex.scale(angle)).mul_vec3(shin)).length()
+            out.straight = std.f32.max(out.straight, far)
+            out.folded = std.f32.min(out.folded, far)
+        }
+        out.kneel = std.f32.clamp(std.f32.max(std.f32.abs(limit.lo), std.f32.abs(limit.hi)) - std.f32.HALF_PI, 0.0, std.f32.HALF_PI)
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn drop_of(length: f32, across: f32) -> f32 { std.f32.sqrt(std.f32.max(length * length - across * across, 0.0)) }
+
+pub fn hip_range(rig: armature.Skeleton, state: KeyState, at: math.Vec3) -> Option<HipRange> {
+    let turn = turn_of(rig, state.body, 0.0, 0.0, 0.0)
+    let stands = state.feet.any({ foot => foot.planted() })
+    let high = std.f32.INFINITY
+    let low = -std.f32.INFINITY
+    let kneels: u64 = 0
+    for f in 0..state.feet.len() {
+        let leg = leg_of(rig, f) ?? continue
+        let hip = turn.mul_vec3(rig.bones[leg.root.to_u64()].rest.sub(rig.bones[0].rest))
+        let on_knee = false
+        for rest in state.rests { if rest.bone == leg.joint || rest.bone == leg.root {
+            let knee = rest.ground()
+            let led = drop_of(leg.thigh, std.f32.hypot(at.x + hip.x - knee.x, at.z + hip.z - knee.z))
+            let (most, least) = if state.lead.is_some() && rest.place.is_some() { (led, led) } else { (leg.thigh, leg.thigh * std.f32.cos(leg.kneel)) }
+            high = std.f32.min(high, knee.y + most - hip.y)
+            low = std.f32.max(low, knee.y + least - hip.y)
+            on_knee = true
+            kneels += 1
+        } }
+        if on_knee || state.feet[f].free { continue }
+        let ankle = sole(rig, f, state.feet[f]).foot.p
+        let across = std.f32.hypot(at.x + hip.x - ankle.x, at.z + hip.z - ankle.z)
+        high = std.f32.min(high, ankle.y + drop_of(leg.straight, across) - hip.y)
+        if state.feet[f].planted() || !stands { low = std.f32.max(low, ankle.y + drop_of(leg.folded, across) - hip.y) }
+    }
+    if state.rests.len() > kneels && state.rests.any({ rest => rest.carries_trunk(rig) }) || low == -std.f32.INFINITY { return .None }
+    .Some(HipRange { high, low: std.f32.min(low, high) })
+}
+
+fn Rest.carries_trunk(rest: Rest, rig: armature.Skeleton) -> bool {
+    for f in 0..rig.feet.len() { if leg_of(rig, f) is .Some(leg) { if rig.under(rest.bone, leg.root) { return false } } }
+    true
+}
+
+fn KeyState.set_hips(mut state: KeyState, rig: armature.Skeleton, x: f32, z: f32, standing: f32) {
+    let at = math.Vec3.new(x, 0.0, z)
+    let height = if hip_range(rig, state, at) is .Some(range) { range.height(state.body.crouch) } else if state.rests.any({ rest => rest.carries_trunk(rig) }) { LYING_HEIGHT } else { standing }
+    state.hips = math.Vec3.new(x, height, z)
+}
+
+fn KeyState.over_knees(state: KeyState, rig: armature.Skeleton) -> Option<math.Vec2> {
+    if state.lead.is_some() || state.leans_on_hands() || state.rests.any({ rest => rest.carries_trunk(rig) }) { return .None }
+    let turn = turn_of(rig, state.body, 0.0, 0.0, 0.0)
+    let back = math.Quat.from_rotation_y(state.body.turn * DEGREE).mul_vec3(math.Vec3.Z)
+    let range = hip_range(rig, state, body_at(rig, state.feet)) ?? return .None
+    let count: f32 = 0.0
+    let legs: f32 = 0.0
+    let sum = math.Vec3.ZERO
+    for f in 0..state.feet.len() {
+        let leg = leg_of(rig, f) ?? continue
+        legs += 1.0
+        let hip = turn.mul_vec3(rig.bones[leg.root.to_u64()].rest.sub(rig.bones[0].rest))
+        for rest in state.rests { if (rest.bone == leg.joint || rest.bone == leg.root) && rest.place.is_some() {
+            let knee = rest.ground()
+            let lean = drop_of(leg.thigh, range.height(state.body.crouch) + hip.y - knee.y)
+            sum = sum.add(knee.add(back.scale(lean)).sub(hip))
+            count += 1.0
+        } }
+    }
+    if count == 0.0 || count < legs { .None } else { .Some(math.Vec2.new(sum.x / count, sum.z / count)) }
+}
+
+fn KeyState.place_hips(mut state: KeyState, rig: armature.Skeleton, standing: f32) {
+    let start = body_at(rig, state.feet)
+    let turn = turn_of(rig, state.body, 0.0, 0.0, 0.0)
+    let count: f32 = 0.0
+    let sum = math.Vec3.ZERO
+    for rest in state.rests { if rest.bone == 0 && rest.place.is_some() {
+        sum = sum.add(rest.ground().sub(turn.mul_vec3(rest.center)))
+        count += 1.0
+    } }
+    if count > 0.0 && state.lead.is_none() {
+        state.hips = sum.scale(1.0 / count)
+        return
+    }
+    let place = state.lead ?? state.over_knees(rig) ?? math.Vec2.new(start.x, start.z)
+    state.set_hips(rig, place.x, place.y, standing)
+}
+
+fn standing_crouch(rig: armature.Skeleton, state: KeyState, height: f32) -> f32 {
+    let range = hip_range(rig, state, body_at(rig, state.feet)) ?? return 0.0
+    range.crouch(height)
+}
+
+fn leg_travel(rig: armature.Skeleton) -> f32 {
+    for f in 0..rig.feet.len() { if leg_of(rig, f) is .Some(leg) { return std.f32.max(leg.straight - leg.folded, 0.01) } }
+    1.0
+}
+
+@derive(Copy) pub struct Arc { pub from: f32, pub to: f32, pub start: math.Vec3, pub end: math.Vec3, pub topples: bool, pub takes_off: bool, pub lands: bool }
+
+fn Arc.holds(arc: Arc, t: f32) -> bool { t > arc.from && t < arc.to }
+
+fn Arc.at(arc: Arc, t: f32) -> math.Vec3 {
+    let long = std.f32.max(arc.to - arc.from, 0.01)
+    let since = std.f32.clamp(t - arc.from, 0.0, long)
+    let u = since / long
+    let out = arc.start.lerp(arc.end, if arc.topples { u * u } else { u })
+    if arc.topples { return out }
+    if arc.takes_off && arc.lands { out.y += 0.5 * GRAVITY * (long * since - since * since) } else if arc.takes_off { out.y = arc.start.y + GRAVITY * (long * since - 0.5 * since * since) } else { out.y = arc.end.y + 0.5 * GRAVITY * (long * long - since * since) }
+    out
+}
+
+fn Arc.speed(arc: Arc, t: f32) -> math.Vec3 {
+    let near: f32 = 0.002
+    let a = std.f32.clamp(t, arc.from, arc.to - near)
+    arc.at(a + near).sub(arc.at(a)).scale(1.0 / near)
+}
+
+fn KeyState.leans_on_hands(state: KeyState) -> bool { state.hands.any({ hand => if hand is .Some(goal) { goal.data.contact } else { false } }) }
+
+fn KeyState.is_carried(state: KeyState) -> bool {
+    if state.rests.len() > 0 || state.leans_on_hands() { return true }
+    !state.airborne && state.feet.any({ foot => foot.planted() })
+}
+
+fn Plan.find_arcs(plan: Plan, rig: armature.Skeleton) -> Vec<Arc> {
+    let out: Vec<Arc> = []
+    let count = plan.keys.len()
+    if plan.loops { return out }
+    let before: Option<u64> = .None
+    let k: u64 = 0
+    while k < count {
+        if plan.keys[k].is_carried() {
+            before = .Some(k)
+            k += 1
+            continue
+        }
+        let first = k
+        while k < count && !plan.keys[k].is_carried() { k += 1 }
+        let topples = plan.keys[first].feet.any({ foot => foot.planted() })
+        let lands = k < count
+        if !lands && before.is_none() { break }
+        let from = if before is .Some(b) { plan.keys[b].leaves } else { plan.keys[first].time }
+        let to = if lands { plan.keys[k].time } else { plan.keys[count - 1].time }
+        let last = if lands { k } else { count - 1 }
+        let begin = before ?? first
+        let way = body_at(rig, plan.keys[last].feet).sub(body_at(rig, plan.keys[begin].feet))
+        let start = if before is .Some(b) { plan.keys[b].hips } else { plan.keys[k].hips.sub(way) }
+        let end = if lands { plan.keys[k].hips } else { start.add(way) }
+        out.push(Arc { from, to, start, end, topples, takes_off: before.is_some(), lands })
+    }
+    out
+}
+
+fn Plan.arc_at(plan: Plan, t: f32) -> Option<Arc> {
+    for arc in plan.arcs { if arc.holds(t) { return .Some(arc) } }
+    .None
+}
+
+fn Plan.arc_value(plan: Plan, dof: u64, t: f32) -> Option<f32> {
+    if dof > 2 { return .None }
+    let arc = plan.arc_at(t) ?? return .None
+    let at = arc.at(t)
+    if dof == 0 { .Some(at.x) } else if dof == 2 { .Some(at.z) } else if arc.topples { .None } else { .Some(at.y) }
+}
+
+fn Plan.arc_speed(plan: Plan, dof: u64, key: KeyState) -> Option<f32> {
+    if dof > 2 || key.leaves > key.time { return .None }
+    for arc in plan.arcs {
+        if arc.topples { continue }
+        if std.f32.abs(arc.from - key.time) > 1.0e-4 && std.f32.abs(arc.to - key.time) > 1.0e-4 { continue }
+        let speed = arc.speed(key.time)
+        return .Some(if dof == 0 { speed.x } else if dof == 1 { speed.y } else { speed.z })
+    }
+    .None
+}
+
+fn Plan.keep_leg_length(plan: Plan, kit: Kit, times: [f32], mut problems: Vec<ik.Problem>, mut frames: Vec<Vec<f32>>) {
+    let rig: view armature.Skeleton = kit.rig
+    let count = frames.len()
+    let legs = [leg_of(rig, f) for f in 0..rig.feet.len()]
+    let pose = rig.rest_pose()
+    let over: Vec<f32> = Vec.filled(count, 0.0)
+    for i in 0..count {
+        if plan.motion(HIPS_PART, times[i], kit.style.ramp).share <= 0.0 { continue }
+        rig.apply(frames[i], mut pose)
+        for f in 0..legs.len() { if legs[f] is .Some(leg) {
+            let foot = plan.foot_at(kit, f, times[i])
+            if !foot.planted { continue }
+            let ankle = sole(rig, f, foot.pose).foot.p
+            let hip = pose.global[leg.root.to_u64()].p
+            over[i] = std.f32.max(over[i], hip.y - ankle.y - drop_of(leg.straight, std.f32.hypot(hip.x - ankle.x, hip.z - ankle.z)))
+        } }
+    }
+    let wide: Vec<f32> = Vec.filled(count, 0.0)
+    for i in 0..count { for j in i - std.num.min(i, LEG_SMOOTH)..std.num.min(i + LEG_SMOOTH + 1, count) { wide[i] = std.f32.max(wide[i], over[j]) } }
+    for i in 0..count {
+        let sum: f32 = 0.0
+        let parts: f32 = 0.0
+        for j in i - std.num.min(i, LEG_SMOOTH)..std.num.min(i + LEG_SMOOTH + 1, count) {
+            let far = if j > i { j - i } else { i - j }
+            let part = 1.0 + std.f32.cos(std.f32.PI * far.to_f32() / (LEG_SMOOTH + 1).to_f32())
+            sum += part * wide[j]
+            parts += part
+        }
+        frames[i][1] -= sum / parts
+        problems[i].reference[1] -= sum / parts
+    }
+}
