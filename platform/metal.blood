@@ -36,6 +36,8 @@ pub fn PixelFormat.bytes_per_pixel(pixel_format: PixelFormat) -> u64 {
 @derive(Copy, Eq) pub enum Blend { Off, Alpha, PremultipliedAlpha, Additive, Multiply }
 @derive(Copy, Eq) pub enum PrimitiveType { Points, Lines, LineStrip, Triangles, TriangleStrip }
 @derive(Copy, Eq) pub enum CullMode { None, Front, Back }
+/// The CPU can read and write only `Shared` textures, and Metal compresses only `Private` ones. A `Memoryless` texture lives in one pass, which must clear and discard it.
+@derive(Copy, Eq) pub enum StorageMode { Shared, Private, Memoryless }
 @derive(Copy, Eq) pub enum CompareFunction { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always }
 
 pub struct Gpu { priv device: Id, priv queue: Id, pub name: str }
@@ -44,7 +46,7 @@ pub struct Gpu { priv device: Id, priv queue: Id, pub name: str }
 @derive(Copy) pub struct ShaderLibrary { priv id: Id }
 @derive(Copy) pub struct Pipeline { priv id: Id }
 @derive(Copy) pub struct DepthState { priv id: Id }
-@derive(Copy) pub struct Frame { priv command_buffer: Id, priv autorelease_pool: u64 }
+@derive(Copy) pub struct Frame { priv command_buffer: Id, priv autorelease_pool: u64, priv pass_timer: Option<PassTimer> = .None }
 @derive(Copy) pub struct RenderPass { priv encoder: Id }
 
 pub struct PipelineDescriptor {
@@ -55,6 +57,8 @@ pub struct PipelineDescriptor {
     pub blend: Blend = .Off
     pub blend_mask: u32 = 1
 }
+
+@derive(Copy, Eq) pub enum StoreAction { Discard, Store }
 
 @derive(Copy) pub struct ColorTarget { pub texture: Texture, pub clear_color: Option<ClearColor> = .None }
 
@@ -113,11 +117,11 @@ priv fn Buffer.create_larger(buffer: Buffer, bytes: u64) -> Buffer needs { Rt } 
 
 pub fn Buffer.free(buffer: Buffer) needs { Rt } { Rt.v(buffer.id, Rt.sel(c"release")) }
 
-pub fn Gpu.create_texture(gpu: Gpu, pixel_format: PixelFormat, w: u64, h: u64, target: bool, mips: bool) -> Texture needs { Rt } {
+pub fn Gpu.create_texture(gpu: Gpu, pixel_format: PixelFormat, w: u64, h: u64, target: bool, mips: bool, storage: StorageMode = .Shared) -> Texture needs { Rt } {
     let m: u8 = if mips { 1 } else { 0 }
     let d = Rt.o_uuub(Rt.cls(c"MTLTextureDescriptor"), Rt.sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), pixel_format.code(), w, h, m)
-    Rt.v_u(d, Rt.sel(c"setUsage:"), if target { 5 } else { 1 })
-    Rt.v_u(d, Rt.sel(c"setStorageMode:"), if pixel_format is .Depth32F { 2 } else { 0 })
+    Rt.v_u(d, Rt.sel(c"setUsage:"), if storage is .Memoryless { 4 } else if target { 5 } else { 1 })
+    Rt.v_u(d, Rt.sel(c"setStorageMode:"), match storage { .Shared => 0, .Private => 2, .Memoryless => 3 })
     Texture { id: Rt.o_o(gpu.device, Rt.sel(c"newTextureWithDescriptor:"), d), w, h, format: pixel_format }
 }
 
@@ -158,6 +162,8 @@ priv fn find_shader_function(library: ShaderLibrary, name: str) -> Id needs { Rt
 }
 
 pub fn Gpu.create_pipeline(gpu: Gpu, library: ShaderLibrary, descriptor: PipelineDescriptor) -> Pipeline needs { Rt } fails { GpuError } {
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
     let p = Rt.o(Rt.cls(c"MTLRenderPipelineDescriptor"), Rt.sel(c"new"))
     let corner = find_shader_function(library, descriptor.vertex_function)?
     Rt.v_o(p, Rt.sel(c"setVertexFunction:"), .Some(corner))
@@ -218,7 +224,9 @@ pub fn Gpu.begin_frame(gpu: Gpu) -> Frame needs { Rt } {
     Frame { command_buffer: Rt.o(gpu.queue, Rt.sel(c"commandBuffer")), autorelease_pool: pool }
 }
 
-pub fn Frame.begin_pass(frame: Frame, targets: [ColorTarget], depth: Option<Texture>, depth_clear: Option<f64>) -> RenderPass needs { Rt } {
+priv fn StoreAction.code(store_action: StoreAction) -> u64 { match store_action { .Discard => 0, .Store => 1 } }
+
+pub fn Frame.begin_pass(frame: Frame, targets: [ColorTarget], depth: Option<Texture>, depth_clear: Option<f64>, name: str = "pass", depth_store: StoreAction = .Store) -> RenderPass needs { Rt } {
     let d = Rt.o(Rt.cls(c"MTLRenderPassDescriptor"), Rt.sel(c"renderPassDescriptor"))
     let all = Rt.o(d, Rt.sel(c"colorAttachments"))
     for i in 0..targets.len() {
@@ -235,7 +243,7 @@ pub fn Frame.begin_pass(frame: Frame, targets: [ColorTarget], depth: Option<Text
     if depth is .Some(tex) {
         let a = Rt.o(d, Rt.sel(c"depthAttachment"))
         Rt.v_o(a, Rt.sel(c"setTexture:"), .Some(tex.id))
-        Rt.v_u(a, Rt.sel(c"setStoreAction:"), 1)
+        Rt.v_u(a, Rt.sel(c"setStoreAction:"), depth_store.code())
         if depth_clear is .Some(z) {
             Rt.v_u(a, Rt.sel(c"setLoadAction:"), 2)
             Rt.v_f(a, Rt.sel(c"setClearDepth:"), z)
@@ -243,6 +251,7 @@ pub fn Frame.begin_pass(frame: Frame, targets: [ColorTarget], depth: Option<Text
             Rt.v_u(a, Rt.sel(c"setLoadAction:"), 1)
         }
     }
+    if frame.pass_timer is .Some(timer) { timer.attach(d, name) }
     RenderPass { encoder: Rt.o_o(frame.command_buffer, Rt.sel(c"renderCommandEncoderWithDescriptor:"), d) }
 }
 

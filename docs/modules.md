@@ -26,7 +26,7 @@ A new game needs the core modules. Take the others one by one when the game need
 
 | Module | Concern | Uses |
 |---|---|---|
-| `platform` | macOS layer: Metal, window, keyboard, mouse, audio output, the files of the app, the folder for saves, memory and CPU usage | |
+| `platform` | macOS layer: Metal, GPU time of each render pass, window, keyboard, mouse, audio output, the files of the app, the folder for saves, memory and CPU usage | |
 | `timing` | Fixed time steps at a rate that the game picks, a time scale, and frame pacing | |
 | `frame_loop` | The frame loop of a window: two frames in flight, display sync, a pause while the window is hidden, a frame rate limit | `platform`, `timing` |
 | `controls` | Input actions, their key bindings, and key names for prompts | `platform` |

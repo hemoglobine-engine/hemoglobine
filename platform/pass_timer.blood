@@ -1,0 +1,77 @@
+namespace platform
+
+priv const MAX_TIMED_PASSES: u64 = 32
+priv const SAMPLES_PER_PASS: u64 = 4
+priv const AT_STAGE_BOUNDARY: u64 = 0
+priv const NANOSECONDS: f64 = 1.0e-9
+
+@derive(Copy) pub struct PassTimer { priv sample_buffer: Id, priv pass_names: Id }
+
+pub struct PassTime { pub name: str, pub vertex_seconds: f64, pub fragment_seconds: f64 }
+
+pub fn Gpu.create_pass_timer(gpu: Gpu) -> PassTimer needs { Rt } fails { GpuError } {
+    if Rt.b_u(gpu.device, Rt.sel(c"supportsCounterSampling:"), AT_STAGE_BOUNDARY) == 0 { fail GpuError { message: "${gpu.name} cannot time render passes" } }
+    let descriptor = Rt.o(Rt.cls(c"MTLCounterSampleBufferDescriptor"), Rt.sel(c"new"))
+    Rt.v_o(descriptor, Rt.sel(c"setCounterSet:"), .Some(gpu.find_timestamp_counters()?))
+    Rt.v_u(descriptor, Rt.sel(c"setStorageMode:"), 0)
+    Rt.v_u(descriptor, Rt.sel(c"setSampleCount:"), MAX_TIMED_PASSES * SAMPLES_PER_PASS)
+    let err: u64 = 0
+    let made = Rt.o_oe(gpu.device, Rt.sel(c"newCounterSampleBufferWithDescriptor:error:"), descriptor, mut err)
+    Rt.v(descriptor, Rt.sel(c"release"))
+    let .Some(sample_buffer) = made else { fail GpuError { message: "pass timer: ${error_text(err)}" } }
+    PassTimer { sample_buffer, pass_names: Rt.o(Rt.cls(c"NSMutableArray"), Rt.sel(c"new")) }
+}
+
+priv fn Gpu.find_timestamp_counters(gpu: Gpu) -> Id needs { Rt } fails { GpuError } {
+    if Rt.maybe(gpu.device, Rt.sel(c"counterSets")) is .Some(sets) {
+        for i in 0..Rt.u(sets, Rt.sel(c"count")) {
+            let counters = Rt.o_u(sets, Rt.sel(c"objectAtIndex:"), i)
+            if text_of(Rt.o(counters, Rt.sel(c"name"))) == "timestamp" { return counters }
+        }
+    }
+    fail GpuError { message: "${gpu.name} has no timestamp counters" }
+}
+
+priv fn text_of(string: Id) -> str needs { Rt } { Rt.cstr(string, Rt.sel(c"UTF8String")).to_str() ?? "?" }
+
+pub fn Gpu.begin_timed_frame(gpu: Gpu, timer: PassTimer) -> Frame needs { Rt } {
+    Rt.v(timer.pass_names, Rt.sel(c"removeAllObjects"))
+    Frame { pass_timer: .Some(timer), ..gpu.begin_frame() }
+}
+
+priv fn PassTimer.attach(timer: PassTimer, pass_descriptor: Id, name: str) needs { Rt } {
+    let index = Rt.u(timer.pass_names, Rt.sel(c"count"))
+    assert index < MAX_TIMED_PASSES
+    Rt.v_o(timer.pass_names, Rt.sel(c"addObject:"), .Some(ns_string(name)))
+    let attachment = Rt.o_u(Rt.o(pass_descriptor, Rt.sel(c"sampleBufferAttachments")), Rt.sel(c"objectAtIndexedSubscript:"), 0)
+    let first = index * SAMPLES_PER_PASS
+    Rt.v_o(attachment, Rt.sel(c"setSampleBuffer:"), .Some(timer.sample_buffer))
+    Rt.v_u(attachment, Rt.sel(c"setStartOfVertexSampleIndex:"), first)
+    Rt.v_u(attachment, Rt.sel(c"setEndOfVertexSampleIndex:"), first + 1)
+    Rt.v_u(attachment, Rt.sel(c"setStartOfFragmentSampleIndex:"), first + 2)
+    Rt.v_u(attachment, Rt.sel(c"setEndOfFragmentSampleIndex:"), first + 3)
+}
+
+/// The GPU must have finished the timed frame.
+pub fn PassTimer.read(timer: PassTimer) -> Vec<PassTime> needs { Rt } {
+    let times: Vec<PassTime> = []
+    let count = Rt.u(timer.pass_names, Rt.sel(c"count"))
+    if count == 0 { return times }
+    let pool = Rt.pool_push()
+    let sample_count = count * SAMPLES_PER_PASS
+    let samples: Vec<u64> = Vec.filled(sample_count, 0)
+    let data = Rt.o_uu(timer.sample_buffer, Rt.sel(c"resolveCounterRange:"), 0, sample_count)
+    let _ = Rt.words_at(mut samples, Rt.u(data, Rt.sel(c"bytes")), sample_count * 8)
+    for i in 0..count {
+        let first = i * SAMPLES_PER_PASS
+        times.push(PassTime {
+            name: text_of(Rt.o_u(timer.pass_names, Rt.sel(c"objectAtIndex:"), i)),
+            vertex_seconds: seconds_between(samples[first], samples[first + 1]), fragment_seconds: seconds_between(samples[first + 2], samples[first + 3])
+        })
+    }
+    Rt.pool_pop(pool)
+    times
+}
+
+/// Metal writes the largest number where a stage did not run.
+priv fn seconds_between(start: u64, end: u64) -> f64 { if end == std.u64.MAX || end <= start { 0.0 } else { (end - start).to_f64() * NANOSECONDS } }
