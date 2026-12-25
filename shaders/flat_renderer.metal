@@ -1,0 +1,195 @@
+// Serves where there is no slangc and no text in the cache, for example in an app for another Mac. flat_renderer.slang draws the same: change both.
+#include "flat_renderer_lighting.metal"
+#include "flat_renderer_instance_light.metal"
+#include "flat_renderer_sky.metal"
+#include "flat_renderer_weather.metal"
+#include "model_placement.metal"
+#include "model_textures.metal"
+#include "instance_effects.metal"
+#include "flat_renderer_outlines.metal"
+
+fragment float4 light_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], SURFACE_TARGET_ARGS, texture2d<float> skylight [[texture(3)]], LIGHTING_ARGS, FOG_ARGS) {
+    float2 pixel = in.at.xy;
+    float depth = surface_depth.read(uint2(pixel));
+    if (depth <= 0) return float4(sky_behind(v, sky_colors, settings, pixel), 1);
+    SurfacePoint surface = read_surface(v, SURFACE_TARGETS, pixel, depth);
+    Open sky = open_sky_at(v, skylight, SURFACE_TARGETS, pixel, surface);
+    return fogged(float4(lit_color(LIGHTING(v), weathered(settings, surface, sky.all), sky), 1), fog, fog_levels, surface.position);
+}
+
+struct EmissionVertex { float4 at [[position]]; float3 position; float3 emissive [[flat]]; float4 flash [[flat]]; };
+
+vertex EmissionVertex emission_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& view [[buffer(0)]], MODEL_ARGS) {
+    constant Stand& instance = stands[shown[k]];
+    float3 normal;
+    EmissionVertex out;
+    out.position = placed(instance, bones, verts + i * 9, normal);
+    out.at = to_clip(view, out.position);
+    // Two shaders can round differently, so this surface lies a little in front of the lit one.
+    out.at.z *= 1.00002;
+    out.emissive = emissive_light(instance);
+    out.flash = flash_color(instance);
+    return out;
+}
+
+fragment float4 emission_fs(EmissionVertex in [[stage_in]], constant View& view [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS) {
+    return fogged(instance_light(view, sky_colors, settings, last_exposure, in.position, in.emissive, in.flash), fog, fog_levels, in.position);
+}
+
+struct TransparentV { float4 at [[position]]; float3 p, n, color; float material [[flat]]; float opacity [[flat]]; float3 emissive [[flat]]; float4 flash [[flat]]; };
+
+vertex TransparentV transparent_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], MODEL_ARGS, MODEL_TINT_ARGS) {
+    constant Stand& s = stands[shown[k]];
+    TransparentV o;
+    o.p = placed(s, bones, verts + i * 9, o.n);
+    o.at = to_clip(v, o.p);
+    float4 own = unpack_unorm4x8_to_float(tints[i]);
+    o.color = own.rgb * unpack_unorm4x8_to_float(s.tint).rgb;
+    o.material = own.a;
+    o.opacity = s.more.x;
+    o.emissive = emissive_light(s);
+    o.flash = flash_color(s);
+    return o;
+}
+
+fragment float4 transparent_fs(TransparentV in [[stage_in]], constant View& v [[buffer(0)]], LIGHTING_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS) {
+    SurfacePoint surface = surface_point(in.p, normalize(in.n), float4(in.color, in.material));
+    float4 lit = float4(lit_color(LIGHTING(v), surface, open_sky_over(sky_colors, surface.normal)), 1);
+    return fogged(with_instance_light(lit, instance_light(v, sky_colors, settings, last_exposure, in.p, in.emissive, in.flash)), fog, fog_levels, in.p) * in.opacity;
+}
+
+struct TexturedTransparentVertex { float4 at [[position]]; float3 position, normal, color; float2 uv; float material [[flat]]; float opacity [[flat]]; float3 emissive [[flat]]; float4 flash [[flat]]; };
+
+vertex TexturedTransparentVertex textured_transparent_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& view [[buffer(0)]], MODEL_ARGS, MODEL_TINT_ARGS, MODEL_TEXTURE_COORDINATE_ARGS) {
+    constant Stand& instance = stands[shown[k]];
+    TexturedTransparentVertex out;
+    out.position = placed(instance, bones, verts + i * 9, out.normal);
+    out.at = to_clip(view, out.position);
+    float4 tint = unpack_unorm4x8_to_float(tints[i]);
+    out.color = tint.rgb * unpack_unorm4x8_to_float(instance.tint).rgb;
+    out.material = tint.a;
+    out.uv = texture_coordinates[i];
+    out.opacity = instance.more.x;
+    out.emissive = emissive_light(instance);
+    out.flash = flash_color(instance);
+    return out;
+}
+
+fragment float4 textured_transparent_fs(TexturedTransparentVertex in [[stage_in]], constant View& view [[buffer(0)]], LIGHTING_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS, MODEL_TEXTURE_ARGS) {
+    SurfacePoint surface = surface_point(in.position, normalize(in.normal), textured_tint(model_texture, in.uv, float4(in.color, in.material)));
+    float4 lit = float4(lit_color(LIGHTING(view), surface, open_sky_over(sky_colors, surface.normal)), 1);
+    return fogged(with_instance_light(lit, instance_light(view, sky_colors, settings, last_exposure, in.position, in.emissive, in.flash)), fog, fog_levels, in.position) * in.opacity;
+}
+
+// Each face must turn counterclockwise seen from outside, or a pixel gets the decal twice.
+constant uchar DECAL_BOX_CORNERS[36] = { 4, 5, 7, 4, 7, 6, 1, 0, 2, 1, 2, 3, 5, 1, 3, 5, 3, 7, 0, 4, 6, 0, 6, 2, 6, 7, 3, 6, 3, 2, 0, 1, 5, 0, 5, 4 };
+constant float DECAL_MIN_FACING = 0.4;
+
+struct DecalVertex { float4 at [[position]]; uint index [[flat]]; };
+
+vertex DecalVertex decal_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& view [[buffer(0)]], DECAL_ARGS) {
+    constant DecalData& decal = decals[k];
+    uint corner = DECAL_BOX_CORNERS[i];
+    float3 side = float3(corner & 1, corner >> 1 & 1, corner >> 2 & 1) - 0.5;
+    DecalVertex out;
+    out.at = to_clip(view, decal.center.xyz + decal.right_width.xyz * (side.x * decal.right_width.w) + decal.up_height.xyz * (side.y * decal.up_height.w) + decal.normal_depth.xyz * (side.z * decal.normal_depth.w));
+    out.index = k;
+    return out;
+}
+
+static inline float3 step_on_surface(constant View& view, float2 pixel, float depth, float3 position, float3 normal) {
+    float3 ray = point_at(view, pixel, depth) - view.eye.xyz;
+    return view.eye.xyz + ray * (dot(position - view.eye.xyz, normal) / min(dot(ray, normal), -1e-5)) - position;
+}
+
+fragment float4 decal_fs(DecalVertex in [[stage_in]], constant View& view [[buffer(0)]], DECAL_ARGS, depth2d<float> depths [[texture(0)]],
+                         texture2d<float> normals [[texture(1)]], DECAL_TEXTURE_ARGS, float4 surface_tint [[color(0)]]) {
+    uint2 pixel = uint2(in.at.xy);
+    float depth = depths.read(pixel);
+    if (depth <= 0) return surface_tint;
+    constant DecalData& decal = decals[in.index];
+    float3 position = point_at(view, in.at.xy, depth), normal = normals.read(pixel).xyz, offset = position - decal.center.xyz;
+    float3 right = decal.right_width.xyz / decal.right_width.w, up = decal.up_height.xyz / decal.up_height.w;
+    float2 place = float2(dot(offset, right), -dot(offset, up));
+    float2 inside = 0.5 - abs(place);
+    if (min(inside.x, inside.y) <= 0 || abs(dot(offset, decal.normal_depth.xyz)) > 0.5 * decal.normal_depth.w || dot(normal, decal.normal_depth.xyz) < DECAL_MIN_FACING) return surface_tint;
+    float3 step_x = step_on_surface(view, in.at.xy + float2(1, 0), depth, position, normal), step_y = step_on_surface(view, in.at.xy + float2(0, 1), depth, position, normal);
+    float2 uv_x = float2(dot(step_x, right), -dot(step_x, up)), uv_y = float2(dot(step_y, right), -dot(step_y, up));
+    float2 rim = saturate(inside / max(abs(uv_x) + abs(uv_y), 1e-6));
+    constexpr sampler clamped(filter::linear, mip_filter::linear, address::clamp_to_edge, max_anisotropy(8));
+    float4 color = decal_texture.sample(clamped, place + 0.5, gradient2d(uv_x, uv_y)) * (decal.tint.a * rim.x * rim.y);
+    return float4(to_srgb(to_linear(surface_tint.rgb) * (1 - color.a) + color.rgb * to_linear(decal.tint.rgb)), surface_tint.a);
+}
+
+struct GlassV { float4 at [[position]]; float3 p; float3 n [[flat]]; float opacity [[flat]]; float3 emissive [[flat]]; float4 flash [[flat]]; };
+
+vertex GlassV glass_vs(uint i [[vertex_id]], uint k [[instance_id]], constant View& v [[buffer(0)]], MODEL_ARGS, MODEL_PANE_ARGS) {
+    constant Stand& s = stands[shown[2 * k]];
+    const device ModelPane& pane = panes[shown[2 * k + 1]];
+    float3 corner = i == 0 ? pane.a.xyz : i == 1 ? pane.b.xyz : pane.c.xyz;
+    GlassV o;
+    o.n = normalize(cross(pane.b.xyz - pane.a.xyz, pane.c.xyz - pane.a.xyz));
+    o.p = placed_point(s, bones, uint(pane.b.w), corner, o.n);
+    o.at = to_clip(v, o.p);
+    o.opacity = s.more.x * share_of(pane.a.w, s.f);
+    o.emissive = emissive_light(s);
+    o.flash = flash_color(s);
+    return o;
+}
+
+constant float GLASS_ABSORPTION = 0.08;
+
+fragment float4 glass_fs(GlassV in [[stage_in]], constant View& v [[buffer(0)]], SKY_ARGS, SETTINGS_ARGS, FOG_ARGS, LAST_EXPOSURE_ARGS) {
+    float3 to_eye = direction_to_eye(v, in.p), n = dot(in.n, to_eye) < 0 ? -in.n : in.n;
+    float mirrored = fresnel(saturate(dot(n, to_eye)));
+    float3 c = sky_with_sun(v, sky_colors, reflect(-to_eye, n), SUN_DISC_IN_GLASS);
+    float4 glass = float4(c * mirrored, mirrored + GLASS_ABSORPTION * (1 - mirrored)) * mist_kept(settings, length(in.p - v.eye.xyz));
+    return fogged(with_instance_light(glass, instance_light(v, sky_colors, settings, last_exposure, in.p, in.emissive, in.flash)), fog, fog_levels, in.p) * in.opacity;
+}
+
+static inline float3 fits(float3 c) {
+    float low = min(c.r, min(c.g, c.b));
+    c -= low < 0.08 ? low - 6.25 * low * low : 0.04;
+    float top = max(c.r, max(c.g, c.b));
+    if (top < 0.76) return c;
+    float all = 1 - 0.24 * 0.24 / (top + 0.24 - 0.76);
+    c *= all / top;
+    return mix(c, float3(all), 1 - 1 / (0.15 * (top - all) + 1));
+}
+
+#include "flat_renderer_exposure.metal"
+
+fragment float4 halo_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], texture2d<float> light [[texture(0)]]) {
+    constexpr sampler s(filter::linear, mip_filter::linear, address::clamp_to_edge);
+    float2 at = in.at.xy * 4 * v.size.zw;
+    float3 halo = 0;
+    float high = log2(v.size.y / 1600);
+    for (int l = 0; l < 4; l++) {
+        float mip_level = 3 + l + high;
+        float2 step = exp2(mip_level) * v.size.zw;
+        float3 sum = 0;
+        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++)
+            sum += light.sample(s, at + float2(x, y) * step, level(mip_level)).rgb * (2 - abs(x)) * (2 - abs(y));
+        halo += min(sum / 16, 8.0) / 4;
+    }
+    return float4(halo, 1);
+}
+
+static inline float3 grown(texture2d<float> t, float2 uv) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 size = float2(t.get_width(), t.get_height()), p = uv * size - 0.5, i = floor(p) + 0.5, f = p + 0.5 - i;
+    float2 w0 = f * (-0.5 + f * (1 - 0.5 * f)), w1 = 1 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2, a = (i - 1) / size, b = (i + w2 / w12) / size, c = (i + 2) / size;
+    float3 sum = t.sample(s, float2(b.x, a.y)).rgb * w12.x * w0.y + t.sample(s, float2(a.x, b.y)).rgb * w0.x * w12.y + t.sample(s, b).rgb * w12.x * w12.y
+               + t.sample(s, float2(c.x, b.y)).rgb * w3.x * w12.y + t.sample(s, float2(b.x, c.y)).rgb * w12.x * w3.y;
+    return max(sum / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y), 0.0);
+}
+
+fragment float4 show_fs(Full in [[stage_in]], constant View& v [[buffer(0)]], SETTINGS_ARGS, OUTPUT_ARGS,
+                        texture2d<float> light [[texture(0)]], texture2d<float> halos [[texture(1)]], texture2d<float> exposure [[texture(2)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 uv = in.at.xy * out.zw;
+    float3 c = all(out.xy == v.size.xy) ? light.read(uint2(in.at.xy)).rgb : grown(light, uv);
+    c = to_srgb(fits(mix(c, halos.sample(s, uv).rgb, settings.halo_strength) * settings.exposure * exposure.read(uint2(0)).r));
+    return float4(c + (hash21(in.at.xy) - 0.5) / 255, 1);
+}

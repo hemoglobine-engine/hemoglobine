@@ -44,7 +44,7 @@ These files must compile without an edit. So every public call that they use kee
 - People are drawn first into the surface targets, in a pass with the two old targets only: normal `Rgba16F` and tint `Rgba8`. Everything else follows with the new targets for material and motion. Their cleared value means "as before".
 - A slot of a shader has one owner. The table of slots stands here, and a new slot is added to it in the same commit.
 - The light has one file for each concern, so that several people can change it side by side. A new input is declared once, in its own file or in the header of its module, and no shader that lights a surface has to change.
-- The renderer is written in Slang. A file with a star has a twin in Metal for the shaders of other modules that are still in Metal. Both change together, until the last of these shaders has moved. A new concern gets no twin.
+- The renderer is written in Slang. Until packing puts the compiled text into an app, each of its files has a twin in Metal that draws the same, also a new one, and both change together. After that only a file with a star keeps its twin, for the shaders of other modules that are still in Metal, until the last of these has moved.
 
 | Concern | File in `shaders/` | What it gives |
 |---|---|---|
@@ -202,7 +202,7 @@ New shaders are written in Slang, in `shaders/NAME.slang`. `shader_library` give
 - A file names each engine file that it uses with `#include "camera.slang"`, at the start of a row. The library puts the text there, and only once. `slangc` itself finds no file: it runs in an empty folder, because the cache and the reload would not see a change of what it reads. So an `import` of a file, or an `#include` with a blank in front of it, is an error. The shared files of `Shaders.open` go only before `.metal` files.
 - An entry point has `[shader("vertex")]`, `[shader("fragment")]` or `[shader("compute")]` in front of it. The library compiles each one alone. A pipeline finds it by its plain name, also when two of them have helpers of the same name.
 - `samplers.slang` has a function for each way to read a texture with a filter. A new sampler goes there. `fullscreen.slang` has `full_vs`, the triangle over the whole picture. It stands alone, because each file that includes an entry point compiles it.
-- `camera`, `shadows`, `lighting`, `sky`, `models` and the files with a star in the table of the light exist in both languages. Who changes one changes its twin too. `sky.metal` and `models.metal` also hold `is_sheltered` and `skinned`, which no Slang shader needs yet.
+- Every `.slang` file but two has a twin in Metal, and who changes one changes the other too. `samplers` and `fullscreen` have none, because each `.metal` file holds its own samplers, and `camera.metal` holds `full_vs`. `sky.metal` and `models.metal` also hold `is_sheltered` and `skinned`, which no Slang shader needs yet.
 - The structs of Blood come through `platform.ShaderHeader`. Its field `slang` stands before the `.slang` file, and `text` before the `.metal` file. Both take `platform.shader_struct<T>()`. The library checks the size of each struct again in the Metal text. No struct of `ShaderData` has a gap, so an equal size means equal places.
 - Write helpers as `[ForceInline]`. Without it Slang puts all slots into a struct in the memory of the thread.
 - Use `SV_VulkanVertexID` and `SV_VulkanInstanceID`. They count as `[[vertex_id]]` and `[[instance_id]]` do. `SV_InstanceID` leaves out the first instance of the draw.
@@ -269,7 +269,7 @@ A storage texture that a shader only writes is a `WTexture2D` with `.Store` and 
 
 - The engine is checked with Slang 2026.24.2. `shader_library` takes `slangc` from `SLANGC`, then from the `PATH`, then from `~/.local/slang/bin`.
 - What it writes lies in `~/Library/Caches/hemoglobine/shaders`, under a hash of the options, the entry point and the whole source, the version of `slangc`, and a hash of the content. A damaged file does not fit its name, so it is compiled again. Any number of programs can use the folder at once. If it cannot be written, each start compiles again. It is safe to delete, and nothing cleans it.
-- Without `slangc` the cache answers for each source that it knows. For another one the `.metal` file beside it serves, and without such a file `Shaders.library` fails and says what to install. Packing does not put the compiled text into an app yet. The files of the renderer have no `.metal` file to serve instead, so until packing does it, an app starts only on a Mac with `slangc` or with their text in its cache.
+- Without `slangc` the cache answers for each source that it knows. For another one the `.metal` file beside it serves, and without such a file `Shaders.library` fails and says what to install. Packing does not put the compiled text into an app yet. Until it does, each `.slang` file that an app for another Mac needs keeps a `.metal` file beside it that draws the same, as `area_fill` does.
 - An error names the `.slang` file and its row, also when the compiler of Metal finds it. A running game keeps its last good shader.
 - A reload waits for `slangc` in the frame, for 10 seconds at most. Then the shader has an error. `platform.run_program` takes the limit.
 - The ways around in the table use calls that are internal to Slang. Check them again before you take another version.
