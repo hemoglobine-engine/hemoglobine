@@ -163,6 +163,9 @@ def main():
         failed.append("checkout changed during compilation")
     if failed:
         raise SystemExit("Failed checks in " + str(folder) + "  " + ", ".join(failed))
+    # Consumers must distinguish a successful batch from a partial results
+    # log left by an interruption or a change during the last link.
+    (folder / "complete.txt").write_text(head + "\n")
     print(f"Passed all selected checks in {folder}")
 
 
