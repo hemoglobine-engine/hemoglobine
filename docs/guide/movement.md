@@ -268,7 +268,9 @@ A sensor never blocks motion. Use `add_sensor` for a whole sensor, or set a comp
 
 A sensor with no layers sees nothing. Part numbers use the original compound list, with zero for a whole sensor. Read both streams after `step`. A pass through can give `.Begin` then `.End` in one step. A later re-entry can give another begin. For current occupants use `find_visitors` and `find_sensor_targets`.
 
-Removing a body or changing a filter can end a visit on the next step. Check `bodies.contains(handle)` before reading a body from an event. A new body in the same slot has a different handle. Keep the IDs returned by a custom `Solids` provider stable across steps. Save and restore include the chosen options and active visits.
+Removing a body or changing a filter can end a visit on the next step. Check `bodies.contains(handle)` before reading a body from an event. A new body in the same slot has a different handle. Save and restore include the chosen options and active visits.
+
+Keep the IDs returned by a custom `Solids` provider stable across steps. By default `find_sensor_solids` uses `find_solids`. Override it if your provider filters out scenery that blocks sight alone or belongs to a game layer. The built-in `StaticWorld` and `Colliders` adapters query enabled scenery with the sensor's mask.
 
 ### Baking a breakable wall
 
