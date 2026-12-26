@@ -20,12 +20,17 @@ def same(label, a, b, eps=1e-7):
         raise ValueError(f"{label}: expected {b:.9g}, got {a:.9g}")
 
 
-def keys(row, u):
-    """Uniform Catmull-Rom, duplicated endpoints, in Hermite form."""
+def keys(row, u, tangent=None):
+    """Uniform Catmull-Rom in Hermite form, duplicated ends unless clamped."""
     i = min(3, int(u * 4))
     t = 4 * u - i
     slope_a = (row[i + 1] - row[max(i - 1, 0)]) / 2
     slope_b = (row[min(i + 2, 4)] - row[i]) / 2
+    if tangent is not None:
+        if i == 0:
+            slope_a = tangent
+        if i == 3:
+            slope_b = tangent
     return ((1 - t)**2 * (row[i] * (1 + 2 * t) + slope_a * t)
             + t**2 * (row[i + 1] * (3 - 2 * t) - slope_b * (1 - t)))
 
