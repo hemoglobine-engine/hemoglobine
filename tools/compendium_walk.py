@@ -1,4 +1,4 @@
-"""Compare every exported walking target against the supplied chapter 06 implementation."""
+"""Compare each exported walk or run target against the supplied chapter 06 or 07 program."""
 import argparse
 import json
 import math
@@ -40,16 +40,24 @@ def reference(walk, rig, options, count):
         for request in requests(json.loads(options.request.read_bytes())):
             yield walker.step(*request)[0]
     else:
-        gait = walk.Gait(options.speed, rig.L)
+        if options.run_speed:
+            import run
+            speed = options.run_speed
+            gait = run.RunGait(speed, rig)
+            program = run.Runner
+        else:
+            speed = options.speed
+            gait = walk.Gait(speed, rig.L)
+            program = walk.Walker
         intervals = 2 * math.ceil(gait.period * 60 / 2)
         if count != intervals + 1:
             raise ValueError(f"Expected {intervals + 1} targets including the seam, received {count}")
         for frame in range(count):
             # Sampling independently avoids rounding to the wrong side of a contact.
-            walker = walk.Walker(rig)
+            walker = program(rig)
             walker.phase = frame / intervals
             walker.root.z = gait.stride * walker.phase
-            yield walker.step(options.speed, 0.0)[0]
+            yield walker.step(speed, 0.0)[0]
 
 
 def xyz(p):
@@ -85,13 +93,25 @@ def compare(walk, args):
     frames = json.loads(args.trace.read_bytes())
     if len(frames) < 2:
         raise ValueError("Expected a time series of walking targets")
+    adapted = json.loads(args.adapted.read_bytes()) if args.adapted else frames
+    if len(adapted) != len(frames):
+        raise ValueError("Missing samples from measured rig trace")
     worst = {}
+    measured = {}
     for i, pair in enumerate(zip(frames, reference(walk, rig, args, len(frames)), strict=True)):
         for name, plan, expected in vectors(walk, *pair):
             delta = math.dist(plan, expected)
             if not math.isfinite(delta):
                 raise ValueError(f"Nonfinite target at frame {i} on {name}")
             worst[name] = max(worst.get(name, (-1, -1)), (delta, i))
+        if args.adapted:
+            for name, plan, expected in vectors(walk, adapted[i], pair[1]):
+                delta = math.dist(plan, expected)
+                if not math.isfinite(delta):
+                    raise ValueError(f"Nonfinite measured target at {i} on {name}")
+                measured[name] = max(measured.get(name, 0), delta)
+    if measured:
+        print("Measured hinge deltas by target", {key: round(d, 8) for key, d in measured.items() if d > 1e-10})
     peak = max((delta, key, frame) for key, (delta, frame) in worst.items())
     print(f"{len(frames)} frames x {len(worst)} target vectors, largest absolute error {peak[0]:.9g} on {peak[1]} at {peak[2]}")
     # Floating point agreement of two f64 implementations, independent of the motion gates.
@@ -107,7 +127,9 @@ def main():
     parser.add_argument("--rig", required=True, type=Path)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--speed", type=float)
+    source.add_argument("--run-speed", type=float, help="Run against the reference with its toe hinge on the sole")
     source.add_argument("--request", type=Path)
+    parser.add_argument("--adapted", type=Path, help="Report changes after applying the measured hinge")
     parser.add_argument("trace", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
