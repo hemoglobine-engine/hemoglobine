@@ -318,6 +318,26 @@ def check_terrain(checker, motion, drive, down):
     return 0
 
 
+def rig_limits(playback):
+    # Same thresholds as the rig report on the studio source clips.
+    status = 0
+    for key, label in (("limits", "final"), ("source_limits", "programmed")):
+        if not any(p.get(key) for p in playback):
+            continue
+        peaks = [(i, p[key]) for i, p in enumerate(playback) if p.get(key)]
+        if key == "limits" and len(peaks) != len(playback):
+            print("NOT USABLE. Missing rig measurements.")
+            return 2
+        failed = sum(x["excess"] > 1e-4 or x["share"] > 1 + 1e-6 for _, x in peaks)
+        i, angle = max(peaks, key=lambda pair: pair[1]["excess"])
+        j, cone = max(peaks, key=lambda pair: pair[1]["share"])
+        print(f"{'FAIL' if failed else 'PASS'}  RIG-5  {label}, {failed}/{len(peaks)} outside range, "
+              f"peak excess {angle['excess']:.8f} rad {angle['dof']} frame {i}, "
+              f"swing {100*cone['share']:.6f}% {cone['bone']} frame {j}")
+        status = max(status, int(bool(failed)))
+    return status
+
+
 def report(checker, path, args, sweep=False, turn=None, drive=None):
     motion = json.loads(path.read_text())
     playback, fps = motion["playback"], motion["fps"]
@@ -346,6 +366,7 @@ def report(checker, path, args, sweep=False, turn=None, drive=None):
         status = max(1, status)
     plot = path.with_suffix(".yaw.svg") if args.plot_turns and turn is not None else None
     status = max(status, support(checker, motion, args.intervals, turn, plot, drive))
+    status = max(status, rig_limits(playback))
     if args.before_ground:
         heights = {height for ground in motion["ground"] for height in ground.values()}
         if len(motion.get("before_ground", [])) != len(playback) or len(heights) != 1:
