@@ -29,8 +29,13 @@ struct SlangJob { name: str, source: str, entry_point: str, target: SlangTarget 
 // Why a shader has no library. `is_judged` is false when no compiler has read the source, so the same source is worth another try.
 struct ShaderFailure { message: str, is_judged: bool = true }
 
+// No source for these limits. With an empty cache the two limits allow
+// up to 2 GiB from one snapshot. The largest current shader fits 512 KiB.
+priv const MAX_CACHE_ENTRIES: u64 = 4096
+priv const MAX_CACHE_ENTRY_BYTES: u64 = 512 * 1024
+
 // `path` is the program slangc. Without it only the cache answers, and `problem` says what is missing.
-struct SlangCompiler { priv path: Option<str>, priv problem: str, priv version: str, priv cache: CompiledFolder }
+struct SlangCompiler { priv path: Option<str>, priv problem: str, priv version: str, priv cache: CompiledFolder, priv entries: std.sync.Atomic<u64> }
 
 fn SlangCompiler.find() -> SlangCompiler needs { platform.Rt, std.sys.Fs } {
     SlangCompiler.find_while(0, { _ => true })
@@ -38,7 +43,9 @@ fn SlangCompiler.find() -> SlangCompiler needs { platform.Rt, std.sys.Fs } {
 
 fn SlangCompiler.find_while(ticket: u64, current: |u64| -> bool from {}) -> SlangCompiler needs { platform.Rt, std.sys.Fs } {
     let home = platform.environment_value(if std.os.target() is .Windows { "LOCALAPPDATA" } else { "HOME" })
-    let compiler = SlangCompiler { path: .None, problem: "", version: "", cache: open_cache(home) }
+    let cache = open_cache(home)
+    let entries = std.sync.Atomic.new<u64>(cache.names.len())
+    let compiler = SlangCompiler { path: .None, problem: "", version: "", cache, entries }
     let .Some(path) = find_slangc(home) else {
         compiler.problem = if platform.environment_value("SLANGC") is .Some(path) { "SLANGC names $path, and there is no such file" } else if std.os.target() is .Windows { "put slangc.exe on PATH or set SLANGC to the full executable path" } else { "unpack Slang $SLANG_VERSION for macOS from github.com/shader-slang/slang/releases into ~/.local/slang, put slangc on the PATH, or name it in SLANGC" }
         return compiler
@@ -57,7 +64,7 @@ priv fn open_cache(home: Option<str>) -> CompiledFolder needs { std.sys.Fs } {
     let .Some(folder) = home else { return CompiledFolder {} }
     let path = if std.os.target() is .Windows { "$folder/hemoglobine/shaders" } else { "$folder/Library/Caches/hemoglobine/shaders" }
     let _ = try std.sys.Fs.make_dir_all(path)
-    CompiledFolder.open(path)
+    CompiledFolder.snapshot(path) catch { std.sys.IoError { .. } => CompiledFolder {} }
 }
 
 priv fn find_slangc(home: Option<str>) -> Option<str> needs { platform.Rt, std.sys.Fs } {
@@ -95,7 +102,10 @@ priv fn SlangCompiler.read_version(compiler: SlangCompiler, path: str, ticket: u
 
 // A full disk only means that the next start compiles again.
 priv fn SlangCompiler.write_cached(compiler: SlangCompiler, start: str, ending: str, bytes: [u8]) needs { std.sys.Fs } {
-    if compiler.cache.path.is_empty() { return }
+    if compiler.cache.path.is_empty() || bytes.len() > MAX_CACHE_ENTRY_BYTES { return }
+    // Parallel entry points share one snapshot. Reserve before writing and
+    // count failed writes too. The caller can still use the compiled bytes.
+    if compiler.entries.fetch_add(1, .AcqRel) >= MAX_CACHE_ENTRIES { return }
     let _ = try compiler.cache.write(start, ending, bytes)
 }
 
