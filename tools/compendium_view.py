@@ -64,6 +64,53 @@ def project(view, camera, p, pitch=0):
     return on is not None and max(map(abs, on)) <= 1
 
 
+def aim_clear(frame, motion, index):
+    # GATE-43 traces five rays on alternating frames. Run the book's
+    # geometry and distances on every frame, including the guards.
+    from hand import Box, Capsule
+    from measure import add, mul, unit
+
+    camera = motion["view"]
+    origin = frame["camera"]["pos"]
+    solids = []
+    for name in camera["own"]:
+        kind, dimensions = next(iter(frame["things"][name].items()))
+        solids.append((name, {"box": Box, "capsule": Capsule}[kind](*dimensions)))
+    for side in "lr":
+        hand = frame[side]
+        solids.append((side + " arm", Capsule(hand["elbow"], hand["wrist"], 0.04)))
+        for digit in DIGITS:
+            points = hand[digit]
+            for a, b in zip(points, points[1:]):
+                solids.append((side + " " + digit, Capsule(a, b, motion["finger_radius"])))
+    k = math.tan(math.radians(camera["free"]))
+    for x, y in ((0, 0), (0, k), (0, -k), (k, 0), (-k, 0)):
+        ray = unit((x, y, -1))
+        depth = camera["near"]
+        while depth < 2:
+            point = add(origin, mul(ray, depth))
+            gap, name = min((shape.gap(point), name) for name, shape in solids)
+            if gap < 0.001:
+                raise ValueError(f"VIEW-4: {name} in the aim cone at frame {index}")
+            depth += max(gap, 0.002)
+
+
+def reach_report(frames):
+    for side in "lr":
+        reaches = []
+        for frame in frames:
+            hand = frame[side]
+            upper = math.dist(hand["shoulder"], hand["elbow"])
+            fore = math.dist(hand["elbow"], hand["wrist"])
+            if min(upper, fore) <= 0:
+                raise ValueError("UPPER-1: missing limb length")
+            reaches.append(math.dist(hand["shoulder"], hand["wrist"]) / (upper + fore))
+        peak = max(reaches)
+        print(f"UPPER-1: longest {side} wrist reach {100*peak:.3f}% at frame {reaches.index(peak)}.")
+        if not all(0 <= value <= 0.98 for value in reaches):
+            raise ValueError(f"UPPER-1: {side} wrist exceeds 98% of measured arm length")
+
+
 def camera_report(motion, view, args):
     camera = motion["view"]
     print(f'VIEW-5: {view.vertical_fov(camera["fov"], camera["aspect"]):.2f} degrees vertical, '
@@ -81,6 +128,7 @@ def camera_report(motion, view, args):
             for pitch in (0, *args.pitch):
                 if project(view, camera, point, pitch):
                     seen.append((i, side, pitch))
+        aim_clear(frame, motion, i)
         points = list(camera_points(frame, samples(frame)))
         far = max(far, *(math.hypot(*p) for p in points))
         visible = [p for p in points if project(view, camera, p)]
@@ -88,6 +136,7 @@ def camera_report(motion, view, args):
             raise ValueError(f"No first-person samples in view at frame {i}")
         nearest = min(nearest, (min(p[2] for p in visible), i))
         sets.append(points)
+    print(f"VIEW-4: five aim rays clear in all {len(sets)} poses.")
     print(f"VIEW-5: shoulder visible {len(seen)} times, first {seen[:1]}.")
     print(f"VIEW-6: {len(sets)} frames, arm and finger joints, capsule ends, box centres and corners. "
           f"Nearest on screen {nearest[0]*1000:.2f} mm at frame {nearest[1]}, farthest {far*1000:.2f} mm.")
@@ -207,6 +256,7 @@ def main():
         import view
         slot_report(motion, clip_info(args.clip))
         camera_report(motion, view, args)
+        reach_report(motion["frames"])
 
 
 if __name__ == "__main__":

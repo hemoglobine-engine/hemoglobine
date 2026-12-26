@@ -1,15 +1,17 @@
 namespace first_person_reload
 
 const TRUNK_TURN: f32 = 30.0 // RIG-5
-const MOST_TURN: u64 = 90
-const MOST_TILT: u64 = 30 // VIEW-10: ten to thirty degrees, no source
-const TILT_WAYS: u64 = 24
-const VIEW: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -1.0 }
-const SIGHT_LINE: f32 = 1.5
-const EXACT: f32 = 0.0005
-const WAY_CHECKS: u64 = 4
-const GUN_CHECKS: u64 = 24
-const SWINGS: [f32; 4] = [1.0, 0.75, 0.5, 0.25]
+const MOST_TURN: u64 = 70 // RIG-5: head and neck together must counter the chest turn
+const MOST_TILT: u64 = 30 // VIEW-10: 10 to 30 degrees, # no source
+const AIM_HALF_ANGLE: f32 = 2.0 // VIEW-4: no crosshair supplied, # no source
+const EYE_NEAR: f32 = 0.03 // VIEW-6: studio contact_sheet near plane in metres
+const EXACT: f32 = 0.001 // UPPER-1: 1 mm at the wrist, here including rotation of the full finger span
+
+// Numerical resolution only. Neither the tilt directions nor the quick
+// rejection probes put keys into a clip. WORK-5 measures each played pose.
+const TILT_WAYS: u64 = 24 // VIEW-10 search around the barrel
+const WAY_CHECKS: u64 = 4 // VIEW-10 samples inside the straight slot
+const GUN_CHECKS: u64 = 24 // UPPER-3 samples on the complete carry
 
 // The body of the player behind the eye. The view looks straight ahead.
 struct Stance { angles: Vec<f32>, pose: armature.Pose, turn: f32, drawn: f32, eye: math.Vec3, gun: armature.Transform, pocket: math.Vec3 }
@@ -68,9 +70,41 @@ fn Stance.of(kit: authoring.Kit, body: compendium_run.Body, mut arms: Arms, left
         let (kept, off_pouch) = stance.pouch_holds(rig, mut arms, left, magazine, rig.site(pocket_name)?, hands)
         nearest = std.f32.min(nearest, off_pouch)
         if kept.len() == 0 { continue }
-        if stance.raise_gun(rig, mut arms, left, gun, magazine, hands, kept) is .Some(raised) { return Ready { stance: move stance, support: own, raised } }
+        if stance.raise_gun(rig, mut arms, left, gun, magazine, hands, kept) is .Some(raised) {
+            if stance.exchange_reachable(rig, arms, hands, own, raised, magazine) {
+                return Ready { stance: move stance, support: own, raised }
+            }
+        }
     } }
     fail data_tables.make_error("UPPER-1: no turn of the chest serves the whole move. $holds of them hold the gun. The trigger hand misses by ${least.0 * 1000.0} mm at least, the support hand by ${least.1 * 1000.0} mm and at the pouch by ${nearest * 1000.0} mm")
+}
+
+// UPPER-1 before committing to a chest turn. Check the entire free-hand
+// exchange, whose path goes out past the grips, at both ends of the
+// weapon tilt and the two VIEW-7 idle extrema. The final target stretch
+// is measured again on each real frame with the breathing chest.
+fn Stance.exchange_reachable(stance: Stance, rig: armature.Skeleton, arms: Arms, hands: Hands, own: u64, raised: Raised, magazine: grip.Prop) -> bool {
+    let limb: view armature.Limb = rig.limbs[arms.left]
+    let shoulder = stance.pose.global[limb.root.to_u64()].p
+    let span = REACH_SHARE * arm_length(rig, limb)
+    let support: view Hold = hands.supports[own]
+    let hold = hands.holds[raised.hold].at_slot(magazine)
+    let slot = hands.well.mul(hold.hand)
+    let out = HandWay.between(support.hand, support, slot, hold)
+    let back = HandWay.between(slot, hold, support.hand, support)
+    for way in [out, back] {
+        let count = std.f32.ceil(way.seconds / STEP).to_u64()
+        for i in 0..=count {
+            let point = way.at(i.to_f32() / count.to_f32()).0.p
+            for gun in [stance.gun, stance.tilted(raised.tilt, 1.0)] {
+                for phase in [-0.5f32, 0.5] {
+                    let extreme = idle(phase * std.f32.PI, 0.0).apply(gun)
+                    if shoulder.distance(extreme.point(point)) > span { return false }
+                }
+            }
+        }
+    }
+    true
 }
 
 fn Stance.tilted(stance: Stance, tilt: math.Vec3, share: f32) -> armature.Transform {
@@ -78,21 +112,31 @@ fn Stance.tilted(stance: Stance, tilt: math.Vec3, share: f32) -> armature.Transf
     armature.Transform { p: stance.pocket.add(turn.mul_vec3(stance.gun.p.sub(stance.pocket))), q: turn }
 }
 
-// [C39]: nothing may cover the point at which the player aims.
+// VIEW-4: check_hands.py GATE-43's centre and four edge rays.
+// Its sphere trace stops at 2 m. The guard is part of the weapon.
 fn covers_aim(eye: math.Vec3, place: armature.Transform, prop: grip.Prop) -> bool {
     let into = place.inverse()
-    for k in 0..=150 { if prop.distance(into.point(eye.add(VIEW.scale(SIGHT_LINE * k.to_f32() / 150.0)))) <= 0.0 { return true } }
+    let k = std.f32.tan(AIM_HALF_ANGLE * DEGREE)
+    for off in [math.Vec3.ZERO, math.Vec3.X, math.Vec3.NEG_X, math.Vec3.Y, math.Vec3.NEG_Y] {
+        let ray = math.Vec3.NEG_Z.add(off.scale(k)).normalize_or_zero()
+        let depth = EYE_NEAR
+        while depth < 2.0 {
+            let gap = prop.clearance(into.point(eye.add(ray.scale(depth))))
+            if gap < 0.001 { return true }
+            depth += std.f32.max(gap, 0.002)
+        }
+    }
     false
 }
 
-struct Raised { tilt: math.Vec3, hold: u64, pouch: Pouch, swing: f32, cost: f32 }
+struct Raised { tilt: math.Vec3, hold: u64, pouch: Pouch, cost: f32 }
 
-// The smallest turn of the gun about its stock that shows the working hand and leaves its way free. Of the ways at this turn it takes the one with the smallest step of a joint and the smallest miss.
-// `frame_hands` of the engine keeps a hand 23 degrees below the view at most.
+// VIEW-10: smallest tilt showing the slot and the hand on the magazine.
+// USE-3 (# no source for exponent 4): the best hold minimises worst wrist strain over the whole carry.
 fn Stance.raise_gun(stance: Stance, rig: armature.Skeleton, mut arms: Arms, left: u64, gun: grip.Prop, magazine: grip.Prop, hands: Hands, kept: [PouchHold]) -> Option<Raised> {
     let holds: view Vec<Hold> = hands.holds
-    let last = stance.angles.clone()
-    let slope = std.f32.tan((animation.FramingData {}).most_down * DEGREE)
+    let limb: view armature.Limb = rig.limbs[arms.left]
+    let slope = std.f32.tan(0.5 * FIELD * DEGREE)
     let angles = stance.angles.clone()
     let pose = stance.pose.clone()
     for degrees in 10..=MOST_TILT {
@@ -102,11 +146,13 @@ fn Stance.raise_gun(stance: Stance, rig: armature.Skeleton, mut arms: Arms, left
             let tilt = math.Vec3.new(c, 0.0, s).scale(degrees.to_f32() * DEGREE)
             let place = stance.tilted(tilt, 1.0)
             if covers_aim(stance.eye, place, gun) { continue }
+            let slot = place.mul(hands.well).p.sub(stance.eye)
+            if -slot.z <= EYE_NEAR || std.f32.abs(slot.y) > -slope * slot.z || std.f32.abs(slot.x) > -slope * WIDTH_OF_VIEW * slot.z { continue }
             for own_hold in kept {
                 let h = own_hold.hold
                 let hand = place.mul(hands.well).mul(holds[h].hand)
                 let seen = palm_at(rig, left, hand).sub(stance.eye)
-                if -seen.y > slope * -seen.z { continue }
+                if -seen.z <= EYE_NEAR || std.f32.abs(seen.y) > -slope * seen.z || std.f32.abs(seen.x) > -slope * WIDTH_OF_VIEW * seen.z { continue }
                 for d in 0..angles.len() { angles[d] = stance.angles[d] }
                 rig.apply(angles, mut pose)
                 if arms.reach(rig, arms.right, mut angles, mut pose, place.mul(hands.fire)) > EXACT { continue }
@@ -122,36 +168,32 @@ fn Stance.raise_gun(stance: Stance, rig: armature.Skeleton, mut arms: Arms, left
                     }
                 }
                 if !reaches { continue }
-                for swing in SWINGS {
-                    let (blocked, given, jump) = (false, 0.0f32, 0.0f32)
-                    for next in [own_hold.pouch.old, own_hold.pouch.next] {
-                        let way = MagazineWay { well: hands.well, axis: hands.axis, clear: hands.clear, pouch: next, depth: own_hold.pouch.depth, swing }
-                        for k in 0..=GUN_CHECKS {
-                            let share = k.to_f32() / GUN_CHECKS.to_f32()
-                            let at = way.at(place, share)
-                            let to = at.mul(holds[h].hand)
-                            if depth_in(rig, left, holds[h].closed, place.inverse().mul(to), gun, mut pose) > PALM_SKIN { blocked = true }
-                            if !way.slides(place, share) && magazine_depth(magazine, at, gun, place) > PALM_SKIN { blocked = true }
-                            if blocked { break }
-                            for d in 0..angles.len() { angles[d] = stance.angles[d] }
-                            rig.apply(angles, mut pose)
-                            given = std.f32.max(given, arms.reach(rig, arms.left, mut angles, mut pose, to))
-                            if !arms.bends_forward(rig, arms.left, pose) {
-                                blocked = true
-                                break
-                            }
-                            for d in 0..angles.len() {
-                                if k > 0 && rig.limbs[arms.left].chain.any({ own => own == rig.dofs[d].bone }) { jump = std.f32.max(jump, std.f32.abs(angles[d] - last[d])) }
-                                last[d] = angles[d]
-                            }
-                        }
+                let (blocked, worst) = (false, 0.0f32)
+                for next in [own_hold.pouch.old, own_hold.pouch.next] {
+                    let way = MagazineWay { well: hands.well, axis: hands.axis, clear: hands.clear, pouch: next, depth: own_hold.pouch.depth }
+                    for k in 0..=GUN_CHECKS {
+                        let share = k.to_f32() / GUN_CHECKS.to_f32()
+                        let at = way.at(place, share)
+                        let to = at.mul(holds[h].hand)
+                        if depth_in(rig, left, holds[h].closed, place.inverse().mul(to), gun, mut pose) > PALM_SKIN { blocked = true }
+                        if !way.slides(place, share) && magazine_depth(magazine, at, gun, place) > PALM_SKIN { blocked = true }
                         if blocked { break }
+                        for d in 0..angles.len() { angles[d] = stance.angles[d] }
+                        rig.apply(angles, mut pose)
+                        if arms.reach(rig, arms.left, mut angles, mut pose, to) > EXACT || !arms.bends_forward(rig, arms.left, pose) {
+                            blocked = true
+                            break
+                        }
+                        let wrist = holds[h].rest.at(pose.global[limb.end.to_u64()])
+                        let angles_now = wrist.wrist_angles(pose.global[limb.root.to_u64()].p, pose.global[limb.joint.to_u64()].p)
+                        worst = std.f32.max(worst, angles_now.strain())
                     }
-                    if blocked { continue }
-                    let cost = jump + given / MISS_ARM
-                    if best is .Some(other) { if cost >= other.cost { continue } }
-                    best = .Some(Raised { tilt, hold: h, pouch: own_hold.pouch.clone(), swing, cost })
+                    if blocked { break }
                 }
+                if blocked { continue }
+                let cost = worst + compendium_hand.fourth(holds[h].grasp.pivot / 30.0)
+                if best is .Some(other) { if cost >= other.cost { continue } }
+                best = .Some(Raised { tilt, hold: h, pouch: own_hold.pouch.clone(), cost })
             }
         }
         if best.is_some() { return best }
