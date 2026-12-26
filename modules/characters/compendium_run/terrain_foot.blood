@@ -121,32 +121,96 @@ priv fn Ascent.between(route: Ascent, old: SolePrint, goal: SolePrint, p: f64, a
 }
 
 priv fn WalkStep.obstacle(step: WalkStep, line: GroundLine, sheet: RigSheet, probe: (math.Vec3) -> animation.FootGround) -> f64 {
-    let (hs, hc) = std.f64.sin_cos(step.pitch * DEGREE)
-    let (ts, tc) = std.f64.sin_cos(step.toe * DEGREE)
-    let toe = sheet.toe_fwd - sheet.ball_fwd
-    let heel_hit = line.hit(step.x, step.z - hc * sheet.ball_fwd, probe) + hs * sheet.ball_fwd
-    let tip_hit = line.hit(step.x, step.z + tc * toe, probe) - ts * toe
-    std.f64.max(std.f64.max(heel_hit, tip_hit), line.hit(step.x, step.z, probe)) - step.up
+    let worst = -std.f64.INFINITY
+    for point in 0..3 {
+        let (z, up) = step.sole(sheet, point)
+        worst = std.f64.max(worst, line.hit(step.x, z, probe) - up)
+    }
+    worst
 }
 
 priv fn arch(s: f64) -> f64 { std.f64.sin(std.f64.PI * s) * std.f64.sin(std.f64.PI * s / 2.0) }
 
-// FEET-13, MOVE-3. Use walk.py swing_foot's 20 divisions and smooth arch.
-// One correction for the entire swing leaves both endpoint pitches alone.
-fn Ascent.lift(route: Ascent, line: GroundLine, old: SolePrint, goal: SolePrint, advance: f64, probe: (math.Vec3) -> animation.FootGround) -> f64 {
-    let lift = 0.0f64
+// FEET-13. Clear every hit with one smooth rise, a level span if needed,
+// and a smooth descent. Dividing a late edge by a dying arch would amplify
+// its height across the entire swing. Each end here has zero velocity.
+@derive(Copy) struct SwingLift {
+    height: f64 = 0.0
+    rise: f64 = 1.0
+    fall: f64 = 1.0
+}
+
+priv fn SwingLift.cover(mut lift: SwingLift, s: f64, need: f64) {
+    if need <= 0.0 { return }
+    // Inverse smoothstep gives the latest possible end of the rise (and
+    // earliest beginning of the fall) that still clears this hit.
+    let fraction = 0.5 - std.f64.sin(std.f64.asin(1.0 - 2.0 * need / lift.height) / 3.0)
+    lift.rise = std.f64.min(lift.rise, s / fraction)
+    lift.fall = std.f64.min(lift.fall, (1.0 - s) / fraction)
+}
+
+priv fn WalkStep.sole(step: WalkStep, sheet: RigSheet, point: u64) -> (f64, f64) {
+    if point == 0 { return (step.z, step.up) }
+    let heel = point == 1
+    let (s, c) = std.f64.sin_cos((if heel { step.pitch } else { step.toe }) * DEGREE)
+    let extent = if heel { -sheet.ball_fwd } else { sheet.toe_fwd - sheet.ball_fwd }
+    (step.z + c * extent, step.up + s * extent)
+}
+
+// MOVE-11. Check the high side of each riser at the instant each sole
+// marker crosses. A steep edge can lie between two regular swing samples.
+priv fn StepRow.edges(row: StepRow, gait: WalkGait, old: SolePrint, goal: SolePrint, clearance: f64, base: f64, mut hits: Vec<(f64, f64)>) {
+    let flight = row.flight
+    for i in 0..flight.count {
+        let z = flight.edge + i.to_f64() * flight.depth
+        if z <= old.heel || z >= goal.heel + gait.sheet.toe_fwd { continue }
+        let top = base + i.to_f64() * flight.rise + std.f64.max(0.0, flight.rise)
+        for point in 0..3 {
+            let (lo, hi) = (0.0f64, 1.0f64)
+            for _ in 0..CONTACT_ROUNDS {
+                let s = (lo + hi) / 2.0
+                let step = row.swing(gait, old, goal, lerp(gait.duty, 1.0, s), smooth(s))
+                if step.sole(gait.sheet, point).0 < z { lo = s } else { hi = s }
+            }
+            if lo <= 0.0 || hi >= 1.0 { continue }
+            let step = row.swing(gait, old, goal, lerp(gait.duty, 1.0, hi), smooth(hi))
+            hits.push((hi, top + clearance - step.sole(gait.sheet, point).1))
+        }
+    }
+}
+
+fn Ascent.lift(route: Ascent, line: GroundLine, old: SolePrint, goal: SolePrint, advance: f64, probe: (math.Vec3) -> animation.FootGround) -> SwingLift {
+    let lift = SwingLift {}
+    let hits: Vec<(f64, f64)> = []
+    let gait: view WalkGait = route.gait
+    // MOVE-3. Use the same divisions as walk.py swing_foot.
     for i in 1..20 {
         let s = i.to_f64() / 20.0
-        let foot = route.between(old, goal, lerp(route.gait.duty, 1.0, s), advance, advance * s)
-        let obstacle = foot.obstacle(line, route.gait.sheet, probe)
+        let foot = route.between(old, goal, lerp(gait.duty, 1.0, s), advance, advance * s)
+        let obstacle = foot.obstacle(line, gait.sheet, probe)
         let clearance = if i >= 4 { route.clearance } else { route.clearance * arch(s) }
-        lift = std.f64.max(lift, (clearance + obstacle) / arch(s))
+        if route.stairs.is_some() { hits.push((s, clearance + obstacle)) }
+        else { lift.height = std.f64.max(lift.height, (clearance + obstacle) / arch(s)) }
     }
+    if route.stairs is .Some(row) { row.edges(gait, old, goal, route.clearance, line.origin.p.y.to_f64(), mut hits) }
+    if route.stairs is .Some(row) && row.descending is .Some(toe) {
+        // MOVE-11. Measure at the recorded phase too, even when it
+        // falls between the regular divisions of the swing.
+        let s = (toe.phase - gait.duty) / (1.0 - gait.duty)
+        let foot = route.between(old, goal, toe.phase, advance, advance * s)
+        let (ts, tc) = std.f64.sin_cos(foot.toe * DEGREE)
+        let tip = gait.sheet.toe_fwd - gait.sheet.ball_fwd
+        hits.push((s, line.hit(foot.x, foot.z + tc * tip, probe) + toe.height - foot.up - ts * tip))
+    }
+    for (_, need) in hits { lift.height = std.f64.max(lift.height, need) }
+    for (s, need) in hits { lift.cover(s, need) }
     lift
 }
 
-fn Ascent.swing(route: Ascent, old: SolePrint, goal: SolePrint, p: f64, lift: f64, advance: f64, moved: f64) -> WalkStep {
+fn Ascent.swing(route: Ascent, old: SolePrint, goal: SolePrint, p: f64, lift: SwingLift, advance: f64, moved: f64) -> WalkStep {
     let step = route.between(old, goal, p, advance, moved)
-    step.up += lift * arch((p - route.gait.duty) / (1.0 - route.gait.duty))
+    let s = (p - route.gait.duty) / (1.0 - route.gait.duty)
+    let shape = if route.stairs.is_some() { smooth(s / lift.rise) * smooth((1.0 - s) / lift.fall) } else { arch(s) }
+    step.up += lift.height * shape
     step
 }
