@@ -30,18 +30,34 @@ def compare(base_path, extra_path):
     if any(set(r) != {"bone"} for r in roots):
         raise ValueError("Expected whole subtrees")
     chosen = {b["bone"] for b in roots}
-    for bone in json.loads((ANIMATION.parent/"skeletons"/(info["skeleton"]+".json")).read_bytes())["bones"]:
-        if bone.get("parent") in chosen:
-            chosen.add(bone["name"])
+    # As in armature, expand the mirrored bones before walking subtrees.
+    bones = json.loads((ANIMATION.parent/"skeletons"/(info["skeleton"]+".json")).read_bytes())["bones"]
+    def mirror(name):
+        return name[:-2]+"_r" if name and name.endswith("_l") else name
+    defined = {b["name"] for b in bones}
+    bones += [{"name":mirror(b["name"]), "parent":mirror(b.get("parent"))} for b in bones
+              if mirror(b["name"]) not in defined and mirror(b["name"]) in original["bones"]]
+    while True:
+        more = {b["name"] for b in bones if b.get("parent") in chosen}-chosen
+        if not more:
+            break
+        chosen.update(more)
     if not chosen.issubset(set(original["bones"])):
         raise ValueError("Missing masked bones")
     length = 3*combined["spans"]
     if not all(len(t["rest_and_samples"]) == length+1 for t in [clean, test]):
         raise ValueError("Missing poses")
+    # The engine rounds absolute time once to float before taking
+    # the remainder. Reproduce that clock for long rolls of a fast beat.
+    def f32(x):
+        return struct.unpack("<f",struct.pack("<f",x))[0]
+    step = f32(info["step"])
+    duration = f32((count-1)*step)
     worst = [0., 0.]
     for i, (f, g) in enumerate(zip(clean["rest_and_samples"][1:], test["rest_and_samples"][1:])):
-        phase = (combined["start"] + i/combined["fps"]) / info["step"] % (count-1)
-        a = int(phase)
+        clock = f32(combined["start"] + i/combined["fps"])
+        phase = f32(f32(clock%duration)/step)
+        a = min(count-2,int(phase))
         w = phase-a
         for j, name in enumerate(test["names"]):
             masked = name.split(".")[0] in chosen
@@ -56,6 +72,13 @@ def compare(base_path, extra_path):
     near = combined["proximity"]
     gap = min(p["gap"] for p in near)
     valid = len(near) == length and gap >= 0 and max(worst) <= 1.e-4
+    if slot == "wings" and combined["clip"] == "bathe":
+        floor = min((min(c[1]-c[3],c[5]-c[7]),i,b) for i,r in enumerate(test["rest_and_samples"][1:])
+                    for b,c in zip(test["attached"],r["capsules"]) if b in chosen)
+        tips = [combined["sites"].index("wing_tip_"+side) for side in "lr"]
+        low = min(f["sites"][j][1] for f in combined["frames"] for j in tips)
+        print("FEET-4 wing floor",floor,"tip",low)
+        valid &= min(floor[0],low)>=0
     print("PASS" if valid else "FAIL", extra_path.name, length, "poses, maximum difference",
           *["%.8f" % v for v in worst], "gap %.5f mm" % (1000*gap))
     return valid

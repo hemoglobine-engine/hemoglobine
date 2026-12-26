@@ -51,7 +51,7 @@ def wing_clearance(geometry, reference):
     return best, where
 
 
-def compare(data, geometry, reference):
+def compare(data, geometry, reference, bath=None):
     f, n = data["frames"], data["spans"]
     rows = geometry["rest_and_samples"][1:]
     if (not data["loop"] or len(f) != 3*n or n % 4 or len(rows) != len(f)
@@ -99,7 +99,20 @@ def compare(data, geometry, reference):
         reach = [math.dist(s["joints"][arm], s["sites"][tip])/span for s in f]
         rises = [s["sites"][tip][1]-s["joints"][arm][1] for s in f]
         angles = [math.degrees(math.asin(y/(r*span))) for y, r in zip(rises, reach)]
-        error = max(abs(x - (0 if glide else 37*math.cos(i*math.tau/n))) for i, x in enumerate(angles))
+        trim = 0
+        if layer and not glide and data["creature"] == "goose":
+            if not bath or bath["clip"]!="bathe" or bath["creature"]!=data["creature"]:
+                raise ValueError("The grounded layer needs --bath from the same goose")
+            rig = json.loads((ANIMATION.parent/"skeletons/goose.json").read_bytes())
+            radius = max(max(c["radius"]) for c in rig["capsules"] if c["bone"]=="hand_l")
+            def required(row):
+                pelvis = row["joints"][root]
+                v = row["tips"][root]
+                pitch = abs(math.atan2(v[2]-pelvis[2],v[1]-pelvis[1]))
+                return 37+math.degrees(pitch-math.asin((row["joints"][arm][1]-radius)/span))
+            trim = max(0,max(map(required,bath["frames"])))
+            print(f"BEAST-11 required centre {trim:.6f} degrees")
+        error = max(abs(x - (0 if glide else trim+37*math.cos(i*math.tau/n))) for i, x in enumerate(angles))
         check("BEAST-11", error < .01, f"{side} tip arc max error {error:.6f} degrees")
         spread = max(abs(r-1) for i, r in enumerate(reach) if glide or i % n <= n//2)
         check("BEAST-11", spread < 1.e-5, f"{side} spread error {100*spread:.6f}%")
@@ -125,6 +138,7 @@ def compare(data, geometry, reference):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", type=Path, required=True)
+    parser.add_argument("--bath",type=Path)
     parser.add_argument("dumps", nargs="+", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
@@ -135,7 +149,8 @@ def main():
         for path in args.dumps:
             print(path)
             failed.extend(compare(json.loads(path.read_bytes()), json.loads(
-                path.with_suffix(".json.geometry").read_bytes()), check_hands))
+                path.with_suffix(".json.geometry").read_bytes()), check_hands,
+                json.loads(args.bath.read_bytes()) if args.bath else None))
         return bool(failed)
 
 

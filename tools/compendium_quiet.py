@@ -63,6 +63,39 @@ def muzzle(data, frames):
             f"mouth inset {1000*inset:.6f} mm, error {1000*error:.6f} mm")
 
 
+def dips(data):
+    # UPPER-5. Recover the limiting angle from the entire bill hull,
+    # then check the world pitch at and between each timed contact.
+    rig = json.loads((Path(__file__).resolve().parents[1]/"assets/skeletons/goose.json").read_bytes())
+    head, mouth = data["bones"].index("head"), data["sites"].index("mouth")
+    rest = data["rest"]
+    _, hy, hz = rest["joints"][head]
+    _, my, mz = rest["sites"][mouth]
+    points = [(c[key][1], c[key][2], c["radius"][i]) for c in rig["capsules"]
+              if c["bone"] == "head" for i,key in enumerate(("from","to"))]
+    points.extend((s["at"][1], s["at"][2], 0) for s in rig["sites"] if s["bone"]=="head")
+    angle = math.atan2(hz-mz,hy-my)
+    for y,z,r in points:
+        d = math.hypot(y-my,z-mz)
+        if d:
+            angle = min(angle,math.atan2(z-mz,y-my)+math.acos(min(1,r/d)))
+    def pitch(f):
+        v,w = f["joints"][head],f["tips"][head]
+        return math.atan2(w[1]-v[1], v[2]-w[2])
+    err = 0
+    frames = data["frames"]
+    half = data["spans"]//10
+    if half*10 != data["spans"]:
+        raise ValueError("Expected all ten dip boundaries")
+    for i,f in enumerate(frames):
+        t = 1-abs(1-i/half%2)
+        err = max(err,abs(pitch(f)-pitch(rest)+angle*t*t*(3-2*t)))
+    ok, measure = muzzle(data,frames[half::2*half])
+    ok = ok and math.degrees(err)<.01
+    print("PASS" if ok else "FAIL","UPPER-5",measure,"max pitch error",math.degrees(err))
+    return ok
+
+
 def bill_aim(data, book):
     frames, rest = data["frames"], data["rest"]
     head, neck = map(data["bones"].index, ("head", "neck_1"))
@@ -96,8 +129,9 @@ def measure(data, book, walk):
     bones, sites, rest = data["bones"], data["sites"], data["rest"]
     frames, n, fps = data["frames"], data["spans"], data["fps"]
     preen = data["clip"] == "preen_l"
-    resting = preen or data["clip"] == "rest"
-    duration = 60/16 if resting else 60
+    bath = data["clip"] == "bathe"
+    resting = preen or bath or data["clip"] == "rest"
+    duration = 120/16 if bath else 60/16 if resting else 60
     if not (data["loop"] and len(frames) == 3*n and math.isclose(n/fps, duration, abs_tol=1e-5)
             and fps >= 60-1e-4 and not any(data["travel"])):
         raise ValueError("WORK-5 requires three complete stationary loops at >=60 Hz")
@@ -170,7 +204,7 @@ def measure(data, book, walk):
             if name == ("belly" if bird else "ribs"):
                 z = rest[key][j][2] - (0 if bird else amount) - (0 if resting else .01*math.sin(math.tau*.6*t))
                 err["sway"] = max(err["sway"], abs(f[key][j][2]-z))
-        if not preen:
+        if not preen and not bath:
             err["head"] = max(err["head"], abs(f["joints"][head][1]-frames[0]["joints"][head][1]))
     check("UPPER-6/7", max(err.values()) < .00005, f"{len(frames)} poses, max errors mm " +
           " ".join(f"{k} {1000*x:.6f}" for k, x in err.items()))
@@ -292,7 +326,9 @@ def main():
                     bad |= not detected
             if data["clip"] == "preen_l":
                 bad |= not preening(data,json.loads(Path(str(path)+".geometry").read_bytes()))
-            if data["clip"] in ("rest", "preen_l"):
+            if data["clip"] == "bathe":
+                bad |= not dips(data)
+            if data["clip"] in ("rest", "preen_l", "bathe"):
                 geo = json.loads(Path(str(path)+".geometry").read_bytes())["rest_and_samples"][1:]
                 floor = min(min(c[1]-c[3], c[5]-c[7]) for f in geo for c in f["capsules"])
                 valid = len(geo) == len(data["frames"]) and floor >= -.0001
