@@ -17,13 +17,15 @@ struct ProbeGrid {
     return uint2(6 * cell.x, cell.z * uint(probe_grid.size_strength.y) + cell.y);
 }
 
-[ForceInline] float3 probe_indirect(float3 world, float3 normal) {
+[ForceInline] float3 probe_indirect(float3 world, float3 normal, out float coverage) {
+    coverage = 0;
     if (probe_grid.size_strength.w <= 0) return float3(0);
     float3 end = probe_grid.size_strength.xyz - 1;
     float3 grid = (world - probe_grid.origin_step.xyz) / probe_grid.origin_step.w;
     float3 margin = saturate(min(grid + 1, end - grid + 1));
     float fade = margin.x * margin.y * margin.z;
     if (fade <= 0) return float3(0);
+    coverage = saturate(probe_grid.size_strength.w * fade);
     float3 cell = min(floor(max(grid, 0)), end - 1);
     float3 f = saturate(grid - cell);
     float3 result = 0;
@@ -51,4 +53,9 @@ struct ProbeGrid {
         weight += w;
     }
     return result * (probe_grid.size_strength.w * fade / max(weight, 0.005));
+}
+
+[ForceInline] float3 probe_indirect(float3 world, float3 normal) {
+    float coverage;
+    return probe_indirect(world, normal, coverage);
 }

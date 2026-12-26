@@ -11,9 +11,11 @@
     return lamp_cluster(float2(0.5, -0.5) * ndc + 0.5, depth);
 }
 
-[ForceInline] void add_lamps(inout ReflectedLight sum, SurfacePoint surface, float3 to_eye, Open sky) {
+[ForceInline] void add_lamps(inout ReflectedLight sum, SurfacePoint surface, float3 to_eye, Open sky, float probe_coverage = 0) {
     if (lamps.count < 1) return;
-    float within = share_of_room(sky);
+    // Keep the wall approximation outside the grid. Inside, the traced
+    // bounce already includes lamps and can see a door blocking their light.
+    float within = share_of_room(sky) * (1 - probe_coverage);
     uint cluster = lamp_cluster_at(surface.position), end = lamp_lists[cluster + 1];
     for (uint i = lamp_lists[cluster]; i < end; i++) {
         LightData lamp = lamp_rows[lamp_lists[i]];

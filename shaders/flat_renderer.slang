@@ -25,7 +25,9 @@ float4 light_fs(Full in) : SV_Target {
     }
     SurfacePoint surface = read_surface(pixel, depth);
     Open sky = open_sky_at(pixel, surface);
-    return float4(fogged(float4(lit_color(weathered(surface, sky.all), sky, surface_normal[uint2(pixel)].w, nearby_visibility(pixel, depth), probe_indirect(surface.position, surface.normal)), 1), surface.position).rgb, 0);
+    float coverage;
+    float3 bounced = probe_indirect(surface.position, surface.normal, coverage);
+    return float4(fogged(float4(lit_color(weathered(surface, sky.all), sky, surface_normal[uint2(pixel)].w, nearby_visibility(pixel, depth), bounced, coverage), 1), surface.position).rgb, 0);
 }
 
 struct EmissionVertex { float4 at : SV_Position; float3 position : POSITION; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
