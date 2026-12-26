@@ -30,6 +30,10 @@ The extended offline run on `370075df` passed 54 steps, including all 36 native 
 
 The native Room link failed during Blood's ownership checks. A borrowed stream remained live while the wall trace mutated its sound path. Room was the only sample to instantiate this generic call. Commit `deaf2a72` copies the two inputs before updating the path. Room then linked and the affected audio file had zero lint findings. The original batch remains recorded as a failure.
 
+The follow-up at `deaf2a72` passed all 27 selected steps. It checked every app and sample, rebuilt the inspectors and shader pack and linked Room, Outpost, Hello, Tactics, Short Story, Country Roads, Game Editor and Agent Server on macOS. The scene checker again reported five levels and zero faults. The additional Hello barrel brings the total to 33 model reads and 25 textures. Lint returned success with 247 advisories.
+
+At `a542f5b9` the Mac compiler launcher also checks the deadline after its pipes close. A fresh developer cache produced the same 270 compiled files and 133 rewritten Vulkan modules byte for byte as the follow-up pack. This exercised successful compiler exits. No timeout or forced termination was triggered.
+
 The level inspector uses the engine's loader and writer twice in a new folder. The five shipped levels produced stable consecutive saves. They contain no prefab overrides. An isolated, hand-authored variant of the Level Editor sample added nested prefabs, three parent links, two layers and a position and data override. The two saves remained identical, including resolved placements and IDs. Interactive editing and changes to the prefab files themselves still need observation.
 
 The shader checker at `96796ef1` compared 135 Metal and SPIR-V entries by stage, class and binding. It checked all 133 rewritten Vulkan modules, 68 vertex and fragment combinations and three depth-only pipelines. It checks varying locations and types on the declared engine pipelines. It cannot prove live encoder state or cover arbitrary custom shader combinations.
