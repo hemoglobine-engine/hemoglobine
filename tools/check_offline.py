@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Compile and inspect a checkout without starting a sample, editor or game server."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+from threading import Lock
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "x86_64-pc-windows-msvc"
@@ -39,7 +41,11 @@ def main():
     parser.add_argument("--check-only", action="store_true", help="omit the application and sample links")
     parser.add_argument("--windows-program", action="append", default=[], metavar="ENTRY",
                         help="cross-link another workspace entry with --windows-sdk, repeatable")
+    parser.add_argument("--link-jobs", type=int, default=1, metavar="N",
+                        help="run at most N native program builds together (default 1)")
     args = parser.parse_args()
+    if args.link_jobs < 1:
+        parser.error("--link-jobs needs a positive number")
     if args.windows_program and not args.windows_sdk:
         parser.error("--windows-program needs --windows-sdk")
     os.chdir(ROOT)
@@ -53,6 +59,7 @@ def main():
     folder = Path(tempfile.mkdtemp(prefix="offline-", dir="out"))
     print(f"{head} in {folder}", flush=True)
     failed = []
+    reporting = Lock()
     report = folder / "results.txt"
     report.write_text(f"baseline {base}\ncheckout {head}\n")
 
@@ -65,12 +72,13 @@ def main():
             except OSError as problem:
                 print(problem, file=output)
                 ok = False
-        if not ok:
-            failed.append(name)
-        line = f"{'pass' if ok else 'FAIL'} {name}  {log}"
-        with report.open("a") as output:
-            print(line, file=output)
-        print(line, flush=True)
+        with reporting:
+            if not ok:
+                failed.append(name)
+            line = f"{'pass' if ok else 'FAIL'} {name}  {log}"
+            with report.open("a") as output:
+                print(line, file=output)
+            print(line, flush=True)
         return ok
 
     programs = list(entries())
@@ -118,9 +126,12 @@ def main():
             run(f"windows-{tag}", blood, "build", entry, "--target", TARGET, "-o", folder / f"{name}.exe",
                 extra=windows_env)
     if not args.check_only:
-        for entry in programs:
-            if entry != "check_scenes.main":
-                run(entry, blood, "build", entry, "-o", folder / entry)
+        def link(entry):
+            return run(entry, blood, "build", entry, "-o", folder / entry)
+
+        native = [entry for entry in programs if entry != "check_scenes.main"]
+        with ThreadPoolExecutor(max_workers=min(args.link_jobs, os.cpu_count() or 1)) as pool:
+            list(pool.map(link, native))
     if git("rev-parse", "HEAD") != head or git("status", "--porcelain"):
         failed.append("checkout changed during compilation")
     if failed:
