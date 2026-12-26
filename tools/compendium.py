@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import math
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -142,6 +143,17 @@ print(f"Maximum stance knee flexion {angle:.3f} deg at frame {i} {side}")
     return result.stdout.strip()
 
 
+def leg_report(log, motion):
+    # The six corners can be driven by the same thigh in the shared pelvis.
+    # This is a skin fold, distinct from a collision between the two legs.
+    text = log.read_text()
+    for gate, key in (("UPPER-3", "legs cross"), ("RIG-8", "same-side folds")):
+        match = re.search(rf"{key} on (\d+)/(\d+) frames", text)
+        if not match or int(match[2]) != len(motion["frames"]):
+            raise ValueError(f"{gate} missing leg triangle coverage")
+        yield ["FAIL" if int(match[1]) else "PASS", gate, match[0]]
+
+
 def skin_report(motion):
     skin = motion["skin_crossings"]
     frames = skin["frames"]
@@ -226,8 +238,11 @@ def measure(source, args, code, out):
                         command.append("--skin")
                 elif args.legs:
                     command.append("--legs")
-                invoke(command, STUDIO, out / f"{name}.{kind}.studio.log")
+                log = out / f"{name}.{kind}.studio.log"
+                invoke(command, STUDIO, log)
                 rows.extend(check_motion(code, path, kind == "hands"))
+                if kind == "body" and args.legs:
+                    rows.extend(leg_report(log, json.loads(path.read_bytes())))
                 if kind == "hands":
                     hands = json.loads(path.read_bytes())
                     if args.skin and "skin_crossings" not in hands:
@@ -291,7 +306,7 @@ def main():
     for prefix in ("body", "hands"):
         gates = Counter(g for rows in reports.values() for g in
                         {gate for status, gate, _ in rows if status == "FAIL"}
-                        if (g.startswith("HAND-") or int(g.split("-")[1]) >= 31) == (prefix == "hands"))
+                        if (g.startswith("HAND-") or (g.startswith("GATE-") and int(g.split("-")[1]) >= 31)) == (prefix == "hands"))
         if gates:
             print(prefix, dict(sorted(gates.items())))
     counts = Counter(status for rows in reports.values() for status in {r[0] for r in rows})
