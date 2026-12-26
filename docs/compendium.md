@@ -248,4 +248,14 @@ All six backward and lateral walk variants reproduced the 11,160 vector comparis
 
 ### Pistol holds
 
-Each of the two holds passed 12 hand and 14 body checks in 2,025 poses and reproduced its clip and source record byte for byte. The prop supplies one sight. The muzzle axis is an additional measurement. The mesh check found the thumb surfaces crossing throughout the first aim build. Keep that candidate open until the full skin pass clears.
+Each of the two holds passed 12 hand and 14 body checks in 2,025 poses and reproduced its clip and source record byte for byte. The prop supplies one sight. The muzzle axis is an additional measurement. The mesh check found the thumb surfaces crossing throughout the first aim build. The compiler now checks the actual skin before selecting a grip. The new aim grip required HAND-6's 2 mm allowance less the 1 mm UPPER-1 solver tolerance. Ready kept the same angles. Both clips and the source records reproduced byte for byte. The records now include the weighted hand mesh. The full skin pass found no distinct digit crossings, no separated webs and no unresolved pairs. The raw capsule checker still counted 12,150 continuous web contacts in each held action.
+
+### Directional running and limp
+
+The integrated audit reproduced 7,650 target vectors for the backward and two lateral runs within 1.26e−15. Maximum ankle error was 0.0012 mm. The 52 motion checks passed without warnings. Of 756 skin samples none crossed the opposite leg. Same-side folds remain visible in 105 of 252 backward samples and 21 of 252 in each lateral direction.
+
+C22 changes the load on the left leg. The two F22 duty endpoints set the asymmetry with equal double support. The 4,110 vector comparisons agreed, ankles were within 0.0025 mm and 408 mesh samples had no opposing crossings or same-side folds. The comparison with ordinary walking retained three advisories for asymmetric duty, 65 mm pelvic travel and reduced knee bend.
+
+### Live pace changes
+
+The offline replay at 30, 60 and 120 Hz input covered 38 command sequences on the reference rig and the fitted rig. The 33,852 reference and 33,763 fitted frames passed the 152 before/after ground checks, planned FEET-3 intervals and RIG-5 limits. For each rig 86 MOVE-8 pressure points placed the ankle 0.396 to 0.416 m ahead of the drawn centre of mass. At 7.35 m/s peak stance knee bend was 71.83° and 73.66° respectively. These remain below the hardest-stop band.
