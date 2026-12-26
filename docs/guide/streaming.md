@@ -12,7 +12,7 @@ Each cell has a world XZ center and an optional floor elevation in metres. Heigh
 
 Hills allows 16 MiB divided into two slots of 8 MiB. Each slot covers geometry and texture payloads, including any replacement texture being written. The budget excludes driver padding, resources still in flight, CPU copies of mip chains and anything loaded outside the stream. An error names a group whose geometry and smallest mip levels cannot fit its slot.
 
-The first complete group can appear with only the smallest mip of each map. Inside `detail_distance` the stream requests full detail. Each doubling of distance drops one requested level. The stream writes a new, smaller or larger texture before swapping all bindings. Its model and instance handles stay valid. The old image stays visible while the new one fills. Detail stops increasing when another replacement would exceed the slot.
+The first complete group can appear with only the smallest mip of each map. Inside `detail_distance` the stream requests full detail. Each doubling of distance drops one requested level. The stream writes a new, smaller or larger texture before swapping all bindings. Its model and instance handles stay valid. The old image stays visible while the new one fills. If the camera turns back, the stream discards an unfinished replacement that no longer moves toward the requested detail. The slot keeps enough free space to build the largest next smaller copy so that every promotion can be reversed.
 
 Set `bytes_per_frame` to at least `model_renderer.MIN_UPLOAD_BYTES` so one row always fits. Hills shares 256 KiB among cells each frame and rotates which cell goes first. The byte limit applies to copies. GPU allocation and publishing instance lists still take time.
 
