@@ -7,8 +7,28 @@ pub const PREFAB_ENDING: str = ".prefab"
 // a prefab can have so many numbers of its own, and still five of them fit into each other before a number gets too large.
 const INSTANCE_NUMBERS: u64 = 10000
 
-// `level` holds the things of the prefab, and those of the prefabs inside of it.
-pub struct Prefab<K, D> { pub name: str, pub level: Level<K, D> }
+// The level owns one flat library, including the dependencies of each prefab. A prefab file
+// can hold only objects and groups. Keeping a second library here made Level<K, D> recursive.
+pub struct Prefab<K, D> {
+    pub name: str
+    file: str
+    next_id: u64
+    objects: Vec<LevelObject<K, D>>
+    groups: Vec<Group>
+}
+
+fn Prefab.from_level<K, D>(name: str, move level: Level<K, D>) -> Prefab<K, D> {
+    let Level { file, next_id, objects, groups, .. } = move level
+    Prefab { name: name.clone(), file, next_id, objects, groups }
+}
+
+pub fn Prefab.to_level<K: std.Clone + std.Storable, D: std.Clone + std.Storable>(prefab: Prefab<K, D>) -> Level<K, D> {
+    Level { file: prefab.file.clone(), next_id: prefab.next_id, objects: prefab.objects.clone(), groups: prefab.groups.clone() }
+}
+
+fn Prefab.take_level<K: std.Storable, D: std.Storable>(mut prefab: Prefab<K, D>) -> Level<K, D> {
+    Level { file: prefab.file.clone(), next_id: prefab.next_id, objects: std.mem.take(mut prefab.objects), groups: std.mem.take(mut prefab.groups) }
+}
 
 // `form` is the content as `Level.to_json` writes it, and `text` what really stood in the file.
 pub struct PrefabFile { pub name: str, pub text: str, pub form: str = "" }
@@ -65,9 +85,11 @@ fn Group.is_own_instance(group: Group) -> bool { group.is_instance() && group.or
 pub fn Level.is_open<K, D>(level: Level<K, D>) -> bool { !level.groups.any({ group => group.is_own_instance() && !group.is_open }) }
 
 // The prefabs whose instances the file of this level names itself.
-pub fn Level.used_prefabs<K, D>(level: Level<K, D>) -> Vec<str> {
+pub fn Level.used_prefabs<K, D>(level: Level<K, D>) -> Vec<str> { names_of_instances(level.groups) }
+
+priv fn names_of_instances(groups: [Group]) -> Vec<str> {
     let names: Vec<str> = []
-    for group in level.groups { if group.is_own_instance() && !names.contains(group.prefab) { names.push(group.prefab.clone()) } }
+    for group in groups { if group.is_own_instance() && !names.contains(group.prefab) { names.push(group.prefab.clone()) } }
     names
 }
 
@@ -103,7 +125,7 @@ priv fn Level.load_prefabs<K: std.Json + std.Clone + std.Storable, D: std.Json +
         match read_prefab<K, D>(path) {
             .Ok((prefab, text)) => {
                 for other in prefab.used_prefabs() { if !wanted.contains(other) { wanted.push(other.clone()) } }
-                level.prefabs.push(Prefab { name: name.clone(), level: prefab.clone() })
+                level.prefabs.push(Prefab.from_level(name, prefab.clone()))
                 level.prefab_files.push(PrefabFile { name, text: text.clone() })
             }
             .Err(reason) => problems.push(LevelProblem { section: "groups", row: level.row_of_prefab(name), message: "${level.file}: groups: the prefab $name cannot be read. $reason" })
@@ -136,21 +158,29 @@ pub fn Level.load_prefab<K: std.Json + std.Clone + std.Storable, D: std.Json + s
     .Err(problems[0].message.clone())
 }
 
+priv fn dependencies_ready<K, D>(prefabs: [Prefab<K, D>], index: u64, done: [bool]) -> bool {
+    for name in names_of_instances(prefabs[index].groups) {
+        for k in 0..prefabs.len { if prefabs[k].name == name && !done[k] { return false } }
+    }
+    true
+}
+
 // Puts the things of all instances that are not open into the lists, first in the prefabs and then in the level.
 fn Level.open_instances<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(mut level: Level<K, D>, mut problems: Vec<LevelProblem>) {
     if level.is_open() && level.prefabs.len() == 0 { return }
     let count = problems.len()
-    let prefabs = std.mem.replace(mut level.prefabs, [])
-    let is_done: Vec<bool> = [false for _ in prefabs]
+    let prefabs = std.mem.take(mut level.prefabs)
+    let is_done: Vec<bool> = Vec.filled(prefabs.len(), false)
     let is_growing = true
     while is_growing {
         is_growing = false
         for i in 0..prefabs.len() {
-            if is_done[i] || !prefabs[i].level.used_prefabs().all({ name => if prefabs.find_index({ prefab => prefab.name == name }) is .Some(k) { is_done[k] } else { true } }) { continue }
-            let one = std.mem.replace(mut prefabs[i].level, Level.new(""))
+            if is_done[i] || !dependencies_ready(prefabs, i, is_done) { continue }
+            let name = prefabs[i].name.clone()
+            let one = prefabs[i].to_level()
             one.expand(prefabs, mut problems)
             if one.find_problem() is .Some((section, row, problem)) { problems.push(LevelProblem { section, row, message: "${one.file}: $section, row $row: $problem" }) }
-            prefabs[i].level = move one
+            prefabs[i] = Prefab.from_level(name, move one)
             is_done[i] = true
             is_growing = true
         }
@@ -160,7 +190,7 @@ fn Level.open_instances<K: std.Json + std.Clone + std.Storable, D: std.Json + st
         let at = first
         for _ in 0..prefabs.len() {
             let next: Option<u64> = .None
-            for name in prefabs[at].level.used_prefabs() { if prefabs.find_index({ prefab => prefab.name == name }) is .Some(k) { if !is_done[k] { next = .Some(k) } } }
+            for name in names_of_instances(prefabs[at].groups) { if prefabs.find_index({ prefab => prefab.name == name }) is .Some(k) { if !is_done[k] { next = .Some(k) } } }
             let .Some(found) = next else { break }
             at = found
             let is_known = names.contains(prefabs[at].name)
@@ -188,7 +218,7 @@ priv fn Level.expand<K: std.Json + std.Clone + std.Storable, D: std.Json + std.C
             problems.push(LevelProblem { section: "groups", row: at + 1, message: "$where: there is no prefab ${group.prefab}" })
             continue
         }
-        if level.add_contents(group, prefabs[index].level) is .Some(problem) { problems.push(LevelProblem { section: "groups", row: at + 1, message: "$where: $problem" }) }
+        if level.add_contents(group, prefabs[index].to_level()) is .Some(problem) { problems.push(LevelProblem { section: "groups", row: at + 1, message: "$where: $problem" }) }
         level.groups[at].is_open = true
         level.groups[at].differences = []
     }
@@ -273,12 +303,12 @@ fn Level.differences<K: std.Json + std.Clone + std.Storable, D: std.Json + std.C
             all.push(group.differences.clone())
             continue
         }
-        if contents.get_view(group.id.number) is .Some(part) { all.push(level.compare(part, prefabs[index].level)) } else { all.push([]) }
+        if contents.get_view(group.id.number) is .Some(part) { all.push(level.compare(part, prefabs[index])) } else { all.push([]) }
     }
     all
 }
 
-priv fn Level.compare<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(level: Level<K, D>, part: Contents, base: Level<K, D>) -> Vec<Difference> {
+priv fn Level.compare<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(level: Level<K, D>, part: Contents, base: Prefab<K, D>) -> Vec<Difference> {
     let differences: Vec<Difference> = []
     let numbers: Map<u64, u64> = Map.new()
     part.objects.for_each({ number, i => numbers.insert(level.objects[i].id.number, number) })
@@ -308,9 +338,14 @@ priv fn is_gone_with(parent: Option<ItemId>, missing: Set<u64>) -> bool { if par
 // Takes the things of all instances out of the lists again, also in the prefabs, and keeps what the instances say about them. `without` is a prefab that stays open.
 fn Level.close_instances<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(mut level: Level<K, D>, without: str = "") {
     let own = level.differences(level.prefabs)
-    let inner: Vec<Vec<Vec<Difference>>> = [prefab.level.differences(level.prefabs) for prefab in level.prefabs]
+    let inner: Vec<Vec<Vec<Difference>>> = [prefab.to_level().differences(level.prefabs) for prefab in level.prefabs]
     level.drop_contents(own)
-    for i in 0..level.prefabs.len() { if level.prefabs[i].name != without { level.prefabs[i].level.drop_contents(inner[i]) } }
+    for i in 0..level.prefabs.len() {
+        if level.prefabs[i].name == without { continue }
+        let part = level.prefabs[i].take_level()
+        part.drop_contents(inner[i])
+        level.prefabs[i] = Prefab.from_level(level.prefabs[i].name, move part)
+    }
 }
 
 priv fn Level.drop_contents<K, D>(mut level: Level<K, D>, differences: [Vec<Difference>]) {
@@ -340,7 +375,7 @@ fn Group.keep_numbers(mut group: Group, numbers: [(u64, u64)]) {
 }
 
 // The file of a prefab as it would be now.
-fn Level.prefab_text<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(level: Level<K, D>, name: str, old_text: str) -> str { if level.prefabs.find_index({ prefab => prefab.name == name }) is .Some(i) { level.prefabs[i].level.text_with(level.prefabs, old_text) } else { "" } }
+fn Level.prefab_text<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(level: Level<K, D>, name: str, old_text: str) -> str { if level.prefabs.find_index({ prefab => prefab.name == name }) is .Some(i) { level.prefabs[i].to_level().text_with(level.prefabs, old_text) } else { "" } }
 
 // The prefabs that are not as their files are.
 pub fn Level.changed_prefabs<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(level: Level<K, D>) -> Vec<str> {
