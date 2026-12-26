@@ -55,7 +55,72 @@ def reference(data, speed, walk):
     return stride, at
 
 
+def swimming(data, book, walk):
+    """Q8 phase and Q29 hock excursion in the floating body's frame."""
+    n, frames, bones = data["spans"],data["frames"],data["bones"]
+    if n%2 or len(frames)!=3*n or data["creature"]!="goose" or not data["loop"]:
+        raise ValueError("Need three cycles of goose paddle")
+    speed = json.loads((ANIMATION/"goose/compendium/swim.json").read_bytes())["speed"]
+    stride, swing = reference(data,speed,walk)
+    half, distance = n//2, stride/2
+    errors = []
+    def check(rule,ok,detail):
+        print("PASS" if ok else "FAIL",rule,detail)
+        if not ok:
+            errors.append(rule)
+
+    rest = data["rest"]["joints"]
+    time_checks(check,frames,bones,rest[0][1],data["fps"],book)
+    check("FEET-15",math.dist((0,-stride,0),data["travel"])<.0001 and
+          abs(stride*data["fps"]/n-speed)<.0001,f"{stride:.7f} m at {speed} m/s")
+    check("RIG-5",data["limits"],f"{len(frames)} poses")
+    check("Q8",not data["contacts"] and len(data["active"])==len(frames)
+          and not any(map(any,data["active"])),"no ground plants")
+    pairs = data["proximity"]
+    check("UPPER-3",len(pairs)==len(frames) and all(x["tested"] and x["gap"]>=0 for x in pairs),
+          f'{1000*min(x["gap"] for x in pairs):.4f} mm')
+    for side,shift in zip("lr",(0,half)):
+        hip,hock,foot = [bones.index(k+"_"+side) for k in ("thigh","calf","foot")]
+        a,b = math.dist(rest[hip],rest[hock]),math.dist(rest[hock],rest[foot])
+        dx = rest[foot][0]-rest[hip][0]
+        def squared(deg):
+            return a*a+b*b-dx*dx-2*a*b*math.cos(math.radians(deg))
+        end = squared(112)
+        lead = (distance**2+squared(125)-end)/(2*distance)
+        y0 = math.sqrt(squared(125)-lead*lead)
+        knots = [(0,y0),(.15,math.sqrt(end-(lead-.15*distance)**2)),
+                 (lead/distance,math.sqrt(end)),(1,y0)]
+        miss = angle = 0
+        for i,f in enumerate(frames):
+            j = (i+shift)%n
+            t = (j%half)/half
+            (u,x),(v,y) = next((p,q) for p,q in zip(knots,knots[1:]) if p[0]<=t<=q[0])
+            h = walk.lerp(x,y,walk.smooth((t-u)/(v-u)))
+            z,lift = (distance*(1-t),0.) if j<half else swing(t)
+            at = f["joints"]
+            target = book.add(at[hip],(dx,lift-h,distance-lead-z))
+            miss = max(miss,math.dist(target,at[foot]))
+            if j in (0,round(.15*half),half):
+                inside = book.angle_deg(book.sub(at[hip],at[hock]),book.sub(at[foot],at[hock]))
+                angle = max(angle,abs(inside-(125 if j==0 else 112)))
+        check("Q8/MOVE-3",miss<.0001,f"{side} stroke and return {miss*1000:.6f} mm")
+        check("Q29",angle<.01,f"{side} hock error {angle:.5f} degrees")
+        arm = bones.index("upperarm_"+side)
+        tip = data["sites"].index("wing_tip_"+side)
+        span = math.dist(rest[arm],data["rest"]["sites"][tip])
+        spans = [math.dist(f["joints"][arm],f["sites"][tip])/span for f in frames]
+        check("BEAST-11",min(spans)>=.3-1e-6 and max(spans)<=.4+1e-6,f"{side} fold {max(spans):.6f}")
+    fixed = [j for j,b in enumerate(bones) if not b.startswith(("foot_","thigh_","calf_"))]
+    delta = max(math.dist(p,book.add(frames[0][key][j],(0,0,-stride*i/n)))
+                for i,f in enumerate(frames) for key in ("joints","tips")
+                for j,p in enumerate(f[key]) if j in fixed)
+    check("TIME-6",delta<.0001,f"trunk, neck, head and wings {1000*delta:.6f} mm")
+    return errors
+
+
 def inspect(data, book, walk):
+    if data["clip"] == "swim":
+        return swimming(data, book, walk)
     rest, frames = data["rest"],data["frames"]
     n, fps, bones, sites = data["spans"],data["fps"],data["bones"],data["sites"]
     if data["creature"] != "goose" or not data["loop"] or n%2 or len(frames)!=3*n:
@@ -199,6 +264,13 @@ def main():
             print(p)
             data = json.loads(p.read_bytes())
             errors.extend(inspect(data,check,walk))
+            if data["clip"] == "swim":
+                if args.faults:
+                    print("WORK-12 displaced recovery")
+                    data["frames"][data["spans"]//4]["joints"][data["bones"].index("foot_r")][1] += .01
+                    if "Q8/MOVE-3" not in inspect(data,check,walk):
+                        raise ValueError("Missed paddle fault")
+                continue
             if data["clip"] == "take_off":
                 import check_hands
                 g = json.loads(p.with_suffix(".json.geometry").read_bytes())
