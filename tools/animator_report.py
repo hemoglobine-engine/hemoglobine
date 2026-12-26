@@ -153,12 +153,25 @@ def report(checker, path, args, sweep=False):
         return status
     distance = math.dist(playback[0]["root"][::2], playback[-1]["root"][::2])
     speed = distance / (playback[-1]["time"] - playback[0]["time"])
+    programmed = sum(p.get("programmed", False) for p in playback)
+    if programmed:
+        print(f"  programmed base in {programmed}/{len(playback)} frames")
+        if any(p.get("programmed") and p["tracks"] for p in playback):
+            print("FAIL  Programmed frame also uses a base clip")
+            status = max(1, status)
     mixed = sum(gait(p) == "mixed" for p in playback)
     print(f"  mean forward speed {speed:.5f} m/s, mixed walk/run tracks in {mixed} frames")
     if mixed:
         print("FAIL  MOVE-6  walking and running feet mixed")
         status = max(1, status)
     status = max(status, support(checker, motion, args.intervals))
+    if args.before_ground:
+        heights = {height for ground in motion["ground"] for height in ground.values()}
+        if len(motion.get("before_ground", [])) != len(playback) or len(heights) != 1:
+            print("NOT USABLE. A ground comparison needs programmed frames on one flat floor.")
+            return 2
+        print("  programmed pose before ground handling")
+        status = max(status, gates(checker, dict(motion, frames=motion["before_ground"]), args.verbose))
     if sweep:
         status = max(status, changes(checker, motion, args.verbose))
     return status
@@ -171,6 +184,7 @@ def main():
     parser.add_argument("--sweep", type=Path, action="append", default=[], help="RUN-1 walk_run action")
     parser.add_argument("--intervals", action="store_true", help="show inclusive sole contact and flight frames")
     parser.add_argument("--verbose", action="store_true", help="show every passing gate too")
+    parser.add_argument("--before-ground", action="store_true", help="also check the programmed base on flat ground")
     args = parser.parse_args()
     if not args.files and not args.sweep:
         parser.error("supply at least one capture")
