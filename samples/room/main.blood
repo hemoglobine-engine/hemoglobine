@@ -308,6 +308,12 @@ fn play(mut app: application.App, mut run: application.Runner, mut session: Sess
         session.game.sleep(session.screens.hours_passed)
         let scene_pass = app.begin_scene_pass(turn.frame, scene)
         session.game.sparks.draw(scene_pass.pass, app.renderer.view, (1.0 - step_fraction) * app.steps.seconds)
+        if !captures.rooms.is_empty() {
+            app.publish("reflection_faces", captures.rooms.len() * 6)
+            app.publish("reflection_refreshes", captures.completed)
+            app.publish("reflection_last_ns", captures.last_ns)
+            app.publish("reflection_failed", captures.failed.is_some())
+        }
         app.present_scene(mut run, move turn, move scene_pass)
         if !run.has_pending_look() { captures.refresh(mut app, session) }
         if seconds > 0.0 && app.frame_time.total_seconds > seconds {
@@ -323,23 +329,29 @@ priv fn room_sky(day: time_of_day.Day) -> skylight.Sky {
     skylight.Sky.from_day(day, .Some(atmosphere.Air {})).with_clouds(0.18)
 }
 
-// The room layout and garlands are static. The door, pendant, day, quality
-// and installed shaders can change without loading a different level.
+// Use scene state rather than camera visibility or shadow atlas placement.
 // Camera movement and idle animation must not cause new cube captures.
 @derive(Copy, Eq) struct RoomSnapshot {
     door: bool, lamp: bool, year: u64, month: u64, date: u64, hour: u64, quality: flat_renderer.Quality, shaders: u64
+    models: u64, lamps: u64
 }
 
-priv fn snapshot(app: application.App, game: Game) -> RoomSnapshot {
+priv fn RoomCaptures.snapshot(mut captures: RoomCaptures, app: application.App, game: Game) -> RoomSnapshot {
     let day = game.day
+    let models = captures.models.observe(app.renderer.model_draws, app.renderer.instances, .Some(game.figure), .Some(game.ida))
+    let lamps = captures.lamps.observe(app.renderer.lights)
     RoomSnapshot {
         door: game.is_door_open, lamp: game.is_lamp_on, year: day.year, month: day.month, date: day.day_of_month
-        hour: day.hour.to_bits(), quality: app.renderer.quality(), shaders: app.shaders.revision()
+        hour: day.hour.to_bits(), quality: app.renderer.quality(), shaders: app.shaders.revision(), models, lamps
     }
 }
 
 struct RoomCaptures {
     rooms: Vec<environment_light.RoomBox> = []
+    models: model_renderer.ReflectedModels = model_renderer.ReflectedModels.new()
+    lamps: lighting.ReflectedLamps = lighting.ReflectedLamps.new()
+    completed: u64 = 0
+    last_ns: u64 = 0
     installed: Option<RoomSnapshot> = .None
     failed: Option<RoomSnapshot> = .None
     pending: Option<RoomSnapshot> = .None
@@ -349,8 +361,9 @@ priv fn enabled(quality: flat_renderer.Quality) -> bool { quality != .Low && qua
 
 // The player can move independently of the room. Leave both the player and
 // the player's shadow out of a cube that can persist across many frames.
-priv fn RoomCaptures.capture(captures: RoomCaptures, mut renderer: flat_renderer.Renderer, game: Game)
+priv fn RoomCaptures.capture(mut captures: RoomCaptures, mut renderer: flat_renderer.Renderer, game: Game)
         needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
+    let start = std.perf.now_ns()
     let figure = game.figure
     let visible = renderer.instances.get(figure).is_visible
     let casting = renderer.instances.get(figure).casts_shadow
@@ -363,7 +376,9 @@ priv fn RoomCaptures.capture(captures: RoomCaptures, mut renderer: flat_renderer
         instance.is_visible = visible
         instance.casts_shadow = casting
     }
+    captures.last_ns = std.perf.now_ns() - start
     result?
+    captures.completed += 1
 }
 
 // The indoor floor volumes already delimit the room. Capture at half height
@@ -385,7 +400,8 @@ priv fn RoomCaptures.start(mut app: application.App, mut session: Session) -> Ro
         let side = environment_light.ROOM_SIDE.to_f32()
         let _ = session.game.update_picture(session.level, mut app.renderer, 1.0, 0.0, side, side)
         captures.capture(mut app.renderer, session.game)?
-        captures.installed = .Some(snapshot(app, session.game))
+        let key = captures.snapshot(app, session.game)
+        captures.installed = .Some(key)
     }
     captures
 }
@@ -396,7 +412,7 @@ priv fn RoomCaptures.start(mut app: application.App, mut session: Session) -> Ro
 priv fn RoomCaptures.refresh(mut captures: RoomCaptures, mut app: application.App, session: Session)
         needs { platform.Rt, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if captures.rooms.is_empty() { return }
-    let key = snapshot(app, session.game)
+    let key = captures.snapshot(app, session.game)
     let end = if key.door { session.game.open_door_swing() } else { 0.0 }
     if !enabled(key.quality) || app.shaders.reloading() || session.screens.slept_hours.is_some() || session.game.previous.door_swing != end || session.game.current.door_swing != end {
         captures.pending = .None
