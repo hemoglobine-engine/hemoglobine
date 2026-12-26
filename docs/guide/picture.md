@@ -475,3 +475,22 @@ Look for **cloud noise** and **cloud weather** in the profiler the first time th
 Build the inspector with `~/.blood/bin/blood build inspect_models.main --release -o out/inspect_models`. Pass the folder of model files and the model names without endings, for example `out/inspect_models samples/room/assets/models parquet windows`. For a scene that names models by instance or `metadata/model`, use `out/inspect_models samples/room/assets/models --scene samples/room/assets/room.tscn`.
 
 The inspector loads the models and decodes each distinct texture with the same readers as `App.load_models`. It reports the mesh sizes, material counts, texture dimensions and mip counts. It opens no window or graphics device.
+
+## Graphics quality
+
+A game can choose a preset with `app.renderer.set_quality(.High)` between frames. The build profile writes its name to `Resources/quality.txt`. At startup `HEMOGLOBINE_QUALITY` takes precedence over that file. A menu can change the choice later. Room saves the selected preset and treats its resolution setting as an upper limit. Room’s `--share` sets the render scale explicitly.
+
+| Preset | Sun cascade side | Sky directions refreshed per frame | Initial render scale | Cloud volume | Diffuse probes and volume fog |
+|---|---:|---:|---:|---|---|
+| Low | 512 px | 1 | 62.5% | Off | Off |
+| Medium | 1024 px | 2 | 75% | Available | Off |
+| High | 1536 px | 3 | 87.5% | Available | Available |
+| Highest | 2048 px | 6 | 100% | Available | Available |
+
+These budgets are starting values with no measured performance guarantee. A new scene, moving casters or invalidated shadows can require more directions. Low and Medium use one filtered comparison per sky sample and disable reflection tracing, lens blur and motion blur. Low also skips bloom and nearby occlusion. `Scene` keeps the original defaults. A preset permits effects requested by the scene. It does not create a grid, a local fog region or a reflection capture.
+
+### Bounced light
+
+Room’s `--bounce` calls `renderer.build_probes` once after placing the building. Set a `probe_light.Grid` with the first point in world coordinates, spacing in metres, and 2 to 32 columns, rows and layers. A compute pass traces rays against static opaque triangles. Rebuild after a static geometry change. Call `renderer.diffuse.clear()` at teardown. The [probe notes](../roadmap.md#diffuse-light-in-a-room) describe the representation, limitations and resource budget.
+
+For opt-in outdoor effects see [the world guide](world.md). For the memory used by incoming models see [streaming](streaming.md).
