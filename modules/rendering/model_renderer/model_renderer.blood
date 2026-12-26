@@ -57,6 +57,8 @@ pub struct Renderer {
     priv seen_change: u64 = 0
     // The blocks do not know what stood in the `Instances` of the last frame.
     has_other_instances: bool = false
+    pub trace_work: bool = false
+    pub work: ModelWork = ModelWork {}
     priv frame_number: u64 = 0
     priv eye: math.Vec3 = math.Vec3.ZERO
     priv detail_per_meter: f32 = 0.0
@@ -359,6 +361,7 @@ pub fn Renderer.instance_bounds(renderer: Renderer, instance: ModelInstance) -> 
 
 // Reads what has changed since the last frame, measures how far each instance is from the camera, and writes the rows that the next buffer of the ring does not have yet. One worker does all of this for a block, while it has the block at hand.
 pub fn Renderer.begin_frame_on_workers(mut renderer: Renderer, instances: Instances, view: camera.View, mut dynamic_casters: shadows.DynamicCasters) needs { platform.Rt, std.tasks.Tasks } {
+    let started = if renderer.trace_work { std.perf.now_ns() } else { 0 }
     let frame = renderer.start_frame(instances, view)
     let changed_count = std.num.min(instances.changes.count - frame.seen_change, instances.slots.len())
     let block_count = renderer.blocks.len()
@@ -373,6 +376,7 @@ pub fn Renderer.begin_frame_on_workers(mut renderer: Renderer, instances: Instan
         for i in 0..blocks.len() {
             let number = task * blocks_per_task + i
             blocks[i].update(number, instances, entries, frame)
+            blocks[i].copies = 0
             blocks[i].write_rows(number, row_buffer, written_rows, slot)
         }
     })
@@ -380,6 +384,11 @@ pub fn Renderer.begin_frame_on_workers(mut renderer: Renderer, instances: Instan
     // The workers did not know the new places of these bones yet. It is rare that they change.
     for number in renderer.moved_blocks { renderer.blocks[number].write_rows(number, row_buffer, renderer.frame_number - 1, slot) }
     renderer.has_written_rows = true
+    if renderer.trace_work {
+        renderer.work.update_ns = std.perf.now_ns() - started
+        renderer.work.since_frame = written_rows
+        for block in renderer.blocks { renderer.work.row_copies += block.copies }
+    }
     renderer.seen_change = instances.changes.count
     renderer.collect_special_instances(instances, mut dynamic_casters)
 }
@@ -396,6 +405,7 @@ pub fn Renderer.begin_frame(mut renderer: Renderer, instances: Instances, view: 
 
 priv fn Renderer.start_frame(mut renderer: Renderer, instances: Instances, view: camera.View) -> FrameUpdate {
     renderer.frame_number += 1
+    if renderer.trace_work { renderer.work.reset(renderer.frame_number); renderer.work.slot = renderer.frame_number % BUFFERS_PER_RING }
     renderer.list_count = 0
     renderer.last_visible_count = renderer.visible_count
     renderer.visible_count = 0
@@ -510,6 +520,7 @@ pub fn Renderer.static_height_range(renderer: Renderer, center: math.Vec3, radiu
 // even if there is only one view. Dispatch all ranges and whole views together.
 // The lists do not depend on the number of workers: they are sorted by level of detail and then by the slot of the instance.
 pub fn Renderer.cull_views(mut renderer: Renderer, views: [CullView]) -> u64 needs { std.tasks.Tasks } {
+    let started = if renderer.trace_work { std.perf.now_ns() } else { 0 }
     let first_list = renderer.add_lists(views.len())
     let lists_per_task = renderer.views_per_task(views.len())
     let lists = std.mem.take(mut renderer.lists)
@@ -520,6 +531,18 @@ pub fn Renderer.cull_views(mut renderer: Renderer, views: [CullView]) -> u64 nee
         shared.cull_parts_into(mut lists[first_list..first_list + views.len()], views, mut parts[0..count])
     } else {
         std.tasks.par_for_chunks_mut(mut lists[first_list..first_list + views.len()], lists_per_task, { task, mut own => for i in 0..own.len() { own[i].cull(shared, views[task * lists_per_task + i]) } })
+    }
+    if renderer.trace_work {
+        renderer.work.views_ns += std.perf.now_ns() - started
+        if count == 0 {
+            for i in 0..views.len() { renderer.work.add(first_list + i, lists[first_list + i].timing) }
+        } else {
+            for part in parts[0..count] {
+                let i = first_list + part.view_index
+                renderer.work.add(i, if part.count == 1 { lists[i].timing } else { part.list.timing })
+            }
+            for i in 0..views.len() { renderer.work.merge_ns += lists[first_list + i].merge_ns }
+        }
     }
     renderer.cull_parts = move parts
     renderer.lists = move lists
@@ -601,6 +624,7 @@ pub fn Renderer.cull(mut renderer: Renderer, frustum: camera.Frustum, draw_filte
 
 // The list holds the given instances that stand in the view, for a pass that draws only them. Call it after `begin_frame` and before `upload`.
 pub fn Renderer.list_instances(mut renderer: Renderer, instances: Instances, handles: [InstanceHandle], frustum: camera.Frustum) -> u64 {
+    let started = if renderer.trace_work { std.perf.now_ns() } else { 0 }
     let block_count = renderer.blocks.len()
     let list_number = renderer.add_lists(1)
     let lists = std.mem.take(mut renderer.lists)
@@ -614,7 +638,13 @@ pub fn Renderer.list_instances(mut renderer: Renderer, instances: Instances, han
         let is_shown = (block.drawn & block.bits.shown) >> row & 1 == 1
         if is_shown && frustum.intersects_box(block.low(row), block.high(row)) { lists[list_number].rows[number] |= 1u64 << row }
     }
+    let sorted = if renderer.trace_work { std.perf.now_ns() } else { 0 }
     lists[list_number].fill(renderer, .Visible)
+    if renderer.trace_work {
+        let end = std.perf.now_ns()
+        renderer.work.views_ns += end - started
+        renderer.work.add(list_number, ViewTime { thread: std.perf.thread_id(), cull_ns: sorted - started, sort_ns: end - sorted })
+    }
     renderer.lists = move lists
     renderer.place_lists(list_number)
     list_number
@@ -649,12 +679,18 @@ priv fn Renderer.write_all_rows(mut renderer: Renderer) needs { platform.Rt } {
     let row_buffer = renderer.instance_buffers.next_buffer(renderer.blocks.len() * ROWS_PER_BLOCK * models.INSTANCE_STRIDE * 4)
     let slot = renderer.frame_number % BUFFERS_PER_RING
     let written_rows = renderer.row_contents[slot].renew(row_buffer.as_ref(), renderer.frame_number)
-    for number in 0..renderer.blocks.len() { renderer.blocks[number].write_rows(number, row_buffer, written_rows, slot) }
+    if renderer.trace_work { renderer.work.since_frame = written_rows }
+    for number in 0..renderer.blocks.len() {
+        renderer.blocks[number].copies = 0
+        renderer.blocks[number].write_rows(number, row_buffer, written_rows, slot)
+        if renderer.trace_work { renderer.work.row_copies += renderer.blocks[number].copies }
+    }
     renderer.has_written_rows = true
 }
 
 // Writes the bones that the next buffer of the ring does not have yet, and all lists. These are copies without any work, so only a very large scene has enough of them to wake another worker.
 pub fn Renderer.upload_on_workers(mut renderer: Renderer) needs { platform.Rt, std.tasks.Tasks } {
+    let started = if renderer.trace_work { std.perf.now_ns() } else { 0 }
     if !renderer.has_written_rows { renderer.write_all_rows() }
     let bone_bytes = renderer.bone_count * FLOATS_PER_BONE * 4
     let bone_buffer = renderer.bone_buffers.next_buffer(bone_bytes)
@@ -672,9 +708,13 @@ pub fn Renderer.upload_on_workers(mut renderer: Renderer) needs { platform.Rt, s
     std.tasks.par_for_chunks_mut(mut renderer.lists[0..renderer.list_count], lists_per_task, { _, mut lists =>
         for i in 0..lists.len() { visible_buffer.write_u32(lists[i].first_visible * 4, lists[i].visible_instances) }
     })
-    if renderer.outlines.is_empty() { return }
+    if renderer.outlines.is_empty() {
+        if renderer.trace_work { renderer.work.upload_ns = std.perf.now_ns() - started }
+        return
+    }
     renderer.outline_buffers.next_buffer(renderer.outlines.len() * platform.shader_size<OutlineData>()).write_values(0, renderer.outlines)
     renderer.outline_index_buffers.next_buffer(renderer.outline_indices.len() * 4).write_u32(0, renderer.outline_indices)
+    if renderer.trace_work { renderer.work.upload_ns = std.perf.now_ns() - started }
 }
 
 // The same on the thread of the caller alone.
