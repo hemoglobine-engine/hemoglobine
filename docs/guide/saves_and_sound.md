@@ -54,6 +54,10 @@ save.Worker.release(move save_worker)
 
 Call `setup.duck_under(music_group, speech_group)` to lower a group under dialogue. Both groups must already exist. The optional `game_audio.Ducking` settings use a threshold in dB, a positive reduction in dB and attack, hold and release times in seconds.
 
+### An impulse response for a group
+
+For early reflections or a short recorded room response, call `mixer.ImpulseResponse.new(samples)` with mono samples at 48 kHz. It accepts 1 to 24,000 finite samples in the range −1 to 1. Pass the result to `setup.add_convolution(group, move response, mix)`. A mix of 0 is dry and 1 is fully wet. The same response filters left and right separately. The mixer reserves its buffers at startup. Longer reverberation is still available through the room system.
+
 ### Timing a stream
 
 `app.sound_frame()` gives the first sample the mixer can still change. There are 48,000 frames per second. Call `app.prepare_stream` for each layer, wait until all report `app.is_stream_ready`, then pass the same frame to each `app.start_stream_at`. An order can fail if the queue is full. Retry with the original frame to stay in sync. A late voice skips ahead by the missed time. `app.stop_stream_at` starts its fade on the requested frame.
