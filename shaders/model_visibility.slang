@@ -37,6 +37,7 @@ struct Candidate { float3 low; uint row; float3 high; uint unused; };
 [[vk::binding(2, 0)]] StructuredBuffer<uint4> batches : register(t2);
 [[vk::binding(3, 0)]] RWStructuredBuffer<uint> kept_rows : register(u3);
 [[vk::binding(4, 0)]] RWStructuredBuffer<uint> draw_words : register(u4);
+[[vk::binding(5, 0)]] RWStructuredBuffer<uint> kept_counts : register(u5);
 
 // Haar and Aaltonen, GPU-Driven Rendering Pipelines (2015). Use all eight
 // corners. A box crossing the near plane must survive perspective division.
@@ -48,20 +49,22 @@ bool could_see(Candidate box) {
                           (i & 2) ? box.high.y : box.low.y,
                           (i & 4) ? box.high.z : box.low.z);
         float4 clip = to_clip(p);
-        if (clip.w <= 0 || clip.z >= clip.w) return true;
+        if (!all(isfinite(clip)) || clip.w <= 0 || clip.z >= clip.w) return true;
         float3 ndc = clip.xyz / clip.w;
         float2 point = ndc.xy * float2(0.5, -0.5) + 0.5;
         low = min(low, point);
         high = max(high, point);
         closest = max(closest, ndc.z);
     }
-    // A frustum survivor can straddle any viewport edge. Clamp in floating
-    // point before choosing a mip and converting coordinates to unsigned cells.
-    low = saturate(low);
-    high = saturate(high);
-    if (any(low > high)) return true;
+    // A projected corner crossing the viewport or a depth precision
+    // boundary is uncertain. Expand the tested area by one pyramid texel.
+    if (any(low <= 0) || any(high >= 1) || any(low > high)) return true;
     uint width, height, levels;
     depth_cells.GetDimensions(0, width, height, levels);
+    float2 margin = 1.0 / float2(width, height);
+    low = saturate(low - margin);
+    high = saturate(high + margin);
+    closest = asfloat(asuint(closest) + 2u);
     float2 extent = (high - low) * float2(width, height);
     uint mip = min(levels - 1, uint(ceil(log2(max(1.0, max(extent.x, extent.y))))));
     uint2 size = max(uint2(width, height) >> mip, uint2(1, 1));
@@ -105,6 +108,7 @@ void compact_visible(uint batch : SV_GroupID, uint lane : SV_GroupIndex) {
         if (lane == 0) previous_count += prefix[63];
         GroupMemoryBarrierWithGroupSync();
     }
+    if (lane == 0) kept_counts[batch] = previous_count;
     // MTLDrawIndexedPrimitivesIndirectArguments and VkDrawIndexedIndirectCommand.
     // Each surface owns a run of commands in batch order. The last barrier
     // made the shared row count visible to every lane in the group.

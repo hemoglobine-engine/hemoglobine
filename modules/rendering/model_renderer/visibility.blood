@@ -3,16 +3,20 @@ namespace model_renderer
 // No source. Below this size an extra surface pass and depth pyramid are
 // unlikely to repay their cost. The size of a batch trades draws for scans.
 priv const MIN_OCCLUSION_ROWS: u64 = 1024
-priv const BATCH_ROWS: u64 = 512
+const BATCH_ROWS: u64 = 512
 // Vulkan 1.3, VkPhysicalDeviceLimits.maxComputeWorkGroupCount[0].
-priv const MAX_GROUPS: u64 = 65535
+const MAX_GROUPS: u64 = 65535
 // One world-space box and row number in model_visibility.slang.
 priv const BOX_WORDS: u64 = 8
-priv const INDEXED_DRAW_BYTES: u64 = 20
+const INDEXED_DRAW_BYTES: u64 = 20
 
 priv struct DepthLevels { image: platform.Texture, levels: Vec<platform.Texture> }
 
 pub struct Visibility {
+    priv counts: VisibilityReadback = VisibilityReadback.new()
+    priv bypass: str = ""
+    priv submitted: u64 = 0
+    priv eligible: u64 = 0
     priv first_level: platform.ComputePipeline
     priv reduce: platform.ComputePipeline
     priv compact: platform.ComputePipeline
@@ -40,7 +44,7 @@ pub fn Visibility.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Vis
     }
 }
 
-priv fn Visibility.resize(mut visibility: Visibility, gpu: platform.Gpu, source: platform.TextureRef) needs { platform.Rt } {
+pub fn Visibility.resize(mut visibility: Visibility, gpu: platform.Gpu, source: platform.TextureRef) needs { platform.Rt } {
     let w = std.num.max(1, source.w / 2)
     let h = std.num.max(1, source.h / 2)
     if visibility.depth is .Some(old) && old.image.w == w && old.image.h == h { return }
@@ -82,20 +86,29 @@ priv fn surface_range(entry: ModelEntry, level: LodDraw, number: u64) -> Option<
     .Some(SurfaceRange { surface: .Plain, first: level.first_index, count: level.index_count })
 }
 
-// A split across multiple surfaces would submit later materials ahead of
-// earlier ones on the tail rows. Keep such a boundary draw entirely direct.
+// Render only the first surface of a split prefix before building depth.
+// Each subsequent surface then draws those same prefix rows directly
+// just before its indirect tail, preserving the original surface order.
 fn Renderer.occluder_rows(renderer: Renderer, call: DrawCall) -> u64 {
     if call.first_instance >= ROWS_PER_BLOCK { return 0 }
     let needed = ROWS_PER_BLOCK - call.first_instance
     if call.instance_count < ROWS_PER_BLOCK || call.instance_count <= needed { return call.instance_count }
     let entry: view ModelEntry = renderer.entries[call.level.model]
-    let found = false
     for i in 0..surface_slots(entry) {
-        if surface_range(entry, call.level, i).is_none() { continue }
-        if found { return call.instance_count }
-        found = true
+        if surface_range(entry, call.level, i).is_some() { return needed }
     }
-    if found { needed } else { call.instance_count }
+    call.instance_count
+}
+
+fn Renderer.draw_prefix(renderer: Renderer, pass: platform.RenderPass, list: DrawList, call: DrawCall, mut bindings: MaterialBindings) needs { platform.Rt } {
+    let entry: view ModelEntry = renderer.entries[call.level.model]
+    for number in 0..surface_slots(entry) {
+        let .Some(range) = surface_range(entry, call.level, number) else { continue }
+        renderer.bind_compact_surface(pass, entry, range.surface, mut bindings)
+        pass.set_vertex_buffer(VISIBLE_SLOT, renderer.visible_buffers.current_buffer(), (list.first_visible + call.first_instance) * 4)
+        pass.draw_indexed(entry.buffers.indices, range.first, range.count, call.instance_count)
+        return
+    }
 }
 
 pub fn Visibility.active(visibility: Visibility) -> bool { !visibility.batches.is_empty() }
@@ -106,7 +119,12 @@ pub fn Visibility.prepare(mut visibility: Visibility, renderer: Renderer, gpu: p
     visibility.surfaces.clear()
     visibility.templates.clear()
     let draws: view DrawList = renderer.lists[list]
-    if !enabled || draws.visible_instances.len() < MIN_OCCLUSION_ROWS || depth.samples != 1 { return }
+    visibility.submitted = draws.visible_instances.len()
+    visibility.eligible = 0
+    visibility.bypass = ""
+    if !enabled { visibility.bypass = "disabled"; return }
+    if depth.samples != 1 { visibility.bypass = "multisample depth"; return }
+    if visibility.submitted < MIN_OCCLUSION_ROWS { visibility.bypass = "small view"; return }
     let candidates: u64 = 0
     let commands: u64 = 0
     for call in draws.draw_calls {
@@ -124,7 +142,7 @@ pub fn Visibility.prepare(mut visibility: Visibility, renderer: Renderer, gpu: p
             let .Some(range) = surface_range(entry, call.level, number) else { continue }
             // Use the same limit for command storage as for dispatch width.
             // On overflow the whole frame stays direct, including split tails.
-            if group_count > MAX_GROUPS - commands { visibility.batches.clear(); return }
+            if group_count > MAX_GROUPS - commands { visibility.bypass = "command limit"; visibility.batches.clear(); return }
             visibility.surfaces.push(range.surface)
             visibility.templates.push(range.first.to_u32())
             visibility.templates.push(range.count.to_u32())
@@ -146,9 +164,13 @@ pub fn Visibility.prepare(mut visibility: Visibility, renderer: Renderer, gpu: p
     }
     let groups = visibility.batches.len() / 4
     if candidates < MIN_OCCLUSION_ROWS || candidates == draws.visible_instances.len() || groups > MAX_GROUPS {
+        visibility.bypass = if groups > MAX_GROUPS { "dispatch limit" } else if candidates == visibility.submitted { "no occluder prefix" }
+            else if candidates == 0 { "no eligible draw" } else { "small candidate set" }
         visibility.batches.clear()
         return
     }
+    visibility.eligible = candidates
+    visibility.counts.prepare_sink(gpu, groups)
     visibility.offsets.push((groups, visibility.surfaces.len()))
     // Templates follow all group headers in the same uint4 buffer.
     for i in 0..groups { visibility.batches[i * 4 + 2] += groups.to_u32() }
@@ -182,8 +204,17 @@ pub fn Visibility.prepare(mut visibility: Visibility, renderer: Renderer, gpu: p
     if visibility.commands.bytes < commands * INDEXED_DRAW_BYTES { visibility.commands.replace(gpu.create_private_buffer(commands * INDEXED_DRAW_BYTES)) }
 }
 
-pub fn Visibility.depth_id(visibility: Visibility) -> Option<platform.ResourceId> {
-    if !visibility.active() { return .None }
+pub fn Visibility.observe(mut visibility: Visibility, gpu: platform.Gpu, frame: platform.Frame) needs { platform.Rt } {
+    visibility.counts.begin(gpu, frame, visibility.batches.len() / 4, visibility.eligible, visibility.submitted - visibility.eligible, visibility.bypass)
+}
+
+pub fn Visibility.submitted_serial(visibility: Visibility) -> u64 { visibility.counts.submitted_serial() }
+pub fn Visibility.latest(visibility: Visibility) -> VisibilityStats { visibility.counts.latest() }
+
+pub fn Visibility.finish_observations(mut visibility: Visibility) needs { platform.Rt } { visibility.counts.finish() }
+
+pub fn Visibility.depth_id(visibility: Visibility, outdoor: bool = false) -> Option<platform.ResourceId> {
+    if !outdoor && !visibility.active() { return .None }
     let .Some(depth) = visibility.depth else { return .None }
     .Some(depth.image.as_ref().resource_id())
 }
@@ -206,11 +237,17 @@ pub fn Visibility.reduce_depth(visibility: Visibility, pass: platform.ComputePas
     }
 }
 
-pub fn Visibility.compact_rows(visibility: Visibility, pass: platform.ComputePass, view: camera.View) needs { platform.Rt } {
+pub fn Visibility.bind_compact(visibility: Visibility, pass: platform.ComputePass, view: camera.View) needs { platform.Rt } {
     let .Some(depth) = visibility.depth else { return }
     pass.set_pipeline(visibility.compact)
     pass.set_data(camera.VIEW_SLOT, view.constants)
     pass.set_texture(1, depth.image)
+}
+
+pub fn Visibility.compact_rows(visibility: Visibility, pass: platform.ComputePass, view: camera.View) needs { platform.Rt } {
+    if !visibility.active() { return }
+    visibility.bind_compact(pass, view)
+    visibility.counts.bind(pass)
     pass.set_buffer(1, visibility.bounds.current_buffer(), 0)
     pass.set_buffer(2, visibility.groups.current_buffer(), 0)
     pass.set_buffer(3, visibility.rows, 0)

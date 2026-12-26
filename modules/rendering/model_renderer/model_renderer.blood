@@ -715,6 +715,17 @@ priv fn Renderer.draw_texture_ranges(renderer: Renderer, pass: platform.RenderPa
 }
 
 // Several workers can record one list into the parts of a pass: each draws a range of its own, and the parts keep the order of the ranges.
+// Transparent lists additionally store pane indices in visible_instances.
+pub fn Renderer.active_lists(renderer: Renderer) -> u64 { renderer.list_count }
+
+pub fn Renderer.rows_drawn(renderer: Renderer, list: u64) -> u64 {
+    let draws: view DrawList = renderer.lists[list]
+    if draws.transparent_draws.is_empty() { return draws.visible_instances.len() }
+    let result: u64 = 0
+    for draw in draws.transparent_draws { result += draw.count }
+    result
+}
+
 pub fn Renderer.draw_count(renderer: Renderer, list: u64) -> u64 { renderer.lists[list].draw_calls.len() + renderer.lists[list].transparent_draws.len() }
 
 // Draws into a pass with all targets of `shader_library.SURFACE_COLOR_FORMATS`.
@@ -725,6 +736,24 @@ pub fn Renderer.draw_surfaces(renderer: Renderer, pass: platform.RenderPass, vie
 pub fn Renderer.draw_surface_group(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, range: DrawRange, occluders: bool) needs { platform.Rt } {
     pass.set_depth_state(renderer.depth_state)
     renderer.draw_list(pass, view, list, range, renderer.surface_pipeline, .Some(renderer.textured_pipeline), .Front, .Some(renderer.surface_materials()), occluders)
+}
+
+fn Renderer.bind_compact_surface(renderer: Renderer, pass: platform.RenderPass, entry: ModelEntry, surface: CompactSurface, mut bindings: MaterialBindings) needs { platform.Rt } {
+    match surface {
+        .Plain => {
+            pass.set_pipeline(renderer.surface_pipeline)
+            pass.set_cull_mode(.Front)
+        }
+        .Textured(texture) => {
+            pass.set_pipeline(renderer.textured_pipeline)
+            pass.set_cull_mode(.Front)
+            pass.set_fragment_texture(MODEL_TEXTURE_SLOT, entry.textures[texture])
+        }
+        .Material(index) => {
+            let .Some(own) = entry.buffers.materials else { return }
+            renderer.bind_material(pass, own, entry.materials[index], renderer.surface_materials(), mut bindings)
+        }
+    }
 }
 
 // The original ranges still divide the pass among workers. A batch starts at
@@ -757,20 +786,11 @@ pub fn Visibility.draw_remaining(visibility: Visibility, renderer: Renderer, pas
             continue
         }
         for number in first_range..past_range {
-            match visibility.surfaces[number] {
-                .Plain => {
-                    pass.set_pipeline(renderer.surface_pipeline)
-                    pass.set_cull_mode(.Front)
-                }
-                .Textured(texture) => {
-                    pass.set_pipeline(renderer.textured_pipeline)
-                    pass.set_cull_mode(.Front)
-                    pass.set_fragment_texture(MODEL_TEXTURE_SLOT, entry.textures[texture])
-                }
-                .Material(index) => {
-                    let .Some(own) = buffers.materials else { continue }
-                    renderer.bind_material(pass, own, entry.materials[index], renderer.surface_materials(), mut bindings)
-                }
+            renderer.bind_compact_surface(pass, entry, visibility.surfaces[number], mut bindings)
+            let prefix = visibility.batches[start * 4].to_u64() - call.first_instance
+            if number != first_range && prefix > 0 {
+                pass.set_vertex_buffer(VISIBLE_SLOT, renderer.visible_buffers.current_buffer(), (calls.first_visible + call.first_instance) * 4)
+                pass.draw_indexed(buffers.indices, visibility.templates[number * 4].to_u64(), visibility.templates[number * 4 + 1].to_u64(), prefix)
             }
             let command = visibility.templates[number * 4 + 2].to_u64()
             for group in start..end {
@@ -812,6 +832,7 @@ fn Renderer.draw_list(
     let draw_list: view DrawList = renderer.lists[list]
     for k in range.first..std.num.min(range.end, draw_list.draw_calls.len()) {
         let call = draw_list.draw_calls[k]
+        let total = call.instance_count
         if occluders {
             call.instance_count = renderer.occluder_rows(call)
             if call.instance_count == 0 { continue }
@@ -822,7 +843,13 @@ fn Renderer.draw_list(
             buffers.bind(pass)
             bound_group = .Some(buffers.id)
         }
-        renderer.draw_direct(pass, draw_list, call, pipeline, textured_pipeline, cull_mode, material_pass, mut bindings)
+        if occluders && call.instance_count < total {
+            renderer.draw_prefix(pass, draw_list, call, mut bindings)
+            pass.set_pipeline(pipeline)
+            pass.set_cull_mode(cull_mode)
+        } else {
+            renderer.draw_direct(pass, draw_list, call, pipeline, textured_pipeline, cull_mode, material_pass, mut bindings)
+        }
     }
 }
 
