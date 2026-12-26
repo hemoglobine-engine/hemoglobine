@@ -474,7 +474,7 @@ Look for **cloud noise** and **cloud weather** in the profiler the first time th
 
 Build the inspector with `~/.blood/bin/blood build inspect_models.main --release -o out/inspect_models`. Pass the folder of model files and the model names without endings, for example `out/inspect_models samples/room/assets/models parquet windows`. For a scene that names models by instance or `metadata/model`, use `out/inspect_models samples/room/assets/models --scene samples/room/assets/room.tscn`.
 
-The inspector loads the models and decodes each distinct texture with the same readers as `App.load_models`. It reports the mesh sizes, material counts, texture dimensions and mip counts. It opens no window or graphics device.
+The inspector loads the models and decodes each distinct texture with the same readers as `App.load_models`. It reports the mesh sizes, material counts, texture dimensions and mip counts. It also packs the models, releases their original CPU arrays and extracts the opaque triangles for diffuse probes. The triangle and retained byte totals count each distinct mesh once. They exclude scene placements, acceleration structures and allocation overhead. The inspector opens no window or graphics device.
 
 ## Graphics quality
 
@@ -498,5 +498,9 @@ These budgets are starting values with no measured performance guarantee. A new 
 ### Bounced light
 
 Room enables ray-traced diffuse light at Highest, including when selected from the menu. `--bounce` also enables it at Scene or High. The first request builds the grid with `renderer.build_probes` after placing the building. Changing to a lower preset can pause updates while keeping the grid allocated. Set a `probe_light.Grid` with the first point in world coordinates, spacing in metres, and 2 to 32 columns, rows and layers. A compute pass traces rays against static opaque triangles. Rebuild after a static geometry change. Call `renderer.diffuse.clear()` at teardown. The [probe notes](../roadmap.md#diffuse-light-in-a-room) describe the representation, limitations and resource budget.
+
+For every group with static models in the trace, set the final `keep_probe_geometry` argument when loading, for example `app.load_models("house", "assets/models", names, true)?`. The renderer overloads take the flag after the textures. Room retains this data at load time so its menu can enable probes later. The default is off. A selected model without CPU geometry, including a streamed group, causes a build error naming the model. The previous grid survives a failed rebuild.
+
+Groups that opt in keep one array of positions for vertices referenced by the first level, one 32-bit index per corner and, for models without materials, any packed vertex colours. Instances share these arrays. Unloading the group releases them. The grid has its own copy of the static scene and must be cleared or rebuilt after unloading. Texture maps, masked or transparent surfaces, moving models and posed models do not contribute to the trace.
 
 For opt-in outdoor effects see [the world guide](world.md). For the memory used by incoming models see [streaming](streaming.md).
