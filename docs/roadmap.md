@@ -237,7 +237,7 @@ Compute textures:
 | 0 | One mip level of what is mirrored, or the table, written | `environment_light` | `environment_light` |
 | 1 | The sky in a cube map | `environment_light` | `environment_light` |
 
-Targets of the pass that a fragment shader reads. The number is that of the target. What overlaps in such a pass needs an order, which Vulkan does not keep by itself. See "What works on one target only".
+Targets that a Metal fragment shader reads during its pass. The number is that of the target. Vulkan uses fixed blending instead. See "What works on one target only".
 
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
@@ -470,13 +470,10 @@ These come from trials with Slang 2026.24.2 on an M5. SPIR-V was checked with `s
 | Reading a target where fragments overlap | Each fragment sees what the one before it wrote, also inside of one draw | On Vulkan one of the three ways below |
 | `[SpecializationConstant]` | `platform` cannot load such a function yet | |
 
-Vulkan promises no order between fragments that read their own target. Two decals that overlap can both read the old tint, so one of them is missing there and can flicker. The backend needs one of these:
+The engine uses dynamic rendering on Vulkan. It rejects `SubpassInput` at pipeline creation. Metal selects `decal_fs` and `ui_fs`, which read color attachment 0. Vulkan selects two entries with no input attachment.
 
-- `VK_EXT_rasterization_order_attachment_access`, with `VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT` in the pipeline. Then each fragment sees what the earlier ones wrote, and no barrier is needed (Khronos, proposal of this extension). It is optional, so the device has to be asked.
-- `VK_EXT_fragment_shader_interlock`. It orders only what the shader does between its two calls, and the target is written after the shader. So the target must become a storage texture that the shader reads and writes itself.
-- A barrier for the target in front of each draw that overlaps an earlier one. No barrier can stand inside of a draw, and `Decals.draw` puts all decals with the same picture into one, so it would have to split them.
-
-Fixed blending keeps the order by itself, but it changes the picture: the decals blend in linear light, and the target holds sRGB.
+- `decal_blend_fs` writes premultiplied linear RGB and coverage. Its sRGB target is another view of the RGBA8 tint bytes. The fixed blend reads the destination in linear light, blends in draw order, and encodes the result as sRGB. `PremultipliedRgb` preserves the shine or glow stored in destination alpha. The graph tracks both views as the same tint resource.
+- `ui_blend_fs` uses the same alpha blend as Metal. The luminance dim and custom icons that read the background receive mid grey on Vulkan. All other built-in UI kinds are independent of the background color.
 
 A storage texture that a shader only writes is a `WTexture2D` with `.Store` and a `[format("rgba16f")]`. An `RWTexture2D` costs a fence at each write on Metal.
 

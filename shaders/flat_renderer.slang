@@ -101,7 +101,7 @@ static const uint DECAL_BOX_CORNERS[36] = { 4, 5, 7, 4, 7, 6, 1, 0, 2, 1, 2, 3, 
 static const float DECAL_MIN_FACING = 0.4;
 
 // The tint that the target holds already. Metal takes the number of the target from `input_attachment_index`.
-// Decals that overlap must blend in the order of their rows. Metal keeps this order, and Vulkan has to be told: docs/roadmap.md says how.
+// On Vulkan a fixed blend into the sRGB view keeps that same order.
 [[vk::input_attachment_index(0)]] [[vk::binding(0, 3)]] SubpassInput<float4> tint_below;
 
 struct DecalVertex { float4 at : SV_Position; nointerpolation uint index : INDEX; };
@@ -122,23 +122,35 @@ DecalVertex decal_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
     return view.eye.xyz + ray * (dot(position - view.eye.xyz, normal) / min(dot(ray, normal), -1e-5)) - position;
 }
 
-[shader("fragment")]
-float4 decal_fs(DecalVertex in) : SV_Target {
+[ForceInline] float4 decal_overlay(DecalVertex in) {
     uint2 pixel = uint2(in.at.xy);
-    float4 below = tint_below.SubpassLoad();
     float depth = surface_depth[pixel];
-    if (depth <= 0) return below;
+    if (depth <= 0) return 0;
     DecalData decal = decals[in.index];
     float3 position = point_at(in.at.xy, depth), normal = surface_normal[pixel].xyz, offset = position - decal.center.xyz;
     float3 right = decal.right_width.xyz / decal.right_width.w, up = decal.up_height.xyz / decal.up_height.w;
     float2 place = float2(dot(offset, right), -dot(offset, up));
     float2 inside = 0.5 - abs(place);
-    if (min(inside.x, inside.y) <= 0 || abs(dot(offset, decal.normal_depth.xyz)) > 0.5 * decal.normal_depth.w || dot(normal, decal.normal_depth.xyz) < DECAL_MIN_FACING) return below;
+    if (min(inside.x, inside.y) <= 0 || abs(dot(offset, decal.normal_depth.xyz)) > 0.5 * decal.normal_depth.w || dot(normal, decal.normal_depth.xyz) < DECAL_MIN_FACING) return 0;
     float3 step_x = step_on_surface(in.at.xy + float2(1, 0), depth, position, normal), step_y = step_on_surface(in.at.xy + float2(0, 1), depth, position, normal);
     float2 uv_x = float2(dot(step_x, right), -dot(step_x, up)), uv_y = float2(dot(step_y, right), -dot(step_y, up));
     float2 rim = saturate(inside / max(abs(uv_x) + abs(uv_y), 1e-6));
     float4 color = sample_sharp(decal_texture, place + 0.5, uv_x, uv_y) * (decal.tint.a * rim.x * rim.y);
-    return float4(to_srgb(to_linear(below.rgb) * (1 - color.a) + color.rgb * to_linear(decal.tint.rgb)), below.a);
+    return float4(color.rgb * to_linear(decal.tint.rgb), color.a);
+}
+
+[shader("fragment")]
+float4 decal_fs(DecalVertex in) : SV_Target {
+    float4 below = tint_below.SubpassLoad();
+    float4 color = decal_overlay(in);
+    if (all(color == 0)) return below;
+    return float4(to_srgb(to_linear(below.rgb) * (1 - color.a) + color.rgb), below.a);
+}
+
+// PremultipliedRgb preserves the shine or glow in the alpha channel.
+[shader("fragment")]
+float4 decal_blend_fs(DecalVertex in) : SV_Target {
+    return decal_overlay(in);
 }
 
 struct GlassV { float4 at : SV_Position; float3 p : POSITION; nointerpolation float3 n : NORMAL; nointerpolation float opacity : OPACITY; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
