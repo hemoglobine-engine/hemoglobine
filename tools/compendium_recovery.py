@@ -116,9 +116,9 @@ def floor_reach(frames, fps, planted):
         print(f"  {wrist} peak {peak:.3f} m/s at {100 * when:.2f}%")
 
 
-def tuck(m, motion, rows):
+def tuck(m, motion, rows, *, timing=1e-6):
     frames, fps = motion["frames"], motion["fps"]
-    if motion["loop"] or not math.isclose((len(frames) - 1) / fps, 2 * .63, abs_tol=1e-6):
+    if motion["loop"] or not math.isclose((len(frames) - 1) / fps, 2 * .63, abs_tol=timing):
         raise ValueError("JUMP-9: expected the rear brace and front heel transfer")
     floor_reach(frames, fps, "r")
     for i, (f, row) in enumerate(zip(frames, rows)):
@@ -136,9 +136,9 @@ def tuck(m, motion, rows):
     print(f"  R35 front knee {knee:.3f}°")
 
 
-def bridge(m, motion, rows):
+def bridge(m, motion, rows, *, timing=1e-6):
     frames, fps = motion["frames"], motion["fps"]
-    if motion["loop"] or not math.isclose((len(frames) - 1) / fps, .76 + .63, abs_tol=1e-6):
+    if motion["loop"] or not math.isclose((len(frames) - 1) / fps, .76 + .63, abs_tol=timing):
         raise ValueError("JUMP-9: expected the lift and rear toe placement")
     rear = []
     for i, (f, row) in enumerate(zip(frames, rows)):
@@ -157,9 +157,9 @@ def bridge(m, motion, rows):
     print(f"  R35 rear knee {max(rear):.3f}°, front print drift {1000 * front:.4f} mm")
 
 
-def stand_up(m, motion, rows):
+def stand_up(m, motion, rows, *, timing=1e-6):
     frames, fps = motion["frames"], motion["fps"]
-    if motion["loop"] or not math.isclose((len(frames) - 1) / fps, .76 + .84 + .3, abs_tol=1e-6):
+    if motion["loop"] or not math.isclose((len(frames) - 1) / fps, .76 + .84 + .3, abs_tol=timing):
         raise ValueError("JUMP-9: expected a rise from one knee, followed by settling")
     if not any(b.startswith("calf") and b.endswith("_r") for b in rows[0]["bones"]):
         raise ValueError("JUMP-9: knee missed the floor")
@@ -187,6 +187,56 @@ def stand_up(m, motion, rows):
         raise ValueError(f"FEET-1: drift at a loaded foot {front}, {rear}")
     print(f"  knee {max(knee):.3f}°, ankle {min(flex):.3f} to {max(flex):.3f}°, "
           f"trunk {tilt:.3f}° at {at:.3f} s, front/rear drift {1000 * front:.4f}/{1000 * rear:.4f} mm")
+
+
+def get_up(m, motion, rows, keys):
+    frames, fps = motion["frames"], motion["fps"]
+    duration = (len(frames) - 1) / fps
+    if motion["loop"] or not 4.4 <= duration <= 8.4:
+        raise ValueError(f"JUMP-9: R35 duration {duration:.4f} s")
+    # Independently reconstruct the section boundaries from the
+    # TIME-11 speed limit and U14/U27 intervals used for each load.
+    seconds = (.63 + 1.6, 2 * .63, .76 + .63, 1.5 * 48 / 181 + .76, 1.9)
+    count = 0
+    expected = []
+    for time in seconds:
+        count += math.ceil(time * 60)
+        expected.append(count)
+    if keys != expected or (len(frames) - 1) % count or not math.isclose(duration, sum(seconds), abs_tol=2e-6):
+        raise ValueError("POSE-1: incorrect key poses or grid")
+    samples = (len(frames) - 1) // count
+    seated_at, flat, toe, kneel, last = [i * samples for i in keys]
+    if not {"head", "heel_l", "heel_r"} <= set(rows[0]["bones"]) or not any(
+            k.startswith("spine") for k in rows[0]["bones"]):
+        raise ValueError("JUMP-9: incomplete supine support")
+    if not {"heel_l", "heel_r", "toe_l", "toe_r"} <= set(rows[last]["bones"]):
+        raise ValueError("JUMP-9: incomplete standing support")
+    # Keep the actual playback clock, allowing a subdivision for the
+    # phase boundaries quantized on the shared grid.
+    floor_reach(frames[:seated_at + 1], fps, "lr")
+    for check, a, b in ((tuck, seated_at, flat), (bridge, flat, toe), (stand_up, kneel, last)):
+        check(m, dict(motion, frames=frames[a:b + 1]), rows[a:b + 1], timing=1 / fps)
+    twist, ankle, knee, hip = [], [], [], []
+    for i, f in enumerate(frames):
+        left, up, fwd = m.pelvis_frame(f["hip_l"], f["hip_r"], f["pelvis"], f["chest"])
+        if toe <= i <= kneel:
+            line = m.sub(f["shoulder_l"], f["shoulder_r"])
+            twist.append(math.degrees(math.atan2(-m.dot(line, fwd), m.dot(line, left))))
+        for s in ("_l", "_r"):
+            h, k, a, heel, ball = [f[j + s] for j in ("hip", "knee", "ankle", "heel", "ball")]
+            hip.append(m.hip_flexion_deg(h, k, up, fwd))
+            knee.append(m.knee_flexion_deg(h, k, a))
+            pitch = math.atan2(ball[1] - heel[1], heel[2] - ball[2])
+            shin = math.atan2(k[2] - a[2], k[1] - a[1])
+            ankle.append(math.degrees(pitch - shin))
+    if not 89 <= max(hip) <= 97 or not 118 <= max(knee) <= 129.0001:
+        raise ValueError(f"R35: hip {max(hip):.4f}, knee {max(knee):.4f}")
+    if round(max(ankle)) != 30 or not 27 <= -min(ankle) <= 33:
+        raise ValueError(f"R35: ankle {min(ankle):.4f} to {max(ankle):.4f}")
+    if round(max(twist)) != 30 or not any(b.startswith("calf") and b.endswith("_r") for b in rows[kneel]["bones"]):
+        raise ValueError(f"JUMP-9: side turn {max(twist):.4f}° or missing knee support")
+    print(f"  JUMP-9 {duration:.4f} s, turn {max(twist):.3f}°, hip {max(hip):.3f}°, "
+          f"knee {max(knee):.3f}°, ankle {min(ankle):.3f} to {max(ankle):.3f}°")
 
 
 def main():
@@ -217,6 +267,8 @@ def main():
                 tuck(measure, motion, rows)
             if name == "sit_ground_bridge":
                 bridge(measure, motion, rows)
+            if name == "get_up":
+                get_up(measure, motion, rows, json.loads((args.folder / "get_up.keys.json").read_bytes()))
 
 
 if __name__ == "__main__":
