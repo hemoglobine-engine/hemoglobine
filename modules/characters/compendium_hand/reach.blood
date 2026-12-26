@@ -1,0 +1,107 @@
+namespace compendium_hand
+
+// HAND-7: all search steps and times are those of hand.py, including
+// the unmeasured timing choices for the turn, approach and closing.
+priv const WIDEST: f32 = 0.76 // U14
+priv const EXTRA: f32 = 0.046 // U15
+
+pub fn minimum_jerk(share: f32) -> f32 {
+    let t = std.f32.clamp(share, 0.0, 1.0)
+    t * t * t * (10.0 + t * (-15.0 + t * 6.0))
+}
+
+pub fn reach_time(distance: f32, width: f32) -> f32 {
+    1.75 * (-0.306 + 0.297 * std.f32.log10(distance * 1000.0) + 0.00065 * width * 1000.0)
+}
+
+pub fn Fingers.mix(start: Fingers, end: Fingers, s: f32) -> Fingers {
+    let pose = start
+    for i in 0..5 {
+        for j in 0..3 { pose.flex[i][j] = std.f32.lerp(start.flex[i][j], end.flex[i][j], s) }
+        pose.spread[i] = std.f32.lerp(start.spread[i], end.spread[i], s)
+    }
+    let u = start.thumb.u.lerp(end.thumb.u, s).normalize_or_zero()
+    let v = start.thumb.v.lerp(end.thumb.v, s)
+    pose.thumb = Plane { u, v: v.sub(u.scale(u.dot(v))).normalize_or_zero() }
+    pose
+}
+
+fn Hand.opening(hand: Hand, pose: Fingers) -> f32 {
+    hand.points(pose, 0)[3].distance(hand.points(pose, 1)[3]) - 2.0 * hand.radius
+}
+
+priv fn Fingers.opened(grasp: Fingers, x: f32) -> Fingers {
+    let pose = grasp
+    for i in 0..5 {
+        let a = grasp.flex[i]
+        let top = std.f32.max(1.0, std.f32.max(a[0], std.f32.max(a[1], a[2])))
+        for j in 0..3 {
+            let rate = if i == 0 { RELAXED[0][j] / RELAXED[0][1] } else { std.f32.max(a[j], 0.3 * top) / top }
+            let limit: f32 = if j != 0 { 0.0 } else if i == 0 { -60.0 } else { -20.0 }
+            pose.flex[i][j] = std.f32.max(limit, a[j] - x * rate)
+        }
+    }
+    pose
+}
+
+priv fn Hand.open_pose(hand: Hand, grasp: Fingers, width: f32) -> Fingers {
+    let (lo, hi): (f32, f32) = (0.0, 120.0)
+    if hand.opening(grasp.opened(hi)) < width { return grasp.opened(hi) }
+    for _ in 0..30 {
+        let mid = (lo + hi) * 0.5
+        if hand.opening(grasp.opened(mid)) < width { lo = mid } else { hi = mid }
+    }
+    grasp.opened(hi)
+}
+
+@derive(Copy) pub struct Approach {
+    pub wide: Fingers, pub direction: math.Vec3, pub distance: f32, pub room: f32
+}
+
+// Find the straight path with the most space between the open fingers.
+// A table or door behind the grasp constrains the whole path.
+pub fn Hand.way_in(hand: Hand, grasp: Fingers, width: f32, center: math.Vec3, solid: Option<Solid>) -> Approach fails { data_tables.DataError } {
+    let radius = width * 0.5 + hand.radius
+    let best = Approach { wide: grasp, direction: math.Vec3.ZERO, distance: 0.0, room: std.f32.NEG_INFINITY }
+    for more in [0.0f32, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, 5.0, 6.0] {
+        let wide = hand.open_pose(grasp, width + EXTRA + 0.01 * more)
+        let paths = [hand.points(wide, i) for i in 0..5]
+        for k in 0..=36 {
+            let a = k.to_f32() * 5.0 * DEGREE
+            let direction = math.Vec3.new(std.f32.cos(a), std.f32.sin(a), 0.0)
+            let far = std.f32.NEG_INFINITY
+            for chain in paths { for p in chain {
+                far = std.f32.max(far, p.sub(center).dot(direction))
+            } }
+            far += radius + hand.radius
+            if far <= 0.0 { continue }
+            let room = std.f32.INFINITY
+            for step in 0..=12 {
+                let offset = direction.scale(far * step.to_f32() / 12.0)
+                for chain in paths { for i in 0..3 {
+                    let (u, v) = (chain[i], chain[i + 1])
+                    let p = center.add(offset)
+                    p.z = std.f32.clamp(center.z, std.f32.min(u.z, v.z), std.f32.max(u.z, v.z))
+                    room = std.f32.min(room, capsule_gap(u, v, radius, p))
+                    if solid is .Some(obstacle) { room = std.f32.min(room, obstacle.gap(v.sub(offset)) - hand.radius) }
+                } }
+                if room <= best.room { break }
+            }
+            if room > best.room { best = Approach { wide, direction, distance: far, room } }
+        }
+        if best.room >= 0.002 { break }
+    }
+    if !best.room.is_finite() { fail data_tables.make_error("HAND-7: no way into the hand") }
+    best
+}
+
+pub fn Approach.reach(way: Approach, start: Frame, end: Frame, relaxed: Fingers, grasp: Fingers, share: f32) -> (Frame, Fingers) {
+    let t = std.f32.clamp(share, 0.0, 1.0)
+    let travel = minimum_jerk(t / 0.62)
+    let q = math.Quat.IDENTITY.slerp(end.axes().mul(start.axes().conjugate()), travel).normalize_or_identity()
+    let beside = end.pos.sub(end.turn(way.direction).scale(way.distance))
+    let pos = start.pos.lerp(beside, travel).add(end.pos.sub(beside).scale(minimum_jerk((t - 0.30) / 0.62)))
+    let frame = start.at(armature.Transform { p: pos, q })
+    let fingers = if t < WIDEST { relaxed.mix(way.wide, minimum_jerk(t / 0.45)) } else { way.wide.mix(grasp, minimum_jerk((t - WIDEST) / (1.0 - WIDEST))) }
+    (frame, fingers)
+}
