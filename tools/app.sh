@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Makes a macOS app from a built program and its files.
+#   tools/app.sh --profile [--program out/my_game] [--compiled-shaders DIR]
+# --profile uses the saved Mac settings and defaults to out/<package>.
 #   tools/app.sh --app "out/My Game.app" --program out/my_game --id local.my_game [--icon PICTURE.png] [--version 0.1] [--category CATEGORY] [--compiled-shaders DIR] [--quality PRESET] [FILE ...]
 # Start it in the folder of the game. Each FILE is a file or a folder with a path inside that folder. The app holds it under the same
 # path, and application.App reads it there. If a FILE holds a Slang shader, the program compiles the shaders into the app, so another Mac needs no slangc.
@@ -12,14 +14,18 @@
 # --quality low|medium|high|highest adds the editor profile's engine shaders and fonts.
 # With --quality, omit FILE to use the editor's list of project files.
 # CATEGORY is a type of Apple, for example public.app-category.puzzle-games.
-# The script does not overwrite an app. Remove the old one first.
+# The script leaves an existing app in place. Choose another name to build again.
 set -euo pipefail
 fail() { echo "app.sh: error: $1" >&2; exit 1; }
 app='' program='' id='' icon='' version=0.1 compiled='' quality='' category=public.app-category.games
 files=()
+profile=no
+overrides=no
 while [ $# -gt 0 ]; do
 	case $1 in
+		--profile) profile=yes; shift ;;
 		--app|--program|--id|--icon|--version|--category|--compiled-shaders|--quality)
+			case $1 in --program|--compiled-shaders) ;; *) overrides=yes ;; esac
 			[ $# -ge 2 ] || fail "$1 needs a value"
 			case $1 in
 				--app) app=$2 ;;
@@ -36,8 +42,12 @@ while [ $# -gt 0 ]; do
 		*) files+=("$1"); shift ;;
 	esac
 done
-[ -n "$app" ] && [ -n "$program" ] && [ -n "$id" ] || fail 'give --app, --program and --id'
-[ ${#files[@]} -gt 0 ] || [ -n "$quality" ] || fail 'give a FILE or use --quality for the project files'
+if [ "$profile" = yes ]; then
+	[ "$overrides" = no ] && [ ${#files[@]} -eq 0 ] || fail '--profile accepts only --program and --compiled-shaders'
+else
+	[ -n "$app" ] && [ -n "$program" ] && [ -n "$id" ] || fail 'give --app, --program and --id'
+	[ ${#files[@]} -gt 0 ] || [ -n "$quality" ] || fail 'give a FILE or use --quality for the project files'
+fi
 engine=$(cd "$(dirname "$0")/.." && pwd -P)
 project=$(pwd -P)
 blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
@@ -45,4 +55,8 @@ blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
 packer=$(mktemp -d "${TMPDIR:-/tmp}/hemoglobine-app.XXXXXXXX")
 trap 'rm -rf "$packer"' EXIT
 (cd "$engine" && "$blood" build mac_app.main -o "$packer/mac_app")
-"$packer/mac_app" "$engine" "$project" "$app" "$program" "$id" "$icon" "$version" "$category" "$compiled" "$quality" ${files[@]+"${files[@]}"}
+if [ "$profile" = yes ]; then
+	"$packer/mac_app" "$engine" "$project" --profile "$program" "$compiled"
+else
+	"$packer/mac_app" "$engine" "$project" "$app" "$program" "$id" "$icon" "$version" "$category" "$compiled" "$quality" ${files[@]+"${files[@]}"}
+fi

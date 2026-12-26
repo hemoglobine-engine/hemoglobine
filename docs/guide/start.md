@@ -88,6 +88,8 @@ Mac build profiles link Metal libraries offline. The packer checks them against 
 
 The legacy file-list mode without a profile or a supplied pack can start the game once with `--pack-shaders` to collect project-specific Slang entries. That mode still compiles Metal source on the player's Mac. List the game’s own shaders in `AppConfig.shader_files`.
 
+Use `tools/app.sh --profile` from a game folder after **Save profiles**. This uses the saved Mac name, quality, icon, extra project paths and output `out/Name.app`. It expects the built program at `out/<package>`. Supply `--program PATH` for a different executable or `--compiled-shaders DIR` to reuse a verified pack. Choose another name if the app exists. The editor reports an external profile change in the Build panel so you can review unsaved settings before choosing **Reset**.
+
 Use `--quality low`, `medium`, `high` or `highest` to select the editor profile layout. This adds engine shaders and starter fonts and writes `Resources/quality.txt`. Omitting file arguments selects the editor’s project files listed below. Explicit files replace that list. Include any custom shader sources under `shaders/`.
 
 Use a profile or pass `--compiled-shaders DIR` to package without starting the supplied program. The checks for a supplied pack depend on the layout.
