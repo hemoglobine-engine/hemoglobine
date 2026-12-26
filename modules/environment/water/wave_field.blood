@@ -1,0 +1,106 @@
+namespace water
+
+// One thread per sample of a row or column. No source for the resolution or
+// default artistic scale. Keep this a power of two for the radix-two transform.
+pub const WAVE_BITS: u32 = 7
+pub const WAVE_SIZE: u64 = 1u64 << WAVE_BITS
+
+@derive(Copy) pub struct WaveStyle {
+    pub tile_meters: f32 = 32.0
+    pub strength: f32 = 1.0
+    pub full_wind_speed: f32 = 10.0
+    pub seed: u32 = 1
+}
+
+pub fn WaveStyle.valid(style: WaveStyle) -> bool {
+    style.tile_meters.is_finite() && style.tile_meters > 0.0 && style.strength.is_finite() && style.strength >= 0.0 && style.full_wind_speed.is_finite() && style.full_wind_speed >= 0.0
+}
+
+// No source for the cutoff. The longest waves displace floating objects,
+// while the renderer can keep the rest of the 128 x 128 spectrum for detail.
+priv const RADIUS: i32 = 3
+priv const GRAVITY: f32 = 9.81
+@derive(Copy) priv struct WaveMode {
+    k: math.Vec2
+    direction: math.Vec2
+    frequency: f32
+    phase: f32
+    amplitude: f32
+}
+
+pub struct WaveField {
+    pub level: f32
+    pub flow: math.Vec2
+    priv style: WaveStyle
+    priv modes: Vec<WaveMode>
+}
+
+pub fn WaveField.new(level: f32, wind: math.Vec2, flow: math.Vec2 = math.Vec2.ZERO, style: WaveStyle = WaveStyle {}) -> WaveField {
+    assert style.valid()
+    let width = (2 * RADIUS + 1).to_u64()
+    let field = WaveField { level, flow, style, modes: Vec.with_capacity(width * width - 1) }
+    field.set_wind(wind)
+    move field
+}
+
+// PCG hash (Jarzynski and Olano, 2020) and Box-Muller pairs as in
+// shaders/water_waves.slang. Preserve the texel index and 32-bit overflow.
+priv fn uniform_wave(k: u32) -> f32 {
+    let state = k.wrapping_mul(747796405).wrapping_add(2891336453)
+    let word = ((state >> ((state >> 28) + 4)) ^ state).wrapping_mul(277803737)
+    ((((word >> 22) ^ word) >> 9).to_f32() + 0.5) / 8388608.0
+}
+
+// Tessendorf, Simulating Ocean Water (2001). Store one travelling term
+// per signed frequency. The conjugate doubles its real contribution.
+pub fn WaveField.set_wind(mut field: WaveField, wind: math.Vec2) {
+    field.modes.clear()
+    let style = field.style
+    let speed = wind.scale(style.full_wind_speed)
+    let speed2 = speed.length_sq()
+    if !speed2.is_finite() || speed2 < 1.0e-6 || style.strength == 0.0 { return }
+    let largest = speed2 / GRAVITY
+    let spacing = std.f32.TAU / style.tile_meters
+    let side = WAVE_SIZE.to_u32()
+    let base = style.seed.wrapping_mul(2 * side * side)
+    let half_texel = 0.5 * style.tile_meters / WAVE_SIZE.to_f32()
+    for row in 0..2 * RADIUS + 1 {
+        for col in 0..2 * RADIUS + 1 {
+            let x = col - RADIUS
+            let z = row - RADIUS
+            if x == 0 && z == 0 { continue }
+            let ix = (x + side.to_i32()).to_u32() % side
+            let iz = (z + side.to_i32()).to_u32() % side
+            let seed = base.wrapping_add(2 * (iz * side + ix))
+            let k = math.Vec2.new(x.to_f32(), z.to_f32()).scale(spacing)
+            let k2 = k.length_sq()
+            let projection = k.dot(speed)
+            let alignment = projection / std.f32.sqrt(k2 * speed2)
+            let power = 0.0002 * spacing * spacing * alignment * alignment * std.f32.exp(-1.0 / (k2 * largest * largest) - 0.003 * k2) / (k2 * k2)
+            let energy: f32 = if projection > 0.0 { 0.08 } else { 1.0 }
+            let amplitude = 2.0 * style.strength * std.f32.sqrt(-std.f32.ln(uniform_wave(seed.wrapping_add(1))) * power * energy)
+            let phase = std.f32.TAU * uniform_wave(seed) - half_texel * (k.x + k.y)
+            let frequency = std.f32.sqrt(GRAVITY * std.f32.sqrt(k2))
+            field.modes.push(WaveMode { k, direction: k.normalize_or_zero(), frequency, amplitude, phase })
+        }
+    }
+}
+
+// The caller supplies the water body's bounds. In deep water the horizontal
+// velocity follows the propagation direction (-k for the +omega*t convention).
+pub fn WaveField.sample(field: WaveField, point: math.Vec2, seconds: f32) -> Option<interfaces.WaterSample> {
+    if !point.x.is_finite() || !point.y.is_finite() || !seconds.is_finite() { return .None }
+    let height = field.level
+    let slope = math.Vec2.ZERO
+    let flow = field.flow
+    let rise: f32 = 0.0
+    for mode in field.modes {
+        let (s, c) = std.f32.sin_cos(mode.k.dot(point) + mode.phase + mode.frequency * seconds)
+        height += mode.amplitude * c
+        slope = slope.add(mode.k.scale(mode.amplitude * s))
+        rise -= mode.frequency * mode.amplitude * s
+        flow = flow.sub(mode.direction.scale(mode.frequency * mode.amplitude * c))
+    }
+    let normal = math.Vec3.new(slope.x, 1.0, slope.y).normalize_or_zero()
+    .Some(interfaces.WaterSample { height, normal, velocity: math.Vec3.new(flow.x, rise, flow.y) })
+}
