@@ -51,8 +51,8 @@ The window is made with the `ui` package of Blood. The picture in its middle com
 |---|---|
 | Left | Above, the scene: the objects of the game, and its level if it has one. Below, the files of the project. A click on a file opens it in the program that the person uses for it |
 | Middle | The game. Play sends keys and mouse to it. Inspect turns the camera, chooses one object or many, and moves, turns and sizes them with handles. While one drags, a typed number counts, and Escape takes the drag back |
-| Right | The values of the object, the light and the weather, and a form for each command |
-| Below | The log, the problems of the last build, the published values, what agents ask and get, and the time of each part of a frame |
+| Right | Object values, light and weather, command forms and the editing panels for materials, terrain and particles |
+| Below | Build profiles and logs, problems, published values, Goals and Requests, agent activity and the Speed frame history |
 
 The start screen (⇧⌘O) has the recent projects, the samples, and the games that run now, also those of agents. `editor` opens it with `start_screen`, and only the person opens a project there. The MCP tool `open_folder` follows them to it.
 

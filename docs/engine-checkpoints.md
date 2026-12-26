@@ -15,3 +15,13 @@ Commit `618b2371` passed all 13 steps of the shorter run. Its tree is the same a
 ## Limits of these results
 
 The checks do not start games, open the editor, measure frame speed or exercise Windows hardware. They give no comparison of rendered frames, input or sound. The Metal compiler reports unused atomic return values in generated histogram code. Seven existing animal clip sets lack source records and are skipped by the module tool. The checks include a separate comparison of the protected paths. No unit tests run.
+
+## Additional checks
+
+The current reader inspects the models in Room, Forest, Mountains and Outpost, plus the ten reduced PCM files and their source notes. It reads local data without opening an audio device. With `--windows-sdk`, add `--windows-program outpost.main --windows-program game_editor.main` for two extra x64 links. The compiler and shader tools run from the clean checkout named in the report.
+
+### Analysing measured frames
+
+`python3 -I tools/profile_pairs.py FOLDER` reads paired profiler text files. The table includes frame-time ratios and the slowest GPU row per sample. A ratio above one means the default run took less time. The ratio includes the GPU and any differences between the runs. A worker row rounded to zero cannot establish that the worker was idle.
+
+`tools/checkpoint.sh` starts games even though they have no visible window. Its separate `--showcase` option adds the Room, Forest and Mountains options from the README to both worker runs and writes `timings.md`. Use matched options, view size, quality and hardware for comparisons. The offline checker never invokes that script.

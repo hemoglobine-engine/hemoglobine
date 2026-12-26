@@ -1,6 +1,6 @@
 # Hemoglobine
 
-Hemoglobine is a game engine in the Blood language. It runs on macOS on Apple silicon and draws with Metal. It has no C, C++ or Objective-C source.
+Hemoglobine is a game engine written in Blood. On Apple silicon it draws with Metal. The Windows x64 build uses Vulkan 1.3. Most shaders are written in Slang and compiled for both backends. Character rendering and the editor’s shared game preview still require Metal and macOS respectively. See [build profiles](docs/guide/start.md#package-a-game-from-the-editor) and the [offline checkpoint record](docs/engine-checkpoints.md) for setup and the extent of verification.
 
 ## Start
 
@@ -53,7 +53,7 @@ tools/editor.sh                                       # the editor: a native win
 tools/agent_server.sh                                 # the MCP server of the engine, which .mcp.json starts for an agent
 ```
 
-The editor shows the game that runs, its objects with handles to move them, its level, its light, its log, its speed, and what agents do in it. All its buttons are commands of the engine, and an agent has the same ones. [`docs/harness.md`](docs/harness.md) explains both.
+The editor shows the game that runs, its objects with handles to move them, its level, its light, its log, its speed, and what agents do in it. Agents share the command interface for inspection and automation. Project creation, manual placement and approvals stay in the editor. [The harness guide](docs/harness.md) lists the boundaries.
 
 ## Modules
 
@@ -66,11 +66,24 @@ A game chooses one of two ways:
 - It uses `flat_renderer.Renderer`. It loads groups of models, adds instances, and gets a finished picture. It can draw particles, lines and its own things into the scene.
 - It writes its own passes on `camera`, `shadows`, `lighting`, `shader_library` and `tile_streaming`. It can add its own fields to `View` with `camera.shader_header(fields)`.
 
+## Sample options
+
+| Sample | Options | What to inspect |
+|---|---|---|
+| Room | `--bounce --reflections` | A static triangle grid for diffuse light and a room capture behind screen reflections |
+| Forest | `--props --waves --fog --particles` | Fallen trunks, boulders, lake waves, local mist and GPU pollen |
+| Mountains | `--props --fog` | Slope-dependent rock placement and atmospheric depth |
+| Hills | `HEMOGLOBINE_STREAM_CELLS=1` in the environment | [Streamed level cells](docs/guide/streaming.md), upload and residency budgets |
+| Outpost | Default | The stock platform changes as supplies arrive and leave |
+| AI planning | Default | Navigation tiles, avoidance, squad cover, radio coordination and a behaviour tree |
+
+The [picture guide](docs/guide/picture.md#graphics-quality) lists graphics settings. Each example keeps its own gameplay and scene setup.
+
 ## Samples
 
 `samples/starter` is the game that a new game starts from: a ball that rolls, jumps and collects coins. It has the splash screen of the engine, a main menu, a pause menu, settings, a save slot and a script that plays it without a window. It needs no model file.
 
-`samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. Its models are placeholders. The crate has a texture and comes from a `.glb`, the poster is a decal, and `samples/room/tools/make_pictures.py` makes both. Sparks fly when the lamp goes on or off. `static_world` holds its walls, floors and door. It also opens each ready screen of the engine, all with the same calls and one `game_ui.ScreenStack`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
+`samples/room` is a small house with a garden. It uses `application` and `flat_renderer`. It combines simple models with [brass, parquet and glass](samples/room/assets/MATERIALS.md). The poster is a decal. The door uses [recorded effects](samples/room/assets/sounds/SOURCES.md). Sparks fly when the lamp goes on or off. `static_world` holds its walls, floors and door. It also opens each ready screen of the engine, all with the same calls and one `game_ui.ScreenStack`: inventory, journal, map, stats, dialogue, music, radio, turns, rest and menu.
 
 ```zsh
 samples/room/run.sh
@@ -163,6 +176,8 @@ Use Blood 0.0.22. Run this in the top folder:
 blood check
 tools/modules.py
 ```
+
+For a clean engine checkout, `tools/check_offline.py dd4ca6c3 --check-only` also checks the sample and app entry points, shaders, scenes, models and recordings. Omit `--check-only` to link every native program. See the [checkpoint record](docs/engine-checkpoints.md) for Windows links and log locations. Neither form launches games.
 
 An agent that opens a picture must review it before it works on. [`docs/picture_review.md`](docs/picture_review.md) explains this lock.
 

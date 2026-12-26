@@ -97,7 +97,8 @@ It shows the running game with its objects, its light and its level, and builds 
 
 ```zsh
 engine/tools/reference.py interaction save   # Public structs with fields and defaults, enums, traits, functions, and lines of the samples
-engine/tools/reference.py --find formation   # Which module has a name like this
+engine/tools/reference.py --find formation   # Find public names across modules
+engine/tools/reference.py --find flat_renderer.Renderer.set_quality squads.Formation.choose
 ```
 
 `docs/modules.md` tells what each module is for and which traits a game answers. The reference comes from the source at that moment, so it is never old.
