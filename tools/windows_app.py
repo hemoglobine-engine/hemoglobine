@@ -135,9 +135,9 @@ def main():
             shutil.copytree(assets, resources / "assets")
         else:
             (resources / "assets").mkdir()
-        if args.project:
-            shutil.copytree(ROOT / "samples/hello/assets/fonts", resources / "assets/fonts",
-                            dirs_exist_ok=True, copy_function=copy_missing)
+        # Even an assets-only sample can refer to ../hello/assets/fonts.
+        shutil.copytree(ROOT / "samples/hello/assets/fonts", resources / "assets/fonts",
+                        dirs_exist_ok=True, copy_function=copy_missing)
         for folder in extra:
             shutil.copytree(folder, resources / folder.name)
         if args.quality:
