@@ -61,3 +61,42 @@ Each invocation sets up independent hinges over flat ground and makes 24 warm-up
 Run `python3 -I tools/profile_workers.py recording` on a Mac with Metal. The tool measures one render pass with 16, 1,024 and 16,384 point draws. The first frame starts with no timing history. Each process warms up for 12 frames and measures 60. The wall time for `Graph.record` includes planning and joining the workers. The timer includes submission of frame parts. It excludes the final frame commit and the wait for GPU completion. Active threads have recorded a job, including the caller if it recorded one. The count alone cannot show how long they ran simultaneously.
 
 Both profiles build a release tool and compare final outputs byte for byte. A mismatch fails the run. `out/recording-*/` holds the timing summary, individual captures and 256 × 256 RGBA files. Each draw covers a distinct pixel. The tool checks coverage and worker agreement without drawing a game scene. These timings cannot predict the cost of a complete frame.
+
+## Worker measurements on Apple M5
+
+These are local release builds of the two standalone tools on a ten-core machine. Other projects were running. Each cell reports the median of four run medians. Process order alternated within pairs. Compare the two modes within a row. Differences between batches include host load. This is neither a frame rate estimate nor a Windows result.
+
+### Metal
+
+The first run at `0d3ccc33` split a 1,024-draw pass even though one worker took 0.234 ms and the pool took 0.248 ms. Commit `72f0d734` raised the target per Metal task from 25 to 100 microseconds. Vulkan keeps its previous target. The decision uses recent cost and current work. A scene with expensive draws can still split at a lower draw count.
+
+| Draws | One worker ms | Adaptive ms | One / adaptive | Active threads across adaptive frames |
+|---:|---:|---:|---:|---:|
+| 16 | 0.0353 | 0.0348 | 1.01 | 1 |
+| 256 | 0.0834 | 0.0804 | 1.04 | 1 |
+| 1,024 | 0.2113 | 0.2115 | 1.00 | 1 |
+| 4,096 | 0.7526 | 0.3178 | 2.37 | 3–6 |
+| 16,384 | 2.5339 | 0.9757 | 2.60 | 3–8 |
+| 65,536 | 8.0827 | 2.2167 | 3.65 | 6–10 |
+
+The first frame used one thread in all 48 runs. At 65,536 draws the median of per-run 95th percentiles was 11.2024 ms for one worker and 2.8072 ms with the pool. Each point writes its coordinates into the red and green channels. All 96 final images from the two batches matched that pattern, including the clear area. Timing covers one pass of simple independent points. It excludes game logic, scene culling, GPU completion and display.
+
+### Powered rollers
+
+At `7c3ebaff`, distributing 96 rollers took 0.966 ms against 0.771 ms on one worker. Follow-up results varied at 320 and 384 rollers. The solver now checks for 512 awake bodies and 512 independent constraints in a group before sharing it. Changing the minimum group size leaves the chunk sizes for larger groups alone.
+
+| Rollers | One worker ms | Adaptive ms | One / adaptive | Contact / joint chunks on the last adaptive step |
+|---:|---:|---:|---:|---:|
+| 96 | 0.7368 | 0.7745 | 0.95 | 0 / 0 |
+| 384 | 4.2331 | 4.3991 | 0.96 | 0 / 0 |
+| 512 | 5.0153 | 4.8997 | 1.02 | 160 / 120 |
+| 2,048 | 19.0176 | 12.6776 | 1.50 | 160 / 120 |
+
+These runs used `e328622c`. The two smaller loads both took the serial path. The gain at 512 was marginal and varied by trial. At 2,048, the median of per-run 95th percentiles was 43.439 ms with one worker and 33.704 ms with the pool. All 32 saves matched the others of their size. The workload uses independent full-width axles with no cargo. Crates deliberately uses six shorter rollers per row and cargo. Its behavior and timings remain unmeasured.
+
+To repeat both batches, run these from a clean checkout.
+
+```sh
+python3 -I tools/profile_workers.py recording 16 256 1024 4096 16384 65536
+python3 -I tools/profile_workers.py solver 96 384 512 2048
+```
