@@ -1,0 +1,237 @@
+namespace first_person_reload
+
+// WORK-2. Both feet stay down. The left offers its wrist, thumb up.
+// The right index touches the skin at wrist_l and tugs towards the
+// elbow twice, by one pad width. The named garment itself is absent.
+// USE-10 moves onto the wrist along the contact normal, USE-4 pauses
+// before each job, UPPER-7 sets one short fidget for each tug.
+priv const CUFF_PERIOD: f32 = 7.5 // UPPER-7
+priv const CUFF_TOUCH: f32 = BEFORE_AND_AFTER + PRESS_TIME * 0.5
+priv const CUFF_LEAVE: f32 = CUFF_TOUCH + 2.0 * (SIGNAL_HOLD + WORK_PAUSE)
+
+priv fn cuff_phase(time: f32) -> f32 { std.f32.rem_euclid(time, CUFF_PERIOD) }
+priv fn pull_start(i: u64) -> f32 { CUFF_TOUCH + WORK_PAUSE + i.to_f32() * (SIGNAL_HOLD + WORK_PAUSE) }
+priv fn cuff_share(time: f32) -> f32 {
+    let t = cuff_phase(time)
+    let x = 0.0f32
+    for i in 0..2 {
+        let u = (t - pull_start(i)) / SIGNAL_HOLD
+        x += minimum_jerk(1.0 - std.f32.abs(2.0 * u - 1.0))
+    }
+    x
+}
+
+priv fn on_wrist(c: armature.Capsule, p: math.Vec3) -> f32 {
+    let axis = c.b.sub(c.a)
+    let t = if axis.length_sq() == 0.0 { 0.0f32 } else { std.f32.clamp(p.sub(c.a).dot(axis) / axis.length_sq(), 0.0, 1.0) }
+    c.a.lerp(c.b, t).distance(p) - std.f32.lerp(c.ra, c.rb, t)
+}
+
+@derive(Copy) pub struct Cuff {
+    seat: f32 = 0.0, site: u32, fore: u32, left: u32, pub digit: compendium_hand.Digit
+}
+
+pub fn Cuff.of(rig: armature.Skeleton) -> Cuff fails { data_tables.DataError } {
+    Cuff { site: rig.site("wrist_l")?, fore: rig.bone("lowerarm_l")?, left: rig.bone("hand_l")?, digit: compendium_hand.Hand.of(rig, "r")?.digits[1] }
+}
+
+// HAND-2. Resolve the named site along its outward normal against
+// the actual tapered wrist and forearm. Keep the uncorrected mark.
+pub fn Cuff.mark(cuff: Cuff, rig: armature.Skeleton, pose: armature.Pose, time: f32) -> (math.Vec3, math.Vec3, math.Vec3, math.Vec3) fails { data_tables.DataError } {
+    let at = rig.site_at(pose, cuff.site)
+    let out = at.turn(math.Vec3.NEG_Z)
+    let arm = pose.global[cuff.fore.to_u64()].p.sub(pose.global[cuff.left.to_u64()].p)
+    let tangent = arm.sub(out.scale(arm.dot(out))).normalize_or_zero()
+    let start = at.p.add(tangent.scale(cuff.seat + 2.0 * cuff.digit.radius * cuff_share(time)))
+    let best = -std.f32.INFINITY
+    for c in rig.capsules {
+        if c.bone != cuff.left && c.bone != cuff.fore { continue }
+        let t = pose.global[c.bone.to_u64()]
+        let shape = armature.Capsule { a: t.point(c.a), b: t.point(c.b), ..c }
+        let span = std.f32.max(start.distance(shape.a), start.distance(shape.b)) + std.f32.max(c.ra, c.rb)
+        let (s, _) = body_measure.closest_shares(start.sub(out.scale(span)), start.add(out.scale(span)), shape.a, shape.b)
+        let lo = (2.0 * s - 1.0) * span
+        if on_wrist(shape, start.add(out.scale(lo))) > 0.0 { continue }
+        let hi = span
+        for _ in 0..24 {
+            let mid = (lo + hi) * 0.5
+            if on_wrist(shape, start.add(out.scale(mid))) > 0.0 { hi = mid } else { lo = mid }
+        }
+        best = std.f32.max(best, hi)
+    }
+    if best == -std.f32.INFINITY { fail data_tables.make_error("HAND-2: no wrist under cuff site") }
+    (at.p, start.add(out.scale(best)), out, tangent)
+}
+
+pub fn Cuff.depth(cuff: Cuff, rig: armature.Skeleton, pose: armature.Pose, hand: compendium_hand.Hand, target: armature.Transform) -> f32 {
+    let a = hand_skin(rig, pose, hand.wrist, target)
+    let b = hand_skin(rig, pose, cuff.left, pose.global[cuff.left.to_u64()])
+    for c in rig.capsules {
+        if c.bone != cuff.fore { continue }
+        let at = pose.global[cuff.fore.to_u64()]
+        b.push(armature.Capsule { a: at.point(c.a), b: at.point(c.b), ..c })
+    }
+    contact_pair(hand, a, b).depth
+}
+
+priv fn cuff_right(point: math.Vec3, out: math.Vec3, q: math.Quat, pad: math.Vec3, time: f32) -> armature.Transform {
+    let t = cuff_phase(time)
+    let u = if t < CUFF_TOUCH { (t - BEFORE_AND_AFTER) / PRESS_TIME } else { 0.5 - std.f32.max(0.0, t - CUFF_LEAVE) / PRESS_TIME }
+    let at = compendium_hand.press(point, out.neg(), 0.0, std.f32.clamp(u, 0.0, 0.5)).0
+    armature.Transform { p: at.sub(q.mul_vec3(pad)), q }
+}
+
+// USE-3. Search shoulder directions and wrist rolls on the whole
+// tug, favouring low strain at rest and while in contact.
+@derive(Copy) priv struct CuffFit {
+    left: armature.Transform, q: math.Quat, pad: math.Vec3, cost: f32
+}
+
+priv fn cuff_fit(body: compendium_run.Body, mut arms: Arms, base: armature.Pose, cuff: Cuff, left: compendium_hand.Hand, right: compendium_hand.Hand, skin_clear: (armature.Pose) -> bool) -> CuffFit fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let pose = base.clone()
+    // POSE-2. Present an open support to the acting index. Keep
+    // the thumb in the palm plane, clear of the wrist contact.
+    body.open_brace(mut pose, left)
+    let ready = rig.angles_of(pose)
+    let finger = point_index(right, rig, mut ready, mut pose)?
+    if !skin_clear(pose) { fail data_tables.make_error("RIG-8: crossing in free index gesture before cuff contact") }
+    let shoulder = pose.global[rig.limbs[arms.left].root.to_u64()].p
+    let elbow = shoulder.sub(math.Vec3.Y.scale(arms.left_arm.upper))
+    let best: Option<CuffFit> = .None
+    let (cost, skin, strain) = (std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let tries = 0u64
+    let blocked = 0u64
+    for inward in 0..=18 {
+        let theta = inward.to_f32() * 5.0 * DEGREE
+        let forward = math.Vec3.new(std.f32.sin(theta), 0.0, -std.f32.cos(theta))
+        let wrist = elbow.add(forward.scale(arms.left_arm.fore))
+        if wrist.x > base.global[arms.chest].p.x { break }
+        let palm = math.Vec3.new(std.f32.cos(theta), 0.0, std.f32.sin(theta))
+        let offer = compendium_hand.Frame.of(false, wrist, forward, palm).wrist(left.rest)
+        let angles = ready.clone()
+        rig.apply(angles, mut pose)
+        let (off, load, open) = stationary_arm(body, mut arms, arms.left, mut angles, mut pose, offer)
+        if off >= EXACT || !open || load > 1.0 || load >= cost { continue }
+        rig.apply(angles, mut pose)
+        let at = cuff.mark(rig, pose, CUFF_TOUCH)?
+        let past = cuff.mark(rig, pose, pull_start(0) + 0.5 * SIGNAL_HOLD)?
+        let points = [at.1, at.1, past.1]
+        let times = [0.0f32, CUFF_TOUCH, pull_start(0) + 0.5 * SIGNAL_HOLD]
+        for k in 0..72 {
+            let trial = angles.clone()
+            let tangent = math.Quat.from_axis_angle(at.2, k.to_f32() * 5.0 * DEGREE).mul_vec3(at.3)
+            let q = compendium_run.turn_onto(finger.normal, finger.fingers, at.2.neg(), tangent)
+            let worst = load
+            let valid = true
+            for j in 0..times.len() {
+                rig.apply(angles, mut pose)
+                let goal = cuff_right(points[j], at.2, q, finger.pad, times[j])
+                if goal.p.distance(base.global[rig.limbs[arms.right].root.to_u64()].p) >= REACH_SHARE * (arms.right_arm.upper + arms.right_arm.fore) { valid = false; break }
+                let depth = cuff.depth(rig, pose, right, goal)
+                if j > 0 { skin = std.f32.min(skin, depth) }
+                if depth > PALM_SKIN { valid = false; break }
+                let (miss, amount, clear) = stationary_arm(body, mut arms, arms.right, mut trial, mut pose, goal)
+                tries += 1
+                if miss >= EXACT || !clear { valid = false; break }
+                if j > 0 { strain = std.f32.min(strain, amount) }
+                worst = std.f32.max(worst, amount)
+                if worst > 1.0 || worst >= cost { valid = false; break }
+                if j > 0 {
+                    rig.apply(trial, mut pose)
+                    if !skin_clear(pose) { blocked += 1; valid = false; break }
+                }
+            }
+            if valid {
+                best = .Some(CuffFit { left: offer, q, pad: finger.pad, cost: worst })
+                cost = worst
+            }
+        }
+    }
+    best ?? fail data_tables.make_error("USE-10: no admissible cuff contact, $tries poses, $blocked digit crossings, skin ${skin * 1000.0} mm, strain $strain")
+}
+
+fn check_cuff(kit: authoring.Kit, table: str, clear: (armature.Pose) -> bool) -> Palms needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let arms = Arms.of(rig, kit.hand("l")?, kit.hand("r")?)?
+    let left = compendium_hand.Hand.of(rig, "l")?
+    let right = compendium_hand.Hand.of(rig, "r")?
+    let base = gesture_standing(0.0).pose(body, gait)?
+    // HAND-2/5. The wrist site lies under the web of the thumb.
+    // Seek the nearest unobstructed pad seat towards the forearm.
+    // Stop at the edge of the wrist, one measured radius from
+    // the joint. Preserve the site and the full signed offset.
+    let cuff = Cuff.of(rig)?
+    let radius = 0.0f32
+    for c in rig.capsules {
+        if c.bone == cuff.fore { radius = std.f32.max(radius, c.rb) }
+    }
+    let message = ""
+    let result: Option<CuffFit> = .None
+    for step in 0..=4 {
+        cuff.seat = radius * step.to_f32() / 4.0
+        let trial = cuff_fit(body, mut arms, base, cuff, left, right, clear) catch { e => { message = e.message.clone(); continue } }
+        result = .Some(trial)
+        break
+    }
+    let fit = result ?? fail data_tables.make_error("HAND-2: cuff radius ${1000.0 * radius} mm. $message")
+    let duration = gesture_seconds()
+    let steps = std.f64.round(duration * FRAMES_A_SECOND.to_f64()).to_u64()
+    let clip = animation.Clip {
+        name: "check_cuff", skeleton: rig.name.clone(), loops: true, step: STEP, width: rig.dofs.len(), count: steps + 1
+        angles: [], roots: [], events: [], held: []
+        contacts: [animation.Contact { foot, from: 0.0, to: duration.to_f32() } for foot in [0u32, 1u32]]
+    }
+    let cycles = std.f32.round(duration.to_f32() / CUFF_PERIOD).to_u64()
+    for i in 0..cycles { for j in 0..2 {
+        let time = i.to_f32() * CUFF_PERIOD + pull_start(j) + 0.5 * SIGNAL_HOLD
+        clip.events.push(animation.Event { name: "tug_${j+1}", time })
+    } }
+    arms.playing = true
+    let prime = std.f64.round(REST_BREATH * FRAMES_A_SECOND.to_f64()).to_u64()
+    let (error, worst) = (0.0f32, 0.0f32)
+    let (depth, gap) = (0.0f32, 0.0f32)
+    let crossing: u64 = 0
+    for i in 0..steps + prime {
+        let frame = (i + steps - prime) % steps
+        let t = frame.to_f64() / FRAMES_A_SECOND.to_f64()
+        let time = t.to_f32()
+        let pose = gesture_standing(t).pose(body, gait)?
+        let drift = pose.global[arms.hips].p.sub(base.global[arms.hips].p)
+        body.open_brace(mut pose, left)
+        let angles = rig.angles_of(pose)
+        let target = armature.Transform { p: fit.left.p.add(drift), q: fit.left.q }
+        let (off, load, ready) = stationary_arm(body, mut arms, arms.left, mut angles, mut pose, target)
+        point_index(right, rig, mut angles, mut pose)?
+        let (_, at, out, _) = cuff.mark(rig, pose, time)?
+        let goal = cuff_right(at, out, fit.q, fit.pad, time)
+        let (miss, strain, open) = stationary_arm(body, mut arms, arms.right, mut angles, mut pose, goal)
+        if !ready || !open { crossing += 1 }
+        worst = std.f32.max(worst, std.f32.max(load, strain))
+        error = std.f32.max(error, std.f32.max(miss, off))
+        if i < prime { continue }
+        rig.apply(angles, mut pose)
+        depth = std.f32.max(depth, cuff.depth(rig, pose, right, pose.global[right.wrist.to_u64()]))
+        if cuff_phase(time) >= CUFF_TOUCH && cuff_phase(time) <= CUFF_LEAVE {
+            gap = std.f32.max(gap, cuff.digit.pad_skin(rig, pose).distance(at))
+            if frame == std.f32.round(CUFF_TOUCH * FRAMES_A_SECOND).to_u64() && !clear(pose) {
+                fail data_tables.make_error("RIG-8: crossed fingers on cuff")
+            }
+        }
+        for value in angles { clip.angles.push(value) }
+        clip.roots.push(animation.Root {})
+    }
+    for i in 0..clip.width { clip.angles.push(clip.angles[i]) }
+    clip.roots.push(animation.Root {})
+    let report: Vec<str> = [
+        "UPPER-7: $duration s, $cycles cuff checks, two $SIGNAL_HOLD s tugs per check"
+        "UPPER-1/3: reach ${arms.longest * 100.0}%, wrist error ${error * 1000.0} mm, $crossing crossings. USE-3: strain $worst"
+        "USE-10: index pad error ${gap * 1000.0} mm. Approach from $PRESS_TIME s press (NO SOURCE)"
+        "HAND-2/5: seat ${1000.0 * cuff.seat} mm proximal to wrist site, ${2.0 * cuff.digit.radius * 1000.0} mm along wrist, depth ${depth * 1000.0} mm. No garment."
+        POLE_SOURCE
+    ]
+    let is_solved = crossing == 0 && worst <= 1.0 && arms.longest <= REACH_SHARE && error < EXACT && arms.error < EXACT && depth <= PALM_SKIN && gap <= PALM_SKIN
+    Palms { clip: move clip, report: move report, is_solved, cuff: .Some(cuff) }
+}

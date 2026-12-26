@@ -266,6 +266,49 @@ def speech(clip, motion):
                     print(f"UPPER-8: accent {i+1} hand {side}, trip {j+1} speed peaks {speed}, lift {height*1000:.3f} mm.")
 
 
+def cuff(clip, motion):
+    from compendium_view import head_report, reach_report
+    from measure import dot, sub, unit
+    frames, fps = motion["frames"], motion["fps"]
+    if (not clip["loops"] or clip["held"] or motion["holds"]
+            or motion["site_action"] != clip["name"] or len(clip["events"]) != 6):
+        raise ValueError("Expected three cuff checks with two tugs each")
+    if not math.isclose(len(frames) / fps, 3 * 22.5, rel_tol=1e-6):
+        raise ValueError("WORK-5: incomplete cuff playback")
+    head_report(motion)
+    reach_report(frames)
+    depths, errors, drifts, travels = [], [], [], []
+    worst = 0
+    for i, frame in enumerate(frames):
+        marks = frame["marks"]
+        if frame["things"] or len(frame["trunk"]) != 3:
+            raise ValueError("GATE-42: expected trunk and no external solids")
+        worst = max(worst, *(wrist_strain(frame, side) for side in "lr"))
+        depths.append(marks["wrist_depth"])
+        delta = sub(marks["index_pad"], marks["wrist_site"])
+        travels.append(dot(delta, unit(marks["toward_elbow"])))
+        phase = i % round(fps * 7.5)
+        if round(.65 * fps) <= phase <= round(2.35 * fps):
+            errors.append(math.dist(marks["index_pad"], marks["target_r"]))
+            drifts.append(math.dist(marks["target_r"], marks["wrist_site"]))
+    print(f"USE-10: wrist contact {len(errors)} samples, maximum index pad drift {1000*max(errors):.4f} mm."
+          f" HAND-5: maximum depth {1000*max(depths):.4f} mm. USE-3: peak strain {worst:.5f}.")
+    print(f"HAND-2: surface offset from wrist site including pull, {1000*max(drifts):.4f} mm. No garment.")
+    if not all(math.isfinite(x) and abs(x) <= .002 for x in errors + depths) or worst > 1:
+        raise ValueError("USE-10, USE-3 or HAND-5: failed wrist contact")
+    pulls = []
+    for loop in range(3):
+        for j, event in enumerate(clip["events"]):
+            expected = 7.5 * (j // 2) + .65 + .1 + .85 * (j % 2) + .75 / 2
+            if not math.isclose(event["time"], expected, abs_tol=1.e-5) or event["name"] != f"tug_{j%2+1}":
+                raise ValueError("POSE-1: incorrect cuff event")
+            a, b, c = (round((loop*22.5 + event["time"] + dt) * fps) for dt in (-.375, 0, .375))
+            if travels[b] <= max(travels[a], travels[c]) or abs(travels[a] - travels[c]) > .002:
+                raise ValueError(f"USE-4: missed pull at frame {b}")
+            pulls.append(travels[b] - travels[a])
+    print(f"USE-4: {len(pulls)} tugs toward elbow, minimum travel {1000*min(pulls):.4f} mm.")
+
+
 def smoking(clip, motion):
     from compendium_view import head_report, reach_report, carry_speed
     frames, fps = motion["frames"], motion["fps"]
@@ -330,6 +373,8 @@ def main():
             blade(clip, motion)
         elif clip["name"] == "smoke":
             smoking(clip, motion)
+        elif clip["name"] == "check_cuff":
+            cuff(clip, motion)
         elif clip["name"] == "talk":
             speech(clip, motion)
         elif clip["name"] == "look_about":
