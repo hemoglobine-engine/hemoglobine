@@ -40,7 +40,7 @@ The shader checker at `96796ef1` compared 135 Metal and SPIR-V entries by stage,
 
 ### Package checks
 
-The local High profile packages used executables from `72f0d734`, except for Room at `deaf2a72`. Each Mac app contained 270 compiled shader files and each Windows package contained 135. The Windows executable headers and imports were inspected with `llvm-readobj`. The Mac packages passed arm64, property-list and ad hoc signature checks. Each ZIP was extracted and compared with the original package, and signatures were verified again on the extracted Mac apps.
+The first local High profile packages used executables from `72f0d734`, except for Room at `deaf2a72`. The complete set was repacked from `0e7b6c3a` after integrating the development shader worker. Each Mac app contained 270 compiled shader files and each Windows package contained 135. The Windows executable headers and imports were inspected with `llvm-readobj`. The Mac packages passed arm64, property-list and ad hoc signature checks. Each ZIP was extracted and compared with the original package, and signatures were verified again on the extracted Mac apps.
 
 | Sample | macOS arm64 | Windows x64 | Source files matched per package |
 |---|---|---|---:|
@@ -52,6 +52,12 @@ The local High profile packages used executables from `72f0d734`, except for Roo
 | Room | Yes | — | 129 |
 
 The source counts include required assets, shared fonts and shader sources. Mac and Windows resources matched outside the different compiled shader folders. Separate Mac builds of Tactics, Country Roads and Short Story confirmed that their shared model files, road network and dialogue data made it into their packages. These checks establish file contents, architecture and packaging. They do not establish runtime startup or audio, input and graphics behavior.
+
+### Final source checks
+
+Commit `0e7b6c3a` passed all 25 selected checks. This included the package and all app and sample entry points, lint, scene and asset inspections, the level round trips and both shader targets. It linked Room, Hello and Outpost on macOS and AI Planning, Hello and Outpost for Windows x64. The same revision also linked Forest, Hills and Mountains for macOS and Hills and Mountains for Windows. An initial simultaneous Windows build of Hills lost ownership of its compiler inputs. Retrying it separately succeeded.
+
+The background Slang worker is opt-in and used by Room during live development. Its startup, replacement of failed or superseded edits, and shutdown have source and compiler checks only. The point benchmark is separate from live shader reload. The [development guide](roadmap.md#the-compiler) describes the fallback and costs that remain on the frame thread.
 
 ## What the build missed
 
