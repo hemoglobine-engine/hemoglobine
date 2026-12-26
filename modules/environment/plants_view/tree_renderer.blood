@@ -15,6 +15,7 @@ priv struct ShadowList { trees: InstanceList, mask: LightMask, matrix: [f32; 16]
 pub struct TreeRenderer {
     store: TreeStore
     pool: tile_streaming.BufferPool
+    chunk_upload_bytes: u64 = 0
     bounds: TreeBounds
     heights: Vec<f32>
     visible: InstanceList
@@ -31,10 +32,30 @@ pub struct TreeRenderer {
 }
 
 pub fn TreeRenderer.new(gpu: platform.Gpu, move trees: TreeStore, move highs: Vec<f32>, tree_bounds: TreeBounds) -> TreeRenderer needs { platform.Rt } {
+    let pool = tile_streaming.BufferPool.new(gpu, FLOATS_PER_TREE * 4, trees.offsets.len(), 16384)
+    TreeRenderer.with_pool(move trees, move highs, tree_bounds, move pool, gpu)
+}
+
+// Routes with a prescribed number of tree positions can cap memory before
+// allocating the camera and shadow lists as well as the shared chunk pool.
+pub fn TreeRenderer.for_route(gpu: platform.Gpu, move trees: TreeStore, move highs: Vec<f32>, tree_bounds: TreeBounds, max_rows: u64)
+        -> TreeRenderer needs { platform.Rt } fails { platform.GpuError } {
+    let n = trees.trees.len() / FLOATS_PER_TREE
+    if n > max_rows || trees.trees.len() != n * FLOATS_PER_TREE || trees.offsets.is_empty() || trees.offsets[trees.offsets.len() - 1].to_u64() != n {
+        fail platform.GpuError { message: "The planting has invalid chunk ranges or exceeds its $max_rows tree budget." }
+    }
+    for i in 1..trees.offsets.len() {
+        if trees.offsets[i] < trees.offsets[i - 1] { fail platform.GpuError { message: "The cached planting contains an invalid chunk range." } }
+    }
+    let pool = tile_streaming.BufferPool.with_layout(gpu, FLOATS_PER_TREE * 4, trees.offsets)
+    TreeRenderer.with_pool(move trees, move highs, tree_bounds, move pool, gpu)
+}
+
+priv fn TreeRenderer.with_pool(move trees: TreeStore, move highs: Vec<f32>, tree_bounds: TreeBounds, move pool: tile_streaming.BufferPool, gpu: platform.Gpu) -> TreeRenderer needs { platform.Rt } {
     assert platform.shader_size<TreeData>() == FLOATS_PER_TREE * 4
     let most = std.num.max(trees.trees.len() / FLOATS_PER_TREE, 1)
     TreeRenderer {
-        pool: tile_streaming.BufferPool.new(gpu, FLOATS_PER_TREE * 4, trees.offsets.len(), 16384), store: trees, bounds: tree_bounds, heights: highs, visible: InstanceList.new(gpu, most)
+        pool, store: trees, bounds: tree_bounds, heights: highs, visible: InstanceList.new(gpu, most)
         shadow_lists: [ShadowList { trees: InstanceList.new(gpu, most), mask: LightMask { rows: [0; 64], matrix: [0.0; 12] }, matrix: [0.0; 16] } for _ in 0..shadows.CASCADE_COUNT]
         sort_keys: Vec.filled(most, 0.0), found_ids: Vec.filled(most, 0), bucket_starts: Vec.filled(SORT_BUCKETS + 1, 0),
     }
@@ -42,6 +63,7 @@ pub fn TreeRenderer.new(gpu: platform.Gpu, move trees: TreeStore, move highs: Ve
 
 pub fn TreeRenderer.update_visible(mut tree_renderer: TreeRenderer, gpu: platform.Gpu, view: camera.View, hidden: (math.Vec2, math.Vec2) -> bool) needs { platform.Rt } {
     tree_renderer.pool.next_frame()
+    tree_renderer.chunk_upload_bytes = 0
     let n = tree_renderer.collect_visible(gpu, view, hidden)
     let _ = bucket_sort(tree_renderer.found_ids, tree_renderer.sort_keys, mut tree_renderer.bucket_starts, n, SORT_BUCKETS, mut tree_renderer.visible.ids)
     tree_renderer.visible.upload(n)
@@ -52,6 +74,7 @@ pub fn TreeRenderer.update_visible(mut tree_renderer: TreeRenderer, gpu: platfor
 // order within a bucket but never split a bucket between the two draws.
 fn TreeRenderer.update_cards(mut tree_renderer: TreeRenderer, gpu: platform.Gpu, view: camera.View, hidden: (math.Vec2, math.Vec2) -> bool, cut: f32) -> u64 needs { platform.Rt } {
     tree_renderer.pool.next_frame()
+    tree_renderer.chunk_upload_bytes = 0
     let n = tree_renderer.collect_visible(gpu, view, hidden, true)
     let near = bucket_sort(tree_renderer.found_ids, tree_renderer.sort_keys, mut tree_renderer.bucket_starts, n, SORT_BUCKETS, mut tree_renderer.visible.ids, cut)
     tree_renderer.visible.upload(n)
@@ -86,6 +109,14 @@ pub fn TreeRenderer.mark_shadow_map_drawn(mut tree_renderer: TreeRenderer, casca
 pub fn TreeRenderer.count(tree_renderer: TreeRenderer, tree_pass: TreePass, cascade: u64 = 0) -> u64 { if tree_pass == .Camera { tree_renderer.visible.count } else { tree_renderer.shadow_lists[cascade].trees.count } }
 pub fn TreeRenderer.usage(tree_renderer: TreeRenderer) -> (u64, u64) { tree_renderer.pool.usage() }
 
+pub fn TreeRenderer.residency(tree_renderer: TreeRenderer) -> tile_streaming.Residency {
+    let (used, capacity) = tree_renderer.pool.usage()
+    tile_streaming.Residency {
+        used, capacity, allocated_bytes: tree_renderer.pool.buffer.bytes, uploaded_bytes: tree_renderer.chunk_upload_bytes
+        retained_bytes: tree_renderer.store.trees.len() * 4
+    }
+}
+
 pub fn TreeRenderer.bind_vertex(tree_renderer: TreeRenderer, pass: platform.RenderPass, tree_pass: TreePass, ids: u64, list: u64, cascade: u64 = 0) needs { platform.Rt } {
     pass.set_vertex_buffer(ids, if tree_pass == .Camera { tree_renderer.visible.buffers.current_buffer() } else { tree_renderer.shadow_lists[cascade].trees.buffers.current_buffer() }, 0)
     pass.set_vertex_buffer(list, tree_renderer.pool.buffer, 0)
@@ -107,6 +138,7 @@ priv fn TreeRenderer.load_chunk(mut tree_renderer: TreeRenderer, gpu: platform.G
     let at = tree_renderer.pool.find(q) ?? {
         let n = tree_renderer.store.offsets[q + 1] - first
         let at = tree_renderer.pool.allocate(gpu, q, n)
+        tree_renderer.chunk_upload_bytes += n.to_u64() * FLOATS_PER_TREE * 4
         tree_renderer.pool.buffer.write_f32(
             at.to_u64() * FLOATS_PER_TREE * 4,
             tree_renderer.store.trees[first.to_u64() * FLOATS_PER_TREE..(first + n).to_u64() * FLOATS_PER_TREE]
