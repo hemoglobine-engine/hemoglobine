@@ -1,0 +1,170 @@
+namespace platform
+
+// Offsets and styles from winuser.h for x64. The window owns one retained
+// RECT for returning from borderless fullscreen. Its HWND is window.handle,
+// user32 is window.app and the saved RECT is window.view.
+priv const OVERLAPPED: u64 = 0x00cf0000
+priv const WINDOW_STYLE: u64 = 0xfffffff0
+priv const POPUP: u64 = 0x80000000
+priv const BASE_DPI: f64 = 96.0
+
+@repr(C) @derive(VulkanData, Copy) struct WinRect { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+
+fn WinRect.width(rect: WinRect) -> u64 { (rect.right - rect.left).to_u64() }
+fn WinRect.height(rect: WinRect) -> u64 { (rect.bottom - rect.top).to_u64() }
+
+fn user32(name: std.ffi.CStr) -> u64 needs { Rt } {
+    let api = Rt.win_loaded_module(c"user32.dll")
+    if api == 0 { api = windows_system_library("user32.dll") }
+    Rt.win_find_in_library(api, name)
+}
+
+// Only the window thread calls this. The queue pump reads the input messages
+// first. Keep the HWND alive for the final Vulkan presentation on WM_CLOSE.
+@c_fn("hemoglobine_window_event")
+priv fn window_event(handle: u64, message: u32, w: u64, l: u64) -> u64 needs { Rt } {
+    match message {
+        0x0010 | 0x0002 => { let _ = call_windows(user32(c"PostQuitMessage"), 0); return 0 }
+        0x02e0 => {
+            // WM_DPICHANGED gives the suggested outer rectangle in pixels.
+            let rect = load_struct<WinRect>(l)
+            move_window(handle, rect, 0x14)
+            return 0
+        }
+        0x0008 => { let _ = call_windows(user32(c"ClipCursor"), 0) }
+        _ => {}
+    }
+    call_windows(user32(c"DefWindowProcW"), handle, message.to_u64(), w, l)
+}
+
+fn open_windows_window(gpu: Gpu, title: str, w: f64, h: f64, front: bool) -> Window needs { Rt } {
+    let api = windows_system_library("user32.dll")
+    if api == 0 { stop_vulkan("Windows cannot load user32.dll.") }
+    let program = call_windows(Rt.win_find_in_library(Rt.win_loaded_module(c"kernel32.dll"), c"GetModuleHandleW"), 0)
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2.
+    let set_awareness = user32(c"SetProcessDpiAwarenessContext")
+    if set_awareness != 0 { let _ = call_windows(set_awareness, std.u64.MAX - 3) }
+    let arguments = Arguments.open(512 + title.len() * 2)
+    defer arguments.close()
+    let name = arguments.put_wide("Hemoglobine")
+    let class = arguments.reserve(80)
+    set_half_word_at(class, 80)
+    set_word_at(class + 8, Rt.win_window_event().raw())
+    set_word_at(class + 24, program)
+    set_word_at(class + 40, call_windows(user32(c"LoadCursorW"), 0, 32512))
+    set_word_at(class + 64, name)
+    let _ = call_windows(user32(c"RegisterClassExW"), class)
+    let handle = call_windows(user32(c"CreateWindowExW"), 0, name, arguments.put_wide(title), OVERLAPPED, 0x80000000, 0x80000000, w.to_u64(), h.to_u64(), 0, 0, program, 0)
+    if handle == 0 { stop_vulkan("Windows cannot open $title.") }
+    register_windows_mouse(handle, arguments.reserve(16))
+    let device = VulkanDevice.of(gpu.device)
+    let swapchain = create_vulkan_swapchain(device, surface_of_win32_window(device, program, handle))
+    let window = Window {
+        app: Id { raw: api }, handle: Id { raw: handle }, view: Id { raw: allocate_memory(256) }, layer: Id { raw: 0 }, run_loop_mode: Id { raw: 0 }
+        swapchain: .Some(swapchain), gamepads: GamepadDevices {}, w: 0, h: 0, scale: 1.0
+    }
+    window.update_windows_size()
+    let _ = window.resize_windows(.Some(((w * window.scale).round().to_u64(), (h * window.scale).round().to_u64())))
+    let _ = call_windows(user32(c"ShowWindow"), handle, if front { 5 } else { 4 })
+    window.update_windows_size()
+    window
+}
+
+fn Window.title_windows(window: Window, title: str) needs { Rt } {
+    let arguments = Arguments.open(title.len() * 2 + 16)
+    defer arguments.close()
+    let _ = call_windows(user32(c"SetWindowTextW"), window.handle.address(), arguments.put_wide(title))
+}
+
+fn Window.update_windows_size(mut window: Window) needs { Rt } {
+    let handle = window.handle.address()
+    let dpi = user32(c"GetDpiForWindow")
+    if dpi != 0 {
+        let amount = call_windows(dpi, handle) & 0xffffffff
+        if amount > 0 { window.scale = amount.to_f64() / BASE_DPI }
+    }
+    let scratch = window.view.address() + 16
+    if call_windows(user32(c"GetClientRect"), handle, scratch) & 0xffffffff == 0 { return }
+    let rect = load_struct<WinRect>(scratch)
+    window.w = std.num.max(16, rect.width())
+    window.h = std.num.max(16, rect.height())
+}
+
+fn Window.windows_visible(window: Window) -> bool needs { Rt } {
+    let handle = window.handle.address()
+    call_windows(user32(c"IsWindowVisible"), handle) & 0xffffffff != 0 && call_windows(user32(c"IsIconic"), handle) & 0xffffffff == 0
+}
+
+fn Window.windows_refresh_rate(window: Window) -> u64 needs { Rt } {
+    let dc = call_windows(user32(c"GetDC"), window.handle.address())
+    if dc == 0 { return 60 }
+    defer { let _ = call_windows(user32(c"ReleaseDC"), window.handle.address(), dc) }
+    let gdi = windows_system_library("gdi32.dll")
+    if gdi == 0 { return 60 }
+    defer release_windows_library(gdi)
+    let hz = call_windows(Rt.win_find_in_library(gdi, c"GetDeviceCaps"), dc, 116) & 0xffffffff
+    if hz < 30 || hz > 1000 { 60 } else { hz }
+}
+
+priv fn Window.monitor_areas(window: Window) -> (WinRect, WinRect) needs { Rt } {
+    let monitor = call_windows(user32(c"MonitorFromWindow"), window.handle.address(), 2)
+    let scratch = Arguments.open(40)
+    defer scratch.close()
+    set_half_word_at(scratch.address, 40)
+    let _ = call_windows(user32(c"GetMonitorInfoW"), monitor, scratch.address)
+    (load_struct<WinRect>(scratch.address + 4), load_struct<WinRect>(scratch.address + 20))
+}
+
+fn Window.windows_display(window: Window) -> Display needs { Rt } {
+    let (screen, available) = window.monitor_areas()
+    Display { w: screen.width(), h: screen.height(), available_w: available.width(), available_h: available.height() }
+}
+
+priv fn move_window(handle: u64, rect: WinRect, flags: u64) needs { Rt } {
+    let _ = call_windows(user32(c"SetWindowPos"), handle, 0, rect.left.to_u32().to_u64(), rect.top.to_u32().to_u64(), rect.width(), rect.height(), flags)
+}
+
+fn Window.resize_windows(window: Window, size: Option<(u64, u64)>) -> bool needs { Rt } {
+    if window.is_fullscreen() { return false }
+    let (_, work) = window.monitor_areas()
+    if work.width() == 0 || work.height() == 0 { return false }
+    let outer = WinRect { right: (work.width() * 9 / 10).to_i32(), bottom: (work.height() * 9 / 10).to_i32() }
+    if size is .Some((w, h)) {
+        let scratch = Arguments.open(16)
+        defer scratch.close()
+        let rect = scratch.put(WinRect { right: w.to_i32(), bottom: h.to_i32() })
+        let adjust = user32(c"AdjustWindowRectExForDpi")
+        if adjust == 0 { let _ = call_windows(user32(c"AdjustWindowRectEx"), rect, OVERLAPPED, 0, 0) }
+        else { let _ = call_windows(adjust, rect, OVERLAPPED, 0, 0, (window.scale * BASE_DPI).round().to_u64()) }
+        outer = load_struct<WinRect>(rect)
+    }
+    let x = work.left + (work.width().to_i32() - outer.width().to_i32()) / 2
+    let y = work.top + (work.height().to_i32() - outer.height().to_i32()) / 2
+    let current = window.view.address() + 16
+    if call_windows(user32(c"GetWindowRect"), window.handle.address(), current) & 0xffffffff != 0 {
+        let was = load_struct<WinRect>(current)
+        if was.left == x && was.top == y && was.width() == outer.width() && was.height() == outer.height() { return true }
+    }
+    move_window(window.handle.address(), WinRect { left: x, top: y, right: x + outer.width().to_i32(), bottom: y + outer.height().to_i32() }, 0x14)
+    false
+}
+
+fn Window.windows_fullscreen(window: Window) -> bool needs { Rt } {
+    call_windows(user32(c"GetWindowLongPtrW"), window.handle.address(), WINDOW_STYLE) & POPUP != 0
+}
+
+fn Window.fullscreen_windows(window: Window, on: bool) needs { Rt } {
+    if window.windows_fullscreen() == on { return }
+    let handle = window.handle.address()
+    let saved = window.view.address()
+    let style = call_windows(user32(c"GetWindowLongPtrW"), handle, WINDOW_STYLE)
+    if on {
+        let (screen, _) = window.monitor_areas()
+        if screen.width() == 0 || call_windows(user32(c"GetWindowRect"), handle, saved) & 0xffffffff == 0 { return }
+        let _ = call_windows(user32(c"SetWindowLongPtrW"), handle, WINDOW_STYLE, (style & ~OVERLAPPED) | POPUP)
+        move_window(handle, screen, 0x34)
+    } else {
+        let _ = call_windows(user32(c"SetWindowLongPtrW"), handle, WINDOW_STYLE, (style & ~POPUP) | OVERLAPPED)
+        move_window(handle, load_struct<WinRect>(saved), 0x34)
+    }
+}

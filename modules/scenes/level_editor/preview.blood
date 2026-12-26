@@ -1,0 +1,118 @@
+namespace level_editor
+
+priv const SURFACE_REACH: f32 = 10000.0
+
+// A drag of somebody outside of the game, who names the items. All of it is as the items stood before.
+struct Preview { ids: Vec<levels.ItemId>, bounds: math.Aabb, middle: math.Vec3, active_turn: math.Quat, offset: math.Vec3 = math.Vec3.ZERO }
+
+pub fn Editor.is_previewing<K, D>(editor: Editor<K, D>) -> bool { if editor.drag is .Some(drag) { drag.preview.is_some() } else { false } }
+
+// Begins a drag of these items, or goes on with it when it is the same. Another one that was begun like this ends without a change.
+// `drag_transform` moves them, `finish_drag` makes it one step of `undo`, and `cancel_drag` takes it back. The selection stays as it is.
+// The last item is the one whose axes count for all of them. It says false when nothing can move or a person drags in the game.
+pub fn Editor.begin_preview<K: Eq + std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>, ids: [levels.ItemId]) -> bool {
+    if editor.drag is .Some(drag) {
+        let .Some(preview) = drag.preview else { return false }
+        if preview.ids == ids { return true }
+        editor.cancel_drag()
+    }
+    let bounds = math.Aabb.EMPTY
+    let places: Vec<math.Vec3> = []
+    let active_turn = math.Quat.IDENTITY
+    for id in ids {
+        if editor.is_locked(id) { continue }
+        let .Some(place) = editor.level.find(id) else { continue }
+        let item = editor.item_box(place)
+        let whole = item.world_bounds()
+        bounds = math.Aabb.new(bounds.min.min(whole.min), bounds.max.max(whole.max))
+        places.push(item.position)
+        active_turn = item.turn
+    }
+    let selection = std.mem.replace(mut editor.selection, ids.to_vec())
+    let path_point = editor.active_path_point
+    editor.active_path_point = .None
+    let has_begun = editor.begin_drag()
+    editor.selection = move selection
+    editor.active_path_point = path_point
+    if !has_begun { return false }
+    let .Some(taken) = editor.drag.take() else { return false }
+    let drag = move taken
+    drag.preview = .Some(Preview { ids: ids.to_vec(), bounds, middle: middle_of(places), active_turn })
+    editor.drag = .Some(move drag)
+    true
+}
+
+// A change of the previewed items that does nothing yet.
+pub fn Editor.preview_change<K, D>(editor: Editor<K, D>, space: AxisSpace, pivot: PivotMode) -> Transformation {
+    if editor.drag is .Some(drag) { if drag.preview is .Some(preview) { return Transformation.new(space, pivot, preview.active_turn, preview.middle) } }
+    Transformation {}
+}
+
+// How far the previewed items go in the world so that the box around them touches what the ray meets first: another object, or the ground.
+// With a `step` their middle goes to the grid. When the ray meets nothing, the answer stays as it was.
+pub fn Editor.surface_offset<K: Eq + std.Storable, D: std.Storable, T: interfaces.Terrain>(mut editor: Editor<K, D>, ray: math.Ray, step: f32, land: T) -> math.Vec3 {
+    let .Some(taken) = editor.drag.take() else { return math.Vec3.ZERO }
+    let drag = move taken
+    let offset = math.Vec3.ZERO
+    if drag.preview is .Some(preview) {
+        let dragged: Set<u64> = Set.new()
+        for item in drag.items { let _ = dragged.insert(item.id.number) }
+        offset = preview.offset
+        let ground = land.ray_distance(ray.origin, ray.dir, SURFACE_REACH)
+        if editor.nearest_surface(ray, dragged, ground) is .Some(hit) {
+            let point = ray.at(hit.distance)
+            offset = touching_offset(preview.bounds, point, hit.normal)
+            if step > 0.0 && hit.normal.y > 0.99 {
+                offset.x = snap(preview.middle.x + offset.x, step) - preview.middle.x
+                offset.z = snap(preview.middle.z + offset.z, step) - preview.middle.z
+                if ground == .Some(hit.distance) {
+                    let center = preview.bounds.center().add(offset)
+                    offset.y = land.height(math.Vec2.new(center.x, center.z)) - preview.bounds.min.y
+                }
+            }
+        }
+    }
+    if drag.preview.take() is .Some(known) {
+        let preview = move known
+        preview.offset = offset
+        drag.preview = .Some(move preview)
+    }
+    editor.drag = .Some(move drag)
+    offset
+}
+
+priv fn Editor.nearest_surface<K: Eq, D>(editor: Editor<K, D>, ray: math.Ray, without: Set<u64>, ground: Option<f32>) -> Option<SurfaceHit> {
+    let nearest: Option<SurfaceHit> = if ground is .Some(distance) { .Some(SurfaceHit { distance, normal: math.Vec3.Y }) } else { .None }
+    for i in 0..editor.level.objects.len() {
+        let id = editor.level.objects[i].id
+        if without.contains(id.number) || editor.is_hidden(id) { continue }
+        let .Some(hit) = editor.item_box(levels.ItemPlace { section: .Objects, index: i }).meet(ray) else { continue }
+        if nearest is .Some(known) { if known.distance <= hit.distance { continue } }
+        nearest = .Some(hit)
+    }
+    nearest
+}
+
+// A new asset touches the same surfaces as an existing item dragged with surface snapping.
+// Both the outline and the final placement use this result. A preview writes no history.
+pub fn Editor.asset_box<K: Eq + std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable, T: interfaces.Terrain>(editor: Editor<K, D>, prefab: str, model: Option<u64>, ray: math.Ray, land: T) -> Result<ItemBox, str> needs { std.sys.Fs } {
+    let .Some(hit) = editor.nearest_surface(ray, Set.new(), land.ray_distance(ray.origin, ray.dir, SURFACE_REACH)) else { return .Err("Point at the ground or another item.") }
+    let bounds = math.Aabb.EMPTY
+    if model is .Some(i) { bounds = editor.palette[i].bounds }
+    else {
+        let level = editor.level.clone()
+        if level.load_prefab(prefab) is .Err(reason) { return .Err(reason.clone()) }
+        let .Some(k) = level.prefabs.find_index({ row => row.name == prefab }) else { return .Err("Choose a prefab in this level's folder.") }
+        let part = level.prefabs[k].level.clone()
+        part.layout = level.layout.clone()
+        for fault in part.arrange() { if fault.is_broken { return .Err(fault.message.clone()) } }
+        for object in part.objects {
+            let .Some(at) = editor.palette_index(object.kind) else { return .Err("The game has no kind ${levels.kind_name(object.kind)}.") }
+            let shape = editor.palette[at].bounds
+            let box = ItemBox { bounds: math.Aabb.new(shape.min.mul(object.scale), shape.max.mul(object.scale)), position: object.position, turn: object.orientation() }
+            for corner in box.corners() { bounds = bounds.expand(corner) }
+        }
+        if part.objects.len() == 0 { return .Err("The prefab has no objects.") }
+    }
+    .Ok(ItemBox { bounds, position: touching_offset(bounds, ray.at(hit.distance), hit.normal) })
+}
