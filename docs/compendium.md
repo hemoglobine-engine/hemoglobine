@@ -216,6 +216,24 @@ WORK-7 front and side sheets show the back extended near 0.116 s and gathered at
 
 The requested speed is 1.3 m/s and the measured rear hip is 0.69 m high. BEAST-1 gives a walk. Start from the BEAST-2 and BEAST-3 walk used for the full-size four-legged reference. Notes/03 section 7, Q16, identifies a bear as plantigrade. Use FEET-6 with separate front and rear measurements from heel through toe hinge to toe tip. FEET-10 supplies the swing from walk.py. BEAST-2 supplies the contact clock. Solve the elbow and knee with FEET-7 through FEET-9, and point the paw and toe from the recorded pitches. Check the contact intervals and every sole site against check.py. Check the actual body extrema and the elbow and knee directions over three played cycles. The bear has a toe hinge after its ankle, unlike the deer's rigid hoof.
 
+The first rear heel moved 9.129 mm. Applying the recorded MOVE-3 share and the 0.9 phase heel lock brought it below 1.54 mm. The fore wrist was first measured against a vertical cannon even though the bear's paw extends forward along the ground. Use its measured neutral palm angle. On that basis the first wrist peak still followed the elbow by six frames at 600 Hz. Q15 and BEAST-5 move the initial wrist fold to the first ball peak, with a TIME-11 return by mid swing. That left a 2.539 m/s speed change in the elbow near extension at 200 Hz. The F22 reach target of 0.985 from the FEET-7 notes cleared that change.
+
+The bear walk passed 46 checks at both 200 and 600 Hz. Maximum drift was 2.294 mm at 600 Hz, with 13.663 mm including toe release. Lowest point was −1.708 mm. The fore wrist peaked before the elbow at 567 and 579 on the first complete left swing. The side sheet shows the right front paw rolling off its toe at 0.36 s and folding at 0.40 s. The front view shows two separate tracks. All 2,400 ankle targets agreed with the independent walk.py evaluation within 0.00094 mm. Use the native animal-motion export for the position comparison.
+
+```sh
+python3 -B tools/compendium_paw.py --book "$BOOK" --gait walk --speed 1.3 "$D/walk_f.keys.json"
+```
+
+### WORK-2 for the bear gallop
+
+At 4, 7 and 9.4 m/s use the BEAST-1 boundary of 2 for this animal. The slowest gallop request has Fr 2.364. The higher changeover at 3 remains appropriate for the deer. Test the rotary BEAST-2 schedule and Q36 timing with the same two measured sole and toe assemblies as in the walk. Preserve the failed trials, including any deviation from Q22 spine motion, the two supported peaks in angular flexion, the measured flights and the FEET-6 contact path.
+
+The first Q22 trial rotated the spine from a fixed pelvis. One wrist missed by 117 mm. Sharing the small pitch between the shoulders and hips brought the legs into reach. A flat sole exceeded RIG-5, so the paw follows the three FEET-6 pivots with the BEAST-2 contact clock. The Q14 and Q15 fold comes at the first peak of the recorded ball. The front wrist bends about the toe hinge and the hind ankle folds relative to its standing angle. FEET-7 also limits shoulder height by working back along the straight wrist. The walk file still matches byte for byte.
+
+At 4 m/s, switching the airborne pivot on the sign of the pitch gave 48 TIME-4 pops in three cycles. TIME-11 now joins the toe and heel pivots over the swing. The FEET-3 window also brings the roll to rest at contact and release. The original WORK-12 single-frame gravity fault escaped the fit to the full flight at 1,200 intervals. The verifier now repeats the GATE-06 measurement over each half that contains four or more frames.
+
+All three speeds passed 53 checks and caught all five planted faults at both 400 and 1,200 intervals per stride. The 14,400 ankle targets from walk.py agreed within 0.0024 mm. Maximum drift was 0.906 mm, or 36.126 mm counting toe release. The lowest support reached −1.710 mm. WORK-7 front and side views show the hind pair lifting before the fore pair, the extended back near 0.116 s and the rounded back at the seam. The 0.29 s period comes from the Q36 greyhound example.
+
 ### Rifle holds
 
 The world rifle aim and ready holds each passed 14 body and 14 hand gates with no warnings in 1,350 poses. A second build exactly matched both clips and dependency records. The aiming request measures the notch's top at 0.091 + 0.012/2 m, the post at 0.088 + 0.020/2 m and the stock side at 0.0175 m in the rifle model. The computed roll was 15 degrees. Rear and front rays remained within 0.00007 and 0.00006 degrees of the eye axis over the hold. Cheek offset was at most 0.0624 mm. Both holds had 0.0002 degrees of maximum grip turn. Peak reach was 96.392% ready and 97.885% aiming.
@@ -224,10 +242,10 @@ The world rifle aim and ready holds each passed 14 body and 14 hand gates with n
 
 Rerunning the integrated F22 and TIME-3 audit reproduced all 2,306 moving target pairs to within 0.0020 mm. The four actions were a forward start and stop and the 90 and 180 degree starts. Together with the four moving loops and idle they cover 24,458 body samples with the eight knee warnings described above. The separate leg comparison measured 0 opposing leg crossings over 10,059 samples. Same-side folds remain visible.
 
-The first rear heel moved 9.129 mm. Applying the recorded MOVE-3 share and the 0.9 phase heel lock brought it below 1.54 mm. The fore wrist was first measured against a vertical cannon even though the bear's paw extends forward along the ground. Use its measured neutral palm angle. On that basis the first wrist peak still followed the elbow by six frames at 600 Hz. Q15 and BEAST-5 move the initial wrist fold to the first ball peak, with a TIME-11 return by mid swing. That left a 2.539 m/s speed change in the elbow near extension at 200 Hz. The F22 reach target of 0.985 from the FEET-7 notes cleared that change.
+### Directional walking
 
-The bear walk passed 46 checks at both 200 and 600 Hz. Maximum drift was 2.294 mm at 600 Hz, with 13.663 mm including toe release. Lowest point was −1.708 mm. The fore wrist peaked before the elbow at 567 and 579 on the first complete left swing. The side sheet shows the left front foot folded at 0.36 s and reaching for the next print at 0.40 s. The front view shows two separate tracks. All 2,400 ankle targets agreed with the independent walk.py evaluation within 0.00094 mm. Use the native animal-motion export for the position comparison.
+All six backward and lateral walk variants reproduced the 11,160 vector comparisons from F22 within 8.8e−15. Ankles agreed to 0.003 mm. There were zero opposing leg crossings in 1,422 mesh samples. The original checker recorded 134 gates without failures and six GATE-21 advisories. Vertical travel measured 55 and 119 mm backward, 54 and 70 mm sideways.
 
-```sh
-python3 -B tools/compendium_paw.py --book "$BOOK" --gait walk --speed 1.3 "$D/walk_f.keys.json"
-```
+### Pistol holds
+
+Each of the two holds passed 12 hand and 14 body checks in 2,025 poses and reproduced its clip and source record byte for byte. The prop supplies one sight. The muzzle axis is an additional measurement. The mesh check found the thumb surfaces crossing throughout the first aim build. Keep that candidate open until the full skin pass clears.

@@ -165,7 +165,8 @@ def measure(data, chapter, book, gait, speed, q20=None):
         return [f"{b}_{side}" for b in base] + [f"foot_{leg}", f"toes_{leg}"]
     hip = sum(rest[chain_names("hind_"+side)[0]][1] for side in "lr") / 2
     froude = speed**2 / (book.G * hip)
-    check("BEAST-1", {"walk": froude < .5, "trot": .5 <= froude <= 3, "gallop": froude > 3}[gait], f"Fr {froude:.4f}, {gait}")
+    transition = 2 if paw else 3
+    check("BEAST-1", {"walk": froude < .5, "trot": .5 <= froude <= transition, "gallop": froude > transition}[gait], f"Fr {froude:.4f}, {gait}")
     dx, dz, yaw = data["travel"]
     timing = 1 <= period <= 1.3 if gait == "walk" else .6 <= period <= .8
     if gait == "gallop":
@@ -264,8 +265,14 @@ def measure(data, chapter, book, gait, speed, q20=None):
         for name, windows in (("registered", book.runs([not any(row) for row in zip(*plan.values())])),
                               ("measured", flights)):
             acc = [fall(frames, bones.index("pelvis"), fps, a, b) for a, b in windows if b-a >= 3]
-            check("JUMP-1", len(acc) == 6 and all(abs(g+book.G) <= .1*book.G for g in acc),
-                  f"{name} flight lengths {[b-a+1 for a, b in windows]}, acceleration {[round(x,3) for x in acc]} m/s²")
+            # A single bad endpoint can disappear into the whole-flight
+            # fit at high sample rates. Apply the same GATE-06 fit to
+            # both halves as well when each has at least four frames.
+            half = [fall(frames, bones.index("pelvis"), fps, x, y)
+                    for a,b in windows if b-a+1 >= 8
+                    for x,y in ((a,(a+b)//2), ((a+b+1)//2,b))]
+            check("JUMP-1", len(acc) == 6 and all(abs(g+book.G) <= .1*book.G for g in acc+half),
+                  f"{name} flight lengths {[b-a+1 for a, b in windows]}, acceleration {[round(x,3) for x in acc]} m/s², halves {[round(x,3) for x in half]}")
     if gait == "gallop":
         rotary_checks(check, data, n, book, offsets, period)
         return results

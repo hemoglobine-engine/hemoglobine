@@ -48,9 +48,25 @@ def measure(data, walk, chapter, speed, gait_name):
             peak = k
         peak /= spans
         recorded = gait.num("stride_length_L")*rig.L
+        rotary = gait_name == "gallop"
+        def arch(u):
+            return math.sin(math.pi*u)*math.sin(math.pi*u/2)
+        lift = 0
+        if rotary:
+            for k in range(4,20):
+                u = k/20
+                phase = gait.duty + u*(1-gait.duty)
+                foot = walk.swing_foot(rig, gait, phase, recorded)
+                clear = walk.low_point(rig, *foot[1:])*walk.smooth(min(u,1-u)*(1-duty)/.03)
+                lift = max(lift, (gait.num("toe_clearance_mm")/1000-clear)/arch(u))
         errors = []
         for i in range(spans):
             p = (i-round(offset*spans))%spans / spans
+            now = p
+            if rotary:
+                knot = min((0,duty,1), key=lambda v: abs(p-v))
+                u = min(1,abs(p-knot)/.03)
+                p = knot + (p-knot)*(2*u-u*u)
             assert abs(offset*spans-round(offset*spans)) < 1e-6
             if p < duty:
                 x, y, pitch, bend = walk.stance_foot(rig, gait, p*gait.duty/duty)
@@ -64,12 +80,18 @@ def measure(data, walk, chapter, speed, gait_name):
                 x += recorded*(gait.duty/2-phase)
                 x += (stride*duty-recorded*gait.duty)*(walk.smooth(u)-.5)
                 landing = stride*(1+duty/2-p) + rig.ball_fwd*math.cos(math.radians(pitch))
-                x = walk.lerp(x, landing, walk.smooth((p-walk.FIXED_FROM)/(1-walk.FIXED_FROM)))
+                lock = walk.FIXED_FROM
+                window = 1-lock-(.03 if rotary else 0)
+                x = walk.lerp(x, landing, walk.smooth((p-lock)/window))
                 if fore and u < .5:
                     pitch -= 24*walk.smooth(u/peak if u < peak else (.5-u)/(.5-peak))
+                y += lift*arch(u)
             # Work back from the actual sole pivot to the ankle.
+            x += stride*(p-now)
             th, ph = math.radians(pitch), math.radians(bend)
             h = hinge if pitch < 0 else 0
+            if rotary and p >= duty:
+                h = hinge*walk.smooth(1-u)
             x -= h*math.sin(ph)+(rig.ankle_up-h)*math.sin(th)+(rig.ball_fwd-rig.ankle_fwd)*math.cos(th)
             y += h*math.cos(ph)+(rig.ankle_up-h)*math.cos(th)-(rig.ball_fwd-rig.ankle_fwd)*math.sin(th)
             for j in range(i, 3*spans, spans):
