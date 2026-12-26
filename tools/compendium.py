@@ -7,7 +7,6 @@ import hashlib
 import io
 import json
 import math
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -57,9 +56,9 @@ def coverage(motion, hands):
     if not math.isfinite(motion["fps"]) or motion["fps"] < 60:
         raise ValueError("WORK-5 needs at least 60 frames per second")
     if hands:
-        if not motion.get("holds"):
-            raise ValueError("CHECK-7 has no recorded grip intervals")
-        for hold in motion["holds"]:
+        if not frames or not any(side in frames[0] for side in ("l", "r")):
+            raise ValueError("CHECK-7 missing hand joints")
+        for hold in motion.get("holds", []):
             first, last = hold["from"], hold["to"]
             if not 0 <= first <= last < len(frames):
                 raise ValueError(f"CHECK-7 invalid interval {first}..{last}")
@@ -72,12 +71,14 @@ def coverage(motion, hands):
             raise ValueError("CHECK-2 missing radii for GATE-14")
         axes = motion["axes"]
         basis = [axes[k] for k in ("left", "up", "forward")]
-        for point in motion["rest"].values():
+        if len(motion["rest"]) < 22 or not frames:
+            raise ValueError("CHECK-2 requires the rest pose and all 22 markers")
+        for point in (p for frame in [motion["rest"], *frames] for p in frame.values()):
             local = [sum(x * y for x, y in zip(point, axis)) / axes["units_per_metre"] for axis in basis]
             for i in range(3):
                 back = axes["units_per_metre"] * sum(x * axis[i] for x, axis in zip(local, basis))
                 if not abs(back - point[i]) < 0.0001:
-                    raise ValueError("AXES-5 rest pose did not round trip")
+                    raise ValueError("AXES-5 joint did not round trip")
 
 
 def clip_info(path):
@@ -90,7 +91,17 @@ def clip_info(path):
 def check_motion(code, path, hands):
     motion = json.loads(path.read_text())
     coverage(motion, hands)
-    return check(code, path, hands)
+    rows = check(code, path, hands)
+    if not hands and not any(gate == "GATE-14" for _, gate, _ in rows):
+        raise ValueError("GATE-14 was not exercised")
+    if hands:
+        for pair, hit in motion.get("mesh_overlaps", {}).items():
+            depth = hit["depth"] * 1000
+            if not math.isfinite(depth) or not 0 <= hit["frame"] < len(motion["frames"]):
+                raise ValueError(f"HAND-5 invalid {pair} measurement")
+            rows.append(["FAIL" if hit["failed"] else "PASS", "HAND-5",
+                         f"{pair} {depth:.3f} mm at frame {hit['frame']} {hit['bone']} {hit['other']}"])
+    return rows
 
 
 def measure(source, args, code, out):
@@ -114,16 +125,19 @@ def measure(source, args, code, out):
             info = clip_info(source)
             if info["name"] != name or info["skeleton"] != "humanoid":
                 raise ValueError(f"Expected humanoid/{name}, got {info['skeleton']}/{info['name']}")
-            kinds = ["body"]
-            if info["held"] or info.get("touches") or args.hands:
-                kinds.append("hands")
-            for kind in kinds:
+            for kind in ("body", "hands"):
                 path = out / f"{name}.{kind}.json"
-                command = [*args.prefix, "./out/studio", "motion", source, path]
+                command = [*args.prefix, args.studio, "motion", source, path]
                 if kind == "hands":
                     command.append("--hands")
                 invoke(command, STUDIO, out / f"{name}.{kind}.studio.log")
                 rows.extend(check_motion(code, path, kind == "hands"))
+                if kind == "hands":
+                    hands = json.loads(path.read_bytes())
+                    if info["held"] and not hands.get("holds"):
+                        rows.append(["ERROR", "CHECK-7", "Held props without measured grip intervals"])
+                    if info.get("touches") and not hands.get("view"):
+                        rows.append(["ERROR", "CHECK-7", "Scene touches require matching hand and shape data"])
     except (OSError, ValueError, KeyError, IndexError, TypeError, ArithmeticError) as exc:
         rows.append(["ERROR", "export", str(exc).replace("\n", " ")])
     return name, rows
@@ -133,14 +147,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", type=Path, required=True, help="Unmodified animation-compendium.zip")
     parser.add_argument("--out", type=Path, default=ROOT / "out/measurements")
+    parser.add_argument("--studio", type=Path, default=STUDIO / "out/studio", help="Built studio executable")
     parser.add_argument("--runner", type=Path, help="Run the studio through a local command scheduler")
     parser.add_argument("--jobs", type=int, default=6)
     parser.add_argument("--examples", action="store_true", help="Run the book's eight examples")
-    parser.add_argument("--hands", action="store_true", help="Require hand checks even without clip attachments")
+    parser.add_argument("--hands", action="store_true", help="Require CHECK-7 format for standalone JSON inputs")
     parser.add_argument("clips", nargs="*", help="Human clip names, .clip files or .json exports. Default: all stored human clips")
     args = parser.parse_args()
     if args.jobs < 1 or (args.examples and (args.clips or args.hands)):
         parser.error("Use at least one job and run examples separately")
+    args.studio = args.studio.resolve()
     args.prefix = [args.runner.resolve()] if args.runner else []
     built = ANIMATION / "built"
     if args.examples:
@@ -169,7 +185,7 @@ def main():
     for prefix in ("body", "hands"):
         gates = Counter(g for rows in reports.values() for g in
                         {gate for status, gate, _ in rows if status == "FAIL"}
-                        if (int(g.split("-")[1]) >= 31) == (prefix == "hands"))
+                        if (g.startswith("HAND-") or int(g.split("-")[1]) >= 31) == (prefix == "hands"))
         if gates:
             print(prefix, dict(sorted(gates.items())))
     counts = Counter(status for rows in reports.values() for status in {r[0] for r in rows})
