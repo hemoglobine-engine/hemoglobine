@@ -390,7 +390,7 @@ def weapon_report(motion, clip):
                                               len(frames) / motion["fps"], rel_tol=1e-6):
         raise ValueError("WORK-5: expected three complete cycles")
     held = {(h["prop"], h["hand"]) for h in clip["held"]}
-    clasp = clip["name"] in ("pistol_ready", "pistol_aim")
+    clasp = clip["name"] in ("pistol_ready", "pistol_aim", "down_pistol")
     props = {"pistol"} if clasp else {"rifle", "magazine"}
     if {name for name, _ in held} != props or len({hand for _, hand in held}) != 1:
         raise ValueError("HAND-8: incorrect held props or parents")
@@ -455,7 +455,7 @@ def main():
     parser.add_argument("--pitch", type=float, nargs=2, help="Minimum and maximum camera pitch")
     args = parser.parse_args()
     clip = clip_info(args.clip)
-    weapon = clip["name"] in ("rifle_ready", "rifle_aim", "pistol_ready", "pistol_aim")
+    weapon = clip["name"] in ("rifle_ready", "rifle_aim", "pistol_ready", "pistol_aim", "down_pistol")
     action = clip["name"] in ("clear_jam_pistol", "clear_jam_rifle")
     world = action or weapon or clip["name"] == "rifle_reload"
     if args.components and clip["name"] != "clear_jam_rifle":
@@ -478,7 +478,7 @@ def main():
             box_turns(motion, 1)
         elif weapon:
             weapon_report(motion, clip)
-            box_turns(motion, 1 if clip["name"].startswith("pistol_") else 2)
+            box_turns(motion, 1 if clip["name"].startswith("pistol_") or clip["name"] == "down_pistol" else 2)
         else:
             slot_report(motion, clip)
             box_turns(motion)
