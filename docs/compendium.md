@@ -520,3 +520,9 @@ The bear back side view shows the hind limbs folding before the nose reaches gro
 In `out/merge-grips-1` the rope ascent passed 13 body and 34 hand checks over 720 poses. Seven holds gave a peak contact error of 0.6844 mm, wrist drift of 0.0553 mm, extension of 95.02045% and maximum wrist speed of 6.013 m/s. The extra probes still report 180 same-side folds and 4,320 web contacts. WORK-7 sheets show the rising grip followed by the trailing hand. Draw the same cylinder used in the contact solve.
 
 The held partner reproduced both the clip and dependency record of `held-3`. In 2,025 poses 14 body and 14 hand checks passed. Wrist drift reached 0.00041 mm, angle error 0.00014 degrees and strain 0.91975. Each forearm contact is a measured 80 mm cylinder. The sheet shows the arms raised across the chest and face. A full captor mesh has yet to be checked here. No distinct digit crossings were found. The extra HAND-5 probes still show 12,150 web contacts up to 5.086 mm.
+
+### Paired shove and hands on hips
+
+In `out/pair-1`, contact and release are taken from the shoving actor. At 25 simultaneous samples the worst palm to chest site distance was 0.01199 mm. The first hand reached the ground 0.70 s after contact, the pelvis at 0.74 s. Across 231 poses the original 12 body and 9 hand checks passed. The 1,386 additional finger web probes found zero separated or unresolved contacts. The raw HAND-5 overlap reached 5.249 mm. This compares the supplied partner sites and the fitted chest surface. It does not certify two complete meshes or the game clock.
+
+The akimbo file matched `hips-2` byte for byte, including its source record. The motion holds both palms on the moving hip sites, peak drift 0.00046 mm and peak turn error 0.00005 degrees. In 32,400 poses the original 14 body and 9 applicable hand checks passed. GATE-34 and GATE-42 have no solid pair here. The complete trace retains 194,400 web chords and shows no distinct digit crossing.
