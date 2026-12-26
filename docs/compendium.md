@@ -196,7 +196,7 @@ Preserve the raw GATE-19 test even on stairs. The actual course height is record
 
 ### World rifle reload
 
-The third-person request uses the measured rifle, magazine and belly mark. Rebuilding both views on the integrated compiler reproduced the original measured files and their dependency records. The first-person file is a separate example. With no first-person camera attached, the world action passed 12 body gates and 26 hand gates over 1,132 poses. Retain the three GATE-39 gaze warnings. The largest box turn was 0.0008 degrees over five holds, the worst handoff midpoint error 0.056 mm and the seating distance 49.949 mm with 0.0141 degrees of box axis deviation. The head turned at most 18.720 degrees with a peak speed of 56.111 degrees/s. Peak wrist reach was 97.479% left and 54.931% right. This result still needs the independent skin comparison.
+The third-person request uses the measured rifle, magazine and belly mark. Rebuilding both views on the integrated compiler reproduced the original measured files and their dependency records. The first-person file is a separate example. With no first-person camera attached, the world action passed 12 body gates and 26 hand gates over 1,132 poses. Retain the three GATE-39 gaze warnings. The largest box turn was 0.0008 degrees over five holds, the worst handoff midpoint error 0.056 mm and the seating distance 49.949 mm with 0.0141 degrees of box axis deviation. The head turned at most 18.720 degrees with a peak speed of 56.111 degrees/s. Peak wrist reach was 97.479% left and 54.931% right. Skin comparison found all 6,792 raw finger contacts inside continuous webs. All 1,132 poses had zero distinct digit crossings on the 42,152 hand triangles. The raw 5.048 mm capsule flag and the measured 1.492 mm maximum overlap with the prop remain in the evidence.
 
 ### WORK-8 rotary trials
 
@@ -215,3 +215,11 @@ WORK-7 front and side sheets show the back extended near 0.116 s and gathered at
 ### WORK-2 for the bear walk
 
 The requested speed is 1.3 m/s and the measured rear hip is 0.69 m high. BEAST-1 gives a walk. Start from the BEAST-2 and BEAST-3 walk used for the full-size four-legged reference. Notes/03 section 7, Q16, identifies a bear as plantigrade. Use FEET-6 with separate front and rear measurements from heel through toe hinge to toe tip. FEET-10 supplies the swing from walk.py. BEAST-2 supplies the contact clock. Solve the elbow and knee with FEET-7 through FEET-9, and point the paw and toe from the recorded pitches. Check the contact intervals and every sole site against check.py. Check the actual body extrema and the elbow and knee directions over three played cycles. The bear has a toe hinge after its ankle, unlike the deer's rigid hoof.
+
+### Rifle holds
+
+The world rifle aim and ready holds each passed 14 body and 14 hand gates with no warnings in 1,350 poses. A second build exactly matched both clips and dependency records. The aiming request measures the notch's top at 0.091 + 0.012/2 m, the post at 0.088 + 0.020/2 m and the stock side at 0.0175 m in the rifle model. The computed roll was 15 degrees. Rear and front rays remained within 0.00007 and 0.00006 degrees of the eye axis over the hold. Cheek offset was at most 0.0624 mm. Both holds had 0.0002 degrees of maximum grip turn. Peak reach was 96.392% ready and 97.885% aiming.
+
+### Low posture transitions
+
+Rerunning the integrated F22 and TIME-3 audit reproduced all 2,306 moving target pairs to within 0.0020 mm. The four actions were a forward start and stop and the 90 and 180 degree starts. Together with the four moving loops and idle they cover 24,458 body samples with the eight knee warnings described above. The separate leg comparison measured 0 opposing leg crossings over 10,059 samples. Same-side folds remain visible.
