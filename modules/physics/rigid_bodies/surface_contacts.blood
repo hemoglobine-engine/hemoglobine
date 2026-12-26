@@ -73,15 +73,38 @@ fn free_triangle_way(triangle: collision.SurfaceTriangle, body: Form, mut hull: 
     if way.fraction < 1.0 && triangle.answer_to(way.normal) != .Kept { 1.0 } else { way.fraction }
 }
 
-@derive(Copy) priv struct CellRange { first_x: f32, first_z: f32, cols: u64, rows: u64 }
+// No source. Include the border in the limits. A long diagonal should not
+// turn a small body into a request for the heights of an entire landscape.
+priv const MAX_SWEEP_HEIGHTS: u64 = 4096
+priv const MAX_CONTACT_HEIGHTS: u64 = 1048576
 
-priv fn GroundCells.range_under(cells: GroundCells, body: Form, margin: f32) -> CellRange {
-    let (center, half) = (body.convex.center, body.half_extents().add(math.Vec3.splat(margin)))
-    let first_x = std.f32.floor((center.x - half.x - cells.origin.x) / cells.cell_size)
-    let first_z = std.f32.floor((center.z - half.z - cells.origin.y) / cells.cell_size)
-    let last_x = std.f32.floor((center.x + half.x - cells.origin.x) / cells.cell_size)
-    let last_z = std.f32.floor((center.z + half.z - cells.origin.y) / cells.cell_size)
-    CellRange { first_x, first_z, cols: (last_x - first_x).to_u64() + 1, rows: (last_z - first_z).to_u64() + 1 }
+@derive(Copy) priv struct CellRange { x: f32, z: f32, cols: u64, rows: u64 }
+
+priv fn GroundCells.range_over(cells: GroundCells, box: math.Aabb, maximum: u64) -> Option<CellRange> {
+    let size = cells.cell_size
+    if !(size > 0.0 && size.is_finite()) { return .None }
+    let first_x = std.f32.floor((box.min.x - cells.origin.x) / size)
+    let first_z = std.f32.floor((box.min.z - cells.origin.y) / size)
+    let width = std.f32.floor((box.max.x - cells.origin.x) / size) - first_x
+    let depth = std.f32.floor((box.max.z - cells.origin.y) / size) - first_z
+    // Check both spans before conversion. Either could be infinite on a tiny grid.
+    if !(width >= 0.0 && width < maximum.to_f32() && depth >= 0.0 && depth < maximum.to_f32()) { return .None }
+    let (cols, rows) = (width.to_u64() + 1, depth.to_u64() + 1)
+    if (cols + 3) * (rows + 3) > maximum { return .None }
+    let x = cells.origin.x + (first_x - 1.0) * size
+    let z = cells.origin.y + (first_z - 1.0) * size
+    if !(x.is_finite() && z.is_finite() && (x + (cols + 2).to_f32() * size).is_finite() && (z + (rows + 2).to_f32() * size).is_finite()) { return .None }
+    .Some(CellRange { x, z, cols, rows })
+}
+
+priv fn CellRange.read<G: interfaces.Terrain>(range: CellRange, ground: G, size: f32, mut heights: Vec<f32>) -> bool {
+    heights.clear()
+    for row in 0..range.rows + 3 { for col in 0..range.cols + 3 {
+        let height = ground.height(math.Vec2.new(range.x + col.to_f32() * size, range.z + row.to_f32() * size))
+        if !height.is_finite() { return false }
+        heights.push(height)
+    } }
+    true
 }
 
 // The heights at the corners of the cells under the body, with one more cell on each side for the normals beside the outer edges.
@@ -98,23 +121,59 @@ priv fn HeightWindow.normals(window: HeightWindow, col: u64, row: u64) -> (math.
     (math.Vec3.new(low - along_x, size, low - along_z).normalize_or_zero(), math.Vec3.new(along_z - high, size, along_x - high).normalize_or_zero())
 }
 
+// Discrete and swept contacts must agree on the diagonal and the normals
+// of adjoining triangles, including the triangles outside this query.
+priv fn HeightWindow.triangles(window: HeightWindow, col: u64, row: u64, lowest: f32) -> Option<(collision.SurfaceTriangle, collision.SurfaceTriangle)> {
+    let (low, along_x, along_z, high) = (window.point(col, row), window.point(col + 1, row), window.point(col, row + 1), window.point(col + 1, row + 1))
+    if std.f32.max(std.f32.max(low.y, along_x.y), std.f32.max(along_z.y, high.y)) < lowest { return .None }
+    let (first, second) = window.normals(col, row)
+    let lower = collision.SurfaceTriangle { corners: [low, along_z, along_x], normal: first, beside: [window.normals(col - 1, row).1, second, window.normals(col, row - 1).1] }
+    let upper = collision.SurfaceTriangle { corners: [high, along_x, along_z], normal: second, beside: [window.normals(col + 1, row).0, first, window.normals(col, row + 1).0] }
+    .Some((lower, upper))
+}
+
 fn SurfaceContacts.add_ground<G: interfaces.Terrain>(
     mut surface: SurfaceContacts, ground: G, cells: GroundCells, body: Form, mut hull: collision.ConvexHull, mut heights: Vec<f32>, margin: f32, seam_height: f32
-) {
-    let range = cells.range_under(body, margin)
-    let (x, z) = (cells.origin.x + (range.first_x - 1.0) * cells.cell_size, cells.origin.y + (range.first_z - 1.0) * cells.cell_size)
-    let stride = range.cols + 3
-    heights.clear()
-    for row in 0..range.rows + 3 { for col in 0..stride { heights.push(ground.height(math.Vec2.new(x + col.to_f32() * cells.cell_size, z + row.to_f32() * cells.cell_size))) } }
-    let window = HeightWindow { heights, stride, cell_size: cells.cell_size, x, z }
-    let lowest = body.convex.center.y - body.half_extents().y - margin
+) -> bool {
+    let center = body.convex.center
+    let half = body.half_extents().add(math.Vec3.splat(margin))
+    let box = math.Aabb { min: center.sub(half), max: center.add(half) }
+    let .Some(range) = cells.range_over(box, MAX_CONTACT_HEIGHTS) else { return false }
+    if !range.read(ground, cells.cell_size, mut heights) { return false }
+    let window = HeightWindow { heights, stride: range.cols + 3, cell_size: cells.cell_size, x: range.x, z: range.z }
     for row in 1..range.rows + 1 { for col in 1..range.cols + 1 {
-        let (low, along_x, along_z, high) = (window.point(col, row), window.point(col + 1, row), window.point(col, row + 1), window.point(col + 1, row + 1))
-        if std.f32.max(std.f32.max(low.y, along_x.y), std.f32.max(along_z.y, high.y)) < lowest { continue }
-        let (first, second) = window.normals(col, row)
-        let lower = collision.SurfaceTriangle { corners: [low, along_z, along_x], normal: first, beside: [window.normals(col - 1, row).1, second, window.normals(col, row - 1).1] }
-        let upper = collision.SurfaceTriangle { corners: [high, along_x, along_z], normal: second, beside: [window.normals(col + 1, row).0, first, window.normals(col, row + 1).0] }
+        let .Some((lower, upper)) = window.triangles(col, row, box.min.y) else { continue }
         surface.add_triangle(lower, body, mut hull, margin, seam_height)
         surface.add_triangle(upper, body, mut hull, margin, seam_height)
     } }
+    true
+}
+
+// The footprint rays have already supplied a limit. A ridge between those
+// rays can still stop the whole shape sooner. Reuse the mesh sweeps, which
+// leave contacts present at the start of the step with the solver.
+fn Scratch.sweep_ground_cells<G: interfaces.Terrain>(
+    mut scratch: Scratch, ground: G, cells: GroundCells, shapes: ShapeStore, part: MovingPart, turns: bool, overlap: f32, limit: f32, mut heights: Vec<f32>
+) -> f32 {
+    if limit <= 0.0 { return limit }
+    let swept = shapes.box_of_way(part)
+    let padding = math.Vec3.splat(overlap)
+    let box = math.Aabb { min: swept.min.sub(padding), max: swept.max.add(padding) }
+    let .Some(range) = cells.range_over(box, MAX_SWEEP_HEIGHTS) else { return limit }
+    scratch.first.set_part(shapes, part.at(0.0))
+    let center = scratch.first.convex.center
+    if center.y < ground.height(math.Vec2.new(center.x, center.z)) { return limit }
+    if !range.read(ground, cells.cell_size, mut heights) { return limit }
+    let window = HeightWindow { heights, stride: range.cols + 3, cell_size: cells.cell_size, x: range.x, z: range.z }
+    let travel = part.way.to.position.sub(part.way.from.position)
+    if !turns { scratch.first.need_hull() }
+    let nearest = limit
+    for row in 1..range.rows + 1 { for col in 1..range.cols + 1 {
+        let .Some((lower, upper)) = window.triangles(col, row, box.min.y) else { continue }
+        for triangle in [lower, upper] {
+            if turns { nearest = scratch.turn_at_triangle(shapes, part, triangle, overlap, nearest) }
+            else { nearest = std.f32.min(nearest, free_triangle_way(triangle, scratch.first, mut scratch.triangle, travel, overlap)) }
+        }
+    } }
+    nearest
 }
