@@ -1,0 +1,103 @@
+namespace rigid_bodies
+
+// The vector part of the relative quaternion has length sin(angle / 2). For the shorter turn,
+// angle <= pi * sin(angle / 2). A cylinder or capsule changes only as its own Y axis swings.
+// Discarding spin about that axis keeps an ordinary roller on the translation-only path.
+fn Body.world_swing_squared(body: Body) -> f32 {
+    if body.swing_radius == 0.0 { return 0.0 }
+    let turn = body.previous_rotation.conjugate().mul(body.rotation)
+    let y = match body.shape { .Capsule { .. } | .Cylinder { .. } => 0.0f32, _ => turn.y }
+    let span = std.f32.PI * body.swing_radius
+    span * span * (turn.x * turn.x + y * y + turn.z * turn.z)
+}
+
+// Keep the separating plane fixed for one advance. A turning point's acceleration against the plane is bounded by
+// radius * angle^2 over the remaining interval. At share u its chord can overstate the gap by at most bend * u * (1 - u).
+// The lowest projections at both ends bound every point, even if the support changes during the turn.
+// Solve c - b*u + bend*u^2 = 0 for the earlier root, aiming halfway into the contact tolerance as in free_fraction.
+priv fn MovingPart.advance_turn(part: MovingPart, shapes: ShapeStore, body: Form, gap: Separation, time: f32, limit: f32, overlap: f32) -> f32 {
+    let inward = gap.normal.neg()
+    let last = part.at(limit)
+    let relative = BodyPart { position: last.position.sub(body.support(inward)), ..last }
+    let angle = part.turn * (limit - time)
+    let bend = 0.5 * part.swing_radius * angle * angle
+    let b = shapes.highest_along(relative, inward) + bend
+    if b <= 0.0 { return limit }
+    let c = gap.distance - overlap * 0.5
+    let discriminant = b * b - 4.0 * bend * c
+    if discriminant <= 0.0 { return limit }
+    let share = 2.0 * c / (b + std.f32.sqrt(discriminant))
+    std.f32.min(limit, time + share * (limit - time))
+}
+
+// Contacts already present at the start stay with the solver. If the pass budget runs out, keep the last clear pose.
+fn Scratch.turn_at_solid(mut scratch: Scratch, shapes: ShapeStore, part: MovingPart, solid: Convex, config: Config, limit: f32) -> f32 {
+    scratch.second.set_convex(solid)
+    let time: f32 = 0.0
+    for pass in 0..SWEEP_PASSES {
+        scratch.first.set_part(shapes, part.at(time))
+        let gap = find_form_separation(mut scratch.second, mut scratch.first, std.f32.INFINITY)
+        if gap.distance <= config.allowed_overlap {
+            if pass == 0 { return limit }
+            let can_slide = scratch.first.convex.kind != .Round && gap.normal.y.abs() <= SIDE_NORMAL_LIMIT
+            if can_slide && scratch.first.is_hull_on_top(math.Vec3.ZERO, solid, config.seam_height) { return limit }
+            return time
+        }
+        time = part.advance_turn(shapes, scratch.first, gap, time, limit, config.allowed_overlap)
+        if time >= limit { return limit }
+    }
+    time
+}
+
+// Still hulls and mesh triangles use their own axes. The centre, orientation and the full turn are relative to the same frame.
+priv fn Pose.seen_from(pose: Pose, still: collision.StillShape) -> Pose {
+    let inverse = still.rotation.conjugate()
+    Pose { position: inverse.mul_vec3(pose.position.sub(still.position)), rotation: inverse.mul(pose.rotation) }
+}
+
+priv fn MovingPart.turn_at_hull(
+    part: MovingPart, shapes: ShapeStore, hull: collision.ConvexHull, origin: math.Vec3, front: math.Vec3, overlap: f32, limit: f32, mut body: Form
+) -> FreeWay {
+    let time: f32 = 0.0
+    for pass in 0..SWEEP_PASSES {
+        body.set_part(shapes, part.at(time))
+        if body.convex.center.sub(origin).dot(front) < 0.0 { return FreeWay {} }
+        body.need_hull()
+        let gap = touch_form(hull, origin, front, body, std.f32.INFINITY).gap
+        if gap.distance <= overlap || pass + 1 == SWEEP_PASSES {
+            if pass == 0 || gap.is_behind { return FreeWay {} }
+            return FreeWay { fraction: time, normal: gap.normal }
+        }
+        time = part.advance_turn(shapes, body, Separation { normal: gap.normal, distance: gap.distance }, time, limit, overlap)
+        if time >= limit { return FreeWay {} }
+    }
+    FreeWay {}
+}
+
+fn Scratch.turn_at_shape(
+    mut scratch: Scratch, shapes: ShapeStore, moving: MovingPart, scene: collision.StillShapes, still: collision.StillShape, config: Config, limit: f32
+) -> f32 {
+    let way = Way { from: moving.way.from.seen_from(still), to: moving.way.to.seen_from(still) }
+    let part = MovingPart { way, ..moving }
+    match still.form {
+        .Hull(hull) => {
+            let hit = part.turn_at_hull(shapes, scene.hull(hull), math.Vec3.ZERO, math.Vec3.ZERO, config.allowed_overlap, limit, mut scratch.first)
+            if hit.fraction >= limit { return limit }
+            let up = still.rotation.conjugate().mul_vec3(math.Vec3.Y)
+            if seam_side(scene.hull(hull), scratch.first, math.Vec3.ZERO, hit.normal, up, config.seam_height).is_some() { limit } else { hit.fraction }
+        }
+        .Mesh(mesh) => {
+            // Even a pure turn has a swept box. A sweep along a normalized translation would miss that case.
+            let box = shapes.box_of_way(part)
+            let margin = math.Vec3.splat(config.allowed_overlap)
+            let nearest = limit
+            for i in scene.mesh(mesh).search(math.Aabb { min: box.min.sub(margin), max: box.max.add(margin) }) {
+                let triangle = scene.mesh(mesh).triangle(i)
+                set_triangle_hull(mut scratch.triangle, triangle)
+                let hit = part.turn_at_hull(shapes, scratch.triangle, triangle.corners[0], triangle.normal, config.allowed_overlap, nearest, mut scratch.first)
+                if hit.fraction < nearest && triangle.answer_to(hit.normal) == .Kept { nearest = hit.fraction }
+            }
+            nearest
+        }
+    }
+}
