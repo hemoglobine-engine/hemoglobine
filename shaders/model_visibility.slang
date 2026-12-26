@@ -105,12 +105,16 @@ void compact_visible(uint batch : SV_GroupID, uint lane : SV_GroupIndex) {
         if (lane == 0) previous_count += prefix[63];
         GroupMemoryBarrierWithGroupSync();
     }
-    if (lane == 0) {
-        // MTLDrawIndexedPrimitivesIndirectArguments and VkDrawIndexedIndirectCommand.
-        draw_words[batch * 5] = data.w;
-        draw_words[batch * 5 + 1] = previous_count;
-        draw_words[batch * 5 + 2] = data.z;
-        draw_words[batch * 5 + 3] = 0;
-        draw_words[batch * 5 + 4] = 0;
+    // MTLDrawIndexedPrimitivesIndirectArguments and VkDrawIndexedIndirectCommand.
+    // Each surface owns a run of commands in batch order. The last barrier
+    // made the shared row count visible to every lane in the group.
+    for (uint i = lane; i < data.w; i += 64) {
+        uint4 surface = batches[data.z + i];
+        uint offset = (surface.z + batch - surface.w) * 5;
+        draw_words[offset] = surface.y;
+        draw_words[offset + 1] = previous_count;
+        draw_words[offset + 2] = surface.x;
+        draw_words[offset + 3] = 0;
+        draw_words[offset + 4] = 0;
     }
 }
