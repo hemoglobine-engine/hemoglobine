@@ -1,0 +1,265 @@
+namespace studio
+
+// FEET-1. Measure the lateral distance from each ankle to the
+// vertical rope where the skin at the ball first meets it.
+fn Rope.stride(line: Rope, body: compendium_run.Body, skin: FloorSkin) -> compendium_run.RopeStride {
+    let rig: view armature.Skeleton = body.rig
+    let rest = rig.rest_pose()
+    let stride = compendium_run.RopeStride {
+        speed: line.speed, pitch: line.pitch, height: line.offset(), span: [0.0, 0.0], forward: [0.0, 0.0]
+    }
+    let radius = 0.5 * line.diameter
+    for i in 0..2 {
+        let sites: view Vec<u32> = rig.feet[i].points
+        let mid = rig.site_at(rest, sites[1]).p.lerp(rig.site_at(rest, sites[2]).p, 0.5)
+        let ankle = rest.global[body.sides[i].foot.to_u64()].p
+        stride.forward[i] = line.reach - (ankle.z - mid.z).to_f64()
+        for k in skin.lower[i] {
+            let p = skin_point(rig, rest, skin.surface, k)
+            let z = (p.z - mid.z).to_f64()
+            if std.f64.abs(z) > radius { continue }
+            let inside = (p.x - ankle.x).to_f64() * (if i == 0 { 1.0 } else { -1.0 })
+            stride.span[i] = std.f64.max(stride.span[i], inside + std.f64.sqrt(radius * radius - z * z))
+        }
+        // One micrometre keeps rounded f32 FK on the free side.
+        stride.span[i] += 1.0e-6
+    }
+    stride
+}
+
+struct SlideGrip {
+    hand: compendium_hand.Hand, held: first_person_reload.HeldBar
+    way: compendium_hand.Approach, speed: f64, closed: f64, period: f64
+    pole: bool = true, advance: f32
+}
+
+// CHECK-7 GATE-41. Two valid solutions of the elbow swivel
+// can exchange places as the hand rises. Reject that grip if
+// it would jump from one solution to the other.
+priv fn SlideGrip.smooth(plan: SlideGrip, body: compendium_run.Body, mut pose: armature.Pose, i: u64, step: f64) -> bool {
+    let spans = std.f64.round(plan.period / step).to_u64()
+    let positions: Vec<math.Vec3> = []
+    let elbow = body.sides[i].lower_arm.to_u64()
+    for k in 0..spans {
+        let (wrist, _) = plan.at(k.to_f64() * step)
+        let (_, cost) = body.brace(mut pose, i, wrist.p, wrist.q, true, plan.pole)
+        if cost > 1.0 { return false }
+        positions.push(pose.global[elbow].p)
+    }
+    let changes: Vec<f32> = []
+    for k in 0..spans {
+        let previous = positions[(k + spans - 1) % spans]
+        let next = positions[(k + 1) % spans]
+        changes.push(previous.add(next).sub(positions[k].scale(2.0)).length() / step.to_f32())
+    }
+    for k in 0..spans {
+        if changes[k] <= 0.5 { continue }
+        let around = 0.02f32
+        for j in 2..=6 {
+            around = std.f32.max(around, std.f32.max(changes[(k + spans - j) % spans], changes[(k + j) % spans]))
+        }
+        if changes[k] > 5.0 * around { return false }
+    }
+    true
+}
+
+fn SlideGrip.at(plan: SlideGrip, time: f64) -> (armature.Transform, compendium_hand.Fingers) {
+    let wrist = plan.held.wrist
+    wrist.p.y -= (time * plan.speed).to_f32()
+    if time <= plan.closed { return (wrist, plan.held.digits) }
+    let elapsed = time - plan.closed
+    let opening = compendium_hand.minimum_jerk((elapsed / 0.1).to_f32())
+    let share = ((elapsed - 0.1) / (plan.period - plan.closed - 0.1)).to_f32()
+    let out = plan.held.frame.turn(plan.way.direction).scale(-plan.way.distance)
+    let leave = compendium_hand.minimum_jerk(share / 0.30)
+    let enter = compendium_hand.minimum_jerk((share - 0.62) / 0.30)
+    wrist.p = wrist.p.add(out.scale(leave - enter))
+    let advance = compendium_hand.minimum_jerk((share - plan.advance) / (0.62 - plan.advance))
+    wrist.p.y += (plan.speed * plan.period).to_f32() * advance
+    let close = compendium_hand.minimum_jerk((share - 0.76) / 0.24)
+    (wrist, plan.held.digits.mix(plan.way.wide, opening - close))
+}
+
+fn Rope.exchange(line: Rope, body: compendium_run.Body, initial: armature.Pose, i: u64, step: f64) -> SlideGrip needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let hand = compendium_hand.Hand.of(rig, body.sides[i].name)?
+    let center = line.point(if i == 0 { line.bottom + line.pitch / 2.0 } else { line.top })
+    let width = line.diameter.to_f32()
+    let shoulder = initial.global[body.sides[i].upper_arm.to_u64()].p
+    let bar = compendium_hand.Bar.of(hand, center, math.Vec3.Y, center.sub(shoulder), width / 2.0)
+    let plan = first_person_reload.HandlePlan { bar, part: 0, width, trigger: false }
+    let rope = line.full()
+    let picked: Option<SlideGrip> = .None
+    let best = std.f32.INFINITY
+    let pose = initial.clone()
+    let period = line.pitch / line.speed
+    let closed = period / 2.0 + step
+    for grip in plan.options(hand, rig, rope) {
+        if !grip.grasp.valid() { continue }
+        let way = hand.way_in(grip.digits, width, grip.frame.local(center), .None)?
+        let exit = grip.frame.turn(way.direction).neg()
+        let side = if i == 0 { -1.0f32 } else { 1.0f32 }
+        if exit.x * side <= 0.0 { continue }
+        // HAND-7. Withdraw the open fingers beyond the line and
+        // clear the opposite fist on the way to the next grip.
+        let span = 0.0f32
+        let min = std.f32.INFINITY
+        for digit in 0..5 {
+            for p in hand.points(grip.digits, digit) {
+                span = std.f32.max(span, -grip.frame.world(p).x * side)
+            }
+            for p in hand.points(way.wide, digit) {
+                min = std.f32.min(min, grip.frame.world(p).x * side)
+            }
+        }
+        way.distance = std.f32.max(way.distance, (span - min + 2.0 * hand.radius) / (exit.x * side))
+        // On the continuous cylinder the open hand can move
+        // along the axis once the withdrawal clears the rope
+        // width and a pad radius. Blend the two HAND-7 strokes.
+        let across = std.f32.hypot(exit.x, exit.z) * way.distance
+        if across <= width + hand.radius { continue }
+        let (lo, hi) = (0.0f32, 1.0f32)
+        for _ in 0..24 {
+            let mid = (lo + hi) * 0.5
+            if compendium_hand.minimum_jerk(mid) * across < width + hand.radius { lo = mid } else { hi = mid }
+        }
+        let trial = SlideGrip { hand: hand.clone(), held: grip, way, speed: line.speed, period, closed, advance: 0.30 * hi }
+        let score = 0.0f32
+        for j in 0..=40 {
+            let (wrist, _) = trial.at(period * j.to_f64() / 40.0)
+            let (_, cost) = body.brace(mut pose, i, wrist.p, wrist.q)
+            let stretch = shoulder.distance(wrist.p).to_f64() / (0.98 * (body.sheet.upper_arm + body.sheet.forearm))
+            score = std.f32.max(score, std.f32.max(cost, stretch.to_f32()))
+            if score >= best { break }
+        }
+        if score < best && score <= 1.0 {
+            // UPPER-2 and USE-3: try both the prescribed pole
+            // and the elbow swivel minimizing peak joint strain.
+            for pole in [true, false] {
+                trial.pole = pole
+                if trial.smooth(body, mut pose, i, step) {
+                    best = score
+                    picked = .Some(trial.clone())
+                    break
+                }
+            }
+        }
+    }
+    let .Some(result) = picked else { fail data_tables.make_error("HAND-5: no sliding grasp $i") }
+    std.sys.Stdio.eprintln("  HAND-7: $i, pivot ${result.held.pivot}, roll ${result.held.roll}, exit ${result.way.distance}, uncompensated $best")
+    move result
+}
+
+fn Rope.climb(line: Rope, assets: str, body: compendium_run.Body, gait: compendium_run.WalkGait, stand: compendium_run.Moment, folder: str) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let skin = FloorSkin.load(assets, body)?
+    let stride = line.stride(body, skin)
+    let seconds = stride.period()
+    if seconds / 2.0 <= 0.3 { fail data_tables.make_error("BEAST-7: unsupported climbing rate") }
+    let spans = 2u64 * std.f64.ceil(seconds * LEAST_RATE).to_u64()
+    let step = seconds / spans.to_f64()
+    let loaded = stride.loaded().to_f32()
+    let clip = animation.Clip {
+        name: line.action.clone(), skeleton: rig.name.clone(), loops: true
+        step: step.to_f32(), width: rig.dofs.len(), count: spans + 1
+        angles: [], roots: [], events: [], held: []
+        contacts: [
+            animation.Contact { foot: 0, from: 0.0, to: loaded }
+            animation.Contact { foot: 1, from: 0.0, to: loaded - seconds.to_f32() / 2.0 }
+            animation.Contact { foot: 1, from: seconds.to_f32() / 2.0, to: seconds.to_f32() }
+        ]
+    }
+    let initial = body.sequence_pose(stride.step(gait, stand, 0.0))
+    let plans = [line.exchange(body, initial, 0, step)?, line.exchange(body, initial, 1, step)?]
+    let missed = 0.0f64
+    let worst = 0.0f32
+    for i in 0..=spans {
+        let time = (i % spans).to_f64() * step
+        let moment = stride.step(gait, stand, time)
+        for leg in moment.legs { missed = std.f64.max(missed, leg.miss) }
+        let hands = [plans[j].at(stride.clock(time, 1 - j)) for j in 0..2]
+        let k = 1 + (2 * (i % spans)) / spans
+        let since = time - (k - 1).to_f64() * seconds / 2.0
+        let w = compendium_hand.minimum_jerk((since / (seconds / 2.0 - 0.2)).to_f32()).to_f64()
+        let goal = compendium_run.Point { y: line.at(k) + w * (line.at(k + 1) - line.at(k)) - line.speed * time, z: line.reach }
+        let pose = body.grip_pose(moment, goal, [hands[0].0, hands[1].0])
+        for j in 0..2 {
+            let wrist = hands[j].0
+            let (error, cost) = body.brace(mut pose, j, wrist.p, wrist.q, true, plans[j].pole)
+            if cost > worst && cost > 1.0 { std.sys.Stdio.eprintln("  UPPER-1: $i $j cost $cost") }
+            worst = std.f32.max(worst, cost)
+            missed = std.f64.max(missed, error)
+        }
+        let angles = rig.angles_of(pose)
+        for j in 0..2 { plans[j].hand.write(rig, hands[j].1, mut angles) }
+        for angle in angles { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    let rope = line.full()
+    let played = Playing.of(clip, 4.0 * LEAST_RATE)
+    let fitted = true
+    let drift = 0.0f32
+    let longest = 0.0f64
+    let low = std.f32.INFINITY
+    let high = std.f32.NEG_INFINITY
+    let traces: Vec<f32> = []
+    let pose = initial.clone()
+    for i in 0..played.spans {
+        played.pose(rig, i, mut pose)
+        let time = i.to_f64() * seconds / played.spans.to_f64()
+        for j in 0..2 {
+            let hand: view compendium_hand.Hand = plans[j].hand
+            let wrist = pose.global[hand.wrist.to_u64()]
+            let shoulder = pose.global[body.sides[j].upper_arm.to_u64()].p
+            longest = std.f64.max(longest, shoulder.distance(wrist.p).to_f64() / (body.sheet.upper_arm + body.sheet.forearm))
+            let local = stride.clock(time, 1 - j)
+            if local <= plans[j].closed {
+                drift = std.f32.max(drift, wrist.p.distance(plans[j].at(local).0.p))
+                if !hand.grasp(rig, pose, wrist, rope, 0).valid() { fitted = false }
+            }
+            let gap = std.f32.INFINITY
+            for k in skin.lower[j] {
+                let p = skin_point(rig, pose, skin.surface, k)
+                gap = std.f32.min(gap, std.f32.hypot(p.x, p.z + line.reach.to_f32()) - 0.5 * line.diameter.to_f32())
+            }
+            low = std.f32.min(low, gap)
+            if stride.clock(time, j) <= stride.loaded() { high = std.f32.max(high, gap) }
+            traces.push(gap)
+        }
+    }
+    if flag("--trace") { std.sys.write_text("$folder/${line.action}.grip.json", std.json.encode(traces))? }
+    let inside = compendium_limits(rig, clip)
+    let overlaps = body.overlaps(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    std.sys.Stdio.eprintln("  HAND-8: grip $fitted, drift ${1000.0 * drift} mm, reach $longest, UPPER-1 miss $missed, cost $worst")
+    std.sys.Stdio.eprintln("  FEET-1: widths ${stride.span[0]} ${stride.span[1]}, gap ${1000.0 * low}.. ${1000.0 * high} mm")
+    let clear = fitted && drift <= 0.002 && longest <= 0.980001 && low >= 0.0 && high <= 0.005
+    (clip.encode(), inside && clear && missed <= 0.001 && worst <= 1.0 && overlaps.is_empty())
+}
+
+// The left hand starts halfway through a contact. Center the
+// staggered contact range on the bottom mark of the measured
+// two-handed grasp: the left needs half a pitch of additional
+// lift, the right needs that much less the grip spacing.
+fn Rope.offset(line: Rope) -> f64 {
+    (line.pitch - (line.top - line.bottom)) / 2.0
+}
+
+// CHECK-2. The foot bears against the line at the ball. Report its
+// support height in the moving body frame only during each clamp.
+// The heels and tips have no support above the fixed floor.
+fn Rope.ground(line: Rope, playing: Playing) -> str {
+    if line.speed == 0.0 { return "0.0" }
+    let frames: Vec<str> = []
+    let period = line.pitch / line.speed
+    let loaded = period - std.f64.min(0.3, period / 2.0)
+    for k in 0..playing.frames {
+        let support: Vec<f64> = []
+        for j in 0..2 {
+            let time = ((k + j * playing.spans / 2) % playing.spans).to_f64() * period / playing.spans.to_f64()
+            support.push(if time <= loaded { line.offset() + line.speed * (loaded - time) } else { 0.0 })
+        }
+        frames.push("{\"heel_l\":0,\"heel_r\":0,\"toe_l\":0,\"toe_r\":0,\"ball_l\":${support[0]},\"ball_r\":${support[1]}}")
+    }
+    "[${std.text.join(frames, ",")}]"
+}
