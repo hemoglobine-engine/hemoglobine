@@ -14,7 +14,10 @@ def requests(data):
     # Chapters 03 and 08, TIME-3. The inputs to Walker.step are smoothed.
     steps = math.ceil(60 / data["fps"])
     dt = 1 / (data["fps"] * steps)
-    y = 1.386294 / 0.35
+    half_life = data.get("half_life", 0.35)
+    if not 0.25 <= half_life <= 0.5:
+        raise ValueError("Outside the tested range for walking in chapter 08")
+    y = 1.386294 / half_life
     decay = math.exp(-y * dt)
 
     def advance(x, v, goal):
