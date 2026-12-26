@@ -55,6 +55,10 @@ bool could_see(Candidate box) {
         high = max(high, point);
         closest = max(closest, ndc.z);
     }
+    // A frustum survivor can straddle any viewport edge. Clamp in floating
+    // point before choosing a mip and converting coordinates to unsigned cells.
+    low = saturate(low);
+    high = saturate(high);
     if (any(low > high)) return true;
     uint width, height, levels;
     depth_cells.GetDimensions(0, width, height, levels);
