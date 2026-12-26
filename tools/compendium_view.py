@@ -420,7 +420,7 @@ def weapon_report(motion, clip):
             raise ValueError("VIEW-8: sight outside 0.05 degrees")
 
 
-def carry_speed(frames, fps, rate, start, end, i, hand="r"):
+def carry_speed(frames, fps, rate, start, end, i, hand="r", reach=False):
     # UPPER-8. Count local maxima at the actual source knots. Also
     # measure the largest speed across *all* playback subdivisions.
     points = [f[hand]["wrist"] for f in frames[start * rate:end * rate + 1]]
@@ -430,10 +430,17 @@ def carry_speed(frames, fps, rate, start, end, i, hand="r"):
     played = [math.dist(a, b) * fps for a, b in zip(points, points[1:])]
     peak = max(played)
     path_length = sum(played) / fps
-    if .38 <= path_length <= .85 and not (.63 <= len(played) / fps <= 1.10 and .82 <= peak <= 1.47):
+    if reach:
+        # The whole reach occupies an integer number of source intervals.
+        # At 240 Hz stored as an f32 step, 264 intervals read 1.100000024 s.
+        everyday = math.ceil(.63 * fps) <= len(played) <= round(1.10 * fps)
+    else:
+        everyday = .63 <= len(played) / fps <= 1.10
+    if .38 <= path_length <= .85 and not (everyday and .82 <= peak <= 1.47):
         raise ValueError(f"UPPER-8: trip {i + 1} outside everyday reach time or speed for {path_length:.3f} m")
     top = (played.index(peak) + .5) / len(played)
-    if not 1 <= peaks <= 2 or not .21 <= top <= .46:
+    low, high = (.25, .44) if reach else (.21, .46)
+    if not 1 <= peaks <= 2 or not low <= top <= high:
         raise ValueError(f"UPPER-8: trip {i + 1} has {peaks} speed peaks, top at {top:.1%}")
     return f"{peaks} at {top:.1%}, {peak:.3f} m/s"
 
@@ -461,6 +468,113 @@ def draw_thrust(trace, tip, target, normal, peak, stop):
         print(*svg, sep="\n", file=file)
 
 
+def wrist_strain(frame, hand):
+    from hand import wrist_angles
+    from measure import unit, cross, mul
+    from use import strain
+    h = frame[hand]
+    fingers = unit(sub(h["middle"][0], h["wrist"]))
+    thumb = sub(h["index"][0], h["little"][0])
+    thumb = unit(sub(thumb, mul(fingers, dot(thumb, fingers))))
+    palm = cross(thumb, fingers) if hand == "r" else cross(fingers, thumb)
+    axes = dict(pos=h["wrist"], fingers=fingers, thumb=thumb, palm=palm)
+    return strain(*wrist_angles(h["shoulder"], h["elbow"], axes))
+
+
+def cover_report(frames, fps, rate, event, start, end):
+    from measure import angle_deg, cross, mul
+    if event["name"] != "mouth_covered" or round(event["time"] * fps) != start:
+        raise ValueError("USE-4: missing start of the secondary contact")
+    worst, side, index = max((wrist_strain(f, side), side, i)
+                             for i, f in enumerate(frames) for side in "lr")
+    print(f"USE-3: peak strain {worst:.5f} at frame {index} {side}.")
+    if worst > 1:
+        raise ValueError("USE-3: wrist beyond the hold limits")
+    site = frames[0]["marks"]["mouth"]
+    normal = frames[0]["marks"]["mouth_out"]
+    gap = facing = 0
+    for i, frame in enumerate(frames):
+        marks, hand = frame["marks"], frame["l"]
+        if marks["mouth"] != site or marks["mouth_out"] != normal:
+            raise ValueError("HAND-8: moving secondary contact")
+        if start <= i <= end:
+            # HAND-1. Rebuild palm direction from the played left knuckles.
+            fingers = sub(hand["middle"][0], hand["wrist"])
+            across = sub(hand["index"][0], hand["little"][0])
+            facing = max(facing, angle_deg(cross(fingers, across), mul(normal, -1)))
+            gap = max(gap, math.dist(marks["cover"], site))
+    print(f"HAND-8: secondary palm, {end - start + 1} poses, "
+          f"worst gap {gap*1000:.5f} mm and turn {facing:.4f} degrees.")
+    if gap > .002 or facing > 2:
+        raise ValueError("HAND-8: palm moved off the secondary contact")
+    rest = round(.5 * fps)
+    for i, (a, b) in enumerate(((rest, start), (end, len(frames) - 1 - rest))):
+        if a % rate or b % rate:
+            raise ValueError("WORK-5: incomplete approach")
+        speed = carry_speed(frames, fps, rate, a // rate, b // rate, i, "l", reach=True)
+        print(f"UPPER-8: left wrist, {(b-a)/fps:.3f} s, peaks {speed}.")
+
+
+def support_margin(frame, ground):
+    # RIG-10. Use the same conventions as Moment.mass_ahead for the
+    # unmeasured parts, projected in both horizontal directions.
+    def centre(axis):
+        def at(name):
+            return frame[name][axis]
+        total = .069 * at("head") + .435 * (at("pelvis") + at("chest")) / 2
+        for side in "lr":
+            def joint(name):
+                return at(f"{name}_{side}")
+            total += .014 * joint("ankle") + .006 * joint("wrist")
+            for mass, fraction, a, b in (
+                    (.142, .41, "hip", "knee"), (.043, .44, "knee", "ankle"),
+                    (.027, .58, "shoulder", "elbow"), (.016, .46, "elbow", "wrist")):
+                total += mass * ((1 - fraction) * joint(a) + fraction * joint(b))
+        return total
+
+    # UPPER-16, FEET-3. A conservative outline from the heel, ball and
+    # toe marks in contact. A lifted heel cannot enlarge this outline.
+    def area(a, b, p):
+        return (b[0]-a[0]) * (p[1]-a[1]) - (b[1]-a[1]) * (p[0]-a[0])
+
+    points = []
+    for side in "lr":
+        foot = [frame[f"{name}_{side}"] for name in ("heel", "ball", "toe")]
+        contacts = [(x, z) for x, y, z in foot if abs(y - ground) <= .005]
+        if not contacts:
+            raise ValueError(f"FEET-3: missing planned {side} foot contact")
+        points.extend(contacts)
+    points = sorted(set(points))
+    outline = []
+    for vertices in (points, points[::-1]):
+        half = []
+        for vertex in vertices:
+            while len(half) > 1 and area(half[-2], half[-1], vertex) <= 0:
+                half.pop()
+            half.append(vertex)
+        outline.extend(half[:-1])
+    if len(outline) < 3:
+        raise ValueError("UPPER-16: contact marks do not span an area")
+    c = (centre(0), centre(2))
+    return min(area(a, b, c) / math.dist(a, b)
+               for a, b in zip(outline, outline[1:] + outline[:1]))
+
+
+def thrust_balance(motion, path):
+    body = json.loads(path.read_text())
+    if (body["kind"] != "action" or body["loop"] or body["axes"] != motion["axes"]
+            or body["fps"] != motion["fps"] or len(body["frames"]) != len(motion["frames"])):
+        raise ValueError("WORK-5: body and hands do not describe the same playback")
+    for frame, hands in zip(body["frames"], motion["frames"]):
+        if any(math.dist(frame[f"{name}_{side}"], hands[side][name]) > .001
+               for side in "lr" for name in ("shoulder", "elbow", "wrist")):
+            raise ValueError("UPPER-1: different body and arm measurements")
+    gap, index = min((support_margin(f, body["ground"]), i) for i, f in enumerate(body["frames"]))
+    print(f"UPPER-16: least body mass margin inside sole contacts {1000*gap:.3f} mm at frame {index}.")
+    if gap < 0:
+        raise ValueError("UPPER-16: body mass outside the measured contacts")
+
+
 def thrust_report(motion, clip, trace=None):
     # UPPER-12/13. Use the played FK tip, including every interpolation
     # sample. Skip only a reversal itself or the still impact plateau.
@@ -475,10 +589,15 @@ def thrust_report(motion, clip, trace=None):
     if (tool["prop"] != "knife" or hold["thing"] != "knife_0" or hold["hand"] != "r"
             or hold["from"] != 0 or hold["to"] != len(frames) - 1):
         raise ValueError("HAND-8: expected one uninterrupted knife hold")
-    event, = clip["events"]
+    if clip["name"] in ("stab_behind", "stab_behind_low"):
+        cover, event = clip["events"]
+        margin = round(1.60 * fps)
+        cover_report(frames, fps, rate, cover, margin, len(frames) - 1 - margin)
+    else:
+        event, = clip["events"]
+        margin = round(.5 * fps)
     if event["name"] != "strike":
         raise ValueError("UPPER-13: missing strike event")
-    margin = round(.5 * fps)
     wind = round(.2 * fps)
     swing = round(.4 * fps)
     pause = round(fps / 30)
@@ -592,9 +711,7 @@ def optical_report(motion, clip):
 
 
 def wrench_report(motion, clip):
-    from hand import wrist_angles
     from measure import unit, cross, mul
-    from use import strain
 
     frames, fps = motion["frames"], motion["fps"]
     intervals = clip["count"] - 1
@@ -655,13 +772,7 @@ def wrench_report(motion, clip):
         aim = tuple(-math.cos(angle) * x - math.sin(angle) * y for x, y in zip(a, side))
         deviation = max(deviation, math.degrees(math.acos(max(-1, min(1, dot(aim, unit(marks["jaw_out"])))))))
         for hand in ("l", "r"):
-            h = frame[hand]
-            fingers = unit(sub(h["middle"][0], h["wrist"]))
-            thumb = sub(h["index"][0], h["little"][0])
-            thumb = unit(sub(thumb, mul(fingers, dot(thumb, fingers))))
-            palm = cross(thumb, fingers) if hand == "r" else cross(fingers, thumb)
-            axes = dict(pos=h["wrist"], fingers=fingers, thumb=thumb, palm=palm)
-            worst = max(worst, strain(*wrist_angles(h["shoulder"], h["elbow"], axes)))
+            worst = max(worst, wrist_strain(frame, hand))
     if len(events) != 2 or any(not math.isclose(t, e["time"], abs_tol=1e-6)
                                for t, e in zip(events, clip["events"])):
         raise ValueError("USE-2: turn events no longer mark the middle of each working stroke")
@@ -805,6 +916,7 @@ def main():
     parser.add_argument("clip", type=Path)
     parser.add_argument("hands", type=Path)
     parser.add_argument("--book", type=Path, required=True)
+    parser.add_argument("--body", type=Path, help="Matching CHECK-1 action dump for thrust balance")
     parser.add_argument("--trace", type=Path, help="New SVG path for UPPER-12 tip positions")
     parser.add_argument("--components", type=Path, help="Eye depth export for the moving rifle bolt")
     parser.add_argument("--room", type=float, help="Eye-to-wall clearance in metres")
@@ -818,8 +930,10 @@ def main():
     pour = clip["name"] == "pour"
     wrench = clip["name"] == "wrench"
     optics = clip["name"] == "binoculars"
-    thrust = clip["name"] in ("stab", "stab_low")
+    thrust = clip["name"] in ("stab", "stab_low", "stab_behind", "stab_behind_low")
     world = thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
+    if args.body and not thrust:
+        parser.error("--body requires a thrust clip")
     if args.trace and not thrust:
         parser.error("--trace requires a thrust clip")
     if args.components and clip["name"] != "clear_jam_rifle":
@@ -838,6 +952,8 @@ def main():
         import view
         if thrust:
             thrust_report(motion, clip, args.trace)
+            if args.body:
+                thrust_balance(motion, args.body)
         elif optics:
             optical_report(motion, clip)
         elif wrench:
