@@ -293,3 +293,60 @@ python3 -B tools/compendium_pad.py --book "$BOOK" --request assets/animation/dog
 ```
 
 For the walk, substitute the walk request and keys, the walk gait, 0.74 m/s and the 47.04492 mm passing width printed by studio.
+
+## Four planted feet
+
+For the deer, bear, dog and hare idle, start with four measured prints and keep them in place. Use the 60 second UPPER-6 and UPPER-7 standing clock above. Apply ventral motion down and cranial motion toward the head. The measured belly, rib joint and chest follow the 5, 3 and 2 mm excursions with POSE-5 delays of 40 ms. Counter at the neck. Solve the FEET-7 standing height once over all keys. Size the U12 transfer from the wider support track and the fraction of mass carried by the trunk. Check the result at the actual centre of mass. The dog tail also uses the BEAST-12 chain above.
+
+Run Studio animal-motion with --creature and --fps 60 for each idle and give the exports to tools/compendium_quiet.py with --book pointing to the supplied archive. This run took 21,600 samples per animal including the midpoints over three loops. The first hare solve swung the hind feet outside their cones. Its shin has a twist axis along the lower leg. Using it to keep the sole level preserved both the knee direction and the foot contact. The first dog solution fixed the pads but its front ankles moved up to 15.158 mm. Holding the metacarpals at their measured neutral inclination brought the ankle error below 0.001 mm.
+
+| Rig | Minimum weight transfer held 7.5 s | Smallest support margin | Maximum joint, tip or site speed |
+| --- | ---: | ---: | ---: |
+| Bear | 11.0655% | 206.410 mm | 0.048914 m/s |
+| Deer | 11.7916% | 117.025 mm | 0.044725 m/s |
+| Dog | 11.4588% | 76.807 mm | 0.042323 m/s |
+| Hare | 12.5226% | 44.209 mm | 0.045255 m/s |
+
+All 56 comparisons passed. The front and side WORK-7 sheets show the same stance with the feet superimposed in side view. Use the separate measured tracks to distinguish the two sides. The exports cover individual loops. Independent starting phases and rate changes between states require a separate TIME-14 playback check.
+
+## Wingbeats and glides on the two bird rigs
+
+BEAST-11, Q37 and P16 define one beat. Start at the upper extreme, pass through level at a quarter cycle, reach the lower extreme halfway, fold at three quarters and return fully extended. The glide holds the level spread pose. The 14 Hz clock is the songbird reference used to measure both retargets. It does not establish a goose frequency. The driver in wildlife/bird_body.blood sets wing_rate from its own requested frequency multiplied by clip duration. The current driver range in bird_flight.blood is 5.2 through 9.2 Hz. This separate runtime rate, blend and mesh scaling are still open.
+
+The wing spans at opposite midpoints measured 0.40000002 and 0.39999979 of full reach. The first goose solve missed the tip elevation by 2.016 degrees because the flex axis had been projected perpendicular to the swept upper arm. Using the measured projected axis gave a maximum error of 0.001519 degrees on bird and 0.001159 degrees on goose. The trunk rose by 9.775 and 22.886 mm as the wings went down. RIG-10 vertical centre drift stayed below 0.001 mm. The rig collision lists concern the legs. An additional check using check_hands.segments on nonadjacent wing pairs and the larger capsule radius found minimum gaps of 10.018 and 33.484 mm.
+
+Export each clip with Studio animal-motion --geometry --fps 8400. Pass the JSON paths and --book to tools/compendium_wings.py. All 56 comparisons passed over 9,600 poses. WORK-12 rejected a frozen left tip, a locked right elbow, shifted mass and a wing capsule inside the pelvis. A separate challenge to the four-foot reader rejected a reversed clock, 10 mm pad slip, an omitted support and a displaced centre of mass.
+
+WORK-7 front, 0.018 s and 0.054 s on both rigs. The spread wing passes level on the way down and the tips come in on the way up. The side sheets hide the straight wings at 0.018 s but show the folds at 0.054 s. The glide sheets show no change at those two times. The original frame cropped the wingtips. Each view now fits the entire set of capsule endpoints and preserves its scale between poses.
+
+## Food pinch and three bites
+
+HAND-10 uses the measured 52 mm food grip, UPPER-8 the two endpoints of each carry, and the food bite marker targets the mouth. The first pose passed the original hand gates but the index and middle finger surfaces crossed. A constrained spread search now checks the skinned surface when building the grip. The integrated build matched the hand solver output byte for byte. Run Studio motion with --hands --skin --fps 120 and again with --kind action --fps 120. Run the two archive readers and tools/compendium_view.py on the clip and the hands export.
+
+All 24 original checks passed. Across 1,279 played samples the distinct digits had zero surface crossings, the largest pad gap error was 1.968 mm and the largest food penetration was 1.980 mm. Maximum bite miss was 0.00019 mm. All six reaches had one wrist speed maximum. The supplementary HAND-5 finger capsule report still reaches 5.235 mm. All 7,674 such segments ran through the continuous finger web. Keep the raw failure visible.
+
+Studio hand-rig --bounds finds lower bounds of 2.13862 and 2.13876 mm on the left and right index and middle base sphere overlaps across the legal swing cones and palm cupping range. Rotating these joints alone cannot meet the 2 mm test on that geometry. The hand mesh and the capsule reader remain unchanged.
+
+## BEAST-10 lateral wave
+
+Start the ordinary fish at the snout zero crossing. Q32 gives both the amplitude and phase at each of the six stations. Solve world yaw between consecutive stations and subtract the preceding yaw. Only the lateral translation of the trunk, its heading and the relative headings of the head, two spine joints and tail are needed. Use the P15 clock from notes/07 section 9, with t in seconds and the faster 1.5 multiplier on thrash. This gives reference periods of 6.283185 and 4.188790 seconds. The game asks for thrash while airborne. Its external launch, roll, state changes and timing are outside this comparison.
+
+Run animal-motion --geometry --fps 120 and tools/compendium_fish.py --book with the two exports. Across 2,262 and 1,512 samples respectively, maximum six-station errors were 0.003914 and 0.008738 mm. Both head half widths measured 25 mm and both tail half widths 100 mm. The successive crests reached the tail after one beat in both. All fourteen checks passed. The --faults pass reversed time, froze the tail and put the last capsule into the first. All three were detected.
+
+WORK-7 front and side, 1.250 and 4.700 s on swim. The tail is mostly hidden behind the body from the front. Its elevation stays level in side view. The extra top sheet shows the tail tip on opposite sides of the trunk at those times. On thrash the same reversal occurs between 0.831 and 3.140 s.
+
+## Two-handed pour and downed support
+
+Both hands share the measured can. The right hand holds its handle and the left holds its base. The scene provides the bowl.above position and normal. It provides no bowl surface for a clearance test. The first pose violated GATE-14. The revised grip solver checks the whole forearm against the body before comparing USE-3 strain. The integrated build matched the measured output. On motion --kind stand and motion --hands --skin at requested 120 Hz, all 28 original checks passed over 2,025 samples. The spout was within 0.00048 mm and 0.0235 degrees of the target. No separate digits crossed. The 12,150 raw HAND-5 reports were all within the continuous web.
+
+Three R35 downed candidates use the measured support mesh. Over 1,350 samples per clip, the minimum support margins for down_hurt, down_hand_up and down_pistol were 243.36, 70.71 and 60.50 mm. Minimum skin heights were −0.55, −0.55 and −4.85 mm. The additional HAND-5 maxima were 5.249 mm on the two free poses and 5.521 mm with the pistol. The rifle stand-in and live ragdoll override require separate checks.
+
+## Perch and goose standing
+
+The bird rigs have one rigid body carrying both the belly and chest sites. Match their U11 heights with a pitch and translation. UPPER-7 and FEET-7 keep both feet over the rest prints while the head stays level. P16 couples the upper arm sweep to the folded wing. Use the Q37 mid-upstroke elbow and wrist solve and sweep toward the tail within the measured shoulder range. Include wing pairs outside the stock foot collision list.
+
+The standing checker now reads two supports for birds and four for the quadrupeds. All 82 checks passed after rerunning all six rigs. Across the two new 21,600-sample exports, maximum foot error was 0.001416 mm. Minimum UPPER-16 margins increased from 8.988 to 11.767 mm on the bird and 36.504 to 43.353 mm on the goose after the sweep. Minimum capsule gaps were 11.438 and 2.173 mm. WORK-7 side, 0 and 12 s. The folded tips point back and the feet stay planted. Front, both times, the tips are inboard but both elbows still stand out from the body. The wildlife renderer selects separate folded geometry at rest. These sheets show the rig and leave that mesh check open.
+
+## Goose wing slot
+
+The wings slot selects the upperarm_l and upperarm_r subtrees. Keep the base clip in charge of body movement and foot contacts. Apply the same P16 and BEAST-11 signals as the full-body beat and level glide, respectively. The two full-body outputs rebuilt byte for byte. In 4,800 samples the largest change to any channel outside those subtrees was zero. All 28 comparisons passed. WORK-7 front at 0.036 s shows the low tips and stationary trunk. Side at 0.054 s shows the folded ends pointing back in wings_beat and no change in wings_held. The 14 Hz songbird reference clock remains a retarget on this rig. The goose action slot plays its own rate and does not itself supply a species measurement.

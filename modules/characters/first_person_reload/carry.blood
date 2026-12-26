@@ -1,0 +1,186 @@
+namespace first_person_reload
+
+// HAND-10. Use a named contact on a round object. All dimensions and
+// contact targets come from that object and the character's skeleton.
+@derive(std.Json) pub struct CarrySource {
+    pub kind: str, pub item: str, pub grip: str, pub mark: str, pub target: str
+}
+
+pub struct Carry {
+    pub clip: animation.Clip, pub report: Vec<str>, pub is_solved: bool
+    pub palm: math.Vec3, pub width: f32
+}
+
+@derive(Copy) priv struct PinchSite { hand: armature.Transform, distance: f32 }
+
+priv fn grip_sites(rig: armature.Skeleton, right: u64, hand: compendium_hand.Hand, pinch: compendium_hand.Pinch, item: grip.Prop, grip_name: str) -> Vec<PinchSite> fails { data_tables.DataError } {
+    let shaft = item.shapes[0]
+    let center = shaft.a.lerp(shaft.b, 0.5)
+    let axial = shaft.b.sub(shaft.a).normalize_or_zero()
+    let palm = item.grips[item.grip(grip_name)?].palm.p
+    let angles = rig.rest_angles()
+    let pose = rig.rest_pose()
+    hand.write(rig, pinch.pose, mut angles)
+    rig.apply(angles, mut pose)
+    let local = hand.rest.turn(pinch.center)
+    let direction = hand.rest.turn(pinch.direction)
+    let base = axial.cross(palm.sub(center)).normalize_or_zero()
+    let sites: Vec<PinchSite> = []
+    let best = std.f32.INFINITY
+    for i in 0..TILT_WAYS {
+        let normal = math.Quat.from_axis_angle(axial, 2.0 * std.f32.PI * i.to_f32() / TILT_WAYS.to_f32()).mul_vec3(base)
+        for j in 0..TILT_WAYS {
+            let along = math.Quat.from_axis_angle(normal, 2.0 * std.f32.PI * j.to_f32() / TILT_WAYS.to_f32()).mul_vec3(axial)
+            let turn = compendium_run.turn_onto(direction, hand.rest.fingers, normal, along)
+            for place in [center, shaft.a, shaft.b] {
+                let at = armature.Transform { p: place.sub(turn.mul_vec3(local)), q: turn }
+                let report = hand.grasp(rig, pose, at, item, 0)
+                best = std.f32.min(best, std.f32.max(report.depth, report.skin_depth))
+                if !report.valid() { continue }
+                sites.push(PinchSite { hand: at, distance: palm_at(rig, right, at).distance(palm) })
+            }
+        }
+    }
+    if sites.is_empty() { fail data_tables.make_error("HAND-10: no opposed pinch on ${item.name}, least penetration ${best * 1000.0} mm") }
+    sites.sort_by { a, b => if a.distance < b.distance { .Less } else if a.distance > b.distance { .Greater } else { .Equal } }
+    sites
+}
+
+@derive(Copy) priv struct CarryLine {
+    target: u32, mark: armature.Transform, hand: armature.Transform
+    roll: f32, length: f32
+}
+
+priv fn CarryLine.goal(line: CarryLine, rig: armature.Skeleton, pose: armature.Pose) -> armature.Transform {
+    let site = rig.site_at(pose, line.target)
+    let direction = site.turn(math.Vec3.Z)
+    let up = math.Quat.from_axis_angle(direction, line.roll).mul_vec3(site.turn(math.Vec3.Y))
+    let q = compendium_run.turn_onto(line.mark.turn(math.Vec3.NEG_Z), line.mark.turn(math.Vec3.Y), direction, up)
+    let item = armature.Transform { p: site.p.sub(q.mul_vec3(line.mark.p)), q }
+    item.mul(line.hand)
+}
+
+// UPPER-8. Arc about the shoulder between the relaxed carrying wrist
+// and the mouth contact. Interpolate shoulder distance separately.
+priv fn CarryLine.arc(line: CarryLine, rig: armature.Skeleton, pose: armature.Pose, arm: u64, share: f32) -> armature.Transform {
+    let limb: view armature.Limb = rig.limbs[arm]
+    let shoulder = pose.global[limb.root.to_u64()].p
+    let start = pose.global[limb.end.to_u64()]
+    let goal = line.goal(rig, pose)
+    let a = start.p.sub(shoulder)
+    let b = goal.p.sub(shoulder)
+    let axis = a.cross(b)
+    let turn = std.f32.atan2(axis.length(), a.dot(b))
+    let radius = std.f32.lerp(a.length(), b.length(), share)
+    let d = math.Quat.from_axis_angle(axis.normalize_or_zero(), turn * share).mul_vec3(a.normalize_or_zero())
+    armature.Transform { p: shoulder.add(d.scale(radius)), q: start.q.slerp(goal.q, share).normalize_or_identity() }
+}
+
+priv fn choose_carry(rig: armature.Skeleton, rest: armature.Pose, mut arms: Arms, sites: [PinchSite], target: u32, mark: armature.Transform) -> CarryLine fails { data_tables.DataError } {
+    let pose = rest.clone()
+    let base = rig.angles_of(rest)
+    let initial = rest.global[rig.limbs[arms.right].end.to_u64()]
+    let shoulder = rest.global[rig.limbs[arms.right].root.to_u64()].p
+    let reach = arm_length(rig, rig.limbs[arms.right]) * REACH_SHARE
+    let miss = std.f32.INFINITY
+    for site in sites {
+        for i in 0..TILT_WAYS {
+            let roll = 2.0 * std.f32.PI * i.to_f32() / TILT_WAYS.to_f32()
+            let line = CarryLine { hand: site.hand, roll, target, mark, length: 0.0 }
+            line.length = initial.p.distance(line.goal(rig, rest).p)
+            let fits = true
+            let worst: f32 = 0.0
+            for j in 0..=GUN_CHECKS {
+                let u = (GUN_CHECKS - j).to_f32() / GUN_CHECKS.to_f32()
+                let wrist = line.arc(rig, rest, arms.right, u)
+                if wrist.p.distance(shoulder) >= reach { fits = false; break }
+                let angles = base.clone()
+                rig.apply(angles, mut pose)
+                let error = arms.reach(rig, arms.right, mut angles, mut pose, wrist)
+                worst = std.f32.max(worst, error)
+                if error > EXACT { fits = false; miss = std.f32.min(miss, worst); break }
+            }
+            if fits { return line }
+        }
+    }
+    fail data_tables.make_error("UPPER-1: ${sites.len()} pinch sites, closest rejected wrist ${miss * 1000.0} mm")
+}
+
+// WORK-2. Retain the right food pinch for all three named bites. The
+// arm starts and ends at the measured WALK-11 hanging wrist. Left arm,
+// feet, support, head, breathing and sway stay on the standing motion.
+pub fn carry(kit: authoring.Kit, source: CarrySource, table: str, name: str) -> Carry needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if source.kind != "eat" { fail data_tables.make_error("Unknown carry ${source.kind}") }
+    let rig: view armature.Skeleton = kit.rig
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let stand = compendium_run.Standing {}
+    let rest = stand.pose(body, gait)?
+    let (left, right) = (kit.hand("l")?, kit.hand("r")?)
+    let arms = Arms.of(rig, left, right)?
+    let item: view grip.Prop = kit.props[kit.prop(source.item)?]
+    if item.shapes.len() != 1 || item.shapes[0].is_box { fail data_tables.make_error("HAND-10: expected a single round item") }
+    let mark = item.point(source.mark)?
+    let site = rig.site(source.target)?
+    let hand = compendium_hand.Hand.of(rig, "r")?
+    let width = 2.0 * item.shapes[0].radius
+    let pinch = hand.round_pinch(rig, width)?
+    let sites = grip_sites(rig, right, hand, pinch, item, source.grip)?
+    let line = choose_carry(rig, rest, mut arms, sites, site, mark)?
+    // UPPER-8 A measures distance travelled. Integrate the curved
+    // path on the rig rather than using the shorter endpoint chord.
+    let path = 0.0f32
+    let last = line.arc(rig, rest, arms.right, 0.0).p
+    for i in 1..=GUN_CHECKS {
+        let current = line.arc(rig, rest, arms.right, i.to_f32() / GUN_CHECKS.to_f32()).p
+        path += current.distance(last)
+        last = current
+    }
+    let count = std.f32.ceil(reach_seconds(path, width) * FRAMES_A_SECOND).to_u64()
+    let wait = std.f32.round(BEFORE_AND_AFTER * FRAMES_A_SECOND).to_u64()
+    let steps = 2 * wait + 6 * count
+    let end = steps.to_f32() * STEP
+    let held = line.hand.inverse()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false, step: STEP, width: rig.dofs.len(), count: steps + 1, angles: [], roots: []
+        events: [], held: [held_prop(source.item, right, 0.0, end, held)]
+        contacts: [animation.Contact { foot: 0, from: 0.0, to: end }, animation.Contact { foot: 1, from: 0.0, to: end }]
+    }
+    for i in 0..3 { clip.events.push(animation.Event { name: "bite_${i + 1}", time: (wait + (2 * i + 1) * count).to_f32() * STEP }) }
+    let (error, miss, depth) = (0.0f32, 0.0f32, 0.0f32)
+    let lost: u64 = 0
+    arms.playing = true
+    for i in 0..=steps {
+        let pose = stand.pose(body, gait)?
+        let angles = rig.angles_of(pose)
+        let index = std.num.min(std.num.max(i, wait) - wait, 6 * count)
+        let u = (index % count).to_f32() / count.to_f32()
+        let share = if (index / count) % 2 == 0 { reach_share(u) } else { 1.0 - reach_share(u) }
+        let wrist = line.arc(rig, pose, arms.right, share)
+        hand.write(rig, pinch.pose, mut angles)
+        rig.apply(angles, mut pose)
+        let off = arms.reach(rig, arms.right, mut angles, mut pose, wrist)
+        error = std.f32.max(error, off)
+        rig.apply(angles, mut pose)
+        let at = pose.global[hand.wrist.to_u64()]
+        let grasp = hand.grasp(rig, pose, line.hand, item, 0)
+        if !grasp.valid() { lost += 1 }
+        depth = std.f32.max(depth, std.f32.max(grasp.depth, grasp.skin_depth))
+        if index % (2 * count) == count {
+            miss = std.f32.max(miss, at.mul(held).point(mark.p).distance(rig.site_at(pose, site).p))
+        }
+        for angle in angles { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+        stand.advance(STEP.to_f64())
+    }
+    let report: Vec<str> = [
+        "HAND-10: ${width * 1000.0} mm food, gap ${pinch.gap * 1000.0} mm, facing ${pinch.facing} degrees, index spread ${pinch.pose.spread[1]}. ${sites.len()} opposed holds"
+        "HAND-5/6: depth ${depth * 1000.0} mm, $lost unopposed frames"
+        "UPPER-8: three visits ${source.item}.${source.mark} to ${source.target}, ${line.length} m chord, $path m arc, ${count.to_f32() * STEP} s one way. Mark miss ${miss * 1000.0} mm"
+        "UPPER-1: ${arms.longest * 100.0}% reach, wrist miss ${error * 1000.0} mm"
+        "WORK-10: hand.py pinch 45 degrees each pad, finger_to maximum 20 degree spread. Both marked NO SOURCE. Pinch angles solved on actual fingers"
+        POLE_SOURCE
+    ]
+    let is_solved = arms.longest <= REACH_SHARE && error <= EXACT && arms.error < EXACT && miss <= PALM_SKIN && lost == 0
+    Carry { clip: move clip, report: move report, is_solved, palm: palm_at(rig, right, line.hand), width }
+}

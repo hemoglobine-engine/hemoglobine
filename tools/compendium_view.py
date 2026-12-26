@@ -1,4 +1,4 @@
-"""Measure final reload handoffs, reach and slot alignment. Check the player camera on first-person clips."""
+"""Measure final carries, weapon controls and reload handoffs. Check the player camera on first-person clips."""
 import argparse
 import itertools
 import json
@@ -390,7 +390,7 @@ def weapon_report(motion, clip):
                                               len(frames) / motion["fps"], rel_tol=1e-6):
         raise ValueError("WORK-5: expected three complete cycles")
     held = {(h["prop"], h["hand"]) for h in clip["held"]}
-    clasp = clip["name"] in ("pistol_ready", "pistol_aim")
+    clasp = clip["name"] in ("pistol_ready", "pistol_aim", "down_pistol")
     props = {"pistol"} if clasp else {"rifle", "magazine"}
     if {name for name, _ in held} != props or len({hand for _, hand in held}) != 1:
         raise ValueError("HAND-8: incorrect held props or parents")
@@ -418,6 +418,120 @@ def weapon_report(motion, clip):
         print(f"VIEW-8: {name} worst deviation {largest[0]:.5f} degrees at frame {largest[1]}.")
         if largest[0] > .05:
             raise ValueError("VIEW-8: sight outside 0.05 degrees")
+
+
+def pour_report(motion, clip):
+    frames = motion["frames"]
+    if not clip["loops"] or not math.isclose(3 * (clip["count"] - 1) * clip["step"],
+                                              len(frames) / motion["fps"], rel_tol=1e-6):
+        raise ValueError("WORK-5: expected three complete cycles of the pour")
+    held, = clip["held"]
+    holds = motion["holds"]
+    if (held["prop"] != "can" or len(holds) != 2
+            or {(h["hand"], h["thing"]) for h in holds} != {("r", "can_0"), ("l", "can_3")}
+            or any(h["from"] != 0 or h["to"] != len(frames) - 1 for h in holds)):
+        raise ValueError("HAND-4/6: expected both can holds for the whole pour")
+    # The task supplies one site on the bowl and its outward normal.
+    # Compare the played spout against the fixed site, never an inferred
+    # target following the can.
+    place = frames[0]["marks"]["target"]
+    normal = frames[0]["marks"]["target_out"]
+    if not math.isclose(math.hypot(*normal), 1, abs_tol=1e-6):
+        raise ValueError("HAND-8: invalid bowl normal")
+    miss = angle = 0
+    for frame in frames:
+        marks = frame["marks"]
+        if set(frame["things"]) != {f"can_{i}" for i in range(5)}:
+            raise ValueError("HAND-5: missing can solids")
+        if marks["target"] != place or marks["target_out"] != normal:
+            raise ValueError("HAND-8: the bowl site moved")
+        out = marks["spout_out"]
+        error = math.dist(marks["spout"], place)
+        if not math.isclose(math.hypot(*out), 1, abs_tol=1e-6) or not error <= .002:
+            raise ValueError("HAND-8: spout misses bowl site")
+        miss = max(miss, error)
+        angle = max(angle, math.degrees(math.acos(max(-1, min(1, -dot(normal, out))))))
+    if angle > 2:
+        raise ValueError("HAND-8: spout no longer follows the bowl direction")
+    print(f"HAND-8: spout misses bowl.above by at most {miss * 1000:.5f} mm, {angle:.4f} degrees.")
+    check_digit_mesh(motion)
+
+
+def check_digit_mesh(motion):
+    frames = motion["frames"]
+    if "skin_crossings" not in motion:
+        raise ValueError("RIG-8: use --hands --skin for the carry")
+    mesh = motion["skin_crossings"]
+    if (len(mesh["frames"]) != len(frames) or mesh["triangles"] <= 0
+            or any(f["distinct_digits"] != 0 for f in mesh["frames"])):
+        raise ValueError("RIG-8: missing hand faces or distinct digits crossing in the carry")
+    print(f"RIG-8: no distinct digit crossings in all {len(frames)} frames.")
+
+
+def carry_report(motion, clip):
+    # HAND-10 measures the actual pads. CHECK-7 separately verifies
+    # closure, opposition, retained contact and rotation of the capsule.
+    frames, fps = motion["frames"], motion["fps"]
+    count = clip["count"] - 1
+    rate, remainder = divmod(len(frames) - 1, count)
+    if (clip["loops"] or not rate or remainder or fps < 60 - 1e-4
+            or not math.isclose(rate / fps, clip["step"], rel_tol=1e-6)):
+        raise ValueError("WORK-5: expected all samples of the non-looping carry")
+    hold, = motion["holds"]
+    prop, = clip["held"]
+    expected = {"hand": "r", "thing": "food_0", "pivot": False, "slides": False,
+                "from": 0, "to": len(frames) - 1}
+    if prop["prop"] != "food" or hold != expected:
+        raise ValueError("HAND-8: expected one right-hand food hold")
+    gap = facing = offset = 0
+    for frame in frames:
+        pinch = frame["pinch"]
+        radius = frame["things"]["food_0"]["capsule"][2]
+        if (not math.isclose(pinch["width"], radius * 2, rel_tol=1e-6) or not radius > 0
+                or not 0 <= pinch["index"] <= 45 or not 0 <= pinch["thumb"] <= 45
+                or not 0 <= pinch["facing"] <= 50 or not abs(pinch["gap"] - radius * 2) <= .002):
+            raise ValueError("HAND-10: invalid pad separation or pad opposition")
+        gap = max(gap, abs(pinch["gap"] - radius * 2))
+        facing = max(facing, pinch["facing"])
+        offset = max(offset, pinch["thumb"], pinch["index"])
+    print(f"HAND-10: pad gap error at most {gap * 1000:.3f} mm, facing at most {facing:.3f} degrees, "
+          f"individual pad offset at most {offset:.3f} degrees.")
+    check_digit_mesh(motion)
+    margin = round(.5 / clip["step"])
+    travel, extra = divmod(count - 2 * margin, 6)
+    if extra or travel < 3 or [e["name"] for e in clip["events"]] != ["bite_1", "bite_2", "bite_3"]:
+        raise ValueError("WORK-5: three out-and-return trips with half-second margins required")
+    contacts = []
+    tops = []
+    for i in range(6):
+        start = margin + i * travel
+        end = start + travel
+        if i % 2 == 0:
+            event = clip["events"][i // 2]
+            if not math.isclose(event["time"], end * clip["step"], abs_tol=1e-6):
+                raise ValueError(f"WORK-5: wrong time for {event['name']}")
+            marks = frames[end * rate]["marks"]
+            miss = math.dist(marks["bite"], marks["mouth"])
+            if not miss <= .002:
+                raise ValueError(f"HAND-10: missed {event['name']} by {miss * 1000:.3f} mm")
+            contacts.append(round(miss * 1000, 5))
+        # UPPER-8. Count local maxima at the actual source knots. Also
+        # measure the largest speed across *all* playback subdivisions.
+        points = [f["r"]["wrist"] for f in frames[start * rate:end * rate + 1]]
+        knots = points[::rate]
+        speeds = [math.dist(a, b) / clip["step"] for a, b in zip(knots, knots[1:])]
+        peaks = sum(a < b >= c for a, b, c in zip(speeds, speeds[1:], speeds[2:]))
+        played = [math.dist(a, b) * fps for a, b in zip(points, points[1:])]
+        peak = max(played)
+        path_length = sum(played) / fps
+        if .38 <= path_length <= .85 and not (.63 <= len(played) / fps <= 1.10 and .82 <= peak <= 1.47):
+            raise ValueError(f"UPPER-8: trip {i + 1} outside everyday reach time or speed for {path_length:.3f} m")
+        top = (played.index(peak) + .5) / len(played)
+        if not 1 <= peaks <= 2 or not .21 <= top <= .46:
+            raise ValueError(f"UPPER-8: trip {i + 1} has {peaks} speed peaks, top at {top:.1%}")
+        tops.append(f"{peaks} at {top:.1%}, {peak:.3f} m/s")
+    print(f"WORK-5: bite to mouth distances in mm {contacts}.")
+    print("UPPER-8: " + " | ".join(tops))
 
 
 def head_report(motion):
@@ -455,9 +569,11 @@ def main():
     parser.add_argument("--pitch", type=float, nargs=2, help="Minimum and maximum camera pitch")
     args = parser.parse_args()
     clip = clip_info(args.clip)
-    weapon = clip["name"] in ("rifle_ready", "rifle_aim", "pistol_ready", "pistol_aim")
+    weapon = clip["name"] in ("rifle_ready", "rifle_aim", "pistol_ready", "pistol_aim", "down_pistol")
     action = clip["name"] in ("clear_jam_pistol", "clear_jam_rifle")
-    world = action or weapon or clip["name"] == "rifle_reload"
+    carry = clip["name"] == "eat"
+    pour = clip["name"] == "pour"
+    world = pour or carry or action or weapon or clip["name"] == "rifle_reload"
     if args.components and clip["name"] != "clear_jam_rifle":
         parser.error("Only clear_jam_rifle has moving components")
     if not world:
@@ -472,13 +588,17 @@ def main():
         code = unpack(args.book, Path(folder))
         sys.path.insert(0, str(code))
         import view
-        if action:
+        if pour:
+            pour_report(motion, clip)
+        elif carry:
+            carry_report(motion, clip)
+        elif action:
             components = json.loads(args.components.read_bytes())["components"] if args.components else None
             press_report(motion, clip, components)
             box_turns(motion, 1)
         elif weapon:
             weapon_report(motion, clip)
-            box_turns(motion, 1 if clip["name"].startswith("pistol_") else 2)
+            box_turns(motion, 1 if clip["name"].startswith("pistol_") or clip["name"] == "down_pistol" else 2)
         else:
             slot_report(motion, clip)
             box_turns(motion)
