@@ -1,0 +1,130 @@
+namespace model_renderer
+
+// The largest supported RGBA8 scanline or BC7 block row. A frame with this
+// many bytes left can always advance one pending image.
+pub const MIN_UPLOAD_BYTES: u64 = MAX_TEXTURE_SIDE.to_u64() * 4
+
+// A stream owns its group until release. Keep CPU mip chains for reuse.
+// Only the active mip tails and one unfinished replacement occupy GPU space.
+pub struct ModelStream {
+    pub group: str
+    pub handles: Vec<ModelHandle> = []
+    priv packed: Option<PackedModels>
+    priv images: Vec<TextureImage>
+    priv offsets: Vec<Vec<u64>>
+    priv levels: Vec<u64>
+    priv geometry: GeometryUpload = GeometryUpload {}
+    priv maps: Vec<platform.Texture> = []
+    priv pending: Option<MipUpload> = .None
+    priv next_map: u64 = 0
+    priv limit: u64
+    priv reserved: u64
+    priv scratch: u64 = 0
+}
+
+priv fn tail_bytes(offsets: [u64], start: u64) -> u64 { offsets[offsets.len() - 1] - offsets[start] }
+
+pub fn ModelStream.new(move prepared: PreparedModels, gpu: platform.Gpu, limit: u64) -> ModelStream needs { platform.Rt } fails { platform.GpuError } {
+    let PreparedModels { group, packed, images, offsets } = move prepared
+    check_texture_formats(gpu, images)?
+    let levels = [image.level_count - 1 for image in images]
+    let reserved = packed.resident_bytes()
+    for i in 0..images.len() { reserved += tail_bytes(offsets[i], levels[i]) }
+    if reserved > limit { fail platform.GpuError { message: "The model group $group needs at least $reserved bytes, above its budget of $limit" } }
+    ModelStream { group, packed: .Some(move packed), images, offsets, levels, limit, reserved }
+}
+
+pub fn ModelStream.is_ready(stream: ModelStream) -> bool { !stream.handles.is_empty() }
+
+pub fn ModelStream.reserved_bytes(stream: ModelStream) -> u64 {
+    if stream.is_ready() && stream.pending is .Some(map) { return stream.reserved + tail_bytes(stream.offsets[map.index], map.start) }
+    stream.reserved
+}
+
+// Swap every binding of the image before retiring the old resource. A
+// material can reference the same map in more than one slot.
+priv fn Renderer.replace_map(mut renderer: Renderer, handle: ModelHandle, index: u64, move replacement: platform.Texture) needs { platform.Rt } {
+    let id = renderer.entries[handle.index].buffers.id
+    let next = replacement.as_ref()
+    for resources in mut renderer.group_resources {
+        if resources.group_id != id { continue }
+        let old = resources.textures[index].as_ref().resource_id()
+        for entry in mut renderer.entries {
+            if !entry.is_loaded || entry.buffers.id != id { continue }
+            for map in mut entry.textures { if map.resource_id() == old { map = next } }
+            for material in mut entry.materials {
+                for i in 0..material.maps.len() { if material.maps[i].resource_id() == old { material.maps[i] = next } }
+            }
+        }
+        resources.textures[index].replace(move replacement)
+        return
+    }
+    replacement.free()
+    assert false
+}
+
+// Start one change at a time, freeing detail before adding it. Leave room
+// for the largest smaller copy so every promotion can be reversed later.
+priv fn ModelStream.choose(mut stream: ModelStream, gpu: platform.Gpu, wanted: u64) needs { platform.Rt } {
+    for shrinking in [true, false] { for k in 0..stream.images.len() {
+        let i = (stream.next_map + k) % stream.images.len()
+        let target = std.num.min(wanted, stream.images[i].level_count - 1)
+        let current = stream.levels[i]
+        if target == current || (target > current) != shrinking { continue }
+        let start = if shrinking { current + 1 } else { current - 1 }
+        let next = tail_bytes(stream.offsets[i], start)
+        let old = tail_bytes(stream.offsets[i], current)
+        let room = stream.limit - stream.reserved
+        if next > room || !shrinking && stream.scratch > room - next + old { continue }
+        stream.pending = .Some(MipUpload.new(gpu, stream.images[i], i, start))
+        stream.next_map = (i + 1) % stream.images.len()
+        return
+    } }
+}
+
+priv fn ModelStream.refine(mut stream: ModelStream, mut renderer: Renderer, gpu: platform.Gpu, wanted: u64, mut left: u64) needs { platform.Rt } {
+    if stream.pending.is_none() { stream.choose(gpu, wanted) }
+    let .Some(map) = move stream.pending.take() else { return }
+    let i = map.index
+    if !map.write(stream.images[i], stream.offsets[i], mut left) { stream.pending = .Some(move map); return }
+    let old = tail_bytes(stream.offsets[i], stream.levels[i])
+    let next = tail_bytes(stream.offsets[i], map.start)
+    if next > old { stream.scratch = std.num.max(stream.scratch, old) }
+    stream.reserved = stream.reserved - old + next
+    stream.levels[i] = map.start
+    renderer.replace_map(stream.handles[0], i, move map.texture)
+}
+
+// Call before beginning a frame. True marks the first complete group, with
+// the smallest mip of every image. Later calls adjust the visible detail
+// in place, without invalidating model or instance handles.
+pub fn ModelStream.advance(mut stream: ModelStream, mut renderer: Renderer, gpu: platform.Gpu, wanted: u64, mut left: u64) -> bool needs { platform.Rt } fails { platform.GpuError } {
+    if left == 0 { return false }
+    if stream.is_ready() {
+        if !renderer.is_loaded(stream.handles[0]) { fail platform.GpuError { message: "The streamed group ${stream.group} was unloaded" } }
+        stream.refine(mut renderer, gpu, wanted, mut left)
+        return false
+    }
+    if renderer.has_group(stream.group) { fail platform.GpuError { message: "The model group ${stream.group} is loaded already" } }
+    let .Some(packed) = move stream.packed.take() else { fail platform.GpuError { message: "Missing streamed geometry" } }
+    if !stream.geometry.write(packed, gpu, mut left) { stream.packed = .Some(move packed); return false }
+    while stream.maps.len() < stream.images.len() {
+        let i = stream.maps.len()
+        let transfer = if move stream.pending.take() is .Some(map) { move map } else { MipUpload.new(gpu, stream.images[i], i, stream.levels[i]) }
+        if !transfer.write(stream.images[i], stream.offsets[i], mut left) {
+            stream.pending = .Some(move transfer)
+            stream.packed = .Some(move packed)
+            return false
+        }
+        stream.maps.push(move transfer.texture)
+    }
+    stream.handles = renderer.install_models(stream.group, move packed, stream.images, std.mem.take(mut stream.geometry.buffers), std.mem.take(mut stream.maps))
+    true
+}
+
+pub fn ModelStream.release(move stream: ModelStream, mut renderer: Renderer, mut instances: Instances) needs { platform.Rt } {
+    if stream.is_ready() && renderer.is_loaded(stream.handles[0]) { renderer.unload_models(stream.group, mut instances) }
+    if move stream.pending is .Some(map) { map.texture.free() }
+    for texture in move stream.maps { texture.free() }
+    for buffer in move stream.geometry.buffers { buffer.free() }
+}
