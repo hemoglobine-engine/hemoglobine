@@ -1,0 +1,187 @@
+namespace first_person_reload
+
+// Two sites of the same scene forearm. Preserve the exact centres,
+// axes and thicknesses. Neither hand owns the captive's support.
+@derive(std.Json) pub struct ForearmSource {
+    pub kind: str, pub left: str, pub right: str
+    pub lx: f32, pub ly: f32, pub lz: f32, pub lax: f32, pub lay: f32, pub laz: f32, pub ld: f32
+    pub rx: f32, pub ry: f32, pub rz: f32, pub rax: f32, pub ray: f32, pub raz: f32, pub rd: f32
+}
+
+pub fn ForearmSource.support(s: ForearmSource) -> grip.Prop fails { data_tables.DataError } {
+    let shapes: Vec<grip.Shape> = []
+    for (at, along, width) in [
+        (math.Vec3.new(s.lx, s.ly, s.lz), math.Vec3.new(s.lax, s.lay, s.laz), s.ld)
+        (math.Vec3.new(s.rx, s.ry, s.rz), math.Vec3.new(s.rax, s.ray, s.raz), s.rd)
+    ] {
+        if width <= 0.0 || along.length_sq() == 0.0 { fail data_tables.make_error("HAND-4: missing forearm axis or thickness") }
+        // use.py bar_grip. The scene supplies no endpoints. Apply the
+        // same local span as the pipe hold and keep both solids active.
+        let d = along.normalize_or_zero().scale(0.2)
+        shapes.push(grip.Shape { a: at.sub(d), b: at.add(d), radius: 0.5 * width, half: math.Vec3.ZERO, turn: math.Quat.IDENTITY, is_box: false })
+    }
+    grip.Prop { name: "captor", model: "", mass: 0.0, shapes: move shapes, points: [], grips: [], attachments: [] }
+}
+
+priv fn forearm_choices(hand: compendium_hand.Hand, rig: armature.Skeleton, prop: grip.Prop, index: u64) -> Vec<HeldBar> fails { data_tables.DataError } {
+    let shape = prop.shapes[index]
+    let along = shape.b.sub(shape.a).normalize_or_zero()
+    let center = shape.a.lerp(shape.b, 0.5)
+    let (closed, opposed, kept): (u64, u64, u64) = (0, 0, 0)
+    let shallow = std.f32.INFINITY
+    let options: Vec<HeldBar> = []
+    for axis in [along, along.neg()] {
+        let bar = compendium_hand.Bar.of(hand, center, axis, math.Vec3.NEG_Z, shape.radius)
+        let plan = HandlePlan { part: index, bar, width: shape.radius * 2.0, trigger: false }
+        // USE-3 best_hold across a full revolution. Both axes remain
+        // fixed, even where their local contact capsules overlap.
+        for i in 0..TILT_WAYS { for j in 0..=6 {
+            let roll = 360.0 * i.to_f32() / TILT_WAYS.to_f32()
+            let pivot = 10.0 * j.to_f32() - 30.0
+            let frame = plan.bar.rolled(roll).at(pivot)
+            let site = compendium_hand.Solid { frame, shape: .Shape(prop.shapes[index]) }
+            let other = compendium_hand.Solid { frame, shape: .Shape(prop.shapes[1 - index]) }
+            let start = hand.power_grip(site, plan.width) catch { _ => continue }
+            let digits = hand.contacts(rig, [site, other], start) catch { _ => continue }
+            let angles = rig.rest_angles()
+            hand.write(rig, digits, mut angles)
+            let pose = rig.rest_pose()
+            rig.apply(angles, mut pose)
+            let wrist = frame.wrist(hand.rest)
+            let grasp = hand.grasp(rig, pose, wrist, prop, index)
+            let fit = HeldBar { frame, wrist, digits, grasp, roll, pivot }
+            closed += 1
+            if !fit.grasp.opposed || fit.grasp.parts < 2 { continue }
+            opposed += 1
+            let depth = std.f32.max(fit.grasp.depth, fit.grasp.skin_depth)
+            shallow = std.f32.min(shallow, depth)
+            if !fit.grasp.valid() { continue }
+            kept += 1
+            if fit.grasp.most_opposed * plan.width < -PALM_SKIN { options.push(fit) }
+        } }
+    }
+    if options.is_empty() { fail data_tables.make_error("HAND-5/6: forearm site $index, $closed closed, $opposed opposed, $kept clear, minimum penetration ${shallow * 1000.0} mm") }
+    options
+}
+
+priv struct ForearmProbe { miss: f32 = std.f32.INFINITY, strain: f32 = std.f32.INFINITY, count: u64 = 0 }
+priv fn forearm_fit(body: compendium_run.Body, mut arms: Arms, lift: RibLift, index: u64, options: [HeldBar], place: animation.Root, mut probe: ForearmProbe) -> Option<HeldBar> {
+    let rig: view armature.Skeleton = body.rig
+    let pose = rig.rest_pose()
+    let cost = std.f32.INFINITY
+    let best: Option<HeldBar> = .None
+    let limb: view armature.Limb = rig.limbs[index]
+    let reach = arm_length(rig, limb)
+    for grip in options {
+        let worst = 0.0f32
+        let fits = true
+        for inhale in [0.0f32, 1.0f32] {
+            let angles = rig.rest_angles()
+            lift.apply(mut angles, inhale)
+            place.place(rig, mut angles)
+            rig.apply(angles, mut pose)
+            let extent = pose.global[limb.root.to_u64()].p.distance(grip.wrist.p) / reach
+            if extent > REACH_SHARE { fits = false; break }
+            let (miss, strain, clear) = stationary_arm(body, mut arms, index, mut angles, mut pose, grip.wrist)
+            probe.miss = std.f32.min(probe.miss, miss)
+            if !clear || miss > EXACT || !thrust_clear(body, pose, arms, index) { fits = false; break }
+            probe.strain = std.f32.min(strain, probe.strain)
+            worst = std.f32.max(strain, worst)
+            if worst > 1.0 { fits = false; break }
+        }
+        let score = worst + compendium_hand.fourth(grip.pivot / 30.0)
+        if fits && score < cost { best = .Some(grip); cost = score }
+    }
+    if best.is_some() { probe.count += 1 }
+    best
+}
+
+// USE-5's grid around the common centre. The two hand sites are
+// fixed. Keep the nearest place from which both can reach.
+priv fn captor_fit(body: compendium_run.Body, mut arms: Arms, lift: RibLift, prop: grip.Prop, lhs: [HeldBar], rhs: [HeldBar]) -> (animation.Root, HeldBar, HeldBar) fails { data_tables.DataError } {
+    let l = ForearmProbe {}
+    let r = ForearmProbe {}
+    let a = prop.shapes[0]
+    let b = prop.shapes[1]
+    let at = a.a.lerp(a.b, 0.5).lerp(b.a.lerp(b.b, 0.5), 0.5)
+    let cost = std.f32.INFINITY
+    let best: Option<(animation.Root, HeldBar, HeldBar)> = .None
+    for i in 0..72 {
+        let yaw = i.to_f32() * std.f32.PI / 36.0
+        for j in 5..=30 {
+            let distance = j.to_f32() * 0.03
+            let place = animation.Root { x: at.x + std.f32.sin(yaw) * distance, z: at.z + std.f32.cos(yaw) * distance, yaw }
+            let away = place.x * place.x + place.z * place.z
+            if away >= cost { continue }
+            let .Some(left) = forearm_fit(body, mut arms, lift, arms.left, lhs, place, mut l) else { continue }
+            let .Some(right) = forearm_fit(body, mut arms, lift, arms.right, rhs, place, mut r) else { continue }
+            cost = away
+            best = .Some((place, left, right))
+        }
+    }
+    best ?? fail data_tables.make_error("USE-3: ${lhs.len()}, ${rhs.len()} grips, ${l.count}, ${r.count} fits, closest wrists ${l.miss * 1000.0} and ${r.miss * 1000.0} mm, least strains ${l.strain}, ${r.strain}")
+}
+
+pub fn forearm(kit: authoring.Kit, source: ForearmSource, name: str, clear: (armature.Pose) -> bool) -> Palms fails { data_tables.DataError } {
+    if name != "shield_held" || source.kind != name || source.left != "captor.forearm_left" || source.right != "captor.forearm_right" {
+        fail data_tables.make_error("Missing captive forearm sites")
+    }
+    let rig: view armature.Skeleton = kit.rig
+    let body = compendium_run.Body.of(rig)?
+    let arms = Arms.of(rig, kit.hand("l")?, kit.hand("r")?)?
+    let lift = RibLift.of(rig, body)?
+    let left = compendium_hand.Hand.of(rig, "l")?
+    let right = compendium_hand.Hand.of(rig, "r")?
+    let prop = source.support()?
+    let lhs = forearm_choices(left, rig, prop, 0)?
+    let rhs = forearm_choices(right, rig, prop, 1)?
+    let (place, a, b) = captor_fit(body, mut arms, lift, prop, lhs, rhs)?
+    let steps = std.f32.round(FRAMES_A_SECOND / BREATHS_A_SECOND).to_u64()
+    let end = steps.to_f32() * STEP
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true, step: STEP, count: steps + 1, width: rig.dofs.len()
+        angles: [], roots: [], events: [], held: []
+        contacts: [animation.Contact { foot, from: 0.0, to: end } for foot in [0u32, 1u32]]
+    }
+    let base = rig.rest_angles()
+    left.write(rig, a.digits, mut base)
+    right.write(rig, b.digits, mut base)
+    let pose = rig.rest_pose()
+    let (miss, worst, depth) = (0.0f32, 0.0f32, 0.0f32)
+    let (lost, crossing, skin): (u64, u64, u64) = (0, 0, 0)
+    arms.playing = true
+    for i in 0..steps {
+        let angles = base.clone()
+        lift.apply(mut angles, breath(i.to_f32() * STEP))
+        place.place(rig, mut angles)
+        rig.apply(angles, mut pose)
+        for (index, grip) in [(arms.left, a), (arms.right, b)] {
+            let (off, strain, open) = stationary_arm(body, mut arms, index, mut angles, mut pose, grip.wrist)
+            miss = std.f32.max(miss, off)
+            worst = std.f32.max(worst, strain)
+            if !open || !thrust_clear(body, pose, arms, index) { crossing += 1 }
+        }
+        rig.apply(angles, mut pose)
+        if i == 0 && !clear(pose) { skin += 1 }
+        let l = left.grasp(rig, pose, pose.global[left.wrist.to_u64()], prop, 0)
+        let r = right.grasp(rig, pose, pose.global[right.wrist.to_u64()], prop, 1)
+        for grip in [l, r] {
+            if !grip.valid() { lost += 1 }
+            depth = std.f32.max(depth, std.f32.max(grip.depth, grip.skin_depth))
+        }
+        for value in angles { clip.angles.push(value) }
+        clip.roots.push(animation.Root {})
+    }
+    for i in 0..clip.width { clip.angles.push(clip.angles[i]) }
+    clip.roots.push(animation.Root {})
+    let report: Vec<str> = [
+        "HAND-4: two forearm contacts ${source.ld * 1000.0}, ${source.rd * 1000.0} mm. use.py bar_grip local half-span 0.2 m, both measured against both grips"
+        "USE-5: ${lhs.len()}, ${rhs.len()} grips. Foot centre ${place.x}, ${place.z}, yaw ${place.yaw / DEGREE} degrees"
+        "UPPER-6: resting breath 16 per minute, 2 mm chest, 41% inhale"
+        "UPPER-1/3: reach ${arms.longest * 100.0}%, wrist miss ${miss * 1000.0} mm, $crossing forearm crossings"
+        "USE-3: peak strain $worst. HAND-5/6: maximum depth ${depth * 1000.0} mm, $lost failed holds, $skin initial digit crossings"
+        POLE_SOURCE
+    ]
+    let is_solved = miss < EXACT && arms.error < EXACT && arms.longest <= REACH_SHARE && worst <= 1.0 && crossing == 0 && lost == 0 && skin == 0
+    Palms { clip: move clip, report: move report, is_solved }
+}
