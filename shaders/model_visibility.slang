@@ -5,21 +5,31 @@
 [[vk::binding(0, 1)]] [format("r32f")] WTexture2D<float> next_depth : register(u0);
 [[vk::binding(1, 1)]] Texture2D<float> depth_cells : register(t1);
 
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void reduce_depth(uint2 cell : SV_DispatchThreadID) {
+[[vk::binding(2, 1)]] DepthTexture2D camera_depth : register(t2);
+
+[ForceInline] void reduce_cells(uint2 cell, bool first_level) {
     uint2 size, previous;
     next_depth.GetDimensions(size.x, size.y);
     if (any(cell >= size)) return;
-    depth_cells.GetDimensions(previous.x, previous.y);
+    if (first_level) camera_depth.GetDimensions(previous.x, previous.y);
+    else depth_cells.GetDimensions(previous.x, previous.y);
     uint2 first = (cell * previous) / size;
     uint2 end = ((cell + 1) * previous + size - 1) / size;
     float farthest = 1;
     for (uint y = first.y; y < end.y; ++y)
         for (uint x = first.x; x < end.x; ++x)
-            farthest = min(farthest, depth_cells.Load(int3(x, y, 0)));
+            farthest = min(farthest, first_level ? camera_depth[uint2(x, y)] : depth_cells.Load(int3(x, y, 0)));
     next_depth.Store(cell, farthest);
 }
+
+// Metal distinguishes the camera depth attachment from a single-channel image.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void reduce_camera_depth(uint2 cell : SV_DispatchThreadID) { reduce_cells(cell, true); }
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void reduce_depth(uint2 cell : SV_DispatchThreadID) { reduce_cells(cell, false); }
 
 // The first and last world-space corner, followed by the original row number.
 struct Candidate { float3 low; uint row; float3 high; uint unused; };
