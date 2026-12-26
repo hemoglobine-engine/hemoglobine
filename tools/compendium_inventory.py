@@ -17,6 +17,18 @@ def sources(creature):
     if gaits.exists():
         for gait in json.loads(gaits.read_bytes())["gaits"]:
             names[gait["name"]] = clips.gait_clips(gait)
+    # A state may normally mirror a left gait. Once a dedicated
+    # right-side clip exists, audit it alongside the authored direction.
+    if creature == clips.HUMAN:
+        state = json.loads((folder/"humanoid.states.json").read_bytes())
+        direct = clips.compendium_names()
+        for space in state["spaces"]:
+            for sample in space["samples"]:
+                name = sample.get("gait", "")
+                if name.endswith("_r") and name in direct and name not in names:
+                    left = name[:-1]+"l"
+                    if left in names and name not in names[left]:
+                        names[left].append(name)
     return names
 
 
@@ -61,7 +73,7 @@ def main():
             total += len(names)
             stored += sum(counts.values())
             print(creature, len(names), "sources", dict(sorted(counts.items())))
-        extras = clips.compendium_names() - set(sources(clips.HUMAN))
+        extras = clips.compendium_names() - {name for group in sources(clips.HUMAN).values() for name in group}
         for name in sorted(extras):
             writer.writerow([clips.HUMAN, "(example)", name, state(clips.HUMAN, name)])
     print(f"{registered}/{total} sources have current candidate records for all variants, {stored} clips, {len(extras)} separate examples")
