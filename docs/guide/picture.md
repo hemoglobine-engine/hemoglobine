@@ -478,7 +478,13 @@ The inspector loads the models and decodes each distinct texture with the same r
 
 ## Graphics quality
 
-A game can choose a preset with `app.renderer.set_quality(.High)` between frames. The build profile writes its name to `Resources/quality.txt`. At startup `HEMOGLOBINE_QUALITY` takes precedence over that file. A menu can change the choice later. Room saves the selected preset and treats its resolution setting as an upper limit. Room’s `--share` sets the render scale explicitly.
+A game can choose a preset with `app.renderer.set_quality(.High)` between frames. At startup the engine reads `HEMOGLOBINE_QUALITY` if set, otherwise the packaged build profile in `Resources/quality.txt`. The names are `low`, `medium`, `high` and `highest`. Without a preset it uses `Scene`.
+
+Interactive Room then loads its saved settings, including the quality choice when present. Scripts and `--shot` skip saved settings. Room starts at the smaller of the preset scale and the menu’s resolution limit.
+
+- `--share P` overrides both limits with P percent for this launch. Changing quality or resolution in the menu or cycling resolution with R replaces that override.
+- `--goal MS` lets the game lower the scale and recover up to the chosen limit. The frame time goal remains active across menu changes.
+- `--fps` turns on the counter for this launch. Editing other settings leaves the saved counter preference alone. Changing the counter in the menu or with P saves that choice.
 
 | Preset | Sun cascade side | Sky directions refreshed per frame | Initial render scale | Cloud volume | Diffuse probes and volume fog |
 |---|---:|---:|---:|---|---|
