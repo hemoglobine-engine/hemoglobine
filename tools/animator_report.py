@@ -23,7 +23,7 @@ def gates(checker, motion, verbose):
     return status
 
 
-def support(checker, motion, intervals, turn=None, plot=None):
+def support(checker, motion, intervals, turn=None, plot=None, drive=None):
     frames, ground = motion["frames"], motion["ground"]
     axes = motion["axes"]
     down = {side: [False] * len(frames) for side in "lr"}
@@ -46,6 +46,8 @@ def support(checker, motion, intervals, turn=None, plot=None):
     status = compare_plan(checker, motion["playback"], down, intervals, motion["loop"])
     if turn is not None:
         status = max(status, check_turn(checker, motion, down, turn, plot))
+    if drive is not None:
+        status = max(status, check_terrain(checker, motion, json.loads(drive.read_text()), down))
     return status
 
 
@@ -219,7 +221,7 @@ def check_turn(checker, motion, down, target, plot):
     return status
 
 
-def check_terrain(checker, motion, drive):
+def check_terrain(checker, motion, drive, down):
     """Compare table 8-1 or 8-2 with measured joints, keeping the entire path in the gates."""
     series, frames, ground = motion["playback"], motion["frames"], motion["ground"]
     if (drive["fps"] != motion["fps"] or drive["settle"] != series[0]["step"]
@@ -250,6 +252,27 @@ def check_terrain(checker, motion, drive):
 
         def inside(point):
             return 0 <= drive["ramp_z"] - point[2] <= drive["length"]
+    # GATE-19 uses world Y over 2% to 28% of a stride. Show the
+    # elevation traversed during the same measured interval. Keep the
+    # untouched world-space gate and its original result above.
+    starts = [[a for a, _ in checker["runs"](down[s]) if a] for s in "lr"]
+    periods = [b - a for side in starts for a, b in zip(side, side[1:])]
+    if periods:
+        stride = sum(periods) / len(periods)
+        intervals = [(round(a + .02 * stride), round(a + .28 * stride))
+                     for side in starts for a in side if a + .3 * stride < len(series)]
+        if intervals:
+            def surface(i):
+                z = series[i]["root"][2]
+                if flight:
+                    steps = 1 + (forward * (z - series[0]["root"][2]) - lo) / flight["depth"]
+                    return flight["rise"] * min(flight["count"], max(0, steps))
+                return drive["height"] * min(1, max(0, (drive["ramp_z"] - z) / drive["length"]))
+
+            change, a, b = min((frames[b]["pelvis"][1] - frames[a]["pelvis"][1], a, b)
+                               for a, b in intervals)
+            print(f"  GATE-19 interval {a}-{b}, world pelvis {change*1000:+.1f} mm, "
+                  f"course elevation {(surface(b)-surface(a))*1000:+.1f} mm")
     table = checker["TABLES"][row]
     values, middle, lean, pitch, clearance = [], [], [], [], []
     for i, (p, f) in enumerate(zip(series, frames)):
@@ -322,9 +345,7 @@ def report(checker, path, args, sweep=False, turn=None, drive=None):
         print("FAIL  MOVE-6  walking and running feet mixed")
         status = max(1, status)
     plot = path.with_suffix(".yaw.svg") if args.plot_turns and turn is not None else None
-    status = max(status, support(checker, motion, args.intervals, turn, plot))
-    if drive is not None:
-        status = max(status, check_terrain(checker, motion, json.loads(drive.read_text())))
+    status = max(status, support(checker, motion, args.intervals, turn, plot, drive))
     if args.before_ground:
         heights = {height for ground in motion["ground"] for height in ground.values()}
         if len(motion.get("before_ground", [])) != len(playback) or len(heights) != 1:
