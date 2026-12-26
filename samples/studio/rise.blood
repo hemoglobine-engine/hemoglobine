@@ -1,0 +1,168 @@
+namespace studio
+
+// JUMP-9 [R35], sit-up first. UPPER-8 [U14] quick reach and
+// UPPER-15 [U27] controlled trunk transfer. The recording gives
+// only the overall 6 s for this route, not the intermediate times.
+priv const HAND_TIME: f64 = 0.63
+priv const RISE_TIME: f64 = 1.6
+
+priv fn rise_smooth(fraction: f64) -> f32 {
+    let x = std.f64.clamp(fraction, 0.0, 1.0)
+    (x * x * (3.0 - 2.0 * x)).to_f32()
+}
+
+priv fn rise_reach(fraction: f64) -> f32 {
+    let x = std.f64.pow(std.f64.clamp(fraction, 0.0, 1.0), 0.8)
+    (x * x * x * (x * (x * 6.0 - 15.0) + 10.0)).to_f32()
+}
+
+priv struct BracePrint {
+    home: armature.Transform
+    goal: math.Vec3
+    pivot: math.Vec3
+    inward: f32
+    surface: Vec<math.Vec3> = []
+    first: f32 = 0.0
+    last: f32 = 0.0
+    arrival: [math.Quat; 3] = [math.Quat.IDENTITY; 3]
+    departure: [math.Quat; 3] = [math.Quat.IDENTITY; 3]
+}
+
+// POSE-1/2. Take both hands back one measured forearm, outside
+// the trunk on their own side. The hand points between forward and
+// inward. Keep the first skin contact as a pivot throughout loading.
+priv fn FloorSkin.brace_print(skin: FloorSkin, body: compendium_run.Body, base: armature.Pose, i: u64) -> BracePrint {
+    let side: view compendium_run.Side = body.sides[i]
+    let home = base.global[side.hand.to_u64()]
+    let sign: f32 = if i == 0 { -1.0 } else { 1.0 }
+    let goal = home.p.add(math.Vec3.Z.scale(body.sheet.forearm.to_f32()))
+    goal.x = 2.0 * sign * body.sheet.shoulder_half.to_f32()
+    let contact = skin.lowest(body.rig, base, skin.arms[i])
+    let print = BracePrint { home, goal, pivot: contact.sub(home.p), inward: sign * std.f32.PI / 4.0 }
+    for j in skin.arms[i] {
+        let w = skin.surface.weights[j]
+        for k in 0..4 {
+            if w.share[k] > 0.0 && body.rig.under(w.bone[k], side.hand) {
+                print.surface.push(skin_point(body.rig, base, skin.surface, j).sub(home.p))
+                break
+            }
+        }
+    }
+    move print
+}
+
+priv fn BracePrint.target(print: BracePrint, roll: f32) -> (math.Vec3, math.Quat) {
+    let yaw = math.Quat.from_rotation_y(print.inward)
+    let tilt = math.Quat.from_rotation_x(-roll)
+    let target = print.goal.add(yaw.mul_vec3(print.pivot.sub(tilt.mul_vec3(print.pivot))))
+    let grip = yaw.mul(tilt).mul(print.home.q)
+    let shift = grip.mul(print.home.q.conjugate())
+    for p in print.surface { target.y = std.f32.max(target.y, -shift.mul_vec3(p).y) }
+    (target, grip)
+}
+
+// RIG-5. At each end of the hand load, find the pitch between
+// horizontal and vertical giving the most remaining arm travel.
+priv fn BracePrint.fit(print: BracePrint, body: compendium_run.Body, mut pose: armature.Pose, i: u64) -> f32 {
+    let (angle, best) = (0.0f32, std.f32.INFINITY)
+    for n in 0..=90 {
+        let pitch = n.to_f32() * std.f32.PI / 180.0
+        let (wrist, grip) = print.target(pitch)
+        let (miss, share) = body.brace(mut pose, i, wrist, grip)
+        if miss < 0.001 && share < best { best = share; angle = pitch }
+    }
+    let (wrist, grip) = print.target(angle)
+    let _ = body.brace(mut pose, i, wrist, grip)
+    angle
+}
+
+priv fn FloorSkin.root_at(skin: FloorSkin, body: compendium_run.Body, first: armature.Pose, seat: armature.Pose, time: f64) -> armature.Pose {
+    let rise = rise_smooth((time - HAND_TIME) / RISE_TIME)
+    let pose = first.clone()
+    pose.local[0] = first.local[0].slerp(seat.local[0], rise)
+    body.rig.globals(mut pose)
+    for _ in 0..6 {
+        body.heel_line(mut pose, first)
+        let low = skin.lowest(body.rig, pose, skin.seat)
+        if std.f32.abs(low.y) < 1.0e-6 { break }
+        pose.root.y -= low.y
+        body.rig.globals(mut pose)
+    }
+    move pose
+}
+
+priv fn FloorSkin.sit_up(skin: FloorSkin, body: compendium_run.Body, first: armature.Pose, seat: armature.Pose, prints: [BracePrint], time: f64) -> armature.Pose fails { data_tables.DataError } {
+    if time <= 0.0 { return first.clone() }
+    let reach = rise_reach(time / HAND_TIME)
+    let load = rise_smooth((time - HAND_TIME) / (RISE_TIME - HAND_TIME))
+    let release = rise_reach((time - RISE_TIME) / HAND_TIME)
+    let pose = skin.root_at(body, first, seat, time)
+    for _ in 0..6 {
+        for i in 0..2 {
+            let side: view compendium_run.Side = body.sides[i]
+            if reach < 1.0 || release > 0.0 {
+                // POSE-7 and UPPER-8. In the unloaded reach, curve the
+                // rotations between the measured endpoints. This avoids
+                // an instantaneous twist while the elbow is straight.
+                let bones = [side.upper_arm, side.lower_arm, side.hand]
+                for k in 0..3 {
+                    let index = bones[k].to_u64()
+                    pose.local[index] = if reach < 1.0 { first.local[index].slerp(prints[i].arrival[k], reach) }
+                        else { prints[i].departure[k].slerp(seat.local[index], release) }
+                }
+                body.rig.globals(mut pose)
+                for _ in 0..5 {
+                    let bottom = skin.lowest(body.rig, pose, skin.arms[i])
+                    if bottom.y >= -1.0e-6 { break }
+                    let shoulder = pose.global[side.upper_arm.to_u64()].p
+                    let delta = bottom.z - shoulder.z
+                    if std.f32.abs(delta) < 1.0e-6 { break }
+                    body.rest_shoulder(mut pose, side, std.f32.atan(bottom.y / delta))
+                }
+            } else {
+                let pitch = prints[i].first + (prints[i].last - prints[i].first) * load
+                let (wrist, grip) = prints[i].target(pitch)
+                let (miss, _) = body.brace(mut pose, i, wrist, grip)
+                if miss > 0.001 { fail data_tables.make_error("UPPER-1: $miss m wrist miss at $time") }
+            }
+        }
+        body.rig.globals(mut pose)
+        let low = skin.lowest(body.rig, pose, skin.seat)
+        if std.f32.abs(low.y) < 1.0e-6 { break }
+        pose.root.y -= low.y
+        body.rig.globals(mut pose)
+        body.heel_line(mut pose, first)
+    }
+    move pose
+}
+
+fn FloorSkin.rising(skin: FloorSkin, body: compendium_run.Body, first: armature.Pose, seat: armature.Pose, name: str) -> animation.Clip needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let seconds = HAND_TIME + RISE_TIME
+    let spans = std.f64.ceil(seconds * LEAST_RATE).to_u64()
+    let prints = [skin.brace_print(body, first, i) for i in 0..2]
+    let start = first.clone()
+    let finish = skin.root_at(body, first, seat, RISE_TIME)
+    for i in 0..2 {
+        prints[i].first = prints[i].fit(body, mut start, i)
+        prints[i].last = prints[i].fit(body, mut finish, i)
+        let side: view compendium_run.Side = body.sides[i]
+        let bones = [side.upper_arm, side.lower_arm, side.hand]
+        for j in 0..3 {
+            prints[i].arrival[j] = start.local[bones[j].to_u64()]
+            prints[i].departure[j] = finish.local[bones[j].to_u64()]
+        }
+        std.sys.Stdio.eprintln("  RIG-5: wrist roll ${prints[i].first} to ${prints[i].last} radians")
+    }
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: body.rig.name.clone(), loops: false
+        step: (seconds / spans.to_f64()).to_f32(), width: body.rig.dofs.len(), count: spans + 1
+        angles: [], roots: [], events: [], held: []
+        contacts: [animation.Contact { foot, from: 0.0, to: seconds.to_f32() } for foot in [0u32, 1u32]]
+    }
+    for i in 0..=spans {
+        let pose = skin.sit_up(body, first, seat, prints, seconds * i.to_f64() / spans.to_f64())?
+        for angle in body.rig.angles_of(pose) { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    move clip
+}
