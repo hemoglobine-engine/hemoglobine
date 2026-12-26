@@ -1,0 +1,178 @@
+namespace studio
+
+// Generate the recipient once from the same measured body,
+// transform both material points into the actor's frame, then solve
+// against that motion. No motion is read out of the stored library.
+@derive(std.Json) priv struct Restraint { kind: str, action: str, distance: f32, left: str, right: str }
+
+@derive(Copy) priv struct HoldTiming {
+    rate: f32, touch: u64, release: u64, count: u64
+}
+
+priv fn HoldTiming.of() -> HoldTiming {
+    // UPPER-13. Long end of a light wind-up and swing. The held
+    // interval fits the 3 s paired clock with a 1.5–2.4 s replay.
+    let rate = (2.0 * LEAST_RATE).to_f32()
+    let touch = std.f32.round(rate * (0.2 + 0.4)).to_u64()
+    let steps = std.f32.round(rate * 3.0).to_u64()
+    HoldTiming { rate, touch, release: steps - touch, count: steps + 1 }
+}
+
+priv fn HoldTiming.rest(timing: HoldTiming, body: compendium_run.Body, gait: compendium_run.WalkGait, victim: bool) -> armature.Pose fails { data_tables.DataError } {
+    let stance = compendium_run.Standing {}
+    // UPPER-7. A paired contact is a short fidget, without a
+    // transfer onto a new leg. Center the load on the two soles.
+    stance.support = (compendium_run.STANDING_SECONDS / 2.0 - 7.5) / (2.0 * compendium_run.STANDING_SECONDS)
+    stance.sway = if victim { 0.5 } else { 0.0 }
+    stance.pose(body, gait)?
+}
+
+priv fn HoldTiming.pose(timing: HoldTiming, body: compendium_run.Body, base: armature.Pose, i: u64, patient: bool) -> armature.Pose fails { data_tables.DataError } {
+    let pose = base.clone()
+    // UPPER-6. Put the turn of the breath inside the controller
+    // replay interval. Match the normalized rise on its two edges.
+    let restart = 1.5
+    let end = timing.release.to_f64() / timing.rate.to_f64()
+    let peak = if patient { restart + 0.41 * (end - restart) }
+        else { restart + 0.59 * (end - restart) }
+    let start = if patient { 0.41 } else { 1.0 }
+    let phase = std.f64.rem_euclid(start + (i.to_f64() / timing.rate.to_f64() - peak) / compendium_run.SEATED_PERIOD, 1.0)
+    body.breathe_at(mut pose, phase)?
+    move pose
+}
+
+priv fn HoldTiming.recipient(timing: HoldTiming, body: compendium_run.Body, gait: compendium_run.WalkGait) -> animation.Clip fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let base = timing.rest(body, gait, true)?
+    let end = (timing.count - 1).to_f32() / timing.rate
+    let victim = animation.Clip {
+        name: "choked", skeleton: rig.name.clone(), loops: false
+        step: 1.0 / timing.rate, width: rig.dofs.len(), count: timing.count
+        angles: [], roots: [], events: [], held: []
+        contacts: [animation.Contact { foot, from: 0.0, to: end } for foot in [0u32, 1u32]]
+    }
+    // UPPER-14. Initial contact moves the trunk, then its neighbours.
+    // Apply only the recoil the supported stance can absorb.
+    let hit = body.hit_distance(base, math.Vec3.Z, 1.0 / timing.rate.to_f64())?
+    for i in 0..timing.count {
+        let pose = timing.pose(body, base, i, true)?
+        let elapsed = (i.to_f64() - timing.touch.to_f64()) / timing.rate.to_f64()
+        if elapsed > 0.0 && elapsed < compendium_run.FLINCH_SECONDS {
+            pose = body.flinch(pose, math.Vec3.Z.scale(hit), elapsed)
+        }
+        for angle in rig.angles_of(pose) { victim.angles.push(angle) }
+        victim.roots.push(animation.Root {})
+    }
+    move victim
+}
+
+priv fn HoldTiming.actor(timing: HoldTiming, body: compendium_run.Body, skin: FloorSkin, gait: compendium_run.WalkGait, victim: animation.Clip, source: Restraint, folder: str) -> animation.Clip needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let actor = timing.rest(body, gait, false)?
+    let partner = rig.rest_pose()
+    let place = armature.Transform { p: math.Vec3.NEG_Z.scale(source.distance), q: math.Quat.IDENTITY }
+    let bases: Vec<Vec<f32>> = []
+    for i in 0..timing.count { bases.push(rig.angles_of(timing.pose(body, actor, i, false)?)) }
+    victim.pose_at(rig, timing.touch.to_f32() * victim.step, mut partner)
+    let hands: Vec<Dressing> = [Dressing.of(rig, skin, partner, source.left, 0, true)?, Dressing.of(rig, skin, partner, source.right, 1, true)?]
+    let result = victim.clone()
+    for side in 0..2 {
+        victim.pose_at(rig, timing.touch.to_f32() * victim.step, mut partner)
+        let contact = partner.clone()
+        let h = hands[side].clone()
+        // HAND-1. Mirror only the material point when searching the
+        // opposite side. Its wrist and elbow are solved independently.
+        let preferred = h.mark.at(rig, skin, contact)
+        if side == 1 {
+            preferred = hands[0].mark.at(rig, skin, contact)
+            let l = contact.global[body.sides[0].upper_arm.to_u64()].p.x
+            let r = contact.global[body.sides[1].upper_arm.to_u64()].p.x
+            preferred.x = l + r - preferred.x
+        }
+        let options = h.patch(skin, rig, contact, preferred)?
+        let probe = ContactProbe.of(h, body, contact, place)
+        let tested: u64 = 0
+        let found = false
+        for mark in options {
+            h.mark = mark
+            let at = h.target(rig, skin, contact, place)
+            let rolls = probe.rolls(h, at)
+            if rolls.is_empty() { continue }
+            let targets: Vec<armature.Transform> = []
+            for i in 0..timing.count {
+                victim.pose_at(rig, i.to_f32() * victim.step, mut partner)
+                targets.push(h.target(rig, skin, partner, place))
+            }
+            tested += 1
+            if tested % 10 == 0 { std.sys.Stdio.eprintln("HAND-2: trying site $tested on side $side, ${rolls.len()} clear rolls") }
+            let made = first_person_reload.press(body, h.hand, h.palm, bases, targets, timing.touch, timing.release, timing.rate, source.action, true, rolls) catch { _ => continue }
+            if !made.is_solved { continue }
+            for line in made.report { std.sys.Stdio.eprintln(line) }
+            result = move made.clip
+            for i in 0..result.count {
+                for d in 0..result.width { bases[i][d] = result.angles[i * result.width + d] }
+            }
+            hands[side].mark = mark
+            found = true
+            break
+        }
+        std.sys.Stdio.eprintln("HAND-2: ${options.len()} marks and $tested eligible fits on side $side")
+        if !found { fail data_tables.make_error("HAND-5: no clear pressure path on side $side") }
+    }
+    result.events[0].name = "contact"
+    let played = Playing.of(result, timing.rate.to_f64())
+    let parts = played.spans / (timing.count - 1)
+    let pose = rig.rest_pose()
+    let rows: Vec<PressureSample> = []
+    let gap = 0.0f32
+    let overlaps: Vec<PairDepth> = []
+    let peak: u64 = 0
+    for i in 0..played.frames {
+        let t = played.time(i)
+        let touching = i >= parts * timing.touch && i <= parts * timing.release
+        victim.pose_at(rig, t, mut partner)
+        played.pose(rig, i, mut pose)
+        overlaps.push(pair_depth(rig, pose, partner, place, t))
+        if overlaps[i].depth > overlaps[peak].depth { peak = i }
+        for h in hands {
+            let target = h.target(rig, skin, partner, place)
+            let point = pose.global[h.hand.wrist.to_u64()].point(h.palm)
+            let row = PressureSample.at(t, body.sides[h.side].name, touching, point, target)
+            if touching { gap = std.f32.max(gap, row.gap) }
+            rows.push(move row)
+        }
+    }
+    if flag("--trace") {
+        std.sys.write_text("$folder/${source.action}.press.json", std.json.encode(rows))?
+        std.sys.write_text("$folder/${source.action}.overlap.json", std.json.encode(overlaps))?
+    }
+    std.sys.Stdio.eprintln("UPPER-3: most overlap between bodies ${std.json.encode(overlaps[peak])}")
+    std.sys.Stdio.eprintln("HAND-5: two moving sites, peak palm gap ${gap * 1000.0} mm")
+    if gap > 0.002 { fail data_tables.make_error("HAND-5: partner lost contact") }
+    if overlaps[peak].depth > 0.002 { fail data_tables.make_error("HAND-5: partner overlap") }
+    move result
+}
+
+fn compile_restraint(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let source: Restraint = data_tables.load(path)?
+    if source.kind != "restraint" || name != source.action || (name != "choke" && name != "choked") || source.distance <= 0.0 { fail data_tables.make_error("$name: bad paired restraint") }
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let skin = FloorSkin.load(assets, body)?
+    let timing = HoldTiming.of()
+    let victim = timing.recipient(body, gait)?
+    let clip = if name == "choked" { move victim } else { timing.actor(body, skin, gait, victim, source, folder)? }
+    let played = Playing.of(clip, timing.rate.to_f64())
+    let (a, b) = (rig.rest_pose(), rig.rest_pose())
+    clip.pose_at(rig, 1.5, mut a)
+    clip.pose_at(rig, timing.release.to_f32() * clip.step, mut b)
+    let drift = 0.0f32
+    for j in 0..rig.bones.len() { drift = std.f32.max(drift, a.global[j].p.distance(b.global[j].p)) }
+    std.sys.Stdio.eprintln("$name: maximum joint displacement on the paired clock replay ${1000.0 * drift} mm")
+    let inside = compendium_limits(rig, clip)
+    let (overlaps, hip_only) = body.capsule_report(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    let supported = skin.check_recovery(body, played, folder, name, 0, true)?
+    let clear = check_leg_skin(assets, body, played, true)?
+    (clip.encode(), drift <= 0.002 && inside && supported && clear && (overlaps.is_empty() || hip_only))
+}
