@@ -1,0 +1,289 @@
+namespace navigation_mesh
+
+// The solid parts of the world in upright columns, as in the documentation of Recast (recastnav.com, rcHeightfield).
+// `area` is the terrain kind and 1, or one of the two below. `surface` is the exact height in the middle of the cell, while `high` is rounded up.
+@derive(Copy) struct VoxelSpan { low: i32, high: i32, surface: f32, area: u8, next: u32 }
+
+// Too steep to stand on, or too narrow. A step over a floor belongs to the floor all the same.
+const BLOCKED: u8 = 0
+// The game has said that nobody walks here, or the water is too deep. No floor beside it changes that.
+priv const FORBIDDEN: u8 = 255
+
+fn is_walkable(area: u8) -> bool { area != BLOCKED && area != FORBIDDEN }
+
+fn area_of(terrain_kind: u8) -> u8 { if terrain_kind == UNWALKABLE { FORBIDDEN } else { std.num.min(terrain_kind, TERRAIN_KINDS - 1) + 1 } }
+
+struct Voxels {
+    size: u64 = 0
+    origin: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    cell_size: f32 = 1.0
+    cell_height: f32 = 1.0
+    merge_step: i32 = 0
+    columns: Vec<u32> = []
+    spans: Vec<VoxelSpan> = []
+    ground_corners: Vec<f32> = []
+    priv first_free: u32 = 0xFFFF_FFFF
+}
+
+fn Voxels.begin(mut voxels: Voxels, config: MeshConfig, origin: math.Vec2) {
+    voxels.size = config.tile_cells + config.border_cells() * 2
+    voxels.origin = origin
+    voxels.cell_size = config.cell_size
+    voxels.cell_height = config.cell_height
+    voxels.merge_step = config.step_cells()
+    reset(mut voxels.columns, voxels.size * voxels.size, NONE)
+    voxels.spans.clear()
+    voxels.first_free = NONE
+}
+
+fn Voxels.cell_center(voxels: Voxels, col: u64, row: u64) -> math.Vec2 {
+    math.Vec2.new(voxels.origin.x + (col.to_f32() + 0.5) * voxels.cell_size, voxels.origin.y + (row.to_f32() + 0.5) * voxels.cell_size)
+}
+
+// Spans that touch become one. The higher top gives the floor, but if it is too steep and no higher than a step over the other one, the floor stays open.
+priv fn Voxels.add_span(mut voxels: Voxels, column: u64, low: i32, high: i32, surface: f32, area: u8) {
+    let added = VoxelSpan { low, high, surface, area, next: NONE }
+    let before = NONE
+    let at = voxels.columns[column]
+    while at != NONE {
+        let span = voxels.spans[at.to_u64()]
+        if span.low > added.high { break }
+        if span.high < added.low {
+            before = at
+            at = span.next
+            continue
+        }
+        let is_close = (span.high - added.high).abs() <= voxels.merge_step
+        let is_higher = span.high > added.high || span.high == added.high && span.surface > added.surface
+        let (upper, lower) = if is_higher { (span.area, added.area) } else { (added.area, span.area) }
+        added.area = if upper == BLOCKED && is_close && is_walkable(lower) { lower } else { upper }
+        if is_higher { added.surface = span.surface }
+        added.low = std.num.min(added.low, span.low)
+        added.high = std.num.max(added.high, span.high)
+        voxels.spans[at.to_u64()].next = voxels.first_free
+        voxels.first_free = at
+        at = span.next
+    }
+    added.next = at
+    let place = voxels.first_free
+    if place == NONE {
+        place = voxels.spans.len().to_u32()
+        voxels.spans.push(added)
+    } else {
+        voxels.first_free = voxels.spans[place.to_u64()].next
+        voxels.spans[place.to_u64()] = added
+    }
+    if before == NONE { voxels.columns[column] = place } else { voxels.spans[before.to_u64()].next = place }
+}
+
+// The corners of a flat shape. A round solid has 20, and each cut adds one at most.
+const MAX_OUTLINE: u64 = 32
+
+struct Outline { points: [math.Vec3; 32] = [math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }; 32], count: u64 = 0 }
+
+fn Outline.push(mut outline: Outline, point: math.Vec3) {
+    if outline.count == MAX_OUTLINE { return }
+    outline.points[outline.count] = point
+    outline.count += 1
+}
+
+priv fn Outline.range(outline: Outline, along_x: bool) -> (f32, f32) {
+    let (low, high) = (std.f32.INFINITY, std.f32.NEG_INFINITY)
+    for k in 0..outline.count {
+        let value = if along_x { outline.points[k].x } else { outline.points[k].z }
+        low = std.f32.min(low, value)
+        high = std.f32.max(high, value)
+    }
+    (low, high)
+}
+
+priv fn Outline.heights(outline: Outline) -> (f32, f32) {
+    let (low, high) = (std.f32.INFINITY, std.f32.NEG_INFINITY)
+    for k in 0..outline.count {
+        low = std.f32.min(low, outline.points[k].y)
+        high = std.f32.max(high, outline.points[k].y)
+    }
+    (low, high)
+}
+
+// Sutherland and Hodgman, "Reentrant Polygon Clipping", 1974, with one line.
+priv fn Outline.cut(outline: Outline, along_x: bool, limit: f32, keeps_below: bool, mut out: Outline) {
+    out.count = 0
+    let sign: f32 = if keeps_below { 1.0 } else { -1.0 }
+    for k in 0..outline.count {
+        let a = outline.points[k]
+        let b = outline.points[if k + 1 == outline.count { 0 } else { k + 1 }]
+        let from_a = (limit - (if along_x { a.x } else { a.z })) * sign
+        let from_b = (limit - (if along_x { b.x } else { b.z })) * sign
+        if from_a >= 0.0 { out.push(a) }
+        if from_a > 0.0 && from_b < 0.0 || from_a < 0.0 && from_b > 0.0 { out.push(a.lerp(b, from_a / (from_a - from_b))) }
+    }
+}
+
+@derive(Copy) priv struct Plane { point: math.Vec3, slope: math.Vec2 }
+
+// The cells between two places along one side, or `.None` if they lie outside.
+priv fn Voxels.cell_range(voxels: Voxels, low: f32, high: f32, start: f32) -> Option<(u64, u64)> {
+    let count = voxels.size.to_f32()
+    let first = std.f32.floor((low - start) / voxels.cell_size)
+    let last = std.f32.floor((high - start) / voxels.cell_size)
+    if !(last >= 0.0 && first < count) { return .None }
+    .Some((std.f32.max(first, 0.0).to_u64(), std.f32.min(last, count - 1.0).to_u64()))
+}
+
+// Without a `bottom` it is a thin surface. A solid must reach into a cell to fill it, but a surface can also stand upright on its border.
+priv fn Voxels.add_outline(mut voxels: Voxels, outline: Outline, bottom: Option<f32>, area: u8, plane: Plane) {
+    let (half, strip, piece) = (Outline {}, Outline {}, Outline {})
+    let (min_z, max_z) = outline.range(false)
+    let .Some((first_row, last_row)) = voxels.cell_range(min_z, max_z, voxels.origin.y) else { return }
+    let least_width = voxels.cell_size * ROUNDING
+    for row in first_row..last_row + 1 {
+        let z = voxels.origin.y + row.to_f32() * voxels.cell_size
+        outline.cut(false, z, false, mut half)
+        half.cut(false, z + voxels.cell_size, true, mut strip)
+        let (min_x, max_x) = strip.range(true)
+        let .Some((first_col, last_col)) = voxels.cell_range(min_x, max_x, voxels.origin.x) else { continue }
+        for col in first_col..last_col + 1 {
+            let x = voxels.origin.x + col.to_f32() * voxels.cell_size
+            strip.cut(true, x, false, mut half)
+            half.cut(true, x + voxels.cell_size, true, mut piece)
+            if piece.count == 0 { continue }
+            if bottom.is_some() {
+                let (width, depth) = (piece.range(true), piece.range(false))
+                if width.1 - width.0 < least_width || depth.1 - depth.0 < least_width { continue }
+            }
+            let (low, high) = piece.heights()
+            let center = voxels.cell_center(col, row)
+            let surface = std.f32.clamp(plane.point.y + plane.slope.dot(center.sub(geometry.xz(plane.point))), low, high)
+            voxels.add_heights(row * voxels.size + col, bottom ?? low, high, surface, area)
+        }
+    }
+}
+
+priv fn Voxels.add_heights(mut voxels: Voxels, column: u64, low: f32, high: f32, surface: f32, area: u8) {
+    let first = std.f32.floor(low / voxels.cell_height + ROUNDING).to_i32()
+    let last = std.f32.ceil(high / voxels.cell_height - ROUNDING).to_i32()
+    voxels.add_span(column, first, std.num.max(last, first + 1), surface, area)
+}
+
+fn Voxels.add_solid(mut voxels: Voxels, solid: Solid, max_slope: f32) {
+    let area = if solid.slope.length() > max_slope { BLOCKED } else { area_of(solid.terrain_kind) }
+    voxels.add_outline(solid.outline(), .Some(solid.bottom), area, Plane { point: math.Vec3.new(solid.center.x, solid.top, solid.center.y), slope: solid.slope })
+}
+
+fn Voxels.add_triangle(mut voxels: Voxels, triangle: Triangle, terrain_kind: u8, max_slope: f32) {
+    let normal = triangle.b.sub(triangle.a).cross(triangle.c.sub(triangle.a))
+    let is_upright = normal.y.abs() < 1.0e-9
+    let slope = if is_upright { math.Vec2.ZERO } else { math.Vec2.new(-normal.x / normal.y, -normal.z / normal.y) }
+    let area = if is_upright || slope.length() > max_slope { BLOCKED } else { area_of(terrain_kind) }
+    let outline = Outline {}
+    outline.push(triangle.a)
+    outline.push(triangle.b)
+    outline.push(triangle.c)
+    voxels.add_outline(outline, .None, area, Plane { point: triangle.a, slope })
+}
+
+// The ground is a thin shell, so a tunnel or a cellar below it stays free. A height that is not finite is a hole.
+fn Voxels.add_ground<G: interfaces.Terrain + interfaces.SurfaceKinds>(mut voxels: Voxels, ground: G, config: MeshConfig) {
+    voxels.ground_corners.clear()
+    for row in 0..voxels.size + 1 { for col in 0..voxels.size + 1 {
+        voxels.ground_corners.push(ground.height(math.Vec2.new(voxels.origin.x + col.to_f32() * voxels.cell_size, voxels.origin.y + row.to_f32() * voxels.cell_size)))
+    } }
+    for row in 0..voxels.size { for col in 0..voxels.size {
+        let corners = voxels.corners_of(col, row)
+        let middle = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25
+        if !middle.is_finite() { continue }
+        let low = std.f32.min(std.f32.min(corners[0], corners[1]), std.f32.min(corners[2], corners[3]))
+        let high = std.f32.max(std.f32.max(corners[0], corners[1]), std.f32.max(corners[2], corners[3]))
+        let slope = math.Vec2.new(corners[1] + corners[3] - corners[0] - corners[2], corners[2] + corners[3] - corners[0] - corners[1]).scale(0.5 / voxels.cell_size)
+        let surface_kind = ground.kind(voxels.cell_center(col, row))
+        let terrain_kind: u8 = if surface_kind < TERRAIN_KINDS.to_u64() { config.kind_by_surface[surface_kind] } else { 0 }
+        let area = if slope.length() > config.body.max_slope { BLOCKED } else { area_of(terrain_kind) }
+        voxels.add_heights(row * voxels.size + col, low - voxels.cell_height, high, middle, area)
+    } }
+}
+
+priv fn Voxels.corners_of(voxels: Voxels, col: u64, row: u64) -> [f32; 4] {
+    let first = row * (voxels.size + 1) + col
+    [voxels.ground_corners[first], voxels.ground_corners[first + 1], voxels.ground_corners[first + voxels.size + 1], voxels.ground_corners[first + voxels.size + 2]]
+}
+
+// Where the ground lies above the water, the land is dry. A floor below the ground is dry too, also in a tunnel under a lake.
+fn Voxels.add_water<G: interfaces.Terrain>(mut voxels: Voxels, ground: G, config: MeshConfig) {
+    for row in 0..voxels.size { for col in 0..voxels.size {
+        let .Some(level) = ground.water_height(voxels.cell_center(col, row)) else { continue }
+        let corners = voxels.corners_of(col, row)
+        let bed = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25
+        if level <= bed { continue }
+        let at = voxels.columns[row * voxels.size + col]
+        while at != NONE {
+            let span = voxels.spans[at.to_u64()]
+            let depth = level - span.surface
+            if is_walkable(span.area) && depth > 0.0 && !(span.surface < bed - voxels.cell_height) {
+                if depth > config.body.max_wading_depth { voxels.spans[at.to_u64()].area = FORBIDDEN } else if config.water_kind is .Some(kind) { voxels.spans[at.to_u64()].area = area_of(kind) }
+            }
+            at = span.next
+        }
+    } }
+}
+
+// The three filters of the documentation of Recast, in its order: rcFilterLowHangingWalkableObstacles, rcFilterLedgeSpans, rcFilterWalkableLowHeightSpans.
+fn Voxels.filter(mut voxels: Voxels, config: MeshConfig) {
+    let (room, step) = (config.height_cells(), config.step_cells())
+    for column in 0..voxels.columns.len() { voxels.open_low_obstacles(column, step) }
+    for row in 0..voxels.size { for col in 0..voxels.size {
+        let at = voxels.columns[row * voxels.size + col]
+        while at != NONE {
+            let span = voxels.spans[at.to_u64()]
+            if is_walkable(span.area) && (voxels.ceiling_over(span) - span.high < room || voxels.is_ledge(col, row, span, room, step)) { voxels.spans[at.to_u64()].area = BLOCKED }
+            at = span.next
+        }
+    } }
+}
+
+// A curb that is too steep to stand on, but no higher than a step over a floor, belongs to that floor.
+priv fn Voxels.open_low_obstacles(mut voxels: Voxels, column: u64, step: i32) {
+    let below: Option<VoxelSpan> = .None
+    let at = voxels.columns[column]
+    while at != NONE {
+        let span = voxels.spans[at.to_u64()]
+        if span.area == BLOCKED { if below is .Some(floor) { if is_walkable(floor.area) && span.high - floor.high <= step { voxels.spans[at.to_u64()].area = floor.area } } }
+        below = .Some(span)
+        at = span.next
+    }
+}
+
+// The height of nothing above, and of nothing below. No world is that high.
+const FAR_UP: i32 = 0x3FFF_FFFF
+priv const FAR_DOWN: i32 = -0x3FFF_FFFF
+
+fn Voxels.ceiling_over(voxels: Voxels, span: VoxelSpan) -> i32 { if span.next == NONE { FAR_UP } else { voxels.spans[span.next.to_u64()].low } }
+
+const SIDE_COLS: [i64; 4] = [-1, 0, 1, 0]
+const SIDE_ROWS: [i64; 4] = [0, 1, 0, -1]
+
+// The floor ends at a drop beside it, or it goes over such a slope that its neighbours lie more than a step apart.
+priv fn Voxels.is_ledge(voxels: Voxels, col: u64, row: u64, span: VoxelSpan, room: i32, step: i32) -> bool {
+    let ceiling = voxels.ceiling_over(span)
+    let (lowest, highest) = (span.high, span.high)
+    for side in 0..4 {
+        let (next_col, next_row) = (col.to_i64() + SIDE_COLS[side], row.to_i64() + SIDE_ROWS[side])
+        if next_col < 0 || next_row < 0 || next_col >= voxels.size.to_i64() || next_row >= voxels.size.to_i64() { return true }
+        let at = voxels.columns[(next_row * voxels.size.to_i64() + next_col).to_u64()]
+        let floor = FAR_DOWN
+        loop {
+            let next_ceiling = if at == NONE { FAR_UP } else { voxels.spans[at.to_u64()].low }
+            if std.num.min(ceiling, next_ceiling) - std.num.max(span.high, floor) >= room {
+                if span.high - floor > step { return true }
+                if floor - span.high <= step {
+                    lowest = std.num.min(lowest, floor)
+                    highest = std.num.max(highest, floor)
+                }
+            }
+            if at == NONE { break }
+            floor = voxels.spans[at.to_u64()].high
+            at = voxels.spans[at.to_u64()].next
+        }
+    }
+    highest - lowest > step
+}

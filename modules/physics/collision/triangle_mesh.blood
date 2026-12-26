@@ -1,0 +1,158 @@
+namespace collision
+
+// A still surface of triangles with a front and no back: what comes from behind passes through. A wall that has to stop things from both sides needs two sides, as each closed model has.
+pub struct TriangleMesh { points: Vec<math.Vec3>, triangles: Vec<MeshTriangle>, has_materials: bool, tree: BoxHierarchy, pub bounds: math.Aabb }
+
+// Seen from the front the corners turn counterclockwise. `beside[k]` is the triangle across the edge from corner `k` to the next one.
+@derive(Copy) priv struct MeshTriangle { corners: [u32; 3], beside: [u32; 3], normal: math.Vec3, material: u8 }
+
+priv const OPEN_EDGE: u32 = 0xffff_ffff
+
+// Points of a mesh that lie nearer than this are one point: the default of `inVertexWeldDistance` of Jolt Physics (Jolt/Geometry/Indexify.h), in metres.
+priv const WELD_DISTANCE: f32 = 1.0e-4
+
+// One triangle with what lies across its edges: `beside[k]` is the normal across the edge from corner `k` to the next one, and zero where the surface ends.
+@derive(Copy) pub struct SurfaceTriangle { pub corners: [math.Vec3; 3], pub normal: math.Vec3, pub beside: [math.Vec3; 3] }
+
+// What a triangle answers when a convex thing touches it with some normal. `Level`: only the normal of the triangle itself counts. `Skipped`: the triangle across the edge has this touch.
+@derive(Copy, Eq) pub enum EdgeAnswer { Kept, Level, Skipped }
+
+// Two sides back to back are the edge of a sheet, where nothing lies across. `IsEdgeActive` of Jolt Physics (Jolt/Physics/Collision/ActiveEdges.h) takes the cosine of 179 degrees.
+priv const BACK_TO_BACK: f32 = -0.999848
+
+@derive(Copy, Eq, Hash) priv struct WeldKey { x: i64, y: i64, z: i64 }
+
+@derive(Copy, Eq, Hash) priv struct DirectedEdge { from: u32, to: u32 }
+
+// The corners of each triangle stand as in the models of the engine: clockwise, seen from the front. So the points and the indices of a model fit as they are.
+// `materials` has one entry for each triangle, or none. Triangles without an area are left out.
+pub fn TriangleMesh.new(points: [math.Vec3], indices: [u32], materials: Vec<u8> = []) -> TriangleMesh {
+    assert indices.len() % 3 == 0 && (materials.len() == 0 || materials.len() * 3 == indices.len())
+    let mesh = TriangleMesh { points: [], triangles: [], has_materials: materials.len() > 0, tree: BoxHierarchy {}, bounds: math.Aabb.EMPTY }
+    let places = mesh.weld(points)
+    let boxes: Vec<math.Aabb> = []
+    for i in 0..indices.len() / 3 {
+        let corners: [u32; 3] = [places[indices[i * 3].to_u64()], places[indices[i * 3 + 2].to_u64()], places[indices[i * 3 + 1].to_u64()]]
+        let (a, b, c) = (mesh.points[corners[0].to_u64()], mesh.points[corners[1].to_u64()], mesh.points[corners[2].to_u64()])
+        let normal = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+        if normal == math.Vec3.ZERO { continue }
+        mesh.triangles.push(MeshTriangle { corners, beside: [OPEN_EDGE; 3], normal, material: if mesh.has_materials { materials[i] } else { 0 } })
+        let box = math.Aabb { min: a.min(b).min(c), max: a.max(b).max(c) }
+        boxes.push(box)
+        mesh.bounds = joined_box(mesh.bounds, box)
+    }
+    mesh.find_neighbours()
+    mesh.tree = BoxHierarchy.new(boxes)
+    mesh
+}
+
+// The place of each point among the points that are left.
+priv fn TriangleMesh.weld(mut mesh: TriangleMesh, points: [math.Vec3]) -> Vec<u32> {
+    let places: Vec<u32> = Vec.with_capacity(points.len())
+    let known: Map<WeldKey, u32> = Map.with_capacity(points.len())
+    for p in points {
+        let cell = p.scale(1.0 / WELD_DISTANCE).round()
+        let key = WeldKey { x: cell.x.to_i64(), y: cell.y.to_i64(), z: cell.z.to_i64() }
+        if known.lookup(key) is .Some(place) {
+            places.push(place)
+            continue
+        }
+        let place = mesh.points.len().to_u32()
+        known.insert(key, place)
+        mesh.points.push(p)
+        places.push(place)
+    }
+    places
+}
+
+// Where more than two triangles meet, or two that do not face the same way, nobody can say what lies across. Such an edge counts as open.
+priv fn TriangleMesh.find_neighbours(mut mesh: TriangleMesh) {
+    let owners: Map<DirectedEdge, u32> = Map.with_capacity(mesh.triangles.len() * 3)
+    for i in 0..mesh.triangles.len() {
+        let corners = mesh.triangles[i].corners
+        for k in 0..3 {
+            let edge = DirectedEdge { from: corners[k], to: corners[(k + 1) % 3] }
+            let owner = if owners.contains(edge) { OPEN_EDGE } else { i.to_u32() }
+            owners.insert(edge, owner)
+        }
+    }
+    for i in 0..mesh.triangles.len() {
+        let corners = mesh.triangles[i].corners
+        for k in 0..3 {
+            let (from, to) = (corners[k], corners[(k + 1) % 3])
+            if (owners.lookup(DirectedEdge { from, to }) ?? OPEN_EDGE) == OPEN_EDGE { continue }
+            mesh.triangles[i].beside[k] = owners.lookup(DirectedEdge { from: to, to: from }) ?? OPEN_EDGE
+        }
+    }
+}
+
+pub fn TriangleMesh.triangle_count(mesh: TriangleMesh) -> u64 { mesh.triangles.len() }
+
+// `.None` if the mesh has no materials of its own.
+pub fn TriangleMesh.material(mesh: TriangleMesh, triangle: u64) -> Option<u8> { if mesh.has_materials { .Some(mesh.triangles[triangle].material) } else { .None } }
+
+pub fn TriangleMesh.triangle(mesh: TriangleMesh, triangle: u64) -> SurfaceTriangle {
+    let MeshTriangle { corners, beside, normal, .. } = mesh.triangles[triangle]
+    let out = SurfaceTriangle { corners: [mesh.points[corners[0].to_u64()], mesh.points[corners[1].to_u64()], mesh.points[corners[2].to_u64()]], normal, beside: [math.Vec3.ZERO; 3] }
+    for k in 0..3 { if beside[k] != OPEN_EDGE { out.beside[k] = mesh.triangles[beside[k].to_u64()].normal } }
+    out
+}
+
+// The triangles whose leaves touch a box in the axes of the mesh. Some of them lie beside it.
+pub fn TriangleMesh.search(mesh: TriangleMesh, box: math.Aabb) -> HierarchyWalk { mesh.tree.search(box) }
+
+// The triangles that a box can meet on its way, for a direction of the length 1.
+pub fn TriangleMesh.sweep(mesh: TriangleMesh, from: math.Vec3, direction: math.Vec3, half_size: math.Vec3, reach: f32) -> HierarchyWalk { mesh.tree.sweep(from, direction, half_size, reach) }
+
+// If a normal that leans out over an edge is real. On a floor of many triangles a thing that slides would else hang on the edges between them.
+// It follows `b2ClassifyNormal` of Box2D v3 (src/manifold.c), which does the same for a chain of lines: over an edge that sticks out, a normal may lean as far as the normal of the next triangle.
+pub fn SurfaceTriangle.answer_to(triangle: SurfaceTriangle, normal: math.Vec3) -> EdgeAnswer {
+    let answer = EdgeAnswer.Kept
+    let heights: [f32; 3] = [normal.dot(triangle.corners[0]), normal.dot(triangle.corners[1]), normal.dot(triangle.corners[2])]
+    let highest = std.f32.max(heights[0], std.f32.max(heights[1], heights[2]))
+    let is_touched: [bool; 3] = [false; 3]
+    let touched_count: u64 = 0
+    for k in 0..3 {
+        let longest = std.f32.max(triangle.corners[k].distance(triangle.corners[(k + 1) % 3]), triangle.corners[k].distance(triangle.corners[(k + 2) % 3]))
+        is_touched[k] = heights[k] >= highest - LEAN_LIMIT * longest
+        if is_touched[k] { touched_count += 1 }
+    }
+    for k in 0..3 {
+        let next = (k + 1) % 3
+        // A thing that touches a whole edge touches no other edge, and one that touches a corner touches both edges there.
+        let has_touch = if touched_count == 2 { is_touched[k] && is_touched[next] } else { is_touched[k] || is_touched[next] }
+        if !has_touch { continue }
+        let along = triangle.corners[next].sub(triangle.corners[k]).normalize_or_zero()
+        let outward = along.cross(triangle.normal)
+        if normal.dot(outward) <= LEAN_LIMIT { continue }
+        let other = triangle.beside[k]
+        if other == math.Vec3.ZERO || other.dot(triangle.normal) < BACK_TO_BACK { continue }
+        if other.dot(outward) <= LEAN_LIMIT { answer = .Level } else if normal.dot(along.cross(other)) > LEAN_LIMIT { return .Skipped }
+    }
+    answer
+}
+
+// Where a ray comes through the front, after Woop, Benthin and Wald, "Watertight Ray/Triangle Intersection" (2013). No ray slips through between two triangles with the same edge.
+fn SurfaceTriangle.find_ray_distance(triangle: SurfaceTriangle, from: math.Vec3, direction: math.Vec3) -> Option<f32> {
+    let size = direction.abs()
+    let main: u64 = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 }
+    let (first, second) = ((main + 1) % 3, (main + 2) % 3)
+    if coordinate(direction, main) < 0.0 { std.mem.swap(mut first, mut second) }
+    let along = 1.0 / coordinate(direction, main)
+    let (shear_x, shear_y) = (coordinate(direction, first) * along, coordinate(direction, second) * along)
+    let (x, y, z) = ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3])
+    for k in 0..3 {
+        let p = triangle.corners[k].sub(from)
+        let depth = coordinate(p, main)
+        x[k] = coordinate(p, first) - shear_x * depth
+        y[k] = coordinate(p, second) - shear_y * depth
+        z[k] = depth * along
+    }
+    let u = x[2] * y[1] - y[2] * x[1]
+    let v = x[0] * y[2] - y[0] * x[2]
+    let w = x[1] * y[0] - y[1] * x[0]
+    let sum = u + v + w
+    if u < 0.0 || v < 0.0 || w < 0.0 || sum <= 0.0 { return .None }
+    let distance = (u * z[0] + v * z[1] + w * z[2]) / sum
+    if distance > 0.0 { .Some(distance) } else { .None }
+}

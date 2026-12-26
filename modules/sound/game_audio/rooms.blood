@@ -1,0 +1,129 @@
+namespace game_audio
+
+// No source: a room fades out in this time before its reverb becomes another room.
+priv const ROOM_FADE_TIME: f32 = 0.1
+
+// A reverb of the mixer, and the zone that it sounds like. `volume` is the root of the share that the ear gets of the zone.
+@derive(Copy) priv struct RoomSlot { id: mixer.RoomId, zone: Option<u64> = .None, volume: f32 = 0.0, time_to_silence: f32 = 0.0 }
+
+// The zones of the level, and the reverbs for the ones that the ear gets the most of.
+struct RoomPlayer {
+    map: acoustics.ZoneMap
+    priv slots: Vec<RoomSlot>
+    priv ear_shares: Vec<f32> = []
+    priv shares: Vec<f32> = []
+    // The voice that has the next turn, and the rays that new sounds have taken since the last turn.
+    next_voice: u64 = 0
+    early_rays: u64 = 0
+}
+
+fn RoomPlayer.new(ids: [mixer.RoomId]) -> RoomPlayer { RoomPlayer { map: acoustics.ZoneMap.new(acoustics.Zones {}), slots: [RoomSlot { id } for id in ids] } }
+
+fn RoomPlayer.set_zones(mut rooms: RoomPlayer, zones: acoustics.Zones) {
+    rooms.map = acoustics.ZoneMap.new(zones)
+    rooms.ear_shares = Vec.filled(rooms.map.zone_count(), 0.0f32)
+    rooms.shares = Vec.filled(rooms.map.zone_count(), 0.0f32)
+    for slot in mut rooms.slots { slot.zone = .None }
+}
+
+// If the zone is one of those that the ear gets the most of, and there are as many of them as reverbs.
+priv fn RoomPlayer.is_wanted(rooms: RoomPlayer, zone: u64) -> bool {
+    let share = rooms.ear_shares[zone]
+    if share <= 0.0 { return false }
+    let louder = 0u64
+    for i in 0..rooms.ear_shares.len() { if rooms.ear_shares[i] > share || rooms.ear_shares[i] == share && i < zone { louder += 1 } }
+    louder < rooms.slots.len()
+}
+
+priv fn RoomPlayer.find_missing_zone(rooms: RoomPlayer) -> Option<u64> {
+    for zone in 0..rooms.ear_shares.len() {
+        if rooms.ear_shares[zone] <= 0.0 { continue }
+        let is_there = false
+        for slot in rooms.slots { if slot.zone == .Some(zone) { is_there = true } }
+        if !is_there && rooms.is_wanted(zone) { return .Some(zone) }
+    }
+    .None
+}
+
+fn RoomPlayer.step(mut rooms: RoomPlayer, board: SoundBoard, ear: math.Vec3, dt: f32) {
+    if rooms.slots.len() == 0 { return }
+    rooms.map.find_shares(ear, mut rooms.ear_shares)
+    for i in 0..rooms.slots.len() {
+        let slot = rooms.slots[i]
+        slot.time_to_silence = std.f32.max(slot.time_to_silence - dt, 0.0)
+        let is_wanted = if slot.zone is .Some(zone) { rooms.is_wanted(zone) } else { false }
+        if !is_wanted && slot.volume == 0.0 && slot.time_to_silence == 0.0 && rooms.find_missing_zone() is .Some(zone) && board.desk.set_room(slot.id, rooms.map.room(zone)) {
+            slot.zone = .Some(zone)
+            is_wanted = true
+        }
+        let volume = if is_wanted && slot.zone is .Some(zone) { std.f32.sqrt(rooms.ear_shares[zone]) } else { 0.0f32 }
+        if !is_near(volume, slot.volume) && board.desk.set_volume(slot.id.bus, volume, if volume == 0.0 { ROOM_FADE_TIME } else { dt }) {
+            slot.volume = volume
+            // Twice the time, because the output takes its orders in bursts.
+            if volume == 0.0 { slot.time_to_silence = 2.0 * ROOM_FADE_TIME }
+        }
+        rooms.slots[i] = slot
+    }
+}
+
+// How much of a sound at a place goes to each reverb. One that nobody hears gets nothing, so it costs nothing.
+fn RoomPlayer.levels_at(mut rooms: RoomPlayer, at: math.Vec3) -> [f32; 4] {
+    let levels: [f32; 4] = [0.0; 4]
+    if rooms.slots.len() == 0 || rooms.shares.len() == 0 { return levels }
+    rooms.map.find_shares(at, mut rooms.shares)
+    for i in 0..rooms.slots.len() { if rooms.slots[i].volume > 0.0 && rooms.slots[i].zone is .Some(zone) { levels[i] = std.f32.sqrt(rooms.shares[zone]) } }
+    levels
+}
+
+// The rooms of a level, for `Setup.room_count` and for the ways around a corner. It allocates, so call it when a level begins.
+pub fn Player.set_zones(mut player: Player, zones: acoustics.Zones) { player.rooms.set_zones(zones) }
+
+// A door opens or closes. The index is the one in `acoustics.Zones.openings`.
+pub fn Player.set_opening(mut player: Player, opening: u64, is_open: bool) { player.rooms.map.set_open(opening, is_open) }
+
+// It plays a sound that moves, as `Player.play_moving` does, and the walls count from its first moment. Without it a sound is free of
+// walls until `Player.trace_walls` has its turn for it.
+pub fn Player.play_in_world<W: interfaces.WorldQueries>(mut player: Player, world: W, walls: acoustics.Walls, cue: Cue, place: SoundPlace, extra_volume_db: f32 = 0.0) -> Option<PlayingSound> needs { platform.Rt } {
+    let path = acoustics.Path.new()
+    if player.space_of(cue) is .Some(space) { player.rooms.early_rays += path.trace(world, walls, player.rooms.map, player.listener.position, place.position, player.spaces[space.index].size) }
+    let (index, _) = player.play_placed(cue, place, extra_volume_db, 0.0, path)?
+    let voice = player.one_shot_voices[index].voice?
+    .Some(PlayingSound { index, voice })
+}
+
+// Call it once in each frame, and the walls of the world make the sounds with a space quieter and duller. The sounds take turns, so no
+// frame needs more rays than `ray_count` and the ones of `Player.play_in_world`. A turn needs `acoustics.RAYS_PER_TRACE`, so with a
+// smaller count no sound has a turn. No source: the default is enough for a few turns in each frame.
+// A thing that makes a sound itself must not lie in the layers of the walls, or it hides its own sound.
+pub fn Player.trace_walls<W: interfaces.WorldQueries>(mut player: Player, world: W, walls: acoustics.Walls, ray_count: u64 = 64) {
+    let (shot_count, loop_count) = (player.one_shot_voices.len(), player.loops.len())
+    let first_stream = shot_count + loop_count + player.engine_voices.len()
+    let count = first_stream + player.streams.len()
+    let rays = std.mem.replace(mut player.rooms.early_rays, 0)
+    for _ in 0..count {
+        if rays + acoustics.RAYS_PER_TRACE > ray_count { return }
+        let i = player.rooms.next_voice % count
+        player.rooms.next_voice = i + 1
+        let ear = player.listener.position
+        if i < shot_count {
+            let shot = player.one_shot_voices[i]
+            let .Some(space) = shot.space else { continue }
+            if shot.voice.is_none() || shot.end_time <= player.time { continue }
+            rays += player.one_shot_voices[i].follower.path.trace(world, walls, player.rooms.map, ear, shot.follower.place.position, player.spaces[space.index].size)
+        } else if i < shot_count + loop_count {
+            let looped = player.loops[i - shot_count]
+            if looped.space.is_none() || looped.voice.is_none() { continue }
+            rays += player.loops[i - shot_count].follower.path.trace(world, walls, player.rooms.map, ear, looped.follower.place.position, looped.size)
+        } else if i < first_stream {
+            let engine = player.engine_voices[i - shot_count - loop_count]
+            let .Some(space) = player.space_of_engine(engine) else { continue }
+            if engine.voice.is_none() { continue }
+            rays += player.engine_voices[i - shot_count - loop_count].follower.path.trace(world, walls, player.rooms.map, ear, engine.follower.place.position, player.spaces[space.index].size)
+        } else {
+            let stream: view StreamPlayer = player.streams[i - first_stream]
+            if stream.space.is_none() || stream.file.state != .Playing { continue }
+            let (position, size) = (stream.follower.place.position, stream.size)
+            rays += player.streams[i - first_stream].follower.path.trace(world, walls, player.rooms.map, ear, position, size)
+        }
+    }
+}

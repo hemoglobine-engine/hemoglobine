@@ -1,0 +1,171 @@
+namespace navigation_mesh
+
+// Cuts the floors of a tile into layers in which no floor lies over another one, as rcBuildLayerRegions in the documentation of Recast (recastnav.com).
+// First each row is cut into runs, and a run that alone continues a part of the row before joins it. Then parts that touch and never overlap become one layer.
+struct LayerBuilder {
+    priv runs: Vec<Run> = []
+    priv touch_counts: Vec<u32> = []
+    priv parts: Vec<Part> = []
+    priv touching: BitTable = BitTable {}
+    priv overlapping: BitTable = BitTable {}
+    priv covered: Vec<u64> = []
+    priv queue: Vec<u32> = []
+    // The area of each layer. Layer 0 is no layer.
+    layer_areas: Vec<u8> = []
+}
+
+@derive(Copy) priv struct Run { above: u32 = 0, count: u32 = 0, part: u32 = 0 }
+@derive(Copy) priv struct Part { area: u8, floor_count: u64 = 0, leaves_tile: bool = false, layer: u32 = 0, is_visited: bool = false }
+
+priv struct BitTable { words: u64 = 0, bits: Vec<u64> = [] }
+
+priv fn BitTable.begin(mut table: BitTable, count: u64) {
+    table.words = count / 64 + 1
+    reset(mut table.bits, table.words * count, 0)
+}
+
+priv fn BitTable.join(mut table: BitTable, a: u64, b: u64) {
+    table.bits[a * table.words + b / 64] = table.bits[a * table.words + b / 64] | 1u64 << (b % 64)
+    table.bits[b * table.words + a / 64] = table.bits[b * table.words + a / 64] | 1u64 << (a % 64)
+}
+
+priv fn BitTable.has(table: BitTable, a: u64, b: u64) -> bool { (table.bits[a * table.words + b / 64] >> (b % 64) & 1) != 0 }
+
+fn LayerBuilder.build(mut builder: LayerBuilder, mut floors: Floors, min_island_cells: u64) {
+    builder.cut_into_parts(mut floors)
+    builder.find_contacts(floors)
+    builder.remove_islands(min_island_cells)
+    builder.join_parts()
+    for floor in 0..floors.layers.len() { floors.layers[floor] = builder.parts[floors.layers[floor].to_u64()].layer }
+}
+
+priv fn LayerBuilder.cut_into_parts(mut builder: LayerBuilder, mut floors: Floors) {
+    let (first_cell, end_cell) = (floors.border, floors.border + floors.inner)
+    builder.parts.clear()
+    builder.parts.push(Part { area: BLOCKED })
+    for row in first_cell..end_cell {
+        builder.runs.clear()
+        reset(mut builder.touch_counts, builder.parts.len(), 0)
+        for col in first_cell..end_cell {
+            let (first, end) = floors.floors_in(col, row)
+            for floor in first..end {
+                let area = floors.areas[floor]
+                if area == BLOCKED { continue }
+                let run = builder.runs.len()
+                let west = floors.neighbor(floor, 0)
+                if col > first_cell && west != NONE && floors.areas[west.to_u64()] == area { run = floors.layers[west.to_u64()].to_u64() } else { builder.runs.push(Run {}) }
+                let north = floors.neighbor(floor, 3)
+                if row > first_cell && north != NONE && floors.areas[north.to_u64()] == area { builder.touch(run, floors.layers[north.to_u64()]) }
+                floors.layers[floor] = run.to_u32()
+            }
+        }
+        for k in 0..builder.runs.len() {
+            let run = builder.runs[k]
+            let continues = run.above != 0 && run.above != NONE && builder.touch_counts[run.above.to_u64()] == run.count
+            builder.runs[k].part = if continues { run.above } else { builder.parts.len().to_u32() }
+            if !continues { builder.parts.push(Part { area: BLOCKED }) }
+        }
+        for col in first_cell..end_cell {
+            let (first, end) = floors.floors_in(col, row)
+            for floor in first..end {
+                if floors.areas[floor] == BLOCKED { continue }
+                let part = builder.runs[floors.layers[floor].to_u64()].part
+                floors.layers[floor] = part
+                builder.parts[part.to_u64()].area = floors.areas[floor]
+                builder.parts[part.to_u64()].floor_count += 1
+            }
+        }
+    }
+}
+
+priv fn LayerBuilder.touch(mut builder: LayerBuilder, run: u64, part: u32) {
+    let above = builder.runs[run].above
+    if above != 0 && above != part {
+        builder.runs[run].above = NONE
+        return
+    }
+    builder.runs[run].above = part
+    builder.runs[run].count += 1
+    builder.touch_counts[part.to_u64()] += 1
+}
+
+priv fn LayerBuilder.find_contacts(mut builder: LayerBuilder, floors: Floors) {
+    builder.touching.begin(builder.parts.len())
+    builder.overlapping.begin(builder.parts.len())
+    let (first_cell, end_cell) = (floors.border, floors.border + floors.inner)
+    for row in first_cell..end_cell { for col in first_cell..end_cell {
+        let (first, end) = floors.floors_in(col, row)
+        for floor in first..end {
+            let part = floors.layers[floor].to_u64()
+            if part == 0 { continue }
+            for other in floor + 1..end { if floors.layers[other] != 0 { builder.overlapping.join(part, floors.layers[other].to_u64()) } }
+            for side in 0..4 {
+                let next = floors.neighbor(floor, side)
+                if !floors.is_open(next) { continue }
+                if floors.leaves_tile(col, row, side) { builder.parts[part].leaves_tile = true } else if floors.layers[next.to_u64()].to_u64() != part { builder.touching.join(part, floors.layers[next.to_u64()].to_u64()) }
+            }
+        }
+    } }
+}
+
+fn Floors.leaves_tile(floors: Floors, col: u64, row: u64, side: u64) -> bool {
+    match side {
+        0 => col == floors.border
+        1 => row + 1 == floors.border + floors.inner
+        2 => col + 1 == floors.border + floors.inner
+        _ => row == floors.border
+    }
+}
+
+// An island is all that can be reached inside of the tile. One that goes on in the next tile stays, because nobody knows its size here.
+priv fn LayerBuilder.remove_islands(mut builder: LayerBuilder, min_cells: u64) {
+    for start in 1..builder.parts.len() {
+        if builder.parts[start].is_visited { continue }
+        builder.queue.clear()
+        builder.queue.push(start.to_u32())
+        builder.parts[start].is_visited = true
+        let (cells, leaves, at) = (0u64, false, 0u64)
+        while at < builder.queue.len() {
+            let part = builder.queue[at].to_u64()
+            at += 1
+            cells += builder.parts[part].floor_count
+            leaves = leaves || builder.parts[part].leaves_tile
+            for other in 1..builder.parts.len() { if !builder.parts[other].is_visited && builder.touching.has(part, other) {
+                builder.parts[other].is_visited = true
+                builder.queue.push(other.to_u32())
+            } }
+        }
+        if leaves || cells >= min_cells { continue }
+        for part in builder.queue { builder.parts[part.to_u64()].layer = NONE }
+    }
+}
+
+priv fn LayerBuilder.join_parts(mut builder: LayerBuilder) {
+    builder.layer_areas.clear()
+    builder.layer_areas.push(BLOCKED)
+    for start in 1..builder.parts.len() {
+        if builder.parts[start].layer != 0 { continue }
+        let layer = builder.layer_areas.len().to_u32()
+        let area = builder.parts[start].area
+        builder.layer_areas.push(area)
+        reset(mut builder.covered, builder.overlapping.words, 0)
+        builder.queue.clear()
+        builder.take_part(start, layer)
+        let at: u64 = 0
+        while at < builder.queue.len() {
+            let part = builder.queue[at].to_u64()
+            at += 1
+            for other in 1..builder.parts.len() {
+                if builder.parts[other].layer != 0 || builder.parts[other].area != area || !builder.touching.has(part, other) || (builder.covered[other / 64] >> (other % 64) & 1) != 0 { continue }
+                builder.take_part(other, layer)
+            }
+        }
+    }
+    for k in 0..builder.parts.len() { if builder.parts[k].layer == NONE { builder.parts[k].layer = 0 } }
+}
+
+priv fn LayerBuilder.take_part(mut builder: LayerBuilder, part: u64, layer: u32) {
+    builder.parts[part].layer = layer
+    builder.queue.push(part.to_u32())
+    for word in 0..builder.overlapping.words { builder.covered[word] = builder.covered[word] | builder.overlapping.bits[part * builder.overlapping.words + word] }
+}

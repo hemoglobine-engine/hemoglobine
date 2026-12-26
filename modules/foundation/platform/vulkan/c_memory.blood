@@ -1,0 +1,194 @@
+namespace platform
+
+// A struct that lies in memory as C lays it out: what Vulkan takes and gives by address, and what this folder remembers behind an `Id`.
+@deriver(platform.derive_vulkan_data, uses: [platform.write_vulkan_part, platform.read_vulkan_part])
+trait VulkanData {
+    // `at` counts in words of 32 bits. No field that Vulkan has here is smaller.
+    fn write_words(value: Self, at: u64, mut words: [u32]) -> u64
+    fn read_words(words: [u32], mut at: u64) -> Self
+}
+
+impl VulkanData for u32 {
+    @inline fn write_words(value: Self, at: u64, mut words: [u32]) -> u64 {
+        words[at] = value
+        at + 1
+    }
+    @inline fn read_words(words: [u32], mut at: u64) -> Self { words[at] }
+}
+
+impl VulkanData for i32 {
+    @inline fn write_words(value: Self, at: u64, mut words: [u32]) -> u64 {
+        words[at] = value.cast_unsigned()
+        at + 1
+    }
+    @inline fn read_words(words: [u32], mut at: u64) -> Self { words[at].to_i32() }
+}
+
+impl VulkanData for f32 {
+    @inline fn write_words(value: Self, at: u64, mut words: [u32]) -> u64 {
+        words[at] = value.to_bits()
+        at + 1
+    }
+    @inline fn read_words(words: [u32], mut at: u64) -> Self { std.f32.from_bits(words[at]) }
+}
+
+impl VulkanData for u64 {
+    @inline fn write_words(value: Self, at: u64, mut words: [u32]) -> u64 {
+        words[at] = value.to_u32()
+        words[at + 1] = (value >> 32).to_u32()
+        at + 2
+    }
+    @inline fn read_words(words: [u32], mut at: u64) -> Self { words[at].to_u64() | words[at + 1].to_u64() << 32 }
+}
+
+priv const WORD_BYTES: u64 = 4
+
+// The rule of C: a part begins at a multiple of its alignment and is as long as its size says, with the gap at its end.
+@inline fn write_vulkan_part<T: VulkanData>(value: T, at: u64, mut words: [u32]) -> u64 {
+    let start = round_up(at, std.mem.align_of<T>() / WORD_BYTES)
+    let _ = value.write_words(start, mut words)
+    start + std.mem.size_of<T>() / WORD_BYTES
+}
+
+@inline fn read_vulkan_part<T: VulkanData>(words: [u32], mut at: u64) -> T {
+    let inside = round_up(at, std.mem.align_of<T>() / WORD_BYTES)
+    at = inside + std.mem.size_of<T>() / WORD_BYTES
+    T.read_words(words, mut inside)
+}
+
+fn round_up(value: u64, step: u64) -> u64 { (value + step - 1) / step * step }
+
+@budget(max_steps: 500000)
+fn derive_vulkan_data(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.Repr.C { .. } = std.meta.layout(s, s.target).repr else {
+        fail std.meta.Refused { field: "", reason: "VulkanData needs a struct with `@repr(C)`" }
+    }
+    let b = std.meta.builder(s)
+    let value = std.meta.param(mut b, 0)
+    let next = std.meta.param(mut b, 1)
+    let words = std.meta.param(mut b, 2)
+    let source = std.meta.param(mut b, 0)
+    let at = std.meta.param(mut b, 1)
+    let fields: Vec<std.meta.FieldInit> = []
+    for field in s.fields() {
+        let part = std.meta.field_expr(mut b, value, field.name)
+        next = quote { platform.write_vulkan_part($part, $next, mut $words) }
+        fields.push(std.meta.FieldInit { name: field.name.clone(), value: quote { platform.read_vulkan_part($source, mut $at) } })
+    }
+    let whole = std.meta.quote_record(mut b, s.target, fields)
+    std.meta.emit(b, [std.meta.ImplFn { name: "write_words", overflow: .Default, body: next }, std.meta.ImplFn { name: "read_words", overflow: .Default, body: whole }])
+}
+
+// The longest struct is `VulkanDevice`.
+priv const LONGEST_STRUCT_WORDS: u64 = 256
+
+fn store_struct<T: VulkanData>(address: u64, value: T) needs { Rt } {
+    let words: [u32; 256] = [0; 256]
+    assert std.mem.size_of<T>() <= LONGEST_STRUCT_WORDS * WORD_BYTES
+    let _ = write_vulkan_part(value, 0, mut words)
+    let _ = Rt.copy_u32s(address, words, std.mem.size_of<T>())
+}
+
+fn load_struct<T: VulkanData>(address: u64) -> T needs { Rt } {
+    let words: [u32; 256] = [0; 256]
+    assert std.mem.size_of<T>() <= LONGEST_STRUCT_WORDS * WORD_BYTES
+    let _ = Rt.u32s_at(mut words, address, std.mem.size_of<T>())
+    let at: u64 = 0
+    read_vulkan_part(words, mut at)
+}
+
+fn word_at(address: u64) -> u64 needs { Rt } {
+    let word: [u64; 1] = [0]
+    let _ = Rt.words_at(mut word, address, 8)
+    word[0]
+}
+
+fn set_word_at(address: u64, value: u64) needs { Rt } {
+    let word: [u64; 1] = [value]
+    let _ = Rt.copy_words(address, word, 8)
+}
+
+fn half_word_at(address: u64) -> u32 needs { Rt } {
+    let half: [u32; 1] = [0]
+    let _ = Rt.u32s_at(mut half, address, 4)
+    half[0]
+}
+
+fn set_half_word_at(address: u64, value: u32) needs { Rt } {
+    let half: [u32; 1] = [value]
+    let _ = Rt.copy_u32s(address, half, 4)
+}
+
+// A text of C that ends with a zero.
+fn c_text_at(address: u64) -> str needs { Rt } {
+    if address == 0 { return "" }
+    let length = Rt.text_length(address)
+    let bytes: Vec<u8> = Vec.filled(length, 0)
+    if length > 0 { let _ = Rt.bytes_at(mut bytes, address, length) }
+    std.text.from_utf8_lossy(bytes)
+}
+
+// All zero, and it stays until `Rt.free_memory`.
+fn allocate_memory(bytes: u64) -> u64 needs { Rt } {
+    let address = Rt.allocate_memory(1, bytes)
+    assert address != 0
+    address
+}
+
+// Vulkan takes its structs and lists by address, and Blood gives out none. So they lie here while a call runs, and its answers too.
+struct Arguments { address: u64, bytes: u64, used: u64 = 0 }
+
+// No source. The longest list that goes in has the command buffers of one submission.
+const ARGUMENT_BYTES: u64 = 16384
+
+fn Arguments.open(bytes: u64 = ARGUMENT_BYTES) -> Arguments needs { Rt } { Arguments { address: allocate_memory(bytes), bytes } }
+
+fn Arguments.close(arguments: Arguments) needs { Rt } { Rt.free_memory(arguments.address) }
+
+// The place is zero if these arguments are new.
+fn Arguments.reserve(mut arguments: Arguments, bytes: u64) -> u64 {
+    let address = arguments.address + arguments.used
+    arguments.used += round_up(bytes, 8)
+    assert arguments.used <= arguments.bytes
+    address
+}
+
+fn Arguments.put<T: VulkanData>(mut arguments: Arguments, value: T) -> u64 needs { Rt } {
+    let address = arguments.reserve(std.mem.size_of<T>())
+    store_struct(address, value)
+    address
+}
+
+fn Arguments.put_all<T: VulkanData>(mut arguments: Arguments, values: [T]) -> u64 needs { Rt } {
+    let address = arguments.reserve(values.len() * std.mem.size_of<T>())
+    for i in 0..values.len() { store_struct(address + i * std.mem.size_of<T>(), values[i]) }
+    address
+}
+
+// A text of C that stays until `Rt.free_memory`.
+fn c_copy_of(text: str) -> u64 needs { Rt } {
+    let address = allocate_memory(text.len() + 1)
+    if text.len() > 0 { let _ = Rt.copy_bytes(address, std.bytes.of_str(text), text.len()) }
+    address
+}
+
+// A list of words in the memory of C. It keeps its memory, so whoever fills it again in each frame allocates nothing once it is long enough.
+@repr(C) @derive(VulkanData, Copy) struct WordList { address: u64 = 0, count: u64 = 0, capacity: u64 = 0 }
+
+fn WordList.at(list: WordList, i: u64) -> u64 needs { Rt } {
+    assert i < list.count
+    word_at(list.address + i * 8)
+}
+
+fn WordList.push(mut list: WordList, word: u64) needs { Rt } {
+    if list.count == list.capacity {
+        let capacity = std.num.max(list.capacity * 2, 16)
+        let address = allocate_memory(capacity * 8)
+        if list.count > 0 { let _ = Rt.copy_bufs(address, list.address, list.count * 8) }
+        Rt.free_memory(list.address)
+        list.address = address
+        list.capacity = capacity
+    }
+    set_word_at(list.address + list.count * 8, word)
+    list.count += 1
+}
