@@ -52,3 +52,40 @@ python3 -B tools/modules.py
 For a time series use `studio walk REQUEST.json FILE.clip --trace TRACE.json`. The request contains the controller frequency in `fps` and an `inputs` array. Each entry has a frame count, speed in metres per second and turn rate in radians per second. Use `--request REQUEST.json` in the target comparison. The compiler runs the entire program at a multiple of the request frequency at or above 60 Hz under WORK-5. It keeps request boundaries intact.
 
 For a complete scan omit the clip arguments from `tools/compendium.py`. The default scope is all stored human clips. Each run creates a new directory with the original output, the exported frames and `gates.tsv`. Exit status 1 means a check failed. Status 2 means part of the evidence could not be obtained. Use `tools/compendium_hands.py --book "$BOOK" HANDS.json` for the deliberate hand faults on a reload.
+
+## WORK-9 observations on stored human candidates
+
+The two turns use the normal MOVE-4 request, followed by the spring settling and any steps still in progress. The requested 180 degrees takes 133 control intervals at 60 Hz. The full clip lasts 4.35 s through the last landing. The 90 degree clip lasts 2.90 s. At each sampled step the original Walker supplies 30 reference vectors. The additional MOVE-3 clearance is the difference between the full recorded step's lowest sole point and the short step's lowest point at the same phase, floored at zero. The plan records that term separately. A height measurement never decides which leg is planted.
+
+| Measurement | Result | What remains |
+| --- | --- | --- |
+| MOVE-4, FEET-3 and GATE-05 on the 90 and 180 degree clips | Largest steps 66.534 and 75 degrees. Both exports pass 12 checks without warnings and meet the 3% contact timing limit. Maximum drift 0.7 mm | Check the fitted animator, including entry and exit |
+| UPPER-3 on the same turns | 349 and 523 frames. No crossings between the legs. Capsule overlaps of 2.9 and 8.4 mm occur beyond the two hip pivots | Keep both the capsule and posed triangle measurements |
+| RUN-10 maximum loaded knee | 63.376 degrees at 3.6 m/s. 65.844 degrees at 6 m/s | Compare the latter with the measured 33.7 degrees at 5.8 m/s. Preserve the observation even when GATE-07 passes |
+| MOVE-10 and MOVE-11 on the ascent captures | Ramp and stairs pass the hard gates and each approach passes 12 checks. Each full ascent has four warnings from the flat walking comparisons | The 14 degree course uses the last available 10 degree posture with the actual ground. Peak hip flexion reached 73 degrees against 55.39 on the ramp and 70.98 against 63.86 on stairs. Descent needs separate measurement |
+| HAND-5 and RIG-8 | The additional finger capsule check still reports 4.07 to 5.25 mm near the bases. Shared pelvis folds appeared on 3 of 192 walking samples, 9 of 126 running samples and 87 of 216 sprint samples | Keep these failures in the report. Changes to mixed pelvis weights increased folds and were discarded |
+
+The leg checker tests the same triangles at every frame. If all six corners of a crossing pair have their larger leg weight on the same side, the report records a skin fold. A tie, a mixed face or two opposite sides count as a possible crossing between legs. The original sprint had such crossings on 12 of 108 samples. The corrected sprint had none in 216 samples. Neither check measures the penetration depth of the triangles.
+
+### WORK-7 picture observations
+
+The reference mesh was drawn from both views with the stored clips. Times below identify individual cells of the sheets. The offline pictures show the compiled movement. They cannot establish the fitted animator's result.
+
+| Clip, view and time | Question | Observation |
+| --- | --- | --- |
+| walk_f, side, 0.000 to 0.247 s | Does the rear foot move as planned? | Yes. The heel rises, the toes leave the floor and the knee bends as the foot travels forward. |
+| walk_f, front, 0.378 to 0.708 s | Do the hands pass through the trunk silhouette? | No. Both hands remain outside the waist outline. The view cannot resolve the skin between fingers. |
+| run_f, side, 0.132 to 0.265 s | Does the loaded knee extend and release the foot? | Yes. The deep bend opens and the rear foot rises onto the toe. The loaded knee angle needs the separate RUN-10 comparison. |
+| run_f, front, 0.232 s | Are the feet independently readable? | No. The inner edges meet in projection. The side view separates the leading and trailing feet. |
+| turn_180_l, front, 0.867 to 1.483 s | Does the head turn into the new facing? | Yes. The face turns ahead of the chest, followed by the feet. A timing plot is still required to compare chest and pelvis. |
+| turn_180_l, front and side, 1.733 s | Can the two feet be distinguished? | The front view hides one leg. The side view separates the heels. |
+
+To repeat the turn checks, use the same environment as above. The final command includes the supplemental skin checks and can return a failure even when both original gates pass.
+
+```sh
+"$T" samples/studio/run.sh build turn_180_l --out "$D" --trace
+(cd samples/studio && "$T" ./out/studio motion "$D/turn_180_l.clip" "$D/turn_180_l.json")
+python3 -B tools/compendium_walk.py --book "$BOOK" --request "$D/turn_180_l.request.json" --rig "$D/turn_180_l.rig.json" --playback "$D/turn_180_l.json" "$D/turn_180_l.plan.json"
+(cd samples/studio && "$T" ./out/studio questions "$D/turn_180_l.clip" "$D/pictures")
+python3 -B tools/compendium.py --book "$BOOK" --runner "$T" --legs --skin "$D/turn_180_l.clip"
+```
