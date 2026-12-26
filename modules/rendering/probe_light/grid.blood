@@ -44,14 +44,31 @@ pub struct Diffuse {
 
 pub fn Diffuse.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Diffuse needs { platform.Rt } fails { platform.GpuError } {
     let light = Diffuse { pipeline: gpu.create_compute_pipeline(shaders.library("probe_grid")?, "trace_probes")? }
+    light.open_ray_pipeline(gpu, shaders)
+    light
+}
+
+priv fn Diffuse.open_ray_pipeline(mut light: Diffuse, gpu: platform.Gpu, shaders: shader_library.Shaders) needs { platform.Rt } {
     if !gpu.supports_ray_queries() {
         light.ray_problem = "The active device does not support Metal ray queries."
     } else {
         try {
             light.ray_pipeline = .Some(gpu.create_compute_pipeline(shaders.library("probe_grid_metal")?, "trace_probes")?)
+            light.ray_problem = ""
         } catch { platform.GpuError { message } => { light.ray_problem = message.clone() } }
     }
-    light
+}
+
+// Existing pipeline slots refresh in place. A failed initial compilation
+// has no slot, so create it when the repaired library is first installed.
+pub fn Diffuse.reloaded(mut light: Diffuse, gpu: platform.Gpu, shaders: shader_library.Shaders, files: [str]) needs { platform.Rt } {
+    let metal = files.contains("probe_grid_metal.slang")
+    if !metal && !files.contains("probe_grid.slang") { return }
+    if metal && light.ray_pipeline.is_none() { light.open_ray_pipeline(gpu, shaders) }
+    if light.field.take() is .Some(field) {
+        field.fresh = true
+        light.field = .Some(move field)
+    }
 }
 
 pub fn Diffuse.clear(mut light: Diffuse) needs { platform.Rt } {
@@ -70,12 +87,12 @@ pub fn Diffuse.clear(mut light: Diffuse) needs { platform.Rt } {
 
 // Rebuild explicitly after a static scene edit. A rejected replacement
 // leaves the previous field intact.
-pub fn Diffuse.build(mut light: Diffuse, grid: Grid, gpu: platform.Gpu, draws: model_renderer.Renderer, instances: model_renderer.Instances) needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
+pub fn Diffuse.build(mut light: Diffuse, grid: Grid, gpu: platform.Gpu, draws: model_renderer.Renderer, instances: model_renderer.Instances, highest: bool = false) needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
     if grid.columns < 2 || grid.rows < 2 || grid.layers < 2 || grid.columns > 32 || grid.rows > 32 || grid.layers > 32 ||
         !(grid.spacing > 0.0 && grid.reach >= grid.spacing && grid.reach <= 255.0 && grid.strength > 0.0) {
         fail platform.GpuError { message: "Probe grids need 2 to 32 samples per axis, positive spacing and strength, and a reach from one spacing to 255 m." }
     }
-    let scene = geometry(gpu, draws, instances, light.ray_pipeline.is_some())?
+    let scene = geometry(gpu, draws, instances, highest && light.ray_pipeline.is_some())?
     light.clear()
     let (w, h) = (grid.columns * 6, grid.rows * grid.layers)
     let colors = gpu.create_texture(.Rgba16F, w, h, false, false, .Private, true)
@@ -172,7 +189,22 @@ pub fn Diffuse.prepare_frame(mut light: Diffuse, sky: skylight.Sky, continuous: 
     let .Some(field) = light.gather(draws, instances, lamps, requested) else { return }
     let active = false
     if requested {
-        if field.acceleration.is_none() { field.acceleration = .Some(Acceleration.new(gpu)) }
+        if field.acceleration.is_none() && (field.ray_inputs_changed || !field.ray_requested) {
+            // Lower presets and unavailable pipelines retain no ray vertices.
+            // Refresh the static faces together with their primitive order.
+            if field.scene.rays.flags.is_empty() {
+                let scene = geometry(gpu, draws, instances, true) catch {
+                    platform.GpuError { .. } => {
+                        field.ray_inputs_changed = false
+                        light.publish(move field, sky, continuous, highest, false)
+                        return
+                    }
+                }
+                std.mem.replace(mut field.scene, move scene).free()
+                field.fresh = true
+            }
+            field.acceleration = .Some(Acceleration.new(gpu))
+        }
         if field.acceleration.take() is .Some(rays) {
             // Static geometry and sky-only edits reuse the last complete scene.
             // A failed update never binds a scene for a previous pose. Retry
