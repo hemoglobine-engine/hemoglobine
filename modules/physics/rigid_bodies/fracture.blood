@@ -1,0 +1,154 @@
+namespace rigid_bodies
+
+// Each piece keeps its original local coordinates, even after it separates.
+// One body represents a connected component. The piece at index zero always
+// keeps the original handle. Bond strength is impulse per shared square metre.
+@derive(Copy, std.Json) pub struct FractureCell { pub body: BodyHandle, pub shape: Shape, pub part: u64 }
+@derive(Copy, std.Json) pub struct Bond { pub first: u64, pub second: u64, pub remaining: f32 }
+@derive(std.Json) pub struct Fracture { pub object: u64, pub cells: Vec<FractureCell>, pub bonds: Vec<Bond> }
+
+@derive(Copy) pub struct FractureConfig {
+    pub object: u64
+    pub position: math.Vec3
+    pub rotation: math.Quat = math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub mass: f32
+    pub strength: f32
+    pub material: Material = Material {}
+    pub filter: Filter = Filter {}
+    pub limit: u64 = MAX_FRACTURE_PIECES
+}
+
+priv fn piece_bit(i: u64) -> u64 { 1u64 << i.to_u32() }
+
+priv fn joined_by(bonds: [Bond], seed: u64, allowed: u64) -> u64 {
+    let result = piece_bit(seed)
+    loop {
+        let before = result
+        for bond in bonds {
+            if bond.remaining <= 0.0 { continue }
+            let pair = piece_bit(bond.first) | piece_bit(bond.second)
+            if (pair & result) != 0 { result |= pair & allowed }
+        }
+        if result == before { return result }
+    }
+}
+
+// Validate the entire asset before adding any shape to the world.
+pub fn RigidBodies.add_fracture(mut bodies: RigidBodies, asset: FractureAsset, config: FractureConfig) -> Option<Fracture> {
+    let n = asset.cells.len()
+    if n < 2 || n > config.limit || n > MAX_FRACTURE_PIECES || !(config.mass > 0.0 && config.strength > 0.0) { return .None }
+    let bonds: Vec<Bond> = []
+    let hulls: Vec<collision.ConvexHull> = []
+    let mask: u64 = 0
+    for i in 0..n {
+        let hull = asset.hull(i)?
+        hulls.push(move hull)
+        mask |= piece_bit(i)
+    }
+    for face in asset.faces {
+        if face.first >= face.second || face.second >= n || !(face.area > 0.0) || !std.f32.is_finite(face.area) { return .None }
+        if bonds.any({ b => b.first == face.first && b.second == face.second }) { return .None }
+        bonds.push(Bond { first: face.first, second: face.second, remaining: face.area * config.strength })
+    }
+    if joined_by(bonds, 0, mask) != mask { return .None }
+    let parts: Vec<CompoundPart> = []
+    for hull in move hulls { parts.push(CompoundPart { shape: bodies.add_hull(move hull), material: config.material }) }
+    let shape = bodies.add_compound(parts)
+    let body = bodies.add(BodyConfig { shape, mass: config.mass, position: config.position, rotation: config.rotation, material: config.material, filter: config.filter })
+    let cells = [FractureCell { body, shape: parts[i].shape, part: i } for i in 0..n]
+    .Some(Fracture { object: config.object, cells, bonds })
+}
+
+// The velocity of the old solid at the new centre preserves linear and
+// angular momentum across a cut. No artificial explosion is added.
+priv fn Fracture.make_piece(mut fracture: Fracture, mut bodies: RigidBodies, mask: u64, old: Body, keep: Option<BodyHandle>) {
+    let parts: Vec<CompoundPart> = []
+    for i in 0..fracture.cells.len() {
+        if (mask & piece_bit(i)) == 0 { continue }
+        fracture.cells[i].part = parts.len()
+        parts.push(CompoundPart { shape: fracture.cells[i].shape, material: old.material })
+    }
+    let shape = if parts.len() == 1 { parts[0].shape } else { bodies.add_compound(parts) }
+    let properties = bodies.shapes.mass_properties(shape)
+    let mass = old.mass * properties.volume / bodies.shapes.mass_properties(old.shape).volume
+    let offset = old.rotation.mul_vec3(properties.center.sub(old.mass_center))
+    let velocity = old.velocity.add(old.angular_velocity.cross(offset))
+    let config = BodyConfig {
+        shape, mass, velocity, angular_velocity: old.angular_velocity, position: old.position, rotation: old.rotation, material: old.material, filter: old.filter
+    }
+    let body = if keep is .Some(handle) {
+        bodies.solver.forget(handle.index + 1)
+        bodies.slots[handle.index].body = Body.new(config, bodies.shapes)
+        bodies.refresh_convex(handle.index)
+        bodies.refresh_bounds(handle.index, 0.0)
+        bodies.is_changed = true
+        handle
+    } else { bodies.add(config) }
+    for i in 0..fracture.cells.len() {
+        if (mask & piece_bit(i)) != 0 { fracture.cells[i].body = body }
+    }
+}
+
+// Only the damage step builds new compounds. Each cut reduces the number
+// of bonds still available and cannot create more bodies than there are cells.
+priv fn Fracture.separate(mut fracture: Fracture, mut bodies: RigidBodies) -> u64 {
+    let visited: u64 = 0
+    let created: u64 = 0
+    for i in 0..fracture.cells.len() {
+        if (visited & piece_bit(i)) != 0 { continue }
+        let handle = fracture.cells[i].body
+        if !bodies.contains(handle) { continue }
+        let members: u64 = 0
+        for k in i..fracture.cells.len() { if fracture.cells[k].body == handle { members |= piece_bit(k) } }
+        visited |= members
+        let first = joined_by(fracture.bonds, i, members)
+        if first == members { continue }
+        let old = bodies.slots[handle.index].body
+        let bounds = bodies.bounds[handle.index]
+        bodies.wake_slot(handle.index)
+        bodies.wake_area(bounds.min, bounds.max)
+        fracture.make_piece(mut bodies, first, old, .Some(handle))
+        let rest = members ^ first
+        for k in i + 1..fracture.cells.len() {
+            if (rest & piece_bit(k)) == 0 { continue }
+            let piece = joined_by(fracture.bonds, k, rest)
+            fracture.make_piece(mut bodies, piece, old, .None)
+            rest ^= piece
+            created += 1
+        }
+    }
+    created
+}
+
+// Spread the impulse over the live bonds of the struck part in proportion
+// to area remaining. Consider both contact directions before changing any
+// part numbers. Pass only the hits from the last step.
+pub fn Fracture.apply_hits(mut fracture: Fracture, mut bodies: RigidBodies, hits: [Hit]) -> u64 {
+    let split = false
+    for hit in hits {
+        if hit.impulse <= 0.0 { continue }
+        for i in 0..fracture.cells.len() {
+            let cell = fracture.cells[i]
+            if !(hit.body == cell.body && hit.part == cell.part) && !(hit.target == .Body(cell.body) && hit.target_part == cell.part) { continue }
+            let strength: f32 = 0.0
+            for bond in fracture.bonds { if bond.first == i || bond.second == i { strength += bond.remaining } }
+            if strength <= 0.0 { continue }
+            let left = std.f32.max(0.0, 1.0 - hit.impulse / strength)
+            if left == 0.0 { split = true }
+            for bond in mut fracture.bonds { if bond.first == i || bond.second == i { bond.remaining *= left } }
+        }
+    }
+    if split { fracture.separate(mut bodies) } else { 0 }
+}
+
+pub fn Fracture.break_bond(mut fracture: Fracture, mut bodies: RigidBodies, index: u64) -> u64 {
+    if index >= fracture.bonds.len() || fracture.bonds[index].remaining <= 0.0 { return 0 }
+    fracture.bonds[index].remaining = 0.0
+    fracture.separate(mut bodies)
+}
+
+pub fn Fracture.apply_break(mut fracture: Fracture, mut bodies: RigidBodies, event: destruction.BreakEvent) -> u64 {
+    if !event.destroyed || event.object != fracture.object { return 0 }
+    for bond in mut fracture.bonds { bond.remaining = 0.0 }
+    fracture.separate(mut bodies)
+}
