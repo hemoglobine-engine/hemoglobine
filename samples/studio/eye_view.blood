@@ -11,7 +11,7 @@ const PART_COLOR: math.Vec3 = math.Vec3 { x: 0.30, y: 0.31, z: 0.32 }
 priv struct PropMesh { name: str, points: Vec<math.Vec3>, normals: Vec<math.Vec3>, triangles: Vec<u32>, colors: Vec<math.Vec3> }
 
 // What the player sees: the body from its own eye, without its head, and the props that the clip holds.
-priv struct EyeView { rig: armature.Skeleton, character: character_mesh.Character, playing: Playing, props: Vec<PropMesh> }
+priv struct EyeView { rig: armature.Skeleton, character: character_mesh.Character, playing: Playing, props: Vec<PropMesh>, layer: character_mesh.ArmLayer, space: EyeSpace }
 
 priv fn PropMesh.load(assets: str, name: str, color: math.Vec3) -> PropMesh needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
     let path = "$assets/../samples/animation/assets/models/$name.body"
@@ -20,7 +20,7 @@ priv fn PropMesh.load(assets: str, name: str, color: math.Vec3) -> PropMesh need
     PropMesh { name: name.clone(), normals: models.compute_normals(mesh.points, mesh.indices), colors: Vec.filled(mesh.points.len(), color), triangles: mesh.indices.clone(), points: mesh.points.clone() }
 }
 
-priv fn EyeView.load(assets: str, name: str) -> EyeView needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, data_tables.DataError } {
+priv fn EyeView.load(assets: str, name: str) -> EyeView needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
     let rig = armature.Skeleton.load("$assets/skeletons/$HUMAN.json")?
     let body_mesh = character_mesh.BodyMesh.load("$assets/bodies/human.mesh", rig)?
     let features = character_mesh.Features.load("$assets/bodies/human.features.json", rig)?
@@ -28,43 +28,104 @@ priv fn EyeView.load(assets: str, name: str) -> EyeView needs { std.sys.Fs, std.
     let worn: Vec<u64> = []
     for i in 0..wardrobe.len() { if !worn.any({ garment => wardrobe[garment].slot == wardrobe[i].slot }) { worn.push(i) } }
     let character = character_mesh.Character.new(rig, body_mesh, features, character_mesh.Shape {}, wardrobe, worn)?
-    let playing = Playing.of(load_human_clip(assets, name)?, LEAST_RATE)
+    let space = EyeSpace.read()?
+    let layer = character.arm_layer(0, character.head)?
+    let playing = Playing.of(load_human_clip(assets, name)?, std.f64.max(LEAST_RATE, number_option("--fps", LEAST_RATE)))
     let props: Vec<PropMesh> = []
     for held in playing.clip.held { if !props.any({ own => own.name == held.prop }) { props.push(PropMesh.load(assets, held.prop, if props.len() == 0 { GUN_COLOR } else { PART_COLOR })?) } }
-    EyeView { rig: move rig, character: move character, playing: move playing, props: move props }
+    EyeView { rig: move rig, character: move character, playing: move playing, props: move props, layer: move layer, space }
 }
 
 priv fn EyeView.seconds(shown: EyeView, frame: u64) -> f64 { shown.playing.clip.duration().to_f64() * frame.to_f64() / shown.playing.spans.to_f64() }
 
-priv fn EyeView.draw(shown: EyeView, mut picture: contact_sheet.Picture, cell: contact_sheet.Cell, frame: u64) {
+priv struct PlacedProp { index: u64, points: Vec<math.Vec3>, normals: Vec<math.Vec3> }
+
+priv struct EyeScene {
+    eye: contact_sheet.Eye, arms: contact_sheet.Eye, body: character_mesh.Posed
+    held: Vec<PlacedProp>, depth: EyeDepth
+}
+
+// Drawing and the every-frame report use the same skinned triangles,
+// prop placements, projection, arm scale and clip planes.
+priv fn EyeView.scene(shown: EyeView, frame: u64) -> EyeScene fails { data_tables.DataError } {
     let pose = shown.rig.rest_pose()
     shown.playing.pose(shown.rig, frame, mut pose)
     let eye = contact_sheet.Eye.through(animation.eye(shown.rig, pose).p, math.Quat.IDENTITY, std.f32.tan(EYE_FIELD * 0.5 * std.f32.PI / 180.0))
+    eye.near = shown.space.near
     let body = shown.character.posed(0, pose, shown.character.head)
-    picture.mesh(cell, eye, body.points, body.normals, body.colors, body.triangles)
+    if shown.layer.arms.len() + shown.layer.body.len() != body.triangles.len() { fail data_tables.make_error("VIEW-6: mismatched arm and body triangles") }
+    let depth = EyeDepth { frame }
+    for i in shown.layer.points { depth.add(eye, body.points[i]) }
     let time = shown.seconds(frame).to_f32()
-    let end = shown.playing.clip.duration()
+    let placed: Vec<PlacedProp> = []
     for held in shown.playing.clip.held {
-        if time < held.from || time >= held.to && held.to < end { continue }
-        let place = pose.global[shown.rig.hands[held.hand.to_u64()].bone.to_u64()].mul(armature.Transform { p: armature.vec3(held.at, math.Vec3.ZERO), q: math.Quat { x: held.turn[0], y: held.turn[1], z: held.turn[2], w: held.turn[3] } })
-        for mesh in shown.props {
+        if !held_at(held, time, shown.playing.clip.duration()) { continue }
+        let place = held_place(shown.rig, pose, held)
+        for index in 0..shown.props.len() {
+            let mesh: view PropMesh = shown.props[index]
             if mesh.name != held.prop { continue }
             let points = [place.point(p) for p in mesh.points]
-            let normals = [place.turn(n) for n in mesh.normals]
-            picture.mesh(cell, eye, points, normals, mesh.colors, mesh.triangles)
+            for p in points { depth.add(eye, p) }
+            placed.push(PlacedProp { index, points: move points, normals: [place.turn(n) for n in mesh.normals] })
         }
+    }
+    let arms = depth.layer(eye, shown.space)?
+    EyeScene { eye, arms, depth, body: move body, held: move placed }
+}
+
+priv fn EyeView.draw(shown: EyeView, mut picture: contact_sheet.Picture, cell: contact_sheet.Cell, frame: u64) fails { data_tables.DataError } {
+    let scene = shown.scene(frame)?
+    let body: view character_mesh.Posed = scene.body
+    if shown.space.room > 0.0 {
+        picture.mesh(cell, scene.eye, body.points, body.normals, body.colors, shown.layer.body)
+        picture.mesh(cell, scene.arms, body.points, body.normals, body.colors, shown.layer.arms)
+    } else {
+        picture.mesh(cell, scene.eye, body.points, body.normals, body.colors, body.triangles)
+    }
+    for prop in scene.held {
+        let mesh: view PropMesh = shown.props[prop.index]
+        picture.mesh(cell, scene.arms, prop.points, prop.normals, mesh.colors, mesh.triangles)
     }
 }
 
+priv fn EyeView.report(shown: EyeView, path: str) needs { std.sys.Stdio, std.sys.Fs } fails { data_tables.DataError, std.sys.IoError } {
+    let frames: Vec<EyeDepth> = []
+    let (separate, clipped, covered, cone): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let nearest = std.f32.INFINITY
+    let farthest = 0.0f32
+    for frame in 0..shown.playing.frames {
+        let scene = shown.scene(frame)?
+        let depth = scene.depth
+        depth.rays(scene.eye, scene.body.points, shown.layer.body)
+        depth.rays(scene.arms, scene.body.points, shown.layer.arms)
+        for prop in scene.held { depth.rays(scene.arms, prop.points, shown.props[prop.index].triangles) }
+        if depth.separate { separate += 1 }
+        if depth.seen * depth.scale <= scene.eye.near { clipped += 1 }
+        if depth.cone_hit { cone += 1 }
+        if depth.blocked > 0 { covered += 1 }
+        if !depth.seen.is_finite() { fail data_tables.make_error("VIEW-6: no arm or prop vertex in the picture at frame $frame") }
+        nearest = std.f32.min(nearest, depth.seen * depth.scale)
+        farthest = std.f32.max(farthest, depth.far * depth.scale)
+        frames.push(depth)
+    }
+    std.sys.write_text(path, """
+        {"room":${shown.space.room},"near":${shown.space.near},"vertical_fov":$EYE_FIELD,"free":$AIM_CLEAR_DEGREES,"frames":${std.json.encode(frames)}}
+        """)?
+    std.sys.Stdio.eprintln("VIEW-6: $separate of ${frames.len()} frames need the separate arm range, $clipped with visible vertices cut by the world near plane, nearest on screen $nearest m, farthest $farthest m after scaling")
+    std.sys.Stdio.eprintln("VIEW-4: $covered of ${frames.len()} frames cover at least one of the five aim rays, $cone intersect the full $AIM_CLEAR_DEGREES degree cone")
+    if cone > 0 { fail data_tables.make_error("VIEW-4: the aim point is covered, see $path") }
+}
+
 // Ten moments of WORK-7 from the eye of the player, each with its time in seconds.
-fn write_eye_sheet(assets: str, name: str, path: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, data_tables.DataError, image.Error } {
+fn write_eye_sheet(assets: str, name: str, path: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.sys.Env } fails { std.sys.IoError, data_tables.DataError, image.Error } {
     let own = EyeView.load(assets, name)?
+    if flag("--depth-report") { own.report(path)?; return }
     let moments = telling_frames(own.rig, compendium_run.Body.of(own.rig)?, own.playing, ["wrist_l", "elbow_l", "wrist_r", "elbow_r", "wrist_l"], own.playing.spans / 20)
     let picture = contact_sheet.Picture.new(SHEET_COLUMNS * EYE_WIDTH, SHEET_ROWS * EYE_HEIGHT, SHEET_BACKGROUND)
     for i in 0..moments.len() {
         let (frame, why) = moments[i]
         let cell = contact_sheet.Cell { x: i % SHEET_COLUMNS * EYE_WIDTH, y: i / SHEET_COLUMNS * EYE_HEIGHT, w: EYE_WIDTH, h: EYE_HEIGHT }
-        own.draw(mut picture, cell, frame)
+        own.draw(mut picture, cell, frame)?
         draw_time(mut picture, cell.x + 24, cell.y + 24, std.f64.round(own.seconds(frame) * 1000.0).to_u64())
         std.sys.Stdio.eprintln("${two_decimals(own.seconds(frame) * 100.0) / 100.0} s, frame $frame: $why")
     }
@@ -77,7 +138,7 @@ fn write_eye_film(assets: str, name: str, folder: str) needs { std.sys.Stdio, st
     let frame = number_option("--first", 0.0).to_u64()
     while frame < own.playing.frames {
         let picture = contact_sheet.Picture.new(FILM_WIDTH, FILM_HEIGHT, SHEET_BACKGROUND)
-        own.draw(mut picture, contact_sheet.Cell { x: 0, y: 0, w: FILM_WIDTH, h: FILM_HEIGHT }, frame)
+        own.draw(mut picture, contact_sheet.Cell { x: 0, y: 0, w: FILM_WIDTH, h: FILM_HEIGHT }, frame)?
         write_picture(picture, "$folder/${10000 + frame}.png")?
         frame += step
     }
