@@ -144,7 +144,7 @@ app.renderer.instances.update(hovered) { mut instance => instance.outline = .Som
 ```
 
 - `emissive_strength` is light that the surface gives off, for a lamp, a screen or a pickup. The light around it does not change it. The exposure, the mist and the fog of war do. White paper in the sun has about 3, and a higher strength glows.
-- An emissive instance does not light other things. Add a `lighting.Light` at the same place for that. Give both the same `owner_id`, so that the lamp casts no shadow in its own light.
+- Diffuse probes can pick up an instance’s emission when they trace its geometry. Add a `lighting.Light` at the same place for direct light. Give both the same `owner_id`, so that the lamp casts no shadow in its own light.
 - `flash_share` moves the surface toward `flash_color`, from 0 to 1. The game moves the share, for example from 1 to 0 in a quarter of a second after a hit. The colour looks the same by day and by night.
 - `outline` draws one line around the visible shape. `width` is in window pixels, so multiply it by `Canvas.scale` for the same size on each screen.
 - With `is_visible_through_walls` the line shows the whole shape, also behind a wall.
@@ -182,9 +182,15 @@ let ceiling_light = lighting.Light { radius: 0.02, tube: math.Vec3.X.scale(1.2),
 ```
 
 - Every lamp but one with `is_fire` can cast shadows. It gets room in the shadow map by its size on the screen, and none when its shadow would be too small to see. A lamp that gets or loses its room fades its shadow in or out.
-- The shadows of still things are drawn again only when the lamp or something still in its light has changed. The renderer notices this itself. A frame draws them for two lamps that shine to all sides, or for 12 beams, and the others wait for the next frames with their old shadows. So many lamps that move at once have late shadows. A lamp that has just come into the view does not wait, and neither does one near a thing whose `is_moving` has changed.
+- When a lamp or a still object in its light changes, the renderer redraws the affected shadows. It reserves 12 tiles per frame for ordinary updates, enough for two lamps that shine to all sides or 12 beams. Others keep their old shadows until their turn. Lamps entering the view and lamps near a change to `is_moving` get extra draws immediately. When space is tight, the renderer tries smaller tiles and can keep lighting without shadows until room opens up.
 - Characters and instances with `is_moving` get a new shadow in each frame, from every lamp that they come near. An instance that moves without `is_moving` counts as a changed still thing, so it can meet its own late shadow.
 - An instance that belongs to a lamp takes the `owner_id` of the lamp. With `is_moving` its moves do not count as a change either.
+
+Use `app.renderer.lighting_coverage()` or the `lighting` field of the harness `describe` reply to inspect the last view.
+
+- Compare `lamps.enabled` across the world with `lamps.visible` after camera and light limits and `lamps.clusters.distinct_lamps` in the actual cluster lists. A lamp can appear in many lists. `peak_lamps` is the largest single list.
+- `lamps.bound_tiles` counts the shadow tiles in the view. `resident_units` and `capacity_units` count 128 × 128 blocks across the atlas, including cached shadows outside the view. `reduced` counts lamps using smaller tiles. Check `no_room` for failed allocations, `deferred` for pending updates, and `too_small` and `fire` for lamps that skip shadows by design.
+- During a pan, compare the four `cascades` by blend start, far distance and frames waiting for refresh. `nearby.contact_length` gives the requested length of contact shadows and `nearby.history_frames` counts frames since the last reset. These values describe the work sent to the GPU. Check the picture itself for flicker or seams.
 
 ## Posing a figure of rigid parts
 
