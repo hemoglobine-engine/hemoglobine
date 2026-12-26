@@ -23,7 +23,7 @@ def gates(checker, motion, verbose):
     return status
 
 
-def support(checker, motion, intervals):
+def support(checker, motion, intervals, turn=None, plot=None):
     frames, ground = motion["frames"], motion["ground"]
     axes = motion["axes"]
     down = {side: [False] * len(frames) for side in "lr"}
@@ -43,7 +43,10 @@ def support(checker, motion, intervals):
     print(f"  air {count}/{len(frames)} frames over {len(air)} intervals")
     if intervals and air:
         print("  air " + " ".join(f"{a}-{b}" for a, b in air))
-    return compare_plan(checker, motion["playback"], down, intervals, motion["loop"])
+    status = compare_plan(checker, motion["playback"], down, intervals, motion["loop"])
+    if turn is not None:
+        status = max(status, check_turn(checker, motion, down, turn, plot))
+    return status
 
 
 def endpoints(spans, last, loop):
@@ -138,7 +141,76 @@ def changes(checker, motion, verbose):
     return status
 
 
-def report(checker, path, args, sweep=False):
+def heading_plot(path, curves, fps, target):
+    # MOVE-5. One point per solver tick, including both standing margins.
+    from html import escape
+    width, height = 840, 340
+    n = len(curves[0])
+    scale = max(max(values) for values in curves)
+    plot = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}">',
+            '<rect width="100%" height="100%" fill="white"/>',
+            '<g font-family="sans-serif" font-size="13" fill="#152e45">',
+            f'<text x="60" y="24">{escape(path.stem)} · {target:g}° · {fps} Hz</text>']
+    for value in range(0, int(abs(target)) + 1, 45):
+        y = 286 - 224 * value / scale
+        plot.append(f'<text x="10" y="{y+4}">{value}°</text><path d="M60 {y}h760" stroke="#dbe4e8"/>')
+    for t in range((n-1) // fps + 1):
+        x = 60 + 760 * t * fps / (n-1)
+        plot.append(f'<text x="{x}" y="313" text-anchor="middle">{t} s</text>')
+    names = ("Head", "Chest", "Pelvis", "Left foot", "Right foot")
+    colors = ("#ac3241", "#037a66", "#27489a", "#866523", "#7b6989")
+    for k, (values, name, color) in enumerate(zip(curves, names, colors)):
+        points = " ".join(f"{60+760*i/(n-1):.2f},{286-224*y/scale:.2f}" for i, y in enumerate(values))
+        dash = ' stroke-dasharray="5 4"' if k > 2 else ""
+        plot.append(f'<text x="{325+95*k}" y="24" fill="{color}">{name}</text>')
+        plot.append(f'<polyline points="{points}" fill="none" stroke="{color}" stroke-width="1.8"{dash}/>')
+    plot.append("</g></svg>")
+    path.write_text("\n".join(plot))
+
+
+def check_turn(checker, motion, down, target, plot):
+    frames = motion["playback"]
+    if abs(target) not in (90, 180) or any(len(p.get("yaw", [])) != 5 for p in frames):
+        print("NOT USABLE. A stepping turn needs 90 or 180 degrees and all five measured bone headings.")
+        return 2
+    # Accumulate signed yaw relative to the initial drawing, crossing ±pi continuously.
+    curves = [[0.0] for _ in range(5)]
+    direction = math.copysign(1.0, target)
+    for a, b in zip(frames, frames[1:]):
+        for values, old, new in zip(curves, a["yaw"], b["yaw"]):
+            values.append(values[-1] + direction * math.degrees(math.remainder(new - old, math.tau)))
+    status = 0
+    for i, side in enumerate("lr"):
+        values = curves[i + 3]
+        for label, held in (("planned", (p["planned_" + side] for p in frames)), ("measured", down[side])):
+            spans = checker["runs"](held)
+            if len(spans) < 2:
+                print(f"FAIL  MOVE-4  no step on {side}")
+                status = 1
+                continue
+            drift = max(max(values[a:b+1]) - min(values[a:b+1]) for a, b in spans)
+            step = max(abs(values[b] - values[a]) for (_, a), (b, _) in zip(spans, spans[1:]))
+            # MOVE-4 specifies planted yaw to one decimal place (0.0°).
+            # Show the unrounded residual and retain millidegrees on the step cap.
+            ok = round(drift, 1) == 0 and round(step, 3) <= 75
+            print(f"{'PASS' if ok else 'FAIL'}  MOVE-4  {label} {side}  "
+                  f"held {drift:.6f}°, largest step {step:.6f}°")
+            status = max(status, int(not ok))
+    for label, lead, follow in zip(("head vs chest", "chest vs pelvis"), curves, curves[1:]):
+        difference = [a-b for a, b in zip(lead, follow)]
+        ok = round(min(difference), 3) >= 0 and max(difference) > 0
+        print(f"{'PASS' if ok else 'FAIL'}  MOVE-5  {label}  "
+              f"lead {min(difference):.6f}° to {max(difference):.6f}°")
+        status = max(status, int(not ok))
+    if any(round(c[-1], 3) != abs(target) for c in curves[:3]):
+        print("FAIL  MOVE-5  target and final heading differ")
+        status = 1
+    if plot is not None:
+        heading_plot(plot, curves, motion["fps"], target)
+    return status
+
+
+def report(checker, path, args, sweep=False, turn=None):
     motion = json.loads(path.read_text())
     playback, fps = motion["playback"], motion["fps"]
     print(f"{path}  {motion['kind']}  {len(playback)} frames at {fps} Hz")
@@ -164,7 +236,8 @@ def report(checker, path, args, sweep=False):
     if mixed:
         print("FAIL  MOVE-6  walking and running feet mixed")
         status = max(1, status)
-    status = max(status, support(checker, motion, args.intervals))
+    plot = path.with_suffix(".yaw.svg") if args.plot_turns and turn is not None else None
+    status = max(status, support(checker, motion, args.intervals, turn, plot))
     if args.before_ground:
         heights = {height for ground in motion["ground"] for height in ground.values()}
         if len(motion.get("before_ground", [])) != len(playback) or len(heights) != 1:
@@ -182,15 +255,19 @@ def main():
     parser.add_argument("--book", type=Path, required=True, help="animation-compendium folder")
     parser.add_argument("files", type=Path, nargs="*", help="steady clips or actions")
     parser.add_argument("--sweep", type=Path, action="append", default=[], help="RUN-1 walk_run action")
+    parser.add_argument("--turn", nargs=2, action="append", default=[], metavar=("DEGREES", "FILE"),
+                        help="MOVE-4/5 stepping turn with signed target in degrees")
+    parser.add_argument("--plot-turns", action="store_true", help="write the five measured yaw curves beside each turn")
     parser.add_argument("--intervals", action="store_true", help="show inclusive sole contact and flight frames")
     parser.add_argument("--verbose", action="store_true", help="show every passing gate too")
     parser.add_argument("--before-ground", action="store_true", help="also check the programmed base on flat ground")
     args = parser.parse_args()
-    if not args.files and not args.sweep:
+    if not args.files and not args.sweep and not args.turn:
         parser.error("supply at least one capture")
     checker = runpy.run_path(str(args.book / "code/check.py"))
     results = [report(checker, path, args) for path in args.files]
     results.extend(report(checker, path, args, True) for path in args.sweep)
+    results.extend(report(checker, Path(path), args, turn=float(angle)) for angle, path in args.turn)
     return max(results)
 
 
