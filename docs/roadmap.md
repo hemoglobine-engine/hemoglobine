@@ -47,22 +47,22 @@ These files must compile without an edit. So every public call that they use kee
 - What comes after the scene is one chain of pictures, in `finishing.blood`: the antialiasing, the exposure, the depth of field, the motion blur, the halo or the bloom, the table of the film and the output. Each pass takes the picture that the last one gave, and a part that is off has no pass and no textures. The exposure and the halo read the picture before the lens. The halo is on unless a game turns it off, and it keeps its look. A bloom takes its place when a game asks for one.
 - A slot of a shader has one owner. The table of slots stands here, and a new slot is added to it in the same commit.
 - The light has one file for each concern, so that several people can change it side by side. A new input is declared once, in its own file or in the header of its module, and no shader that lights a surface has to change.
-- The renderer is written in Slang. The app packs compiled Slang. Files marked with a star keep a Metal version for modules that still include it. Change both versions together.
+- The renderer is written in Slang. The app packs compiled Slang.
 
 | Concern | File in `shaders/` | What it gives |
 |---|---|---|
-| What a surface is | `flat_renderer_surface.slang`* | `SurfaceOutput` for the targets, `SurfacePoint` for the light, `read_surface`, `surface_point` |
-| How it answers to light | `flat_renderer_reflection.slang`* | `ArrivingLight`, `ReflectedLight`, `add_light`, `gloss`, `fresnel`. For a real material `diffuse_color`, `material_gloss`, `mirrored_share`, `all_bounces`, `mirrored_opening` |
-| The sun and its shadow | `flat_renderer_sun.slang`*, `shadows.slang`* | `add_sun`, `sunlight` |
-| Lamps and their shadows | `flat_renderer_lamps.slang`*, `lighting.slang`* | `add_lamps`, `lamps_in_glass`, `lamp_open`, `lamp_reflection` |
-| Light of the sky, and what the ground and the walls throw back | `flat_renderer_ambient.slang`*, `skylight.slang` | `open_sky_at`, `open_sky_over`, `ambient_light`, `lamp_light_from_walls`, `mirrored_sky`. For a real material `light_from_surroundings` |
-| What a point in the open sees around it, for real materials | `surroundings.slang`*, `environment_light.slang`, `flat_renderer_surroundings.slang` | `light_from`, `light_onto`, `reflectance_parts`, and the entry points that make what they read |
-| The haze of the air | `flat_renderer_mist.slang`* | `mist_kept`, `misted` |
-| The picture of the sky and the clouds | `flat_renderer_sky.slang`, `sky.slang`* | `sky_behind`, `sky_with_sun`, `sky_without_sun` |
+| What a surface is | `flat_renderer_surface.slang` | `SurfaceOutput` for the targets, `SurfacePoint` for the light, `read_surface`, `surface_point` |
+| How it answers to light | `flat_renderer_reflection.slang` | `ArrivingLight`, `ReflectedLight`, `add_light`, `gloss`, `fresnel`. For a real material `diffuse_color`, `material_gloss`, `mirrored_share`, `all_bounces`, `mirrored_opening` |
+| The sun and its shadow | `flat_renderer_sun.slang`, `shadows.slang` | `add_sun`, `sunlight` |
+| Lamps and their shadows | `flat_renderer_lamps.slang`, `lighting.slang` | `add_lamps`, `lamps_in_glass`, `lamp_open`, `lamp_reflection` |
+| Light of the sky, and what the ground and the walls throw back | `flat_renderer_ambient.slang`, `skylight.slang` | `open_sky_at`, `open_sky_over`, `ambient_light`, `lamp_light_from_walls`, `mirrored_sky`. For a real material `light_from_surroundings` |
+| What a point in the open sees around it, for real materials | `surroundings.slang`, `environment_light.slang`, `flat_renderer_surroundings.slang` | `light_from`, `light_onto`, `reflectance_parts`, and the entry points that make what they read |
+| The haze of the air | `flat_renderer_mist.slang` | `mist_kept`, `misted` |
+| The picture of the sky and the clouds | `flat_renderer_sky.slang`, `sky.slang` | `sky_behind`, `sky_with_sun`, `sky_without_sun` |
 | Rain and snow on a surface | `flat_renderer_weather.slang` | `weathered` |
-| Fog of war | `flat_renderer_fog.slang`* | `fogged` |
+| Fog of war | `flat_renderer_fog.slang` | `fogged` |
 | The light and the flash of an instance | `flat_renderer_instance_light.slang` | `instance_light`, `with_instance_light` |
-| The sum | `flat_renderer_lighting.slang`* | `reflected_light`, `lit_color` |
+| The sum | `flat_renderer_lighting.slang` | `reflected_light`, `lit_color` |
 | What the maps of a material say | `materials.slang` | `placed_corner`, `base_color`, `bumped_normal`, `occlusion_roughness_metal`, `emission_of`, `transmission_of`, `steadied_roughness` |
 | What a material draws over the lit picture | `flat_renderer_materials.slang` | The entry points for its light, for what is blended, for glass and for the mask of its outline |
 | How far a pixel has moved | `flat_renderer_motion.slang` | `place_in_last_view`, `distance_of` |
@@ -289,7 +289,7 @@ New shaders are written in Slang, in `shaders/NAME.slang`. `shader_library` give
 - A file names each engine file that it uses with `#include "camera.slang"`, at the start of a row. The library puts the text there, and only once. `slangc` itself finds no file: it runs in an empty folder, because the cache and the reload would not see a change of what it reads. So an `import` of a file, or an `#include` with a blank in front of it, is an error. The shared files of `Shaders.open` go only before `.metal` files.
 - An entry point has `[shader("vertex")]`, `[shader("fragment")]` or `[shader("compute")]` in front of it. The library compiles each one alone. A pipeline finds it by its plain name, also when two of them have helpers of the same name.
 - `samplers.slang` has a function for each way to read a texture with a filter. A new sampler goes there. `fullscreen.slang` has `full_vs`, the triangle over the whole picture. It stands alone, because each file that includes an entry point compiles it.
-- Every `.slang` file but two has a twin in Metal, and who changes one changes the other too. `samplers` and `fullscreen` have none, because each `.metal` file holds its own samplers, and `camera.metal` holds `full_vs`. `sky.metal` and `models.metal` also hold `is_sheltered` and `skinned`, which no Slang shader needs yet.
+- The character renderer and the studio use `camera.metal`. Keep the camera transforms, fullscreen triangle and color conversion there in sync with `camera.slang`, `fullscreen.slang` and `color_space.slang`.
 - The structs of Blood come through `platform.ShaderHeader`. Its field `slang` stands before the `.slang` file, and `text` before the `.metal` file. Both take `platform.shader_struct<T>()`. The library checks the size of each struct again in the Metal text. No struct of `ShaderData` has a gap, so an equal size means equal places.
 - Write helpers as `[ForceInline]`. Without it Slang puts all slots into a struct in the memory of the thread.
 - Use `SV_VulkanVertexID` and `SV_VulkanInstanceID`. They count as `[[vertex_id]]` and `[[instance_id]]` do. `SV_InstanceID` leaves out the first instance of the draw.

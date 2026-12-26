@@ -1,4 +1,4 @@
-// The haze of the air. It hides what is far away in the colour of the sky. In a sky with air the haze of atmosphere.slang lies behind it, and `mist_density` is only fog. flat_renderer_mist.metal holds the same for the shaders in Metal: change both.
+// The haze of the air. It hides what is far away in the colour of the sky. In a sky with air the haze of atmosphere.slang lies behind it, and `mist_density` is only fog.
 #include "flat_renderer_data.slang"
 #include "sky.slang"
 

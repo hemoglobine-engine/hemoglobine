@@ -1,4 +1,4 @@
-// Light that comes from all sides: from the open sky, and back from the ground and the walls. flat_renderer_ambient.metal holds the same for the shaders in Metal: change both.
+// Light that comes from all sides: from the open sky, and back from the ground and the walls.
 #include "flat_renderer_data.slang"
 #include "flat_renderer_reflection.slang"
 #include "flat_renderer_surface.slang"

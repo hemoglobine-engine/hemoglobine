@@ -1,4 +1,4 @@
-// What a surface is: what solid things write into the targets, and what the light reads from them. flat_renderer_surface.metal holds the same for the shaders in Metal: change both.
+// What a surface is: what solid things write into the targets, and what the light reads from them.
 #include "camera.slang"
 
 // `material` holds the occlusion, the roughness, the metallic part and the flags, and `motion` is what `screen_motion` gives. A flag says that something of it is set.

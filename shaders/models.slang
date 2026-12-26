@@ -1,4 +1,3 @@
-// models.metal holds the same for the shaders in Metal: change both.
 static const float FINEST_GROW = 0.8;
 
 // The last three are x, y and z of the last frame.

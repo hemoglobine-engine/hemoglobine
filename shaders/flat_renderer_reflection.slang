@@ -1,4 +1,4 @@
-// How a surface answers to a light that arrives. flat_renderer_reflection.metal holds the same for the shaders in Metal: change both.
+// How a surface answers to a light that arrives.
 #include "flat_renderer_surface.slang"
 #include "surroundings.slang"
 
