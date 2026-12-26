@@ -10,7 +10,7 @@ from compendium import clip_info, coverage, chord_report, skin_report, unpack
 from compendium_view import action_balance, check_digit_mesh, wrist_strain
 
 
-def posture(clip, motion):
+def posture(clip, motion, body):
     from measure import unit, dot, cross, sub, mul, angle_deg
     name = clip["name"]
     if name not in ("hands_up", "stop_signal", "guard_fists"):
@@ -18,7 +18,9 @@ def posture(clip, motion):
     if not clip["loops"] or clip["held"] or motion["holds"]:
         raise ValueError("Expected the full empty-handed hold")
     sides = "l" if name == "stop_signal" else "lr"
-    worst = strain = miss = reach = 0
+    worst = strain = miss = reach = lifted = 0
+    origin = body["frames"][0]
+    rest = body["rest"]
     for i, frame in enumerate(motion["frames"]):
         for side in sides:
             h = frame[side]
@@ -27,9 +29,17 @@ def posture(clip, motion):
             d = sub(h["wrist"], h["shoulder"])
             reach = max(reach, math.hypot(*d) / (arm + fore))
             strain = max(strain, wrist_strain(frame, side))
-            miss = max(miss, abs(math.hypot(d[0], d[2]) - arm))
+            # UPPER-6. The target is measured before the arm solve,
+            # which can lift either clavicle. Reconstruct that original
+            # shoulder frame and carry only the pelvis translation.
+            shoulder = [c + (s - b) + (p - q) for c, s, b, p, q in
+                        zip(origin["chest"], rest[f"shoulder_{side}"], rest["chest"],
+                            body["frames"][i]["pelvis"], origin["pelvis"])]
+            lifted = max(lifted, math.dist(shoulder, h["shoulder"]))
+            target = sub(h["wrist"], shoulder)
+            miss = max(miss, abs(math.hypot(target[0], target[2]) - arm))
             if name != "guard_fists":
-                miss = max(miss, abs(d[1] - fore))
+                miss = max(miss, abs(target[1] - fore))
             if d[1] <= 0 or (name != "hands_up" and d[2] >= 0):
                 raise ValueError(f"POSE-2: missing raised or forward wrist at frame {i}")
             # HAND-1. Reconstruct the actual palm from the knuckles.
@@ -44,6 +54,7 @@ def posture(clip, motion):
                 bend = angle_deg(sub(b, a), sub(c, b))
                 if (name == "guard_fists") != (bend > 10):
                     raise ValueError(f"HAND-11: incorrect open or closed {side} {key}, frame {i}")
+    print(f"UPPER-6: shoulder motion relative to unraised stance {1000*lifted:.5f} mm.")
     print(f"{name} UPPER-1: signal reach {100*reach:.3f}%, wrist error {1000*miss:.5f} mm. "
           f"USE-3: peak strain {strain:.5f}. HAND-1: wrist direction error {worst:.4f} degrees.")
     if reach > .98 or miss > .001 or strain > 1 or worst > 2:
@@ -149,7 +160,7 @@ def main():
     coverage(motion, True)
     with tempfile.TemporaryDirectory() as folder:
         sys.path.insert(0, str(unpack(args.book, Path(folder))))
-        action_balance(motion, args.body, standing=clip["loops"])
+        body = action_balance(motion, args.body, standing=clip["loops"])
         if clip["name"] in ("guard_knife", "creep_knife"):
             blade(clip, motion)
         elif clip["name"] == "look_about":
@@ -157,7 +168,7 @@ def main():
         elif clip["name"] in ("point", "finger_pistol"):
             point(clip, motion)
         else:
-            posture(clip, motion)
+            posture(clip, motion, body)
         for row in [*skin_report(motion), *chord_report(motion)]:
             print(*row)
         check_digit_mesh(motion)
