@@ -1,0 +1,343 @@
+namespace platform
+
+// Memory of the graphics card in large blocks, because a driver may allow only 4096 allocations in all (Vulkan specification, "Required Limits", `maxMemoryAllocationCount`).
+// The design is that of the Vulkan Memory Allocator 3 of AMD (its documentation, "Memory allocation", "Choosing memory type" and "Dedicated allocations"): one pool for each type of memory, blocks of 256 MB, and inside of them the two-level segregated fit of M. Masmano, I. Ripoll, A. Crespo and J. Real, "TLSF: a New Dynamic Memory Allocator for Real-Time Systems" (2004), which finds and gives back a part in the same time however many there are.
+
+// What a buffer or a texture has of the memory. `address` is where the processor reads and writes it, or 0.
+@repr(C) @derive(VulkanData, Copy) struct VulkanMemory { part: u64 = 0, memory: u64 = 0, offset: u64 = 0, address: u64 = 0 }
+
+// `Shared` is for what the processor writes and the graphics card reads, `Staging` only for copies to the graphics card, `Readback` only for copies from it. `Transient` needs no memory at all on a card that draws in tiles.
+@derive(Copy, Eq) enum MemoryUse { Shared, Staging, Readback, Private, Transient }
+
+// The buffer or the image that the memory is for. A driver can ask for an allocation that only this one uses.
+@derive(Copy) struct MemoryOwner { buffer: u64 = 0, image: u64 = 0, needs_own: bool = false }
+
+// One `VkDeviceMemory`. `pool` is 0 if it belongs to a single buffer or image.
+@repr(C) @derive(VulkanData, Copy) priv struct MemoryBlock { memory: u64, address: u64, bytes: u64, pool: u64 }
+
+// A part of a block, in use or free. `before` and `after` are its neighbours in the block, and the free ones of one size class form a list.
+@repr(C) @derive(VulkanData, Copy) priv struct MemoryPart { block: u64, offset: u64, bytes: u64, before: u64 = 0, after: u64 = 0, previous_free: u64 = 0, next_free: u64 = 0, is_free: u32 = 0 }
+
+// No offset of a buffer has to be a multiple of more (Vulkan specification, "Required Limits": the alignments of uniform and storage buffers and `nonCoherentAtomSize` are at most 256). Every part begins and ends at a multiple of it.
+priv const GRAIN_BYTES: u64 = 256
+priv const GRAIN_POWER: u64 = 8
+
+// 32 steps between two powers of two, as in the paper and in the Vulkan Memory Allocator. 24 powers reach 4 GB.
+priv const STEP_BITS: u64 = 5
+priv const STEPS: u64 = 32
+priv const POWERS: u64 = 24
+
+// Vulkan Memory Allocator, `VMA_DEFAULT_LARGE_HEAP_BLOCK_SIZE`, `VMA_SMALL_HEAP_MAX_SIZE` and `CalcPreferredBlockSize`.
+priv const LARGE_BLOCK_BYTES: u64 = 268435456
+priv const SMALL_HEAP_BYTES: u64 = 1073741824
+priv const BLOCKS_IN_SMALL_HEAP: u64 = 8
+// Vulkan Memory Allocator, `NEW_BLOCK_SIZE_SHIFT_MAX`: the first blocks of a pool can be 8 times smaller.
+priv const MAX_HALVINGS: u64 = 3
+
+// The state behind `VulkanDevice.memory`, in words: a lock, the bytes of all blocks, and the pools, two for each type of memory. Buffers and images never share a block, so `bufferImageGranularity` never matters.
+priv const LOCK_AT: u64 = 0
+priv const ALLOCATED_BYTES_AT: u64 = 8
+priv const POOLS_AT: u64 = 16
+const MEMORY_STATE_BYTES: u64 = 16 + 2 * 32 * 8
+
+// A pool, in words: the powers that have a free part as bits, the steps of each power as bits, and the first part of each list. Then the size of the largest block, and one empty block that waits for its next use.
+priv const POWER_BITS_AT: u64 = 0
+priv const STEP_BITS_AT: u64 = 8
+priv const LISTS_AT: u64 = 8 + 24 * 8
+priv const LARGEST_BLOCK_AT: u64 = 8 + 24 * 8 + 24 * 32 * 8
+priv const EMPTY_BLOCK_AT: u64 = 8 + 24 * 8 + 24 * 32 * 8 + 8
+priv const POOL_BYTES: u64 = 8 + 24 * 8 + 24 * 32 * 8 + 16
+
+@derive(Copy) priv struct SizeClass { power: u64, step: u64 }
+
+priv fn size_class(bytes: u64) -> SizeClass {
+    let power = 63 - std.u64.leading_zeros(bytes)
+    SizeClass { power: power - GRAIN_POWER, step: (bytes >> (power - STEP_BITS)) - STEPS }
+}
+
+priv fn SizeClass.list_at(class: SizeClass, pool: u64) -> u64 { pool + LISTS_AT + (class.power * STEPS + class.step) * 8 }
+priv fn SizeClass.steps_at(class: SizeClass, pool: u64) -> u64 { pool + STEP_BITS_AT + class.power * 8 }
+
+priv fn add_free_part(pool: u64, address: u64, part: MemoryPart) needs { Rt } {
+    let class = size_class(part.bytes)
+    let first = word_at(class.list_at(pool))
+    store_struct(address, MemoryPart { is_free: 1, previous_free: 0, next_free: first, ..part })
+    if first != 0 {
+        let second = load_struct<MemoryPart>(first)
+        second.previous_free = address
+        store_struct(first, second)
+    }
+    set_word_at(class.list_at(pool), address)
+    set_word_at(class.steps_at(pool), word_at(class.steps_at(pool)) | 1 << class.step)
+    set_word_at(pool + POWER_BITS_AT, word_at(pool + POWER_BITS_AT) | 1 << class.power)
+}
+
+// Takes the part out of its list. What lies at its own address stays as it is.
+priv fn remove_free_part(pool: u64, part: MemoryPart) needs { Rt } {
+    let class = size_class(part.bytes)
+    if part.next_free != 0 {
+        let next = load_struct<MemoryPart>(part.next_free)
+        next.previous_free = part.previous_free
+        store_struct(part.next_free, next)
+    }
+    if part.previous_free != 0 {
+        let previous = load_struct<MemoryPart>(part.previous_free)
+        previous.next_free = part.next_free
+        store_struct(part.previous_free, previous)
+        return
+    }
+    set_word_at(class.list_at(pool), part.next_free)
+    if part.next_free != 0 { return }
+    let steps = word_at(class.steps_at(pool)) & ~(1 << class.step)
+    set_word_at(class.steps_at(pool), steps)
+    if steps == 0 { set_word_at(pool + POWER_BITS_AT, word_at(pool + POWER_BITS_AT) & ~(1 << class.power)) }
+}
+
+// The size is rounded up to the next class, so every part of that class and of all larger ones is large enough.
+priv fn find_free_part(pool: u64, bytes: u64) -> Option<u64> needs { Rt } {
+    let class = size_class(bytes + (1 << (63 - std.u64.leading_zeros(bytes) - STEP_BITS)) - 1)
+    let steps = word_at(class.steps_at(pool)) & (std.u64.MAX << class.step)
+    if steps == 0 {
+        let powers = word_at(pool + POWER_BITS_AT) & (std.u64.MAX << (class.power + 1))
+        if powers == 0 { return .None }
+        class.power = std.u64.trailing_zeros(powers)
+        steps = word_at(class.steps_at(pool))
+    }
+    class.step = std.u64.trailing_zeros(steps)
+    .Some(word_at(class.list_at(pool)))
+}
+
+// Leaves the first `bytes` at `address` and gives the address of a new part with the rest.
+priv fn split_part(address: u64, mut part: MemoryPart, bytes: u64) -> u64 needs { Rt } {
+    let rest = allocate_memory(std.mem.size_of<MemoryPart>())
+    store_struct(rest, MemoryPart { block: part.block, offset: part.offset + bytes, bytes: part.bytes - bytes, before: address, after: part.after })
+    set_part_before(part.after, rest)
+    part.after = rest
+    part.bytes = bytes
+    store_struct(address, part)
+    rest
+}
+
+priv fn set_part_before(address: u64, before: u64) needs { Rt } {
+    if address == 0 { return }
+    let part = load_struct<MemoryPart>(address)
+    part.before = before
+    store_struct(address, part)
+}
+
+// `bytes` and `alignment` are multiples of the grain, and the alignment is a power of two.
+priv fn take_part(pool: u64, bytes: u64, alignment: u64) -> Option<u64> needs { Rt } {
+    let .Some(address) = find_free_part(pool, bytes + alignment - GRAIN_BYTES) else { return .None }
+    let part = load_struct<MemoryPart>(address)
+    remove_free_part(pool, part)
+    if word_at(pool + EMPTY_BLOCK_AT) == part.block { set_word_at(pool + EMPTY_BLOCK_AT, 0) }
+    part.is_free = 0
+    let start = round_up(part.offset, alignment)
+    if start > part.offset {
+        let rest = split_part(address, mut part, start - part.offset)
+        add_free_part(pool, address, part)
+        address = rest
+        part = load_struct<MemoryPart>(rest)
+    }
+    if part.bytes > bytes {
+        let rest = split_part(address, mut part, bytes)
+        add_free_part(pool, rest, load_struct<MemoryPart>(rest))
+    }
+    store_struct(address, part)
+    .Some(address)
+}
+
+fn VulkanDevice.free_memory(device: VulkanDevice, memory: VulkanMemory) needs { Rt } {
+    if memory.part == 0 { return }
+    lock_vulkan(device.memory + LOCK_AT)
+    defer unlock_vulkan(device.memory + LOCK_AT)
+    let address = memory.part
+    let part = load_struct<MemoryPart>(address)
+    let pool = load_struct<MemoryBlock>(part.block).pool
+    if pool == 0 {
+        device.release_block(part.block)
+        Rt.free_memory(address)
+        return
+    }
+    // Two free parts never lie side by side, so there is at most one on each side.
+    if part.before != 0 {
+        let before = load_struct<MemoryPart>(part.before)
+        if before.is_free != 0 {
+            remove_free_part(pool, before)
+            Rt.free_memory(address)
+            address = part.before
+            part = MemoryPart { bytes: before.bytes + part.bytes, offset: before.offset, before: before.before, ..part }
+        }
+    }
+    if part.after != 0 {
+        let after = load_struct<MemoryPart>(part.after)
+        if after.is_free != 0 {
+            remove_free_part(pool, after)
+            Rt.free_memory(part.after)
+            part.bytes += after.bytes
+            part.after = after.after
+        }
+    }
+    set_part_before(part.after, address)
+    if part.before == 0 && part.after == 0 {
+        // One empty block stays, so a game that frees and makes the same thing again and again does not ask the driver each time (Vulkan Memory Allocator, `VmaBlockVector::Free`).
+        if word_at(pool + EMPTY_BLOCK_AT) != 0 {
+            device.release_block(part.block)
+            Rt.free_memory(address)
+            return
+        }
+        set_word_at(pool + EMPTY_BLOCK_AT, part.block)
+    }
+    add_free_part(pool, address, part)
+}
+
+// All that the blocks take, also what nobody uses in them.
+fn VulkanDevice.allocated_bytes(device: VulkanDevice) -> u64 needs { Rt } { word_at(device.memory + ALLOCATED_BYTES_AT) }
+
+// It gives nothing if no memory is left that such a buffer or texture can use.
+priv fn VulkanDevice.try_take_memory(device: VulkanDevice, needed: VkMemoryRequirements, purpose: MemoryUse, owner: MemoryOwner) -> Option<VulkanMemory> needs { Rt } {
+    let allowed = needed.memory_type_bits
+    lock_vulkan(device.memory + LOCK_AT)
+    defer unlock_vulkan(device.memory + LOCK_AT)
+    while device.choose_memory_type(allowed, purpose) is .Some(kind) {
+        if device.take_memory_of(kind, needed, owner) is .Some(memory) { return .Some(memory) }
+        // The next best type can lie in another heap that still has room.
+        allowed = allowed & ~(1 << kind)
+    }
+    .None
+}
+
+// The program ends if no memory is left, because a call that makes a buffer or a texture has no way to say it. What waits for the graphics card is freed first, unless the caller has the lock of the queue, which that needs.
+fn VulkanDevice.take_memory(device: VulkanDevice, needed: VkMemoryRequirements, purpose: MemoryUse, owner: MemoryOwner, has_queue_lock: bool) -> VulkanMemory needs { Rt } {
+    if device.try_take_memory(needed, purpose, owner) is .Some(memory) { return memory }
+    if !has_queue_lock {
+        device.free_what_waits()
+        if device.try_take_memory(needed, purpose, owner) is .Some(memory) { return memory }
+    }
+    stop_vulkan("The graphics card has no room for ${needed.size} bytes more. The game holds ${device.allocated_bytes() / 1048576} MB of its memory.")
+    VulkanMemory {}
+}
+
+// What the memory must be, what it should be and what it should not be, as in the function `FindMemoryPreferences` of the Vulkan Memory Allocator. All that the processor writes is coherent, so nobody has to flush.
+priv fn MemoryUse.wishes(purpose: MemoryUse) -> (u32, u32, u32) {
+    match purpose {
+        .Shared => (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+        .Staging => (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+        .Readback => (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0)
+        .Private => (0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+        .Transient => (0, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)
+    }
+}
+
+// These need a feature that the device does not turn on.
+priv const CLOSED_TYPES: u32 = VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD
+
+@derive(Copy) priv struct MemoryType { flags: u32, heap_bytes: u64 }
+
+priv fn VulkanDevice.memory_type(device: VulkanDevice, kind: u32) -> MemoryType needs { Rt } {
+    let place = device.memory_properties + MEMORY_TYPES_AT + kind.to_u64() * MEMORY_TYPE_BYTES
+    MemoryType { flags: half_word_at(place), heap_bytes: word_at(device.memory_properties + MEMORY_HEAPS_AT + half_word_at(place + 4).to_u64() * MEMORY_HEAP_BYTES) }
+}
+
+// The fewest missing and unwanted properties win, and the driver puts the fastest type first among equals.
+priv fn VulkanDevice.choose_memory_type(device: VulkanDevice, allowed: u32, purpose: MemoryUse) -> Option<u32> needs { Rt } {
+    let (needed, wanted, unwanted) = purpose.wishes()
+    let best: Option<u32> = .None
+    let lowest_cost = std.u32.MAX
+    for kind in 0..half_word_at(device.memory_properties) {
+        if (allowed >> kind) & 1 == 0 { continue }
+        let memory_type = device.memory_type(kind)
+        if memory_type.flags & needed != needed || memory_type.flags & CLOSED_TYPES != 0 { continue }
+        let cost = std.u32.popcount(wanted & ~memory_type.flags) + std.u32.popcount(unwanted & memory_type.flags)
+        // Without a resizable BAR the processor reaches only 256 MB of the memory of the card, and the driver needs some of it (Adam Sawicki, "Vulkan Memory Types on PC and How to Use Them"). So buffers stay in the memory of the computer there.
+        if purpose == .Shared && memory_type.flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0 && memory_type.heap_bytes <= SMALL_HEAP_BYTES { cost += 2 }
+        if cost < lowest_cost {
+            best = .Some(kind)
+            lowest_cost = cost
+        }
+    }
+    best
+}
+
+priv fn VulkanDevice.take_memory_of(device: VulkanDevice, kind: u32, needed: VkMemoryRequirements, owner: MemoryOwner) -> Option<VulkanMemory> needs { Rt } {
+    let bytes = round_up(std.num.max(needed.size, 1), GRAIN_BYTES)
+    let alignment = std.num.max(needed.alignment, GRAIN_BYTES)
+    let heap_bytes = device.memory_type(kind).heap_bytes
+    let block_bytes = if heap_bytes <= SMALL_HEAP_BYTES { round_up(heap_bytes / BLOCKS_IN_SMALL_HEAP, GRAIN_BYTES) } else { LARGE_BLOCK_BYTES }
+    // Vulkan Memory Allocator, `AllocateMemoryOfType`: what fills more than half of a block gets an allocation of its own.
+    if !owner.needs_own && bytes + alignment <= block_bytes / 2 {
+        let pool = device.memory_pool(kind, owner.image != 0)
+        let part = take_part(pool, bytes, alignment)
+        if part.is_none() && device.add_block(pool, kind, block_bytes, bytes + alignment, owner) { part = take_part(pool, bytes, alignment) }
+        if part is .Some(address) { return .Some(memory_of_part(address)) }
+    }
+    // Such an allocation has exactly the size that the driver named (Vulkan specification, `VkMemoryDedicatedAllocateInfo`).
+    let .Some(block) = device.create_block(kind, needed.size, 0, owner) else { return .None }
+    let address = allocate_memory(std.mem.size_of<MemoryPart>())
+    store_struct(address, MemoryPart { block, offset: 0, bytes: needed.size })
+    .Some(memory_of_part(address))
+}
+
+priv fn memory_of_part(address: u64) -> VulkanMemory needs { Rt } {
+    let part = load_struct<MemoryPart>(address)
+    let block = load_struct<MemoryBlock>(part.block)
+    VulkanMemory { part: address, memory: block.memory, offset: part.offset, address: if block.address == 0 { 0 } else { block.address + part.offset } }
+}
+
+priv fn VulkanDevice.memory_pool(device: VulkanDevice, kind: u32, is_for_images: bool) -> u64 needs { Rt } {
+    let place = device.memory + POOLS_AT + (kind.to_u64() * 2 + if is_for_images { 1 } else { 0 }) * 8
+    if word_at(place) == 0 { set_word_at(place, allocate_memory(POOL_BYTES)) }
+    word_at(place)
+}
+
+// Small blocks come first, and a smaller one is tried when the heap has no room for the usual one (Vulkan Memory Allocator, `VmaBlockVector::AllocatePage`).
+priv fn VulkanDevice.add_block(device: VulkanDevice, pool: u64, kind: u32, block_bytes: u64, needed: u64, owner: MemoryOwner) -> bool needs { Rt } {
+    let bytes = block_bytes
+    for _ in 0..MAX_HALVINGS { if bytes / 2 > word_at(pool + LARGEST_BLOCK_AT) && bytes / 2 >= needed * 2 { bytes = round_up(bytes / 2, GRAIN_BYTES) } }
+    let made = device.create_block(kind, bytes, pool, owner)
+    while made.is_none() && bytes / 2 >= needed * 2 {
+        bytes = round_up(bytes / 2, GRAIN_BYTES)
+        made = device.create_block(kind, bytes, pool, owner)
+    }
+    let .Some(block) = made else { return false }
+    set_word_at(pool + LARGEST_BLOCK_AT, std.num.max(word_at(pool + LARGEST_BLOCK_AT), bytes))
+    add_free_part(pool, allocate_memory(std.mem.size_of<MemoryPart>()), MemoryPart { block, offset: 0, bytes })
+    true
+}
+
+priv fn VulkanDevice.create_block(device: VulkanDevice, kind: u32, bytes: u64, pool: u64, owner: MemoryOwner) -> Option<u64> needs { Rt } {
+    let arguments = Arguments.open()
+    defer arguments.close()
+    let next: u64 = 0
+    if pool == 0 { next = arguments.put(VkMemoryDedicatedAllocateInfo { image: owner.image, buffer: owner.buffer }) }
+    // Every buffer can give its address to a shader.
+    if owner.image == 0 { next = arguments.put(VkMemoryAllocateFlagsInfo { p_next: next, flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT }) }
+    let info = arguments.put(VkMemoryAllocateInfo { p_next: next, allocation_size: bytes, memory_type_index: kind })
+    let answer = arguments.reserve(8)
+    if call_vulkan_once(device.calls.allocate_memory, device.device, info, 0, answer) != VK_SUCCESS { return .None }
+    let memory = word_at(answer)
+    let address: u64 = 0
+    if device.memory_type(kind).flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT != 0 {
+        if call_vulkan_once(device.calls.map_memory, device.device, memory, 0, VK_WHOLE_SIZE, 0, answer) != VK_SUCCESS {
+            let _ = call_vulkan_once(device.calls.free_memory, device.device, memory, 0)
+            return .None
+        }
+        address = word_at(answer)
+    }
+    set_word_at(device.memory + ALLOCATED_BYTES_AT, device.allocated_bytes() + bytes)
+    let block = allocate_memory(std.mem.size_of<MemoryBlock>())
+    store_struct(block, MemoryBlock { memory, address, bytes, pool })
+    .Some(block)
+}
+
+// Vulkan ends the mapping with the memory.
+priv fn VulkanDevice.release_block(device: VulkanDevice, address: u64) needs { Rt } {
+    let block = load_struct<MemoryBlock>(address)
+    let _ = call_vulkan_once(device.calls.free_memory, device.device, block.memory, 0)
+    set_word_at(device.memory + ALLOCATED_BYTES_AT, device.allocated_bytes() - block.bytes)
+    Rt.free_memory(address)
+}
+
+// A thread that has the lock of the queue can take that of the memory, but never the other way around.
+fn lock_vulkan(lock: u64) needs { Rt } { if std.os.target() is .Windows { Rt.win_lock(lock) } else { Rt.lock_word(lock) } }
+fn unlock_vulkan(lock: u64) needs { Rt } { if std.os.target() is .Windows { Rt.win_unlock(lock) } else { Rt.unlock_word(lock) } }

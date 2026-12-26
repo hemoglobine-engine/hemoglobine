@@ -70,7 +70,7 @@ def public_fields(text):
 
 
 def entries(module):
-    for path in sorted(ROOT.glob(f"modules/*/{module}/*.blood")):
+    for path in sorted(ROOT.glob(f"modules/*/{module}/**/*.blood")):
         if path.name.endswith("_test.blood"):
             continue
         lines, notes, position = path.read_text().split("\n"), [], 0
