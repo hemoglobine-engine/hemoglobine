@@ -94,6 +94,12 @@ A surface with a real material mirrors the sky and the ground. `modules/renderin
 - The sky keeps each still depth tile with the projection that produced it. A stationary view reuses all tiles. A moving focus recenters up to three per frame. A jump or a change in a still caster refreshes all directions. Moving models and characters draw over a fresh copy of the cached atlas, so their old shadows disappear on the next frame. Both the sky light and precipitation read that combined depth.
 - The sun and the lamps are not in the cube map. They light each surface by themselves, and `all_bounces` gives them the light that a single bounce loses.
 
+### Opaque visibility
+
+For a large camera list, the first surface pass draws the materials, textured models and small batches. The depth from that pass includes any characters drawn before it. The GPU builds a pyramid of minimum depth, since a smaller depth lies farther from the eye. It compares the projected bounds of the other models against every cell they cover at a suitable level. It keeps boxes that cross the near plane. A parallel prefix sum preserves the row order within a batch. The second surface pass reads the compacted rows and indexed draw commands, and stays open for the game.
+
+The culling workers still select the camera frustum and the levels of detail, and draw shadows as before. When fewer than 1,024 rows qualify, or when there is no first group of models to block them, the renderer keeps one surface pass. Set `renderer.gpu_occlusion = false` to keep that path for all scene sizes. These cutoffs are estimates. No frame times were measured.
+
 ### Slots of the shaders
 
 These tables hold every slot of `shaders/`. On Metal only the samplers of the materials have a slot. Each other one stands in its shader as a `constexpr sampler`.
@@ -112,6 +118,7 @@ Vertex buffers:
 | 1 | Streaks or rings | `effects_view` | `effects_view` |
 | 1 | Cells of an area | `indicators` | `area_fill` |
 | 1 | Lines | `line_renderer` | `line_renderer` |
+| 5 | Wave tiling | `water_view` | `lake` |
 | 4 | Corners of the lake | `water_view` | `lake` |
 | 4 | Rain or snow | `weather_view` | `falling_weather` |
 | 2 | Views of the sky light | `skylight` | `falling_weather` |
@@ -131,6 +138,7 @@ Vertex textures:
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
 | 0 | Depth maps of the sky | `skylight` | `falling_weather` |
+| 4 | Wave displacement | `water_view` | `lake` |
 | 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
 
 Fragment buffers:
@@ -145,12 +153,14 @@ Fragment buffers:
 | 1 | Decals | `flat_renderer` | `flat_renderer` |
 | 1, 2, 3 | Lines, style, colours | `line_renderer` | `line_renderer` |
 | 2 | Views of the sky light | `skylight` | `skylight` |
+| 5 | Water absorption, foam and caustics | `water_view` | `lake` |
 | 3 | The lake | `water_view` | `lake` |
 | 3 | Colour of rain or snow | `weather_view` | `falling_weather` |
 | 3 | Light and colours | `portrait` | `portrait` |
 | 4 | Exposure | `flat_renderer` | `flat_renderer_exposure`, `flat_renderer_histogram` |
 | 4 | The share of the smaller picture | `flat_renderer` | `flat_renderer_bloom` |
 | 5 | The way of the eye since the last frame, the share of the new one | `flat_renderer` | `flat_renderer_antialiasing` |
+| 0 to 4 | Camera, world bounds, batches, visible rows and indexed draw commands | `model_renderer` | `model_visibility` |
 | 5 | Counts of the histogram | `flat_renderer` | `flat_renderer_histogram` |
 | 6 | The shutter | `flat_renderer` | `flat_renderer_motion_blur` |
 | 7 | The lens | `flat_renderer` | `flat_renderer_depth_of_field` |
@@ -190,6 +200,7 @@ Fragment textures:
 | 0 | Colour texture of a model | `model_renderer` | `model_renderer`, `model_pictures`, `flat_renderer` |
 | 0 | Large picture of a model | `flat_renderer` | `model_pictures` |
 | 1, 2 to 5, 6 to 9 | Ground weights, color and height, normal and roughness | `landscape_view` | `landscape_ground` |
+| 4, 5, 6 | Wave field and opaque color and depth copies | `water_view` | `lake` |
 | 0 | Colours of the ground | `landscape_view` | `landscape_ground` |
 | 0 to 3 | Glyphs, grain, picture, glyphs as distances | `game_ui` | `ui` |
 | 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
@@ -204,8 +215,10 @@ Compute buffers:
 
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
+| 0 | Wave spectrum and time | `water_view` | `water_waves` |
 | 0 | What one dispatch computes | `environment_light` | `environment_light` |
 | 1 | Light on a matt surface, written | `environment_light` | `environment_light` |
+| 0 to 4 | Camera, world bounds, batches, visible rows and indexed draw commands | `model_renderer` | `model_visibility` |
 | 5 | Counts of the histogram | `flat_renderer` | `flat_renderer_histogram` |
 
 Compute textures:
@@ -213,6 +226,8 @@ Compute textures:
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
 | 0 | Light | `flat_renderer` | `flat_renderer_histogram` |
+| 0 to 2 | Written level, source pyramid and camera depth | `model_renderer` | `model_visibility` |
+| 0, 1 | Wave transform output and input | `water_view` | `water_waves` |
 | 0 | One mip level of what is mirrored, or the table, written | `environment_light` | `environment_light` |
 | 1 | The sky in a cube map | `environment_light` | `environment_light` |
 
