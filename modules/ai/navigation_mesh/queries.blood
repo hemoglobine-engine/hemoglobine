@@ -1,0 +1,196 @@
+namespace navigation_mesh
+
+// The place on the mesh that is nearest to a point, at most `reach` beside it and at most `height_reach` above or below it. Without a `height_reach` it is `reach`, but at least the height of a body.
+// Without an agent every floor counts, and with one only those on which it walks. A floor right below or above the point counts as if it lay a step nearer, so that nobody on stairs is moved aside.
+pub fn NavigationMesh.find_nearest(mesh: NavigationMesh, point: math.Vec3, reach: f32, agent: Option<pathfinding.NavAgent> = .None, height_reach: Option<f32> = .None) -> Option<Location> {
+    let at = geometry.xz(point)
+    let up = height_reach ?? std.f32.max(mesh.config.body.height, reach)
+    let range = mesh.tiles_in(at.sub(math.Vec2.splat(reach)), at.add(math.Vec2.splat(reach))) ?? return .None
+    let best: Option<Location> = .None
+    let least = std.f32.INFINITY
+    for row in range.first_row..range.last_row + 1 { for col in range.first_col..range.last_col + 1 {
+        let tile = row * mesh.grid.cols + col
+        for index in 0..mesh.tiles[tile].polygons.len() {
+            let polygon = mesh.tiles[tile].polygons[index]
+            let bounds = polygon.bounds
+            if bounds.min.x > at.x + reach || bounds.max.x < at.x - reach || bounds.min.z > at.y + reach || bounds.max.z < at.y - reach || bounds.min.y > point.y + up || bounds.max.y < point.y - up { continue }
+            if agent is .Some(walker) { if !can_walk(walker, polygon) { continue } }
+            let place = mesh.tiles[tile].closest_point(polygon, at)
+            let aside = place.distance(at)
+            if aside > reach { continue }
+            let height = mesh.tiles[tile].height_at(polygon, place, mesh.config)
+            let rise = (height - point.y).abs()
+            if rise > up { continue }
+            let distance = if aside > 0.0 { std.f32.hypot(aside, rise) } else { std.f32.max(rise - mesh.config.body.step_height, 0.0) }
+            if distance >= least { continue }
+            least = distance
+            best = .Some(Location { polygon: mesh.polygon_id(tile, index), position: math.Vec3.new(place.x, height, place.y) })
+        }
+    } }
+    best
+}
+
+// Of the storeys at one place, the floor that is nearest to a height. A height of negative infinity gives the lowest floor.
+pub fn NavigationMesh.find_floor(mesh: NavigationMesh, at: math.Vec2, height: f32, agent: Option<pathfinding.NavAgent> = .None) -> Option<Location> {
+    let range = mesh.tiles_in(at, at) ?? return .None
+    let best: Option<Location> = .None
+    let wanted = std.f32.clamp(height, -1.0e9, 1.0e9)
+    let least = std.f32.INFINITY
+    for row in range.first_row..range.last_row + 1 { for col in range.first_col..range.last_col + 1 {
+        let tile = row * mesh.grid.cols + col
+        for index in 0..mesh.tiles[tile].polygons.len() {
+            let polygon = mesh.tiles[tile].polygons[index]
+            let bounds = polygon.bounds
+            if at.x < bounds.min.x || at.x > bounds.max.x || at.y < bounds.min.z || at.y > bounds.max.z || !mesh.tiles[tile].is_inside(polygon, at) { continue }
+            if agent is .Some(walker) { if !can_walk(walker, polygon) { continue } }
+            let floor = mesh.tiles[tile].height_at(polygon, at, mesh.config)
+            let gap = (floor.to_f64() - wanted.to_f64()).abs().to_f32()
+            if gap > least || gap == least && best.is_some() { continue }
+            least = gap
+            best = .Some(Location { polygon: mesh.polygon_id(tile, index), position: math.Vec3.new(at.x, floor, at.y) })
+        }
+    } }
+    best
+}
+
+// `distance` is measured on the plan, and `cost` is what the agent pays for the way along the floor. `normal` points away from the wall that was hit.
+@derive(Copy) pub struct RayHit { pub is_free: bool, pub location: Location, pub distance: f32, pub cost: f32, pub normal: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 } }
+
+// How far a way may lie behind an edge before it leaves the polygon, in meters. A path runs through the corners of walls, and rounding must not stop it there. No source.
+const EDGE_TOLERANCE: f32 = 0.001
+
+// A straight line never crosses as many polygons. This only ends a walk that rounding has caught at a corner. No source.
+priv const MAX_CROSSED: u64 = 4096
+
+// Goes straight along the floor, over tiles, up and down slopes and stairs, until a wall, a drop or a terrain that the agent does not walk on. It uses no links.
+pub fn NavigationMesh.cast_ray(mesh: NavigationMesh, agent: pathfinding.NavAgent, from: Location, to: math.Vec2) -> RayHit {
+    let start = geometry.xz(from.position)
+    let way = to.sub(start)
+    let length = way.length()
+    let (id, share, cost, height) = (from.polygon, 0.0f32, 0.0f32, from.position.y)
+    if !mesh.is_valid(id) { return RayHit { is_free: false, location: from, distance: 0.0, cost } }
+    for _ in 0..MAX_CROSSED {
+        let polygon = mesh.polygon(id)
+        let terrain_cost = agent.terrain_costs[polygon.terrain_kind.to_u64()]
+        let exit = mesh.exit_edge(id, polygon, start, to, share)
+        let next_share = if exit is .Some((_, at)) { at } else { 1.0 }
+        let point = if exit.is_some() { start.add(way.scale(next_share)) } else { to }
+        let location = mesh.location_at(id, point)
+        cost += std.f32.hypot((next_share - share) * length, location.position.y - height) * terrain_cost
+        share = next_share
+        height = location.position.y
+        let .Some((edge, _)) = exit else { return RayHit { is_free: true, location, distance: length, cost } }
+        let .Some(next) = mesh.passage_at(agent, id, start, to, share, length) else {
+            let (a, b) = mesh.tiles[id.tile.to_u64()].edge(polygon, edge)
+            return RayHit { is_free: false, location, distance: length * share, cost, normal: math.Vec2.new(b.z - a.z, a.x - b.x).normalize_or_zero() }
+        }
+        id = next
+    }
+    RayHit { is_free: false, location: mesh.location_at(id, start.add(way.scale(share))), distance: length * share, cost }
+}
+
+// The share of the way at which it crosses the line of an edge toward the outside.
+priv fn crossing_share(a: math.Vec3, b: math.Vec3, from: math.Vec2, to: math.Vec2) -> Option<f32> {
+    let end = side_of(a, b, to)
+    if end >= -EDGE_TOLERANCE * std.f32.hypot(b.x - a.x, b.z - a.z) { return .None }
+    let start = std.f32.max(side_of(a, b, from), 0.0)
+    .Some(start / (start - end))
+}
+
+// The edge over which the way leaves a polygon first, after Cyrus and Beck, "Generalized Two- and Three-Dimensional Clipping", 1978.
+priv fn NavigationMesh.exit_edge(mesh: NavigationMesh, id: PolygonId, polygon: Polygon, from: math.Vec2, to: math.Vec2, reached: f32) -> Option<(u64, f32)> {
+    let best: Option<(u64, f32)> = .None
+    for edge in 0..polygon.corner_count.to_u64() {
+        let (a, b) = mesh.tiles[id.tile.to_u64()].edge(polygon, edge)
+        let .Some(share) = crossing_share(a, b, from, to) else { continue }
+        if best is .Some((_, least)) { if share >= least { continue } }
+        best = .Some((edge, share))
+    }
+    let (edge, share) = best ?? return .None
+    .Some((edge, std.f32.max(share, reached)))
+}
+
+// The polygon behind the place where the way leaves. At a corner two edges are equally near, and one of them may be a wall.
+priv fn NavigationMesh.passage_at(mesh: NavigationMesh, agent: pathfinding.NavAgent, id: PolygonId, from: math.Vec2, to: math.Vec2, share: f32, length: f32) -> Option<PolygonId> {
+    let point = from.lerp(to, share)
+    let polygon = mesh.polygon(id)
+    let cursor = PassageCursor {}
+    while mesh.next_passage(id, mut cursor) is .Some(passage) {
+        let (a, b) = mesh.tiles[id.tile.to_u64()].edge(polygon, passage.edge)
+        let .Some(crossing) = crossing_share(a, b, from, to) else { continue }
+        if (crossing - share) * length > EDGE_TOLERANCE || !can_walk(agent, mesh.polygon(passage.to)) { continue }
+        if closest_on_line(geometry.xz(passage.start), geometry.xz(passage.end), point).distance(point) <= EDGE_TOLERANCE * 2.0 { return .Some(passage.to) }
+    }
+    .None
+}
+
+// As many polygons as the documentation of Detour names for its search around a step (recastnav.com, dtNavMeshQuery::moveAlongSurface).
+priv const MAX_NEAR: u64 = 48
+
+// Moves a body on the floor toward a place, and lets it slide along walls. It looks only at the polygons in the circle around both places, so it is for the steps of a moving body and not for long ways.
+pub fn NavigationMesh.move_along(mesh: NavigationMesh, agent: pathfinding.NavAgent, from: Location, to: math.Vec2) -> Location {
+    if !mesh.is_valid(from.polygon) { return from }
+    let start = geometry.xz(from.position)
+    let middle = start.lerp(to, 0.5)
+    let radius = start.distance(to) * 0.5 + EDGE_TOLERANCE
+    let near = [from.polygon; 48]
+    let (count, at) = (1u64, 0u64)
+    let (best, best_place, least) = (from.polygon, start, std.f32.INFINITY)
+    while at < count {
+        let id = near[at]
+        at += 1
+        let place = mesh.tiles[id.tile.to_u64()].closest_point(mesh.polygon(id), to)
+        let distance = place.distance(to)
+        if distance < least {
+            best = id
+            best_place = place
+            least = distance
+        }
+        if distance <= 0.0 { break }
+        let cursor = PassageCursor {}
+        while mesh.next_passage(id, mut cursor) is .Some(passage) {
+            if count == MAX_NEAR || !can_walk(agent, mesh.polygon(passage.to)) { continue }
+            if closest_on_line(geometry.xz(passage.start), geometry.xz(passage.end), middle).distance(middle) > radius { continue }
+            let is_known = false
+            for k in 0..count { if near[k] == passage.to { is_known = true } }
+            if is_known { continue }
+            near[count] = passage.to
+            count += 1
+        }
+    }
+    mesh.location_at(best, best_place)
+}
+
+// Each square meter of floor is as likely as any other one.
+pub fn NavigationMesh.random_point<R: rand.Generator>(mesh: NavigationMesh, agent: pathfinding.NavAgent, mut random: R) -> Option<Location> {
+    let total = 0.0f64
+    for tile in mesh.tiles { for polygon in tile.polygons { if can_walk(agent, polygon) { total += polygon.area.to_f64() } } }
+    let left = random.next() * total
+    let last: Option<PolygonId> = .None
+    for tile in 0..mesh.tiles.len() { for index in 0..mesh.tiles[tile].polygons.len() {
+        let polygon = mesh.tiles[tile].polygons[index]
+        if !can_walk(agent, polygon) { continue }
+        last = .Some(mesh.polygon_id(tile, index))
+        left -= polygon.area.to_f64()
+        if left < 0.0 { return .Some(mesh.random_point_in(mesh.polygon_id(tile, index), mut random)) }
+    } }
+    .Some(mesh.random_point_in(last ?? return .None, mut random))
+}
+
+// A triangle of the polygon by its area, and in it a point after Osada and others, "Shape Distributions", 2002.
+fn NavigationMesh.random_point_in<R: rand.Generator>(mesh: NavigationMesh, id: PolygonId, mut random: R) -> Location {
+    let polygon = mesh.polygon(id)
+    let tile = id.tile.to_u64()
+    let a = mesh.tiles[tile].corner_at(polygon, 0)
+    let left = random.next().to_f32() * polygon.area
+    let k: u64 = 1
+    while k + 2 < polygon.corner_count.to_u64() {
+        left -= side_of(a, mesh.tiles[tile].corner_at(polygon, k), geometry.xz(mesh.tiles[tile].corner_at(polygon, k + 1))) * 0.5
+        if left < 0.0 { break }
+        k += 1
+    }
+    let (b, c) = (mesh.tiles[tile].corner_at(polygon, k), mesh.tiles[tile].corner_at(polygon, k + 1))
+    let (root, share) = (std.f32.sqrt(random.next().to_f32()), random.next().to_f32())
+    let point = a.scale(1.0 - root).add(b.scale(root * (1.0 - share))).add(c.scale(root * share))
+    mesh.location_at(id, geometry.xz(point))
+}

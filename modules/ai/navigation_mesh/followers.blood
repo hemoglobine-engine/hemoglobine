@@ -1,0 +1,273 @@
+namespace navigation_mesh
+
+// Where a follower stands before a link. The game plays the climb or the jump, or opens the door.
+@derive(Copy) pub struct LinkAhead { pub link: u64, pub kind: u8, pub from: math.Vec3, pub to: math.Vec3 }
+
+priv struct Follower {
+    actor_id: u64
+    agent: pathfinding.NavAgent
+    // The storey on which it stands, as the height of its feet. `.None` until it is known.
+    height: Option<f32>
+    // `set_height` has given the height since the last step, and then the path does not guess it.
+    has_new_height: bool = false
+    goal_height: Option<f32> = .None
+    goal_place: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    from: math.Vec2
+    to: math.Vec2
+    position: math.Vec2
+    path: Path = Path {}
+    next_index: u64 = 0
+    path_end: math.Vec3
+    has_goal: bool = false
+    needs_path: bool = false
+    is_unreachable: bool = false
+    changed_while_searching: bool = false
+}
+
+priv fn Follower.new(actor_id: u64, agent: pathfinding.NavAgent, height: Option<f32>) -> Follower {
+    Follower { actor_id, agent, height, from: math.Vec2.ZERO, to: math.Vec2.new(std.f32.INFINITY, 0.0), position: math.Vec2.ZERO, path_end: math.Vec3.ZERO }
+}
+
+priv fn Follower.is_active(follower: Follower) -> bool { follower.next_index < follower.path.points.len() }
+
+priv fn Follower.stop(mut follower: Follower) {
+    follower.path.points.clear()
+    follower.next_index = 0
+}
+
+// Leads many people over one mesh, with the same calls as `pathfinding.PathFollowers`, so a game can take the one or the other as its `interfaces.Navigator`.
+// People are led in the plan, as everywhere in the engine. The storey of each one follows from the path on which it walks.
+pub struct PathFollowers {
+    pub arrival_distance: f32 = 0.2
+    pub repath_distance: f32 = 0.5
+    // Two places over each other with more than this between them lie in different storeys. It is `pathfinding.MovementRangeConfig.storey_height`.
+    pub storey_height: f32 = 1.5
+    priv followers: Vec<Follower> = []
+    priv index_by_actor: Map<u64, u64>
+    priv next_index: u64 = 0
+    priv search: Search
+    priv searching: Option<u64> = .None
+    priv seen_changes: u64 = 0
+}
+
+pub fn PathFollowers.new() -> PathFollowers { PathFollowers { index_by_actor: Map.new(), search: Search.new() } }
+
+// Without a height the follower begins on the lowest floor.
+pub fn PathFollowers.add(mut followers: PathFollowers, who: u64, agent: pathfinding.NavAgent, height: Option<f32> = .None) {
+    if followers.index_by_actor.lookup(who) is .Some(k) {
+        followers.followers[k].agent = agent
+        if height.is_some() { followers.followers[k].height = height }
+        return
+    }
+    followers.index_by_actor.insert(who, followers.followers.len())
+    followers.followers.push(Follower.new(who, agent, height))
+}
+
+// Forgets the path and the goal, for example after a jump to another place. The storey stays until `set_height` changes it.
+pub fn PathFollowers.reset(mut followers: PathFollowers, who: u64) {
+    let .Some(k) = followers.index_by_actor.lookup(who) else { return }
+    if followers.searching == .Some(who) { followers.searching = .None }
+    let (agent, height) = (followers.followers[k].agent, followers.followers[k].height)
+    followers.followers[k] = Follower.new(who, agent, height)
+}
+
+pub fn PathFollowers.remove(mut followers: PathFollowers, who: u64) {
+    let .Some(k) = followers.index_by_actor.remove(who) else { return }
+    if followers.searching == .Some(who) { followers.searching = .None }
+    let _ = (try { followers.followers.swap_remove(k)? }).ok()
+    if k < followers.followers.len() { followers.index_by_actor.insert(followers.followers[k].actor_id, k) }
+}
+
+// The height of the feet. A game that knows it says it in each step, and then a body that falls into another storey finds its way from there.
+pub fn PathFollowers.set_height(mut followers: PathFollowers, who: u64, height: f32) {
+    let .Some(k) = followers.index_by_actor.lookup(who) else { return }
+    followers.followers[k].height = .Some(height)
+    followers.followers[k].has_new_height = true
+    if !followers.followers[k].is_active() || followers.followers[k].needs_path || followers.searching == .Some(who) { return }
+    let next = followers.followers[k].next_index
+    let (a, b) = (followers.followers[k].path.points[next - 1].position.y, followers.followers[k].path.points[next].position.y)
+    if height >= std.f32.min(a, b) - followers.storey_height && height <= std.f32.max(a, b) + followers.storey_height { return }
+    // It may also be on a hill between two corners, so it keeps the old path until the new one is there.
+    followers.followers[k].from = followers.followers[k].position
+    followers.followers[k].needs_path = true
+}
+
+// Says in which storey a goal lies, before `next_step` gets the same goal in the plan. Without it the goal lies on the floor that is nearest in height to the follower.
+pub fn PathFollowers.set_goal(mut followers: PathFollowers, who: u64, goal: math.Vec3) {
+    let .Some(k) = followers.index_by_actor.lookup(who) else { return }
+    let place = geometry.xz(goal)
+    let is_same = if followers.followers[k].goal_height is .Some(height) { (height - goal.y).abs() <= followers.storey_height } else { false }
+    followers.followers[k].goal_height = .Some(goal.y)
+    followers.followers[k].goal_place = place
+    if !is_same { followers.followers[k].to = math.Vec2.new(std.f32.INFINITY, 0.0) }
+}
+
+// The link to which the follower goes next, if no corner lies before it.
+pub fn PathFollowers.link_ahead(followers: PathFollowers, who: u64) -> Option<LinkAhead> {
+    let k = followers.index_by_actor.lookup(who) ?? return .None
+    let next = followers.followers[k].next_index
+    if !followers.followers[k].is_active() { return .None }
+    let point = followers.followers[k].path.points[next]
+    let id = point.link ?? return .None
+    let .Link(kind) = point.segment else { return .None }
+    .Some(LinkAhead { link: id, kind, from: followers.followers[k].path.points[next - 1].position, to: point.position })
+}
+
+// Says that the follower has passed the link before it. A ladder that goes straight up needs this, because its end lies over its start in the plan. Other links also end when the follower comes to their end.
+pub fn PathFollowers.finish_link(mut followers: PathFollowers, who: u64) {
+    if followers.link_ahead(who) is .Some(ahead) {
+        let .Some(k) = followers.index_by_actor.lookup(who) else { return }
+        followers.followers[k].next_index += 1
+        followers.followers[k].height = .Some(ahead.to.y)
+    }
+}
+
+// The rest of the path of a follower, for a picture: the path and the point to which it goes.
+pub fn PathFollowers.path(followers: PathFollowers, who: u64) -> Option<(view Path, u64)> {
+    let k = followers.index_by_actor.lookup(who) ?? return .None
+    .Some((followers.followers[k].path, followers.followers[k].next_index))
+}
+
+priv fn PathFollowers.goal_tolerance(followers: PathFollowers) -> f32 { std.f32.max(followers.arrival_distance, followers.repath_distance) }
+
+// After a change of the mesh, looks which paths are blocked, and lets those search again who had found none.
+pub fn PathFollowers.update_changes(mut followers: PathFollowers, mesh: NavigationMesh) {
+    if followers.seen_changes == mesh.change_count { return }
+    followers.seen_changes = mesh.change_count
+    let tolerance = followers.goal_tolerance()
+    let searching = followers.searching
+    for follower in mut followers.followers {
+        if searching == .Some(follower.actor_id) {
+            follower.changed_while_searching = true
+            continue
+        }
+        if !follower.has_goal || follower.needs_path { continue }
+        let height = follower.height ?? follower.path_end.y
+        let is_blocked = follower.is_active() && !mesh.is_path_open(follower.agent, follower.path, follower.next_index, math.Vec3.new(follower.position.x, height, follower.position.y))
+        if is_blocked { follower.stop() }
+        if is_blocked || follower.is_unreachable || geometry.xz(follower.path_end).distance(follower.to) > tolerance {
+            follower.from = follower.position
+            follower.needs_path = true
+        }
+    }
+}
+
+// Searches paths for those who wait, and opens at most `max_steps` polygons for all of them. A search that is not done goes on in the next call.
+pub fn PathFollowers.find_paths(mut followers: PathFollowers, mesh: NavigationMesh, max_steps: u64) {
+    followers.update_changes(mesh)
+    let left = max_steps
+    while left > 0 {
+        if followers.searching.is_none() {
+            let .Some(k) = followers.find_waiting() else { return }
+            followers.begin_search(mesh, k)
+        }
+        let before = followers.search.steps
+        let status = followers.search.advance(mesh, left) ?? return
+        // A search that ends at once also counts, so that many of them do not take the whole frame.
+        left = left.saturating_sub(std.num.max(followers.search.steps - before, 1))
+        followers.finish_search(mesh, status)
+    }
+}
+
+// The search for the next one begins behind the last one that got a path. Otherwise the first ones could keep the others waiting forever.
+priv fn PathFollowers.find_waiting(followers: PathFollowers) -> Option<u64> {
+    let count = followers.followers.len()
+    for n in 0..count {
+        let k = (followers.next_index + n) % count
+        if followers.followers[k].needs_path { return .Some(k) }
+    }
+    .None
+}
+
+priv fn PathFollowers.begin_search(mut followers: PathFollowers, mesh: NavigationMesh, k: u64) {
+    followers.next_index = k + 1
+    followers.followers[k].needs_path = false
+    followers.followers[k].changed_while_searching = false
+    followers.searching = .Some(followers.followers[k].actor_id)
+    let agent = followers.followers[k].agent
+    let (from, to) = (followers.followers[k].from, followers.followers[k].to)
+    let height = followers.followers[k].height ?? (if mesh.find_floor(from, std.f32.NEG_INFINITY, .Some(agent)) is .Some(floor) { floor.position.y } else { 0.0 })
+    followers.followers[k].height = .Some(height)
+    // The goal can lie on another storey than the follower, also if nobody has said it, such as a place in the yard for somebody on the first floor.
+    let goal_height = followers.followers[k].said_height(to, followers.repath_distance) ?? (if mesh.find_floor(to, height, .Some(agent)) is .Some(floor) { floor.position.y } else { height })
+    followers.search.begin(mesh, agent, math.Vec3.new(from.x, height, from.y), math.Vec3.new(to.x, goal_height, to.y))
+}
+
+priv fn PathFollowers.finish_search(mut followers: PathFollowers, mesh: NavigationMesh, status: pathfinding.PathStatus) {
+    let who = followers.searching ?? return
+    followers.searching = .None
+    let .Some(k) = followers.index_by_actor.lookup(who) else { return }
+    if status == .Stale {
+        followers.followers[k].needs_path = true
+        return
+    }
+    followers.search.write_path(mesh, mut followers.followers[k].path)
+    let count = followers.followers[k].path.points.len()
+    followers.followers[k].is_unreachable = count == 0
+    // A door that has opened behind the search can lead there now.
+    if count == 0 && followers.followers[k].changed_while_searching { followers.followers[k].needs_path = true }
+    followers.followers[k].next_index = 1
+    if count > 0 { followers.followers[k].path_end = followers.followers[k].path.points[count - 1].position }
+}
+
+// The height that `set_goal` gave for this goal.
+priv fn Follower.said_height(follower: Follower, to: math.Vec2, reach: f32) -> Option<f32> { if follower.goal_place.distance(to) <= reach { follower.goal_height } else { .None } }
+
+// The height on the way to the next point.
+priv fn Follower.track_height(mut follower: Follower) {
+    if !follower.is_active() { return }
+    let (a, b) = (follower.path.points[follower.next_index - 1].position, follower.path.points[follower.next_index].position)
+    let along = geometry.xz(b).sub(geometry.xz(a))
+    if along.length_sq() <= 0.0 { return }
+    follower.height = .Some(a.lerp(b, std.f32.clamp(follower.position.sub(geometry.xz(a)).dot(along) / along.length_sq(), 0.0, 1.0)).y)
+}
+
+// A link whose ends lie over each other is only passed when the game says so.
+priv fn Follower.waits_for_link(follower: Follower, reach: f32) -> bool {
+    let point = follower.path.points[follower.next_index]
+    point.link.is_some() && geometry.xz(follower.path.points[follower.next_index - 1].position).distance(geometry.xz(point.position)) <= reach
+}
+
+priv fn PathFollowers.is_goal_on_other_storey(followers: PathFollowers, k: u64, to: math.Vec2) -> bool {
+    let height = followers.followers[k].height ?? return false
+    let is_path_there = followers.followers[k].path.points.len() > 0 && geometry.xz(followers.followers[k].path_end).distance(to) <= followers.goal_tolerance()
+    let goal_height = followers.followers[k].said_height(to, followers.repath_distance) ?? (if is_path_there { followers.followers[k].path_end.y } else { height })
+    (goal_height - height).abs() > followers.storey_height
+}
+
+impl interfaces.Navigator for PathFollowers {
+    fn next_step(mut followers: PathFollowers, who: u64, from: math.Vec2, to: math.Vec2) -> interfaces.NavigationStep {
+        let is_there = from.distance(to) <= followers.arrival_distance
+        let .Some(k) = followers.index_by_actor.lookup(who) else { return if is_there { .Arrived } else { .Unreachable } }
+        followers.followers[k].position = from
+        let is_height_new = followers.followers[k].has_new_height
+        followers.followers[k].has_new_height = false
+        if !is_height_new { followers.followers[k].track_height() }
+        if is_there && !followers.is_goal_on_other_storey(k, to) { return .Arrived }
+        if !(followers.followers[k].to.distance(to) <= followers.repath_distance) {
+            followers.followers[k].from = from
+            followers.followers[k].to = to
+            followers.followers[k].has_goal = true
+            followers.followers[k].needs_path = true
+            followers.followers[k].is_unreachable = false
+        }
+        let reach = followers.arrival_distance
+        while followers.followers[k].is_active() {
+            let next = followers.followers[k].path.points[followers.followers[k].next_index].position
+            if geometry.xz(next).distance(from) > reach || followers.followers[k].waits_for_link(reach) { return .MoveTo(geometry.xz(next)) }
+            if !is_height_new { followers.followers[k].height = .Some(next.y) }
+            followers.followers[k].next_index += 1
+        }
+        if followers.followers[k].needs_path || followers.searching == .Some(who) { return .Wait }
+        if followers.followers[k].is_unreachable { return .Unreachable }
+        let tolerance = followers.goal_tolerance()
+        let path_end = geometry.xz(followers.followers[k].path_end)
+        if from.distance(path_end) > tolerance {
+            followers.followers[k].from = from
+            followers.followers[k].needs_path = true
+            return .Wait
+        }
+        let goal_distance = path_end.distance(to)
+        if goal_distance <= tolerance && !followers.is_goal_on_other_storey(k, to) { .Arrived } else { .ArrivedNear(goal_distance) }
+    }
+}
