@@ -383,7 +383,7 @@ Emit as many bursts as needed, then call `simulate_particles` once before prepar
 - `spread` is the half-width of a birth box. `velocity_jitter` is the range on either side of the base velocity per axis. The three life curves multiply radius, opacity and glow. Color is linear.
 - A negative `bounce` disables collision. Values from zero to one set restitution against this frame’s visible opaque surface. A single depth layer cannot see off-screen obstacles, hidden walls or other particles.
 - `soft_distance` fades the billboard where it meets an opaque surface. Particles share the depth copy with refractive water. Without water they need no extra color copy.
-- The GPU orders all visible particles in the pool from back to front, then draws them indirectly. Other transparent draws retain their position in the scene pass.
+- The GPU orders all visible particles in the pool from back to front, then draws them indirectly. They take light from the sun, clustered lamps, the environment and any active diffuse probe grid. Other transparent draws retain their position in the scene pass.
 - Call `particles.clear()` to reset the pool on its next update and `particles.free()` on level replacement. The CPU particle renderer remains available for streaks, rings and trails.
 
 ## Models from Blender or from a model pack
