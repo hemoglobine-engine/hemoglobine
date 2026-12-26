@@ -17,18 +17,13 @@ def sources(creature):
     if gaits.exists():
         for gait in json.loads(gaits.read_bytes())["gaits"]:
             names[gait["name"]] = clips.gait_clips(gait)
-    # A state may normally mirror a left gait. Once a dedicated
-    # right-side clip exists, audit it alongside the authored direction.
-    if creature == clips.HUMAN:
-        state = json.loads((folder/"humanoid.states.json").read_bytes())
-        direct = clips.compendium_names()
-        for space in state["spaces"]:
-            for sample in space["samples"]:
-                name = sample.get("gait", "")
-                if name.endswith("_r") and name in direct and name not in names:
-                    left = name[:-1]+"l"
-                    if left in names and name not in names[left]:
-                        names[left].append(name)
+    # A native right-hand start, turn or stride is a second output
+    # of its logical source, even when selected outside the blend space.
+    for name in sorted(clips.compendium_names(creature)):
+        if name.endswith("_r") and name not in names:
+            left = name[:-1]+"l"
+            if left in names and name not in names[left]:
+                names[left].append(name)
     return names
 
 
