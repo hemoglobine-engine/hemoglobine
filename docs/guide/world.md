@@ -169,7 +169,7 @@ ground.update(app.renderer.gpu, context.frame, terrain, app.renderer.view)   // 
 ground.draw(surface_pass.pass, app.renderer.view)
 ```
 
-- `terrain` is a `landscape.Terrain` that starts at x 0 and z 0. `cache_key` must change with the heights.
+- `terrain` is a `landscape.Terrain` in world coordinates. Its origin is the x and z of the first sample and may be negative. Pass the camera and the sun view unchanged. `cache_key` must change with the heights, extent or origin. The separate `Terrain.build_backdrop` generator still requires a zero origin.
 - The config needs the shader file `landscape_ground` and the header `landscape_view.shader_header()`, and `main` provides `asset_cache.Pages` too.
 - The hills cast shadows when the game draws them into the shadow maps of the sun. There are four, one for each distance from the camera, and each has a pass of its own. `Scene.ground_heights` tells the renderer where the ground is, so that the maps fit it:
 
@@ -194,7 +194,7 @@ let surface_pass = app.draw_surfaces(context.frame, move shadow_pass)
 
 `samples/mountains` accepts `--materials` to add four [CC0 terrain sets](../../assets/terrain/SOURCE.md). Its `materials.blood` builds a weight map on the worker pool. Without the flag the sample keeps its original ground.
 
-Load up to four `landscape_view.GroundMaterial` layers with `GroundMaterial.load(gpu, folder, name, meters_per_tile)`, then call `ground.set_materials(gpu, move layers, width, height, weights)?` before a frame. The ground takes ownership of the textures. `ground.clear_materials()` releases them and returns to the original colors.
+Load up to four `landscape_view.GroundMaterial` layers with `GroundMaterial.load(gpu, folder, name, meters_per_tile)`, then call `ground.set_materials(gpu, move layers, width, height, weights)?` before a frame. The ground takes ownership of the textures. `ground.clear_materials()` releases them and returns to the original colors. At level replacement, `ground.free()` releases the patch buffers, sparse texture heaps, color texture and any paint layers.
 
 Each pixel has four bytes in red, green, blue, alpha order, one per layer. Rows run along x and increase toward positive z over the terrain extent. Zero leaves the original ground visible. Partial coverage fades to the original color. To repaint a rectangle, call `ground.update_weights(x, y, width, height, weights)?` with tightly packed rows before `ground.update`. Several edits share one upload in the next frame.
 

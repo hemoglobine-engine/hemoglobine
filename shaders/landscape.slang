@@ -91,7 +91,7 @@ struct GroundSample { float height; float2 slope; float2 shading_slope; bool is_
 [ForceInline] GroundSample sample_heights(float2 position, int stride, bool smooth_shading) {
     int2 size = int2(land_data.size);
     float spacing = land_data.spacing * stride;
-    float2 grid_position = clamp(position / spacing, float2(0), float2(size - 1) / stride - 0.001), grid_cell = floor(grid_position);
+    float2 grid_position = clamp((position - land_data.origin) / spacing, float2(0), float2(size - 1) / stride - 0.001), grid_cell = floor(grid_position);
     int2 cell = int2(grid_cell);
     float4x4 heights = read_height_patch(land_heights, cell, stride, size);
     uint flags = asuint(heights[1][1]);
@@ -99,7 +99,7 @@ struct GroundSample { float height; float2 slope; float2 shading_slope; bool is_
     out.slope /= spacing;
     out.shading_slope /= spacing;
     if ((flags & NEAR_CLIFF) != 0) {
-        float2 cliff_position = clamp(position / land_data.spacing, float2(0), float2(size) - 1.001);
+        float2 cliff_position = clamp((position - land_data.origin) / land_data.spacing, float2(0), float2(size) - 1.001);
         uint2 cliff_cell = uint2(cliff_position);
         float2 cliff00 = land_cliffs[cliff_cell].rg, cliff10 = land_cliffs[cliff_cell + uint2(1, 0)].rg, cliff01 = land_cliffs[cliff_cell + uint2(0, 1)].rg, cliff11 = land_cliffs[cliff_cell + 1].rg;
         if (min(cliff00.x, min(cliff10.x, min(cliff01.x, cliff11.x))) > 0) {
@@ -124,10 +124,10 @@ struct GroundSample { float height; float2 slope; float2 shading_slope; bool is_
 }
 
 [ForceInline] float sample_height_fast(float2 position, int stride, bool has_backdrop = true) {
-    bool is_in_backdrop = has_backdrop && land_data.backdrop_size.x > 0 && (any(position < 0) || any(position > land_data.extent));
+    bool is_in_backdrop = has_backdrop && land_data.backdrop_size.x > 0 && (any(position < land_data.origin) || any(position > land_data.origin + land_data.extent));
     float spacing = is_in_backdrop ? land_data.backdrop_spacing : land_data.spacing;
     int step = is_in_backdrop ? max(1, stride / 4) : stride;
-    float2 size = is_in_backdrop ? land_data.backdrop_size : land_data.size, grid_position = clamp((is_in_backdrop ? position - land_data.backdrop_origin : position) / spacing, float2(0), size - 1.001) / step, fraction = frac(grid_position);
+    float2 size = is_in_backdrop ? land_data.backdrop_size : land_data.size, grid_position = clamp((position - (is_in_backdrop ? land_data.backdrop_origin : land_data.origin)) / spacing, float2(0), size - 1.001) / step, fraction = frac(grid_position);
     uint2 cell = uint2(grid_position);
     uint level = firstbitlow(uint(step));
     #define HEIGHT_AT(x, y) (is_in_backdrop ? land_backdrop.Load(int3(cell + uint2(x, y), level)).r : land_heights.Load(int3(cell + uint2(x, y), level)).r)
@@ -160,7 +160,7 @@ struct GroundSample { float height; float2 slope; float2 shading_slope; bool is_
         out.slope = lerp(out.slope, coarse.slope / (land_data.backdrop_spacing * step), blend);
         out.shading_slope = lerp(out.shading_slope, coarse.slope / (land_data.backdrop_spacing * step), blend);
     }
-    float2 edge_point = clamp(position, float2(0), land_data.extent), edge_offset = position - edge_point;
+    float2 edge_point = clamp(position, land_data.origin, land_data.origin + land_data.extent), edge_offset = position - edge_point;
     float edge_distance = length(edge_offset);
     if (edge_distance >= land_data.backdrop_blend_width || edge_distance <= 0) return out;
     GroundSample landscape_edge = sample_heights(edge_point, stride, false);
@@ -208,11 +208,11 @@ struct GroundSample { float height; float2 slope; float2 shading_slope; bool is_
     return float2(trench_height(position + float2(step_size, 0)) - trench_height(position - float2(step_size, 0)), trench_height(position + float2(0, step_size)) - trench_height(position - float2(0, step_size))) / (2 * step_size);
 }
 
-[ForceInline] float outside_distance(float2 position) { return distance(position, clamp(position, float2(0), land_data.extent)); }
+[ForceInline] float outside_distance(float2 position) { return distance(position, clamp(position, land_data.origin, land_data.origin + land_data.extent)); }
 [ForceInline] float curvature_drop(float distance) { return distance * distance / land_data.curvature_diameter; }
 
 [ForceInline] GroundSample sample_landscape(float2 eye, float2 position, bool smooth_shading, bool has_backdrop = true, bool has_trenches = true) {
-    if (has_backdrop && land_data.backdrop_size.x > 0 && (any(position < 0) || any(position > land_data.extent))) return sample_backdrop(eye, position, smooth_shading);
+    if (has_backdrop && land_data.backdrop_size.x > 0 && (any(position < land_data.origin) || any(position > land_data.origin + land_data.extent))) return sample_backdrop(eye, position, smooth_shading);
     float blend;
     int stride = lod_stride(distance(eye, position), blend);
     GroundSample out = sample_heights(position, stride, smooth_shading && stride == 1);
@@ -234,8 +234,8 @@ struct GroundSample { float height; float2 slope; float2 shading_slope; bool is_
 struct PatchVertex { float3 position; float2 ground_position; };
 
 [ForceInline] PatchVertex patch_vertex(LandscapePatch patch, uint vertex_index) {
-    float2 patch_cell = float2(vertex_index % PATCH_POINTS, vertex_index / PATCH_POINTS), area_min = land_data.backdrop_size.x > 0 ? land_data.backdrop_origin : float2(0);
-    float2 area_max = land_data.backdrop_size.x > 0 ? area_min + (land_data.backdrop_size - 1) * land_data.backdrop_spacing : land_data.extent;
+    float2 patch_cell = float2(vertex_index % PATCH_POINTS, vertex_index / PATCH_POINTS), area_min = land_data.backdrop_size.x > 0 ? land_data.backdrop_origin : land_data.origin;
+    float2 area_max = land_data.backdrop_size.x > 0 ? area_min + (land_data.backdrop_size - 1) * land_data.backdrop_spacing : area_min + land_data.extent;
     float2 grid_cell = round(patch.origin / patch.cell_size) + patch_cell;
     float2 ground_position = clamp(grid_cell * patch.cell_size, area_min, area_max);
     float height = sample_landscape(view.eye.xz, ground_position, false).height;
