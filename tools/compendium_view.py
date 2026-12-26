@@ -726,8 +726,12 @@ def bound_report(motion, clip, path):
     # palm, seated on the measured skin at a fixed USE-3 pivot.
     from measure import angle_deg, mul
     frames = motion["frames"]
-    if not clip["loops"] or not math.isclose(3 * (clip["count"] - 1) * clip["step"],
-                                              len(frames) / motion["fps"], rel_tol=1e-6):
+    if clip["name"] == "bound_tug":
+        if clip["loops"] or not math.isclose((clip["count"] - 1) * clip["step"],
+                                              (len(frames) - 1) / motion["fps"], rel_tol=1e-6):
+            raise ValueError("WORK-5: expected one restrained pull, including both endpoints")
+    elif not clip["loops"] or not math.isclose(3 * (clip["count"] - 1) * clip["step"],
+                                                len(frames) / motion["fps"], rel_tol=1e-6):
         raise ValueError("WORK-5: expected three complete restrained cycles")
     if clip["held"] or motion["holds"] or any(f.get("things") for f in frames):
         raise ValueError("HAND-8: unexpected rigid object attached to the wrists")
@@ -760,7 +764,7 @@ def bound_report(motion, clip, path):
     if offset < 0 or pivot > 30 or max(gap, skin, depth) > .002 or turn > 2 or worst > 1:
         raise ValueError("HAND-8: restraint shifted, missed contact or strained the wrist")
     if path:
-        action_balance(motion, path, standing=True)
+        action_balance(motion, path, standing=clip["loops"])
     check_digit_mesh(motion)
 
 
@@ -1202,7 +1206,7 @@ def main():
     akimbo = clip["name"] == "akimbo"
     shove = clip["name"] == "shove"
     forearm = clip["name"] == "shield_held"
-    bound = clip["name"] == "bound"
+    bound = clip["name"] in {"bound", "bound_tug"}
     world = bound or forearm or shove or akimbo or shield or radio or thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
     if args.body and not (thrust or shove or bound):
         parser.error("--body requires a thrust, restrained or shove clip")
