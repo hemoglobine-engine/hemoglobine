@@ -42,3 +42,9 @@ For a heavier capture, `tools/checkpoint.sh NAME --stress` starts Crates with `-
 
 - Crates adds four conveyors with 96 powered rollers and 12 cargo crates. Each script log includes the solver batches and chunks offered on the first and last step. These counts describe submitted work. Measuring simultaneous execution requires a trace.
 - Forest adds 16,384 small stones in 4,096 patches and four larger outcrops. The stones alone occupy 256 instance blocks. Visibility and use of indirect draws depend on the camera. Inspect the separate default and one-worker images before interpreting the times.
+
+## CPU solver profile
+
+Run `python3 -I tools/profile_solver.py` to build a release version of the standalone CPU workload. The script runs four pairs each at 96, 512 and 2,048 powered rollers. For a shorter run, pass `--trials 2 96 512`. There is no window, renderer, device audio or game loop.
+
+Each invocation sets up independent hinges over flat ground and makes 24 warm-up steps. It times the next 120 fixed steps at 60 Hz, then writes the final state outside the timed interval. Each pair uses one worker and the default task pool in alternating order. The comparisons in `out/solver-*/results.md` cover the entire physics step, including collision detection. `captures.txt` includes the 95th percentile and the last step’s dispatch counts. The JSON files cover saved state. Equal files in these runs do not prove deterministic behaviour for other inputs or machines.

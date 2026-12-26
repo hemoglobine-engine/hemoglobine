@@ -244,6 +244,14 @@ app.renderer.instances.update(instance_of_crate) { mut instance =>
 - `add_moving_solid` adds a solid that the game moves: a lift, a door, the bed of a truck. It carries and pushes bodies, and no body moves it. Call `move_solid` with its new pose before each `step`. Use `set_pose` for a jump to another place. It goes through the ground and through other moving solids. For a loose load in a truck, make one moving solid for each board of its bed.
 - `samples/crates` shows all of this but the save and the moving solids. `samples/driving` has those.
 
+### Sharing a physics step
+
+With `std.tasks.Tasks` in scope, replace the call to `bodies.step` in the example above with `bodies.step_parallel(world.ground, world, app.steps.seconds, mut hits)`. Both take a fixed step. Use `std.tasks.PoolTasks` at the entry point for a worker pool. The step groups independent contacts and joints so a body gets its impulses in the same order across workers. Smaller groups stay on the calling thread.
+
+`bodies.solver_dispatch()` describes the most recent step. Check `width`, `contact_batches`, `contact_chunks`, `joint_batches` and `joint_chunks`. A batch is a parallel call. A chunk is a slice the pool can schedule. One worker can execute several slices. The counts cover all sweeps in the step. A sleeping world may skip the solver entirely.
+
+For a repeatable measurement without a game, see the [CPU solver profile](../engine-checkpoints.md#cpu-solver-profile).
+
 ## A car to drive
 
 `samples/driving` shows all of this section but the water, the traffic and the rig: a van made of boxes, a load of crates, a ramp, a chase camera and headlights.
