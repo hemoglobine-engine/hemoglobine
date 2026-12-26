@@ -31,6 +31,29 @@ fn Hand.pinch_depth(hand: Hand, rig: armature.Skeleton, pose: armature.Pose, cen
     depth
 }
 
+priv fn Hand.adjacent_depth(hand: Hand, pose: armature.Pose) -> f32 {
+    let depth = 0.0f32
+    // HAND-5. The middle digit stays relaxed. Solve clearance of
+    // the reaching index against its actual constrained phalanges too.
+    // At the common basal web use the separate played mesh test.
+    let index = hand.digits[1]
+    let middle = hand.digits[2]
+    for i in 0..3 { for j in 0..3 {
+        if i == 0 && j == 0 { continue }
+        let (a, b) = (index.shapes[i], middle.shapes[j])
+        let (ta, tb) = (pose.global[a.bone.to_u64()], pose.global[b.bone.to_u64()])
+        let (u, v, p, q) = (ta.point(a.a), ta.point(a.b), tb.point(b.a), tb.point(b.b))
+        let (x, y) = body_measure.closest_shares(u, v, p, q)
+        let distance = u.lerp(v, x).distance(p.lerp(q, y))
+        // Keep a pad radius on each side of the gap along HAND-1 z,
+        // even where the index curls farther than its neighbour.
+        let span = u.lerp(v, x).sub(p.lerp(q, y)).dot(hand.rest.thumb)
+        depth = std.f32.max(depth, index.radius + middle.radius - span)
+        depth = std.f32.max(depth, std.f32.lerp(a.ra, a.rb, x) + std.f32.lerp(b.ra, b.rb, y) - distance)
+    } }
+    depth
+}
+
 priv fn Hand.fit(hand: Hand, rig: armature.Skeleton, mut angles: [f32], mut pose: armature.Pose, width: f32, round: bool, x: [f32; 7]) -> Fit {
     let thumb = hand.digits[0]
     let index = hand.digits[1]
@@ -58,11 +81,14 @@ priv fn Hand.fit(hand: Hand, rig: armature.Skeleton, mut angles: [f32], mut pose
     for k in 1..3 { cost += square(digits.flex[0][k] - RELAXED[0][k]) }
     // Express gap error as the angle subtended at the measured pad
     // separation. The objective weights do not set a contact threshold.
-    let error = square(std.f32.atan2(gap - width, width + thumb.radius + index.radius) / DEGREE)
+    let miss = if round { std.f32.max(0.0, std.f32.abs(gap - width) - 0.002) } else { gap - width }
+    let error = square(std.f32.atan2(miss, width + thumb.radius + index.radius) / DEGREE)
     for excess in [i - 45.0, t - 45.0, facing - 50.0] { error += square(std.f32.max(0.0, excess)) }
     let depth = if round { hand.pinch_depth(rig, pose, hand.rest.world(center), width) } else { 0.0f32 }
-    error += square(std.f32.atan2(depth, width + thumb.radius + index.radius) / DEGREE)
-    let valid = depth <= 0.002 && gap > 0.0 && std.f32.abs(gap - width) <= 0.002 && i <= 45.0 && t <= 45.0 && facing <= 50.0
+    error += square(std.f32.atan2(std.f32.max(0.0, depth - 0.002), width + thumb.radius + index.radius) / DEGREE)
+    let adjacent = if round { hand.adjacent_depth(pose) } else { 0.0f32 }
+    error += square(std.f32.atan2(adjacent, index.radius + hand.digits[2].radius) / DEGREE)
+    let valid = adjacent == 0.0 && depth <= 0.002 && gap > 0.0 && std.f32.abs(gap - width) <= 0.002 && i <= 45.0 && t <= 45.0 && facing <= 50.0
     Fit { pinch: Pinch { pose: digits, center, direction: hand.rest.direction(axis), gap, facing }, error, cost, valid }
 }
 
@@ -85,30 +111,39 @@ fn Hand.fit_pinch(hand: Hand, rig: armature.Skeleton, ideal: Fingers, width: f32
     let closest = std.f32.INFINITY
     // Numerical coordinate search. Start at hand.py and also span
     // the available thumb twist and base side range on this rig.
-    for side in [lo[5], 0.0f32, hi[5], seed[5]] { for twist in [lo[6], 0.0f32, hi[6], seed[6]] {
-        let at = seed
-        if side != seed[5] { at[4] = 0.0 }
-        at[5] = side
-        at[6] = twist
-        let best = hand.fit(rig, mut angles, mut pose, width, round, at)
-        if best.valid && best.cost < cost { answer = .Some(best.pinch); cost = best.cost }
-        let step = 0.25f32
-        for _ in 0..10 {
+    // hand.py starts with parallel finger planes. On the constrained hand
+    // spend only as much spread as needed to meet the pad constraints.
+    let steps: u64 = if round { 20 } else { 0 }
+    for angle in 0..=steps {
+        if round { lo[2] = -angle.to_f32(); hi[2] = angle.to_f32() }
+        for thumb_bend in [seed[3], lo[3], hi[3]] { for side in [lo[5], 0.0f32, hi[5], seed[5]] { for twist in [lo[6], 0.0f32, hi[6], seed[6]] {
+            if !round && thumb_bend != seed[3] { continue }
+            let at = seed
+            at[3] = thumb_bend
+            if side != seed[5] { at[4] = 0.0 }
+            at[5] = side
+            at[6] = twist
+            let best = hand.fit(rig, mut angles, mut pose, width, round, at)
+            if best.valid && best.cost < cost { answer = .Some(best.pinch); cost = best.cost }
+            let step = 0.25f32
             for _ in 0..10 {
-                let changed = false
-                for k in 0..7 { for sign in [-1.0f32, 1.0] {
-                    let next = at
-                    next[k] = std.f32.clamp(at[k] + sign * (hi[k] - lo[k]) * step, lo[k], hi[k])
-                    if next[k] == at[k] { continue }
-                    let fit = hand.fit(rig, mut angles, mut pose, width, round, next)
-                    if fit.valid && fit.cost < cost { answer = .Some(fit.pinch); cost = fit.cost }
-                    if fit.error < best.error { at = next; best = fit; changed = true }
-                } }
-                if !changed { break }
+                for _ in 0..10 {
+                    let changed = false
+                    for k in 0..7 { for sign in [-1.0f32, 1.0] {
+                        let next = at
+                        next[k] = std.f32.clamp(at[k] + sign * (hi[k] - lo[k]) * step, lo[k], hi[k])
+                        if next[k] == at[k] { continue }
+                        let fit = hand.fit(rig, mut angles, mut pose, width, round, next)
+                        if fit.valid && fit.cost < cost { answer = .Some(fit.pinch); cost = fit.cost }
+                        if fit.error < best.error || (round && fit.valid && fit.cost < best.cost) { at = next; best = fit; changed = true }
+                    } }
+                    if !changed { break }
+                }
+                step *= 0.5
             }
-            step *= 0.5
-        }
-        closest = std.f32.min(closest, best.error)
-    } }
+            closest = std.f32.min(closest, best.error)
+        } } }
+        if answer.is_some() { break }
+    }
     answer ?? fail data_tables.make_error("HAND-10: no constrained pinch for $width m, smallest squared angular error $closest")
 }
