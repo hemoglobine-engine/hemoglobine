@@ -100,7 +100,7 @@ def palm_check_input(source, destination):
     motion = json.loads(source.read_bytes())
     if not motion["frames"] or motion["holds"] != [] or "view" in motion:
         raise ValueError("Expected a world contact trace without rigid holds")
-    sides = {None: "lr", "adjust_belt": "lr", "adjust_strap": "r", "shout": "l"}[motion.get("site_action")]
+    sides = {None: "lr", "adjust_belt": "lr", "adjust_strap": "r", "shout": "l", "scratch_neck": "r"}[motion.get("site_action")]
     fields = ("palm", "target", "inward", "up") if motion.get("site_action") else ("palm", "target", "inward")
     required = {f"{key}_{side}" for side in sides for key in fields}
     for index, frame in enumerate(motion["frames"]):

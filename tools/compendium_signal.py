@@ -152,7 +152,8 @@ def sites(clip, motion):
     from compendium_view import head_report, carry_speed, reach_report
     from measure import sub, dot, angle_deg, unit
     name = clip["name"]
-    sides = {"adjust_belt": "lr", "adjust_strap": "r", "shout": "l"}[name]
+    sides = {"adjust_belt": "lr", "adjust_strap": "r", "shout": "l", "scratch_neck": "r"}[name]
+    scratch = name == "scratch_neck"
     if clip["loops"] or clip["held"] or motion["holds"] or motion["site_action"] != name:
         raise ValueError("Expected continuous point contact on the named body")
     events = {event["name"]: event["time"] for event in clip["events"]}
@@ -162,7 +163,10 @@ def sites(clip, motion):
         raise ValueError("WORK-5: incomplete site playback")
     head_report(motion)
     reach_report(frames)
-    start, end = (events["shout"], events["shout_end"]) if name == "shout" else (events["grip"], events["release"])
+    if scratch:
+        start, end = events["scratch"] - .1, events["scratch_end"] + .1
+    else:
+        start, end = (events["shout"], events["shout_end"]) if name == "shout" else (events["grip"], events["release"])
     first, last = (round(t/clip["step"])*rate for t in (start, end))
     for side in sides:
         errors, heights, turns = [], [], []
@@ -173,16 +177,30 @@ def sites(clip, motion):
             target = mark[f"target_{side}"]
             if frame["things"] or len(frame["trunk"]) != 3:
                 raise ValueError("GATE-42: expected trunk and no external solids")
-            errors.append(math.dist(mark[f"palm_{side}"], target))
+            at = hand["middle"][3] if scratch else mark[f"palm_{side}"]
+            errors.append(math.dist(at, target))
             heights.append(dot(sub(hand["wrist"], target), unit(mark[f"up_{side}"])))
             palm = sub(hand["middle"][0], hand["wrist"])
             turns.append(unit(palm))
         peak = max(wrist_strain(frame, side) for frame in frames)
-        print(f"HAND-8: {side} palm over {len(errors)} contact frames, "
+        print(f"HAND-8: {side} site over {len(errors)} contact frames, "
               f"maximum drift {1000*max(errors):.5f} mm, peak strain {peak:.5f}.")
         if max(errors) > .002 or peak > 1:
             raise ValueError("HAND-8 or USE-3: palm left site or wrist strain")
-        if name != "shout":
+        if scratch:
+            travel = []
+            for frame in frames[first:last+1]:
+                marks = frame["marks"]
+                up = unit(marks["up_r"])
+                delta = sub(frame["r"]["middle"][3], marks["neck"])
+                travel.append(dot(delta, up))
+                if math.dist(delta, [x*travel[-1] for x in up]) > .002:
+                    raise ValueError("HAND-8: scratch left the measured neck line")
+            passes = sum(a*b < 0 for a, b in zip(travel, travel[1:]))
+            print(f"HAND-2: {passes} passes, {1000*(max(travel)-min(travel)):.4f} mm along the neck.")
+            if not passes:
+                raise ValueError("No middle tip movement over neck")
+        elif name != "shout":
             mid = round(events["pull"] * fps) - first
             rise = heights[mid] - heights[0]
             turn = angle_deg(turns[0], turns[mid])
@@ -261,7 +279,7 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         sys.path.insert(0, str(unpack(args.book, Path(folder))))
         body = action_balance(motion, args.body, standing=clip["loops"])
-        if clip["name"] in ("adjust_belt", "adjust_strap", "shout"):
+        if clip["name"] in ("adjust_belt", "adjust_strap", "shout", "scratch_neck"):
             sites(clip, motion)
         elif clip["name"] in ("guard_knife", "creep_knife"):
             blade(clip, motion)
