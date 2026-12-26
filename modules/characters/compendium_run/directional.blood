@@ -1,0 +1,128 @@
+namespace compendium_run
+
+// WALK-1 excludes playing the measured forward stride in reverse. F22
+// supplies prints along the requested velocity, and FEET-6 supplies the
+// ankle offset. Put the ball on its measured site for the support solve.
+fn LowFoot.contact(foot: LowFoot, sheet: RigSheet) -> WalkStep {
+    let (s, c) = std.f64.sin_cos(foot.pitch * DEGREE)
+    let length = sheet.ball_fwd - sheet.ankle_fwd
+    let fwd = length * c + sheet.ankle_up * s
+    let ball = foot.ankle.add(FWD.rotate(UP, foot.yaw).mul(fwd))
+    WalkStep {
+        x: ball.x, z: ball.z, yaw: foot.yaw, pitch: foot.pitch, toe: foot.toe
+        up: ball.y + length * s - sheet.ankle_up * c, stands: foot.down
+    }
+}
+
+// F13, RIG-6 and UPPER-4. The hip line follows a lateral step. Bring
+// the trunk, then the head, back toward the requested actor heading.
+fn Moment.orient(mut moment: Moment, frame: LowFrame, sheet: RigSheet) {
+    let chest = frame.chest
+    moment.shoulder_axis = moment.shoulder_axis.rotate(moment.trunk, chest)
+    moment.head_forward = moment.head_forward.rotate(UP, frame.lead - frame.legs)
+    for i in 0..2 {
+        let side = SIDES[i].0
+        let upper = moment.arms[i].upper.rotate(UP, chest)
+        let bend = moment.arms[i].elbow_bend
+        let forward = moment.arms[i].forward.rotate(UP, chest)
+        let shoulder = moment.chest.add(moment.shoulder_axis.mul(side * sheet.shoulder_half))
+        let elbow = shoulder.add(upper.mul(sheet.upper_arm))
+        let wrist = elbow.add(upper.rotate(upper.cross(forward).unit(), bend).mul(sheet.forearm))
+        moment.arms[i] = ArmPose { shoulder, elbow, wrist, upper, elbow_bend: bend, forward }
+    }
+}
+
+pub fn WalkGait.direction(gait: WalkGait, frame: LowFrame) -> Moment {
+    let feet = [frame.feet[i].contact(gait.sheet) for i in 0..2]
+    let load = WalkFrame {
+        root: frame.root, phase: frame.phase, yaw: frame.legs
+        lean: 0.0, lead: 0.0, feet: move feet
+    }
+    let height = animation.Spring {}
+    // WALK-6. The stance knee from the table sets the pelvis height.
+    // FEET-7 then lowers it enough for both directional targets.
+    let moment = gait.loaded(load, .None, mut height)
+    moment.orient(frame, gait.sheet)
+    move moment
+}
+
+pub fn WalkGait.direction_clear(mut gait: WalkGait, body: Body, frames: [LowFrame]) fails { data_tables.DataError } {
+    let limit = body.max_hang_out()
+    for frame in frames {
+        if body.arm_gap(body.sequence_pose(gait.direction(frame))) >= CLEAR_OF_BODY { continue }
+        let (lo, hi) = (std.f64.round(gait.sheet.arm_hang_out * 10.0).to_u64(), limit)
+        while hi > lo + 1 {
+            let mid = (lo + hi) / 2
+            gait.sheet.arm_hang_out = mid.to_f64() / 10.0
+            if body.arm_gap(body.sequence_pose(gait.direction(frame))) >= CLEAR_OF_BODY { hi = mid } else { lo = mid }
+        }
+        gait.sheet.arm_hang_out = hi.to_f64() / 10.0
+        if body.arm_gap(body.sequence_pose(gait.direction(frame))) < CLEAR_OF_BODY {
+            fail data_tables.make_error("UPPER-3: cannot clear the body at directional phase ${frame.phase}")
+        }
+    }
+}
+
+// RIG-5/6. Reserve the measured shoulder counterrotation before
+// assigning any remaining torso twist to the lateral orientation.
+fn WalkGait.twist_room(gait: WalkGait) -> f64 {
+    let used: f64 = 0.0
+    for i in 0..100 {
+        let phase = i.to_f64() / 100.0
+        used = std.f64.max(used, std.f64.abs(gait.curve("shoulder_yaw", phase) - gait.curve("pelvis_yaw", phase)))
+    }
+    (30.0 - used) * DEGREE
+}
+
+fn LowFoot.at_angle(foot: LowFoot, sheet: RigSheet, angle: f64) -> LowFoot {
+    let flat = LowFoot.rolled(sheet, Point {}, foot.yaw, foot.pitch * DEGREE, 0.0, foot.down)
+    LowFoot.rolled(sheet, foot.ankle.sub(flat.ankle), foot.yaw, angle, 0.0, foot.down)
+}
+
+fn Body.foot_limit(body: Body, mut pose: armature.Pose, i: u64, moment: Moment) -> f32 {
+    let bone: view armature.Bone = body.rig.bones[body.sides[i].foot.to_u64()]
+    let leg: view LegPose = moment.legs[i]
+    body.probe_leg(mut pose, i, leg, moment.hip_forward.add(FWD.rotate(UP, leg.yaw)), body.lowering(moment))
+    let angles = Vec.filled(body.rig.dofs.len(), 0.0f32)
+    bone.angles(pose.local[body.sides[i].foot.to_u64()], mut angles)
+    let share = body.rig.swing_share(angles, bone)
+    if angles[bone.dofs[0].to_u64()] < 0.0 { -share } else { share }
+}
+
+// P2, notes/07 §2.5. Release the heel at the rig's ankle limit.
+// Resolve the support height again for each angle, keeping the print.
+pub fn WalkGait.fit_prints(gait: WalkGait, body: Body, mut frames: [LowFrame]) {
+    let pose = body.rig.rest_pose()
+    let room = gait.twist_room()
+    for j in 0..frames.len() {
+        let frame = frames[j]
+        frame.chest = std.f64.clamp(frame.chest, -room, room)
+        // A change on the right can lower the shared pelvis, so check
+        // the opposite ankle again against the second solved height.
+        for i in [0u64, 1u64, 0u64, 1u64] {
+            let usage = body.foot_limit(mut pose, i, gait.direction(frame))
+            if std.f32.abs(usage) <= 1.0 { continue }
+            let original = frame.feet[i]
+            let toe: view armature.Bone = body.rig.bones[body.sides[i].toe.to_u64()]
+            // The rear end of a backward step can reach the opposite
+            // limit. Lower the heel toward flat about the same ball.
+            let end = if usage < 0.0 { 0.0 } else { -body.rig.dofs[toe.dofs[0].to_u64()].hi.to_f64() }
+            let (lo, hi) = (original.pitch * DEGREE, original.pitch * DEGREE)
+            while hi != end {
+                lo = hi
+                hi = if hi > end { std.f64.max(end, hi - DEGREE) } else { std.f64.min(end, hi + DEGREE) }
+                frame.feet[i] = original.at_angle(gait.sheet, hi)
+                if std.f32.abs(body.foot_limit(mut pose, i, gait.direction(frame))) <= 1.0 { break }
+                if hi == end { lo = hi; break }
+            }
+            if lo == hi { frame.feet[i] = original; continue }
+            for _ in 0..24 {
+                let mid = (lo + hi) / 2.0
+                frame.feet[i] = original.at_angle(gait.sheet, mid)
+                if std.f32.abs(body.foot_limit(mut pose, i, gait.direction(frame))) > 1.0 { lo = mid } else { hi = mid }
+            }
+            frame.feet[i] = original.at_angle(gait.sheet, hi)
+        }
+        frames[j] = frame
+    }
+}

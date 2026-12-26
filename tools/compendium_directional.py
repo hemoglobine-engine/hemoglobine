@@ -1,0 +1,180 @@
+"""Check directional F22 plans and F13 body targets against the supplied book."""
+import argparse
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+
+from compendium import ANIMATION, unpack
+from compendium_crouch import DIRECTION, contact, fwd, keys, same, sole, target, xz
+from compendium_walk import vectors, xyz
+
+
+def body(w, rig, gait, sample, phase, heading):
+    """WALK-6..10 on the F22 ankle targets, followed by F13 orientation."""
+    add, sub, mul, rot = w.add, w.sub, w.mul, w.rotate
+    left, up, forward = w.LEFT, w.UP, w.FWD
+    curve = lambda name: gait.curve(name, phase)
+    rad = math.radians
+    yaw = heading
+    counter = max(abs(gait.curve("pelvis_yaw", i / 100) - gait.curve("shoulder_yaw", i / 100))
+                  for i in range(100))
+    chest_turn = -max(-rad(30 - counter), min(rad(30 - counter), yaw))
+    eyes = max(-rad(20), min(rad(20), yaw))
+
+    def axes(part, pitch=0):
+        angle, roll, tilt = (rad(x * gait.slow) for x in (curve(part + "_yaw"), curve(part + "_roll"), pitch))
+        return tuple(rot(rot(rot(v, forward, roll), left, tilt), up, yaw + angle) for v in (left, up, forward))
+
+    result = {"root": xyz(sample["root"])}
+    names = ("left", "right")
+    for name in names:
+        foot = sample[name]
+        n = name[0]
+        a = math.sin(foot["yaw"]), 0, math.cos(foot["yaw"])
+        result["foot_forward_" + n] = a
+        along = rot(a, w.cross(up, a), -rad(foot["pitch"]))
+        normal = rot(up, w.cross(up, a), -rad(foot["pitch"]))
+        toe = rot(a, w.cross(up, a), -rad(foot["toe"]))
+        ankle = result["ankle_" + n] = xyz(foot["ankle"])
+        heel = result["heel_" + n] = sub(sub(ankle, mul(along, rig.ankle_fwd)), mul(normal, rig.ankle_up))
+        ball = result["ball_" + n] = add(heel, mul(along, rig.ball_fwd))
+        result["toe_" + n] = add(ball, mul(toe, rig.toe_fwd - rig.ball_fwd))
+
+    side, ahead = (rot(v, up, yaw) for v in (left, forward))
+    scale = gait.slow * rig.L / 1000
+    offset = add(mul(side, scale * curve("pelvis_side_mL")), mul(ahead, scale * curve("pelvis_fwd_mL")))
+    center = add(result["root"], offset)
+    hips, _, pole = axes("pelvis", curve("pelvis_tilt"))
+    sides = (1, -1)
+    phases = [phase % 1, (phase + 0.5) % 1]
+
+    def height(i, wanted=None):
+        delta = sub(add(center, mul(hips, sides[i] * rig.hip_half)), result["ankle_" + "lr"[i]])
+        reach = w.leg_length(rig, w.knee_of(gait, phases[i]))
+        if wanted is not None:
+            length = rig.thigh + rig.shank
+            reach = length * w.soft_reach(math.hypot(*add(delta, mul(up, wanted))) / length)
+        return math.sqrt(max(0, reach**2 - delta[0]**2 - delta[2]**2)) - delta[1]
+
+    front = int(phases[0] >= 0.5)
+    load = w.smooth(phases[front] / (gait.duty - 0.5))
+    rise = height(front) * load + height(1-front) * (1-load)
+    pelvis = result["pelvis"] = add(center, mul(up, min(height(i, rise) for i in range(2))))
+    lean, tilt = (rad(curve(k) * gait.slow) for k in ("trunk_lean", "trunk_side"))
+    trunk = w.unit(add(up, add(mul(ahead, math.tan(lean)), mul(side, math.tan(tilt)))))
+    chest = result["chest"] = add(pelvis, mul(trunk, rig.spine))
+    result["spine"] = add(pelvis, mul(trunk, rig.spine * 0.3))
+    sl, su, sf = axes("shoulder")
+    for i, n in enumerate("lr"):
+        hip = result["hip_" + n] = add(pelvis, mul(hips, sides[i] * rig.hip_half))
+        knee, ankle, _ = w.two_bone(hip, result["ankle_" + n], rig.thigh, rig.shank, add(pole, result["foot_forward_" + n]))
+        result["knee_" + n], result["ankle_" + n] = knee, ankle
+        swing = rad(gait.curve("upperarm_flex", phases[i]) * gait.slow)
+        out = rad(rig.arm_hang_out + (gait.curve("upperarm_out", phases[i]) - gait.mean("upperarm_out")) * gait.slow)
+        bend = rad(gait.mean("elbow_flex") + (gait.curve("elbow_flex", phases[i]) - gait.mean("elbow_flex")) * gait.slow)
+        upper = add(mul(sl, sides[i] * math.sin(out)), mul(add(mul(su, -math.cos(swing)), mul(sf, math.sin(swing))), math.cos(out)))
+        upper = rot(upper, up, chest_turn)
+        shoulder = result["shoulder_" + n] = add(chest, mul(rot(sl, trunk, chest_turn), sides[i] * rig.shoulder_half))
+        elbow = result["elbow_" + n] = add(shoulder, mul(upper, rig.upper_arm))
+        result["wrist_" + n] = add(elbow, mul(rot(upper, w.unit(w.cross(upper, rot(sf, up, chest_turn))), bend), rig.forearm))
+    _, head_up, look = axes("head")
+    result["head"] = add(chest, mul(head_up, rig.neck_head))
+    result["head_forward"] = rot(look, up, eyes - yaw)
+    return result
+
+def steady_plant(q, duty, speed, period):
+    """F1's 5-frame correction around the two MOVE-3 endpoints."""
+    def position(p):
+        u = (p - duty) / (1 - duty)
+        return p + duty * (keys([0, 0.20, 0.50, 0.82, 1], u) - 0.55)
+
+    landing = (q - duty) / (1 - duty) >= 0.5
+    near, far = (1.0, duty) if landing else (duty, 1.0)
+    point = position(near)
+    for _ in range(24):
+        mid = (near + far) / 2
+        if abs(position(mid) - point) * speed * period < 0.02:
+            near = mid
+        else:
+            far = mid
+    t = (near - q if landing else q - near) * period * 30 / 5
+    if t <= 0:
+        return point - q
+    t = min(1, t)
+    return position(q) - q + (point - position(near)) * (1 - 3 * t**2 + 2 * t**3)
+
+
+def audit(code, folder, name):
+    source = json.loads((ANIMATION / "compendium" / f"{name}.json").read_bytes())
+    if source["kind"] != "directional":
+        raise ValueError(f"{name}: expected a directional source")
+
+    def read(suffix):
+        return json.loads((folder / f"{name}{suffix}.json").read_bytes())
+
+    sheet, plan, targets, step = map(read, (".rig", ".plan", ".targets", ".step"))
+    played = read("")["frames"]
+    rig = code.Rig(**{k: v for k, v in sheet.items() if k not in ("height", "hinge_up")})
+    speed = source["speed"]
+    gait = code.Gait(speed, rig.L)
+    gait.duty = min(0.62, max(0.53, gait.duty))
+    period = 2 / max(1.45 + 0.35 * speed, speed / 0.72)
+    same("F22 period", step["period"], period)
+    same("F22 duty", step["duty"], gait.duty)
+    direction = DIRECTION[source["direction"]]
+    heading = direction if source["direction"] in ("left", "right") else 0
+    stride = fwd(direction) * speed * period
+    subdivisions, rem = divmod(len(played), 3 * (len(plan) - 1))
+    if rem or not subdivisions:
+        raise ValueError("Playback and plan on different clocks")
+    worst, ankle, count = 0, 0, 0
+    for i, (sample, goal) in enumerate(zip(plan, targets, strict=True)):
+        phase = i / (len(plan) - 1)
+        root = stride * phase
+        same("F22 travel", abs(xz(sample["root"]) - root), 0)
+        frame = played[i * subdivisions]
+        for s, side in ((1, "left"), (-1, "right")):
+            foot = sample[side]
+            q = (phase + (0 if s == 1 else 0.5)) % 1
+            if foot["down"] != (q < gait.duty):
+                raise ValueError(f"FEET-3: wrong contact at frame {i}")
+            contact(frame, foot, side, q, gait.duty)
+            point, height = sole(foot, sheet)
+            same("F22 toe-out", foot["yaw"], heading + s * 0.08)
+            if foot["down"]:
+                along, lift = gait.duty * 0.45 - q, 0
+            else:
+                u = (q - gait.duty) / (1 - gait.duty)
+                along = steady_plant(q, gait.duty, speed, period)
+                lift = (0.08 + 0.02 * speed) * keys([0, 0.75, 1, 0.60, 0], u)
+            expected = root + along * stride + s * 0.10 * fwd(heading + math.pi / 2)
+            same("F22 lift", height, lift)
+            same("F22 print", abs(point - expected), 0)
+            ankle = max(ankle, math.dist(target(foot, sheet), frame["ankle_" + side[0]]))
+        expected = body(code, rig, gait, sample, phase, heading)
+        for field, a, b in vectors(code, goal, expected):
+            distance = math.dist(a, b)
+            same(f"{field}, frame {i}", distance, 0, 1e-8)
+            worst, count = max(distance, worst), count + 1
+    print(f"{name}: {count} vector comparisons, {worst:.3g} max error, {1000 * ankle:.4f} mm worst ankle error")
+    if ankle > 0.0001:
+        raise ValueError(f"{name}: missed ankle target")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--book", type=Path, required=True)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("names", nargs="+")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as folder:
+        sys.path.insert(0, str(unpack(args.book, Path(folder))))
+        import walk
+        for name in args.names:
+            audit(walk, args.folder, name)
+
+
+if __name__ == "__main__":
+    main()
