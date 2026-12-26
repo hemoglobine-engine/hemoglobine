@@ -4,7 +4,7 @@ enum Item<K, D> { Object(levels.LevelObject<K, D>), Point(levels.Point), Area(le
 
 struct ItemChange<K, D> { id: levels.ItemId, section: levels.Section, index: u64, before: Option<Item<K, D>> = .None, after: Option<Item<K, D>> = .None }
 
-struct Change<K, D> { light: Option<(levels.LevelLight, levels.LevelLight)> = .None, items: Vec<ItemChange<K, D>>, marks: Vec<MarkChange> = [], structure: Vec<Structure<K, D>> = [] }
+struct Change<K, D> { light: Option<(levels.LevelLight, levels.LevelLight)> = .None, items: Vec<ItemChange<K, D>>, targets: Vec<levels.ItemId> = [], previous_targets: Vec<levels.ItemId> = [], marks: Vec<MarkChange> = [], structure: Vec<Structure<K, D>> = [] }
 
 fn Change.changes_file<K, D>(change: Change<K, D>) -> bool { change.light.is_some() || change.items.len() > 0 || change.structure.len() > 0 }
 
@@ -63,11 +63,11 @@ fn remove_item<K, D>(mut level: levels.Level<K, D>, place: levels.ItemPlace) {
 }
 
 // The places of related objects follow each change, and they are no change of their own: the file keeps the relations.
-fn Editor.record<K: std.Json, D>(mut editor: Editor<K, D>, move items: Vec<ItemChange<K, D>>) {
+fn Editor.record<K: std.Json, D>(mut editor: Editor<K, D>, move items: Vec<ItemChange<K, D>>, targets: Vec<levels.ItemId> = [], move previous_targets: Vec<levels.ItemId> = []) {
     if items.len() == 0 { return }
     for item in items { editor.mark_changed(item.id) }
     if items.any({ change => change.before.is_none() || change.after.is_none() }) { editor.refresh_layers() }
-    editor.push_change(Change { items: move items })
+    editor.push_change(Change { items: move items, targets: targets.clone(), previous_targets })
     editor.arrange()
 }
 
@@ -87,7 +87,11 @@ pub fn Editor.join_steps<K, D>(mut editor: Editor<K, D>, count: u64) {
     while editor.undo_stack.len() > count { if editor.undo_stack.try_pop() is .Some(step) { steps.push(move step) } }
     let whole: Change<K, D> = Change { items: [] }
     while steps.try_pop() is .Some(step) {
-        let Change { items, marks } = move step
+        let Change { items, marks, targets, previous_targets, .. } = move step
+        if whole.targets.len() == 0 {
+            whole.targets = move targets
+            whole.previous_targets = move previous_targets
+        }
         for item in move items { whole.items.push(move item) }
         for mark in marks { whole.marks.push(mark) }
     }
@@ -128,9 +132,14 @@ priv fn Editor.apply_change<K: std.Json + std.Clone + std.Storable, D: std.Clone
     editor.mark_changed(item.id)
 }
 
-priv fn Editor.select_changed_items<K, D>(mut editor: Editor<K, D>, change: Change<K, D>) {
+priv fn Editor.select_changed_items<K, D>(mut editor: Editor<K, D>, change: Change<K, D>, undoing: bool) {
     if change.items.len() == 0 { return }
-    let ids = [item.id for item in change.items if editor.level.find(item.id).is_some()]
+    // A group drag stores only its roots, while a duplicate stores its entire
+    // subtree. Neither list represents the original choice or its active item.
+    let ids = if undoing && change.previous_targets.len() > 0 { change.previous_targets.clone() }
+        else if change.targets.len() > 0 { change.targets.clone() }
+        else { [item.id for item in change.items] }
+    ids.retain({ id => editor.level.find(id).is_some() })
     editor.select(ids, .Replace)
 }
 
@@ -157,7 +166,7 @@ pub fn Editor.undo<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.St
     for mark in change.marks { editor.apply_mark(mark.id, mark.mark, !mark.is_on) }
     if change.items.any({ item => item.before.is_none() || item.after.is_none() }) { editor.refresh_layers() }
     editor.arrange()
-    editor.select_changed_items(change)
+    editor.select_changed_items(change, true)
     editor.redo_stack.push(move change)
     true
 }
@@ -175,7 +184,7 @@ pub fn Editor.redo<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.St
     for mark in change.marks { editor.apply_mark(mark.id, mark.mark, mark.is_on) }
     if change.items.any({ item => item.before.is_none() || item.after.is_none() }) { editor.refresh_layers() }
     editor.arrange()
-    editor.select_changed_items(change)
+    editor.select_changed_items(change, false)
     editor.undo_stack.push(move change)
     true
 }
@@ -212,6 +221,8 @@ pub fn Editor.place<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Cl
 // A command may change several items before a later field is refused. A refusal keeps the old redo history too.
 pub struct EditStart<K, D> {
     count: u64
+    revision: u64
+    changed_count: u64
     next_id: u64
     saved: Option<u64>
     redo: Vec<Change<K, D>>
@@ -221,21 +232,29 @@ pub struct EditStart<K, D> {
 
 pub fn Editor.begin_edit<K: std.Storable, D: std.Storable>(mut editor: Editor<K, D>) -> EditStart<K, D> {
     // Leave a saved position that lies in the old redo stack there with it.
-    let start = EditStart { count: editor.undo_count(), next_id: editor.level.next_id, saved: editor.saved_undo_count, redo: [], selection: editor.selection.clone(), path_point: editor.active_path_point }
+    let start = EditStart { count: editor.undo_count(), revision: editor.revision, changed_count: editor.changed_ids.len(), next_id: editor.level.next_id, saved: editor.saved_undo_count, redo: [], selection: editor.selection.clone(), path_point: editor.active_path_point }
     if start.saved is .Some(saved) { if saved > start.count { editor.saved_undo_count = if editor.has_unsaved_changes() { .None } else { .Some(start.count) } } }
     start.redo = std.mem.take(mut editor.redo_stack)
     start
 }
 
-pub fn Editor.end_edit<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>, move start: EditStart<K, D>, accepted: bool) {
+pub fn Editor.end_edit<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>, move start: EditStart<K, D>, accepted: bool, targets: Vec<levels.ItemId> = []) {
     if accepted && editor.undo_count() > start.count {
         editor.join_steps(start.count)
+        if targets.len() > 0 { editor.undo_stack[start.count].targets = targets.clone() }
         return
     }
     while editor.undo_count() > start.count && editor.undo() {}
     editor.redo_stack = move start.redo
     editor.saved_undo_count = start.saved
     editor.level.next_id = start.next_id
+    // Commands are synchronous. Leave changes queued before this command
+    // intact, but never publish IDs created and rolled back inside it.
+    while editor.changed_ids.len() > start.changed_count {
+        let .Some(id) = editor.changed_ids.try_pop() else { break }
+        let _ = editor.changed_numbers.remove(id.number)
+    }
+    editor.revision = start.revision
     editor.selection = move start.selection
     editor.active_path_point = start.path_point
 }
