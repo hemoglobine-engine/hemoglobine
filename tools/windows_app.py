@@ -29,6 +29,27 @@ def copy_missing(source, destination):
     return destination
 
 
+def sample_assets(project):
+    """Preserve the engine paths used by samples that share assets."""
+    folder = project.resolve()
+    if folder.parent != ROOT / "samples":
+        return
+    table = ROOT / "tools/sample_assets.tsv"
+    for row in table.read_text(encoding="utf-8").splitlines():
+        if not row.strip() or row.startswith("#"):
+            continue
+        fields = row.strip().split("\t")
+        if len(fields) != 2:
+            raise SystemExit(f"Invalid row in {table}: {row}")
+        name, path = fields
+        if name != folder.name:
+            continue
+        if (not path.startswith(("assets/", "samples/")) or "\\" in path
+                or any(part in ("", ".", "..") for part in path.split("/"))):
+            raise SystemExit(f"Invalid path in {table}: {path}")
+        yield ROOT / path
+
+
 def write_icon(source, destination, work):
     """Use PNG-compressed ICO entries for the small and large window icons."""
     images = []
@@ -79,6 +100,12 @@ def main():
         parser.error("provide a game project or assets directory")
     if any(path.resolve().is_relative_to(assets.resolve()) for path in (staging, destination)):
         parser.error("keep the destination and staging folder outside the assets directory")
+    shared = list(sample_assets(project))
+    for source in shared:
+        if not source.exists():
+            parser.error(f"missing sample resource {source}")
+        if any(path.resolve().is_relative_to(source.resolve()) for path in (staging, destination)):
+            parser.error(f"keep the destination and staging folder outside {source}")
     if args.icon and (not args.icon.is_file() or args.icon.suffix.lower() != ".png"):
         parser.error("choose an existing .png icon")
     extra = []
@@ -140,6 +167,13 @@ def main():
                         dirs_exist_ok=True, copy_function=copy_missing)
         for folder in extra:
             shutil.copytree(folder, resources / folder.name)
+        for source in shared:
+            target = resources / source.relative_to(ROOT)
+            if source.is_dir():
+                shutil.copytree(source, target, dirs_exist_ok=True, copy_function=copy_missing)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                copy_missing(source, target)
         if args.quality:
             (resources / "quality.txt").write_text(args.quality + "\n", encoding="utf-8")
         if args.icon:
