@@ -1,4 +1,4 @@
-"""Offline VIEW-5/6 and VIEW-10 measurements on the final reload export."""
+"""Measure final reload handoffs, reach and slot alignment. Check the player camera on first-person clips."""
 import argparse
 import itertools
 import json
@@ -238,24 +238,95 @@ def slot_report(motion, clip):
         raise ValueError("VIEW-10: final push outside angle or HAND-9 position tolerance")
 
 
+def box_turns(motion):
+    # HAND-8. check_hands.py measures rotation for capsules. For a box,
+    # the full orientation is known. Use its three axes in the same
+    # hand basis as GATE-37 and the trace of the relative rotation.
+    from measure import cross, mul, unit
+
+    def orientation(frame, hold):
+        hand = frame[hold["hand"]]
+        forward = unit(sub(hand["middle"][0], hand["wrist"]))
+        across = sub(hand["index"][0], hand["little"][0])
+        thumb = unit(sub(across, mul(forward, dot(across, forward))))
+        palm = cross(thumb, forward) if hold["hand"] == "r" else cross(forward, thumb)
+        box = frame["things"][hold["thing"]]["box"]
+        return [components(unit(axis), (forward, palm, thumb)) for axis in box[1:4]]
+
+    if len(motion["holds"]) != 5:
+        raise ValueError("HAND-8: expected trigger, two supports and two magazine holds")
+    worst = (0, 0, "")
+    for hold in motion["holds"]:
+        start, end = hold["from"], hold["to"]
+        if not 0 <= start <= end < len(motion["frames"]):
+            raise ValueError("HAND-8: invalid hold interval")
+        initial = orientation(motion["frames"][start], hold)
+        for i in range(start, end + 1):
+            now = orientation(motion["frames"][i], hold)
+            trace = sum(dot(a, b) for a, b in zip(initial, now))
+            if not math.isfinite(trace):
+                raise ValueError("HAND-8: invalid box orientation")
+            angle = math.degrees(math.acos(min(1, max(-1, (trace - 1) / 2))))
+            worst = max(worst, (angle, i, hold["thing"]))
+    print(f"HAND-8: five box holds, largest turn {worst[0]:.4f} degrees "
+          f"on {worst[2]} at frame {worst[1]}.")
+    if worst[0] > 2:
+        raise ValueError("HAND-8: box turned more than two degrees in the hand")
+
+
+def head_report(motion):
+    # UPPER-4 and UPPER-5. This rig has no animated eyeballs. GATE-39
+    # uses the head's real direction, even with the familiar pouch.
+    if "view" in motion or any("camera" in f for f in motion["frames"]):
+        raise ValueError("World reload unexpectedly contains a player camera")
+    ahead = (0, 0, -1)
+    directions = []
+    for frame in motion["frames"]:
+        look = frame["look"]
+        ray = sub(look["at"], look["eye"])
+        size = math.hypot(*ray)
+        if not math.isfinite(size) or size <= 0:
+            raise ValueError("UPPER-4: missing head direction")
+        directions.append(tuple(v / size for v in ray))
+
+    def angle(a, b):
+        return math.degrees(math.acos(min(1, max(-1, dot(a, b)))))
+
+    peak = max(angle(ahead, d) for d in directions)
+    speed = max(angle(a, b) * motion["fps"] for a, b in zip(directions, directions[1:]))
+    print(f"UPPER-4/5: head turned {peak:.3f} degrees from forward at most, "
+          f"peak speed {speed:.3f} degrees/s. Eye site fixed on head.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("clip", type=Path)
     parser.add_argument("hands", type=Path)
     parser.add_argument("--book", type=Path, required=True)
-    parser.add_argument("--room", type=float, required=True, help="Eye-to-wall clearance in metres")
-    parser.add_argument("--near", type=float, required=True, help="Engine near plane in metres")
-    parser.add_argument("--pitch", type=float, nargs=2, required=True, help="Minimum and maximum camera pitch")
+    parser.add_argument("--room", type=float, help="Eye-to-wall clearance in metres")
+    parser.add_argument("--near", type=float, help="Engine near plane in metres")
+    parser.add_argument("--pitch", type=float, nargs=2, help="Minimum and maximum camera pitch")
     args = parser.parse_args()
-    if not all(map(math.isfinite, [args.room, args.near, *args.pitch])) or min(args.room, args.near) <= 0:
-        parser.error("Expected finite angles and positive distances")
+    clip = clip_info(args.clip)
+    world = clip["name"] == "rifle_reload"
+    if not world:
+        if args.pitch is None or args.near is None or args.room is None:
+            parser.error("The player camera requires --pitch, --near and --room")
+        if not all(map(math.isfinite, [args.room, args.near, *args.pitch])) or min(args.room, args.near) <= 0:
+            parser.error("Expected finite angles and positive distances")
+    elif any(value is not None for value in (args.pitch, args.near, args.room)):
+        parser.error("The world reload has no player camera")
     motion = json.loads(args.hands.read_bytes())
     with tempfile.TemporaryDirectory() as folder:
         code = unpack(args.book, Path(folder))
         sys.path.insert(0, str(code))
         import view
-        slot_report(motion, clip_info(args.clip))
-        camera_report(motion, view, args)
+        slot_report(motion, clip)
+        box_turns(motion)
+        if world:
+            head_report(motion)
+        else:
+            camera_report(motion, view, args)
         reach_report(motion["frames"])
 
 
