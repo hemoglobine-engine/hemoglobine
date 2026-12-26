@@ -51,24 +51,38 @@ fn CellRequest.read(request: CellRequest) -> CellResponse needs { std.sys.Fs, st
 
 // A single cell can be in the decoder alongside the ones being uploaded.
 // Model and image jobs inside that cell share the task pool.
-pub struct CellWorker { requests: std.sync.Channel<CellRequest>, results: std.sync.Channel<CellResponse> }
+// Replies belong to the requesting stream. A late job can safely finish
+// after its stream releases the channel, or another stream takes the worker.
+struct CellJob { request: CellRequest, reply: std.sync.Sink<CellResponse> }
 
-pub fn CellWorker.new() -> CellWorker { CellWorker { requests: std.sync.Channel.new<CellRequest>(1), results: std.sync.Channel.new<CellResponse>(1) } }
+fn CellJob.discard(move job: CellJob) {
+    let CellJob { reply, .. } = move job
+    std.sync.Sink.release(move reply)
+}
+
+priv fn CellJob.cancel(move job: CellJob) {
+    job.reply.close()
+    job.discard()
+}
+
+pub struct CellWorker { requests: std.sync.Channel<CellJob> }
+
+pub fn CellWorker.new() -> CellWorker { CellWorker { requests: std.sync.Channel.new<CellJob>(1) } }
 
 pub fn CellWorker.run(worker: CellWorker) needs { std.sys.Fs, std.tasks.Tasks } {
     loop {
-        let request = try { worker.requests.recv()? } catch { std.sync.ChannelClosed {} => return }
-        if worker.results.send(request.read()) is .Err(_) { return }
+        let job = try { worker.requests.recv()? } catch { std.sync.ChannelClosed {} => return }
+        if worker.requests.is_closed() { job.cancel(); return }
+        // One job per stream can be in flight. The sole reply slot is
+        // empty until this job finishes, or closed when the stream left.
+        let _ = job.reply.try_send(job.request.read())
+        job.discard()
     }
 }
 
-pub fn CellWorker.stop(worker: CellWorker) {
-    worker.requests.close()
-    worker.results.close()
-}
+pub fn CellWorker.stop(worker: CellWorker) { worker.requests.close() }
 
 pub fn CellWorker.release(move worker: CellWorker) {
-    let CellWorker { requests, results } = move worker
-    std.sync.Channel.release(move requests)
-    std.sync.Channel.release(move results)
+    let CellWorker { requests } = move worker
+    std.sync.Channel.close_drain(move requests, { move job => job.cancel() })
 }
