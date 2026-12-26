@@ -29,7 +29,7 @@ priv fn count_per_task(count: u64, cycles: u64) -> u64 {
 
 priv struct GroupResources { group_id: u64, buffers: Vec<platform.Buffer>, textures: Vec<platform.Texture> }
 
-priv struct ModelEntry { group: str, generation: u32, is_loaded: bool = true, model: models.Model, buffers: GroupBuffers, first_index: u64, first_pane: u32, first_lod_key: u32 = 0, textures: Vec<platform.TextureRef> = [], materials: Vec<BoundMaterial> = [] }
+priv struct ModelEntry { group: str, generation: u32, is_loaded: bool = true, model: models.Model, draw_extent: math.Vec3, buffers: GroupBuffers, first_index: u64, first_pane: u32, first_lod_key: u32 = 0, textures: Vec<platform.TextureRef> = [], materials: Vec<BoundMaterial> = [] }
 
 @derive(Copy) priv struct OutlinedInstance { key: u64, instance: u32, outline: Outline }
 
@@ -123,6 +123,7 @@ pub fn Renderer.has_group(renderer: Renderer, group: str) -> bool {
 // Packing reads no device state and runs identically on a loading worker.
 struct PackedModels {
     meshes: Vec<models.Model>
+    draw_extents: Vec<math.Vec3>
     first_indices: Vec<u64>
     first_panes: Vec<u32>
     vertices: Vec<u32>
@@ -132,6 +133,28 @@ struct PackedModels {
     texture_coordinates: Vec<f32>
     material_corners: Vec<MaterialCorner>
     material_numbers: Vec<MaterialData>
+}
+
+// body_point in shaders/models.slang blends the original point and up to
+// two half-precision targets. The final target can lie outside the mesh,
+// especially when a prop has a distant pivot. Keep the exact stored values.
+priv fn draw_extent(mesh: models.Model) -> math.Vec3 {
+    let extent = mesh.bounds_max.sub(mesh.center).max(mesh.center.sub(mesh.bounds_min))
+    for i in 0..mesh.vertex_count() {
+        extent = extent.max(models.vertex_position(mesh.vertices, i.to_u32()).abs())
+        for offset in [5u64, 7] {
+            let at = i * models.VERTEX_STRIDE + offset
+            let zw = mesh.vertices[at + 1]
+            if !(std.f16.from_bits((zw >> 16).to_u16()).to_f32() > 0.0) { continue }
+            let xy = mesh.vertices[at]
+            let target = math.Vec3.new(
+                std.f16.from_bits((xy & 65535).to_u16()).to_f32(), std.f16.from_bits((xy >> 16).to_u16()).to_f32(),
+                std.f16.from_bits((zw & 65535).to_u16()).to_f32()
+            )
+            extent = extent.max(target.abs())
+        }
+    }
+    extent
 }
 
 fn pack_models(group: str, move meshes: Vec<models.Model>, textures: [TextureImage], keep_probe_geometry: bool = false) -> PackedModels fails { platform.GpuError } {
@@ -153,6 +176,7 @@ fn pack_models(group: str, move meshes: Vec<models.Model>, textures: [TextureIma
     let panes: Vec<ModelPane> = []
     let texture_coordinates: Vec<f32> = []
     let material_corners: Vec<MaterialCorner> = []
+    let draw_extents: Vec<math.Vec3> = Vec.filled(meshes.len(), math.Vec3.ZERO)
     let first_indices: Vec<u64> = Vec.filled(meshes.len(), 0)
     let first_panes: Vec<u32> = Vec.filled(meshes.len(), 0)
     // The buffers with more numbers for a vertex have no place for the models that need none. So those that need the most come first.
@@ -160,6 +184,7 @@ fn pack_models(group: str, move meshes: Vec<models.Model>, textures: [TextureIma
         let mesh: view models.Model = meshes[number]
         if vertex_kind_of(mesh) != vertex_kind { continue }
         let first_vertex = (vertices.len() / models.VERTEX_STRIDE).to_u32()
+        draw_extents[number] = draw_extent(mesh)
         first_indices[number] = indices.len()
         first_panes[number] = panes.len().to_u32()
         for i in mesh.indices { indices.push(i + first_vertex) }
@@ -184,7 +209,7 @@ fn pack_models(group: str, move meshes: Vec<models.Model>, textures: [TextureIma
         model.tangent_frames = []
         model.second_texture_coordinates = []
     }
-    PackedModels { meshes, first_indices, first_panes, vertices, tints, indices, panes, texture_coordinates, material_corners, material_numbers }
+    PackedModels { meshes, draw_extents, first_indices, first_panes, vertices, tints, indices, panes, texture_coordinates, material_corners, material_numbers }
 }
 
 fn check_texture_formats(gpu: platform.Gpu, textures: [TextureImage]) needs { platform.Rt } fails { platform.GpuError } {
@@ -220,7 +245,7 @@ fn Renderer.install_models(mut renderer: Renderer, group: str, move packed: Pack
     renderer.next_group_id += 1
     let uploaded = [texture.as_ref() for texture in maps]
     let resources = GroupResources { group_id: buffers.id, buffers: move owned, textures: move maps }
-    let PackedModels { meshes, first_indices, first_panes, .. } = move packed
+    let PackedModels { meshes, draw_extents, first_indices, first_panes, .. } = move packed
     renderer.group_resources.push(move resources)
     let handles: Vec<ModelHandle> = []
     let material_count: u64 = 0
@@ -233,7 +258,7 @@ fn Renderer.install_models(mut renderer: Renderer, group: str, move packed: Pack
         for file in model.pictures { if find_texture(textures, file) is .Some(index) { pictures.push(uploaded[index]) } }
         let materials = renderer.material_draws.bound_materials(model, pictures, material_count)
         material_count += materials.len()
-        let entry = ModelEntry { group: group.clone(), generation: 0, model: move model, buffers, first_index: first_indices[number], first_pane: first_panes[number], textures: move model_textures, materials: move materials }
+        let entry = ModelEntry { group: group.clone(), generation: 0, model: move model, draw_extent: draw_extents[number], buffers, first_index: first_indices[number], first_pane: first_panes[number], textures: move model_textures, materials: move materials }
         let slot = renderer.find_free_entry()
         if slot is .Some(index) {
             entry.generation = renderer.entries[index].generation
