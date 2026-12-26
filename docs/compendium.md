@@ -211,3 +211,7 @@ For the 11 m/s request the same UPPER-3 search now turns the FEET-9 knee pole du
 | 11 | 0.236 | 3.350 |
 
 WORK-7 front and side sheets show the back extended near 0.116 s and gathered at the seam at all three speeds. At 11 m/s the fore and hind legs overlap in side view at the seam while the front view separates the tracks. WORK-5 checks 600 and 1,800 frames at each speed. Use the trot commands with `--gait gallop`, without `--q20`, at requested rates 60 and 1800. Integrate the sampled half-sine forces independently and compare the pelvis on every frame. Check both back joint angles from the measured directions against the cubic from Q9 and Q22. Test all six measured flights and all six registered flights.
+
+### WORK-2 for the bear walk
+
+The requested speed is 1.3 m/s and the measured rear hip is 0.69 m high. BEAST-1 gives a walk. Start from the BEAST-2 and BEAST-3 walk used for the full-size four-legged reference. Notes/03 section 7, Q16, identifies a bear as plantigrade. Use FEET-6 with separate front and rear measurements from heel through toe hinge to toe tip. FEET-10 supplies the swing from walk.py. BEAST-2 supplies the contact clock. Solve the elbow and knee with FEET-7 through FEET-9, and point the paw and toe from the recorded pitches. Check the contact intervals and every sole site against check.py. Check the actual body extrema and the elbow and knee directions over three played cycles. The bear has a toe hinge after its ankle, unlike the deer's rigid hoof.
