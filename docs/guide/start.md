@@ -37,6 +37,10 @@ The editor command "Make app" (palette, ⌘K) and the MCP tool `make_app` make t
 
 The new game is a copy of `samples/starter`: a ball that rolls, jumps and collects coins, with a main menu, a pause menu, settings and a save slot. The engine owns the program and its frames: `main.blood` only calls `rules_game.run`. What happens in the game stands in `rules.blood`, as plain functions that hold no service. Its numbers stand in `numbers.json`, its level in `level.json`, the kinds of things in `kinds.json`, and what must be true of the level in `rules.json`. The numbers, the kinds and the level load again while the game runs.
 
+When upgrading a project that calls `rules_game.run`, add `asset_cache.Pages` beside `platform.Rt` in the `provide` block of `main.blood`. The terrain renderer uses it to cache levels of detail. New projects already include it.
+
+The Terrain panel creates an optional `terrain.json` beside the level. Drag on the map to sculpt or paint, then choose **Create terrain** or **Save**. The game reloads the grid during editing. Projects without that file keep their flat field. Terrain changes the rendered ground and the positions picked in the editor. Existing rules that read the single flat `world.ground` still use the field height.
+
 | File | What it holds |
 |---|---|
 | `rules.blood` | The state that a save holds, and one fixed step |
