@@ -1,0 +1,105 @@
+namespace plants_view
+
+priv const CARD_IDS: u64 = 1
+priv const CARD_TREES: u64 = 2
+priv const CARD_STYLE: u64 = 3
+priv const CARD_HEIGHTS: u64 = 4
+
+// No source. These are art controls. Leaf and bark colors are sRGB.
+@derive(Copy) pub struct CanopyStyle {
+    pub leaf: math.Vec3 = math.Vec3 { x: 0.31, y: 0.45, z: 0.16 }
+    pub bark: math.Vec3 = math.Vec3 { x: 0.30, y: 0.19, z: 0.11 }
+    pub transmission: f32 = 0.38
+    pub impostor_distance: f32 = 90.0
+    pub gust_frequency: f32 = 0.1
+}
+
+// right.w is the distance at which the extra cards end. leaf.w is transmission.
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+struct CanopyData {
+    wind: simd<f32, 4>
+    last_wind: simd<f32, 4>
+    right: simd<f32, 4>
+    last_right: simd<f32, 4>
+    leaf: simd<f32, 4>
+    bark: simd<f32, 4>
+}
+
+pub fn canopy_shader_header() -> platform.ShaderHeader {
+    let trees = "${platform.slang_buffer("uint", "card_ids", CARD_IDS)}\n${platform.slang_buffer("TreeData", "card_trees", CARD_TREES)}"
+    let style = "${platform.slang_constants("CanopyData", "canopy", CARD_STYLE)}\n${platform.slang_buffer("float", "card_heights", CARD_HEIGHTS)}"
+    // The library puts a file's header before its includes. Put TreeData and
+    // the weather helpers in the parent file before these declarations.
+    platform.ShaderHeader { shader: "canopy_data", slang: "${platform.shader_struct<CanopyData>()}\n$trees\n$style\n" }
+}
+
+pub struct Canopy {
+    pub style: CanopyStyle
+    priv surface: platform.Pipeline
+    priv shadow: platform.Pipeline
+    priv depth: platform.DepthState
+    priv heights: platform.Buffer
+    priv near: u64 = 0
+    priv wind: math.Vec2 = math.Vec2.ZERO
+    priv previous_wind: math.Vec2 = math.Vec2.ZERO
+    priv right: math.Vec3 = math.Vec3.X
+    priv previous_right: math.Vec3 = math.Vec3.X
+    priv first: bool = true
+}
+
+pub fn Canopy.new(gpu: platform.Gpu, shaders: shader_library.Shaders, trees: TreeRenderer, style: CanopyStyle = CanopyStyle {}) -> Canopy needs { platform.Rt } fails { platform.GpuError } {
+    if trees.heights.is_empty() { fail platform.GpuError { message: "tree cards need a height for each variant" } }
+    let library = shaders.library("canopy")?
+    let surface = gpu.create_pipeline(library, platform.PipelineDescriptor {
+        vertex_function: "canopy_vs", fragment_function: "canopy_fs", color_formats: flat_renderer.SURFACE_COLOR_FORMATS.to_vec(), depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT)
+    })?
+    let shadow = gpu.create_pipeline(library, platform.PipelineDescriptor {
+        vertex_function: "canopy_vs", fragment_function: "canopy_shadow_fs", color_formats: [], depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT)
+    })?
+    let heights = gpu.create_buffer(trees.heights.len() * 4)
+    heights.write_f32(0, trees.heights)
+    Canopy { style, surface, shadow, depth: gpu.create_depth_state(.Greater, true), heights }
+}
+
+// Use this instead of update_visible. The two poses use the same wind function
+// but each has its own camera-facing axis and wind vector.
+pub fn Canopy.update(mut canopy: Canopy, mut trees: TreeRenderer, gpu: platform.Gpu, view: camera.View, wind: math.Vec2, hidden: (math.Vec2, math.Vec2) -> bool) needs { platform.Rt } {
+    canopy.near = trees.update_cards(gpu, view, hidden, canopy.style.impostor_distance)
+    canopy.previous_wind = canopy.wind
+    canopy.previous_right = canopy.right
+    canopy.wind = wind
+    let horizontal = math.Vec3.new(view.cam.right.x, 0.0, view.cam.right.z)
+    if horizontal.dot(horizontal) > 0.0 { canopy.right = horizontal.normalize_or_zero() }
+    if canopy.first { canopy.previous_wind = canopy.wind; canopy.previous_right = canopy.right; canopy.first = false }
+}
+
+priv fn wind_row(wind: math.Vec2, frequency: f32) -> simd<f32, 4> {
+    let direction = wind.normalize_or_zero()
+    platform.float4(direction.x, direction.y, std.f32.min(1.0, wind.length()), frequency)
+}
+
+pub fn Canopy.draw(canopy: Canopy, trees: TreeRenderer, pass: platform.RenderPass, view: camera.View, kind: TreePass = .Camera, cascade: u64 = 0) needs { platform.Rt } {
+    let count = trees.count(kind, cascade)
+    if count == 0 { return }
+    let shade = kind == .Shadow
+    let style = canopy.style
+    if shade { pass.set_pipeline(canopy.shadow) } else { pass.set_pipeline(canopy.surface) }
+    pass.set_depth_state(canopy.depth)
+    pass.set_cull_mode(.None)
+    trees.bind_vertex(pass, kind, CARD_IDS, CARD_TREES, cascade)
+    pass.set_vertex_buffer(CARD_HEIGHTS, canopy.heights, 0)
+    pass.set_vertex_data(camera.VIEW_SLOT, view.constants)
+    // The sun reuses its map until the cascade moves. Cast the stable rest pose.
+    pass.set_vertex_value(CARD_STYLE, CanopyData {
+        wind: wind_row(if shade { math.Vec2.ZERO } else { canopy.wind }, style.gust_frequency)
+        last_wind: wind_row(canopy.previous_wind, style.gust_frequency)
+        right: platform.float4_from(if shade { math.Vec3.X } else { canopy.right }, if shade { 0.0 } else { style.impostor_distance })
+        last_right: platform.float4_from(canopy.previous_right, 0.0)
+        leaf: platform.float4_from(style.leaf, std.f32.clamp(style.transmission, 0.0, 1.0))
+        bark: platform.float4_from(style.bark, 0.0)
+    })
+    let near = if shade { count } else { canopy.near }
+    // Three crossed cards nearby, one camera-facing impostor in the distance.
+    if near > 0 { pass.draw(.Triangles, 0, 18, near, 0) }
+    if near < count { pass.draw(.Triangles, 0, 6, count - near, near) }
+}
