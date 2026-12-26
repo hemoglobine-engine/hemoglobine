@@ -38,7 +38,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("since", help="baseline commit for the Blood lint and whitespace checks")
     parser.add_argument("--windows-sdk", type=Path, help="also cross-build the AI sample for Windows")
-    parser.add_argument("--check-only", action="store_true", help="omit the application and sample links")
+    native = parser.add_mutually_exclusive_group()
+    native.add_argument("--check-only", action="store_true", help="skip native links except the offline data tools")
+    native.add_argument("--native-program", action="append", default=[], metavar="ENTRY",
+                        help="link only the named native apps or samples after the common checks, repeatable")
     parser.add_argument("--windows-program", action="append", default=[], metavar="ENTRY",
                         help="cross-link another workspace entry with --windows-sdk, repeatable")
     parser.add_argument("--link-jobs", type=int, default=1, metavar="N",
@@ -82,7 +85,7 @@ def main():
         return ok
 
     programs = list(entries())
-    for entry in args.windows_program:
+    for entry in args.windows_program + args.native_program:
         if entry not in programs:
             parser.error(f"Unknown workspace program {entry}")
     changed = git("diff", "--name-only", "--diff-filter=ACMR", base, "--", "*.blood").splitlines()
@@ -129,9 +132,10 @@ def main():
         def link(entry):
             return run(entry, blood, "build", entry, "-o", folder / entry)
 
-        native = [entry for entry in programs if entry != "check_scenes.main"]
+        selected = dict.fromkeys(args.native_program or programs)
+        native_entries = [entry for entry in selected if entry != "check_scenes.main"]
         with ThreadPoolExecutor(max_workers=min(args.link_jobs, os.cpu_count() or 1)) as pool:
-            list(pool.map(link, native))
+            list(pool.map(link, native_entries))
     if git("rev-parse", "HEAD") != head or git("status", "--porcelain"):
         failed.append("checkout changed during compilation")
     if failed:
