@@ -1,5 +1,6 @@
 // The stars and the moon. They add their light to the sky behind the picture.
 #include "atmosphere.slang"
+#include "fog_medium.slang"
 
 // `NightSky.draw` binds them. tools/night_sky.py says what the two numbers of a star hold.
 [[vk::binding(2, 0)]] StructuredBuffer<uint2> stars : register(t2);
@@ -44,7 +45,7 @@ StarVertex star_vs(uint vertex_id : SV_VulkanVertexID) {
 }
 
 [shader("fragment")]
-float4 star_fs(StarVertex in) : SV_Target { return float4(in.light * exp(-0.5 * dot(in.place, in.place)), 0); }
+float4 star_fs(StarVertex in) : SV_Target { return float4(in.light * fog_to_sky(in.at.xy).a * exp(-0.5 * dot(in.place, in.place)), 0); }
 
 // Slot 51 of the range of the atmosphere.
 [[vk::binding(51, 1)]] Texture2D<float4> moon_picture : register(t51);
@@ -72,5 +73,5 @@ float4 moon_fs(MoonVertex in) : SV_Target {
     float to_sun = max(dot(normal, night.sun_from_moon.xyz), 0.0);
     float3 direction = normalize(air.moon.xyz + (night.moon_right.xyz * in.place.x + night.moon_up.xyz * in.place.y) * air.moon.w);
     float3 color = sample_sharp(moon_picture, picture, picture_step_x, picture_step_y).rgb;
-    return float4(color * light_through_sky(direction) * (night.moon_brightness * inside * 2 * to_sun / max(to_sun + toward, 1e-3)), 0);
+    return float4(color * fog_to_sky(in.at.xy).a * light_through_sky(direction) * (night.moon_brightness * inside * 2 * to_sun / max(to_sun + toward, 1e-3)), 0);
 }

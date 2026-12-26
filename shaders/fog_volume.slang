@@ -1,0 +1,123 @@
+// Camera-aligned volume, after Wronski (2014) and Hillaire (2015).
+// One work item lights each froxel. One per column integrates the results.
+#include "fog_medium.slang"
+#include "cloud_shadow.slang"
+#include "shadows.slang"
+#include "lighting.slang"
+#include "surroundings.slang"
+#include "probe_light.slang"
+
+[ForceInline] float layer_depth(float layer) {
+    return fog_grid.range.x * exp2(layer * fog_grid.range.z / fog_grid.layers);
+}
+
+// Henyey and Greenstein (1941). The incoming and outgoing ray directions
+// are both reversed, leaving their dot product unchanged.
+[ForceInline] float fog_phase(float cosine) {
+    float g = fog_grid.medium.w;
+    float d = 1 + g * g - 2 * g * clamp(cosine, -1.0, 1.0);
+    return (1 - g * g) / (12.56637061 * d * sqrt(d));
+}
+
+[ForceInline] float fog_sunlight(float3 position, float depth) {
+    float light = 0, rest = 1;
+    for (int i = 0; i < CASCADE_COUNT; i++) {
+        if (depth >= sun.far_distances[i]) continue;
+        ShadowPoint point = shadow_point(i, position, view.sun.xyz);
+        if (any(point.place.xy <= 0) || any(point.place.xy >= 1)) continue;
+        float share = 1 - smoothstep(sun.blend_starts[i], sun.far_distances[i], depth);
+        light += rest * share * open_share(point, float2(0));
+        rest *= 1 - share;
+        if (rest <= 0) break;
+    }
+    return lerp(1, light + rest, view.shadow_strength) * light_under_clouds(position);
+}
+
+[ForceInline] float3 fog_lamps(float2 uv, float depth, float3 position, float3 ray) {
+    if (lamps.count < 1) return 0;
+    uint cluster = lamp_cluster(uv, depth), end = lamp_lists[cluster + 1];
+    float3 result = 0;
+    for (uint i = lamp_lists[cluster]; i < end; i++) {
+        LightData lamp = lamp_rows[lamp_lists[i]];
+        float3 delta = position - lamp.position_range.xyz;
+        float distance = length(delta);
+        if (distance >= lamp.position_range.w) continue;
+        float attenuation = lamp_attenuation(lamp, delta, distance);
+        if (attenuation <= 0) continue;
+        if (lamp.shadow_position.w > 0) attenuation *= lamp_open(lamp, position);
+        float angle = -dot(delta, ray) / max(distance, 1e-4);
+        result += lamp.color.rgb * (lamps.night * attenuation * fog_phase(angle) / max(distance * distance + lamp.color.w, 1e-4));
+    }
+    return result;
+}
+
+// Extinction adds in overlapping volumes. RGB is the scattering coefficient.
+[ForceInline] float4 fog_medium_at(float3 point) {
+    float density = fog_grid.medium.x * exp(-max(point.y - fog_grid.medium.y, 0) / fog_grid.medium.z);
+    float4 medium = float4(fog_grid.albedo_phase.rgb, 1) * density;
+    for (uint i = 0; i < fog_grid.regions; i++) {
+        float3 margin = min(point - fog_regions.low[i].xyz, fog_regions.high[i].xyz - point);
+        float edge = min(min(margin.x, margin.y), margin.z);
+        if (edge < 0) continue;
+        float fade = fog_regions.high[i].w;
+        float share = fade > 0 ? smoothstep(0, fade, edge) : 1;
+        medium += float4(fog_regions.color[i].rgb, 1) * (fog_regions.low[i].w * share);
+    }
+    return medium;
+}
+
+[shader("compute")]
+[numthreads(4, 4, 4)]
+void fog_light_cs(uint3 cell : SV_DispatchThreadID) {
+    if (any(cell >= uint3(fog_grid.columns, fog_grid.rows, fog_grid.layers))) return;
+    // No source for the jitter sequence. A still picture samples the centre.
+    float3 offset = frac(0.5 + fog_grid.albedo_phase.w * float3(0.75487767, 0.56984029, 0.61803399));
+    float2 uv = (float2(cell.xy) + offset.xy) / float2(fog_grid.columns, fog_grid.rows);
+    float depth = layer_depth(cell.z + offset.z);
+    float3 point = point_at(uv * view.size.xy + view.jitter, view.near_distance / depth);
+    float4 medium = fog_medium_at(point);
+    float4 field = 0;
+    if (medium.w > 0) {
+        float3 ray = normalize(point - view.eye.xyz);
+        float3 sunlight = sky_colors.sun.rgb * (fog_sunlight(point, depth) * fog_phase(dot(ray, view.sun.xyz)));
+        float3 ambient = 0.5 * (light_onto(float3(0, 1, 0)) + light_onto(float3(0, -1, 0)));
+        ambient += probe_indirect(point, -ray);
+        float3 lit = sunlight + ambient + fog_lamps(uv, depth, point, ray);
+        field = float4((medium.rgb / medium.w) * lit, medium.w);
+        if (fog_grid.range.w > 0) {
+            float3 last = place_before(point);
+            if (last.z > fog_grid.range.x && last.z < fog_grid.range.y && all(abs(last.xy) < last.z)) {
+                float2 xy = (last.xy / last.z) * float2(0.5, -0.5) + 0.5;
+                float4 history = sample_volume(fog_previous, float3(xy, fog_coordinate(last.z)));
+                // A change of density or a sudden light change weakens history.
+                float density_change = abs(field.w - history.w) / max(field.w, 1e-5);
+                float light_change = length(field.rgb - history.rgb) / max(length(field.rgb) + length(history.rgb), 1e-4);
+                float keep = fog_grid.range.w * saturate(1 - density_change - light_change);
+                field = lerp(field, history, keep);
+            }
+        }
+    }
+    fog_output.Store(cell, clamp(field, 0, 65504));
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void fog_integrate_cs(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= fog_grid.columns || id.y >= fog_grid.rows) return;
+    float2 pixel = (float2(id.xy) + 0.5) * view.size.xy / float2(fog_grid.columns, fog_grid.rows);
+    float ray_scale = length(point_at(pixel + view.jitter, view.near_distance) - view.eye.xyz);
+    float4 result = float4(0, 0, 0, 1);
+    fog_output.Store(uint3(id.xy, 0), result);
+    float near = fog_grid.range.x;
+    for (uint i = 0; i < fog_grid.layers; i++) {
+        float far = layer_depth(i + 1);
+        float4 field = fog_current[uint3(id.xy, i)];
+        // Analytic transmittance across a homogeneous slice, including the
+        // extra distance along rays away from the optical axis.
+        float through = exp(-field.a * (far - near) * ray_scale);
+        result.rgb += field.rgb * (result.a * (1 - through));
+        result.a *= through;
+        fog_output.Store(uint3(id.xy, i + 1), result);
+        near = far;
+    }
+}

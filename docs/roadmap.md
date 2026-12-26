@@ -271,6 +271,8 @@ The sky uses these slots when a game supplies an atmosphere.
 | Atmosphere compute | View 0, sky colors 1, air 25 | Output 0, volume output 1, multiple scattering 2, sky 48, transmittance 50 |
 | Stars and moon | View 0, stars 2, night 3, air 25 | Transmittance 50, moon 51, cloud view 59 |
 | Cloud compute | View 0, wind, motion and sampling 2, air 25 | Noise output 0, map output 1, noise 2, weather 3, previous clouds 4, sky 48 |
+| Fog lighting and integration | View 0, sky 1, lamps 13 and 20–22, sun 18, surroundings 23, air 25, fog 26–27, diffuse probes 30 | Sun and lamp maps, probes 42–43, previous and current light 52–53, volume output 54 on Vulkan or 0 on Metal, cloud shadows 58 |
+| Fog in the picture | Fog 26 | Integrated scattering and transmittance 55 |
 | Lighting and scene | Air 25 | Sky 48, haze 49, transmittance 50, cloud shadows 58, cloud view 59 |
 
 These ranges are reserved, with the same numbers for vertex, fragment and compute. The materials use theirs, all but texture 31, and of those for probes the light from the surroundings uses buffers 23 and 24 and textures 40 and 41. What has a slot today keeps it until its owner moves it. The sizes of the ranges have no source: each has some room to grow.

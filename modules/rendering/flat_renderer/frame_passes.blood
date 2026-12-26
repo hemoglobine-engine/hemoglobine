@@ -1,7 +1,7 @@
 namespace flat_renderer
 
 // The passes of the engine, in the order in which the graphics card runs them.
-@derive(Copy) enum EnginePass { SunShadows(u64), MovingShadows(u64), SkyShadows, CopySkyShadows, MovingSkyShadows, LampShadows(u64), MovingLampShadows(u64), People, Surface, ReduceDepth, CompactRows, VisibleRows, Probe, ProbeCopies, Decals, Atmosphere, CloudNoise, CloudWeather, CloudShadows, CloudView, SkyLight, DiffuseBounce, NearShadows, SurroundingSky, Surroundings, Lighting, ReflectionLevels, Reflections, Lights, LightBehindGlass, LightCopy, RefractionDepth, ParticleSimulation, ParticleSort, Scene, Antialiasing, Mipmaps, BrightnessCounts, Exposure, DepthOfField, MotionBlur, Halo, Bloom, FilmTable, Output, Outlines }
+@derive(Copy) enum EnginePass { SunShadows(u64), MovingShadows(u64), SkyShadows, CopySkyShadows, MovingSkyShadows, LampShadows(u64), MovingLampShadows(u64), People, Surface, ReduceDepth, CompactRows, VisibleRows, Probe, ProbeCopies, Decals, Atmosphere, CloudNoise, CloudWeather, CloudShadows, CloudView, SkyLight, DiffuseBounce, NearShadows, SurroundingSky, Surroundings, FogLighting, FogIntegration, Lighting, ReflectionLevels, Reflections, Lights, LightBehindGlass, LightCopy, RefractionDepth, ParticleSimulation, ParticleSort, Scene, Antialiasing, Mipmaps, BrightnessCounts, Exposure, DepthOfField, MotionBlur, Halo, Bloom, FilmTable, Output, Outlines }
 
 // No source. The passes of the engine write no upload memory yet, and an arena takes its first chunk only when somebody writes.
 const UPLOAD_CHUNK_BYTES: u64 = 65536
@@ -126,7 +126,7 @@ priv fn Renderer.add_light_passes(renderer: Renderer, mut graph: render_graph.Gr
     let (lamp_shadows, moving_lamp_shadows) = (renderer.lights.still_map.as_ref().resource_id(), renderer.lights.moving_map.as_ref().resource_id())
     renderer.add_surroundings_passes(mut graph)
     let around = renderer.surroundings.light.read()
-    let inputs = [depth, normal, tint, material, sky, sun_shadows, moving_shadows, lamp_shadows, moving_lamp_shadows, around[0], around[1], around[2], air[0], air[1], air[2], air[3], cloud_shadows, cloud_view, normal, normal, normal]
+    let inputs = [depth, normal, tint, material, sky, sun_shadows, moving_shadows, lamp_shadows, moving_lamp_shadows, around[0], around[1], around[2], air[0], air[1], air[2], air[3], cloud_shadows, cloud_view, renderer.volume_fog.picture().resource_id(), normal, normal, normal]
     let used = inputs.len() - 3
     if renderer.diffuse.images() is .Some(probes) {
         let outputs = [probes[0].resource_id(), probes[1].resource_id()]
@@ -140,11 +140,19 @@ priv fn Renderer.add_light_passes(renderer: Renderer, mut graph: render_graph.Gr
         inputs[used] = near.resource_id()
         used += 1
     }
+    if renderer.volume_fog.images() is .Some(volume) {
+        let maps = renderer.diffuse.images() ?? [targets.normal.as_ref(), targets.normal.as_ref()]
+        graph.add_compute_pass(.FogLighting, "fog lighting", [
+            sun_shadows, moving_shadows, lamp_shadows, moving_lamp_shadows, cloud_shadows, air[3], around[1]
+            maps[0].resource_id(), maps[1].resource_id(), volume[0].resource_id()
+        ], [volume[1].resource_id()])
+        graph.add_compute_pass(.FogIntegration, "fog integration", [volume[1].resource_id()], [volume[2].resource_id()])
+    }
     let lit = renderer.reflections.light_target(targets.light.as_ref())
     graph.add_commands(.Lighting, "lighting", inputs[0..used], [lit.resource_id()])
     if renderer.reflections.opaque.is_some() {
         graph.add_commands(.ReflectionLevels, "reflection levels", [], [lit.resource_id()])
-        graph.add_commands(.Reflections, "reflections", [lit.resource_id(), depth, normal, tint, sky, material, around[0], around[1], around[2], air[0], air[1], air[2], air[3], cloud_view, renderer.reflections.rooms.texture().resource_id()], [targets.light.as_ref().resource_id()])
+        graph.add_commands(.Reflections, "reflections", [lit.resource_id(), depth, normal, tint, sky, material, around[0], around[1], around[2], air[0], air[1], air[2], air[3], cloud_view, renderer.volume_fog.picture().resource_id(), renderer.reflections.rooms.texture().resource_id()], [targets.light.as_ref().resource_id()])
     }
     let lists = data.lists
     renderer.add_light_details(mut graph, data)
@@ -157,7 +165,7 @@ priv fn Renderer.add_light_passes(renderer: Renderer, mut graph: render_graph.Gr
         graph.add_compute_pass(.ParticleSort, "particle sort", [], [step.order.resource_id(), step.arguments.resource_id()], render_graph.PassSize { draws: step.sort_dispatch_count() })
     }
     let scene_draws = renderer.emissive_draw_count(data) + renderer.model_draws.draw_count(lists.transparent)
-    let reads = [sun_shadows, moving_shadows, lamp_shadows, moving_lamp_shadows, around[0], around[1], around[2], air[0], air[1], air[2], air[3], cloud_shadows, cloud_view, renderer.auto_exposure.last_exposure().resource_id(), targets.blurred_light.as_ref().resource_id(), depth, depth, depth, depth, depth]
+    let reads = [sun_shadows, moving_shadows, lamp_shadows, moving_lamp_shadows, around[0], around[1], around[2], air[0], air[1], air[2], air[3], cloud_shadows, cloud_view, renderer.auto_exposure.last_exposure().resource_id(), targets.blurred_light.as_ref().resource_id(), renderer.volume_fog.picture().resource_id(), depth, depth, depth, depth, depth]
     let count = reads.len() - 5
     if renderer.refraction.depth is .Some(copy) {
         reads[count] = copy.as_ref().resource_id()
@@ -217,6 +225,8 @@ priv fn Renderer.record_pass(renderer: Renderer, recording: render_graph.Recordi
                 if data.particles is .Some(step) { step.simulate(pass, renderer.view, renderer.targets.depth.as_ref(), renderer.targets.normal.as_ref()) }
             }
             .ParticleSort => { if data.particles is .Some(step) { step.sort(pass) } }
+            .FogLighting => renderer.light_fog(pass, data)
+            .FogIntegration => renderer.volume_fog.integrate(pass, renderer.view)
             .DiffuseBounce => renderer.diffuse.trace(pass)
             .ReduceDepth => renderer.visibility.reduce_depth(pass, renderer.targets.depth.as_ref())
             .CompactRows => renderer.visibility.compact_rows(pass, renderer.view)
@@ -319,4 +329,15 @@ priv fn Renderer.record_output_pass(renderer: Renderer, recording: render_graph.
         }
         _ => renderer.record_finishing_pass(frame, recording.pass, data, light, to)
     }
+}
+
+priv fn Renderer.light_fog(renderer: Renderer, pass: platform.ComputePass, data: FrameData) needs { platform.Rt } {
+    if renderer.measured_sky() is .Some(colors) { pass.set_buffer(skylight.SKY_SLOT, colors, 0) }
+    else { pass.set_value(skylight.SKY_SLOT, data.sky) }
+    renderer.sun_shadows.bind_compute(pass)
+    renderer.lights.bind_compute(pass)
+    renderer.atmosphere.bind_cloud_light(pass)
+    renderer.surroundings.light.bind_irradiance(pass)
+    renderer.diffuse.bind_compute(pass, renderer.targets.normal.as_ref())
+    renderer.volume_fog.illumination(pass, renderer.view)
 }
