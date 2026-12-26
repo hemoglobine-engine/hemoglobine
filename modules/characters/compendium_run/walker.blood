@@ -76,7 +76,7 @@ priv fn HeelPlan.place(plan: HeelPlan, root: WalkRoot, side: f64, t: f64) -> Hee
 @derive(Copy) priv struct WalkLeg {
     cycle: i64 = 0, planted: Option<HeelPrint> = .None, landing: Option<HeelPrint> = .None
     lift: Option<WalkLift> = .None, carry: Option<Going> = .None
-    carry_up: f64 = 0.0, carry_pitch: f64 = 0.0, carry_toe: f64 = 0.0
+    carry_start: Point = Point {}
     stay: bool = false, flat: bool = false
 }
 
@@ -197,12 +197,6 @@ priv fn Walker.foot(mut walker: Walker, gait: WalkGait, plan: HeelPlan, k: u64) 
     at.yaw = lerp(old.yaw, goal.yaw, between)
     at.spread = lerp(old.spread, goal.spread, between)
     at.back = lerp(old.back, goal.back, between)
-    if leg.carry is .Some(going) {
-        let left = 1.0 - smooth((phase - going.phase) / (1.0 - going.phase))
-        foot.up += leg.carry_up * left
-        foot.pitch += leg.carry_pitch * left
-        foot.toe += leg.carry_toe * left
-    }
     foot.fwd = gait.sheet.ball_fwd
     at.ball(foot, false)
 }
@@ -259,7 +253,7 @@ fn Walker.finish_straight(walker: Walker, gait: WalkGait, mut frame: WalkFrame) 
 
 // MOVE-6. Keep the runner's load print. Carry the other leg from the
 // point it has already reached in swing, without a new toe-off.
-fn Walker.after_run(mut walker: Walker, runner: Runner, gait: WalkGait, support: u64) fails { data_tables.DataError } {
+fn Walker.after_run(mut walker: Walker, runner: Runner, gait: WalkGait, old: Moment, support: u64) fails { data_tables.DataError } {
     walker.phase = runner.phase
     walker.root = WalkRoot { z: runner.distance, speed: gait.speed }
     for k in 0..2 {
@@ -270,6 +264,7 @@ fn Walker.after_run(mut walker: Walker, runner: Runner, gait: WalkGait, support:
         if k != support && run.lift is .Some(start) {
             let share = (p - runner.gait.duty) / (1.0 - runner.gait.duty)
             leg.carry = .Some(Going { phase: p, curve: lerp(gait.duty, 1.0, share) })
+            leg.carry_start = old.legs[k].ankle.sub(old.root)
             leg.lift = .Some(WalkLift { left: start.x, fwd: start.z - gait.ankle(gait.duty).0, slow: gait.slow })
         }
         walker.legs[k] = leg
@@ -288,24 +283,37 @@ fn Walker.planted_at(walker: Walker, i: u64) -> Point fails { data_tables.DataEr
 
 fn Walker.single_load(walker: Walker) -> bool { walker.legs[0].carry.is_some() || walker.legs[1].carry.is_some() }
 
-// MOVE-3. Solve for the start of the recorded body-relative curve from
-// the last running ankle and the fraction of swing already completed.
-fn Walker.continue_swing(mut walker: Walker, gait: WalkGait, old: Moment, next: Moment, k: u64) fails { data_tables.DataError } {
-    let leg = walker.legs[k]
-    let .Some(lift) = leg.lift else { fail data_tables.make_error("MOVE-6: missing lift in running swing") }
-    let p = walker.curve_at(k)
-    let left = 1.0 - gait.swing_share(p)
-    if left <= 0.0 { fail data_tables.make_error("MOVE-6: there is no swing left at the gait change") }
-    let a: view LegPose = old.legs[k]
-    let b: view LegPose = next.legs[k]
-    let hinge = gait.sheet.ball_fwd - gait.sheet.ankle_fwd
-    let (s0, c0) = std.f64.sin_cos(a.pitch * DEGREE)
-    let (s1, c1) = std.f64.sin_cos(b.pitch * DEGREE)
-    let first = a.ankle.sub(b.ankle)
-    let diff = first.z + hinge * (c0 - c1) + gait.sheet.ankle_up * (s0 - s1)
-    leg.lift = .Some(WalkLift { left: lift.left + first.x / left, fwd: lift.fwd + diff / left, slow: lift.slow })
-    leg.carry_up = first.y + hinge * (s0 - s1) - gait.sheet.ankle_up * (c0 - c1)
-    leg.carry_pitch = a.pitch - b.pitch
-    leg.carry_toe = a.toe - b.toe
-    walker.legs[k] = leg
+// MOVE-6. The leg in flight finishes the same recorded running swing.
+// MOVE-3 supplies the remaining forward fraction and the print of the
+// incoming walk. The ankle and both pitches join that print exactly.
+fn Walker.finish_run(walker: Walker, gait: WalkGait, run: RunGait, mut frame: WalkFrame) fails { data_tables.DataError } {
+    for i in 0..2 {
+        let leg = walker.legs[i]
+        let .Some(going) = leg.carry else { continue }
+        let .Some(heel) = leg.landing else { fail data_tables.make_error("MOVE-6: no landing for the remaining run swing") }
+        let (_, p) = walk_phase(frame.phase, i)
+        let start = run.swing_leg(going.phase)
+        let end = run.swing_leg(0.9999999)
+        let curve = run.swing_leg(p)
+        let share = (curve.ahead - start.ahead) / (end.ahead - start.ahead)
+        let ease = smooth((p - going.phase) / (1.0 - going.phase))
+        let (x, z) = walker.root.at((1.0 - p) * gait.period).seen(heel)
+        let (target, up) = gait.ankle(0.0)
+        let land = gait.stance(0.0)
+        let pitch = curve.pitch + (land.pitch - end.pitch) * ease
+        let toe = curve.toe + (land.toe - end.toe) * ease
+        let (s, c) = std.f64.sin_cos(pitch * DEGREE)
+        let (st, ct) = std.f64.sin_cos(toe * DEGREE)
+        let a = gait.sheet.ball_fwd - gait.sheet.ankle_fwd
+        let h = gait.sheet.ankle_up
+        let hinge = if pitch < 0.0 { gait.sheet.hinge_up } else { 0.0f64 }
+        let y = curve.up + lerp(leg.carry_start.y - start.up, up - end.up, ease)
+        let ahead = lerp(leg.carry_start.z, z + target, share)
+        frame.feet[i] = WalkStep {
+            x: frame.root.x + lerp(leg.carry_start.x, x, ease)
+            z: frame.root.z + ahead + a * c + h * s + hinge * (st - s)
+            up: y + a * s - h * c - hinge * (ct - c)
+            yaw: 0.0, pitch, toe, stands: false
+        }
+    }
 }
