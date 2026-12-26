@@ -1,0 +1,170 @@
+namespace compendium_run
+
+// code/run.py Runner on a straight path. A print is a heel in world
+// coordinates. A lift is an ankle in the moving frame of the body.
+@derive(Copy) struct RunLeg {
+    cycle: i64 = 0
+    print: Option<Point> = .None
+    landing: Option<Point> = .None
+    lift: Option<Point> = .None
+    carry: Option<Going> = .None
+    peel: f64 = 0.0
+    toe: f64 = 0.0
+    swing: f64 = 0.0
+}
+
+pub struct Runner {
+    gait: RunGait
+    legs: [RunLeg; 2] = [RunLeg {}; 2]
+    from_speed: f64
+    air: bool = false
+    pub phase: f64 = 0.0
+    pub distance: f64 = 0.0
+}
+
+pub fn Runner.new(speed: f64, sheet: RigSheet, tables: Tables) -> Runner fails { data_tables.DataError } {
+    Runner { gait: RunGait.new(speed, sheet, tables)?, from_speed: speed }
+}
+
+// JUMP-1. Only the ground can change the forward speed.
+fn Runner.advance(mut runner: Runner, wish: f64, dt: f64) fails { data_tables.DataError } {
+    let half = runner.phase * 2.0
+    let share = (half - std.f64.floor(half)) / (2.0 * runner.gait.duty)
+    let air = share >= 1.0
+    if runner.air && !air { runner.from_speed = runner.gait.speed }
+    runner.air = air
+    if !air {
+        let speed = lerp(runner.from_speed, wish, smooth(share))
+        if speed != runner.gait.speed { runner.gait = RunGait.new(speed, runner.gait.sheet, runner.gait.tables)? }
+    }
+    runner.distance += runner.gait.speed * dt
+    runner.phase += dt / runner.gait.period
+}
+
+priv fn RunGait.print_at(gait: RunGait, side: f64, z: f64) -> Point {
+    Point { x: side * gait.width / 2.0, z: z + gait.ahead - gait.ankle(0.0).0 }
+}
+
+// FEET-7. Pivot about the heel in front and the toe hinge behind. Use
+// the rig's measured hinge height exactly as in RunGait.ankle.
+priv fn RigSheet.pivot(sheet: RigSheet, old: Point, foot: FootState, pitch: f64) -> Point {
+    let (s, c) = std.f64.sin_cos(pitch * DEGREE)
+    if foot.pitch > 0.0 {
+        return old.add(Point { z: sheet.ankle_fwd * c - sheet.ankle_up * s, y: sheet.ankle_fwd * s + sheet.ankle_up * c })
+    }
+    let (b, h) = (sheet.ball_fwd - sheet.ankle_fwd, sheet.ankle_up - sheet.hinge_up)
+    old.add(Point { z: foot.hinge_fwd - b * c - h * s, y: foot.hinge_up - b * s + h * c })
+}
+
+priv fn RunLeg.support(mut leg: RunLeg, gait: RunGait, hip: Point, old: Point, p: f64) -> LegPose {
+    let sheet = gait.sheet
+    let foot = gait.stance(p)
+    let sign: f64 = if foot.pitch > 0.0 { 1.0 } else { -1.0 }
+    let full = sheet.thigh + sheet.shank
+    let ankle = sheet.pivot(old, foot, foot.pitch)
+    let length = full * walk_soft_reach(ankle.sub(hip).length() / full)
+    leg.peel = 0.0
+    if ankle.sub(hip).length() > length {
+        let (lo, hi) = (0.0f64, 40.0f64) // code/run.py peel_off
+        for _ in 0..30 {
+            let m = (lo + hi) / 2.0
+            let trial = sheet.pivot(old, foot, foot.pitch + sign * m)
+            if trial.sub(hip).length() > length { lo = m } else { hi = m }
+        }
+        leg.peel = sign * hi
+        ankle = sheet.pivot(old, foot, foot.pitch + leg.peel)
+    }
+    let bent = two_bone(hip, ankle, sheet.thigh, sheet.shank, FWD)
+    LegPose { hip, knee: bent.middle, ankle, pitch: foot.pitch + leg.peel, toe: foot.toe, stands: true, miss: bent.error }
+}
+
+priv fn RunLeg.fly(mut leg: RunLeg, gait: RunGait, hip: Point, side: f64, old: Point, z: f64, phase: f64, other: Option<f64>) -> LegPose {
+    let p = if leg.carry is .Some(going) { going.at(phase) } else { phase }
+    let s = (p - gait.duty) / (1.0 - gait.duty)
+    let left = (1.0 - phase) * gait.stride
+    let new = if phase >= 0.9 && leg.landing is .Some(heel) { heel } else { gait.print_at(side, z + left) } // FEET-11
+    leg.landing = .Some(new)
+    let lift = leg.lift ?? Point { x: old.x, z: old.z + gait.ankle(gait.duty).0 - (z + (gait.duty - p) * gait.stride) }
+    leg.lift = .Some(lift)
+    let target = new.z + gait.ankle(0.0).0 - (z + left)
+    let curve = gait.swing_leg(p)
+    let (first, last) = (gait.swing_leg(gait.duty).ahead, gait.swing_leg(0.9999999).ahead)
+    leg.swing = (curve.ahead - first) / (last - first)
+    let x = lerp(lift.x, new.x, smooth(s))
+    let gap = side * (x - (other ?? -side * gait.width / 2.0))
+    let arc = std.f64.sin(std.f64.PI * s)
+    x += side * std.f64.max(0.0, gait.width - gap) * arc * arc // UPPER-3
+    let pitch = curve.pitch + leg.peel * (1.0 - smooth(2.0 * s))
+    let toe = curve.toe + leg.toe * (1.0 - smooth(2.0 * s))
+    let ankle = Point { x, y: curve.up, z: z + lerp(lift.z, target, leg.swing) }
+    if leg.peel != 0.0 && s < 0.5 {
+        // FEET-10. Preserve recorded toe clearance as the foot unrolls.
+        let (sa, ca) = std.f64.sin_cos(pitch * DEGREE)
+        let (st, ct) = std.f64.sin_cos(toe * DEGREE)
+        let sheet = gait.sheet
+        let hinge = ankle.y + (sheet.ball_fwd - sheet.ankle_fwd) * sa - (sheet.ankle_up - sheet.hinge_up) * ca
+        let tip = hinge + (sheet.toe_fwd - sheet.ball_fwd) * st - sheet.hinge_up * ct
+        ankle.y += curve.tip_up - tip
+    }
+    let way = ankle.sub(hip)
+    let full = gait.sheet.thigh + gait.sheet.shank
+    let far = way.length() - full * walk_soft_reach(way.length() / full)
+    if far > 0.0 { ankle = ankle.sub(way.unit().mul(far)) }
+    let bent = two_bone(hip, ankle, gait.sheet.thigh, gait.sheet.shank, FWD)
+    LegPose { hip, knee: bent.middle, ankle, pitch, toe, stands: false, miss: bent.error }
+}
+
+fn Runner.body_at(mut runner: Runner, hips: Option<(Point, Point)> = .None) -> Moment {
+    let gait: view RunGait = runner.gait
+    let q = runner.phase
+    let z = runner.distance
+    let (pelvis, axis) = hips ?? (Point { y: gait.height(2.0 * q), z }, LEFT.rotate(UP, hip_yaw(q) * DEGREE))
+    let legs: Vec<LegPose> = []
+    for i in 0..2 {
+        let (side, shift) = SIDES[i]
+        let t = q + shift
+        let cycle = std.f64.floor(t).to_i64()
+        let p = t - std.f64.floor(t)
+        let leg = runner.legs[i]
+        if leg.cycle != cycle { leg = RunLeg { cycle, print: leg.landing } }
+        let old = leg.print ?? gait.print_at(side, z - p * gait.stride)
+        leg.print = .Some(old)
+        let hip = pelvis.add(axis.mul(side * gait.sheet.hip_half))
+        let other: Option<f64> = if i == 1 { .Some(legs[0].ankle.x) } else { .None }
+        legs.push(if p < gait.duty { leg.support(gait, hip, old, p) } else { leg.fly(gait, hip, side, old, z, p, other) })
+        runner.legs[i] = leg
+    }
+    gait.with_legs(q, pelvis, axis, move legs)
+}
+
+pub fn Runner.step(mut runner: Runner, wish: f64, dt: f64) -> Moment fails { data_tables.DataError } {
+    runner.advance(wish, dt)?
+    runner.body_at()
+}
+
+// code/run.py Runner.goes_on. Map the remaining swing, leaving the
+// actual time until the next heel strike in the new gait.
+@derive(Copy) struct Going { phase: f64, curve: f64 }
+fn Going.at(going: Going, p: f64) -> f64 { lerp(going.curve, 1.0, (p - going.phase) / (1.0 - going.phase)) }
+
+fn Runner.after_walk(mut runner: Runner, walk: LiveWalk, moment: Moment, support: u64) fails { data_tables.DataError } {
+    runner.phase = walk.drive.walker.phase
+    runner.distance = moment.root.z
+    runner.from_speed = runner.gait.speed
+    runner.air = false
+    for i in 0..2 {
+        let t = runner.phase + SIDES[i].1
+        let leg = RunLeg { cycle: std.f64.floor(t).to_i64(), print: .Some(walk.drive.walker.planted_at(i)?) }
+        if i != support {
+            let p = t - std.f64.floor(t)
+            let share = std.f64.max(0.0, (p - walk.gait.duty) / (1.0 - walk.gait.duty))
+            let curve = lerp(runner.gait.duty, 1.0, share)
+            leg.carry = .Some(Going { phase: p, curve })
+            leg.lift = .Some(moment.legs[i].ankle.sub(moment.root))
+            let foot = runner.gait.swing_leg(curve)
+            leg.peel = moment.legs[i].pitch - foot.pitch
+            leg.toe = moment.legs[i].toe - foot.toe
+        }
+        runner.legs[i] = leg
+    }
+}

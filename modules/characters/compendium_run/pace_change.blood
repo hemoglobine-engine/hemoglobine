@@ -1,0 +1,125 @@
+namespace compendium_run
+
+// TIME-9. A channel keeps its last output and velocity. On a source
+// change, compare the first two samples of the incoming source at the
+// switch and one tick later. The offset vanishes in one step (MOVE-6).
+@derive(Copy) priv struct PaceOffset {
+    last: math.Vec3 = math.Vec3.ZERO
+    velocity: math.Vec3 = math.Vec3.ZERO
+    source: math.Vec3 = math.Vec3.ZERO
+    initial: math.Vec3 = math.Vec3.ZERO
+    push: math.Vec3 = math.Vec3.ZERO
+    duration: f32 = 0.0
+}
+
+priv fn PaceOffset.at(mut offset: PaceOffset, change: PaceChange, speed: math.Vec3) -> math.Vec3 {
+    if change.fresh {
+        let v = offset.velocity.sub(speed)
+        let x = offset.initial
+        offset.duration = change.duration
+        if v.dot(x) < 0.0 {
+            offset.duration = std.f32.min(offset.duration, 5.0 * x.length() / v.length())
+            offset.push = v.scale(offset.duration)
+        } else { offset.push = math.Vec3.ZERO }
+    }
+    if change.time >= offset.duration { return math.Vec3.ZERO }
+    let t = change.time / offset.duration
+    let square = (1.0 - t) * (1.0 - t)
+    offset.initial.scale((2.0 * t + 1.0) * square).add(offset.push.scale(t * square))
+}
+
+@derive(Copy) priv struct TurnOffset {
+    last: math.Quat = math.Quat.IDENTITY
+    source: math.Quat = math.Quat.IDENTITY
+    offset: PaceOffset = PaceOffset {}
+}
+
+priv fn rotation(a: math.Quat, b: math.Quat) -> math.Vec3 {
+    armature.to_rotation_vector(a.mul(b.conjugate()).normalize_or_identity())
+}
+
+priv fn TurnOffset.begin(mut turn: TurnOffset, source: math.Quat) {
+    turn.offset.initial = rotation(turn.last, source)
+    turn.source = source
+}
+
+priv fn TurnOffset.apply(mut turn: TurnOffset, source: math.Quat, change: PaceChange, dt: f32) -> math.Quat {
+    let speed = if change.fresh { rotation(source, turn.source).scale(1.0 / dt) } else { math.Vec3.ZERO }
+    let delta = turn.offset.at(change, speed)
+    let out = if change.time >= turn.offset.duration { source } else { armature.from_rotation_vector(delta).mul(source).normalize_or_identity() }
+    turn.offset.velocity = rotation(out, turn.last).scale(1.0 / dt)
+    turn.last = out
+    out
+}
+
+@derive(Copy) priv struct PaceChange { fresh: bool = false, time: f32 = 0.0, duration: f32 = 0.0 }
+
+struct Transfer {
+    change: PaceChange = PaceChange {}
+    pelvis: PaceOffset = PaceOffset {}
+    hips: TurnOffset = TurnOffset {}
+    forward: TurnOffset = TurnOffset {}
+    trunk: TurnOffset = TurnOffset {}
+    upper: Vec<TurnOffset>
+}
+
+fn Transfer.new(body: Body) -> Transfer {
+    Transfer { upper: Vec.filled(body.rig.bones.len(), TurnOffset {}) }
+}
+
+priv fn Moment.hips(moment: Moment) -> math.Quat { turn_onto(math.Vec3.NEG_X, math.Vec3.NEG_Z, to_engine(moment.hip_axis), to_engine(moment.hip_forward)) }
+priv fn Moment.forward_turn(moment: Moment) -> math.Quat { turn_onto(math.Vec3.NEG_Z, math.Vec3.NEG_X, to_engine(moment.hip_forward), to_engine(moment.hip_axis)) }
+priv fn Moment.trunk_turn(moment: Moment) -> math.Quat { turn_onto(math.Vec3.Y, math.Vec3.NEG_X, to_engine(moment.trunk), to_engine(moment.hip_axis)) }
+
+fn Transfer.begin(mut transfer: Transfer, body: Body, source: Moment, duration: f64) {
+    transfer.change = PaceChange { fresh: true, duration: duration.to_f32() }
+    transfer.pelvis.source = to_engine(source.pelvis.sub(source.root))
+    transfer.pelvis.initial = transfer.pelvis.last.sub(transfer.pelvis.source)
+    transfer.hips.begin(source.hips())
+    transfer.forward.begin(source.forward_turn())
+    transfer.trunk.begin(source.trunk_turn())
+    // Upper rotations are evaluated after the pelvis correction. Use
+    // that same frame at the change when estimating their velocities.
+    let aligned = source.clone()
+    aligned.hip_axis = to_book(transfer.hips.last.mul_vec3(math.Vec3.NEG_X))
+    aligned.hip_forward = to_book(transfer.forward.last.mul_vec3(math.Vec3.NEG_Z))
+    aligned.trunk = to_book(transfer.trunk.last.mul_vec3(math.Vec3.Y))
+    aligned.pelvis = source.root.add(to_book(transfer.pelvis.last))
+    for i in 0..2 { aligned.legs[i].hip = aligned.pelvis.add(aligned.hip_axis.mul(SIDES[i].0 * body.sheet.hip_half)) }
+    let pose = body.pose(aligned)
+    for i in 1..pose.local.len() { transfer.upper[i].begin(pose.local[i]) }
+}
+
+// Never blend the feet. Carry the pelvis and hip axes first and solve
+// both legs for their own world targets. Then apply upper-body offsets.
+fn Transfer.align(mut transfer: Transfer, body: Body, mut frame: Moment, dt: f32) -> bool {
+    transfer.change.time += dt
+    let change = transfer.change
+    let centre = to_engine(frame.pelvis.sub(frame.root))
+    let speed = centre.sub(transfer.pelvis.source).scale(1.0 / dt)
+    let out = centre.add(transfer.pelvis.at(change, speed))
+    transfer.pelvis.velocity = out.sub(transfer.pelvis.last).scale(1.0 / dt)
+    transfer.pelvis.last = out
+    let hips = transfer.hips.apply(frame.hips(), change, dt)
+    let forward = transfer.forward.apply(frame.forward_turn(), change, dt)
+    let tilt = transfer.trunk.apply(frame.trunk_turn(), change, dt)
+    if change.time < change.duration {
+        frame.pelvis = frame.root.add(to_book(out))
+        frame.hip_axis = to_book(hips.mul_vec3(math.Vec3.NEG_X))
+        frame.hip_forward = to_book(forward.mul_vec3(math.Vec3.NEG_Z))
+        frame.trunk = to_book(tilt.mul_vec3(math.Vec3.Y))
+        for i in 0..2 { frame.legs[i].hip = frame.pelvis.add(frame.hip_axis.mul(SIDES[i].0 * body.sheet.hip_half)) }
+    }
+    change.time < change.duration
+}
+
+fn Transfer.pose(mut transfer: Transfer, body: Body, frame: Moment, dt: f32) -> armature.Pose {
+    let change = transfer.change
+    let pose = body.pose(frame)
+    for i in 1..pose.local.len() {
+        if body.rig.under(i.to_u32(), body.sides[0].thigh) || body.rig.under(i.to_u32(), body.sides[1].thigh) { continue }
+        pose.local[i] = transfer.upper[i].apply(pose.local[i], change, dt)
+    }
+    transfer.change.fresh = false
+    pose
+}
