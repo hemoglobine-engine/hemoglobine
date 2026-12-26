@@ -306,6 +306,8 @@ When the rectangle moves, tiles in the overlap keep their polygon IDs. Unloaded 
 
 `samples/ai_planning` starts with a corridor containing both rovers’ endpoints and one tile of margin. If the detour needs more space, it opens the rest of the map before trying the route again.
 
+Keep one `navigation_mesh.JumpLinks.new()` per mesh to discover crossings. Call `world_navigation.refresh_jumps` after a tile update. It considers the centre of each open ledge, checks the jump arc against the static world and leaves manually authored links alone. For custom collision geometry pass a clearance function to `JumpLinks.refresh`. The endpoints are directional, and the path agent needs the required skill in its `navigation_mesh.JUMP` slot. The planner only selects the jump. The game moves along it using `JumpLimits.point` with a fraction of the flight time.
+
 ## People on paths
 
 `pathfinding.PathFollowers` is the `Navigator` for people with an own goal each.
