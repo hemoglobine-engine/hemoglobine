@@ -57,6 +57,7 @@ app.renderer.unload_models("harbor")
 - `load_models` fails when the group is loaded already.
 - `unload_models` frees the memory of the group. It also removes each instance that shows one of its models.
 - `model_renderer.load_model` only reads and decodes a file, so it can run on another task. `app.renderer.load_models(group, meshes)` then copies the decoded models to the graphics card.
+- For large scenes, [stream level cells](streaming.md) on a worker and set limits for GPU memory and bytes copied per frame.
 - `menus.LoadingTransition` times the change to another level: cover the screen, load, show the new level.
 - `instances.add` gives a handle. It stays valid until the game removes the instance, whatever else the game adds or removes.
 - The program stops when it uses the handle of a removed instance with `get`, `update` or `remove`. `contains` says whether a handle is still valid.
