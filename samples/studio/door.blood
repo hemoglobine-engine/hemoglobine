@@ -1,0 +1,145 @@
+namespace studio
+
+// demo_hands.py pull and push. USE-6 calls for trying both hands.
+priv fn door_path(rig: armature.Skeleton, d: compendium_hand.Door, trunk: f32) -> (str, compendium_hand.Through) needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let best: Option<(str, compendium_hand.Through)> = .None
+    let cost = std.f32.INFINITY
+    for side in ["l", "r"] {
+        let hand = compendium_hand.Hand.of(rig, side)?
+        let arm = compendium_hand.Arm.of(rig, hand)?
+        let near = math.Vec3.new(0.1, 0.0, 0.6)
+        let idle = UseArm.of(rig, if hand.right { "l" } else { "r" })?
+        let parked = rig.rest_pose()
+        let angles = rig.rest_angles()
+        let base = armature.Transform.IDENTITY
+        let relaxed = idle.relaxed(base)
+        let other = idle.hand.relaxed()
+        idle.fixed(rig, base, relaxed, other, mut angles, mut parked)
+        let points: Vec<(math.Vec3, f32)> = []
+        for digit in idle.hand.digits { for c in digit.shapes {
+            let own = parked.global[c.bone.to_u64()]
+            points.push((own.p, idle.hand.radius))
+            points.push((rig.tip(parked, c.bone), idle.hand.radius))
+            points.push((own.point(c.a), c.ra))
+            points.push((own.point(c.b), c.rb))
+        } }
+        for c in rig.capsules {
+            if c.bone != idle.hand.wrist { continue }
+            let own = parked.global[c.bone.to_u64()]
+            points.push((own.point(c.a), c.ra))
+            points.push((own.point(c.b), c.rb))
+        }
+        // HAND-7: a hold is only usable when this hand can enter and leave.
+        let pivots: Vec<f32> = []
+        let leaf = d.at(0.0, 0.0)
+        let bar = leaf.bar(hand)
+        let width = 2.0 * d.bar
+        for j in 0..=6 {
+            let pivot = j.to_f32() * 10.0 - 30.0
+            let frame = bar.at(pivot)
+            let lever = compendium_hand.Solid { frame, shape: leaf.handle }
+            let grip = hand.power_grip(lever, width) catch { _ => continue }
+            let fitted = hand.contact(rig, lever, grip) catch { _ => continue }
+            let panel = compendium_hand.Solid { frame, shape: leaf.panel }
+            let approach = hand.way_in(fitted, width, bar.seat, .Some(panel)) catch { _ => continue }
+            if approach.room >= -0.002 { pivots.push(pivot) }
+        }
+        if pivots.is_empty() { continue }
+        let .Some(path) = d.through(hand, arm, trunk, near, 60, points, pivots) else {
+            std.sys.Stdio.eprintln("USE-5 no reachable opening for $side")
+            continue
+        }
+        std.sys.Stdio.eprintln("USE-6 $side opens ${path.full} degrees, pivot ${path.hold.pivot}, cost ${path.hold.cost}")
+        if path.hold.cost < cost { cost = path.hold.cost; best = .Some((side.clone(), move path)) }
+    }
+    best ?? fail data_tables.make_error("USE-5: neither arm can reach this door")
+}
+
+@derive(Copy) priv struct DoorPlan {
+    start: compendium_hand.Frame, end: compendium_hand.Frame
+    relaxed: compendium_hand.Fingers, grip: compendium_hand.Fingers
+    enter: compendium_hand.Approach, exit: compendium_hand.Approach
+    wait: u64, reach: u64, take: u64, turn: u64, open: u64, leave: u64
+}
+
+priv fn DoorPlan.of(rig: armature.Skeleton, d: compendium_hand.Door, path: compendium_hand.Through, arm: UseArm) -> DoorPlan fails { data_tables.DataError } {
+    let start = arm.relaxed(path.at(0.0))
+    let end = arm.relaxed(path.at(path.full))
+    let width = d.bar * 2.0
+    let a = d.at(0.0, 0.0)
+    let b = d.at(path.full, 0.0)
+    let from = a.bar(arm.hand).rolled(path.hold.roll).at(path.hold.pivot)
+    let to = b.bar(arm.hand).rolled(path.hold.roll).at(path.hold.pivot)
+    let lever = compendium_hand.Solid { frame: from, shape: a.handle }
+    let grip = arm.hand.contact(rig, lever, arm.hand.power_grip(lever, width)?)?
+    let enter = arm.hand.way_in(grip, width, from.local(a.middle), .Some(compendium_hand.Solid { frame: from, shape: a.panel }))?
+    let exit = arm.hand.way_in(grip, width, to.local(b.middle), .Some(compendium_hand.Solid { frame: to, shape: b.panel }))?
+    let wait = std.f32.round(0.2 * USE_HZ).to_u64()
+    let reach = std.f32.round(compendium_hand.reach_time(start.pos.distance(from.pos), width) * USE_HZ).to_u64()
+    let take = wait + reach - 1
+    let turn = take + std.f32.round(0.5 * USE_HZ).to_u64()
+    let open = turn + std.f32.round(1.5 * USE_HZ).to_u64()
+    let leave = open + std.f32.round(0.25 * USE_HZ).to_u64()
+    DoorPlan { start, end, relaxed: arm.hand.relaxed(), grip, enter, exit, wait, reach, take, turn, open, leave }
+}
+
+priv fn DoorPlan.angles(plan: DoorPlan, full: f32, i: u64) -> (f32, f32) {
+    if i <= plan.take { return (0.0, 0.0) }
+    if i <= plan.turn { return (0.0, 45.0 * compendium_hand.minimum_jerk((i - plan.take).to_f32() / (plan.turn - plan.take).to_f32())) }
+    let angle = full * compendium_hand.minimum_jerk((i - plan.turn).to_f32() / (plan.open - plan.turn).to_f32())
+    (angle, 45.0 * (1.0 - compendium_hand.minimum_jerk((angle - 5.0) / 20.0)))
+}
+
+priv fn DoorPlan.at(plan: DoorPlan, goal: compendium_hand.Frame, i: u64) -> (compendium_hand.Frame, compendium_hand.Fingers) {
+    if i < plan.wait { return (plan.start, plan.relaxed) }
+    if i <= plan.take { return plan.enter.reach(plan.start, goal, plan.relaxed, plan.grip, (i + 1 - plan.wait).to_f32() / plan.reach.to_f32()) }
+    if i <= plan.open { return (goal, plan.grip) }
+    if i <= plan.leave {
+        let t = (i - plan.open).to_f32() / (plan.leave - plan.open).to_f32()
+        return (goal, plan.grip.mix(plan.exit.wide, compendium_hand.minimum_jerk(t)))
+    }
+    let t = (i - plan.leave).to_f32() / plan.reach.to_f32()
+    let frame = plan.exit.reach(plan.end, goal, plan.relaxed, plan.grip, 1.0 - t).0
+    (frame, plan.exit.wide.mix(plan.relaxed, compendium_hand.minimum_jerk((t - 0.45) / 0.55)))
+}
+
+fn write_door(assets: str, kind: str, path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let kit = authoring.Kit.load(assets, HUMAN)?
+    let rig: view armature.Skeleton = kit.rig
+    let track = UseFrames.load(assets, rig)?
+    let trunk = track.sizes.trunk
+    let pull = kind == "pull"
+    let door = compendium_hand.Door {
+        hinge: math.Vec3.new(-0.43, 0.0, 0.0), latch: math.Vec3.X, toward: if pull { math.Vec3.Z } else { math.Vec3.NEG_Z }, pull
+    }
+    let (side, way) = door_path(rig, door, std.f32.lerp(trunk.ra, trunk.rb, 0.5))?
+    let arm = UseArm.of(rig, side)?
+    let plan = DoorPlan.of(rig, door, way, arm)?
+    let angles = rig.rest_angles()
+    let idle = UseArm.of(rig, if arm.hand.right { "l" } else { "r" })?
+    let local = rig.rest_pose()
+    let pose = rig.rest_pose()
+    let base = armature.Transform.IDENTITY
+    let relaxed = idle.relaxed(base)
+    let other = idle.hand.relaxed()
+    idle.fixed(rig, base, relaxed, other, mut angles, mut local)
+    let contact = arm.hand.rest.turn(arm.hand.seat(2.0 * door.bar))
+    for i in 0..=plan.leave + plan.reach {
+        let (angle, turn) = plan.angles(way.full, i)
+        let leaf = door.at(angle, turn)
+        let (goal, fingers) = plan.at(leaf.bar(arm.hand).rolled(way.hold.roll).at(way.hold.pivot), i)
+        let body = way.at(angle)
+        arm.fixed(rig, body, goal, fingers, mut angles, mut local, if i >= plan.take && i <= plan.open { contact } else { math.Vec3.ZERO })
+        rig.place(local, body, mut pose)
+        let frame = HandFrame {}
+        frame.add_shape("lever", leaf.handle, armature.Transform.IDENTITY)
+        frame.add_shape("leaf", leaf.panel, armature.Transform.IDENTITY)
+        frame.marks.push("\"lever\":${hand_point(leaf.middle)}")
+        let eye = animation.eye(rig, pose).p
+        let look = if i < plan.take + 1 + 7 { leaf.middle } else { math.Vec3.new(0.0, 1.5, -3.0) }
+        track.record(kit, pose, frame, "\"look\":{\"eye\":${hand_point(eye)},\"at\":${hand_point(look)}}")?
+    }
+    arm.report()
+    std.sys.Stdio.eprintln("USE-6 $side, HAND-7 approach ${plan.enter.room} m, release ${plan.exit.room} m. Planned gaze. Arms and trunk only, no footstep or camera checks.")
+    track.save(kind, path, [CheckedHold { hand: move side, thing: "lever", from: plan.take, to: plan.open }])?
+}
