@@ -156,7 +156,14 @@ def measure(data, chapter, book, gait, speed, q20=None):
                 raise ValueError(f"Invalid {key} sample")
     period = n / fps
     rest = dict(zip(bones, data["rest"]["joints"]))
-    hip = sum(rest[f"thigh_hind_{side}"][1] for side in "lr") / 2
+    paw = data["creature"] == "bear"
+    def chain_names(leg):
+        if not paw:
+            return [f"{name}_{leg}" for name in ("thigh", "shin", "cannon", "hoof")]
+        side = leg[-1]
+        base = ("upperarm", "lowerarm") if leg.startswith("front") else ("thigh", "calf")
+        return [f"{b}_{side}" for b in base] + [f"foot_{leg}", f"toes_{leg}"]
+    hip = sum(rest[chain_names("hind_"+side)[0]][1] for side in "lr") / 2
     froude = speed**2 / (book.G * hip)
     check("BEAST-1", {"walk": froude < .5, "trot": .5 <= froude <= 3, "gallop": froude > 3}[gait], f"Fr {froude:.4f}, {gait}")
     dx, dz, yaw = data["travel"]
@@ -182,11 +189,12 @@ def measure(data, chapter, book, gait, speed, q20=None):
     duty = offsets[-1]
     legs = ("hind_l", "hind_r", "front_l", "front_r")
     support = [f["bone"] for f in data["feet"]]
-    if sorted(support) != sorted(f"hoof_{leg}" for leg in legs):
-        raise ValueError("Need four distinct hoof chains")
+    ends = {leg: ("foot_" if paw else "hoof_")+leg for leg in legs}
+    if sorted(support) != sorted(ends.values()):
+        raise ValueError("Need four distinct support chains")
     actual, plan = {}, {}
     for leg, offset in zip(legs, offsets):
-        index = support.index(f"hoof_{leg}")
+        index = support.index(ends[leg])
         intervals = [(c["from"] * fps, c["to"] * fps) for c in data["contacts"] if c["foot"] == index]
         # Prefer actual Clip.planted samples. Older exports only had the register.
         landed = round(offset * n, 8)
@@ -221,19 +229,26 @@ def measure(data, chapter, book, gait, speed, q20=None):
               f"{leg} drift {drift*1000:.3f} mm, including release {peel*1000:.3f} mm")
         # BEAST-5. In engine coordinates forward is -Z. A forward knee
         # gives negative X in the cross product of consecutive limb vectors.
-        chain = [bones.index(f"{name}_{leg}") for name in ("thigh", "shin", "cannon", "hoof")]
+        chain = [bones.index(name) for name in chain_names(leg)]
         sign = -1 if leg.startswith("hind") else 1
         wrong = 0
         folds = []
+        def bend(p, q, r):
+            return (q[1]-p[1])*(r[2]-q[2]) - (q[2]-p[2])*(r[1]-q[1])
+        def angle(p, q, r):
+            dot = (q[1]-p[1])*(r[1]-q[1]) + (q[2]-p[2])*(r[2]-q[2])
+            return math.atan2(bend(p, q, r), dot)
+        # Q16. The bear stands on a flat palm. Its final ray reaches
+        # the toe hinge, not a vertical cannon. Measure the wrist from
+        # its own straight standing joint, retaining the signed direction.
+        wrist = paw and leg.startswith("front")
+        neutral = angle(*(data["rest"]["joints"][j] for j in chain[1:])) if wrist else 0
         for frame in frames:
             a, b, c, d = (frame["joints"][j] for j in chain)
-            def bend(p, q, r):
-                return (q[1]-p[1])*(r[2]-q[2]) - (q[2]-p[2])*(r[1]-q[1])
-            wrong += sign*bend(a,b,c) <= 0 or sign*bend(b,c,d) > 1.e-6
-            def magnitude(p, q, r):
-                dot = (q[1]-p[1])*(r[1]-q[1]) + (q[2]-p[2])*(r[2]-q[2])
-                return abs(math.atan2(bend(p, q, r), dot))
-            folds.append((magnitude(a, b, c), magnitude(b, c, d)))
+            distal = angle(b, c, d) - neutral
+            reverse = distal > 1.e-6 if wrist else sign*bend(b,c,d) > 1.e-6
+            wrong += sign*bend(a,b,c) <= 0 or reverse
+            folds.append((abs(angle(a, b, c)), abs(distal)))
         check("BEAST-5", wrong == 0, f"{leg} {wrong} reversals")
         for a, b in book.runs([not v for v in expected]):
             if a == 0 or b == len(frames)-1:
@@ -334,7 +349,7 @@ def main():
                     for f in bad["frames"]:
                         f["joints"][bad["bones"].index("chest" if args.gait == "gallop" else "head")][1] = 0
                 else:
-                    bad["frames"][0]["joints"][bad["bones"].index("shin_hind_l")][2] += 1
+                    bad["frames"][0]["joints"][bad["bones"].index("calf_l" if bad["creature"] == "bear" else "shin_hind_l")][2] += 1
                 if not any(key == rule and not ok for key, ok, detail in run(bad)):
                     raise ValueError(f"Undetected {rule} fault")
                 print("WORK-12 caught", rule)

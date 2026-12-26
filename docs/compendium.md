@@ -223,3 +223,11 @@ The world rifle aim and ready holds each passed 14 body and 14 hand gates with n
 ### Low posture transitions
 
 Rerunning the integrated F22 and TIME-3 audit reproduced all 2,306 moving target pairs to within 0.0020 mm. The four actions were a forward start and stop and the 90 and 180 degree starts. Together with the four moving loops and idle they cover 24,458 body samples with the eight knee warnings described above. The separate leg comparison measured 0 opposing leg crossings over 10,059 samples. Same-side folds remain visible.
+
+The first rear heel moved 9.129 mm. Applying the recorded MOVE-3 share and the 0.9 phase heel lock brought it below 1.54 mm. The fore wrist was first measured against a vertical cannon even though the bear's paw extends forward along the ground. Use its measured neutral palm angle. On that basis the first wrist peak still followed the elbow by six frames at 600 Hz. Q15 and BEAST-5 move the initial wrist fold to the first ball peak, with a TIME-11 return by mid swing. That left a 2.539 m/s speed change in the elbow near extension at 200 Hz. The F22 reach target of 0.985 from the FEET-7 notes cleared that change.
+
+The bear walk passed 46 checks at both 200 and 600 Hz. Maximum drift was 2.294 mm at 600 Hz, with 13.663 mm including toe release. Lowest point was −1.708 mm. The fore wrist peaked before the elbow at 567 and 579 on the first complete left swing. The side sheet shows the left front foot folded at 0.36 s and reaching for the next print at 0.40 s. The front view shows two separate tracks. All 2,400 ankle targets agreed with the independent walk.py evaluation within 0.00094 mm. Use the native animal-motion export for the position comparison.
+
+```sh
+python3 -B tools/compendium_paw.py --book "$BOOK" --gait walk --speed 1.3 "$D/walk_f.keys.json"
+```
