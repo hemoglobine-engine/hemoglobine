@@ -1,0 +1,150 @@
+namespace studio
+
+@derive(std.Json) priv struct Carried { kind: str, center: str }
+
+// UPPER-4 [U4]. Downward look, the head takes 38 degrees of 50.
+// Share the forward bend over the measured neck chain (RIG-5).
+fn carry_stance(body: compendium_run.Body, gait: compendium_run.WalkGait) -> armature.Pose fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let loader = compendium_run.Standing {}.pose(body, gait)?
+    let bones = [body.neck, rig.bones[body.head.to_u64()].parent, body.head]
+    let available = 0.0f32
+    let angles = rig.angles_of(loader)
+    for i in bones {
+        let index = rig.bones[i.to_u64()].dofs[0].to_u64()
+        available += rig.dofs[index].hi - angles[index]
+    }
+    let bend = std.f32.min(available, 38.0 * std.f32.PI / 180.0)
+    for i in bones {
+        let index = rig.bones[i.to_u64()].dofs[0].to_u64()
+        angles[index] += bend * (rig.dofs[index].hi - angles[index]) / available
+    }
+    rig.apply(angles, mut loader)
+    move loader
+}
+
+// UPPER-15/16. A transverse load is supported by the upper back.
+// Resolve its passive arms along gravity, the head to the wearer's
+// left. An upright reference holder fixes the two shoulder sites.
+fn compile_carried(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let source: Carried = data_tables.load(path)?
+    if source.kind != "carry_load" || source.center != "loin" || name != "carried" { fail data_tables.make_error("$name: invalid load anchor") }
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let skin = FloorSkin.load(assets, body)?
+    let loader = carry_stance(body, gait)?
+    let supports = CarrySkin.of(skin, body, loader)?
+    let (pose, cost) = carried_pose(body, gait, skin, supports, loader, source.center)?
+    let clip = static_load(rig, pose, name)
+    let played = Playing.of(clip, LEAST_RATE)
+    played.pose(rig, 0, mut pose)
+    let contact = supports.touch(skin.triangles(rig, pose), math.Vec3.ZERO)
+    let sites = load_sites(body, pose, armature.Transform.IDENTITY)
+    let center = posed_center(body, pose)?
+    let combined = posed_center(body, loader)?.lerp(center, 0.5)
+    let outline = skin.support(body, loader, true)?
+    let margin = projection_margin([math.Vec3.new(p[0], p[1], p[2]) for p in outline.contacts], combined)
+    std.sys.Stdio.eprintln("UPPER-16: replay gap ${-contact.shift*1000.0} mm on ${rig.bones[contact.support.to_u64()].name}, mass margin ${margin*1000.0} mm")
+    std.sys.Stdio.eprintln("UPPER-1: maximum shoulder share $cost, forearms ${std.json.encode(sites)}")
+    if flag("--trace") {
+        let support = Bearing {
+            point: load_vector(contact.point), gap: -contact.shift, margin, ground: move outline
+            carrier: rig.bones[contact.support.to_u64()].name.clone(), load: rig.bones[contact.load.to_u64()].name.clone()
+            center: load_vector(center), combined: load_vector(combined), legs: []
+        }
+        for side in body.sides { for cap in rig.capsules {
+            if cap.bone != side.thigh && cap.bone != side.calf { continue }
+            let at = pose.global[cap.bone.to_u64()]
+            support.legs.push(LegMark {
+                name: rig.bones[cap.bone.to_u64()].name.clone(), start: load_vector(at.point(cap.a))
+                end: load_vector(at.point(cap.b)), ra: cap.ra, rb: cap.rb
+            })
+        } }
+        std.sys.write_text("$folder/$name.load.json", std.json.encode(sites))?
+        std.sys.write_text("$folder/$name.support.json", std.json.encode(support))?
+    }
+    let (overlaps, hip_only) = body.capsule_report(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    let inside = compendium_limits(rig, clip)
+    let clear = check_leg_skin(assets, body, played, true)?
+    (clip.encode(), std.f32.abs(contact.shift) <= 0.002 && margin >= 0.0 && cost <= 1.0 && inside && clear && (overlaps.is_empty() || hip_only))
+}
+
+@derive(std.Json) priv struct LegMark { name: str, start: Vec<f32>, end: Vec<f32>, ra: f32, rb: f32 }
+@derive(std.Json) priv struct Bearing {
+    point: Vec<f32>, gap: f32, margin: f32, ground: GroundSupport, carrier: str, load: str
+    center: Vec<f32>, combined: Vec<f32>, legs: Vec<LegMark>
+}
+
+// The carrier may call this same solver before placing the hands.
+fn carried_pose(body: compendium_run.Body, gait: compendium_run.WalkGait, skin: FloorSkin, supports: CarrySkin, loader: armature.Pose, center: str) -> (armature.Pose, f32) needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let pose = body.supine(gait)?
+    let half = rig.site_at(loader, rig.site("shoulder_l")?).p.distance(rig.site_at(loader, rig.site("shoulder_r")?).p) / 2.0
+    let a = loader.global[body.sides[0].upper_arm.to_u64()].p
+    let b = loader.global[body.sides[1].upper_arm.to_u64()].p
+    let mid = a.lerp(b, 0.5)
+    let turn = compendium_run.turn_onto(math.Vec3.Z, math.Vec3.Y, math.Vec3.NEG_X, math.Vec3.NEG_Y)
+    pose.local[0] = turn.mul(pose.local[0]).normalize_or_identity()
+    rig.globals(mut pose)
+    let cost = 0.0f32
+    for i in 0..2 {
+        let origin = pose.global[body.sides[i].upper_arm.to_u64()].p
+        cost = std.f32.max(cost, body.pull_arm(mut pose, i, origin.add(math.Vec3.NEG_Y)))
+    }
+    let mark = rig.site_at(pose, rig.site(center)?).p
+    pose.root = pose.root.sub(mark)
+    rig.globals(mut pose)
+    let faces = skin.triangles(rig, pose)
+    let seated = false
+    let touch = LoadTouch { shift: -std.f32.INFINITY }
+    // USE-5. Keep the nearest placement on the shoulder line that
+    // clears the head. Solve the vertical position on the full skin.
+    let best = math.Vec3.ZERO
+    for step in 0..=std.f32.ceil((2.0 * half) / 0.03).to_u64() {
+        let shift = math.Vec3.new(mid.x, 0.0, mid.z + step.to_f32() * 0.03)
+        let hit = supports.touch(faces, shift)
+        if !std.f32.is_finite(hit.shift) { continue }
+        let owner = rig.bones[hit.support.to_u64()].name
+        let load_part = rig.bones[hit.load.to_u64()].name
+        std.sys.Stdio.eprintln("UPPER-16: at ${shift.z} m, touch ${hit.shift} m, $owner on $load_part at ${hit.point.x}, ${hit.point.y}, ${hit.point.z}")
+        if rig.under(hit.support, body.neck) || hit.point.y < mid.y { continue }
+        if body.sides.any({ s => rig.under(hit.support, s.lower_arm) }) { continue }
+        best = shift
+        best.y = hit.shift
+        touch = hit
+        seated = true
+        break
+    }
+    if !seated { fail data_tables.make_error("UPPER-16: no supported carry at the measured shoulder line") }
+    pose.root = pose.root.add(best)
+    rig.globals(mut pose)
+    // UPPER-15/16. Let the legs hang as far as the carrier's
+    // back permits. Stop at the first interference, preserving the
+    // load on the upper back instead of shifting it to a hand.
+    let (lo, hi) = (0.0f32, std.f32.PI / 2.0)
+    let hanging = pose.clone()
+    for attempt in 0..=24 {
+        let angle = if attempt == 0 { hi } else { (lo+hi) / 2.0 }
+        let trial = pose.clone()
+        for side in body.sides {
+            let hip = trial.global[side.thigh.to_u64()]
+            body.impact_joint(mut trial, side.thigh, math.Vec3.NEG_Z, hip.q, angle)
+        }
+        let hit = supports.touch(skin.triangles(rig, trial), math.Vec3.ZERO)
+        if hit.point.y < mid.y || rig.under(hit.support, body.neck) || body.sides.any({ s => rig.under(hit.support, s.lower_arm) }) {
+            hi = angle
+            continue
+        }
+        trial.root.y += hit.shift
+        rig.globals(mut trial)
+        if posed_center(body, trial)?.y > posed_center(body, hanging)?.y { hi = angle; continue }
+        hanging = move trial
+        touch = hit
+        lo = angle
+        if attempt == 0 { break }
+    }
+    std.sys.Stdio.eprintln("UPPER-16: free hip swing ${lo * 180.0 / std.f32.PI} deg on ${rig.bones[touch.support.to_u64()].name}")
+    pose = move hanging
+    (move pose, cost)
+}
