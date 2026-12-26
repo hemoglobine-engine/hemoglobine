@@ -491,6 +491,6 @@ These budgets are starting values with no measured performance guarantee. A new 
 
 ### Bounced light
 
-Room’s `--bounce` calls `renderer.build_probes` once after placing the building. Set a `probe_light.Grid` with the first point in world coordinates, spacing in metres, and 2 to 32 columns, rows and layers. A compute pass traces rays against static opaque triangles. Rebuild after a static geometry change. Call `renderer.diffuse.clear()` at teardown. The [probe notes](../roadmap.md#diffuse-light-in-a-room) describe the representation, limitations and resource budget.
+Room enables ray-traced diffuse light at Highest, including when selected from the menu. `--bounce` also enables it at Scene or High. The first request builds the grid with `renderer.build_probes` after placing the building. Changing to a lower preset can pause updates while keeping the grid allocated. Set a `probe_light.Grid` with the first point in world coordinates, spacing in metres, and 2 to 32 columns, rows and layers. A compute pass traces rays against static opaque triangles. Rebuild after a static geometry change. Call `renderer.diffuse.clear()` at teardown. The [probe notes](../roadmap.md#diffuse-light-in-a-room) describe the representation, limitations and resource budget.
 
 For opt-in outdoor effects see [the world guide](world.md). For the memory used by incoming models see [streaming](streaming.md).
