@@ -51,6 +51,21 @@ The Terrain panel creates an optional `terrain.json` beside the level. Drag on t
 
 `tools/app.sh` of the engine packs the app, for any game. Its first lines list the options. If the app holds a shader in Slang, packing starts the new program once with `--pack-shaders`. It opens no window, compiles the shaders into the app and ends, so a player needs no `slangc`. The game names each shader file of its own in `AppConfig.shader_files`.
 
+### Package a game from the editor
+
+Open **Build** in the bottom panel and choose **macOS** or **Windows x64**. Pick a package name, quality and an optional square PNG inside the project. To use a PNG from the Assets tab, select the file there, return to Build and choose **Use selected PNG from Assets**. The Mac uses the image for the app icon. Windows uses it for the game window. The executable keeps its original icon in Explorer.
+
+**Save profiles** writes both targets to `build_profiles.json`. The Windows SDK and redistributable paths stay in the editor session. Clear the SDK field to use `LIB`. Leave the DLL path blank if the PC already has the Visual C++ x64 Redistributable.
+
+**Build** uses the settings on screen and the saved game files. It makes a release build in a new `out/Name.app` or `out/Name-Windows` inside the project. Use a new name to keep an earlier build. The tab shows the current step, elapsed time and output. Choose **Stop build** to cancel.
+
+Both targets include engine shaders, starter fonts and these project files when present.
+
+- `assets/`, `materials/`, `levels/` and `prefabs/`
+- `level.json`, `kinds.json`, `numbers.json`, `rules.json` and `terrain.json`
+
+The package stores `low`, `medium`, `high` or `highest` in `Resources/quality.txt`. The Mac build uses the game's `--pack-shaders` mode described above. The Windows build uses the offline shader packer below. For custom resource paths, use the command-line packers.
+
 ### Pack a Windows folder on macOS
 
 Build a Windows x64 executable with the Windows SDK and the linker on your path. This example uses the built-in shaders and the assets of `hello`. Run it at the root of the engine.

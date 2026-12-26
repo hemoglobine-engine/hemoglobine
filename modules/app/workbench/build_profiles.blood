@@ -1,0 +1,114 @@
+namespace workbench
+
+pub const BUILD_PROFILES_FILE: str = "build_profiles.json"
+pub const QUALITY_NAMES: [str; 4] = ["low", "medium", "high", "highest"]
+pub const WINDOWS_SDK: str = "~/.local/share/hemoglobine/windows-sdk"
+@derive(Copy, Eq) pub enum BuildTarget { MacOS, Windows }
+
+@std.Json(deny_unknown_fields) @derive(std.Json) pub struct BuildProfile {
+    pub title: str
+    pub quality: str = "high"
+    pub icon: str = ""
+}
+
+// Host paths for the SDK and a redistributable stay out of the project.
+@std.Json(deny_unknown_fields) @derive(std.Json) pub struct BuildProfiles { pub mac: BuildProfile, pub windows: BuildProfile }
+
+pub fn BuildProfiles.new(title: str) -> BuildProfiles {
+    BuildProfiles { mac: BuildProfile { title: title.clone() }, windows: BuildProfile { title: title.clone() } }
+}
+
+pub fn BuildProfiles.for_target(profiles: BuildProfiles, target: BuildTarget) -> view BuildProfile {
+    if target == .MacOS { profiles.mac } else { profiles.windows }
+}
+
+pub fn BuildProfile.problem(profile: BuildProfile) -> Option<str> {
+    let title: view str = profile.title
+    if title.trim() != title || title == "" || title.starts_with(".") || title.ends_with(".") { return .Some("Choose a name with no leading or trailing spaces or dots.") }
+    for c in title.chars() {
+        if c < 32 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' { return .Some("Choose a name without path separators or reserved characters.") }
+    }
+    if !QUALITY_NAMES.any({ quality => quality == profile.quality }) { return .Some("Choose low, medium, high or highest quality.") }
+    if profile.icon != "" {
+        if !std.text.lower(profile.icon).ends_with(".png") || profile.icon.contains("\\") || profile.icon.contains(":") || profile.icon.split("/").any({ part => part == "" || part.starts_with(".") }) {
+            return .Some("Use a PNG file inside the project, such as assets/icon.png.")
+        }
+    }
+    .None
+}
+
+pub fn BuildProfile.destination(profile: BuildProfile, target: BuildTarget) -> str {
+    if target == .Windows { "out/${profile.title}-Windows" } else { "out/${profile.title}.app" }
+}
+
+// Common data folders are copied at their original paths. The engine supplies the shaders,
+// the starter font and any missing built-in terrain presets.
+priv fn profile_files(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for name in ["assets", "materials", "levels", "prefabs", "level.json", "kinds.json", "numbers.json", "rules.json", "terrain.json"] {
+        if exists("$folder/$name") { files.push(name.clone()) }
+    }
+    files
+}
+
+pub fn Workbench.pack_profile(mut bench: Workbench, index: u64, target: BuildTarget, profile: BuildProfile, sdk: str = "", runtime: str = "") -> Result<u64, str>
+        needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    if index >= bench.workspace.projects.len() || !bench.workspace.projects[index].is_game { return .Err("Choose a game to package.") }
+    if profile.problem() is .Some(reason) { return .Err(move reason) }
+    let project = bench.workspace.projects[index].clone()
+    if project.package == "" || project.package.starts_with(".") || project.package.contains("/") || project.package.contains("\\") { return .Err("The package needs a valid program name.") }
+    let destination = "${project.folder}/${profile.destination(target)}"
+    if exists(destination) { return .Err("$destination already exists. Choose another title.") }
+    let icon = if profile.icon != "" { "${project.folder}/${profile.icon}" } else { "" }
+    if icon != "" && !exists(icon) { return .Err("Cannot find $icon.") }
+    if target == .Windows { return bench.pack_windows(project, profile, destination, icon, sdk, runtime) }
+    let files = profile_files(project.folder)
+    let plan = AppPlan {
+        app: destination, program: project.program.clone(), id: "local.${project.package.replace("_", "-")}", folder: project.folder.clone()
+        terrain_presets: if files.contains("terrain.json") { "${bench.workspace.engine}/assets/terrain" } else { "" }
+        profile_engine: bench.workspace.engine.clone(), files, icon, texts: [("quality.txt", "${profile.quality}\n")]
+    }
+    bench.pack("macOS · ${profile.title} · ${profile.quality}", move plan, project.entry, bench.workspace.root.clone())
+}
+
+priv fn Workbench.pack_windows(mut bench: Workbench, project: Project, profile: BuildProfile, destination: str, icon: str, sdk: str, runtime: str) -> Result<u64, str>
+        needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let blood = bench.blood_path()
+    let root = bench.workspace.root.clone()
+    let script = "${bench.workspace.engine}/tools/windows_app.py"
+    let number = bench.take_number()
+    let work = work_folder(parent_folder(destination), number)
+    let program = "$work/${project.package}.exe"
+    let search = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let environment: Vec<str> = ["/usr/bin/env", "PATH=$search:/opt/homebrew/bin:/usr/local/bin", "BLOOD=$blood"]
+    let compile = environment.clone()
+    if sdk.trim() != "" {
+        let place = whole_path(sdk, root)
+        let paths: Vec<str> = []
+        for name in ["crt/lib", "sdk/lib/ucrt", "sdk/lib/um"] {
+            let folder = "$place/$name/x86_64"
+            if !exists(folder) { return .Err("Missing $folder. Choose an x64 SDK or clear the SDK field to use LIB.") }
+            paths.push(move folder)
+        }
+        compile.push("LIB=${std.text.join(paths, ";")}")
+    }
+    for word in [blood.clone(), "build", project.entry.clone(), "--release", "--target", "x86_64-pc-windows-msvc", "-o", program.clone()] { compile.push(word.clone()) }
+    let pack = environment.clone()
+    for word in ["python3", script.clone(), "--program", program.clone(), "--app", destination.clone(), "--work", work.clone(), "--project", project.folder.clone(), "--quality", profile.quality.clone()] { pack.push(word.clone()) }
+    if icon != "" { pack.push("--icon"); pack.push(icon.clone()) }
+    if runtime.trim() != "" {
+        let dll = whole_path(runtime, project.folder)
+        if std.text.lower(last_part(dll)) != "vcruntime140.dll" || !exists(dll) { return .Err("Choose the x64 redistributable VCRUNTIME140.dll, or leave the field blank.") }
+        pack.push("--runtime")
+        pack.push(move dll)
+    }
+    let steps: Vec<Step> = [
+        .Need { paths: [script.clone()], reason: "Missing Windows packer $script." }
+        .MakeWorkFolder(work)
+        .Run { about: "Linking Windows x64", words: move compile }
+        .Run { about: "Compiling shaders and packaging", words: move pack }
+        .Need { paths: ["$destination/Resources/compiled_shaders", "$destination/Resources/quality.txt", "$destination/${project.package}.exe"], reason: "The Windows folder is incomplete." }
+    ]
+    bench.jobs.push(Job.start_steps(number, "Windows · ${profile.title} · ${profile.quality}", move steps, root, "", blood))
+    .Ok(number)
+}
