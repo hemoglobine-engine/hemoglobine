@@ -3,8 +3,8 @@ namespace application
 // Partition the GPU allowance into equal slots. The byte counts cover
 // streamed geometry, image payloads and unfinished replacements. Driver
 // padding, deferred retirement and CPU decode buffers are separate.
-@derive(Copy) pub struct StreamBudget { pub gpu_bytes: u64, pub cell_bytes: u64, pub bytes_per_frame: u64 }
-@derive(Copy) pub struct StreamStats { pub ready: u64 = 0, pub reserved_bytes: u64 = 0, pub uploaded_bytes: u64 = 0 }
+@derive(Copy) pub struct StreamBudget { pub gpu_bytes: u64, pub cell_bytes: u64, pub bytes_per_frame: u64, pub mip_bytes_per_cell: u64 = std.u64.MAX }
+@derive(Copy) pub struct StreamStats { pub ready: u64 = 0, pub reserved_bytes: u64 = 0, pub uploaded_bytes: u64 = 0, pub retained_mip_bytes: u64 = 0 }
 
 priv struct ResidentCell { stream: model_renderer.ModelStream, placements: Vec<CellPlacement> }
 priv struct CellSlot {
@@ -19,6 +19,7 @@ pub struct LevelStream {
     priv budget: StreamBudget
     priv replies: std.sync.Channel<CellResponse>
     priv reading: Option<u64> = .None
+    priv generation: std.sync.Shared<std.sync.Atomic<u64>>
     priv first: u64 = 0
     pub stats: StreamStats = StreamStats {}
 }
@@ -35,7 +36,7 @@ pub fn LevelStream.new(move cells: Vec<LevelCell>, budget: StreamBudget) -> Leve
         }
         slots.push(CellSlot { source: move source })
     }
-    LevelStream { slots, budget, replies: std.sync.Channel.new<CellResponse>(1) }
+    LevelStream { slots, budget, replies: std.sync.Channel.new<CellResponse>(1), generation: std.sync.Shared.new(std.sync.Atomic.new<u64>(0)) }
 }
 
 // Keep a loaded cell beyond its load distance to avoid repeated reads at
@@ -57,6 +58,13 @@ priv fn LevelStream.select(mut cells: LevelStream, eye: math.Vec2, mut renderer:
         }
         let .Some(index) = candidate else { break }
         cells.slots[index].selected = true
+    }
+    // Releasing the old inbox makes the next request independent of the
+    // decoder that is still winding down. Each stream owns its own ticket.
+    if cells.reading is .Some(i) && !cells.slots[i].selected {
+        let _ = cells.generation.with({ value => value.fetch_add(1, .AcqRel) })
+        cells.reading = .None
+        std.sync.Channel.release(std.mem.replace(mut cells.replies, std.sync.Channel.new<CellResponse>(1)))
     }
     for slot in mut cells.slots {
         if slot.selected { continue }
@@ -94,12 +102,12 @@ priv fn LevelStream.fetch(mut cells: LevelStream, worker: CellWorker, gpu: platf
         candidate = .Some(i)
     }
     let .Some(index) = candidate else { return }
-    let request = cells.slots[index].source.request(index)
-    if !background || worker.inline_run.load(.Acquire) != 0 { return cells.accept(request.read(), gpu)? }
+    let request = cells.slots[index].source.request(index, cells.budget.mip_bytes_per_cell, cells.generation.with({ value => value.load(.Acquire) }))
+    if !background || worker.inline_run.load(.Acquire) != 0 { return cells.accept(request.read({ _ => true }), gpu)? }
     // Each request owns a single sink. Releasing it closes that reply
     // channel permanently, including when the request queue was full.
     std.sync.Channel.release(std.mem.replace(mut cells.replies, std.sync.Channel.new<CellResponse>(1)))
-    let job = CellJob { request, reply: cells.replies.sink() }
+    let job = CellJob { request, reply: cells.replies.sink(), generation: cells.generation.share() }
     if move worker.requests.try_send(move job) is .Err(error) {
         match move error {
             .Full { item } => item.discard()
@@ -139,6 +147,7 @@ pub fn LevelStream.update(mut cells: LevelStream, worker: CellWorker, mut render
         let cell = move loaded
         let result = try { cell.upload(mut renderer, cells.slots[i].distance, cells.slots[i].source.detail_distance, mut left)? }
         cells.stats.reserved_bytes += cell.stream.reserved_bytes()
+        cells.stats.retained_mip_bytes += cell.stream.retained_mip_bytes()
         if cell.stream.is_ready() { cells.stats.ready += 1 }
         cells.slots[i].content = .Some(move cell)
         result?
@@ -148,6 +157,8 @@ pub fn LevelStream.update(mut cells: LevelStream, worker: CellWorker, mut render
 }
 
 pub fn LevelStream.release(move cells: LevelStream, mut renderer: flat_renderer.Renderer) needs { platform.Rt } {
+    let _ = cells.generation.with({ value => value.fetch_add(1, .AcqRel) })
+    cells.generation.release()
     std.sync.Channel.release(move cells.replies)
     for slot in move cells.slots {
         if move slot.content is .Some(old) { model_renderer.ModelStream.release(move old.stream, mut renderer.model_draws, mut renderer.instances) }
