@@ -72,7 +72,11 @@ The Material panel watches the open file and its maps. External edits reload a c
 
 When the live rules game refuses an edit, the previous scene remains active. It watches the latest attempted files as well as the active dependencies, including preset terrain map pairs. Repairing a newly referenced file can trigger another reload. The watcher polls twice per second and uses modification time, file identity and size. An edit that preserves all three can go unnoticed.
 
-In a project with `kinds.json` and `numbers.json`, saving the timeline checks movement, sound and light keys against the saved root `level.json` with prefabs expanded. Save level edits first. The expected targets are objects, sound sources and lamps respectively. Review warnings before using **Save anyway** for IDs created by your own game. Movement keys change the visible placement only. Colliders stay at their original positions.
+Record each key before previewing. The Timeline panel checks movement, sound and light keys when you choose **Play** or **Save**. These keys need objects, sound sources and lamps respectively. In rules projects it checks the saved root `level.json` with prefabs expanded. A connected game with level tools also supplies its current items, including unsaved edits. If a target is missing, select its key, choose the right item, click **Use selected item** and update the key. Save level edits before saving the timeline. **Play anyway** and **Save anyway** let you keep dynamic targets created by your own game after reviewing the warnings.
+
+Movement keys set the object’s world position and move its box in the rules on each fixed step. Before the first key the object stays at its authored position. The last key holds. Loading a save or reloading the files seeks directly to the round’s current time.
+
+Dragging a keyed object or its parent previews the authored placement. Releasing the handle resumes the timeline, so edit the keys to change its path. Saving the level leaves the path in the timeline file. A moving box updates its contact location each step. It does not carry riders or sweep the space between steps.
 
 ### Package a macOS app from the command line
 

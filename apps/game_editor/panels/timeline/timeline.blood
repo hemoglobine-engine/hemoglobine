@@ -10,6 +10,7 @@ struct TimelinePanel {
     draft: cutscenes.TimelineKey = cutscenes.TimelineKey { track: .Camera, time: 0.0, y: 2.5, z: 6.0 }
     target: str = ""
     target_warnings: Vec<str> = []
+    preview_warning: bool = false
     selected: Option<u64> = .None
     changed: bool = false
     editing: bool = false
@@ -21,6 +22,7 @@ enum TimelineMsg {
     Load
     Save
     SaveAnyway
+    PlayAnyway
     Select(u64)
     Add(cutscenes.Track)
     Copy
@@ -133,10 +135,6 @@ priv fn TimelinePanel.change(mut panel: TimelinePanel, move msg: TimelineMsg) ->
             }
             panel.editing = false
         }
-        .Play => {
-            if panel.cursor >= panel.timeline.duration { panel.cursor = 0.0 }
-            panel.playing = !panel.playing
-        }
         .Scrub(value) => {
             panel.cursor = std.f32.clamp(value, 0.0, panel.timeline.duration)
             panel.playing = false
@@ -176,28 +174,31 @@ priv fn TimelinePanel.change(mut panel: TimelinePanel, move msg: TimelineMsg) ->
 // A saved rules level is the same input the next game will read. Opening
 // prefab instances resolves their IDs without loading model bounds or placing
 // the level. Custom games may use other IDs, so allow an explicit override.
-priv fn TimelinePanel.review_targets(panel: TimelinePanel) -> Vec<str> needs { std.sys.Fs } {
-    if !panel.timeline.keys.any({ key => key.track == .Movement || key.track == .Light || key.track == .Sound }) { return [] }
+priv fn TimelinePanel.saved_target_warnings(panel: TimelinePanel) -> Option<Vec<str>> needs { std.sys.Fs } {
     let path = "${panel.project}/level.json"
     let problems: Vec<levels.LevelProblem> = []
     let level: levels.Level<str, std.json.Value> = try {
         for file in [levels.KINDS_FILE, workbench.NUMBERS_FILE] {
-            if !std.sys.Fs.exists("${panel.project}/$file")? { return [] }
+            if !std.sys.Fs.exists("${panel.project}/$file")? { return .None }
         }
         let value = std.json.Value.parse_bytes(std.sys.Fs.read(path)?)?
         levels.Level.read(value, path, mut problems)
     } catch {
-        std.sys.IoError { kind, path: file } => return ["Cannot check timeline targets in $file. ${kind.message()}"]
-        std.json.Bad { .. } => return ["Cannot check timeline targets. Fix the JSON in level.json."]
+        std.sys.IoError { kind, path: file } => return .Some(["Cannot check timeline targets in $file. ${kind.message()}"])
+        std.json.Bad { .. } => return .Some(["Cannot check timeline targets. Fix the JSON in level.json."])
     }
     if problems.is_empty() { level.open(mut problems) }
-    if !problems.is_empty() { return ["Cannot check timeline targets. ${problems[0].message}"] }
+    if !problems.is_empty() { return .Some(["Cannot check timeline targets. ${problems[0].message}"]) }
     let items: Map<u64, str> = Map.new()
     for object in level.objects { items.insert(object.id.number, "object") }
     for group in level.groups { items.insert(group.id.number, if group.fixture is .Some(fixture) { fixture.key() } else { "group" }) }
     for point in level.points { items.insert(point.id.number, "point") }
     for area in level.areas { items.insert(area.id.number, "area") }
     for path_row in level.paths { items.insert(path_row.id.number, "path") }
+    .Some(panel.target_problems(items, "saved level"))
+}
+
+priv fn TimelinePanel.target_problems(panel: TimelinePanel, items: Map<u64, str>, source: str) -> Vec<str> {
     let warnings: Vec<str> = []
     for i in 0..panel.timeline.keys.len() {
         let key: view cutscenes.TimelineKey = panel.timeline.keys[i]
@@ -211,9 +212,40 @@ priv fn TimelinePanel.review_targets(panel: TimelinePanel) -> Vec<str> needs { s
             if kind == expected { continue }
             "has type $kind"
         } else { "is missing or unloaded" }
-        warnings.push("Key ${i + 1} · ${track_name(key.track)} at ${format.decimal(key.time, 2)} s needs a target of type $expected. Item ${key.target} $reason.")
+        warnings.push("Key ${i + 1} · ${track_name(key.track)} at ${format.decimal(key.time, 2)} s needs a target of type $expected. Item ${key.target} $reason in the $source.")
     }
     warnings
+}
+
+// The running level can differ from its saved copy after a drag, an undo or a
+// prefab edit. Never diagnose a missing target from a partial or unrelated list.
+priv fn Editor.timeline_target_warnings(editor: Editor) -> Vec<str> needs { std.sys.Fs } {
+    let panel: view TimelinePanel = editor.panels.timeline
+    if !panel.timeline.keys.any({ key => key.track == .Movement || key.track == .Light || key.track == .Sound }) { return [] }
+    let saved = panel.saved_target_warnings()
+    let live = editor.live_target_warnings()
+    if saved.is_none() && live.is_none() { return ["No saved rules level or connected game supplies these item IDs. Check dynamic targets in your game."] }
+    let warnings: Vec<str> = saved.take() ?? []
+    if live.take() is .Some(current) { warnings.append_move(move current) }
+    warnings
+}
+
+priv fn Editor.live_target_warnings(editor: Editor) -> Option<Vec<str>> {
+    let .Some(project) = editor.project else { return .None }
+    let .Some(game) = editor.current() else { return .None }
+    if !editor.is_running() || editor.games[game].name != editor.projects[project].name || !editor.has_command("level") { return .None }
+    if editor.panels.level.reading.is_some() || editor.outbox.any({ request => changes_level(request.command) }) || editor.waiting.any({ request => request.game == editor.game && request.changes_level }) {
+        return .Some(["The level is changing. Check these targets again when the edit finishes."])
+    }
+    let .Some(level) = editor.panels.level.list else {
+        return .Some(["The current level has not finished loading. Check these targets again after it opens."])
+    }
+    if level.items.len() != level.total {
+        return .Some(["The game returned only part of the level. Some live targets cannot be checked."])
+    }
+    let items: Map<u64, str> = Map.new()
+    for row in level.items { items.insert(row.id, if row.fixture is .Some(kind) { kind.clone() } else { row.section.clone() }) }
+    .Some(editor.panels.timeline.target_problems(items, "current level"))
 }
 
 fn Editor.receive_timeline(mut editor: Editor, bench: workbench.Workbench, move msg: TimelineMsg) needs { std.sys.Fs } {
@@ -221,7 +253,7 @@ fn Editor.receive_timeline(mut editor: Editor, bench: workbench.Workbench, move 
     if editor.serves_agent || editor.is_headless { return editor.refuse("Only a person in the editor can edit the timeline.") }
     editor.watch_timeline(bench)
     let path = cutscenes.TIMELINE_FILE
-    let overrides = msg is .SaveAnyway
+    let overrides = msg is .SaveAnyway || msg is .PlayAnyway
     if !overrides { editor.panels.timeline.target_warnings.clear() }
     match move msg {
         .UseSelection => {
@@ -244,14 +276,33 @@ fn Editor.receive_timeline(mut editor: Editor, bench: workbench.Workbench, move 
                 std.sys.IoError { kind, .. } => editor.refuse("$path: ${kind.message()}")
             }
         }
+        .Play | .PlayAnyway => {
+            if editor.panels.timeline.playing {
+                editor.panels.timeline.playing = false
+                return
+            }
+            let panel: view TimelinePanel = editor.panels.timeline
+            if panel.editing { return editor.refuse("Record the edited key before previewing.") }
+            if panel.timeline.problem() is .Some(reason) { return editor.refuse(reason) }
+            let warnings = editor.timeline_target_warnings()
+            if !warnings.is_empty() && (!overrides || !panel.preview_warning || panel.target_warnings != warnings) {
+                editor.panels.timeline.target_warnings = move warnings
+                editor.panels.timeline.preview_warning = true
+                return editor.refuse("Review the timeline targets before previewing.")
+            }
+            editor.panels.timeline.target_warnings.clear()
+            if editor.panels.timeline.cursor >= editor.panels.timeline.timeline.duration { editor.panels.timeline.cursor = 0.0 }
+            editor.panels.timeline.playing = true
+        }
         .Save | .SaveAnyway => {
             if editor.asset_edit_problem() is .Some(reason) { return editor.refuse(reason) }
             let panel: view TimelinePanel = editor.panels.timeline
             if panel.editing { return editor.refuse("Record the edited key before saving.") }
             if panel.timeline.problem() is .Some(reason) { return editor.refuse(reason) }
-            let warnings = panel.review_targets()
-            if !warnings.is_empty() && (!overrides || panel.target_warnings != warnings) {
+            let warnings = editor.timeline_target_warnings()
+            if !warnings.is_empty() && (!overrides || panel.preview_warning || panel.target_warnings != warnings) {
                 editor.panels.timeline.target_warnings = move warnings
+                editor.panels.timeline.preview_warning = false
                 return editor.refuse("Review the timeline targets before saving.")
             }
             let bytes = std.bytes.of_str("${std.json.encode(panel.timeline)}\n")
