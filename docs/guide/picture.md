@@ -388,7 +388,7 @@ Emit as many bursts as needed, then call `simulate_particles` once before prepar
 
 ## Models from Blender or from a model pack
 
-1. In Blender, export the model as glTF Binary (`.glb`) with normals and texture coordinates, with images and without compression. A `.glb` or a `.gltf` of a model pack needs no change. A `.gltf` reads its other files from its own folder.
+1. In Blender, export the model as glTF Binary (`.glb`) with normals and texture coordinates, with images and without compression. For a model pack, keep the files that a `.gltf` refers to inside its folder.
 2. Put it into a folder with your model sources, for example `models/crate.glb`. The file name is the name of the model.
 3. Run `engine/tools/models.sh models assets/models`. It writes `assets/models/crate.body`, and the textures as `.dds` files into `assets/models/textures`. Install `basisu` with `brew install basis_universal`. To keep only mip levels that fit in 1024 by 1024 pixels, run `engine/tools/models.sh --max-texture-size 1024 models assets/models`. This applies to glTF imports.
 4. Load it like each other model: `app.load_models("start", "assets/models", ["crate"])`.
@@ -398,11 +398,11 @@ The model file takes over these parts of the glTF file:
 | In the file | In the model |
 |---|---|
 | Triangles with their normals, one or more meshes with their places in the scene | The surface, in up to 12 levels of detail. One unit is one metre, and y is up. Without normals each triangle is flat |
-| Tangents | The tangents. Without them the tool makes them for a material with a normal map, as MikkTSpace does |
+| Normals and tangents | One tangent frame per vertex. With UVs, the importer keeps usable tangents or generates them using [a variant of MikkTSpace](../../tools/tangents.py). Without UVs it stores a fallback tangent |
 | Base colour, metal and roughness, normal map with its scale, occlusion with its strength, emission, each with its factor and its texture, PNG or JPEG | `Model.materials` |
 | `alphaMode` with its cutoff, `doubleSided` | `Material.alpha_mode`, `alpha_cutoff` and `is_double_sided` |
 | `KHR_materials_emissive_strength`, `KHR_materials_transmission`, `KHR_materials_ior`, the factors of `KHR_materials_specular` | `Material.emission`, `transmission`, `ior`, `specular` and `specular_color` |
-| `KHR_texture_transform`, two sets of texture coordinates for each material, the edges of a texture | The texture coordinates and `MaterialMap` |
+| `KHR_texture_transform`, texture coordinates and wrapping | Each material can use up to two UV sets and two distinct pairs of `wrapS` and `wrapT` across all its maps. The importer rejects a third set or pair |
 | The names of the top nodes | The parts, 128 at most |
 
 - `flat_renderer` draws the materials after "Physically Based Rendering in Filament". A cut out surface is cut out in its shadow and its outline too. With diffuse probes enabled, the emission factor on a static opaque model can also light nearby surfaces through one bounce. The probe trace ignores the emission texture.
@@ -415,6 +415,14 @@ The model file takes over these parts of the glTF file:
 - `ModelInstance.tint` multiplies the texture. `model_renderer.Tint.from_hex(0xff8000)` takes red, green and blue as on the web, and `Tint.new` takes them from 0 to 1. `opacity` works as for each other model.
 - Models with the same picture share one texture file, and a group loads it once. The files are compressed for the graphics card, with mip levels that keep the leaves of a tree dense and a rough surface dull in the distance.
 - A game that loads on another task calls `model_renderer.load_model`, then `model_renderer.load_material_textures`, and gives both to `app.renderer.load_models`.
+
+### Preparing a model for a shared material
+
+Export UVs on every mesh primitive, even if you plan to add the textures later. When the model has no maps, the importer keeps `TEXCOORD_0` if every primitive supplies it. If only some have UVs, the importer reports the incomplete set and omits it. On a model with both textured and untextured parts, a part without UVs gets zeroes and samples a single point of any replacement texture.
+
+A [shared material](start.md#add-a-model-or-change-its-material) covers the whole model and uses the first stored UV set on each surface. The importer applies the first map’s texture transform to that set. If the original material has no normal map, the importer prepares tangents for the first set. Otherwise it keeps the tangent frame for the original normal map. If that map uses a different UV set or orientation, align it with the first set in the source model before assigning a shared normal map.
+
+To update an older `.body`, reimport the source `.glb` or `.gltf` with `tools/models.sh` or the editor’s **Import…** command. Changing the material alone cannot recover missing UVs or rebuild the tangents.
 
 ## Pixels
 

@@ -39,7 +39,7 @@ Then come sections. Each begins with four letters, and each can be missing. They
 | `TEXC` | 2 | A count as `i32`, the texture files as texts, for each level the number of indices without a texture and with each texture as `i32`, then two `f32` for each vertex |
 | `MATS` | 3 | The materials, see below |
 | `TANG` | 3 | V as `i32`, then two words for each vertex, see below |
-| `SETS` | 3 | 1 or 2 as `i32`, then for each set of texture coordinates two `f32` for each vertex. It is missing if no material has a map |
+| `SETS` | 3 | 1 or 2 as `i32`, then for each set of texture coordinates two `f32` for each vertex. A model with no maps can still store the first set for later material assignments |
 
 In version 3 `TINT` holds what a renderer without materials needs. It comes from the factors of the material, as in version 2.
 
@@ -106,7 +106,7 @@ The pictures of version 3 are `.dds` files with the header of DirectX 10 and all
 - Word 0 is the normal, finer than the one with 8 bits.
 - Word 1 is the tangent. The lowest bit of its upper half, `word >> 16 & 1`, is 1 if the bitangent is `cross(normal, tangent)`, and 0 if it is the opposite.
 
-The tangents come from the file. If it has none, `tools/tangents.py` makes them as MikkTSpace does, which is what glTF asks for. A fragment shader uses the normal and the tangent as they arrive from the vertices: it changes neither their lengths nor the angle between them. `x * tangent + y * bitangent + z * normal` alone gets the length 1. Programs that bake normal maps count on this (Mikkelsen, `mikktspace.h`). A material without a normal map has some tangent, and it means nothing.
+The tangents come from the file. If it has none, `tools/tangents.py` makes them as MikkTSpace does, which is what glTF asks for. A fragment shader uses the normal and the tangent as they arrive from the vertices: it changes neither their lengths nor the angle between them. `x * tangent + y * bitangent + z * normal` alone gets the length 1. Programs that bake normal maps count on this (Mikkelsen, `mikktspace.h`). For a material without a normal map, the importer preserves a usable tangent or generates one for the first stored UV set. When UVs are missing it stores a fallback direction.
 
 ## Levels of detail
 
