@@ -654,6 +654,50 @@ def thrust_report(motion, clip, trace=None):
     check_digit_mesh(motion)
 
 
+def shield_report(motion, clip):
+    from measure import angle_deg, cross, mul
+    frames = motion["frames"]
+    if not clip["loops"] or not math.isclose(3 * (clip["count"] - 1) * clip["step"],
+                                              len(frames) / motion["fps"], rel_tol=1e-6):
+        raise ValueError("WORK-5: expected three complete shield hold cycles")
+    item, = clip["held"]
+    grip, = motion["holds"]
+    if (item["prop"] != "pistol" or grip["hand"] != "r" or grip["thing"] != "pistol_1"
+            or grip["from"] != 0 or grip["to"] != len(frames) - 1):
+        raise ValueError("HAND-8: expected the pistol grip throughout the hold")
+    fixed = frames[0]["marks"]
+    target = support = angle = facing = worst = 0
+    beyond = []
+    for frame in frames:
+        marks = frame["marks"]
+        if (set(frame["things"]) != {"pistol_0", "pistol_1", "pistol_2"}
+                or any(marks[k] != fixed[k] for k in ("target", "inward", "support", "support_in"))):
+            raise ValueError("USE-2: moving scene site or missing pistol geometry")
+        target = max(target, math.dist(marks["muzzle"], marks["target"]))
+        support = max(support, math.dist(marks["palm"], marks["support"]))
+        barrel = frame["things"]["pistol_0"]["box"]
+        delta = sub(marks["muzzle"], barrel[0])
+        # grip.shape_of maps the long axis from the back (+Z) toward
+        # the front (-Z). Keep a signed landmark-to-face displacement.
+        forward = mul(barrel[3], -1)
+        beyond.append(dot(delta, forward) - barrel[4][2])
+        angle = max(angle, angle_deg(marks["axis"], marks["inward"]),
+                    angle_deg(marks["axis"], forward))
+        left = frame["l"]
+        fingers = sub(left["middle"][0], left["wrist"])
+        across = sub(left["index"][0], left["little"][0])
+        facing = max(facing, angle_deg(cross(fingers, across), marks["support_in"]))
+        worst = max(worst, wrist_strain(frame, "l"), wrist_strain(frame, "r"))
+    print(f"HAND-8: muzzle landmark error {1000*target:.5f} mm, axis {angle:.5f} degrees. "
+          f"Left palm gap {1000*support:.5f} mm, turn {facing:.5f} degrees.")
+    print(f"USE-3: peak strain {worst:.5f}. Named muzzle is {1000*min(beyond):.4f} to "
+          f"{1000*max(beyond):.4f} mm beyond the slide box. Scene points only.")
+    if max(target, support) > .002 or max(angle, facing) > 2 or worst > 1:
+        raise ValueError("HAND-8: lost stationary alignment, palm contact or wrist clearance")
+    box_turns(motion, 1)
+    check_digit_mesh(motion)
+
+
 def radio_report(motion, clip):
     from measure import angle_deg
     frames = motion["frames"]
@@ -966,7 +1010,8 @@ def main():
     optics = clip["name"] == "binoculars"
     thrust = clip["name"] in ("stab", "stab_low", "stab_behind", "stab_behind_low")
     radio = clip["name"] == "radio_talk"
-    world = radio or thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
+    shield = clip["name"] == "shield_hold"
+    world = shield or radio or thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
     if args.body and not thrust:
         parser.error("--body requires a thrust clip")
     if args.trace and not thrust:
@@ -989,6 +1034,8 @@ def main():
             thrust_report(motion, clip, args.trace)
             if args.body:
                 thrust_balance(motion, args.body)
+        elif shield:
+            shield_report(motion, clip)
         elif radio:
             radio_report(motion, clip)
         elif optics:
