@@ -1,0 +1,97 @@
+namespace studio
+
+@derive(std.Json) priv struct JumpRequest { kind: str, action: str, speed: f64, gravity: f64 }
+
+// World-space captures already include the trajectory. Only declare
+// the game's gravity to the original checker, never translate again.
+fn declared_gravity() -> str needs { std.sys.Env } fails { data_tables.DataError } {
+    if option("--gravity").is_none() { return "" }
+    let g = number_option("--gravity", 0.0)
+    if g <= 0.0 { fail data_tables.make_error("motion: expected positive --gravity") }
+    "\"gravity\": $g, "
+}
+
+fn compile_jump(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let source: JumpRequest = data_tables.load(path)?
+    let launching = source.action == "takeoff"
+    let hard = source.action == "hard"
+    if source.speed <= 0.0 || source.gravity <= 0.0 || !launching && !hard && source.action != "soft" {
+        fail data_tables.make_error("$name: expected a takeoff or landing velocity and positive gravity")
+    }
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let jump = compendium_run.Jump.of(body, gait, hard)?
+    let duration = jump.duration(launching)
+    let count = std.f64.ceil(duration * LEAST_RATE * 2.0).to_u64()
+    let step = duration / count.to_f64()
+    let recording = WalkRecording { clip: animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false, step: step.to_f32()
+        width: rig.dofs.len(), count: 0, angles: [], roots: [], contacts: [], held: []
+        events: [animation.Event { time: if launching { duration.to_f32() } else { 0.0 }, name: if launching { "leave" } else { "land" } }]
+    } }
+    let keys: Vec<compendium_run.JumpPose> = []
+    let trace: Vec<compendium_run.Moment> = []
+    for i in 0..=count {
+        let t = i.to_f64() * step
+        let key = if launching { jump.push(gait.sheet, t) } else { jump.land(gait.sheet, t, source.speed) }
+        let moment = body.jump_targets(gait, key, true)
+        let pose = body.sequence_pose(moment)
+        let angles = rig.angles_of(pose)
+        recording.record_pose(animation.Root {}, angles, [true, true])
+        trace.push(move moment)
+        keys.push(key)
+    }
+    if flag("--trace") {
+        std.sys.write_text("$folder/$name.rig.json", std.json.encode(gait.sheet))?
+        std.sys.write_text("$folder/$name.plan.json", std.json.encode(keys))?
+        std.sys.write_text("$folder/$name.targets.json", std.json.encode(trace))?
+        if !launching { jump_passage(body, gait, jump, source, recording.clip, folder)? }
+    }
+    let made: view animation.Clip = recording.clip
+    std.sys.Stdio.eprintln("$name: ${made.count} frames over $duration seconds")
+    let inside = compendium_limits(rig, made)
+    let (overlaps, hip_only) = body.capsule_report(made)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    if !inside || !overlaps.is_empty() && !hip_only { return (made.encode(), false) }
+    (made.encode(), check_leg_skin(assets, body, Playing.of(made, LEAST_RATE))?)
+}
+
+// JUMP-1 and CHECK-2. Reconstruct the actor's vertical translation
+// exactly once for an offline passage. A hard landing starts at rest
+// at the height implied by the requested impact speed.
+priv fn jump_passage(body: compendium_run.Body, gait: compendium_run.WalkGait, jump: compendium_run.Jump,
+    source: JumpRequest, landing: animation.Clip, folder: str) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let drop = source.action == "hard"
+    let speed = source.speed
+    let g = source.gravity
+    let start: f64 = if drop { 0.0 } else { compendium_run.LEAVE }
+    let air = (if drop { speed } else { 2.0 * speed }) / g
+    let total = start + air + landing.duration().to_f64()
+    let count = std.f64.ceil(total * LEAST_RATE * 2.0).to_u64()
+    let dt = total / count.to_f64()
+    let name = "${landing.name}_passage"
+    let recording = WalkRecording { clip: animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false, step: dt.to_f32()
+        width: rig.dofs.len(), count: 0, angles: [], roots: [], contacts: [], held: [], events: []
+    } }
+    let angles = rig.rest_angles()
+    for i in 0..=count {
+        let t = i.to_f64() * dt - start
+        let grounded = t <= 0.0 && !drop || t >= air
+        if t >= air {
+            landing.sample((t - air).to_f32(), mut angles)
+        } else {
+            let key = if t <= 0.0 && !drop { jump.push(gait.sheet, t + start) } else { jump.launch.flight(gait.sheet, t, air) }
+            let pose = body.sequence_pose(body.jump_targets(gait, key, grounded))
+            if !grounded {
+                let height = if drop { speed * speed / (2.0 * g) - g * t * t / 2.0 } else { speed * t - g * t * t / 2.0 }
+                pose.root.y += height.to_f32()
+            }
+            rig.read_angles(pose, mut angles)
+        }
+        recording.record_pose(animation.Root {}, angles, [grounded, grounded])
+    }
+    std.sys.Fs.write("$folder/$name.clip", recording.clip.encode())?
+    if !compendium_limits(rig, recording.clip) { fail data_tables.make_error("$name: outside rig limits") }
+}

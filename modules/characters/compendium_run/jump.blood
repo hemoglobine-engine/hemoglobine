@@ -1,0 +1,133 @@
+namespace compendium_run
+
+// R25: the requested 3.2 m/s at g=9.8 gives the recorded arm-swing
+// height 0.522 m. R25 gives both push times and the low joint angles.
+const DOWN: f64 = 0.577
+const PUSH: f64 = 0.286
+pub const LEAVE: f64 = DOWN + PUSH
+const R25_KNEE: f64 = 108.0
+const R25_HIP: f64 = 101.0
+const ANKLE_PUSH: f64 = 0.125 // R26, midpoint 0.12 to 0.13
+const KNEE_PUSH: f64 = ANKLE_PUSH + 0.07 // R26, midpoint of 0.06 to 0.08
+const ARM_START: f64 = 0.76 * LEAVE // R25
+const LAND_DIP: f64 = 0.23 // JUMP-5
+const EARLY_LOAD: f64 = 0.05 // R27
+const EARLY_KNEE: f64 = 54.5 // R27
+
+@derive(Copy) pub struct Jump {
+    pub quiet: JumpPose, pub low: JumpPose, pub launch: JumpPose
+    pub touch: JumpPose, pub loaded: JumpPose
+}
+
+pub fn Jump.duration(jump: Jump, launching: bool) -> f64 {
+    // JUMP-5 does not supply a separate recovery time. Use the measured
+    // controlled descent time R25 for the same rise back to standing.
+    if launching { LEAVE } else { LAND_DIP + DOWN }
+}
+
+// FEET-6 and FEET-8. Flexion of the knee is the angle between
+// thigh and shank. The hip angle includes the forward torso lean.
+fn jump_chain(sheet: RigSheet, knee: f64, hip: f64, calf: f64, pitch: f64, arm: f64) -> JumpPose {
+    let ankle = jump_ankle(sheet, pitch)
+    let (sa, ca) = std.f64.sin_cos((knee - calf) * DEGREE)
+    let (sb, cb) = std.f64.sin_cos(calf * DEGREE)
+    JumpPose {
+        pitch, knee, arm, lean: hip - (knee - calf)
+        rise: ankle.y + sheet.thigh * ca + sheet.shank * cb
+        ahead: ankle.z - sheet.thigh * sa + sheet.shank * sb
+    }
+}
+
+fn JumpPose.shin(key: JumpPose, sheet: RigSheet) -> f64 {
+    -key.pitch - key.pointed(sheet)
+}
+
+fn JumpPose.hip(key: JumpPose, sheet: RigSheet) -> f64 {
+    key.lean + key.knee - key.shin(sheet)
+}
+
+// UPPER-16, P2. Find the shin angle that puts the projected mass
+// over the ball. As the ankle reaches its measured stop, let the
+// heel rise around the same ball instead of forcing the ankle.
+priv fn jump_low(gait: WalkGait, knee: f64, hip: f64, ankle: f64, launch: bool) -> JumpPose {
+    let sheet = gait.sheet
+    let ball = sheet.ball_fwd - sheet.ankle_fwd
+    let (lo, hi) = (0.0f64, 90.0f64)
+    let key = JumpPose.over_toes(sheet, knee, 0.0, 0.0)
+    for _ in 0..CONTACT_ROUNDS {
+        let calf = (lo + hi) / 2.0
+        let lean = hip - (knee - calf)
+        let arms = if launch { -lean } else { 0.0 }
+        key = jump_chain(sheet, knee, hip, calf, std.f64.min(0.0, ankle - calf), arms)
+        let forward = key.ahead + key.targets(gait, true).mass_ahead()
+        if forward < ball { lo = calf } else { hi = calf }
+    }
+    key
+}
+
+pub fn Jump.of(body: Body, gait: WalkGait, hard: bool) -> Jump fails { data_tables.DataError } {
+    let sheet = gait.sheet
+    let launch = body.takeoff(gait)?
+    let touch = launch.flight(sheet, 1.0, 1.0)
+    let quiet = JumpPose.over_toes(sheet, gait.knee(0.0), 0.0, HIP_AHEAD * sheet.height)
+    let ankle = std.f64.INFINITY
+    for side in body.sides {
+        let bone: view armature.Bone = body.rig.bones[side.foot.to_u64()]
+        ankle = std.f64.min(ankle, body.rig.dofs[bone.dofs[0].to_u64()].hi.to_f64() / DEGREE)
+    }
+    let low = jump_low(gait, R25_KNEE, R25_HIP, ankle, true)
+    // R28, R29. Use the deepest measured two-leg drop for high-speed
+    // arrivals and the 0.44 m soft landing for a normal arrival.
+    let loaded = if hard { jump_low(gait, 91.5, 61.4, ankle, false) } else { jump_low(gait, 88.0, 51.0, ankle, false) }
+    Jump { quiet, low, launch, touch, loaded }
+}
+
+fn JumpPose.change(key: JumpPose, sheet: RigSheet, other: JumpPose, hip: f64, knee: f64, ankle: f64, arm: f64) -> JumpPose {
+    jump_chain(sheet, lerp(key.knee, other.knee, knee), lerp(key.hip(sheet), other.hip(sheet), hip),
+        lerp(key.shin(sheet), other.shin(sheet), knee), lerp(key.pitch, other.pitch, ankle), lerp(key.arm, other.arm, arm))
+}
+
+pub fn Jump.push(jump: Jump, sheet: RigSheet, time: f64) -> JumpPose {
+    if time < DOWN {
+        let t = smooth(time / DOWN)
+        return jump.quiet.change(sheet, jump.low, t, t, t, t)
+    }
+    jump.low.change(sheet, jump.launch, smooth((time - DOWN) / PUSH),
+        smooth(1.0 - (LEAVE - time) / KNEE_PUSH), smooth(1.0 - (LEAVE - time) / ANKLE_PUSH),
+        smooth((time - ARM_START) / (LEAVE - ARM_START)))
+}
+
+// TIME-11. Carry the incoming velocity through the contact. A cubic
+// fixes height and speed, then solve the corresponding knee, hip and
+// ankle together, pivoting on the same print.
+priv fn absorb(sheet: RigSheet, a: JumpPose, b: JumpPose, u: f64, duration: f64, v0: f64, v1: f64) -> JumpPose {
+    let y = lerp(a.rise, b.rise, smooth(u)) - duration * u * (1.0 - u) * ((1.0 - u) * v0 - u * v1)
+    let (lo, hi) = (0.0f64, 1.0f64)
+    for _ in 0..CONTACT_ROUNDS {
+        let mid = (lo + hi) / 2.0
+        let key = a.change(sheet, b, mid, mid, mid, mid)
+        if key.rise > y { lo = mid } else { hi = mid }
+    }
+    a.change(sheet, b, hi, hi, hi, hi)
+}
+
+pub fn Jump.land(jump: Jump, sheet: RigSheet, time: f64, speed: f64) -> JumpPose {
+    if time <= LAND_DIP {
+        let q = (EARLY_KNEE - LAND_KNEE) / (jump.loaded.knee - LAND_KNEE)
+        let stop = jump.loaded.pitch + jump.loaded.shin(sheet)
+        let calf = lerp(jump.touch.shin(sheet), jump.loaded.shin(sheet), q)
+        let hip = lerp(jump.touch.hip(sheet), jump.loaded.hip(sheet), q)
+        let early = jump_chain(sheet, EARLY_KNEE, hip, calf, std.f64.min(0.0, stop - calf), 0.0)
+        let through = (jump.touch.rise - jump.loaded.rise) / LAND_DIP
+        let key = if time < EARLY_LOAD {
+            absorb(sheet, jump.touch, early, time / EARLY_LOAD, EARLY_LOAD, speed, through)
+        } else {
+            let dt = LAND_DIP - EARLY_LOAD
+            absorb(sheet, early, jump.loaded, (time - EARLY_LOAD) / dt, dt, through, 0.0)
+        }
+        key.arm = lerp(jump.touch.arm, jump.loaded.arm, smooth(time / LAND_DIP))
+        return key
+    }
+    let t = smooth((time - LAND_DIP) / DOWN)
+    jump.loaded.change(sheet, jump.quiet, t, t, t, t)
+}
