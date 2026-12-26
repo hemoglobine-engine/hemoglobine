@@ -156,7 +156,7 @@ def check_prints(frames, prints, playback):
         a, part = divmod(i, spans)
         b = a + int(part > 0)
         phase = prints[a][0] + math.remainder(prints[b][0] - prints[a][0], 1) * part / spans
-        motion["playback"].append(dict(gait="walk", phase=phase, planned_l=prints[a][1] and prints[b][1],
+        motion["playback"].append(dict(gait="walk", tracks=[], phase=phase, planned_l=prints[a][1] and prints[b][1],
                                        planned_r=prints[a][2] and prints[b][2]))
     if not isinstance(motion["ground"], list):
         ground = {key + "_" + s: motion["ground"] for s in "lr" for key in ("heel", "ball", "toe")}
