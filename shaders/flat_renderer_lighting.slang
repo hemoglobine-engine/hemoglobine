@@ -14,7 +14,14 @@
     return sum;
 }
 
-[ForceInline] float3 lit_color(SurfacePoint surface, Open sky) {
+[ForceInline] float3 lit_color(SurfacePoint surface, Open sky, float transmission = 0) {
     ReflectedLight sum = reflected_light(surface, direction_to_eye(surface.position), sky);
+    // Thin leaves scatter sunlight from the back. Query the lit side of the
+    // shadow map and keep the same cloud cover as the direct reflection.
+    float back = -dot(surface.normal, view.sun.xyz);
+    if (transmission > 0 && back > 0) {
+        float open = sunlight(surface.position, -surface.normal, view_depth(surface.position)) * light_under_clouds(surface.position);
+        sum.diffuse += sky_colors.sun.rgb * (transmission * back * open);
+    }
     return misted(surface.position, float4(diffuse_color(surface) * sum.diffuse + sum.shine + surface.color * surface.glow * settings.glow_strength, 1));
 }
