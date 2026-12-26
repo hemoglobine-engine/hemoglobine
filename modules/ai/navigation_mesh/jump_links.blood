@@ -1,0 +1,97 @@
+namespace navigation_mesh
+
+// The horizontal reach, the height of the apex above takeoff, and how far
+// below takeoff a landing may lie. The game decides what can make this jump.
+@derive(Copy) pub struct JumpLimits { pub reach: f32, pub rise: f32, pub drop: f32, pub skill: f32, pub extra_cost: f32 = 0.0 }
+
+// A set belongs to one mesh. Removing it leaves authored links in place.
+pub struct JumpLinks {
+    priv ids: Vec<u64> = []
+    priv planned: Vec<Link> = []
+    priv seen: Option<u64> = .None
+    priv limits: Option<JumpLimits> = .None
+}
+
+pub fn JumpLinks.new() -> JumpLinks { JumpLinks {} }
+
+pub fn JumpLinks.count(jumps: JumpLinks) -> u64 { jumps.ids.len() }
+
+pub fn JumpLinks.clear(mut jumps: JumpLinks, mut mesh: NavigationMesh) {
+    for id in jumps.ids { mesh.remove_link(id) }
+    jumps.ids.clear()
+    jumps.seen = .None
+}
+
+// A parabola between the two heights. The rise and the fall use the same
+// acceleration, so the peak divides the flight in the ratio of their roots.
+pub fn JumpLimits.point(limits: JumpLimits, from: math.Vec3, to: math.Vec3, t: f32) -> math.Vec3 {
+    let up = std.f32.sqrt(limits.rise)
+    let down = std.f32.sqrt(std.f32.max(0.0, from.y + limits.rise - to.y))
+    let remaining = up - (up + down) * t
+    let p = from.lerp(to, t)
+    math.Vec3.new(p.x, from.y + limits.rise - remaining * remaining, p.z)
+}
+
+// Resolve only real discontinuities. A candidate across a tile edge with an
+// ordinary walkable neighbour should never displace a walking route.
+priv fn NavigationMesh.jump_across(mesh: NavigationMesh, start: Location, out: math.Vec2, limits: JumpLimits, clear: |math.Vec3, math.Vec3, BodySize| -> bool) -> Option<Link> {
+    let from = start.position
+    let cell = mesh.config.cell_size
+    let steps = (limits.reach / cell).to_u64()
+    let gap = false
+    for i in 1..steps + 1 {
+        let at = geometry.xz(from).add(out.scale(cell * i.to_f32()))
+        let .Some(landing) = mesh.find_floor(at, from.y) else { gap = true; continue }
+        let to = landing.position
+        let dy = to.y - from.y
+        if !gap && dy.abs() <= mesh.config.body.step_height { return .None }
+        gap = true
+        if dy >= limits.rise || -dy > limits.drop || landing.polygon == start.polygon { continue }
+        let count = std.num.max(i, ((limits.rise * 2.0 - dy) / cell).ceil().to_u64())
+        let previous = from
+        let open = true
+        for k in 1..count + 1 {
+            let next = limits.point(from, to, k.to_f32() / count.to_f32())
+            if !clear(previous, next, mesh.config.body) { open = false; break }
+            previous = next
+        }
+        if open {
+            return .Some(Link { from, to, kind: JUMP, is_two_way: false, reach: cell, required_skill: limits.skill, extra_cost: limits.extra_cost })
+        }
+    }
+    .None
+}
+
+// Call after update. A partial update removes obsolete jumps immediately.
+// Wait for all the new tiles before matching ledges, so a tile still being
+// made cannot be mistaken for a hole. Clearance is checked along the arc.
+pub fn JumpLinks.refresh(mut jumps: JumpLinks, mut mesh: NavigationMesh, limits: JumpLimits, clear: |math.Vec3, math.Vec3, BodySize| -> bool) {
+    if jumps.limits is .Some(old) {
+        if jumps.seen == .Some(mesh.change_count) && mesh.waiting_tiles() == 0 &&
+            old.reach == limits.reach && old.rise == limits.rise && old.drop == limits.drop &&
+            old.skill == limits.skill && old.extra_cost == limits.extra_cost { return }
+    }
+    jumps.clear(mut mesh)
+    jumps.planned.clear()
+    if mesh.waiting_tiles() > 0 || !(limits.reach > 0.0 && limits.rise > 0.0 && limits.drop >= 0.0) { return }
+    let .Some(area) = mesh.active else { return }
+    for row in area.first_row..area.last_row + 1 { for col in area.first_col..area.last_col + 1 {
+        let index = row * mesh.grid.cols + col
+        let tile: view Tile = mesh.tiles[index]
+        for p in 0..tile.polygons.len() {
+            let polygon = tile.polygons[p]
+            for edge in 0..polygon.corner_count.to_u64() {
+                if polygon.neighbors[edge] < TILE_EDGE { continue }
+                let (a, b) = tile.edge(polygon, edge)
+                let out = math.Vec2.new(a.z - b.z, b.x - a.x).normalize_or_zero()
+                let center = geometry.xz(a.lerp(b, 0.5)).sub(out.scale(0.5 * mesh.config.cell_size))
+                if !tile.is_inside(polygon, center) { continue }
+                let start = mesh.location_at(mesh.polygon_id(index, p), center)
+                if mesh.jump_across(start, out, limits, clear) is .Some(link) { jumps.planned.push(link) }
+            }
+        }
+    } }
+    for link in jumps.planned { jumps.ids.push(mesh.add_link(link)) }
+    jumps.limits = .Some(limits)
+    jumps.seen = .Some(mesh.change_count)
+}

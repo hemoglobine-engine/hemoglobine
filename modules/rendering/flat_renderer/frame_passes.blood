@@ -1,7 +1,7 @@
 namespace flat_renderer
 
 // The passes of the engine, in the order in which the graphics card runs them.
-@derive(Copy) enum EnginePass { SunShadows(u64), MovingShadows(u64), SkyShadows, CopySkyShadows, MovingSkyShadows, LampShadows(u64), MovingLampShadows(u64), People, Surface, ReduceDepth, CompactRows, VisibleRows, Probe, ProbeCopies, Decals, Atmosphere, CloudNoise, CloudWeather, CloudShadows, CloudView, SkyLight, NearShadows, SurroundingSky, Surroundings, Lighting, Lights, LightBehindGlass, LightCopy, RefractionDepth, Scene, Antialiasing, Mipmaps, BrightnessCounts, Exposure, DepthOfField, MotionBlur, Halo, Bloom, FilmTable, Output, Outlines }
+@derive(Copy) enum EnginePass { SunShadows(u64), MovingShadows(u64), SkyShadows, CopySkyShadows, MovingSkyShadows, LampShadows(u64), MovingLampShadows(u64), People, Surface, ReduceDepth, CompactRows, VisibleRows, Probe, ProbeCopies, Decals, Atmosphere, CloudNoise, CloudWeather, CloudShadows, CloudView, SkyLight, NearShadows, SurroundingSky, Surroundings, Lighting, Lights, LightBehindGlass, LightCopy, RefractionDepth, ParticleSimulation, ParticleSort, Scene, Antialiasing, Mipmaps, BrightnessCounts, Exposure, DepthOfField, MotionBlur, Halo, Bloom, FilmTable, Output, Outlines }
 
 // No source. The passes of the engine write no upload memory yet, and an arena takes its first chunk only when somebody writes.
 const UPLOAD_CHUNK_BYTES: u64 = 65536
@@ -136,15 +136,30 @@ priv fn Renderer.add_light_passes(renderer: Renderer, mut graph: render_graph.Gr
     graph.add_commands(.Lighting, "lighting", inputs[0..used], [targets.light.as_ref().resource_id()])
     let lists = data.lists
     renderer.add_light_details(mut graph, data)
-    if (data.is_smoothed || renderer.refraction.depth.is_some()) && renderer.antialiasing.light_below() is .Some(below) { graph.add_commands(.LightCopy, "light copy", [targets.light.as_ref().resource_id()], [below.resource_id()]) }
+    if (data.is_smoothed || renderer.refraction.with_light) && renderer.antialiasing.light_below() is .Some(below) { graph.add_commands(.LightCopy, "light copy", [targets.light.as_ref().resource_id()], [below.resource_id()]) }
     if renderer.refraction.depth is .Some(copy) { graph.add_commands(.RefractionDepth, "refraction depth", [depth], [copy.as_ref().resource_id()]) }
+    if data.particles is .Some(step) {
+        // State and keys are updated in place. A write covers both access
+        // directions and puts the next reader/writer behind a barrier.
+        graph.add_compute_pass(.ParticleSimulation, "particle simulation", [depth, normal, step.bursts.resource_id()], [step.states.resource_id(), step.order.resource_id()])
+        graph.add_compute_pass(.ParticleSort, "particle sort", [], [step.order.resource_id(), step.arguments.resource_id()], render_graph.PassSize { draws: step.sort_dispatch_count() })
+    }
     let scene_draws = renderer.emissive_draw_count(data) + renderer.model_draws.draw_count(lists.transparent)
-    let reads = [sun_shadows, moving_shadows, lamp_shadows, moving_lamp_shadows, around[0], around[1], around[2], air[0], air[1], air[2], air[3], cloud_shadows, cloud_view, renderer.auto_exposure.last_exposure().resource_id(), targets.blurred_light.as_ref().resource_id(), depth, depth]
-    let count = reads.len() - 2
+    let reads = [sun_shadows, moving_shadows, lamp_shadows, moving_lamp_shadows, around[0], around[1], around[2], air[0], air[1], air[2], air[3], cloud_shadows, cloud_view, renderer.auto_exposure.last_exposure().resource_id(), targets.blurred_light.as_ref().resource_id(), depth, depth, depth, depth, depth]
+    let count = reads.len() - 5
+    if renderer.refraction.depth is .Some(copy) {
+        reads[count] = copy.as_ref().resource_id()
+        count += 1
+    }
     if renderer.refraction_view() is .Some(background) {
         reads[count] = background.color.resource_id()
-        reads[count + 1] = background.depth.resource_id()
-        count += 2
+        count += 1
+    }
+    if data.particles is .Some(step) {
+        reads[count] = step.states.resource_id()
+        reads[count + 1] = step.order.resource_id()
+        reads[count + 2] = step.arguments.resource_id()
+        count += 3
     }
     graph.add_render_pass(
         .Scene, "scene", [platform.ColorTarget { texture: targets.light.as_ref() }], .Some(render_graph.DepthTarget { texture: targets.depth.as_ref() }),
@@ -154,7 +169,7 @@ priv fn Renderer.add_light_passes(renderer: Renderer, mut graph: render_graph.Gr
 }
 
 // How many draws of the scene pass add light. Rough glass and temporal smoothing need these draws before the scene pass.
-priv fn Renderer.emissive_draw_count(renderer: Renderer, data: FrameData) -> u64 { if data.lists.emissive is .Some(list) && !data.lists.has_rough_glass && !data.is_smoothed && renderer.refraction.depth.is_none() { renderer.model_draws.draw_count(list) } else { 0 } }
+priv fn Renderer.emissive_draw_count(renderer: Renderer, data: FrameData) -> u64 { if data.lists.emissive is .Some(list) && !data.lists.has_rough_glass && !data.is_smoothed && !renderer.refraction.with_light { renderer.model_draws.draw_count(list) } else { 0 } }
 
 // The light with everything that is drawn over it, as the exposure and the passes of `Finishing` take it.
 priv fn Renderer.finished_light(renderer: Renderer, data: FrameData) -> platform.TextureRef { if data.is_smoothed { renderer.antialiasing.picture() } else { renderer.targets.light.as_ref() } }
@@ -188,6 +203,10 @@ priv fn Renderer.record_pass(renderer: Renderer, recording: render_graph.Recordi
         .Compute(pass) => match recording.pass {
             .ReduceDepth => renderer.visibility.reduce_depth(pass, renderer.targets.depth.as_ref())
             .CompactRows => renderer.visibility.compact_rows(pass, renderer.view)
+            .ParticleSimulation => {
+                if data.particles is .Some(step) { step.simulate(pass, renderer.view, renderer.targets.depth.as_ref(), renderer.targets.normal.as_ref()) }
+            }
+            .ParticleSort => { if data.particles is .Some(step) { step.sort(pass) } }
             .Surroundings => renderer.surroundings.light.compute(pass)
             .Atmosphere => renderer.atmosphere.record(pass, renderer.view)
             .CloudNoise => renderer.atmosphere.record_cloud_noise(pass)

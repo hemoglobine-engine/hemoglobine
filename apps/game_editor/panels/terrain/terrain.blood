@@ -10,16 +10,23 @@ struct TerrainPanel {
     picture: Option<ui.ImageId> = .None
     problem: str = ""
     brush: TerrainBrush = TerrainBrush {}
+    planting: bool = false
+    plants: PlantBrush = PlantBrush {}
     points: Vec<math.Vec2> = []
+    layer_path: str = ""
 }
 
 enum TerrainMsg {
     Drag(ui.DragEvent)
+    Planting(bool)
+    Plants(PlantMsg)
     Tool(TerrainTool)
     Radius(f32)
     Strength(f32)
     Height(f32)
     Paint(u64)
+    LayerPath(str)
+    AssignLayer
     Undo
     Redo
     Reset
@@ -41,6 +48,8 @@ priv fn TerrainPanel.open(mut panel: TerrainPanel, project: str) {
         if doc.changed() { panel.parked.push((panel.project.clone(), move doc)) }
     }
     panel.project = project.clone()
+    panel.plants = PlantBrush {}
+    panel.layer_path = ""
     panel.problem = ""
     panel.points.clear()
     if panel.parked.find_index({ item => item.0 == project }) is .Some(i) {
@@ -89,7 +98,13 @@ priv fn TerrainPanel.drag(mut panel: TerrainPanel, event: ui.DragEvent) {
     if event.kind == .Cancel || (event.kind != .Start && panel.points.is_empty()) { return }
     let point = math.Vec2.new(event.ratio_x() * (doc.file.cols - 1).to_f32(), event.ratio_y() * (doc.file.rows - 1).to_f32())
     if panel.points.is_empty() || point.sub(panel.points[panel.points.len() - 1]).length() > 0.1 { panel.points.push(point) }
-    if event.kind == .End { panel.action = .Some(.Stroke { brush: panel.brush, points: std.mem.take(mut panel.points) }) }
+    if event.kind == .End {
+        let points = std.mem.take(mut panel.points)
+        if panel.planting {
+            panel.plants.radius = panel.brush.radius
+            panel.action = .Some(.Plants { brush: panel.plants.clone(), points: move points })
+        } else { panel.action = .Some(.Stroke { brush: panel.brush, points: move points }) }
+    }
 }
 
 fn Editor.receive_terrain(mut editor: Editor, bench: workbench.Workbench, move msg: TerrainMsg) needs { std.sys.Fs } {
@@ -101,11 +116,34 @@ fn Editor.receive_terrain(mut editor: Editor, bench: workbench.Workbench, move m
         .Redo => { editor.panels.terrain.action = .Some(.Redo) }
         .Reset => { editor.panels.terrain.action = .Some(.Open) }
         .Drag(event) => editor.panels.terrain.drag(event)
+        .Planting(value) => { editor.panels.terrain.planting = value }
+        .Plants(command) => editor.panels.terrain.plants.receive(command)
         .Tool(tool) => { editor.panels.terrain.brush.tool = tool }
         .Radius(value) => { editor.panels.terrain.brush.radius = value }
         .Strength(value) => { editor.panels.terrain.brush.strength = value }
         .Height(value) => { editor.panels.terrain.brush.height = value }
-        .Paint(index) => { editor.panels.terrain.brush.channel = index }
+        .Paint(index) => {
+            editor.panels.terrain.brush.channel = index
+            editor.panels.terrain.layer_path = ""
+        }
+        .LayerPath(text) => { editor.panels.terrain.layer_path = text.clone() }
+        .AssignLayer => {
+            let name = editor.panels.terrain.layer_path.trim().clone()
+            let channel = editor.panels.terrain.brush.channel
+            if !landscape.TERRAIN_PRESETS.any({ preset => preset == name }) {
+                let folder = editor.projects[i].folder.clone()
+                try {
+                    let material = levels.SharedMaterial.load(folder, name)?
+                    let .Some(stem) = material.terrain_pair() else { return editor.refuse("This material needs a height_map ending in _height.dds.") }
+                    if !std.sys.Fs.exists("$folder/${stem}_roughness.dds")? { return editor.refuse("Missing ${stem}_roughness.dds.") }
+                } catch {
+                    std.sys.IoError { path, kind } => return editor.refuse("$path: ${kind.message()}")
+                    data_tables.DataError { message } => return editor.refuse(message)
+                }
+            }
+            editor.panels.terrain.layer_path = ""
+            editor.panels.terrain.action = .Some(.Layer { channel, name })
+        }
         .Save => {
             if editor.asset_edit_problem() is .Some(reason) { return editor.refuse(reason) }
             let .Some(taken) = editor.panels.terrain.document.take() else { return }
@@ -144,27 +182,38 @@ priv fn Editor.draw_terrain(editor: Editor, mut v: ui.View<Msg>) {
         v.on_drag({ event => .Some(.Terrain(.Drag(event))) })
     }
     note(mut v, "guide", "Drag on the map. North is up. ${field.cols} × ${field.rows} samples every ${format.decimal(field.spacing, 2)} m.")
-    v.row("sculpt", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
-        tool_button(mut v, "Raise", .Raise, brush.tool)
-        tool_button(mut v, "Lower", .Lower, brush.tool)
-        tool_button(mut v, "Smooth", .Smooth, brush.tool)
-    }
-    v.row("finish", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
-        tool_button(mut v, "Flatten", .Flatten, brush.tool)
-        tool_button(mut v, "Noise", .Noise, brush.tool)
-        tool_button(mut v, "Paint", .Paint, brush.tool)
+    v.row("mode", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+        text_button(mut v, "ground", "Ground", if !panel.planting { .Strong } else { .Plain }, .Terrain(.Planting(false)), .Fill)
+        text_button(mut v, "plants", "Plants", if panel.planting { .Strong } else { .Plain }, .Terrain(.Planting(true)), .Fill)
     }
     let radius = std.f32.max(brush.radius, field.spacing)
     let reach = std.f32.max(radius, std.f32.max(12.0, 32.0 * field.spacing))
     ui.kit.slider(mut v, "radius", "Radius in metres", radius, ui.kit.SliderSpec { min: field.spacing, max: reach, step: 0.1, width }, .Dark) { value => .Terrain(.Radius(value)) }
-    ui.kit.slider(mut v, "strength", "Strength", brush.strength, ui.kit.SliderSpec { min: 0.01, max: 1.0, step: 0.01, width }, .Dark) { value => .Terrain(.Strength(value)) }
-    if brush.tool == .Flatten {
-        ui.kit.slider(mut v, "height", "Target height", brush.height, ui.kit.SliderSpec { min: -50.0, max: 50.0, step: 0.1, width }, .Dark) { value => .Terrain(.Height(value)) }
-    }
-    if brush.tool == .Paint {
-        for i in 0..field.layers.len() {
-            let color = ["Green", "Brown", "Slate", "Sand"][i]
-            text_button(mut v, "layer-$i", "$color · ${titled(field.layers[i])}", if brush.channel == i { .Strong } else { .Plain }, .Terrain(.Paint(i)), .Fill)
+    if panel.planting { panel.plants.draw(mut v, field, width) }
+    else {
+        v.row("sculpt", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+            tool_button(mut v, "Raise", .Raise, brush.tool)
+            tool_button(mut v, "Lower", .Lower, brush.tool)
+            tool_button(mut v, "Smooth", .Smooth, brush.tool)
+        }
+        v.row("finish", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+            tool_button(mut v, "Flatten", .Flatten, brush.tool)
+            tool_button(mut v, "Noise", .Noise, brush.tool)
+            tool_button(mut v, "Paint", .Paint, brush.tool)
+        }
+        ui.kit.slider(mut v, "strength", "Strength", brush.strength, ui.kit.SliderSpec { min: 0.01, max: 1.0, step: 0.01, width }, .Dark) { value => .Terrain(.Strength(value)) }
+        if brush.tool == .Flatten {
+            ui.kit.slider(mut v, "height", "Target height", brush.height, ui.kit.SliderSpec { min: -50.0, max: 50.0, step: 0.1, width }, .Dark) { value => .Terrain(.Height(value)) }
+        }
+        if brush.tool == .Paint {
+            for i in 0..field.layers.len() {
+                let color = ["Green", "Brown", "Slate", "Sand"][i]
+                text_button(mut v, "layer-$i", "$color · ${titled(field.layers[i])}", if brush.channel == i { .Strong } else { .Plain }, .Terrain(.Paint(i)), .Fill)
+            }
+            let spec = field_style(mut v, panel.layer_path, true)
+            v.field("pair", "Material path or preset", panel.layer_path, spec) { move text => .Terrain(.LayerPath(move text)) }
+            text_button(mut v, "assign", "Replace selected layer", .Plain, .Terrain(.AssignLayer), .Fill)
+            note(mut v, "pair_help", "Use a shared material with a packed height_map, or a preset such as leafy_grass.")
         }
     }
     v.row("history", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>

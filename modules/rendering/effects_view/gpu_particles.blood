@@ -1,0 +1,192 @@
+namespace effects_view
+
+// A single circular pool gives all emitters in a scene one depth order. Only
+// the bursts cross from the CPU. GPU state and sort scratch stay in place.
+pub struct GpuParticles {
+    priv capacity: u64
+    priv pipelines: ParticlePipelines
+    priv states: platform.PrivateBuffer
+    priv order: platform.PrivateBuffer
+    priv arguments: platform.PrivateBuffer
+    priv uploads: platform.RingBuffer
+    priv pending: Vec<GpuSpawn> = []
+    priv births: u64 = 0
+    priv cursor: u64 = 0
+    priv seed: u32
+    priv reset: bool = true
+}
+
+@derive(Copy) priv struct ParticlePipelines {
+    simulate: platform.ComputePipeline
+    block: platform.ComputePipeline
+    merge: platform.ComputePipeline
+    count: platform.ComputePipeline
+    surface: platform.Pipeline
+    depth_state: platform.DepthState
+}
+
+// A step holds buffer references for a single frame. Keep the pool alive until
+// the frame is submitted. All dispatches use the view of this frame.
+@derive(Copy) pub struct ParticleStep {
+    priv tick: ParticleTick
+    priv pipelines: ParticlePipelines
+    pub states: platform.BufferRef
+    pub order: platform.BufferRef
+    pub arguments: platform.BufferRef
+    pub bursts: platform.BufferRef
+}
+
+// No source for the budget. At the maximum there are 64 blocks to merge.
+pub fn GpuParticles.new(gpu: platform.Gpu, shaders: shader_library.Shaders, capacity: u64 = 4096, seed: u32 = 1, color_format: platform.PixelFormat = .Rgba16F) -> GpuParticles needs { platform.Rt } fails { platform.GpuError } {
+    if capacity < SORT_BLOCK || capacity > 64 * SORT_BLOCK || (capacity & (capacity - 1)) != 0 {
+        fail platform.GpuError { message: "GPU particle capacity must be a power of two between 256 and 16384" }
+    }
+    let library = shaders.library("gpu_particles")?
+    let pipelines = ParticlePipelines {
+        simulate: gpu.create_compute_pipeline(library, "particle_simulate_cs")?
+        block: gpu.create_compute_pipeline(library, "particle_block_cs")?
+        merge: gpu.create_compute_pipeline(library, "particle_merge_cs")?
+        count: gpu.create_compute_pipeline(library, "particle_count_cs")?
+        surface: gpu.create_pipeline(library, platform.PipelineDescriptor {
+            vertex_function: "particle_vs", fragment_function: "particle_fs", color_formats: [color_format]
+            depth_format: .Some(.Depth32F), blend: .PremultipliedAlpha
+        })?
+        depth_state: gpu.create_depth_state(.GreaterEqual, false)
+    }
+    GpuParticles {
+        capacity, seed, pipelines
+        states: gpu.create_private_buffer(capacity * platform.shader_size<GpuMote>())
+        order: gpu.create_private_buffer(capacity * 8)
+        arguments: gpu.create_private_buffer(16)
+        uploads: gpu.create_ring_buffer(platform.shader_size<GpuSpawn>())
+    }
+}
+
+pub fn GpuParticles.capacity(particles: GpuParticles) -> u64 { particles.capacity }
+
+pub fn GpuParticles.free(move particles: GpuParticles) needs { platform.Rt } {
+    particles.states.free()
+    particles.order.free()
+    particles.arguments.free()
+    particles.uploads.free()
+}
+
+pub fn GpuParticles.clear(mut particles: GpuParticles) {
+    particles.pending.clear()
+    particles.births = 0
+    particles.cursor = 0
+    particles.reset = true
+}
+
+priv fn keys(curve: effects.LifeCurve, scale: f32, fourth: f32) -> simd<f32, 4> {
+    platform.float4(scale * curve.start, scale * curve.middle, scale * curve.end, fourth)
+}
+
+// Returns the number accepted. New particles replace the oldest slots, and
+// bursts within a single frame never overwrite one another.
+pub fn GpuParticles.emit(mut particles: GpuParticles, burst: effects.GpuBurst, count: u64) -> u64 {
+    let accepted = std.num.min(count, particles.capacity - particles.births)
+    if accepted == 0 || !burst.valid() { return 0 }
+    particles.births += accepted
+    particles.pending.push(GpuSpawn {
+        origin_spread: platform.float4_from(burst.origin, burst.spread)
+        velocity_life: platform.float4_from(burst.velocity, burst.lifetime)
+        jitter: platform.float4_from(burst.velocity_jitter, 0.0)
+        acceleration_drag: platform.float4_from(burst.acceleration, burst.drag)
+        tint: platform.float4_from(burst.color, 0.0)
+        size: keys(burst.curves.size, burst.radius, 0.0)
+        opacity_bounce: keys(burst.curves.opacity, burst.opacity, burst.bounce)
+        glow_soft: keys(burst.curves.glow, burst.glow, burst.soft_distance)
+        limit: particles.births.to_u32(), seed: particles.seed, pad0: 0, pad1: 0
+    })
+    accepted
+}
+
+pub fn GpuParticles.advance(mut particles: GpuParticles, seconds: f32) -> ParticleStep needs { platform.Rt } {
+    assert seconds.is_finite() && seconds >= 0.0
+    let tick = ParticleTick {
+        elapsed: seconds, reset: if particles.reset { 1 } else { 0 }
+        start: particles.cursor.to_u32(), births: particles.births.to_u32()
+        bursts: particles.pending.len().to_u32(), capacity: particles.capacity.to_u32()
+    }
+    let bytes = platform.shader_size<GpuSpawn>() * std.num.max(1, particles.pending.len())
+    let upload = particles.uploads.next_buffer(bytes)
+    if particles.pending.len() > 0 { upload.write_values(0, particles.pending) }
+    particles.pending.clear()
+    particles.cursor = (particles.cursor + particles.births) % particles.capacity
+    particles.seed = particles.seed.wrapping_add(6 * tick.births)
+    particles.births = 0
+    particles.reset = false
+    ParticleStep {
+        tick, pipelines: particles.pipelines, states: particles.states.as_ref()
+        order: particles.order.as_ref(), arguments: particles.arguments.as_ref(), bursts: upload.as_ref()
+    }
+}
+
+pub fn ParticleStep.simulate(step: ParticleStep, pass: platform.ComputePass, view: camera.View, depth: platform.TextureRef, normal: platform.TextureRef) needs { platform.Rt } {
+    pass.set_pipeline(step.pipelines.simulate)
+    pass.set_data(0, view.constants)
+    pass.set_value(TICK, step.tick)
+    pass.set_buffer(BURSTS, step.bursts, 0)
+    pass.set_buffer(MOTES, step.states, 0)
+    pass.set_buffer(ORDER, step.order, 0)
+    pass.set_texture(0, depth)
+    pass.set_texture(1, normal)
+    pass.dispatch_threads(platform.Extent { w: step.tick.capacity.to_u64() }, platform.Extent { w: SORT_BLOCK / 2 })
+}
+
+// First block sort and final count, plus one more cross-block compare at
+// each successive merge level and one block-local finish for each level.
+pub fn ParticleStep.sort_dispatch_count(step: ParticleStep) -> u64 {
+    let blocks = step.tick.capacity.to_u64() / SORT_BLOCK
+    let count: u64 = 2
+    let per_level: u64 = 2
+    while blocks > 1 {
+        count += per_level
+        per_level += 1
+        blocks /= 2
+    }
+    count
+}
+
+// Each dispatch depends on the preceding one. A serial pass inserts barriers
+// between dispatches on both backends.
+pub fn ParticleStep.sort(step: ParticleStep, pass: platform.ComputePass) needs { platform.Rt } {
+    let tick = step.tick
+    let groups = platform.Extent { w: tick.capacity.to_u64() / SORT_BLOCK }
+    let lanes = platform.Extent { w: SORT_BLOCK / 2 }
+    pass.set_pipeline(step.pipelines.block)
+    pass.set_value(TICK, tick)
+    pass.set_buffer(ORDER, step.order, 0)
+    pass.dispatch_groups(groups, lanes)
+    tick.stage = 2 * SORT_BLOCK.to_u32()
+    while tick.stage <= tick.capacity {
+        tick.stride = tick.stage / 2
+        pass.set_pipeline(step.pipelines.merge)
+        while tick.stride >= SORT_BLOCK.to_u32() {
+            pass.set_value(TICK, tick)
+            pass.dispatch_groups(groups, lanes)
+            tick.stride /= 2
+        }
+        pass.set_pipeline(step.pipelines.block)
+        pass.set_value(TICK, tick)
+        pass.dispatch_groups(groups, lanes)
+        tick.stage *= 2
+    }
+    pass.set_pipeline(step.pipelines.count)
+    pass.set_buffer(DRAW_ARGS, step.arguments, 0)
+    pass.dispatch_groups(platform.Extent { w: 1 }, platform.Extent { w: 1 })
+}
+
+// Call after binding the lighting of the current scene. The copied depth is
+// never the attachment that this draw tests against.
+pub fn ParticleStep.draw(step: ParticleStep, pass: platform.RenderPass, view: camera.View, depth: platform.TextureRef) needs { platform.Rt } {
+    pass.set_cull_mode(.None)
+    pass.set_depth_state(step.pipelines.depth_state)
+    pass.set_pipeline(step.pipelines.surface)
+    pass.set_vertex_data(camera.VIEW_SLOT, view.constants)
+    pass.set_vertex_buffer(MOTES, step.states, 0)
+    pass.set_vertex_buffer(ORDER, step.order, 0)
+    pass.set_fragment_texture(0, depth)
+    pass.draw_indirect(.TriangleStrip, step.arguments, 0)
+}

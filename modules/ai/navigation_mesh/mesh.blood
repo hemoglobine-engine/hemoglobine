@@ -15,6 +15,7 @@ pub struct NavigationMesh {
     tiles: Vec<Tile> = []
     links: Vec<LinkSlot> = []
     free_links: Vec<u32> = []
+    priv active: Option<TileRange> = .None
     priv is_waiting: Vec<bool> = []
     priv waiting_count: u64 = 0
     priv next_waiting: u64 = 0
@@ -26,9 +27,16 @@ pub struct NavigationMesh {
 
 // Covers the rectangle with whole tiles. The mesh is empty until the first `update`.
 pub fn NavigationMesh.new(config: MeshConfig, min: math.Vec2, max: math.Vec2) -> NavigationMesh {
+    let mesh = NavigationMesh.streaming(config, min, max)
+    mesh.set_active_area(min, max)
+    mesh
+}
+
+// Reserve stable tile numbers, but wait for the game to request an area.
+pub fn NavigationMesh.streaming(config: MeshConfig, min: math.Vec2, max: math.Vec2) -> NavigationMesh {
     let grid = interfaces.Grid.covering(min, max, config.tile_size())
     let count = grid.cols * grid.rows
-    let mesh = NavigationMesh { config, grid, is_waiting: Vec.filled(count, true), waiting_count: count, is_updated: Vec.filled(count, false) }
+    let mesh = NavigationMesh { config, grid, is_waiting: Vec.filled(count, false), is_updated: Vec.filled(count, false) }
     for index in 0..count { mesh.tiles.push(Tile { index }) }
     mesh
 }
@@ -42,7 +50,7 @@ pub fn NavigationMesh.tile_grid(mesh: NavigationMesh) -> interfaces.Grid { mesh.
 pub fn NavigationMesh.waiting_tiles(mesh: NavigationMesh) -> u64 { mesh.waiting_count }
 
 // The first and the last tile in both directions that a rectangle touches.
-@derive(Copy) struct TileRange { first_col: u64, last_col: u64, first_row: u64, last_row: u64 }
+@derive(Copy, Eq) struct TileRange { first_col: u64, last_col: u64, first_row: u64, last_row: u64 }
 
 fn NavigationMesh.tiles_in(mesh: NavigationMesh, low: math.Vec2, high: math.Vec2) -> Option<TileRange> {
     let (start, end) = (mesh.grid.origin, mesh.grid.max_corner())
@@ -51,8 +59,69 @@ fn NavigationMesh.tiles_in(mesh: NavigationMesh, low: math.Vec2, high: math.Vec2
     .Some(TileRange { first_col: mesh.grid.col(from.x), last_col: mesh.grid.col(to.x), first_row: mesh.grid.row(from.y), last_row: mesh.grid.row(to.y) })
 }
 
+priv fn TileRange.count(area: TileRange) -> u64 {
+    (area.last_col + 1 - area.first_col) * (area.last_row + 1 - area.first_row)
+}
+
+priv fn TileRange.index(area: TileRange, width: u64, place: u64) -> u64 {
+    let stride = area.last_col + 1 - area.first_col
+    (area.first_row + place / stride) * width + area.first_col + place % stride
+}
+
+priv fn TileRange.includes(area: TileRange, width: u64, index: u64) -> bool {
+    let col = index % width
+    let row = index / width
+    col >= area.first_col && col <= area.last_col && row >= area.first_row && row <= area.last_row
+}
+
+// Keep the overlap and its polygon ids. The next update fills new tiles from
+// the latest sources, including any damage that happened while they were away.
+pub fn NavigationMesh.set_active_area(mut mesh: NavigationMesh, low: math.Vec2, high: math.Vec2) {
+    let next = mesh.tiles_in(low, high)
+    let old = mesh.active
+    if old == next { return }
+    mesh.active = next
+    mesh.next_waiting = 0
+    mesh.batch.clear()
+    if old is .Some(before) {
+        for place in 0..before.count() {
+            let index = before.index(mesh.grid.cols, place)
+            if next is .Some(now) && now.includes(mesh.grid.cols, index) { continue }
+            if mesh.is_waiting[index] {
+                mesh.is_waiting[index] = false
+                mesh.waiting_count -= 1
+            }
+            let generation = mesh.tiles[index].generation
+            mesh.tiles[index] = Tile { index, generation: if generation == std.u16.MAX { 0 } else { generation + 1 } }
+            mesh.is_updated[index] = true
+            mesh.batch.push(index.to_u32())
+            mesh.change_count += 1
+        }
+    }
+    // Remove portals on the retained side before a path query can cross them.
+    for k in 0..mesh.batch.len() {
+        let index = mesh.batch[k].to_u64()
+        for side in 0..4 {
+            let .Some(beside) = mesh.tile_beside(index, side) else { continue }
+            if !mesh.is_updated[beside] { mesh.join_tiles(beside, (side + 2) & 3, index) }
+        }
+    }
+    if !mesh.batch.is_empty() {
+        mesh.attach_links_again()
+        for index in mesh.batch { mesh.is_updated[index.to_u64()] = false }
+    }
+    if next is .Some(after) {
+        for place in 0..after.count() {
+            let index = after.index(mesh.grid.cols, place)
+            if old is .Some(before) && before.includes(mesh.grid.cols, index) { continue }
+            mesh.mark_waiting(index)
+        }
+    }
+}
+
 priv fn NavigationMesh.mark_waiting(mut mesh: NavigationMesh, index: u64) {
-    if mesh.is_waiting[index] { return }
+    let .Some(area) = mesh.active else { return }
+    if !area.includes(mesh.grid.cols, index) || mesh.is_waiting[index] { return }
     mesh.is_waiting[index] = true
     mesh.waiting_count += 1
 }
@@ -62,7 +131,9 @@ priv fn NavigationMesh.read_changes(mut mesh: NavigationMesh, sources: Sources) 
     let margin = math.Vec2.splat(mesh.config.border_cells().to_f32() * mesh.config.cell_size)
     for k in mesh.seen_changes..sources.change_count {
         let .Some(bounds) = sources.change(k) else {
-            for index in 0..mesh.tiles.len() { mesh.mark_waiting(index) }
+            if mesh.active is .Some(area) {
+                for place in 0..area.count() { mesh.mark_waiting(area.index(mesh.grid.cols, place)) }
+            }
             break
         }
         let .Some(range) = mesh.tiles_in(math.Vec2.new(bounds.min.x, bounds.min.z).sub(margin), math.Vec2.new(bounds.max.x, bounds.max.z).add(margin)) else { continue }
@@ -71,22 +142,24 @@ priv fn NavigationMesh.read_changes(mut mesh: NavigationMesh, sources: Sources) 
     mesh.seen_changes = sources.change_count
 }
 
-// Builds the tiles again where the sources have changed, at most `max_tiles` of them, on all workers. The first update builds the whole mesh. A game calls this in each step, always with the same sources.
+// Builds the tiles again where the sources have changed, at most `max_tiles` of them, on all workers. A streamed mesh builds only the requested area. A game calls this in each step, always with the same sources.
 // Where the height of the ground is not finite, it has a hole, for example for the stairs into a cellar.
 // Paths over a tile that was built again are stale, and `Search` and `PathFollowers` see that themselves. The result is the same on every number of workers.
 pub fn NavigationMesh.update<G: interfaces.Terrain + interfaces.SurfaceKinds>(mut mesh: NavigationMesh, sources: Sources, ground: G, max_tiles: u64 = std.u64.MAX) needs { std.tasks.Tasks } {
     if mesh.seen_changes != sources.change_count { mesh.read_changes(sources) }
     if mesh.waiting_count == 0 || max_tiles == 0 { return }
     mesh.batch.clear()
-    let count = mesh.tiles.len()
+    let .Some(area) = mesh.active else { return }
+    let count = area.count()
     let start = mesh.next_waiting
     for n in 0..count {
-        let index = (start + n) % count
+        let place = (start + n) % count
+        let index = area.index(mesh.grid.cols, place)
         if !mesh.is_waiting[index] { continue }
         mesh.is_waiting[index] = false
         mesh.waiting_count -= 1
         mesh.batch.push(index.to_u32())
-        mesh.next_waiting = (index + 1) % count
+        mesh.next_waiting = (place + 1) % count
         if mesh.batch.len() == max_tiles { break }
     }
     let worker_count = std.num.min(std.num.max(std.tasks.Tasks.width(), 1), mesh.batch.len())

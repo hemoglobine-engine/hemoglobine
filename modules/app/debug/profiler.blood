@@ -13,6 +13,7 @@ priv struct Span {
     worst_time: f64 = 0.0
     start_allocations: u64 = 0
     allocations: u64 = 0
+    frame_allocations: u64 = 0
     has_run: bool = false
 }
 
@@ -29,6 +30,10 @@ pub struct Profiler {
     priv gpu_frame: Span = Span { name: "GPU", parent: .None, depth: 0 }
     priv frame_count: u64 = 0
     priv last_update: f64 = 0.0
+    priv history: Vec<FrameRecord> = []
+    priv serial: u64 = 0
+    priv recording: bool = false
+    priv start_bytes: u64 = 0
     cpu_rows: Vec<ProfilerRow> = []
     gpu_rows: Vec<ProfilerRow> = []
 }
@@ -56,7 +61,9 @@ pub fn Profiler.end(mut profiler: Profiler) needs { std.sys.Clock } {
     let index = profiler.open_spans[count - 1]
     profiler.open_spans.truncate(count - 1)
     let duration = std.sys.Clock.now() - profiler.spans[index].start_time
-    profiler.spans[index].allocations += std.perf.heap_allocs() - profiler.spans[index].start_allocations
+    let count_allocations = std.perf.heap_allocs() - profiler.spans[index].start_allocations
+    profiler.spans[index].allocations += count_allocations
+    profiler.spans[index].frame_allocations += count_allocations
     profiler.spans[index].add(duration.to_f64() * NANOSECONDS)
 }
 
@@ -71,19 +78,36 @@ pub fn Profiler.add_recording(mut profiler: Profiler, worker: u64, seconds: f64,
     if !profiler.enabled { return }
     while profiler.recording_spans.len() <= worker { profiler.recording_spans.push(Span { name: "Recording on worker ${profiler.recording_spans.len()}", parent: .None, depth: 0 }) }
     profiler.recording_spans[worker].allocations += allocations
+    profiler.recording_spans[worker].frame_allocations += allocations
     profiler.recording_spans[worker].add(seconds)
 }
 
-pub fn Profiler.begin_frame(mut profiler: Profiler, now: f64, frame_time: f64, gpu_time: f64, pass_times: [platform.PassTime]) {
+pub fn Profiler.begin_frame(mut profiler: Profiler, now: f64, frame_time: f64, gpu_time: f64, pass_times: [platform.PassTime], gpu_bytes: u64 = 0) {
     if !profiler.enabled { return }
     profiler.open_spans.clear()
     profiler.frame.add(frame_time)
-    if profiler.frame.start_allocations > 0 { profiler.frame.allocations += std.perf.heap_allocs() - profiler.frame.start_allocations }
+    if profiler.frame.start_allocations > 0 {
+        profiler.frame.frame_allocations = std.perf.heap_allocs() - profiler.frame.start_allocations
+        profiler.frame.allocations += profiler.frame.frame_allocations
+    }
+    let bytes = std.perf.heap_bytes()
     profiler.gpu_frame.add(gpu_time)
     for i in 0..pass_times.len() {
         let index = find_or_add_span(mut profiler.gpu_spans, pass_times[i].name, .None, 0)
         profiler.gpu_spans[index].add(pass_times[i].vertex_seconds + pass_times[i].fragment_seconds + pass_times[i].compute_seconds)
     }
+    if profiler.recording && profiler.serial > 0 {
+        let record = FrameRecord {
+            number: profiler.serial, cpu_us: micros(frame_time), gpu_us: micros(gpu_time)
+            heap_bytes: bytes - std.num.min(bytes, profiler.start_bytes), gpu_bytes, allocations: profiler.frame.frame_allocations
+        }
+        append_samples(mut record, profiler.spans, .CPU)
+        append_samples(mut record, profiler.recording_spans, .Worker)
+        append_samples(mut record, profiler.gpu_spans, .Pass)
+        if profiler.history.len() == HISTORY_FRAMES { profiler.history[(profiler.serial - 1) % HISTORY_FRAMES] = move record }
+        else { profiler.history.push(move record) }
+    }
+    if profiler.recording { profiler.serial += 1 }
     profiler.frame.finish_frame()
     profiler.gpu_frame.finish_frame()
     for i in 0..profiler.spans.len() { profiler.spans[i].finish_frame() }
@@ -95,6 +119,7 @@ pub fn Profiler.begin_frame(mut profiler: Profiler, now: f64, frame_time: f64, g
         profiler.update_rows()
     }
     profiler.frame.start_allocations = std.perf.heap_allocs()
+    profiler.start_bytes = std.perf.heap_bytes()
 }
 
 pub fn Profiler.report(profiler: Profiler) -> str {
@@ -115,6 +140,7 @@ priv fn Span.finish_frame(mut span: Span) {
     span.total_time += span.frame_time
     span.worst_time = std.f64.max(span.worst_time, span.frame_time)
     span.frame_time = 0.0
+    span.frame_allocations = 0
 }
 
 priv fn Profiler.update_rows(mut profiler: Profiler) {
@@ -154,4 +180,33 @@ priv fn milliseconds_text(seconds: f64) -> str {
     let hundredths = (std.f64.max(seconds, 0.0) * 1.0e5).round().to_u64()
     let rest = hundredths % 100
     "${hundredths / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+// A text-only profile keeps its existing cost. Clients requesting history share the ring and
+// receive only frames begun during their own capture. Ignore the first incomplete interval.
+pub fn Profiler.start_history(mut profiler: Profiler) -> u64 {
+    profiler.recording = true
+    profiler.serial + 1
+}
+
+pub fn Profiler.keeps_history(profiler: Profiler) -> bool { profiler.enabled && profiler.recording }
+
+pub fn Profiler.history_since(profiler: Profiler, first: u64) -> FrameHistory {
+    let oldest = profiler.serial - std.num.min(profiler.serial, profiler.history.len())
+    let history = FrameHistory { report: profiler.report(), dropped: oldest - std.num.min(oldest, first) }
+    if profiler.serial <= first { return history }
+    for number in std.num.max(first, oldest)..profiler.serial {
+        history.frames.push(profiler.history[(number - 1) % HISTORY_FRAMES].clone())
+    }
+    history
+}
+
+priv fn micros(seconds: f64) -> u64 { (std.f64.max(seconds, 0.0) * 1.0e6).round().to_u64() }
+
+priv fn append_samples(mut frame: FrameRecord, spans: [Span], lane: ProfileLane) {
+    for span in spans {
+        if span.frame_time <= 0.0 && span.frame_allocations == 0 { continue }
+        if frame.rows.len() >= HISTORY_ROWS || span.name.len() > 256 { frame.omitted += 1; continue }
+        frame.rows.push(FrameRow { lane, name: span.name.clone(), depth: span.depth, us: micros(span.frame_time), allocations: span.frame_allocations })
+    }
 }
