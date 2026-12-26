@@ -1,0 +1,153 @@
+namespace game_editor
+
+const MATERIAL: str = "material"
+priv const FIRST_MATERIAL: str = "materials/new.material"
+
+struct MaterialPanel {
+    project: str = ""
+    path: str = "materials/new.material"
+    opened: str = ""
+    original: Option<Vec<u8>> = .None
+    fields: Vec<MaterialField> = []
+    surface: levels.SharedMaterial = levels.SharedMaterial {}
+    problem: str = ""
+    changed: bool = false
+    revision: i64 = 0
+}
+
+priv struct MaterialField { name: str, text: str, quoted: bool, flag: bool }
+enum MaterialMsg { Open(str), New, Reset, Save, Path(str), Change { index: u64, text: str } }
+
+fn material_panel() -> Panel {
+    Panel { name: MATERIAL, place: .Right, label: { editor => if editor.panels.material.changed { "Material •" } else { "Material" } }, draw: Editor.draw_material, has_tab: .Some({ editor => editor.project.is_some() }), watch: .Some(Editor.watch_material) }
+}
+
+fn Editor.watch_material(mut editor: Editor, bench: workbench.Workbench) {
+    let .Some(i) = editor.project else { return }
+    let root: view str = editor.projects[i].folder
+    if editor.panels.material.project == root { return }
+    editor.panels.material = MaterialPanel { project: root.to_owned(), revision: editor.panels.material.revision }
+    editor.panels.material.fill(levels.SharedMaterial {})
+}
+
+priv fn MaterialPanel.fill(mut panel: MaterialPanel, material: levels.SharedMaterial) {
+    let .Some(data) = (try { std.json.Value.parse(std.json.encode(material))? }).ok() else { return }
+    panel.fields.clear()
+    for key in data_tables.object_keys(data) {
+        let .Some(value) = data.get_view(key) else { continue }
+        panel.fields.push(MaterialField { name: key.clone(), text: value.as_str() ?? value.encode(), quoted: value.is_str(), flag: value.is_bool() })
+    }
+    panel.surface = material.clone()
+    panel.problem = ""
+    panel.changed = false
+    panel.revision += 1
+}
+
+// Keep unfinished numbers and invalid paths in their fields. The sphere keeps the last usable material.
+priv fn MaterialPanel.change(mut panel: MaterialPanel, index: u64, move text: str) {
+    if index >= panel.fields.len() { return }
+    panel.fields[index].text = move text
+    panel.changed = true
+    let members: Vec<str> = []
+    for field in panel.fields {
+        let value = if field.quoted { std.json.encode(field.text) } else { field.text.trim().clone() }
+        if !field.quoted && !field.flag && (try { std.json.decode<f32>(value)? }).ok().is_none() {
+            panel.problem = "Enter a number for ${titled(field.name)}."
+            return
+        }
+        members.push("${std.json.encode(field.name)}:$value")
+    }
+    let bytes = std.bytes.of_str("{${std.text.join(members, ",")}}")
+    panel.surface = levels.SharedMaterial.read(bytes, panel.path) catch { data_tables.DataError { message } => {
+        panel.problem = message
+        return
+    } }
+    panel.problem = ""
+    panel.revision += 1
+}
+
+fn Editor.receive_material(mut editor: Editor, bench: workbench.Workbench, move msg: MaterialMsg) needs { std.sys.Fs } {
+    let .Some(i) = editor.project else { return }
+    if editor.serves_agent || editor.is_headless { return editor.refuse("Only a person in the editor can change materials.") }
+    if editor.panels.material.project != editor.projects[i].folder { editor.watch_material(bench) }
+    let project: view workbench.Project = editor.projects[i]
+    match msg {
+        .Path(path) => {
+            editor.panels.material.path = path.clone()
+            editor.panels.material.changed = true
+        }
+        .Change { index, text } => editor.panels.material.change(index, text.clone())
+        .New | .Open(_) | .Reset => {
+            if editor.panels.material.changed && !(msg is .Reset) { return editor.refuse("Save or reset this material first.") }
+            let path = if msg is .Open(file) { file.clone() } else if msg is .Reset { editor.panels.material.opened.clone() } else { "" }
+            let original: Option<Vec<u8>> = .None
+            let material = levels.SharedMaterial {}
+            if path != "" {
+                if !levels.material_path(path) { return editor.refuse("Choose a .material, .mat or .material.json file.") }
+                let bytes = std.sys.Fs.read("${project.folder}/$path") catch { std.sys.IoError { kind, .. } => {
+                    editor.refuse("$path: ${kind.message()}")
+                    return
+                } }
+                material = levels.SharedMaterial.read(bytes, path) catch { data_tables.DataError { message } => {
+                    editor.refuse(message)
+                    return
+                } }
+                original = .Some(move bytes)
+            }
+            editor.panels.material.original = move original
+            editor.panels.material.opened = path.clone()
+            editor.panels.material.path = if path == "" { FIRST_MATERIAL } else { path.clone() }
+            editor.panels.material.fill(material)
+            editor.open_panel(MATERIAL)
+        }
+        .Save => {
+            if editor.asset_edit_problem() is .Some(reason) { return editor.refuse(reason) }
+            let panel: view MaterialPanel = editor.panels.material
+            if panel.problem != "" { return editor.refuse(panel.problem) }
+            let path = panel.path.clone()
+            if !levels.material_path(path) { return editor.refuse("Choose a project path such as materials/oak.material.") }
+            for file in panel.surface.maps() {
+                if !((try { std.sys.Fs.exists("${project.folder}/$file")? }).ok() ?? false) { return editor.refuse("Cannot find $file.") }
+            }
+            let before = if path == panel.opened { panel.original.clone() } else { Option<Vec<u8>>.None }
+            let bytes = std.bytes.of_str("${std.json.encode(panel.surface)}\n")
+            if bench.write_asset(project, path, before, bytes) is .Some(reason) { return editor.refuse(reason) }
+            editor.panels.material.original = .Some(move bytes)
+            editor.panels.material.opened = path.clone()
+            editor.panels.material.changed = false
+            editor.say("Saved $path")
+        }
+    }
+}
+
+priv fn Editor.draw_material(editor: Editor, mut v: ui.View<Msg>) {
+    let panel: view MaterialPanel = editor.panels.material
+    let spec = field_style(mut v, panel.path, true)
+    v.field("path", "Material file", panel.path, spec) { move path => .Material(.Path(move path)) }
+    v.row("tools", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        text_button(mut v, "new", "New", .Plain, .Material(.New), .Fill)
+        text_button(mut v, "reset", "Reset", .Plain, .Material(.Reset), .Fill)
+        text_button(mut v, "save", if panel.opened != "" && panel.path != panel.opened { "Save copy" } else { "Save" }, .Strong, .Material(.Save), .Fill)
+    }
+    if panel.problem != "" { note(mut v, "problem", panel.problem) }
+    note(mut v, "help", "Open a material in Assets. Use project paths for maps and linear DDS files for numeric maps.")
+    for i in 0..panel.fields.len() {
+        let field: view MaterialField = panel.fields[i]
+        let title = titled(field.name)
+        v.col_ix(i, ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+            if field.flag {
+                ui.kit.switch_compact(mut v, "flag", title, field.text == "true", .Material(.Change { index: i, text: if field.text == "true" { "false" } else { "true" } }), .Dark)
+            } else {
+                line_of(mut v, "title", title, SMALL_SIZE, QUIET)
+                if field.name == "alpha_mode" {
+                    v.row("modes", ui.Box { h: .Hug, gap: 3.0 }) { mut v => for mode in ["opaque", "mask", "blend"] {
+                        text_button(mut v, mode, titled(mode), if field.text == mode { .Strong } else { .Plain }, .Material(.Change { index: i, text: mode.clone() }), .Fill)
+                    } }
+                } else {
+                    let spec = field_style(mut v, field.text, true)
+                    v.field("value", title, field.text, spec) { move text => .Material(.Change { index: i, text }) }
+                }
+            }
+        }
+    }
+}
