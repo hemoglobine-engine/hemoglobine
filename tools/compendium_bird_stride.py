@@ -1,0 +1,163 @@
+"""Compare the grounded bird's stride to Q26, Q28, Q29 and the archived swing_foot."""
+import argparse
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+
+from compendium import ANIMATION, unpack
+from compendium_beast import time_checks
+
+
+def reference(data, speed, walk):
+    # Only dimensions used by walk.py's foot functions are needed.
+    from types import SimpleNamespace
+    b, s, rest = data["bones"], data["sites"], data["rest"]
+    h,k,p = [rest["joints"][b.index(k+"_l")] for k in ("thigh","calf","foot")]
+    heel, ball, toe = [rest["sites"][s.index(k+"_l")] for k in ("heel","toe_in","toe")]
+    length = math.dist(h,k)+math.dist(k,p)+p[1]
+    rig = SimpleNamespace(ball_fwd=heel[2]-ball[2],toe_fwd=heel[2]-toe[2])
+    limit = walk.TABLES["walk_5"]["scalars"]["speed_hat"]["mean"]*math.sqrt(9.81*length)
+    g = walk.Gait(min(speed,limit),length)
+    stride = length*g.num("stride_length_L")
+    d = g.duty
+    first = math.floor(100*d)/100
+    def adjust(p, end):
+        rate = (g.curve("ball_fwd_stride",p+.01,end)-g.curve("ball_fwd_stride",p)) * 100
+        return -1-(rate-1)*(1-d)/d
+
+    def raw(t):
+        phase = d+t*(1-d)
+        f,y,angle,digit = walk.swing_foot(rig,g,phase,stride,slow0=1)
+        f0 = walk.stance_foot(rig,g,d)[0]
+        f1 = walk.stance_foot(rig,g,0)[0]
+        f -= walk.lerp(f0,f1,walk.smooth(t))
+        u = 1-(phase-f/stride)/d
+        u += adjust(first,False)*t*(1-t)**2 + adjust(.99,True)*t*t*(t-1)
+        y = walk.low_point(rig,y,angle,digit)*walk.smooth(min(2*t,2-2*t))
+        return u,y
+    def arch(t):
+        return math.sin(math.pi*t)*math.sin(math.pi*t/2)
+    target = g.num("toe_clearance_mm")/1000
+    lift = max(0,max(target-raw(i/20)[1]/arch(i/20) for i in range(4,20)))
+    factor = min(.020,target)/(raw(.5)[1]+lift*arch(.5))
+
+    def at(t):
+        u,y = raw(t)
+        return stride/2*u, factor*(y+lift*arch(t))
+    return stride, at
+
+
+def inspect(data, book, walk):
+    rest, frames = data["rest"],data["frames"]
+    n, fps, bones, sites = data["spans"],data["fps"],data["bones"],data["sites"]
+    if data["creature"] != "goose" or not data["loop"] or n%2 or len(frames)!=3*n:
+        raise ValueError("Require three complete grounded strides")
+    request = json.loads((ANIMATION/"goose/compendium"/(data["clip"]+".json")).read_bytes())
+    speed = request["speed"]
+    stride, swing = reference(data,speed,walk)
+    errors = []
+    def check(rule, ok, detail):
+        print("PASS" if ok else "FAIL",rule,detail)
+        if not ok:
+            errors.append(rule)
+
+    check("RIG-5",data["limits"], f"{len(frames)} samples")
+    time_checks(check,frames,bones,rest["joints"][0][1],fps,book)
+    check("FEET-15",math.dist((0,-stride,0),data["travel"])<.0001 and
+          abs(stride*fps/n-speed)<.0001,f"{stride:.7f} m at {speed} m/s")
+    check("Q28",len(data["active"])==len(frames) and all(any(row) for row in data["active"]),
+          "no unsupported sample")
+    pairs = data["proximity"]
+    check("UPPER-3",len(pairs)==len(frames) and all(x["tested"] and x["gap"]>=0 for x in pairs),
+          f'{1000*min(x["gap"] for x in pairs):.4f} mm')
+    half = n//2
+    for sign,side in enumerate("lr"):
+        idx = [sites.index(p) for p in data["feet"][sign]["points"]]
+        hip,hock,foot = [bones.index(k+"_"+side) for k in ("thigh","calf","foot")]
+        slip = arc = pitch = 0
+        heights = []
+        # The final right support and initial right swing meet
+        # over the seam. Replay their displacement over all three loops.
+        for start in range(sign*half, len(frames), n):
+            first = frames[start]
+            for i in range(half+1):
+                index = start+i
+                f = frames[index % len(frames)]
+                wrap = (0,0,-3*stride if index>=len(frames) else 0)
+                slip = max(slip,*(math.dist(first["sites"][j], book.add(f["sites"][j],wrap)) for j in idx))
+            for fraction,desired in ((0,125),(.15,112),(1,112)):
+                f = frames[(start+round(fraction*half))%len(frames)]["joints"]
+                inside = book.angle_deg(book.sub(f[hip],f[hock]),book.sub(f[foot],f[hock]))
+                pitch = max(pitch,abs(inside-desired))
+            origin = first["joints"][foot]
+            for j in range(1,half):
+                index = start+half+j
+                f = frames[index % len(frames)]
+                dx,dy = swing(j/half)
+                expected = book.add(origin,(0,dy,-dx-stride*j/n+(3*stride if index>=len(frames) else 0)))
+                arc = max(arc,math.dist(f["joints"][foot],expected))
+                if 2*j==half:
+                    heights.append(min(f["sites"][k][1] for k in idx))
+        check("FEET-1",slip<.00005,f"{side} max slip {1000*slip:.6f} mm")
+        check("Q29",pitch<.01,f"{side} hock error {pitch:.5f} degrees")
+        check("MOVE-3",arc<.0001,f"{side} recorded swing error {1000*arc:.6f} mm")
+        check("FEET-10",all(.013-1e-6<=y<=.020+1e-6 for y in heights),f"{side} mid-swing {min(heights)*1000:.5f} mm")
+    hold = max(0,.59-.31*speed)
+    head = bones.index("head")
+    pitch = max(abs(book.angle_deg((0,1,0),book.sub(f["tips"][0],f["joints"][0]))-10) for f in frames)
+    check("Q29",pitch<.01,f"pelvis pitch error {pitch:.5f} degrees")
+    view = book.sub(rest["tips"][head],rest["joints"][head])
+    nod = max(book.angle_deg(view,book.sub(f["tips"][head],f["joints"][head])) for f in frames)
+    check("BEAST-8",nod<2,f"head pitch change {nod:.5f} degrees")
+    if hold:
+        deviation = still = 0
+        for i,f in enumerate(frames):
+            local = (i%half)/half
+            distance = stride/2*(i//half+walk.smooth(local/(1-hold)))
+            target = book.sub(frames[0]["joints"][head],(0,0,distance))
+            gap = math.dist(f["joints"][head],target)
+            deviation = max(deviation,gap)
+            if local>=1-hold:
+                still = max(still,gap)
+        check("Q26",deviation<.0001 and still<.00005,
+              f"advances {deviation*1000:.6f} mm, fixed world hold {still*1000:.6f} mm")
+    else:
+        neck = bones.index("neck_1")
+        length = sum(math.dist(rest["joints"][j],rest["joints"][j+1]) for j in range(neck,head))
+        delta = max(abs(math.dist(f["joints"][neck],f["joints"][head])-length) for f in frames)
+        check("Q26",delta<.0001,f"extension error {1000*delta:.6f} mm")
+    return errors
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--book",required=True,type=Path)
+    parser.add_argument("dumps",nargs="+",type=Path)
+    parser.add_argument("--faults",action="store_true")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        sys.path.insert(0,str(unpack(args.book,Path(tmp))))
+        import check
+        import walk
+        errors = []
+        for p in args.dumps:
+            print(p)
+            data = json.loads(p.read_bytes())
+            errors.extend(inspect(data,check,walk))
+            if args.faults:
+                print("WORK-12 displaced print, frozen swing and displaced head")
+                mid = data["spans"]//4
+                f = data["frames"][mid]
+                f["sites"][data["sites"].index("heel_l")][2] += .01
+                foot = data["bones"].index("foot_r")
+                f["joints"][foot] = data["rest"]["joints"][foot]
+                f["joints"][data["bones"].index("head")][1] += .01
+                if not {"FEET-1","MOVE-3","Q26"}.issubset(inspect(data,check,walk)):
+                    raise ValueError("Missed planted stride error")
+        return bool(errors)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

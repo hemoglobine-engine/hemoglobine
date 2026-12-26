@@ -1,0 +1,161 @@
+namespace compendium_animal
+
+// RIG-1. The foot is rigid from heel to toe, with the two inner
+// forefoot sites marking the ball. Reuse the recording of MOVE-3.
+priv fn webbed(rig: armature.Skeleton, leg: Leg, speed: f64, table: str) -> compendium_run.WalkGait needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let rest = rig.rest_pose()
+    let heel = rig.site_at(rest,rig.site("heel_l")?).p
+    let ball = rig.site_at(rest,rig.site("toe_in_l")?).p
+    let tip = rig.site_at(rest,rig.site("toe_l")?).p
+    let neck = rig.bones[rig.bone("neck_1")?.to_u64()].rest
+    let wing = rig.bones[rig.bone("upperarm_l")?.to_u64()].rest
+    let sheet = compendium_run.RigSheet {
+        height: rig.height.to_f64(), hip_half: std.f32.abs(rig.bones[leg.root].rest.x).to_f64()
+        thigh: leg.a.length().to_f64(), shank: leg.b.length().to_f64()
+        ankle_up: leg.home.y.to_f64(), ankle_fwd: (heel.z-leg.home.z).to_f64()
+        ball_fwd: (heel.z-ball.z).to_f64(), toe_fwd: (heel.z-tip.z).to_f64(), hinge_up: ball.y.to_f64()
+        spine: rig.bones[0].rest.distance(neck).to_f64(), shoulder_half: std.f32.abs(wing.x).to_f64()
+        upper_arm: rig.bones[rig.bone("lowerarm_l")?.to_u64()].offset.length().to_f64()
+        forearm: rig.bones[rig.bone("hand_l")?.to_u64()].offset.length().to_f64()
+        neck_head: rig.bones[rig.bone("head")?.to_u64()].rest.distance(neck).to_f64(), arm_hang_out: 0.0
+    }
+    let last = data_tables.require_number(data_tables.read_json(table)?, "walk_5.scalars.speed_hat.mean", table)?
+    let limit = last*std.f64.sqrt(GRAVITY*(sheet.thigh+sheet.shank+sheet.ankle_up))
+    compendium_run.WalkGait.load(std.f64.min(speed,limit),sheet,table)?
+}
+
+// BEAST-8, Q29. The foot that lifts and the foot that arrives
+// share a single pelvis height. Subtract the two leg triangles
+// to solve the print positions. No toe roll on this rigid foot.
+@derive(Copy) struct SupportArc { reach: f32, lead: f32, travel: f32, start: f32 }
+fn SupportArc.of(leg: Leg, hip: math.Vec3, travel: f32) -> SupportArc {
+    let a = leg.a.length()
+    let b = leg.b.length()
+    let base = a*a+b*b-(hip.x-leg.home.x)*(hip.x-leg.home.x)
+    let land = base-2.0*a*b*std.f32.cos(125.0*DEG)
+    let up = base-2.0*a*b*std.f32.cos(112.0*DEG)
+    let lead = (travel*travel+land-up)/(2.0*travel)
+    SupportArc { reach: up, lead, travel, start: std.f32.sqrt(land-lead*lead) }
+}
+fn SupportArc.height(arc: SupportArc, t: f32) -> f32 {
+    // TIME-11, Q29. Fit the two observed heights and the height
+    // when the support is directly under the hip. Zero vertical
+    // velocity at transfer avoids a jump between successive steps.
+    let middle = arc.lead/arc.travel
+    let z = arc.lead-0.15*arc.travel
+    let loaded = std.f32.sqrt(arc.reach-z*z)
+    let peak = std.f32.sqrt(arc.reach)
+    if t < 0.15 { return arc.start+(loaded-arc.start)*ease(t/0.15) }
+    if t < middle { return loaded+(peak-loaded)*ease((t-0.15)/(middle-0.15)) }
+    peak+(arc.start-peak)*ease((t-middle)/(1.0-middle))
+}
+
+// Q26. One advance per step. During the hold the head retreats in
+// local space at exactly the speed at which the body travels.
+priv fn thrust_z(share: f32, hold: f32, travel: f32) -> f32 {
+    if hold == 0.0 { return 0.0 }
+    travel*(share-ease(share/(1.0-hold)))
+}
+
+// RIG-5. Keep the first two links together and solve the third
+// independently. At running speeds all links share a common line.
+priv fn steady_bill(rig: armature.Skeleton, mut pose: armature.Pose, chain: [u64], target: math.Vec3, fast: bool) {
+    let a = rig.bones[chain[1]].offset
+    let b = rig.bones[chain[2]].offset
+    let c = rig.bones[chain[3]].offset
+    let ray = target.sub(pose.global[chain[0]].p)
+    let length = ray.length()
+    let first = a.length()+b.length()
+    let theta = std.f32.atan2(-ray.z,ray.y)
+    let base = if fast { theta } else { theta-std.f32.acos(std.f32.clamp((first*first+length*length-c.length_sq())/(2.0*first*length),-1.0,1.0)) }
+    let line = math.Vec3.new(0.0,std.f32.cos(base),-std.f32.sin(base))
+    let top = if fast { line } else { ray.sub(line.scale(first)).normalize_or_zero() }
+    let parent = pose.local[0]
+    for (i,axis) in [(0u64,line),(1u64,line),(2u64,top)] {
+        let world = math.Quat.from_rotation_arc(rig.bones[chain[i+1]].offset.normalize_or_zero(),axis)
+        pose.local[chain[i]] = parent.conjugate().mul(world)
+        parent = world
+    }
+    pose.local[chain[3]] = parent.conjugate()
+}
+
+pub fn bird_stride(rig: armature.Skeleton, request: Request, name: str, table: str) -> (animation.Clip, f32, f32) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let legs = [Leg.bird(rig,"l")?,Leg.bird(rig,"r")?]
+    let gait = webbed(rig,legs[0],request.speed,table)?
+    let hold = std.f32.max(0.0,0.59-0.31*request.speed.to_f32()) // Q26
+    if request.speed <= 0.0 || request.gait != (if hold > 0.0 { "walk" } else { "run" }) {
+        fail data_tables.make_error("BEAST-8 gait and hold disagree")
+    }
+    let stride = gait.num("stride_length_L")*gait.length
+    let period = stride/request.speed
+    // WORK-5. Preserve the midpoint where the lowest sole site
+    // changes. Half as many keys gave a 0.116 mm interpolation miss.
+    let n = CYCLE*4
+    let clock = Timing { samples: n, duty: n/2, trot: false, gallop: false, offsets: [0,n/2,0,n/2], period, stride }
+    let swing = Swing.of(gait,clock,true)
+    // FEET-10. A webbed foot has no independent toe hinge. Match
+    // mid-swing clearance at the entire flat sole, preserving the
+    // normalized height profile of the recorded swing.
+    let mid = step(legs[0],gait,clock,swing,clock.duty+(n-clock.duty)/2)
+    // FEET-10 caps the clearance at 20 mm (last table row 20.141).
+    let clearance = std.f32.min(20.0,gait.num("toe_clearance_mm").to_f32())/1000.0/(mid.at.y-legs[0].home.y)
+    let (closed,_,_,_) = perch(rig,name)?
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true, step: (period/n.to_f64()).to_f32()
+        width: rig.dofs.len(), count: n+1, angles: [], roots: [], events: [], contacts: [], held: []
+    }
+    for k in 0..2 {
+        let half = clip.duration()/2.0
+        clip.contacts.push(animation.Contact { foot: legs[k].support, from: k.to_f32()*half, to: (k+1).to_f32()*half })
+    }
+    let pose = rig.rest_pose()
+    rig.apply(closed.angles[0..closed.width],mut pose)
+    pose.root = rig.bones[0].rest
+    pose.local[0] = math.Quat.from_rotation_x(10.0*DEG) // Q29
+    rig.globals(mut pose)
+    let hip = pose.global[legs[0].root].p
+    let arc = SupportArc.of(legs[0],hip,stride.to_f32()/2.0)
+    let offset = pose.root.y-hip.y+legs[0].home.y
+    let chain = [rig.bone("neck_1")?.to_u64(),rig.bone("neck_2")?.to_u64(),rig.bone("neck_3")?.to_u64(),rig.bone("head")?.to_u64()]
+    let forward = rig.bones[chain[3]].rest.sub(rig.bones[chain[0]].rest)
+    let reach = rig.bones[chain[1]].offset.length()+rig.bones[chain[2]].offset.length()+rig.bones[chain[3]].offset.length()
+    let eye = std.f32.INFINITY
+    let travel = arc.travel
+    for i in 0..clock.duty {
+        let t = i.to_f32()/clock.duty.to_f32()
+        let dz = forward.z+thrust_z(t,hold,travel)
+        let rise = std.f32.sqrt(reach*reach-dz*dz)
+        eye = std.f32.min(eye,offset+arc.height(t)+pose.global[chain[0]].p.y-pose.root.y+rise)
+    }
+    let home = pose.clone()
+    let (miss,gap) = (0.0f32,std.f32.INFINITY)
+    for i in 0..n+1 {
+        // Start from the measured fold independently at each key.
+        // Repeated angle-to-rotation conversion accumulates at a stop.
+        pose = home.clone()
+        let t = (i%clock.duty).to_f32()/clock.duty.to_f32()
+        pose.root.y = offset+arc.height(t)
+        rig.globals(mut pose)
+        let at = pose.global[chain[0]].p
+        let target = if hold == 0.0 { at.add(forward) } else { math.Vec3.new(at.x,eye,at.z+forward.z+thrust_z(t,hold,travel)) }
+        steady_bill(rig,mut pose,chain,target,hold==0.0)
+        let targets: Vec<Step> = []
+        for k in 0..2 {
+            let leg = legs[k]
+            let phase = (i+clock.offsets[k])%n
+            let mark = step(leg,gait,clock,swing,phase)
+            mark.at.z += hip.z-leg.home.z+travel/2.0-arc.lead
+            mark.at.y = leg.home.y+clearance*(mark.at.y-leg.home.y)
+            mark.fold = 0.0
+            leg.solve(rig,mut pose,mark)
+            targets.push(mark)
+        }
+        let frame = rig.angles_of(pose)
+        rig.apply(frame,mut pose)
+        for k in 0..2 { miss = std.f32.max(miss,pose.global[legs[k].hoof].p.distance(targets[k].at)) }
+        gap = std.f32.min(gap,closest(rig,pose).gap)
+        for v in frame { clip.angles.push(v) }
+        clip.roots.push(animation.Root { z: -(stride*i.to_f64()/n.to_f64()).to_f32() })
+    }
+    (move clip,miss,gap)
+}
