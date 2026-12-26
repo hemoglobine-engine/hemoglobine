@@ -58,7 +58,11 @@ The start screen (⇧⌘O) has the recent projects, the samples, and the games t
 
 ⌘K finds everything: buttons, projects, and each command that an agent has. A change of a level item goes into the level, with undo and a file. A change of another object only holds that object in the picture (`set_object`), until `free` gives it back to the game.
 
-Changes of a level live in the running game until Save writes the file. Start, Stop and opening another folder refuse while there are such changes; the same press of the person once more throws them away. An order of an agent through the tool `editor` never does. When a person closes the window, the changes go into the file of the level.
+Save (⌘S) submits unfinished fields together and writes the level after the game accepts them. If a value is invalid, correct it or press Escape to discard the edit. Start, Stop and opening another folder ask before discarding unsaved level changes. Only a person can repeat that action to discard them. Closing the editor window requests a final save for games it started offscreen.
+
+The Level panel pages through filtered results in groups of 300. Selecting an item reveals its page. The editor fetches large levels from current games in batches and waits for a complete revision before replacing the hierarchy.
+
+While a game started by the editor is open, the editor periodically copies its unsaved level to `out/editor-recovery/` in the project. Copies include edits the game has accepted. Unfinished fields and active drags can still be lost. The editor requests a copy at most once every five seconds and keeps a separate file for each level and session. Use **Show recovery copies** in the Level tools to inspect them. After a crash, compare the newest copy with the original level and keep a backup before replacing the original. The editor never loads a recovery copy automatically.
 
 Agents reach the same window with the tool `editor`: `state` says what the person has open and selected, `look` gives a picture of the window, and the other actions press the buttons that `EDITOR_ACTIONS` lists. None of them drags, types or clicks at a place. With `own` an agent gets an editor without a window for itself, and that one ends when the server of the agent is gone.
 
