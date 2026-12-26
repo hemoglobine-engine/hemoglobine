@@ -22,6 +22,7 @@ priv const MAX_CONTINUOUS_STEPS: u64 = 8
     pub axis_limits: u64 = 0
     pub root_limits: u64 = 0
     pub impact_limits: u64 = 0
+    pub redirected_stops: u64 = 0
     pub advance_limits: u64 = 0
     pub sampled_ground: u64 = 0
     pub ground_contact_fallbacks: u64 = 0
@@ -141,7 +142,9 @@ fn ShapeStore.time_of_touch(shapes: ShapeStore, first: MovingPart, second: Movin
         scratch.second.set_part(shapes, second.at(time))
         let gap = find_form_separation(mut scratch.first, mut scratch.second, std.f32.INFINITY)
         if gap.distance <= touch_distance + tolerance { return if pass == 0 { .FromStart } else { .At(time) } }
+        let before = scratch.sweeps.root_limits
         time = shapes.free_until(Parting { first, second, normal: gap.normal, distance: gap.distance, time, touch_distance }, limit, tolerance, mut scratch.sweeps)
+        if scratch.sweeps.root_limits != before { return .At(time) }
         if time >= limit { return .Never }
     }
     scratch.sweeps.axis_limits += 1
@@ -237,6 +240,26 @@ priv fn RigidBodies.find_meetings(mut bodies: RigidBodies) {
     bodies.meetings.sort_unstable_by { a, b => a.order(b) }
 }
 
+// The next carrier can push a follower outside its original broad-phase
+// box. Search that new corridor and keep a stable order for tied contacts.
+priv fn RigidBodies.redirected(bodies: RigidBodies, index: u64, carrier: u64, way: Way) -> Vec<u64> {
+    let body = bodies.slots[index].body
+    let leg = Way { from: way.from, to: way.to }
+    let margin = math.Vec3.splat(bodies.config.allowed_overlap)
+    let others: Vec<u64> = []
+    for k in 0..bodies.shapes.part_count(body.shape) {
+        let swept = bodies.shapes.box_of_way(bodies.shapes.moving_part(body, leg, k))
+        let box = math.Aabb { min: swept.min.sub(margin), max: swept.max.add(margin) }
+        for other in bodies.tree.search(box, body.filter.search_mask()) {
+            if other == carrier || other == index || bodies.joints.blocks(index, other) { continue }
+            if body.filter.meets(bodies.slots[other].body.filter) { others.push(other) }
+        }
+    }
+    others.sort_unstable()
+    others.dedup()
+    others
+}
+
 // The follower goes its way up to the first touch. From there on it goes with what it touched, so both lie to each other as they did then, and the next step finds their contact.
 // Box2D leaves its bullet at the place of the touch, which would be wrong beside a solid that goes on. On the rest of the way the follower can meet the next thing.
 priv fn RigidBodies.follow<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, start: u64, end: u64, mut scratch: Scratch) {
@@ -246,16 +269,42 @@ priv fn RigidBodies.follow<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBo
     for pass in 0..MAX_CONTINUOUS_STEPS {
         let nearest: f32 = 1.0
         let met: Option<u64> = .None
-        for i in start..end {
-            let leader = bodies.meetings[i].leader
-            if carrier == .Some(leader) { continue }
-            let .Some(time) = bodies.time_of_meeting(leader, index, way, nearest, mut scratch) else { continue }
-            nearest = time
-            met = .Some(leader)
+        let limits = scratch.sweeps.axis_limits + scratch.sweeps.root_limits
+        if carrier is .Some(current) {
+            let others = bodies.redirected(index, current, way)
+            for leader in others {
+                let .Some(time) = bodies.time_of_meeting(leader, index, way, nearest, mut scratch) else { continue }
+                nearest = time
+                met = .Some(leader)
+            }
+            // Sweep the actual carried leg. A chord from the original position
+            // to the final endpoint can cut through a wall or miss the turn.
+            if bodies.stop_carried(ground, solids, index, way.from, way.at(nearest), mut scratch) is .Some(stop) {
+                way.to = stop
+                break
+            }
+        } else {
+            for i in start..end {
+                let leader = bodies.meetings[i].leader
+                let .Some(time) = bodies.time_of_meeting(leader, index, way, nearest, mut scratch) else { continue }
+                nearest = time
+                met = .Some(leader)
+            }
         }
         let .Some(leader) = met else { break }
         let contact = way.at(nearest)
         carrier = met
+        if limits != scratch.sweeps.axis_limits + scratch.sweeps.root_limits {
+            way.to = contact
+            break
+        }
+        // The path of a lighter body later in the order is not yet settled.
+        // Do not follow it into an unchecked second collision.
+        if pass > 0 && bodies.meeting(index, leader).follower != index {
+            scratch.sweeps.redirected_stops += 1
+            way.to = contact
+            break
+        }
         // Carrying changes the rest of the path. Do not apply a path we will
         // never check, even if two carriers keep trading the same contact.
         if pass + 1 == MAX_CONTINUOUS_STEPS || nearest <= way.start {
@@ -270,7 +319,6 @@ priv fn RigidBodies.follow<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBo
     if !bodies.slots[index].body.is_awake { bodies.wake_slot(index) }
     bodies.slots[index].body.rotation = way.to.rotation
     bodies.slots[index].body.set_center(way.to.position)
-    bodies.stop_at_world(ground, solids, index, mut scratch)
     bodies.refresh_convex(index)
     bodies.refresh_bounds(index, 0.0)
     bodies.cover_way(index)
