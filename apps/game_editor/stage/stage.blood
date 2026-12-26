@@ -16,10 +16,20 @@ struct Stage {
     orbit: Orbit = Orbit {}
     // The camera goes to the object as soon as the game has said where it is.
     wants_frame: bool = false
+    options: HandleOptions = HandleOptions {}
     drag: Option<Drag> = .None
+    // The chosen things as they stood when the drag began, and what the person has typed since.
+    things: Vec<Thing> = []
+    typed: str = ""
+    // True while the game has not seen the last step of the drag.
+    has_news: bool = false
+    // Where a drag began that draws a box around what it chooses.
+    frame_from: Option<(f32, f32)> = .None
+    // The reports of `Editor.others`, for objects that no level has.
+    other_objects: Vec<inspection.ObjectReport> = []
 }
 
-enum StageMsg { Pointer(ui.InputEvent), SetMode(Mode), SetHandle(Handle), Frame }
+enum StageMsg { Pointer(ui.InputEvent), SetMode(Mode), SetHandle(Handle), Option(OptionMsg), Frame }
 
 // The event that the game sends with each picture.
 const FRAME_EVENT: str = "frame"
@@ -33,7 +43,11 @@ fn Editor.receive_stage(mut editor: Editor, move msg: StageMsg) {
     match move msg {
         .Pointer(event) => editor.handle_pointer(event)
         .SetMode(mode) => editor.set_mode(mode)
-        .SetHandle(handle) => { editor.stage.handle = handle }
+        .SetHandle(handle) => {
+            editor.drop_drag()
+            editor.stage.handle = handle
+        }
+        .Option(msg) => editor.stage.options.receive(move msg)
         .Frame => {
             editor.set_mode(.Inspect)
             editor.frame_object()
@@ -43,8 +57,9 @@ fn Editor.receive_stage(mut editor: Editor, move msg: StageMsg) {
 
 priv fn Editor.set_mode(mut editor: Editor, mode: Mode) {
     if editor.stage.mode == mode { return }
+    editor.drop_drag()
     editor.stage.mode = mode
-    editor.stage.drag = .None
+    editor.stage.frame_from = .None
     if mode == .Inspect { editor.take_camera() } else { editor.ask("set_camera", "{\"free\":true}", .Quiet) }
 }
 
@@ -83,6 +98,15 @@ fn Editor.project(editor: Editor, point: math.Vec3) -> Option<(f32, f32)> {
     let place = editor.stage.view.world_to_screen(point)
     if place.z <= editor.stage.view.cam.near { .None } else { .Some((place.x, place.y)) }
 }
+
+// Left, top, right and bottom of the box that a drag draws, in points of the picture.
+fn Stage.frame_box(stage: Stage) -> Option<(f32, f32, f32, f32)> {
+    let .Some((x, y)) = stage.frame_from else { return .None }
+    if !stage.pointer.has_moved { return .None }
+    .Some((std.f32.min(x, stage.pointer.x), std.f32.min(y, stage.pointer.y), std.f32.max(x, stage.pointer.x), std.f32.max(y, stage.pointer.y)))
+}
+
+fn Editor.is_in_area(editor: Editor, point: math.Vec3, area: (f32, f32, f32, f32)) -> bool { if editor.project(point) is .Some((x, y)) { x >= area.0 && y >= area.1 && x <= area.2 && y <= area.3 } else { false } }
 
 fn Editor.pointer_ray(editor: Editor) -> math.Ray { editor.stage.view.screen_to_ray(editor.stage.pointer.x, editor.stage.pointer.y) }
 
@@ -123,6 +147,14 @@ fn Editor.frame_object(mut editor: Editor) {
 
 // The middle and the length across of what is selected.
 priv fn Editor.selected_bounds(editor: Editor) -> Option<(math.Vec3, f32)> {
+    if editor.others.len() > 0 {
+        let bounds = math.Aabb.EMPTY
+        for thing in editor.chosen_things() {
+            let whole = thing.item.world_bounds()
+            bounds = bounds.expand(whole.min).expand(whole.max)
+        }
+        if !bounds.is_empty() { return .Some((bounds.center(), bounds.max.sub(bounds.min).length())) }
+    }
     if editor.object is .Some(object) { return .Some((inspection.to_point(object.center), inspection.to_point(object.size).length())) }
     let .Some(row) = editor.marked_row() else { return .None }
     let (low, high) = (math.Vec3.splat(std.f32.INFINITY), math.Vec3.splat(-std.f32.INFINITY))
@@ -145,10 +177,12 @@ fn Editor.draw_stage(editor: Editor, mut v: ui.View<Msg>) {
         let size = ui.Size { w: area.w, h: area.h }
         v.col("picture", ui.Box { style: place, w: .Fill, h: .Fill }) { mut v => v.image("image", size, ui.ImageId.external(picture_slot())) }
         if editor.stage.mode == .Inspect {
+            editor.draw_marks(mut v, place, size)
             v.col("handles", ui.Box { style: place, w: .Fill, h: .Fill }) { mut v => v.canvas("canvas", size) { mut canvas, _ => editor.draw_handles(mut canvas) } }
+            if editor.stage.handle != .Select { v.row("tools", ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(8.0) }), w: .Hug, h: .Hug }) { mut v => editor.draw_tools(mut v) } }
             let text = editor.drag_text()
             if text != "" {
-                v.row("drag", ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(12.0) }), h: .Hug }) { mut v =>
+                v.row("drag", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: 12.0, top: 50.0, right: 12.0, bottom: 0.0 } }), h: .Hug }) { mut v =>
                     v.row("chip", ui.Box { style: v.style(ui.Style { bg: .Some(faded(WINDOW, 0.86)), radius: 6.0, pad: ui.Insets.xy(10.0, 5.0) }), w: .Hug, h: .Hug }) { mut v => word(mut v, "text", text, TEXT_SIZE, INK, ui.FACE_TABULAR_MONO) }
                 }
             }
@@ -161,7 +195,13 @@ fn Editor.draw_stage(editor: Editor, mut v: ui.View<Msg>) {
 // The arrow tool leaves the keys to the window, all but Backspace. A key of the whole window comes before the text field that has the focus,
 // so there Backspace would delete the object instead of a letter.
 priv fn Editor.stage_reply(editor: Editor, move event: ui.InputEvent) -> ui.Reply<Msg> {
-    if event.kind is .Key { .. } && event.mods.cmd { return .Pass }
+    let is_key = event.kind is .Key { .. } | .Text { .. } | .KeyUp { .. }
+    // While a handle is held, all keys are numbers for it.
+    if is_key && editor.stage.drag.is_some() { return if event.mods.cmd { .Take } else { .Send(.Stage(.Pointer(move event))) } }
+    if event.kind is .Key { key, .. } && event.mods.cmd {
+        if editor.stage.mode == .Inspect && editor.panels.level.list.is_some() { for wanted in row_keys(true) { if wanted.key == key && wanted.mods == event.mods { return .Send(wanted.msg.clone()) } } }
+        return .Pass
+    }
     if editor.stage.mode == .Inspect {
         if event.kind is .Key { key: .Backspace, .. } && event.mods == (ui.Mods {}) { return .Send(.Level(.Delete)) }
         if event.kind is .Key { .. } || event.kind is .Text { .. } || event.kind is .KeyUp { .. } { return .Pass }
