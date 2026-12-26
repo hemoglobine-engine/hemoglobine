@@ -6,9 +6,11 @@ namespace first_person_reload
 // two-sided guard, the closed fists protect the chin from the front.
 // POSE-2: both legs support each task, both arms have the same goal
 // for surrender and guard. No external object, grip or contact.
-@derive(std.Json) pub struct SignalSource { pub kind: str }
+@derive(std.Json) pub struct SignalSource {
+    pub kind: str, pub item: str = "", pub grip: str = "", pub mark: str = ""
+}
 
-@derive(Copy) priv struct SignalArm {
+@derive(Copy) struct SignalArm {
     limb: u64, offset: math.Vec3, q: math.Quat, digits: compendium_hand.Fingers
 }
 
@@ -26,10 +28,10 @@ priv fn signal_arm(body: compendium_run.Body, mut arms: Arms, start: armature.Po
     let lower = rig.bones[limb.end.to_u64()].offset.length()
     let chin = rig.site_at(start, rig.site("chin")?).p
     let outside = if hand.right { math.Vec3.X } else { math.Vec3.NEG_X }
-    let guard = name == "guard_fists"
+    let guard = name == "guard_fists" || name == "guard_knife" || name == "creep_knife"
     let facing = if guard { outside.neg() } else { math.Vec3.NEG_Z }
-    let digits = if guard { signal_fist(rig, hand, false, skin)? } else { hand.relaxed() } // HAND-11
-    if !guard { for i in 1..5 { digits.flex[i] = [0.0; 3] } } // HAND-1 explicit open signal
+    let digits = if name == "guard_fists" { signal_fist(rig, hand, false, skin)? } else { hand.relaxed() } // HAND-11
+    if name != "guard_fists" { for i in 1..5 { digits.flex[i] = [0.0; 3] } } // HAND-1 explicit open signal
     let pose = start.clone()
     let base = rig.angles_of(start)
     let best = std.f32.INFINITY
@@ -54,7 +56,11 @@ priv fn signal_arm(body: compendium_run.Body, mut arms: Arms, start: armature.Po
 
 pub fn signal(kit: authoring.Kit, source: SignalSource, table: str, name: str, skin: (armature.Pose) -> bool) -> Palms needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
     if source.kind == name && (name == "point" || name == "finger_pistol") { return point_signal(kit, table, name, skin)? }
-    if source.kind != name || (name != "hands_up" && name != "stop_signal" && name != "guard_fists") {
+    let blade = name == "guard_knife" || name == "creep_knife"
+    if blade && (source.item != "knife" || source.grip != "stab" || source.mark != "tip") {
+        fail data_tables.make_error("Missing measured knife grip or tip")
+    }
+    if source.kind != name || (!blade && name != "hands_up" && name != "stop_signal" && name != "guard_fists") {
         fail data_tables.make_error("Unsupported signal $name")
     }
     let rig: view armature.Skeleton = kit.rig
@@ -64,9 +70,18 @@ pub fn signal(kit: authoring.Kit, source: SignalSource, table: str, name: str, s
     let left = compendium_hand.Hand.of(rig, "l")?
     let right = compendium_hand.Hand.of(rig, "r")?
     let stand = compendium_run.Standing {}
-    let start = stand.pose(body, gait)?
+    // POSE-9. The creeping guard keeps its feet; UPPER-15 half squat.
+    let crouch: Option<compendium_run.LowStance> = if name == "creep_knife" { .Some(compendium_run.LowStance.planted(body, gait, 90.0)?) } else { .None }
+    let start = if crouch is .Some(low) { low.loaded(body, gait, stand)? } else { stand.pose(body, gait)? }
     let hands: Vec<SignalArm> = [signal_arm(body, mut arms, start, name, left, skin)?]
-    if name != "stop_signal" { hands.push(signal_arm(body, mut arms, start, name, right, skin)?) }
+    let knife: Option<HeldBar> = .None
+    let part: u64 = 0
+    if blade {
+        let (h, grip) = knife_guard(kit, body, mut arms, start, right, source, skin)?
+        hands.push(h)
+        knife = .Some(grip)
+        part = HandlePlan.of(right, kit.props[kit.prop(source.item)?], source.grip, false)?.part
+    } else if name != "stop_signal" { hands.push(signal_arm(body, mut arms, start, name, right, skin)?) }
     let seconds = compendium_run.IDLE_PERIOD
     let steps = std.f64.round(seconds * FRAMES_A_SECOND.to_f64()).to_u64()
     let clip = animation.Clip {
@@ -76,14 +91,31 @@ pub fn signal(kit: authoring.Kit, source: SignalSource, table: str, name: str, s
     }
     let (error, worst) = (0.0f32, 0.0f32)
     let crossing: u64 = 0
+    let depth = 0.0f32
+    let lost: u64 = 0
+    if knife is .Some(grip) {
+        clip.held.push(held_prop(source.item, kit.hand("r")?, 0.0, seconds.to_f32(), grip.wrist.inverse()))
+    }
     arms.playing = true
     // TIME-3/6 as for the hip support. Prime the elbow spring.
     let prime = std.f32.round(FRAMES_A_SECOND / BREATHS_A_SECOND).to_u64()
     stand.advance(seconds - prime.to_f64() / FRAMES_A_SECOND.to_f64())
     for i in 0..steps + prime {
         if i == prime { stand = compendium_run.Standing {} }
-        let pose = stand.pose(body, gait)?
+        let pose = if crouch is .Some(low) { low.loaded(body, gait, stand)? } else { stand.pose(body, gait)? }
         let angles = rig.angles_of(pose)
+        if crouch.is_some() {
+            // RIG-5. The UPPER-6 neck correction can exceed the
+            // smaller upper neck's cone in the UPPER-15 squat.
+            // Preserve the solved gaze on the head after projection.
+            let head = body.head.to_u64()
+            let neck = rig.bones[head].parent
+            let wanted = pose.global[head].q
+            rig.clamp_bone(mut angles, neck.to_u64())
+            rig.apply_bone(angles, mut pose, neck)
+            rig.bones[head].angles(pose.global[neck.to_u64()].q.conjugate().mul(wanted).normalize_or_identity(), mut angles)
+            rig.clamp_bone(mut angles, head)
+        }
         for h in hands {
             if h.limb == arms.left { left.write(rig, h.digits, mut angles) } else { right.write(rig, h.digits, mut angles) }
             // UPPER-6: keep weight transfer and sway, counter the chest lift.
@@ -101,6 +133,16 @@ pub fn signal(kit: authoring.Kit, source: SignalSource, table: str, name: str, s
             rig.apply(angles, mut pose)
             if !skin(pose) { fail data_tables.make_error("RIG-8: digits cross in the $name hold") }
         }
+        if knife is .Some(grip) {
+            rig.apply(angles, mut pose)
+            let item: view grip.Prop = kit.props[kit.prop(source.item)?]
+            let g = right.grasp(rig, pose, grip.wrist, item, part)
+            let at = pose.global[right.wrist.to_u64()].mul(grip.wrist.inverse())
+            let tip = at.point(item.point(source.mark)?.p)
+            let center = at.point(item.point("center")?.p)
+            if !g.valid() || tip.z >= center.z || tip.y < center.y { lost += 1 }
+            depth = std.f32.max(depth, std.f32.max(g.depth, g.skin_depth))
+        }
         for value in angles { clip.angles.push(value) }
         clip.roots.push(animation.Root {})
     }
@@ -113,6 +155,10 @@ pub fn signal(kit: authoring.Kit, source: SignalSource, table: str, name: str, s
         POLE_SOURCE
     ]
     if name == "guard_fists" { for h in hands { report.push("HAND-3: ${h.digits.spread[2]} degree base spread, 20 degree maximum (NO SOURCE)") } }
-    let is_solved = crossing == 0 && worst <= 1.0 && arms.longest <= REACH_SHARE && error < EXACT && arms.error < EXACT
+    if knife.is_some() {
+        report.push("HAND-5/6: knife maximum depth ${depth * 1000.0} mm, $lost failed holds or tip directions")
+        if crouch.is_some() { report.push("UPPER-15: planted half squat. POSE-9: hands in front") }
+    }
+    let is_solved = lost == 0 && crossing == 0 && worst <= 1.0 && arms.longest <= REACH_SHARE && error < EXACT && arms.error < EXACT
     Palms { clip: move clip, report: move report, is_solved }
 }
