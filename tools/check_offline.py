@@ -66,7 +66,9 @@ def main():
     report = folder / "results.txt"
     report.write_text(f"baseline {base}\ncheckout {head}\n")
 
-    def run(name, *words, extra=None):
+    superseded = []
+
+    def run(name, *words, extra=None, parallel_link=False):
         log = folder / (name + ".log")
         with log.open("w") as output:
             try:
@@ -76,9 +78,20 @@ def main():
                 print(problem, file=output)
                 ok = False
         with reporting:
-            if not ok:
+            # Blood can supersede one build when two entries use the same
+            # compiler input. Preserve its log and retry only that diagnostic,
+            # once the parallel links have all finished.
+            status = "pass" if ok else "FAIL"
+            if not ok and parallel_link and re.fullmatch(
+                r"error: source was superseded by a newer owner \(pid [0-9]+, build\)",
+                log.read_text(errors="replace").strip(),
+            ):
+                log = log.rename(folder / (name + ".superseded.log"))
+                superseded.append(name)
+                status = "retry"
+            elif not ok:
                 failed.append(name)
-            line = f"{'pass' if ok else 'FAIL'} {name}  {log}"
+            line = f"{status} {name}  {log}"
             with report.open("a") as output:
                 print(line, file=output)
             print(line, flush=True)
@@ -133,13 +146,16 @@ def main():
             run(f"windows-{tag}", blood, "build", entry, "--target", TARGET, "-o", folder / f"{name}.exe",
                 extra=windows_env)
     if not args.check_only:
-        def link(entry):
-            return run(entry, blood, "build", entry, "-o", folder / entry)
+        def link(entry, parallel_link=True):
+            return run(entry, blood, "build", entry, "-o", folder / entry,
+                       parallel_link=parallel_link and args.link_jobs > 1)
 
         selected = dict.fromkeys(args.native_program or programs)
         native_entries = [entry for entry in selected if entry != "check_scenes.main"]
         with ThreadPoolExecutor(max_workers=min(args.link_jobs, os.cpu_count() or 1)) as pool:
             list(pool.map(link, native_entries))
+        for entry in sorted(superseded):
+            link(entry, parallel_link=False)
     if git("rev-parse", "HEAD") != head or git("status", "--porcelain"):
         failed.append("checkout changed during compilation")
     if failed:
