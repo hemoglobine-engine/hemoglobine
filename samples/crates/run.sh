@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the sample and starts it. It needs Blood 0.0.22 ($BLOOD, or blood on the PATH).
-# ./run.sh --yard adds four powered conveyors and widens the camera.
+# ./run.sh --yard adds 576 powered rollers and 12 crates across four conveyors.
 # ./run.sh --help lists controls and script options.
 set -euo pipefail
 cd "$(dirname "$0")"
