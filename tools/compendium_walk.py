@@ -34,15 +34,24 @@ def requests(data):
             yield speed, dt, turn
 
 
-def reference(walk, rig, options, count):
+def footprint(walker, gait):
+    phase = walker.phase
+    return (phase, *(phase + shift - math.floor(phase + shift) < gait.duty or
+                     (side, math.floor(phase + shift)) in walker.stay for side, shift in (("l", 0), ("r", 0.5))))
+
+
+def reference(walk, rig, options, count, prints):
     if options.request:
         walker = walk.Walker(rig)
         controls = json.loads(options.request.read_bytes())
-        initial = walker.step(controls.get("initial", 0.0), 0.0)[0]
+        initial, gait = walker.step(controls.get("initial", 0.0), 0.0)
         if "initial" in controls:
+            prints.append(footprint(walker, gait))
             yield initial
         for request in requests(controls):
-            yield walker.step(*request)[0]
+            joints, gait = walker.step(*request)
+            prints.append(footprint(walker, gait))
+            yield joints
     else:
         if options.run_speed:
             import run
@@ -89,6 +98,51 @@ def vectors(walk, actual, ref):
         yield "upper_" + side, xyz(arm["upper"]), walk.unit(walk.sub(ref["elbow_" + side], ref["shoulder_" + side]))
 
 
+def check_prints(frames, prints, playback):
+    import check
+    from animator_report import support
+
+    count = len(frames)
+    peak = 0
+    for k, side in enumerate("lr"):
+        planted = None
+        for i, (frame, planned) in enumerate(zip(frames, prints, strict=True)):
+            leg = frame["legs"][k]
+            if leg["stands"] != planned[k + 1]:
+                raise ValueError(f"FEET-3 {side} contact differs from Walker.step at {i}")
+            if leg["stands"]:
+                if planted is not None:
+                    turn = abs(math.degrees(leg["yaw"] - planted))
+                    if i and frames[i-1]["legs"][k]["stands"] and turn > 1e-10:
+                        raise ValueError(f"MOVE-4 {side} planted yaw changed by {turn} degrees at {i}")
+                    peak = max(peak, turn)
+                planted = leg["yaw"]
+    print(f"MOVE-4 largest change between prints {peak:.8g} degrees")
+    if peak > 75 + 1e-10:
+        print("FAIL  MOVE-4  more than 75 degrees in one step")
+        return 1
+    if not playback:
+        return 0
+
+    motion = json.loads(playback.read_bytes())
+    spans, remainder = divmod(len(motion["frames"]) - 1, count - 1)
+    if remainder or not spans or motion["loop"]:
+        raise ValueError("Expected a complete non-looping export including every key")
+    # Preserve contact endpoints at the exact recorded keys, including
+    # one-key contacts. Phase interpolation only measures the endpoint error.
+    motion["playback"] = []
+    for i in range(len(motion["frames"])):
+        a, part = divmod(i, spans)
+        b = a + int(part > 0)
+        phase = prints[a][0] + math.remainder(prints[b][0] - prints[a][0], 1) * part / spans
+        motion["playback"].append(dict(gait="walk", phase=phase, planned_l=prints[a][1] and prints[b][1],
+                                       planned_r=prints[a][2] and prints[b][2]))
+    if not isinstance(motion["ground"], list):
+        ground = {key + "_" + s: motion["ground"] for s in "lr" for key in ("heel", "ball", "toe")}
+        motion["ground"] = [ground] * len(motion["frames"])
+    return support(vars(check), motion, False)
+
+
 def compare(walk, args):
     sheet = json.loads(args.rig.read_bytes())
     # walk.Rig takes the dimensions of the sole. The measured toe hinge
@@ -102,7 +156,8 @@ def compare(walk, args):
         raise ValueError("Missing samples from measured rig trace")
     worst = {}
     measured = {}
-    for i, pair in enumerate(zip(frames, reference(walk, rig, args, len(frames)), strict=True)):
+    prints = []
+    for i, pair in enumerate(zip(frames, reference(walk, rig, args, len(frames), prints), strict=True)):
         for name, plan, expected in vectors(walk, *pair):
             delta = math.dist(plan, expected)
             if not math.isfinite(delta):
@@ -122,7 +177,8 @@ def compare(walk, args):
     for name, (delta, frame) in sorted(worst.items()):
         if not math.isclose(delta, 0.0, abs_tol=1e-10):
             print(f"{name} differs by {delta:.9g} at frame {frame}")
-    return int(peak[0] > 1e-10)
+    status = check_prints(frames, prints, args.playback) if args.request else 0
+    return status or int(peak[0] > 1e-10)
 
 
 def main():
@@ -134,8 +190,11 @@ def main():
     source.add_argument("--run-speed", type=float, help="Run against the reference with its toe hinge on the sole")
     source.add_argument("--request", type=Path)
     parser.add_argument("--adapted", type=Path, help="Report changes after applying the measured hinge")
+    parser.add_argument("--playback", type=Path, help="Compare all FEET-3 endpoints in an action body dump")
     parser.add_argument("trace", type=Path)
     args = parser.parse_args()
+    if args.playback and not args.request:
+        parser.error("--playback needs a dynamic walk request")
     with tempfile.TemporaryDirectory() as directory:
         code = unpack(args.book, Path(directory))
         sys.path.insert(0, str(code))
