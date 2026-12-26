@@ -33,17 +33,19 @@ fn build_panel() -> Panel {
 
 priv fn BuildDocument.load(project: workbench.Project) -> BuildDocument needs { std.sys.Fs } {
     let name = workbench.BUILD_PROFILES_FILE
-    let path = "${project.folder}/$name"
     let doc = BuildDocument { project: project.folder.clone(), profiles: workbench.BuildProfiles.new(project.package), sdk: workbench.WINDOWS_SDK }
-    try {
-        if std.sys.Fs.exists(path)? {
-            let bytes = std.sys.Fs.read(path)?
-            doc.profiles = std.json.decode_bytes<workbench.BuildProfiles>(bytes)?
+    match workbench.profile_source(project.folder) {
+        .Err(reason) => { doc.problem = move reason }
+        .Ok(.None) => {}
+        .Ok(.Some(bytes)) => {
+            doc.profiles = std.json.decode_bytes<workbench.BuildProfiles>(bytes) catch {
+                std.json.Bad { field, .. } => {
+                    doc.problem = "Cannot read ${field ?? "the profiles"} in $name. Repair the file and reload."
+                    return move doc
+                }
+            }
             doc.original = .Some(move bytes)
         }
-    } catch {
-        std.json.Bad { field, .. } => { doc.problem = "Cannot read ${field ?? "the profiles"} in $name. Repair the file and reload." }
-        std.sys.IoError { kind, .. } => { doc.problem = "$name: ${kind.message()}" }
     }
     doc
 }
@@ -96,6 +98,17 @@ priv fn Editor.unsaved_build_assets(editor: Editor, folder: str) -> bool {
     panels.timeline.project == folder && (panels.timeline.changed || panels.timeline.editing)
 }
 
+// A failed preflight has no background job. Keep its path and reason in
+// the same panel as job output, replacing a previous success message.
+priv fn Editor.build_refused(mut editor: Editor, index: u64, reason: str) {
+    editor.panels.build.documents[index].job = .None
+    editor.panels.build.documents[index].failed = true
+    editor.panels.build.documents[index].state = "Build could not start"
+    editor.panels.build.documents[index].log = reason.clone()
+    editor.panels.build.documents[index].show_all = false
+    editor.refuse(reason)
+}
+
 fn Editor.receive_build(mut editor: Editor, mut bench: workbench.Workbench, move msg: BuildMsg) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
     if !editor.is_open(BUILD) || editor.serves_agent || editor.is_headless { return }
     let .Some(index) = editor.project else { return }
@@ -134,11 +147,17 @@ fn Editor.receive_build(mut editor: Editor, mut bench: workbench.Workbench, move
             editor.say("Saved both build profiles")
         }
         .Package => {
-            if editor.asset_edit_problem() is .Some(reason) { return editor.refuse(reason) }
-            if editor.unsaved_build_assets(folder) { return editor.refuse("Finish or reset the current asset edits before building.") }
+            if editor.asset_edit_problem() is .Some(reason) { return editor.build_refused(at, reason) }
+            if editor.unsaved_build_assets(folder) { return editor.build_refused(at, "Finish or reset the current asset edits before building.") }
+            match workbench.profile_source(folder) {
+                .Err(reason) => return editor.build_refused(at, reason)
+                .Ok(before) => if before != editor.panels.build.documents[at].original {
+                    return editor.build_refused(at, "build_profiles.json changed outside this panel. Review your edits, then use Reset to reload the saved profiles.")
+                }
+            }
             let doc: view BuildDocument = editor.panels.build.documents[at]
             match bench.pack_profile(index, doc.target, doc.profiles.for_target(doc.target), doc.sdk, doc.runtime) {
-                .Err(reason) => editor.refuse(reason)
+                .Err(reason) => editor.build_refused(at, reason)
                 .Ok(number) => {
                     editor.panels.build.documents[at].running = true
                     editor.panels.build.documents[at].job = .Some(number)
@@ -210,6 +229,7 @@ priv fn Editor.draw_build(editor: Editor, mut v: ui.View<Msg>) {
         else {
             text_button(mut v, "package", "Build ${profile.destination(doc.target)}", .Strong, .Build(.Package), .Fill)
             note(mut v, "package-help", "Uses the current profile and saved project files. Compiles shaders and leaves existing packages in place.")
+            if doc.changed && !win { note(mut v, "unsaved-profile", "Save profiles to use these settings with tools/app.sh --profile.") }
         }
     } else { text_button(mut v, "stop", "Stop build", .Plain, .Build(.Stop)) }
     if doc.state != "" {
