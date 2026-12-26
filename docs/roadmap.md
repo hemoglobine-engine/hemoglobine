@@ -274,12 +274,12 @@ These ranges are reserved, with the same numbers for vertex, fragment and comput
 | Materials | 16, 17 | 24 to 31 | 0, 1 |
 | Cascades, beside the slots above | 19 | 34, 35 | 2 |
 | Clustered lamps, beside the slots above | | 37 to 39 | 3 |
-| Probes | 23, 24 | 40 to 47 | 4 |
+| Probes | 23, 24, diffuse grid 30 | 40, 41, diffuse colour 42, distance moments 43, reserved 44 to 47 | 4 |
 | Atmosphere | 25 | 48 to 51, 58, 59 | 5 |
 | Fog volumes | 26, 27 | 52 to 55 | 6 |
 | Ambient occlusion and contact shadows | NearLight 28 | Previous visibility 56, current visibility 57 | 7 reserved |
 
-Buffer 30 and the textures 21 to 23 and from 60 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
+Textures 21 to 23 and from 60 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
 
 ## The editor
 
@@ -505,3 +505,11 @@ An iteration that adds a module or a dependency writes the needed rows for `docs
 Pass `--windows-sdk "$HOME/.local/share/hemoglobine/windows-sdk"` to link the AI sample for Windows too. The linker must be on the path. Pass `--check-only` to skip the native app and sample links. These checks leave picture quality, frame times, audio and input unmeasured.
 
 `tools/checkpoint.sh 0 --against COMMIT` plays the samples without a window, before and after, and compares the pictures. It writes the times of each part of a frame with all workers and with one.
+
+## Diffuse light in a room
+
+The room sample accepts `--bounce`. After placing the static models, call `Renderer.build_probes` with a `probe_light.Grid` in world metres. Each dimension takes 2 to 32 samples. The first frame fills all layers. During continuous rendering a change of sun or sky updates one layer per frame until the whole field catches up. A still sky reuses the textures. A camera cut or separate picture can request a full update. The contribution fades over one spacing outside the grid.
+
+The implementation follows the visibility idea in [Majercik et al., Dynamic Diffuse Global Illumination with Ray-Traced Irradiance Fields](https://research.nvidia.com/publication/2019-05_dynamic-diffuse-global-illumination-ray-traced-irradiance-fields). Each point stores six lobes of cosine-weighted colour and the first two distance moments. Slang compute traces 64 directions per probe on both backends. A stackless triangle tree uses buffers 2 and 3 and writes textures 0 and 1 in this pass. The opaque lighting pass reads the field at buffer 30 and textures 42 and 43. Disabled grids bind the normal texture to both read slots with zero strength.
+
+This is one diffuse bounce of the sun, sky approximation and static emission. It uses vertex colours and material factors. Texture maps, glass, alpha masks, moving or posed models, custom geometry and local lamps do not participate in the trace. Workers transform the first level of each static mesh. The scene may contain at most 1,048,576 such triangles. Rebuild the field after a static change or call `renderer.diffuse.clear()` at level teardown. A failed validation leaves the previous field intact. The room grid and ray budget are initial tuning choices with no source. A visual pass and timings are still needed.
