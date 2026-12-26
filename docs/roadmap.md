@@ -110,8 +110,8 @@ Vertex buffers:
 | 1 | Streaks or rings | `effects_view` | `effects_view` |
 | 1 | Cells of an area | `indicators` | `area_fill` |
 | 1 | Lines | `line_renderer` | `line_renderer` |
-| 1 | Corners of the lake | `water_view` | `lake` |
-| 1 | Rain or snow | `weather_view` | `falling_weather` |
+| 4 | Corners of the lake | `water_view` | `lake` |
+| 4 | Rain or snow | `weather_view` | `falling_weather` |
 | 2 | Views of the sky light | `skylight` | `falling_weather` |
 | 1, 2 | Tufts, style | `plants_view` | `grass` |
 | 1, 2, 3 | Corners, bones, light and colours | `portrait` | `portrait` |
@@ -313,7 +313,7 @@ A slot is declared at the level of the file, never on a parameter of an entry po
 - Two things in one slot of one entry point stop the compiler of Metal. Nothing finds them for Vulkan.
 - Metal counts the slots of the vertex shader and those of the fragment shader apart, and Vulkan does not. So in one pipeline a number of a buffer, or of a texture, means the same thing in both shaders. If the vertex shader has its corners in buffer 2, the fragment shader cannot have constants there: Vulkan could not make the pipeline. Nothing finds this, because `spirv-val` sees one entry point at a time.
 - The pipelines of `flat_renderer` that draw models also keep this rule for their buffers among each other, so one layout can serve them all.
-- Two shaders that are still in Metal break the rule, and need another number for the vertex buffer when they move to Slang: `lake` has its corners in buffer 1, and `falling_weather` its rain or snow. In both the fragment shader has the colours of the sky there.
+- The lake corners and the rain or snow use vertex buffer 4. Both pipelines use fragment buffer 1 for the sky colors.
 
 ### Layouts
 
