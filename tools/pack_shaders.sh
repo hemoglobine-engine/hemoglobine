@@ -25,13 +25,14 @@ for name in $(find modules -name '*.blood' -exec sed -n 's/.*\.library("\([a-zA-
 done
 # Compile the same joined libraries that the platform sees, including struct size checks.
 find "$output/libraries" -name '*.metal' -print0 | xargs -0 -n 1 -P 4 sh -c 'xcrun metal -Wno-unused-function -Wno-unused-const-variable -c "$1" -o "$1.air"' metal
-find "$output/compiled_shaders" -name '*.spv' -print0 | xargs -0 -n 1 -P 4 spirv-val --target-env vulkan1.3 --scalar-block-layout
+find "$output/compiled_shaders" "$output/vulkan" -name '*.spv' -print0 | xargs -0 -n 1 -P 4 spirv-val --target-env vulkan1.3 --scalar-block-layout
 shopt -s nullglob
 libraries=("$output"/libraries/*.metal)
 metal=("$output"/compiled_shaders/*.metal)
 spirv=("$output"/compiled_shaders/*.spv)
-if [ "${#libraries[@]}" -eq 0 ] || [ "${#spirv[@]}" -eq 0 ] || [ "${#metal[@]}" -ne "${#spirv[@]}" ]; then
+rewritten=("$output"/vulkan/*.spv)
+if [ "${#rewritten[@]}" -eq 0 ] || [ "${#libraries[@]}" -eq 0 ] || [ "${#spirv[@]}" -eq 0 ] || [ "${#metal[@]}" -ne "${#spirv[@]}" ]; then
     echo "Incomplete shader pack in $output" >&2
     exit 1
 fi
-echo "Compiled ${#libraries[@]} Metal libraries and validated ${#spirv[@]} Slang entry points for both targets in $output"
+echo "Compiled ${#libraries[@]} Metal libraries and validated ${#spirv[@]} Slang entry points for both targets plus ${#rewritten[@]} rewritten Vulkan modules in $output"
