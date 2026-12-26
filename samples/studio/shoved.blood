@@ -1,0 +1,100 @@
+namespace studio
+
+@derive(std.Json) priv struct PairDistance { time: f32, left: f32, right: f32 }
+
+priv fn contact_event(clip: animation.Clip, mark: str) -> f32 fails { data_tables.DataError } {
+    match clip.event_time(mark) {
+        .Some(time) => time
+        .None => fail data_tables.make_error("${clip.name}: missing $mark")
+    }
+}
+
+// USE-7. The actors stand opposite one another. Derive the separation
+// from the two surface points, then keep it fixed throughout contact.
+priv fn check_pair(kit: authoring.Kit, body: compendium_run.Body, skin: FloorSkin, source: first_person_reload.PalmSource, actor: animation.Clip, victim: animation.Clip, folder: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let (a, b) = source.chest()?
+    let l = rig.hands[kit.hand("l")?].palm
+    let r = rig.hands[kit.hand("r")?].palm
+    let contact = contact_event(actor, "contact")?
+    let release = contact_event(actor, "release")?
+    let hit = rig.rest_pose()
+    let pose = rig.rest_pose()
+    victim.pose_at(rig, contact, mut pose)
+    let spine = body.spine[body.spine.len() - 1]
+    let x = pose.global[spine.to_u64()].p.x + (a.p.x + b.p.x) / 2.0
+    let left = skin.front(rig, pose, x - a.p.x, a.p.y)?
+    let right = skin.front(rig, pose, x - b.p.x, b.p.y)?
+    let z = (a.p.z + b.p.z + left.at(rig, skin, pose).z + right.at(rig, skin, pose).z) / 2.0
+    let place = armature.Transform { p: math.Vec3.new(x, 0.0, z), q: math.Quat.from_axis_angle(math.Vec3.Y, std.f32.PI) }
+    let rows: Vec<PairDistance> = []
+    let gap = 0.0f32
+    let spans = std.f32.round((release - contact) / std.f32.min(actor.step, victim.step)).to_u64()
+    for i in 0..=spans {
+        let time = contact + (release - contact) * i.to_f32() / spans.to_f32()
+        actor.pose_at(rig, time, mut hit)
+        victim.pose_at(rig, time, mut pose)
+        let dl = rig.site_at(hit, l).p.distance(place.point(left.at(rig, skin, pose)))
+        let dr = rig.site_at(hit, r).p.distance(place.point(right.at(rig, skin, pose)))
+        rows.push(PairDistance { time, left: dl, right: dr })
+        gap = std.f32.max(gap, std.f32.max(dl, dr))
+    }
+    if flag("--trace") { std.sys.write_text("$folder/shoved.pair.json", std.json.encode(rows))? }
+    std.sys.Stdio.eprintln("USE-7: at $x, $z, both palms on chest for ${rows.len()} samples, worst gap ${1000.0 * gap} mm")
+    gap <= 0.002
+}
+
+fn compile_shoved(assets: str, rig: armature.Skeleton, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    if name != "shoved" { fail data_tables.make_error("$name: expected shoved") }
+    let kit = authoring.Kit {
+        rig: rig.clone(), style: authoring.Style { groups: [], postures: [] }
+        gestures: grip.Gestures { all: [] }, props: []
+    }
+    let source: first_person_reload.PalmSource = data_tables.load("$assets/animation/compendium/shove.json")?
+    let actor = build_palms(assets, kit, source, "shove")?
+    for line in actor.report { std.sys.Stdio.eprintln(line) }
+    let contact = contact_event(actor.clip, "contact")?
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let skin = FloorSkin.load(assets, body)?
+    let back = skin.back_impact(body, gait)?
+    let tip = body.tip(gait, back, math.Vec3.Z)?
+    let hands = skin.palms(body)
+    let step = compendium_run.LOSS_STEP.to_f32()
+    let first = std.f32.round(contact / step).to_u64()
+    let last = first + tip.turns.len() - 1
+    let count = std.f32.round(actor.clip.duration() / step).to_u64() + 1
+    if last >= count || first.to_f32() * step != contact { fail data_tables.make_error("TIME-13: actor clock and impact marks do not agree") }
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false
+        step, width: rig.dofs.len(), count
+        angles: [], roots: [], events: actor.clip.events.clone(), held: [], contacts: []
+    }
+    let finish = tip.frame(body, last - first)
+    skin.support_fall(body, mut finish, math.Vec3.Z, hands, last - first)
+    let rest = body.downed(gait, finish, false)
+    for i in 0..count {
+        let pose = if i < first {
+            // UPPER-6 and 7. End the approach at the start of the JUMP-8 tip.
+            let stand = compendium_run.Standing {}
+            stand.advance(-(first - i).to_f64() * compendium_run.LOSS_STEP)
+            stand.pose(body, gait)?
+        } else if i <= last {
+            let fallen = tip.frame(body, i - first)
+            skin.support_fall(body, mut fallen, math.Vec3.Z, hands, i - first)
+            move fallen
+        } else {
+            rest.pose(body, (i - last).to_f64() * compendium_run.LOSS_STEP / rest.duration())?
+        }
+        for angle in rig.angles_of(pose) { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    let paired = check_pair(kit, body, skin, source, actor.clip, clip, folder)?
+    let landing = skin.check_impact(body, clip, first, folder)?
+    let (overlaps, hip_only) = body.capsule_report(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    if hip_only { std.sys.Stdio.eprintln("UPPER-3: capsule contacts above the hip pivots") }
+    let inside = compendium_limits(rig, clip)
+    let clear = check_leg_skin(assets, body, Playing.of(clip, LEAST_RATE))?
+    (clip.encode(), landing && paired && actor.is_solved && inside && clear && (overlaps.is_empty() || hip_only))
+}
