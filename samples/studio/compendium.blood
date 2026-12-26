@@ -1,46 +1,99 @@
 namespace studio
 
-fn is_compendium_clip(assets: str, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.exists("$assets/animation/compendium/$name.json")? }
+fn build_compendium_clip(assets: str, rig: armature.Skeleton, name: str, folder: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let source = CompendiumSource.load(assets, rig.name, name)?
+    let path = "$assets/${source.files[0]}"
+    let (file, solved) = match source.compiler {
+        "compendium_crouch" => compile_crouch(assets, rig, path, "$assets/${source.table}", name, folder)?
+        "compendium_hoof" => compile_hoof(rig, path, "$assets/${source.table}", name)?
+        "walk_action" => compile_walk_action(assets, rig, path, "$assets/${source.table}", name, folder)?
+        "run_action" => compile_run_action(assets, rig, path, "$assets/${source.table}", name, folder)?
+        "compendium_idle" => compile_idle(rig, path, "$assets/${source.table}", name)?
+        "compendium_walk" => compile_gait(rig, path, "$assets/${source.table}", name, folder)?
+        "compendium_run" => compile_gait(rig, path, "$assets/${source.table}", name, folder)?
+        "compendium_sprint" => compile_gait(rig, path, "$assets/${source.table}", name, folder)?
+        "first_person_reload" => compile_reload(assets, rig, source, path, name)?
+        _ => fail data_tables.make_error("$name: unknown compendium compiler ${source.compiler}")
+    }
+    let record = record_for(assets, source.files, file, solved)?
+    std.sys.Fs.write("$folder/$name.clip", file)?
+    std.sys.write_text("$folder/$name.sources", record)?
+    solved
+}
 
-@derive(std.Json) struct CompendiumSource { kind: str }
-
-priv fn build_reload(assets: str, name: str, folder: str) -> bool needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
-    let kit = authoring.Kit.load(assets, HUMAN)?
-    let made = first_person_reload.compile(kit, data_tables.load("$assets/animation/compendium/$name.json")?, name)?
+priv fn compile_reload(assets: str, rig: armature.Skeleton, source: CompendiumSource, path: str, name: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    // Only the measured props named by this request. No general
+    // authoring style, gestures or arm poses enter a compendium build.
+    let props: Vec<grip.Prop> = []
+    for file in source.files {
+        if file.starts_with("props/") { props.push(grip.Prop.load("$assets/$file")?) }
+    }
+    let kit = authoring.Kit {
+        rig: rig.clone(), style: authoring.Style { groups: [], postures: [] }
+        gestures: grip.Gestures { all: [] }, props: move props
+    }
+    let made = first_person_reload.compile(kit, data_tables.load(path)?, name)?
     std.sys.Stdio.eprintln("$name: ${made.clip.count - 1} frames of ${made.clip.step} s")
     for line in made.report { std.sys.Stdio.eprintln("  $line") }
     for own in animation_check.measure(kit.rig, made.clip) { std.sys.Stdio.eprintln("  ${own.text()}") }
-    let file = made.clip.encode()
-    std.sys.Fs.write("$folder/$name.clip", file)?
-    std.sys.write_text("$folder/$name.sources", source_record(assets, HUMAN, name, file, made.is_solved)?)?
-    made.is_solved
+    (made.clip.encode(), made.is_solved)
 }
 
-fn build_compendium_clip(assets: str, rig: armature.Skeleton, name: str, folder: str) -> bool needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
-    let path = "$assets/animation/compendium/$name.json"
-    let own: CompendiumSource = data_tables.load(path)?
-    if own.kind == "first_person_reload" { return build_reload(assets, name, folder)? }
-    if own.kind != "run" { fail data_tables.make_error("$name: only a run and a first_person_reload are built from the compendium") }
-    let source: compendium_run.RunSource = data_tables.load(path)?
-    let body = compendium_run.Body.of(rig)?
-    let gait = compendium_run.RunGait.new(source.speed, body.sheet, compendium_run.Tables.load("$assets/animation/compendium/human.json")?)?
-    let clip = body.clip(gait, name)?
-    let file = clip.encode()
-    let troubles = body.troubles(gait, clip)?
-    std.sys.Stdio.eprintln("$name: ${gait.speed} m/s, stride ${gait.stride} m in ${gait.period} s, on the ground ${gait.duty} of it, ${clip.count - 1} frames of ${clip.step} s")
+priv fn compile_gait(rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let source: compendium_run.GaitSource = data_tables.load(path)?
+    let sprint = source.kind == "sprint"
+    let body = compendium_run.Body.of(rig, source.kind == "run" || sprint)?
+    if source.kind == "walk" {
+        let gait = body.walk_gait(source.speed, table)?
+        return finish_gait(rig, body, gait, name, source.speed, folder)?
+    }
+    let tables = compendium_run.Tables.load(table)?
+    let gait = compendium_run.RunGait.new(source.speed, body.sheet, tables, sprint)?
+    if sprint {
+        std.sys.Stdio.eprintln("  UPPER-3: measured knee radius ${body.knee_radius() * 1000.0} mm")
+        body.clear_sprint(mut gait)?
+        std.sys.Stdio.eprintln("  UPPER-3: extra lateral travel at the peak of the swing ${gait.passing * 1000.0} mm")
+    }
+    if flag("--trace") {
+        // The reference rig bends its toes on the sole. Keep that comparison
+        // separate from the plan with the actual hinge height of this mesh.
+        let reference = body.sheet
+        reference.hinge_up = 0.0
+        let model = compendium_run.RunGait.new(source.speed, reference, tables, sprint)?
+        write_stride_plan(model, "$folder/$name.reference.json")?
+    }
     std.sys.Stdio.eprintln("  ankle ${gait.ahead} m ahead of the hips at the contact, hips ${gait.height0} m high there, foot lifted by ${gait.lift} m in the swing, thigh turned by ${gait.hip_error_at_lift} degrees at the toe-off and ${gait.hip_error_at_contact} at the contact")
+    finish_gait(rig, body, gait, name, source.speed, folder)?
+}
+
+priv fn write_stride_plan<G: compendium_run.Stride>(gait: G, file: str) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let plan: Vec<compendium_run.Moment> = []
+    let steps = gait.intervals()
+    for frame in 0..=steps { plan.push(gait.at_phase(frame.to_f64() / steps.to_f64())?) }
+    std.sys.write_text(file, std.json.encode(plan))?
+}
+
+priv fn finish_gait<G: compendium_run.Stride>(rig: armature.Skeleton, body: compendium_run.Body, gait: G, name: str, speed: f64, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let clip = body.clip(gait, name)?
+    if flag("--trace") {
+        write_stride_plan(gait, "$folder/$name.plan.json")?
+        std.sys.write_text("$folder/$name.rig.json", std.json.encode(body.sheet))?
+    }
+    let troubles = body.troubles(gait, clip)?
+    let period = gait.cycle_seconds()
+    std.sys.Stdio.eprintln("$name: $speed m/s, stride ${speed * period} m in $period s, on the ground ${gait.stance_share()} of it, ${clip.count - 1} frames of ${clip.step} s")
     for own in body.overlaps(clip) { std.sys.Stdio.eprintln("  $own") }
     for own in troubles { std.sys.Stdio.eprintln("  $own") }
     for own in animation_check.measure(rig, clip) { std.sys.Stdio.eprintln("  ${own.text()}") }
-    std.sys.Fs.write("$folder/$name.clip", file)?
-    let fits = !troubles.any({ own => own.starts_with("OUT OF RANGE") })
-    std.sys.write_text("$folder/$name.sources", source_record(assets, HUMAN, name, file, fits)?)?
-    fits
+    (clip.encode(), !troubles.any({ own => own.starts_with("OUT OF RANGE") }))
 }
 
 fn print_rig_sheet(assets: str) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
     let body = compendium_run.Body.of(armature.Skeleton.load("$assets/skeletons/$HUMAN.json")?)?
-    std.sys.Stdio.eprintln(std.json.encode(body.sheet))
+    let kinds = data_tables.open_table("$assets/animation/compendium.json")?
+    let table = kinds.text("walk.table")?
+    let gait = body.walk_gait(0.0, "$assets/$table")?
+    std.sys.Stdio.eprintln(std.json.encode(gait.sheet))
 }
 
 // A built clip by its name, or the path of any .clip file.
@@ -60,13 +113,21 @@ struct Playing { clip: animation.Clip, frames: u64, spans: u64 }
 
 // WORK-5: the frames of the clip itself, or more when it has fewer than 60 a second. A loop goes on for three strides.
 fn Playing.of(clip: animation.Clip, rate: f64) -> Playing {
-    let spans = std.num.max(std.num.max(clip.count, 2) - 1, std.f64.round(clip.duration().to_f64() * rate).to_u64())
+    let intervals = std.num.max(clip.count, 2) - 1
+    let target = std.f64.max(rate, LEAST_RATE)
+    let subdivisions = std.num.max(1u64, std.f64.ceil(clip.duration().to_f64() * target / intervals.to_f64()).to_u64())
+    let spans = intervals * subdivisions
     Playing { clip: clip.clone(), frames: if clip.loops { spans * DUMPED_STRIDES } else { spans + 1 }, spans }
+}
+// WORK-5. Round once so a frame and its subdivisions sample the same
+// side of a contact edge, including the last sample of a non-loop.
+fn Playing.time(playing: Playing, frame: u64) -> f32 {
+    let within = if playing.clip.loops { frame % playing.spans } else { frame }
+    (playing.clip.duration().to_f64() * within.to_f64() / playing.spans.to_f64()).to_f32()
 }
 fn Playing.pose(playing: Playing, rig: armature.Skeleton, frame: u64, mut pose: armature.Pose) {
     let clip: view animation.Clip = playing.clip
-    let within = if clip.loops { frame % playing.spans } else { frame }
-    let time = clip.duration() * within.to_f32() / playing.spans.to_f32()
+    let time = playing.time(frame)
     let root = clip.root_at(time)
     if clip.loops {
         let whole = clip.roots[clip.count - 1].mul(clip.roots[0].inverse())
@@ -95,6 +156,7 @@ fn write_motion(assets: str, name: str, path: str) needs { std.sys.Stdio, std.sy
     let body = compendium_run.Body.of(rig)?
     let clip = load_human_clip(assets, name)?
     let playing = Playing.of(clip, number_option("--fps", LEAST_RATE))
+    let crossing = flag("--legs") && !check_leg_skin(assets, body, playing)?
     let whole = clip.roots[0].inverse().mul(clip.roots[clip.count - 1])
     let far = std.f32.hypot(whole.x, whole.z)
     let walks = clip.loops && far > 0.05
@@ -119,6 +181,7 @@ ${std.text.join(frames, ",\n")}
 ]}
 """)?
     std.sys.Stdio.eprintln("$name: $kind, ${playing.frames} frames at $fps a second, travel $travel")
+    if crossing { fail data_tables.make_error("UPPER-3: posed legs cross") }
 }
 
 const SHEET_COLUMNS: u64 = 5
@@ -130,7 +193,14 @@ const LABEL_COLOR: math.Vec3 = math.Vec3 { x: 0.02, y: 0.02, z: 0.02 }
 const DIGITS: [[u8; 5]; 11] = [[7, 5, 5, 5, 7], [2, 6, 2, 2, 7], [7, 1, 7, 4, 7], [7, 1, 7, 1, 7], [5, 5, 7, 1, 1], [7, 4, 7, 1, 7], [7, 4, 7, 5, 7], [7, 1, 1, 1, 1], [7, 5, 7, 5, 7], [7, 5, 7, 1, 7], [0, 0, 0, 0, 2]]
 
 priv fn draw_time(mut picture: contact_sheet.Picture, x: u64, y: u64, milliseconds: u64) {
-    let glyphs = [milliseconds / 1000 % 10, 10, milliseconds / 100 % 10, milliseconds / 10 % 10, milliseconds % 10]
+    let glyphs: Vec<u64> = []
+    let divisor: u64 = 1000
+    while milliseconds / divisor >= 10 { divisor *= 10 }
+    while divisor > 0 {
+        glyphs.push(milliseconds / divisor % 10)
+        if divisor == 1000 { glyphs.push(10) }
+        divisor /= 10
+    }
     for i in 0..glyphs.len() { for row in 0..5 { for column in 0..3 {
         if DIGITS[glyphs[i]][row].to_u64() / [4u64, 2, 1][column] % 2 == 0 { continue }
         for dy in 0..LABEL_DOT { for dx in 0..LABEL_DOT { picture.mark(x + (i * 4 + column) * LABEL_DOT + dx, y + row * LABEL_DOT + dy, LABEL_COLOR) } }
@@ -168,26 +238,32 @@ priv fn seen_from_pelvis(joints: [(str, math.Vec3)], name: str) -> math.Vec3 {
 }
 
 // The pictures of WORK-7: ten moments of one stride from the front and from the side, each with its time in seconds.
-fn write_question_sheets(assets: str, name: str, folder: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, data_tables.DataError, image.Error } {
-    let rig = armature.Skeleton.load("$assets/skeletons/$HUMAN.json")?
-    let body = compendium_run.Body.of(rig)?
-    let character = load_human(assets, rig)?
-    let playing = Playing.of(load_human_clip(assets, name)?, LEAST_RATE)
+fn write_question_sheets(assets: str, creature: str, name: str, folder: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, data_tables.DataError, image.Error } {
+    let rig = armature.Skeleton.load("$assets/skeletons/$creature.json")?
+    let character = load_character(assets, creature, rig)?
+    let clip = load_built_clip(if name.ends_with(".clip") { name.clone() } else { "${animation_folder(assets, creature)}/built/$name.clip" })?
+    if clip.skeleton != creature { fail data_tables.make_error("Expected $creature for $name") }
+    let playing = Playing.of(clip, LEAST_RATE)
     let pose = rig.rest_pose()
     let (center, half_height) = body_center_and_half_height(rig)
-    let moments = telling_frames(rig, body, playing, ["ankle_l", "ankle_r", "wrist_l", "knee_l", "shoulder_l"], 0)
+    let moments = if creature == HUMAN {
+        telling_frames(rig, compendium_run.Body.of(rig)?, playing, ["ankle_l", "ankle_r", "wrist_l", "knee_l", "shoulder_l"], 0)
+    } else { animal_moments(rig, playing) }
+    std.sys.Fs.make_dir_all(folder)?
     for (view_name, yaw) in [("front", 0.0f32), ("side", std.f32.HALF_PI)] {
         let picture = contact_sheet.Picture.new(SHEET_COLUMNS * POSE_WIDTH, SHEET_ROWS * POSE_HEIGHT, SHEET_BACKGROUND)
         for i in 0..moments.len() {
             let (frame, why) = moments[i]
             playing.pose(rig, frame, mut pose)
             let cell = contact_sheet.Cell { x: i % SHEET_COLUMNS * POSE_WIDTH, y: i / SHEET_COLUMNS * POSE_HEIGHT, w: POSE_WIDTH, h: POSE_HEIGHT }
-            let target = math.Vec3.new(0.0, center.y, pose.root.z)
+            let time = playing.clip.duration().to_f64() * frame.to_f64() / playing.spans.to_f64()
+            let target = playing.clip.root_at(time.to_f32()).point(center)
             let eye = contact_sheet.Eye.around(target, yaw, 0.05, half_height)
             picture.ground(cell, eye, target, 0.0, SHEET_GROUND_COLOR)
-            let mesh = character.posed(1, pose, 0)
-            picture.mesh(cell, eye, mesh.points, mesh.normals, mesh.colors, mesh.triangles)
-            let time = playing.clip.duration().to_f64() * frame.to_f64() / playing.spans.to_f64()
+            if character is .Some(human) {
+                let mesh = human.posed(1, pose, 0)
+                picture.mesh(cell, eye, mesh.points, mesh.normals, mesh.colors, mesh.triangles)
+            } else { picture.figure(cell, eye, rig, pose, true) }
             draw_time(mut picture, cell.x + 24, cell.y + 24, std.f64.round(time * 1000.0).to_u64())
             if view_name == "front" { std.sys.Stdio.eprintln("${two_decimals(time * 100.0) / 100.0} s, frame $frame: $why") }
         }
