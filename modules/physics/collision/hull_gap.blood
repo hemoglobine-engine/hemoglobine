@@ -1,0 +1,203 @@
+namespace collision
+
+// The gap between convex things by separating axes, after Gregorius, "The Separating Axis Test between Convex Polyhedra" (GDC 2013).
+// A direction in which two hulls can lie farthest apart is the normal of a side of one of them, or stands upright on an edge of each.
+// All calls take both things turned into the same axes, and `offset` is the way from the origin of the first to the origin of the second.
+// So the numbers stay small, wherever the things lie in the world.
+
+// What decides the gap: a side of the first or of the second hull, or an edge of each.
+@derive(Copy, Eq) pub enum GapFeature { Round, FirstSide(u64), SecondSide(u64), Edges { first: u64, second: u64 } }
+
+// The normal points from the first thing to the second one. Below zero both overlap, and the normal is the shortest way out for the second one.
+// `is_behind` says that the second thing is free of a surface, but lies on its back.
+@derive(Copy) pub struct HullGap {
+    pub distance: f32 = std.f32.NEG_INFINITY
+    pub normal: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub feature: GapFeature = .Round
+    pub is_behind: bool = false
+}
+
+// `point` lies on the hull and `on_line` on the line, where both are nearest.
+@derive(Copy) pub struct LineGap { pub gap: HullGap, pub point: math.Vec3, pub on_line: math.Vec3 }
+
+// How far a normal may lean past a limit: `sinTol` in `b2ClassifyNormal` of Box2D v3 (src/manifold.c).
+const LEAN_LIMIT: f32 = 0.01
+
+// Two edges count as parallel below a sine of 0.005, here as its square. Gregorius says to leave out such pairs, because their normal is only noise. No source for the number.
+priv const PARALLEL_EDGES_SQ: f32 = 2.5e-5
+
+// Nearer than this the way from point to point has no direction. No source: it is far below the tolerance of a touch.
+const SHORTEST_WAY_SQ: f32 = 1.0e-12
+
+// A surface has a front, and `front` is its normal. Directions to its back only tell that a thing is free of it. For a hull `front` is zero, and all directions count.
+@derive(Copy) struct GapSearch { front: math.Vec3, best: HullGap = HullGap {}, behind: HullGap = HullGap {} }
+
+@inline fn GapSearch.offer(mut search: GapSearch, normal: math.Vec3, distance: f32, feature: GapFeature, bias: f32) {
+    if normal.dot(search.front) < -LEAN_LIMIT {
+        if distance > search.behind.distance { search.behind = HullGap { distance, normal, feature, is_behind: true } }
+    } else if distance > search.best.distance + bias { search.best = HullGap { distance, normal, feature } }
+}
+
+fn GapSearch.result(search: GapSearch) -> HullGap { if search.behind.distance > 0.0 && search.behind.distance > search.best.distance { search.behind } else { search.best } }
+
+fn GapSearch.widest(search: GapSearch) -> f32 { std.f32.max(search.best.distance, search.behind.distance) }
+
+// It stops as soon as the gap is wider than `limit`. A pair of edges must beat the sides by `edge_bias`, because a contact of two sides has more points.
+pub fn find_hull_gap(first: ConvexHull, second: ConvexHull, offset: math.Vec3, front: math.Vec3, limit: f32, edge_bias: f32) -> HullGap {
+    let search = GapSearch { front }
+    for i in 0..first.side_count {
+        let normal = first.normals[i]
+        search.offer(normal, normal.dot(offset) + second.lowest_along(normal) - first.offsets[i], .FirstSide(i), 0.0)
+        if search.widest() > limit { return search.result() }
+    }
+    for i in 0..second.side_count {
+        let normal = second.normals[i]
+        search.offer(normal.neg(), first.lowest_along(normal) - normal.dot(offset) - second.offsets[i], .SecondSide(i), 0.0)
+        if search.widest() > limit { return search.result() }
+    }
+    for k in 0..second.edge_count {
+        let edge = second.edges[k]
+        let from = second.corners[edge.from.to_u64()]
+        let way = second.corners[edge.to.to_u64()].sub(from)
+        let (left, right) = (second.normals[edge.left.to_u64()], second.normals[edge.right.to_u64()])
+        search.test_edges(first, from.add(offset), way, left, right, k, edge_bias)
+        if search.widest() > limit { return search.result() }
+    }
+    search.result()
+}
+
+// Two edges can only decide if the ways between the normals of their sides cross on the unit sphere. Gregorius calls that a face of the Minkowski sum.
+priv fn GapSearch.test_edges(mut search: GapSearch, first: ConvexHull, from: math.Vec3, way: math.Vec3, left: math.Vec3, right: math.Vec3, index: u64, bias: f32) {
+    // Many edges share few normals, and this alone rules out most of the edges.
+    let along: [f32; 60] = [0.0; 60]
+    for i in 0..first.normal_count { along[i] = first.normals[i].dot(way) }
+    for i in 0..first.edge_count {
+        let edge = first.edges[i]
+        let own_right_along = along[edge.right.to_u64()]
+        if along[edge.left.to_u64()] * own_right_along >= 0.0 { continue }
+        let own_from = first.corners[edge.from.to_u64()]
+        let own_way = first.corners[edge.to.to_u64()].sub(own_from)
+        let left_along = left.dot(own_way)
+        if left_along * right.dot(own_way) >= 0.0 || left_along * own_right_along >= 0.0 { continue }
+        let .Some(normal) = normal_between(own_way, way, first.normals[edge.left.to_u64()].add(first.normals[edge.right.to_u64()])) else { continue }
+        search.offer(normal, normal.dot(from.sub(own_from)), .Edges { first: i, second: index }, bias)
+    }
+}
+
+priv fn normal_between(way: math.Vec3, other_way: math.Vec3, outward: math.Vec3) -> Option<math.Vec3> {
+    let across = way.cross(other_way)
+    let size_sq = across.length_sq()
+    if size_sq <= PARALLEL_EDGES_SQ * way.length_sq() * other_way.length_sq() { return .None }
+    let normal = across.scale(1.0 / std.f32.sqrt(size_sq))
+    .Some(if normal.dot(outward) < 0.0 { normal.neg() } else { normal })
+}
+
+// Offers the normals that stand upright on an edge of the hull and on a line. `lowest` gives the least of `normal.dot(p)` over all points of the thing around that line.
+fn GapSearch.test_edges_with_line(mut search: GapSearch, hull: ConvexHull, way: math.Vec3, lowest: math.Vec3 -> f32) {
+    for i in 0..hull.edge_count {
+        let edge = hull.edges[i]
+        let (left, right) = (hull.normals[edge.left.to_u64()], hull.normals[edge.right.to_u64()])
+        if left.dot(way) * right.dot(way) >= 0.0 { continue }
+        let from = hull.corners[edge.from.to_u64()]
+        let .Some(normal) = normal_between(hull.corners[edge.to.to_u64()].sub(from), way, left.add(right)) else { continue }
+        search.offer(normal, lowest(normal) - normal.dot(from), .Edges { first: i, second: 0 }, 0.0)
+    }
+}
+
+// The true distance of a line from a hull, for a ball and a capsule around this line. For a point both ends are the same. An overlap comes from the separating axes.
+pub fn ConvexHull.gap_to_line(hull: ConvexHull, start: math.Vec3, end: math.Vec3, front: math.Vec3) -> LineGap {
+    let search = GapSearch { front }
+    let highest: [f32; 60] = [0.0; 60]
+    for i in 0..hull.side_count {
+        let normal = hull.normals[i]
+        let (from_start, from_end) = (normal.dot(start) - hull.offsets[i], normal.dot(end) - hull.offsets[i])
+        highest[i] = std.f32.max(from_start, from_end)
+        search.offer(normal, std.f32.min(from_start, from_end), .FirstSide(i), 0.0)
+    }
+    let is_point = start == end
+    if !is_point { search.test_edges_with_line(hull, end.sub(start), { normal => std.f32.min(normal.dot(start), normal.dot(end)) }) }
+    let found = search.result()
+    if found.distance <= 0.0 {
+        let deepest = if found.normal.dot(end) < found.normal.dot(start) { end } else { start }
+        if found.feature is .Edges { first, .. } {
+            let edge = hull.edges[first]
+            deepest = math.closest_seg_seg(hull.corners[edge.from.to_u64()], hull.corners[edge.to.to_u64()], start, end).point_b
+        }
+        return LineGap { gap: found, point: deepest.sub(found.normal.scale(found.distance)), on_line: deepest }
+    }
+    let nearest = std.f32.INFINITY
+    let (point, on_line) = (start, start)
+    for i in 0..hull.side_count {
+        if highest[i] <= 0.0 { continue }
+        for end_point in [start, end] {
+            let height = hull.normals[i].dot(end_point) - hull.offsets[i]
+            if height <= 0.0 || height * height >= nearest { continue }
+            let foot = end_point.sub(hull.normals[i].scale(height))
+            if !hull.is_over_side(i, foot) { continue }
+            nearest = height * height
+            point = foot
+            on_line = end_point
+        }
+    }
+    for i in 0..hull.outline_count {
+        let edge = hull.edges[i]
+        let (left, right) = (edge.left.to_u64(), edge.right.to_u64())
+        // The nearest edge has a side that the line reaches out of. The third normals of a triangle belong to no side.
+        if left < hull.side_count && right < hull.side_count && highest[left] <= 0.0 && highest[right] <= 0.0 { continue }
+        let (from, to) = (hull.corners[edge.from.to_u64()], hull.corners[edge.to.to_u64()])
+        let (on_edge, beside) = if is_point { (nearest_on_segment(from, to, start), start) } else {
+            let closest = math.closest_seg_seg(from, to, start, end)
+            (closest.point_a, closest.point_b)
+        }
+        let distance_sq = on_edge.distance_sq(beside)
+        if distance_sq >= nearest { continue }
+        nearest = distance_sq
+        point = on_edge
+        on_line = beside
+    }
+    if nearest <= SHORTEST_WAY_SQ || nearest == std.f32.INFINITY { return LineGap { gap: found, point, on_line } }
+    let distance = std.f32.sqrt(nearest)
+    let normal = on_line.sub(point).scale(1.0 / distance)
+    LineGap { gap: HullGap { distance, normal, is_behind: normal.dot(front) < -LEAN_LIMIT }, point, on_line }
+}
+
+priv fn nearest_on_segment(from: math.Vec3, to: math.Vec3, p: math.Vec3) -> math.Vec3 {
+    let way = to.sub(from)
+    let length_sq = way.length_sq()
+    if length_sq == 0.0 { return from }
+    from.add(way.scale(std.f32.clamp(p.sub(from).dot(way) / length_sq, 0.0, 1.0)))
+}
+
+priv fn ConvexHull.is_over_side(hull: ConvexHull, side: u64, p: math.Vec3) -> bool {
+    let size = hull.loop_size(side)
+    let from = hull.loop_corner(side, size - 1)
+    for k in 0..size {
+        let to = hull.loop_corner(side, k)
+        if to.sub(from).cross(hull.normals[side]).dot(p.sub(from)) > 0.0 { return false }
+        from = to
+    }
+    true
+}
+
+// The point itself if it lies inside.
+pub fn ConvexHull.nearest_point(hull: ConvexHull, p: math.Vec3) -> math.Vec3 {
+    let found = hull.gap_to_line(p, p, math.Vec3.ZERO)
+    if found.gap.distance <= 0.0 { p } else { found.point }
+}
+
+// Where a ray enters. A ray that starts inside leaves without a hit.
+pub fn ConvexHull.find_ray_touch(hull: ConvexHull, from: math.Vec3, direction: math.Vec3, max_distance: f32) -> Option<Touch> {
+    let entry = Touch { distance: std.f32.NEG_INFINITY, normal: math.Vec3.Y }
+    let exit = max_distance
+    for i in 0..hull.side_count {
+        let height = hull.normals[i].dot(from) - hull.offsets[i]
+        let speed = -hull.normals[i].dot(direction)
+        if speed.abs() < interfaces.PARALLEL_LIMIT {
+            if height > 0.0 { return .None }
+            continue
+        }
+        let distance = height / speed
+        if speed < 0.0 { exit = std.f32.min(exit, distance) } else if distance > entry.distance { entry = Touch { distance, normal: hull.normals[i] } }
+    }
+    if entry.distance <= 0.0 || entry.distance > exit { .None } else { .Some(entry) }
+}

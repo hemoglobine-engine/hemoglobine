@@ -1,0 +1,141 @@
+namespace collision
+
+// A tree of boxes over things that stand still, as the triangles of a mesh. It is built once, by the surface area heuristic over buckets as in PBRT v4 (src/pbrt/cpu/aggregates.cpp).
+// The nodes stand in the order of a walk that goes down first, so a walk needs no stack, and all workers can walk at the same time.
+struct BoxHierarchy { nodes: Vec<HierarchyNode> = [], items: Vec<u32> = [] }
+
+// The first child of a node is the next node. `after` is where a walk goes on that leaves out this node. Only a leaf has items.
+@derive(Copy) struct HierarchyNode { box: math.Aabb, after: u64 = 0, first_item: u64 = 0, item_count: u64 = 0 }
+
+// `nBuckets` and the default of `maxnodeprims` of PBRT v4, and the share of `minCost` that its way down costs beside one item.
+priv const HIERARCHY_BUCKETS: u64 = 12
+priv const MAX_LEAF_ITEMS: u64 = 4
+priv const DESCENT_COST: f32 = 0.5
+
+@derive(Copy) priv struct HierarchyBucket { box: math.Aabb, count: u64 = 0 }
+
+fn joined_box(a: math.Aabb, b: math.Aabb) -> math.Aabb { math.Aabb { min: a.min.min(b.min), max: a.max.max(b.max) } }
+
+priv fn half_surface(box: math.Aabb) -> f32 {
+    if box.max.x < box.min.x { return 0.0 }
+    let size = box.max.sub(box.min)
+    size.x * size.y + size.y * size.z + size.z * size.x
+}
+
+priv fn bucket_of(box: math.Aabb, axis: u64, low: f32, length: f32) -> u64 {
+    std.num.min(((coordinate(box.min.add(box.max).scale(0.5), axis) - low) / length * HIERARCHY_BUCKETS.to_f32()).to_u64(), HIERARCHY_BUCKETS - 1)
+}
+
+fn BoxHierarchy.new(boxes: [math.Aabb]) -> BoxHierarchy {
+    let tree = BoxHierarchy { nodes: [], items: [i.to_u32() for i in 0..boxes.len()] }
+    if boxes.len() > 0 { tree.build(boxes, 0, boxes.len()) }
+    tree
+}
+
+priv fn BoxHierarchy.build(mut tree: BoxHierarchy, boxes: [math.Aabb], start: u64, end: u64) {
+    let box = math.Aabb.EMPTY
+    let centers = math.Aabb.EMPTY
+    for i in start..end {
+        let item = boxes[tree.items[i].to_u64()]
+        let center = item.min.add(item.max).scale(0.5)
+        box = joined_box(box, item)
+        centers = math.Aabb { min: centers.min.min(center), max: centers.max.max(center) }
+    }
+    let place = tree.nodes.len()
+    tree.nodes.push(HierarchyNode { box })
+    if tree.split(boxes, start, end, half_surface(box), centers) is .Some(middle) {
+        tree.build(boxes, start, middle)
+        tree.build(boxes, middle, end)
+    } else {
+        tree.nodes[place].first_item = start
+        tree.nodes[place].item_count = end - start
+    }
+    let after = tree.nodes.len()
+    tree.nodes[place].after = after
+}
+
+// Sorts the items into two parts along the longest side, and answers where the second part begins. `.None` if one leaf costs less.
+priv fn BoxHierarchy.split(mut tree: BoxHierarchy, boxes: [math.Aabb], start: u64, end: u64, surface: f32, centers: math.Aabb) -> Option<u64> {
+    let count = end - start
+    let size = centers.max.sub(centers.min)
+    let axis: u64 = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 }
+    let length = coordinate(size, axis)
+    if !(length > 0.0) { return if count > MAX_LEAF_ITEMS { .Some(start + count / 2) } else { .None } }
+    let low = coordinate(centers.min, axis)
+    let buckets: [HierarchyBucket; 12] = [HierarchyBucket { box: math.Aabb.EMPTY }; 12]
+    for i in start..end {
+        let box = boxes[tree.items[i].to_u64()]
+        let bucket = bucket_of(box, axis, low, length)
+        buckets[bucket].box = joined_box(buckets[bucket].box, box)
+        buckets[bucket].count += 1
+    }
+    let costs_after: [f32; 12] = [0.0; 12]
+    let above = HierarchyBucket { box: math.Aabb.EMPTY }
+    for k in 1..HIERARCHY_BUCKETS {
+        let bucket = HIERARCHY_BUCKETS - k
+        above = HierarchyBucket { box: joined_box(above.box, buckets[bucket].box), count: above.count + buckets[bucket].count }
+        costs_after[bucket - 1] = above.count.to_f32() * half_surface(above.box)
+    }
+    let (best, least) = (0u64, std.f32.INFINITY)
+    let below = HierarchyBucket { box: math.Aabb.EMPTY }
+    for bucket in 0..HIERARCHY_BUCKETS - 1 {
+        below = HierarchyBucket { box: joined_box(below.box, buckets[bucket].box), count: below.count + buckets[bucket].count }
+        let cost = below.count.to_f32() * half_surface(below.box) + costs_after[bucket]
+        if below.count == 0 || below.count == count || cost >= least { continue }
+        best = bucket
+        least = cost
+    }
+    if count <= MAX_LEAF_ITEMS && count.to_f32() * surface <= DESCENT_COST * surface + least { return .None }
+    let middle = start
+    for i in start..end {
+        let item = tree.items[i]
+        if bucket_of(boxes[item.to_u64()], axis, low, length) > best { continue }
+        tree.items[i] = tree.items[middle]
+        tree.items[middle] = item
+        middle += 1
+    }
+    .Some(middle)
+}
+
+// The items of all leaves that a moved box can meet. Some of them lie beside its way. Who has found a touch makes `reach` shorter, and the walk leaves out what lies behind it.
+pub struct HierarchyWalk { tree: view BoxHierarchy, node: u64 = 0, item: u64 = 0, last_item: u64 = 0, from: math.Vec3, direction: math.Vec3, half_size: math.Vec3, reach: f32 }
+
+fn BoxHierarchy.sweep(tree: BoxHierarchy, from: math.Vec3, direction: math.Vec3, half_size: math.Vec3, reach: f32) -> HierarchyWalk { HierarchyWalk { tree, from, direction, half_size, reach } }
+
+fn BoxHierarchy.search(tree: BoxHierarchy, box: math.Aabb) -> HierarchyWalk {
+    HierarchyWalk { tree, from: box.min.add(box.max).scale(0.5), direction: math.Vec3.ZERO, half_size: box.max.sub(box.min).scale(0.5), reach: 0.0 }
+}
+
+impl std.Iter<u64> for HierarchyWalk {
+    fn next(mut walk: HierarchyWalk) -> Option<u64> {
+        while walk.item == walk.last_item {
+            if walk.node >= walk.tree.nodes.len() { return .None }
+            let node = walk.tree.nodes[walk.node]
+            if !is_box_on_way(node.box, walk.from, walk.direction, walk.half_size, walk.reach) {
+                walk.node = node.after
+                continue
+            }
+            walk.node += 1
+            walk.item = node.first_item
+            walk.last_item = node.first_item + node.item_count
+        }
+        walk.item += 1
+        .Some(walk.tree.items[walk.item - 1].to_u64())
+    }
+}
+
+// If a box with this half size meets another one on its way. Without a direction it stands still.
+fn is_box_on_way(box: math.Aabb, from: math.Vec3, direction: math.Vec3, half_size: math.Vec3, reach: f32) -> bool {
+    let (low, high) = (box.min.sub(half_size).sub(from), box.max.add(half_size).sub(from))
+    let (enter, leave) = (0.0f32, reach)
+    for (rate, near, far) in [(direction.x, low.x, high.x), (direction.y, low.y, high.y), (direction.z, low.z, high.z)] {
+        if rate == 0.0 {
+            if near > 0.0 || far < 0.0 { return false }
+            continue
+        }
+        let (a, b) = (near / rate, far / rate)
+        enter = std.f32.max(enter, std.f32.min(a, b))
+        leave = std.f32.min(leave, std.f32.max(a, b))
+    }
+    enter <= leave
+}

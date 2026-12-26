@@ -1,0 +1,203 @@
+namespace rigid_bodies
+
+// Three rows hold an anchor, two align an axis, and a spring, a motor and two stops can act along it.
+struct JointWork {
+    index: u64
+    first: u64
+    second: u64
+    first_local: math.Vec3
+    second_local: math.Vec3
+    first_rotation: math.Quat
+    second_rotation: math.Quat
+    target: Option<Pose>
+    kind: JointKind
+    break_force: Option<f32>
+    break_torque: Option<f32>
+    broken: Option<(f32, f32)> = .None
+    impulses: [f32; 9]
+    substep: f32
+    rows: [JointRow; 9] = [JointRow {}; 9]
+    count: u64 = 0
+}
+
+@derive(Copy) struct JointRow {
+    axis: math.Vec3 = math.Vec3 {}
+    first_offset: math.Vec3 = math.Vec3 {}
+    second_offset: math.Vec3 = math.Vec3 {}
+    mass: f32 = 0.0
+    bias: f32 = 0.0
+    speed: f32 = 0.0
+    scale: f32 = 1.0
+    feedback: f32 = 0.0
+    lower: f32 = std.f32.NEG_INFINITY
+    upper: f32 = std.f32.INFINITY
+    relax: bool = true
+    angular: bool = false
+}
+
+@derive(Copy) struct Anchors {
+    first: math.Vec3
+    second: math.Vec3
+    delta: math.Vec3
+}
+
+// Rebuild the axes after every short step. Warm starting and alternating the order of the sweeps let a load travel along a chain.
+// See Catto, Solver2D (2024), TGS Soft, and Soft Constraints (GDC 2011).
+fn Solver.prepare_joints(mut solver: Solver, config: Config, seconds: f32, fraction: f32, softness: Softness) {
+    for work in mut solver.joints {
+        if work.broken.is_some() { continue }
+        let first = solver.poses[work.first]
+        if work.target is .Some(goal) {
+            first.position = first.position.lerp(goal.position, fraction)
+            first.rotation = first.rotation.nlerp(goal.rotation, fraction)
+        }
+        let second = solver.poses[work.second]
+        let a = first.rotation.mul_vec3(work.first_local)
+        let b = second.rotation.mul_vec3(work.second_local)
+        let ends = Anchors { first: a, second: b, delta: second.position.sub(first.position).add(b.sub(a)) }
+        if work.substep != seconds { work.impulses = [0.0; 9] }
+        work.substep = seconds
+        work.count = 0
+        let axes = JointAxes { first: first.rotation.mul(work.first_rotation), second: second.rotation.mul(work.second_rotation) }
+        work.prepare_rows(ends, axes, softness)
+        let one = solver.motions[work.first]
+        let other = solver.motions[work.second]
+        for i in 0..work.count {
+            let row = work.rows[i]
+            let inverse = if row.angular {
+                row.axis.dot(one.inverse_inertia.apply(row.axis).add(other.inverse_inertia.apply(row.axis)))
+            } else { one.mobility(row.first_offset, row.axis) + other.mobility(row.second_offset, row.axis) }
+            row.mass = if inverse > 0.0 { 1.0 / inverse } else { 0.0 }
+            if row.lower < 0.0 || row.bias < 0.0 {
+                let limit = if row.angular { config.max_angular_speed } else { config.max_push_out_speed }
+                row.bias = std.f32.clamp(row.bias, -limit, limit)
+            }
+            work.rows[i] = row
+            row.apply(mut one, mut other, work.impulses[i])
+        }
+        if work.first != WORLD { solver.motions[work.first] = one }
+        solver.motions[work.second] = other
+    }
+}
+
+fn JointWork.prepare_rows(mut work: JointWork, ends: Anchors, axes: JointAxes, softness: Softness) {
+    match work.kind {
+        .Filter => {}
+        .Wheel(suspension) => work.wheel(ends, axes, suspension, softness)
+        .Target { spring, .. } => work.pin(ends, softness, .Some(spring))
+        .Hinge { drive } => work.hinge(ends, axes, drive, softness)
+        .Slider { drive } => work.slider(ends, axes, drive, softness)
+        .Ball { cone, twist } => {
+            work.pin(ends, softness, .None)
+            work.limit_ball(axes, cone, twist, softness)
+        }
+        .Weld { linear, angular } => {
+            work.pin(ends, softness, linear)
+            work.lock_rotation(axes, softness, angular)
+        }
+        .Distance { length, spring, max_length } => {
+            let axis = ends.delta.try_normalize() ?? math.Vec3.X
+            let distance = ends.delta.length()
+            work.constrain(ends, axis, distance - length, softness, spring)
+            if max_length is .Some(limit) { work.stop(ends, axis.neg(), limit - distance, softness) }
+        }
+        .Rope { max_length } => {
+            let axis = ends.delta.try_normalize() ?? math.Vec3.X
+            work.stop(ends, axis.neg(), max_length - ends.delta.length(), softness)
+        }
+    }
+}
+
+fn JointWork.constrain(mut work: JointWork, ends: Anchors, axis: math.Vec3, error: f32, softness: Softness, spring: Option<Spring> = .None) {
+    let response = if spring is .Some(s) { Softness.new(s.frequency, s.damping_ratio, work.substep) } else { softness }
+    work.rows[work.count] = JointRow {
+        axis, first_offset: ends.first, second_offset: ends.second, bias: error * response.bias_rate
+        scale: response.mass_scale, feedback: response.impulse_scale, relax: spring.is_none()
+    }
+    work.count += 1
+}
+
+// A stop only pushes. While there is still room, allow the speed that reaches the stop in the next substep.
+fn JointWork.stop(mut work: JointWork, ends: Anchors, axis: math.Vec3, gap: f32, softness: Softness) {
+    let i = work.count
+    work.constrain(ends, axis, gap, softness)
+    work.rows[i].lower = 0.0
+    if gap > 0.0 {
+        work.rows[i].bias = gap / work.substep
+        work.rows[i].scale = 1.0
+        work.rows[i].feedback = 0.0
+        work.rows[i].relax = false
+    }
+}
+
+fn JointRow.apply(row: JointRow, mut first: Motion, mut second: Motion, amount: f32) {
+    let impulse = row.axis.scale(amount)
+    if row.angular {
+        first.angular_velocity = first.angular_velocity.sub(first.inverse_inertia.apply(impulse))
+        second.angular_velocity = second.angular_velocity.add(second.inverse_inertia.apply(impulse))
+        return
+    }
+    first.apply_impulse(impulse.neg(), row.first_offset)
+    second.apply_impulse(impulse, row.second_offset)
+}
+
+fn Solver.solve_joints(mut solver: Solver, backwards: bool, relaxing: bool) {
+    for place in 0..solver.joints.len() {
+        let index = if backwards { solver.joints.len() - 1 - place } else { place }
+        if solver.joints[index].broken.is_some() { continue }
+        let a = solver.joints[index].first
+        let b = solver.joints[index].second
+        let first = solver.motions[a]
+        let second = solver.motions[b]
+        solver.joints[index].solve(mut first, mut second, relaxing)
+        if backwards { solver.joints[index].check_load() }
+        if a != WORLD { solver.motions[a] = first }
+        solver.motions[b] = second
+    }
+}
+
+fn JointWork.solve(mut work: JointWork, mut first: Motion, mut second: Motion, relaxing: bool) {
+    for i in 0..work.count {
+        let row = work.rows[i]
+        if relaxing && !row.relax { continue }
+        let velocity = if row.angular { second.angular_velocity.sub(first.angular_velocity) } else {
+            second.velocity_at(row.second_offset).sub(first.velocity_at(row.first_offset))
+        }
+        let speed = velocity.dot(row.axis) - row.speed
+        let old = work.impulses[i]
+        let change = if relaxing { -row.mass * speed } else { -row.mass * row.scale * (speed + row.bias) - row.feedback * old }
+        let total = std.f32.clamp(old + change, row.lower, row.upper)
+        work.impulses[i] = total
+        row.apply(mut first, mut second, total - old)
+    }
+    if !relaxing && work.kind is .Target { max_force, .. } { work.limit_pull(mut first, mut second, max_force) }
+}
+
+// Clamping each component alone would let a diagonal pull harder than a straight one.
+priv fn JointWork.limit_pull(mut work: JointWork, mut first: Motion, mut second: Motion, max_force: f32) {
+    let size = math.Vec3.new(work.impulses[0], work.impulses[1], work.impulses[2]).length()
+    let maximum = max_force * work.substep
+    if size <= maximum { return }
+    for i in 0..3 {
+        let old = work.impulses[i]
+        work.impulses[i] *= maximum / size
+        work.rows[i].apply(mut first, mut second, work.impulses[i] - old)
+    }
+}
+
+// The second sweep gives the reaction for this substep, including the weight of contacts resting on the joint.
+// The torque is the couple at the anchor. The lever arm from there to the centre of mass does not count twice.
+priv fn JointWork.check_load(mut work: JointWork) {
+    if work.break_force.is_none() && work.break_torque.is_none() { return }
+    let push = math.Vec3.ZERO
+    let twist = math.Vec3.ZERO
+    for i in 0..work.count {
+        let impulse = work.rows[i].axis.scale(work.impulses[i])
+        if work.rows[i].angular { twist = twist.add(impulse) } else { push = push.add(impulse) }
+    }
+    let force = push.length() / work.substep
+    let torque = twist.length() / work.substep
+    if force > (work.break_force ?? std.f32.INFINITY) || torque > (work.break_torque ?? std.f32.INFINITY) {
+        work.broken = .Some((force, torque))
+    }
+}

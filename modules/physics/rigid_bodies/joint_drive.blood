@@ -1,0 +1,123 @@
+namespace rigid_bodies
+
+// As in Box2D v3, revolute and prismatic joints. Speed is in radians per second or metres per second.
+// The greatest effort is a torque in newton metres for a hinge, and a force in newtons for a slider.
+@derive(Copy, std.Json) pub struct JointMotor { pub speed: f32, pub max_effort: f32 }
+
+@derive(Copy, std.Json) pub struct JointDrive {
+    pub limits: Option<JointLimits> = .None
+    pub motor: Option<JointMotor> = .None
+    pub spring: Option<Spring> = .None
+    // Angle or displacement at rest, relative to the first frame.
+    pub rest: f32 = 0.0
+}
+
+fn JointMotor.is_valid(motor: JointMotor) -> bool {
+    std.f32.is_finite(motor.speed) && motor.max_effort > 0.0 && std.f32.is_finite(motor.max_effort)
+}
+
+fn JointDrive.is_valid(drive: JointDrive, angular: bool) -> bool {
+    if drive.limits is .Some(limits) { if !limits.is_valid(angular) { return false } }
+    if drive.motor is .Some(motor) { if !motor.is_valid() { return false } }
+    if drive.spring is .Some(spring) { if !spring.is_valid() { return false } }
+    std.f32.is_finite(drive.rest) && (!angular || drive.rest.abs() <= std.f32.PI)
+}
+
+fn JointKind.is_driven(kind: JointKind) -> bool {
+    let motor: Option<JointMotor> = match kind {
+        .Hinge { drive } => drive.motor
+        .Slider { drive } => drive.motor
+        .Wheel(suspension) => suspension.spin
+        _ => .None
+    }
+    if motor is .Some(m) { m.speed != 0.0 } else { false }
+}
+
+fn JointWork.power(mut work: JointWork, ends: Anchors, axis: math.Vec3, motor: JointMotor, angular: bool) {
+    let maximum = motor.max_effort * work.substep
+    work.rows[work.count] = JointRow {
+        axis, first_offset: ends.first, second_offset: ends.second, angular, speed: motor.speed
+        lower: -maximum, upper: maximum, relax: false
+    }
+    work.count += 1
+}
+
+fn JointWork.hinge(mut work: JointWork, ends: Anchors, axes: JointAxes, drive: JointDrive, softness: Softness) {
+    work.pin(ends, softness, .None)
+    work.align_axes(axes, softness)
+    let axis = axes.first.mul_vec3(math.Vec3.X)
+    let angle = axes.twist()
+    if drive.spring is .Some(spring) { work.turn(axis, angle - drive.rest, softness, .Some(spring)) }
+    if drive.motor is .Some(motor) { work.power(PURE_TURN, axis, motor, true) }
+    if drive.limits is .Some(limits) { work.limit_turn(axis, angle, limits, softness) }
+}
+
+// The guide turns with the first body. The point of the guide that meets the second anchor is one displacement farther along.
+fn Anchors.on_guide(ends: Anchors) -> Anchors { Anchors { first: ends.first.add(ends.delta), ..ends } }
+
+fn JointWork.limit_slide(mut work: JointWork, guide: Anchors, axis: math.Vec3, position: f32, limits: JointLimits, softness: Softness) {
+    if limits.min == limits.max { work.constrain(guide, axis, position - limits.min, softness) } else {
+        work.stop(guide, axis, position - limits.min, softness)
+        work.stop(guide, axis.neg(), limits.max - position, softness)
+    }
+}
+
+fn JointWork.slider(mut work: JointWork, ends: Anchors, axes: JointAxes, drive: JointDrive, softness: Softness) {
+    let guide = ends.on_guide()
+    work.lock_rotation(axes, softness, .None)
+    for local in [math.Vec3.Y, math.Vec3.Z] {
+        let across = axes.first.mul_vec3(local)
+        work.constrain(guide, across, ends.delta.dot(across), softness)
+    }
+    let axis = axes.first.mul_vec3(math.Vec3.X)
+    let position = ends.delta.dot(axis)
+    if drive.spring is .Some(spring) { work.constrain(guide, axis, position - drive.rest, softness, .Some(spring)) }
+    if drive.motor is .Some(motor) { work.power(guide, axis, motor, false) }
+    if drive.limits is .Some(limits) { work.limit_slide(guide, axis, position, limits, softness) }
+}
+
+// The wheel moves on the y axis of the first frame and spins about the x axis of the second.
+// Steering turns the axle about the suspension axis. The angle is in radians, and rest and travel are in metres.
+@derive(Copy, std.Json) pub struct Suspension {
+    pub spring: Spring
+    pub rest: f32 = 0.0
+    pub travel: Option<JointLimits> = .None
+    pub steering: f32 = 0.0
+    pub spin: Option<JointMotor> = .None
+}
+
+fn Suspension.is_valid(suspension: Suspension) -> bool {
+    if suspension.travel is .Some(limits) { if !limits.is_valid(false) { return false } }
+    if suspension.spin is .Some(motor) { if !motor.is_valid() { return false } }
+    suspension.spring.is_valid() && std.f32.is_finite(suspension.rest) && std.f32.is_finite(suspension.steering)
+}
+
+fn JointWork.wheel(mut work: JointWork, ends: Anchors, axes: JointAxes, suspension: Suspension, softness: Softness) {
+    let guide = ends.on_guide()
+    for local in [math.Vec3.X, math.Vec3.Z] {
+        let across = axes.first.mul_vec3(local)
+        work.constrain(guide, across, ends.delta.dot(across), softness)
+    }
+    let steered = axes.first.mul(math.Quat.from_rotation_y(suspension.steering))
+    work.align_axes(JointAxes { first: steered, second: axes.second }, softness)
+    let up = axes.first.mul_vec3(math.Vec3.Y)
+    let height = ends.delta.dot(up)
+    work.constrain(guide, up, height - suspension.rest, softness, .Some(suspension.spring))
+    if suspension.travel is .Some(limits) { work.limit_slide(guide, up, height, limits, softness) }
+    if suspension.spin is .Some(motor) { work.power(PURE_TURN, axes.second.mul_vec3(math.Vec3.X), motor, true) }
+}
+
+// Keep the spring and stop impulses when the game steers or changes speed.
+pub fn RigidBodies.steer_wheel(mut bodies: RigidBodies, handle: JointHandle, steering: f32, spin: Option<JointMotor>) -> bool {
+    let .Some(joint) = bodies.get_joint(handle) else { return false }
+    let .Wheel(old) = joint.kind else { return false }
+    let suspension = Suspension { steering, spin, ..old }
+    if !suspension.is_valid() { return false }
+    joint.kind = .Wheel(suspension)
+    bodies.joints.slots[handle.index].joint = .Some(joint)
+    // The motor follows the four guide rows, spring and travel stops.
+    let stops: u64 = if old.travel is .Some(limits) { if limits.min == limits.max { 1 } else { 2 } } else { 0 }
+    bodies.joints.slots[handle.index].impulses[5 + stops] = 0.0
+    bodies.wake_ends(joint)
+    true
+}

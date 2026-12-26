@@ -45,6 +45,7 @@ fn Motion.mobility(motion: Motion, offset: math.Vec3, direction: math.Vec3) -> f
     first: u64
     second: u64
     target: HitTarget
+    parts: PartPair
     position: math.Vec3
     normal: math.Vec3
     tangent: math.Vec3
@@ -67,9 +68,12 @@ fn Motion.mobility(motion: Motion, offset: math.Vec3, direction: math.Vec3) -> f
     next: u32
 }
 
+// The parts of a compound that touch, in the order of the two bodies. Each other body has only the part 0.
+@derive(Copy, Eq) struct PartPair { first: u32 = 0, second: u32 = 0 }
+
 @derive(Copy) struct SurfacePair { friction: f32, bounciness: f32, rolling_resistance: f32 }
 
-@derive(Copy) priv struct Softness { bias_rate: f32, mass_scale: f32, impulse_scale: f32 }
+@derive(Copy) struct Softness { bias_rate: f32, mass_scale: f32, impulse_scale: f32 }
 
 struct Solver {
     motions: Vec<Motion>
@@ -77,6 +81,7 @@ struct Solver {
     dampings: Vec<(f32, f32)>
     awake: Vec<u64> = []
     contacts: Vec<Contact> = []
+    joints: Vec<JointWork> = []
     priv heads: Vec<u32> = []
     priv previous_contacts: Vec<Contact> = []
     priv previous_heads: Vec<u32> = []
@@ -115,13 +120,13 @@ priv fn effective_mass(first: Motion, second: Motion, first_offset: math.Vec3, s
     1.0 / std.f32.max(first.mobility(first_offset, direction) + second.mobility(second_offset, direction), 1.0e-12)
 }
 
-fn Solver.add_contact(mut solver: Solver, first: u64, second: u64, target: HitTarget, point: ContactPoint, surface: SurfacePair) {
+fn Solver.add_contact(mut solver: Solver, first: u64, second: u64, target: HitTarget, parts: PartPair, point: ContactPoint, surface: SurfacePair) {
     let (first_motion, second_motion) = (solver.motions[first], solver.motions[second])
     let first_offset = point.position.sub(solver.poses[first].position)
     let second_offset = point.position.sub(solver.poses[second].position)
     let (tangent, bitangent) = tangents_of(point.normal)
     let contact = Contact {
-        first, second, target, position: point.position, normal: point.normal, tangent, bitangent, first_offset, second_offset
+        first, second, target, parts, position: point.position, normal: point.normal, tangent, bitangent, first_offset, second_offset
         local_position: solver.poses[second].rotation.conjugate().mul_vec3(second_offset), separation: point.separation
         normal_mass: effective_mass(first_motion, second_motion, first_offset, second_offset, point.normal)
         tangent_mass: effective_mass(first_motion, second_motion, first_offset, second_offset, tangent)
@@ -129,7 +134,7 @@ fn Solver.add_contact(mut solver: Solver, first: u64, second: u64, target: HitTa
         start_speed: second_motion.velocity_at(second_offset).sub(first_motion.velocity_at(first_offset)).dot(point.normal)
         friction: surface.friction, bounciness: surface.bounciness, rolling_resistance: surface.rolling_resistance, next: solver.heads[second]
     }
-    if solver.find_previous(contact) is .Some(old) {
+    if solver.take_previous(contact) is .Some(old) {
         let friction_impulse = old.tangent.scale(old.tangent_impulse).add(old.bitangent.scale(old.bitangent_impulse))
         contact.normal_impulse = old.normal_impulse
         contact.tangent_impulse = friction_impulse.dot(tangent)
@@ -139,24 +144,54 @@ fn Solver.add_contact(mut solver: Solver, first: u64, second: u64, target: HitTa
     solver.contacts.push(contact)
 }
 
-priv fn Solver.find_previous(solver: Solver, contact: Contact) -> Option<Contact> {
+// The contacts of two things stand one after the other.
+fn Solver.is_last_of_pair(solver: Solver, i: u64) -> bool {
+    i + 1 == solver.contacts.len() || solver.contacts[i + 1].second != solver.contacts[i].second || solver.contacts[i + 1].target != solver.contacts[i].target
+}
+
+// If two bodies had a contact in the last run.
+fn Solver.joins(solver: Solver, first: u64, second: u64) -> bool { solver.has_contact(first, second) || solver.has_contact(second, first) }
+
+priv fn Solver.has_contact(solver: Solver, first: u64, second: u64) -> bool {
+    let next = solver.heads[second]
+    while next != NO_CONTACT {
+        let contact = solver.contacts[next.to_u64()]
+        if contact.first == first { return true }
+        next = contact.next
+    }
+    false
+}
+
+// Remove the match so that two nearby points never take the same impulse.
+priv fn Solver.take_previous(mut solver: Solver, contact: Contact) -> Option<Contact> {
     if contact.second >= solver.previous_heads.len() { return .None }
     let nearest = SAME_POINT_DISTANCE * SAME_POINT_DISTANCE
-    let best: Option<Contact> = .None
+    let best = NO_CONTACT
+    let before_best = NO_CONTACT
+    let before = NO_CONTACT
     let next = solver.previous_heads[contact.second]
     while next != NO_CONTACT {
-        let old = solver.previous_contacts[next.to_u64()]
+        let index = next
+        let old = solver.previous_contacts[index.to_u64()]
+        let previous = before
+        before = index
         next = old.next
-        if old.first != contact.first || old.second != contact.second || old.target != contact.target { continue }
+        if old.first != contact.first || old.second != contact.second || old.target != contact.target || old.parts != contact.parts { continue }
         let distance = old.local_position.distance_sq(contact.local_position)
         if distance >= nearest { continue }
         nearest = distance
-        best = .Some(old)
+        best = index
+        before_best = previous
     }
-    best
+    if best == NO_CONTACT { return .None }
+    let old = solver.previous_contacts[best.to_u64()]
+    if before_best == NO_CONTACT { solver.previous_heads[contact.second] = old.next } else {
+        solver.previous_contacts[before_best.to_u64()].next = old.next
+    }
+    .Some(old)
 }
 
-priv fn Softness.new(frequency: f32, damping_ratio: f32, seconds: f32) -> Softness {
+fn Softness.new(frequency: f32, damping_ratio: f32, seconds: f32) -> Softness {
     let speed = std.f32.TAU * frequency
     let damping = 2.0 * damping_ratio + seconds * speed
     let stiffness = seconds * speed * damping
@@ -168,12 +203,18 @@ fn Solver.run(mut solver: Solver, config: Config, seconds: f32) {
     let frequency = std.f32.min(config.contact_frequency, 0.25 / substep)
     let body_softness = Softness.new(frequency, config.contact_damping_ratio, substep)
     let world_softness = Softness.new(2.0 * frequency, config.contact_damping_ratio, substep)
-    for _ in 0..config.substep_count {
+    for i in 0..config.substep_count {
         solver.accelerate(config, substep)
         solver.warm_start()
+        if !solver.joints.is_empty() {
+            solver.prepare_joints(config, substep, i.to_f32() / config.substep_count.to_f32(), body_softness)
+            solver.solve_joints(false, false)
+        }
         solver.solve(config, body_softness, world_softness, substep, true)
+        if !solver.joints.is_empty() { solver.solve_joints(true, false) }
         solver.move_bodies(substep)
         solver.solve(config, body_softness, world_softness, substep, false)
+        if !solver.joints.is_empty() { solver.solve_joints(false, true) }
     }
     solver.bounce(config)
 }
@@ -293,6 +334,7 @@ priv fn Solver.bounce(mut solver: Solver, config: Config) {
         let speed = contact.relative_velocity(solver.motions[contact.first], solver.motions[contact.second]).dot(contact.normal)
         let total = std.f32.max(contact.normal_impulse - contact.normal_mass * (speed + contact.bounciness * contact.start_speed), 0.0)
         solver.contacts[i].normal_impulse = total
+        solver.contacts[i].peak_impulse = std.f32.max(contact.peak_impulse, total)
         solver.apply_pair(contact, contact.normal.scale(total - contact.normal_impulse))
     }
 }
