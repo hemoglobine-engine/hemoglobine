@@ -1,0 +1,311 @@
+namespace first_person_reload
+
+// TASK: wrench.jaw on the two normals of the same nut, the other hand on
+// pipe.side. Coordinates are the original scene sites, not key poses.
+@derive(std.Json) pub struct WrenchSource {
+    pub kind: str, pub item: str, pub grip: str, pub jaw: str, pub low: str, pub high: str, pub pipe: str
+    pub at_x: f32, pub at_y: f32, pub at_z: f32
+    pub low_x: f32, pub low_y: f32, pub low_z: f32
+    pub high_x: f32, pub high_y: f32, pub high_z: f32
+    pub center_x: f32, pub center_y: f32, pub center_z: f32
+    pub along_x: f32, pub along_y: f32, pub along_z: f32, pub thickness: f32
+}
+
+pub struct Wrench {
+    pub clip: animation.Clip, pub report: Vec<str>, pub is_solved: bool
+    pub handle: math.Vec3
+}
+
+pub fn WrenchSource.nut(s: WrenchSource) -> math.Vec3 { math.Vec3.new(s.at_x, s.at_y, s.at_z) }
+pub fn WrenchSource.start(s: WrenchSource) -> math.Vec3 { math.Vec3.new(s.low_x, s.low_y, s.low_z).normalize_or_zero() }
+pub fn WrenchSource.end(s: WrenchSource) -> math.Vec3 { math.Vec3.new(s.high_x, s.high_y, s.high_z).normalize_or_zero() }
+pub fn WrenchSource.center(s: WrenchSource) -> math.Vec3 { math.Vec3.new(s.center_x, s.center_y, s.center_z) }
+fn WrenchSource.axis(s: WrenchSource) -> math.Vec3 { math.Vec3.new(s.along_x, s.along_y, s.along_z).normalize_or_zero() }
+
+pub fn WrenchSource.bar(s: WrenchSource) -> grip.Prop {
+    // use.py bar_grip uses half=.2 for a local contact on a bar.
+    // The task names a diameter and axis, no ends for the full pipe.
+    let d = s.axis().scale(0.2)
+    let shape = grip.Shape { a: s.center().sub(d), b: s.center().add(d), radius: s.thickness * 0.5, half: math.Vec3.ZERO, turn: math.Quat.IDENTITY, is_box: false }
+    grip.Prop { name: s.pipe.clone(), model: "", mass: 0.0, shapes: [shape], points: [], grips: [], attachments: [] }
+}
+
+priv fn pipe_holds(source: WrenchSource, hand: compendium_hand.Hand, rig: armature.Skeleton, pipe: grip.Prop) -> Vec<HeldBar> {
+    let options: Vec<HeldBar> = []
+    for axis in [source.axis(), source.axis().neg()] {
+        let bar = compendium_hand.Bar.of(hand, source.center(), axis, math.Vec3.NEG_Z, source.thickness * 0.5)
+        let plan = HandlePlan { part: 0, bar, width: source.thickness, trigger: false }
+        for candidate in plan.options(hand, rig, pipe) {
+            if candidate.grasp.valid() { options.push(candidate) }
+        }
+    }
+    options
+}
+
+@derive(Copy) priv struct NutArc { nut: math.Vec3, jaw: math.Vec3, start: math.Quat, axis: math.Vec3, angle: f32, roll: f32 = 0.0 }
+
+priv fn NutArc.of(source: WrenchSource, jaw: armature.Transform, flip: bool) -> NutArc {
+    let a = source.start()
+    let b = source.end()
+    let cross = a.cross(b)
+    let axis = cross.normalize_or_zero()
+    let start = compendium_run.turn_onto(jaw.turn(math.Vec3.NEG_Z), jaw.turn(math.Vec3.Y), a.neg(), if flip { axis.neg() } else { axis })
+    NutArc { nut: source.nut(), jaw: jaw.p, start, axis, angle: std.f32.atan2(cross.length(), a.dot(b)) }
+}
+
+priv fn NutArc.at(path: NutArc, share: f32) -> armature.Transform {
+    // The jaw point and normal constrain five degrees of freedom.
+    // Roll around that normal leaves both target measurements intact.
+    let spin = math.Quat.from_axis_angle(path.start.mul_vec3(math.Vec3.NEG_Z), share * path.roll)
+    let q = math.Quat.from_axis_angle(path.axis, share * path.angle).mul(spin).mul(path.start).normalize_or_identity()
+    armature.Transform { p: path.nut.sub(q.mul_vec3(path.jaw)), q }
+}
+
+@derive(Copy) priv struct NutFit { path: NutArc, grip: HeldBar, pipe: HeldBar, lean: f32, strain: f32, place: animation.Root }
+
+// UPPER-15. The least knee flexion in the half-squat to squat
+// interval whose torso stays inside the UPPER-1 40 degree bound.
+priv fn nut_stance(body: compendium_run.Body, gait: compendium_run.WalkGait) -> armature.Pose fails { data_tables.DataError } {
+    let knee = 90.0 + (45.0 - 40.0) * (135.0 - 90.0) / (45.0 - 30.0)
+    let stance = compendium_run.LowStance.at(gait, knee, body.sheet.arm_hang_out)
+    stance.quiet(body, gait, compendium_run.Standing {})?
+}
+
+@derive(Copy) priv struct NutTiming { length: f32, stroke: u64, period: u64, wait: u64 }
+
+priv fn nut_timing(path: NutArc, wrist: armature.Transform, width: f32) -> NutTiming fails { data_tables.DataError } {
+    let length = 0.0f32
+    let last = path.at(0.0).point(wrist.p)
+    for k in 1..=GUN_CHECKS {
+        let now = path.at(k.to_f32() / GUN_CHECKS.to_f32()).point(wrist.p)
+        length += now.distance(last)
+        last = now
+    }
+    let stroke = std.f32.ceil(reach_seconds(length, width) * FRAMES_A_SECOND).to_u64()
+    // UPPER-6 [U10]. Two turns, each followed by a return, one light
+    // effort breath per turn. Rest with the tool on the nut between turns.
+    let period = std.f32.round(FRAMES_A_SECOND * 60.0 / 25.0).to_u64()
+    if stroke * 2 > period { fail data_tables.make_error("UPPER-8: the two strokes take longer than a breath") }
+    let wait = (period - stroke * 2) / 2
+    NutTiming { length, stroke, period, wait }
+}
+
+priv fn NutTiming.phase(time: NutTiming, tick: u64) -> (u64, f32, f32, bool) {
+    let (wait, stroke, period) = (time.wait, time.stroke, time.period)
+    let k = std.num.min(std.num.max(tick, wait) - wait, 2 * stroke)
+    let turn = k <= stroke
+    let u = (if turn { k } else { k - stroke }).to_f32() / stroke.to_f32()
+    let share = if turn { reach_share(u) } else { 1.0 - reach_share(u) }
+    let phase = tick.to_f32() / period.to_f32()
+    let breath = if phase < 0.49 { minimum_jerk(phase / 0.49) } else { 1.0 - minimum_jerk((phase - 0.49) / 0.51) }
+    let marker = turn && k > 0 && share >= 0.5 && reach_share((k - 1).to_f32() / stroke.to_f32()) < 0.5
+    (k, share, breath, marker)
+}
+
+// HAND-8. A joint-limit branch change can put the jaw centimetres
+// away between two exact poses. Reject it on the interpolated rig.
+priv fn NutFit.continuous(fit: NutFit, rig: armature.Skeleton, base: [f32], lift: RibLift, arms: Arms, width: f32) -> bool fails { data_tables.DataError } {
+    let trial = arms.clone()
+    trial.playing = true
+    let pose = rig.rest_pose()
+    let limb: view armature.Limb = rig.limbs[trial.right]
+    let wrist = fit.grip.wrist
+    let jaw = wrist.inverse().point(fit.path.jaw)
+    let time = nut_timing(fit.path, wrist, width)?
+    let previous = base.to_vec()
+    for tick in 0..time.period {
+        let (_, share, breath, _) = time.phase(tick)
+        let angles = base.to_vec()
+        lift.apply(mut angles, 2.0 * breath)
+        rig.apply(angles, mut pose)
+        if trial.reach(rig, trial.right, mut angles, mut pose, fit.path.at(share).mul(wrist)) > EXACT { return false }
+        if tick > 0 {
+            for j in 0..angles.len() { previous[j] = (previous[j] + angles[j]) * 0.5 }
+            rig.apply(previous, mut pose)
+            if pose.global[limb.end.to_u64()].point(jaw).distance(fit.path.nut) > PALM_SKIN { return false }
+        }
+        previous = move angles
+    }
+    true
+}
+
+// USE-3. Every candidate retains one grip over the full arc. Reject a
+// missed endpoint, impossible elbow, arm crossing, or wrist strain over 1.
+priv fn best_nut(body: compendium_run.Body, gait: compendium_run.WalkGait, mut arms: Arms, source: WrenchSource, jaw: armature.Transform, handles: [HeldBar], supports: [HeldBar], lift: RibLift, width: f32) -> NutFit fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let height = body.sheet.height.to_f32()
+    let limb: view armature.Limb = rig.limbs[arms.right]
+    let reach = arm_length(rig, limb) * REACH_SHARE
+    let pose = rig.rest_pose()
+    let fitted: u64 = 0
+    let farthest: u64 = 0
+    // USE-5, use.py stand. Face the fixed nut. Search straight back
+    // along this axis using the book's 30 mm stance grid.
+    let start = nut_stance(body, gait)?
+    for radius in 5..=30 {
+        let lean = 40.0f32
+        let base = rig.angles_of(start)
+        let center = source.nut()
+        let distance = radius.to_f32() * 0.03
+        let place = animation.Root { x: center.x, z: center.z + distance }
+        place.place(rig, mut base)
+        let .Some(pipe) = still_hold(rig, height, lift, base, mut arms, arms.left, supports, armature.Transform.IDENTITY) else { continue }
+        fitted += 1
+        let cost = std.f32.INFINITY
+        let best: Option<NutFit> = .None
+        for flip in [false, true] {
+            let path = NutArc.of(source, jaw, flip)
+            for grip in handles {
+                let low = path.at(0.0).mul(grip.wrist)
+                let initial = base.clone()
+                rig.apply(initial, mut pose)
+                if pose.global[limb.root.to_u64()].p.distance(low.p) > reach { continue }
+                if arms.reach(rig, arms.right, mut initial, mut pose, low) > EXACT { continue }
+                // Measure after the clavicle moves in the constrained solver.
+                let ratio = pose.global[limb.root.to_u64()].p.distance(pose.global[limb.end.to_u64()].p) / arm_length(rig, limb)
+                if ratio < 0.80 || ratio > 0.90 { continue } // USE-5, NO SOURCE
+                let delta = low.p.sub(pose.global[limb.root.to_u64()].p)
+                let f = arms.right_rest.at(low).fingers
+                let a = math.Vec3.new(delta.x, 0.0, delta.z).normalize_or_zero()
+                let b = math.Vec3.new(f.x, 0.0, f.z).normalize_or_zero()
+                if a.dot(b) < std.f32.cos(40.0 * DEGREE) { continue } // USE-5, NO SOURCE
+                if !clear_forearm(rig, pose, arms, arms.right, height) { continue }
+                let wrist = arms.right_rest.at(pose.global[limb.end.to_u64()])
+                if wrist.wrist_angles(pose.global[limb.root.to_u64()].p, pose.global[limb.joint.to_u64()].p).strain() > 1.0 { continue }
+                for spin in 0..TILT_WAYS {
+                    path.roll = 2.0 * std.f32.PI * spin.to_f32() / TILT_WAYS.to_f32() - std.f32.PI
+                    let worst = 0.0f32
+                    let fits = true
+                    for k in 0..=GUN_CHECKS {
+                        // The second endpoint is lower and farther from the shoulder.
+                        let share = 1.0 - k.to_f32() / GUN_CHECKS.to_f32()
+                        let goal = path.at(share).mul(grip.wrist)
+                        let angles = base.clone()
+                        rig.apply(angles, mut pose)
+                        let extent = pose.global[limb.root.to_u64()].p.distance(goal.p)
+                        if extent > reach { fits = false; break }
+                        let miss = arms.reach(rig, arms.right, mut angles, mut pose, goal)
+                        if miss > EXACT { fits = false; break }
+                        if !clear_forearm(rig, pose, arms, arms.right, height) { fits = false; break }
+                        let wrist = arms.right_rest.at(pose.global[limb.end.to_u64()])
+                        let strain = wrist.wrist_angles(pose.global[limb.root.to_u64()].p, pose.global[limb.joint.to_u64()].p).strain()
+                        worst = std.f32.max(worst, strain)
+                        if worst > 1.0 || worst >= cost { fits = false; break }
+                        farthest = std.num.max(farthest, k + 1)
+                    }
+                    let score = worst + compendium_hand.fourth(grip.pivot / 30.0)
+                    if fits && score < cost {
+                        let fit = NutFit { path, grip, pipe, lean, strain: worst, place }
+                        if fit.continuous(rig, base, lift, arms, width)? { cost = score; best = .Some(fit) }
+                    }
+                }
+            }
+        }
+        if best is .Some(answer) { return answer }
+    }
+    fail data_tables.make_error("UPPER-1/3: ${supports.len()} pipe holds, $fitted reachable stances. ${handles.len()} wrench holds, up to $farthest passing arc positions before the playback check")
+}
+
+pub fn wrench(kit: authoring.Kit, source: WrenchSource, table: str, name: str, clear: (armature.Pose) -> bool) -> Wrench needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if source.kind != "wrench" || source.low != "nut.low" || source.high != "nut.high" || source.pipe != "pipe.side" { fail data_tables.make_error("Unknown wrench task") }
+    let rig: view armature.Skeleton = kit.rig
+    let item = kit.prop(source.item)?
+    let tool: view grip.Prop = kit.props[item]
+    let body = compendium_run.Body.of(rig)?
+    let (l, r) = (kit.hand("l")?, kit.hand("r")?)
+    let (left, right) = (compendium_hand.Hand.of(rig, "l")?, compendium_hand.Hand.of(rig, "r")?)
+    let handles = grips_for(right, rig, tool, source.grip)?
+    let pipe = source.bar()
+    // Both working solids are round and collinear with the jaw normal.
+    // Their swept positions do not depend on the axial roll. Choose the
+    // stationary grip against the whole sweep, not just the pipe.
+    let guards = pipe.clone()
+    let swept = NutArc.of(source, tool.point(source.jaw)?, false)
+    for k in 0..=GUN_CHECKS {
+        let at = swept.at(k.to_f32() / GUN_CHECKS.to_f32())
+        for shape in tool.shapes { guards.guards.push(moved_bar(shape, at)) }
+    }
+    let supports = pipe_holds(source, left, rig, guards)
+    if supports.is_empty() { fail data_tables.make_error("HAND-5: the jaw sweep blocks all pipe grips") }
+    let lift = RibLift.of(rig, body)?
+    let arms = Arms.of(rig, l, r)?
+    let jaw = tool.point(source.jaw)?
+    let gait = body.walk_gait(0.0, table)?
+    let plan = HandlePlan.of(right, tool, source.grip, false)?
+    let fit = best_nut(body, gait, mut arms, source, jaw, handles, supports, lift, plan.width)?
+    let base = rig.angles_of(nut_stance(body, gait)?)
+    fit.place.place(rig, mut base)
+    right.write(rig, fit.grip.digits, mut base)
+    left.write(rig, fit.pipe.digits, mut base)
+    let path = fit.path
+    let wrist = fit.grip.wrist
+    let time = nut_timing(path, wrist, plan.width)?
+    let (length, stroke, period, wait) = (time.length, time.stroke, time.period, time.wait)
+    let steps = 2 * period
+    let end = steps.to_f32() * STEP
+    let held = wrist.inverse()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true, step: STEP, width: rig.dofs.len(), count: steps + 1, angles: [], roots: [], events: []
+        held: [held_prop(source.item, r, 0.0, end, held)]
+        contacts: [animation.Contact { foot: 0, from: 0.0, to: end }, animation.Contact { foot: 1, from: 0.0, to: end }]
+    }
+    let pose = rig.rest_pose()
+    let (miss, error, depth, worst) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let (lost, crossing, skin): (u64, u64, u64) = (0, 0, 0)
+    arms.playing = true
+    for i in 0..steps {
+        let tick = i % period
+        let (k, share, breath, marker) = time.phase(tick)
+        if marker {
+            // Both task events mark the middle of the working arc.
+            clip.events.push(animation.Event { name: "turn", time: i.to_f32() * STEP })
+        }
+        let angles = base.clone()
+        lift.apply(mut angles, 2.0 * breath)
+        rig.apply(angles, mut pose)
+        let rh = arms.reach(rig, arms.right, mut angles, mut pose, path.at(share).mul(wrist))
+        let lh = arms.reach(rig, arms.left, mut angles, mut pose, fit.pipe.wrist)
+        error = std.f32.max(error, std.f32.max(rh, lh))
+        rig.apply(angles, mut pose)
+        if (k == 0 || k == stroke) && tick == k + wait && !clear(pose) { skin += 1 }
+        for index in [arms.left, arms.right] {
+            let limb: view armature.Limb = rig.limbs[index]
+            if !clear_forearm(rig, pose, arms, index, body.sheet.height.to_f32()) { crossing += 1 }
+            let rest = if index == arms.left { arms.left_rest } else { arms.right_rest }
+            let frame = rest.at(pose.global[limb.end.to_u64()])
+            worst = std.f32.max(worst, frame.wrist_angles(pose.global[limb.root.to_u64()].p, pose.global[limb.joint.to_u64()].p).strain())
+        }
+        let actual = pose.global[right.wrist.to_u64()].mul(held)
+        miss = std.f32.max(miss, actual.point(jaw.p).distance(source.nut()))
+        let world = pipe.clone()
+        let guarded = kit.props[item].clone()
+        for shape in tool.shapes { world.guards.push(moved_bar(shape, actual)) }
+        guarded.guards.push(moved_bar(pipe.shapes[0], actual.inverse()))
+        for g in [right.grasp(rig, pose, wrist, guarded, plan.part), left.grasp(rig, pose, pose.global[left.wrist.to_u64()], world, 0)] {
+            if !g.valid() { lost += 1 }
+            depth = std.f32.max(depth, std.f32.max(g.depth, g.skin_depth))
+        }
+        for value in angles { clip.angles.push(value) }
+        clip.roots.push(animation.Root {})
+    }
+    for i in 0..clip.width { clip.angles.push(clip.angles[i]) }
+    clip.roots.push(animation.Root {})
+    let report: Vec<str> = [
+        "USE-2: two ${path.angle / DEGREE} degree turns with ${path.roll / DEGREE} degrees axial roll. Jaw misses ${miss * 1000.0} mm"
+        "USE-3: sampled right strain ${fit.strain}, played peak either wrist $worst"
+        "USE-5: stood at ${fit.place.x}, ${fit.place.z}, UPPER-1/15 lean ${fit.lean} degrees, reach ${arms.longest * 100.0}%, wrist miss ${error * 1000.0} mm"
+        "WORK-10: USE-5 starts the working wrist at 80 to 90 percent of arm length with fingers within 40 degrees overhead. Both marked NO SOURCE"
+        "UPPER-3: $crossing forearm crossings with 0.023 and 0.07 of height (NO SOURCE)"
+        "UPPER-6: light effort 25 breaths/min, twice rest volume, 49% inhale. UPPER-8: $length m, ${stroke.to_f32() * STEP} s per stroke"
+        "HAND-4/6: right ${source.item}.${source.grip}, left ${source.pipe} diameter ${source.thickness * 1000.0} mm, use.py bar_grip contact half 0.2 m"
+        "HAND-5: maximum depth ${depth * 1000.0} mm, $lost failed holds, $skin endpoints with RIG-8 digit crossings"
+        POLE_SOURCE
+    ]
+    let is_solved = crossing == 0 && worst <= 1.0 && arms.longest <= REACH_SHARE && error <= EXACT && arms.error < EXACT && miss <= PALM_SKIN && lost == 0 && skin == 0
+    Wrench { clip: move clip, report: move report, is_solved, handle: palm_at(rig, r, wrist) }
+}
+
+
+priv fn moved_bar(shape: grip.Shape, at: armature.Transform) -> grip.Shape {
+    grip.Shape { a: at.point(shape.a), b: at.point(shape.b), turn: at.q.mul(shape.turn), ..shape }
+}

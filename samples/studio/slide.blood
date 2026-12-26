@@ -1,0 +1,96 @@
+namespace studio
+
+@derive(std.Json) priv struct SlideRequest { kind: str, action: str }
+
+// JUMP-8, JUMP-9. The ground, seat and bracing hands all move
+// together in the slope frame. Only the stopped pose has foot locks.
+fn compile_slide(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let request: SlideRequest = data_tables.load(path)?
+    let moving = name == "slide_fall"
+    if request.kind != "slide" || "slide_${request.action}" != name || (!moving && name != "slide_sit") { fail data_tables.make_error("$name: inconsistent slide action") }
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let seat = body.sitting(gait)?
+    let skin = FloorSkin.load(assets, body)?
+    // The first seated recline that permits a flat palm within
+    // USE-3's 70-degree wrist extension. The slipping reach uses
+    // the UPPER-1 trunk limit.
+    let lean = 40.0f64
+    if !moving {
+        let hand = compendium_hand.Hand.of(rig, body.sides[0].name)?
+        let (lo, hi) = (0.0f64, lean)
+        for _ in 0..20 {
+            let mid = (lo + hi) / 2.0
+            let candidate = body.slide_base(seat, mid)
+            candidate.root.y -= skin.lowest(rig, candidate, skin.seat).y
+            rig.globals(mut candidate)
+            body.open_brace(mut candidate, hand)
+            body.slide_brace(mut candidate, 0, (90.0 - 70.0) * std.f64.PI / 180.0)
+            body.palm_down(mut candidate, hand)
+            if skin.lowest(rig, candidate, skin.arms[0]).y > 0.0 { lo = mid } else { hi = mid }
+        }
+        lean = hi
+    }
+    let pose = body.slide_base(seat, lean)
+    skin.settle(body, mut pose, false)?
+    std.sys.Stdio.eprintln("$name: lean $lean")
+    let count = if moving { 1u64 } else { 2u64 }
+    if moving { body.lead_arm(mut pose, 1) }
+    for i in 0..count {
+        let side: view compendium_run.Side = body.sides[i]
+        let hand = compendium_hand.Hand.of(rig, side.name)?
+        body.open_brace(mut pose, hand)
+        let (lo, hi) = (0.0f64, std.f64.PI / 2.0)
+        for _ in 0..24 {
+            let mid = (lo + hi) / 2.0
+            body.slide_brace(mut pose, i, mid)
+            body.palm_down(mut pose, hand)
+            let arm = skin.lowest(rig, pose, skin.arms[i])
+            if arm.y < 0.0 { lo = mid } else { hi = mid }
+        }
+        let arm = skin.lowest(rig, pose, skin.arms[i])
+        let wrist = hand.rest.at(pose.global[hand.wrist.to_u64()]).wrist_angles(pose.global[side.upper_arm.to_u64()].p, pose.global[side.lower_arm.to_u64()].p)
+        std.sys.Stdio.eprintln("$name: wrist ${wrist.flex}, ${wrist.deviation}, ${wrist.roll}")
+        std.sys.Stdio.eprintln("$name: brace $i at ${lo * 180.0 / std.f64.PI} degrees, contact ${arm.y * 1000.0} mm")
+        if std.f32.abs(arm.y) > 1.0e-5 { fail data_tables.make_error("$name: missing arm support") }
+    }
+    let rest = body.downed(gait, pose, false)
+    let seconds = rest.duration()
+    let spans = std.f64.round(LEAST_RATE * seconds).to_u64()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true
+        step: (seconds / spans.to_f64()).to_f32(), width: rig.dofs.len(), count: spans + 1
+        angles: [], roots: [], events: [], held: [], contacts: []
+    }
+    if !moving {
+        for foot in [0u32, 1u32] { clip.contacts.push(animation.Contact { foot, from: 0.0, to: seconds.to_f32() }) }
+    }
+    for i in 0..=spans {
+        let p = rest.supported(body, (i % spans).to_f64() / spans.to_f64())?
+        for angle in rig.angles_of(p) { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    let played = Playing.of(clip, LEAST_RATE)
+    let maximum = 0.0f32
+    let slip = 0.0f32
+    let sample = rig.rest_pose()
+    for frame in 0..played.frames {
+        played.pose(rig, frame, mut sample)
+        for i in 0..2 {
+            let side: view compendium_run.Side = body.sides[i]
+            let wrist = sample.global[side.hand.to_u64()].p
+            let shoulder = sample.global[side.upper_arm.to_u64()].p
+            maximum = std.f32.max(maximum, wrist.distance(shoulder))
+            if i < count { slip = std.f32.max(slip, wrist.distance(pose.global[side.hand.to_u64()].p)) }
+        }
+    }
+    let share = maximum.to_f64() / (body.sheet.upper_arm + body.sheet.forearm)
+    std.sys.Stdio.eprintln("$name: UPPER-1 reach ${share * 100.0} percent, wrist error ${slip * 1000.0} mm")
+    if share > 0.98 || slip > 0.001 { fail data_tables.make_error("$name: brace unreachable") }
+    let overlaps = body.overlaps(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    let inside = compendium_limits(rig, clip)
+    let supported = skin.check_recovery(body, played, folder, name, count)?
+    let clear = check_leg_skin(assets, body, played)?
+    (clip.encode(), inside && clear && supported && overlaps.is_empty())
+}
