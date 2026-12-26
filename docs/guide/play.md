@@ -31,7 +31,7 @@ All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.
 
 ## From a grid to a route
 
-See `samples/ai_planning/route.blood`. A tile grid estimates how far the rover can go. Its navigation mesh checks the route for the rover’s width. Use `world_navigation.WorldSources.new()` once, then call `map.sync(world)` when a solid changes. Pass `map.sources` and `world.ground` to `mesh.update`. The ground can be a landscape. When its heights change, call `map.sources.mark_changed(bounds)` for the affected area. With a tile budget, check `mesh.waiting_tiles()` before relying on the whole map.
+See `samples/ai_planning/route.blood`. A tile grid estimates how far the rover can go. Its navigation mesh checks the route for the rover’s width. Create `let obstacles = world_navigation.WorldSources.new()` once, then call `obstacles.sync(world)` when a solid changes. Pass `obstacles.sources` and `world.ground` to `mesh.update`. The ground can be a landscape. When its heights change, call `obstacles.sources.mark_changed(bounds)` for the affected area. With a tile budget, check `mesh.waiting_tiles()` before relying on the whole map.
 
 For a building, `world_navigation.StructureSources.add` takes its collision structure, a wall width and a floor thickness. Keep the handles it returns. Call `sync_damage` after a wall falls and `remove` when the building goes away. Supply moving doors as world solids. Tunnel centre lines need a cutout in the terrain and their own walkable surface.
 
