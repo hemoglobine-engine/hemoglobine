@@ -148,6 +148,41 @@ class File:
         out = np.ndarray((a["count"], wide), kind, self.buffer(v["buffer"]), start, (v.get("byteStride") or wide * kind.itemsize, kind.itemsize))
         return out / np.iinfo(kind).max if a.get("normalized") else out
 
+    def vertex_attribute(self, attributes, name, count):
+        """glTF 2.0 mesh attributes have one value per position. UVs can also use normalized unsigned integers."""
+        index = attributes.get(name)
+        if index is None:
+            stop(self.model, f"a mesh has no {name}")
+        if type(index) is not int or not 0 <= index < len(self.j["accessors"]):
+            stop(self.model, f"invalid accessor for {name}")
+        accessor = self.j["accessors"][index]
+        if not isinstance(accessor, dict):
+            stop(self.model, f"invalid accessor for {name}")
+        texcoord = name.startswith("TEXCOORD_")
+        shape = "VEC2" if texcoord else "VEC4" if name == "TANGENT" else "VEC3"
+        kind, normalized = accessor.get("componentType"), accessor.get("normalized", False)
+        if not ((kind == 5126 and not normalized) or (texcoord and kind in (5121, 5123) and normalized)):
+            stop(self.model, f"invalid component type for {name}")
+        if accessor.get("type") != shape or accessor.get("count") != count:
+            stop(self.model, f"expected one {shape} per position for {name}")
+        view = accessor.get("bufferView")
+        if type(view) is not int or not 0 <= view < len(self.j["bufferViews"]):
+            stop(self.model, f"invalid buffer view for {name}")
+        try:
+            data = self.j["bufferViews"][view]
+            size = WIDTHS[shape] * np.dtype(NUMBERS[kind]).itemsize
+            offset, stride = accessor.get("byteOffset", 0), data.get("byteStride", size)
+            if offset < 0 or stride < size or offset + (count - 1) * stride + size > data["byteLength"]:
+                stop(self.model, f"{name} exceeds its buffer view")
+            values = self.array(index)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+            stop(self.model, f"cannot read {name}")
+        if not np.isfinite(values).all():
+            stop(self.model, f"{name} contains a non-finite value")
+        if name == "TANGENT" and not (np.abs(values[:, 3]) == 1).all():
+            stop(self.model, "the fourth component of TANGENT must be 1 or -1")
+        return values
+
     def picture(self, texture):
         """The number of the picture in `pictures`, whose keys are the names of the new files."""
         source = texture.get("source")
@@ -206,6 +241,9 @@ class File:
         ]
         sets = []
         maps = [self.map(info, sets) if info else None for info in infos]
+        # Each material draw binds at most two address mode pairs.
+        if len({layer.wraps for layer in maps if layer}) > 2:
+            stop(self.model, "a material uses more than two sampler wrap combinations")
         if "specularTexture" in gloss or "specularColorTexture" in gloss:
             self.left_out.add("specular textures")
         self.left_out |= set(more) - EXTENSIONS
@@ -230,7 +268,13 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
     j, made, order = file.j, {}, []
     columns = {name: [] for name in ("places", "normals", "tangents", "coordinates", "material", "part")}
 
+    # A shared material in the editor can use UVs even if the original material had no images.
+    # A single file can reuse a material on primitives with different vertex attributes.
+    optional_sets = {}
+    missing_uv = False
+
     def surface(p, m, at, part):
+        nonlocal missing_uv
         attributes, k = p["attributes"], p.get("material", -1)
         if p.get("mode", 4) != 4:
             stop(model, "a mesh has lines, points or triangle strips. Export it as triangles")
@@ -240,12 +284,18 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
         material = made[k]
         own = file.array(attributes["POSITION"])
         corners = file.array(p["indices"])[:, 0].astype("<i8") if "indices" in p else np.arange(len(own))
+        if not is_plain and (len(corners) == 0 or len(corners) % 3 or corners.min() < 0 or corners.max() >= len(own)):
+            stop(model, "a mesh needs complete triangles with valid position indices")
         is_mirrored = np.linalg.det(m) < 0
         if is_mirrored:
             corners = corners.reshape(-1, 3)[:, ::-1].reshape(-1)
         place = own[corners].astype(float) @ m.T + at
         has_normals = "NORMAL" in attributes
-        normal = file.array(attributes["NORMAL"])[corners].astype(float) @ np.linalg.inv(m) if has_normals else missing_normals(place)
+        if has_normals:
+            normals = file.array(attributes["NORMAL"]) if is_plain else file.vertex_attribute(attributes, "NORMAL", len(own))
+            normal = normals[corners].astype(float) @ np.linalg.inv(m)
+        else:
+            normal = missing_normals(place)
         normal = normal / np.maximum(np.linalg.norm(normal, axis=1), 1e-20)[:, None]
         for name, column in (("places", place), ("normals", normal), ("material", np.full(len(corners), order.index(k))), ("part", np.full(len(corners), part, "<u4"))):
             columns[name].append(column)
@@ -253,26 +303,44 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
             file.left_out.add("vertex colours")
         if is_plain:
             return
-        raw = []
-        for number, _ in material.sets:
-            if f"TEXCOORD_{number}" not in attributes:
-                stop(model, f"a mesh with a texture has no texture coordinates TEXCOORD_{number}")
-            raw.append(file.array(attributes[f"TEXCOORD_{number}"]).astype(float))
-        sets = [x @ moved[:, :2].T + moved[:, 2] for x, (_, moved) in zip(raw, material.sets)]
+        sources = material.sets
+        if not sources:
+            if "TEXCOORD_0" in attributes:
+                sources = optional_sets.setdefault(k, [(0, np.eye(2, 3))])
+            else:
+                missing_uv = True
+        sets = []
+        for number, moved in sources:
+            name = f"TEXCOORD_{number}"
+            raw = file.vertex_attribute(attributes, name, len(own)).astype(float)
+            points = raw @ moved[:, :2].T + moved[:, 2]
+            if not np.isfinite(points).all() or np.abs(points).max() > np.finfo("<f4").max:
+                stop(model, f"{name} is out of range after its texture transform")
+            sets.append(points)
         columns["coordinates"].append(np.column_stack([x[corners] for x in sets] + [np.zeros((len(corners), 2))] * (MOST_SETS - len(sets))))
-        found, sign = across(normal), np.ones(len(corners))
-        if material.maps[2] and has_normals and "TANGENT" in attributes:
-            given = file.array(attributes["TANGENT"])[corners].astype(float)
+        normal_map = material.maps[2]
+        # Keep the original normal map's frame. For a future shared map, the
+        # first stored UV set is the one the renderer samples. A rotated or
+        # scaled first set can need a different frame from the supplied one.
+        primary = bool(sources) and sources[0][0] == 0 and np.array_equal(sources[0][1][:, :2], np.eye(2))
+        if has_normals and "TANGENT" in attributes and (normal_map or primary):
+            given = file.vertex_attribute(attributes, "TANGENT", len(own))[corners].astype(float)
             # A mirror turns the bitangent over.
             found, sign = given[:, :3] @ m.T, np.where(given[:, 3] < 0, -1, 1) * (-1 if is_mirrored else 1)
-        elif material.maps[2]:
-            to_picture = material.maps[2].places
-            points = sets[material.maps[2].set] @ to_picture[:, :2].T + to_picture[:, 2]
+        elif sets:
+            points = sets[0]
+            if normal_map:
+                to_picture = normal_map.places
+                points = sets[normal_map.set] @ to_picture[:, :2].T + to_picture[:, 2]
+                if not np.isfinite(points).all():
+                    stop(model, "invalid normal map texture coordinates")
             if has_normals:
-                found, sign = tangents.generate(own, file.array(attributes["NORMAL"]), points, corners)
+                found, sign = tangents.generate(own, normals, points, corners)
             else:
                 found, sign = tangents.generate(own[corners], flat_normals(own[corners].astype(float)), points[corners], np.arange(len(corners)))
             found = found @ m.T
+        else:
+            found, sign = across(normal), np.ones(len(corners))
         found = tangents.unit(found)
         # Where a triangle has no area on the texture its tangent means nothing, but it must not lie along the normal. The limit has no source.
         is_lost = np.linalg.norm(np.cross(normal, found), axis=1) < 1e-3
@@ -302,5 +370,12 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
         walk(k, np.eye(3), np.zeros(3), part)
     if not order:
         stop(model, "the file has no triangles")
+    # Only advertise an optional SETS chunk when every primitive has UVs.
+    # Existing textured materials still require their own coordinates.
+    if not missing_uv:
+        for k, sets in optional_sets.items():
+            made[k].sets = sets
+    elif optional_sets and not any(material.sets for material in made.values()):
+        file.left_out.add("incomplete optional texture coordinates")
     whole = {name: np.concatenate(rows) if rows else None for name, rows in columns.items()}
     return Model(**whole, names=names, materials=[made[k] for k in order], json_materials=[j["materials"][k] if k >= 0 else {} for k in order], pictures=file.pictures, left_out=file.left_out)
