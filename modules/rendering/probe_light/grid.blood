@@ -16,6 +16,10 @@ priv struct Field {
     grid: Grid
     scene: Geometry
     moving: MovingGeometry = MovingGeometry {}
+    acceleration: Option<Acceleration> = .None
+    ray_inputs_changed: bool = true
+    ray_requested: bool = false
+    ray_active: bool = false
     moving_nodes: platform.RingBuffer
     moving_faces: platform.RingBuffer
     lamps: platform.RingBuffer
@@ -32,17 +36,28 @@ priv struct Field {
 pub struct Diffuse {
     priv enabled: bool = true
     priv pipeline: platform.ComputePipeline
+    priv ray_pipeline: Option<platform.ComputePipeline> = .None
+    priv ray_problem: str = ""
     priv field: Option<Field> = .None
     priv data: [f32; 20] = [0.0; 20]
 }
 
 pub fn Diffuse.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Diffuse needs { platform.Rt } fails { platform.GpuError } {
-    Diffuse { pipeline: gpu.create_compute_pipeline(shaders.library("probe_grid")?, "trace_probes")? }
+    let light = Diffuse { pipeline: gpu.create_compute_pipeline(shaders.library("probe_grid")?, "trace_probes")? }
+    if !gpu.supports_ray_queries() {
+        light.ray_problem = "The active device does not support Metal ray queries."
+    } else {
+        try {
+            light.ray_pipeline = .Some(gpu.create_compute_pipeline(shaders.library("probe_grid_metal")?, "trace_probes")?)
+        } catch { platform.GpuError { message } => { light.ray_problem = message.clone() } }
+    }
+    light
 }
 
 pub fn Diffuse.clear(mut light: Diffuse) needs { platform.Rt } {
     if light.field.take() is .Some(field) {
-        let Field { scene, moving_nodes, moving_faces, lamps, colors, depths, .. } = move field
+        let Field { scene, acceleration, moving_nodes, moving_faces, lamps, colors, depths, .. } = move field
+        if move acceleration is .Some(rays) { rays.free() }
         scene.free()
         moving_nodes.free()
         moving_faces.free()
@@ -60,7 +75,7 @@ pub fn Diffuse.build(mut light: Diffuse, grid: Grid, gpu: platform.Gpu, draws: m
         !(grid.spacing > 0.0 && grid.reach >= grid.spacing && grid.reach <= 255.0 && grid.strength > 0.0) {
         fail platform.GpuError { message: "Probe grids need 2 to 32 samples per axis, positive spacing and strength, and a reach from one spacing to 255 m." }
     }
-    let scene = geometry(gpu, draws, instances)?
+    let scene = geometry(gpu, draws, instances, light.ray_pipeline.is_some())?
     light.clear()
     let (w, h) = (grid.columns * 6, grid.rows * grid.layers)
     let colors = gpu.create_texture(.Rgba16F, w, h, false, false, .Private, true)
@@ -77,6 +92,8 @@ pub fn Diffuse.set_enabled(mut light: Diffuse, enabled: bool) {
     light.data = [0.0; 20]
     if light.field.take() is .Some(field) {
         field.fresh = true
+        field.ray_requested = false
+        field.ray_active = false
         field.count = 0
         light.field = .Some(move field)
     }
@@ -90,7 +107,11 @@ pub fn Diffuse.images(light: Diffuse) -> Option<[platform.TextureRef; 2]> {
 
 pub fn Diffuse.needs_update(light: Diffuse) -> bool { if light.field is .Some(field) { field.count > 0 } else { false } }
 
-@derive(Copy, std.Json) pub struct UpdateStats {
+@derive(std.Json) pub struct UpdateStats {
+    pub path: str = "disabled"
+    pub hardware_requested: bool = false, pub hardware_available: bool = false
+    pub fallback_reason: str = ""
+    pub static_triangles: u64 = 0
     pub lamps: u64 = 0, pub dropped_lamps: u64 = 0
     pub moving_triangles: u64 = 0, pub skipped_models: u64 = 0
     pub updated_layers: u64 = 0, pub remaining_layers: u64 = 0
@@ -99,7 +120,13 @@ pub fn Diffuse.needs_update(light: Diffuse) -> bool { if light.field is .Some(fi
 pub fn Diffuse.update_stats(light: Diffuse) -> UpdateStats {
     if !light.enabled { return UpdateStats {} }
     let .Some(field) = light.field else { return UpdateStats {} }
+    let reason = if !field.ray_requested || field.ray_active { "" }
+        else if light.ray_problem != "" { light.ray_problem.clone() }
+        else { "Metal could not build the probe scene. Using the software tree for this geometry." }
     UpdateStats {
+        path: if field.ray_active { "metal" } else { "software" }, fallback_reason: reason
+        hardware_requested: field.ray_requested, hardware_available: light.ray_pipeline.is_some()
+        static_triangles: field.scene.triangles
         lamps: field.lamp_rows.len() * 4 / platform.shader_size<lighting.LightData>(), dropped_lamps: field.dropped_lamps
         moving_triangles: field.moving.tree.faces.len() / 16, skipped_models: field.moving.skipped
         updated_layers: field.count, remaining_layers: field.remaining
@@ -114,9 +141,9 @@ priv fn same_lamps(a: [f32], b: [f32]) -> bool {
 
 // Call after Lights.update. Never restart the slice cursor on motion. Each
 // layer is replaced within one grid cycle, even while an object keeps moving.
-pub fn Diffuse.prepare_scene(mut light: Diffuse, sky: skylight.Sky, continuous: bool, draws: model_renderer.Renderer, instances: model_renderer.Instances, lamps: lighting.Lights) needs { platform.Rt, std.tasks.Tasks } {
-    if !light.enabled { return }
-    let .Some(field) = light.field.take() else { return }
+priv fn Diffuse.gather(mut light: Diffuse, draws: model_renderer.Renderer, instances: model_renderer.Instances, lamps: lighting.Lights, keep_rays: bool) -> Option<Field> needs { platform.Rt, std.tasks.Tasks } {
+    if !light.enabled { return .None }
+    let .Some(field) = light.field.take() else { return .None }
     let grid = field.grid
     let half = math.Vec3.new((grid.columns - 1).to_f32(), (grid.rows - 1).to_f32(), (grid.layers - 1).to_f32()).scale(0.5 * grid.spacing)
     let (rows, dropped) = lamps.probe_rows(grid.origin.add(half), grid.reach + half.length())
@@ -126,7 +153,46 @@ pub fn Diffuse.prepare_scene(mut light: Diffuse, sky: skylight.Sky, continuous: 
         field.lamp_rows = move rows
         field.remaining = grid.layers
     }
-    if field.moving.refresh(draws, instances) { field.remaining = grid.layers }
+    if field.moving.refresh(draws, instances, keep_rays) {
+        field.remaining = grid.layers
+        field.ray_inputs_changed = true
+    }
+    .Some(move field)
+}
+
+// Preserve the existing software-only entry point for callers without a frame.
+pub fn Diffuse.prepare_scene(mut light: Diffuse, sky: skylight.Sky, continuous: bool, draws: model_renderer.Renderer, instances: model_renderer.Instances, lamps: lighting.Lights) needs { platform.Rt, std.tasks.Tasks } {
+    let .Some(field) = light.gather(draws, instances, lamps, false) else { return }
+    light.publish(move field, sky, continuous, false, false)
+}
+
+pub fn Diffuse.prepare_frame(mut light: Diffuse, sky: skylight.Sky, continuous: bool, draws: model_renderer.Renderer, instances: model_renderer.Instances, lamps: lighting.Lights,
+        gpu: platform.Gpu, frame: platform.Frame, highest: bool) needs { platform.Rt, std.tasks.Tasks } {
+    let requested = highest && light.ray_pipeline.is_some()
+    let .Some(field) = light.gather(draws, instances, lamps, requested) else { return }
+    let active = false
+    if requested {
+        if field.acceleration.is_none() { field.acceleration = .Some(Acceleration.new(gpu)) }
+        if field.acceleration.take() is .Some(rays) {
+            // Static geometry and sky-only edits reuse the last complete scene.
+            // A failed update never binds a scene for a previous pose. Retry
+            // when geometry changes again or Highest is selected again.
+            if field.ray_inputs_changed || !field.ray_requested && !rays.ready {
+                rays.update(gpu, frame, mut field.scene.rays, field.moving.tree.rays)
+                field.ray_inputs_changed = false
+            }
+            active = rays.ready
+            field.acceleration = .Some(move rays)
+        }
+    }
+    light.publish(move field, sky, continuous, highest, active)
+}
+
+priv fn Diffuse.publish(mut light: Diffuse, move field: Field, sky: skylight.Sky, continuous: bool, requested: bool, active: bool) needs { platform.Rt } {
+    // Switching traversal replaces every layer before the first sample.
+    if field.ray_active != active { field.fresh = true }
+    field.ray_active = active
+    field.ray_requested = requested
     light.field = .Some(move field)
     light.prepare(sky, continuous)
     if !light.needs_update() { return }
@@ -174,13 +240,18 @@ pub fn Diffuse.prepare(mut light: Diffuse, sky: skylight.Sky, continuous: bool) 
 
 pub fn Diffuse.trace(light: Diffuse, pass: platform.ComputePass) needs { platform.Rt } {
     let .Some(field) = light.field else { return }
-    pass.set_pipeline(light.pipeline)
+    if field.ray_active && light.ray_pipeline is .Some(pipeline) && field.acceleration is .Some(rays) {
+        pass.set_pipeline(pipeline)
+        rays.bind(pass)
+    } else {
+        pass.set_pipeline(light.pipeline)
+        pass.set_buffer(2, field.scene.nodes, 0)
+        pass.set_buffer(4, field.moving_nodes.current_buffer(), 0)
+    }
     pass.set_data(30, light.data)
-    pass.set_buffer(2, field.scene.nodes, 0)
     pass.set_buffer(3, field.scene.faces, 0)
-    pass.set_buffer(4, field.moving_nodes.current_buffer(), 0)
     pass.set_buffer(5, field.moving_faces.current_buffer(), 0)
-    pass.set_data(6, [(field.moving.tree.nodes.len() / 8).to_f32(), (field.lamp_rows.len() * 4 / platform.shader_size<lighting.LightData>()).to_f32(), 0.0, 0.0])
+    pass.set_data(6, [(field.moving.tree.nodes.len() / 8).to_f32(), (field.lamp_rows.len() * 4 / platform.shader_size<lighting.LightData>()).to_f32(), field.scene.triangles.to_f32(), 0.0])
     pass.set_buffer(20, field.lamps.current_buffer(), 0)
     pass.set_texture(0, field.colors)
     pass.set_texture(1, field.depths)

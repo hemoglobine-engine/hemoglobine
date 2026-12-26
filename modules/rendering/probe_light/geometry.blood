@@ -10,11 +10,14 @@ priv const LEAF_SIZE: u64 = 6
     a: math.Vec3, b: math.Vec3, c: math.Vec3, color: math.Vec3, emission: math.Vec3
     owner: u32 = 0, casts: bool = true
 }
-struct Tree { nodes: Vec<u32> = [], faces: Vec<u32> = [] }
-struct Geometry { nodes: platform.Buffer, faces: platform.Buffer, count: u64 }
+// Primitive indices in a Metal hit refer to this exact face order. Keep
+// world-space endpoints for the builder and the existing edges for shading.
+struct RayTriangles { vertices: Vec<f32> = [], flags: Vec<u32> = [] }
+struct Tree { nodes: Vec<u32> = [], faces: Vec<u32> = [], rays: RayTriangles = RayTriangles {} }
+struct Geometry { nodes: platform.Buffer, faces: platform.Buffer, count: u64, triangles: u64, rays: RayTriangles }
 
 fn Geometry.free(move geometry: Geometry) needs { platform.Rt } {
-    let Geometry { nodes, faces, count: _ } = move geometry
+    let Geometry { nodes, faces, .. } = move geometry
     nodes.free()
     faces.free()
 }
@@ -148,7 +151,7 @@ priv fn add_node(mut nodes: Vec<u32>, mut faces: Vec<Face>, start: u64, end: u64
     nodes[here + 3] = (nodes.len() / 8).to_u32()
 }
 
-fn geometry(gpu: platform.Gpu, draws: model_renderer.Renderer, instances: model_renderer.Instances) -> Geometry needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
+fn geometry(gpu: platform.Gpu, draws: model_renderer.Renderer, instances: model_renderer.Instances, keep_rays: bool) -> Geometry needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
     let selected: Vec<model_renderer.InstanceHandle> = []
     let total: u64 = 0
     for handle in instances.handles() {
@@ -167,23 +170,39 @@ fn geometry(gpu: platform.Gpu, draws: model_renderer.Renderer, instances: model_
     let faces: Vec<Face> = Vec.with_capacity(total)
     for part in move parts { for face in part? { faces.push(face) } }
     if faces.is_empty() { fail platform.GpuError { message: "The probe scene has no static opaque triangles." } }
-    let tree = build_tree(move faces)
-    Geometry { nodes: gpu.create_buffer_u32(tree.nodes), faces: gpu.create_buffer_u32(tree.faces), count: tree.nodes.len() / 8 }
+    let tree = build_tree(move faces, keep_rays)
+    Geometry {
+        nodes: gpu.create_buffer_u32(tree.nodes), faces: gpu.create_buffer_u32(tree.faces)
+        count: tree.nodes.len() / 8, triangles: tree.faces.len() / 16, rays: move tree.rays
+    }
 }
 
-priv fn build_tree(move faces: Vec<Face>) -> Tree {
+priv fn build_tree(move faces: Vec<Face>, keep_rays: bool) -> Tree {
     let count = faces.len()
     if count == 0 { return Tree {} }
     let nodes: Vec<u32> = []
     add_node(mut nodes, mut faces, 0, count)
     let words: Vec<u32> = Vec.with_capacity(count * 16)
+    let rays = RayTriangles {}
+    if keep_rays {
+        rays.vertices = Vec.with_capacity(count * 9)
+        rays.flags = Vec.with_capacity(count)
+    }
     for face in faces {
+        if keep_rays {
+            for point in [face.a, face.b, face.c] {
+                rays.vertices.push(point.x)
+                rays.vertices.push(point.y)
+                rays.vertices.push(point.z)
+            }
+            rays.flags.push(if face.casts { 1 } else { 0 })
+        }
         write_row(mut words, face.a, face.color.x.to_bits())
         write_row(mut words, face.b.sub(face.a), face.color.y.to_bits())
         write_row(mut words, face.c.sub(face.a), face.color.z.to_bits())
         write_row(mut words, face.emission, face.owner)
     }
-    Tree { nodes, faces: move words }
+    Tree { nodes, faces: move words, rays }
 }
 
 // The static tree stays on the GPU. Only the much smaller moving tree is
@@ -204,11 +223,12 @@ priv fn same_placement(a: model_renderer.ModelInstance, b: model_renderer.ModelI
     true
 }
 
-fn MovingGeometry.refresh(mut moving: MovingGeometry, draws: model_renderer.Renderer, instances: model_renderer.Instances) -> bool needs { std.tasks.Tasks } {
+fn MovingGeometry.refresh(mut moving: MovingGeometry, draws: model_renderer.Renderer, instances: model_renderer.Instances, keep_rays: bool) -> bool needs { std.tasks.Tasks } {
     let selected: Vec<model_renderer.InstanceHandle> = []
     let total: u64 = 0
     let skipped: u64 = 0
-    let changed = false
+    // Raising quality can need the same moving faces in a new vertex layout.
+    let changed = keep_rays && !moving.tree.faces.is_empty() && moving.tree.rays.vertices.is_empty()
     for handle in instances.handles() {
         let instance: view model_renderer.ModelInstance = instances.get(handle)
         if (!instance.is_moving && instance.pose.is_empty()) || !instance.is_visible || instance.opacity < 1.0 || !draws.is_loaded(instance.model) { continue }
@@ -234,7 +254,7 @@ fn MovingGeometry.refresh(mut moving: MovingGeometry, draws: model_renderer.Rend
         }
     }
     moving.placements = [instances.get(handle).to_owned() for handle in selected]
-    moving.tree = build_tree(move faces)
+    moving.tree = build_tree(move faces, keep_rays)
     moving.skipped = skipped
     true
 }
