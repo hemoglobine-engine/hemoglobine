@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 
-from compendium import unpack
+from compendium import ANIMATION, unpack
 
 
 def wing_pairs(names):
@@ -57,8 +57,9 @@ def compare(data, geometry, reference):
     if (not data["loop"] or len(f) != 3*n or n % 4 or len(rows) != len(f)
             or any(data["travel"]) or any(any(a) for a in data["active"]) or data["contacts"]):
         raise ValueError("Expected three in-place beats with no ground contact")
-    glide = data["clip"] == "glide"
-    if not glide and data["clip"] != "flap":
+    glide = data["clip"] in ("glide", "wings_held")
+    layer = data["clip"] in ("wings_held", "wings_beat")
+    if not glide and data["clip"] not in ("flap", "wings_beat"):
         raise ValueError("Expected glide or flap")
     failed = []
 
@@ -74,8 +75,22 @@ def compare(data, geometry, reference):
     root = data["bones"].index("pelvis")
     lift = [s["joints"][root][1] for s in f]
     com = [s["com"][1] for s in f]
-    check("RIG-10", max(com)-min(com) < .0001, f"vertical centre drift {1000*(max(com)-min(com)):.6f} mm")
-    check("BEAST-11", max(lift) == min(lift) if glide else
+    if layer:
+        folder = ANIMATION/data["creature"]
+        slots = json.loads((folder/"states.json").read_bytes())["slots"]
+        masks = json.loads((folder/"masks.json").read_bytes())["masks"]
+        active = next(s["mask"] for s in slots if s["name"] == "wings")
+        selected = next(m["bones"] for m in masks if m["name"] == active)
+        if {b["bone"] for b in selected} != {"upperarm_l", "upperarm_r"}:
+            raise ValueError("Wing slot no longer matches the two shoulder roots")
+        held = [i for i, name in enumerate(geometry["names"])
+                if not name.startswith(("upperarm_", "lowerarm_", "hand_"))]
+        rest = geometry["rest_and_samples"][0]["turns"]
+        error = max(abs(row["turns"][i]-rest[i]) for i in held for row in rows)
+        check("P16", error == 0, f"non-wing channels, worst change {error}")
+    else:
+        check("RIG-10", max(com)-min(com) < .0001, f"vertical centre drift {1000*(max(com)-min(com)):.6f} mm")
+    check("BEAST-11", max(lift) == min(lift) if glide or layer else
           all(lift[i+n//2] > lift[i] for i in range(0, 3*n, n)),
           f"trunk rise {1000*(lift[n//2]-lift[0]):.6f} mm")
     for side in "lr":
