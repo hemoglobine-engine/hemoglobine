@@ -98,16 +98,42 @@ def sit_up(m, motion, seat):
     if worst >= .020:
         raise ValueError(f"POSE-1: end differs from seat by {worst * 1000:.4f} mm")
     print(f"  POSE-1 maximum end landmark error {1000 * worst:.4f} mm")
-    for side in "lr":
-        heel, wrist = f"heel_{side}", f"wrist_{side}"
+    floor_reach(frames, fps, "lr")
+
+
+def floor_reach(frames, fps, planted):
+    for side in planted:
+        heel = f"heel_{side}"
         drift = max(math.dist(f[heel], frames[0][heel]) for f in frames)
         if drift > .005:
             raise ValueError(f"FEET-1: sliding {heel}")
+        print(f"  {heel} drift {1000 * drift:.4f} mm")
+    for wrist in ("wrist_l", "wrist_r"):
         peak, when = max((math.dist(a[wrist], b[wrist]) * fps, (i + .5) / (.63 * fps))
                          for i, (a, b) in enumerate(zip(frames, frames[1:])) if i + .5 < .63 * fps)
         if not .25 <= when <= .44 or not .82 <= peak <= 1.47:
             raise ValueError(f"UPPER-8: {wrist} {peak:.3f} m/s at {100 * when:.2f}%")
-        print(f"  {side}: heel drift {1000 * drift:.4f} mm, wrist peak {peak:.3f} m/s at {100 * when:.2f}%")
+        print(f"  {wrist} peak {peak:.3f} m/s at {100 * when:.2f}%")
+
+
+def tuck(m, motion, rows):
+    frames, fps = motion["frames"], motion["fps"]
+    if motion["loop"] or not math.isclose((len(frames) - 1) / fps, 2 * .63, abs_tol=1e-6):
+        raise ValueError("JUMP-9: expected the rear brace and front heel transfer")
+    floor_reach(frames, fps, "r")
+    for i, (f, row) in enumerate(zip(frames, rows)):
+        bones = set(row["bones"])
+        if "heel_r" not in bones or not any(k.startswith(("thigh", "pelvis")) for k in bones):
+            raise ValueError(f"JUMP-9: lost seat or trailing heel at frame {i}")
+        if i / fps >= .63 and not {"middle_03_l", "middle_03_r"} <= bones:
+            raise ValueError(f"JUMP-9: missing rear support at frame {i}")
+        _, up, fwd = m.pelvis_frame(f["hip_l"], f["hip_r"], f["pelvis"], f["chest"])
+        if not 89 <= m.hip_flexion_deg(f["hip_l"], f["knee_l"], up, fwd) <= 97:
+            raise ValueError(f"R35: front hip outside seated range at frame {i}")
+    knee = m.knee_flexion_deg(frames[-1]["hip_l"], frames[-1]["knee_l"], frames[-1]["ankle_l"])
+    if not 118 <= knee <= 129 or not {"heel_l", "toe_l"} <= set(rows[-1]["bones"]):
+        raise ValueError("R35: incomplete front knee tuck or flat support")
+    print(f"  R35 front knee {knee:.3f}°")
 
 
 def stand_up(m, motion, rows):
@@ -152,7 +178,7 @@ def main():
         sys.path.insert(0, str(unpack(args.book, Path(folder))))
         import measure
         for name in args.names:
-            key = "sit_ground" if name in ("sit_ground_rise", "sit_ground_stand") else name
+            key = "sit_ground" if name in ("sit_ground_rise", "sit_ground_stand", "sit_ground_tuck") else name
             source = json.loads((ANIMATION / "compendium" / f"{key}.json").read_bytes())
             if source != {"kind": "recovery", "action": key}:
                 parser.error(f"{name}: expected a recovery source")
@@ -166,6 +192,8 @@ def main():
                 sit_up(measure, motion, seat)
             if name == "sit_ground_stand":
                 stand_up(measure, motion, rows)
+            if name == "sit_ground_tuck":
+                tuck(measure, motion, rows)
 
 
 if __name__ == "__main__":
