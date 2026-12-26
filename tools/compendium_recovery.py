@@ -1,0 +1,110 @@
+"""R35 floor supports and UPPER-6 in studio build --trace and motion --kind action."""
+import argparse
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+
+from compendium import ANIMATION, unpack
+
+
+def support_margin(points, center):
+    """Monotone chain of the measured skin contacts, in engine XZ."""
+    points = sorted(set((x, z) for x, _, z in points))
+
+    def side(a, b, p):
+        return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+
+    def chain(order):
+        edge = []
+        for point in order:
+            while len(edge) > 1 and side(edge[-2], edge[-1], point) <= 0:
+                edge.pop()
+            edge.append(point)
+        return edge[:-1]
+
+    hull = chain(points) + chain(reversed(points))
+    if len(hull) < 3:
+        raise ValueError("JUMP-9: no supporting area")
+    horizontal = (center[0], center[2])
+    return min(side(a, b, horizontal) / math.dist(a, b) for a, b in zip(hull, hull[1:] + hull[:1]))
+
+
+def balance(m, name, rows, frames):
+    if len(rows) != len(frames):
+        raise ValueError(f"{name}: incomplete skin check")
+    margins, rounded, lowest = [], [], []
+    for i, (row, f) in enumerate(zip(rows, frames)):
+        contacts = row["contacts"]
+        if len(contacts) != len(row["bones"]) or any(abs(p[1]) > .005 for p in contacts):
+            raise ValueError(f"{name}: invalid ground contact at frame {i}")
+        margin = support_margin(contacts, row["center"])
+        if margin < 0 or abs(row["margin"] - margin) > 1e-6:
+            raise ValueError(f"{name}: fitted support margin {margin:.6g} m at frame {i}")
+        # Compare RIG-10's rounded, joint-based column separately from
+        # the studio's unrounded de Leva column with crown and knuckles.
+        center = m.add(m.mul(f["head"], .069), m.mul(m.add(f["pelvis"], f["chest"]), .435 / 2))
+        for suffix in ("_l", "_r"):
+            for a, b, share, weight in (("hip", "knee", .41, .142), ("knee", "ankle", .44, .043),
+                                        ("shoulder", "elbow", .58, .027), ("elbow", "wrist", .46, .016)):
+                at = m.add(m.mul(f[a + suffix], 1 - share), m.mul(f[b + suffix], share))
+                center = m.add(center, m.mul(at, weight))
+            center = m.add(center, m.add(m.mul(f["ankle" + suffix], .014), m.mul(f["wrist" + suffix], .006)))
+        alternative = support_margin(contacts, center)
+        if alternative < 0:
+            raise ValueError(f"{name}: RIG-10 support margin {alternative:.6g} m at frame {i}")
+        margins.append(margin)
+        rounded.append(alternative)
+        lowest.append(min(p[1] for p in contacts))
+    print(f"{name}: {len(rows)} samples, UPPER-16 minimum de Leva and RIG-10 margins "
+          f"{1000 * min(margins):.3f}, {1000 * min(rounded):.3f} mm, lowest skin {1000 * min(lowest):.4f} mm")
+
+
+def seated(m, motion, rows):
+    frames = motion["frames"]
+    fps = motion["fps"]
+    spans = round(fps * 60 / 16)
+    if not motion["loop"] or len(frames) != 3 * spans:
+        raise ValueError("TIME-6: expected three complete breaths")
+    for i, (f, row) in enumerate(zip(frames, rows)):
+        if f != frames[i % spans]:
+            raise ValueError(f"TIME-6: irregular loop at frame {i}")
+        bones = set(row["bones"])
+        if not {"foot_l", "foot_r"} <= bones or not any(k.startswith(("thigh", "pelvis")) for k in bones):
+            raise ValueError(f"JUMP-9: missing seat or heels at frame {i}")
+        _, up, fwd = m.pelvis_frame(f["hip_l"], f["hip_r"], f["pelvis"], f["chest"])
+        for side in ("_l", "_r"):
+            angle = m.hip_flexion_deg(f["hip" + side], f["knee" + side], up, fwd)
+            if not 89 <= angle <= 97:
+                raise ValueError(f"R35: seated hip {angle:.3g} degrees at frame {i}")
+    still = ("hip_l", "hip_r", "heel_l", "heel_r", "head", "wrist_l", "wrist_r")
+    drift = max(math.dist(f[j], frames[0][j]) for f in frames for j in still)
+    travel = max(math.dist(f["chest"], frames[0]["chest"]) for f in frames)
+    if drift > 1e-5 or travel <= drift:
+        raise ValueError("UPPER-6: head, wrists, heels or chest compensation")
+    print(f"  {spans / fps:.5f} s period, identical through both seams, compensated drift {1000 * drift:.5f} mm")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--book", type=Path, required=True)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("names", nargs="+")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as folder:
+        sys.path.insert(0, str(unpack(args.book, Path(folder))))
+        import measure
+        for name in args.names:
+            source = json.loads((ANIMATION / "compendium" / f"{name}.json").read_bytes())
+            if source != {"kind": "recovery", "action": name}:
+                parser.error(f"{name}: expected a recovery source")
+            motion = json.loads((args.folder / f"{name}.json").read_bytes())
+            rows = json.loads((args.folder / f"{name}.support.json").read_bytes())
+            balance(measure, name, rows, motion["frames"])
+            if name == "sit_ground":
+                seated(measure, motion, rows)
+
+
+if __name__ == "__main__":
+    main()
