@@ -151,3 +151,51 @@ void particle_count_cs() {
     draw_args[2] = 0;
     draw_args[3] = 0;
 }
+
+#include "flat_renderer_lighting.slang"
+#include "flat_renderer_fog.slang"
+
+struct ParticleFragment {
+    float4 position : SV_Position;
+    float2 offset : OFFSET;
+    float3 world : WORLD;
+    nointerpolation float4 tint : COLOR;
+    nointerpolation float2 glow_soft : GLOW_SOFT;
+};
+
+[shader("vertex")]
+ParticleFragment particle_vs(uint vertex_id : SV_VulkanVertexID, uint instance_id : SV_VulkanInstanceID) {
+    GpuMote p = particles[draw_order[instance_id].y];
+    float t = p.position_age.w / p.velocity_life.w;
+    float radius = particle_curve(p.size.xyz, t);
+    ParticleFragment out;
+    out.offset = float2((vertex_id & 1) ? 1 : -1, (vertex_id & 2) ? 1 : -1);
+    out.world = p.position_age.xyz + radius * (out.offset.x * view.right.xyz + out.offset.y * view.up.xyz);
+    out.position = to_clip(out.world);
+    out.tint = float4(p.tint.rgb, particle_curve(p.opacity_bounce.xyz, t));
+    out.glow_soft = float2(particle_curve(p.glow_soft.xyz, t), p.glow_soft.w);
+    return out;
+}
+
+// A rough dielectric takes the diffuse environment probe as well as the sun
+// and the lamp cluster at the fragment's world position.
+[ForceInline] float3 particle_light(float3 world, float3 normal, float3 tint, float glow) {
+    SurfacePoint surface = { world, normal, tint, 1, 1, 0, glow, REFLECTANCE_OF_GLASS, true };
+    return lit_color(surface, open_sky_over(normal));
+}
+
+[shader("fragment")]
+float4 particle_fs(ParticleFragment in) : SV_Target {
+    float distance2 = dot(in.offset, in.offset);
+    if (distance2 >= 1 || in.tint.a <= 0) discard;
+    float opacity = in.tint.a * (1 - smoothstep(0, 1, distance2));
+    float depth = surface_depth[uint2(in.position.xy)];
+    if (depth > 0 && in.glow_soft.y > 0) {
+        float gap = view.near_distance / depth - view_depth(in.world);
+        opacity *= saturate(gap / in.glow_soft.y);
+    }
+    if (opacity <= 0) discard;
+    float3 normal = view.right.xyz * in.offset.x + view.up.xyz * in.offset.y + view.back.xyz * sqrt(saturate(1 - distance2));
+    float3 color = particle_light(in.world, normal, in.tint.rgb, in.glow_soft.x);
+    return fogged(float4(color * opacity, opacity), in.world);
+}

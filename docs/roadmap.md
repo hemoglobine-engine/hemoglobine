@@ -109,6 +109,7 @@ Vertex buffers:
 | 0 | The view | `camera` | all that take one |
 | 0, 1 | Corners, placement | `game_ui` | `ui` |
 | 1 | Decals | `flat_renderer` | `flat_renderer` |
+| 2, 3 | Simulated particles and sorted indices | `effects_view` | `gpu_particles` |
 | 1 | Streaks or rings | `effects_view` | `effects_view` |
 | 1 | Cells of an area | `indicators` | `area_fill` |
 | 1 | Lines | `line_renderer` | `line_renderer` |
@@ -175,6 +176,7 @@ Fragment textures:
 
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
+| 0 | Opaque depth copy for soft particles | `effects_view` | `gpu_particles` |
 | 0, 1, 2, 4 | Depth, normal, tint, material of the surfaces | `flat_renderer` | `flat_renderer_surface`, for the light pass |
 | 3 | Light of the sky | `flat_renderer` | `flat_renderer_ambient`, for the light pass |
 | 0, 1, 2 | Depth, normal, picture of a decal | `flat_renderer` | `flat_renderer`, for decals |
