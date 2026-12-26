@@ -1,0 +1,130 @@
+namespace studio
+
+// A supplied task site is scene geometry in metres. Use the R35
+// supporting knee and toes, then the wrist and elbow rules for the
+// loaded hand. The task has no named tool, stroke or release.
+@derive(std.Json) priv struct KneelTask { kind: str, target: str, x: f32, y: f32, z: f32 }
+
+priv fn task_wrist(body: compendium_run.Body, hand: compendium_hand.Hand, pose: armature.Pose) -> f32 {
+    let side: view compendium_run.Side = body.sides[1]
+    let shoulder = pose.global[side.upper_arm.to_u64()].p
+    let elbow = pose.global[side.lower_arm.to_u64()].p
+    hand.rest.at(pose.global[side.hand.to_u64()]).wrist_angles(shoulder, elbow).strain()
+}
+
+fn compile_kneel_work(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let source: KneelTask = data_tables.load(path)?
+    if name != "work_kneeling" || source.kind != "kneel_task" || source.target != "task_target" { fail data_tables.make_error("$name: expected a kneeling task site") }
+    let point = math.Vec3.new(source.x, source.y, source.z)
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let skin = FloorSkin.load(assets, body)?
+    let key = skin.kneeling(body, gait)
+    let moment = key.targets(gait, 0.0)
+    let hand = compendium_hand.Hand.of(rig, "r")?
+    let right = rig.hands.find_index({ h => h.bone == hand.wrist }) ?? fail data_tables.make_error("HAND-1: missing hand_r")
+    let palm = rig.hands[right].palm
+    let origin = rig.sites[palm.to_u64()].local.p
+    let base = body.sequence_pose(moment)
+    let upper = body.sides[1].upper_arm.to_u64()
+    let resting = base.clone()
+    let arm = (body.sheet.upper_arm + body.sheet.forearm).to_f32()
+    let best = std.f32.INFINITY
+    let fitted = false
+    let thigh = body.sides[0].thigh.to_u64()
+    // RIG-5/6/8. Search in one-degree increments about the hip line.
+    // Keep both legs in place while the spine takes up the tilt.
+    // Stop at the first clearance through inhalation and exhalation.
+    for j in 0..=90 {
+        let angle = j.to_f32() * std.f32.PI / 180.0
+        let reference = resting.clone()
+        reference.local[0] = math.Quat.from_rotation_x(angle).mul(resting.local[0])
+        for side in body.sides {
+            let i = side.thigh.to_u64()
+            reference.local[i] = reference.local[0].conjugate().mul(resting.global[i].q)
+        }
+        for (bone, share) in body.spine_shares() {
+            reference.local[bone.to_u64()] = math.Quat.from_rotation_x(-angle * share).mul(resting.local[bone.to_u64()])
+        }
+        rig.globals(mut reference)
+        reference.root = reference.root.add(resting.global[thigh].p.sub(reference.global[thigh].p))
+        rig.globals(mut reference)
+        if !clear_leg_pose(body, skin.surface, reference) { continue }
+        let raised = reference.clone()
+        body.breathe_at(mut raised, 0.41)? // UPPER-6 end of inhalation
+        if !clear_leg_pose(body, skin.surface, raised) { continue }
+        best = std.f32.INFINITY
+        let shoulder = reference.global[upper].p
+        // USE-3/5. The use.py grid, 80 to 90% working distance
+        // and 40 degree heading limit. The book marks both NO SOURCE.
+        for i in 0..72 {
+            let spin = std.f32.PI * i.to_f32() / 36.0
+            let fingers = math.Quat.from_axis_angle(math.Vec3.Y, spin).mul_vec3(math.Vec3.NEG_Z)
+            let frame = compendium_hand.Frame.of(true, point, fingers, math.Vec3.NEG_Y)
+            let q = frame.wrist(hand.rest).q
+            let goal = point.sub(q.mul_vec3(origin))
+            let line = goal.sub(shoulder)
+            let length = 0.85 * arm
+            let depth = length * length - line.x * line.x - line.y * line.y
+            if depth <= 0.0 { continue }
+            line.z = -std.f32.sqrt(depth)
+            let flat = math.Vec3.new(line.x, 0.0, line.z).normalize_or_zero()
+            if fingers.dot(flat) < std.f32.cos(40.0 * std.f32.PI / 180.0) { continue }
+            let pose = reference.clone()
+            let (error, share) = body.brace(mut pose, 1, shoulder.add(line), q, true)
+            let cost = std.f32.max(share, task_wrist(body, hand, pose))
+            if error > 0.00001 || cost >= best { continue }
+            pose.root.z += goal.z - shoulder.z - line.z
+            rig.globals(mut pose)
+            best = cost
+            base = move pose
+        }
+        if best > 1.0 { continue }
+        fitted = true
+        std.sys.Stdio.eprintln("R35: ${std.json.encode(key)}, pelvic tilt $j degrees, USE-3 cost $best")
+        break
+    }
+    if !fitted { fail data_tables.make_error("$name: no reachable task stance with clear hip skin") }
+    // UPPER-4. Turn the head through one third of the look down.
+    let direction = point.sub(rig.site_at(base, rig.eye).p).normalize_or_zero()
+    let q = base.global[body.head.to_u64()].q
+    let forward = q.mul_vec3(math.Vec3.NEG_Z)
+    let axis = forward.cross(direction)
+    let angle = std.f32.atan2(axis.length(), forward.dot(direction))
+    if angle > 20.0 * std.f32.PI / 180.0 {
+        body.impact_joint(mut base, body.head, axis.normalize_or_zero(), q, angle / 3.0)
+    }
+    body.open_brace(mut base, hand)
+    rig.globals(mut base)
+    let seconds = compendium_run.SEATED_PERIOD
+    let spans = std.f64.round(LEAST_RATE * seconds).to_u64()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true
+        step: (seconds / spans.to_f64()).to_f32(), width: rig.dofs.len(), count: spans + 1
+        angles: [], roots: [], events: [], held: [], contacts: []
+    }
+    for i in 0..=spans {
+        let pose = base.clone()
+        body.breathe_at(mut pose, (i % spans).to_f64() / spans.to_f64())?
+        for angle in rig.angles_of(pose) { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    let played = Playing.of(clip, LEAST_RATE)
+    let gap = 0.0f32
+    let strain = 0.0f32
+    let pose = rig.rest_pose()
+    for i in 0..played.frames {
+        played.pose(rig, i, mut pose)
+        gap = std.f32.max(gap, rig.site_at(pose, palm).p.distance(point))
+        strain = std.f32.max(strain, task_wrist(body, hand, pose))
+    }
+    std.sys.Stdio.eprintln("USE-3, HAND-5: ${played.frames} samples, peak strain $strain, palm gap ${gap * 1000.0} mm")
+    let (overlaps, hip_only) = body.capsule_report(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    if hip_only { std.sys.Stdio.eprintln("UPPER-3: both endpoints above the hip pivots") }
+    let inside = compendium_limits(rig, clip)
+    let supported = skin.check_recovery(body, played, folder, name, 0, true)?
+    let clear = check_leg_skin(assets, body, played, true)?
+    let reached = gap <= 0.002 && best <= 1.0 && strain <= 1.0
+    (clip.encode(), reached && inside && supported && clear && (overlaps.is_empty() || hip_only))
+}
