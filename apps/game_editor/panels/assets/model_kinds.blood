@@ -9,6 +9,7 @@ struct ModelKindDraft {
     name: str = ""
     material: str = ""
     reviewed: Option<Vec<u8>> = .None
+    unpacked: Vec<str> = []
 }
 
 enum ModelKindMsg { Open, Name(str), Choose(u64), Material(str), Review, Back, Save }
@@ -81,27 +82,46 @@ priv fn ModelKindDraft.catalog(draft: ModelKindDraft) -> Vec<u8> fails { data_ta
     std.bytes.of_str("$result\n")
 }
 
-priv fn ModelKindDraft.check(draft: ModelKindDraft, project: workbench.Project) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError, platform.GpuError } {
+// Mirror the four folders in workbench.profile_files. A custom package can include other paths.
+priv fn check_profile_folder(mut unpacked: Vec<str>, file: str) {
+    if !["assets/", "materials/", "levels/", "prefabs/"].any({ prefix => file.starts_with(prefix) }) && !unpacked.contains(file) { unpacked.push(file.clone()) }
+}
+
+priv fn ModelKindDraft.check(draft: ModelKindDraft, project: workbench.Project) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError, platform.GpuError } {
     let list = project.assets()
     let .Some(index) = list.rows.find_index({ row => row.path == draft.model && row.version == draft.version }) else { fail data_tables.make_error("The model changed. Choose it again.") }
     let asset: view workbench.Asset = list.rows[index]
     if !levels.project_path(asset.path) || !asset.path.ends_with(".body") || asset.stem.contains(".body") { fail data_tables.make_error("Choose a project model ending in .body.") }
     if !list.sources.contains(levels.KINDS_FILE) || std.sys.Fs.read("${project.folder}/${levels.KINDS_FILE}")? != draft.before { fail data_tables.make_error("The palette changed. Reopen the model kind.") }
-    let mesh = model_renderer.load_model("${project.folder}/${asset.folder}", asset.stem)?
+    let unpacked: Vec<str> = []
+    check_profile_folder(mut unpacked, asset.path)
+    let directory = if asset.folder == "" { project.folder.clone() } else { "${project.folder}/${asset.folder}" }
+    let mesh = model_renderer.load_model(directory, asset.stem)?
     if draft.material != "" {
         if !levels.material_path(draft.material) || !list.rows.any({ row => row.path == draft.material }) { fail data_tables.make_error("Choose a saved material inside this project.") }
+        check_profile_folder(mut unpacked, draft.material)
         let material = levels.SharedMaterial.load(project.folder, draft.material)?
         for file in material.maps() {
             if !list.rows.any({ row => row.path == file }) { fail data_tables.make_error("Cannot find project texture $file.") }
+            check_profile_folder(mut unpacked, file)
         }
         material.apply(draft.material, mut mesh)?
-        return
+        // Only applied model maps are decoded. A terrain height map still needs to exist for SharedMaterial.load.
+        for file in mesh.pictures { let _ = model_renderer.load_texture(project.folder, file)? }
+    } else {
+        // App.load_models requires DDS for embedded material pictures. Legacy colour maps may be PNG or JPEG.
+        for file in mesh.pictures {
+            if !file.ends_with(".dds") { fail data_tables.make_error("Embedded material map $file must be a .dds file. Import this model again.") }
+        }
+        let prefix = if asset.folder != "" { "${asset.folder}/" } else { "" }
+        let maps = if mesh.has_materials() { mesh.pictures.clone() } else { mesh.texture_files.clone() }
+        for map in maps {
+            if !levels.project_path(map) || !list.rows.any({ row => row.path == "$prefix$map" }) { fail data_tables.make_error("Cannot find project texture $prefix$map.") }
+            check_profile_folder(mut unpacked, "$prefix$map")
+            let _ = model_renderer.load_texture(directory, map)?
+        }
     }
-    let prefix = if asset.folder != "" { "${asset.folder}/" } else { "" }
-    let maps = if mesh.has_materials() { mesh.pictures.clone() } else { mesh.texture_files.clone() }
-    for map in maps {
-        if !levels.project_path(map) || !list.rows.any({ row => row.path == "$prefix$map" }) { fail data_tables.make_error("Cannot find project texture $prefix$map.") }
-    }
+    unpacked
 }
 
 fn Editor.receive_model_kind(mut editor: Editor, bench: workbench.Workbench, move msg: ModelKindMsg) needs { std.sys.Fs } {
@@ -126,10 +146,10 @@ fn Editor.receive_model_kind(mut editor: Editor, bench: workbench.Workbench, mov
             .Review | .Save => {
                 let draft: view ModelKindDraft = editor.panels.assets.kind
                 let bytes = draft.catalog()?
-                draft.check(project)?
+                let unpacked = draft.check(project)?
                 if save {
                     let .Some(reviewed) = draft.reviewed else { return editor.refuse("Review the kind first.") }
-                    if bytes != reviewed { return editor.refuse("The draft changed. Review it again first.") }
+                    if bytes != reviewed || unpacked != draft.unpacked { return editor.refuse("The draft changed. Review it again first.") }
                     if bench.write_asset(project, levels.KINDS_FILE, .Some(draft.before.clone()), bytes) is .Some(reason) { return editor.refuse(reason) }
                     editor.panels.assets.kind = ModelKindDraft {}
                     editor.panels.assets.list = project.assets()
@@ -138,7 +158,10 @@ fn Editor.receive_model_kind(mut editor: Editor, bench: workbench.Workbench, mov
                     editor.look_at_files()
                     editor.ask_for_level()
                     editor.say("Saved kinds.json. Once the game reloads, drag the model onto the scene or add the kind in Level.")
-                } else { editor.panels.assets.kind.reviewed = .Some(move bytes) }
+                } else {
+                    editor.panels.assets.kind.reviewed = .Some(move bytes)
+                    editor.panels.assets.kind.unpacked = move unpacked
+                }
             }
         }
     } catch {
@@ -155,6 +178,10 @@ fn Editor.draw_model_kind(editor: Editor, mut v: ui.View<Msg>) {
     if draft.reviewed.is_some() {
         note(mut v, "change", if adding { "Add ${draft.name} as a solid model to kinds.json." } else { "Change the material of every ${draft.name} in this game." })
         note(mut v, "surface", if draft.material == "" { "Use the model’s original materials." } else { "Use ${draft.material} on the entire model." })
+        if !draft.unpacked.is_empty() {
+            note(mut v, "warning", "Build profiles omit these files. Include them in a custom package.")
+            for i in 0..draft.unpacked.len() { note(mut v, "omitted$i", draft.unpacked[i]) }
+        }
         v.row("review", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
             text_button(mut v, "back", "Back", .Plain, .Assets(.ModelKind(.Back)))
             text_button(mut v, "save", "Confirm changes", .Strong, .Assets(.ModelKind(.Save)))
@@ -176,6 +203,7 @@ fn Editor.draw_model_kind(editor: Editor, mut v: ui.View<Msg>) {
         text_button(mut v, "use", "Use open material", .Plain, .Assets(.ModelKind(.Material(panel.opened.clone()))))
     }
     if draft.material != "" { text_button(mut v, "clear", "Use original materials", .Plain, .Assets(.ModelKind(.Material("")))) }
+    note(mut v, "profiles", "For Build profiles keep files under assets/, materials/, levels/ or prefabs/.")
     v.row("edit", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
         text_button(mut v, "cancel", "Cancel", .Plain, .Assets(.Cancel))
         text_button(mut v, "review", "Review kind", .Strong, .Assets(.ModelKind(.Review)))
