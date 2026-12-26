@@ -1,0 +1,224 @@
+namespace first_person_reload
+
+// USE-10. The prop provides two landmarks on a straight control. The
+// slide and bolt have no moving shape. Measure the cap as a point.
+const PRESS_TIME: f32 = 0.3 // chapter 16, USE-10, NO SOURCE
+const PRESS_STEP: f32 = STEP * 0.5 // WORK-5 and exact .5 and .75 keys
+@derive(Copy) pub struct Control {
+    pub button: math.Vec3, pub inward: math.Vec3, pub depth: f32
+}
+
+pub fn Control.of(gun: grip.Prop, source: WeaponSource) -> Control fails { data_tables.DataError } {
+    let button = gun.point(source.control)?.p
+    let stroke = gun.point(source.opened)?.p.sub(button)
+    if stroke.length_sq() == 0.0 { fail data_tables.make_error("USE-10: coincident control landmarks on ${source.gun}") }
+    Control { button, inward: stroke.normalize_or_zero(), depth: stroke.length() }
+}
+
+pub fn Control.phase(control: Control, time: f32) -> f32 {
+    std.f32.clamp((time - BEFORE_AND_AFTER) / PRESS_TIME, 0.0, 1.0)
+}
+
+pub fn Control.press(control: Control, time: f32) -> (math.Vec3, f32) {
+    compendium_hand.press(control.button, control.inward, control.depth, control.phase(time))
+}
+
+@derive(Copy) priv struct Finger {
+    pad: math.Vec3, normal: math.Vec3, fingers: math.Vec3
+}
+
+priv fn point_index(hand: compendium_hand.Hand, rig: armature.Skeleton, mut angles: [f32], mut pose: armature.Pose) -> Finger fails { data_tables.DataError } {
+    let digits = hand.relaxed()
+    digits.flex[1] = [0.0; 3]
+    let (point, normal) = hand.pad_goal(1, digits)
+    let target = hand.finger_to(1, point)?
+    digits.flex[1] = target.flex
+    digits.spread[1] = target.spread
+    hand.write(rig, digits, mut angles)
+    rig.apply(angles, mut pose)
+    let pad = pose.global[hand.wrist.to_u64()].inverse().point(hand.digits[1].pad_skin(rig, pose))
+    Finger { pad, normal: hand.rest.turn(normal), fingers: hand.rest.fingers }
+}
+
+@derive(Copy) priv struct Tap {
+    at: armature.Transform, roll: f32
+}
+
+priv fn taps(hand: compendium_hand.Hand, rig: armature.Skeleton, pose: armature.Pose, finger: Finger, gun: grip.Prop, control: Control) -> Vec<Tap> {
+    let out: Vec<Tap> = []
+    // Align the pad to the measured face, then try the complete circle
+    // of wrist rolls about that normal and check the full press stroke.
+    let normal = gun.normal(control.button).neg()
+    let transverse = if normal.cross(math.Vec3.X).length_sq() > normal.cross(math.Vec3.Y).length_sq() { math.Vec3.X } else { math.Vec3.NEG_Y }
+    for i in 0..24 {
+        let roll = ((i + 1) / 2).to_f32() * (if i % 2 == 0 { -15.0f32 } else { 15.0f32 })
+        let tangent = math.Quat.from_axis_angle(normal, roll * DEGREE).mul_vec3(transverse)
+        let q = compendium_run.turn_onto(finger.normal, finger.fingers, normal, tangent)
+        let at = armature.Transform { p: control.button.sub(q.mul_vec3(finger.pad)), q }
+        let fits = true
+        for j in 0..=GUN_CHECKS {
+            let u = j.to_f32() / GUN_CHECKS.to_f32()
+            let p = compendium_hand.press(control.button, control.inward, control.depth, u).0
+            let target = armature.Transform { p: at.p.add(p.sub(control.button)), q }
+            let report = hand.grasp(rig, pose, target, gun, 0)
+            if report.depth > PALM_SKIN || report.skin_depth > PALM_SKIN { fits = false; break }
+        }
+        if fits { out.push(Tap { at, roll }) }
+    }
+    out
+}
+
+priv struct TapPair {
+    angles: Vec<f32>, gun: armature.Transform, turn: f32
+    trigger: armature.Transform, tap: Tap
+}
+
+// UPPER-3. Keep the full forearm segment outside the trunk instead
+// of relying on the two sample points used by GATE-14.
+priv fn clear_body(rig: armature.Skeleton, pose: armature.Pose, arms: Arms, height: f32) -> bool {
+    let bottom = pose.global[arms.hips].p
+    let top = pose.global[arms.chest].p
+    for index in [arms.left, arms.right] {
+        let limb: view armature.Limb = rig.limbs[index]
+        let elbow = pose.global[limb.joint.to_u64()].p
+        let wrist = pose.global[limb.end.to_u64()].p
+        let (s, t) = body_measure.closest_shares(bottom, top, elbow, wrist)
+        if bottom.lerp(top, s).distance(elbow.lerp(wrist, t)) < (0.07 + 0.023) * height { return false }
+    }
+    true
+}
+
+priv fn choose_control(kit: authoring.Kit, source: WeaponSource, body: compendium_run.Body, mut arms: Arms, hand: compendium_hand.Hand, control: Control) -> TapPair fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let prop: view grip.Prop = kit.props[kit.prop(source.gun)?]
+    let triggers = holds_for(rig, prop, source.trigger, "r", true)?
+    let right = kit.hand("r")?
+    let r = grip.finger_dofs(rig, right)
+    let l = grip.finger_dofs(rig, kit.hand("l")?)
+    let pose = rig.rest_pose()
+    let digits = rig.rest_angles()
+    let finger = point_index(hand, rig, mut digits, mut pose)?
+    let options = taps(hand, rig, pose, finger, prop, control)
+    if options.is_empty() { fail data_tables.make_error("USE-10: no roll clears ${prop.name} at ${source.control}") }
+    let ray = math.Vec3.NEG_Z
+    let press_start = control.press(0.0).0.sub(control.button)
+    let press_stop = control.inward.scale(control.depth)
+    let trigger = prop.point("trigger")?.p
+    let chest = rig.site("chest")?
+    let spine = rig.bone("spine_03")?
+    let index = rig.capsules.find_index({ c => c.bone == spine }) ?? fail data_tables.make_error("USE-5: no trunk capsule")
+    let trunk = rig.capsules[index]
+    let radius = std.f32.lerp(trunk.ra, trunk.rb, 0.5)
+    let height = body.sheet.height.to_f32()
+    let best = std.f32.INFINITY
+    // UPPER-1. The right hand owns the prop. Fit both ends and the
+    // first contact against the two measured reach spheres.
+    for turn in 0..=MOST_TURN {
+        let start = turned(body, turn.to_f32())?
+        rig.apply(start, mut pose)
+        let anchor = rig.site_at(pose, chest).p
+        let center = pose.global[spine.to_u64()].point(trunk.a.lerp(trunk.b, 0.5))
+        let left_arm = compendium_hand.Arm { shoulder: pose.global[rig.limbs[arms.left].root.to_u64()].p, ..arms.left_arm }
+        let right_arm = compendium_hand.Arm { shoulder: pose.global[rig.limbs[arms.right].root.to_u64()].p, ..arms.right_arm }
+        for j in 0..TILT_WAYS {
+            let angle = ((j + 1) / 2).to_f32() * (if j % 2 == 0 { -15.0f32 } else { 15.0f32 })
+            let q = math.Quat.from_rotation_z(angle * DEGREE)
+            let origin = armature.Transform { p: anchor.sub(q.mul_vec3(trigger)), q }
+            for fire in triggers {
+                let reach = extent(right_arm, origin.point(fire.hand.p), ray)
+                if reach <= 0.0 { continue }
+                for tap in options {
+                    let far = reach
+                    for offset in [press_start, press_stop] {
+                        far = std.f32.min(far, extent(left_arm, origin.point(tap.at.p.add(offset)), ray))
+                    }
+                    if far <= 0.0 { continue }
+                    for k in 0..GUN_CHECKS {
+                        let distance = far * (GUN_CHECKS - k).to_f32() / GUN_CHECKS.to_f32()
+                        let gun = armature.Transform { p: origin.p.add(ray.scale(distance)), q }
+                        if prop.clearance(gun.inverse().point(center)) < radius { continue }
+                        let base = start.clone()
+                        for i in 0..base.len() {
+                            if r[i] { base[i] = fire.closed[i] }
+                            if l[i] { base[i] = digits[i] }
+                        }
+                        let fits = true
+                        for offset in [press_start, press_stop, math.Vec3.ZERO] {
+                            let angles = base.clone()
+                            rig.apply(angles, mut pose)
+                            let target = armature.Transform { p: tap.at.p.add(offset), q: tap.at.q }
+                            let r_off = arms.reach(rig, arms.right, mut angles, mut pose, gun.mul(fire.hand))
+                            if r_off > EXACT { fits = false; break }
+                            let l_off = arms.reach(rig, arms.left, mut angles, mut pose, gun.mul(target))
+                            best = std.f32.min(best, l_off)
+                            if l_off > EXACT { fits = false; break }
+                            rig.apply(angles, mut pose)
+                            if !clear_body(rig, pose, arms, height) { fits = false; break }
+                            if support_contacts(rig, pose, hand, rig.hands[right].bone).depth > PALM_SKIN { fits = false; break }
+                        }
+                        if fits { return TapPair { angles: move base, gun, turn: turn.to_f32(), trigger: fire.hand, tap } }
+                    }
+                }
+            }
+        }
+    }
+    fail data_tables.make_error("UPPER-1: closest left wrist error $best m on ${options.len()} rolls")
+}
+
+fn operate(kit: authoring.Kit, source: WeaponSource, name: str) -> Weapon fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let body = compendium_run.Body.of(rig)?
+    let (left, right) = (kit.hand("l")?, kit.hand("r")?)
+    let gun: view grip.Prop = kit.props[kit.prop(source.gun)?]
+    let control = Control.of(gun, source)?
+    let hand = compendium_hand.Hand.of(rig, "l")?
+    let arms = Arms.of(rig, left, right)?
+    let pair = choose_control(kit, source, body, mut arms, hand, control)?
+    let lift = RibLift.of(rig, body)?
+    let steps = std.f32.round((PRESS_TIME + 2.0 * BEFORE_AND_AFTER) / PRESS_STEP).to_u64()
+    let end = steps.to_f32() * PRESS_STEP
+    let held = pair.trigger.inverse()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false, step: PRESS_STEP, width: rig.dofs.len(), count: steps + 1, angles: [], roots: []
+        events: [animation.Event { time: BEFORE_AND_AFTER + 0.75 * PRESS_TIME, name: "bolt" }]
+        held: [held_prop(source.gun, right, 0.0, end, held)]
+        contacts: [animation.Contact { foot: 0, from: 0.0, to: end }, animation.Contact { foot: 1, from: 0.0, to: end }]
+    }
+    if source.part != "" {
+        let attached = gun.attachments.find_index({ part => part.prop == source.part }) ?? fail data_tables.make_error("HAND-8: missing attachment")
+        clip.held.push(held_prop(source.part, right, 0.0, end, held.mul(gun.attachments[attached].at)))
+    }
+    let pose = rig.rest_pose()
+    let (error, miss, depth) = (0.0f32, 0.0f32, 0.0f32)
+    arms.playing = true
+    for i in 0..=steps {
+        let time = i.to_f32() * PRESS_STEP
+        let (point, _) = control.press(time)
+        let angles = pair.angles.clone()
+        lift.apply(mut angles, breath(time))
+        rig.apply(angles, mut pose)
+        let wrist = armature.Transform { p: pair.tap.at.p.add(point.sub(control.button)), q: pair.tap.at.q }
+        let e = arms.reach(rig, arms.right, mut angles, mut pose, pair.gun.mul(pair.trigger), PRESS_STEP)
+        let f = arms.reach(rig, arms.left, mut angles, mut pose, pair.gun.mul(wrist), PRESS_STEP)
+        error = std.f32.max(error, std.f32.max(e, f))
+        rig.apply(angles, mut pose)
+        let actual = pose.global[rig.hands[right].bone.to_u64()].mul(held)
+        miss = std.f32.max(miss, actual.point(point).distance(hand.digits[1].pad_skin(rig, pose)))
+        let report = hand.grasp(rig, pose, actual.inverse().mul(pose.global[hand.wrist.to_u64()]), gun, 0)
+        depth = std.f32.max(depth, std.f32.max(report.depth, report.skin_depth))
+        depth = std.f32.max(depth, support_contacts(rig, pose, hand, rig.hands[right].bone).depth)
+        for angle in angles { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    let report: Vec<str> = [
+        "USE-1: familiar control found by touch. Head remains forward, no independent eye joints"
+        "USE-10: ${source.control} to ${source.opened}, ${control.depth * 1000.0} mm. The book starts at ${PRESS_TIME} s, marked NO SOURCE"
+        "USE-10: left index pad miss ${miss * 1000.0} mm, roll ${pair.tap.roll} degrees. Point cap only, the weapon has no moving control mesh"
+        "HAND-5/8: right trigger grip, maximum left hand penetration ${depth * 1000.0} mm"
+        "UPPER-3: forearm segments and trunk use the book’s 0.023 and 0.07 of height (NO SOURCE)"
+        "UPPER-1: chest turn ${pair.turn} degrees, ${arms.longest * 100.0}% reach, wrist miss ${error * 1000.0} mm"
+        POLE_SOURCE
+    ]
+    let is_solved = arms.longest <= REACH_SHARE && error <= EXACT && arms.error < EXACT && miss <= PALM_SKIN && depth <= PALM_SKIN
+    Weapon { trigger: palm_at(rig, right, pair.trigger), support: control.button, clip: move clip, report: move report, is_solved }
+}
