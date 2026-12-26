@@ -11,7 +11,8 @@ from compendium import unpack
 
 def requests(data):
     # Chapters 03 and 08, TIME-3. The inputs to Walker.step are smoothed.
-    dt = 1 / data["fps"]
+    steps = math.ceil(60 / data["fps"])
+    dt = 1 / (data["fps"] * steps)
     y = 1.386294 / 0.35
     decay = math.exp(-y * dt)
 
@@ -26,7 +27,7 @@ def requests(data):
 
     speed = turn = acceleration = angular = 0.0
     for entry in data["inputs"]:
-        for _ in range(entry["frames"]):
+        for _ in range(entry["frames"] * steps):
             speed, acceleration = advance(speed, acceleration, entry["speed"])
             turn, angular = advance(turn, angular, entry["turn"])
             yield speed, dt, turn
