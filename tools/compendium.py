@@ -88,10 +88,46 @@ def clip_info(path):
         return json.loads(clip.read(int.from_bytes(clip.read(4), "little")))
 
 
+def stance_knee(code, path):
+    # RUN-10 is an observation, with no extra acceptance threshold. Use the
+    # book's own contact intervals and angle function on the unmodified dump.
+    program = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from check import contacts
+from measure import knee_flexion_deg, to_book
+
+data = json.load(open(sys.argv[2]))
+ground, axes = data.get("ground", 0.0), data["axes"]
+def point(i, key):
+    return to_book(data["frames"][i][key], axes["left"], axes["up"], axes["forward"], axes["units_per_metre"])
+def height(i, key):
+    return point(i, key)[1] - (ground[i][key] if isinstance(ground, list) else ground)
+
+peak = []
+for side in ("l", "r"):
+    sole = [name + "_" + side for name in ("heel", "ball", "toe")]
+    intervals = contacts([min(height(i, j) for j in sole) for i in range(len(data["frames"]))])
+    for first, last in intervals:
+        for i in range(first, last + 1):
+            flex = knee_flexion_deg(*(point(i, name + "_" + side) for name in ("hip", "knee", "ankle")))
+            peak.append((flex, i, side))
+angle, i, side = max(peak)
+print(f"Maximum stance knee flexion {angle:.3f} deg at frame {i} {side}")
+"""
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", program, code, path],
+                            cwd=code, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if result.returncode:
+        raise ValueError(f"RUN-10: {result.stdout[-250:]}")
+    return result.stdout.strip()
+
+
 def check_motion(code, path, hands):
     motion = json.loads(path.read_text())
     coverage(motion, hands)
     rows = check(code, path, hands)
+    if not hands and motion["kind"] == "run":
+        rows.append(["MEASURE", "RUN-10", stance_knee(code, path)])
     if not hands and not any(gate == "GATE-14" for _, gate, _ in rows):
         raise ValueError("GATE-14 was not exercised")
     if hands:

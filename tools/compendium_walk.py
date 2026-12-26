@@ -25,7 +25,8 @@ def requests(data):
             return 0.0, 0.0
         return x, v
 
-    speed = turn = acceleration = angular = 0.0
+    speed = data.get("initial", 0.0)
+    turn = acceleration = angular = 0.0
     for entry in data["inputs"]:
         for _ in range(entry["frames"] * steps):
             speed, acceleration = advance(speed, acceleration, entry["speed"])
@@ -36,8 +37,11 @@ def requests(data):
 def reference(walk, rig, options, count):
     if options.request:
         walker = walk.Walker(rig)
-        walker.step(0.0, 0.0)
-        for request in requests(json.loads(options.request.read_bytes())):
+        controls = json.loads(options.request.read_bytes())
+        initial = walker.step(controls.get("initial", 0.0), 0.0)[0]
+        if "initial" in controls:
+            yield initial
+        for request in requests(controls):
             yield walker.step(*request)[0]
     else:
         if options.run_speed:
