@@ -1,0 +1,111 @@
+namespace profile_recording
+
+// Measure CPU command recording on a real offscreen Metal pass. Shader
+// compilation, resource setup, the final GPU wait and readback are outside
+// Graph.recording_seconds. No source for the grid size or sample counts.
+priv const SIDE: u64 = 256
+priv const WARMUP: u64 = 12
+priv const FRAMES: u64 = 60
+// Match flat_renderer/frame_passes.blood. No draw here needs upload memory.
+priv const UPLOAD_CHUNK_BYTES: u64 = 65536
+
+// Each draw writes one different pixel. Draw i starts at vertex i. The
+// centre of a Metal pixel is half a pixel from its top left corner.
+priv const SHADER: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct Point { float4 position [[position]]; float size [[point_size]]; };
+vertex Point point_vs(uint i [[vertex_id]]) {
+    float2 pixel = float2(i % $SIDE, i / $SIDE) + 0.5f;
+    float2 ndc = pixel * (2.0f / $SIDE) - 1.0f;
+    return { float4(ndc.x, -ndc.y, 0.5f, 1.0f), 1.0f };
+}
+fragment float4 point_fs(float4 position [[position]]) {
+    return float4(floor(position.xy) / 255.0f, 1.0f, 1.0f);
+}
+"""
+
+priv fn record_points(pipeline: platform.Pipeline, recording: render_graph.Recording<u64>) needs { platform.Rt } {
+    let .Render(pass) = recording.commands else { assert false; return }
+    pass.set_pipeline(pipeline)
+    for i in recording.first_part..recording.end_part { pass.draw(.Points, i, 1, 1, 0) }
+}
+
+priv fn measure(gpu: platform.Gpu, mut graph: render_graph.Graph<u64>, pipeline: platform.Pipeline, target: platform.Texture, draws: u64)
+        -> str needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
+    let clear = platform.ClearColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    let attachment = platform.ColorTarget { texture: target.as_ref(), clear_color: .Some(clear) }
+    let elapsed: Vec<f64> = Vec.with_capacity(FRAMES)
+    let active: Vec<u64> = Vec.with_capacity(FRAMES)
+    let allocations: u64 = 0
+    let cold_us: f64 = 0.0
+    let cold_active: u64 = 0
+    let width = std.tasks.Tasks.width()
+    // Reuse the graph so adaptive scheduling sees its own cost history.
+    for i in 0..(WARMUP + FRAMES) {
+        let frame = gpu.begin_frame()
+        graph.begin_frame(frame)
+        graph.add_render_pass(0, "points", [attachment], .None, [], render_graph.PassSize { draws, parts: draws })
+        graph.record(frame, { _, mut jobs =>
+            render_graph.run_jobs(mut jobs, { recording, mut _ => record_points(pipeline, recording) })
+        })
+        frame.commit(true)
+        if graph.take_fault() is .Some(message) { fail platform.GpuError { message } }
+        let microseconds = graph.recording_seconds() * 1.0e6
+        let workers: u64 = 0
+        for worker in graph.worker_times() {
+            if worker.seconds > 0.0 { workers += 1 }
+            if i >= WARMUP { allocations += worker.allocations }
+        }
+        if i == 0 { cold_us = microseconds; cold_active = workers }
+        if i >= WARMUP { elapsed.push(microseconds); active.push(workers) }
+    }
+    elapsed.sort()
+    active.sort()
+    let median_us = (elapsed[FRAMES / 2 - 1] + elapsed[FRAMES / 2]) * 0.5
+    let p95_us = elapsed[FRAMES * 95 / 100 - 1]
+    let active_median = (active[FRAMES / 2 - 1] + active[FRAMES / 2]).to_f64() * 0.5
+    "draws=$draws width=$width frames=$FRAMES median_us=$median_us p95_us=$p95_us active_min=${active[0]} active_median=$active_median active_max=${active[FRAMES - 1]} allocations=$allocations cold_us=$cold_us cold_active=$cold_active"
+}
+
+priv fn run(draws: u64, path: str) needs { platform.Rt, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, platform.GpuError } {
+    if std.sys.Fs.exists(path)? { fail platform.GpuError { message: "Choose a new output file." } }
+    let gpu = platform.Gpu.open()?
+    if gpu.takes_spirv() { fail platform.GpuError { message: "This benchmark requires Metal." } }
+    let library = gpu.compile_library(SHADER)?
+    let pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "point_vs", fragment_function: "point_fs", color_formats: [.Rgba8] })?
+    let target = gpu.create_texture(.Rgba8, SIDE, SIDE, true, false, .Shared)
+    let graph = render_graph.Graph.new<u64>(gpu, UPLOAD_CHUNK_BYTES)
+    let measured = try { measure(gpu, mut graph, pipeline, target, draws)? }
+    graph.free()
+    library.free()
+    let pixels = target.read_rgba()
+    target.free()
+    let report = measured?
+    let touched: u64 = 0
+    for i in 0..(SIDE * SIDE) { if pixels[i * 4 + 3] != 0 { touched += 1 } }
+    if touched != draws { fail platform.GpuError { message: "Recorded $draws draws but read $touched marked pixels." } }
+    // The initial path check avoids wasted work. Exclusive creation also
+    // rejects files that appeared while the commands were being recorded.
+    let file = std.sys.Fs.open(path, .CreateNew)?
+    let written = try { std.sys.Fs.write_all(file, pixels)? }
+    std.sys.Fs.close(move file)?
+    written?
+    std.sys.Stdio.write_out(std.bytes.of_str("$report touched=$touched\n"))?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let args = std.os.args()
+    let count = if args.len() == 2 { std.num.parse_u64(args[0]) ?? 0 } else { 0 }
+    if count == 0 || count > SIDE * SIDE || args[1].is_empty() {
+        std.sys.Stdio.eprintln("Usage: profile_recording DRAW_COUNT (1..65536) OUTPUT_RAW_FILE")
+        return 2
+    }
+    provide { platform.Rt, std.tasks.PoolTasks } {
+        try { run(count, args[1])? } catch {
+            std.sys.IoError { kind, path, .. } => { std.sys.Stdio.eprintln("$path ${kind.message()}"); return 1 }
+            platform.GpuError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+    }
+    0
+}
