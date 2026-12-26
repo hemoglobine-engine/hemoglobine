@@ -3,26 +3,40 @@ namespace studio
 // RIG-4, RIG-8, UPPER-3. The fitted thigh capsules extend into the pelvis.
 // Measure the two legs on the skinned surface, including every triangle
 // with any weight from the leg, its twist bones or its corrective bones.
-priv fn leg_faces(rig: armature.Skeleton, surface: character_mesh.Surface, root: u32) -> Vec<(u64, u64, u32)> {
-    let leg = Vec.filled(rig.bones.len(), false)
+// Keep the full face sets even where both thighs drive the same patch
+// of pelvis. A fold is local only if the same leg dominates ALL six corners.
+priv fn leg_faces(body: compendium_run.Body, surface: character_mesh.Surface, index: u64) -> Vec<(u64, u64, u32)> {
+    let rig: view armature.Skeleton = body.rig
+    let leg = Vec.filled(rig.bones.len(), 0u64)
     for i in 0..rig.bones.len() {
         let bone: view armature.Bone = rig.bones[i]
-        leg[i] = rig.under(i.to_u32(), root) ||
-            (bone.bend_of != armature.NONE && rig.under(bone.bend_of, root)) ||
-            (bone.twist_of != armature.NONE && rig.under(bone.twist_of, root))
+        for j in 0..2 {
+            let root = body.sides[j].thigh
+            if rig.under(i.to_u32(), root) ||
+                (bone.bend_of != armature.NONE && rig.under(bone.bend_of, root)) ||
+                (bone.twist_of != armature.NONE && rig.under(bone.twist_of, root)) { leg[i] = j + 1 }
+        }
     }
     let vertices = Vec.filled(surface.points.len(), false)
+    let side = Vec.filled(surface.points.len(), 0u64)
     for i in 0..vertices.len() {
         let w = surface.weights[i]
-        for k in 0..4 {
-            if w.share[k] > 0.0 && leg[w.bone[k].to_u64()] { vertices[i] = true }
-        }
+        let weight = [0.0f32; 3]
+        for k in 0..4 { weight[leg[w.bone[k].to_u64()]] += w.share[k] }
+        vertices[i] = weight[index + 1] > 0.0
+        if weight[1] > weight[2] { side[i] = 1 }
+        if weight[2] > weight[1] { side[i] = 2 }
     }
     let indices: Vec<(u64, u64, u32)> = []
     for i in 0..surface.triangles.len() / 3 {
+        let own = side[surface.triangles[i * 3].to_u64()]
+        let used = false
         for k in 0..3 {
-            if vertices[surface.triangles[i * 3 + k].to_u64()] { indices.push((i, 0, 0)); break }
+            let v = surface.triangles[i * 3 + k].to_u64()
+            if vertices[v] { used = true }
+            if own != side[v] { own = 0 }
         }
+        if used { indices.push((i, own, 0)) }
     }
     indices
 }
@@ -49,27 +63,33 @@ priv fn projection(rig: armature.Skeleton, surface: character_mesh.Surface, pose
 
 // Both arrays are in ascending order of minimum x. Consider every possible
 // pair, excluding only adjacent faces sharing a welded corner.
-priv fn leg_crossing(left: [SkinFace], right: [SkinFace]) -> Option<(u64, u64)> {
+priv struct LegHits { fold: Option<(u64, u64)> = .None, crossing: Option<(u64, u64)> = .None }
+priv fn leg_crossing(left: [SkinFace], right: [SkinFace]) -> LegHits {
+    let hits = LegHits {}
     let start: u64 = 0
     for a in left {
         while start < right.len() && right[start].high.x < a.low.x { start += 1 }
         for j in start..right.len() {
             let b = right[j]
             if b.low.x > a.high.x { break }
-            if b.high.x >= a.low.x && a.crosses(b) { return .Some((a.id, b.id)) }
+            if b.high.x < a.low.x || !a.crosses(b) { continue }
+            if a.owner == b.owner && a.owner != 0 { hits.fold = .Some((a.id, b.id)) }
+            else { hits.crossing = .Some((a.id, b.id)) }
+            if hits.fold.is_some() && hits.crossing.is_some() { return hits }
         }
     }
-    .None
+    hits
 }
 
 fn check_leg_skin(assets: str, body: compendium_run.Body, playing: Playing) -> bool needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
     let rig: view armature.Skeleton = body.rig
     let surface = character_mesh.Surface.load("$assets/bodies/human.mesh", rig, 0)?
-    let left = leg_faces(rig, surface, body.sides[0].thigh)
-    let right = leg_faces(rig, surface, body.sides[1].thigh)
+    let left = leg_faces(body, surface, 0)
+    let right = leg_faces(body, surface, 1)
     if left.is_empty() || right.is_empty() { fail data_tables.make_error("RIG-8: missing leg skin") }
     let pose = rig.rest_pose()
     let hits: u64 = 0
+    let folds: u64 = 0
     for frame in 0..playing.frames {
         playing.pose(rig, frame, mut pose)
         let axis = pose.global[body.sides[0].thigh.to_u64()].p.sub(pose.global[body.sides[1].thigh.to_u64()].p)
@@ -78,11 +98,17 @@ fn check_leg_skin(assets: str, body: compendium_run.Body, playing: Playing) -> b
         if lo > -hi { continue }
         let a = posed_faces(rig, surface, pose, [left[i] for i in 0..l.len() if l[i] <= -hi])
         let b = posed_faces(rig, surface, pose, [right[i] for i in 0..r.len() if r[i] <= -lo])
-        if leg_crossing(a, b) is .Some((x, y)) {
+        let result = leg_crossing(a, b)
+        if result.fold is .Some((x, y)) {
+            if folds == 0 { std.sys.Stdio.eprintln("RIG-8: first same-side fold at frame $frame, faces $x and $y") }
+            folds += 1
+        }
+        if result.crossing is .Some((x, y)) {
             if hits == 0 { std.sys.Stdio.eprintln("UPPER-3: first leg crossing at frame $frame, faces $x and $y") }
             hits += 1
         }
     }
     std.sys.Stdio.eprintln("UPPER-3: ${left.len()} left and ${right.len()} right triangles, legs cross on $hits/${playing.frames} frames")
+    std.sys.Stdio.eprintln("RIG-8: same-side folds on $folds/${playing.frames} frames")
     hits == 0
 }
