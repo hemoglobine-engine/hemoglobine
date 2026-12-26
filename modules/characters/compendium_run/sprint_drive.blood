@@ -66,7 +66,8 @@ priv fn RunSequence.clock(seq: RunSequence, time: f64) -> (f64, f64) {
     let t = time - step.time
     let u = std.f64.clamp(t / step.contact, 0.0, 1.0)
     let flight = if step.flight <= 0.0 { 0.0 } else { std.f64.max(0.0, (t - step.contact) / step.flight) }
-    (i.to_f64() / 2.0 + u * seq.gait.duty + flight * (0.5 - seq.gait.duty), lerp(step.speed, step.leaving, u))
+    let duty = if !seq.plan.braking && i < seq.rolls.len() { seq.rolls[i].duty } else { seq.gait.duty }
+    (i.to_f64() / 2.0 + u * duty + flight * (0.5 - duty), lerp(step.speed, step.leaving, u))
 }
 
 // MOVE-3. Release a locked print from its actual pressure interval.
@@ -82,10 +83,52 @@ priv fn RunSequence.share(seq: RunSequence, time: f64, side: u64) -> f64 {
     let lift = if next > 1 { marks[next - 2].time + marks[next - 2].contact }
         else if !seq.launching(next) { marks[0].time - seq.gait.flight } else { 0.0 }
     let land = if next < marks.len() { marks[next].time }
-        else { seq.plan.duration() + (next - marks.len()).to_f64() * seq.gait.period / 2.0 }
+        else { seq.plan.duration() + (next - marks.len()).to_f64() * (if seq.plan.braking { seq.gait.period } else { seq.exit_gait().period }) / 2.0 }
     let s = std.f64.clamp((time - lift) / (land - lift), 0.0, 1.0)
     if next == 1 && seq.launching(next) { s *= smooth(s) }
     smooth(s)
+}
+
+// A slower nonzero wish during RUN-9 still wants to run. Keep the
+// committed prints, hand the first free swing to the new roll and join
+// Runner at the next left load. No standing pose or full sprint intervenes.
+priv fn SprintDrive.redirect(mut drive: SprintDrive, run: Body, wish: f64) fails { data_tables.DataError } {
+    let plan: view RunApproach = drive.launch.plan
+    let i = plan.index(drive.elapsed)
+    let active = plan.contacts[i]
+    let next = i + (if drive.elapsed < active.time + active.contact { 2u64 } else { 3u64 })
+    if next >= plan.contacts.len() { return }
+    let prior = plan.contacts[next - 1]
+    let goal = std.f64.max(RUN_SPEEDS[0], wish)
+    let limit = 3.0 * (prior.contact + prior.flight) // RUN-10
+    let speed = std.f64.max(RUN_SPEEDS[0], std.f64.clamp(goal, prior.speed - limit, prior.speed + limit))
+    let gait = RunGait.new(speed, run.sheet, drive.launch.gait.tables, speed > LAST_RUN)?
+    if speed > LAST_RUN { run.clear_sprint(mut gait)? }
+    prior.leaving = speed
+    prior.lean_off = LEAN
+    let marks: Vec<RunContact> = []
+    let rolls: Vec<RunGait> = []
+    for j in 0..next {
+        marks.push(if j + 1 == next { prior } else { plan.contacts[j] })
+        rolls.push(drive.launch.gait.clone())
+    }
+    let count = next + (if next % 2 == 0 { 2u64 } else { 1u64 })
+    for j in next..count {
+        let t = (j - next).to_f64() * gait.period / 2.0
+        marks.push(RunContact { time: prior.end_time() + t, z: prior.advance(prior.end_time()) + t * speed, speed, leaving: speed,
+            contact: gait.contact, flight: gait.flight, ahead: gait.ahead, lean: LEAN, lean_off: LEAN })
+        rolls.push(gait.clone())
+    }
+    // Both legs can be in flight before the join. Their next two
+    // touchdown targets must already use the destination stride.
+    rolls.push(gait.clone())
+    rolls.push(move gait)
+    drive.launch.plan.contacts = move marks
+    drive.launch.rolls = move rolls
+}
+
+priv fn RunSequence.exit_gait(seq: RunSequence) -> view RunGait {
+    if seq.rolls.is_empty() { seq.gait } else { seq.rolls[seq.rolls.len() - 1] }
 }
 
 // MOVE-3, MOVE-8. Keep the pressure already in progress. The first heel
@@ -132,7 +175,7 @@ priv fn SprintDrive.interrupt(drive: SprintDrive, run: Body, rate: f64) -> Optio
 }
 
 fn SprintDrive.step(mut drive: SprintDrive, run: Body, rest: Body, wish: f64, dt: f64) -> animation.StrideFrame fails { data_tables.DataError } {
-    let speed = drive.launch.gait.speed
+    let speed = drive.launch.exit_gait().speed
 
     if drive.standing() && wish > 0.0 {
         drive.started = true
@@ -144,7 +187,7 @@ fn SprintDrive.step(mut drive: SprintDrive, run: Body, rest: Body, wish: f64, dt
     if drive.started && drive.brake.is_none() && drive.interrupted.is_none() && wish == 0.0 && drive.elapsed < drive.launch.duration() {
         drive.interrupted = drive.interrupt(run, 1.0 / dt)?
     }
-    let gait: view RunGait = drive.launch.gait
+    let gait: view RunGait = drive.launch.exit_gait()
     let launched = drive.launch.duration()
     let old = drive.launch.plan.contacts[drive.launch.plan.contacts.len() - 1]
     let at = old.advance(launched)
@@ -199,7 +242,7 @@ fn SprintDrive.step(mut drive: SprintDrive, run: Body, rest: Body, wish: f64, dt
 // pressure clock and loads. Preserve that clock when entering MOVE-8 or
 // returning from steady sprint to an arbitrary forward speed.
 fn LivePace.route_sprint(mut pace: LivePace, wish: f64, rate: f64) fails { data_tables.DataError } {
-    if !pace.sprint.is_empty() && wish > 0.0 && wish != pace.sprint[0].launch.gait.speed {
+    if !pace.sprint.is_empty() && wish > 0.0 && (wish != pace.sprint[0].launch.gait.speed || !pace.sprint[0].launch.rolls.is_empty()) {
         if pace.sprint[0].standing() {
             pace.sprint.clear()
             pace.origin = pace.distance
@@ -208,7 +251,7 @@ fn LivePace.route_sprint(mut pace: LivePace, wish: f64, rate: f64) fails { data_
             pace.walk.down = [true; 2]
             pace.running = false
         } else if pace.sprint[0].brake.is_none() && pace.sprint[0].interrupted.is_none() && pace.sprint[0].elapsed >= pace.sprint[0].launch.duration() {
-            let gait = pace.sprint[0].launch.gait.clone()
+            let gait = pace.sprint[0].launch.exit_gait().to_owned()
             let phase = (pace.sprint[0].elapsed - pace.sprint[0].launch.duration()) / gait.period
             pace.walk.drive.resume(gait.speed)
             pace.walk.down = pace.sprint[0].down
@@ -217,6 +260,8 @@ fn LivePace.route_sprint(mut pace: LivePace, wish: f64, rate: f64) fails { data_
             let passing = gait.passing
             pace.runner = Runner { gait: move gait, phase, distance: pace.distance - pace.origin, from_speed: pace.cleared, passing }
             pace.sprint.clear()
+        } else if pace.sprint[0].brake.is_none() && pace.sprint[0].interrupted.is_none() && pace.sprint[0].launch.rolls.is_empty() {
+            pace.sprint[0].redirect(pace.run, wish)?
         }
     }
     if !pace.sprint.is_empty() { return }
