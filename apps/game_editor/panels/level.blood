@@ -13,10 +13,13 @@ struct LevelList { known_revision: u64, has_unsaved_changes: bool, can_undo: boo
 // The items of the level that the game has open. A game without levels has no list, and the panel has no tab then.
 struct LevelPanel {
     list: Option<LevelList> = .None
+    reading: Option<ReadingLevel> = .None
+    recovery: LevelRecovery = LevelRecovery {}
     // Changes with the rows, so that they are drawn again only then.
     revision: u64 = 1
     is_adding: bool = false
     search: str = ""
+    page: u64 = 0
     // The name of each row, which is that of its object in the picture, and where the row of a name stands.
     labels: Vec<str> = []
     places: Map<str, u64> = Map.new()
@@ -34,7 +37,7 @@ struct LevelPanel {
 }
 
 // `Copy` makes copies at once, and `CopyText` keeps the items for `Paste`. `Align` takes a word of `level_align`.
-enum LevelMsg { Tree(TreeMsg), Select { id: u64, how: Choosing }, Add(str), ToggleAdd, Search(str), Copy, Delete, Undo, Redo, Save, ToggleTools, All, SameKind, Invert, Hide, Lock, ShowAll, UnlockAll, CopyText, Paste, Offset { axis: u64, text: str }, Align { axis: str, to: str } }
+enum LevelMsg { Tree(TreeMsg), Select { id: u64, how: Choosing }, Add(str), ToggleAdd, Search(str), Page(u64), Copy, Delete, Undo, Redo, Save, ToggleTools, All, SameKind, Invert, Hide, Lock, ShowAll, UnlockAll, CopyText, Paste, Offset { axis: u64, text: str }, Align { axis: str, to: str } }
 
 const SAVE_BY_HAND: str = "{\"by_hand\":true}"
 const SAVE_AT_THE_END: str = "{\"by_hand\":true,\"is_last\":true}"
@@ -44,8 +47,11 @@ priv const ITEMS: str = "items"
 priv const SAVED: str = "saved"
 const COPIED: str = "copied"
 const MADE: str = "made"
-// The harness carries a line of 16 MB, and a row takes about 310 bytes. No source.
+// Keep each reply well within the 16 MB harness line for ordinary geometry.
+// Older games can supply only one reply and retain their former limit.
+priv const LEVEL_BATCH: u64 = 4096
 priv const MOST_ITEMS: u64 = 40_000
+priv struct ReadingLevel { revision: u64, total: u64, rows: Vec<LevelRow> = [] }
 
 fn level_panel() -> Panel { Panel { name: LEVEL, place: .Left, label: { _ => "Level" }, draw: Editor.draw_level, has_tab: .Some({ editor => editor.panels.level.list.is_some() }), take: .Some(Editor.take_level), forget_game: .Some(Editor.forget_level), forget_object: .Some(Editor.mark_level) } }
 
@@ -57,6 +63,11 @@ fn Editor.receive_level(mut editor: Editor, move msg: LevelMsg) {
         .ToggleAdd => { editor.panels.level.is_adding = !editor.panels.level.is_adding }
         .Search(text) => {
             editor.panels.level.search = move text
+            editor.panels.level.page = 0
+            editor.panels.level.revision += 1
+        }
+        .Page(page) => {
+            editor.panels.level.page = page
             editor.panels.level.revision += 1
         }
         .Copy => editor.copy_beside()
@@ -72,7 +83,10 @@ fn Editor.receive_level(mut editor: Editor, move msg: LevelMsg) {
         .Undo => editor.run_level_command("level_undo")
         .Redo => editor.run_level_command("level_redo")
         // When somebody else has changed the file, the first click of a person says so, and the second one writes over it. An agent that presses the button never does.
-        .Save => editor.run_level_command("level_save", if editor.serves_agent { "{}" } else { SAVE_BY_HAND }, .Panel { name: LEVEL, about: SAVED })
+        .Save => {
+            if !editor.commit_drafts(true) { return }
+            if editor.serves_agent { editor.run_level_command("level_save", "{}", .Panel { name: LEVEL, about: SAVED }) } else { editor.save_by_hand() }
+        }
         .ToggleTools => { editor.panels.level.has_tools = !editor.panels.level.has_tools }
         .Offset { axis, text } => { editor.panels.level.offset[axis] = move text }
         .All => editor.choose_all()
@@ -88,11 +102,17 @@ fn Editor.receive_level(mut editor: Editor, move msg: LevelMsg) {
     }
 }
 
+fn Editor.save_by_hand(mut editor: Editor) { editor.run_level_command("level_save", SAVE_BY_HAND, .Panel { name: LEVEL, about: SAVED }) }
+
 fn Editor.ask_for_level(mut editor: Editor) {
     if !editor.has_command("level") { return }
     // A game that was built before `level` knew this parameter refuses it, and sends all items each time.
     let known = if editor.panels.level.list is .Some(level) { if editor.takes_parameter("level", level_commands.KNOWN_REVISION) { ",\"${level_commands.KNOWN_REVISION}\":${level.known_revision}" } else { "" } } else { "" }
-    if !editor.has_asked_for(LEVEL, ITEMS) { editor.ask_for_panel(LEVEL, ITEMS, "level", "{\"limit\":$MOST_ITEMS$known}") }
+    if !editor.has_asked_for(LEVEL, ITEMS) {
+        let limit = if editor.takes_parameter("level", "offset") { LEVEL_BATCH } else { MOST_ITEMS }
+        editor.panels.level.reading = .None
+        editor.ask_for_panel(LEVEL, ITEMS, "level", "{\"limit\":$limit$known}")
+    }
     editor.ask_for_item()
 }
 
@@ -100,6 +120,13 @@ fn Editor.ask_for_level(mut editor: Editor) {
 @derive(std.Json) priv struct SavedLevel { replaced: str = "" }
 
 priv fn Editor.take_level(mut editor: Editor, answer: Answer) {
+    if answer.about == RECOVERY {
+        if answer.is_refusal { editor.panels.level.recovery.problem = answer.text.clone(); return }
+        if editor.stage.drag.is_some() { return }
+        editor.panels.level.recovery.pending = .Some(RecoveryCopy { session: editor.panels.level.recovery.session, answer: answer.text.clone() })
+        editor.panels.files.wants_check = true
+        return
+    }
     if answer.is_refusal {
         editor.say(answer.text)
         return
@@ -112,7 +139,12 @@ priv fn Editor.take_level(mut editor: Editor, answer: Answer) {
         editor.take_copies(answer)
         return
     }
-    let .Some(level) = (try { std.json.decode<LevelAnswer>(answer.text)? }).ok() else { return }
+    let .Some(level) = (try { std.json.decode<LevelAnswer>(answer.text)? }).ok() else {
+        editor.panels.level.reading = .None
+        editor.say("Cannot read the item list from the game.")
+        return
+    }
+    if !editor.finish_level_pages(mut level) { return }
     let game = editor.game
     editor.unsaved.retain({ other => other != game })
     if level.has_unsaved_changes { editor.unsaved.push(game) }
@@ -142,10 +174,45 @@ priv fn Editor.take_level(mut editor: Editor, answer: Answer) {
     editor.panels.level.list = .Some(move list)
 }
 
+// Publish a list only after the whole revision has arrived. Reusing indices
+// from a different revision can point the drag handles at another object.
+priv fn Editor.finish_level_pages(mut editor: Editor, mut answer: LevelAnswer) -> bool {
+    let .Some(batch) = answer.items.take() else { return true }
+    let reading = editor.panels.level.reading.take() ?? ReadingLevel { revision: answer.revision, total: answer.total }
+    if reading.revision != answer.revision || reading.total != answer.total {
+        editor.ask_for_level()
+        return false
+    }
+    let paged = editor.takes_parameter("level", "offset")
+    if reading.rows.len() + batch.len() > answer.total || paged && (batch.len() > LEVEL_BATCH || batch.is_empty() && answer.total != 0) {
+        editor.say("The game returned an inconsistent page of level items.")
+        return false
+    }
+    reading.rows.append_move(move batch)
+    let count = reading.rows.len()
+    if paged && count < answer.total {
+        editor.panels.level.reading = .Some(move reading)
+        editor.ask_for_panel(LEVEL, ITEMS, "level", "{\"limit\":$LEVEL_BATCH,\"offset\":$count}")
+        return false
+    }
+    let seen: Set<u64> = Set.new()
+    for row in reading.rows {
+        if !seen.insert(row.id) || row.position.len() != 3 || row.outline.any({ point => point.len() != 3 }) {
+            editor.say("The game returned a duplicate item or an invalid position for item ${row.id}.")
+            return false
+        }
+    }
+    answer.items = .Some(std.mem.take(mut reading.rows))
+    true
+}
+
 priv fn Editor.forget_level(mut editor: Editor) {
+    editor.panels.level.recovery = LevelRecovery {}
+    editor.panels.level.reading = .None
     editor.panels.level.list = .None
     editor.panels.level.tree = SceneTree {}
     editor.panels.level.search = ""
+    editor.panels.level.page = 0
     editor.panels.level.labels = []
     editor.panels.level.places = Map.new()
     editor.panels.level.awaited = []
@@ -158,6 +225,11 @@ priv fn Editor.mark_level(mut editor: Editor) {
     let rows: Vec<u64> = []
     for name in editor.others { if editor.panels.level.places.lookup(name) is .Some(row) { rows.push(row) } }
     if chosen is .Some(row) { rows.push(row) }
+    if chosen != editor.panels.level.chosen {
+        if chosen is .Some(row) {
+            if editor.listed_rows().find_index({ i => i == row }) is .Some(at) { editor.panels.level.page = at / MAX_ROWS }
+        }
+    }
     editor.panels.level.chosen = chosen
     editor.panels.level.chosen_rows = move rows
     editor.panels.level.revision += 1
@@ -266,16 +338,17 @@ priv fn Editor.draw_level(editor: Editor, mut v: ui.View<Msg>) {
         v.space()
         symbol_button(mut v, "undo", "arrow.uturn.backward", "Undo", false, level.can_undo, .Level(.Undo), "⌘Z")
         symbol_button(mut v, "redo", "arrow.uturn.forward", "Redo", false, level.can_redo, .Level(.Redo), "⇧⌘Z")
-        symbol_button(mut v, "save", "square.and.arrow.down", "Save", false, level.has_unsaved_changes, .Level(.Save), "⌘S", AMBER)
+        symbol_button(mut v, "save", "square.and.arrow.down", "Save", false, level.has_unsaved_changes || editor.is_typing(), .Level(.Save), "⌘S", AMBER)
     }
     hairline(mut v, "under")
+    if editor.panels.level.recovery.problem != "" { note(mut v, "recovery_error", editor.panels.level.recovery.problem) }
     if editor.panels.level.has_tools { editor.draw_level_tools(mut v) }
     v.row("search", ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(8.0) }), h: .Hug }) { mut v =>
         let spec = field_style(mut v, editor.panels.level.search)
         v.field("field", "Search items", editor.panels.level.search, spec) { move text => .Level(.Search(text)) }
     }
     let box = list_box(mut v)
-    v.scroll("items", box) { mut v =>
+    v.scroll("items-${editor.panels.level.page}", box) { mut v =>
         if editor.panels.level.tree.shows_tools { editor.draw_tree(mut v, level) }
         if editor.panels.level.is_adding {
             heading(mut v, "add", "ADD IN THE MIDDLE OF THE PICTURE")
@@ -287,7 +360,12 @@ priv fn Editor.draw_level(editor: Editor, mut v: ui.View<Msg>) {
             let found = rows.len()
             let chosen: Set<u64> = Set.new()
             for i in editor.panels.level.chosen_rows { let _ = chosen.insert(i) }
-            for k in 0..std.num.min(found, MAX_ROWS) {
+            let last = (std.num.max(found, 1) - 1) / MAX_ROWS
+            let page = std.num.min(last, editor.panels.level.page)
+            let first = page * MAX_ROWS
+            let end = std.num.min(found, first + MAX_ROWS)
+            if last > 0 { level_pages(mut v, "before", page, last, first, end, found) }
+            for k in first..end {
                 let i = rows[k]
                 let item: view LevelRow = level.items[i]
                 let is_chosen = chosen.contains(i)
@@ -299,9 +377,19 @@ priv fn Editor.draw_level(editor: Editor, mut v: ui.View<Msg>) {
                     detail: if editor.panels.level.tree.target == .Some(item.id) { "New parent" } else { item.layer.clone() ?? "" }
                     symbol: "$sign", is_selected: is_chosen || (editor.selected == "" && item.is_selected), keys: row_keys(is_chosen), on_shift: .Some(.Level(.Select { id: item.id, how: .Range })), on_command: .Some(.Level(.Select { id: item.id, how: .Toggle })) }, .Level(.Select { id: item.id, how: .Only }))
             }
-            if found > MAX_ROWS { v.col("more", padded(mut v)) { mut v => note(mut v, "text", "${found - MAX_ROWS} more. Search to find them.") } }
+            if last > 0 { level_pages(mut v, "after", page, last, first, end, found) }
             if found == 0 { v.col("empty", padded(mut v)) { mut v => note(mut v, "text", if editor.panels.level.search == "" { "The level has no items." } else { "No item has this name." }) } }
             if level.total > level.items.len() { v.col("missing", padded(mut v)) { mut v => note(mut v, "text", "The level has ${level.total - level.items.len()} items more than this window takes.") } }
         }
+    }
+}
+
+priv fn level_pages(mut v: ui.View<Msg>, key: str, page: u64, last: u64, first: u64, end: u64, total: u64) {
+    v.row(key, ui.Box { h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+        symbol_button(mut v, "first", "chevron.left.2", "First page", false, page > 0, .Level(.Page(0)))
+        symbol_button(mut v, "previous", "chevron.left", "Previous page", false, page > 0, .Level(.Page(std.num.max(1u64, page) - 1)))
+        line_of(mut v, "position", "${first + 1}–$end of $total", SMALL_SIZE, QUIET)
+        symbol_button(mut v, "next", "chevron.right", "Next page", false, page < last, .Level(.Page(std.num.min(page + 1, last))))
+        symbol_button(mut v, "last", "chevron.right.2", "Last page", false, page < last, .Level(.Page(last)))
     }
 }

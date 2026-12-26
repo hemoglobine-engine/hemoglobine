@@ -7,8 +7,7 @@ priv const PIECES: [str; 3] = ["position", "turn", "scale"]
 priv const LABEL_WIDTH: f32 = 66.0
 // An empty field shows this when the chosen things do not agree.
 priv const MIXED: str = "mixed"
-// After two seconds without a letter a field shows again what the game says. No source.
-priv const DRAFT_TICKS: u64 = 20
+priv const SAVING_FIELDS: str = "saving_fields"
 
 // `is_mixed` says that the chosen items do not agree, and `value` is that of the first one then.
 @derive(std.Json) struct ItemProperty { name: str, value: str, kind: str, is_mixed: bool = false }
@@ -16,16 +15,22 @@ priv const DRAFT_TICKS: u64 = 20
 @derive(std.Json) struct ItemProperties { id: u64, name: str, properties: Vec<ItemProperty>, ids: Vec<u64> = [] }
 
 // What the person types about the chosen object, and what the file of the level says about it.
-struct ObjectPanel { drafts: Vec<Draft> = [], item: Option<ItemProperties> = .None, item_drafts: Vec<Draft> = [], asked_ids: Vec<u64> = [], asked_revision: u64 = 0 }
+struct ObjectPanel { drafts: Vec<Draft> = [], item: Option<ItemProperties> = .None, item_drafts: Vec<Draft> = [], saving: Vec<Draft> = [], asked_ids: Vec<u64> = [], asked_revision: u64 = 0 }
 
 // `field` counts through place, turn and scale. `Free` gives the object back to the rules of the game. `Cancel` turns away from the object and drops what was typed about it.
-enum ObjectMsg { Edit { field: u64, text: str }, Toggle, Free, EditItem { name: str, text: str }, CommitItem(str), Cancel }
+enum ObjectMsg { Edit { field: u64, text: str }, Finish(u64), Toggle, Free, EditItem { name: str, text: str }, CommitItem(str), Cancel }
 
-fn object_panel() -> Panel { Panel { name: OBJECT, place: .Right, label: { _ => "Object" }, draw: Editor.draw_object, take: .Some(Editor.take_item), tick: .Some(Editor.age_drafts), forget_game: .Some(Editor.forget_item), forget_object: .Some(Editor.forget_edits) } }
+fn object_panel() -> Panel { Panel { name: OBJECT, place: .Right, label: { _ => "Object" }, draw: Editor.draw_object, take: .Some(Editor.take_item), forget_game: .Some(Editor.forget_edits), forget_object: .Some(Editor.forget_edits) } }
 
 fn Editor.receive_object(mut editor: Editor, move msg: ObjectMsg) {
     match move msg {
         .Edit { field, text } => editor.edit_object(field, text)
+        .Finish(field) => {
+            let name = "$field"
+            let .Some(at) = editor.panels.object.drafts.find_index({ draft => draft.name == name }) else { return }
+            if field_number(editor.panels.object.drafts[at].text).is_none() { editor.refuse("Enter a finite number."); return }
+            editor.panels.object.drafts.retain({ draft => draft.name != name })
+        }
         .Toggle => {
             if editor.level_item().is_some() && editor.has_command("level_mark") {
                 editor.mark_chosen("hide")
@@ -34,7 +39,10 @@ fn Editor.receive_object(mut editor: Editor, move msg: ObjectMsg) {
             let .Some(active) = editor.object else { return }
             for object in editor.chosen_objects() { editor.hold_object(object.name, "\"visible\":${!active.is_shown}", .Selected) }
         }
-        .Free => for name in editor.chosen_names() { if editor.held.any({ other => other == name }) { editor.free_object(name) } }
+        .Free => {
+            editor.panels.object.drafts.clear()
+            for name in editor.chosen_names() { if editor.held.any({ other => other == name }) { editor.free_object(name) } }
+        }
         .EditItem { name, text } => {
             set_draft(mut editor.panels.object.item_drafts, name, text)
             // A switch has nothing to finish, so its change goes out at once.
@@ -66,6 +74,14 @@ fn Editor.ask_for_item(mut editor: Editor) {
 }
 
 priv fn Editor.take_item(mut editor: Editor, answer: Answer) {
+    if answer.about == SAVING_FIELDS {
+        let sent = std.mem.take(mut editor.panels.object.saving)
+        if answer.is_refusal { editor.refuse(answer.text); return }
+        editor.panels.object.item_drafts.retain({ draft => !sent.any({ old => old.name == draft.name && old.text == draft.text }) })
+        if !editor.unsaved.contains(editor.game) { editor.unsaved.push(editor.game) }
+        editor.save_by_hand()
+        return
+    }
     if answer.is_refusal { return }
     let .Some(decoded) = (try { std.json.decode<ItemProperties>(answer.text)? }).ok() else { return }
     // The person has chosen something else since this question.
@@ -78,18 +94,7 @@ priv fn Editor.take_item(mut editor: Editor, answer: Answer) {
     editor.panels.object.item = .Some(move item)
 }
 
-priv fn Editor.age_drafts(mut editor: Editor) {
-    for draft in mut editor.panels.object.drafts { draft.age += 1 }
-    editor.panels.object.drafts.retain({ draft => draft.age < DRAFT_TICKS })
-}
-
-priv fn Editor.forget_item(mut editor: Editor) { editor.panels.object.item = .None }
-
-// Who turns to another object has finished what they typed about this one.
-priv fn Editor.forget_edits(mut editor: Editor) {
-    editor.commit_drafts()
-    editor.panels.object = ObjectPanel {}
-}
+priv fn Editor.forget_edits(mut editor: Editor) { editor.panels.object = ObjectPanel {} }
 
 // True while a field holds a text that the level does not have.
 fn Editor.is_typing(editor: Editor) -> bool { editor.panels.object.item.is_some() && editor.panels.object.item_drafts.len() > 0 }
@@ -97,24 +102,63 @@ fn Editor.is_typing(editor: Editor) -> bool { editor.panels.object.item.is_some(
 // The item goes away or somebody has pressed Escape, and what they have typed about it goes too.
 fn Editor.drop_item_drafts(mut editor: Editor) { editor.panels.object.item_drafts.clear() }
 
-// Sends what the person has typed to the game that they leave.
-fn Editor.finish_typing(mut editor: Editor, mut bench: workbench.Workbench) needs { platform.Rt } {
-    if !editor.is_typing() && editor.stage.drag.is_none() { return }
+// Send one change so an invalid field cannot leave half the edits applied.
+fn Editor.finish_typing(mut editor: Editor, mut bench: workbench.Workbench) -> bool needs { platform.Rt } {
+    if !editor.is_typing() && editor.stage.drag.is_none() { return true }
     editor.drop_drag()
-    editor.commit_drafts()
+    if !editor.commit_drafts() { return false }
     editor.send_requests(mut bench)
+    true
 }
 
-// `selected` can be another object already, so the values go to the item whose fields they come from.
-priv fn Editor.commit_drafts(mut editor: Editor) {
-    let drafts = std.mem.take(mut editor.panels.object.item_drafts)
-    let .Some(item) = editor.panels.object.item.clone() else { return }
+// Validate before changing the choice. Keep rejected input available to fix.
+fn Editor.commit_drafts(mut editor: Editor, save: bool = false) -> bool {
+    if editor.is_running() && editor.has_asked_for(OBJECT, SAVING_FIELDS) { editor.refuse("Wait for the level to finish saving."); return false }
+    if !editor.is_typing() { return true }
+    let .Some(item) = editor.panels.object.item.clone() else { return true }
+    if editor.serves_agent { editor.refuse("Finish the pending level fields in the editor first."); return false }
+    if !editor.is_running() { editor.refuse("The game stopped. Copy your edits before changing the selection."); return false }
+    if editor.has_locked_fields() { editor.refuse("Unlock the selected items before editing their fields."); return false }
+    let fields: Vec<str> = []
+    let drafts = editor.panels.object.item_drafts.clone()
     for draft in drafts {
-        let .Some(index) = item.properties.find_index({ property => property.name == draft.name }) else { continue }
-        // An empty field of items that do not agree stands for what each of them has.
-        if item.properties[index].is_mixed { if draft.text == "" { continue } } else if item.properties[index].value == draft.text { continue }
-        if editor.send_value(item, draft.name, draft.text) { if !editor.unsaved.contains(editor.game) { editor.unsaved.push(editor.game) } }
+        let .Some(i) = item.properties.find_index({ property => property.name == draft.name }) else {
+            editor.refuse("The item no longer has the field ${draft.name}. Press Escape to discard the edit.")
+            return false
+        }
+        let property = item.properties[i]
+        if property.is_mixed { if draft.text == "" { continue } } else if property.value == draft.text { continue }
+        let .Some(value) = property_value(property.kind, draft.text) else {
+            editor.refuse("Check ${draft.name} before continuing. Press Escape to discard the edit.")
+            return false
+        }
+        fields.push("${std.json.encode(draft.name)}:$value")
     }
+    if fields.is_empty() { editor.drop_item_drafts(); return true }
+    let arguments = "{\"ids\":${std.json.encode(item.ids)},\"values\":{${std.text.join(fields, ",")}}}"
+    if save {
+        // Only a successful change may trigger the write. The game can still
+        // refuse values for a field that was changed or locked elsewhere.
+        editor.panels.object.saving = move drafts
+        editor.ask_for_panel(OBJECT, SAVING_FIELDS, "level_change", arguments)
+        return false
+    }
+    editor.ask("level_change", arguments, .Quiet)
+    if !editor.unsaved.contains(editor.game) { editor.unsaved.push(editor.game) }
+    editor.drop_item_drafts()
+    true
+}
+
+priv fn property_value(kind: str, text: str) -> Option<str> {
+    if kind == "text" { return .Some(std.json.encode(text)) }
+    if kind == "number" {
+        let number = field_number(text)?
+        if (try { std.json.decode<std.json.Value>(text)? }).ok().is_some() { return .Some(text.trim().clone()) }
+        return .Some("$number")
+    }
+    if kind == "flag" && text != "true" && text != "false" { return .None }
+    if (try { std.json.decode<std.json.Value>(text)? }).ok().is_none() { return .None }
+    .Some("$text")
 }
 
 priv fn object_numbers(object: inspection.ObjectReport) -> Vec<f32> {
@@ -123,26 +167,43 @@ priv fn object_numbers(object: inspection.ObjectReport) -> Vec<f32> {
     [place.x, place.y, place.z, turn.x, turn.y, turn.z, object.scale ?? 1.0]
 }
 
-// A text that is no number stays in the field until it is one.
+priv fn field_number(text: str) -> Option<f32> {
+    let .Some(number) = (try { std.num.parse_f64(text.trim())? }).ok() else { return .None }
+    let value = number.to_f32()
+    if value.is_finite() { .Some(value) } else { .None }
+}
+
+// Keep incomplete numbers while the user pauses. Successive axes can change
+// before the report of the first change has made it back from the game.
 priv fn Editor.edit_object(mut editor: Editor, field: u64, text: str) {
+    if field >= 7 { return }
     set_draft(mut editor.panels.object.drafts, "$field", text)
-    let .Some(number) = (try { std.num.parse_f64(text.trim())? }).ok() else { return }
+    if field_number(text).is_none() { return }
     let start = field / 3 * 3
     for object in editor.chosen_objects() {
         if object.position.is_none() { continue }
         let numbers = object_numbers(object)
-        numbers[field] = number.to_f32()
+        for i in start..std.num.min(start + 3, numbers.len()) {
+            if field_number(draft_or(editor.panels.object.drafts, "$i", "")) is .Some(value) { numbers[i] = value }
+        }
         let value = if field == 6 { "${numbers[6]}" } else { "[${numbers[start]},${numbers[start + 1]},${numbers[start + 2]}]" }
         editor.hold_object(object.name, "\"${PIECES[field / 3]}\":$value", .Selected)
     }
 }
 
+priv fn Editor.has_locked_fields(editor: Editor) -> bool {
+    let .Some(level) = editor.panels.level.list else { return false }
+    editor.panels.level.chosen_rows.any({ i => level.items[i].is_locked == .Some(true) })
+}
+
 priv fn Editor.commit_item(mut editor: Editor, name: str) {
+    if editor.has_locked_fields() { editor.refuse("Unlock the selected items before editing their fields."); return }
     let .Some(item) = editor.panels.object.item.clone() else { return }
     let .Some(at) = editor.panels.object.item_drafts.find_index({ draft => draft.name == name }) else { return }
     let text = editor.panels.object.item_drafts[at].text.clone()
     // A text that is no value of this kind stays in its field.
     if !editor.send_value(item, name, text) { return }
+    if !editor.unsaved.contains(editor.game) { editor.unsaved.push(editor.game) }
     editor.panels.object.item_drafts.retain({ draft => draft.name != name })
     editor.ask_for_level()
 }
@@ -150,8 +211,7 @@ priv fn Editor.commit_item(mut editor: Editor, name: str) {
 // Puts a value into the level. False and a notice when the property cannot have it.
 priv fn Editor.send_value(mut editor: Editor, item: ItemProperties, name: str, text: str) -> bool {
     let kind = if item.properties.find_index({ property => property.name == name }) is .Some(index) { item.properties[index].kind.clone() } else { "text" }
-    let value = if kind == "text" { std.json.encode(text) } else { "$text" }
-    if (try { std.json.decode<std.json.Value>(value)? }).ok().is_none() {
+    let .Some(value) = property_value(kind, text) else {
         editor.say("${if item.ids.len() > 1 { item.name.clone() } else { "${item.name} ${item.id}" }}: $name does not take $text")
         return false
     }
@@ -184,6 +244,7 @@ priv fn Editor.number_row(editor: Editor, mut v: ui.View<Msg>, key: str, name: s
             let text = draft_or(editor.panels.object.drafts, "$field", if numbers[i] is .Some(number) { format.decimal(number, digits) } else { "" })
             let spec = field_style(mut v, text, true)
             v.field("field$field", if numbers[i].is_none() { MIXED } else { "$name ${["x", "y", "z"][i]}" }, text, spec) { move text => .Object(.Edit { field, text }) }
+            v.on_key(.Enter, ui.Mods {}, .Object(.Finish(field)))
         }
     }
 }
@@ -212,7 +273,8 @@ priv fn Editor.draw_object(editor: Editor, mut v: ui.View<Msg>) {
             editor.draw_numbers(mut v, own)
         } else { fact(mut v, "center", "Center", "${format.decimal(numbers[0], 2)}  ${format.decimal(numbers[1], 2)}  ${format.decimal(numbers[2], 2)}") }
         fact(mut v, "model", "Model", object.model)
-        fact(mut v, "size", "Size", "${format.decimal(object.size[0], 2)} × ${format.decimal(object.size[1], 2)} × ${format.decimal(object.size[2], 2)} m")
+        let size = inspection.to_point(object.size)
+        fact(mut v, "size", "Size", "${format.decimal(size.x, 2)} × ${format.decimal(size.y, 2)} × ${format.decimal(size.z, 2)} m")
         fact(mut v, "distance", "Distance", "${format.decimal(object.distance, 1)} m")
         fact(mut v, "seen", "Visible", if !object.is_shown { "No, it is hidden" } else if object.is_on_screen { "Yes" } else { "No, the camera looks elsewhere" })
     } else if editor.marked_row() is .Some(row) {

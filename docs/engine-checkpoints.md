@@ -1,6 +1,6 @@
 # Engine checkpoints
 
-Run `tools/check_offline.py dd4ca6c3 --windows-sdk "$HOME/.local/share/hemoglobine/windows-sdk"` on a clean checkout on the Mac. Keep `lld-link` on the path. The report in `out/offline-*/results.txt` identifies both commits and the separate logs. Add `--check-only` to skip native links for apps and samples other than the asset and shader tools. A full run builds each program in turn.
+Run `tools/check_offline.py dd4ca6c3 --windows-sdk "$HOME/.local/share/hemoglobine/windows-sdk"` on a clean checkout on the Mac. Keep `lld-link`, `slangc`, `spirv-val` and `spirv-dis` on the path. The Metal checks also use `xcrun metal`. The report in `out/offline-*/results.txt` identifies both commits and the separate logs. Add `--check-only` to skip native links for apps and samples other than the asset and shader tools. A full run builds each program in turn by default. Use `--link-jobs 3` for up to three simultaneous native builds, or choose a smaller number when other projects are compiling. Add `--windows-program outpost.main --windows-program game_editor.main` to cross-link both alongside the AI sample.
 
 ## First checkpoint
 
@@ -8,9 +8,21 @@ Commit `e1e8851c` passed 48 steps with Blood 0.0.22. The full run linked 32 samp
 
 The shader packer compiled 19 Metal libraries and validated 88 Slang entries for both targets. The two sets of Vulkan headers agreed at 1,006 and 1,011 checks. The module table had 163 entries. The earlier run at `feaca843` exposed a Windows callback in macOS builds, a recursive generic prefab type that could not link and two unreported cache failures. Those problems were corrected before the full rerun.
 
-## Second wave in progress
+## Second checkpoint
 
-Commit `618b2371` passed all 13 steps of the shorter run. Its tree is the same as the integration at `90ccdaf5`. This includes type checks for every app and sample, the module table with 164 entries, both asset readers, the Windows AI link, 23 Metal libraries and 123 dual-target shader entries. The full set of native links above applies to the first checkpoint.
+Commit `618b2371` passed all 13 steps of the shorter run. Its tree is the same as the integration at `90ccdaf5`. This includes type checks for every app and sample, the module table with 164 entries, both asset readers, the Windows AI link, 23 Metal libraries and 123 dual-target shader entries.
+
+Commit `b74cab49` passed all 48 steps, including the same 36 native builds. The shader check grew to 24 Metal libraries and 129 dual-target entries. The scene checker reported two levels and zero faults.
+
+## Third checkpoint
+
+On `4ec620f2` the expanded check found a missing kind definition for the Hills scene and absent include paths for the Windows editor. The first repair exposed a second problem in the scene checker. Its penetration threshold missed contact between zero-thickness triangles. The repaired checker clips the footprint before measuring the height difference. The Windows check now passes both the MSVC and Clang include paths to the compiler.
+
+The packer compares Metal and SPIR-V entry points, stages and binding slots and checks the Vulkan binaries again after the engine rewrites them. Metal's UI and decal variants read the framebuffer directly. Vulkan uses their blend variants instead. The slot comparison does not verify the types of resources set by a command encoder.
+
+Commit `0af00741` passed all 54 steps. This run included the three Windows x64 executables, all 36 native links, 166 modules, 26 Metal libraries, 135 paired shader entries and 133 rewritten Vulkan modules. The asset tools checked five levels with zero faults, decoded 32 models and 25 textures across four samples, and read ten recordings.
+
+With the packers at `bea07cdd`, the same Outpost executables and shader pack produced arm64 macOS and x64 Windows packages at High quality. The Mac property list and ad hoc signature passed validation. The assets, fonts, shader sources and quality files agreed across platforms. The compiled files matched the input pack, including all 135 SPIR-V files copied into the Windows folder. Windows still needs the Microsoft Visual C++ x64 Redistributable.
 
 ## Limits of these results
 
@@ -18,10 +30,15 @@ The checks do not start games, open the editor, measure frame speed or exercise 
 
 ## Additional checks
 
-The current reader inspects the models in Room, Forest, Mountains and Outpost, plus the ten reduced PCM files and their source notes. It reads local data without opening an audio device. With `--windows-sdk`, add `--windows-program outpost.main --windows-program game_editor.main` for two extra x64 links. The compiler and shader tools run from the clean checkout named in the report.
+The current reader inspects the models in Room, Forest, Mountains and Outpost, plus the ten reduced PCM files and their source notes. It reads local data without opening an audio device. The compiler and shader tools run from the clean checkout named in the report.
 
 ### Analysing measured frames
 
-`python3 -I tools/profile_pairs.py FOLDER` reads paired profiler text files. The table includes frame-time ratios and the slowest GPU row per sample. A ratio above one means the default run took less time. The ratio includes the GPU and any differences between the runs. A worker row rounded to zero cannot establish that the worker was idle.
+`python3 -I tools/profile_pairs.py FOLDER` reads paired profiler text files. The table includes frame-time ratios and the slowest GPU row per sample. New profiles also give the wall time for `Graph.record` under `Recording elapsed`. This includes planning, recording and joining workers for all calls in one frame. It overlaps other CPU rows. The allocation column sums the worker job counts. The width in the text report is the maximum pool width observed during that reporting interval. Worker rows identify threads, so a replacement thread may add a row without increasing concurrency. Older captures have only per-worker measurements, which run concurrently and cannot be added to recover that time. A ratio above one means the default run took less time. The ratio includes the GPU and any differences between the runs. A worker row rounded to zero cannot establish that the worker was idle.
 
-`tools/checkpoint.sh` starts games even though they have no visible window. Its separate `--showcase` option adds the Room, Forest and Mountains options from the README to both worker runs and writes `timings.md`. Use matched options, view size, quality and hardware for comparisons. The offline checker never invokes that script.
+`tools/checkpoint.sh` starts games even though they have no visible window. Its separate `--showcase` option adds the Room, Forest and Mountains options from the README to both worker runs and writes `timings.md`. Pick a fresh checkpoint name. The default run clears any inherited `BLOOD_THREADS` value and the other sets it to one. Both take the same shot before measuring. Check `capture.txt` and use matched options, view size, quality and hardware for comparisons. The offline checker never invokes that script.
+
+For a heavier capture, `tools/checkpoint.sh NAME --stress` starts Crates with `--yard` and Forest with `--dense`. With explicit sample names it only applies these flags to those two samples. Combine with `--showcase` to add the outdoor effects. Both runs must confirm the requested workload in their logs, so an older build that silently ignores an option cannot supply a passing baseline.
+
+- Crates adds four conveyors with 96 powered rollers and 12 cargo crates. Each script log includes the solver batches and chunks offered on the first and last step. These counts describe submitted work. Measuring simultaneous execution requires a trace.
+- Forest adds 16,384 small stones in 4,096 patches and four larger outcrops. The stones alone occupy 256 instance blocks. Visibility and use of indirect draws depend on the camera. Inspect the separate default and one-worker images before interpreting the times.

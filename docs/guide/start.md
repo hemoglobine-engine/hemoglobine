@@ -49,7 +49,9 @@ The Terrain panel creates an optional `terrain.json` beside the level. Drag on t
 | `game.blood` | One frame: saves, input, menu, steps, scene |
 | `main.blood` | The window, a script without a window, and the save worker |
 
-`tools/app.sh` of the engine packs the app, for any game. Its first lines list the options. If the app holds a shader in Slang, packing starts the new program once with `--pack-shaders`. It opens no window, compiles the shaders into the app and ends, so a player needs no `slangc`. The game names each shader file of its own in `AppConfig.shader_files`.
+`tools/app.sh` of the engine packs the app, for any game. Its first lines list the options. It builds the `mac_app` tool with Blood and uses the editor’s packaging steps for the files, icon, property list and signature. Both paths include `rules.json`, `terrain.json` and the terrain presets when present. By default, if the app holds a shader in Slang, packing starts the new program once with `--pack-shaders`. It opens no window, compiles the shaders into the app and ends, so a player needs no `slangc`. The game names each shader file of its own in `AppConfig.shader_files`.
+
+To package without starting the program, pass `--compiled-shaders DIR` to `tools/app.sh`. Give the `compiled_shaders` folder from a pack with the same shader sources, entry points and Blood headers. The tool checks for both Metal and SPIR-V files. It cannot infer whether a custom game needs additional shaders. Keep the shader source folders in the file list so the application can find the matching cache entries. Alternatively pass `--quality low`, `medium`, `high` or `highest` for the editor profile layout. It adds engine shaders and starter fonts and writes `Resources/quality.txt`. A game with its own shaders can supply them under `shaders/` in the file list.
 
 ### Package a game from the editor
 
@@ -78,7 +80,7 @@ mkdir -p out
 tools/windows_app.py --program out/hello.exe --assets samples/hello/assets --app out/Hello-Windows
 ```
 
-The destination must be new. Packing checks the executable, compiles the engine shaders on the Mac and validates the SPIR-V. It leaves the executable beside `Resources`. At startup that folder becomes the working directory. A game can open `assets`, and the engine reads `shaders` and `compiled_shaders`. A game with custom shader headers needs its own entries in `tools/shader_pack`.
+The destination must be new. By default, packing checks the executable, compiles the engine shaders on the Mac and validates the SPIR-V. To reuse a completed `tools/pack_shaders.sh` run, pass `--compiled-shaders PATH/TO/compiled_shaders`. The packer compares the Metal and Vulkan slots again and copies the original SPIR-V files for runtime binding rewrites. Use the same sources and Blood headers for the pack and the executable. It leaves the executable beside `Resources`. At startup that folder becomes the working directory. A game can open `assets`, and the engine reads `shaders` and `compiled_shaders`. A game with custom shader headers needs its own entries in `tools/shader_pack`.
 
 For a game with separate data files, repeat `--data` for each JSON file such as `level.json` or `kinds.json`. The Windows packer also looks for `terrain.json` beside the assets directory. The Mac packers look in the project root. When they find that file, they include it and fill missing presets in `assets/terrain` from the engine.
 
