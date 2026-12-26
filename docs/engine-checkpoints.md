@@ -1,6 +1,6 @@
 # Engine checkpoints
 
-Run `tools/check_offline.py dd4ca6c3 --windows-sdk "$HOME/.local/share/hemoglobine/windows-sdk"` on a clean checkout on the Mac. Keep `lld-link` on the path. The report in `out/offline-*/results.txt` identifies both commits and the separate logs. Add `--check-only` to skip native links for apps and samples other than the asset and shader tools. A full run builds each program in turn.
+Run `tools/check_offline.py dd4ca6c3 --windows-sdk "$HOME/.local/share/hemoglobine/windows-sdk"` on a clean checkout on the Mac. Keep `lld-link`, `slangc`, `spirv-val` and `spirv-dis` on the path. The Metal checks also use `xcrun metal`. The report in `out/offline-*/results.txt` identifies both commits and the separate logs. Add `--check-only` to skip native links for apps and samples other than the asset and shader tools. A full run builds each program in turn by default. Use `--link-jobs 3` for up to three simultaneous native builds, or choose a smaller number when other projects are compiling. Add `--windows-program outpost.main --windows-program game_editor.main` to cross-link both alongside the AI sample.
 
 ## First checkpoint
 
@@ -8,9 +8,17 @@ Commit `e1e8851c` passed 48 steps with Blood 0.0.22. The full run linked 32 samp
 
 The shader packer compiled 19 Metal libraries and validated 88 Slang entries for both targets. The two sets of Vulkan headers agreed at 1,006 and 1,011 checks. The module table had 163 entries. The earlier run at `feaca843` exposed a Windows callback in macOS builds, a recursive generic prefab type that could not link and two unreported cache failures. Those problems were corrected before the full rerun.
 
-## Second wave in progress
+## Second checkpoint
 
-Commit `618b2371` passed all 13 steps of the shorter run. Its tree is the same as the integration at `90ccdaf5`. This includes type checks for every app and sample, the module table with 164 entries, both asset readers, the Windows AI link, 23 Metal libraries and 123 dual-target shader entries. The full set of native links above applies to the first checkpoint.
+Commit `618b2371` passed all 13 steps of the shorter run. Its tree is the same as the integration at `90ccdaf5`. This includes type checks for every app and sample, the module table with 164 entries, both asset readers, the Windows AI link, 23 Metal libraries and 123 dual-target shader entries.
+
+Commit `b74cab49` passed all 48 steps, including the same 36 native builds. The shader check grew to 24 Metal libraries and 129 dual-target entries. The scene checker reported two levels and zero faults.
+
+## Third checkpoint in progress
+
+On `4ec620f2` the expanded check found a missing kind definition for the Hills scene and absent include paths for the Windows editor. The first repair exposed a second problem in the scene checker. Its penetration threshold missed contact between zero-thickness triangles. The repaired checker clips the footprint before measuring the height difference. The Windows check now passes both the MSVC and Clang include paths to the compiler.
+
+The packer compares Metal and SPIR-V entry points, stages and binding slots and checks the Vulkan binaries again after the engine rewrites them. Metal's UI and decal variants read the framebuffer directly. Vulkan uses their blend variants instead. The slot comparison does not verify the types of resources set by a command encoder.
 
 ## Limits of these results
 
@@ -18,7 +26,7 @@ The checks do not start games, open the editor, measure frame speed or exercise 
 
 ## Additional checks
 
-The current reader inspects the models in Room, Forest, Mountains and Outpost, plus the ten reduced PCM files and their source notes. It reads local data without opening an audio device. With `--windows-sdk`, add `--windows-program outpost.main --windows-program game_editor.main` for two extra x64 links. The compiler and shader tools run from the clean checkout named in the report.
+The current reader inspects the models in Room, Forest, Mountains and Outpost, plus the ten reduced PCM files and their source notes. It reads local data without opening an audio device. The compiler and shader tools run from the clean checkout named in the report.
 
 ### Analysing measured frames
 
