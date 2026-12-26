@@ -334,3 +334,9 @@ Start the ordinary fish at the snout zero crossing. Q32 gives both the amplitude
 Run animal-motion --geometry --fps 120 and tools/compendium_fish.py --book with the two exports. Across 2,262 and 1,512 samples respectively, maximum six-station errors were 0.003914 and 0.008738 mm. Both head half widths measured 25 mm and both tail half widths 100 mm. The successive crests reached the tail after one beat in both. All fourteen checks passed. The --faults pass reversed time, froze the tail and put the last capsule into the first. All three were detected.
 
 WORK-7 front and side, 1.250 and 4.700 s on swim. The tail is mostly hidden behind the body from the front. Its elevation stays level in side view. The extra top sheet shows the tail tip on opposite sides of the trunk at those times. On thrash the same reversal occurs between 0.831 and 3.140 s.
+
+## Two-handed pour and downed support
+
+Both hands share the measured can. The right hand holds its handle and the left holds its base. The scene provides the bowl.above position and normal. It provides no bowl surface for a clearance test. The first pose violated GATE-14. The revised grip solver checks the whole forearm against the body before comparing USE-3 strain. The integrated build matched the measured output. On motion --kind stand and motion --hands --skin at requested 120 Hz, all 28 original checks passed over 2,025 samples. The spout was within 0.00048 mm and 0.0235 degrees of the target. No separate digits crossed. The 12,150 raw HAND-5 reports were all within the continuous web.
+
+Three R35 downed candidates use the measured support mesh. Over 1,350 samples per clip, the minimum support margins for down_hurt, down_hand_up and down_pistol were 243.36, 70.71 and 60.50 mm. Minimum skin heights were −0.55, −0.55 and −4.85 mm. The additional HAND-5 maxima were 5.249 mm on the two free poses and 5.521 mm with the pistol. The rifle stand-in and live ragdoll override require separate checks.
