@@ -1,0 +1,193 @@
+namespace compendium_run
+
+// Notes/04 §5-6 F22. The forward recordings supply the contact share
+// and knee angles. The print planner supplies the cadence and velocity
+// for each direction, as for sideways and backward walking.
+pub fn LowStep.running(mut gait: RunGait, direction: f64) -> LowStep {
+    gait.period = 2.0 / (2.6 + 0.12 * gait.speed)
+    gait.stride = gait.period * gait.speed
+    gait.contact = gait.period * gait.duty
+    gait.flight = gait.period / 2.0 - gait.contact
+    let v = FWD.rotate(UP, direction).mul(gait.speed)
+    LowStep {
+        velocity: v, period: gait.period, duty: gait.duty, width: 2.0 * 0.08, lift: 0.20
+        heading: if std.f64.abs(v.x) > std.f64.abs(v.z) { direction } else { 0.0 }
+    }
+}
+
+priv fn run_pitch(st: f64) -> f64 {
+    -0.05 * (1.0 - smooth(st / 0.18)) - 0.75 * smooth((st - 0.40) / (1.0 - 0.40))
+}
+
+pub fn LowStep.run_at(step: LowStep, sheet: RigSheet, phase: f64) -> LowFrame {
+    let root = step.velocity.mul(phase * step.period)
+    let stride = step.velocity.mul(step.period)
+    let feet = low_pair(sheet)
+    for i in 0..2 {
+        let (side, shift) = SIDES[i]
+        let q = std.f64.rem_euclid(phase + shift, 1.0)
+        let at = root.add(LEFT.rotate(UP, step.heading).mul(side * step.width / 2.0))
+        let land = 0.40 * step.duty
+        let yaw = step.heading + side * LOW_YAW
+        if q < step.duty {
+            let print = at.add(stride.mul(land - q))
+            feet[i] = LowFoot.rolled(sheet, print, yaw, run_pitch(q / step.duty), 0.0, true)
+        } else {
+            let u = (q - step.duty) / (1.0 - step.duty)
+            // FEET-1, TIME-4. Match the planted endpoint velocity of
+            // zero in world space. F22 offsets are relative to the body
+            // over four equal intervals spanning the swing.
+            let tangent = -(1.0 - step.duty) / (4.0 * step.duty)
+            let along = low_catmull([0.0, 0.10, 0.42, 0.85, 1.0], u, .Some(tangent))
+            let lift = low_catmull([0.0, 0.85, 1.0, 0.62, 0.0], u, .Some(0.0))
+            let print = at.add(stride.mul(lerp(land - step.duty, land, along)))
+            let angle = lerp(run_pitch(1.0), run_pitch(0.0), smooth(u))
+            feet[i] = LowFoot.rolled(sheet, print, yaw, angle, step.lift * lift, false)
+        }
+    }
+    let room = (30.0 - 2.0 * std.f64.abs(hip_yaw(0.0))) * DEGREE
+    let chest = -std.f64.clamp(step.heading, -room, room)
+    let lead = std.f64.clamp(step.heading, -20.0 * DEGREE, 20.0 * DEGREE)
+    LowFrame { root, feet, phase, legs: step.heading, chest, lead }
+}
+
+// FEET-6. Solve the physical ankle directly so a rising heel keeps
+// the measured toe hinge, rather than a point on the ground, fixed.
+priv fn LowFoot.running_ankle(foot: LowFoot, sheet: RigSheet) -> Point {
+    if foot.pitch >= 0.0 { return foot.ankle }
+    let normal = UP.rotate(LEFT, -foot.pitch * DEGREE).rotate(UP, foot.yaw)
+    foot.ankle.add(UP.sub(normal).mul(sheet.hinge_up))
+}
+
+pub fn RunGait.direction(gait: RunGait, frame: LowFrame) -> Moment {
+    let sheet = gait.sheet
+    let yaw = frame.legs
+    let pelvis = frame.root.add(UP.mul(gait.height(2.0 * frame.phase)))
+    let axis = LEFT.rotate(UP, yaw + hip_yaw(frame.phase) * DEGREE)
+    let ahead = FWD.rotate(UP, yaw)
+    let legs: Vec<LegPose> = []
+    for i in 0..2 {
+        let foot = frame.feet[i]
+        let hip = pelvis.add(axis.mul(SIDES[i].0 * sheet.hip_half))
+        let bend = ahead.add(FWD.rotate(UP, foot.yaw))
+        let joint = two_bone(hip, foot.running_ankle(sheet), sheet.thigh, sheet.shank, bend)
+        legs.push(LegPose {
+            hip, knee: joint.middle, ankle: joint.end, pitch: foot.pitch, toe: foot.toe, yaw: foot.yaw
+            miss: joint.error, pole: .Some(bend), stands: foot.down
+        })
+    }
+    let moment = gait.with_legs(frame.phase, pelvis, axis, move legs)
+    moment.root = frame.root
+    moment.hip_forward = ahead
+    moment.shoulder_axis = moment.shoulder_axis.rotate(UP, yaw)
+    moment.trunk = moment.trunk.rotate(UP, yaw)
+    moment.chest = pelvis.add(moment.trunk.mul(sheet.spine))
+    moment.spine = pelvis.add(moment.trunk.mul(sheet.spine * SPINE_POINT))
+    moment.head = moment.chest.add(UP.mul(sheet.neck_head))
+    moment.head_forward = ahead
+    for i in 0..2 {
+        moment.arms[i].upper = moment.arms[i].upper.rotate(UP, yaw)
+        moment.arms[i].forward = ahead
+    }
+    moment.orient(frame, sheet)
+    move moment
+}
+
+// RUN-4: the body follows a half sine under load and a parabola in
+// flight. Lower the shared contact height for FEET-7, not the individual
+// flight samples. The total flight acceleration then remains -9.81.
+priv fn RunGait.contact_height(gait: RunGait, frames: [LowFrame]) -> f64 {
+    // RUN-4, code/run.py RunGait. The recorded knee determines each
+    // end of the contact on the actual print. Take the lower endpoint
+    // for both: the next landing must be at the same height as takeoff.
+    let stride = frames[frames.len() - 1].root.sub(frames[0].root)
+    let baseline = std.f64.INFINITY
+    for i in 0..2 {
+        let (side, shift) = SIDES[i]
+        for q in [0.0f64, gait.duty] {
+            let phase = shift + q
+            let sample = phase * (frames.len() - 1).to_f64()
+            let k = std.f64.floor(sample).to_u64()
+            let a = frames[k].feet[i]
+            let b = frames[k + 1].feet[i]
+            let angle = lerp(a.pitch, b.pitch, sample - k.to_f64()) * DEGREE
+            let print = LEFT.rotate(UP, frames[k].legs).mul(side * 0.08).add(stride.mul(0.40 * gait.duty - q))
+            let foot = LowFoot.rolled(gait.sheet, print, a.yaw, angle, 0.0, true)
+            let ankle = foot.running_ankle(gait.sheet)
+            let axis = LEFT.rotate(UP, frames[k].legs + hip_yaw(phase) * DEGREE)
+            let delta = axis.mul(side * gait.sheet.hip_half).sub(ankle)
+            baseline = std.f64.min(baseline, walk_rise(delta, gait.leg(q)))
+        }
+    }
+    let reach = gait.sheet.thigh + gait.sheet.shank
+    let end = baseline
+    for frame in frames {
+        let rise = gait.height(frame.phase * 2.0) - gait.height0 + baseline
+        let axis = LEFT.rotate(UP, frame.legs + hip_yaw(frame.phase) * DEGREE)
+        for i in 0..2 {
+            let foot = frame.feet[i]
+            // FEET-7 applies both to the F22 target and the measured
+            // raised hinge. Both solves must reach their own target.
+            for ankle in [foot.ankle, foot.running_ankle(gait.sheet)] {
+                let delta = frame.root.add(axis.mul(SIDES[i].0 * gait.sheet.hip_half)).sub(ankle)
+                let distance = delta.add(UP.mul(rise)).length()
+                let lowest = walk_rise(delta, reach * walk_soft_reach(distance / reach))
+                end = std.f64.min(end, baseline + lowest - rise)
+            }
+        }
+    }
+    end
+}
+
+// P2, notes/07 §2.5. On a backward print the requested ankle angle
+// can require the opposite end of the cone. Rotate on the same print.
+pub fn RunGait.direction_clear(mut gait: RunGait, body: Body, mut frames: [LowFrame]) fails { data_tables.DataError } {
+    let pose = body.rig.rest_pose()
+    for _ in 0..24 {
+        gait.height0 = gait.contact_height(frames)
+        let moved = false
+        for j in 0..frames.len() {
+            let frame = frames[j]
+            for i in 0..2 {
+                let usage = body.foot_limit(mut pose, i, gait.direction(frame))
+                if std.f32.abs(usage) <= 1.0 { continue }
+                let original = frame.feet[i]
+                let toe: view armature.Bone = body.rig.bones[body.sides[i].toe.to_u64()]
+                let end = if usage < 0.0 { 0.0 } else { -body.rig.dofs[toe.dofs[0].to_u64()].hi.to_f64() }
+                let (lo, hi) = (original.pitch * DEGREE, original.pitch * DEGREE)
+                while hi != end {
+                    lo = hi
+                    hi = if hi > end { std.f64.max(end, hi - DEGREE) } else { std.f64.min(end, hi + DEGREE) }
+                    frame.feet[i] = original.at_angle(gait.sheet, hi)
+                    if std.f32.abs(body.foot_limit(mut pose, i, gait.direction(frame))) <= 1.0 { break }
+                    if hi == end { lo = hi; break }
+                }
+                if lo == hi { frame.feet[i] = original; continue }
+                for _ in 0..24 {
+                    let mid = (lo + hi) / 2.0
+                    frame.feet[i] = original.at_angle(gait.sheet, mid)
+                    if std.f32.abs(body.foot_limit(mut pose, i, gait.direction(frame))) > 1.0 { lo = mid } else { hi = mid }
+                }
+                frame.feet[i] = original.at_angle(gait.sheet, hi)
+                moved = true
+            }
+            frames[j] = frame
+        }
+        if !moved { break }
+    }
+    gait.height0 = gait.contact_height(frames)
+    let limit = body.max_hang_out()
+    for frame in frames {
+        if body.arm_gap(body.sequence_pose(gait.direction(frame))) >= CLEAR_OF_BODY { continue }
+        let (lo, hi) = (std.f64.round(gait.sheet.arm_hang_out * 10.0).to_u64(), limit)
+        while hi > lo + 1 {
+            let mid = (lo + hi) / 2
+            gait.sheet.arm_hang_out = mid.to_f64() / 10.0
+            if body.arm_gap(body.sequence_pose(gait.direction(frame))) >= CLEAR_OF_BODY { hi = mid } else { lo = mid }
+        }
+        gait.sheet.arm_hang_out = hi.to_f64() / 10.0
+        if body.arm_gap(body.sequence_pose(gait.direction(frame))) < CLEAR_OF_BODY {
+            fail data_tables.make_error("UPPER-3: cannot clear the body at running phase ${frame.phase}")
+        }
+    }
+}

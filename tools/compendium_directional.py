@@ -106,7 +106,92 @@ def steady_plant(q, duty, speed, period):
     return position(q) - q + (point - position(near)) * (1 - 3 * t**2 + 2 * t**3)
 
 
+def run_body(w, run, rig, sheet, gait, sample, phase, yaw):
+    """RUN-2,4,7,8 with F13 orientation and the measured F22 prints."""
+    add, sub, mul, rot = w.add, w.sub, w.mul, w.rotate
+    up = w.UP
+    rad = math.radians
+    left, ahead = (rot(a, up, yaw) for a in (w.LEFT, w.FWD))
+    hip_turn = rad(run.hip_yaw(phase))
+    hip_axis = rot(left, up, hip_turn)
+    chest_room = rad(30 - 2 * abs(run.hip_yaw(0)))
+    chest_turn = -max(-chest_room, min(chest_room, yaw))
+    eyes = max(-rad(20), min(rad(20), yaw))
+    axis = rot(up, left, rad(10))
+    shoulder_axis = rot(rot(left, up, -hip_turn), axis, chest_turn)
+    result = {"root": xyz(sample["root"])}
+    pelvis = result["pelvis"] = add(result["root"], mul(up, gait.height(2 * phase)))
+    chest = result["chest"] = add(pelvis, mul(axis, rig.spine))
+    result["spine"] = add(pelvis, mul(axis, 0.3 * rig.spine))
+    result["head"] = add(chest, mul(up, rig.neck_head))
+    result["head_forward"] = rot(w.FWD, up, eyes)
+    for side, s in (("left", 1), ("right", -1)):
+        n = side[0]
+        q = phase + (0 if s == 1 else 0.5)
+        foot = sample[side]
+        a = result["foot_forward_" + n] = rot(w.FWD, up, foot["yaw"])
+        along = rot(a, w.cross(up, a), -rad(foot["pitch"]))
+        normal = rot(up, w.cross(up, a), -rad(foot["pitch"]))
+        toe = rot(a, w.cross(up, a), -rad(foot["toe"]))
+        x, y, z = target(foot, sheet)
+        ankle = -x, y, -z
+        heel = result["heel_" + n] = sub(sub(ankle, mul(along, rig.ankle_fwd)), mul(normal, rig.ankle_up))
+        ball = result["ball_" + n] = add(heel, mul(along, rig.ball_fwd))
+        result["toe_" + n] = add(ball, mul(toe, rig.toe_fwd - rig.ball_fwd))
+        hip = result["hip_" + n] = add(pelvis, mul(hip_axis, s * rig.hip_half))
+        knee, endpoint, _ = w.two_bone(hip, ankle, rig.thigh, rig.shank, add(ahead, a))
+        result["knee_" + n], result["ankle_" + n] = knee, endpoint
+        swing, out = rad(-13 - 17 * math.cos(2 * math.pi * q)), rad(rig.arm_hang_out)
+        bend = rad(107 + 13 * math.cos(2 * math.pi * (q - 0.35)))
+        upper = add(mul(left, s * math.sin(out)), mul(add(mul(up, -math.cos(swing)), mul(ahead, math.sin(swing))), math.cos(out)))
+        upper = rot(upper, up, chest_turn)
+        shoulder = result["shoulder_" + n] = add(chest, mul(shoulder_axis, s * rig.shoulder_half))
+        elbow = result["elbow_" + n] = add(shoulder, mul(upper, rig.upper_arm))
+        result["wrist_" + n] = add(elbow, mul(rot(upper, w.unit(w.cross(upper, rot(ahead, up, chest_turn))), bend), rig.forearm))
+    return result
+
+
+def pressure(w, run, gait, sheet, plan, yaw):
+    """The largest FEET-7 reduction is shared by every point of RUN-4."""
+    stride = w.sub(xyz(plan[-1]["root"]), xyz(plan[0]["root"]))
+    baseline = math.inf
+    for s, side, shift in ((1, "left", 0), (-1, "right", 0.5)):
+        for q in (0, gait.duty):
+            phase = q + shift
+            i, t = divmod(phase * (len(plan) - 1), 1)
+            a, b = plan[int(i)][side], plan[int(i)+1][side]
+            pitch = math.radians(a["pitch"] * (1-t) + b["pitch"] * t)
+            axis = w.rotate(w.LEFT, w.UP, yaw + math.radians(run.hip_yaw(phase)))
+            hip = w.mul(axis, s * gait.rig.hip_half)
+            lateral = w.mul(w.rotate(w.LEFT, w.UP, yaw), s * 0.08)
+            site = w.add(lateral, w.mul(stride, 0.4 * gait.duty - q))
+            length = sheet["ball_fwd"] - sheet["ankle_fwd"]
+            height = sheet["ankle_up"] - sheet["hinge_up"]
+            forward = length * (1-math.cos(pitch)) - height * math.sin(pitch)
+            ankle = w.add(site, w.mul(w.rotate(w.FWD, w.UP, a["yaw"]), forward))
+            x, _, z = w.sub(hip, ankle)
+            up = sheet["hinge_up"] + height * math.cos(pitch) - length * math.sin(pitch)
+            baseline = min(baseline, up + math.sqrt(max(0, gait.leg(q)**2 - x*x - z*z)))
+    gait.height0 = lower = baseline
+    length = gait.rig.thigh + gait.rig.shank
+    for i, sample in enumerate(plan):
+        phase = i / (len(plan) - 1)
+        rise = gait.height(phase * 2)
+        axis = w.rotate(w.LEFT, w.UP, yaw + math.radians(run.hip_yaw(phase)))
+        for s, side in ((1, "left"), (-1, "right")):
+            x, y, z = target(sample[side], sheet)
+            hip = w.add(xyz(sample["root"]), w.mul(axis, s * gait.rig.hip_half))
+            for ankle in (xyz(sample[side]["ankle"]), (-x, y, -z)):
+                a, b, c = w.sub(hip, ankle)
+                distance = math.hypot(a, b + rise, c)
+                reach = length * w.soft_reach(distance / length)
+                max_y = math.sqrt(max(0, reach**2 - a*a - c*c)) - b
+                lower = min(lower, baseline + max_y - rise)
+    gait.height0 = lower
+
+
 def audit(code, folder, name):
+    import run
     source = json.loads((ANIMATION / "compendium" / f"{name}.json").read_bytes())
     if source["kind"] != "directional":
         raise ValueError(f"{name}: expected a directional source")
@@ -118,13 +203,22 @@ def audit(code, folder, name):
     played = read("")["frames"]
     rig = code.Rig(**{k: v for k, v in sheet.items() if k not in ("height", "hinge_up")})
     speed = source["speed"]
-    gait = code.Gait(speed, rig.L)
-    gait.duty = min(0.62, max(0.53, gait.duty))
-    period = 2 / max(1.45 + 0.35 * speed, speed / 0.72)
+    running = source["gait"] == "run"
+    if running:
+        gait = run.RunGait(speed, rig)
+        period = gait.period = 2 / (2.6 + 0.12 * speed)
+        gait.contact = period * gait.duty
+        gait.flight = period / 2 - gait.contact
+    else:
+        gait = code.Gait(speed, rig.L)
+        gait.duty = min(0.62, max(0.53, gait.duty))
+        period = 2 / max(1.45 + 0.35 * speed, speed / 0.72)
     same("F22 period", step["period"], period)
     same("F22 duty", step["duty"], gait.duty)
     direction = DIRECTION[source["direction"]]
     heading = direction if source["direction"] in ("left", "right") else 0
+    if running:
+        pressure(code, run, gait, sheet, plan, heading)
     stride = fwd(direction) * speed * period
     subdivisions, rem = divmod(len(played), 3 * (len(plan) - 1))
     if rem or not subdivisions:
@@ -144,16 +238,24 @@ def audit(code, folder, name):
             point, height = sole(foot, sheet)
             same("F22 toe-out", foot["yaw"], heading + s * 0.08)
             if foot["down"]:
-                along, lift = gait.duty * 0.45 - q, 0
+                along, lift = gait.duty * (0.40 if running else 0.45) - q, 0
+            elif running:
+                u = (q - gait.duty) / (1 - gait.duty)
+                slope = -(1 - gait.duty) / (4 * gait.duty)
+                along = gait.duty * (keys([0, 0.10, 0.42, 0.85, 1], u, slope) - 0.60)
+                lift = 0.20 * keys([0, 0.85, 1, 0.62, 0], u, 0)
             else:
                 u = (q - gait.duty) / (1 - gait.duty)
                 along = steady_plant(q, gait.duty, speed, period)
                 lift = (0.08 + 0.02 * speed) * keys([0, 0.75, 1, 0.60, 0], u)
-            expected = root + along * stride + s * 0.10 * fwd(heading + math.pi / 2)
+            expected = root + along * stride + s * (0.08 if running else 0.10) * fwd(heading + math.pi / 2)
             same("F22 lift", height, lift)
             same("F22 print", abs(point - expected), 0)
             ankle = max(ankle, math.dist(target(foot, sheet), frame["ankle_" + side[0]]))
-        expected = body(code, rig, gait, sample, phase, heading)
+        if running:
+            expected = run_body(code, run, rig, sheet, gait, sample, phase, heading)
+        else:
+            expected = body(code, rig, gait, sample, phase, heading)
         for field, a, b in vectors(code, goal, expected):
             distance = math.dist(a, b)
             same(f"{field}, frame {i}", distance, 0, 1e-8)
