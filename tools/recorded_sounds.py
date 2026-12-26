@@ -99,5 +99,33 @@ def main():
         (output / "SOURCES.md").write_text("\n".join(lines))
 
 
+def inspect():
+    """Read only the checked-in PCM files. No source archive or audio device needed."""
+    for scene, name, _, _, rate, *_ in SOUNDS:
+        path = ENGINE / "samples" / scene / "assets/sounds" / (name + ".wav")
+        with wave.open(str(path), "rb") as clip:
+            if (clip.getnchannels(), clip.getsampwidth(), clip.getframerate()) != (1, 2, rate):
+                raise ValueError(f"Unexpected format in {path}")
+            frames = clip.getnframes()
+            raw = clip.readframes(frames)
+            if frames == 0 or len(raw) != 2 * frames:
+                raise ValueError(f"Empty or truncated recording in {path}")
+        pcm = array("h", raw)
+        if sys.byteorder != "little":
+            pcm.byteswap()
+        peak = max(map(abs, pcm))
+        if peak == 0 or peak >= 32767:
+            raise ValueError(f"Silent or clipped data in {path}")
+        if f"`{path.name}`" not in (path.parent / "SOURCES.md").read_text():
+            raise ValueError(f"Missing source note for {path}")
+        print(f"{scene}/{path.name}  {frames} frames  {rate} Hz  peak {peak}")
+    print(f"Read {len(SOUNDS)} recordings")
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--inspect"]:
+        inspect()
+    elif sys.argv[1:]:
+        raise SystemExit("Usage: recorded_sounds.py [--inspect]")
+    else:
+        main()
