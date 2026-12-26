@@ -137,6 +137,7 @@ Fragment buffers:
 |---|---|---|---|
 | 0 | The view | `camera` | all that take one |
 | 0 | The scope | `scope_view` | `scope_view` |
+| 3 | Ground tints and repeat scales | `landscape_view` | `landscape_ground` |
 | 0, 1 | Holes and their count | `landscape_view` | none, only for a shader of a game |
 | 1 | Colours of the sky | `skylight` | `flat_renderer`, `skylight`, `lake`, `falling_weather` |
 | 1 | Decals | `flat_renderer` | `flat_renderer` |
@@ -186,6 +187,7 @@ Fragment textures:
 | 0, 1, 2 | Mask, depth of the mask, depth of the scene | `flat_renderer` | `flat_renderer_outlines` |
 | 0 | Colour texture of a model | `model_renderer` | `model_renderer`, `model_pictures`, `flat_renderer` |
 | 0 | Large picture of a model | `flat_renderer` | `model_pictures` |
+| 1, 2 to 5, 6 to 9 | Ground weights, color and height, normal and roughness | `landscape_view` | `landscape_ground` |
 | 0 | Colours of the ground | `landscape_view` | `landscape_ground` |
 | 0 to 3 | Glyphs, grain, picture, glyphs as distances | `game_ui` | `ui` |
 | 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
