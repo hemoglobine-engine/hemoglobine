@@ -1,0 +1,98 @@
+namespace first_person_reload
+
+// USE-3, UPPER-8. Evaluate the entire round trip of a palm as
+// the body surface moves. Optimise the single roll of the wrist
+// against the largest strain, including withdrawal.
+priv fn pressure_arc(body: compendium_run.Body, hand: compendium_hand.Hand, palm: math.Vec3, bases: [Vec<f32>], targets: [armature.Transform], touch: u64, leave: u64, hz: f32, roll: f32, name: str, write: bool) -> (Palms, f32) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let left = rig.hands.find_index({ h => h.bone == body.sides[0].hand }) ?? fail data_tables.make_error("HAND-1: no left hand")
+    let right = rig.hands.find_index({ h => h.bone == body.sides[1].hand }) ?? fail data_tables.make_error("HAND-1: no right hand")
+    let arms = Arms.of(rig, left, right)?
+    arms.playing = true
+    let limb = if hand.right { arms.right } else { arms.left }
+    let step = 1.0 / hz
+    let begin = touch.to_f32() * step
+    let end = leave.to_f32() * step
+    let duration = (bases.len() - 1).to_f32() * step
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false, step, width: rig.dofs.len(), count: bases.len()
+        angles: [], roots: [], held: []
+        events: [animation.Event { name: "press", time: begin }, animation.Event { name: "release", time: end }]
+        contacts: [animation.Contact { foot, from: 0.0, to: duration } for foot in [0u32, 1u32]]
+    }
+    let pose = rig.rest_pose()
+    let worst = 0.0f32
+    let gap = 0.0f32
+    let error = 0.0f32
+    let crossed: u64 = 0
+    for i in 0..bases.len() {
+        let angles = bases[i].clone()
+        let t = i.to_f32() * step
+        rig.apply(angles, mut pose)
+        let goal = fixed_palm(targets[i], palm, hand.rest, roll)
+        let (miss, strain) = solve_palm(body, mut arms, mut angles, mut pose, limb, hand.rest, goal, t, begin, end, step)
+        if !thrust_clear(body, pose, arms, limb) { crossed += 1 }
+        worst = std.f32.max(worst, strain)
+        error = std.f32.max(error, miss)
+        if i >= touch && i <= leave {
+            gap = std.f32.max(gap, pose.global[hand.wrist.to_u64()].point(palm).distance(targets[i].p))
+        }
+        if write {
+            for value in angles { clip.angles.push(value) }
+            clip.roots.push(animation.Root {})
+        }
+    }
+    let report: Vec<str> = [
+        "UPPER-8: touch $begin s, release $end s. USE-3 peak strain $worst, roll ${roll * 180.0 / std.f32.PI} degrees"
+        "UPPER-1: reach ${100.0 * arms.longest}%, wrist miss ${error * 1000.0} mm, length error ${arms.error * 1000.0} mm"
+        "UPPER-3: $crossed forearm crossings. HAND-5: palm gap ${gap * 1000.0} mm"
+        POLE_SOURCE
+    ]
+    let cost = std.f32.max(worst, std.f32.max(gap / PALM_SKIN, std.f32.max(error / EXACT, arms.error / EXACT)))
+    let is_solved = worst <= 1.0 && error <= EXACT && arms.error < EXACT && gap <= PALM_SKIN && crossed == 0 && arms.longest <= REACH_SHARE
+    (Palms { clip: move clip, report: move report, is_solved }, cost)
+}
+
+pub fn press(body: compendium_run.Body, hand: compendium_hand.Hand, palm: math.Vec3, bases: [Vec<f32>], targets: [armature.Transform], touch: u64, leave: u64, hz: f32, name: str) -> Palms fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let open = rig.rest_pose()
+    body.open_brace(mut open, hand)
+    let flat = rig.angles_of(open)
+    let prepared: Vec<Vec<f32>> = []
+    let step = 1.0 / hz
+    let begin = touch.to_f32() * step
+    let end = leave.to_f32() * step
+    for i in 0..bases.len() {
+        let t = i.to_f32() * step
+        let angles = bases[i].clone()
+        open_palm(hand, rig, t, mut angles, begin, end)
+        // HAND-1/11. A palm pressed flat extends the thumb too.
+        let share = if t <= end { reach_share(t / (0.81 * begin)) } else { 1.0 - minimum_jerk((t - end) / 0.38) }
+        for bone in hand.digits[0].bones {
+            for d in rig.bones[bone.to_u64()].dofs {
+                if d == armature.NONE { continue }
+                let j = d.to_u64()
+                angles[j] = std.f32.lerp(angles[j], flat[j], share)
+            }
+        }
+        prepared.push(move angles)
+    }
+    // An arm within its swing cone can still drive the thumb
+    // through a thigh. In order of USE-3 cost, retain only a roll
+    // whose entire round trip is clear on the measured capsules.
+    let options: Vec<(f32, f32)> = []
+    for i in 0..72 {
+        let roll = std.f32.PI * i.to_f32() / 36.0
+        let (probe, cost) = pressure_arc(body, hand, palm, prepared, targets, touch, leave, hz, roll, name, false)?
+        if probe.is_solved { options.push((cost, roll)) }
+    }
+    options.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let blocked = ""
+    for (_, roll) in options {
+        let (made, _) = pressure_arc(body, hand, palm, prepared, targets, touch, leave, hz, roll, name, true)?
+        let (overlaps, hip_only) = body.capsule_report(made.clip)
+        if overlaps.is_empty() || hip_only { return move made }
+        if blocked.is_empty() { blocked = overlaps[0].clone() }
+    }
+    fail data_tables.make_error("$name: no clear pressure path among ${options.len()} reachable palm rolls. $blocked")
+}

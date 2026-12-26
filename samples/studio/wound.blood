@@ -1,0 +1,91 @@
+namespace studio
+
+@derive(std.Json) priv struct Wound { kind: str, wound: str }
+
+@derive(std.Json) struct PressureSample {
+    time: f32, side: str, touching: bool, gap: f32
+    palm: Vec<f32>, spot: Vec<f32>, outward: Vec<f32>
+}
+
+fn PressureSample.at(time: f32, side: str, touching: bool, palm: math.Vec3, target: armature.Transform) -> PressureSample {
+    let n = target.turn(math.Vec3.NEG_Z)
+    PressureSample { time, side: side.clone(), touching, gap: palm.distance(target.p)
+        palm: [palm.x, palm.y, palm.z], spot: [target.p.x, target.p.y, target.p.z], outward: [n.x, n.y, n.z] }
+}
+
+fn SkinMark.frame(site: SkinMark, rig: armature.Skeleton, skin: FloorSkin, pose: armature.Pose, outside: math.Vec3) -> armature.Transform {
+    let a = skin_point(rig, pose, skin.surface, site.corners[0])
+    let b = skin_point(rig, pose, skin.surface, site.corners[1])
+    let c = skin_point(rig, pose, skin.surface, site.corners[2])
+    let normal = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+    if normal.dot(outside) < 0.0 { normal = normal.neg() }
+    armature.Transform { p: site.at(rig, skin, pose), q: armature.frame_of(normal, math.Vec3.Y) }
+}
+
+// UPPER-8. Supply the same material point and its moving normal on
+// every frame. No rigid weld or after-the-fact translation of the hand.
+fn compile_wound(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let source: Wound = data_tables.load(path)?
+    if name != "press_wound" || source.kind != name { fail data_tables.make_error("$name: invalid wound action") }
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let skin = FloorSkin.load(assets, body)?
+    let site = rig.site(source.wound)?
+    let stand = compendium_run.Standing {}
+    let first = stand.pose(body, gait)?
+    let spot = rig.site_at(first, site)
+    let wound = skin.cast_to_body(rig, first, spot.p, spot.turn(math.Vec3.NEG_Z), true)?
+    let hand = compendium_hand.Hand.of(rig, "l")?
+    // HAND-2. Project the landmark onto the palm's measured skin plane.
+    let center = rig.sites[rig.site("palm_l")?.to_u64()].local.p
+    let depth = hand.digits[2].base.y + hand.palm_skin - center.dot(hand.rest.palm)
+    let palm = center.add(hand.rest.palm.scale(depth))
+    std.sys.Stdio.eprintln("HAND-2: skin plane lies ${depth * 1000.0} mm outward from palm_l")
+    let travel = first.global[hand.wrist.to_u64()].point(palm).distance(wound.at(rig, skin, first))
+    let width = 2.0 * body.palm_radius()?
+    // UPPER-8 [U14–15], a calm reach, then the USE-4 contact pause.
+    let reach = std.f32.clamp(compendium_hand.reach_time(travel, width), 0.63, 1.10)
+    let hz = 4.0 * LEAST_RATE.to_f32()
+    let touch = std.f32.ceil(reach * hz).to_u64()
+    let release = touch + std.f32.round(0.1 * hz).to_u64()
+    let bases: Vec<Vec<f32>> = []
+    let targets: Vec<armature.Transform> = []
+    for i in 0..=release + touch {
+        let pose = stand.pose(body, gait)?
+        targets.push(wound.frame(rig, skin, pose, rig.site_at(pose, site).turn(math.Vec3.NEG_Z)))
+        bases.push(rig.angles_of(pose))
+        stand.advance(1.0 / hz.to_f64())
+    }
+    let made = first_person_reload.press(body, hand, palm, bases, targets, touch, release, hz, name)?
+    for line in made.report { std.sys.Stdio.eprintln(line) }
+    let clip: view animation.Clip = made.clip
+    let played = Playing.of(clip, hz.to_f64())
+    let pose = rig.rest_pose()
+    let samples: Vec<PressureSample> = []
+    let worst = 0.0f32
+    let count: u64 = 0
+    let parts = played.spans / (clip.count - 1)
+    for i in 0..played.frames {
+        let t = played.time(i)
+        let touching = i >= touch * parts && i <= release * parts
+        played.pose(rig, i, mut pose)
+        let target = wound.frame(rig, skin, pose, rig.site_at(pose, site).turn(math.Vec3.NEG_Z))
+        let point = pose.global[hand.wrist.to_u64()].point(palm)
+        let sample = PressureSample.at(t, "l", touching, point, target)
+        if touching {
+            worst = std.f32.max(worst, sample.gap)
+            count += 1
+        }
+        samples.push(move sample)
+    }
+    std.sys.Stdio.eprintln("HAND-5: ${count} pressure samples, palm gap ${worst * 1000.0} mm")
+    if flag("--trace") { std.sys.write_text("$folder/$name.press.json", std.json.encode(samples))? }
+    let inside = compendium_limits(rig, clip)
+    let (overlaps, hip_only) = body.capsule_report(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    if hip_only { std.sys.Stdio.eprintln("UPPER-3: both endpoints above hip pivots") }
+    let supported = skin.check_recovery(body, played, folder, name, 0, true)?
+    let clear = check_leg_skin(assets, body, played, true)?
+    let touched = count == (release - touch) * parts + 1 && worst <= 0.002
+    (clip.encode(), made.is_solved && touched && inside && supported && clear && (overlaps.is_empty() || hip_only))
+}
