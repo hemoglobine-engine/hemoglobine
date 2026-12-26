@@ -193,3 +193,7 @@ The warning compares low knee motion to the upright walking recording. All five 
 ### W5 terrain measurements
 
 Preserve the raw GATE-19 test even on stairs. The actual course height is recorded separately to explain its result. For example, in one 10 degree descent the reference pelvis dropped 50.2 mm over frames 130–148 while the course dropped 64.8 mm. The fitted pelvis dropped 51.7 mm over the same interval. The 16 starts and eight ascents passed the hard gates, while all eight descents retained GATE-19. Keep the 17 reference and 18 fitted warnings in the measurements. Both rigs use the same replay inputs.
+
+### World rifle reload
+
+The third-person request uses the measured rifle, magazine and belly mark. Rebuilding both views on the integrated compiler reproduced the original measured files and their dependency records. The first-person file is a separate example. With no first-person camera attached, the world action passed 12 body gates and 26 hand gates over 1,132 poses. Retain the three GATE-39 gaze warnings. The largest box turn was 0.0008 degrees over five holds, the worst handoff midpoint error 0.056 mm and the seating distance 49.949 mm with 0.0141 degrees of box axis deviation. The head turned at most 18.720 degrees with a peak speed of 56.111 degrees/s. Peak wrist reach was 97.479% left and 54.931% right. This result still needs the independent skin comparison.
