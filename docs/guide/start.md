@@ -35,23 +35,58 @@ The editor command "Make app" (palette, ⌘K) and the MCP tool `make_app` make t
 }
 ```
 
-The new game is a copy of `samples/starter`: a ball that rolls, jumps and collects coins, with a main menu, a pause menu, settings and a save slot. The engine owns the program and its frames: `main.blood` only calls `rules_game.run`. What happens in the game stands in `rules.blood`, as plain functions that hold no service. Its numbers stand in `numbers.json`, its level in `level.json`, the kinds of things in `kinds.json`, and what must be true of the level in `rules.json`. The numbers, the kinds and the level load again while the game runs.
+### Starter files
+
+A new game copies `samples/starter`. A ball rolls, jumps and collects coins. The engine handles the window, menus, settings, input and one save slot. It reloads numbers, kinds and the level while the game runs.
+
+| Project file | What it holds |
+|---|---|
+| `main.blood` | The title, shader and font paths and a call to `rules_game.run` |
+| `rules.blood` | The saved state and the functions that start a round, advance one fixed step and describe the picture |
+| `numbers.json` | Settings for the rules, such as jump height |
+| `kinds.json` | The field and the palette of shapes and models |
+| `level.json` | The objects and places in the level |
+| `rules.json` | Level checks, including whether the player can reach a coin |
 
 When upgrading a project that calls `rules_game.run`, add `asset_cache.Pages` beside `platform.Rt` in the `provide` block of `main.blood`. The terrain renderer uses it to cache levels of detail. New projects already include it.
 
 The Terrain panel creates an optional `terrain.json` beside the level. Drag on the map to sculpt or paint, then choose **Create terrain** or **Save**. The game reloads the grid during editing. Projects without that file keep their flat field. Terrain changes the rendered ground and the positions picked in the editor. Existing rules that read the single flat `world.ground` still use the field height.
 
-| File | What it holds |
-|---|---|
-| `rules.blood` | The state that a save holds, and one fixed step |
-| `commands.blood` | The actions and their keys |
-| `menu.blood` | The texts of the menus, the settings and the page with the keys |
-| `game.blood` | One frame: saves, input, menu, steps, scene |
-| `main.blood` | The window, a script without a window, and the save worker |
+### Add a model or change its material
 
-`tools/app.sh` of the engine packs the app, for any game. Its first lines list the options. It builds the `mac_app` tool with Blood and uses the editor’s packaging steps for the files, icon, property list and signature. Both paths include `rules.json`, `terrain.json` and the terrain presets when present. By default, if the app holds a shader in Slang, packing starts the new program once with `--pack-shaders`. It opens no window, compiles the shaders into the app and ends, so a player needs no `slangc`. The game names each shader file of its own in `AppConfig.shader_files`.
+In Starter and other `rules_game` projects with `kinds.json` and `numbers.json` at the project root, use **Assets** to make a model available in **Level**.
 
-To package without starting the program, pass `--compiled-shaders DIR` to `tools/app.sh`. Give the `compiled_shaders` folder from a pack with the same shader sources, entry points and Blood headers. The tool checks for both Metal and SPIR-V files. It cannot infer whether a custom game needs additional shaders. Keep the shader source folders in the file list so the application can find the matching cache entries. Alternatively pass `--quality low`, `medium`, `high` or `highest` for the editor profile layout. It adds engine shaders and starter fonts and writes `Resources/quality.txt`. With a quality preset and no file arguments, the Mac packer selects the same project files as the editor. Supplying explicit files replaces that list. A game with its own shaders can supply them under `shaders/` in the file list.
+1. Choose **Import…** for a GLB or glTF model, review the files and choose **Confirm changes**. Skip this step if the project already has the `.body` file.
+2. Select the `.body` file and choose **Level kind and material…**. Give a new kind a unique name. It starts solid. If the model already has kinds, select the one to change.
+3. Leave the material blank for the model’s original surfaces, enter a saved project path such as `materials/oak.material`, or choose **Use open material** after saving it in the Material panel. A shared material covers every surface of every instance of this kind. **Use original materials** removes the override.
+4. Choose **Review kind**. Check the change and the list of files that Build profiles would omit. Keep models, materials and textures under `assets/`, `materials/`, `levels/` or `prefabs/` for automatic packaging. Other project paths can work locally and need a custom package.
+5. Choose **Confirm changes** to update `kinds.json`. Once the game reloads, drag the model onto the scene or choose its kind in **Level**. If the editor reports that the model or palette changed on disk, reopen the model and review again.
+
+Review and confirmation both decode the textures the model will use. Embedded material maps must end in `.dds` and resolve relative to the model folder. Shared material maps resolve relative to the project root. The model needs tangents for a shared material and texture coordinates for its maps. If the material names a terrain height map, the file must exist even though the model does not use it. Before renaming or deleting a texture, the editor checks references inside binary models. Rebuild any model that still uses the texture first.
+
+### Package a macOS app from the command line
+
+Run the engine’s `tools/app.sh` from the game folder. Its first lines list the arguments. It builds `mac_app` with Blood and shares the editor’s steps for files, icon, property list and signature. Both paths include `rules.json`, `terrain.json` and the terrain presets when present.
+
+By default, if the app contains Slang shaders, packaging starts the game once with `--pack-shaders`. This mode opens no window, compiles the game’s shaders into the app and exits. The player needs no `slangc`. List the game’s own shaders in `AppConfig.shader_files`.
+
+Use `--quality low`, `medium`, `high` or `highest` to select the editor profile layout. This adds engine shaders and starter fonts and writes `Resources/quality.txt`. Omitting file arguments selects the editor’s project files listed below. Explicit files replace that list. Include any custom shader sources under `shaders/`.
+
+To package without starting the supplied program, pass `--compiled-shaders DIR`. The checks depend on the layout.
+
+- **With `--quality`**, supply the universal engine pack described below. The Mac packer verifies the installed copy against the current engine before signing.
+- **Without `--quality`**, supply the project files explicitly, including the shader source folders. The Mac packer checks that the directory contains both `.metal` and `.spv` files. You must match the game’s sources, entry points and generated headers yourself.
+
+### Prepare a reusable engine shader pack
+
+Run these commands from the engine root. Choose a new output folder. The first command builds and checks the pack. The second checks an existing pack independently.
+
+```sh
+tools/pack_shaders.sh out/PACK
+tools/pack_shaders.sh --verify out/PACK/compiled_shaders
+```
+
+Pass the path to `out/PACK/compiled_shaders` as `--compiled-shaders`. Keep the rest of the pack beside it for the Windows slot checks. The verifier builds from the current checkout. For each built-in Slang entry point on both Metal and SPIR-V, it looks up the job key for the current sources, includes and generated headers and checks the stored content digest. A missing, stale or damaged required entry fails verification. The verifier cannot infer extra jobs or headers used by a custom game. Add those to `tools/shader_pack` when preparing a custom pack.
 
 ### Package a game from the editor
 
@@ -82,9 +117,11 @@ mkdir -p out
 tools/windows_app.py --program out/hello.exe --assets samples/hello/assets --app out/Hello-Windows
 ```
 
-The destination must be new. By default, packing checks the executable, compiles the engine shaders on the Mac and validates the SPIR-V. To reuse a completed `tools/pack_shaders.sh` run, pass `--compiled-shaders PATH/TO/compiled_shaders`. The packer compares the Metal and Vulkan slots again and copies the original SPIR-V files for runtime binding rewrites. Use the same sources and Blood headers for the pack and the executable. It leaves the executable beside `Resources`. At startup that folder becomes the working directory. A game can open `assets`, and the engine reads `shaders` and `compiled_shaders`. A game with custom shader headers needs its own entries in `tools/shader_pack`.
+The destination must be new. By default the packer checks the executable, builds the engine shader pack on the Mac and validates the SPIR-V. To reuse a pack, pass `--compiled-shaders PATH/TO/compiled_shaders`. Windows runs the engine verifier above with or without `--quality`, then compares the Metal and Vulkan slots. It copies the original SPIR-V files for binding rewrites at runtime.
 
-For games with levels, rules or material folders, use `--project samples/starter` in place of `--assets samples/starter/assets` and supply the matching executable. This includes the standard project files listed under Build. Both options supply missing starter fonts. For additional game data, repeat `--data` for each JSON file. The Windows packer also looks for `terrain.json` beside the assets directory. The Mac packers look in the project root. When they find that file, they include it and fill missing presets in `assets/terrain` from the engine.
+The executable sits beside `Resources`. At startup that folder becomes the working directory. The game can open `assets` and the engine reads `shaders` and `compiled_shaders`.
+
+For games with levels, rules or material folders, replace `--assets samples/hello/assets` with `--project samples/starter` and supply the matching executable. This includes the standard project files listed under Build. Both options supply missing starter fonts. For additional game data, repeat `--data` for each JSON file. The Windows packer also looks for `terrain.json` beside the assets directory. The Mac packers look in the project root. When they find that file, they include it and fill missing presets in `assets/terrain` from the engine.
 
 Use `--runtime PATH/TO/VCRUNTIME140.dll` with the x64 DLL from the redistributable, or install the Microsoft Visual C++ x64 Redistributable on the PC. Windows needs Vulkan 1.3. The character renderer still requires Metal. A cross-build checks linking. The packaging tool verifies the shaders. A Windows machine is needed to check display, audio and input.
 
@@ -207,8 +244,8 @@ Now `blood run my_game.main -- --script "wait 1; key SPACE; wait 0.5; shot jump"
 
 | You want | File |
 |---|---|
-| The smallest whole game: menu, settings, one save slot, fixed steps | `samples/starter/game.blood` |
-| A loop that runs in a window and in a script | `samples/starter/main.blood` |
+| The smallest whole game and its fixed steps | `samples/starter/main.blood`, `samples/starter/rules.blood` |
+| Starter’s window and script loop, menus, settings and save slot | `modules/app/rules_game/rules_game.blood`, `modules/app/rules_game/menu.blood` |
 | Things to use, their ranks and the ray of the mouse | `samples/room/interactions.blood` |
 | A level from a Godot scene, with walls and things to use | `samples/room/level.blood` |
 | A person who walks, runs and has a camera | `samples/room/game.blood`, `samples/room/rules.blood` |

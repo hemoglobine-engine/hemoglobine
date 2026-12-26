@@ -4,6 +4,9 @@
 # Start it in the folder of the game. Each FILE is a file or a folder with a path inside that folder. The app holds it under the same
 # path, and application.App reads it there. If a FILE holds a Slang shader, the program compiles the shaders into the app, so another Mac needs no slangc.
 # With --compiled-shaders, give the compiled_shaders directory matching this build.
+# With --quality, supply a complete engine pack from tools/pack_shaders.sh.
+# The profile checks current engine source keys and payloads before signing.
+# Custom file lists without --quality check only for both file types.
 # Packaging then copies both shader targets without starting the supplied program.
 # --quality low|medium|high|highest adds the editor profile's engine shaders and fonts.
 # With --quality, omit FILE to use the editor's list of project files.

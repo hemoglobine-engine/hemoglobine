@@ -237,12 +237,31 @@ app.renderer.instances.update(instance_of_crate) { mut instance =>
 - `apply_impulse` hits a body at a point, and `explode` throws all bodies in a radius. Both take newton seconds: an impulse of 50 gives a body of 25 kg a speed of 2 m/s. A blast goes through walls.
 - A `Hit` tells how fast two things met, for a sound. A body that rests or slides gives none.
 - A pile that is still for half a second falls asleep and costs almost nothing. A touch wakes it. After a change of the world, such as an open door, call `wake_area`.
-- Fast bodies sweep against static shapes and sample the terrain across their footprint. Rotation follows the shortest arc between poses. A narrow peak between sample points or a return to an obstacle the body already touched can escape detection. Two fast moving bodies can still pass through each other.
+- Fast bodies sweep against each other and static shapes, and sample the terrain across their footprint. Rotation follows the shortest arc between poses. A narrow peak between sample points or a return to an obstacle the body already touched can escape detection. The solver limits how many successive impacts it follows in one step.
 - Call `step` only with fixed steps. The same calls give the same result.
 - `save_state` holds all bodies, and saved handles stay valid. A pile that was awake can settle a little differently after a load.
 - The numbers in `rigid_bodies.Config` are in metres, kilograms and seconds. The mass of two bodies that touch should differ by less than 20 times.
 - `add_moving_solid` adds a solid that the game moves: a lift, a door, the bed of a truck. It carries and pushes bodies, and no body moves it. Call `move_solid` with its new pose before each `step`. Use `set_pose` for a jump to another place. It goes through the ground and through other moving solids. For a loose load in a truck, make one moving solid for each board of its bed.
-- `samples/crates` shows all of this but the save and the moving solids. `samples/driving` has those.
+- In [workshop.blood](../../samples/crates/workshop.blood), a moving solid holds the gate post in place. The gate is a compound attached to the post by a spring hinge with angle limits and a breaking force.
+
+### Baking a breakable wall
+
+Crates loads a wall whose fragments and bonds are already in `assets/wall.json`. After editing [the wall recipe](../../samples/crates/wall.source.json), rebuild the asset from the engine root.
+
+```sh
+blood build bake_fracture.main --release -o out/bake_fracture
+out/bake_fracture samples/crates/wall.source.json samples/crates/assets/wall.json
+```
+
+The importer takes a box `size` in metres and 2 to 64 distinct `sites` strictly inside it, measured from the centre. Each site produces one Voronoi cell. Keep six sites for this sample, one per fragment colour. The importer checks the saved geometry and bonds before replacing the output.
+
+In [fragments.blood](../../samples/crates/fragments.blood), `bodies.add_fracture` turns the baked cells into one compound. After each step, pass only that step’s hits to `wall.apply_hits`. When bonds break, disconnected groups become separate bodies. Draw each cell using its current body handle. For a blast that destroys the entire wall, pass the matching destruction event to `wall.apply_break`.
+
+### Floating crates and cloth
+
+Before each fixed step, call `bodies.float_in(seconds, sample)`. The callback receives a world-space XZ point. Return the wave field’s sample there at the current simulation time, or `.None` outside the water. The solver uses the submerged volume of each solid part for buoyancy and the moving surface for drag and lift. See [tank.blood](../../samples/crates/tank.blood).
+
+For a flag, use `cloth.Sheet.new(grid, fabric, .LeftEdge)`. Use `.TopEdge` for a curtain. The grid counts vertices and its `across` and `down` vectors span the whole sheet. After stepping the bodies, call `sheet.step(bodies, wind, seconds)` with a `rigid_bodies.Wind`. Bodies deflect the cloth. The cloth applies no force back to them. [net.blood](../../samples/crates/net.blood) draws strands between neighbouring vertices.
 
 ### Sharing a physics step
 
@@ -254,7 +273,9 @@ For a repeatable measurement without a game, see the [CPU solver profile](../eng
 
 ## A car to drive
 
-`samples/driving` shows all of this section but the water, the traffic and the rig: a van made of boxes, a load of crates, a ramp, a chase camera and headlights.
+The driving sample carries crates in a van with a chase camera and headlights. By default it uses the road model shown below.
+
+Set `HEMOGLOBINE_RIGID_VAN=1` to give the van a compound chassis and wheels on suspension joints. In [game.blood](../../samples/driving/game.blood), `vehicles.RigidVehicle.new` adds them to the same world as the cargo. Each fixed step calls `drive`, steps the bodies once and calls `read_back` to update the van. Skip `van.step` in this mode. Use the rig’s `body` and `wheel` methods with the same interpolation fraction when drawing.
 
 ```blood
 let kind = vehicles.Kind { hull, mass: 1700.0, wheels: move wheels, steering, drive, ground_types: move ground_types, seats: move seats, lamps: move lamps }

@@ -19,7 +19,7 @@ Set `bytes_per_frame` to at least `model_renderer.MIN_UPLOAD_BYTES` so one row a
 ## Order of calls
 
 1. Create a `CellWorker`. In a task scope, fork `worker.run()` for interactive loading when the task pool has another worker.
-2. Call `cells.update(worker, mut app.renderer, eye_xz, background)` before `app.next_frame`. Set `background` to true only when the load worker is running. Scripts and single-worker callers can use false to read synchronously, keeping the same upload limits.
+2. Call `cells.update(worker, mut app.renderer, eye_xz, background)` before `app.next_frame`. Set `background` to true only when the load worker is running. Scripts and single-worker callers can use false to read synchronously, keeping the same upload limits. If the pool runs the fork on the issuing thread, the worker drains any queued request and switches later reads to this synchronous path. Discarding a stale request does not interrupt a decoder that has started.
 3. When switching levels, release the old stream before using its groups in a new one. The worker can stay alive. Its send handle keeps the old reply slot valid and drops a late result when the slot is closed.
 4. On exit or a loading error, stop the worker and join its task. Release the worker, then call `application.LevelStream.release(move cells, mut app.renderer)` before stopping the app. This also frees partial uploads.
 
