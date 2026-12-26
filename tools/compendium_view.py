@@ -1,4 +1,4 @@
-"""Measure final reload handoffs, reach and slot alignment. Check the player camera on first-person clips."""
+"""Measure final carries, weapon controls and reload handoffs. Check the player camera on first-person clips."""
 import argparse
 import itertools
 import json
@@ -420,6 +420,79 @@ def weapon_report(motion, clip):
             raise ValueError("VIEW-8: sight outside 0.05 degrees")
 
 
+def carry_report(motion, clip):
+    # HAND-10 measures the actual pads. CHECK-7 separately verifies
+    # closure, opposition, retained contact and rotation of the capsule.
+    frames, fps = motion["frames"], motion["fps"]
+    count = clip["count"] - 1
+    rate, remainder = divmod(len(frames) - 1, count)
+    if (clip["loops"] or not rate or remainder or fps < 60 - 1e-4
+            or not math.isclose(rate / fps, clip["step"], rel_tol=1e-6)):
+        raise ValueError("WORK-5: expected all samples of the non-looping carry")
+    hold, = motion["holds"]
+    prop, = clip["held"]
+    expected = {"hand": "r", "thing": "food_0", "pivot": False, "slides": False,
+                "from": 0, "to": len(frames) - 1}
+    if prop["prop"] != "food" or hold != expected:
+        raise ValueError("HAND-8: expected one right-hand food hold")
+    gap = facing = offset = 0
+    for frame in frames:
+        pinch = frame["pinch"]
+        radius = frame["things"]["food_0"]["capsule"][2]
+        if (not math.isclose(pinch["width"], radius * 2, rel_tol=1e-6) or not radius > 0
+                or not 0 <= pinch["index"] <= 45 or not 0 <= pinch["thumb"] <= 45
+                or not 0 <= pinch["facing"] <= 50 or not abs(pinch["gap"] - radius * 2) <= .002):
+            raise ValueError("HAND-10: invalid pad separation or pad opposition")
+        gap = max(gap, abs(pinch["gap"] - radius * 2))
+        facing = max(facing, pinch["facing"])
+        offset = max(offset, pinch["thumb"], pinch["index"])
+    print(f"HAND-10: pad gap error at most {gap * 1000:.3f} mm, facing at most {facing:.3f} degrees, "
+          f"individual pad offset at most {offset:.3f} degrees.")
+    if "skin_crossings" in motion:
+        mesh = motion["skin_crossings"]
+        if (len(mesh["frames"]) != len(frames) or mesh["triangles"] <= 0
+                or any(f["distinct_digits"] != 0 for f in mesh["frames"])):
+            raise ValueError("RIG-8: missing hand faces or distinct digits crossing in the pinch")
+        print(f"RIG-8: no distinct digit crossings in all {len(frames)} frames.")
+    else:
+        raise ValueError("RIG-8: use --hands --skin for the pinch")
+    margin = round(.5 / clip["step"])
+    travel, extra = divmod(count - 2 * margin, 6)
+    if extra or travel < 3 or [e["name"] for e in clip["events"]] != ["bite_1", "bite_2", "bite_3"]:
+        raise ValueError("WORK-5: three out-and-return trips with half-second margins required")
+    contacts = []
+    tops = []
+    for i in range(6):
+        start = margin + i * travel
+        end = start + travel
+        if i % 2 == 0:
+            event = clip["events"][i // 2]
+            if not math.isclose(event["time"], end * clip["step"], abs_tol=1e-6):
+                raise ValueError(f"WORK-5: wrong time for {event['name']}")
+            marks = frames[end * rate]["marks"]
+            miss = math.dist(marks["bite"], marks["mouth"])
+            if not miss <= .002:
+                raise ValueError(f"HAND-10: missed {event['name']} by {miss * 1000:.3f} mm")
+            contacts.append(round(miss * 1000, 5))
+        # UPPER-8. Count local maxima at the actual source knots. Also
+        # measure the largest speed across *all* playback subdivisions.
+        points = [f["r"]["wrist"] for f in frames[start * rate:end * rate + 1]]
+        knots = points[::rate]
+        speeds = [math.dist(a, b) / clip["step"] for a, b in zip(knots, knots[1:])]
+        peaks = sum(a < b >= c for a, b, c in zip(speeds, speeds[1:], speeds[2:]))
+        played = [math.dist(a, b) * fps for a, b in zip(points, points[1:])]
+        peak = max(played)
+        path_length = sum(played) / fps
+        if .38 <= path_length <= .85 and not (.63 <= len(played) / fps <= 1.10 and .82 <= peak <= 1.47):
+            raise ValueError(f"UPPER-8: trip {i + 1} outside everyday reach time or speed for {path_length:.3f} m")
+        top = (played.index(peak) + .5) / len(played)
+        if not 1 <= peaks <= 2 or not .21 <= top <= .46:
+            raise ValueError(f"UPPER-8: trip {i + 1} has {peaks} speed peaks, top at {top:.1%}")
+        tops.append(f"{peaks} at {top:.1%}, {peak:.3f} m/s")
+    print(f"WORK-5: bite to mouth distances in mm {contacts}.")
+    print("UPPER-8: " + " | ".join(tops))
+
+
 def head_report(motion):
     # UPPER-4 and UPPER-5. This rig has no animated eyeballs. GATE-39
     # uses the head's real direction, even with the familiar pouch.
@@ -457,7 +530,8 @@ def main():
     clip = clip_info(args.clip)
     weapon = clip["name"] in ("rifle_ready", "rifle_aim", "pistol_ready", "pistol_aim")
     action = clip["name"] in ("clear_jam_pistol", "clear_jam_rifle")
-    world = action or weapon or clip["name"] == "rifle_reload"
+    carry = clip["name"] == "eat"
+    world = carry or action or weapon or clip["name"] == "rifle_reload"
     if args.components and clip["name"] != "clear_jam_rifle":
         parser.error("Only clear_jam_rifle has moving components")
     if not world:
@@ -472,7 +546,9 @@ def main():
         code = unpack(args.book, Path(folder))
         sys.path.insert(0, str(code))
         import view
-        if action:
+        if carry:
+            carry_report(motion, clip)
+        elif action:
             components = json.loads(args.components.read_bytes())["components"] if args.components else None
             press_report(motion, clip, components)
             box_turns(motion, 1)
