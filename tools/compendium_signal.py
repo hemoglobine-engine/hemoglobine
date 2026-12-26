@@ -284,7 +284,7 @@ def cuff(clip, motion):
         if frame["things"] or len(frame["trunk"]) != 3:
             raise ValueError("GATE-42: expected trunk and no external solids")
         worst = max(worst, *(wrist_strain(frame, side) for side in "lr"))
-        depths.append(marks["wrist_depth"])
+        depths.append(frame["wrist_depth"])
         delta = sub(marks["index_pad"], marks["wrist_site"])
         travels.append(dot(delta, unit(marks["toward_elbow"])))
         phase = i % round(fps * 7.5)
