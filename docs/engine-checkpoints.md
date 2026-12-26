@@ -2,6 +2,75 @@
 
 Run `tools/check_offline.py dd4ca6c3 --windows-sdk "$HOME/.local/share/hemoglobine/windows-sdk"` on a clean checkout on the Mac. Keep `lld-link`, `slangc`, `spirv-val` and `spirv-dis` on the path. The Metal checks also use `xcrun metal`. The report in `out/offline-*/results.txt` identifies both commits and the separate logs. Add `--check-only` to skip native links for apps and samples other than the asset and shader tools. For a smaller build, repeat `--native-program` with the entries you want, for example `--native-program room.main --native-program forest.main`. This still type checks every app and sample. A full run builds each program in turn by default. Use `--link-jobs 3` for up to three simultaneous native builds, or choose a smaller number when other projects are compiling. Add `--windows-program outpost.main --windows-program game_editor.main` to cross-link both alongside the AI sample.
 
+## Combined branch review
+
+[The scope review](engine-audit.md) traces 79 plan items, the 13 known faults from the handoff and all four duplicate groups. Six acceptance questions remain open. In particular, a link or data inspection cannot establish image quality, stable frame times, live editor behavior or Windows device support. Earlier measurements appear separately below.
+
+### Revision and coverage
+
+The fresh batch at `2a7a19a8` used Blood 0.0.22 on Apple silicon. It passed **67 operations** at one clean revision. The batch directory is `out/offline-d90imxlr`. The log records every operation. The checker writes `complete.txt` only when the selected checks pass and the checkout stays fixed. No retries were needed for this run. The local report at `out/verified-2a7a19a8/index.html` also links to older checkpoint captures. The generated files under `out/` stay on the build machine.
+
+| Evidence | Result and limits |
+|---|---|
+| Source | Package and entry points checked. Lint against `dd4ca6c3` passed with 247 advisories. The module checker counted 166 modules and skipped seven existing animal clip sets lacking source records. A separate whitespace and protected-path comparison against `fa7ddbbd` passed. |
+| macOS | All 32 sample and four app entries linked, including the scene checker. The development link of `profile_recording.main` supplied the audio callback symbols through the engine package. |
+| Windows x64 | AI Planning, Hello, Outpost, Game Editor, Mountains, Hills, Room, Forest, Crates and Starter cross-linked. All ten PE files report AMD64, the Windows console subsystem and a VCRUNTIME140.dll import. The shared live editor preview requires macOS. |
+| Graphics | Vulkan header comparisons passed at 1,007 and 1,012 places. The shader run checked 26 Metal libraries, 135 paired entries, 133 rewritten Vulkan modules, 68 stage pairs and three depth-only pipelines. Three generated histogram warnings concern unused atomic results. No exposure E41035 appeared. |
+| Levels and data | Five levels had zero reported faults and stable consecutive saves. All five lack prefab overrides. The inspectors read 33 models, 25 textures and ten recordings. Room retained 2,378,840 bytes of CPU arrays for 105,656 opaque probe triangles. Reimporting the Crates wall reproduced six cells and nine bonds byte for byte. |
+| Additional glTF import | Room's crate GLB has UVs, a color texture and no tangents. An isolated offline conversion produced 864 tangent frames, one UV set, 11 detail levels and a texture with ten mips. The current inspector decoded the result. The shipped older crate asset was left in place. No wholly mapless GLB was available in these samples. |
+
+The combined check used the following arguments with the toolchain on the path.
+
+```sh
+tools/check_offline.py dd4ca6c3 --link-jobs 3 \
+  --windows-sdk "$HOME/.local/share/hemoglobine/windows-sdk" \
+  --windows-program hello.main --windows-program outpost.main \
+  --windows-program game_editor.main --windows-program mountains.main \
+  --windows-program hills.main --windows-program room.main \
+  --windows-program forest.main --windows-program crates.main \
+  --windows-program starter.main
+```
+
+### Failed attempts and fixes
+
+At `a4ea7a3c` lint flagged a clone inside the palette update loop. `bc3b6d1b` removed the clone. During the next build, two working copies of Blood sources under the ignored output directory were picked up by the compiler. Twelve native links failed with duplicate definitions. Those files were moved out of discovery. Neither attempt counts toward the combined result.
+
+The review also found a mismatch between a macOS 14.0 manifest and binaries targeting 15.0, a terrain texture upload assertion on hardware without BC7, and the loss of useful tangent data on an imported model without a normal map. The current packer reads the minimum version of a thin Blood executable. The terrain loader reports missing device support before upload. Import and editor review now check sampler limits, texture decoding and shared material assignments.
+
+### Package evidence
+
+Eight High profiles produced 16 local development archives at the same revision. Forest, Mountains, Room, Outpost, Crates, Hills, Starter and Hello each have a macOS arm64 app and a Windows x64 folder. Packaging supplied the checked shader directory explicitly. No game ran to generate shaders. The Mac profiles carry generated Metal source plus SPIR-V. Windows carries SPIR-V. Runtime library compilation on Metal and binding rewrites on Vulkan remain.
+
+The package pass compared executable UUIDs for Mac and exact binary contents for Windows, checked the Mac signatures and deployment metadata, inspected PE imports and compared the assets across platforms. It extracted every ZIP, compared it to the staged tree, verified the source files and shader inventory, and checked the ZIP hashes. All eight Mac apps declare macOS 15.0. They are ad hoc signed. Windows requires the x64 Visual C++ runtime and a Vulkan 1.3 driver with the requested features. Imported block-compressed textures require BC support.
+
+### Worker measurements at 2a7a19a8
+
+These release tools ran separately on a ten-core Apple M5. Each load alternated order across four paired runs. Columns show the median of each run’s median or 95th percentile in milliseconds. Ratios above 1 favor the default pool. The machine was shared. Each of the eight outputs at a given size matched byte for byte. Recording checks also confirmed the expected covered pixels.
+
+**Metal point draws**
+
+| Draws | Pool width | Active threads | One ms | Default ms | One p95 ms | Default p95 ms | One / default | Output |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 16 | 10 | 1 | 0.0370 | 0.0343 | 0.0636 | 0.0532 | 1.08 | identical |
+| 256 | 10 | 1 | 0.0717 | 0.0719 | 0.0930 | 0.0971 | 1.00 | identical |
+| 1024 | 10 | 1 | 0.1974 | 0.2081 | 0.2195 | 0.2370 | 0.95 | identical |
+| 4096 | 10 | 5 | 0.7581 | 0.3175 | 0.8151 | 0.5317 | 2.39 | identical |
+| 16384 | 10 | 6.75 | 1.5622 | 0.7320 | 2.2538 | 0.9003 | 2.13 | identical |
+| 65536 | 10 | 9 | 5.2970 | 1.3557 | 5.8253 | 1.7579 | 3.91 | identical |
+
+**World-hinged rollers**
+
+| Rollers | Pool width | Contact / joint chunks | One ms | Default ms | One p95 ms | Default p95 ms | One / default | Output |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 96 | 10 | 0 / 0 | 0.6120 | 0.6167 | 0.7237 | 0.7441 | 0.99 | identical |
+| 384 | 10 | 0 / 0 | 2.6399 | 2.4764 | 3.0632 | 2.7417 | 1.07 | identical |
+| 512 | 10 | 160 / 120 | 3.5984 | 3.1984 | 4.4835 | 4.1718 | 1.13 | identical |
+| 2048 | 10 | 160 / 120 | 11.4404 | 9.8261 | 12.9066 | 12.1527 | 1.16 | identical |
+
+Metal recording covers planning, encoding and joining workers. It excludes GPU completion and presentation. The activity column counts threads that handled recording jobs. The solver measures a full step and reports chunks offered on the last step. Neither activity figure measures simultaneous core utilization. The state comparison concerns these independent rollers only.
+
+The larger recording workloads first spread across several threads at 4,096 draws in this run. At 65,536 draws the median dropped from 5.30 to 1.36 ms. At 1,024 draws the adaptive run kept one active recorder and took slightly longer. At 2,048 rollers the step dropped from 11.44 to 9.83 ms. The two smaller physics workloads offered no constraint chunks. These measurements leave full-scene frame times open.
+
 ## First checkpoint
 
 Commit `e1e8851c` passed 48 steps with Blood 0.0.22. The full run linked 32 samples and four apps on macOS, including the scene checker. Both levels checked by that tool had zero reported faults. The room reader decoded 26 models and seven textures. The Windows cross-build linked `ai_planning.main`.
@@ -53,7 +122,7 @@ The first local High profile packages used executables from `72f0d734`, except f
 
 The source counts include required assets, shared fonts and shader sources. Mac and Windows resources matched outside the different compiled shader folders. Separate Mac builds of Tactics, Country Roads and Short Story confirmed that their shared model files, road network and dialogue data made it into their packages. These checks establish file contents, architecture and packaging. They do not establish runtime startup or audio, input and graphics behavior.
 
-### Final source checks
+### Previous source checks
 
 Commit `0e7b6c3a` passed all 25 selected checks. This included the package and all app and sample entry points, lint, scene and asset inspections, the level round trips and both shader targets. It linked Room, Hello and Outpost on macOS and AI Planning, Hello and Outpost for Windows x64. The same revision also linked Forest, Hills and Mountains for macOS and Hills and Mountains for Windows. An initial simultaneous Windows build of Hills lost ownership of its compiler inputs. Retrying it separately succeeded.
 

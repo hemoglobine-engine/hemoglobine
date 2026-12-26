@@ -1,6 +1,6 @@
 # Hemoglobine
 
-Hemoglobine is a game engine written in Blood. On Apple silicon it draws with Metal. The Windows x64 build uses Vulkan 1.3. Most shaders are written in Slang and compiled for both backends. Character rendering and the editor’s shared game preview still require Metal and macOS respectively. See [build profiles](docs/guide/start.md#package-a-game-from-the-editor) and the [offline checkpoint record](docs/engine-checkpoints.md) for setup and the extent of verification.
+Hemoglobine is a game engine written in Blood. On Apple silicon it draws with Metal. The Windows x64 build uses Vulkan 1.3. Most shaders are written in Slang and compiled for both backends. Character rendering and the editor’s shared game preview still require Metal and macOS respectively. See [build profiles](docs/guide/start.md#package-a-game-from-the-editor), the [current scope review](docs/engine-audit.md) and the [offline checkpoint record](docs/engine-checkpoints.md) for setup and verification.
 
 ## Start
 
