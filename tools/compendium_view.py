@@ -1,0 +1,216 @@
+"""Offline VIEW-5/6 and VIEW-10 measurements on the final reload export."""
+import argparse
+import itertools
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+
+from compendium import DIGITS, clip_info, unpack
+
+
+def sub(a, b):
+    return tuple(x - y for x, y in zip(a, b))
+
+
+def dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def components(p, basis):
+    return tuple(dot(p, axis) for axis in basis)
+
+
+def samples(frame):
+    for side in "lr":
+        hand = frame[side]
+        yield hand["elbow"]
+        yield hand["wrist"]
+        for digit in DIGITS:
+            yield from hand[digit]
+    for name, shape in frame["things"].items():
+        if "capsule" in shape:
+            a, b, _ = shape["capsule"]
+            yield a
+            yield b
+        elif "box" in shape:
+            center, *axes, half = shape["box"]
+            yield center
+            for signs in itertools.product((-1, 1), repeat=3):
+                yield tuple(center[i] + sum(axis[i] * h * sign for axis, h, sign in zip(axes, half, signs))
+                            for i in range(3))
+        else:
+            raise ValueError(f"VIEW-6: unmeasured prop {name}")
+
+
+def camera_points(frame, points):
+    camera = frame["camera"]
+    if camera["forward"] != [0, 0, -1] or camera["up"] != [0, 1, 0]:
+        raise ValueError("Expected studio eye axes")
+    for point in points:
+        x, y, z = sub(point, camera["pos"])
+        yield x, y, -z
+
+
+def project(view, camera, p, pitch=0):
+    # VIEW-7. In first-person space the weapon and arms are children of
+    # the camera. Rotate both into the world before projecting on its axes.
+    x, y, z = p
+    c, s = math.cos(math.radians(pitch)), math.sin(math.radians(pitch))
+    world = x, c*y + s*z, -s*y + c*z
+    local = components(world, ((1, 0, 0), (0, c, -s), (0, s, c)))
+    on = view.screen(local, camera["fov"], camera["aspect"])
+    return on is not None and max(map(abs, on)) <= 1
+
+
+def camera_report(motion, view, args):
+    camera = motion["view"]
+    print(f'VIEW-5: {view.vertical_fov(camera["fov"], camera["aspect"]):.2f} degrees vertical, '
+          f'{camera["fov"]:.2f} horizontal. Camera-relative pitch sweep {args.pitch}.')
+    if motion["axes"]["units_per_metre"] != 1:
+        raise ValueError("Expected metres")
+    seen = []
+    nearest = (math.inf, None)
+    room = args.room
+    far = 0
+    sets = []
+    for i, frame in enumerate(motion["frames"]):
+        for side in "lr":
+            point, = camera_points(frame, [frame[side]["shoulder"]])
+            for pitch in (0, *args.pitch):
+                if project(view, camera, point, pitch):
+                    seen.append((i, side, pitch))
+        points = list(camera_points(frame, samples(frame)))
+        far = max(far, *(math.hypot(*p) for p in points))
+        visible = [p for p in points if project(view, camera, p)]
+        if not visible:
+            raise ValueError(f"No first-person samples in view at frame {i}")
+        nearest = min(nearest, (min(p[2] for p in visible), i))
+        sets.append(points)
+    print(f"VIEW-5: shoulder visible {len(seen)} times, first {seen[:1]}.")
+    print(f"VIEW-6: {len(sets)} frames, arm and finger joints, capsule ends, box centres and corners. "
+          f"Nearest on screen {nearest[0]*1000:.2f} mm at frame {nearest[1]}, farthest {far*1000:.2f} mm.")
+    if seen:
+        raise ValueError("VIEW-5: visible shoulder")
+    for near in sorted({camera["near"], args.near}):
+        # view.py considers *every* sample ahead of the camera for shrink,
+        # including samples outside the field of view. Keep that result.
+        failed = 0
+        for points in sets:
+            try:
+                view.shrink(points, near, room)
+            except ValueError:
+                failed += 1
+        print(f"VIEW-6: at {near*1000:.1f} mm near, {room*1000:.1f} mm room, "
+              f"single depth range infeasible in {failed}/{len(sets)} frames.")
+        if nearest[0] <= near + motion["finger_radius"]:
+            raise ValueError("VIEW-6: on-screen sample cut by near plane")
+    # view.py specifies a second depth range when the shared one cannot
+    # shrink. Scale that near plane with the viewmodel, preserving its
+    # original clipping and projection. Only on-screen points can be cut.
+    factor = min(1, room/far)
+    own_near = camera["near"] * factor
+    for points in sets:
+        visible = [p for p in points if project(view, camera, p)]
+        if view.shrink(visible, own_near, room) < factor:
+            raise ValueError("VIEW-6: visible samples exceed wall room")
+    print(f"VIEW-6: for these samples a separate arm depth range can use scale {factor:.6f}, "
+          f"near {own_near*1000:.2f} mm to retain studio clipping. Offline projection only.")
+
+
+def handoffs(frames, fps, spans):
+    # HAND-9 requests GATE-41 on the object too. check_hands.py only
+    # applies it to arm and digit points. Measure each magazine separately.
+    worst = 0
+    for name, changes in (("magazine_old_0", spans[0:3:2]), ("magazine_new_0", (spans[3], spans[-1]))):
+        centers = [frame["things"][name]["box"][0] for frame in frames]
+        delta = [math.dist(sub(a, b), sub(b, c)) * fps for a, b, c in zip(centers, centers[1:], centers[2:])]
+        for i in range(2, len(delta) - 2):
+            near = max(delta[max(0, i-6):i-1] + delta[i+2:i+7] + [0.02])
+            if delta[i] > 5 * near and delta[i] > 0.5:
+                raise ValueError(f"HAND-9: {name} centre pops at frame {i+1} by {delta[i]:.3f} m/s")
+        for t in changes:
+            # Compare the sample on either side of a change to the
+            # midpoint of its two neighbours (TIME-4 second difference).
+            i = math.floor(t * fps)
+            if i < 1 or i >= len(centers) - 2:
+                raise ValueError("HAND-9: missing frames around parent switch")
+            worst = max(worst, max(delta[i-1:i+1]) / (2 * fps))
+    print(f"HAND-9: no GATE-41 pops in the magazine centres. "
+          f"Worst handoff midpoint error {worst*1000:.3f} mm.")
+    if worst > 0.002:
+        raise ValueError("HAND-9: magazine handoff moved more than two millimetres")
+
+
+def slot_report(motion, clip):
+    events = clip["events"]
+    times = {event["name"]: event["time"] for event in events}
+    if len(events) != len(times):
+        raise ValueError("VIEW-10: ambiguous event times")
+    if not math.isclose((clip["count"] - 1) * clip["step"], (len(motion["frames"]) - 1) / motion["fps"], rel_tol=1e-6):
+        raise ValueError("CHECK-7: clip length differs from export")
+    push, click = times["magazine_push"], times["magazine_in"]
+    order = ("out", "at_opening", "stored", "taken", "clear", "push", "in")
+    spans = [times["magazine_" + name] for name in order]
+    if any(a >= b for a, b in zip(spans, spans[1:])):
+        raise ValueError("VIEW-10: unordered magazine events")
+    gun, = [h for h in clip["held"] if h["prop"] == "rifle"]
+    parents = [h for h in clip["held"] if h["prop"] == "magazine"]
+    switches = [(gun["from"], spans[0]), (spans[0], spans[2]), (spans[3], click), (click, gun["to"])]
+    if [(h["from"], h["to"]) for h in parents] != switches:
+        raise ValueError("VIEW-10: magazine handoffs do not match clip events")
+    if [h["hand"] == gun["hand"] for h in parents] != [True, False, False, True]:
+        raise ValueError("VIEW-10: wrong magazine parent")
+    frames = motion["frames"]
+    fps = motion["fps"]
+    if not 0 < push < click < (len(frames) - 1)/fps:
+        raise ValueError("VIEW-10: no complete push")
+    if not all(f["things"].keys() == frames[0]["things"].keys() for f in frames):
+        raise ValueError("VIEW-10: missing prop shapes")
+
+    handoffs(frames, fps, spans)
+
+    def relative(frame):
+        weapon, *basis, _ = frame["things"]["weapon_0"]["box"]
+        magazine, *axes, _ = frame["things"]["magazine_new_0"]["box"]
+        return components(sub(magazine, weapon), basis), [components(axis, basis) for axis in axes]
+
+    seat, seated_axes = relative(frames[-1])
+    samples = [relative(frame) for i, frame in enumerate(frames) if push <= i/fps < click]
+    if not samples:
+        raise ValueError("VIEW-10: no frames of the push")
+    error = max(math.degrees(math.acos(min(1, max(-1, dot(a, b)))))
+                for _, axes in samples for a, b in zip(axes, seated_axes))
+    travel = math.dist(samples[0][0], seat)
+    print(f"VIEW-10: {len(samples)} samples from push to click at {click:.4f} s, "
+          f"{travel*1000:.3f} mm to seat, worst box axis deviation {error:.4f} degrees.")
+    if error >= 2 or abs(travel - 0.05) > 0.002:
+        raise ValueError("VIEW-10: final push outside angle or HAND-9 position tolerance")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("clip", type=Path)
+    parser.add_argument("hands", type=Path)
+    parser.add_argument("--book", type=Path, required=True)
+    parser.add_argument("--room", type=float, required=True, help="Eye-to-wall clearance in metres")
+    parser.add_argument("--near", type=float, required=True, help="Engine near plane in metres")
+    parser.add_argument("--pitch", type=float, nargs=2, required=True, help="Minimum and maximum camera pitch")
+    args = parser.parse_args()
+    if not all(map(math.isfinite, [args.room, args.near, *args.pitch])) or min(args.room, args.near) <= 0:
+        parser.error("Expected finite angles and positive distances")
+    motion = json.loads(args.hands.read_bytes())
+    with tempfile.TemporaryDirectory() as folder:
+        code = unpack(args.book, Path(folder))
+        sys.path.insert(0, str(code))
+        import view
+        slot_report(motion, clip_info(args.clip))
+        camera_report(motion, view, args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+        sys.exit(f"Reload measurements incomplete: {exc}")
