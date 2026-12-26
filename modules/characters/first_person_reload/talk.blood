@@ -1,0 +1,138 @@
+namespace first_person_reload
+
+// TIME-6, UPPER-6/7. Smallest whole number of resting breaths
+// covering the standing check. Stretch one complete support cycle
+// over that span. Both carries exceed the 7.5 s minimum. Use one
+// fore-aft sway per breath, inside the 0.06 to 0.6 Hz band.
+const REST_BREATH: f64 = 60.0 / 16.0
+fn gesture_seconds() -> f64 {
+    std.f64.ceil(compendium_run.STANDING_SECONDS / REST_BREATH) * REST_BREATH
+}
+
+fn gesture_standing(t: f64) -> compendium_run.Standing {
+    let breath = std.f64.rem_euclid(t / REST_BREATH, 1.0)
+    compendium_run.Standing { breath, support: std.f64.rem_euclid(t / gesture_seconds(), 1.0), sway: breath, sway_hz: 1.0 / REST_BREATH }
+}
+
+// WORK-2, POSE-1. Both elbows down and forearms forward, palms
+// offered. The right opens on the first spoken accent, the left
+// on the second. Lift to chest height on an arc about the shoulder.
+// Each stress starts on a resting exhale. No jaw or speech track.
+@derive(Copy) priv struct Offer {
+    limb: u64, right: bool, start: armature.Transform, end: armature.Transform
+    shoulder: math.Vec3, roll: f32
+}
+
+priv fn offer(body: compendium_run.Body, mut arms: Arms, base: armature.Pose, hand: compendium_hand.Hand) -> Offer fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let index = if hand.right { arms.right } else { arms.left }
+    let limb: view armature.Limb = rig.limbs[index]
+    let upper = rig.bones[limb.joint.to_u64()].offset.length()
+    let lower = rig.bones[limb.end.to_u64()].offset.length()
+    let shoulder = base.global[limb.root.to_u64()].p
+    let start = math.Vec3.new(0.0, -upper, -lower)
+    let height = rig.site_at(base, rig.site("chest")?).p.y - shoulder.y
+    if height <= start.y || height >= 0.0 { fail data_tables.make_error("POSE-1: chest above shoulder or below elbow") }
+    let end = math.Vec3.new(0.0, height, -std.f32.sqrt(start.dot(start) - height * height))
+    let turn = math.Quat.from_rotation_arc(start.normalize_or_zero(), end.normalize_or_zero())
+    let pose = base.clone()
+    let side = if hand.right { -1.0f32 } else { 1.0f32 }
+    // USE-3. Start palm up and turn towards neutral just enough
+    // for every wrist on the measured arc. Search in whole degrees.
+    for k in 0..90 {
+        let roll = (90 - k).to_f32()
+        let palm = math.Vec3.new(side * std.f32.cos(roll * DEGREE), std.f32.sin(roll * DEGREE), 0.0)
+        let q = compendium_hand.Frame.of(hand.right, math.Vec3.ZERO, math.Vec3.NEG_Z, palm).wrist(hand.rest).q
+        let a = armature.Transform { p: shoulder.add(start), q }
+        let b = armature.Transform { p: shoulder.add(end), q: turn.mul(q).normalize_or_identity() }
+        let valid = true
+        for i in 0..=16 {
+            let target = reach_arc(a, b, shoulder, i.to_f32() / 16.0)
+            let angles = rig.angles_of(base)
+            rig.apply(angles, mut pose)
+            let (off, strain, clear) = stationary_arm(body, mut arms, index, mut angles, mut pose, target)
+            if off >= EXACT || strain > 1.0 || !clear || !thrust_clear(body, pose, arms, index) { valid = false; break }
+        }
+        if valid { return Offer { limb: index, right: hand.right, start: a, end: b, shoulder, roll } }
+    }
+    fail data_tables.make_error("USE-3: no admissible offer for arm $index")
+}
+
+priv const INHALING: f64 = 0.41 // UPPER-6
+priv const ACCENT_TRIP: f32 = 38.0 / FRAMES_A_SECOND // UPPER-8, first whole frame at 0.63 s
+priv const ACCENT_HOLD: f32 = 0.75 // UPPER-7, short fidget
+priv fn accent_number(right: bool) -> u64 { if right { 0 } else { 1 } }
+
+priv fn stress(beat: u64) -> f64 { std.f64.ceil((beat.to_f64() + INHALING) * REST_BREATH * FRAMES_A_SECOND.to_f64()) / FRAMES_A_SECOND.to_f64() + ACCENT_TRIP.to_f64() }
+
+fn talking(kit: authoring.Kit, table: str, clear: (armature.Pose) -> bool) -> Palms needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let arms = Arms.of(rig, kit.hand("l")?, kit.hand("r")?)?
+    let left = compendium_hand.Hand.of(rig, "l")?
+    let right = compendium_hand.Hand.of(rig, "r")?
+    let base = gesture_standing(0.0).pose(body, gait)?
+    let gestures = [offer(body, mut arms, base, right)?, offer(body, mut arms, base, left)?]
+    let duration = gesture_seconds()
+    let steps = std.f64.round(duration * FRAMES_A_SECOND.to_f64()).to_u64()
+    let clip = animation.Clip {
+        name: "talk", skeleton: rig.name.clone(), loops: true, step: STEP, width: rig.dofs.len(), count: steps + 1
+        angles: [], roots: [], events: [], held: []
+        contacts: [animation.Contact { foot, from: 0.0, to: duration.to_f32() } for foot in [0u32, 1u32]]
+    }
+    let beats = std.f64.round(duration / REST_BREATH).to_u64()
+    for i in 0..beats {
+        clip.events.push(animation.Event { name: if i % 2 == 0 { "stress_1" } else { "stress_2" }, time: stress(i).to_f32() })
+    }
+    arms.playing = true
+    let prime = std.f64.round(REST_BREATH * FRAMES_A_SECOND.to_f64()).to_u64()
+    let (error, worst) = (0.0f32, 0.0f32)
+    let crossing: u64 = 0
+    for i in 0..steps + prime {
+        let frame = (i + steps - prime) % steps
+        let t = frame.to_f64() / FRAMES_A_SECOND.to_f64()
+        let pose = gesture_standing(t).pose(body, gait)?
+        let drift = pose.global[arms.hips].p.sub(base.global[arms.hips].p)
+        let angles = rig.angles_of(pose)
+        for gesture in gestures {
+            let offset = accent_number(gesture.right).to_f64() * REST_BREATH
+            let since = (std.f64.rem_euclid(t - offset, 2.0 * REST_BREATH) - stress(0)).to_f32()
+            let x = if since < ACCENT_HOLD { reach_share(1.0 + since / ACCENT_TRIP) } else { 1.0 - reach_share((since - ACCENT_HOLD) / ACCENT_TRIP) }
+            let target = reach_arc(gesture.start, gesture.end, gesture.shoulder, x)
+            target.p = target.p.add(drift) // UPPER-6
+            let (off, strain, open) = stationary_arm(body, mut arms, gesture.limb, mut angles, mut pose, target)
+            if !open || !thrust_clear(body, pose, arms, gesture.limb) { crossing += 1 }
+            worst = std.f32.max(worst, strain)
+            error = std.f32.max(error, off)
+            let digits = if gesture.right { right.relaxed() } else { left.relaxed() }
+            // HAND-11. Return from each active open gesture with
+            // staggered fingers. Widest at UPPER-8 81 percent.
+            for j in 1..5 {
+                let delay = DIGIT_DELAY * (j - 1).to_f32()
+                let amount = if since < ACCENT_HOLD { reach_share((since + ACCENT_TRIP) / (0.81 * ACCENT_TRIP)) }
+                    else { 1.0 - minimum_jerk((since - ACCENT_HOLD - delay) / THUMB_RETURN) }
+                for k in 0..3 { digits.flex[j][k] *= 1.0 - amount }
+            }
+            if gesture.right { right.write(rig, digits, mut angles) } else { left.write(rig, digits, mut angles) }
+        }
+        if i < prime { continue }
+        if frame == 0 || frame == std.f64.round(stress(0) * FRAMES_A_SECOND.to_f64()).to_u64() {
+            rig.apply(angles, mut pose)
+            if !clear(pose) { fail data_tables.make_error("RIG-8: fingers cross during offer") }
+        }
+        for value in angles { clip.angles.push(value) }
+        clip.roots.push(animation.Root {})
+    }
+    for i in 0..clip.width { clip.angles.push(clip.angles[i]) }
+    clip.roots.push(animation.Root {})
+    let report: Vec<str> = [
+        "UPPER-6/7: $duration s, $beats resting breaths, alternating accents on exhale. No separate jaw."
+        "UPPER-8: $ACCENT_TRIP s each way, $ACCENT_HOLD s fidget. HAND-11: finger delay $DIGIT_DELAY s (NO SOURCE)"
+        "UPPER-1/3: longest reach ${arms.longest * 100.0}%, wrist error ${error * 1000.0} mm, $crossing forearm crossings"
+        "USE-3: palm rolls ${gestures[0].roll} and ${gestures[1].roll} degrees towards up. Peak strain $worst"
+        POLE_SOURCE
+    ]
+    let is_solved = crossing == 0 && worst <= 1.0 && arms.longest <= REACH_SHARE && error < EXACT && arms.error < EXACT
+    Palms { clip: move clip, report: move report, is_solved }
+}

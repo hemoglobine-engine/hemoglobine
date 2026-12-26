@@ -195,6 +195,59 @@ def sites(clip, motion):
             print(f"UPPER-8: {side} trip {i+1}, speed peaks {result}")
 
 
+def speech(clip, motion):
+    from measure import unit, cross, sub
+    from compendium_view import carry_speed, reach_report
+    frames, fps = motion["frames"], motion["fps"]
+    spans, rem = divmod(len(frames), 3)
+    rate, knots = divmod(spans, clip["count"] - 1)
+    if (not clip["loops"] or rem or knots or not rate or clip["held"] or motion["holds"]
+            or not math.isclose(rate / fps, clip["step"], rel_tol=1.e-6)):
+        raise ValueError("WORK-5: incomplete empty-handed speech cycle")
+    reach_report(frames)
+    beat = 60 / 16
+    if len(clip["events"]) != math.ceil(20 / beat):
+        raise ValueError("Incomplete speaking cycle")
+    worst = 0
+    least = math.inf
+    for i, frame in enumerate(frames):
+        for side in "lr":
+            h = frame[side]
+            forward = unit(sub(h["middle"][0], h["wrist"]))
+            across = unit(sub(h["index"][0], h["little"][0]))
+            normal = unit(cross(across, forward) if side == "r" else cross(forward, across))
+            least = min(least, normal[1])
+            worst = max(worst, wrist_strain(frame, side))
+            if forward[2] >= 0 or h["wrist"][2] >= h["shoulder"][2]:
+                raise ValueError(f"POSE-2: missing forward offer at frame {i}")
+    print(f"HAND-1: minimum upward palm component {least:.4f}. USE-3: peak strain {worst:.5f}.")
+    if least <= 0 or worst > 1:
+        raise ValueError("HAND-1 or USE-3: palm pointing down or excess wrist strain")
+    for repeat in range(3):
+        for i, event in enumerate(clip["events"]):
+            side = "rl"[i % 2]
+            other = "lr"[i % 2]
+            peak = round(event["time"] / clip["step"])
+            start = math.ceil((i + .41) * beat / clip["step"])
+            duration = math.ceil(.63 / clip["step"])
+            if event["name"] != f"stress_{1+i%2}" or peak != start + duration:
+                raise ValueError("POSE-1: missing stress on exhale")
+            a = repeat * spans // rate + peak
+            b = a + round(.75 / clip["step"])
+            sample = frames[a*rate]
+            height = sample[side]["wrist"][1] - sample[other]["wrist"][1]
+            if height <= 0:
+                raise ValueError("POSE-2: wrong hand raised on stress")
+            bottom = frames[(a-duration)*rate][side]
+            reach = math.dist(bottom["middle"][3], bottom["wrist"])
+            if math.dist(sample[side]["middle"][3], sample[side]["wrist"]) <= reach:
+                raise ValueError("HAND-11: offered hand failed to open")
+            for j, edge in enumerate((a - duration, b)):
+                speed = carry_speed(frames, fps, rate, edge, edge + duration, j, hand=side, reach=True)
+                if not repeat:
+                    print(f"UPPER-8: accent {i+1} hand {side}, trip {j+1} speed peaks {speed}, lift {height*1000:.3f} mm.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", required=True, type=Path)
@@ -212,6 +265,8 @@ def main():
             sites(clip, motion)
         elif clip["name"] in ("guard_knife", "creep_knife"):
             blade(clip, motion)
+        elif clip["name"] == "talk":
+            speech(clip, motion)
         elif clip["name"] == "look_about":
             gaze(clip, motion)
         elif clip["name"] in ("point", "finger_pistol"):
