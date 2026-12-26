@@ -57,7 +57,7 @@ The source counts include required assets, shared fonts and shader sources. Mac 
 
 Commit `0e7b6c3a` passed all 25 selected checks. This included the package and all app and sample entry points, lint, scene and asset inspections, the level round trips and both shader targets. It linked Room, Hello and Outpost on macOS and AI Planning, Hello and Outpost for Windows x64. The same revision also linked Forest, Hills and Mountains for macOS and Hills and Mountains for Windows. An initial simultaneous Windows build of Hills lost ownership of its compiler inputs. Retrying it separately succeeded.
 
-The background Slang worker is opt-in and used by Room during live development. Its startup, replacement of failed or superseded edits, and shutdown have source and compiler checks only. The point benchmark is separate from live shader reload. The [development guide](roadmap.md#the-compiler) describes the fallback and costs that remain on the frame thread.
+At that checkpoint, only live Room development sessions opted into the background Slang worker. Its startup, replacement of failed or superseded edits, and shutdown have source and compiler checks only. The point benchmark is separate from live shader reload. The [development guide](roadmap.md#the-compiler) describes the fallback and costs that remain on the frame thread.
 
 ## What the build missed
 
