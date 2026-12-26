@@ -95,7 +95,8 @@ def measure(data, book, walk):
 
     bones, sites, rest = data["bones"], data["sites"], data["rest"]
     frames, n, fps = data["frames"], data["spans"], data["fps"]
-    resting = data["clip"] == "rest"
+    preen = data["clip"] == "preen_l"
+    resting = preen or data["clip"] == "rest"
     duration = 60/16 if resting else 60
     if not (data["loop"] and len(frames) == 3*n and math.isclose(n/fps, duration, abs_tol=1e-5)
             and fps >= 60-1e-4 and not any(data["travel"])):
@@ -169,11 +170,13 @@ def measure(data, book, walk):
             if name == ("belly" if bird else "ribs"):
                 z = rest[key][j][2] - (0 if bird else amount) - (0 if resting else .01*math.sin(math.tau*.6*t))
                 err["sway"] = max(err["sway"], abs(f[key][j][2]-z))
-        err["head"] = max(err["head"], abs(f["joints"][head][1]-frames[0]["joints"][head][1]))
+        if not preen:
+            err["head"] = max(err["head"], abs(f["joints"][head][1]-frames[0]["joints"][head][1]))
     check("UPPER-6/7", max(err.values()) < .00005, f"{len(frames)} poses, max errors mm " +
           " ".join(f"{k} {1000*x:.6f}" for k, x in err.items()))
     if resting:
-        check("FEET-7", drop > .0001, f"supported descent {drop*1000:.4f} mm")
+        if not preen:
+            check("FEET-7", drop > .0001, f"supported descent {drop*1000:.4f} mm")
         seam = max(math.dist(a,b) for i in range(2*n) for key in ("joints","tips","sites")
                    for a,b in zip(frames[i][key],frames[i+n][key]))
         check("TIME-6", seam < .0001, f"repeat difference {seam*1000:.5f} mm")
@@ -214,6 +217,44 @@ def measure(data, book, walk):
     return bool(failed)
 
 
+def preening(data, geo):
+    frames, n, rate = data["frames"],data["spans"],data["fps"]
+    rail = geo["attached"].index("upperarm_l")
+    mouth = data["sites"].index("mouth")
+    # The upper arm is horizontal in the parent frame. Recover the
+    # stroke directly from the X coordinate of the measured bill.
+    samples = geo["rest_and_samples"][1:]
+    if len(samples)!=len(frames):
+        raise ValueError("Incomplete wing capture")
+    first = samples[0]["capsules"][rail]
+    length = math.dist(first[:3],first[4:7])
+    def along(i):
+        cap = samples[i]["capsules"][rail]
+        return (frames[i]["sites"][mouth][0]-cap[0])/(cap[4]-cap[0])
+    reach = max(map(along,range(n)))
+    if not 0 < reach <= 1:
+        raise ValueError("Bill outside the left wing")
+    width = first[3]*2+reach*(first[7]-first[3])
+    t = 1.75*(-.306+.297*math.log10(1000*length*reach)+.65*width)
+    strokes = round((n/rate)/(2*t))
+    if strokes < 1:
+        raise ValueError("No whole preening stroke")
+    miss = 0.
+    for i,(f,s) in enumerate(zip(frames,samples)):
+        q=1-abs(2*strokes*i/n%2-1)
+        u=reach*q**3*(10+q*(6*q-15))
+        cap=s["capsules"][rail]
+        target=[a+(b-a)*u for a,b in zip(cap[:4],cap[4:])]
+        pitch = -s["turns"][geo["names"].index("pelvis.flex")]
+        target[1]+=target[3]*math.cos(pitch)
+        target[2]+=target[3]*math.sin(pitch)
+        miss=max(miss,math.dist(f["sites"][mouth],target[:3]))
+    valid=miss<.0001
+    print("PASS" if valid else "FAIL","UPPER-8",strokes,"cycles",round(reach*length*1000,4),
+          "mm pass, max bill error",round(miss*1000,5),"mm")
+    return valid
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", type=Path, required=True)
@@ -249,7 +290,9 @@ def main():
                     at[1] = height
                     print("WORK-12", name, "caught" if detected else "missed")
                     bad |= not detected
-            if data["clip"] == "rest":
+            if data["clip"] == "preen_l":
+                bad |= not preening(data,json.loads(Path(str(path)+".geometry").read_bytes()))
+            if data["clip"] in ("rest", "preen_l"):
                 geo = json.loads(Path(str(path)+".geometry").read_bytes())["rest_and_samples"][1:]
                 floor = min(min(c[1]-c[3], c[5]-c[7]) for f in geo for c in f["capsules"])
                 valid = len(geo) == len(data["frames"]) and floor >= -.0001

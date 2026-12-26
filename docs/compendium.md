@@ -576,3 +576,5 @@ In `call-02` the stored call and its replays at two starting phases over stand, 
 ## WORK-2 preening on the left
 
 Use the dorsal surface of the measured folded left wing as the cleaning target. FEET-8 and O14 give the FABRIK solve for the neck chain. RIG-5 bounds each swing and twist. Apply the UPPER-8 reach clock to the actual length and width of the covered area, with TIME-11 minimum jerk on the two strokes. Synchronize whole strokes with one UPPER-6 breath. Check contact with the physical wing at all keys, intervals and loop boundaries.
+
+In `groom-02`, the measured wing allows five 41.1553 mm passes per breath. In 8,100 interpolated poses at 720 Hz over three cycles the bill followed the wing within 0.00317 mm, with minimum capsule clearance 0.20072 mm. The original untrimmed stroke clipped the wing by 3.57 mm. Plant drift stayed under 0.0001 mm, the loop repeated exactly and both wings remained folded.
