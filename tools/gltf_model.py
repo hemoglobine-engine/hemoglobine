@@ -9,7 +9,7 @@ import json
 import re
 import struct
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -362,10 +362,34 @@ def flat_normals(places):
     return np.repeat(tangents.unit(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])), 3, axis=0)
 
 
+def baked_thickness(model, label, matrix, thickness):
+    """KHR_materials_volume gives thickness in mesh space and attenuationDistance in world space.
+    Bake the same accumulated node scale into thickness as into the vertex positions.
+    """
+    if not np.isfinite(matrix).all():
+        stop(model, f"{label} needs a finite node transform for thicknessFactor")
+    # Principal stretches include parent scale and shear, ignoring rotation and reflection.
+    try:
+        scales = np.linalg.svd(matrix, compute_uv=False)
+    except np.linalg.LinAlgError:
+        stop(model, f"{label} cannot determine node scale for thicknessFactor. Apply transforms before export")
+    if not np.isfinite(scales).all() or scales[-1] <= 0:
+        stop(model, f"{label} needs finite nonzero node scale for thicknessFactor")
+    # Allow for roundoff in exported rotation matrices.
+    if scales[0] - scales[-1] > scales[0] * 1e-6:
+        stop(model, f"{label} has nonuniform node scale or shear ({scales[-1]:g} to {scales[0]:g}). "
+                    "One thicknessFactor cannot represent it. Apply transforms and rebake thickness before export")
+    scaled = thickness * float(scales.mean())
+    if not 0 < scaled <= float(np.finfo("<f4").max) or np.float32(scaled) == 0:
+        stop(model, f"{label} thicknessFactor is out of range after applying node scale")
+    return float(np.float32(scaled))
+
+
 def read(path, model, is_plain=False, missing_normals=flat_normals):
     """With `is_plain` the materials stay as the file has them, and nothing reads their pictures or makes tangents."""
     file = File(path, model)
-    j, made, order = file.j, {}, []
+    j, originals, variants = file.j, {}, {}
+    made, json_materials = [], []
     columns = {name: [] for name in ("places", "normals", "tangents", "coordinates", "material", "part")}
 
     # A shared material in the editor can use UVs even if the original material had no images.
@@ -373,7 +397,7 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
     optional_sets = {}
     missing_uv = False
 
-    def surface(p, m, at, part):
+    def surface(p, m, at, part, node_index):
         nonlocal missing_uv
         attributes, k = p.get("attributes"), p.get("material", -1)
         piece = f"part {names[part]}"
@@ -385,10 +409,20 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
         label = f"material {k}" if k >= 0 else "default material"
         if source.get("name"):
             label += f" ({source['name']})"
-        if k not in made:
-            order.append(k)
-            made[k] = None if is_plain else file.material(source, label)
-        material = made[k]
+        if k not in originals:
+            originals[k] = None if is_plain else file.material(source, label)
+        original = originals[k]
+        thickness = 0.0
+        if original and original.thickness:
+            thickness = baked_thickness(model, f"{piece} node {node_index} {label}", m, original.thickness)
+        # Share a draw whenever the same source material has the same stored thickness.
+        variant = k, thickness
+        if variant not in variants:
+            variants[variant] = len(made)
+            made.append(replace(original, thickness=thickness) if thickness else original)
+            json_materials.append(source)
+        index = variants[variant]
+        material = made[index]
         own = file.array(attributes["POSITION"]) if is_plain else file.vertex_attribute(attributes, "POSITION", part=piece)
         if "indices" in p:
             indices = file.array(p["indices"]) if is_plain else file.vertex_attribute(p, "indices", part=piece)
@@ -408,7 +442,7 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
         else:
             normal = missing_normals(place)
         normal = normal / np.maximum(np.linalg.norm(normal, axis=1), 1e-20)[:, None]
-        for name, column in (("places", place), ("normals", normal), ("material", np.full(len(corners), order.index(k))), ("part", np.full(len(corners), part, "<u4"))):
+        for name, column in (("places", place), ("normals", normal), ("material", np.full(len(corners), index)), ("part", np.full(len(corners), part, "<u4"))):
             columns[name].append(column)
         if "COLOR_0" in attributes:
             file.left_out.add("vertex colours")
@@ -417,7 +451,7 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
         sources = material.sets
         if not sources:
             if "TEXCOORD_0" in attributes:
-                sources = optional_sets.setdefault(k, [(0, np.eye(2, 3))])
+                sources = optional_sets.setdefault(index, [(0, np.eye(2, 3))])
             else:
                 missing_uv = True
         sets = []
@@ -472,7 +506,7 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
         if "skin" in node:
             file.left_out.add("the skeleton")
         for p in j["meshes"][node["mesh"]]["primitives"] if "mesh" in node else []:
-            surface(p, m, at, part)
+            surface(p, m, at, part, k)
         for child in node.get("children", []):
             walk(child, m, at, part)
 
@@ -482,16 +516,16 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
         stop(model, f"{len(names)} parts, and {MOST_PARTS} is the most. Join some of them")
     for part, k in enumerate(tops):
         walk(k, np.eye(3), np.zeros(3), part)
-    if not order:
+    if not made:
         stop(model, "the file has no triangles")
     # Only advertise an optional SETS chunk when every primitive has UVs.
     # Existing textured materials still require their own coordinates.
     if not missing_uv:
         for k, sets in optional_sets.items():
             made[k].sets = sets
-    elif any(material.sets for material in made.values()):
+    elif any(material.sets for material in made):
         file.left_out.add("UVs on untextured primitives without TEXCOORD_0 (a shared replacement map samples a single point there)")
     elif optional_sets:
         file.left_out.add("incomplete optional texture coordinates")
     whole = {name: np.concatenate(rows) if rows else None for name, rows in columns.items()}
-    return Model(**whole, names=names, materials=[made[k] for k in order], json_materials=[j["materials"][k] if k >= 0 else {} for k in order], pictures=file.pictures, left_out=file.left_out)
+    return Model(**whole, names=names, materials=made, json_materials=json_materials, pictures=file.pictures, left_out=file.left_out)
