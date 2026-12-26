@@ -8,6 +8,7 @@
 [[vk::binding(2, 1)]] DepthTexture2D sky_map : register(t2);
 
 [ForceInline] float sample_sky_depth(float2 uv, float reference_depth) {
+    if (skylight.reserved > 0) return compare_depth(sky_map, uv, reference_depth);
     uint width, height;
     sky_map.GetDimensions(width, height);
     float2 size = float2(width, height), texel = uv * size - 0.5, cell = floor(texel), fraction = texel - cell, inverse = 1 - fraction;
@@ -25,6 +26,7 @@
         SkyDirection sky_direction = skylight.directions[i];
         float3 direction = sky_direction.direction.xyz;
         float facing = dot(normal, direction), weight = smoothstep(0.02, 0.2, abs(facing));
+        if (weight == 0) continue;
         float4 point = float4(position + normal * (skylight.texel * (facing > 0 ? 2.2 - 1.2 * facing : 2.2 * saturate(-normal.y))), 1);
         float3 map_position = float3(dot(sky_direction.x_row, point), dot(sky_direction.y_row, point), dot(sky_direction.depth_row, point));
         float2 border_distance = min(map_position.xy, 1 - map_position.xy);
@@ -32,10 +34,10 @@
         if (border_fade > 0) visibility = lerp(1.0, sample_sky_depth((float2(i % int(cells.x), i / int(cells.x)) + map_position.xy) / cells, map_position.z), border_fade);
         out.all += visibility * weight;
         weight_sum += weight;
-        out.light += visibility * weight * max(facing, 0.0) * lerp(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 1 - pow(1 - direction.y, 2.6));
+        out.light += visibility * weight * max(facing, 0.0) * lerp(sky_colors.horizon.rgb, sky_colors.zenith.rgb, sky_direction.direction.w);
     }
     out.light *= 2.0 / SKY_DIRECTIONS;
-    out.all /= weight_sum;
+    out.all /= max(weight_sum, 1e-6);
     return out;
 }
 
