@@ -68,7 +68,7 @@ play_all() {
 			case $sample in
 			room) options=(--bounce --reflections) ;;
 			forest) options=(--waves --particles --fog --props) ;;
-			mountains) options=(--materials --trees --fog --props) ;;
+			mountains) options=(--materials --trees --fog --props --waves) ;;
 			esac
 		fi
 		workload=
