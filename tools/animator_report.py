@@ -219,7 +219,83 @@ def check_turn(checker, motion, down, target, plot):
     return status
 
 
-def report(checker, path, args, sweep=False, turn=None):
+def check_terrain(checker, motion, drive):
+    """Compare table 8-1 or 8-2 with measured joints, keeping the entire path in the gates."""
+    series, frames, ground = motion["playback"], motion["frames"], motion["ground"]
+    if (drive["fps"] != motion["fps"] or drive["settle"] != series[0]["step"]
+            or len(drive["frames"]) != series[-1]["step"]
+            or any(p.get("ascent_phase") is None for p in series)):
+        print("NOT USABLE. The terrain request log and capture do not match.")
+        return 2
+    flight = drive["stairs"]
+    forward = math.copysign(1, series[-1]["root"][2] - series[0]["root"][2])
+    if flight:
+        direction = "up" if flight["rise"] > 0 else "down"
+        row = "stairs_" + direction
+        label = "MOVE-11"
+        lo = flight["edge"]
+        hi = lo + (flight["count"] - 1) * flight["depth"]
+
+        def inside(point):
+            return lo <= forward * (point[2] - series[0]["root"][2]) <= hi
+    else:
+        direction = "down" if forward > 0 else "up"
+        angle = math.degrees(math.atan2(drive["height"], drive["length"]))
+        # At steeper grades MOVE-10 clamps the posture to the outer recording.
+        if round(angle, 4) != 7.5 and round(angle, 4) < 10:
+            print(f"NOT USABLE. No single recorded comparison for a {angle:.4f}° slope.")
+            return 2
+        row = "slope_" + ("7.5" if round(angle, 4) == 7.5 else "10") + "_" + direction
+        label = f"MOVE-10 {angle:.4f}°"
+
+        def inside(point):
+            return 0 <= drive["ramp_z"] - point[2] <= drive["length"]
+    table = checker["TABLES"][row]
+    values, middle, lean, pitch, clearance = [], [], [], [], []
+    for i, (p, f) in enumerate(zip(series, frames)):
+        _, up, ahead = checker["pelvis_frame"](f["hip_l"], f["hip_r"], f["pelvis"], f["chest"])
+        interior = all(inside(f[name + side]) for side in "lr" for name in ("heel_", "toe_"))
+        if interior:
+            trunk = checker["sub"](f["chest"], f["pelvis"])
+            lean.append(math.degrees(math.atan2(forward * trunk[2], trunk[1])))
+        for sign, side in enumerate("lr"):
+            hip = checker["hip_flexion_deg"](f["hip_" + side], f["knee_" + side], up, ahead)
+            knee = checker["knee_flexion_deg"](f["hip_" + side], f["knee_" + side], f["ankle_" + side])
+            values.append((hip, knee))
+            if interior:
+                middle.append((hip, knee))
+            if not flight or not i or not inside(f["ball_" + side]):
+                continue
+            before = series[i - 1]["ascent_phase"] + 0.5 * sign
+            now = p["ascent_phase"] + 0.5 * sign
+            if int(before) < int(now):
+                pitch.append(checker["foot_pitch_deg"](f["heel_" + side], f["ball_" + side]))
+            if direction == "down":
+                at = table["scalars"]["toe_clearance_at_percent"]["mean"] / 100
+                event = math.floor(now) + at
+                if before < event <= now:
+                    key = "toe_" + side
+                    prior = frames[i - 1][key][1] - ground[i - 1][key]
+                    after = f[key][1] - ground[i][key]
+                    clearance.append(1000 * (prior + (after - prior) * (event - before) / (now - before)))
+    if not middle or (flight and not pitch) or (row == "stairs_down" and not clearance):
+        print("NOT USABLE. Insufficient samples inside the measured terrain.")
+        return 2
+    print(f"  {label} {row}, {len(lean)} frames with both feet inside")
+    for j, key in enumerate(("hip_flexion", "knee_flexion")):
+        ref = max(table["curves"][key]["mean"])
+        print(f"  {key} peak {max(v[j] for v in values):.2f}° entire path, "
+              f"{max(v[j] for v in middle):.2f}° inside, recording {ref:.2f}°")
+    print(f"  trunk against vertical {min(lean):.2f}° to {max(lean):.2f}° inside")
+    if pitch:
+        print(f"  pitch at first landing sample {min(pitch):.2f}° to {max(pitch):.2f}°")
+    if clearance:
+        print(f"  toe clearance at {at:.0%} {min(clearance):.2f} to {max(clearance):.2f} mm, "
+              f"recording {table['scalars']['toe_clearance_mm']['mean']:.2f} mm")
+    return 0
+
+
+def report(checker, path, args, sweep=False, turn=None, drive=None):
     motion = json.loads(path.read_text())
     playback, fps = motion["playback"], motion["fps"]
     print(f"{path}  {motion['kind']}  {len(playback)} frames at {fps} Hz")
@@ -247,6 +323,8 @@ def report(checker, path, args, sweep=False, turn=None):
         status = max(1, status)
     plot = path.with_suffix(".yaw.svg") if args.plot_turns and turn is not None else None
     status = max(status, support(checker, motion, args.intervals, turn, plot))
+    if drive is not None:
+        status = max(status, check_terrain(checker, motion, json.loads(drive.read_text())))
     if args.before_ground:
         heights = {height for ground in motion["ground"] for height in ground.values()}
         if len(motion.get("before_ground", [])) != len(playback) or len(heights) != 1:
@@ -266,17 +344,20 @@ def main():
     parser.add_argument("--sweep", type=Path, action="append", default=[], help="RUN-1 walk_run action")
     parser.add_argument("--turn", nargs=2, action="append", default=[], metavar=("DEGREES", "FILE"),
                         help="MOVE-4/5 stepping turn with signed target in degrees")
+    parser.add_argument("--terrain", nargs=2, action="append", default=[], metavar=("FILE", "DRIVE"),
+                        help="compare the entire path and the slope or stair portion to MOVE-10/11")
     parser.add_argument("--plot-turns", action="store_true", help="write the five measured yaw curves beside each turn")
     parser.add_argument("--intervals", action="store_true", help="show inclusive sole contact and flight frames")
     parser.add_argument("--verbose", action="store_true", help="show every passing gate too")
     parser.add_argument("--before-ground", action="store_true", help="also check the programmed base on flat ground")
     args = parser.parse_args()
-    if not args.files and not args.sweep and not args.turn:
+    if not args.files and not args.sweep and not args.turn and not args.terrain:
         parser.error("supply at least one capture")
     checker = runpy.run_path(str(args.book / "code/check.py"))
     results = [report(checker, path, args) for path in args.files]
     results.extend(report(checker, path, args, True) for path in args.sweep)
     results.extend(report(checker, Path(path), args, turn=float(angle)) for angle, path in args.turn)
+    results.extend(report(checker, Path(path), args, drive=Path(drive)) for path, drive in args.terrain)
     return max(results)
 
 
