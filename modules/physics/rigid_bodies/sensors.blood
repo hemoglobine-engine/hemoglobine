@@ -37,19 +37,48 @@ priv fn SensorVisit.order(visit: SensorVisit, other: SensorVisit) -> std.Orderin
     visit.visitor.order(other.visitor)
 }
 
+// With fast bodies the tree already covers every active visitor's path. Otherwise
+// widen the sensor queries by how far a swept box can extend outside its leaf.
+// Compute this once, on the first sensor, without moving or refitting any leaves.
+priv fn RigidBodies.visitor_margin(bodies: RigidBodies) -> math.Vec3 {
+    let margin = math.Vec3.ZERO
+    if !bodies.swept_slots.is_empty() { return margin }
+    for i in 0..bodies.slots.len() {
+        if !bodies.is_active(i) || bodies.slots[i].body.is_sensor { continue }
+        let bounds = bodies.bounds[i]
+        let swept = bodies.way_box(i)
+        margin = margin.max(bounds.min.sub(swept.min)).max(swept.max.sub(bounds.max))
+    }
+    margin
+}
+
 fn RigidBodies.update_sensors(mut bodies: RigidBodies, mut scratch: Scratch) {
     std.mem.swap(mut bodies.visits, mut bodies.last_visits)
     bodies.visits.clear()
     bodies.crossings.clear()
+    let margin = math.Vec3.ZERO
+    let have_margin = false
     for i in 0..bodies.slots.len() {
         if !bodies.slots[i].is_used { continue }
         let body = bodies.slots[i].body
-        if body.is_sensor { for k in 0..bodies.shapes.part_count(body.shape) { bodies.sense(i, 0, bodies.shapes.moving_part(body, bodies.way_of(i), k), body.filter, mut scratch) } }
+        if !body.is_sensor {
+            let .Compound(id) = body.shape else { continue }
+            if bodies.shapes.compounds[id].sensor_parts.is_empty() { continue }
+        }
+        if !have_margin {
+            margin = bodies.visitor_margin()
+            have_margin = true
+        }
+        if body.is_sensor {
+            for k in 0..bodies.shapes.part_count(body.shape) {
+                bodies.sense(i, 0, bodies.shapes.moving_part(body, bodies.way_of(i), k), body.filter, margin, mut scratch)
+            }
+        }
         let .Compound(id) = body.shape else { continue }
         for k in 0..bodies.shapes.compounds[id].sensor_parts.len() {
             let part = bodies.shapes.compounds[id].sensor_parts[k]
             let .Some(filter) = bodies.shapes.compounds[id].parts[part].sensor else { continue }
-            bodies.sense(i, part, bodies.shapes.listed_moving_part(body, bodies.way_of(i), id, part), filter, mut scratch)
+            bodies.sense(i, part, bodies.shapes.listed_moving_part(body, bodies.way_of(i), id, part), filter, margin, mut scratch)
         }
     }
     bodies.visits.sort_unstable_by { a, b => a.order(b) }
@@ -103,23 +132,26 @@ priv fn holds_visit(visits: [SensorVisit], visit: SensorVisit) -> bool {
     false
 }
 
-priv fn RigidBodies.sense(mut bodies: RigidBodies, sensor: u64, part: u64, own: MovingPart, filter: Filter, mut scratch: Scratch) {
+priv fn RigidBodies.sense(mut bodies: RigidBodies, sensor: u64, part: u64, own: MovingPart, filter: Filter, margin: math.Vec3, mut scratch: Scratch) {
     let place = own.at(1.0)
     let is_awake = bodies.slots[sensor].body.is_awake
-    let box = if is_awake { bodies.shapes.box_of_way(own) } else { bodies.shapes.box_of_part(place) }
+    let own_box = if is_awake { bodies.shapes.box_of_way(own) } else { bodies.shapes.box_of_part(place) }
+    let box = math.Aabb { min: own_box.min.sub(margin), max: own_box.max.add(margin) }
     for other in bodies.tree.search(box, filter.search_mask()) {
         if other == sensor || !filter.meets(bodies.slots[other].body.filter) { continue }
         let visit = SensorVisit { sensor: bodies.handle_at(sensor), part, visitor: bodies.handle_at(other) }
-        let is_settled = !is_awake && !bodies.slots[other].body.is_awake && !bodies.is_changed
+        let can_move = is_awake || bodies.slots[other].body.is_awake
         let was_inside = holds_visit(bodies.last_visits, visit)
-        if is_settled {
+        if !can_move && !bodies.is_changed {
             if was_inside { bodies.visits.push(visit) }
             continue
         }
         scratch.first.set_part(bodies.shapes, place)
         if bodies.overlaps_first(other, mut scratch) {
             bodies.visits.push(visit)
-        } else if !was_inside && bodies.swept_slots.len() > 0 && bodies.passes(own, other, mut scratch) {
+        } else if !was_inside && can_move && bodies.passes(own, other, mut scratch) {
+            // A sensor far from its pivot can pass through a visitor even
+            // when every solid stays below the fast-body threshold.
             bodies.crossings.push(visit)
         }
     }
