@@ -18,8 +18,8 @@ priv fn room_camera(eye: math.Vec3, face: u64) -> camera.Camera {
     camera.Camera { eye, right, up, back, tan_half_fov: 1.0 }
 }
 
-// Capture outside the game frame, after loading and placing the models. This
-// is level setup work: each face is a complete, synchronous offscreen view.
+// Capture between game frames, after placing the models. Keep one scene and
+// sky for the whole set, then publish it only after all GPU work succeeds.
 // Use the scene's linear radiance before film, overlays or auto-exposure. No
 // recursive reflections, temporal joins, or game-specific open-pass draws.
 pub fn Renderer.capture_room_probes(
@@ -38,12 +38,18 @@ pub fn Renderer.capture_room_probes(
     let options = RenderSettings { reflections: .None, ..settings }
     let captures: Vec<platform.Texture> = []
     let probes: Vec<environment_light.RoomProbe> = []
+    let queue = platform.FrameQueue.new()
+    let problem: Option<str> = .None
     renderer.renew_all_shadows()
     for room in rooms {
         let cube = renderer.gpu.create_texture_with(platform.TextureDescriptor {
             format: SCENE_COLOR_FORMAT, w: side, h: side, shape: .Cube, levels: platform.full_level_count(side, side)
         })
         for face in 0..6 {
+            if queue.wait_for_space() is .Some(done) && done.error is .Some(reason) {
+                problem = .Some(reason.clone())
+                break
+            }
             renderer.view.set(room_camera(room.eye, face), sky.sun_direction, 1.0, side, side, 1.0, seconds)
             let frame = renderer.gpu.begin_frame()
             let prepared = renderer.prepare(frame, sky, options, room.eye)
@@ -53,21 +59,39 @@ pub fn Renderer.capture_room_probes(
             let destination = cube.create_view(platform.TextureRange { first: platform.TexturePlace { slice: face } })
             frame.copy_texture(source, destination)
             if face == 5 { frame.generate_mipmaps(cube) }
-            frame.commit(true)
+            let pending = frame.commit_async()
             source.free()
             destination.free()
+            // The first face uses the third upload slot while up to two
+            // game frames are still in flight. Finish it before reusing a
+            // game slot. The remaining faces use the normal two-frame queue.
+            if captures.is_empty() && face == 0 {
+                let done = pending.wait()
+                if done.error is .Some(reason) { problem = .Some(reason.clone()); break }
+            } else { queue.push(move pending) }
         }
+        if problem.is_some() { captures.push(move cube); break }
         probes.push(environment_light.RoomProbe { room, cube: cube.as_ref(), mirror_x: true })
         captures.push(move cube)
     }
+    let remaining = queue.finish()
+    if problem.is_none() { problem = move remaining }
     renderer.view = move saved
     renderer.renew_all_shadows()
     renderer.auto_exposure.reset()
     renderer.antialiasing.reset()
+    if problem is .Some(reason) {
+        for cube in move captures { cube.free() }
+        fail platform.GpuError { message: reason.clone() }
+    }
     let frame = renderer.gpu.begin_frame()
-    let problem: Option<str> = .None
-    renderer.set_room_probes(frame, probes) catch { platform.GpuError { message } => { problem = .Some(message.clone()) } }
-    frame.commit(true)
+    let result = try { renderer.surroundings.light.filter_rooms(renderer.gpu, frame, probes)? }
+    let done = frame.commit_async().wait()
     for cube in move captures { cube.free() }
-    if problem is .Some(reason) { fail platform.GpuError { message: reason.clone() } }
+    let filtered = result?
+    if done.error is .Some(reason) {
+        filtered.free()
+        fail platform.GpuError { message: reason.clone() }
+    }
+    std.mem.replace(mut renderer.reflections.rooms, move filtered).free()
 }
