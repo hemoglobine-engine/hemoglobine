@@ -32,3 +32,66 @@ fn reflection_shader_header() -> platform.ShaderHeader {
     let scene = platform.slang_texture("Texture2D<float4>", "opaque_light", OPAQUE_LIGHT_SLOT)
     platform.ShaderHeader { shader: "flat_renderer_reflections", slang: "${platform.shader_struct<ReflectionData>()}\n$settings\n$rooms\n$scene\n" }
 }
+
+struct ReflectionPass {
+    pipeline: platform.Pipeline
+    rooms: environment_light.RoomProbes
+    opaque: Option<platform.Texture> = .None
+}
+
+fn ReflectionPass.new(gpu: platform.Gpu, library: platform.ShaderLibrary) -> ReflectionPass needs { platform.Rt } fails { platform.GpuError } {
+    let pipeline = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "full_vs", fragment_function: "reflection_fs", color_formats: [SCENE_COLOR_FORMAT] })?
+    ReflectionPass { pipeline, rooms: environment_light.RoomProbes.empty(gpu) }
+}
+
+fn ReflectionPass.prepare(mut pass: ReflectionPass, gpu: platform.Gpu, settings: Option<Reflections>, w: u64, h: u64) needs { platform.Rt } {
+    let .Some(config) = settings else {
+        if pass.opaque.take() is .Some(old) { old.free() }
+        return
+    }
+    assert config.distance.is_finite() && config.distance >= 0.0
+    assert config.thickness.is_finite() && config.thickness > 0.0
+    assert config.max_roughness > 0.0 && config.max_roughness <= 1.0 && config.steps >= 1 && config.steps <= 128
+    if pass.opaque is .Some(texture) && texture.w == w && texture.h == h { return }
+    let opaque = gpu.create_texture(SCENE_COLOR_FORMAT, w, h, true, true, .Private)
+    if std.mem.replace(mut pass.opaque, .Some(move opaque)) is .Some(old) { old.free() }
+}
+
+fn ReflectionPass.light_target(pass: ReflectionPass, light: platform.TextureRef) -> platform.TextureRef {
+    if pass.opaque is .Some(source) { source.as_ref() } else { light }
+}
+
+fn ReflectionPass.bind(pass: ReflectionPass, render: platform.RenderPass, config: Reflections, source: platform.TextureRef) needs { platform.Rt } {
+    let data = ReflectionData {
+        distance: config.distance, thickness: config.thickness, max_roughness: config.max_roughness, steps: config.steps
+        count: pass.rooms.count().to_u32()
+    }
+    assert data.low.len() == environment_light.MAX_ROOMS
+    for index in 0..pass.rooms.count() {
+        let room = pass.rooms.room(index)
+        data.low[index] = platform.float4_from(room.low, room.blend)
+        data.high[index] = platform.float4_from(room.high, 0.0)
+        data.eye[index] = platform.float4_from(room.eye, if pass.rooms.mirror_x(index) { -1.0 } else { 1.0 })
+    }
+    render.set_fragment_value(REFLECTION_SLOT, data)
+    render.set_fragment_texture(ROOM_MAP_SLOT, pass.rooms.texture())
+    render.set_fragment_texture(OPAQUE_LIGHT_SLOT, source)
+}
+
+// Install a level's own captures before prepare. Empty input restores the
+// screen and sky path. Invalid probes leave the current set in place.
+pub fn Renderer.set_room_probes(mut renderer: Renderer, frame: platform.Frame, probes: [environment_light.RoomProbe]) needs { platform.Rt } fails { platform.GpuError } {
+    let filtered = renderer.surroundings.light.filter_rooms(renderer.gpu, frame, probes)?
+    std.mem.replace(mut renderer.reflections.rooms, move filtered).free()
+}
+
+fn Renderer.resolve_reflections(renderer: Renderer, frame: platform.Frame, data: FrameData) needs { platform.Rt } {
+    let .Some(config) = data.settings.reflections else { return }
+    let .Some(source) = renderer.reflections.opaque else { return }
+    let targets = renderer.targets
+    let from = [targets.depth.as_ref(), targets.normal.as_ref(), targets.tint.as_ref(), targets.sky.as_ref(), targets.material.as_ref()]
+    let pass = shader_library.begin_fullscreen_pass(frame, renderer.reflections.pipeline, targets.light.as_ref(), from, "reflections")
+    renderer.bind_frame_lighting(pass, data)
+    renderer.reflections.bind(pass, config, source.as_ref())
+    shader_library.draw_fullscreen(move pass)
+}
