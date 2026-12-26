@@ -14,11 +14,15 @@ Commit `618b2371` passed all 13 steps of the shorter run. Its tree is the same a
 
 Commit `b74cab49` passed all 48 steps, including the same 36 native builds. The shader check grew to 24 Metal libraries and 129 dual-target entries. The scene checker reported two levels and zero faults.
 
-## Third checkpoint in progress
+## Third checkpoint
 
 On `4ec620f2` the expanded check found a missing kind definition for the Hills scene and absent include paths for the Windows editor. The first repair exposed a second problem in the scene checker. Its penetration threshold missed contact between zero-thickness triangles. The repaired checker clips the footprint before measuring the height difference. The Windows check now passes both the MSVC and Clang include paths to the compiler.
 
 The packer compares Metal and SPIR-V entry points, stages and binding slots and checks the Vulkan binaries again after the engine rewrites them. Metal's UI and decal variants read the framebuffer directly. Vulkan uses their blend variants instead. The slot comparison does not verify the types of resources set by a command encoder.
+
+Commit `0af00741` passed all 54 steps. This run included the three Windows x64 executables, all 36 native links, 166 modules, 26 Metal libraries, 135 paired shader entries and 133 rewritten Vulkan modules. The asset tools checked five levels with zero faults, decoded 32 models and 25 textures across four samples, and read ten recordings.
+
+With the packers at `bea07cdd`, the same Outpost executables and shader pack produced arm64 macOS and x64 Windows packages at High quality. The Mac property list and ad hoc signature passed validation. The assets, fonts, shader sources and quality files agreed across platforms. The compiled files matched the input pack, including all 135 SPIR-V files copied into the Windows folder. Windows still needs the Microsoft Visual C++ x64 Redistributable.
 
 ## Limits of these results
 
