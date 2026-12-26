@@ -3,13 +3,31 @@ namespace studio
 // CHECK-7. A two-handed weapon has one parent, two grip marks, and
 // (for the rifle) a seated magazine with no independent hand contact.
 struct WeaponScene {
+    mirrored: bool = false
     gun: u64, trigger: GripMark, support: GripMark
     control: Option<PropGuide>
     aiming: bool, rear: math.Vec3, front: math.Vec3, cheek: u32
     clasp: bool, point: math.Vec3, left: compendium_hand.Hand, right: u32
 }
 
-fn weapon_scene(assets: str, kit: authoring.Kit, clip: animation.Clip) -> Option<WeaponScene> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+// The seated solver already validated its source record in rider_of.
+// Independently recover both grip marks from first-frame playback,
+// in the actual local frame of the held gun. The marks stay fixed.
+priv fn seated_marks(kit: authoring.Kit, clip: animation.Clip, source: first_person_reload.WeaponSource) -> (math.Vec3, math.Vec3) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let right = clip.name == "seat_aim_right"
+    if clip.held.is_empty() || clip.held[0].prop != source.gun || clip.held[0].hand.to_u64() != kit.hand(if right { "l" } else { "r" })? {
+        fail data_tables.make_error("HAND-8: expected seated rifle on the trigger hand")
+    }
+    let pose = rig.rest_pose()
+    clip.pose_with_root(rig, 0.0, clip.roots[0], mut pose)
+    let gun = held_place(rig, pose, clip.held[0]).inverse()
+    let left = gun.point(rig.site_at(pose, rig.site("palm_l")?).p)
+    let other = gun.point(rig.site_at(pose, rig.site("palm_r")?).p)
+    if right { (left, other) } else { (other, left) }
+}
+
+fn weapon_scene(assets: str, kit: authoring.Kit, clip: animation.Clip) -> Option<WeaponScene> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, data_tables.DataError } {
     let name = clip.name.clone()
     if name.contains("/") { fail data_tables.make_error("CHECK-7: invalid clip name $name") }
     let file = "$assets/animation/compendium/$name.json"
@@ -18,13 +36,16 @@ fn weapon_scene(assets: str, kit: authoring.Kit, clip: animation.Clip) -> Option
     let kind = entry.text("kind")?
     let clasp = kind == "pistol_ready" || kind == "pistol_aim" || kind == "down_pistol"
     let action = kind == "clear_jam_pistol" || kind == "clear_jam_rifle"
-    if !action && !clasp && kind != "rifle_aim" && kind != "rifle_ready" { return .None }
+    if !action && !clasp && kind != "rifle_aim" && kind != "rifle_ready" && kind != "seat_aim" { return .None }
     let source: first_person_reload.WeaponSource = data_tables.load(file)?
-    let made = build_weapon(assets, kit, source, name)?
-    match_source_clip(made.clip, clip)?
+    let (fire, forward) = if kind == "seat_aim" { seated_marks(kit, clip, source)? } else {
+        let made = build_weapon(assets, kit, source, name)?
+        match_source_clip(made.clip, clip)?
+        (made.trigger, made.support)
+    }
     let gun = kit.prop(source.gun)?
-    let trigger = GripMark.of(kit.props[gun], made.trigger)?
-    let support = GripMark.of(kit.props[gun], made.support)?
+    let trigger = GripMark.of(kit.props[gun], fire)?
+    let support = GripMark.of(kit.props[gun], forward)?
     if !action && !clasp && trigger.shape == support.shape { fail data_tables.make_error("CHECK-7: expected two separate grips on $name") }
     let rear = if clasp { kit.props[gun].point("sight")?.p } else { math.Vec3.new(0.0, source.rear_y, source.rear_z) }
     let front = if clasp {
@@ -35,9 +56,11 @@ fn weapon_scene(assets: str, kit: authoring.Kit, clip: animation.Clip) -> Option
         rear.add(axis.scale(kit.props[gun].point("muzzle")?.p.sub(rear).dot(axis)))
     } else { math.Vec3.new(0.0, source.front_y, source.front_z) }
     let control: Option<PropGuide> = if action { .Some(PropGuide.load(assets, kit.rig, kit.props[gun], source)?) } else { .None }
+    let mirrored = name == "seat_aim_right"
     .Some(WeaponScene {
-        gun, trigger, support, control, aiming: kind == "rifle_aim" || kind == "pistol_aim", cheek: kit.rig.site("cheek_r")?
-        rear, front, clasp, point: made.support, left: compendium_hand.Hand.of(kit.rig, "l")?, right: kit.rig.hands[kit.hand("r")?].bone
+        gun, trigger, support, control, mirrored, aiming: kind == "rifle_aim" || kind == "pistol_aim" || kind == "seat_aim"
+        cheek: kit.rig.site(if mirrored { "cheek_l" } else { "cheek_r" })?
+        rear, front, clasp, point: forward, left: compendium_hand.Hand.of(kit.rig, "l")?, right: kit.rig.hands[kit.hand("r")?].bone
     })
 }
 
@@ -68,7 +91,8 @@ fn WeaponScene.frame(scene: WeaponScene, kit: authoring.Kit, clip: animation.Cli
                 if scene.aiming {
                     frame.marks.push("\"rear_sight\":${hand_point(at.point(scene.rear))}")
                     frame.marks.push("\"front_sight\":${hand_point(at.point(scene.front))}")
-                    frame.marks.push("\"cheek_r\":${hand_point(kit.rig.site_at(pose, scene.cheek).p)}")
+                    let cheek = if scene.mirrored { "cheek_l" } else { "cheek_r" }
+                    frame.marks.push("\"$cheek\":${hand_point(kit.rig.site_at(pose, scene.cheek).p)}")
                 }
             }
         } else { frame.add_prop(held.prop, kit.props[index], at) }
@@ -79,8 +103,8 @@ fn WeaponScene.frame(scene: WeaponScene, kit: authoring.Kit, clip: animation.Cli
 
 fn WeaponScene.holds(scene: WeaponScene, playing: Playing) -> Vec<CheckedHold> {
     let last = playing.frames - 1
-    let holds: Vec<CheckedHold> = [CheckedHold { hand: "r", thing: "weapon_${scene.trigger.shape}", from: 0, to: last }]
-    if !scene.clasp && !scene.control.is_some() { holds.push(CheckedHold { hand: "l", thing: "weapon_${scene.support.shape}", from: 0, to: last }) }
+    let holds: Vec<CheckedHold> = [CheckedHold { hand: if scene.mirrored { "l" } else { "r" }, thing: "weapon_${scene.trigger.shape}", from: 0, to: last }]
+    if !scene.clasp && !scene.control.is_some() { holds.push(CheckedHold { hand: if scene.mirrored { "r" } else { "l" }, thing: "weapon_${scene.support.shape}", from: 0, to: last }) }
     holds
 }
 
