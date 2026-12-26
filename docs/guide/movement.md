@@ -297,7 +297,29 @@ With `std.tasks.Tasks` in scope, replace the call to `bodies.step` in the exampl
 
 `bodies.solver_dispatch()` describes the most recent step. Check `width`, `contact_batches`, `contact_chunks`, `joint_batches` and `joint_chunks`. A batch is a parallel call. A chunk is a slice the pool can schedule. One worker can execute several slices. The counts cover all sweeps in the step. A sleeping world may skip the solver entirely.
 
-For a repeatable measurement without a game, see the [CPU solver profile](../engine-checkpoints.md#cpu-solver-profile).
+For a repeatable measurement without a game, see the [CPU solver profile](../engine-checkpoints.md#cpu-solver-profile). The rollers in that workload have no cargo.
+
+### Capturing the mixed Crates yard
+
+This optional capture launches Crates. From the engine root, build once and run the same scripted yard twice with matching graphics settings. The comparison measures rigid bodies only. Use a separate frame capture at display scale for the Mac frame-rate target.
+
+```sh
+mkdir -p samples/crates/out
+capture=$(mktemp -d "$PWD/samples/crates/out/phases.XXXXXX")
+blood build crates.main --release -o "$capture/crates"
+cd samples/crates
+env BLOOD_THREADS=1 HEMOGLOBINE_SOLVER_PHASES=1 "$capture/crates" --yard --script "wait 4" 2>"$capture/one.log"
+env -u BLOOD_THREADS HEMOGLOBINE_SOLVER_PHASES=1 "$capture/crates" --yard --script "wait 4" 2>"$capture/pool.log"
+```
+
+Look for `Crates phases samples=120` in both logs. The first 24 fixed steps warm up the yard. The next 120 are reported after shutdown, with the median and 95th percentile in microseconds. Repeat in reverse order to check run-to-run variation. Compare the same step numbers, body and constraint counts before comparing times.
+
+To instrument another scene, call `bodies.set_solver_profiling(true)` once and read `bodies.solver_profile()` after each step. Profiling defaults to off. Each row covers the rigid-body step in nanoseconds.
+
+- `prepare_ns` covers moving solids and initial bounds. `pairs_ns` includes repeated searches after waking neighbours. `pairs` counts candidates from the final search. `contacts_ns` covers solver input, joint setup and contact generation.
+- `grouping_ns` covers constraint grouping and scratch space. `solve_ns` includes integration, parallel work, joins and the serial scatter of results. `scatter_ns` is already part of `solve_ns`.
+- `writeback_ns` covers storing motions and joint results. `finish_ns` includes continuous sweeps, events and sleep. `total_ns` spans the rigid-body step. Cloth, buoyancy setup, fracture processing and rendering occur outside it.
+- `active_threads` counts distinct threads that executed chunks, including the caller if it participated. `least_chunks` and `most_chunks` give the range per participating thread. All three are zero on the serial path. The widest group counts are zero when grouping was skipped. These counts cannot establish simultaneous execution or a match in simulation state.
 
 ## A car to drive
 
