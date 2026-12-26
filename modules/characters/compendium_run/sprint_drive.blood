@@ -7,6 +7,7 @@ struct SprintDrive {
     launch: RunSequence, stop: RunSequence
     started: bool = false, elapsed: f64 = 0.0
     brake: Option<f64> = .None
+    interrupted: Option<RunSequence> = .None
     origin: f64 = 0.0
     down: [bool; 2] = [true; 2]
     pub distance: f64 = 0.0, pub speed: f64 = 0.0
@@ -49,6 +50,7 @@ priv fn RunSequence.prepare_brake(mut seq: RunSequence) {
 
 fn SprintDrive.standing(drive: SprintDrive) -> bool {
     if !drive.started { return true }
+    if drive.interrupted is .Some(seq) { return drive.elapsed >= seq.duration() }
     if drive.brake is .Some(when) { return drive.elapsed >= when + drive.stop.duration() }
     false
 }
@@ -73,12 +75,47 @@ priv fn RunSequence.share(seq: RunSequence, time: f64, side: u64) -> f64 {
     let i = seq.plan.index(time)
     let next = i + (if i % 2 == side { 2 } else { 1 })
     let lift = if next > 1 { marks[next - 2].time + marks[next - 2].contact }
-        else if seq.plan.braking { marks[0].time - seq.gait.flight } else { 0.0 }
+        else if !seq.launching(next) { marks[0].time - seq.gait.flight } else { 0.0 }
     let land = if next < marks.len() { marks[next].time }
         else { seq.plan.duration() + (next - marks.len()).to_f64() * seq.gait.period / 2.0 }
     let s = std.f64.clamp((time - lift) / (land - lift), 0.0, 1.0)
-    if next == 1 && !seq.plan.braking { s *= smooth(s) }
+    if next == 1 && seq.launching(next) { s *= smooth(s) }
     smooth(s)
+}
+
+// MOVE-3, MOVE-8. Keep the pressure already in progress. The first heel
+// whose swing has not begun can target a braking print. Do not finish
+// accelerating to full sprint after an early release.
+priv fn SprintDrive.interrupt(drive: SprintDrive, run: Body, rate: f64) -> Option<RunSequence> fails { data_tables.DataError } {
+    let launch: view RunSequence = drive.launch
+    let plan: view RunApproach = launch.plan
+    let i = plan.index(drive.elapsed)
+    let active = plan.contacts[i]
+    let next = i + (if drive.elapsed < active.time + active.contact { 2u64 } else { 3u64 })
+    if next >= plan.contacts.len() { return .None }
+    let prior = plan.contacts[next - 1]
+    if prior.speed >= animation.RUN_AT.to_f64() { prior.leaving = prior.speed }
+    let entry = prior.leaving
+    let roll = RunGait.new(std.f64.max(RUN_SPEEDS[0], entry), run.sheet, launch.gait.tables, entry > LAST_RUN)?
+    let stop = RunSequence { plan: RunApproach.brake(roll, entry), gait: move roll, rest: launch.rest.clone(), stand_height: launch.stand_height }
+    stop.brake_rolls(run)?
+    stop.balance(run, rate)
+    let contacts: Vec<RunContact> = []
+    let rolls: Vec<RunGait> = []
+    prior.lean_off = stop.plan.contacts[0].lean
+    for j in 0..next {
+        contacts.push(if j + 1 == next { prior } else { plan.contacts[j] })
+        rolls.push(launch.gait.clone())
+    }
+    for mark in stop.plan.contacts {
+        contacts.push(RunContact { time: mark.time + prior.end_time(), z: mark.z + prior.advance(prior.end_time()), ..mark })
+    }
+    for gait in stop.rolls { rolls.push(gait.clone()) }
+    stop.rolls = move rolls
+    stop.plan.contacts = move contacts
+    stop.launch_steps = next
+    stop.gait = launch.gait.clone()
+    .Some(move stop)
 }
 
 fn SprintDrive.step(mut drive: SprintDrive, run: Body, rest: Body, wish: f64, dt: f64) -> animation.StrideFrame fails { data_tables.DataError } {
@@ -89,31 +126,36 @@ fn SprintDrive.step(mut drive: SprintDrive, run: Body, rest: Body, wish: f64, dt
         drive.origin = drive.distance
         drive.elapsed = 0.0
         drive.brake = .None
+        drive.interrupted = .None
+    }
+    if drive.started && drive.brake.is_none() && drive.interrupted.is_none() && wish == 0.0 && drive.elapsed < drive.launch.duration() {
+        drive.interrupted = drive.interrupt(run, 1.0 / dt)?
     }
     let gait: view RunGait = drive.launch.gait
     let launched = drive.launch.duration()
     let old = drive.launch.plan.contacts[drive.launch.plan.contacts.len() - 1]
     let at = old.advance(launched)
-    if drive.started && drive.brake.is_none() && wish == 0.0 {
+    if drive.started && drive.brake.is_none() && drive.interrupted.is_none() && wish == 0.0 {
         let free = std.f64.max(launched, drive.elapsed) + gait.period - gait.contact
         drive.brake = .Some(launched + std.f64.ceil((free - launched) / gait.period) * gait.period)
     }
     if drive.started { drive.elapsed += dt }
     let time = drive.elapsed
-    let beginning = time < launched
+    let beginning = time < launched && drive.interrupted.is_none()
     let brake = drive.brake ?? std.f64.INFINITY
     let braking = time >= brake - (gait.period - gait.contact)
     let end = std.f64.min(time - brake, drive.stop.duration())
     let steady = (time - launched) / gait.period
     let cycle = steady - std.f64.floor(steady)
-    let moment = if beginning { drive.launch.moment(time) } else if braking { drive.stop.moment(end) } else { gait.moment(cycle)? }
-    let (phase, velocity) = if beginning { drive.launch.clock(time) }
+    let moment = if drive.interrupted is .Some(seq) { seq.moment(std.f64.min(time, seq.duration())) } else if beginning { drive.launch.moment(time) } else if braking { drive.stop.moment(end) } else { gait.moment(cycle)? }
+    let (phase, velocity) = if drive.interrupted is .Some(seq) { seq.clock(std.f64.min(time, seq.duration())) } else if beginning { drive.launch.clock(time) }
         else if braking { drive.stop.clock(end) } else { (cycle, speed) }
-    let distance = drive.origin + (if beginning { moment.root.z }
+    let distance = drive.origin + (if beginning || drive.interrupted.is_some() { moment.root.z }
         else if braking { at + (brake - launched) * speed + moment.root.z }
         else { at + (time - launched) * speed })
     let pose = run.sequence_pose(moment)
-    if beginning { drive.launch.hands(rest, mut pose, time) }
+    if drive.interrupted is .Some(seq) { seq.hands(rest, mut pose, time) }
+    if beginning || drive.interrupted.is_some() { drive.launch.hands(rest, mut pose, time) }
     if braking { drive.stop.hands(rest, mut pose, end) }
     let angles = run.rig.angles_of(pose)
     angles[2] += moment.root.z.to_f32()
@@ -126,7 +168,7 @@ fn SprintDrive.step(mut drive: SprintDrive, run: Body, rest: Body, wish: f64, dt
         let planted = !moving || moment.legs[i].stands
         if planted && !drive.down[i] { output.events.push("step_${run.sides[i].name}") }
         let p = std.f64.rem_euclid(phase + i.to_f64() / 2.0, 1.0)
-        let share = if planted { 0.0 } else if beginning { drive.launch.share(time, i) }
+        let share = if planted { 0.0 } else if drive.interrupted is .Some(seq) { seq.share(time, i) } else if beginning { drive.launch.share(time, i) }
             else if braking { drive.stop.share(end, i) } else { smooth((p - gait.duty) / (1.0 - gait.duty)) }
         output.swing.push(share.to_f32())
         output.planted.push(planted)
