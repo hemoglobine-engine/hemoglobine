@@ -1,0 +1,106 @@
+namespace inspect_levels
+
+// Write two new files so both saves have to serialize the level. Saving over a
+// copy could keep the original text even if the writer had lost a field.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let files = std.os.args()
+    if files.is_empty() {
+        std.sys.Stdio.eprintln("Usage: inspect_levels LEVEL.json...")
+        return 2
+    }
+    let root = "out/levels-${std.sys.Clock.wall().ns}"
+    try {
+        if std.sys.Fs.exists(root)? { fail data_tables.make_error("$root already exists") }
+        for i in 0..files.len() { inspect(files[i], "$root/$i")? }
+    } catch {
+        std.sys.IoError { path, kind, .. } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); return 1 }
+        data_tables.DataError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+    }
+    0
+}
+
+priv fn inspect(file: str, root: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, data_tables.DataError } {
+    let level: levels.Level<str, std.json.Value> = levels.Level.load(file)?
+    let folder = stage(level, root)?
+    let first = "$folder/first.json"
+    let second = "$folder/second.json"
+    level.save(first)?
+    let reopened: levels.Level<str, std.json.Value> = levels.Level.load(first)?
+    reopened.save(second)?
+    if std.sys.Fs.read(first)? != std.sys.Fs.read(second)? { fail data_tables.make_error("$file: consecutive saves differ in $folder") }
+
+    // The same comparison the editor uses to keep unchanged rows covers the
+    // authored IDs, local transforms, prefab mappings and overrides, layers,
+    // points, areas, paths, light and object data, regardless of whitespace.
+    let text = level.file_text ?? ""
+    if reopened.to_json(text) != text { fail data_tables.make_error("$file: authored content changed in $first") }
+    compare_instances(level, reopened)?
+    let rows = data_tables.read_json(first)?
+    let changes: u64 = 0
+    if rows.get_view("groups") is .Some(groups) {
+        for i in 0..groups.len() {
+            if groups.at_view(i) is .Some(group) { if group.get_view("changes") is .Some(overrides) { changes += overrides.len() } }
+        }
+    }
+    let report = "$file  objects=${level.objects.len()} groups=${level.groups.len()} links=${level.parent_numbers().len()} prefabs=${level.prefabs.len()} overrides=$changes layers=${level.layers.len()} aside=${level.aside.count()} points=${level.points.len()} areas=${level.areas.len()} paths=${level.paths.len()}"
+    std.sys.Stdio.write_out(std.bytes.of_str("$report  stable in $folder\n"))?
+}
+
+// An instance's children and their resolved world transforms are absent from
+// the file. Check the expanded scene as well as the serialized rows.
+priv fn compare_instances(a: levels.Level<str, std.json.Value>, b: levels.Level<str, std.json.Value>) fails { data_tables.DataError } {
+    if a.objects.len() != b.objects.len() || a.groups.len() != b.groups.len() || a.aside.count() != b.aside.count() {
+        fail data_tables.make_error("${a.file}: expanded counts changed in ${b.file}")
+    }
+    for i in 0..a.objects.len() {
+        let left: view levels.LevelObject<str, std.json.Value> = a.objects[i]
+        let right: view levels.LevelObject<str, std.json.Value> = b.objects[i]
+        if left.id != right.id || left.parent != right.parent || left.origin != right.origin || left.frame() != right.frame() || left.kind != right.kind || left.name != right.name || left.layer != right.layer || left.data.encode() != right.data.encode() {
+            fail data_tables.make_error("${a.file}: object ${left.id.number} changed in ${b.file}")
+        }
+    }
+    for i in 0..a.groups.len() {
+        let left: view levels.Group = a.groups[i]
+        let right: view levels.Group = b.groups[i]
+        if left.id != right.id || left.parent != right.parent || left.origin != right.origin || left.frame() != right.frame() || left.prefab != right.prefab || left.name != right.name || left.layer != right.layer {
+            fail data_tables.make_error("${a.file}: group ${left.id.number} changed in ${b.file}")
+        }
+    }
+}
+
+// Keep the relative paths used by Layout.load, including models shared across
+// sibling projects. Each input gets its own tree under the fresh output root.
+priv fn stage(level: levels.Level<str, std.json.Value>, root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let source = (try std.path.parent_in(std.path.host_flavor(), level.file)).ok() ?? ""
+    let from = if source == "" { "." } else { source }
+    let files: Vec<str> = []
+    if std.sys.Fs.exists("$from/${levels.KINDS_FILE}")? {
+        files.push(levels.KINDS_FILE.clone())
+        let table = levels.KindTable.load("$from/${levels.KINDS_FILE}")?
+        for look in table.looks { if look.body is .Model(path) { if !files.contains(path) { files.push(path.clone()) } } }
+    }
+    if std.sys.Fs.exists("$from/${levels.RULES_FILE}")? { files.push(levels.RULES_FILE.clone()) }
+    let depth: u64 = 0
+    for path in files {
+        if path.contains("\\") || path.contains(":") || path.starts_with("/") { fail data_tables.make_error("Expected a relative project path, got $path") }
+        let up: u64 = 0
+        for part in std.path.normalize(path).split("/") { if part == ".." { up += 1 } }
+        if up > depth { depth = up }
+    }
+    let folder = root.clone()
+    for _ in 0..depth { folder.push("/project") }
+    std.sys.Fs.make_dir_all(folder)?
+    for path in files {
+        let to = std.path.normalize("$folder/$path")
+        if !to.starts_with("$root/") { fail data_tables.make_error("$path leaves the staging folder") }
+        let parent = (try std.path.parent(to)).ok() ?? folder.clone()
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write_atomic(to, std.sys.Fs.read("$from/$path")?)?
+    }
+    if level.prefab_files.len() > 0 { std.sys.Fs.make_dir_all("$folder/${levels.PREFAB_FOLDER}")? }
+    for prefab in level.prefab_files {
+        if levels.prefab_name_problem(prefab.name) is .Some(problem) { fail data_tables.make_error(problem) }
+        std.sys.Fs.write_atomic("$folder/${levels.PREFAB_FOLDER}/${prefab.name}${levels.PREFAB_ENDING}", std.bytes.of_str(prefab.text))?
+    }
+    folder
+}
