@@ -330,6 +330,8 @@ A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`
 
 ### GPU particles
 
+The `forest` sample accepts `--particles` for windblown pollen. Combine it with `--waves` to share the opaque depth copy.
+
 For bursts of lit billboards, include `gpu_particles` and `effects_view.gpu_particle_header()` in the app’s shader files and headers. Make one pool per scene with `effects_view.GpuParticles.new(app.renderer.gpu, app.shaders, 4096)?`. The capacity must be a power of two between 256 and 16384.
 
 ```blood
