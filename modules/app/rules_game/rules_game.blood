@@ -137,6 +137,7 @@ struct Game<S: std.Storable> {
     picture: Picture
     land: Option<TerrainPicture>
     watched: Vec<OptionalWatch>
+    retry_watched: Vec<OptionalWatch> = []
     shake: camera.Shake
     sounds: Sounds
     rooms: RoomZones = RoomZones {}
@@ -182,9 +183,10 @@ priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, m
     let now = app.frame_time.total_seconds
     for event in app.take_save_events() { game.handle_save_event(mut app, rules, event, now) }
     // The editor can hold simulation time still while files change on disk.
-    if !game.watched.is_empty() {
+    if !game.watched.is_empty() || !game.retry_watched.is_empty() {
         let file_time = std.sys.Clock.now().to_f64() * 1.0e-9
         for watch in mut game.watched { watch.update(mut app, file_time) }
+        for watch in mut game.retry_watched { watch.update(mut app, file_time) }
     }
     if app.changed_files.len() > 0 || game.waits_for_level && !game.editor.is_dragging() && !game.editor.has_unsaved_changes() { game.reload_files(mut app, config, rules) }
     game.edit_level(mut app, rules)
@@ -345,7 +347,8 @@ priv fn Game.edit_level<S: std.Storable>(mut game: Game<S>, mut app: application
 // The round goes on with the new level and the new numbers. With a file that has a fault, the old ones stay.
 // Changes of the level that are not saved stay too, and what somebody else has written into its file waits until there are none.
 priv fn Game.reload_files<S: std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>) needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    let check_prefabs = game.waits_for_level || app.changed_files.any({ path => path.ends_with(levels.PREFAB_ENDING) })
+    let watched: Vec<OptionalWatch> = []
+    let check_prefabs = game.waits_for_level || game.file_notice != "" || app.changed_files.any({ path => path.ends_with(levels.PREFAB_ENDING) })
     game.waits_for_level = false
     try {
         let level_path = "${config.folder}/$LEVEL_FILE"
@@ -354,15 +357,20 @@ priv fn Game.reload_files<S: std.Storable>(mut game: Game<S>, mut app: applicati
         // Our own save is already on screen. Keep the undo history.
         if !is_foreign && game.file_notice == "" && app.changed_files.all({ path => path == level_path || path.ends_with(levels.PREFAB_ENDING) }) { return }
         game.waits_for_level = is_foreign && (game.editor.is_dragging() || game.editor.has_unsaved_changes())
-        let new_level: Option<levels.Level<str, std.json.Value>> = if is_foreign && !game.waits_for_level { .Some(load_level(config.folder)?) } else { .None }
-        let files = if new_level is .Some(level) { GameFiles.load_around(config.folder, level)? } else { GameFiles.load_around(config.folder, game.editor.level)? }
+        // Resolve changed sizes and parent transforms on a candidate before
+        // touching the current editor, its history or any live GPU group.
+        let replace = is_foreign && !game.waits_for_level
+        let next = if replace { load_level(config.folder)? } else { game.editor.level.clone() }
+        if !replace {
+            next.layout = levels.Layout.load(level_path)
+            if next.has_relations() && next.layout.problem != "" { fail data_tables.make_error(next.layout.problem) }
+            for fault in next.arrange() { if fault.is_broken { fail data_tables.make_error(fault.message) } }
+        }
+        let files = GameFiles.load_around(config.folder, next)?
         let palette = files.palette()?
-        // The old picture stays until the new models are there.
+        if app.has_harness() { watched = files.linked_files(config.folder, next) }
         let rebuild_land = files.terrain_key != game.files.terrain_key
         let land = if rebuild_land { files.load_ground(mut app, config, game.data_folder)? } else { Option<TerrainPicture>.None }
-        let watched = if !app.has_harness() { Vec<OptionalWatch>.new() }
-            else if new_level is .Some(next) { files.linked_files(config.folder, next) }
-            else { files.linked_files(config.folder, game.editor.level) }
         let models = KindModels.load(mut app, files, config.folder, game.picture.models.number + 1, mut watched) catch {
             std.sys.IoError { path, kind } => {
                 release_ground(land.take())
@@ -373,10 +381,9 @@ priv fn Game.reload_files<S: std.Storable>(mut game: Game<S>, mut app: applicati
                 fail platform.GpuError { message }
             }
         }
-        if new_level is .Some(level) { game.editor.replace_level(level.clone()) }
-        game.editor.set_kinds(move palette, levels.Layout.load(level_path))
-        // Other sizes move what stands by its relations.
-        files.follow(game.editor.level)?
+        let layout = std.mem.replace(mut next.layout, levels.Layout {})
+        if replace { game.editor.replace_level(move next) }
+        game.editor.set_kinds(move palette, move layout)
         if rebuild_land {
             release_ground(game.land.take())
             game.land = move land
@@ -385,14 +392,17 @@ priv fn Game.reload_files<S: std.Storable>(mut game: Game<S>, mut app: applicati
         game.picture.clear(mut app)
         game.picture = Picture.new(mut app, files, move models)
         game.watched = move watched
+        game.retry_watched.clear()
         game.files = move files
         game.round.show_again(rules, game.files.world, game.files.numbers)
         game.file_notice = if game.waits_for_level { "Somebody else has changed ${conflict ?? level_path}. The game keeps its own changes, and reads the file when none of them is unsaved." } else { "" }
         app.log.write(.Info, "Reloaded the level, the kinds and the numbers")
+        return
     } catch {
         data_tables.DataError { message } | platform.GpuError { message } => game.refuse_files(mut app, message)
         std.sys.IoError { kind, path } => game.refuse_files(mut app, "$path: ${kind.message()}")
     }
+    if app.has_harness() { game.retry_watched = retry_links(config, game.editor.level, game.watched, move watched) }
 }
 
 priv fn Game.refuse_files<S: std.Storable>(mut game: Game<S>, mut app: application.App, reason: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
