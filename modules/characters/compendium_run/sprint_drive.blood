@@ -1,0 +1,138 @@
+namespace compendium_run
+
+// Direct sprint command. Keep movement in the forward frame. The
+// pressure solver, contacts, RIG-10 fit and HAND-11 fingers are the
+// same as in studio. Wait for a free landing before entering braking.
+struct SprintDrive {
+    launch: RunSequence, stop: RunSequence
+    started: bool = false, elapsed: f64 = 0.0
+    brake: Option<f64> = .None
+    origin: f64 = 0.0
+    down: [bool; 2] = [true; 2]
+    pub distance: f64 = 0.0, pub speed: f64 = 0.0
+}
+
+fn SprintDrive.new(run: Body, walk: LiveWalk, tables: Tables, speed: f64, rate: f64) -> SprintDrive fails { data_tables.DataError } {
+    let rest = walk.gait.clone()
+    let (_, frame) = WalkDrive.initial(0.0, mut rest)?
+    let stand_height = walk.body.standing_height(rest.body_at(frame))
+    let gait = RunGait.new(speed, run.sheet, tables, true)?
+    run.clear_sprint(mut gait)?
+    let launch = RunSequence { plan: RunApproach.launch(gait), gait: gait.clone(), rest: rest.clone(), stand_height: .Some(stand_height) }
+    launch.balance(run, rate)
+    let stop = RunSequence { plan: RunApproach.stop(gait), gait: move gait, rest: move rest, stand_height: .Some(stand_height) }
+    stop.brake_rolls(run)?
+    stop.balance(run, rate)
+    stop.prepare_brake()
+    SprintDrive { launch: move launch, stop: move stop }
+}
+
+// MOVE-3. During the previous swing, place the braking print at
+// the new destination. Keep both outgoing heels until their lifts.
+// The final RUN-4 flight leads into the first MOVE-8 strike.
+priv fn RunSequence.prepare_brake(mut seq: RunSequence) {
+    let gait: view RunGait = seq.gait
+    let approach: Vec<RunContact> = []
+    let rolls: Vec<RunGait> = []
+    for i in 0..2 {
+        let previous = 1.0 - i.to_f64() / 2.0
+        let off = if i == 1 { seq.plan.contacts[0].lean } else { LEAN }
+        approach.push(RunContact { time: -previous * gait.period, z: -previous * gait.stride, speed: gait.speed, leaving: gait.speed,
+            contact: gait.contact, flight: gait.flight, ahead: gait.ahead, lean: LEAN, lean_off: off })
+        rolls.push(gait.to_owned())
+    }
+    for contact in seq.plan.contacts { approach.push(contact) }
+    for roll in seq.rolls { rolls.push(roll.clone()) }
+    seq.plan.contacts = move approach
+    seq.rolls = move rolls
+}
+
+fn SprintDrive.standing(drive: SprintDrive) -> bool {
+    if !drive.started { return true }
+    if drive.brake is .Some(when) { return drive.elapsed >= when + drive.stop.duration() }
+    false
+}
+
+priv fn RunSequence.clock(seq: RunSequence, time: f64) -> (f64, f64) {
+    let i = seq.plan.index(time)
+    let step = seq.plan.contacts[i]
+    let t = time - step.time
+    let u = std.f64.clamp(t / step.contact, 0.0, 1.0)
+    let flight = if step.flight <= 0.0 { 0.0 } else { std.f64.max(0.0, (t - step.contact) / step.flight) }
+    (i.to_f64() / 2.0 + u * seq.gait.duty + flight * (0.5 - seq.gait.duty), lerp(step.speed, step.leaving, u))
+}
+
+// MOVE-3. Release a locked print from its actual pressure interval.
+// At launch the free foot starts at rest, not halfway through a stride.
+priv fn RunSequence.share(seq: RunSequence, time: f64, side: u64) -> f64 {
+    if time >= seq.plan.duration() {
+        let p = 0.5 + (time - seq.plan.duration()) / seq.rest.period
+        return smooth((p - seq.rest.duty) / (1.0 - seq.rest.duty))
+    }
+    let marks: view Vec<RunContact> = seq.plan.contacts
+    let i = seq.plan.index(time)
+    let next = i + (if i % 2 == side { 2 } else { 1 })
+    let lift = if next > 1 { marks[next - 2].time + marks[next - 2].contact }
+        else if seq.plan.braking { marks[0].time - seq.gait.flight } else { 0.0 }
+    let land = if next < marks.len() { marks[next].time }
+        else { seq.plan.duration() + (next - marks.len()).to_f64() * seq.gait.period / 2.0 }
+    let s = std.f64.clamp((time - lift) / (land - lift), 0.0, 1.0)
+    if next == 1 && !seq.plan.braking { s *= smooth(s) }
+    smooth(s)
+}
+
+fn SprintDrive.step(mut drive: SprintDrive, run: Body, rest: Body, wish: f64, dt: f64) -> animation.StrideFrame fails { data_tables.DataError } {
+    let speed = drive.launch.gait.speed
+    if wish != 0.0 && wish != speed { fail data_tables.make_error("RUN-9: a direct sprint requires its selected speed or a stop") }
+    if drive.standing() && wish > 0.0 {
+        drive.started = true
+        drive.origin = drive.distance
+        drive.elapsed = 0.0
+        drive.brake = .None
+    }
+    let gait: view RunGait = drive.launch.gait
+    let launched = drive.launch.duration()
+    let old = drive.launch.plan.contacts[drive.launch.plan.contacts.len() - 1]
+    let at = old.advance(launched)
+    if drive.started && drive.brake.is_none() && wish == 0.0 {
+        let free = std.f64.max(launched, drive.elapsed) + gait.period - gait.contact
+        drive.brake = .Some(launched + std.f64.ceil((free - launched) / gait.period) * gait.period)
+    }
+    if drive.started { drive.elapsed += dt }
+    let time = drive.elapsed
+    let beginning = time < launched
+    let brake = drive.brake ?? std.f64.INFINITY
+    let braking = time >= brake - (gait.period - gait.contact)
+    let end = std.f64.min(time - brake, drive.stop.duration())
+    let steady = (time - launched) / gait.period
+    let cycle = steady - std.f64.floor(steady)
+    let moment = if beginning { drive.launch.moment(time) } else if braking { drive.stop.moment(end) } else { gait.moment(cycle)? }
+    let (phase, velocity) = if beginning { drive.launch.clock(time) }
+        else if braking { drive.stop.clock(end) } else { (cycle, speed) }
+    let distance = drive.origin + (if beginning { moment.root.z }
+        else if braking { at + (brake - launched) * speed + moment.root.z }
+        else { at + (time - launched) * speed })
+    let pose = run.sequence_pose(moment)
+    if beginning { drive.launch.hands(rest, mut pose, time) }
+    if braking { drive.stop.hands(rest, mut pose, end) }
+    let angles = run.rig.angles_of(pose)
+    angles[2] += moment.root.z.to_f32()
+    let moving = !drive.standing()
+    let output = animation.StrideFrame {
+        angles: move angles, planted: [], swing: [], phase: (phase - std.f64.floor(phase)).to_f32()
+        motion: animation.Root { z: (drive.distance - distance).to_f32() }, walking: false, running: moving
+    }
+    for i in 0..2 {
+        let planted = !moving || moment.legs[i].stands
+        if planted && !drive.down[i] { output.events.push("step_${run.sides[i].name}") }
+        let p = std.f64.rem_euclid(phase + i.to_f64() / 2.0, 1.0)
+        let share = if planted { 0.0 } else if beginning { drive.launch.share(time, i) }
+            else if braking { drive.stop.share(end, i) } else { smooth((p - gait.duty) / (1.0 - gait.duty)) }
+        output.swing.push(share.to_f32())
+        output.planted.push(planted)
+        drive.down[i] = planted
+    }
+    drive.distance = distance
+    drive.speed = velocity
+    output
+}
