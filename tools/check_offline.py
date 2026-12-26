@@ -106,11 +106,17 @@ def main():
     if args.windows_sdk:
         sdk = args.windows_sdk.resolve()
         libs = [sdk / lib / "x86_64" for lib in ("crt/lib", "sdk/lib/ucrt", "sdk/lib/um")]
+        # The editor UI also compiles native Windows sources. Blood and
+        # the host Clang driver use different delimiters for include paths.
+        include = [sdk / "crt/include", *(sdk / "sdk/include" / part for part in ("ucrt", "shared", "um", "winrt"))]
+        windows_env = {"LIB": ";".join(map(str, libs)),
+                       "INCLUDE": ";".join(map(str, include)),
+                       "C_INCLUDE_PATH": os.pathsep.join(map(str, include))}
         for entry in dict.fromkeys(["ai_planning.main", *args.windows_program]):
             name = entry.removesuffix(".main")
             tag = "ai" if entry == "ai_planning.main" else name
             run(f"windows-{tag}", blood, "build", entry, "--target", TARGET, "-o", folder / f"{name}.exe",
-                extra={"LIB": ";".join(map(str, libs))})
+                extra=windows_env)
     if not args.check_only:
         for entry in programs:
             if entry != "check_scenes.main":
