@@ -63,6 +63,28 @@ def muzzle(data, frames):
             f"mouth inset {1000*inset:.6f} mm, error {1000*error:.6f} mm")
 
 
+def bill_aim(data, book):
+    frames, rest = data["frames"], data["rest"]
+    head, neck = map(data["bones"].index, ("head", "neck_1"))
+    charge = data["clip"] == "charge"
+    tilt = math.radians(0 if charge else 20)
+    worst = 0
+    for k, j in [("sites", data["sites"].index(name)) for name in ("mouth", "eye")]:
+        x, y, z = book.sub(rest[k][j], rest["joints"][head])
+        expected = [x, y*math.cos(tilt)-z*math.sin(tilt), y*math.sin(tilt)+z*math.cos(tilt)]
+        error = max(math.dist(expected, book.sub(f[k][j], f["joints"][head])) for f in frames)
+        worst = max(worst, error)
+    if charge:
+        y = [f["joints"][neck][1] for f in frames]
+        height = (max(y)+min(y))*.5
+        reach = sum(math.dist(rest["joints"][j], rest["joints"][j+1]) for j in range(neck, head))
+        for f in frames:
+            x, y, z = f["joints"][neck]
+            target = [x, height, z-math.sqrt(reach**2-(height-y)**2)]
+            worst = max(worst, math.dist(f["joints"][head], target))
+    return worst < .0001, f"task and gaze sites, worst {worst*1000:.6f} mm"
+
+
 def measure(data, book, walk):
     failed = []
 
@@ -149,6 +171,8 @@ def measure(data, book, walk):
           " ".join(f"{k} {1000*x:.6f}" for k, x in err.items()))
     if data["clip"] == "graze":
         check("WORK-3", *muzzle(data, frames))
+    if data["clip"] in ("charge", "chew"):
+        check("Q26/UPPER-4", *bill_aim(data, book))
     if data["clip"] == "alert":
         # Eye and mouth are fixed on the head. Check the complete
         # head frame using the tip and the eye offset, including pitch.
@@ -197,6 +221,15 @@ def main():
         for path in args.dumps:
             print(path)
             data = json.loads(path.read_bytes())
+            if args.faults and data["clip"] in ("charge", "chew"):
+                for name in ("mouth", "eye"):
+                    marker = data["frames"][-1]["sites"][data["sites"].index(name)]
+                    saved = marker[1]
+                    marker[1] += .01
+                    detected = not bill_aim(data, check)[0]
+                    marker[1] = saved
+                    print("WORK-12", name, "caught" if detected else "missed")
+                    bad |= not detected
             if args.faults and data["clip"] == "graze":
                 for name in ("mouth", "head"):
                     f = data["frames"][0]
