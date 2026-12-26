@@ -483,7 +483,7 @@ To drag a thing with the mouse in window pixels, multiply the movement by `Canva
 
 Run `tools/pack_shaders.sh` at the root of the engine. It builds the shader packer, reads the same headers as the renderer, and writes both Metal and SPIR-V to a new folder under `out/`. Give the script a new directory name to choose where the files go. It does not open a GPU or start a sample.
 
-The `compiled_shaders` folder holds the entries that `Shaders.use_packed` reads. The `libraries` folder holds the complete Metal libraries with layout checks. The script compiles those with the Metal compiler and validates each SPIR-V file. A game with extra shader files must still pack its own headers and sources. When a module adds a library, include it in `tools/shader_pack/main.blood` as well.
+The `compiled_shaders` folder holds the generated entries and linked `.metallib` binaries. The `libraries` folder keeps the exact Metal inputs, including layout checks. Each linked filename binds that input to a digest of the binary. Profile builds verify both digests and load the matching library directly. The script also validates each SPIR-V file. A game with extra shader files must still pack its own headers and sources. When a module adds a library, include it in `tools/shader_pack/main.blood` as well.
 
 ## Sun, air, stars and moon
 

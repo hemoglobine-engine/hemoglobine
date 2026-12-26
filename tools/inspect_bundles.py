@@ -46,7 +46,7 @@ def check_resources(project, shaders, resources, quality, mac):
         expect(source, resources / relative)
     if (resources / "quality.txt").read_text().strip() != quality:
         raise SystemExit(f"Expected {quality} in {resources}")
-    suffixes = {".spv", ".metal"} if mac else {".spv"}
+    suffixes = {".spv", ".metal", ".metallib"} if mac else {".spv"}
     packed = [f for f in files(shaders) if f.suffix in suffixes]
     if {f.suffix for f in packed} != suffixes:
         raise SystemExit(f"Missing compiled shaders in {shaders}")

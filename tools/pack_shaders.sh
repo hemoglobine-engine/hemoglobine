@@ -2,10 +2,25 @@
 # Build and check the engine shaders without a GPU, a window or a game.
 # tools/pack_shaders.sh [NEW_OUTPUT_DIRECTORY]
 # tools/pack_shaders.sh --verify COMPILED_SHADERS [INSTALLED_SOURCES]
+# tools/pack_shaders.sh --install STAGED_RESOURCES
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# The editor can be started by Finder with only the system search path.
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
 mkdir -p out
+if [ "${1:-}" = --install ]; then
+    if [ "$#" -ne 2 ] || [ ! -d "$2/shaders" ] || [ -e "$2/compiled_shaders" ] || [ -L "$2/compiled_shaders" ]; then
+        echo "Expected staged Resources with shaders and no preexisting compiled_shaders" >&2
+        exit 2
+    fi
+    scratch=$(mktemp -d out/install-shaders.XXXXXXXX)
+    trap 'rm -rf "$scratch"' EXIT
+    tools/pack_shaders.sh "$scratch/pack"
+    "$scratch/pack/shader_pack" --verify "$2/shaders" "$scratch/pack/compiled_shaders"
+    cp -R "$scratch/pack/compiled_shaders" "$2/compiled_shaders"
+    exit
+fi
 if [ "${1:-}" = --verify ]; then
     if [ "$#" -lt 2 ] || [ "$#" -gt 3 ] || [ ! -d "$2" ] || [ ! -d "${3-shaders}" ]; then
         echo "Usage: tools/pack_shaders.sh --verify COMPILED_SHADERS [INSTALLED_SOURCES]" >&2
@@ -33,7 +48,6 @@ else
 fi
 "$blood" build shader_pack.main --release -o "$output/shader_pack"
 "$output/shader_pack" shaders "$output"
-"$output/shader_pack" --verify shaders "$output/compiled_shaders"
 # A new renderer may use a library outside the default AppConfig.
 for name in $(find modules -name '*.blood' -exec sed -n 's/.*\.library("\([a-zA-Z0-9_]*\)").*/\1/p' {} + | sort -u); do
     if [ ! -s "$output/libraries/$name.metal" ]; then
@@ -42,7 +56,11 @@ for name in $(find modules -name '*.blood' -exec sed -n 's/.*\.library("\([a-zA-
     fi
 done
 # Compile the same joined libraries that the platform sees, including struct size checks.
-find "$output/libraries" -name '*.metal' -print0 | xargs -0 -n 1 -P 4 sh -c 'xcrun metal -Wno-unused-function -Wno-unused-const-variable -c "$1" -o "$1.air"' metal
+find "$output/libraries" -name '*.metal' -print0 | xargs -0 -n 1 -P 4 sh -c '
+    xcrun metal -mmacosx-version-min=14.0 -Wno-unused-function -Wno-unused-const-variable -c "$1" -o "$1.air" &&
+    xcrun metallib "$1.air" -o "$1.metallib"' metal
+"$output/shader_pack" --linked shaders "$output"
+"$output/shader_pack" --verify shaders "$output/compiled_shaders"
 find "$output/compiled_shaders" "$output/vulkan" -name '*.spv' -print0 | xargs -0 -n 1 -P 4 spirv-val --target-env vulkan1.3 --scalar-block-layout
 shopt -s nullglob
 libraries=("$output"/libraries/*.metal)

@@ -76,13 +76,15 @@ In a project with `kinds.json` and `numbers.json`, saving the timeline checks mo
 
 ### Package a macOS app from the command line
 
-Run the engine’s `tools/app.sh` from the game folder. Its first lines list the arguments. It builds `mac_app` with Blood and shares the editor’s steps for files, icon, property list and signature. Both paths include `rules.json`, `terrain.json` and the terrain presets when present. For a single-architecture Blood executable, the app declares the linked macOS deployment target with a minimum of 14.0.
+Run the engine’s `tools/app.sh` from the game folder. Its first lines list the arguments. It builds `mac_app` with Blood and shares the editor’s steps for files, icon, property list and signature. Both paths include `rules.json`, `terrain.json` and the terrain presets when present. The app needs an arm64 slice. Its deployment target is the highest requirement of the staged executable and linked libraries, with a minimum of macOS 14.0. The packer checks the signature before installing the app.
 
-By default, if the app contains Slang shaders, packaging starts the game once with `--pack-shaders`. This mode opens no window, compiles the game’s shaders into the app and exits. The player needs no `slangc`. List the game’s own shaders in `AppConfig.shader_files`.
+Mac build profiles link Metal libraries offline. The packer checks them against the installed sources and generated headers. The app loads those binaries directly and reports a missing or damaged library without falling back to a developer compiler. Regenerate older packs before using them with a profile.
+
+The legacy file-list mode without a profile or a supplied pack can start the game once with `--pack-shaders` to collect project-specific Slang entries. That mode still compiles Metal source on the player's Mac. List the game’s own shaders in `AppConfig.shader_files`.
 
 Use `--quality low`, `medium`, `high` or `highest` to select the editor profile layout. This adds engine shaders and starter fonts and writes `Resources/quality.txt`. Omitting file arguments selects the editor’s project files listed below. Explicit files replace that list. Include any custom shader sources under `shaders/`.
 
-To package without starting the supplied program, pass `--compiled-shaders DIR`. The checks depend on the layout.
+Use a profile or pass `--compiled-shaders DIR` to package without starting the supplied program. The checks for a supplied pack depend on the layout.
 
 - **With `--quality`**, supply the universal engine pack described below. The Mac packer verifies the installed copy against both the current engine and the staged `Resources/shaders` sources before signing. A project override can invalidate an engine pack.
 - **Without `--quality`**, supply the project files explicitly, including the shader source folders. The Mac packer checks that the directory contains both `.metal` and `.spv` files. You must match the game’s sources, entry points and generated headers yourself.
@@ -113,7 +115,7 @@ Both targets include engine shaders, starter fonts and these project files when 
 
 The engine samples also include any shared models, textures or data listed in `tools/sample_assets.tsv`. Each file keeps its path relative to the engine. An independent project with the same name gets its own files only.
 
-The package stores `low`, `medium`, `high` or `highest` in `Resources/quality.txt`. The Mac build uses the game's `--pack-shaders` mode described above. The Windows build uses the offline shader packer below. For custom resource paths, use the command-line packers.
+The package stores `low`, `medium`, `high` or `highest` in `Resources/quality.txt`. The Mac build uses the offline Metal pack described above. The Windows build uses the offline shader packer below. For custom resource paths, use the command-line packers.
 
 ### Pack a Windows folder on macOS
 
