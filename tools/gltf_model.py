@@ -23,7 +23,10 @@ GLOW, GLASS, REFRACTION, GLOSS, MOVED = "KHR_materials_emissive_strength", "KHR_
 EXTENSIONS = {GLOW, GLASS, REFRACTION, GLOSS, MOVED}
 ALPHA_MODES = {"OPAQUE": 0, "MASK": 1, "BLEND": 2}
 WRAPS = {10497: 0, 33648: 1, 33071: 2}
-NEAREST = 9728
+# glTF 2.0 sampler.magFilter and sampler.minFilter. The material renderer
+# uses linear filtering and interpolates between mip levels.
+FILTERS = {9728: "NEAREST", 9729: "LINEAR", 9984: "NEAREST_MIPMAP_NEAREST", 9985: "LINEAR_MIPMAP_NEAREST", 9986: "NEAREST_MIPMAP_LINEAR", 9987: "LINEAR_MIPMAP_LINEAR"}
+MAP_NAMES = ("baseColorTexture", "metallicRoughnessTexture", "normalTexture", "occlusionTexture", "emissiveTexture", "transmissionTexture")
 MOST_PARTS, MOST_SETS = 128, 2
 
 
@@ -91,7 +94,7 @@ def across(n):
 
 
 def has_transparency(data):
-    return data[:4] == b"\x89PNG" and (data[25] in (4, 6) or b"tRNS" in data[:4096])
+    return data[:4] == b"\x89PNG" and len(data) > 25 and (data[25] in (4, 6) or b"tRNS" in data[:4096])
 
 
 class File:
@@ -112,8 +115,16 @@ class File:
                 stop(model, "the file is neither glTF Binary (.glb) nor glTF (.gltf)")
         if not str(self.j.get("asset", {}).get("version", "")).startswith("2."):
             stop(model, "the file is no glTF of version 2")
-        if unknown := set(self.j.get("extensionsRequired", [])) - EXTENSIONS:
-            stop(model, f"the file needs {', '.join(sorted(unknown))}. Export it without compression")
+        self.required = set(self.j.get("extensionsRequired", []))
+        if unknown := self.required - EXTENSIONS:
+            stop(model, f"unsupported required extension(s) {', '.join(sorted(unknown))}. Export without those extensions or bake their effects into the supported maps")
+
+    def entry(self, table, index, label):
+        """glTF references are zero-based. Python would accept a negative index as a different asset."""
+        rows = self.j.get(table, [])
+        if type(index) is not int or not isinstance(rows, list) or not 0 <= index < len(rows) or not isinstance(rows[index], dict):
+            stop(self.model, f"{label} has an invalid reference to {table}[{index}]")
+        return rows[index]
 
     def other_files(self):
         uris = [x["uri"] for x in [*self.j.get("buffers", []), *self.j.get("images", [])] if "uri" in x]
@@ -183,53 +194,98 @@ class File:
             stop(self.model, "the fourth component of TANGENT must be 1 or -1")
         return values
 
-    def picture(self, texture):
+    def picture(self, texture, label):
         """The number of the picture in `pictures`, whose keys are the names of the new files."""
         source = texture.get("source")
         if source is None:
-            stop(self.model, "a texture is neither PNG nor JPEG")
-        image = self.j["images"][source]
-        uri = image.get("uri", "data:")
+            stop(self.model, f"{label} needs a PNG or JPEG source")
+        image = self.entry("images", source, label)
+        uri = image.get("uri")
+        if ("bufferView" in image) == ("uri" in image):
+            stop(self.model, f"{label} needs exactly one image URI or buffer view")
         if "bufferView" in image:
-            view = self.j["bufferViews"][image["bufferView"]]
-            start = view.get("byteOffset", 0)
-            data = bytes(self.buffer(view["buffer"])[start : start + view["byteLength"]])
+            view = self.entry("bufferViews", image["bufferView"], label)
+            self.entry("buffers", view.get("buffer"), label)
+            buffer = self.buffer(view["buffer"])
+            start, length = view.get("byteOffset", 0), view.get("byteLength")
+            if type(start) is not int or type(length) is not int or start < 0 or length < 1 or start + length > len(buffer):
+                stop(self.model, f"{label} image exceeds its buffer")
+            data = bytes(buffer[start : start + length])
         else:
-            data = self.named(uri)
-        name = image.get("name") or "texture" if uri.startswith("data:") else unquote(uri)
+            if not isinstance(uri, str) or not uri:
+                stop(self.model, f"{label} needs an image URI")
+            try:
+                data = self.named(uri)
+            except (IndexError, ValueError):
+                stop(self.model, f"{label} has an invalid image URI")
+        name = image.get("name") or "texture" if uri is None or uri.startswith("data:") else unquote(uri)
         kind = ".png" if data[:4] == b"\x89PNG" else ".jpg" if data[:2] == b"\xff\xd8" else stop(self.model, f"the texture {name} is neither PNG nor JPEG")
         file = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(name).stem) + "_" + hashlib.sha256(data).hexdigest()[:8] + kind
         self.pictures.setdefault(file, data)
         return list(self.pictures).index(file)
 
-    def map(self, info, sets):
-        texture, moved = self.j["textures"][info["index"]], info.get("extensions", {}).get(MOVED, {})
-        sampler = self.j["samplers"][texture["sampler"]] if "sampler" in texture else {}
-        if NEAREST in (sampler.get("magFilter"), sampler.get("minFilter")):
-            self.left_out.add("the filter NEAREST of a texture")
-        number, (x, y), (wide, high) = moved.get("texCoord", info.get("texCoord", 0)), moved.get("offset", (0, 0)), moved.get("scale", (1, 1))
-        c, s = np.cos(moved.get("rotation", 0)), np.sin(moved.get("rotation", 0))
+    def sampler(self, texture, label):
+        sampler = self.entry("samplers", texture["sampler"], label) if "sampler" in texture else {}
+        for key, actual in (("magFilter", 9729), ("minFilter", 9987)):
+            choice = sampler.get(key, actual)
+            if type(choice) is not int or choice not in FILTERS or (key == "magFilter" and choice not in (9728, 9729)):
+                stop(self.model, f"{label} has invalid {key} {choice}")
+            if choice != actual:
+                self.left_out.add(f"{label} {key} {FILTERS[choice]} (uses {FILTERS[actual]})")
+        wraps = []
+        for key in ("wrapS", "wrapT"):
+            mode = sampler.get(key, 10497)
+            if type(mode) is not int or mode not in WRAPS:
+                stop(self.model, f"{label} has invalid {key} {mode}. Choose repeat, mirrored repeat or clamp to edge")
+            wraps.append(WRAPS[mode])
+        return tuple(wraps)
+
+    def map(self, info, sets, label):
+        if not isinstance(info, dict):
+            stop(self.model, f"{label} needs a texture index")
+        texture = self.entry("textures", info.get("index"), label)
+        wraps = self.sampler(texture, label)
+        extensions = info.get("extensions", {})
+        if not isinstance(extensions, dict) or not isinstance(extensions.get(MOVED, {}), dict):
+            stop(self.model, f"{label} needs a {MOVED} object")
+        moved = extensions.get(MOVED, {})
+        number = moved.get("texCoord", info.get("texCoord", 0))
+        if type(number) is not int or number < 0:
+            stop(self.model, f"{label} needs a nonnegative integer texCoord")
+        try:
+            x, y = moved.get("offset", (0, 0))
+            wide, high = moved.get("scale", (1, 1))
+            rotation = moved.get("rotation", 0)
+            values = (x, y, wide, high, rotation)
+            if not all(type(v) in (int, float) for v in values) or not np.isfinite(values).all():
+                stop(self.model, f"{label} needs finite {MOVED} values")
+        except (TypeError, ValueError, OverflowError):
+            stop(self.model, f"{label} needs two offset and scale values and one rotation angle in {MOVED}")
+        c, s = np.cos(rotation), np.sin(rotation)
         # The matrix in the README of the extension has the other sign for the sine, and it does not fit the example there. This one does, and glTF-Sample-Renderer and Blender have it.
         own = np.array([[c * wide, s * high, x], [-s * wide, c * high, y]], float)
         own[own == 0] = 0
         numbers = [other for other, _ in sets]
         if number not in numbers:
             if len(sets) == MOST_SETS:
-                stop(self.model, f"a material uses more than {MOST_SETS} sets of texture coordinates")
+                stop(self.model, f"{label} requests TEXCOORD_{number} after sets {numbers}. Bake the maps onto at most {MOST_SETS} UV sets")
             sets.append((number, own))
             numbers.append(number)
         at = numbers.index(number)
-        return Map(self.picture(texture), at, (WRAPS[sampler.get("wrapS", 10497)], WRAPS[sampler.get("wrapT", 10497)]), self.between(sets[at][1], own))
+        transform = self.between(sets[at][1], own, label)
+        if not np.isfinite(transform).all() or np.abs(transform).max() > np.finfo("<f4").max:
+            stop(self.model, f"{label} transform is out of range")
+        return Map(self.picture(texture, label), at, wraps, transform)
 
-    def between(self, first, own):
+    def between(self, first, own, label):
         """What still moves the coordinates for `own`, when the model holds those that `first` has moved."""
         if np.array_equal(first, own):
             return np.eye(2, 3)
         if abs(np.linalg.det(first[:, :2])) < 1e-12:
-            stop(self.model, "a material scales a texture to nothing")
+            stop(self.model, f"{label} cannot reuse a UV set scaled to zero. Bake the transforms or give it a separate set")
         return (np.vstack([own, [0, 0, 1]]) @ np.linalg.inv(np.vstack([first, [0, 0, 1]])))[:2]
 
-    def material(self, m):
+    def material(self, m, label):
         pbr, more = m.get("pbrMetallicRoughness", {}), m.get("extensions", {})
         glass, gloss, normal, occlusion = more.get(GLASS, {}), more.get(GLOSS, {}), m.get("normalTexture"), m.get("occlusionTexture")
         emission = [x * more.get(GLOW, {}).get("emissiveStrength", 1.0) for x in m.get("emissiveFactor", (0, 0, 0))]
@@ -240,16 +296,23 @@ class File:
             m.get("emissiveTexture") if max(emission) > 0 else None, glass.get("transmissionTexture") if transmission > 0 else None,
         ]
         sets = []
-        maps = [self.map(info, sets) if info else None for info in infos]
+        maps = [self.map(info, sets, f"{label} {name}") if info is not None else None for info, name in zip(infos, MAP_NAMES)]
         # Each material draw binds at most two address mode pairs.
         if len({layer.wraps for layer in maps if layer}) > 2:
-            stop(self.model, "a material uses more than two sampler wrap combinations")
-        if "specularTexture" in gloss or "specularColorTexture" in gloss:
-            self.left_out.add("specular textures")
-        self.left_out |= set(more) - EXTENSIONS
+            details = ", ".join(f"{name} {layer.wraps}" for name, layer in zip(MAP_NAMES, maps) if layer)
+            stop(self.model, f"{label} needs at most two wrapS/wrapT combinations. Found {details} (0 repeat, 1 mirror, 2 clamp)")
+        for name in ("specularTexture", "specularColorTexture"):
+            if name in gloss:
+                if GLOSS in self.required:
+                    stop(self.model, f"{label} requires unsupported {GLOSS}.{name}. Export with specular factors only")
+                self.left_out.add(f"{label} {GLOSS}.{name} (kept factors only)")
+        self.left_out.update(f"{label} {key}" for key in set(more) - EXTENSIONS)
+        alpha = m.get("alphaMode", "OPAQUE")
+        if not isinstance(alpha, str) or alpha not in ALPHA_MODES:
+            stop(self.model, f"{label} alphaMode must be OPAQUE, MASK or BLEND")
         made = Material(
             m.get("name", ""), pbr.get("baseColorFactor", [1, 1, 1, 1]), pbr.get("metallicFactor", 1), pbr.get("roughnessFactor", 1), (normal or {}).get("scale", 1), strength, emission,
-            ALPHA_MODES[m.get("alphaMode", "OPAQUE")], m.get("alphaCutoff", 0.5), m.get("doubleSided", False), transmission, more.get(REFRACTION, {}).get("ior", 1.5),
+            ALPHA_MODES[alpha], m.get("alphaCutoff", 0.5), m.get("doubleSided", False), transmission, more.get(REFRACTION, {}).get("ior", 1.5),
             gloss.get("specularFactor", 1), gloss.get("specularColorFactor", [1, 1, 1]), maps, sets,
         )
         if made.alpha_mode and maps[0] and made.base_color[3] == 1 and transmission == 0 and not has_transparency(list(self.pictures.values())[maps[0].picture]):
@@ -278,9 +341,13 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
         attributes, k = p["attributes"], p.get("material", -1)
         if p.get("mode", 4) != 4:
             stop(model, "a mesh has lines, points or triangle strips. Export it as triangles")
+        source = file.entry("materials", k, f"part {names[part]}") if "material" in p else {}
+        label = f"material {k}" if k >= 0 else "default material"
+        if source.get("name"):
+            label += f" ({source['name']})"
         if k not in made:
             order.append(k)
-            made[k] = None if is_plain else file.material(j["materials"][k] if k >= 0 else {})
+            made[k] = None if is_plain else file.material(source, label)
         material = made[k]
         own = file.array(attributes["POSITION"])
         corners = file.array(p["indices"])[:, 0].astype("<i8") if "indices" in p else np.arange(len(own))
@@ -312,6 +379,9 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
         sets = []
         for number, moved in sources:
             name = f"TEXCOORD_{number}"
+            if name not in attributes:
+                used_by = ", ".join(key for key, layer in zip(MAP_NAMES, material.maps) if layer and sources[layer.set][0] == number)
+                stop(model, f"part {names[part]} lacks {name} for {label} {used_by}. Export that UV set or change the map's texCoord")
             raw = file.vertex_attribute(attributes, name, len(own)).astype(float)
             points = raw @ moved[:, :2].T + moved[:, 2]
             if not np.isfinite(points).all() or np.abs(points).max() > np.finfo("<f4").max:
@@ -375,7 +445,9 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
     if not missing_uv:
         for k, sets in optional_sets.items():
             made[k].sets = sets
-    elif optional_sets and not any(material.sets for material in made.values()):
+    elif any(material.sets for material in made.values()):
+        file.left_out.add("UVs on untextured primitives without TEXCOORD_0 (a shared replacement map samples a single point there)")
+    elif optional_sets:
         file.left_out.add("incomplete optional texture coordinates")
     whole = {name: np.concatenate(rows) if rows else None for name, rows in columns.items()}
     return Model(**whole, names=names, materials=[made[k] for k in order], json_materials=[j["materials"][k] if k >= 0 else {} for k in order], pictures=file.pictures, left_out=file.left_out)

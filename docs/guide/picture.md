@@ -411,12 +411,31 @@ The model file takes over these parts of the glTF file:
 - Metal and smooth materials mirror the sky with its clouds and the ground, and all materials get their light from there. How much of the sky a place sees dims it. With reflections enabled, smooth surfaces can also reflect visible opaque geometry. A local room capture can fill gaps where a screen ray misses.
 - A blended material and glass throw no shadow. Glass gives what is behind it its colour, and rough glass blurs it. Behind a rough glass no other glass shows in what it blurs.
 - The index of refraction and `KHR_materials_specular` count only for glass and blended materials, and the colour of `KHR_materials_specular` not at all. The pictures of single models show only the base colour, without a cut.
-- The tool names what it leaves out: vertex colours, the skeleton, textures of `KHR_materials_specular`, the filter `NEAREST`, other extensions. It warns if a material is cut out or blended and its picture has no transparency.
+- The importer names the material and map when a required UV set is missing or a sampler is invalid. The renderer uses linear magnification and trilinear minification. If a file requests another valid filter, the importer reports the substitution.
+- Optional specular textures keep their factors and produce a warning naming each skipped map. When the file requires `KHR_materials_specular` and uses one of these textures, import stops. Export with factors alone to keep the current format. Vertex colours, the skeleton and other unsupported material extensions also appear in the list of omissions. A cutout or blended texture with no transparency produces a warning.
 - glTF says that a material without a word about metal is metal. A model pack that forgets it looks dark.
 - [The model file](../model_format.md) says what each number means.
 - `ModelInstance.tint` multiplies the texture. `model_renderer.Tint.from_hex(0xff8000)` takes red, green and blue as on the web, and `Tint.new` takes them from 0 to 1. `opacity` works as for each other model.
 - Models with the same picture share one texture file, and a group loads it once. The files are compressed for the graphics card, with mip levels that keep the leaves of a tree dense and a rough surface dull in the distance.
 - A game that loads on another task calls `model_renderer.load_model`, then `model_renderer.load_material_textures`, and gives both to `app.renderer.load_models`.
+
+### From glTF to a packaged material
+
+The imported model stores its own surfaces in [BOD3](../model_format.md#materials). A level places a kind from `kinds.json`. The kind may point to a [shared material](../../modules/scenes/levels/materials.blood) which replaces the embedded surfaces. The Material panel's sphere and the game both apply that file to a mesh before drawing. The sphere uses its own UVs and fixed sky.
+
+| glTF input | Shared file fields | Stored data and renderer behavior |
+|---|---|---|
+| Base colour factor and texture | `color`, `opacity`, `base_color_map` | Linear factor times sRGB BC7 colour. Masked and blended maps retain alpha. Shared colours use sRGB hex |
+| Metal and roughness | `metallic`, `roughness`, `metallic_roughness_map` | Linear BC7 blue and green respectively. Roughness can be baked into the mip chain with normal variance |
+| Tangent-space normal | `normal_scale`, `normal_map` | Linear BC5 red and green. The shader reconstructs Z and scales X and Y |
+| Occlusion | `occlusion_strength`, `occlusion_map` | Linear red in BC4 or the matching packed BC7 surface map |
+| Emission and emissive strength | `emission`, `emission_strength`, `emission_map` | The linear factor includes the strength. The texture uses sRGB BC7 |
+| Alpha and face visibility | `alpha_mode`, `alpha_cutoff`, `double_sided` | Opaque, mask or blend. A positive transmission switches to the glass pass |
+| Transmission | `transmission`, `transmission_map` | Factor times linear BC4 red. Default zero |
+| Index of refraction and specular factors | `ior`, `specular`, `specular_color` | Defaults 1.5, 1 and white. The first two affect glass and blend. The model retains the colour factor but the shader ignores it. Neither specular texture has a slot |
+| Volume | No fields yet | `thicknessFactor`, `thicknessTexture`, `attenuationDistance` and `attenuationColor` have no storage or preview path. Existing glass stays thin with no distance-based absorption |
+
+Imported maps resolve beside the model under `textures/`. Shared maps resolve from the project root. Keep the model and its textures together under `assets/` and the shared file under `materials/` for [automatic packaging](start.md#package-a-game-from-the-editor). A shared material reads the first UV set with repeat wrapping. Its map paths do not carry the source sampler or separate transforms.
 
 ### Preparing a model for a shared material
 
