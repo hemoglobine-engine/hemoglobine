@@ -78,6 +78,7 @@ pub struct RunGait {
     pub speed: f64
     pub sheet: RigSheet
     pub width: f64 = 0.0
+    pub passing: f64 = 0.0
     pub period: f64 = 0.0
     pub stride: f64 = 0.0
     pub duty: f64 = 0.0
@@ -93,24 +94,36 @@ pub struct RunGait {
     priv from: u64 = 0
     priv share: f64 = 0.0
     priv tables: Tables
+    priv sprint: Option<SprintProfile> = .None
 }
 
 // code/run.py hip_yaw: the hip of the landing leg is in front.
 fn hip_yaw(phase: f64) -> f64 { -PELVIS_YAW * std.f64.cos(std.f64.TAU * phase) }
 
 priv fn RunGait.mix(gait: RunGait, list: [f64]) -> f64 { lerp(list[gait.from], list[gait.from + 1], gait.share) }
-priv fn RunGait.hip(gait: RunGait, p: f64) -> f64 { lerp(row(gait.tables.runs[gait.from].hip, p), row(gait.tables.runs[gait.from + 1].hip, p), gait.share) }
-priv fn RunGait.knee(gait: RunGait, p: f64) -> f64 { std.f64.max(MIN_KNEE, lerp(row(gait.tables.runs[gait.from].knee, p), row(gait.tables.runs[gait.from + 1].knee, p), gait.share)) }
+priv fn RunGait.hip(gait: RunGait, p: f64) -> f64 {
+    if gait.sprint is .Some(profile) { return profile.hip(gait.tables.runs[2], p) }
+    lerp(row(gait.tables.runs[gait.from].hip, p), row(gait.tables.runs[gait.from + 1].hip, p), gait.share)
+}
+priv fn RunGait.knee(gait: RunGait, p: f64) -> f64 {
+    if gait.sprint is .Some(profile) { return std.f64.max(MIN_KNEE, profile.knee(gait.tables.runs[2], p)) }
+    std.f64.max(MIN_KNEE, lerp(row(gait.tables.runs[gait.from].knee, p), row(gait.tables.runs[gait.from + 1].knee, p), gait.share))
+}
 priv fn RunGait.sole(gait: RunGait, p: f64) -> f64 { lerp(gait.tables.runs[gait.from].sole(p), gait.tables.runs[gait.from + 1].sole(p), gait.share) }
 
-pub fn RunGait.new(speed: f64, sheet: RigSheet, tables: Tables) -> RunGait fails { data_tables.DataError } {
-    if speed < 2.2 || speed > 5.0 { fail data_tables.make_error("RUN-3: no recording for a run at $speed m/s, only for 2.2 to 5 m/s") }
+pub fn RunGait.new(speed: f64, sheet: RigSheet, tables: Tables, sprint: bool = false) -> RunGait fails { data_tables.DataError } {
+    if !sprint && (speed < 2.2 || speed > 5.0) { fail data_tables.make_error("RUN-3: no recording for a run at $speed m/s, only for 2.2 to 5 m/s") }
     let from: u64 = if speed < 3.5 { 0 } else { 1 }
     let gait = RunGait { speed, sheet, from, share: speed - RUN_SPEEDS[from], tables: tables.clone() }
+    if sprint { gait.share = 1.0 } // last recorded width and foot motion, run_45
     gait.width = gait.mix(PRINT_WIDTHS)
-    gait.period = 2.0 / gait.mix(STRIDE_RATES)
+    gait.period = 2.0 / (if sprint { 0.31 * speed + 1.58 } else { gait.mix(STRIDE_RATES) })
     gait.stride = speed * gait.period // FEET-15
     gait.duty = gait.mix(tables.stance_end)
+    if sprint {
+        gait.duty = 0.78 * std.f64.pow(speed, -0.89) / gait.period // RUN-3 [R5]
+        gait.sprint = .Some(SprintProfile.of(speed, gait.duty, tables.stance_end[2], tables.runs[2])?)
+    }
     gait.contact = gait.duty * gait.period
     gait.flight = gait.period / 2.0 - gait.contact
     let flat: f64 = 1000.0
@@ -173,7 +186,8 @@ priv fn RunGait.foot(gait: RunGait, p: f64) -> WalkFoot {
     let (duty, walk_duty) = (gait.duty, gait.tables.walk_duty)
     let w = if p <= duty { p / duty * walk_duty } else { walk_duty + (p - duty) / (1.0 - duty) * (1.0 - walk_duty) * 0.999999 }
     let walk = gait.tables.walk_foot(w, gait.walk_flat)
-    WalkFoot { error: gait.sole(p) - gait.flat - walk.error, up: walk.up, bend: walk.bend }
+    let at = if gait.sprint is .Some(profile) { profile.phase(p) } else { p }
+    WalkFoot { error: gait.sole(at) - gait.flat - walk.error, up: walk.up, bend: walk.bend }
 }
 
 // FEET-6: the foot turns over the heel, the hinge of the toes, then the tip of the toe.
@@ -181,7 +195,9 @@ priv fn RunGait.foot(gait: RunGait, p: f64) -> WalkFoot {
 pub fn RunGait.stance(gait: RunGait, p: f64) -> FootState {
     let own = gait.sheet
     let foot = gait.foot(p)
-    let pitch = foot.error
+    // RUN-5, FEET-6. A sprint rolls into the flat foot over the ball.
+    // Keep the recorded roll magnitude and reverse the heel-first rotation.
+    let pitch = if gait.sprint.is_some() { -std.f64.abs(foot.error) } else { foot.error }
     if pitch > 0.0 {
         let (s, c) = std.f64.sin_cos(pitch * DEGREE)
         return FootState { hinge_fwd: own.ball_fwd * c - own.hinge_up * s, hinge_up: own.ball_fwd * s + own.hinge_up * c, pitch, toe: std.f64.max(0.0, pitch + foot.bend) }
@@ -213,10 +229,17 @@ fn RunGait.swing_leg(gait: RunGait, p: f64) -> SwingLeg {
     let foot = gait.foot(p)
     let off = gait.foot(gait.duty + 1.0e-6)
     let toe = foot.error + foot.bend + lerp(gait.stance(gait.duty).toe - off.error - off.bend, 0.0, k)
-    let (sw, cw) = std.f64.sin_cos(foot.error * DEGREE)
+    let pitch = foot.error
+    if gait.sprint.is_some() {
+        let end = gait.foot(0.9999999)
+        let contact = gait.stance(0.0)
+        pitch += k * (contact.pitch - end.error)
+        toe += k * (contact.toe - end.error - end.bend)
+    }
+    let (sw, cw) = std.f64.sin_cos(pitch * DEGREE)
     let (st, ct) = std.f64.sin_cos(toe * DEGREE)
     let hinge = up + (own.ball_fwd - own.ankle_fwd) * sw - (own.ankle_up - own.hinge_up) * cw
-    SwingLeg { ahead, up, tip_up: hinge + (own.toe_fwd - own.ball_fwd) * st - own.hinge_up * ct, pitch: foot.error, toe }
+    SwingLeg { ahead, up, tip_up: hinge + (own.toe_fwd - own.ball_fwd) * st - own.hinge_up * ct, pitch, toe }
 }
 
 // RUN-4: the height of the hips in one step, first the contact with a force of one half sine, then free fall.
