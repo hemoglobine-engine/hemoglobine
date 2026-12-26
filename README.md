@@ -77,6 +77,8 @@ A game chooses one of two ways:
 | Outpost | Default | The stock platform changes as supplies arrive and leave |
 | AI planning | Default | Navigation tiles, avoidance, squad cover, radio coordination and a behaviour tree |
 
+For a heavier workload, Forest accepts `--dense` for 16,384 small stones and four outcrops. Crates accepts `--yard` for four conveyors with 96 powered rollers and 12 cargo crates. The [checkpoint guide](docs/engine-checkpoints.md#analysing-measured-frames) explains how to compare worker settings.
+
 The [picture guide](docs/guide/picture.md#graphics-quality) lists graphics settings. Each example keeps its own gameplay and scene setup.
 
 ## Samples

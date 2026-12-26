@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Plays samples without a window and writes pictures and times: tools/checkpoint.sh NAME [--against COMMIT] [--showcase] [SAMPLE]...
+# Plays samples without a window and writes pictures and times: tools/checkpoint.sh NAME [--against COMMIT] [--showcase] [--stress] [SAMPLE]...
 # Only a person starts it. NAME is the folder below out/checkpoints that takes the results, such as 0.
 # --against COMMIT plays the samples of that commit too and compares the pictures of both.
+# --stress selects the dense stone field in Forest and the powered conveyors in Crates.
 # SAMPLE.png is the picture, SAMPLE.txt the times with all workers, and SAMPLE_one_worker.txt those with one worker.
 # It ends with a list of what failed. It needs Blood 0.0.22 ($BLOOD, blood on the PATH, or ~/.blood/bin/blood), and uv to compare.
 set -uo pipefail
@@ -12,17 +13,23 @@ shift
 [[ $name =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ && $name != sources ]] || { echo "Choose a checkpoint name without paths or leading dots" >&2; exit 1; }
 against=
 showcase=false
+stress=false
 samples=()
 while [ $# -gt 0 ]; do
 	case $1 in
 	--showcase) showcase=true ;;
+	--stress) stress=true ;;
 	--against) against=${2:?--against needs a commit}; shift ;;
 	-*) echo "checkpoint.sh: error: there is no option $1" >&2; exit 1 ;;
 	*) samples+=("$1") ;;
 	esac
 	shift
 done
-[ ${#samples[@]} -gt 0 ] || samples=(hello crates forest hills mountains room outpost tactics driving short_story country_roads level_editor widget_gallery starter)
+if [ ${#samples[@]} -eq 0 ]; then
+	if "$stress"; then samples=(crates forest)
+	else samples=(hello crates forest hills mountains room outpost tactics driving short_story country_roads level_editor widget_gallery starter)
+	fi
+fi
 for sample in "${samples[@]}"; do
 	[[ $sample =~ ^[a-zA-Z0-9_]+$ && -f "$engine/samples/$sample/package.blood" ]] || { echo "Unknown sample $sample" >&2; exit 1; }
 done
@@ -40,13 +47,14 @@ play() { perl -e 'alarm shift; exec @ARGV or die' 120 "$@"; }
 
 # play_all SOURCE RESULTS COMMIT
 play_all() {
-	local source=$1 to=$2 sample entry folder steps start_failures=${#failures[@]}
+	local source=$1 to=$2 sample entry folder steps workload start_failures=${#failures[@]}
 	local -a options
 	mkdir -p "$to" || { failures+=("Cannot make $to"); return; }
 	{
 		echo "commit $3"
 		if [ "$source" = "$engine" ] && [ -n "$(git -C "$source" status --porcelain)" ]; then echo "local changes present"; fi
 		echo "showcase $showcase"
+		echo "stress $stress"
 		echo "quality ${HEMOGLOBINE_QUALITY:-scene}"
 		echo "graphics ${HEMOGLOBINE_GRAPHICS:-default}"
 		echo "samples ${samples[*]}"
@@ -63,13 +71,26 @@ play_all() {
 			mountains) options=(--fog --props) ;;
 			esac
 		fi
+		workload=
+		if "$stress"; then
+			case $sample in
+			crates) options+=(--yard); workload="Crates yard step " ;;
+			forest) options+=(--dense); workload="Forest dense placed " ;;
+			esac
+		fi
 		echo "== $sample"
 		mkdir -p "$folder/out"
 		if ! (cd "$source" && "$BLOOD" build "$entry.main" -o "samples/$sample/out/$entry") >"$to/$sample.log" 2>&1; then failures+=("$to: $sample does not build"); continue; fi
 		rm -f "$folder/out/checkpoint.png" "$folder/out/checkpoint_all.txt" "$folder/out/checkpoint_one.txt"
-		(cd "$folder" && unset BLOOD_THREADS && play "./out/$entry" ${options[@]+"${options[@]}"} --script "$steps; shot checkpoint; profile on; wait 1.2; profile checkpoint_all") >>"$to/$sample.log" 2>&1 || failures+=("$to: $sample ended with an error")
+		(cd "$folder" && unset BLOOD_THREADS && play "./out/$entry" ${options[@]+"${options[@]}"} --script "$steps; shot checkpoint; profile on; wait 1.2; profile checkpoint_all") >"$to/${sample}_default.log" 2>&1 || failures+=("$to: $sample ended with an error")
 		mv "$folder/out/checkpoint.png" "$to/$sample.png" 2>/dev/null || failures+=("$to: $sample has no picture")
-		(cd "$folder" && BLOOD_THREADS=1 play "./out/$entry" ${options[@]+"${options[@]}"} --script "$steps; shot checkpoint; profile on; wait 1.2; profile checkpoint_one") >>"$to/$sample.log" 2>&1 || failures+=("$to: $sample ended with an error on one worker")
+		(cd "$folder" && BLOOD_THREADS=1 play "./out/$entry" ${options[@]+"${options[@]}"} --script "$steps; shot checkpoint; profile on; wait 1.2; profile checkpoint_one") >"$to/${sample}_one_worker.log" 2>&1 || failures+=("$to: $sample ended with an error on one worker")
+		cat "$to/${sample}_default.log" "$to/${sample}_one_worker.log" >>"$to/$sample.log"
+		if [ -n "$workload" ]; then
+			for log in "$to/${sample}_default.log" "$to/${sample}_one_worker.log"; do
+				grep -Fq "$workload" "$log" || failures+=("$log has no confirmation of the requested workload")
+			done
+		fi
 		mv "$folder/out/checkpoint.png" "$to/${sample}_one_worker.png" 2>/dev/null || failures+=("$to: $sample has no single-worker picture")
 		mv "$folder/out/checkpoint_all.txt" "$to/$sample.txt" 2>/dev/null || failures+=("$to: $sample has no default profile")
 		mv "$folder/out/checkpoint_one.txt" "$to/${sample}_one_worker.txt" 2>/dev/null || failures+=("$to: $sample has no single-worker profile")
