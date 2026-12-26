@@ -15,26 +15,46 @@ fn Geometry.free(move geometry: Geometry) needs { platform.Rt } {
 
 priv fn multiply(a: math.Vec3, b: math.Vec3) -> math.Vec3 { math.Vec3.new(a.x * b.x, a.y * b.y, a.z * b.z) }
 
-priv fn vertex_color(model: models.Model, index: u32) -> math.Vec3 {
+priv fn vertex_color(model: models.ProbeGeometry, index: u32) -> math.Vec3 {
     if model.tints.is_empty() { return math.Vec3.ONE }
     let tint = model.tints[index.to_u64()]
     math.Vec3.new((tint & 255).to_f32(), (tint >> 8 & 255).to_f32(), (tint >> 16 & 255).to_f32()).scale(1.0 / 255.0)
 }
 
-priv fn add_faces(mut faces: Vec<Face>, mesh: models.Model, transform: math.Mat3, at: math.Vec3, first: u64, count: u64, tint: math.Vec3, emission: math.Vec3) {
+priv fn add_faces(mut faces: Vec<Face>, mesh: models.ProbeGeometry, transform: math.Mat3, at: math.Vec3, first: u64, count: u64, tint: math.Vec3, emission: math.Vec3) {
     for i in 0..(count / 3) {
         let start = first + i * 3
         let (u, v, w) = (mesh.indices[start], mesh.indices[start + 1], mesh.indices[start + 2])
-        let a = at.add(transform.mul_vec3(models.vertex_position(mesh.vertices, u)))
-        let b = at.add(transform.mul_vec3(models.vertex_position(mesh.vertices, v)))
-        let c = at.add(transform.mul_vec3(models.vertex_position(mesh.vertices, w)))
+        let a = at.add(transform.mul_vec3(mesh.positions[u.to_u64()]))
+        let b = at.add(transform.mul_vec3(mesh.positions[v.to_u64()]))
+        let c = at.add(transform.mul_vec3(mesh.positions[w.to_u64()]))
         let average = vertex_color(mesh, u).add(vertex_color(mesh, v)).add(vertex_color(mesh, w)).scale(1.0 / 3.0)
         faces.push(Face { a, b, c, color: multiply(average, tint), emission })
     }
 }
 
-priv fn world_faces(instance: model_renderer.ModelInstance, mesh: models.Model) -> Vec<Face> {
-    let faces: Vec<Face> = []
+priv fn world_faces(mesh: models.Model, source: models.ProbeGeometry, position: math.Vec3, transform: math.Mat3, tint: math.Vec3, glow: math.Vec3) -> Vec<Face> {
+    // Match InstanceBlock.read_instance, including a non-centred model origin.
+    let at = position.add(transform.mul_vec3(mesh.center))
+    let faces: Vec<Face> = Vec.with_capacity(source.indices.len() / 3)
+    if mesh.materials.is_empty() {
+        add_faces(mut faces, source, transform, at, 0, source.indices.len(), tint, glow)
+    } else {
+        for i in 0..mesh.materials.len() {
+            let material: view models.Material = mesh.materials[i]
+            if material.alpha_mode != .Opaque || material.transmission > 0.0 { continue }
+            let range = mesh.material_range(0, i)
+            let factor = math.Vec3.new(material.base_color[0], material.base_color[1], material.base_color[2]).scale(1.0 - material.metallic)
+            add_faces(mut faces, source, transform, at, range.first_index - mesh.lods[0].first_index, range.index_count, multiply(tint, factor), glow.add(material.emission))
+        }
+    }
+    faces
+}
+
+priv fn instance_faces(instance: model_renderer.ModelInstance, mesh: models.Model) -> Vec<Face> fails { platform.GpuError } {
+    let .Some(source) = mesh.probe_geometry else {
+        fail platform.GpuError { message: "Reload ${mesh.name} with keep_probe_geometry enabled before building diffuse probes." }
+    }
     let scale = instance.axis_scale.scale(instance.scale)
     let turn = instance.rotation.to_mat3()
     let transform = math.Mat3.from_cols(turn.x_axis.scale(scale.x), turn.y_axis.scale(scale.y), turn.z_axis.scale(scale.z))
@@ -42,19 +62,16 @@ priv fn world_faces(instance: model_renderer.ModelInstance, mesh: models.Model) 
     let tint = math.Vec3.new(r, g, b)
     let (er, eg, eb) = instance.emissive_color.channels()
     let glow = math.Vec3.new(er, eg, eb).scale(instance.emissive_strength)
-    if mesh.materials.is_empty() {
-        let level = mesh.lods[0]
-        add_faces(mut faces, mesh, transform, instance.position, level.first_index, level.index_count, tint, glow)
-    } else {
-        for i in 0..mesh.materials.len() {
-            let material: view models.Material = mesh.materials[i]
-            if material.alpha_mode != .Opaque || material.transmission > 0.0 { continue }
-            let range = mesh.material_range(0, i)
-            let factor = math.Vec3.new(material.base_color[0], material.base_color[1], material.base_color[2]).scale(1.0 - material.metallic)
-            add_faces(mut faces, mesh, transform, instance.position, range.first_index, range.index_count, multiply(tint, factor), glow.add(material.emission))
-        }
-    }
-    faces
+    world_faces(mesh, source, instance.position, transform, tint, glow)
+}
+
+// Report the extracted opaque triangles and resident CPU payload, without
+// opening a device. Each distinct mesh is placed once at its own origin.
+pub fn inspect_geometry(mesh: models.Model) -> (u64, u64) fails { platform.GpuError } {
+    let .Some(source) = mesh.probe_geometry else { fail platform.GpuError { message: "Missing probe geometry in ${mesh.name}" } }
+    let faces = world_faces(mesh, source, math.Vec3.ZERO, math.Mat3.IDENTITY, math.Vec3.ONE, math.Vec3.ZERO)
+    let bytes = source.positions.len() * std.mem.size_of<math.Vec3>() + (source.indices.len() + source.tints.len()) * std.mem.size_of<u32>()
+    (faces.len(), bytes)
 }
 
 priv fn write_row(mut words: Vec<u32>, v: math.Vec3, w: u32) {
@@ -114,10 +131,10 @@ fn geometry(gpu: platform.Gpu, draws: model_renderer.Renderer, instances: model_
     }
     let parts = std.tasks.par_map_dynamic(selected, 1, { handle =>
         let instance: view model_renderer.ModelInstance = instances.get(handle)
-        world_faces(instance, draws.mesh(instance.model))
+        try { instance_faces(instance, draws.mesh(instance.model))? }
     })
-    let faces: Vec<Face> = []
-    for part in parts { for face in part { faces.push(face) } }
+    let faces: Vec<Face> = Vec.with_capacity(total)
+    for part in move parts { for face in part? { faces.push(face) } }
     let count = faces.len()
     if count == 0 { fail platform.GpuError { message: "The probe scene has no static opaque triangles." } }
     let nodes: Vec<u32> = []
