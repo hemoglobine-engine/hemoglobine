@@ -1,0 +1,184 @@
+namespace studio
+
+// USE-2. Only the axis, diameter and grip sites belong to the
+// scene. The controller sets the vertical speed as on the ladder.
+@derive(std.Json) struct Rope {
+    kind: str, action: str, bottom: f64, top: f64
+    diameter: f64, reach: f64, pitch: f64, speed: f64
+}
+
+fn Rope.at(line: Rope, i: u64) -> f64 {
+    (if i % 2 == 0 { line.bottom } else { line.top }) + (i / 2).to_f64() * line.pitch
+}
+fn Rope.point(line: Rope, y: f64) -> math.Vec3 { math.Vec3.new(0.0, y.to_f32(), -line.reach.to_f32()) }
+fn Rope.segment(line: Rope, lo: f64, hi: f64) -> grip.Prop {
+    let shape = grip.Shape {
+        a: line.point(lo), b: line.point(hi), radius: line.diameter.to_f32() / 2.0
+        half: math.Vec3.ZERO, turn: math.Quat.IDENTITY, is_box: false
+    }
+    grip.Prop { name: "rope", model: "", mass: 0.0, shapes: [shape], points: [], grips: [] }
+}
+fn Rope.full(line: Rope) -> grip.Prop { line.segment(0.0, line.at(2 * DUMPED_STRIDES + 3)) }
+
+// CHECK-7 needs a fixed mark per grip. Partition the same
+// cylinder at midpoints between marks without leaving gaps.
+fn Rope.frame(line: Rope) -> HandFrame {
+    let frame = HandFrame {}
+    let count = if line.speed == 0.0 { 2u64 } else { 2 * DUMPED_STRIDES + 2 }
+    let from = 0.0f64
+    for k in 0..count {
+        let to = if k + 1 == count { line.at(2 * DUMPED_STRIDES + 3) } else { 0.5 * (line.at(k) + line.at(k + 1)) }
+        let tag = "rope_$k"
+        frame.add_prop(tag, line.segment(from, to), armature.Transform.IDENTITY)
+        frame.mark(tag, GripMark { shape: 0, point: line.point(line.at(k)) }, armature.Transform.IDENTITY)
+        from = to
+    }
+    move frame
+}
+
+fn rope_of(assets: str, name: str, clip: animation.Clip) -> Option<Rope> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if clip.name != "rope_grab" && clip.name != "climb_rope" { return .None }
+    if !is_compendium_clip(assets, HUMAN, clip.name)? { return .None }
+    let source = CompendiumSource.load(assets, HUMAN, clip.name)?
+    if source.compiler != "compendium_rope" { return .None }
+    let path = if name.ends_with(".clip") { name.clone() } else { "$assets/animation/built/$name.clip" }
+    if !has_solved_record(assets, HUMAN, clip.name, path)? { fail data_tables.make_error("$name: $NO_SOLVED_RECORD") }
+    let line: Rope = data_tables.load("$assets/${source.files[0]}")?
+    .Some(move line)
+}
+
+struct RopeReach {
+    hand: compendium_hand.Hand, start: compendium_hand.Frame
+    held: first_person_reload.HeldBar, way: compendium_hand.Approach
+    hanging: compendium_hand.Fingers, duration: f64
+}
+
+fn RopeReach.at(plan: RopeReach, u: f64) -> (armature.Transform, compendium_hand.Fingers) {
+    let (current, digits) = plan.way.reach(plan.start, plan.held.frame, plan.hanging, plan.held.digits, u.to_f32())
+    (current.wrist(plan.hand.rest), digits)
+}
+
+// USE-3. Test the actual width at each legal roll and pivot,
+// minimizing the largest RIG-5 share along the HAND-7 path.
+fn Rope.reach_plan(line: Rope, body: compendium_run.Body, initial: armature.Pose, i: u64) -> RopeReach needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let side = body.sides[i]
+    let hand = compendium_hand.Hand.of(rig, side.name)?
+    let start = hand.rest.at(initial.global[hand.wrist.to_u64()])
+    let center = line.point(line.at(i))
+    let width = line.diameter.to_f32()
+    let shoulder = initial.global[side.upper_arm.to_u64()].p
+    let bar = compendium_hand.Bar.of(hand, center, math.Vec3.Y, center.sub(shoulder), width / 2.0)
+    let plan = first_person_reload.HandlePlan { bar, part: 0, width, trigger: false }
+    let rope = line.full()
+    let picked: Option<RopeReach> = .None
+    let best = std.f32.INFINITY
+    let pose = initial.clone()
+    let hanging = hand.relaxed()
+    let open = [14.0f32, 24.0, 28.0] // UPPER-9
+    for d in 1..5 { for k in 0..3 { hanging.flex[d][k] -= open[k] } }
+    for grip in plan.options(hand, rig, rope) {
+        if !grip.grasp.valid() { continue }
+        let (_, cost) = body.brace(mut pose, i, grip.wrist.p, grip.wrist.q)
+        if cost >= best { continue }
+        let way = hand.way_in(grip.digits, width, grip.frame.local(center), .None)?
+        let duration = compendium_hand.reach_time(start.pos.distance(grip.wrist.p), width).to_f64()
+        let trial = RopeReach { hand: hand.clone(), start, held: grip, way, hanging, duration }
+        let score = cost
+        for k in 1..20 {
+            let (wrist, _) = trial.at(k.to_f64() / 20.0)
+            let (_, c) = body.brace(mut pose, i, wrist.p, wrist.q)
+            score = std.f32.max(score, c)
+            if score >= best { break }
+        }
+        if score < best { best = score; picked = .Some(move trial) }
+    }
+    let .Some(result) = picked else { fail data_tables.make_error("HAND-5: no rope grasp for ${side.name}") }
+    std.sys.Stdio.eprintln("  HAND-7: ${side.name}, pivot ${result.held.pivot}, roll ${result.held.roll}, ${result.duration} s, score $best")
+    move result
+}
+
+fn Rope.holds(line: Rope, playing: Playing) -> Vec<CheckedHold> {
+    let holds: Vec<CheckedHold> = []
+    let each = playing.spans / (playing.clip.count - 1)
+    for i in 0..2 {
+        let event = playing.clip.events[i]
+        let from = std.f32.round(event.time / playing.clip.step).to_u64() * each
+        holds.push(CheckedHold { hand: if i == 0 { "l" } else { "r" }, thing: "rope_${i}_0", from, to: playing.frames - 1 })
+    }
+    move holds
+}
+
+fn compile_rope(rig: armature.Skeleton, path: str, table: str, name: str) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, data_tables.DataError } {
+    let line: Rope = data_tables.load(path)?
+    if line.kind != "rope" || line.action != name || name != "rope_grab" || line.speed != 0.0 || line.top <= line.bottom || line.pitch <= line.top - line.bottom || line.reach <= 0.0 || line.diameter <= 0.0 || line.bottom <= 0.0 {
+        fail data_tables.make_error("$name: invalid rope request")
+    }
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let stand = compendium_run.Standing {}
+    let moment = stand.targets(body, gait)?
+    let initial = body.sequence_pose(moment)
+    let hands = [line.reach_plan(body, initial, 0)?, line.reach_plan(body, initial, 1)?]
+    let rate = 2.0 * LEAST_RATE
+    let step = 1.0 / rate
+    let lead = std.f64.ceil(0.2 * rate).to_u64() // USE-1
+    let end_l = lead + std.f64.ceil(hands[0].duration * rate).to_u64()
+    let end_r = end_l + std.f64.ceil(hands[1].duration * rate).to_u64()
+    let stop = end_r + std.f64.ceil(0.1 * rate).to_u64() // HAND-9
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false
+        step: step.to_f32(), width: rig.dofs.len(), count: stop + 1
+        angles: [], roots: [], held: []
+        events: [
+            animation.Event { time: (end_l.to_f64() * step).to_f32(), name: "grip_l" }
+            animation.Event { time: (end_r.to_f64() * step).to_f32(), name: "grip_r" }
+        ]
+        contacts: [animation.Contact { foot, from: 0.0, to: (stop.to_f64() * step).to_f32() } for foot in [0u32, 1u32]]
+    }
+    let worst = 0.0f32
+    let missed = 0.0f64
+    for i in 0..=stop {
+        let t = i.to_f64()
+        let left = (t - lead.to_f64()) / (end_l - lead).to_f64()
+        let right = (t - end_l.to_f64()) / (end_r - end_l).to_f64()
+        let reaches = [hands[0].at(left), hands[1].at(right)]
+        let wrists = [reaches[0].0, reaches[1].0]
+        let eye = rig.site_at(initial, rig.eye).p.y.to_f64()
+        let to_l = compendium_hand.minimum_jerk((t / lead.to_f64()).to_f32()).to_f64()
+        let to_r = compendium_hand.minimum_jerk(((t - end_l.to_f64()) / lead.to_f64()).to_f32()).to_f64()
+        let target = compendium_run.Point { y: eye + to_l * (line.bottom - eye) + to_r * (line.top - line.bottom), z: line.reach }
+        let current = body.grip_pose(moment, target, wrists)
+        for j in 0..2 {
+            let (error, cost) = body.brace(mut current, j, wrists[j].p, wrists[j].q, true)
+            if cost > worst && cost > 1.0 { std.sys.Stdio.eprintln("  UPPER-1: $i $j, cost $cost") }
+            worst = std.f32.max(cost, worst)
+            missed = std.f64.max(error, missed)
+        }
+        let angles = rig.angles_of(current)
+        for j in 0..2 { hands[j].hand.write(rig, reaches[j].1, mut angles) }
+        for angle in angles { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    let rope = line.full()
+    let played = Playing.of(clip, 2.0 * rate)
+    let holds = line.holds(played)
+    let pose = initial.clone()
+    let fitted = true
+    let drift = 0.0f32
+    for i in 0..played.frames {
+        played.pose(rig, i, mut pose)
+        for j in 0..2 {
+            if i < holds[j].from { continue }
+            let hand: view compendium_hand.Hand = hands[j].hand
+            let wrist = pose.global[hand.wrist.to_u64()]
+            drift = std.f32.max(drift, wrist.p.distance(hands[j].held.wrist.p))
+            if !hand.grasp(rig, pose, wrist, rope, 0).valid() { fitted = false }
+        }
+    }
+    let inside = compendium_limits(rig, clip)
+    let overlaps = body.overlaps(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    std.sys.Stdio.eprintln("  HAND-8: grip $fitted, drift ${1000.0 * drift} mm, UPPER-1 miss $missed, cost $worst")
+    (clip.encode(), inside && fitted && drift <= 0.002 && missed <= 0.001 && worst <= 1.0 && overlaps.is_empty())
+}

@@ -112,22 +112,75 @@ def check_steps(source, motion, hands):
           f"top wrist speed {max(peaks):.3f} m/s")
 
 
+def check_grab(source, motion, hands):
+    frames, fps = motion["frames"], motion["fps"]
+    if (source["speed"] or motion["loop"] or hands["fps"] != fps or
+            len(hands["frames"]) != len(frames) or len(hands["holds"]) != 2):
+        raise ValueError("HAND-8: expected one reach and two holds")
+    stride = round(fps / 120)
+    start = round(.2 * fps)
+    stretch, drift, peaks = 0, 0, []
+    for j, side in enumerate("lr"):
+        hold = hands["holds"][j]
+        tag = f"rope_{j}_0"
+        stop = hold["from"]
+        if hold["thing"] != tag or hold["hand"] != side or hold["to"] != len(frames) - 1 or stop <= start:
+            raise ValueError(f"HAND-8: wrong {side} hand hold")
+        mark = (0, source["top" if j else "bottom"], -source["reach"])
+        path = [f["wrist_" + side] for f in frames]
+        for i, (frame, view) in enumerate(zip(frames, hands["frames"])):
+            if math.dist(view[side]["wrist"], path[i]) > 1e-6 or math.dist(mark, view["marks"][tag]) > 1e-6:
+                raise ValueError(f"VIEW-11: {side} at frame {i} moved in world space")
+            shoulder, elbow = frame["shoulder_" + side], frame["elbow_" + side]
+            length = math.dist(shoulder, elbow) + math.dist(elbow, path[i])
+            stretch = max(stretch, math.dist(shoulder, path[i]) / length)
+            if i >= stop:
+                drift = max(drift, math.dist(path[i], path[stop]))
+        distance = math.dist(path[start], path[stop])
+        seconds = 1.75 * (-.306 + .297 * math.log10(distance * 1000) + .65 * source["diameter"])
+        if abs((stop - start) / fps - seconds) > stride / fps:
+            raise ValueError(f"HAND-7: wrong reach duration for {side}")
+        arrival = start + int(.92 * (stop - start))
+        velocity = [math.dist(path[i], path[i + stride]) * fps / stride for i in range(start, arrival - stride + 1)]
+        # Check each phase of the interpolation independently.
+        # FK after angular interpolation has periodic truncation
+        # error even when the exact wrist path is smooth.
+        times = []
+        for offset in range(stride):
+            speeds = velocity[offset::stride]
+            tops = [(v, offset + (i + 1.5) * stride)
+                    for i, (a, v, c) in enumerate(zip(speeds, speeds[1:], speeds[2:])) if a < v >= c]
+            if not 1 <= len(tops) <= 2 or not .25 <= max(tops)[1] / (stop - start) <= .44:
+                raise ValueError(f"HAND-7: {side} wrist peaks {tops}")
+            peaks.append(max(tops)[0])
+            times.append(max(tops)[1])
+        if max(times) - min(times) > stride:
+            raise ValueError(f"HAND-7: {side} peak timing changes between interpolation phases")
+        start = stop
+    if drift > .002 or stretch > .980001:
+        raise ValueError(f"HAND-8: wrist {drift}, reach {stretch}")
+    print(f"{len(frames)} samples, 2 grips, drift {1000 * drift:.4f} mm, reach {100 * stretch:.5f}%, "
+          f"top wrist speed {max(peaks):.3f} m/s")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("motion", type=Path)
-    parser.add_argument("--name", choices=("climb_idle", "climb_ladder", "climb_down"))
+    actions = ("climb_idle", "climb_ladder", "climb_down", "rope_grab")
+    parser.add_argument("--name", choices=actions)
     parser.add_argument("--hands", type=Path)
     args = parser.parse_args()
-    name = args.name or (args.motion.stem if args.motion.stem in {"climb_ladder", "climb_down"} else "climb_idle")
+    name = args.name or (args.motion.stem if args.motion.stem in actions else "climb_idle")
     source = json.loads((ANIMATION / "compendium" / f"{name}.json").read_bytes())
-    if source["kind"] != "ladder" or source["action"] != name:
-        parser.error("missing ladder source")
+    if source["kind"] != ("rope" if name == "rope_grab" else "ladder") or source["action"] != name:
+        parser.error("missing climbing source")
     motion = json.loads(args.motion.read_bytes())
     if name == "climb_idle":
         check_idle(source, motion)
     else:
         hands = args.hands or args.motion.with_suffix(".hands.json")
-        check_steps(source, motion, json.loads(hands.read_bytes()))
+        check = check_grab if name == "rope_grab" else check_steps
+        check(source, motion, json.loads(hands.read_bytes()))
 
 
 if __name__ == "__main__":
