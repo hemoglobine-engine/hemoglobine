@@ -89,3 +89,14 @@ python3 -B tools/compendium_walk.py --book "$BOOK" --request "$D/turn_180_l.requ
 (cd samples/studio && "$T" ./out/studio questions "$D/turn_180_l.clip" "$D/pictures")
 python3 -B tools/compendium.py --book "$BOOK" --runner "$T" --legs --skin "$D/turn_180_l.clip"
 ```
+
+## WORK-2 for the deer walk and trot
+
+Use the hoofed gait from BEAST-1 through BEAST-5 and notes/03 sections 3, 4, 6 and 7. Measure standing hip height and each chain on the deer. The input supplies only travel speed and forward direction. Use the horse rows of BEAST-2 and the shortest periods of their BEAST-3 intervals for the least reach at those speeds. Here LH and RH are the hind feet and LF and RF the front feet. Time is a fraction of the stride.
+
+| Gait | LH | RH | LF | RF | Body and head |
+| --- | --- | --- | --- | --- | --- |
+| Walk | Land at 0 | Land at 0.50 | Land at 0.25 | Land at 0.75 | Pelvis low at each hind landing, withers low at each fore landing. Head follows pelvis. Side bend travels toward the back. |
+| Trot | Land at 0 | Land at 0.50 | Land at 0.47 | Land at 0.97 | Head, withers and pelvis fall together to mid support, then rise toward flight. Spine stays stiff. |
+
+Every landing fixes a print in the world for 0.60 of the walk or 0.45 of the trot. The front leg carries on a straight wrist. The hind knee faces forward and the hock back. In swing fold the distal joints first, reach the proximal peak in mid swing and stretch for landing. BEAST-4 gives the vertical ranges in metres after dividing its millimetres by 1000. FEET-7 limits height before the legs are solved. Use all four contact sites of each hoof on playback. Count the supports, test the timing and travel of every plant including the seam and count the two crests on every stride. Keep the original clip as a control measurement only.
