@@ -82,6 +82,13 @@ def measure(data, chapter, book, gait, speed):
           and math.isclose(-dz, speed * period, rel_tol=1e-6) and dx == yaw == 0,
           f"stride {period:.6f} s, {-dz:.4f} m, {-dz / period:.4f} m/s")
     check("RIG-5", data["limits"], "joint intervals and cones")
+    pairs = data["proximity"]
+    if len(pairs) != len(frames) or not all(math.isfinite(x["gap"]) and x["tested"] > 0 for x in pairs):
+        raise ValueError("UPPER-3 needs capsule pairs for every frame")
+    worst = min(range(len(pairs)), key=lambda i: pairs[i]["gap"])
+    pair = pairs[worst]
+    hits = sum(p["gap"] < 0 for p in pairs)
+    check("UPPER-3", hits == 0, f'{hits} overlaps, minimum {1000*pair["gap"]:.3f} mm at {worst} {pair["first"]} and {pair["second"]}')
     time_checks(check, frames, bones, hip, fps, book)
     offsets = horse_row(chapter, gait)
     duty = offsets[-1]
