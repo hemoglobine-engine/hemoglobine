@@ -1,0 +1,84 @@
+namespace studio
+
+fn rider_of(assets: str, name: str, clip: animation.Clip) -> Option<compendium_run.Rider> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if !clip.name.starts_with("seat_") && !clip.name.starts_with("ride_") { return .None }
+    if !is_compendium_clip(assets, HUMAN, clip.name)? { return .None }
+    let source = CompendiumSource.load(assets, HUMAN, clip.name)?
+    if source.compiler != "compendium_rider" { return .None }
+    let path = if name.ends_with(".clip") { name.clone() } else { "$assets/animation/built/$name.clip" }
+    if !has_solved_record(assets, HUMAN, clip.name, path)? { fail data_tables.make_error("$name: $NO_SOLVED_RECORD") }
+    let ride: compendium_run.Rider = data_tables.load("$assets/${source.files[0]}")?
+    .Some(move ride)
+}
+
+fn rider_supports(ride: compendium_run.Rider, played: Playing) -> str {
+    "${ride.foot_up}"
+}
+
+// Passenger coordinates come from the front crew seat in vehicles.json
+// and seat_layout in vehicle_views.blood. The palms are open in the lap,
+// with no object held. Keep the measured palm sites stationary (UPPER-6).
+priv fn passenger_hands(body: compendium_run.Body, mut pose: armature.Pose, ride: compendium_run.Rider) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    for i in 0..2 {
+        let hand = compendium_hand.Hand.of(rig, body.sides[i].name)?
+        let palm = rig.site("palm_${body.sides[i].name}")?
+        let frame = compendium_hand.Frame.of(hand.right, math.Vec3.ZERO, math.Vec3.NEG_Z, math.Vec3.NEG_Y)
+        let target = frame.wrist(hand.rest)
+        target.p = ride.hand(i).sub(target.q.mul_vec3(rig.sites[palm.to_u64()].local.p))
+        let (error, cost) = body.brace(mut pose, i, target.p, target.q, true)
+        if error > 0.001 || cost > 1.0 { fail data_tables.make_error("UPPER-1: passenger hand $i, miss $error, cost $cost") }
+        body.open_brace(mut pose, hand)
+    }
+    rig.globals(mut pose)
+}
+
+fn compile_rider(rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let ride: compendium_run.Rider = data_tables.load(path)?
+    if ride.kind != "rider" || ride.action != name || name != "seat_ride" || ride.foot_up < 0.0 || ride.seat <= ride.foot_up ||
+            ride.foot_left <= 0.0 || ride.foot_right <= 0.0 || ride.grip_half <= 0.0 {
+        fail data_tables.make_error("$name: invalid rider request")
+    }
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let pose = body.rider_pose(gait, ride, 0.0)
+    passenger_hands(body, mut pose, ride)?
+    let seconds = compendium_run.SEATED_PERIOD
+    let spans = std.f64.ceil(seconds * LEAST_RATE).to_u64()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true
+        step: (seconds / spans.to_f64()).to_f32(), width: rig.dofs.len(), count: spans + 1
+        angles: [], roots: [], events: [], held: []
+        contacts: [animation.Contact { foot, from: 0.0, to: seconds.to_f32() } for foot in [0u32, 1u32]]
+    }
+    for i in 0..=spans {
+        let next = pose.clone()
+        body.breathe_at(mut next, (i % spans).to_f64() / spans.to_f64())?
+        for angle in rig.angles_of(next) { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    let inside = compendium_limits(rig, clip)
+    let played = Playing.of(clip, 2.0 * LEAST_RATE)
+    let palms = [rig.site("palm_l")?, rig.site("palm_r")?]
+    let (base, feet, hands) = (0.0f32, 0.0f32, 0.0f32)
+    let trace: Vec<Vec<f32>> = []
+    for i in 0..played.frames {
+        played.pose(rig, i, mut pose)
+        let root = pose.root.distance(math.Vec3.Y.scale(ride.seat.to_f32()))
+        base = std.f32.max(base, root)
+        let row: Vec<f32> = [pose.root.x, pose.root.y, pose.root.z]
+        for j in 0..2 {
+            let sole = rig.site_at(pose, rig.feet[j].points[1]).p
+            let palm = rig.site_at(pose, palms[j]).p
+            feet = std.f32.max(feet, sole.distance(ride.foot(j)))
+            hands = std.f32.max(hands, palm.distance(ride.hand(j)))
+            for coord in [sole.x, sole.y, sole.z, palm.x, palm.y, palm.z] { row.push(coord) }
+        }
+        trace.push(move row)
+    }
+    if flag("--trace") { std.sys.write_text("$folder/$name.seat.json", std.json.encode(trace))? }
+    let overlaps = body.overlaps(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    std.sys.Stdio.eprintln("  USE-9: ${played.frames} samples, pelvis ${base * 1000.0} mm, ball ${feet * 1000.0} mm, hand ${hands * 1000.0} mm")
+    (clip.encode(), inside && feet < 0.005 && hands < 0.002 && base < 0.001 && overlaps.is_empty())
+}
