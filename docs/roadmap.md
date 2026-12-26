@@ -118,6 +118,7 @@ Vertex buffers:
 | 1 | Streaks or rings | `effects_view` | `effects_view` |
 | 1 | Cells of an area | `indicators` | `area_fill` |
 | 1 | Lines | `line_renderer` | `line_renderer` |
+| 5 | Wave tiling | `water_view` | `lake` |
 | 4 | Corners of the lake | `water_view` | `lake` |
 | 4 | Rain or snow | `weather_view` | `falling_weather` |
 | 2 | Views of the sky light | `skylight` | `falling_weather` |
@@ -137,6 +138,7 @@ Vertex textures:
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
 | 0 | Depth maps of the sky | `skylight` | `falling_weather` |
+| 4 | Wave displacement | `water_view` | `lake` |
 | 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
 
 Fragment buffers:
@@ -151,6 +153,7 @@ Fragment buffers:
 | 1 | Decals | `flat_renderer` | `flat_renderer` |
 | 1, 2, 3 | Lines, style, colours | `line_renderer` | `line_renderer` |
 | 2 | Views of the sky light | `skylight` | `skylight` |
+| 5 | Water absorption, foam and caustics | `water_view` | `lake` |
 | 3 | The lake | `water_view` | `lake` |
 | 3 | Colour of rain or snow | `weather_view` | `falling_weather` |
 | 3 | Light and colours | `portrait` | `portrait` |
@@ -197,6 +200,7 @@ Fragment textures:
 | 0 | Colour texture of a model | `model_renderer` | `model_renderer`, `model_pictures`, `flat_renderer` |
 | 0 | Large picture of a model | `flat_renderer` | `model_pictures` |
 | 1, 2 to 5, 6 to 9 | Ground weights, color and height, normal and roughness | `landscape_view` | `landscape_ground` |
+| 4, 5, 6 | Wave field and opaque color and depth copies | `water_view` | `lake` |
 | 0 | Colours of the ground | `landscape_view` | `landscape_ground` |
 | 0 to 3 | Glyphs, grain, picture, glyphs as distances | `game_ui` | `ui` |
 | 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
@@ -211,6 +215,7 @@ Compute buffers:
 
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
+| 0 | Wave spectrum and time | `water_view` | `water_waves` |
 | 0 | What one dispatch computes | `environment_light` | `environment_light` |
 | 1 | Light on a matt surface, written | `environment_light` | `environment_light` |
 | 0 to 4 | Camera, world bounds, batches, visible rows and indexed draw commands | `model_renderer` | `model_visibility` |
@@ -222,6 +227,7 @@ Compute textures:
 |---|---|---|---|
 | 0 | Light | `flat_renderer` | `flat_renderer_histogram` |
 | 0 to 2 | Written level, source pyramid and camera depth | `model_renderer` | `model_visibility` |
+| 0, 1 | Wave transform output and input | `water_view` | `water_waves` |
 | 0 | One mip level of what is mirrored, or the table, written | `environment_light` | `environment_light` |
 | 1 | The sky in a cube map | `environment_light` | `environment_light` |
 
