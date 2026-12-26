@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Read existing checkpoint reports without starting a game or touching the GPU."""
+from __future__ import annotations
+
 import argparse
 from dataclasses import dataclass
 import math
@@ -11,6 +13,7 @@ import statistics
 class Profile:
     mean: float
     worst: float
+    recording: float | None
     workers: list[float]
     passes: list[tuple[str, float]]
 
@@ -20,6 +23,7 @@ def read_profile(path):
     if not lines or lines[0] != "mean ms, worst ms, allocations in a frame":
         raise ValueError(f"{path} has no profiler heading")
     frame = None
+    recording = None
     workers = []
     passes = []
     gpu = False
@@ -35,6 +39,8 @@ def read_profile(path):
             raise ValueError(f"{path} has invalid times at line {index}")
         if label == "Frame":
             frame = (mean, worst)
+        elif label == "Recording elapsed" and not gpu:
+            recording = mean
         elif label.startswith("Recording on worker "):
             workers.append(mean)
         elif label == "GPU":
@@ -43,7 +49,7 @@ def read_profile(path):
             passes.append((label, mean))
     if not frame or frame[0] <= 0:
         raise ValueError(f"{path} has no positive mean frame time")
-    return Profile(*frame, workers, passes)
+    return Profile(*frame, recording, workers, passes)
 
 
 def report(folder, samples):
@@ -62,6 +68,17 @@ def report(folder, samples):
         slowest = max(normal.passes, key=lambda item: item[1], default=None)
         gpu = f"{slowest[0]} ({slowest[1]:.2f} ms)" if slowest else "unreported"
         print(f"| {name} | {normal.mean:.2f} | {normal.worst:.2f} | {one.mean:.2f} | {one.mean / normal.mean:.2f} | {count} | {gpu} |")
+    measured = [(name, normal.recording, one.recording) for name, normal, one in rows
+                if normal.recording is not None and one.recording is not None]
+    if measured:
+        print("\n| Sample | Recording default ms | Recording one worker ms | One / default |")
+        print("|---|---:|---:|---:|")
+        for name, normal, one in measured:
+            ratio = f"{one / normal:.2f}" if normal and one else "below precision"
+            print(f"| {name} | {normal:.2f} | {one:.2f} | {ratio} |")
+        print("\nRecording elapsed includes planning, command recording and waiting for workers.")
+    else:
+        print("\nNo paired recording wall times were present.")
     ratios = [one.mean / normal.mean for _, normal, one in rows]
     print(f"\nMedian of {len(rows)} paired frame-time ratios is {statistics.median(ratios):.2f}.")
     print("Ratios above one favour the default run. The two runs include GPU work and scheduling differences.")

@@ -9,6 +9,7 @@ engine=$(cd "$(dirname "$0")/.." && pwd)
 export BLOOD=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
 name=${1:?checkpoint.sh: error: the first word names the checkpoint, such as 0}
 shift
+[[ $name =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ && $name != sources ]] || { echo "Choose a checkpoint name without paths or leading dots" >&2; exit 1; }
 against=
 showcase=false
 samples=()
@@ -22,7 +23,12 @@ while [ $# -gt 0 ]; do
 	shift
 done
 [ ${#samples[@]} -gt 0 ] || samples=(hello crates forest hills mountains room outpost tactics driving short_story country_roads level_editor widget_gallery starter)
+for sample in "${samples[@]}"; do
+	[[ $sample =~ ^[a-zA-Z0-9_]+$ && -f "$engine/samples/$sample/package.blood" ]] || { echo "Unknown sample $sample" >&2; exit 1; }
+done
 results=$engine/out/checkpoints/$name
+mkdir -p "$engine/out/checkpoints" || exit 1
+mkdir "$results" || { echo "Choose a fresh checkpoint name to keep previous results." >&2; exit 1; }
 failures=()
 
 # What each sample does before its picture. The starter waits for a key at its title.
@@ -32,11 +38,19 @@ entry_of() { case $1 in level_editor) echo level_editor_sample ;; *) echo "$1" ;
 # A sample that hangs is stopped after two minutes.
 play() { perl -e 'alarm shift; exec @ARGV or die' 120 "$@"; }
 
-# play_all SOURCE RESULTS
+# play_all SOURCE RESULTS COMMIT
 play_all() {
-	local source=$1 to=$2 sample entry folder steps
+	local source=$1 to=$2 sample entry folder steps start_failures=${#failures[@]}
 	local -a options
-	mkdir -p "$to"
+	mkdir -p "$to" || { failures+=("Cannot make $to"); return; }
+	{
+		echo "commit $3"
+		if [ "$source" = "$engine" ] && [ -n "$(git -C "$source" status --porcelain)" ]; then echo "local changes present"; fi
+		echo "showcase $showcase"
+		echo "quality ${HEMOGLOBINE_QUALITY:-scene}"
+		echo "graphics ${HEMOGLOBINE_GRAPHICS:-default}"
+		echo "samples ${samples[*]}"
+	} > "$to/capture.txt"
 	for sample in "${samples[@]}"; do
 		entry=$(entry_of "$sample")
 		folder=$source/samples/$sample
@@ -53,13 +67,14 @@ play_all() {
 		mkdir -p "$folder/out"
 		if ! (cd "$source" && "$BLOOD" build "$entry.main" -o "samples/$sample/out/$entry") >"$to/$sample.log" 2>&1; then failures+=("$to: $sample does not build"); continue; fi
 		rm -f "$folder/out/checkpoint.png" "$folder/out/checkpoint_all.txt" "$folder/out/checkpoint_one.txt"
-		(cd "$folder" && play "./out/$entry" ${options[@]+"${options[@]}"} --script "$steps; shot checkpoint; profile on; wait 1.2; profile checkpoint_all") >>"$to/$sample.log" 2>&1 || failures+=("$to: $sample ended with an error")
-		(cd "$folder" && BLOOD_THREADS=1 play "./out/$entry" ${options[@]+"${options[@]}"} --script "$steps; profile on; wait 1.2; profile checkpoint_one") >>"$to/$sample.log" 2>&1 || failures+=("$to: $sample ended with an error on one worker")
+		(cd "$folder" && unset BLOOD_THREADS && play "./out/$entry" ${options[@]+"${options[@]}"} --script "$steps; shot checkpoint; profile on; wait 1.2; profile checkpoint_all") >>"$to/$sample.log" 2>&1 || failures+=("$to: $sample ended with an error")
 		mv "$folder/out/checkpoint.png" "$to/$sample.png" 2>/dev/null || failures+=("$to: $sample has no picture")
+		(cd "$folder" && BLOOD_THREADS=1 play "./out/$entry" ${options[@]+"${options[@]}"} --script "$steps; shot checkpoint; profile on; wait 1.2; profile checkpoint_one") >>"$to/$sample.log" 2>&1 || failures+=("$to: $sample ended with an error on one worker")
+		mv "$folder/out/checkpoint.png" "$to/${sample}_one_worker.png" 2>/dev/null || failures+=("$to: $sample has no single-worker picture")
 		mv "$folder/out/checkpoint_all.txt" "$to/$sample.txt" 2>/dev/null || failures+=("$to: $sample has no default profile")
 		mv "$folder/out/checkpoint_one.txt" "$to/${sample}_one_worker.txt" 2>/dev/null || failures+=("$to: $sample has no single-worker profile")
 	done
-	if [ "${#failures[@]}" -eq 0 ]; then
+	if [ "${#failures[@]}" -eq "$start_failures" ]; then
 		python3 -I "$engine/tools/profile_pairs.py" "$to" "${samples[@]}" > "$to/timings.md" || failures+=("$to: invalid timing report")
 	fi
 }
@@ -70,9 +85,9 @@ if [ -n "$against" ]; then
 	if [ ! -d "$old" ]; then
 		mkdir -p "$old.part" && git -C "$engine" archive "$commit" | tar -x -C "$old.part" && mv "$old.part" "$old" || exit 1
 	fi
-	play_all "$old" "$results/before"
+	play_all "$old" "$results/before" "$commit"
 fi
-play_all "$engine" "$results"
+play_all "$engine" "$results" "$(git -C "$engine" rev-parse HEAD)"
 if [ -n "$against" ]; then
 	"$engine/tools/compare_pictures.py" "$results/before" "$results" | tee "$results/differences.txt" || failures+=("$results: picture comparison failed")
 fi
