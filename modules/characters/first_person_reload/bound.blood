@@ -1,0 +1,287 @@
+namespace first_person_reload
+
+// TASK: restrained wrists. The back of the left hand rests against
+// the loin. The right hand follows the moving left palm. All four
+// landmarks are independent measured sites on the human skeleton.
+@derive(Copy) priv struct DorsalPair { inner: u32, outer: u32, a: u32, b: u32 }
+
+priv fn dorsal_goal(rig: armature.Skeleton, pose: armature.Pose, back: u32, target: u32, roll: f32, tilt: f32 = 0.0) -> armature.Transform {
+    let local = rig.sites[back.to_u64()].local
+    let at = rig.site_at(pose, target)
+    let normal = at.turn(math.Vec3.Z)
+    let up = math.Quat.from_axis_angle(normal, roll).mul_vec3(at.turn(math.Vec3.Y))
+    let q = compendium_run.turn_onto(local.turn(math.Vec3.NEG_Z), local.turn(math.Vec3.Y), normal, up)
+    let axis = q.mul_vec3(local.turn(math.Vec3.X))
+    let wrist = math.Quat.from_axis_angle(axis, tilt).mul(q).normalize_or_identity()
+    armature.Transform { p: at.p.sub(wrist.mul_vec3(local.p)), q: wrist }
+}
+
+// GATE-14 measures a forearm's midpoint and wrist against the
+// hip-to-shoulder centreline. Compute the depth on the full segment.
+priv fn forearm_depth(body: compendium_run.Body, pose: armature.Pose, index: u64) -> f32 {
+    let l: view compendium_run.Side = body.sides[0]
+    let r: view compendium_run.Side = body.sides[1]
+    let base = pose.global[l.thigh.to_u64()].p.lerp(pose.global[r.thigh.to_u64()].p, 0.5)
+    let chest = pose.global[l.upper_arm.to_u64()].p.lerp(pose.global[r.upper_arm.to_u64()].p, 0.5)
+    let limb: view armature.Limb = body.rig.limbs[index]
+    let elbow = pose.global[limb.joint.to_u64()].p
+    let wrist = pose.global[limb.end.to_u64()].p
+    let (s, t) = body_measure.closest_shares(base, chest, elbow, wrist)
+    (0.07 + 0.023) * body.sheet.height.to_f32() - base.lerp(chest, s).distance(elbow.lerp(wrist, t))
+}
+
+@derive(Copy) priv struct DorsalPose {
+    miss: f32 = 0.0, depth: f32 = 0.0, strain: f32 = 0.0, reach: f32 = 0.0
+}
+
+priv fn DorsalPose.put(mut result: DorsalPose, body: compendium_run.Body, mut arms: Arms, index: u64, back: u32, target: u32, roll: f32, offset: f32, tilt: f32, mut angles: [f32], mut pose: armature.Pose) {
+    let rig: view armature.Skeleton = body.rig
+    let goal = dorsal_goal(rig, pose, back, target, roll, tilt)
+    goal.p = goal.p.add(rig.site_at(pose, target).turn(math.Vec3.NEG_Z).scale(offset))
+    let limb: view armature.Limb = rig.limbs[index]
+    result.reach = std.f32.max(result.reach, goal.p.distance(pose.global[limb.root.to_u64()].p) / arm_length(rig, limb))
+    let (miss, strain, _) = stationary_arm(body, mut arms, index, mut angles, mut pose, goal)
+    result.depth = std.f32.max(result.depth, forearm_depth(body, pose, index))
+    result.miss = std.f32.max(result.miss, miss)
+    result.strain = std.f32.max(result.strain, strain)
+}
+
+priv fn DorsalPose.valid(value: DorsalPose, limit: f32) -> bool {
+    value.miss < EXACT && value.reach <= REACH_SHARE && value.depth <= limit && value.strain <= 1.0
+}
+
+// UPPER-1, UPPER-3. Search only until the real anchored wrists
+// can clear the trunk. Distribute flexion by each joint's RIG-5
+// capacity and counter it at the neck to maintain the gaze.
+priv fn bind_pitch(body: compendium_run.Body, degrees: f32, mut angles: [f32]) {
+    let rig: view armature.Skeleton = body.rig
+    for back in [false, true] {
+        let ids: Vec<u32> = if back { [body.neck, rig.bones[body.head.to_u64()].parent, body.head] } else { [bone for bone in body.spine] }
+        let all = 0.0f32
+        for id in ids {
+            let dof = rig.dofs[rig.bones[id.to_u64()].dofs[0].to_u64()]
+            all += if back { -dof.lo } else { dof.hi }
+        }
+        for id in ids {
+            let index = rig.bones[id.to_u64()].dofs[0].to_u64()
+            angles[index] += degrees * DEGREE * (if back { rig.dofs[index].lo } else { rig.dofs[index].hi }) / all
+        }
+    }
+}
+
+// HAND-2/5. Keep the signed gap of the two rigid palms separate
+// from worst penetration across the complete hands, including thumbs.
+@derive(std.Json) pub struct StackContact {
+    pub gap: f32 = std.f32.INFINITY, pub depth: f32 = 0.0
+}
+
+pub fn stack_contact(rig: armature.Skeleton, pose: armature.Pose, left: u32, right: u32) -> StackContact {
+    let first = hand_skin(rig, pose, left, pose.global[left.to_u64()])
+    let second = hand_skin(rig, pose, right, pose.global[right.to_u64()])
+    let contact = StackContact {}
+    for a in first { for b in second {
+        let (i, j) = body_measure.closest_shares(a.a, a.b, b.a, b.b)
+        let width = std.f32.lerp(a.ra, a.rb, i) + std.f32.lerp(b.ra, b.rb, j)
+        let gap = a.a.lerp(a.b, i).distance(b.a.lerp(b.b, j)) - width
+        if a.bone == left && b.bone == right { contact.gap = std.f32.min(contact.gap, gap) }
+        contact.depth = std.f32.max(contact.depth, -gap)
+    } }
+    contact
+}
+
+priv fn StackContact.valid(contact: StackContact) -> bool {
+    std.f32.abs(contact.gap) <= PALM_SKIN && contact.depth <= PALM_SKIN
+}
+
+@derive(Copy) priv struct BackChoice { roll: f32, digits: compendium_hand.Fingers, offset: f32, direct: f32, tilt: f32 }
+
+// HAND-2, HAND-5. Where two site labels coincide inside the skin,
+// find first contact along their shared normal. Never move a site
+// sideways or alter the lengths and radii of the measured capsules.
+priv fn surface_seat(left: compendium_hand.Hand, fixed: [armature.Capsule], moved: [armature.Capsule], out: math.Vec3) -> f32 {
+    let hi = 0.0f32
+    for a in fixed { for b in moved {
+        for p in [a.a, a.b] { for q in [b.a, b.b] {
+            hi = std.f32.max(hi, p.sub(q).dot(out) + std.f32.max(a.ra, a.rb) + std.f32.max(b.ra, b.rb))
+        } }
+    } }
+    let lo = 0.0f32
+    for _ in 0..30 {
+        let t = (lo + hi) * 0.5
+        let by = out.scale(t)
+        let trial = [armature.Capsule { a: c.a.add(by), b: c.b.add(by), ..c } for c in moved]
+        if contact_pair(left, fixed, trial).depth > 0.0 { lo = t } else { hi = t }
+    }
+    hi
+}
+
+// HAND-5. The relative wrist transform depends only on the roll
+// of the right hand about the left palm. Fit the left digits to
+// the actual occupied skin once per candidate roll.
+priv fn back_options(rig: armature.Skeleton, sites: DorsalPair, left: compendium_hand.Hand, right: compendium_hand.Hand) -> Vec<BackChoice> fails { data_tables.DataError } {
+    let pose = rig.rest_pose()
+    let angles = rig.rest_angles()
+    right.write(rig, right.relaxed(), mut angles)
+    rig.apply(angles, mut pose)
+    let choices: Vec<BackChoice> = []
+    let least = std.f32.INFINITY
+    let palms = std.f32.INFINITY
+    let error = ""
+    for step in [0.0f32, 10.0, -10.0, 20.0, -20.0, 30.0, -30.0] { for i in 0..72 {
+        let tilt = step * DEGREE
+        let roll = i.to_f32() * std.f32.PI / 36.0
+        let goal = dorsal_goal(rig, pose, sites.b, sites.outer, roll, tilt)
+        let skin = hand_skin(rig, pose, right.wrist, goal)
+        let at = pose.global[left.wrist.to_u64()]
+        let own = hand_skin(rig, pose, left.wrist, at)
+        let rigid = [c for c in own if c.bone == left.wrist]
+        let other = [c for c in skin if c.bone == right.wrist]
+        let direct = contact_pair(left, rigid, other).depth
+        palms = std.f32.min(palms, direct)
+        let out = rig.site_at(pose, sites.outer).turn(math.Vec3.NEG_Z)
+        // HAND-5. Start the remaining digit closure at the outside
+        // edge of the 2 mm contact band. Require actual palm contact
+        // throughout the hold in StackContact.valid.
+        let offset = surface_seat(left, rigid, other, out) + PALM_SKIN
+        goal.p = goal.p.add(out.scale(offset))
+        skin = hand_skin(rig, pose, right.wrist, goal)
+        let frame = left.rest.at(at)
+        let all = [compendium_hand.Solid { frame, shape: .Skin(c) } for c in skin]
+        let digits = left.flat_support(rig, all) catch { e => { error = e.message.clone(); continue } }
+        left.write(rig, digits, mut angles)
+        rig.apply(angles, mut pose)
+        let contact = contact_pair(left, hand_skin(rig, pose, left.wrist, at), skin)
+        least = std.f32.min(least, contact.depth)
+        if contact.depth <= PALM_SKIN { choices.push(BackChoice { roll, digits, offset, direct, tilt }) }
+    } }
+    if choices.is_empty() { fail data_tables.make_error("HAND-5: no free restrained hand pair. Rigid palms ${palms * 1000.0} mm, least depth ${least * 1000.0} mm, last $error") }
+    choices
+}
+
+priv fn bind_fit(body: compendium_run.Body, mut arms: Arms, sites: DorsalPair, base: [f32], lift: RibLift, limit: f32, clear: (armature.Pose) -> bool) -> (f32, BackChoice, f32) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let pose = rig.rest_pose()
+    let left = compendium_hand.Hand.of(rig, "l")?
+    let right = compendium_hand.Hand.of(rig, "r")?
+    let choices = back_options(rig, sites, left, right)?
+    let best: Option<(f32, BackChoice)> = .None
+    let near = DorsalPose { miss: std.f32.INFINITY, strain: std.f32.INFINITY, reach: std.f32.INFINITY, depth: std.f32.INFINITY }
+    let cost = std.f32.INFINITY
+    let (inner, outer, skin): (u64, u64, u64) = (0, 0, 0)
+    let (depth, miss, strain) = (std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    // USE-3. Minimise the worst strain across both contacts and the
+    // full range of the UPPER-6 resting breath.
+    for angle in 0..=40 {
+        let start = [v for v in base]
+        bind_pitch(body, angle.to_f32(), mut start)
+        for i in 0..72 {
+            let a = i.to_f32() * std.f32.PI / 36.0
+            let probe = DorsalPose {}
+            for inhale in [0.0f32, 1.0f32] {
+                let angles = start.clone()
+                lift.apply(mut angles, inhale)
+                rig.apply(angles, mut pose)
+                probe.put(body, mut arms, arms.left, sites.a, sites.inner, a, 0.0, 0.0, mut angles, mut pose)
+            }
+            if probe.miss <= EXACT && probe.reach <= REACH_SHARE && probe.strain <= 1.0 { depth = std.f32.min(depth, probe.depth) }
+            miss = std.f32.min(miss, probe.miss)
+            strain = std.f32.min(strain, probe.strain)
+            if !probe.valid(limit) { continue }
+            inner += 1
+            for choice in choices {
+                let b = choice.roll
+                let value = DorsalPose {}
+                for inhale in [0.0f32, 1.0f32] {
+                    let angles = start.clone()
+                    left.write(rig, choice.digits, mut angles)
+                    lift.apply(mut angles, inhale)
+                    rig.apply(angles, mut pose)
+                    value.put(body, mut arms, arms.left, sites.a, sites.inner, a, 0.0, 0.0, mut angles, mut pose)
+                    value.put(body, mut arms, arms.right, sites.b, sites.outer, b, choice.offset, choice.tilt, mut angles, mut pose)
+                    near.miss = std.f32.min(near.miss, value.miss)
+                    if value.miss < EXACT {
+                        near.strain = std.f32.min(near.strain, value.strain)
+                        near.reach = std.f32.min(near.reach, value.reach)
+                        near.depth = std.f32.min(near.depth, value.depth)
+                    }
+                    if !value.valid(limit) { break }
+                    outer += 1
+                    rig.apply(angles, mut pose)
+                }
+                let score = value.strain + compendium_hand.fourth(choice.tilt / (30.0 * DEGREE))
+                if !value.valid(limit) || score >= cost { continue }
+                if !stack_contact(rig, pose, left.wrist, right.wrist).valid() || !clear(pose) { skin += 1; continue }
+                best = .Some((a, choice))
+                cost = score
+            }
+        }
+        if best is .Some(pair) { return (pair.0, pair.1, angle.to_f32()) }
+    }
+    fail data_tables.make_error("HAND-8: ${choices.len()} grips, min paired ${near.miss * 1000.0} mm, strain ${near.strain}, depth ${near.depth}, reach ${near.reach}, $inner left and $outer paired probes, $skin crossings, minimum left wrist miss ${miss * 1000.0} mm, strain $strain, depth ${depth * 1000.0} mm")
+}
+
+pub fn bound(kit: authoring.Kit, source: PalmSource, name: str, clear: (armature.Pose) -> bool) -> Palms fails { data_tables.DataError } {
+    if name != "bound" || source.kind != name || source.left != "loin" || source.right != "palm_l" {
+        fail data_tables.make_error("Missing restrained hand sites")
+    }
+    let rig: view armature.Skeleton = kit.rig
+    let sites = DorsalPair { inner: rig.site(source.left)?, outer: rig.site(source.right)?, a: rig.site("hand_back_l")?, b: rig.site("hand_back_r")? }
+    let body = compendium_run.Body.of(rig)?
+    let arms = Arms.of(rig, kit.hand("l")?, kit.hand("r")?)?
+    let lift = RibLift.of(rig, body)?
+    let rest = rig.rest_pose()
+    compendium_hand.Rotations.relaxed(rig)?.put(mut rest)
+    let base = rig.angles_of(rest)
+    let limit = 0.01 * rig.bones[body.head.to_u64()].rest.y
+    let (a, chosen, angle) = bind_fit(body, mut arms, sites, base, lift, limit, clear)?
+    let b = chosen.roll
+    compendium_hand.Hand.of(rig, "l")?.write(rig, chosen.digits, mut base)
+    bind_pitch(body, angle, mut base)
+    let steps = std.f32.round(FRAMES_A_SECOND / BREATHS_A_SECOND).to_u64()
+    let end = steps.to_f32() * STEP
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true, step: STEP, count: steps + 1, width: rig.dofs.len()
+        angles: [], roots: [], events: [], held: []
+        contacts: [animation.Contact { foot, from: 0.0, to: end } for foot in [0u32, 1u32]]
+    }
+    let pose = rig.rest_pose()
+    let gap = 0.0f32
+    let result = DorsalPose {}
+    let l = rig.hands[kit.hand("l")?].bone
+    let r = rig.hands[kit.hand("r")?].bone
+    let (distance, inside) = (0.0f32, 0.0f32)
+    arms.playing = true
+    for i in 0..steps {
+        let angles = base.clone()
+        lift.apply(mut angles, breath(i.to_f32() * STEP))
+        rig.apply(angles, mut pose)
+        result.put(body, mut arms, arms.left, sites.a, sites.inner, a, 0.0, 0.0, mut angles, mut pose)
+        result.put(body, mut arms, arms.right, sites.b, sites.outer, b, chosen.offset, chosen.tilt, mut angles, mut pose)
+        rig.apply(angles, mut pose)
+        let actual = stack_contact(rig, pose, l, r)
+        distance = std.f32.max(distance, std.f32.abs(actual.gap))
+        inside = std.f32.max(inside, actual.depth)
+        for (back, target, offset) in [(sites.a, sites.inner, 0.0f32), (sites.b, sites.outer, chosen.offset)] {
+            let site = rig.site_at(pose, target)
+            let at = site.p.add(site.turn(math.Vec3.NEG_Z).scale(offset))
+            gap = std.f32.max(gap, rig.site_at(pose, back).p.distance(at))
+        }
+        for value in angles { clip.angles.push(value) }
+        clip.roots.push(animation.Root {})
+    }
+    for i in 0..clip.width { clip.angles.push(clip.angles[i]) }
+    clip.roots.push(animation.Root {})
+    let report: Vec<str> = [
+        "USE-3: tilt ${chosen.tilt / DEGREE}. HAND-2/5: direct palm overlap ${chosen.direct * 1000.0} mm, measured normal correction ${chosen.offset * 1000.0} mm"
+        "HAND-5: measured palm gap ${distance * 1000.0} mm, hand penetration ${inside * 1000.0} mm"
+        "HAND-8: hand_back_l on loin, hand_back_r on seated palm_l, maximum residual ${gap * 1000.0} mm"
+        "UPPER-6: resting breath 16 per minute, 2 mm chest, 41% inhale"
+        "USE-3: peak strain ${result.strain}, UPPER-1 reach ${result.reach * 100.0}%, wrist miss ${result.miss * 1000.0} mm"
+        "UPPER-1: trunk $angle degrees. GATE-14: full forearm overlap ${result.depth * 1000.0} mm, bound ${limit * 1000.0} mm"
+        POLE_SOURCE
+    ]
+    let overlaps = body.overlaps(clip)
+    for line in overlaps { report.push("UPPER-3: $line") }
+    let is_solved = result.valid(limit) && arms.error < EXACT && gap <= PALM_SKIN && distance <= PALM_SKIN && inside <= PALM_SKIN && overlaps.is_empty()
+    Palms { clip: move clip, report: move report, is_solved }
+}
