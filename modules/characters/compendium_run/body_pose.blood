@@ -25,9 +25,10 @@ pub fn Body.pose(body: Body, moment: Moment) -> armature.Pose {
     let chest = turn_onto(math.Vec3.NEG_X, line, to_engine(moment.shoulder_axis), trunk)
     // Solve the legs in world space first. RIG-5 allows the pelvis to tilt
     // with the trailing thigh. Its pivot is the line through BOTH hip joints.
-    for i in 0..2 { body.place_leg(mut pose, i, moment.legs[i]) }
+    let lower = body.lowering(moment)
+    for i in 0..2 { body.place_leg(mut pose, i, moment.legs[i], moment.hip_forward, lower) }
     pelvis = body.pelvis_for_legs(mut pose, pelvis)
-    pose.root = to_engine(moment.pelvis).sub(pelvis.mul_vec3(body.hips_at))
+    pose.root = to_engine(moment.pelvis.sub(UP.mul(lower))).sub(pelvis.mul_vec3(body.hips_at))
     pose.local[0] = pelvis
     rig.globals(mut pose)
     let bend = armature.to_rotation_vector(pelvis.conjugate().mul(chest).normalize_or_identity())
@@ -91,23 +92,80 @@ fn Body.place_arm(body: Body, mut pose: armature.Pose, i: u64, upper: Point, ben
     body.turn_bone(mut pose, side.upper_arm, turn_onto(long, hinge.cross(long), to_engine(upper), to_engine(forward)))
 }
 
-priv fn Body.place_leg(body: Body, mut pose: armature.Pose, i: u64, leg: LegPose) {
+// FEET-6. The book's toe pivots on the sole. With a raised hinge,
+// carry its height in the toe frame when rolling onto the ball and tip.
+priv fn LegPose.target(leg: LegPose, sheet: RigSheet) -> Point {
+    if !leg.sole_hinge || leg.pitch >= 0.0 { return leg.ankle }
+    let normal = UP.rotate(LEFT, -leg.pitch * DEGREE).rotate(UP, leg.yaw)
+    let tip = UP.rotate(LEFT, -leg.toe * DEGREE).rotate(UP, leg.yaw)
+    leg.ankle.add(tip.sub(normal).mul(sheet.hinge_up))
+}
+
+// FEET-7 again on the actual ankle targets, before both legs are solved.
+// The longest allowed rig pose may already have a bend at its knee stop.
+priv fn Body.lowering(body: Body, moment: Moment) -> f64 {
+    let .Some(rise) = moment.wanted_rise else { return 0.0 }
+    let lowest = moment.pelvis.y
+    for i in 0..2 {
+        let leg: view LegPose = moment.legs[i]
+        let side: view Side = body.sides[i]
+        let calf: view armature.Bone = body.rig.bones[side.calf.to_u64()]
+        let first = body.rig.dofs[calf.dofs[0].to_u64()].lo
+        let thigh = body.offset(side.thigh, side.calf)
+        let shank = body.offset(side.calf, side.foot)
+        let straight = thigh.add(math.Quat.from_axis_angle(calf.flex, first).mul_vec3(shank)).length().to_f64()
+        let delta = leg.hip.sub(UP.mul(moment.pelvis.y)).sub(leg.target(body.sheet))
+        let full = body.sheet.thigh + body.sheet.shank
+        let length = full * walk_soft_reach(delta.add(UP.mul(rise)).length() / full)
+        lowest = std.f64.min(lowest, walk_rise(delta, std.f64.min(straight, length)))
+    }
+    moment.pelvis.y - lowest
+}
+
+// RIG-5 and FEET-6. If the planted rear foot needs more dorsiflexion than
+// this ankle has, roll farther over the same hinge. Use the bracket and
+// bisection from code/run.py Runner.peel_off. The toe keeps its world pitch.
+priv const MAX_ROLL: f64 = 40.0
+priv const ROLL_ROUNDS: u64 = 30
+
+priv fn Body.place_leg(body: Body, mut pose: armature.Pose, i: u64, leg: LegPose, forward: Point, lower: f64) {
+    let hip = leg.hip.sub(UP.mul(lower))
+    let target = leg.target(body.sheet)
+    let pole = if leg.sole_hinge { forward.add(FWD.rotate(UP, leg.yaw)) } else { forward }
+    let bent = two_bone(hip, target, body.sheet.thigh, body.sheet.shank, pole)
+    body.leg_angles(mut pose, i, hip, bent, leg.yaw, leg.pitch, leg.toe)
+    if !leg.stands || leg.pitch > 0.0 { return }
+    let foot = body.sides[i].foot.to_u64()
+    let bone: view armature.Bone = body.rig.bones[foot]
+    let angles: Vec<f32> = Vec.filled(body.rig.dofs.len(), 0.0)
+    bone.angles(pose.local[foot], mut angles)
+    if angles[bone.dofs[0].to_u64()] <= 0.0 || body.rig.swing_share(angles, bone) <= 1.0 { return }
+
+    let axis = LEFT.rotate(UP, leg.yaw)
+    let foot_dir = FWD.rotate(UP, leg.yaw).rotate(axis, -leg.pitch * DEGREE)
+    let normal = UP.rotate(axis, -leg.pitch * DEGREE)
+    let arm = normal.mul(body.sheet.ankle_up - body.sheet.hinge_up).sub(foot_dir.mul(body.sheet.ball_fwd - body.sheet.ankle_fwd))
+    let pivot = target.sub(arm)
+    let (lo, hi) = (0.0f64, MAX_ROLL)
+    for _ in 0..ROLL_ROUNDS {
+        let mid = (lo + hi) / 2.0
+        let at = pivot.add(arm.rotate(axis, mid * DEGREE))
+        let trial = two_bone(hip, at, body.sheet.thigh, body.sheet.shank, pole)
+        body.leg_angles(mut pose, i, hip, trial, leg.yaw, leg.pitch - mid, leg.toe)
+        bone.angles(pose.local[foot], mut angles)
+        if body.rig.swing_share(angles, bone) > 1.0 { lo = mid } else { hi = mid }
+    }
+    let at = pivot.add(arm.rotate(axis, hi * DEGREE))
+    let rolled = two_bone(hip, at, body.sheet.thigh, body.sheet.shank, pole)
+    body.leg_angles(mut pose, i, hip, rolled, leg.yaw, leg.pitch - hi, leg.toe)
+}
+
+priv fn Body.leg_angles(body: Body, mut pose: armature.Pose, i: u64, hip: Point, leg: Bent, heading: f64, pitch: f64, toe: f64) {
     let side: view Side = body.sides[i]
     let (thigh, shank) = (body.offset(side.thigh, side.calf), body.offset(side.calf, side.foot))
     let hinge = body.rig.bones[side.calf.to_u64()].flex
-    // FEET-6. The book's toe pivots on the sole. On a mesh with the hinge
-    // above it, hold the tip fixed by carrying that height in the toe frame
-    // instead of the foot frame. At heel strike the heel stays fixed.
-    let (ankle, knee) = (leg.ankle, leg.knee)
-    if leg.sole_hinge && leg.pitch < 0.0 {
-        let normal = UP.rotate(LEFT, -leg.pitch * DEGREE).rotate(UP, leg.yaw)
-        let tip = UP.rotate(LEFT, -leg.toe * DEGREE).rotate(UP, leg.yaw)
-        let target = ankle.add(tip.sub(normal).mul(body.sheet.hinge_up))
-        let bent = two_bone(leg.hip, target, body.sheet.thigh, body.sheet.shank, knee.sub(leg.hip))
-        ankle = bent.end
-        knee = bent.middle
-    }
-    let reach = to_engine(ankle.sub(leg.hip)).length()
+    let (ankle, knee) = (leg.end, leg.middle)
+    let reach = to_engine(ankle.sub(hip)).length()
     let flex = body.rig.dofs[body.rig.bones[side.calf.to_u64()].dofs[0].to_u64()]
     let (lo, hi) = (flex.lo, flex.hi)
     for _ in 0..40 {
@@ -116,10 +174,10 @@ priv fn Body.place_leg(body: Body, mut pose: armature.Pose, i: u64, leg: LegPose
     }
     pose.local[side.calf.to_u64()] = math.Quat.from_axis_angle(hinge, lo)
     let bent = pose.local[side.calf.to_u64()].mul_vec3(shank)
-    body.turn_bone(mut pose, side.thigh, turn_onto(thigh, bent, to_engine(knee.sub(leg.hip)), to_engine(ankle.sub(knee))))
-    let yaw = math.Quat.from_rotation_y(leg.yaw.to_f32())
-    body.turn_bone(mut pose, side.foot, yaw.mul(pitched(leg.pitch)))
-    body.turn_bone(mut pose, side.toe, yaw.mul(pitched(leg.toe)))
+    body.turn_bone(mut pose, side.thigh, turn_onto(thigh, bent, to_engine(knee.sub(hip)), to_engine(ankle.sub(knee))))
+    let yaw = math.Quat.from_rotation_y(heading.to_f32())
+    body.turn_bone(mut pose, side.foot, yaw.mul(pitched(pitch)))
+    body.turn_bone(mut pose, side.toe, yaw.mul(pitched(toe)))
 }
 
 // AXES: + lifts the toes. The left of the body is -x in the engine, and its forward is -z.
