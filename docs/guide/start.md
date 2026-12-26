@@ -102,7 +102,17 @@ tools/pack_shaders.sh out/PACK
 tools/pack_shaders.sh --verify out/PACK/compiled_shaders
 ```
 
-Pass the path to `out/PACK/compiled_shaders` as `--compiled-shaders`. Keep the rest of the pack beside it for the Windows slot checks. The verifier builds from the current checkout. For each built-in Slang entry point on both Metal and SPIR-V, it looks up the job key for the current sources, includes and generated headers and checks the stored content digest. A missing, stale or damaged required entry fails verification. The verifier cannot infer extra jobs or headers used by a custom game. Add those to `tools/shader_pack` when preparing a custom pack.
+Pass `out/PACK/compiled_shaders` as `--compiled-shaders`. Keep the rest of the pack beside it for the Windows slot checks. The verifier builds from the current checkout and checks the content digests for the required Slang entries and linked Metal libraries. A missing, ambiguous, stale or damaged required entry fails verification. The offline `inventory.json` lists the resolved files, generated header names, entry points, expanded source digest and linked binary for each library. All four quality profiles share the pack. Quality and feature switches select passes, dimensions and settings at run time.
+
+The Mac profile merges the project's `shaders/` folder with the engine shaders. Declare each extra Slang library and the exact header strings supplied to `AppConfig.shader_files` and `shader_headers` in `shaders/libraries.json`. For example, a project that adds `tint.slang` can use
+
+```json
+{"libraries":["tint"],"headers":[{"shader":"tint","slang":"static const float4 TINT = float4(0.08,0.16,0.24,1.0);"}]}
+```
+
+Keep sources and includes together in that folder. Use simple names with letters, digits and underscores. The offline tool checks the declarations and follows the includes. It cannot inspect the configuration inside the executable. An undeclared source fails packaging, and a mismatch between the supplied headers and the executable can still fail startup. The existing native Metal library is packed automatically.
+
+By default the Mac profile builds from the merged sources. For reuse, run `tools/pack_shaders.sh --sources MERGED_SHADER_DIRECTORY out/CUSTOM` with a directory containing the engine and project files together. Check with `tools/pack_shaders.sh --verify out/CUSTOM/compiled_shaders MERGED_SHADER_DIRECTORY`. Supplied packs must satisfy both the engine and staged sources. Use the default build when overriding a built-in shader.
 
 ### Package a game from the editor
 
@@ -119,7 +129,9 @@ Both targets include engine shaders, starter fonts and these project files when 
 
 The engine samples also include any shared models, textures or data listed in `tools/sample_assets.tsv`. Each file keeps its path relative to the engine. An independent project with the same name gets its own files only.
 
-The package stores `low`, `medium`, `high` or `highest` in `Resources/quality.txt`. The Mac build uses the offline Metal pack described above. The Windows build uses the offline shader packer below. For custom resource paths, use the command-line packers.
+The package stores `low`, `medium`, `high` or `highest` in `Resources/quality.txt`. The Mac build uses the offline Metal pack described above. The Windows build uses the offline shader packer below.
+
+For a Mac project, use **Add project path** for extra data loaded directly by the game. **Save profiles** stores these paths in `mac.resources`. The command-line Mac profile reads them too and uses the saved icon if none was specified. The packer follows known level, prefab, model, texture and sound references and rejects missing files, ambiguous destinations and paths leading outside the project. The signed `Resources/resource_manifest.json` lists each other resource with its size and SHA-256 digest.
 
 ### Pack a Windows folder on macOS
 
@@ -151,7 +163,7 @@ python3 -I tools/inspect_bundles.py outpost out/PACK/compiled_shaders \
     --mac out/Outpost.app --windows out/Outpost-Windows --quality high
 ```
 
-It checks the project and shared files, fonts, shader sources, compiled entries and quality setting. On macOS it checks the arm64 architecture and signature. For Windows it checks the x64 executable format. Use a pack produced with the same sources and headers as the program. The comparison cannot determine which resources a future code path will request.
+It checks the project and shared files, fonts, shader sources, compiled entries and quality setting. On macOS it checks the signed manifest, arm64 architecture, deployment floor and signature. Pass `--compare-mac SECOND.app` to compare two Mac resource manifests. For Windows it checks the x64 executable format. Use a pack produced with the same sources and headers as the program. The comparison cannot determine which resources a future code path will request.
 
 ## The editor
 

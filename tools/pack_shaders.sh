@@ -3,6 +3,7 @@
 # tools/pack_shaders.sh [NEW_OUTPUT_DIRECTORY]
 # tools/pack_shaders.sh --verify COMPILED_SHADERS [INSTALLED_SOURCES]
 # tools/pack_shaders.sh --install STAGED_RESOURCES
+# tools/pack_shaders.sh --sources MERGED_SHADER_DIRECTORY NEW_OUTPUT_DIRECTORY
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # The editor can be started by Finder with only the system search path.
@@ -16,7 +17,7 @@ if [ "${1:-}" = --install ]; then
     fi
     scratch=$(mktemp -d out/install-shaders.XXXXXXXX)
     trap 'rm -rf "$scratch"' EXIT
-    tools/pack_shaders.sh "$scratch/pack"
+    tools/pack_shaders.sh --sources "$2/shaders" "$scratch/pack"
     "$scratch/pack/shader_pack" --verify "$2/shaders" "$scratch/pack/compiled_shaders"
     cp -R "$scratch/pack/compiled_shaders" "$2/compiled_shaders"
     exit
@@ -37,6 +38,15 @@ if [ "${1:-}" = --verify ]; then
     fi
     exit
 fi
+sources=shaders
+if [ "${1:-}" = --sources ]; then
+    if [ "$#" -ne 3 ] || [ ! -d "$2" ]; then
+        echo "Usage: tools/pack_shaders.sh --sources MERGED_SHADER_DIRECTORY NEW_OUTPUT_DIRECTORY" >&2
+        exit 2
+    fi
+    sources=$2
+    shift 2
+fi
 if [ "$#" -eq 0 ]; then
     output=$(mktemp -d out/shaders.XXXXXXXX)
 elif [ "$#" -eq 1 ]; then
@@ -47,7 +57,7 @@ else
     exit 2
 fi
 "$blood" build shader_pack.main --release -o "$output/shader_pack"
-"$output/shader_pack" shaders "$output"
+"$output/shader_pack" "$sources" "$output"
 # A new renderer may use a library outside the default AppConfig.
 for name in $(find modules -name '*.blood' -exec sed -n 's/.*\.library("\([a-zA-Z0-9_]*\)").*/\1/p' {} + | sort -u); do
     if [ ! -s "$output/libraries/$name.metal" ]; then
@@ -59,8 +69,8 @@ done
 find "$output/libraries" -name '*.metal' -print0 | xargs -0 -n 1 -P 4 sh -c '
     xcrun metal -mmacosx-version-min=14.0 -Wno-unused-function -Wno-unused-const-variable -c "$1" -o "$1.air" &&
     xcrun metallib "$1.air" -o "$1.metallib"' metal
-"$output/shader_pack" --linked shaders "$output"
-"$output/shader_pack" --verify shaders "$output/compiled_shaders"
+"$output/shader_pack" --linked "$sources" "$output"
+"$output/shader_pack" --verify "$sources" "$output/compiled_shaders"
 find "$output/compiled_shaders" "$output/vulkan" -name '*.spv' -print0 | xargs -0 -n 1 -P 4 spirv-val --target-env vulkan1.3 --scalar-block-layout
 shopt -s nullglob
 libraries=("$output"/libraries/*.metal)

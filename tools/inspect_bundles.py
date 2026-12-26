@@ -64,6 +64,9 @@ def check_resources(project, shaders, resources, quality, mac):
                 if not item.resolve().is_relative_to(project):
                     raise SystemExit(f"Resource outside project: {item}")
                 required[item.relative_to(project)] = item
+    if mac and (project / "shaders").is_dir():
+        for item in files(project / "shaders"):
+            required[item.relative_to(project)] = item
     for item in files(ROOT / "samples/hello/assets/fonts"):
         required.setdefault(item.relative_to(ROOT / "samples/hello"), item)
     for row in (ROOT / "tools/sample_assets.tsv").read_text().splitlines():
