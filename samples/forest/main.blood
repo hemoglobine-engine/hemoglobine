@@ -7,9 +7,9 @@ priv const MOVE_CONFIG: character_controller.MoveConfig = character_controller.M
 priv const HELP: str = "W A S D: Walk    Shift: Run    Arrow Keys: Look    R: Rain    F: Snow    N: Day or Night"
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    provide { platform.Rt, std.tasks.PoolTasks } {
+    provide { platform.Rt, asset_cache.Pages, std.tasks.PoolTasks } {
         try { run()? } catch {
-            platform.GpuError { message: what } | platform.AudioError { message: what } | fonts.FontError { message: what } | application.ScriptError { message: what } => {
+            platform.GpuError { message: what } | platform.AudioError { message: what } | fonts.FontError { message: what } | application.ScriptError { message: what } | asset_cache.CacheError { message: what } => {
                 std.sys.Stdio.eprintln("$TITLE: $what")
                 return 1
             }
@@ -22,16 +22,25 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
     0
 }
 
-struct Scenery { trees: plants_view.TreeInstances, grass: plants_view.Grass, lake: water_view.Lake, falling_weather: weather_view.FallingWeather }
+struct Scenery { grass: plants_view.Grass, lake: water_view.Lake, falling_weather: weather_view.FallingWeather }
 
-fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError, application.ScriptError } {
+fn run() needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError, application.ScriptError, asset_cache.CacheError } {
     let wave_lake = std.os.args().contains("--waves")
     let with_pollen = std.os.args().contains("--particles")
     let with_fog = std.os.args().contains("--fog")
-    // A packed game can enable either effect without a local shader compiler.
+    let with_materials = std.os.args().contains("--materials")
+    // A packed game can enable these effects without a local shader compiler.
     let packing = std.os.args().contains("--pack-shaders")
     let files: Vec<str> = ["grass", "lake", "falling_weather"]
     let headers: Vec<platform.ShaderHeader> = [plants_view.grass_shader_header(), water_view.lake_shader_header(), weather_view.fall_shader_header()]
+    if with_materials || packing {
+        files.push("landscape_ground")
+        files.push("canopy")
+        headers.push(landscape_view.shader_header())
+        headers.push(plants_view.shader_header())
+        headers.push(weather_view.shader_header())
+        headers.push(plants_view.canopy_shader_header())
+    }
     if wave_lake || packing {
         files.push("water_waves")
         headers.push(water_view.wave_shader_header())
@@ -53,7 +62,13 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
     let births: f32 = 0.0
     let land = Land {}
     let trees = land.plant_trees()
-    let scenery = Scenery.new(mut app, land, trees)?
+    let colors = ground_view.GroundColors { low: math.Vec3.new(0.27, 0.36, 0.17), high: math.Vec3.new(0.38, 0.43, 0.22), low_height: 0.5, high_height: 9.0 }
+    let woods: Option<Woodland> = .None
+    let standing_trees: Option<plants_view.TreeInstances> = .None
+    if with_materials {
+        woods = .Some(Woodland.new(app.renderer.gpu, app.shaders, land, trees, colors, TITLE)?)
+    } else { standing_trees = .Some(load_ground_and_trees(mut app, land, trees, colors)?) }
+    let scenery = Scenery.new(mut app, land)?
     if with_fog {
         // No source for the density. A low layer of mist gathers by the lake.
         let mist = volumetric_fog.Region {
@@ -97,7 +112,11 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
         let conditions = climate.current.conditions(app.steps.fraction)
         ambience.update(mut app, conditions.rain)
         let wind = weather_view.wind_push_at(climate.current, conditions, at)
-        scenery.trees.update(mut app.renderer.instances, view_camera.eye, context.dt, { position => weather_view.wind_push_at(climate.current, conditions, position) })
+        if standing_trees.take() is .Some(taken) {
+            let standing = move taken
+            standing.update(mut app.renderer.instances, view_camera.eye, context.dt, { position => weather_view.wind_push_at(climate.current, conditions, position) })
+            standing_trees = .Some(move standing)
+        }
         scenery.grass.update(land, view_camera.eye, wind, context.dt, { point => land.grass_density(point) })
         scenery.falling_weather.update(climate.current.wind, conditions, context.dt)
         let _ = app.begin_scene(view_camera)
@@ -117,7 +136,12 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
         let render_settings = weather_view.render_settings_in(flat_renderer.RenderSettings {}, conditions, climate.ground_cover)
         if with_fog { render_settings.volume_fog = .Some(volumetric_fog.Settings {}) }
         let scene = application.Scene { focus_point: pose.position, sky: weather_view.sky_in(climate.day, conditions), render_settings }
-        let surface_pass = app.begin_surface_pass(context.frame, scene)
+        let surface_pass = if woods.take() is .Some(taken) {
+            let woodland = move taken
+            let pass = woodland.draw(mut app, context.frame, mut scene, wind)
+            woods = .Some(move woodland)
+            pass
+        } else { app.begin_surface_pass(context.frame, scene) }
         scenery.grass.draw(surface_pass.pass, app.renderer.view)
         let scene_pass = app.light_surfaces(context.frame, move surface_pass)
         if waves is .Some(field) {
@@ -128,21 +152,27 @@ fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.St
         app.present_scene(mut runner, move context, move scene_pass)
     }
     if move pollen is .Some(pool) { pool.free() }
+    if move woods is .Some(woodland) { woodland.free() }
     app.stop(move runner)?
 }
 
-fn Scenery.new(mut app: application.App, land: Land, trees: plants.PlantCollection) -> Scenery needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
+fn load_ground_and_trees(
+    mut app: application.App, land: Land, trees: plants.PlantCollection, colors: ground_view.GroundColors
+) -> plants_view.TreeInstances needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
     let corner = math.Vec2.new(HALF_SIZE, HALF_SIZE)
-    let colors = ground_view.GroundColors { low: math.Vec3.new(0.27, 0.36, 0.17), high: math.Vec3.new(0.38, 0.43, 0.22), low_height: 0.5, high_height: 9.0 }
     ground_view.load_ground(mut app.renderer, "ground", land, ground_view.Config { min: corner.neg(), max: corner, has_flat_water: false }, { point => colors.color_at(point) })?
     let tree_models: Vec<models.Model> = []
     for seed in TREE_SEEDS { tree_models.push(plants_view.new_conifer("conifer $seed", plants_view.TreeShape { seed, ..plants_view.CONIFER_SHAPE })) }
     for seed in TREE_SEEDS { tree_models.push(plants_view.new_broadleaf("broadleaf $seed", plants_view.TreeShape { seed, ..plants_view.BROADLEAF_SHAPE })) }
     let handles = app.renderer.load_models("trees", move tree_models)?
     let kind_models: Vec<Vec<model_renderer.ModelHandle>> = [[handles[0], handles[1], handles[2]], [handles[3], handles[4], handles[5]]]
+    plants_view.TreeInstances.new(mut app.renderer.instances, land, trees, kind_models)
+}
+
+fn Scenery.new(mut app: application.App, land: Land) -> Scenery needs { platform.Rt } fails { platform.GpuError } {
     let lake_reach = math.Vec2.new(LAKE_REACH, LAKE_REACH)
     Scenery {
-        trees: plants_view.TreeInstances.new(mut app.renderer.instances, land, trees, kind_models), grass: plants_view.Grass.new(app.renderer.gpu, app.shaders)?
+        grass: plants_view.Grass.new(app.renderer.gpu, app.shaders)?
         lake: water_view.Lake.new(app.renderer.gpu, app.shaders, land, water_view.LakeArea { min: LAKE_CENTER.sub(lake_reach), max: LAKE_CENTER.add(lake_reach) })?
         falling_weather: weather_view.FallingWeather.new(app.renderer.gpu, app.shaders)?
     }

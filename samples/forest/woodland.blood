@@ -1,0 +1,138 @@
+namespace forest
+
+// The painted ground and the cards share the analytic hills and the planting
+// used for collision. Only the renderer changes when --materials is selected.
+struct Woodland {
+    terrain: landscape.Terrain
+    ground: landscape_view.LandscapeGround
+    trees: plants_view.TreeRenderer
+    canopy: plants_view.Canopy
+    tallest: f32
+}
+
+fn Woodland.new(
+    gpu: platform.Gpu, shaders: shader_library.Shaders, land: Land, planting: plants.PlantCollection, colors: ground_view.GroundColors, title: str
+) -> Woodland needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { platform.GpuError, asset_cache.CacheError, std.sys.IoError } {
+    let bundled = platform.enter_bundle_resources()
+    let storage = if bundled {
+        let .Some(folder) = platform.data_folder(title) else { fail asset_cache.CacheError { message: "Cannot locate the user folder for the forest cache." } }
+        folder
+    } else { "out" }
+    std.sys.Fs.make_dir_all(storage)?
+    // No source for the half-metre grid. Bump the version when Land.height
+    // changes, since both the cached mip levels and the roots depend on it.
+    let width = 2.0 * HALF_SIZE.to_f64()
+    let grid = landscape.HeightGrid.centered(width, width, 0.5)
+    let terrain = landscape.Terrain.from_heights(grid, grid.build_heights({ point => land.height(point) }))
+    let key = asset_cache.Key.new()
+    key.add_text("forest-v1")
+    key.add_number(grid.cols.to_u32())
+    let tallest: f32 = 0.0
+    let largest: f32 = 0.0
+    for tree in planting.entries {
+        key.add_number(tree.x.to_bits())
+        key.add_number(tree.z.to_bits())
+        key.add_number(tree.size.to_bits())
+        key.add_number(tree.kind)
+        tallest = std.f32.max(tallest, planting.kinds[tree.kind.to_u64()].height * tree.size)
+        largest = std.f32.max(largest, tree.size)
+    }
+    let cache = asset_cache.open("$storage/woodland.cache", key.hash())?
+    let built = try {
+        let ground = landscape_view.LandscapeGround.new(gpu, shaders, terrain, mut cache, { point =>
+            colors.color_at(ground_view.GroundPoint { position: point.position, steepness: point.steepness, water_depth: -point.position.y })
+        })?
+        paint_soil(mut ground, gpu, land, terrain, if bundled { "assets/terrain" } else { "../../assets/terrain" }) catch {
+            platform.GpuError { message } => { ground.free(); fail platform.GpuError { message } }
+        }
+        if cache.begin_group("trees") {
+            // The canopy shader tapers odd variants. The planting numbers
+            // conifers first, so reverse the two indices for the cards.
+            let cards: Vec<plants_view.TreeInstance> = []
+            for tree in planting.entries {
+                let variant: u32 = if tree.kind == CONIFER { 1 } else { 0 }
+                cards.push(plants_view.TreeInstance.on_ground(terrain, tree.x, tree.z, tree.size, variant))
+            }
+            plants_view.save_trees(mut cache, "forest", cards, terrain.origin, terrain.max_corner(), terrain.block_width())
+            cache.commit_group("trees")
+        }
+        let store = plants_view.TreeStore.load(cache, "forest")
+        let heights: Vec<f32> = [planting.kinds[BROADLEAF.to_u64()].height, planting.kinds[CONIFER.to_u64()].height]
+        let radius = std.f32.max(plants_view.BROADLEAF_SHAPE.crown_radius, plants_view.CONIFER_SHAPE.crown_radius)
+        let bounds = plants_view.TreeBounds { height: tallest, half_width: radius * largest, crown_radius: radius }
+        let trees = plants_view.TreeRenderer.new(gpu, move store, move heights, bounds)
+        let canopy = plants_view.Canopy.new(gpu, shaders, trees) catch {
+            platform.GpuError { message } => { trees.free(); ground.free(); fail platform.GpuError { message } }
+        }
+        Woodland { terrain: move terrain, ground: move ground, trees: move trees, canopy: move canopy, tallest }
+    }
+    asset_cache.CacheFile.close(move cache)
+    built?
+}
+
+// No source for the tile sizes or slope and shore transitions. Sample each
+// weight at its texel centre, using the same density as the grass tufts.
+priv fn paint_soil(
+    mut ground: landscape_view.LandscapeGround, gpu: platform.Gpu, land: Land, terrain: landscape.Terrain, folder: str
+) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
+    let layers: Vec<landscape_view.GroundMaterial> = []
+    for (name, size) in [("forest_ground_04", 3.0f32), ("leafy_grass", 2.5), ("cliff_side", 5.0), ("gravel_road", 3.0)] {
+        let layer = landscape_view.GroundMaterial.load(gpu, folder, name, size) catch {
+            platform.GpuError { message } => {
+                for old in move layers { old.free() }
+                fail platform.GpuError { message }
+            }
+        }
+        layers.push(move layer)
+    }
+    let side = terrain.cols - 1
+    let weights: Vec<u8> = Vec.filled(side * side * 4, 0)
+    std.tasks.par_for_chunks_mut(mut weights, side * 4, { row, mut out =>
+        let z = terrain.origin.y + (row.to_f32() + 0.5) * terrain.spacing
+        for col in 0..side {
+            let x = terrain.origin.x + (col.to_f32() + 0.5) * terrain.spacing
+            let sample = terrain.slope(x, z)
+            let slope = math.Vec2.new(sample.slope_x, sample.slope_z).length()
+            let rock = std.f32.smoothstep(0.35, 0.65, slope)
+            let soil = (1.0 - rock) * std.f32.smoothstep(0.05, 0.85, sample.height)
+            let grass = land.grass_density(math.Vec3.new(x, sample.height, z))
+            out[col * 4] = ((1.0 - grass) * soil * 255.0).to_u8()
+            out[col * 4 + 1] = (grass * soil * 255.0).to_u8()
+            out[col * 4 + 2] = (rock * 255.0).to_u8()
+            out[col * 4 + 3] = (std.f32.max(0.0, 1.0 - rock - soil) * 255.0).to_u8()
+        }
+    })
+    ground.set_materials(gpu, move layers, side, side, weights)?
+}
+
+fn Woodland.draw(
+    mut woods: Woodland, mut app: application.App, frame: platform.Frame, mut scene: application.Scene, wind: math.Vec2
+) -> application.SurfacePass needs { platform.Rt, std.sys.Clock, std.tasks.Tasks } {
+    woods.ground.update(app.renderer.gpu, frame, woods.terrain, app.renderer.view)
+    woods.canopy.update(mut woods.trees, app.renderer.gpu, app.renderer.view, wind, { _, _ => false })
+    let heights = landscape_view.ground_heights_near(woods.terrain, app.renderer.view, scene.focus_point, app.renderer.shadow_distance)
+    scene.ground_heights = .Some(shadows.HeightRange { min: heights.min, max: heights.max + woods.tallest })
+    scene.render_settings.custom_materials = woods.ground.has_materials()
+    if woods.ground.take_shape_change() { app.renderer.renew_shadows() }
+    let shadow_pass = app.begin_shadow_pass(frame, scene)
+    for cascade in 0..shadows.CASCADE_COUNT {
+        let .Some(pass) = app.begin_cascade(mut shadow_pass, cascade) else { continue }
+        let light: view camera.View = app.renderer.sun_view(cascade)
+        woods.ground.draw_shadows(pass, light, app.renderer.view, woods.terrain, cascade)
+        woods.trees.update_shadow_casters(app.renderer.gpu, app.renderer.view, light, scene.sky.sun_direction, woods.terrain, true, { _, _ => false }, cascade)
+        woods.canopy.draw(woods.trees, pass, light, .Shadow, cascade)
+        woods.trees.mark_shadow_map_drawn(cascade)
+        pass.end()
+    }
+    let surface = app.draw_surfaces(frame, move shadow_pass)
+    woods.ground.draw(surface.pass, app.renderer.view)
+    woods.canopy.draw(woods.trees, surface.pass, app.renderer.view)
+    surface
+}
+
+fn Woodland.free(move woods: Woodland) needs { platform.Rt } {
+    let Woodland { ground, trees, canopy, .. } = move woods
+    ground.free()
+    trees.free()
+    canopy.free()
+}

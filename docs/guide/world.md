@@ -154,7 +154,7 @@ app.present_scene(mut runner, move context, move scene_pass)
 
 ### Refractive lakes
 
-`samples/forest` accepts `--waves` for a spectral water surface. A game adds `water_waves` and `water_view.wave_shader_header()` beside its existing lake shader and header, then creates `water_view.Waves.new(gpu, shaders)?` once.
+`samples/forest` and `samples/mountains` accept `--waves` for a spectral water surface. A game adds `water_waves` and `water_view.wave_shader_header()` beside its existing lake shader and header, then creates `water_view.Waves.new(gpu, shaders)?` once.
 
 After `app.begin_scene` and before opening any surface or shadow pass, call `wave_field.update(context.frame, mut app.renderer, wind)`. This records the row and column transforms and derives normals and curvature. The renderer shares the color copy with temporal antialiasing and saves a matching depth copy. In the scene pass use `lake.draw_waves(wave_field, pass, app.renderer, wind, rain)`. Multiple lakes can use one field per frame.
 
@@ -193,6 +193,8 @@ let surface_pass = app.draw_surfaces(context.frame, move shadow_pass)
 - `samples/mountains` shows all of this on a ground of two kilometres. Set `--props` to place [weathered rocks and cliff faces](../../samples/mountains/assets/MATERIALS.md) on the slopes.
 
 ### Paint the ground
+
+Use `--materials` in Forest to draw the existing hills with layered soil, grass, rock and gravel. The trees use wind-driven leaf cards at the original planting positions. The sample builds a half-metre height grid from the same function used for collisions. It caches the grid and tree data under the user folder in packaged builds. Without this option it retains the coloured ground mesh and original tree models.
 
 `samples/mountains` accepts `--materials` to add four [CC0 terrain sets](../../assets/terrain/SOURCE.md). Its `materials.blood` builds a weight map on the worker pool. Without the flag the sample keeps its original ground.
 

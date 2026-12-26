@@ -337,7 +337,7 @@ A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`
 
 ### Volumetric fog
 
-Use `--fog` in `mountains` for low valley mist, or in `forest` for height fog and a thicker layer by the lake. It works with `--trees` and `--materials` in the mountains and `--particles` and `--waves` in the forest.
+Use `--fog` in `mountains` for low valley mist, or in `forest` for height fog and a thicker layer by the lake. Both samples can combine fog with `--materials` and `--waves`. Add `--trees` in Mountains or `--particles` in Forest.
 
 Set `render_settings.volume_fog = .Some(volumetric_fog.Settings {})` to enable the two profiler passes `fog lighting` and `fog integration`. The light grid follows the camera. Each cell takes the sun through the cascades and cloud shadows, the lamps of its cluster, the sky and any diffuse probe grid. The integrated light and transmittance apply to solids, the sky and translucent materials. A standalone picture uses the centre of each cell. Continuous frames reproject the previous field and restart on camera cuts, changes to fog settings and grid resize.
 

@@ -71,7 +71,7 @@ A game chooses one of two ways:
 | Sample | Options | What to inspect |
 |---|---|---|
 | Room | `--bounce --reflections` | A static triangle grid for diffuse light and a room capture behind screen reflections |
-| Forest | `--props --waves --fog --particles` | Fallen trunks, boulders, lake waves, local mist and GPU pollen |
+| Forest | `--materials --props --waves --fog --particles` | Layered soil, leaf cards, fallen trunks, boulders, lake waves, local mist and GPU pollen |
 | Mountains | `--materials --trees --props --fog --waves` | Painted terrain, over 100,000 trees, rocky slopes, valley mist and a mountain lake |
 | Hills | `HEMOGLOBINE_STREAM_CELLS=1` in the environment | [Streamed level cells](docs/guide/streaming.md), upload and residency budgets |
 | Outpost | Default | The stock platform changes as supplies arrive and leave |
