@@ -52,6 +52,12 @@ For a heavier capture, `tools/checkpoint.sh NAME --stress` starts Crates with `-
 
 ## CPU solver profile
 
-Run `python3 -I tools/profile_solver.py` to build a release version of the standalone CPU workload. The script runs four pairs each at 96, 512 and 2,048 powered rollers. For a shorter run, pass `--trials 2 96 512`. There is no window, renderer, device audio or game loop.
+Run `python3 -I tools/profile_workers.py solver` to build a release version of the standalone CPU workload. The script runs four pairs each at 96, 512 and 2,048 powered rollers. For a shorter run, pass `--trials 2 96 512`. There is no window, renderer, device audio or game loop.
 
 Each invocation sets up independent hinges over flat ground and makes 24 warm-up steps. It times the next 120 fixed steps at 60 Hz, then writes the final state outside the timed interval. Each pair uses one worker and the default task pool in alternating order. The comparisons in `out/solver-*/results.md` cover the entire physics step, including collision detection. `captures.txt` includes the 95th percentile and the last step’s dispatch counts. The JSON files cover saved state. Equal files in these runs do not prove deterministic behaviour for other inputs or machines.
+
+## Metal command recording profile
+
+Run `python3 -I tools/profile_workers.py recording` on a Mac with Metal. The tool measures one render pass with 16, 1,024 and 16,384 point draws. The first frame starts with no timing history. Each process warms up for 12 frames and measures 60. The wall time for `Graph.record` includes planning and joining the workers. Submission and the wait for the GPU fall outside the timer. Active threads have recorded a job, including the caller if it recorded one. The count alone cannot show how long they ran simultaneously.
+
+Both profiles build a release tool and compare final outputs byte for byte. A mismatch fails the run. `out/recording-*/` holds the timing summary, individual captures and 256 × 256 RGBA files. Each draw covers a distinct pixel. The tool checks coverage and worker agreement without drawing a game scene. These timings cannot predict the cost of a complete frame.
