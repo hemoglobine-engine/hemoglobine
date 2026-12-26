@@ -100,17 +100,82 @@ fn windows_lock_mouse(handle: u64, requested: bool, focused: bool) needs { Rt } 
     }
 }
 
+// winuser.h, GCLP_HCURSOR and IDC_ARROW.
+priv const CLASS_CURSOR: u64 = 0xfffffff4
+priv const SYSTEM_ARROW: u64 = 32512
+
 fn windows_cursors() -> CursorSet needs { Rt } {
     let cursors: Vec<Option<Id>> = []
-    for number in [32512u64, 32649, 32513, 32644, 32645] {
-        cursors.push(.Some(Id { raw: call_windows(user32(c"LoadCursorW"), 0, number) }))
+    let arrow = call_windows(user32(c"LoadCursorW"), 0, SYSTEM_ARROW)
+    for number in [SYSTEM_ARROW, 32649, 32513, 32644, 32645] {
+        let handle = if number == SYSTEM_ARROW { arrow } else { call_windows(user32(c"LoadCursorW"), 0, number) }
+        if handle == 0 { handle = arrow }
+        cursors.push(if handle == 0 { .None } else { .Some(Id { raw: handle }) })
     }
+    // Only Hidden deliberately installs a null cursor.
     cursors.push(.Some(Id { raw: 0 }))
     CursorSet { cursors: move cursors }
 }
 
-fn choose_windows_cursor(cursor: Id) needs { Rt } {
+fn windows_cursor_scale() -> f32 needs { Rt } {
     let handle = call_windows(user32(c"GetActiveWindow"))
-    if handle != 0 { let _ = call_windows(user32(c"SetClassLongPtrW"), handle, 0xfffffff4, cursor.address()) }
+    let dpi = user32(c"GetDpiForWindow")
+    if handle != 0 && dpi != 0 {
+        let value = call_windows(dpi, handle) & 0xffffffff
+        if value != 0 { return value.to_f32() / 96.0 }
+    }
+    1.0
+}
+
+// Microsoft CreateIconFromResourceEx, LOCALHEADER and Raymond Chen,
+// "The format of icon resources, revisited" (2023). RT_CURSOR takes a
+// DWORD-aligned pair of 16-bit hotspot coordinates followed by a PNG.
+fn windows_styled_cursors(plain: CursorStyle, hand: CursorStyle, scale: f32) -> CursorSet needs { Rt } {
+    let result = windows_cursors()
+    let create = user32(c"CreateIconFromResourceEx")
+    // No source. Bound the raster on malformed or extreme DPI values.
+    if create == 0 || !(scale >= 0.5 && scale <= 8.0) { return result }
+    let shapes = [CursorShape.Arrow, .Hand, .IBeam, .ResizeHorizontal, .ResizeVertical]
+    for i in 0..shapes.len() {
+        let shape = shapes[i]
+        let .Some(picture) = cursor_image(shape, if shape == .Hand { hand } else { plain }, scale) else { continue }
+        let x = std.f32.round(picture.hotspot.x * scale).to_u32()
+        let y = std.f32.round(picture.hotspot.y * scale).to_u32()
+        let length = 4 + picture.png.len()
+        let data = Arguments.open(length + 8)
+        defer data.close()
+        let bytes = data.reserve(length)
+        set_half_word_at(bytes, x | (y << 16))
+        let _ = Rt.copy_bytes(bytes + 4, picture.png, picture.png.len())
+        // fIcon = FALSE, native pixel size, no LR_SHARED.
+        let handle = call_windows(create, bytes, length, 0, 0x00030000, 0, 0, 0)
+        if handle != 0 {
+            result.cursors[i] = .Some(Id { raw: handle })
+            result.owned_windows |= 1u64 << i
+        }
+    }
+    result
+}
+
+fn choose_windows_cursor(cursor: Id, owned: bool) needs { Rt } {
+    let handle = call_windows(user32(c"GetActiveWindow"))
+    // The window class outlives the runner. Keep owned handles out of it.
+    // With no class cursor Win32 leaves the client cursor to SetCursor.
+    if handle != 0 { let _ = call_windows(user32(c"SetClassLongPtrW"), handle, CLASS_CURSOR, if owned { 0 } else { cursor.address() }) }
     let _ = call_windows(user32(c"SetCursor"), cursor.address())
+}
+
+fn release_windows_cursors(handle: u64, cursors: CursorSet) needs { Rt } {
+    let arrow = call_windows(user32(c"LoadCursorW"), 0, SYSTEM_ARROW)
+    if handle != 0 && arrow != 0 { let _ = call_windows(user32(c"SetClassLongPtrW"), handle, CLASS_CURSOR, arrow) }
+    for i in 0..cursors.cursors.len() {
+        if cursors.owned_windows >> i & 1 == 0 { continue }
+        let .Some(cursor) = cursors.cursors[i] else { continue }
+        // DestroyCursor requires a nonshared cursor that is no longer in use.
+        if call_windows(user32(c"GetCursor")) == cursor.address() {
+            let _ = call_windows(user32(c"SetCursor"), arrow)
+            if call_windows(user32(c"GetCursor")) == cursor.address() { continue }
+        }
+        let _ = call_windows(user32(c"DestroyCursor"), cursor.address())
+    }
 }
