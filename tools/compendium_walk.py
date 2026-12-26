@@ -1,5 +1,6 @@
 """Compare each exported walk or run target against the supplied chapter 06 or 07 program."""
 import argparse
+import copy
 import json
 import math
 from pathlib import Path
@@ -34,10 +35,25 @@ def requests(data):
             yield speed, dt, turn
 
 
-def footprint(walker, gait):
+def footprint(walk, walker, gait, joints):
     phase = walker.phase
-    return (phase, *(phase + shift - math.floor(phase + shift) < gait.duty or
-                     (side, math.floor(phase + shift)) in walker.stay for side, shift in (("l", 0), ("r", 0.5))))
+    # MOVE-3 specifies the full stride's clearance at every phase. Recreate
+    # that stride with the supplied swing function, without the slow scaling.
+    full = copy.copy(gait)
+    full.slow = 1.0
+    stance, lifts = [], []
+    for side, shift in (("l", 0), ("r", 0.5)):
+        cycle = math.floor(phase + shift)
+        p = phase + shift - cycle
+        stance.append(p < gait.duty or (side, cycle) in walker.stay)
+        extra = 0.0
+        if not stance[-1] and gait.slow < 1:
+            _, height, pitch, toe = walk.swing_foot(walker.rig, full, p, full.num("stride_length_L") * full.L)
+            wanted = walk.low_point(walker.rig, height, pitch, toe)
+            lowest = min(joints[key + "_" + side][1] for key in ("heel", "ball", "toe"))
+            extra = max(0, wanted - lowest)
+        lifts.append(extra)
+    return (phase, *stance, *lifts)
 
 
 def reference(walk, rig, options, count, prints):
@@ -46,11 +62,11 @@ def reference(walk, rig, options, count, prints):
         controls = json.loads(options.request.read_bytes())
         initial, gait = walker.step(controls.get("initial", 0.0), 0.0)
         if "initial" in controls:
-            prints.append(footprint(walker, gait))
+            prints.append(footprint(walk, walker, gait, initial))
             yield initial
         for request in requests(controls):
             joints, gait = walker.step(*request)
-            prints.append(footprint(walker, gait))
+            prints.append(footprint(walk, walker, gait, joints))
             yield joints
     else:
         if options.run_speed:
@@ -108,6 +124,8 @@ def check_prints(frames, prints, playback):
         planted = None
         for i, (frame, planned) in enumerate(zip(frames, prints, strict=True)):
             leg = frame["legs"][k]
+            if abs(leg.get("clearance", 0) - planned[k + 3]) > 1e-10:
+                raise ValueError(f"MOVE-3 {side} clearance differs from full-step minimum at {i}")
             if leg["stands"] != planned[k + 1]:
                 raise ValueError(f"FEET-3 {side} contact differs from Walker.step at {i}")
             if leg["stands"]:
