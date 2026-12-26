@@ -157,8 +157,9 @@ def measure(data, chapter, book, gait, speed, q20=None):
     period = n / fps
     rest = dict(zip(bones, data["rest"]["joints"]))
     paw = data["creature"] == "bear"
+    dog = data["creature"] == "dog"
     def chain_names(leg):
-        if not paw:
+        if not (paw or dog):
             return [f"{name}_{leg}" for name in ("thigh", "shin", "cannon", "hoof")]
         side = leg[-1]
         base = ("upperarm", "lowerarm") if leg.startswith("front") else ("thigh", "calf")
@@ -169,6 +170,8 @@ def measure(data, chapter, book, gait, speed, q20=None):
     check("BEAST-1", {"walk": froude < .5, "trot": .5 <= froude <= transition, "gallop": froude > transition}[gait], f"Fr {froude:.4f}, {gait}")
     dx, dz, yaw = data["travel"]
     timing = 1 <= period <= 1.3 if gait == "walk" else .6 <= period <= .8
+    if dog and gait == "walk":
+        timing = math.isclose(period, .8, rel_tol=1.e-6)  # Q14
     if gait == "gallop":
         q36 = float(chapter.split("Greyhound at 16 m/s ")[1].split()[0])
         timing = math.isclose(period, q36, rel_tol=1e-6)
@@ -186,11 +189,17 @@ def measure(data, chapter, book, gait, speed, q20=None):
     hits = sum(p["gap"] < 0 for p in pairs)
     check("UPPER-3", hits == 0, f'{hits} overlaps, minimum {1000*pair["gap"]:.3f} mm at {worst} {pair["first"]} and {pair["second"]}')
     time_checks(check, frames, bones, hip, fps, book)
+    if dog:
+        for k in range(1,5):
+            j = bones.index(f"tail_{k:02d}")
+            length = math.dist(data["rest"]["joints"][j], data["rest"]["tips"][j])
+            gap = max(abs(math.dist(f["joints"][j],f["tips"][j])/length-1) for f in frames)
+            check("BEAST-12", gap <= .01, f"{bones[j]} worst length change {100*gap:.6f}%")
     offsets = gait_row(chapter, gait)
     duty = offsets[-1]
     legs = ("hind_l", "hind_r", "front_l", "front_r")
     support = [f["bone"] for f in data["feet"]]
-    ends = {leg: ("foot_" if paw else "hoof_")+leg for leg in legs}
+    ends = {leg: ("foot_" if paw or dog else "hoof_")+leg for leg in legs}
     if sorted(support) != sorted(ends.values()):
         raise ValueError("Need four distinct support chains")
     actual, plan = {}, {}
@@ -278,7 +287,7 @@ def measure(data, chapter, book, gait, speed, q20=None):
         return results
     limits = ((66, 79), (27, 36), (79, 117)) if gait == "walk" else ((56, 89), (47, 92), (61, 78))
     for part, (lo, hi) in zip(("pelvis", "chest", "head"), limits):
-        ys = [f["joints"][bones.index(part)][1] for f in frames]
+        ys = [f["joints"][bones.index("spine_04" if dog and part == "chest" else part)][1] for f in frames]
         if q20 is not None:
             # Measured low removes only the constant FEET-7 reach correction.
             base = min(ys)
@@ -319,6 +328,11 @@ def main():
         chapter = next((code.parent/"chapters").glob("12-*.md")).read_text()
         data = json.loads(args.dump.read_bytes())
         period = None
+        if data["creature"] == "dog":
+            notes = (code.parent/"notes/03-animals.md").read_text()
+            assert "Walking German Shepherd at 1.3 m/s, stride 1.0 m, 0.8 s" in notes
+            if args.gait == "trot":
+                period = float(chapter.split("Dog 17 kg running 3.5 m/s: ")[1].split()[0])
         if args.q20:
             if args.gait != "trot" or not 2.2 <= args.speed <= 5:
                 parser.error("Q20 here uses a trot at a recorded biped running speed")
@@ -348,7 +362,7 @@ def main():
                 if rule == "BEAST-2":
                     bad["active"][0][0] = not bad["active"][0][0]
                 elif rule == "FEET-1":
-                    bad["frames"][1]["sites"][bad["sites"].index("heel_hind_l")][0] += 2*check.SLIP
+                    bad["frames"][1]["sites"][bad["sites"].index("pad_hind_l" if bad["creature"] == "dog" else "heel_hind_l")][0] += 2*check.SLIP
                 elif rule == "JUMP-1":
                     at = next(i for i, row in enumerate(bad["active"]) if not any(row))
                     bad["frames"][at]["joints"][bad["bones"].index("pelvis")][1] += check.SLIP
@@ -356,7 +370,7 @@ def main():
                     for f in bad["frames"]:
                         f["joints"][bad["bones"].index("chest" if args.gait == "gallop" else "head")][1] = 0
                 else:
-                    bad["frames"][0]["joints"][bad["bones"].index("calf_l" if bad["creature"] == "bear" else "shin_hind_l")][2] += 1
+                    bad["frames"][0]["joints"][bad["bones"].index("calf_l" if bad["creature"] in ("bear","dog") else "shin_hind_l")][2] += 1
                 if not any(key == rule and not ok for key, ok, detail in run(bad)):
                     raise ValueError(f"Undetected {rule} fault")
                 print("WORK-12 caught", rule)

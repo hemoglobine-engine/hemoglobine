@@ -1,0 +1,142 @@
+namespace compendium_animal
+
+// BEAST-12. The clip moves at constant speed, so its translating
+// frame is inertial. Use one fixed integration step per stored pose.
+// No gravity, damping, timing or angles come from an authored clip.
+struct Chain {
+    bones: Vec<u64>, lengths: Vec<f32>
+    points: Vec<math.Vec3>, before: Vec<math.Vec3>
+    pairs: Vec<(u64, u64)>
+}
+
+priv fn Chain.dog(rig: armature.Skeleton) -> Chain fails { data_tables.DataError } {
+    let bones = [rig.bone(name)?.to_u64() for name in ["tail_01", "tail_02", "tail_03", "tail_04"]]
+    let lengths = [rig.bones[id].end.length() for id in bones]
+    let points = [rig.bones[id].rest for id in bones]
+    let last = bones[bones.len()-1]
+    points.push(rig.bones[last].rest.add(rig.bones[last].end))
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..rig.capsules.len() {
+        let own = rig.capsules[i]
+        if !rig.under(own.bone, bones[0].to_u32()) { continue }
+        for j in 0..rig.capsules.len() {
+            if rig.collides(own.layer, rig.capsules[j].layer) { pairs.push((i,j)) }
+        }
+    }
+    Chain { bones, lengths, before: points.clone(), points: move points, pairs: move pairs }
+}
+
+priv fn Chain.turn(chain: Chain, rig: armature.Skeleton, mut pose: armature.Pose, mut angles: [f32]) {
+    for i in 0..chain.bones.len() {
+        let id = chain.bones[i]
+        let bone: view armature.Bone = rig.bones[id]
+        let parent = pose.global[bone.parent.to_u64()]
+        let aim = chain.points[i+1].sub(chain.points[i]).normalize_or_zero()
+        let swing = math.Quat.from_rotation_arc(bone.direction(), parent.q.conjugate().mul_vec3(aim))
+        bone.angles(swing, mut angles)
+        rig.clamp_bone(mut angles, id)
+        rig.apply_bone(angles, mut pose, id.to_u32())
+    }
+}
+
+priv fn Chain.advance(mut chain: Chain, rig: armature.Skeleton, mut pose: armature.Pose, mut angles: [f32], dt: f32) {
+    chain.points[0] = pose.global[chain.bones[0]].p
+    for k in 1..chain.points.len() {
+        let p = chain.points[k]
+        // P14. Pull toward the rest direction in the parent
+        // frame with the stiffness of the measured tail joint.
+        let bone: view armature.Bone = rig.bones[chain.bones[k-1]]
+        let pull = rig.dofs[bone.dofs[0].to_u64()].stiffness*dt
+        let rest = pose.global[bone.parent.to_u64()].turn(bone.direction()).scale(pull)
+        chain.points[k] = p.add(rest).add(p.sub(chain.before[k]).scale(0.99)).sub(math.Vec3.Y.scale(9.81*dt*dt))
+        chain.before[k] = p
+    }
+    for _ in 0..4 {
+        for j in 0..chain.bones.len() {
+            let line = chain.points[j+1].sub(chain.points[j])
+            let offset = line.normalize_or_zero().scale(line.length()-chain.lengths[j])
+            if j > 0 { chain.points[j] = chain.points[j].add(offset.scale(0.5)) }
+            chain.points[j+1] = chain.points[j+1].sub(offset.scale(if j == 0 { 1.0f32 } else { 0.5f32 }))
+        }
+        chain.turn(rig, mut pose, mut angles)
+        for k in 0..chain.bones.len() { chain.points[k+1] = rig.tip(pose, chain.bones[k].to_u32()) }
+        // Project the rig's own tail capsules out of the legs.
+        for pair in chain.pairs {
+            let (a,b) = (rig.capsules[pair.0], rig.capsules[pair.1])
+            let hit = ik.touch(a,b,pose)
+            if hit.depth < 0.0 { continue }
+            for j in 0..chain.bones.len() {
+                if a.bone.to_u64() != chain.bones[j] { continue }
+                // The fitted capsule can extend behind the joint.
+                // Resolve the measured contact at its own lever arm.
+                // A push behind the root turns the tip the other way.
+                let arm = hit.at_a.sub(pose.global[chain.bones[j]].p)
+                let axis = arm.cross(hit.normal)
+                let angle = std.f32.atan2(hit.depth+0.0001, axis.length())
+                let turn = math.Quat.from_axis_angle(axis.normalize_or_zero(), angle)
+                let ray = chain.points[j+1].sub(chain.points[j])
+                chain.points[j+1] = chain.points[j].add(turn.mul_vec3(ray))
+            }
+        }
+        for j in 1..chain.points.len() { chain.points[j].y = std.f32.max(0.0, chain.points[j].y) }
+    }
+    chain.turn(rig, mut pose, mut angles)
+    // Carry the constrained positions into the next Verlet step.
+    // In particular, a joint at its stop cannot keep gaining speed.
+    for k in 0..chain.bones.len() { chain.points[k+1] = rig.tip(pose, chain.bones[k].to_u32()) }
+}
+
+fn dog_tail(rig: armature.Skeleton, mut clip: animation.Clip) -> f32 fails { data_tables.DataError } {
+    let chain = Chain.dog(rig)?
+    let pose = rig.rest_pose()
+    let angles = rig.rest_angles()
+    let gap = std.f32.INFINITY
+    let n = clip.count-1
+    let base = clip.angles.clone()
+    let pieces = tail_steps(clip.step)
+    let warm = std.f32.ceil(10.0/clip.duration()).to_u64()*n
+    // BEAST-12. Start from the posed root, with no initial velocity.
+    rig.apply(clip.angles[0..clip.width], mut pose)
+    let shift = pose.global[chain.bones[0]].p.sub(chain.points[0])
+    for j in 0..chain.points.len() {
+        chain.points[j] = chain.points[j].add(shift)
+        chain.before[j] = chain.points[j]
+    }
+    for i in 0..warm+n {
+        let k = (i%n)*clip.width
+        let previous = ((i+n-1)%n)*clip.width
+        for sub in 1..pieces+1 {
+            let t = sub.to_f32()/pieces.to_f32()
+            for j in 0..clip.width { angles[j] = std.f32.lerp(base[previous+j], base[k+j], t) }
+            rig.apply(angles, mut pose)
+            chain.advance(rig, mut pose, mut angles, clip.step/pieces.to_f32())
+        }
+        if i < warm { continue }
+        for j in 0..clip.width { clip.angles[k+j] = angles[j] }
+        gap = std.f32.min(gap, closest(rig, pose).gap)
+    }
+    for i in 0..clip.width { clip.angles[n*clip.width+i] = clip.angles[i] }
+    gap
+}
+
+// BEAST-12. Use the same chain, collisions and fixed dt on the
+// stationary skeleton for ten seconds. Measure each endpoint.
+pub fn settled_tail(rig: armature.Skeleton, step: f32) -> f32 fails { data_tables.DataError } {
+    let chain = Chain.dog(rig)?
+    let pose = rig.rest_pose()
+    let angles = rig.rest_angles()
+    let dt = step/tail_steps(step).to_f32()
+    let n = std.f32.ceil(10.0/dt).to_u64()
+    for _ in 0..n { chain.advance(rig, mut pose, mut angles, dt) }
+    let speed = 0.0f32
+    for i in 1..chain.points.len() {
+        speed = std.f32.max(speed, chain.points[i].distance(chain.before[i])/dt)
+    }
+    speed
+}
+
+// TIME-13. Keep the integration step at most the interval of
+// the faster Q20 dog gait, also during the slower Q14 walk.
+priv fn tail_steps(step: f32) -> u64 {
+    std.f32.ceil(step/(0.44/(4*CYCLE).to_f32())).to_u64()
+}

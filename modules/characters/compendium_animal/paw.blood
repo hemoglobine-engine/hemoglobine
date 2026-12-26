@@ -82,3 +82,147 @@ fn paw_step(leg: Leg, gait: compendium_run.WalkGait, clock: Timing, phase: u64, 
     } else { 0.0f32 }
     Step { at, planted, ankle, fold: 0.0, pitch: foot.pitch.to_f32()*DEG, toe: foot.toe.to_f32()*DEG }
 }
+
+// BEAST-5 and Q16. Only the toes and pad touch. The hock or
+// carpus is the third moving joint above a level toe support.
+fn Leg.pad(rig: armature.Skeleton, id: str, fore: bool) -> Leg fails { data_tables.DataError } {
+    let leg = Leg.paw(rig, id, fore)?
+    let at = rig.bones[leg.toes].rest
+    leg.c = rig.bones[leg.toes].offset
+    leg.hoof = leg.toes
+    leg.toes = 0
+    leg.home = math.Vec3.new(at.x, at.y, rig.bones[leg.root].rest.z)
+    leg
+}
+
+// Q16. The shoulder blade swings with the stride, acting as
+// another forelimb segment. Aim along the change of the print
+// relative to home, constrained to the rig's range (RIG-5).
+fn Leg.scapula(leg: Leg, rig: armature.Skeleton, target: Step, trot: bool, mut pose: armature.Pose) {
+    let id = rig.bones[leg.root].parent.to_u64()
+    let joint: view armature.Bone = rig.bones[id]
+    let limit = rig.dofs[joint.dofs[0].to_u64()]
+    let swing = std.f32.atan2(leg.home.z-target.at.z, pose.global[id].p.y - leg.home.y)
+    // UPPER-3. Carry the scapula out to its available lateral
+    // reach at this flexion. Stay inside the RIG-5 swing cone.
+    let side = rig.dofs[joint.dofs[1].to_u64()]
+    if trot {
+        // The blade is the first segment of the long reaching
+        // forelimb. Aim it toward the pad in the chest frame.
+        let reach = pose.global[id].q.conjugate().mul_vec3(target.at.sub(pose.global[id].p))
+        let start = rig.bones[leg.root].offset
+        let aim = std.f32.atan2(start.cross(reach).x, start.y*reach.y+start.z*reach.z)
+        // As in FEET-9, bisect the two directions. A blade pointing
+        // all the way at the pad hit its stop before mid-stance.
+        swing = (swing+(swing+aim)/2.0)/2.0
+    }
+    let angle = std.f32.clamp(swing, limit.lo, limit.hi)
+    let share = angle / (if angle > 0.0 { limit.hi } else { limit.lo })
+    let spread = side.hi*std.f32.sqrt(std.f32.max(0.0, 1.0-share*share))
+    let vector = joint.flex.scale(angle).add(joint.side.scale(spread))
+    pose.local[id] = math.Quat.from_axis_angle(vector.normalize_or_zero(), vector.length())
+    rig.globals_under(mut pose, id.to_u32())
+}
+
+// BEAST-5. With the foot direction known, FEET-7 reduces the chain
+// to a two-segment solve. A twist about the lower bone keeps the
+// ankle in place and removes the unavailable twist from its joint.
+fn Leg.pad_solve(leg: Leg, rig: armature.Skeleton, mut pose: armature.Pose, target: Step, parent: math.Quat, pole: math.Vec3, pitch: f32) {
+    let foot = math.Quat.from_rotation_x(pitch)
+    let goal = target.at.sub(foot.mul_vec3(leg.c)).sub(pose.global[leg.root].p)
+    let joint: view armature.Bone = rig.bones[leg.joint]
+    let range = rig.dofs[joint.dofs[0].to_u64()]
+    let (lo, hi) = (range.lo, range.hi)
+    loop {
+        let mid = (lo+hi)/2.0
+        if mid == lo || mid == hi { break }
+        let lower = math.Quat.from_axis_angle(joint.flex, mid).mul_vec3(leg.b)
+        if leg.a.add(lower).length_sq() > goal.length_sq() { lo = mid } else { hi = mid }
+    }
+    let bend = math.Quat.from_axis_angle(joint.flex, lo)
+    let reach = leg.a.add(bend.mul_vec3(leg.b))
+    let upper = compendium_run.turn_onto(reach, leg.a, goal, pole.add(parent.mul_vec3(pole)))
+    let axis = goal.normalize_or_zero()
+    let radius = axis.cross(upper.mul_vec3(leg.a)).length()
+    let turn = std.f32.atan2(target.pole, radius)
+    let hip: view armature.Bone = rig.bones[leg.root]
+    let stop = rig.dofs[hip.dofs[2].to_u64()]
+    turn = std.f32.clamp(turn, stop.lo, stop.hi)
+    // UPPER-3 and RIG-5. Allow the hind knee to pass beside the
+    // root of the tail. The calf must be able to counter the opening
+    // while the pad stays flat.
+    if !leg.fore {
+        let counter = rig.dofs[joint.dofs[2].to_u64()]
+        let extra = if leg.home.x > 0.0 { counter.hi } else { counter.lo }
+        let (start, end) = (0.0f32, 1.0f32)
+        let check = rig.rest_angles()
+        let ankle: view armature.Bone = rig.bones[leg.distal]
+        while end-start > 0.0001 {
+            let u = (start+end)*0.5
+            let rotated = math.Quat.from_axis_angle(axis, u*extra).mul(upper).mul(bend)
+            let undo = leg.counter(rig, rotated, foot)
+            let level = rotated.mul(math.Quat.from_axis_angle(joint.aim, undo))
+            ankle.angles(level.conjugate().mul(foot), mut check)
+            if undo < counter.lo || undo > counter.hi || rig.swing_share(check, ankle) > 1.0 { end = u }
+            else { start = u }
+        }
+        turn = start*extra
+    }
+    upper = math.Quat.from_axis_angle(axis, turn).mul(upper).normalize_or_identity()
+    let shin = upper.mul(bend)
+    let twist = leg.counter(rig, shin, foot)
+    let local = bend.mul(math.Quat.from_axis_angle(joint.aim, twist))
+    pose.local[leg.root] = parent.conjugate().mul(upper)
+    pose.local[leg.joint] = local
+    pose.local[leg.distal] = upper.mul(local).conjugate().mul(foot)
+    pose.local[leg.hoof] = foot.conjugate()
+}
+
+priv fn Leg.counter(leg: Leg, rig: armature.Skeleton, shin: math.Quat, foot: math.Quat) -> f32 {
+    let joint: view armature.Bone = rig.bones[leg.joint]
+    let pin = shin.mul_vec3(joint.aim)
+    let aim = rig.bones[leg.distal].aim
+    let pure = math.Quat { x: pin.x, y: pin.y, z: pin.z, w: 0.0 }
+    let a = foot.conjugate().mul(shin)
+    let b = foot.conjugate().mul(pure.mul(shin))
+    animation.wrap(2.0*std.f32.atan2(-along(a, aim), along(b, aim)))
+}
+
+// UPPER-3, RIG-5. Find the range of elbow openings that leaves
+// the arm outside the ribs and inside its swing cone at this pad.
+// Keep the recorded phase where it lies in that interval.
+fn Leg.clear_ribs(leg: Leg, rig: armature.Skeleton, mut pose: armature.Pose, target: Step, width: f32) {
+    let arm: view armature.Bone = rig.bones[leg.root]
+    let angles = rig.rest_angles()
+    let direction = if leg.home.x < 0.0 { 1.0f32 } else { -1.0f32 }
+    let (lo, hi) = (0.0f32, width)
+    let desired = std.f32.abs(target.pole)
+    let opening = desired
+    let closest: Option<f32> = .None
+    while hi-lo > 0.0001 {
+        leg.solve(rig, mut pose, Step { pole: direction*opening, ..target })
+        rig.globals_under(mut pose, leg.root.to_u32())
+        arm.angles(pose.local[leg.root], mut angles)
+        if rig.swing_share(angles, arm) > 1.0 { hi = opening }
+        else {
+            let space = std.f32.INFINITY
+            for a in rig.capsules {
+                if a.bone.to_u64() != leg.joint { continue }
+                for b in rig.capsules {
+                    if !rig.collides(a.layer, b.layer) || rig.bones[b.bone.to_u64()].group != "spine" { continue }
+                    space = std.f32.min(space, compendium_run.capsule_gap(a, pose.global[leg.joint], b, pose.global[b.bone.to_u64()]))
+                }
+            }
+            if space < 2.0*0.0001 { lo = opening }
+            else {
+                // Stay as close as possible to the original curve.
+                // Stopping at the first legal trial causes elbow pops.
+                if opening == desired { return }
+                closest = .Some(opening)
+                if opening > desired { hi = opening } else { lo = opening }
+            }
+        }
+        opening = (lo+hi)/2.0
+    }
+    if closest is .Some(value) { leg.solve(rig, mut pose, Step { pole: direction*value, ..target }) }
+}

@@ -259,3 +259,37 @@ C22 changes the load on the left leg. The two F22 duty endpoints set the asymmet
 ### Live pace changes
 
 The offline replay at 30, 60 and 120 Hz input covered 38 command sequences on the reference rig and the fitted rig. The 33,852 reference and 33,763 fitted frames passed the 152 before/after ground checks, planned FEET-3 intervals and RIG-5 limits. For each rig 86 MOVE-8 pressure points placed the ankle 0.396 to 0.416 m ahead of the drawn centre of mass. At 7.35 m/s peak stance knee bend was 71.83° and 73.66° respectively. These remain below the hardest-stop band.
+
+### Standing on the injured leg and the jump sequence
+
+The integrated C22 stance reproduced 108,030 vectors across 21,600 samples. Its worst ankle error was 0.002 mm. The injured leg stays turned and straighter while the other leg takes the load.
+
+For the jump sequence, the three stored clips match the measured exports byte for byte. The 9,030 comparisons in compendium_jump.py agreed within 7.8e−16 with ankle errors below 0.001 mm. The game inputs are 3.2 m/s vertical launch and 9.8 m/s² gravity. The TIME-11 curve ends at the requested speed. The last recorded interval averaged 2.885 m/s. The first sampled speeds after soft and hard contact were 3.315 and 5.937 m/s. The two JUMP-1 passages matched the arc to within 0.0007 mm. The original jump start skin measurement included 27 same-side folds.
+
+### Weapon controls
+
+USE-10 gives the finger contact sequence. The named prop guides span 60 mm on the pistol and 70 mm on the rifle. Both actions passed the 12 body and 12 hand gates in 313 measured poses. The pistol supplies a slide point without a separate moving surface. Its maximum finger gap was 0.112 mm. The rifle bolt is a separate group of 56 triangles. The contact ray reaches its skin 13 mm beyond the landmark. The studio eye and film paths move the group with the control. Across 313 poses, all 32 bolt vertices and all 959 stationary vertices matched, and the finger gap stayed below 0.141 mm. This evidence covers the contact and studio model only. The full support release and game playback remain unverified.
+
+### Dog walk and trot
+
+Use the animal's measured three moving segments above a toe pad (Q16). BEAST-1 chooses the gait at the requested 0.74 and 2 m/s. Q14 supplies a 0.8 s shepherd walk and Q20 a 0.44 s running dog stride. FEET-15 applies those reference periods to the requested speeds. BEAST-2 gives the four clocks. Q2 supplies the body travels, Q9 and Q14 the lateral spine wave. Use the first and last of the four vertebrae for the two specified bends.
+
+Starting with a fixed shoulder put the elbow through the ribs. The shoulder blade now swings as a segment of the leg (Q16) and the pole search uses the rig's swing and twist stops. UPPER-3 checks the actual fitted tapered capsules. A search stopping at the first feasible angle caused 72 TIME-4 pops. Continuing to the feasible angle nearest the FEET-9 direction removed them. The single-axis toe hinge stays level by counter-rotating the lower leg. FEET-10 and MOVE-3 use the recorded ball progress and sole clearance. In the trot the clearance is measured on the mid-swing arch in walk.py. A full clearance requirement on the descending part raised the elbow into the torso.
+
+BEAST-12 follows the four tail segments, with gravity, 0.99 inertia, four length and collision projections, and P14's rest pull with the rig stiffness. A hit behind the joint turns the tip in the opposite direction. The ten-second stationary check rejected the first walk step size at 35.83 mm/s. TIME-13 substeps now use the faster gait's time interval as the upper bound. Both checks measured zero endpoint speed at rest. The solver reads the original parent poses through the full integration, including the loop seam.
+
+| Gait | Stored intervals | Playback frames over three cycles | Checks per rate | Worst target error | Smallest gap |
+|---|---:|---:|---:|---:|---:|
+| Walk | 200 | 600 and 2,400 | 50 | 0.00058 mm | 0.098 mm |
+| Trot | 800 | 2,400 and 7,200 | 54 | 0.00082 mm | 0.006 mm |
+
+Each rate caught all planted WORK-12 faults. The separate archive comparison used 12,000 toe-joint targets. The WORK-7 views show fore and hind support alternating in the walk, the diagonal pairs in the trot and a clear passage of the elbows beside the chest. The minimum trot clearance is small enough to warrant repeating the check after any change in skin fit.
+
+Run studio with animal-motion, the candidate clip, an output JSON path and --creature dog. Use --fps 60 for the stored clock, 749 for the dense walk and 5400 for the dense trot. The optional --geometry exports fitted capsule endpoints and all local joint angles.
+
+```sh
+python3 -B tools/compendium_beast.py --book "$BOOK" --speed 2 --gait trot --faults "$D/trot_f.keys.json"
+python3 -B tools/compendium_pad.py --book "$BOOK" --request assets/animation/dog/compendium/trot_f.json --width-mm 62 "$D/trot_f.keys.json"
+```
+
+For the walk, substitute the walk request and keys, the walk gait, 0.74 m/s and the 47.04492 mm passing width printed by studio.
