@@ -1,0 +1,81 @@
+namespace studio
+
+@derive(std.Json) priv struct Flinch { kind: str, direction: str }
+
+fn compile_flinch(assets: str, rig: armature.Skeleton, path: str, table: str, name: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let source: Flinch = data_tables.load(path)?
+    let direction = match source.direction {
+        "back" => math.Vec3.Z
+        "forward" => math.Vec3.NEG_Z
+        "side" => math.Vec3.NEG_X
+        _ => fail data_tables.make_error("$name: unknown flinch direction")
+    }
+    if source.kind != "flinch" || name != "flinch_${source.direction}" { fail data_tables.make_error("$name: inconsistent flinch source") }
+    let body = compendium_run.Body.of(rig)?
+    let standing = compendium_run.Standing {}
+    let base = standing.pose(body, body.walk_gait(0.0, table)?)?
+    let palm = body.palm_radius()?
+    let distance = body.hit_distance(base, direction, 1.0 / (LEAST_RATE * 2.0))?
+    let seconds = compendium_run.FLINCH_SECONDS
+    let spans = std.f64.round(seconds * LEAST_RATE * 2.0).to_u64()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false
+        step: (seconds / spans.to_f64()).to_f32(), width: rig.dofs.len(), count: spans + 1
+        angles: [], roots: [], events: [], held: []
+        contacts: [animation.Contact { foot, from: 0.0, to: seconds.to_f32() } for foot in [0u32, 1u32]]
+    }
+    for i in 0..=spans {
+        let pose = body.flinch(base, direction.scale(distance), seconds * i.to_f64() / spans.to_f64())
+        for angle in rig.angles_of(pose) { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    let overlaps = body.overlaps(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    let inside = compendium_limits(rig, clip)
+    let clear = check_leg_skin(assets, body, Playing.of(clip, LEAST_RATE))?
+    std.sys.Stdio.eprintln("$name: ${clip.count} frames, $seconds s, palm radius ${palm * 1000.0} mm, both feet planted")
+    let beat = check_flinch(body, clip, direction)?
+    (clip.encode(), inside && clear && beat && overlaps.is_empty())
+}
+
+// UPPER-14. Read the same played 22 joints as CHECK-2, including the
+// interpolated samples if the export requires any. No saving step.
+priv fn check_flinch(body: compendium_run.Body, clip: animation.Clip, direction: math.Vec3) -> bool needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let playing = Playing.of(clip, LEAST_RATE)
+    let rate = playing.spans.to_f64() / clip.duration().to_f64()
+    let pose = body.rig.rest_pose()
+    playing.pose(body.rig, 0, mut pose)
+    let start = body.joints(pose)
+    let previous = start.clone()
+    let onset = [playing.frames; 5]
+    let margin = std.f32.INFINITY
+    let distance: f32 = 0.0
+    let foot: f32 = 0.0
+    let residual: f32 = 0.0
+    for i in 0..playing.frames {
+        playing.pose(body.rig, i, mut pose)
+        margin = std.f32.min(margin, idle_balance(body, pose)?)
+        let now = body.joints(pose)
+        for j in 0..now.len() {
+            let (joint, at) = now[j]
+            let speed = at.distance(previous[j].1).to_f64() * rate
+            let travel = at.sub(start[j].1)
+            if joint == "chest" { distance = std.f32.max(distance, travel.dot(direction)) }
+            if i + 1 == playing.frames { residual = std.f32.max(residual, travel.length()) }
+            let part: u64 = match joint {
+                "chest" => 0
+                "elbow_l" => 1
+                "elbow_r" => 2
+                "head" => 3
+                "ankle_l" | "ankle_r" | "toe_l" | "toe_r" => 4
+                _ => continue
+            }
+            if part == 4 { foot = std.f32.max(foot, travel.length()) }
+            if speed > 0.1 && onset[part] == playing.frames { onset[part] = i }
+        }
+        previous = move now
+    }
+    std.sys.Stdio.eprintln("UPPER-14: first >0.1 m/s chest ${onset[0]}, elbows ${onset[1]} ${onset[2]}, head ${onset[3]}, feet ${foot * 1000.0} mm")
+    std.sys.Stdio.eprintln("UPPER-16: support margin ${margin * 1000.0} mm, chest travel ${distance * 1000.0} mm, end residual ${residual * 1000.0} mm")
+    onset[0] < std.num.min(onset[1], onset[2]) && std.num.max(onset[1], onset[2]) < onset[3] && onset[3] < onset[4] && onset[4] == playing.frames && margin >= 0.0 && distance > 0.0 && residual < 0.02
+}
