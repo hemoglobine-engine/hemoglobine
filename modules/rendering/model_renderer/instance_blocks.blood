@@ -44,6 +44,9 @@ struct InstanceBlock {
     lod_keys: [u32; 64] = [0; 64]
     // The number of the frame that changed the row last, 0 for a row without an instance. A buffer that an older frame wrote needs the row again.
     changed_at: [u64; 64] = [0; 64]
+    // Changes to camera detail affect instance data alone. Each slot in the
+    // upload ring needs these rows once, independently of the pose buffer.
+    priv pending_details: [u64; 3] = [0; 3]
     first_bones: [u32; 64] = [0; 64]
     bone_counts: [u32; 64] = [0; 64]
     rows: [f32; 2048] = [0.0; 2048]
@@ -56,7 +59,7 @@ struct InstanceBlock {
 @derive(Copy) struct RowBits { used: u64 = 0, shown: u64 = 0, opaque: u64 = 0, transparent: u64 = 0, casting: u64 = 0, moving: u64 = 0, emissive: u64 = 0, lit: u64 = 0, outlined: u64 = 0 }
 
 // `seen_change` is the last change that the renderer has read before. With `measures_all` also the blocks that nobody has changed measure their distances.
-@derive(Copy) struct FrameUpdate { number: u64, seen_change: u64, eye: math.Vec3, detail_per_meter: f32, has_new_camera: bool, measures_all: bool }
+@derive(Copy) struct FrameUpdate { number: u64, seen_change: u64, eye: math.Vec3, detail_per_meter: f32, measures_all: bool }
 
 // Must match `Stand` in shaders/models.slang. The transform of the last frame is for the caller.
 fn write_instance_row(mut row: [f32], matrix: math.Mat3, center: math.Vec3, instance: ModelInstance, detail: f32, size: f32, bone_reference: u32) {
@@ -306,6 +309,7 @@ fn InstanceBlock.move_bones(mut block: InstanceBlock, first_bone: u64, frame_num
 
 priv fn InstanceBlock.measure_distances(mut block: InstanceBlock, entries: [ModelEntry], frame: FrameUpdate) {
     block.drawn = 0
+    let changed: u64 = 0
     let rest = block.bits.shown | block.bits.casting
     while rest != 0 {
         let row = rest.trailing_zeros()
@@ -316,12 +320,14 @@ priv fn InstanceBlock.measure_distances(mut block: InstanceBlock, entries: [Mode
         let first = row * models.INSTANCE_STRIDE
         let detail = distance * frame.detail_per_meter / block.rows[first + SIZE_FLOAT]
         block.distances[row] = distance
-        // `write_rows` writes this number of all rows after a move of the camera.
-        if !frame.has_new_camera && detail.to_bits() != block.rows[first + DETAIL_FLOAT].to_bits() { block.mark_changed(row, frame.number) }
+        if detail.to_bits() != block.rows[first + DETAIL_FLOAT].to_bits() { changed |= 1u64 << row }
         block.rows[first + DETAIL_FLOAT] = detail
         if !(detail < entry.model.lod_end) { continue }
         block.lod_keys[row] = entry.first_lod_key + models.find_lod(entry.model.lods, detail).to_u32()
         block.drawn |= 1u64 << row
+    }
+    if changed != 0 {
+        for pending in mut block.pending_details { pending |= changed }
     }
 }
 
@@ -414,21 +420,28 @@ priv fn flat_distance(center: math.Vec3, low: math.Vec3, high: math.Vec3) -> f32
     math.Vec2.new(nearest.x - center.x, nearest.z - center.z).length()
 }
 
-// Writes the rows that have changed after the frame `written`, so that the buffer holds the same as this block. The detail of each row follows the camera, so after a move all rows go in one copy, which costs less than a call for each of them.
-fn InstanceBlock.write_rows(block: InstanceBlock, number: u64, buffer: platform.Buffer, written: u64, has_new_details: bool) needs { platform.Rt } {
-    if has_new_details {
-        let row_count = ROWS_PER_BLOCK - block.bits.used.leading_zeros()
-        buffer.write_f32(number * ROW_FLOATS_PER_BLOCK * 4, block.rows[0..row_count * models.INSTANCE_STRIDE])
-        return
+// Write consecutive changed rows in one copy. A new or resized buffer
+// needs every occupied row. Unchanged instances and holes split a run.
+fn InstanceBlock.write_rows(mut block: InstanceBlock, number: u64, buffer: platform.Buffer, written: u64, slot: u64) needs { platform.Rt } {
+    let dirty = block.pending_details[slot] & block.bits.used
+    block.pending_details[slot] = 0
+    if written == 0 { dirty = block.bits.used }
+    else if block.last_change > written {
+        let rest = block.bits.used
+        while rest != 0 {
+            let row = rest.trailing_zeros()
+            rest &= rest - 1
+            if block.changed_at[row] > written { dirty |= 1u64 << row }
+        }
     }
-    if block.last_change <= written { return }
-    let rest = block.bits.used
-    while rest != 0 {
-        let row = rest.trailing_zeros()
-        rest &= rest - 1
-        if block.changed_at[row] <= written { continue }
-        let first = row * models.INSTANCE_STRIDE
-        buffer.write_f32((number * ROW_FLOATS_PER_BLOCK + first) * 4, block.rows[first..first + models.INSTANCE_STRIDE])
+    while dirty != 0 {
+        let first = dirty.trailing_zeros()
+        let end = first + 1
+        while end < ROWS_PER_BLOCK && dirty >> end & 1 == 1 { end += 1 }
+        let at = first * models.INSTANCE_STRIDE
+        buffer.write_f32((number * ROW_FLOATS_PER_BLOCK + at) * 4, block.rows[at..end * models.INSTANCE_STRIDE])
+        if end == ROWS_PER_BLOCK { break }
+        dirty &= std.u64.MAX << end
     }
 }
 
