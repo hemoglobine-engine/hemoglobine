@@ -1,0 +1,164 @@
+namespace rigid_bodies
+
+// Metres, cubic metres and square metres. A dry body has zero volume and
+// reports its centre of mass. The area excludes the cut at the waterline.
+@derive(Copy) pub struct Immersion {
+    pub center: math.Vec3
+    pub volume: f32 = 0.0
+    pub area: f32 = 0.0
+}
+
+// All moments are relative to a nearby point on the cutting plane. The
+// closing face there contributes no volume or moment. See Mirtich, "Fast
+// and Accurate Computation of Polyhedral Mass Properties" (1996), and
+// Sutherland and Hodgman, "Reentrant Polygon Clipping" (1974).
+struct WetPart {
+    plane: math.Vec3
+    origin: math.Vec3
+    normal: math.Vec3
+    full: bool
+    volume: f32 = 0.0
+    moment: math.Vec3 = math.Vec3 {}
+    area: f32 = 0.0
+}
+
+priv fn WetPart.triangle(mut wet: WetPart, a: math.Vec3, b: math.Vec3, c: math.Vec3) {
+    let twice = b.sub(a).cross(c.sub(a))
+    let volume = a.dot(twice) / 6.0
+    wet.volume += volume
+    wet.moment = wet.moment.add(a.add(b).add(c).scale(volume * 0.25))
+    wet.area += twice.length() * 0.5
+}
+
+// One triangle after a plane cut has at most four corners. Preserve the
+// original winding so that the signed tetrahedra cancel outside the solid.
+priv fn WetPart.clip(mut wet: WetPart, a: math.Vec3, b: math.Vec3, c: math.Vec3) {
+    if wet.full { wet.triangle(a, b, c); return }
+    let vertices = [a.sub(wet.plane), b.sub(wet.plane), c.sub(wet.plane)]
+    let clipped: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    let count: u64 = 0
+    let previous = vertices[2]
+    let before = previous.dot(wet.normal)
+    for point in vertices {
+        let after = point.dot(wet.normal)
+        if (before < 0.0) != (after < 0.0) {
+            clipped[count] = previous.lerp(point, before / (before - after))
+            count += 1
+        }
+        if after < 0.0 { clipped[count] = point; count += 1 }
+        previous = point
+        before = after
+    }
+    if count >= 3 { wet.triangle(clipped[0], clipped[1], clipped[2]) }
+    if count == 4 { wet.triangle(clipped[0], clipped[2], clipped[3]) }
+}
+
+priv fn WetPart.hull(mut wet: WetPart, hull: collision.ConvexHull) {
+    for side in 0..hull.side_count {
+        let first = hull.loop_corner(side, 0)
+        for i in 2..hull.loop_size(side) { wet.clip(first, hull.loop_corner(side, i - 1), hull.loop_corner(side, i)) }
+    }
+}
+
+// Integrate horizontal disks from the bottom to the waterline. A sphere's
+// result is exact for every angle of the local water surface.
+priv fn WetPart.ball(mut wet: WetPart, r: f32) {
+    let depth = if wet.full { r } else { wet.normal.dot(wet.plane) }
+    let h = std.f32.clamp(r + depth, 0.0, 2.0 * r)
+    let volume = std.f32.PI * h * h * (r - h / 3.0)
+    let from_bottom = h * (2.0 * r / 3.0 - h * 0.25) / (r - h / 3.0)
+    wet.volume = volume
+    if !wet.full { wet.moment = wet.normal.scale(volume * (from_bottom - r - depth)) }
+    wet.area = std.f32.TAU * r * h
+}
+
+// No source. Cylinder and capsule tessellation is only for fluid forces.
+// Correct the total volume by the ratio of the solid to its ring mesh.
+priv const RING_POINTS: u64 = 16
+priv const CAP_BANDS: u64 = 4
+
+priv fn WetPart.band(mut wet: WetPart, axis: Convex, y0: f32, r0: f32, y1: f32, r1: f32) -> f32 {
+    let lower = axis.axis_y.scale(y0)
+    let upper = axis.axis_y.scale(y1)
+    let a = lower.add(axis.axis_x.scale(r0))
+    let b = upper.add(axis.axis_x.scale(r1))
+    let angle = std.f32.TAU / RING_POINTS.to_f32()
+    for i in 1..RING_POINTS + 1 {
+        let (s, c) = std.f32.sin_cos(angle * i.to_f32())
+        let radial = if i == RING_POINTS { axis.axis_x } else { axis.axis_x.scale(c).add(axis.axis_z.scale(s)) }
+        let next_a = lower.add(radial.scale(r0))
+        let next_b = upper.add(radial.scale(r1))
+        if r0 > 0.0 { wet.clip(a, b, next_a) }
+        if r1 > 0.0 { wet.clip(next_a, b, next_b) }
+        a = next_a
+        b = next_b
+    }
+    RING_POINTS.to_f32() * std.f32.sin(angle) * (y1 - y0) * (r0 * r0 + r0 * r1 + r1 * r1) / 6.0
+}
+
+priv fn WetPart.rounded(mut wet: WetPart, axis: Convex, volume: f32) {
+    let half = axis.half_size.y
+    let r = axis.radius
+    let total = wet.band(axis, -half, r, half, r)
+    if axis.kind == .Cylinder {
+        let _ = wet.band(axis, -half, 0.0, -half, r)
+        let _ = wet.band(axis, half, r, half, 0.0)
+    } else {
+        let y = half
+        let radius = r
+        for i in 1..CAP_BANDS + 1 {
+            let (s, c) = std.f32.sin_cos(std.f32.PI * 0.5 * i.to_f32() / CAP_BANDS.to_f32())
+            let next_y = half + r * s
+            let next_r = if i == CAP_BANDS { 0.0 } else { r * c }
+            total += wet.band(axis, y, radius, next_y, next_r)
+            total += wet.band(axis, -next_y, next_r, -y, radius)
+            y = next_y
+            radius = next_r
+        }
+    }
+    wet.volume *= volume / total
+    wet.moment = wet.moment.scale(volume / total)
+}
+
+fn WetPart.of(part: BodyPart, shapes: ShapeStore, water: interfaces.WaterSample) -> WetPart {
+    let form = Form.new()
+    form.set_part(shapes, part)
+    form.need_hull()
+    let normal = water.normal.try_normalize() ?? math.Vec3.Y
+    let depth = (water.height - part.position.y) * normal.y
+    let centre = form.convex.center.sub(form.origin)
+    let extent = form.half_extents().dot(normal.abs())
+    // A fully submerged body has no cut. Use its own origin so the sum
+    // stays local and the top face contributes its full wetted area.
+    let full = depth >= centre.dot(normal) + extent
+    let plane = if full { math.Vec3.ZERO } else { normal.scale(depth) }
+    let wet = WetPart { plane, origin: form.origin.add(plane), normal, full }
+    if depth <= centre.dot(normal) - extent { return wet }
+    if form.has_hull { wet.hull(form.hull) }
+    else if form.convex.kind == .Round && form.convex.half_size.y == 0.0 { wet.ball(form.convex.radius) }
+    else { wet.rounded(form.convex, part.shape.volume()) }
+    wet
+}
+
+fn WetPart.center(wet: WetPart) -> math.Vec3 { wet.origin.add(wet.moment.scale(1.0 / wet.volume)) }
+
+// Sample each solid part separately, so a compound may span two different
+// surfaces. Sensors never displace water. Height and flow are in world space.
+pub fn RigidBodies.immersion(bodies: RigidBodies, handle: BodyHandle, sample: math.Vec2 -> Option<interfaces.WaterSample> from {}) -> Immersion {
+    let body = bodies.get(handle)
+    let center = body.center_of_mass()
+    let wet = Immersion { center }
+    if body.is_sensor { return wet }
+    let moment = math.Vec3.ZERO
+    for i in 0..bodies.shapes.part_count(body.shape) {
+        let part = bodies.shapes.part(body.as_part(), i)
+        let .Some(water) = sample(geometry.xz(part.position)) else { continue }
+        let portion = WetPart.of(part, bodies.shapes, water)
+        if portion.volume <= 0.0 { continue }
+        wet.volume += portion.volume
+        wet.area += portion.area
+        moment = moment.add(portion.origin.sub(center).scale(portion.volume).add(portion.moment))
+    }
+    if wet.volume > 0.0 { wet.center = center.add(moment.scale(1.0 / wet.volume)) }
+    wet
+}
