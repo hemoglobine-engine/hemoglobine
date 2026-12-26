@@ -11,13 +11,22 @@ from compendium_crouch import DIRECTION, contact, fwd, keys, same, sole, target,
 from compendium_walk import vectors, xyz
 
 
-def body(w, rig, gait, sample, phase, heading):
+HURT, SOUND = 0.53, 0.62
+PAIR = (HURT + SOUND - 1) / 2
+RIGHT = HURT - PAIR
+
+
+def body(w, rig, gait, sample, phase, heading, limping=False):
     """WALK-6..10 on the F22 ankle targets, followed by F13 orientation."""
     add, sub, mul, rot = w.add, w.sub, w.mul, w.rotate
     left, up, forward = w.LEFT, w.UP, w.FWD
     curve = lambda name: gait.curve(name, phase)
     rad = math.radians
     yaw = heading
+    if limping:
+        start, end, contact_phase = (0, RIGHT, 0) if phase % 1 < RIGHT else (RIGHT, 1, 0.5)
+        t = phase % 1 - start
+        phase = contact_phase + t / (2 * (end - start))
     counter = max(abs(gait.curve("pelvis_yaw", i / 100) - gait.curve("shoulder_yaw", i / 100))
                   for i in range(100))
     chest_turn = -max(-rad(30 - counter), min(rad(30 - counter), yaw))
@@ -52,18 +61,19 @@ def body(w, rig, gait, sample, phase, heading):
 
     def height(i, wanted=None):
         delta = sub(add(center, mul(hips, sides[i] * rig.hip_half)), result["ankle_" + "lr"[i]])
-        reach = w.leg_length(rig, w.knee_of(gait, phases[i]))
+        knee = w.MIN_KNEE if limping and i == 0 else w.knee_of(gait, phases[i])
+        reach = w.leg_length(rig, knee)
         if wanted is not None:
             length = rig.thigh + rig.shank
             reach = length * w.soft_reach(math.hypot(*add(delta, mul(up, wanted))) / length)
         return math.sqrt(max(0, reach**2 - delta[0]**2 - delta[2]**2)) - delta[1]
 
     front = int(phases[0] >= 0.5)
-    load = w.smooth(phases[front] / (gait.duty - 0.5))
+    load = w.smooth(t / PAIR if limping else phases[front] / (gait.duty - 0.5))
     rise = height(front) * load + height(1-front) * (1-load)
     pelvis = result["pelvis"] = add(center, mul(up, min(height(i, rise) for i in range(2))))
     lean, tilt = (rad(curve(k) * gait.slow) for k in ("trunk_lean", "trunk_side"))
-    trunk = w.unit(add(up, add(mul(ahead, math.tan(lean)), mul(side, math.tan(tilt)))))
+    trunk = up if limping else w.unit(add(up, add(mul(ahead, math.tan(lean)), mul(side, math.tan(tilt)))))
     chest = result["chest"] = add(pelvis, mul(trunk, rig.spine))
     result["spine"] = add(pelvis, mul(trunk, rig.spine * 0.3))
     sl, su, sf = axes("shoulder")
@@ -190,6 +200,28 @@ def pressure(w, run, gait, sheet, plan, yaw):
     gait.height0 = lower
 
 
+def check_limp(code, played, plan, subdivisions):
+    """C22: a shorter load and stiffer knee on the turned-out leg."""
+    for down in (True, False):
+        bends = []
+        for side in ("left", "right"):
+            angles = []
+            for i, frame in enumerate(played):
+                if plan[(i // subdivisions) % (len(plan) - 1)][side]["down"] != down:
+                    continue
+                a, b, c = (frame[k + "_" + side[0]] for k in ("hip", "knee", "ankle"))
+                t = code.dot(code.unit(code.sub(b, a)), code.unit(code.sub(c, b)))
+                angles.append(math.degrees(math.acos(max(-1, min(1, t)))))
+            bends.append(angles)
+        if down and len(bends[0]) >= len(bends[1]):
+            raise ValueError("C22: both legs spend the same time under load")
+        left, right = (sum(angles) / len(angles) for angles in bends)
+        if left >= right:
+            raise ValueError("C22: hurt knee bends as far as sound knee")
+        phase = "stance" if down else "swing"
+        print(f"C22 mean knee bend in {phase}: left {left:.2f}°, right {right:.2f}°")
+
+
 def audit(code, folder, name):
     import run
     source = json.loads((ANIMATION / "compendium" / f"{name}.json").read_bytes())
@@ -204,6 +236,7 @@ def audit(code, folder, name):
     rig = code.Rig(**{k: v for k, v in sheet.items() if k not in ("height", "hinge_up")})
     speed = source["speed"]
     running = source["gait"] == "run"
+    limping = source["gait"] == "limp"
     if running:
         gait = run.RunGait(speed, rig)
         period = gait.period = 2 / (2.6 + 0.12 * speed)
@@ -211,10 +244,11 @@ def audit(code, folder, name):
         gait.flight = period / 2 - gait.contact
     else:
         gait = code.Gait(speed, rig.L)
-        gait.duty = min(0.62, max(0.53, gait.duty))
+        if not limping:
+            gait.duty = min(0.62, max(0.53, gait.duty))
         period = 2 / max(1.45 + 0.35 * speed, speed / 0.72)
     same("F22 period", step["period"], period)
-    same("F22 duty", step["duty"], gait.duty)
+    same("F22 duty", step["duty"], HURT if limping else gait.duty)
     direction = DIRECTION[source["direction"]]
     heading = direction if source["direction"] in ("left", "right") else 0
     if running:
@@ -231,23 +265,29 @@ def audit(code, folder, name):
         frame = played[i * subdivisions]
         for s, side in ((1, "left"), (-1, "right")):
             foot = sample[side]
-            q = (phase + (0 if s == 1 else 0.5)) % 1
-            if foot["down"] != (q < gait.duty):
+            q = (phase - (0 if s == 1 else RIGHT if limping else 0.5)) % 1
+            duty = (HURT if s == 1 else SOUND) if limping else gait.duty
+            if foot["down"] != (q < duty):
                 raise ValueError(f"FEET-3: wrong contact at frame {i}")
-            contact(frame, foot, side, q, gait.duty)
+            contact(frame, foot, side, q, duty)
             point, height = sole(foot, sheet)
-            same("F22 toe-out", foot["yaw"], heading + s * 0.08)
+            yaw = math.radians(7) if limping and s == 1 else heading + s * 0.08
+            same("W1/F22 toe-out", foot["yaw"], yaw)
             if foot["down"]:
-                along, lift = gait.duty * (0.40 if running else 0.45) - q, 0
+                along, lift = duty * (0.40 if running else 0.45) - q, 0
             elif running:
                 u = (q - gait.duty) / (1 - gait.duty)
                 slope = -(1 - gait.duty) / (4 * gait.duty)
                 along = gait.duty * (keys([0, 0.10, 0.42, 0.85, 1], u, slope) - 0.60)
                 lift = 0.20 * keys([0, 0.85, 1, 0.62, 0], u, 0)
             else:
-                u = (q - gait.duty) / (1 - gait.duty)
-                along = steady_plant(q, gait.duty, speed, period)
+                u = (q - duty) / (1 - duty)
+                along = steady_plant(q, duty, speed, period)
                 lift = (0.08 + 0.02 * speed) * keys([0, 0.75, 1, 0.60, 0], u)
+                if limping and s == 1:
+                    p = gait.duty + (1 - gait.duty) * u
+                    swing = code.swing_foot(rig, gait, p, speed * period)
+                    lift = code.low_point(rig, *swing[1:])
             expected = root + along * stride + s * (0.08 if running else 0.10) * fwd(heading + math.pi / 2)
             same("F22 lift", height, lift)
             same("F22 print", abs(point - expected), 0)
@@ -255,7 +295,7 @@ def audit(code, folder, name):
         if running:
             expected = run_body(code, run, rig, sheet, gait, sample, phase, heading)
         else:
-            expected = body(code, rig, gait, sample, phase, heading)
+            expected = body(code, rig, gait, sample, phase, heading, limping)
         for field, a, b in vectors(code, goal, expected):
             distance = math.dist(a, b)
             same(f"{field}, frame {i}", distance, 0, 1e-8)
@@ -263,6 +303,8 @@ def audit(code, folder, name):
     print(f"{name}: {count} vector comparisons, {worst:.3g} max error, {1000 * ankle:.4f} mm worst ankle error")
     if ankle > 0.0001:
         raise ValueError(f"{name}: missed ankle target")
+    if limping:
+        check_limp(code, played, plan, subdivisions)
 
 
 def main():
