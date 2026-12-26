@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Compile and inspect a checkout without starting a sample, editor or game server."""
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = "x86_64-pc-windows-msvc"
+FROZEN = """
+modules/characters modules/physics/character_controller modules/physics/walker modules/physics/vehicles_view
+modules/ai/animals modules/rendering/character_renderer shaders/character_renderer.metal
+assets/animation assets/bodies assets/clothes assets/props assets/skeletons assets/gestures.json
+docs/animation.md tools/built_clips.py samples/animation samples/studio samples/gait
+samples/legged_locomotion samples/warping samples/ragdoll samples/animal_behavior
+""".split()
+
+
+def git(*words):
+    return subprocess.check_output(["git", *words], text=True).strip()
+
+
+def entries():
+    for group in ("apps", "samples"):
+        for package in sorted(Path(group).glob("*/package.blood")):
+            name = re.search(r'^\s*entry:\s*"([\w.]+)"', package.read_text(), re.M)
+            if not name:
+                raise SystemExit(f"Missing entry in {package}")
+            yield name[1]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("since", help="baseline commit for the Blood lint and whitespace checks")
+    parser.add_argument("--windows-sdk", type=Path, help="also cross-build the AI sample for Windows")
+    parser.add_argument("--check-only", action="store_true", help="omit the application and sample links")
+    args = parser.parse_args()
+    os.chdir(ROOT)
+    blood = os.getenv("BLOOD") or shutil.which("blood") or str(Path.home() / ".blood/bin/blood")
+    env = dict(os.environ, BLOOD=blood, PYTHONDONTWRITEBYTECODE="1")
+    base = git("rev-parse", "--verify", "--end-of-options", args.since + "^{commit}")
+    head = git("rev-parse", "HEAD")
+    if git("status", "--porcelain"):
+        raise SystemExit("An offline checkpoint needs a clean checkout. Use a separate worktree to check a commit.")
+    Path("out").mkdir(exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix="offline-", dir="out"))
+    print(f"{head} in {folder}", flush=True)
+    failed = []
+    report = folder / "results.txt"
+    report.write_text(f"baseline {base}\ncheckout {head}\n")
+
+    def run(name, *words, extra=None):
+        log = folder / (name + ".log")
+        with log.open("w") as output:
+            try:
+                result = subprocess.run(words, env={**env, **(extra or {})}, stdout=output, stderr=subprocess.STDOUT)
+                ok = result.returncode == 0
+            except OSError as problem:
+                print(problem, file=output)
+                ok = False
+        if not ok:
+            failed.append(name)
+        line = f"{'pass' if ok else 'FAIL'} {name}  {log}"
+        with report.open("a") as output:
+            print(line, file=output)
+        print(line, flush=True)
+        return ok
+
+    programs = list(entries())
+    changed = git("diff", "--name-only", "--diff-filter=ACMR", base, "--", "*.blood").splitlines()
+    files = [x for x in changed if Path(x).name not in ("workspace.blood", "package.blood")]
+    run("whitespace", "git", "diff", "--check", base)
+    run("frozen", "git", "diff", "--exit-code", "--name-status", base, "--", *FROZEN)
+    run("package", blood, "check", ".")
+    run("programs", blood, "check", *programs)
+    if files:
+        run("lint", blood, "lint", *files)
+    run("modules", "tools/modules.py")
+    run("vulkan", "python3", "-I", "tools/vulkan_layouts.py")
+    run("shaders", "tools/pack_shaders.sh", folder / "shaders")
+
+    # These tools read data. They use binaries built here, so a failed build cannot
+    # silently fall back to an older validator from the developer's cache.
+    if run("check_scenes.main", blood, "build", "check_scenes.main", "--release", "-o", folder / "scenes"):
+        run("scenes", folder / "scenes", "samples")
+    if run("inspect_models.main", blood, "build", "inspect_models.main", "--release", "-o", folder / "models"):
+        run("room-assets", folder / "models", "samples/room/assets/models", "--scene", "samples/room/assets/room.tscn")
+    if args.windows_sdk:
+        sdk = args.windows_sdk.resolve()
+        libs = [sdk / lib / "x86_64" for lib in ("crt/lib", "sdk/lib/ucrt", "sdk/lib/um")]
+        run("windows-ai", blood, "build", "ai_planning.main", "--target", TARGET, "-o", folder / "ai_planning.exe",
+            extra={"LIB": ";".join(map(str, libs))})
+    if not args.check_only:
+        for entry in programs:
+            if entry != "check_scenes.main":
+                run(entry, blood, "build", entry, "-o", folder / entry)
+    if git("rev-parse", "HEAD") != head or git("status", "--porcelain"):
+        failed.append("checkout changed during compilation")
+    if failed:
+        raise SystemExit("Failed checks in " + str(folder) + "  " + ", ".join(failed))
+    print(f"Passed all selected checks in {folder}")
+
+
+if __name__ == "__main__":
+    main()

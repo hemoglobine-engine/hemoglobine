@@ -480,4 +480,8 @@ An iteration that adds a module or a dependency writes the needed rows for `docs
 
 ## Checkpoints
 
+`tools/check_offline.py dd4ca6c3` checks a clean checkout against the end of wave 0. It checks the protected paths, compiles the workspace and the shaders, runs the scene and room asset readers and builds every app and sample in turn. It never starts a sample, an editor or a server. Each run leaves its commit, its results and the individual logs in a fresh folder under `out/offline-*`.
+
+Pass `--windows-sdk "$HOME/.local/share/hemoglobine/windows-sdk"` to link the AI sample for Windows too. The linker must be on the path. Pass `--check-only` to skip the native app and sample links. These checks leave picture quality, frame times, audio and input unmeasured.
+
 `tools/checkpoint.sh 0 --against COMMIT` plays the samples without a window, before and after, and compares the pictures. It writes the times of each part of a frame with all workers and with one.
