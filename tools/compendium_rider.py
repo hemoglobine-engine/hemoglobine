@@ -44,12 +44,37 @@ def check(name, motion, trace, vehicles):
     print(f'{name}, {len(trace)} samples. Max errors in mm: seat {1000*errors[0]:.3f}, ball {1000*errors[1]:.3f}, palm {1000*errors[2]:.3f}, cycle {1000*errors[3]:.3f}')
 
 
+def check_wheel(hands):
+    frames = hands['frames']
+    hub, axis, radius, tube = frames[0]['things']['rim_l']['ring']
+    tilt = math.degrees(math.acos(axis[1]))
+    if not (69 <= tilt <= 78 and radius == .19 and tube == .015):
+        raise ValueError('USE-8: wrong rim dimensions or tilt')
+    for side in 'lr':
+        if not any(h['hand'] == side and h['thing'] == f'rim_{side}' and h['from'] == 0
+                   and h['to'] == len(frames) - 1 for h in hands['holds']):
+            raise ValueError('USE-8: incomplete hold')
+    for i, f in enumerate(frames):
+        for side in 'lr':
+            if f['things'][f'rim_{side}']['ring'] != [hub, axis, radius, tube]:
+                raise ValueError(f'USE-8: ring moved at frame {i}')
+            _, y, z = f[side]['shoulder']
+            if not (.46 <= z - hub[2] <= .56 and y > hub[1]):
+                raise ValueError(f'USE-8: hub outside the driver reach at frame {i}')
+        eye, at = f['look']['eye'], f['look']['at']
+        if (eye[2] - at[2]) / math.dist(eye, at) < math.cos(math.radians(5)):
+            raise ValueError(f'USE-9: looking off road at frame {i}')
+    print(f'USE-8/9: {len(frames)} driver samples, {tilt:.2f} degree wheel, both grips held, eyes ahead')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('vehicles', type=Path)
     parser.add_argument('motion', type=Path)
     args = parser.parse_args()
     check(args.motion.stem, json.loads(args.motion.read_bytes()), json.loads(args.motion.with_suffix('.seat.json').read_bytes()), json.loads(args.vehicles.read_bytes()))
+    if args.motion.stem == 'seat_drive':
+        check_wheel(json.loads(args.motion.with_suffix('.hands.json').read_bytes()))
 
 
 if __name__ == '__main__':
