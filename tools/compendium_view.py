@@ -754,6 +754,51 @@ def akimbo_report(motion, clip):
     check_digit_mesh(motion)
 
 
+def forearm_report(motion, clip):
+    # GATE-37 checks the axis of a capsule. For a stationary hold,
+    # also measure rotation about the axis using the HAND-1 knuckles.
+    from measure import angle_deg, cross, unit
+    frames = motion["frames"]
+    if not clip["loops"] or not math.isclose(3 * (clip["count"] - 1) * clip["step"],
+                                              len(frames) / motion["fps"], rel_tol=1e-6):
+        raise ValueError("WORK-5: expected three full captive hold cycles")
+    pairs = (("l", "captor_0"), ("r", "captor_1"))
+    if (clip["held"] or [(h["hand"], h["thing"]) for h in motion["holds"]] != list(pairs)
+            or any(h["from"] != 0 or h["to"] != len(frames) - 1 or h["pivot"] or h["slides"]
+                   for h in motion["holds"])):
+        raise ValueError("HAND-8: expected two fixed scene holds for every frame")
+    first = frames[0]
+    if set(first["things"]) != {name for _, name in pairs}:
+        raise ValueError("HAND-4: missing scene forearm")
+    turn = worst = drift = 0
+    for side, name in pairs:
+        a, b, radius = first["things"][name]["capsule"]
+        centre = [(u + v) / 2 for u, v in zip(a, b)]
+        if (not 0 < radius or math.dist(first["marks"][name], centre) > .002
+                or not math.isclose(math.dist(a, b), .4, rel_tol=1e-6)):
+            raise ValueError("HAND-4: incorrect forearm mark or use.py bar_grip span")
+        initial = None
+        for frame in frames:
+            if (frame["things"] != first["things"] or frame["marks"] != first["marks"]
+                    or "trunk" not in frame):
+                raise ValueError("HAND-8: moving scene or missing torso")
+            hand = frame[side]
+            fingers = unit(sub(hand["middle"][0], hand["wrist"]))
+            palm = unit(cross(fingers, sub(hand["index"][0], hand["little"][0])))
+            if initial is None:
+                initial = (fingers, palm)
+            turn = max(turn, angle_deg(initial[0], fingers), angle_deg(initial[1], palm))
+            drift = max(drift, math.dist(first[side]["wrist"], hand["wrist"]))
+            worst = max(worst, wrist_strain(frame, side))
+        print(f"HAND-4: {side} forearm contact {2000*radius:.3f} mm across. "
+              "Local span 400 mm from use.py bar_grip. No full arm mesh.")
+    print(f"HAND-8: maximum wrist drift {1000*drift:.5f} mm, turn {turn:.5f} degrees. "
+          f"USE-3: peak strain {worst:.5f}.")
+    if drift > .002 or turn > 2 or worst > 1:
+        raise ValueError("HAND-8: moving forearm grip or excessive wrist strain")
+    check_digit_mesh(motion)
+
+
 def shield_report(motion, clip):
     from measure import angle_deg, cross, mul
     frames = motion["frames"]
@@ -1113,7 +1158,8 @@ def main():
     shield = clip["name"] == "shield_hold"
     akimbo = clip["name"] == "akimbo"
     shove = clip["name"] == "shove"
-    world = shove or akimbo or shield or radio or thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
+    forearm = clip["name"] == "shield_held"
+    world = forearm or shove or akimbo or shield or radio or thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
     if args.body and not (thrust or shove):
         parser.error("--body requires a thrust or shove clip")
     if shove and not args.body:
@@ -1142,6 +1188,8 @@ def main():
             shove_report(motion, clip, args.body)
         elif akimbo:
             akimbo_report(motion, clip)
+        elif forearm:
+            forearm_report(motion, clip)
         elif shield:
             shield_report(motion, clip)
         elif radio:
