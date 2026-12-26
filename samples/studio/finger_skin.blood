@@ -79,7 +79,7 @@ priv fn determinant(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> f64 {
     a.x.to_f64() * x + a.y.to_f64() * y + a.z.to_f64() * z
 }
 
-priv fn SkinFace.cut(face: SkinFace, from: math.Vec3, to: math.Vec3) -> Option<f32> {
+priv fn SkinFace.line(face: SkinFace, from: math.Vec3, to: math.Vec3) -> Option<f64> {
     let p = face.points
     let a = p[1].sub(p[0])
     let b = p[2].sub(p[0])
@@ -91,7 +91,11 @@ priv fn SkinFace.cut(face: SkinFace, from: math.Vec3, to: math.Vec3) -> Option<f
     if u <= 0.0 || u >= 1.0 { return .None }
     let v = determinant(d, off, a) / det
     if v <= 0.0 || u + v >= 1.0 { return .None }
-    let t = determinant(b, off, a) / det
+    .Some(determinant(b, off, a) / det)
+}
+
+priv fn SkinFace.cut(face: SkinFace, from: math.Vec3, to: math.Vec3) -> Option<f32> {
+    let .Some(t) = face.line(from, to) else { return .None }
     if t <= 0.0 || t >= 1.0 { .None } else { .Some(t.to_f32()) }
 }
 
@@ -201,6 +205,7 @@ fn report_hand_skin(assets: str, rig: armature.Skeleton, fingers: [FingerShape])
     let indices = hand_faces(rig, surface)
     if indices.is_empty() { fail data_tables.make_error("RIG-8: human mesh has no hand parts") }
     let pose = rig.rest_pose()
+    let rest = posed_faces(rig, surface, pose, indices)
     let max_offset: f32 = 0.0
     for i in 0..surface.points.len() { max_offset = std.f32.max(max_offset, surface.points[i].distance(skin_point(rig, pose, surface, i))) }
     std.sys.Stdio.eprintln("RIG-4: maximum rest skin offset ${max_offset * 1000.0} mm over ${surface.points.len()} vertices")
@@ -214,6 +219,8 @@ fn report_hand_skin(assets: str, rig: armature.Skeleton, fingers: [FingerShape])
         hits.measure(rig, pose, fingers, [], 0)
         let faces = posed_faces(rig, surface, pose, indices)
         let pairs = crossings(faces)
+        let rays = skin_chords(rig, pose, fingers, rest, faces)
+        for ray in rays { std.sys.Stdio.eprintln("HAND-2 $name: ${std.json.encode(ray)}") }
         std.sys.Stdio.eprintln("HAND-5 $name: ${faces.len()} hand triangles. Strict crossings ${std.json.encode(pairs)}. Capsule result ${std.json.encode(hits.fingers)}")
         if hits.fingers.depth <= 0.0 { continue }
         let a = rig.bone(hits.fingers.bone)?
@@ -229,4 +236,85 @@ fn report_hand_skin(assets: str, rig: armature.Skeleton, fingers: [FingerShape])
         for face in faces { if face.cut(start, end) is .Some(u) { crossings.push(u * start.distance(end) * 1000.0) } }
         std.sys.Stdio.eprintln("HAND-2 $name: axis separation ${start.distance(end) * 1000.0} mm, radii ${std.f32.lerp(c.ra, c.rb, s) * 1000.0}, ${std.f32.lerp(d.ra, d.rb, t) * 1000.0} mm at shares $s, $t. Skin crossings on this segment (mm) ${std.json.encode(crossings)}")
     }
+}
+
+// HAND-2, HAND-5. The contact segment of two fitted capsules may run
+// through the continuous web of one hand. At the very same points of
+// the two bones, measure where the line enters and leaves the actual
+// skin both in the rest mesh (RIG-4) and in the final weighted pose.
+// No classification here changes the capsule report or triangle counts.
+@derive(Copy, std.Json) priv struct Chord {
+    length: f32 = 0.0, before: u64 = 0, inside: u64 = 0, after: u64 = 0, gap: f32 = 0.0
+}
+
+priv fn Chord.bounded(ray: Chord) -> bool {
+    ray.length > 0.0 && ray.before % 2 == 1 && ray.after % 2 == 1
+}
+
+@derive(std.Json) priv struct SkinChord {
+    first: str, second: str, depth: f32, rest: Chord, posed: Chord
+    continuous_web: bool, separated: bool
+}
+
+// Slabs on the full line, including the two parts outside the axis
+// segment. Zero direction components need no division.
+priv fn slab(low: f32, high: f32, origin: f32, along: f32) -> (f32, f32) {
+    if along == 0.0 {
+        if origin >= low && origin <= high { return (std.f32.NEG_INFINITY, std.f32.INFINITY) }
+        return (std.f32.INFINITY, std.f32.NEG_INFINITY)
+    }
+    let (a, b) = ((low - origin) / along, (high - origin) / along)
+    (std.f32.min(a, b), std.f32.max(a, b))
+}
+
+priv fn chord(faces: [SkinFace], a: math.Vec3, b: math.Vec3) -> Chord {
+    let d = b.sub(a)
+    let result = Chord { length: d.length() }
+    if result.length == 0.0 { return result }
+    let (lo, hi): (f32, f32) = (1.0, 0.0)
+    for face in faces {
+        let x = slab(face.low.x, face.high.x, a.x, d.x)
+        let y = slab(face.low.y, face.high.y, a.y, d.y)
+        let first = std.f32.max(x.0, y.0)
+        let last = std.f32.min(x.1, y.1)
+        if first > last { continue }
+        let z = slab(face.low.z, face.high.z, a.z, d.z)
+        if std.f32.max(first, z.0) > std.f32.min(last, z.1) { continue }
+        let .Some(t) = face.line(a, b) else { continue }
+        if t < 0.0 { result.before += 1 }
+        else if t > 1.0 { result.after += 1 }
+        else {
+            result.inside += 1
+            lo = std.f32.min(lo, t.to_f32())
+            hi = std.f32.max(hi, t.to_f32())
+        }
+    }
+    if result.inside == 2 && result.bounded() { result.gap = (hi - lo) * result.length }
+    result
+}
+
+priv fn skin_chords(rig: armature.Skeleton, pose: armature.Pose, fingers: [FingerShape], rest: [SkinFace], faces: [SkinFace]) -> Vec<SkinChord> {
+    let out: Vec<SkinChord> = []
+    for i in 0..fingers.len() {
+        let c = fingers[i].shape
+        let own = pose.global[c.bone.to_u64()]
+        for j in 0..i {
+            if fingers[i].digit == fingers[j].digit { continue }
+            let d = fingers[j].shape
+            let other = pose.global[d.bone.to_u64()]
+            let (s, t) = body_measure.closest_shares(own.point(c.a), own.point(c.b), other.point(d.a), other.point(d.b))
+            let (p, q) = (c.a.lerp(c.b, s), d.a.lerp(d.b, t))
+            let (a, b) = (own.point(c.a).lerp(own.point(c.b), s), other.point(d.a).lerp(other.point(d.b), t))
+            let depth = std.f32.lerp(c.ra, c.rb, s) + std.f32.lerp(d.ra, d.rb, t) - a.distance(b)
+            if depth <= HAND_CLEARANCE { continue }
+            let first: view armature.Bone = rig.bones[c.bone.to_u64()]
+            let second: view armature.Bone = rig.bones[d.bone.to_u64()]
+            let bind = chord(rest, first.rest.add(p), second.rest.add(q))
+            let posed = chord(faces, a, b)
+            let continuous_web = fingers[i].digit / 5 == fingers[j].digit / 5 && bind.bounded() && posed.bounded() && bind.inside == 0 && posed.inside == 0
+            let separated = posed.gap > 0.0
+            out.push(SkinChord { first: first.name.clone(), second: second.name.clone(), depth, rest: bind, posed, continuous_web, separated })
+        }
+    }
+    out
 }
