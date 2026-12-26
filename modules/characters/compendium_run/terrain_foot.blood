@@ -1,0 +1,134 @@
+namespace compendium_run
+
+// FEET-12, MOVE-11. All distances from here to the rig solver are in metres,
+// relative to the starting root with the book's positive-forward convention.
+@derive(Copy) struct GroundLine { origin: armature.Transform, height: f64 }
+
+fn GroundLine.hit(line: GroundLine, x: f64, z: f64, probe: (math.Vec3) -> animation.FootGround) -> f64 {
+    let at = line.origin.point(math.Vec3.new(-x.to_f32(), 0.0, -z.to_f32()))
+    at.y = line.height.to_f32()
+    let hit = probe(at)
+    if hit.normal.y < 0.6 || std.f32.abs(hit.height - at.y) > 0.5 { return line.height }
+    hit.height.to_f64()
+}
+
+@derive(Copy) struct SolePrint { x: f64, heel: f64, height: f64, angle: f64, flat: bool }
+
+// FEET-12 a,b. Take the chord of the two hits. The footprint is stored
+// once per contact, including the slope across breaks in the ground.
+fn Ascent.measure(route: Ascent, line: GroundLine, side: f64, contact: f64, probe: (math.Vec3) -> animation.FootGround) -> SolePrint {
+    let gait: view WalkGait = route.gait
+    let sheet = gait.sheet
+    let flat = contact <= 0.0
+    let x = side * (if flat { std.f64.max(sheet.hip_half, gait.width / 2.0) } else { gait.width / 2.0 })
+    let heel = if flat { -sheet.ankle_fwd } else { contact * gait.stride + route.first }
+    let height = line.hit(x, heel, probe)
+    let ball = line.hit(x, heel + sheet.ball_fwd, probe)
+    let angle = std.f64.clamp(std.f64.atan2(ball - height, sheet.ball_fwd) / DEGREE, -30.0, 30.0)
+    SolePrint { x, heel, height, angle, flat: flat && side > 0.0 }
+}
+
+priv fn StepRow.pitch_at(row: StepRow, p: f64) -> f64 {
+    // MOVE-11. The recorded flat part is centred at -2 +/- 4 degrees.
+    // The retargeted sole lies exactly flat on the tread until heel-off.
+    if p <= row.heel_off { return 0.0 }
+    row.pitch.at(p) - lerp(row.pitch.at(row.heel_off), row.pitch.at(1.0), smooth((p - row.heel_off) / (1.0 - row.heel_off)))
+}
+
+priv fn StepRow.tip(row: StepRow, sheet: RigSheet, p: f64) -> f64 {
+    let rise = (row.toe.at(p) - row.ball.at(p)) * (sheet.thigh + sheet.shank + sheet.ankle_up) / 1000.0
+    std.f64.asin(std.f64.clamp(rise / (sheet.toe_fwd - sheet.ball_fwd), -0.99, 0.99)) / DEGREE
+}
+
+priv fn StepRow.stance(row: StepRow, sheet: RigSheet, p: f64) -> FootPlacement {
+    let pitch = row.pitch_at(p)
+    let toe = if p <= row.heel_off { 0.0 } else { std.f64.min(0.0, row.tip(sheet, p) - row.tip(sheet, row.heel_off)) }
+    let (s, c) = std.f64.sin_cos(toe * DEGREE)
+    let length = sheet.toe_fwd - sheet.ball_fwd
+    FootPlacement { fwd: sheet.toe_fwd - length * c, up: -length * s, pitch, toe }
+}
+
+priv fn SolePrint.place(print: SolePrint, foot: FootPlacement, stands: bool) -> WalkStep {
+    let (s, c) = std.f64.sin_cos(print.angle * DEGREE)
+    WalkStep {
+        x: print.x, z: print.heel + c * foot.fwd - s * foot.up, up: print.height + s * foot.fwd + c * foot.up
+        pitch: print.angle + foot.pitch, toe: print.angle + foot.toe, yaw: 0.0, stands, grade: print.angle
+    }
+}
+
+fn Ascent.planted(route: Ascent, print: SolePrint, p: f64) -> WalkStep {
+    let gait: view WalkGait = route.gait
+    let foot = if print.flat { FootPlacement { fwd: gait.sheet.ball_fwd, up: 0.0, pitch: 0.0, toe: 0.0 } }
+        else if route.stairs is .Some(row) { row.stance(gait.sheet, p) }
+        else { gait.stance(p) }
+    print.place(foot, true)
+}
+
+// MOVE-11. Reuse the recorded last stride. As in walk.py swing_foot,
+// correct the two ends of the curve to the actual lift and landing.
+priv fn StepRow.swing(row: StepRow, gait: WalkGait, old: SolePrint, goal: SolePrint, p: f64, k: f64) -> WalkStep {
+    let sheet = gait.sheet
+    let lift = if old.flat { row.stance(sheet, 0.0) } else { row.stance(sheet, gait.duty) }
+    let share = (row.forward.at(p) - row.forward.at(gait.duty)) / (row.forward.at(1.0) - row.forward.at(gait.duty))
+    let ball = row.ball.at(p) - lerp(row.ball.at(gait.duty), row.ball.at(1.0), k)
+    let toe = row.tip(sheet, p) - lerp(row.tip(sheet, gait.duty) - lift.toe, row.tip(sheet, 1.0), k)
+    let pitch = row.pitch_at(p) - (row.pitch_at(gait.duty) - lift.pitch) * (1.0 - k)
+    WalkStep {
+        x: lerp(old.x, goal.x, k), z: lerp(old.heel + lift.fwd, goal.heel + sheet.ball_fwd, share), yaw: 0.0
+        up: lerp(old.height + lift.up, goal.height, k) + ball * gait.length / 1000.0
+        pitch, toe, stands: false
+    }
+}
+
+// FEET-13. Interpolate the two planes in the swing, never copy a sequence
+// of ground normals from under the moving ball.
+priv fn Ascent.between(route: Ascent, old: SolePrint, goal: SolePrint, p: f64, advance: f64, moved: f64) -> WalkStep {
+    let gait: view WalkGait = route.gait
+    let k = smooth((p - gait.duty) / (1.0 - gait.duty))
+    if route.stairs is .Some(row) { return row.swing(gait, old, goal, p, k) }
+    let way = goal.heel - old.heel
+    let foot = gait.swing(p, way, 0.0, if old.flat { 0.0 } else { gait.slow })
+    // MOVE-3. The first stride from standing is shorter than a whole stride.
+    // Interpolate the two prints as seen from the body at lift and landing.
+    let full = gait.num("stride_length_L") * gait.length
+    let recorded = (gait.swing(p, full, 0.0, gait.slow).fwd - gait.sheet.ball_fwd) / full
+    let share = 1.0 - (p - recorded) / gait.duty
+    let travel = moved + share * (way - advance)
+    let print = SolePrint {
+        x: lerp(old.x, goal.x, share), heel: old.heel + travel
+        height: lerp(old.height, goal.height, travel / way), angle: lerp(old.angle, goal.angle, k), flat: false
+    }
+    foot.fwd = gait.sheet.ball_fwd
+    print.place(foot, false)
+}
+
+priv fn WalkStep.obstacle(step: WalkStep, line: GroundLine, sheet: RigSheet, probe: (math.Vec3) -> animation.FootGround) -> f64 {
+    let (hs, hc) = std.f64.sin_cos(step.pitch * DEGREE)
+    let (ts, tc) = std.f64.sin_cos(step.toe * DEGREE)
+    let toe = sheet.toe_fwd - sheet.ball_fwd
+    let heel_hit = line.hit(step.x, step.z - hc * sheet.ball_fwd, probe) + hs * sheet.ball_fwd
+    let tip_hit = line.hit(step.x, step.z + tc * toe, probe) - ts * toe
+    std.f64.max(std.f64.max(heel_hit, tip_hit), line.hit(step.x, step.z, probe)) - step.up
+}
+
+priv fn arch(s: f64) -> f64 { std.f64.sin(std.f64.PI * s) * std.f64.sin(std.f64.PI * s / 2.0) }
+
+// FEET-13, MOVE-3. Use walk.py swing_foot's 20 divisions and smooth arch.
+// One correction for the entire swing leaves both endpoint pitches alone.
+fn Ascent.lift(route: Ascent, line: GroundLine, old: SolePrint, goal: SolePrint, advance: f64, probe: (math.Vec3) -> animation.FootGround) -> f64 {
+    let lift = 0.0f64
+    for i in 1..20 {
+        let s = i.to_f64() / 20.0
+        let foot = route.between(old, goal, lerp(route.gait.duty, 1.0, s), advance, advance * s)
+        let obstacle = foot.obstacle(line, route.gait.sheet, probe)
+        let clearance = if i >= 4 { route.clearance } else { route.clearance * arch(s) }
+        lift = std.f64.max(lift, (clearance + obstacle) / arch(s))
+    }
+    lift
+}
+
+fn Ascent.swing(route: Ascent, old: SolePrint, goal: SolePrint, p: f64, lift: f64, advance: f64, moved: f64) -> WalkStep {
+    let step = route.between(old, goal, p, advance, moved)
+    step.up += lift * arch((p - route.gait.duty) / (1.0 - route.gait.duty))
+    step
+}

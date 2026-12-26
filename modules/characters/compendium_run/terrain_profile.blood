@@ -1,0 +1,111 @@
+namespace compendium_run
+
+// MOVE-10, MOVE-11. The ramp and a flight of equal treads share the same
+// footprint solver. The tread depth and the first riser come from the scene.
+@derive(Copy) pub struct StairFlight {
+    pub edge: f64 // distance from the starting root to the first riser
+    pub depth: f64
+    pub rise: f64
+    pub count: u64
+}
+
+struct AscentCurve { values: Vec<f64> }
+
+priv fn AscentCurve.read(data: std.json.Value, row: str, name: str, path: str) -> AscentCurve fails { data_tables.DataError } {
+    // Row names such as slope_7.5_up are keys, not dotted paths.
+    let .Some(table) = data.get_view(row) else { fail data_tables.make_error("$path: missing $row") }
+    let values = data_tables.require_numbers(table, "curves.$name.mean", "$path: $row")?
+    if values.len() != 101 { fail data_tables.make_error("$path: $row.$name needs 101 samples") }
+    AscentCurve { values: move values }
+}
+
+fn AscentCurve.at(curve: AscentCurve, phase: f64) -> f64 {
+    let p = std.f64.clamp(phase, 0.0, 1.0) * 100.0
+    let i = std.num.min(99, std.f64.floor(p).to_u64())
+    lerp(curve.values[i], curve.values[i + 1], p - i.to_f64())
+}
+
+struct LoadingRow { lean: AscentCurve, knee: AscentCurve }
+
+priv fn LoadingRow.read(data: std.json.Value, row: str, path: str) -> LoadingRow fails { data_tables.DataError } {
+    LoadingRow { lean: AscentCurve.read(data, row, "trunk_lean", path)?, knee: AscentCurve.read(data, row, "knee_flexion", path)? }
+}
+
+struct StepRow {
+    flight: StairFlight
+    pitch: AscentCurve
+    forward: AscentCurve
+    toe: AscentCurve
+    ball: AscentCurve
+    heel_off: f64
+}
+
+pub struct Ascent {
+    pub speed: f64
+    body: Body
+    gait: WalkGait
+    rows: Vec<LoadingRow>
+    stairs: Option<StepRow> = .None
+    first: f64
+    clearance: f64
+}
+
+pub fn Ascent.load(rig: armature.Skeleton, path: str, speed: f64, flight: Option<StairFlight> = .None) -> Ascent needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let body = Body.of(rig)?
+    let data = data_tables.read_json(path)?
+    let v = speed
+    if flight is .Some(stairs) {
+        let cadence = data_tables.require_number(data, "stairs_up.scalars.cadence_steps_per_min.mean", path)?
+        if stairs.depth < body.sheet.toe_fwd || stairs.rise <= 0.0 || stairs.count == 0 { fail data_tables.make_error("MOVE-11 needs a rising flight with space for the measured foot") }
+        v = cadence * stairs.depth / 60.0
+    }
+    if v <= 0.0 { fail data_tables.make_error("MOVE-10/11 needs a positive forward speed") }
+    let gait = body.walk_gait(v, path)?
+    let clearance = gait.num("toe_clearance_mm") / 1000.0
+    let first = gait.curve("pelvis_fwd_mL", 0.0) * gait.length / 1000.0 * gait.slow + gait.ahead() - gait.ankle(0.0).0
+    let rows: Vec<LoadingRow> = []
+    let stairs: Option<StepRow> = .None
+    if flight is .Some(course) {
+        // MOVE-11. One footfall per tread. The recorded lead foot is the
+        // last stride to the platform. Its distances are retargeted to real prints.
+        gait.stride = 2.0 * course.depth
+        gait.period = gait.stride / v
+        gait.duty = data_tables.require_number(data, "stairs_up.scalars.duty_factor.mean", path)?
+        gait.width = gait.length * data_tables.require_number(data, "stairs_up.scalars.step_width_L.mean", path)?
+        let ahead = gait.length * data_tables.require_number(data, "stairs_up.scalars.ankle_ahead_of_hips_at_contact_L.mean", path)?
+        let ideal = (1.0 - gait.duty) * gait.stride + ahead - gait.sheet.ankle_fwd
+        let center = course.edge + (course.depth - gait.sheet.toe_fwd) / 2.0
+        first = center + std.f64.round((ideal - center) / course.depth) * course.depth - (1.0 - gait.duty) * gait.stride
+        rows.push(LoadingRow.read(data, "stairs_up", path)?)
+        stairs = .Some(StepRow {
+            flight: course
+            pitch: AscentCurve.read(data, "stairs_up", "lead_foot_pitch", path)?
+            forward: AscentCurve.read(data, "stairs_up", "lead_ball_fwd_stride", path)?
+            toe: AscentCurve.read(data, "stairs_up", "lead_toe_up_mL", path)?
+            ball: AscentCurve.read(data, "stairs_up", "lead_ball_up_mL", path)?
+            heel_off: data_tables.require_number(data, "stairs_up.scalars.heel_off_percent.mean", path)? / 100.0
+        })
+    } else {
+        for key in ["level_up", "slope_7.5_up", "slope_10_up"] { rows.push(LoadingRow.read(data, key, path)?) }
+    }
+    Ascent { speed: v, body: move body, gait: move gait, rows: move rows, stairs: move stairs, first, clearance }
+}
+
+// MOVE-10. Never extrapolate unrecorded joint angles past the outer recording.
+// The slope of the foot itself is still the actual measured slope (FEET-12).
+fn Ascent.loading(route: Ascent, angle: f64, phase: f64, root_y: f64, dt: f32, on_steps: f64) -> TerrainLoad {
+    let left = std.f64.rem_euclid(phase, 1.0)
+    let right = std.f64.rem_euclid(phase + 0.5, 1.0)
+    let (lo, hi, share) = if route.stairs.is_some() { (0u64, 0u64, 0.0f64) } else if angle <= 7.5 {
+        (0u64, 1u64, std.f64.max(0.0, angle / 7.5))
+    } else { (1u64, 2u64, std.f64.min(1.0, (angle - 7.5) / (10.0 - 7.5))) }
+    let a: view LoadingRow = route.rows[lo]
+    let b: view LoadingRow = route.rows[hi]
+    TerrainLoad {
+        knees: [
+            std.f64.max(MIN_KNEE, lerp(route.gait.knee(left), lerp(a.knee.at(left), b.knee.at(left), share), on_steps))
+            std.f64.max(MIN_KNEE, lerp(route.gait.knee(right), lerp(a.knee.at(right), b.knee.at(right), share), on_steps))
+        ]
+        lean: lerp(route.gait.curve("trunk_lean", left) * route.gait.slow, lerp(a.lean.at(left), b.lean.at(left), share), on_steps), root_y, dt
+    }
+}

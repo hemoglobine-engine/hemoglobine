@@ -1,0 +1,105 @@
+namespace compendium_run
+
+@derive(Copy) priv struct AscentLeg {
+    cycle: f64
+    old: SolePrint
+    goal: Option<SolePrint> = .None
+    lift: f64 = 0.0
+    takeoff: Option<f64> = .None
+    landing: f64 = 0.0
+}
+
+pub struct AscentState {
+    origin: Option<armature.Transform> = .None
+    legs: [Option<AscentLeg>; 2] = [.None, .None]
+    height: animation.Spring = animation.Spring {}
+    pub phase: f64 = 0.0
+    distance: f64 = 0.0
+    start: Point = Point {}
+    elapsed: f64 = 0.0
+    pub planted: [bool; 2] = [true, true]
+}
+
+// MOVE-1/2, FEET-2/3. The controller has already advanced the root.
+priv fn AscentState.foot(mut state: AscentState, route: Ascent, line: GroundLine, i: u64, velocity: f64, probe: (math.Vec3) -> animation.FootGround) -> WalkStep {
+    let (side, shift) = SIDES[i]
+    let cycle = std.f64.floor(state.phase + shift)
+    let p = state.phase + shift - cycle
+    let contact = cycle - shift - route.gait.duty
+    let leg = if state.legs[i] is .Some(known) && known.cycle == cycle { known }
+        else if state.legs[i] is .Some(before) && before.goal is .Some(goal) && before.cycle + 1.0 == cycle { AscentLeg { cycle, old: goal } }
+        else { AscentLeg { cycle, old: route.measure(line, side, contact, probe) } }
+    state.planted[i] = p < route.gait.duty
+    if state.planted[i] {
+        state.legs[i] = .Some(leg)
+        return route.planted(leg.old, p)
+    }
+    // FEET-11. Predict the next landing from the controller's actual speed.
+    // The last tenth of the stride, or a tread selected by MOVE-11, is fixed.
+    let gait: view WalkGait = route.gait
+    let from = leg.takeoff ?? (state.distance - (p - gait.duty) * gait.period * velocity)
+    leg.takeoff = .Some(from)
+    let goal = if leg.goal is .Some(at) && (p >= 0.9 || route.stairs.is_some()) { at } else {
+        let landing = if route.stairs.is_some() { (contact + 1.0) * gait.stride } else { state.distance + (1.0 - p) * gait.period * velocity }
+        let next = route.measure(line, side, landing / gait.stride, probe)
+        leg.landing = landing
+        leg.lift = route.lift(line, leg.old, next, landing - from, probe)
+        leg.goal = .Some(next)
+        next
+    }
+    state.legs[i] = .Some(leg)
+    route.swing(leg.old, goal, p, leg.lift, leg.landing - from, state.distance - from)
+}
+
+pub fn Ascent.foot_bone(route: Ascent, i: u64) -> u64 { route.body.sides[i].foot.to_u64() }
+
+pub fn AscentState.pose(mut state: AscentState, route: Ascent, root: armature.Transform, previous: armature.Pose, dt: f32, probe: (math.Vec3) -> animation.FootGround) -> Option<armature.Pose> {
+    let .Some(origin) = state.origin else {
+        state.origin = .Some(root)
+        return .None
+    }
+    let distance = -origin.inverse().point(root.p).z.to_f64()
+    if distance <= 0.0 || dt <= 0.0 { return .None }
+    let gait: view WalkGait = route.gait
+    let velocity = (distance - state.distance) / dt.to_f64()
+    state.distance = distance
+    // TIME-7/8. Start the leg clock at lift-off. Carry the last actual
+    // standing pelvis into the walk before solving either leg.
+    if state.phase == 0.0 {
+        state.phase = gait.duty
+        let hip = previous.global[route.body.sides[0].thigh.to_u64()].p.lerp(previous.global[route.body.sides[1].thigh.to_u64()].p, 0.5)
+        state.start = to_book(hip)
+        state.start.y = 0.0
+        state.height = animation.Spring { at: root.p.y + hip.y }
+    }
+    state.elapsed += dt.to_f64()
+    if route.stairs.is_some() { state.phase = gait.duty + distance / gait.stride }
+    else if velocity > 0.0 { state.phase += dt.to_f64() / gait.period }
+    let line = GroundLine { origin, height: root.p.y.to_f64() }
+    let feet: Vec<WalkStep> = []
+    for i in 0..2 {
+        let foot = state.foot(route, line, i, velocity, probe)
+        foot.z -= distance
+        foot.up -= line.height
+        feet.push(foot)
+    }
+
+    // FEET-12 d,e. Smooth only the ramp under the pelvis with TIME-3.
+    // On stairs use the line through the edges, never the discrete hits.
+    let on_steps = 1.0f64
+    let angle = 0.0f64
+    if route.stairs is .Some(stairs) {
+        let flight = stairs.flight
+        let step = 1.0 + (distance - flight.edge) / flight.depth
+        on_steps = smooth(step) * smooth(flight.count.to_f64() - step)
+    } else {
+        let half = gait.stride / 4.0
+        let delta = line.hit(0.0, distance + half, probe) - line.hit(0.0, distance - half, probe)
+        angle = std.f64.atan2(delta, 2.0 * half) / DEGREE
+    }
+    let load = route.loading(angle, state.phase, line.height, dt, on_steps)
+    load.from = state.start
+    load.walking = smooth(state.elapsed / 0.5) // TIME-8
+    let frame = WalkFrame { root: Point {}, yaw: 0.0, phase: state.phase, lean: 0.0, lead: 0.0, feet: move feet }
+    .Some(route.body.pose(gait.loaded(frame, .Some(load), mut state.height)))
+}
