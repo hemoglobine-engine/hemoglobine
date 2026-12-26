@@ -420,10 +420,10 @@ def weapon_report(motion, clip):
             raise ValueError("VIEW-8: sight outside 0.05 degrees")
 
 
-def carry_speed(frames, fps, rate, start, end, i):
+def carry_speed(frames, fps, rate, start, end, i, hand="r"):
     # UPPER-8. Count local maxima at the actual source knots. Also
     # measure the largest speed across *all* playback subdivisions.
-    points = [f["r"]["wrist"] for f in frames[start * rate:end * rate + 1]]
+    points = [f[hand]["wrist"] for f in frames[start * rate:end * rate + 1]]
     knots = points[::rate]
     speeds = [math.dist(a, b) * fps / rate for a, b in zip(knots, knots[1:])]
     peaks = sum(a < b >= c for a, b, c in zip(speeds, speeds[1:], speeds[2:]))
@@ -436,6 +436,62 @@ def carry_speed(frames, fps, rate, start, end, i):
     if not 1 <= peaks <= 2 or not .21 <= top <= .46:
         raise ValueError(f"UPPER-8: trip {i + 1} has {peaks} speed peaks, top at {top:.1%}")
     return f"{peaks} at {top:.1%}, {peak:.3f} m/s"
+
+
+def optical_report(motion, clip):
+    from measure import angle_deg
+    frames = motion["frames"]
+    if not clip["loops"] or not math.isclose(3 * (clip["count"] - 1) * clip["step"],
+                                              len(frames) / motion["fps"], rel_tol=1e-6):
+        raise ValueError("WORK-5: expected three complete binocular scans")
+    prop, = clip["held"]
+    holds = motion["holds"]
+    if (prop["prop"] != "binoculars" or len(holds) != 2
+            or {(h["hand"], h["thing"]) for h in holds} != {("r", "optics_1"), ("l", "optics_0")}
+            or any(h["from"] != 0 or h["to"] != len(frames) - 1 for h in holds)):
+        raise ValueError("HAND-8: missing barrel contacts")
+    sites = frames[0]["marks"]
+    period = len(frames) // 3
+    miss = at_rest = over = 0
+    for i, frame in enumerate(frames):
+        marks = frame["marks"]
+        if (set(frame["things"]) != {"optics_0", "optics_1", "optics_2"}
+                or any(marks[k] != sites[k] for k in ("start", "end"))):
+            raise ValueError("HAND-5: moving target or missing barrels or bridge")
+        eye, rear = frame["look"]["eye"], marks["eyepiece"]
+        axis = sub(marks["front"], rear)
+        if math.dist(eye, marks["eye"]) > 1e-6 or not math.hypot(*axis) > 0:
+            raise ValueError("Invalid optical axis or eye site")
+        a = sub(sites["start"], eye)
+        b = sub(sites["end"], eye)
+        miss = max(miss, math.dist(eye, rear))
+        # The sum of the two angular distances equals the sweep angle
+        # exactly for a ray on the great-circle segment between targets.
+        over = max(over, angle_deg(a, axis) + angle_deg(b, axis) - angle_deg(a, b))
+        if i % period == 0:
+            at_rest = max(at_rest, angle_deg(a, axis))
+        if i % period == period // 2:
+            at_rest = max(at_rest, angle_deg(b, axis))
+    print(f"HAND-8: eyepiece miss {miss * 1000:.4f} mm. Optical axis misses an endpoint by "
+          f"{at_rest:.4f} degrees, sweep excess {over:.4f} degrees. No animated eye joints.")
+    if miss > .002 or at_rest > 2 or over > 2:
+        raise ValueError("HAND-8: eyepiece or optical direction outside the targets")
+    # UPPER-8. The longer of the two wrist travels sets the shared time.
+    half = (clip["count"] - 1) // 2
+    rate = round(motion["fps"] * clip["step"])
+    # Remove the eye translation due to breathing before measuring the arc.
+    distance = max(math.dist(sub(frames[0][h]["wrist"], frames[0]["marks"]["eye"]),
+                             sub(frames[half * rate][h]["wrist"], frames[half * rate]["marks"]["eye"])) for h in "lr")
+    width = 2 * frames[0]["things"]["optics_1"]["capsule"][2]
+    count = math.ceil(1.75 * (-.306 + .297 * math.log10(distance * 1000) + .65 * width) / clip["step"])
+    wait = (half - count) // 2
+    for hand in "lr":
+        tops = []
+        for i in range(6):
+            start = (i // 2) * (clip["count"] - 1) + (i % 2) * half + wait
+            tops.append(carry_speed(frames, motion["fps"], rate, start, start + count, i, hand))
+        print(f"UPPER-8: six scans of {hand} verified. First cycle " + " | ".join(tops[:2]))
+    check_digit_mesh(motion)
 
 
 def wrench_report(motion, clip):
@@ -663,7 +719,8 @@ def main():
     carry = clip["name"] == "eat"
     pour = clip["name"] == "pour"
     wrench = clip["name"] == "wrench"
-    world = wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
+    optics = clip["name"] == "binoculars"
+    world = optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
     if args.components and clip["name"] != "clear_jam_rifle":
         parser.error("Only clear_jam_rifle has moving components")
     if not world:
@@ -678,7 +735,9 @@ def main():
         code = unpack(args.book, Path(folder))
         sys.path.insert(0, str(code))
         import view
-        if wrench:
+        if optics:
+            optical_report(motion, clip)
+        elif wrench:
             wrench_report(motion, clip)
         elif pour:
             pour_report(motion, clip)
