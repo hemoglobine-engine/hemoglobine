@@ -502,3 +502,15 @@ The backward release includes 76 planned poses and 139 through passive sleep. Th
 Rope grab holds the lower grip first and brings up the second during 1.5 to 2.3 s. With UPPER-6 breathing throughout both grips the new build matched the source pair. The 835-pose pass measured 0.0004 mm wrist drift and 96.52984 percent maximum reach, clearing 12 body and 18 hand gates.
 
 The shove holds from 1.100 s until 1.200 s and returns by 2.300 s. Both palms turned out in side view at 1.100 s. The current game clock ends at the first contact. In 1,105 poses the minimum support margin was 38.718 mm and peak strain 0.81655. The two palms missed by at most 0.00033 mm and 0.00012 degrees over 49 poses. All 12 body and 9 applicable hand gates passed. Retain the raw trace including the trunk, 5.252 mm web overlap and 202 ambiguous lines. Only the separate check_hands.py input excludes the trunk via tools/compendium_hands.py --check-input for this solid-free case. GATE-42 would otherwise take the minimum of an empty list. GATE-34 also has no solids to check. Only point contacts were verified.
+
+All first trials are retained under out/quadruped-release-1 through -7. The initial contacts missed sole edges, and the default inertia term held energy outside the measured links. Use the actual foot sites, recompute contacts at every substep, set motor inertia to zero, retain the solver's contact error budget on both sides of each capsule pair and project passive post-contact velocity onto the available mechanical energy. The projection changes velocities only. It does not erase a gain in potential energy. The trace rejects any individual increase. The new options apply to these captures only.
+
+Check with tools/compendium_release.py --book ARCHIVE followed by the animal-motion --geometry exports named CLIP.clip.json beside the --trace build. Inspect the side and front sheets in addition to this test. The bear's backward and left releases and the hare's release passed all ten comparisons each. Both bear actions transfer from the matching UPPER-14 hit. The hare transfers from the exact idle channels. Independent recompilation matched the hare's idle, alert, graze and walk after limiting the paw correction to moving steps.
+
+| Release | Sleep after release | Lowest sole in mm | Smallest capsule gap in mm |
+|---|---:|---:|---:|
+| Bear back | 1.142 s | -0.684 | 3.987 |
+| Bear left | 2.342 s | -1.146 | 1.547 |
+| Hare | 1.300 s | -0.222 | 3.994 |
+
+The bear back side view shows the hind limbs folding before the nose reaches ground. In front view of the left release the shoulder rolls to the side by 0.95 s. The hare folds onto the belly and the ear comes to rest along the ground. The original forward attempt lost 95 mm backward and showed 17 TIME-4 pops. The deer still exceeded FEET-4 at the heel in the sixth trial.
