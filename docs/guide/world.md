@@ -169,7 +169,7 @@ ground.update(app.renderer.gpu, context.frame, terrain, app.renderer.view)   // 
 ground.draw(surface_pass.pass, app.renderer.view)
 ```
 
-- `terrain` is a `landscape.Terrain` that starts at x 0 and z 0. `cache_key` must change with the heights.
+- `terrain` is a `landscape.Terrain` in world coordinates. Its origin is the x and z of the first sample and may be negative. Pass the camera and the sun view unchanged. `cache_key` must change with the heights, extent or origin. The separate `Terrain.build_backdrop` generator still requires a zero origin.
 - The config needs the shader file `landscape_ground` and the header `landscape_view.shader_header()`, and `main` provides `asset_cache.Pages` too.
 - The hills cast shadows when the game draws them into the shadow maps of the sun. There are four, one for each distance from the camera, and each has a pass of its own. `Scene.ground_heights` tells the renderer where the ground is, so that the maps fit it:
 
