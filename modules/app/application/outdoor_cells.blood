@@ -71,3 +71,81 @@ pub fn OutdoorCells.add(mut grid: OutdoorCells, name: str, at: math.Vec3, instan
     if model == grid.cells[index].names.len() { grid.cells[index].names.push(name.clone()) }
     grid.cells[index].details.push(CellDetail { instance, base, index: model })
 }
+
+pub struct OutdoorRun {
+    priv stream: LevelStream
+    priv group: str
+    priv base_bytes: u64
+    priv active: bool
+    priv show: bool
+    priv focus: math.Vec2
+}
+
+pub fn OutdoorCells.begin(move grid: OutdoorCells, focus: math.Vec2) -> OutdoorRun needs { std.sys.Env } fails { platform.GpuError } {
+    let active = !grid.cells.is_empty()
+    let stream = LevelStream.new(move grid.cells, OUTDOOR_BUDGET)?
+    OutdoorRun { stream, group: move grid.group, base_bytes: grid.base_bytes, active, focus, show: std.sys.Env.var("HEMOGLOBINE_STREAM_CELLS") == .Some("1") }
+}
+
+// Keep the terrain and tree renderers' own residency policies. Read their
+// current tile and instance pools alongside this route's streamed models.
+pub fn OutdoorRun.record(mut route: OutdoorRun, mut app: App, frame: platform.Frame, focus: math.Vec2, terrain: (u64, u64), trees: (u64, u64)) needs { platform.Rt } {
+    route.focus = focus
+    if route.active { route.stream.record_frame(frame) }
+    if app.input.pressed.contains(.P) { route.stream.retry_failed() }
+    let style = game_ui.semibold(15.0)
+    let color = app.canvas.draw_list.theme.text
+    if route.show {
+        let s = route.stream.stats
+        let _ = app.canvas.draw_text(24.0, 28.0, "Detail cells  ${s.ready} ready  ${s.loading} loading    Terrain tiles  ${terrain.0}/${terrain.1}    Trees  ${trees.0}/${trees.1}", style, color, .Left)
+        let _ = app.canvas.draw_text(24.0, 50.0, "KiB    Base  ${route.base_bytes / 1024}    Detail  ${s.reserved_bytes / 1024}    Retiring  ${s.retiring_bytes / 1024}    Mips  ${s.retained_mip_bytes / 1024}    Upload  ${s.uploaded_bytes / 1024}", style, color, .Left)
+    }
+    if route.stream.problem() is .Some(message) { let _ = app.canvas.draw_text(24.0, 72.0, "P to retry  $message", style, color, .Left) }
+}
+
+priv fn OutdoorRun.drive(mut route: OutdoorRun, mut app: App, mut runner: Runner, worker: CellWorker, background: bool,
+        draw: |mut App, mut Runner, mut OutdoorRun|, reload: |mut App|) -> Option<str>
+        needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    while !app.input.quit_requested {
+        reload(mut app)
+        try { route.stream.update(worker, mut app.renderer, route.focus, background)? } catch {
+            platform.GpuError { message } => if runner.script_run.is_some() { return .Some(message) }
+        }
+        draw(mut app, mut runner, mut route)
+    }
+    .None
+}
+
+// As in App.run_frames, only a harness needs a shader worker. Leave the
+// frame thread available and wake both receivers before either join.
+pub fn App.run_outdoor_frames(mut app: App, mut runner: Runner, move start: OutdoorRun, draw: |mut App, mut Runner, mut OutdoorRun|) -> Option<str>
+        needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let route = move start
+    let worker = CellWorker.new()
+    let width = std.tasks.Tasks.width()
+    let reload = app.has_harness() && runner.script_run.is_none() && width > 1
+    let background = route.active && runner.script_run.is_none() && width > (if reload { 2 } else { 1 })
+    let problem: Option<str> = .None
+    scope {
+        let cell_task = fork { if background { worker.run() } }
+        if reload {
+            let shaders = app.shaders.reload_worker()
+            scope {
+                let shader_task = fork { shaders.run() }
+                problem = route.drive(mut app, mut runner, worker, background, draw, { mut game => game.poll_reloads(shaders) })
+                worker.stop()
+                shaders.stop()
+                let _ = std.tasks.Task.join(move shader_task)
+            }
+            app.shaders.finish_reloads(move shaders)
+        } else {
+            problem = route.drive(mut app, mut runner, worker, background, draw, { mut _game => })
+            worker.stop()
+        }
+        let _ = std.tasks.Task.join(move cell_task)
+    }
+    CellWorker.release(move worker)
+    LevelStream.release(move route.stream, mut app.renderer)
+    if route.base_bytes > 0 { app.renderer.unload_models(route.group) }
+    move problem
+}
