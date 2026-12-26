@@ -1,0 +1,112 @@
+namespace platform
+
+// Quote a single argument according to the Windows C runtime rules. Slashes
+// before a quote or the closing quote must themselves be escaped.
+priv fn windows_argument(text: str) -> str {
+    let quoted = "\""
+    let slashes: u64 = 0
+    for ch in text.chars() {
+        if ch == 92 { slashes += 1; continue }
+        if ch == 34 { quoted.push("\\".repeat(slashes + 1)) }
+        quoted.push("\\".repeat(slashes))
+        quoted.push_char(std.text.Char(ch))
+        slashes = 0
+    }
+    quoted.push("\\".repeat(slashes * 2))
+    quoted.push("\"")
+    quoted
+}
+
+// Three temporary files avoid deadlocks when the child writes diagnostics
+// before it has read the whole source. Windows deletes each on last close.
+priv fn process_stream(kernel: u64, scratch: u64) -> Option<u64> needs { Rt } {
+    let path = scratch + 528
+    let security = path + 528
+    let count = call_windows(Rt.win_find_in_library(kernel, c"GetTempPathW"), 260, scratch) & 0xffffffff
+    if count == 0 || count >= 260 { return .None }
+    set_word_at(scratch + 1080, 0x0000006d00650068) // UTF-16 "hem"
+    if call_windows(Rt.win_find_in_library(kernel, c"GetTempFileNameW"), scratch, scratch + 1080, 0, path) & 0xffffffff == 0 { return .None }
+    // SECURITY_ATTRIBUTES with inheritable handles.
+    set_word_at(security, 24)
+    set_word_at(security + 8, 0)
+    set_word_at(security + 16, 1)
+    let handle = call_windows(Rt.win_find_in_library(kernel, c"CreateFileW"), path, 0xc0000000, 7, security, 3, 0x04000100, 0)
+    if handle == std.u64.MAX {
+        let _ = call_windows(Rt.win_find_in_library(kernel, c"DeleteFileW"), path)
+        return .None
+    }
+    .Some(handle)
+}
+
+priv fn stream_bytes(kernel: u64, handle: u64, scratch: u64) -> Option<Vec<u8>> needs { Rt } {
+    if call_windows(Rt.win_find_in_library(kernel, c"GetFileSizeEx"), handle, scratch) & 0xffffffff == 0 { return .None }
+    let length = word_at(scratch)
+    if length == 0 { return .Some([]) }
+    if length > 0xffffffff { return .None }
+    if call_windows(Rt.win_find_in_library(kernel, c"SetFilePointerEx"), handle, 0, 0, 0) & 0xffffffff == 0 { return .None }
+    let data = allocate_memory(length)
+    defer Rt.free_memory(data)
+    if call_windows(Rt.win_find_in_library(kernel, c"ReadFile"), handle, data, length, scratch, 0) & 0xffffffff == 0 || half_word_at(scratch).to_u64() != length { return .None }
+    let result: Vec<u8> = Vec.filled(length, 0)
+    let _ = Rt.bytes_at(mut result, data, length)
+    .Some(result)
+}
+
+fn win_run_program(path: str, args: [str], input: [u8], folder: str, seconds: f64) -> Option<ProgramResult> needs { Rt } {
+    let parts: Vec<str> = [windows_argument(path)]
+    for argument in args { parts.push(windows_argument(argument)) }
+    let line = std.text.join(parts, " ")
+    let arguments = Arguments.open(2048 + (line.len() + path.len() + folder.len()) * 2)
+    defer arguments.close()
+    let kernel = windows_system_library("kernel32.dll")
+    if kernel == 0 { return .None }
+    defer { let _ = call_windows(Rt.win_find_in_library(kernel, c"FreeLibrary"), kernel) }
+    let scratch = arguments.reserve(1088)
+    let source = process_stream(kernel, scratch)?
+    defer { let _ = Rt.win_close(source) }
+    let output = process_stream(kernel, scratch)?
+    defer { let _ = Rt.win_close(output) }
+    let errors = process_stream(kernel, scratch)?
+    defer { let _ = Rt.win_close(errors) }
+    if !input.is_empty() {
+        let written: u32 = 0
+        if input.len() > 0xffffffff || Rt.win_write_file(source, input, input.len().to_u32(), mut written, 0) == 0 || written.to_u64() != input.len() { return .None }
+        if call_windows(Rt.win_find_in_library(kernel, c"SetFilePointerEx"), source, 0, 0, 0) & 0xffffffff == 0 { return .None }
+    }
+
+    // STARTUPINFOEXW, with a handle list so two concurrent calls do not
+    // inherit the other compiler's files. Sizes from the Windows SDK x64.
+    let info = arguments.reserve(112)
+    set_half_word_at(info, 112)
+    set_half_word_at(info + 60, 0x100)
+    set_word_at(info + 80, source)
+    set_word_at(info + 88, output)
+    set_word_at(info + 96, errors)
+    let initialize = Rt.win_find_in_library(kernel, c"InitializeProcThreadAttributeList")
+    set_word_at(scratch, 0)
+    let _ = call_windows(initialize, 0, 1, 0, scratch)
+    let attributes = allocate_memory(word_at(scratch))
+    defer Rt.free_memory(attributes)
+    if call_windows(initialize, attributes, 1, 0, scratch) & 0xffffffff == 0 { return .None }
+    defer { let _ = call_windows(Rt.win_find_in_library(kernel, c"DeleteProcThreadAttributeList"), attributes) }
+    if call_windows(Rt.win_find_in_library(kernel, c"UpdateProcThreadAttribute"), attributes, 0, 0x20002, info + 80, 24, 0, 0) & 0xffffffff == 0 { return .None }
+    set_word_at(info + 104, attributes)
+    let result = arguments.reserve(24)
+    let executable = arguments.put_wide(path)
+    let command = arguments.put_wide(line)
+    let directory = if folder.is_empty() { 0 } else { arguments.put_wide(folder) }
+    // CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT.
+    if call_windows(Rt.win_find_in_library(kernel, c"CreateProcessW"), executable, command, 0, 0, 1, 0x08080000, 0, directory, info, result) & 0xffffffff == 0 { return .None }
+    let process = word_at(result)
+    defer { let _ = Rt.win_close(process) }
+    let _ = Rt.win_close(word_at(result + 8))
+    let wait = Rt.win_wait_for(process, std.f64.clamp(seconds * 1000.0, 0.0, 4294967294.0).to_u32())
+    let is_late = wait == 258
+    if wait != 0 {
+        let _ = call_windows(Rt.win_find_in_library(kernel, c"TerminateProcess"), process, 1)
+        if Rt.win_wait_for(process, 1000) != 0 || !is_late { return .None }
+    }
+    if call_windows(Rt.win_find_in_library(kernel, c"GetExitCodeProcess"), process, scratch) & 0xffffffff == 0 { return .None }
+    let status = half_word_at(scratch)
+    .Some(ProgramResult { status, output: stream_bytes(kernel, output, scratch)?, errors: stream_bytes(kernel, errors, scratch)?, is_late })
+}
