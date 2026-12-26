@@ -181,7 +181,7 @@ ParticleFragment particle_vs(uint vertex_id : SV_VulkanVertexID, uint instance_i
 // A rough dielectric takes the diffuse environment probe as well as the sun
 // and the lamp cluster at the fragment's world position.
 [ForceInline] float3 particle_light(float3 world, float3 normal, float3 tint, float glow) {
-    SurfacePoint surface = { world, normal, tint, 1, 1, 0, glow, REFLECTANCE_OF_GLASS, true };
+    SurfacePoint surface = { world, normal, tint, 1, 1, 0, glow, DEFAULT_OPTICS, true };
     return lit_color(surface, open_sky_over(normal), 0, float2(1), probe_indirect(world, normal));
 }
 

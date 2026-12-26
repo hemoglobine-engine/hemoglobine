@@ -7,17 +7,19 @@ namespace model_renderer
 
 const MATERIAL_SLOT: u64 = 16
 const MATERIAL_CORNER_SLOT: u64 = 17
-const FIRST_MAP_SLOT: u64 = 24
+// Keep the original six slots and the rough-glass input at 30. The
+// additional maps use free fragment slots in the material passes.
+priv const MAP_SLOTS: [u64; 9] = [24, 25, 26, 27, 28, 29, 31, 21, 22]
 // What lies behind a rough glass, as mip levels of the picture. The caller of `draw_transparent` binds it.
 pub const BLURRED_LIGHT_SLOT: u64 = 30
 const MATERIAL_SAMPLER_SLOT: u64 = 0
 
-// In `MaterialData.flags`. The bits from 0 to 5 say which maps there are, in the order of their slots, and those from `SECOND_SAMPLER_BIT` on which of them take the second sampler.
-priv const JOINS_OCCLUSION: u32 = 64
-priv const IS_BLENDED: u32 = 128
-priv const SECOND_SAMPLER_BIT: u32 = 8
+// Bits 0–8 select maps. Bits 9–17 select the second sampler for each.
+priv const JOINS_OCCLUSION: u32 = 1 << 18
+priv const IS_BLENDED: u32 = 1 << 19
+priv const SECOND_SAMPLER_BIT: u32 = 9
 
-priv const MAP_COUNT: u64 = 6
+priv const MAP_COUNT: u64 = 9
 priv const OCCLUSION_MAP: u64 = 3
 priv const SURFACE_MAP: u64 = 2
 // As for the textures of the models without materials, in shaders/samplers.slang.
@@ -29,7 +31,7 @@ priv const ADDRESS_MODES: [platform.AddressMode; 3] = [.Repeat, .MirrorRepeat, .
 // The numbers of a material. The fourth of `emission_cutoff` is the opacity below which nothing is there, and 0 without a mask.
 // `reflectance` is what the surface reflects when the light comes straight from above. `blur` times the roughness says how much a glass mixes what is behind it.
 // `places` has two rows for each map but the base colour. They turn (u, v, 1) into the place on the picture. The fourth number of the first row is the set of texture coordinates.
-// It has 256 bytes, because that is the largest step that a graphics card asks for between two offsets (Vulkan, "Required Limits", `minUniformBufferOffsetAlignment`).
+// The 512-byte stride keeps every buffer offset aligned to 256 bytes.
 @repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
 pub struct MaterialData {
     pub base_color: simd<f32, 4>
@@ -42,8 +44,11 @@ pub struct MaterialData {
     pub reflectance: f32
     pub blur: f32
     pub flags: u32
-    pub places: [simd<f32, 4>; 10]
-    pub reserved: [simd<f32, 4>; 2]
+    pub places: [simd<f32, 4>; 16]
+    pub specular_tint_strength: simd<f32, 4>
+    pub attenuation_distance: simd<f32, 4>
+    pub thickness_ior: simd<f32, 4>
+    pub reserved: [simd<f32, 4>; 9]
 }
 
 // What a vertex of a model with materials has more than another one. The words are those of `models.Model.tangent_frames`.
@@ -54,7 +59,9 @@ pub fn material_shader_header() -> platform.ShaderHeader {
     let structs = "${platform.shader_struct<MaterialData>()}\n${platform.shader_struct<MaterialCorner>()}"
     let buffers = "${platform.slang_constants("MaterialData", "material_data", MATERIAL_SLOT)}\n${platform.slang_buffer("MaterialCorner", "material_corners", MATERIAL_CORNER_SLOT)}"
     let maps: Vec<str> = []
-    for name in ["base_color_map", "normal_map", "surface_map", "occlusion_map", "emission_map", "transmission_map"] { maps.push(platform.slang_texture("Texture2D<float4>", name, FIRST_MAP_SLOT + maps.len())) }
+    for name in ["base_color_map", "normal_map", "surface_map", "occlusion_map", "emission_map", "transmission_map", "specular_map", "specular_color_map", "thickness_map"] {
+        maps.push(platform.slang_texture("Texture2D<float4>", name, MAP_SLOTS[maps.len()]))
+    }
     maps.push(platform.slang_texture("Texture2D<float4>", "blurred_light", BLURRED_LIGHT_SLOT))
     let samplers = "${platform.slang_sampler("SamplerState", "material_sampler", MATERIAL_SAMPLER_SLOT)}\n${platform.slang_sampler("SamplerState", "second_material_sampler", MATERIAL_SAMPLER_SLOT + 1)}"
     let flags = "static const uint MATERIAL_JOINS_OCCLUSION = $JOINS_OCCLUSION, MATERIAL_IS_BLENDED = $IS_BLENDED, MATERIAL_SAMPLER_BIT = $SECOND_SAMPLER_BIT;"
@@ -74,7 +81,7 @@ fn MaterialKind.shows_through(kind: MaterialKind) -> bool { kind is .Blended | .
     is_rough_glass: bool
     is_colorless: bool
     first_byte: u64
-    maps: [platform.TextureRef; 6]
+    maps: [platform.TextureRef; 9]
     samplers: [u64; 2]
 }
 
@@ -102,7 +109,12 @@ fn MaterialDraws.new(gpu: platform.Gpu, library: platform.ShaderLibrary) -> Mate
 }
 
 // In the order of their slots.
-priv fn material_maps(material: models.Material) -> [Option<models.MaterialMap>; 6] { [material.base_color_map, material.normal_map, material.metallic_roughness_map, material.occlusion_map, material.emission_map, material.transmission_map] }
+priv fn material_maps(material: models.Material) -> [Option<models.MaterialMap>; 9] {
+    [
+        material.base_color_map, material.normal_map, material.metallic_roughness_map, material.occlusion_map, material.emission_map, material.transmission_map
+        material.specular_map, material.specular_color_map, material.thickness_map
+    ]
+}
 
 priv fn wrap_number(wrap: models.WrapMode) -> u64 { match wrap { .Repeat => 0, .MirroredRepeat => 1, .ClampToEdge => 2 } }
 
@@ -154,7 +166,7 @@ priv fn is_same_place(a: models.MaterialMap, b: models.MaterialMap) -> bool {
 // KHR_materials_ior and KHR_materials_specular. Without a word in the file it is 0.04.
 priv fn reflectance_of(material: models.Material) -> f32 {
     let share = (material.ior - 1.0) / (material.ior + 1.0)
-    share * share * material.specular
+    share * share
 }
 
 // A material without a refraction mixes nothing, and one with an index of 1.5 as much as its roughness says (Khronos glTF Sample Renderer, `applyIorToRoughness`).
@@ -164,7 +176,7 @@ priv fn new_material_data(material: models.Material) -> MaterialData {
     let maps = material_maps(material)
     let samplers = find_samplers(material) ?? [0, 0]
     let flags: u32 = if material.alpha_mode == .Blend { IS_BLENDED } else { 0 }
-    let places: [simd<f32, 4>; 10] = [std.simd.f32x4.splat(0.0); 10]
+    let places: [simd<f32, 4>; 16] = [std.simd.f32x4.splat(0.0); 16]
     for number in 0..MAP_COUNT {
         let .Some(map) = maps[number] else { continue }
         if sampler_number(map) != samplers[0] { flags |= 1u32 << (SECOND_SAMPLER_BIT + number.to_u32()) }
@@ -183,7 +195,11 @@ priv fn new_material_data(material: models.Material) -> MaterialData {
     MaterialData {
         base_color: platform.float4(color[0], color[1], color[2], color[3]), emission_cutoff: platform.float4_from(material.emission, if material.alpha_mode == .Mask { material.alpha_cutoff } else { 0.0 })
         roughness: material.roughness, metallic: material.metallic, normal_scale: material.normal_scale, occlusion_strength: material.occlusion_strength
-        transmission: material.transmission, reflectance: reflectance_of(material), blur: blur_of(material), flags, places, reserved: [std.simd.f32x4.splat(0.0); 2]
+        transmission: material.transmission, reflectance: reflectance_of(material), blur: blur_of(material), flags, places
+        specular_tint_strength: platform.float4_from(material.specular_color, material.specular)
+        attenuation_distance: platform.float4_from(material.attenuation_color, material.attenuation_distance)
+        thickness_ior: platform.float4(material.thickness, material.ior, 0.0, 0.0)
+        reserved: [std.simd.f32x4.splat(0.0); 9]
     }
 }
 
@@ -207,21 +223,23 @@ fn push_material_corners(mut corners: Vec<MaterialCorner>, model: models.Model) 
 fn MaterialDraws.bound_materials(draws: MaterialDraws, model: models.Model, pictures: [platform.TextureRef], first_number: u64) -> Vec<BoundMaterial> {
     let all: Vec<BoundMaterial> = []
     for material in model.materials {
-        let maps = [draws.no_map.as_ref(); 6]
+        let maps = [draws.no_map.as_ref(); 9]
         let own_maps = material_maps(material)
         for number in 0..MAP_COUNT { if own_maps[number] is .Some(map) { maps[number] = pictures[map.picture] } }
         let color = material.base_color
         let kind = kind_of(material)
         all.push(BoundMaterial {
-            kind, is_double_sided: material.is_double_sided, has_emission: material.emission != math.Vec3.ZERO, is_rough_glass: kind == .Glass && material.roughness * blur_of(material) > 0.0
-            is_colorless: material.base_color_map.is_none() && color[0] == color[1] && color[1] == color[2], first_byte: (first_number + all.len()) * platform.shader_size<MaterialData>(), maps, samplers: find_samplers(material) ?? [0, 0]
+            kind, is_double_sided: material.is_double_sided, has_emission: material.emission != math.Vec3.ZERO
+            is_rough_glass: kind == .Glass && (material.thickness > 0.0 || material.roughness * blur_of(material) > 0.0)
+            is_colorless: material.base_color_map.is_none() && color[0] == color[1] && color[1] == color[2] && material.thickness == 0.0
+            first_byte: (first_number + all.len()) * platform.shader_size<MaterialData>(), maps, samplers: find_samplers(material) ?? [0, 0]
         })
     }
     all
 }
 
 // What the draws before have left bound in this part of a pass.
-struct MaterialBindings { priv numbers: Option<platform.ResourceId> = .None, priv first_byte: u64 = 0, priv maps: [Option<platform.ResourceId>; 6] = [.None; 6], priv samplers: [Option<u64>; 2] = [.None; 2] }
+struct MaterialBindings { priv numbers: Option<platform.ResourceId> = .None, priv first_byte: u64 = 0, priv maps: [Option<platform.ResourceId>; 9] = [.None; 9], priv samplers: [Option<u64>; 2] = [.None; 2] }
 
 // `maps` has a bit for each map that the shader of the pass names, in the order of their slots.
 fn MaterialBindings.bind(mut bindings: MaterialBindings, draws: MaterialDraws, pass: platform.RenderPass, buffers: MaterialBuffers, material: BoundMaterial, maps: u32) needs { platform.Rt } {
@@ -239,7 +257,7 @@ fn MaterialBindings.bind(mut bindings: MaterialBindings, draws: MaterialDraws, p
     for number in 0..MAP_COUNT {
         let map = material.maps[number]
         if maps >> number.to_u32() & 1 == 0 || bindings.maps[number] == .Some(map.resource_id()) { continue }
-        pass.set_fragment_texture(FIRST_MAP_SLOT + number, map)
+        pass.set_fragment_texture(MAP_SLOTS[number], map)
         bindings.maps[number] = .Some(map.resource_id())
     }
 }

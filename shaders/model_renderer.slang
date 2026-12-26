@@ -60,7 +60,7 @@ MaterialVertex material_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanc
 // The front of a model turns clockwise, and the engine counts what turns the other way as the front. So `is_behind` is `SV_IsFrontFace`.
 [ForceInline] SurfaceOutput material_surface(MaterialVertex in, float3 color, bool is_behind) {
     float3 numbers = occlusion_roughness_metal(in.uv);
-    return material_surface_output(bumped_normal(in.normal, in.tangent, in.uv, is_behind), color, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, screen_motion(in.now, in.before));
+    return material_surface_output(bumped_normal(in.normal, in.tangent, in.uv, is_behind), color, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, screen_motion(in.now, in.before), optics_of(in.uv));
 }
 
 [shader("fragment")]

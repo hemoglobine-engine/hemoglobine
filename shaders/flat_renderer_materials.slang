@@ -59,7 +59,7 @@ struct BlendedPoint { SurfacePoint surface; float opacity, roughness; bool is_cu
     float4 color = base_color(in.uv, in.tint);
     float3 numbers = occlusion_roughness_metal(in.uv);
     BlendedPoint point;
-    point.surface = { in.position, bumped_normal(in.normal, in.tangent, in.uv, is_behind), color.rgb, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, 0, material_data.reflectance, true };
+    point.surface = { in.position, bumped_normal(in.normal, in.tangent, in.uv, is_behind), color.rgb, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, 0, optics_of(in.uv), true };
     point.opacity = in.opacity * ((material_data.flags & MATERIAL_IS_BLENDED) != 0 ? color.a : 1);
     point.roughness = numbers.y;
     point.is_cut = is_cut_out(color.a);

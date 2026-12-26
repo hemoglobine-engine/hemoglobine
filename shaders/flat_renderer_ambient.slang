@@ -53,7 +53,7 @@
     float2 parts = reflectance_parts(cosine_to_eye(surface, to_eye), surface.roughness);
     float lost = 1 - parts.x - parts.y;
     // The mean of Fresnel by Schlick over all directions (Favg).
-    float3 mean = upright + (1 - upright) / 21, again = once * mean / (1 - mean * lost) * lost;
+    float3 mean = upright + (grazing_reflectance(surface) - upright) / 21, again = once * mean / max(1 - mean * lost, 1e-5) * lost;
     return { onto * (1 - once - again), mirrored * once + onto * again };
 }
 

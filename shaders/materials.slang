@@ -5,6 +5,7 @@
 
 // The numbers of the maps in `MaterialData.flags` and `MaterialData.places`. The base colour has no row in `places`.
 static const uint BASE_MAP = 0, NORMAL_MAP = 1, SURFACE_MAP = 2, OCCLUSION_MAP = 3, EMISSION_MAP = 4, TRANSMISSION_MAP = 5;
+static const uint SPECULAR_MAP = 6, SPECULAR_COLOR_MAP = 7, THICKNESS_MAP = 8;
 
 struct PlacedCorner { float3 position, normal; float4 tangent, uv; };
 
@@ -94,6 +95,22 @@ struct PlacedCorner { float3 position, normal; float4 tangent, uv; };
 
 [ForceInline] float transmission_of(float4 uv) {
     return has_map(TRANSMISSION_MAP) ? material_data.transmission * sample_map(transmission_map, TRANSMISSION_MAP, place_on_map(TRANSMISSION_MAP, uv)).r : material_data.transmission;
+}
+
+// KHR_materials_ior and KHR_materials_specular. The importer stores
+// specular alpha as linear red and decodes the tint through an sRGB view.
+[ForceInline] float4 optics_of(float4 uv) {
+    float4 specular = material_data.specular_tint_strength;
+    if (has_map(SPECULAR_MAP)) specular.a *= sample_map(specular_map, SPECULAR_MAP, place_on_map(SPECULAR_MAP, uv)).r;
+    if (has_map(SPECULAR_COLOR_MAP)) specular.rgb *= sample_map(specular_color_map, SPECULAR_COLOR_MAP, place_on_map(SPECULAR_COLOR_MAP, uv)).rgb;
+    float strength = saturate(specular.a);
+    return float4(saturate(material_data.reflectance * specular.rgb) * strength, strength);
+}
+
+[ForceInline] float thickness_of(float4 uv) {
+    float meters = material_data.thickness_ior.x;
+    if (has_map(THICKNESS_MAP)) meters *= sample_map(thickness_map, THICKNESS_MAP, place_on_map(THICKNESS_MAP, uv)).r;
+    return meters;
 }
 
 // Both numbers are the defaults of Filament ("Filament Materials Guide", `specularAntiAliasingVariance` and `specularAntiAliasingThreshold`).

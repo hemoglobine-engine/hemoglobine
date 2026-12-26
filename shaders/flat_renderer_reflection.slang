@@ -27,10 +27,10 @@ struct ReflectedLight { float3 diffuse, shine; };
 static const float MIN_ROUGHNESS = 0.045;
 
 // What it reflects when the light comes straight from above (f0). The reflection of a metal has the colour of the metal.
-[ForceInline] float3 upright_reflectance(SurfacePoint surface) { return lerp(float3(surface.reflectance), surface.color, surface.metallic); }
+[ForceInline] float3 upright_reflectance(SurfacePoint surface) { return lerp(surface.optics.rgb, surface.color, surface.metallic); }
 
-// What it reflects when the light only grazes it (f90). No material reflects less than 2 % from above, so less than that stands for a shadow, and it takes the grazing light away too.
-[ForceInline] float grazing_reflectance(float3 upright) { return saturate(dot(upright, float3(50.0 * 0.33))); }
+// KHR_materials_specular scales both F0 and F90 of the dielectric lobe.
+[ForceInline] float grazing_reflectance(SurfacePoint surface) { return lerp(surface.optics.a, 1.0, surface.metallic); }
 
 // The part of the light that enters the surface and comes back in its colour. A metal has none.
 [ForceInline] float3 diffuse_color(SurfacePoint surface) { return surface.has_material ? surface.color * (1 - surface.metallic) : surface.color; }
@@ -44,14 +44,14 @@ static const float MIN_ROUGHNESS = 0.045;
     float nv = cosine_to_eye(surface, to_eye), nl = saturate(dot(surface.normal, to_light)), nh = saturate(dot(surface.normal, h)), lh = saturate(dot(to_light, h));
     float k = a / (1 - nh * nh + nh * nh * a2);
     float seen = 0.5 / (nl * sqrt(nv * nv * (1 - a2) + a2) + nv * sqrt(nl * nl * (1 - a2) + a2));
-    return k * k * seen * (upright + (grazing_reflectance(upright) - upright) * pow(1 - lh, 5.0));
+    return k * k * seen * (upright + (grazing_reflectance(surface) - upright) * pow(1 - lh, 5.0));
 }
 
 // The share of the light from all sides that it reflects after one bounce between the tiny faces of a rough surface.
 [ForceInline] float3 mirrored_share(SurfacePoint surface, float3 to_eye) {
     float3 upright = upright_reflectance(surface);
     float2 parts = reflectance_parts(cosine_to_eye(surface, to_eye), surface.roughness);
-    return upright * parts.x + grazing_reflectance(upright) * parts.y;
+    return upright * parts.x + grazing_reflectance(surface) * parts.y;
 }
 
 // One bounce alone loses light, the more the rougher the surface is. This gives the light of all bounces back to the sun and the lamps ("Physically Based Rendering in Filament", "Energy loss in specular reflectance"). The light from the surroundings has a form of its own, in flat_renderer_ambient.
