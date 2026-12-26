@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Makes a macOS app from a built program and its files.
-#   tools/app.sh --app "out/My Game.app" --program out/my_game --id local.my_game [--icon PICTURE.png] [--version 0.1] [--category CATEGORY] [--compiled-shaders DIR] [--quality PRESET] FILE ...
+#   tools/app.sh --app "out/My Game.app" --program out/my_game --id local.my_game [--icon PICTURE.png] [--version 0.1] [--category CATEGORY] [--compiled-shaders DIR] [--quality PRESET] [FILE ...]
 # Start it in the folder of the game. Each FILE is a file or a folder with a path inside that folder. The app holds it under the same
 # path, and application.App reads it there. If a FILE holds a Slang shader, the program compiles the shaders into the app, so another Mac needs no slangc.
 # With --compiled-shaders, give the compiled_shaders directory matching this build.
 # Packaging then copies both shader targets without starting the supplied program.
 # --quality low|medium|high|highest adds the editor profile's engine shaders and fonts.
+# With --quality, omit FILE to use the editor's list of project files.
 # CATEGORY is a type of Apple, for example public.app-category.puzzle-games.
 # The script does not overwrite an app. Remove the old one first.
 set -euo pipefail
@@ -31,7 +32,8 @@ while [ $# -gt 0 ]; do
 		*) files+=("$1"); shift ;;
 	esac
 done
-[ -n "$app" ] && [ -n "$program" ] && [ -n "$id" ] && [ ${#files[@]} -gt 0 ] || fail 'give --app, --program, --id and at least one FILE'
+[ -n "$app" ] && [ -n "$program" ] && [ -n "$id" ] || fail 'give --app, --program and --id'
+[ ${#files[@]} -gt 0 ] || [ -n "$quality" ] || fail 'give a FILE or use --quality for the project files'
 engine=$(cd "$(dirname "$0")/.." && pwd -P)
 project=$(pwd -P)
 blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
@@ -39,4 +41,4 @@ blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
 packer=$(mktemp -d "${TMPDIR:-/tmp}/hemoglobine-app.XXXXXXXX")
 trap 'rm -rf "$packer"' EXIT
 (cd "$engine" && "$blood" build mac_app.main -o "$packer/mac_app")
-"$packer/mac_app" "$engine" "$project" "$app" "$program" "$id" "$icon" "$version" "$category" "$compiled" "$quality" "${files[@]}"
+"$packer/mac_app" "$engine" "$project" "$app" "$program" "$id" "$icon" "$version" "$category" "$compiled" "$quality" ${files[@]+"${files[@]}"}
