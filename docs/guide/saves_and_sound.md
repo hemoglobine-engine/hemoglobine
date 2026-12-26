@@ -7,10 +7,11 @@ A game derives `std.Json` for a struct with its state, and names its slots in `A
 ```blood
 let saves = application.SaveConfig { folder_name: "My Game", slot_names: ["slot_1", "slot_2"] }
 let save_files = saves.files()
-let save_worker = application.new_save_worker()
+let save_worker = application.new_scoped_save_worker(save_files)
 scope {
     let save_task = fork { save_worker.run(save_files) }
-    play(mut app, save_worker)   // At its end it calls app.finish_saves(save_worker), and then app.stop.
+    play(mut app, save_worker)
+    app.finish_saves(save_worker)
     save_worker.stop()
     let _ = std.tasks.Task.join(move save_task)
 }
@@ -18,10 +19,10 @@ save.Worker.release(move save_worker)
 ```
 
 - The game starts the worker, because a task in Blood cannot outlive the `scope` that starts it.
-- Call `app.update_saves(save_worker)` once in each frame. The worker reads and writes the files, so the frame never waits for the disk.
+- Call `app.update_saves(save_worker)` once in each frame. A background worker reads and writes the files when available. With a single worker or an inline fork, the calling thread processes the next request and can wait for disk I/O.
 - To know the slots before the first menu, call `update_saves` and then `finish_saves` once.
 - `app.save(slot, title, state)` saves the state as it is at that moment. `app.load(slot)` asks for a saved state.
-- `app.finish_saves(save_worker)` waits until the last save is on the disk. Call it before `app.stop`.
+- `app.finish_saves(save_worker)` waits until the last save is on the disk. Call it before stopping the worker, then join it before `app.stop`.
 - `app.take_save_events()` tells what is done: `Saved`, `Loaded` with the state, or `SaveFailed` and `LoadFailed` with the reason. Read the state with `state.decode<GameState>()`. The log also gets each error.
 - A number of the state must be below 100 million, because a larger one is mostly a fault of the game. Save a full u64, such as a seed or a time in milliseconds, as `save.JsonU64`. `rand.Pcg` and `rand.GameRandom` save themselves.
 - `app.saves.slot_list` is the list of slots for `menus.Screen`. `app.saves.has_unsaved_progress()` tells whether steps ran since the last save.
