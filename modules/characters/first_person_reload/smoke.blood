@@ -1,0 +1,182 @@
+namespace first_person_reload
+
+// WORK-2. The cigarette grip names the little-finger side of
+// the right index and thumb side of the right middle. The named
+// mouth end visits the mouth for one UPPER-6 inhale. The hand
+// owns the cigarette throughout. No thumb pinch, moving jaw or
+// smoke simulation. UPPER-7 supplies support, sway and breathing.
+@derive(Copy) priv struct SmokeGrip {
+    hand: armature.Transform, digits: compendium_hand.Fingers
+    miss: f32, cost: f32
+}
+
+// HAND-2/3/5/6. Start from the relaxed hand. The two acting digits
+// may open together and spread at the knuckles. Use their measured
+// side surfaces at the exact phalanx fractions named on the prop.
+// Solve the rigid pose by matching the line between both contacts.
+// Turning around that line leaves both marks in place.
+priv fn smoke_grips(rig: armature.Skeleton, right: u64, hand: compendium_hand.Hand, item: grip.Prop, name: str) -> Vec<SmokeGrip> fails { data_tables.DataError } {
+    let contacts: view Vec<grip.Contact> = item.grips[item.grip(name)?].contacts
+    if contacts.len() != 2 || contacts[0].finger != 1 || contacts[0].face != .Little || contacts[1].finger != 2 || contacts[1].face != .Thumb {
+        fail data_tables.make_error("HAND-2: missing index and middle side contacts")
+    }
+    let index = grip.face_frame(rig, right, contacts[0])
+    let middle = grip.face_frame(rig, right, contacts[1])
+    let pair = contacts[0].at.sub(contacts[1].at)
+    let center = contacts[0].at.lerp(contacts[1].at, 0.5)
+    let along = item.shapes[0].b.sub(item.shapes[0].a).normalize_or_zero()
+    let rest = hand.relaxed()
+    let out: Vec<SmokeGrip> = []
+    let pose = rig.rest_pose()
+    let angles = rig.rest_angles()
+    let (best, depth) = (std.f32.INFINITY, std.f32.INFINITY)
+    // HAND-3 knuckle spread limit. Numerical bins, not authored keys.
+    for step in 0..=10 {
+        let open = step.to_f32() / 10.0
+        for offset in 0..=20 { for first in 0..=offset {
+            let fingers = rest
+            for digit in 1..3 {
+                for k in 0..3 { fingers.flex[digit][k] *= 1.0 - open }
+            }
+            fingers.spread[1] = first.to_f32()
+            fingers.spread[2] = first.to_f32() - offset.to_f32()
+            hand.write(rig, fingers, mut angles)
+            rig.apply(angles, mut pose)
+            let relative = pose.global[hand.wrist.to_u64()].inverse()
+            let a = relative.point(pose.global[index.bone.to_u64()].point(index.local.p))
+            let b = relative.point(pose.global[middle.bone.to_u64()].point(middle.local.p))
+            let error = 0.5 * std.f32.abs(a.distance(b) - pair.length())
+            best = std.f32.min(best, error)
+            if error > PALM_SKIN { continue }
+            for k in 0..TILT_WAYS {
+                let axis = math.Quat.from_axis_angle(pair.normalize_or_zero(), std.f32.PI * 2.0 * k.to_f32() / TILT_WAYS.to_f32()).mul_vec3(along)
+                let q = compendium_run.turn_onto(a.sub(b), hand.rest.palm, pair, axis)
+                let wrist = armature.Transform { p: center.sub(q.mul_vec3(a.lerp(b, 0.5))), q }
+                let check = hand.grasp(rig, pose, wrist, item, 0)
+                depth = std.f32.min(depth, std.f32.max(check.skin_depth, check.depth))
+                if !check.valid() { continue }
+                let cost = compendium_hand.fourth(fingers.spread[1] / 20.0) + compendium_hand.fourth(fingers.spread[2] / 20.0)
+                out.push(SmokeGrip { hand: wrist, digits: fingers, miss: error, cost })
+            }
+        } }
+        if !out.is_empty() { break }
+    }
+    if out.is_empty() { fail data_tables.make_error("HAND-5: no opposed cigarette grip, side miss ${1000.0 * best} mm, depth ${1000.0 * depth} mm") }
+    out.sort_by { a, b => if a.cost < b.cost { .Less } else if a.cost > b.cost { .Greater } else { .Equal } }
+    out
+}
+
+priv fn smoke_line(rig: armature.Skeleton, pose: armature.Pose, arm: u64, line: CarryLine, x: f32) -> armature.Transform {
+    let limb: view armature.Limb = rig.limbs[arm]
+    let shoulder = pose.global[limb.root.to_u64()].p
+    let start = pose.global[limb.end.to_u64()]
+    let goal = line.goal(rig, pose)
+    reach_arc(start, goal, shoulder, wrist_progress(start.p, goal.p, shoulder, x))
+}
+
+priv fn choose_smoke(body: compendium_run.Body, mut arms: Arms, base: armature.Pose, options: [SmokeGrip], site: u32, mark: armature.Transform) -> (CarryLine, SmokeGrip) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let shoulder = base.global[rig.limbs[arms.right].root.to_u64()].p
+    let rest = rig.angles_of(base)
+    let pose = base.clone()
+    let best: Option<(CarryLine, SmokeGrip)> = .None
+    let (cost, error, strain) = (std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    for choice in options {
+        if choice.cost >= cost { break }
+        for k in 0..TILT_WAYS {
+            let roll = 2.0 * std.f32.PI * k.to_f32() / TILT_WAYS.to_f32()
+            let line = CarryLine { target: site, mark, hand: choice.hand, roll, length: 0.0 }
+            let valid = true
+            let worst = 0.0f32
+            let old = line.goal(rig, base).p
+            for j in 0..=GUN_CHECKS {
+                let goal = smoke_line(rig, base, arms.right, line, 1.0 - j.to_f32() / GUN_CHECKS.to_f32())
+                if goal.p.distance(shoulder) > REACH_SHARE * (arms.right_arm.upper + arms.right_arm.fore) { valid = false; break }
+                line.length += goal.p.distance(old)
+                old = goal.p
+                let angles = rest.clone()
+                rig.apply(angles, mut pose)
+                let (off, load, open) = stationary_arm(body, mut arms, arms.right, mut angles, mut pose, goal)
+                error = std.f32.min(error, off)
+                if off >= EXACT || !open { valid = false; break }
+                strain = std.f32.min(strain, load)
+                worst = std.f32.max(worst, load)
+                if worst > 1.0 || worst + choice.cost >= cost { valid = false; break }
+            }
+            if valid {
+                cost = worst + choice.cost
+                best = .Some((line, choice))
+            }
+        }
+    }
+    best ?? fail data_tables.make_error("USE-3: ${options.len()} cigarette grips, wrist ${1000.0 * error} mm, strain $strain")
+}
+
+fn smoke(kit: authoring.Kit, source: CarrySource, table: str) -> Carry needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let right = kit.hand("r")?
+    let arms = Arms.of(rig, kit.hand("l")?, right)?
+    let hand = compendium_hand.Hand.of(rig, "r")?
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let item: view grip.Prop = kit.props[kit.prop(source.item)?]
+    if item.shapes.len() != 1 || item.shapes[0].is_box { fail data_tables.make_error("HAND-2: expected one cigarette shaft") }
+    let width = 2.0 * item.shapes[0].radius
+    let mark = item.point(source.mark)?
+    let target = rig.site(source.target)?
+    let options = smoke_grips(rig, right, hand, item, source.grip)?
+    let base = compendium_run.Standing {}.pose(body, gait)?
+    let (line, grip) = choose_smoke(body, mut arms, base, options, target, mark)?
+    // HAND-9 carried item, [U14]. Use the first whole interval
+    // meeting the measured lower bound for a long carry.
+    let trip = if line.length >= 0.6 { std.f32.ceil(1.32 * FRAMES_A_SECOND) / FRAMES_A_SECOND } else { COVER_REACH }
+    let inhale = BEFORE_AND_AFTER + trip
+    let exhale = inhale + BREATHING_IN / BREATHS_A_SECOND
+    let leave = std.f32.ceil(exhale * FRAMES_A_SECOND) / FRAMES_A_SECOND
+    let end = leave + trip + BEFORE_AND_AFTER
+    let steps = std.f32.round(end * FRAMES_A_SECOND).to_u64()
+    let held = line.hand.inverse()
+    let clip = animation.Clip {
+        name: "smoke", skeleton: rig.name.clone(), loops: false, step: STEP, width: rig.dofs.len(), count: steps + 1, angles: [], roots: []
+        events: [animation.Event { name: "inhale", time: inhale }, animation.Event { name: "exhale", time: exhale }]
+        held: [held_prop(source.item, right, 0.0, end, held)]
+        contacts: [animation.Contact { foot, from: 0.0, to: end } for foot in [0u32, 1u32]]
+    }
+    let (miss, error, depth, worst) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let lost: u64 = 0
+    let stand = compendium_run.Standing { breath: 1.0 - inhale.to_f64() / REST_BREATH }
+    arms.playing = true
+    for i in 0..=steps {
+        let time = i.to_f32() * STEP
+        let pose = stand.pose(body, gait)?
+        let x = if time < leave { reach_share((time - BEFORE_AND_AFTER) / trip) }
+            else { 1.0 - reach_share((time - leave) / trip) }
+        let wrist = smoke_line(rig, pose, arms.right, line, x)
+        let angles = rig.angles_of(pose)
+        hand.write(rig, grip.digits, mut angles)
+        let (off, strain, clear) = stationary_arm(body, mut arms, arms.right, mut angles, mut pose, wrist)
+        worst = std.f32.max(worst, strain)
+        error = std.f32.max(error, off)
+        rig.apply(angles, mut pose)
+        let check = hand.grasp(rig, pose, line.hand, item, 0)
+        if !check.valid() || !clear { lost += 1 }
+        depth = std.f32.max(depth, std.f32.max(check.depth, check.skin_depth))
+        if time >= inhale && time <= leave {
+            let mouth = rig.site_at(pose, target).p
+            let end = pose.global[hand.wrist.to_u64()].mul(held).point(mark.p)
+            miss = std.f32.max(miss, end.distance(mouth))
+        }
+        for angle in angles { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+        stand.advance(1.0 / FRAMES_A_SECOND.to_f64())
+    }
+    let report: Vec<str> = [
+        "HAND-3/5: spread ${grip.digits.spread[1]}, ${grip.digits.spread[2]} degrees, maximum 20 (NO SOURCE). Side error ${grip.miss * 1000.0} mm"
+        "HAND-6/8: $lost contact or clearance failures, depth ${1000.0 * depth} mm. USE-3 strain $worst"
+        "HAND-9: ${line.length} m carried in $trip s each way. UPPER-1: reach ${100.0 * arms.longest}%, wrist error ${error * 1000.0} mm"
+        "UPPER-6: inhale $inhale to $exhale s, correct phase, mouth error ${miss * 1000.0} mm. No jaw or smoke simulation."
+        POLE_SOURCE
+    ]
+    let is_solved = lost == 0 && worst <= 1.0 && arms.longest <= REACH_SHARE && error < EXACT && arms.error < EXACT && miss <= PALM_SKIN
+    Carry { clip: move clip, report: move report, is_solved, palm: palm_at(rig, right, line.hand), width }
+}

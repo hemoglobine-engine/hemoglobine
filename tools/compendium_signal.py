@@ -266,6 +266,51 @@ def speech(clip, motion):
                     print(f"UPPER-8: accent {i+1} hand {side}, trip {j+1} speed peaks {speed}, lift {height*1000:.3f} mm.")
 
 
+def smoking(clip, motion):
+    from compendium_view import head_report, reach_report, carry_speed
+    frames, fps = motion["frames"], motion["fps"]
+    rate, rem = divmod(len(frames)-1, clip["count"]-1)
+    if (clip["loops"] or rem or not rate or not math.isclose(rate / fps, clip["step"], rel_tol=1e-6)
+            or len(clip["held"]) != 1 or clip["held"][0]["prop"] != "cigarette"):
+        raise ValueError("WORK-5: expected one complete cigarette carry")
+    holds = motion["holds"]
+    if (len(holds) != 1 or holds[0]["hand"] != "r" or holds[0]["thing"] != "cigarette_0"
+            or (holds[0]["from"], holds[0]["to"]) != (0, len(frames)-1)):
+        raise ValueError("HAND-8: missing a played cigarette hold")
+    head_report(motion)
+    reach_report(frames)
+    events = {event["name"]: event["time"] for event in clip["events"]}
+    start, end = events["inhale"], events["exhale"]
+    if not math.isclose(end - start, .41 * 60 / 16, abs_tol=1.e-5):
+        raise ValueError("UPPER-6: wrong resting inhale duration")
+    worst = max(wrist_strain(frame, "r") for frame in frames)
+    gaps = [max(math.dist(f["marks"][f"finger_{k}"], f["marks"][f"contact_{k}"]) for f in frames) for k in range(2)]
+    gap = max(math.dist(f["marks"]["mouth_end"], f["marks"]["mouth"]) for f in frames[round(start*fps):math.floor(end*fps)+1])
+    print(f"USE-3: peak wrist strain {worst:.5f}. HAND-6: index/middle side errors {1000*gaps[0]:.4f}/{1000*gaps[1]:.4f} mm. "
+          f"HAND-8: cigarette to mouth error {1000*gap:.4f} mm over inhale.")
+    if worst > 1 or max(*gaps, gap) > .002 or motion["mesh_overlaps"]["prop"]["failed"]:
+        raise ValueError("USE-3, HAND-5/6 or HAND-8: cigarette contact")
+    wait = round(.5 / clip["step"])
+    trip = round(start / clip["step"]) - wait
+    for j, a in enumerate((wait, clip["count"]-1-wait-trip)):
+        points = [f["r"]["wrist"] for f in frames[a*rate:(a+trip)*rate+1]]
+        speeds = [math.dist(p, q)*fps for p, q in zip(points, points[1:])]
+        length = sum(speeds)/fps
+        if length < .6:
+            print("UPPER-8:", carry_speed(frames, fps, rate, a, a+trip, j))
+            continue
+        knots = points[::rate]
+        source = [math.dist(p, q)*fps/rate for p, q in zip(knots, knots[1:])]
+        peaks = sum(a < b >= c for a, b, c in zip(source, source[1:], source[2:]))
+        peak = max(speeds)
+        t = (speeds.index(peak) + .5)/len(speeds)
+        dt = trip*clip["step"]
+        print(f"HAND-9: trip {j+1}, {length:.4f} m in {dt:.3f} s, {peaks} peaks, highest {peak:.4f} m/s at {t:.1%}.")
+        if (not 1 <= peaks <= 2 or not .21 <= t <= .46
+                or length <= 1.07 and not (1.32 <= dt <= 1.68 and .90 <= peak <= 1.47)):
+            raise ValueError("HAND-9: carry timing or speed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", required=True, type=Path)
@@ -283,6 +328,8 @@ def main():
             sites(clip, motion)
         elif clip["name"] in ("guard_knife", "creep_knife"):
             blade(clip, motion)
+        elif clip["name"] == "smoke":
+            smoking(clip, motion)
         elif clip["name"] == "talk":
             speech(clip, motion)
         elif clip["name"] == "look_about":
