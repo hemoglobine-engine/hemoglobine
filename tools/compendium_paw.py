@@ -10,12 +10,48 @@ from compendium import unpack
 from compendium_beast import gait_row
 
 
+def flat_sole(rig, gait, walk, duty, distance):
+    length = gait.num("stride_length_L")*rig.L
+    d = gait.duty
+    first = math.floor(100*d)/100
+    def adjust(p, end=False):
+        rate = (gait.curve("ball_fwd_stride",p+.01,end)-gait.curve("ball_fwd_stride",p))*100
+        return -(1-duty)/duty-(rate-1)*(1-d)/d
+    def raw(u):
+        p = d+u*(1-d)
+        x, y, a, b = walk.swing_foot(rig, gait, p, length, slow0=1)
+        x -= walk.lerp(walk.stance_foot(rig,gait,d)[0],walk.stance_foot(rig,gait,0)[0],walk.smooth(u))
+        share = 1-(p-x/length)/d+adjust(first)*u*(1-u)**2+adjust(.99,True)*u*u*(u-1)
+        return share, walk.low_point(rig,y,a,b)*walk.smooth(min(1, min(u,1-u)*(1-duty)/.03))
+    def arch(u):
+        return math.sin(math.pi*u)*math.sin(math.pi*u/2)
+    lift = max(0,max((gait.num("toe_clearance_mm")/1000-raw(i/20)[1])/arch(i/20) for i in range(4,20)))
+    factor = min(.020,max(.013,gait.num("toe_clearance_mm")/1000))/(raw(.5)[1]+lift*arch(.5))
+    def at(p):
+        if p < duty:
+            return (p-duty/2)*distance, 0.
+        u = (p-duty)/(1-duty)
+        fraction, y = raw(u)
+        height = (y+lift*arch(u))*factor
+        if u < .5:
+            t = .03/(1-duty)
+            missing = max(0,.0011-(raw(t)[1]+lift*arch(t))*factor)
+            height += missing*walk.smooth(u/t if u < t else (.5-u)/(.5-t))
+        return (.5-fraction)*duty*distance, height
+    return at
+
+
 def measure(data, walk, chapter, speed, gait_name):
-    if data["creature"] != "bear":
-        raise ValueError("Expected the full sole and hinged toes of the bear")
+    hare = data["creature"] == "hare"
+    if not hare and data["creature"] != "bear":
+        raise ValueError("Expected the full sole and hinged toes of the bear or hare")
     bones = data["bones"]
     rest = dict(zip(bones, data["rest"]["joints"]))
     sites = dict(zip(data["sites"], data["rest"]["sites"]))
+    if hare:
+        for other, name in zip(("thigh_l","calf_l","foot_hind_l","upperarm_l","lowerarm_l","foot_front_l"),
+                               ("thigh_hind_l","shin_hind_l","hoof_hind_l","thigh_front_l","shin_front_l","hoof_front_l")):
+            rest[other] = rest[name]
     spans = data["spans"]
     if not data["loop"] or len(data["frames"]) != 3*spans:
         raise ValueError("WORK-5 requires three complete strides")
@@ -26,19 +62,34 @@ def measure(data, walk, chapter, speed, gait_name):
         return math.dist(rest[a], rest[b])
     status = 0
     for leg, offset in zip(("hind_l", "hind_r", "front_l", "front_r"), offsets):
-        ankle, toe = "foot_"+leg, "toes_"+leg
+        ankle, toe = ("hoof_" if hare else "foot_")+leg, "toes_"+leg
         fore = leg.startswith("front")
         root = ("upperarm_" if fore else "thigh_")+leg[-1]
+        if hare and fore:
+            ankle = toe
         heel, tip = sites["heel_"+leg], sites["toe_"+leg]
         hinge = rest[toe][1]
+        ball = sites["toe_in_"+leg] if hare and fore else rest[toe]
         rig = walk.Rig(abs(rest["thigh_l"][0]), length("thigh_l", "calf_l"),
                        length("calf_l", "foot_hind_l"), rest[ankle][1],
-                       heel[2]-rest[ankle][2], heel[2]-rest[toe][2], heel[2]-tip[2],
+                       heel[2]-rest[ankle][2], heel[2]-ball[2], heel[2]-tip[2],
                        length("upperarm_l", "thigh_l"), abs(rest["upperarm_l"][0]),
                        length("upperarm_l", "lowerarm_l"), length("lowerarm_l", "foot_front_l"),
                        length("neck", "head"), 0)
         limit = walk.TABLES["walk_5"]["scalars"]["speed_hat"]["mean"]*math.sqrt(walk.G*rig.L)
         gait = walk.Gait(min(limit, speed), rig.L)
+        if hare:
+            at = flat_sole(rig, gait, walk, duty, stride)
+            start = rest[ankle]
+            errors = []
+            for j, f in enumerate(data["frames"]):
+                z, y = at((j-round(offset*spans)) % spans/spans)
+                goal = start[0], start[1]+y, start[2]+z-stride*j/spans
+                errors.append((math.dist(goal, f["joints"][bones.index(ankle)]), j))
+            worst, frame = max(errors)
+            print(leg, len(errors), f"targets, worst FEET-7 error {1000*worst:.5f} mm at frame {frame}")
+            status |= int(worst >= .0001)
+            continue
         # First recorded ball peak before the middle of swing.
         peak = 0
         for k in range(1, spans//2):

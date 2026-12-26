@@ -8,9 +8,9 @@ const DEG: f32 = std.f32.PI / 180.0
 // Preserve the measured percent boundaries and solve their midpoints,
 // where interpolation of a nearly straight leg can move a planted hoof.
 const CYCLE: u64 = 2 * 100
-@derive(Copy) struct Timing { samples: u64, pad: bool = false, trot: bool, gallop: bool, offsets: [u64; 4], duty: u64, period: f64, stride: f64 }
+@derive(Copy) struct Timing { samples: u64, short: bool = false, scale: f32 = 1.0, pad: bool = false, trot: bool, gallop: bool, offsets: [u64; 4], duty: u64, period: f64, stride: f64 }
 
-fn timing(request: Request, hip: f64) -> Timing fails { data_tables.DataError } {
+fn timing(request: Request, hip: f64, rig: armature.Skeleton) -> Timing fails { data_tables.DataError } {
     let fr = request.speed * request.speed / (GRAVITY * hip)
     // BEAST-1 gives a transition at 2 or 3. The first bear gallop
     // has Fr 2.36 while the second deer trot has Fr 2.09.
@@ -27,6 +27,16 @@ fn timing(request: Request, hip: f64) -> Timing fails { data_tables.DataError } 
         return Timing {
             samples, trot, gallop, period, stride: request.speed * period
             duty: 20*samples/100, offsets: [0, 13*samples/100, 63*samples/100, 49*samples/100]
+        }
+    }
+    if rig.name == "hare" && !trot {
+        // Small quadruped walk Q12. BEAST-2 contact order.
+        // RIG-9 and BEAST-1. Compute the reference L from the
+        // equine walk-to-trot transition at 2 m/s and Fr 0.5.
+        let period = 1.0f64/2.6
+        return Timing {
+            samples: CYCLE, short: true, scale: (hip/(2.0*2.0/(0.5*GRAVITY))).to_f32(), trot, gallop, period, stride: request.speed*period
+            duty: 60*CYCLE/100, offsets: [0, CYCLE/2, CYCLE/4, 3*CYCLE/4]
         }
     }
     // BEAST-3 walk. Notes/03 section 5 [Q20], FEET-15 for trot.
@@ -110,10 +120,10 @@ priv fn arch(s: f64) -> f64 { std.f64.sin(std.f64.PI*s)*std.f64.sin(std.f64.PI*s
 priv fn flat_rise(s: f64, clock: Timing) -> f64 {
     // TIME-11. Reach the full curve over the diagonal flight.
     // A rigid hoof releases and lands with zero vertical velocity.
-    if clock.trot || clock.gallop {
+    if clock.trot || clock.gallop || clock.short {
         // FEET-3. End the flat-foot transition within 3% of a
         // stride even if the flight of the entire animal is longer.
-        let air = if clock.gallop { 3*clock.samples/100 } else { clock.offsets[2] - clock.duty }
+        let air = if clock.gallop || clock.short { 3*clock.samples/100 } else { clock.offsets[2] - clock.duty }
         let t = std.f64.min(1.0, std.f64.min(s, 1.0-s)*(clock.samples-clock.duty).to_f64()/air.to_f64())
         return t*t*(3.0-2.0*t)
     }
@@ -198,13 +208,18 @@ fn step(leg: Leg, gait: compendium_run.WalkGait, clock: Timing, swing: Swing, ph
 }
 
 pub fn hooves(rig: armature.Skeleton, request: Request, name: str, table: str) -> (animation.Clip, f32, f32, f32, f32) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
-    let paw = rig.name == "bear" && request.kind == "plantigrade"
+    let paw = (rig.name == "bear" || rig.name == "hare") && request.kind == "plantigrade"
     let dog = rig.name == "dog" && request.kind == "digitigrade"
-    if !paw && !dog && (rig.name != "deer" || request.kind != "hoof") { fail data_tables.make_error("Expected a hoofed deer, digitigrade dog or plantigrade bear") }
+    if !paw && !dog && (rig.name != "deer" || request.kind != "hoof") { fail data_tables.make_error("Expected a hoofed deer, digitigrade dog, plantigrade bear or hare") }
     let ids = ["hind_l", "hind_r", "front_l", "front_r"]
     let legs: Vec<Leg> = []
     for i in 0..4 { legs.push(Leg.of(rig, ids[i], i >= 2)?) }
-    let clock = timing(request, rig.bones[legs[0].root].rest.y.to_f64())?
+    if rig.name == "hare" {
+        // Q16. All four forefoot markers are on the terminal ray.
+        for j in 2..4 { legs[j] = Leg.pad(rig,ids[j],true)? }
+        for j in 0..4 { legs[j].home = rig.bones[legs[j].hoof].rest }
+    }
+    let clock = timing(request, rig.bones[legs[0].root].rest.y.to_f64(), rig)?
     let gait = recording(rig, legs, request.speed, table)?
     let front = if paw { recording(rig, legs, request.speed, table, true)? } else { gait.clone() }
     let swing = Swing.of(gait, clock)
@@ -228,7 +243,10 @@ pub fn hooves(rig: armature.Skeleton, request: Request, name: str, table: str) -
         clip.roots.push(animation.Root { z: -(clock.stride*i.to_f64()/clock.samples.to_f64()).to_f32() })
         for j in 0..4 {
             let phase = (i + clock.samples - clock.offsets[j]) % clock.samples
-            let target = if paw {
+            let target = if rig.name == "hare" {
+                if legs[j].fore { short_print(legs[j], front, clock, phase, front_swing) }
+                else { short_print(legs[j], gait, clock, phase, swing) }
+            } else if paw {
                 if legs[j].fore { paw_step(legs[j], front, clock, phase, front_swing) }
                 else { paw_step(legs[j], gait, clock, phase, swing) }
             } else { step(legs[j], gait, clock, swing, phase) }
@@ -254,6 +272,9 @@ pub fn hooves(rig: armature.Skeleton, request: Request, name: str, table: str) -
                 contacts[j] = .Some(clip.contacts.len())
                 clip.contacts.push(animation.Contact { foot: legs[j].support, from: time, to: time })
                 if i > 0 && i < clock.samples { clip.events.push(animation.Event { time, name: "step_${ids[j]}" }) }
+            }
+            if rig.name == "hare" && legs[j].fore {
+                legs[j].scapula(rig,target,false,mut pose)
             }
             if dog && legs[j].fore {
                 legs[j].scapula(rig, target, clock.trot, mut pose)
@@ -321,11 +342,15 @@ priv fn solve(rig: armature.Skeleton, legs: [Leg], poses: [armature.Pose], targe
     // periodic wave before solving a single leg. Preserve Q2 travel.
     let (miss, gap) = (0.0f32, std.f32.INFINITY)
     clip.angles.clear()
+    let scratch = rig.rest_angles()
     for i in 0..poses.len() {
         let pose = poses[i].clone()
         pose.root.y -= lower
         rig.globals(mut pose)
         for j in 0..4 { legs[j].solve(rig, mut pose, marks[4*i+j]) }
+        if rig.name == "hare" {
+            for j in 0..2 { legs[j].level(rig,mut pose,mut scratch,marks[4*i+j].at) }
+        }
         if pass_ribs {
             for j in 2..4 { legs[j].clear_ribs(rig, mut pose, marks[4*i+j], width) }
         }

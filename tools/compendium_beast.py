@@ -156,9 +156,12 @@ def measure(data, chapter, book, gait, speed, q20=None):
                 raise ValueError(f"Invalid {key} sample")
     period = n / fps
     rest = dict(zip(bones, data["rest"]["joints"]))
-    paw = data["creature"] == "bear"
+    hare = data["creature"] == "hare"
+    paw = data["creature"] == "bear" or hare
     dog = data["creature"] == "dog"
     def chain_names(leg):
+        if hare:
+            return [f"{name}_{leg}" for name in ("thigh", "shin", "hoof", "toes")]
         if not (paw or dog):
             return [f"{name}_{leg}" for name in ("thigh", "shin", "cannon", "hoof")]
         side = leg[-1]
@@ -170,6 +173,8 @@ def measure(data, chapter, book, gait, speed, q20=None):
     check("BEAST-1", {"walk": froude < .5, "trot": .5 <= froude <= transition, "gallop": froude > transition}[gait], f"Fr {froude:.4f}, {gait}")
     dx, dz, yaw = data["travel"]
     timing = 1 <= period <= 1.3 if gait == "walk" else .6 <= period <= .8
+    if hare and gait == "walk":
+        timing = math.isclose(period, 1/2.6, rel_tol=1.e-6)  # Q12
     if dog and gait == "walk":
         timing = math.isclose(period, .8, rel_tol=1.e-6)  # Q14
     if gait == "gallop":
@@ -199,7 +204,7 @@ def measure(data, chapter, book, gait, speed, q20=None):
     duty = offsets[-1]
     legs = ("hind_l", "hind_r", "front_l", "front_r")
     support = [f["bone"] for f in data["feet"]]
-    ends = {leg: ("foot_" if paw or dog else "hoof_")+leg for leg in legs}
+    ends = {leg: ("foot_" if (paw or dog) and not hare else "hoof_")+leg for leg in legs}
     if sorted(support) != sorted(ends.values()):
         raise ValueError("Need four distinct support chains")
     actual, plan = {}, {}
@@ -288,6 +293,9 @@ def measure(data, chapter, book, gait, speed, q20=None):
     limits = ((66, 79), (27, 36), (79, 117)) if gait == "walk" else ((56, 89), (47, 92), (61, 78))
     for part, (lo, hi) in zip(("pelvis", "chest", "head"), limits):
         ys = [f["joints"][bones.index("spine_04" if dog and part == "chest" else part)][1] for f in frames]
+        if hare:
+            scale = hip/(2**2/(book.G*.5))
+            lo, hi = lo*scale, hi*scale
         if q20 is not None:
             # Measured low removes only the constant FEET-7 reach correction.
             base = min(ys)
