@@ -34,17 +34,26 @@ One worker can have a single active decode and one queued request. Each stream h
 
 `cells.stats.staging_bytes` counts pending geometry and placements. `cells.peaks` records the largest decode and geometry charges of an admitted cell plus stream totals for staging, retained mips, reserved GPU payload and bytes copied. The stream samples totals before and after uploads and includes both mip tails during a swap, even when it finishes in one frame. A staging buffer contributes to both the per-cell geometry check and the stream-wide staging count. Do not add those counters. The decode and mip limits also apply at different stages to bytes transferred directly into a retained chain.
 
-These limits cover payload sizes. Allow additional memory for level and prefab parsing, model metadata, decoder internals, spare allocation capacity, driver overhead, in-flight GPU retirement and content outside the stream. A failed or cancelled request can use its allowance without producing a sample in `cells.peaks`.
+These limits cover payload sizes. Allow additional memory for level and prefab parsing, model metadata, decoder internals, spare allocation capacity, driver overhead and content outside the stream. A failed or cancelled request can use its allowance without producing a sample in `cells.peaks`.
 
 The first complete group can appear with only the smallest mip of each map. Inside `detail_distance` the stream requests full detail. Each doubling of distance drops one requested level. The stream writes a new, smaller or larger texture before swapping all bindings. Its model and instance handles stay valid. The old image stays visible while the new one fills. If the camera turns back, the stream discards an unfinished replacement that no longer moves toward the requested detail. The slot keeps enough free space to build the largest next smaller copy so that every promotion can be reversed.
 
 Set `bytes_per_frame` to at least `model_renderer.MIN_UPLOAD_BYTES` so one row always fits. Hills shares 256 KiB among cells each frame and rotates which cell goes first. The byte limit applies to copies. GPU allocation and publishing instance lists still take time.
 
+## Retire displayed resources
+
+Hills allows a separate 32 MiB for previously displayed groups and mip tails still in flight. Give `retiring_gpu_bytes` at least enough space for every resident slot to retire together. The default is unlimited. A finite allowance needs a call to `cells.record_frame(context.frame)` before each frame submission that can draw the cells. Call it on the issuing thread. Each submitted frame keeps the resources it uses until the GPU finishes.
+
+The stream charges each outgoing resource once against the last recorded frame that could have used it. It returns those bytes only after that frame and all earlier consumers finish. An unpublished partial upload has no frame charge. If the remaining retirement budget cannot cover the current published payload, the stream keeps the current display and sets `cells.stats.waiting_for_gpu`. The next update checks completion again.
+
+`retiring_bytes` in the counters and peaks is separate from the current GPU payload. For finite retirement budgets, `device_bytes` reports total allocations on the device, including other rendering work. It cannot isolate driver overhead attributable to this stream. Do not add it to the payload counters.
+
 ## Order of calls
 
 1. Create a `CellWorker`. In a task scope, fork `worker.run()` for interactive loading when the task pool has another worker.
 2. Call `cells.update(worker, mut app.renderer, eye_xz, background)` before `app.next_frame`. Set `background` to true only when the load worker is running. Scripts and single-worker callers can use false to read synchronously, keeping the same upload limits. If the pool runs the fork on the issuing thread, the worker drains any queued request and switches later reads to this synchronous path. Cancellation is checked between load stages and between parallel batches of up to one file per pool worker. A decode or packing operation already in progress can still finish.
-3. When switching levels, release the old stream before using its groups in a new one. The worker can stay alive. The old job’s send handle keeps its own channel alive until the worker releases it.
-4. On exit, stop the worker and join its task. Release the worker, then call `application.LevelStream.release(move cells, mut app.renderer)` before stopping the app. This also frees partial uploads.
+3. When `app.next_frame` returns a frame, call `cells.record_frame(context.frame)` before passing the frame to `app.present`.
+4. When switching levels, release the old stream after submitting its last frame and before using its groups in a new one. Release waits for recorded consumers to finish. The worker can stay alive. The old job’s send handle keeps its own channel alive until the worker releases it.
+5. On exit, stop the worker and join its task. Release the worker, then call `application.LevelStream.release(move cells, mut app.renderer)` before stopping the app. This also frees partial uploads.
 
 For a single group without a level file, run `model_renderer.prepare_models` on a task. On the rendering thread, create a `ModelStream` with the prepared group and its slot size. Advance it once per frame and add instances when `advance` first returns true. Call `ModelStream.release` to remove the group and its instances.
