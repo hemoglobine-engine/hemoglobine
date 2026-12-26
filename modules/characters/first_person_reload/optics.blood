@@ -1,0 +1,158 @@
+namespace first_person_reload
+
+// TASK: the eyepiece stays at the actual eye site. The two distant
+// look targets are world-space task points. Poses and times are solved.
+@derive(std.Json) pub struct OpticSource {
+    pub kind: str, pub item: str, pub grip: str, pub support: str, pub mark: str, pub front: str, pub target: str
+    pub start_x: f32, pub start_y: f32, pub start_z: f32
+    pub end_x: f32, pub end_y: f32, pub end_z: f32
+}
+
+pub struct Optics {
+    pub clip: animation.Clip, pub report: Vec<str>, pub is_solved: bool
+    pub right: math.Vec3, pub left: math.Vec3
+}
+
+pub fn OpticSource.start(s: OpticSource) -> math.Vec3 { math.Vec3.new(s.start_x, s.start_y, s.start_z) }
+pub fn OpticSource.end(s: OpticSource) -> math.Vec3 { math.Vec3.new(s.end_x, s.end_y, s.end_z) }
+
+@derive(Copy) priv struct Scan {
+    first: math.Vec3, last: math.Vec3, eyepiece: math.Vec3, along: math.Vec3, up: math.Vec3
+}
+
+priv fn Scan.placement(scan: Scan, eye: armature.Transform, share: f32) -> armature.Transform {
+    let a = scan.first.sub(eye.p).normalize_or_zero()
+    let b = scan.last.sub(eye.p).normalize_or_zero()
+    let axis = a.cross(b)
+    let angle = std.f32.atan2(axis.length(), a.dot(b))
+    let aim = math.Quat.from_axis_angle(axis.normalize_or_zero(), angle * share).mul_vec3(a)
+    let q = compendium_run.turn_onto(scan.along, scan.up, aim, eye.turn(math.Vec3.Y))
+    armature.Transform { p: eye.p.sub(q.mul_vec3(scan.eyepiece)), q }
+}
+
+// USE-3. Choose one grip per barrel by the largest strain through
+// the complete scan. Both grips must reach throughout the inhale.
+priv fn barrel(body: compendium_run.Body, lift: RibLift, mut arms: Arms, index: u64, paths: [HeldBar], scan: Scan) -> HeldBar fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let pose = rig.rest_pose()
+    let limb: view armature.Limb = rig.limbs[index]
+    let extent = arm_length(rig, limb) * REACH_SHARE
+    let rest = if index == arms.left { arms.left_rest } else { arms.right_rest }
+    let chosen: Option<HeldBar> = .None
+    let cost = std.f32.INFINITY
+    let best = std.f32.INFINITY
+    for pick in paths {
+        let fits = true
+        let peak = 0.0f32
+        for k in 0..=GUN_CHECKS {
+            for inhale in [0.0f32, 1.0] {
+                let angles = rig.rest_angles()
+                lift.apply(mut angles, inhale)
+                rig.apply(angles, mut pose)
+                let site = scan.placement(animation.eye(rig, pose), k.to_f32() / GUN_CHECKS.to_f32())
+                let goal = site.mul(pick.wrist)
+                if pose.global[limb.root.to_u64()].p.distance(goal.p) > extent { fits = false; break }
+                let miss = arms.reach(rig, index, mut angles, mut pose, goal)
+                best = std.f32.min(best, miss)
+                if miss > EXACT || !clear_forearm(rig, pose, arms, index, body.sheet.height.to_f32()) { fits = false; break }
+                let wrist = rest.at(pose.global[limb.end.to_u64()])
+                let strain = wrist.wrist_angles(pose.global[limb.root.to_u64()].p, pose.global[limb.joint.to_u64()].p).strain()
+                peak = std.f32.max(peak, strain)
+                if peak > 1.0 || peak >= cost { fits = false; break }
+            }
+            if !fits { break }
+        }
+        let score = peak + compendium_hand.fourth(pick.pivot / 30.0)
+        if fits && score < cost { chosen = .Some(pick); cost = score }
+    }
+    chosen ?? fail data_tables.make_error("USE-3: no barrel grip for arm $index, ${paths.len()} candidates, smallest rejected wrist miss ${best * 1000.0} mm")
+}
+
+pub fn optics(kit: authoring.Kit, source: OpticSource, name: str, clear: (armature.Pose) -> bool) -> Optics fails { data_tables.DataError } {
+    if source.kind != "binoculars" || source.target != "eye" { fail data_tables.make_error("Unknown optical task") }
+    let rig: view armature.Skeleton = kit.rig
+    let item: view grip.Prop = kit.props[kit.prop(source.item)?]
+    let body = compendium_run.Body.of(rig)?
+    let (l, r) = (kit.hand("l")?, kit.hand("r")?)
+    let (left, right) = (compendium_hand.Hand.of(rig, "l")?, compendium_hand.Hand.of(rig, "r")?)
+    let rear = item.point(source.mark)?
+    let front = item.point(source.front)?
+    let axis = front.p.sub(rear.p)
+    if axis.length() == 0.0 { fail data_tables.make_error("Missing optical axis") }
+    let scan = Scan { first: source.start(), last: source.end(), eyepiece: rear.p, along: axis, up: rear.turn(math.Vec3.Y) }
+    let lift = RibLift.of(rig, body)?
+    let arms = Arms.of(rig, l, r)?
+    let a = barrel(body, lift, mut arms, arms.right, grips_for(right, rig, item, source.grip)?, scan)?
+    let b = barrel(body, lift, mut arms, arms.left, grips_for(left, rig, item, source.support)?, scan)?
+    let primary = HandlePlan.of(right, item, source.grip, false)?
+    let secondary = HandlePlan.of(left, item, source.support, false)?
+    let pose = rig.rest_pose()
+    let eye = animation.eye(rig, pose)
+    let at = scan.placement(eye, 0.0)
+    let to = scan.placement(eye, 1.0)
+    let distance = std.f32.max(at.point(a.wrist.p).distance(to.point(a.wrist.p)), at.point(b.wrist.p).distance(to.point(b.wrist.p)))
+    let count = std.f32.ceil(reach_seconds(distance, primary.width) * FRAMES_A_SECOND).to_u64()
+    let steps = std.f32.round(FRAMES_A_SECOND / BREATHS_A_SECOND).to_u64()
+    if count == 0 || 2 * count >= steps { fail data_tables.make_error("UPPER-8: invalid scan duration") }
+    let end = steps.to_f32() * STEP
+    let held = a.wrist.inverse()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true, step: STEP, width: rig.dofs.len(), count: steps + 1, angles: [], roots: [], events: []
+        held: [held_prop(source.item, r, 0.0, end, held)]
+        contacts: [animation.Contact { foot: 0, from: 0.0, to: end }, animation.Contact { foot: 1, from: 0.0, to: end }]
+    }
+    let base = rig.rest_angles()
+    right.write(rig, a.digits, mut base)
+    left.write(rig, b.digits, mut base)
+    let (miss, error, depth, worst, deviation) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let (lost, crossing, skin): (u64, u64, u64) = (0, 0, 0)
+    arms.playing = true
+    let half = steps / 2
+    let wait = (half - count) / 2
+    for i in 0..steps {
+        let angles = base.clone()
+        lift.apply(mut angles, breath(i.to_f32() * STEP))
+        rig.apply(angles, mut pose)
+        let k = if i < half { i } else { i - half }
+        let u = std.num.min(std.num.max(k, wait) - wait, count).to_f32() / count.to_f32()
+        let share = if i < half { reach_share(u) } else { 1.0 - reach_share(u) }
+        let eye_now = animation.eye(rig, pose)
+        let goal = scan.placement(eye_now, share)
+        let rh = arms.reach(rig, arms.right, mut angles, mut pose, goal.mul(a.wrist))
+        let lh = arms.reach(rig, arms.left, mut angles, mut pose, goal.mul(b.wrist))
+        error = std.f32.max(error, std.f32.max(rh, lh))
+        rig.apply(angles, mut pose)
+        if k == wait && !clear(pose) { skin += 1 }
+        for index in [arms.left, arms.right] {
+            let limb: view armature.Limb = rig.limbs[index]
+            if !clear_forearm(rig, pose, arms, index, body.sheet.height.to_f32()) { crossing += 1 }
+            let rest = if index == arms.left { arms.left_rest } else { arms.right_rest }
+            let frame = rest.at(pose.global[limb.end.to_u64()])
+            worst = std.f32.max(worst, frame.wrist_angles(pose.global[limb.root.to_u64()].p, pose.global[limb.joint.to_u64()].p).strain())
+        }
+        let actual = pose.global[right.wrist.to_u64()].mul(held)
+        miss = std.f32.max(miss, actual.point(rear.p).distance(eye_now.p))
+        let aimed = actual.turn(axis).normalize_or_zero()
+        let direction = goal.turn(axis).normalize_or_zero()
+        deviation = std.f32.max(deviation, std.f32.atan2(aimed.cross(direction).length(), aimed.dot(direction)) / DEGREE)
+        let support = actual.inverse().mul(pose.global[left.wrist.to_u64()])
+        for g in [right.grasp(rig, pose, a.wrist, item, primary.part), left.grasp(rig, pose, support, item, secondary.part)] {
+            if !g.valid() { lost += 1 }
+            depth = std.f32.max(depth, std.f32.max(g.depth, g.skin_depth))
+        }
+        for value in angles { clip.angles.push(value) }
+        clip.roots.push(animation.Root {})
+    }
+    for i in 0..clip.width { clip.angles.push(clip.angles[i]) }
+    clip.roots.push(animation.Root {})
+    let report: Vec<str> = [
+        "HAND-8: ${source.item}.${source.mark} to ${source.target}, ${miss * 1000.0} mm miss, axis off $deviation degrees"
+        "UPPER-4: small eye-only turn. No eye joints. The optical axis is measured separately from head direction"
+        "UPPER-6: resting breath 16 per minute. UPPER-8: $distance m wrist path, ${count.to_f32() * STEP} s per scan"
+        "UPPER-1/3: reach ${arms.longest * 100.0}%, wrist miss ${error * 1000.0} mm. $crossing forearm crossings"
+        "USE-3: peak strain $worst. HAND-5/6: maximum depth ${depth * 1000.0} mm, $lost failed holds, $skin endpoint digit crossings"
+        POLE_SOURCE
+    ]
+    let is_solved = crossing == 0 && worst <= 1.0 && arms.longest <= REACH_SHARE && error <= EXACT && arms.error < EXACT && miss <= PALM_SKIN && lost == 0 && skin == 0 && deviation <= 2.0
+    Optics { clip: move clip, report: move report, is_solved, right: palm_at(rig, r, a.wrist), left: palm_at(rig, l, b.wrist) }
+}
