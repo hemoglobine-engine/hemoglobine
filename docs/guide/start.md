@@ -62,7 +62,7 @@ Open **Build** in the bottom panel and choose **macOS** or **Windows x64**. Pick
 Both targets include engine shaders, starter fonts and these project files when present.
 
 - `assets/`, `materials/`, `levels/` and `prefabs/`
-- `level.json`, `kinds.json`, `numbers.json` and `terrain.json`
+- `level.json`, `kinds.json`, `numbers.json`, `rules.json` and `terrain.json`
 
 The package stores `low`, `medium`, `high` or `highest` in `Resources/quality.txt`. The Mac build uses the game's `--pack-shaders` mode described above. The Windows build uses the offline shader packer below. For custom resource paths, use the command-line packers.
 

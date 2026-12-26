@@ -56,6 +56,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--program", type=Path, required=True, help="cross-linked .exe")
     parser.add_argument("--app", type=Path, required=True, help="new destination folder")
+    parser.add_argument("--work", type=Path, help="existing staging folder next to the destination")
     sources = parser.add_mutually_exclusive_group(required=True)
     sources.add_argument("--assets", type=Path, help="game assets to install as Resources/assets")
     sources.add_argument("--project", type=Path, help="project folder, including assets and optional game data")
@@ -67,12 +68,15 @@ def main():
     destination = args.app.absolute()
     if destination.exists() or destination.is_symlink():
         parser.error(f"{destination} already exists")
+    staging = args.work or destination.parent
+    if args.work and (not staging.is_dir() or staging.resolve().parent != destination.parent.resolve()):
+        parser.error("the staging folder must be an existing sibling of the destination")
     project = args.project if args.project else args.assets.parent
     assets = project / "assets" if args.project else args.assets
     if not project.is_dir() or (args.assets and not assets.is_dir()):
         parser.error("provide a game project or assets directory")
-    if destination.resolve().is_relative_to(assets.resolve()):
-        parser.error("keep the destination outside the assets directory")
+    if any(path.resolve().is_relative_to(assets.resolve()) for path in (staging, destination)):
+        parser.error("keep the destination and staging folder outside the assets directory")
     if args.icon and (not args.icon.is_file() or args.icon.suffix.lower() != ".png"):
         parser.error("choose an existing .png icon")
     extra = []
@@ -80,8 +84,8 @@ def main():
         for name in ("levels", "materials", "prefabs"):
             folder = project / name
             if folder.is_dir():
-                if destination.resolve().is_relative_to(folder.resolve()):
-                    parser.error(f"keep the destination outside {folder}")
+                if any(path.resolve().is_relative_to(folder.resolve()) for path in (staging, destination)):
+                    parser.error(f"keep the destination and staging folder outside {folder}")
                 extra.append(folder)
     if args.program.suffix.lower() != ".exe":
         parser.error("the program needs an .exe extension")
@@ -91,7 +95,7 @@ def main():
             parser.error(f"expected distinct game JSON files, check {item}")
         data[item.name.lower()] = item
     if args.project:
-        for name in ("level.json", "kinds.json", "numbers.json"):
+        for name in ("level.json", "kinds.json", "numbers.json", "rules.json"):
             if (project / name).is_file():
                 data.setdefault(name, project / name)
     terrain = project / "terrain.json"
@@ -104,7 +108,7 @@ def main():
         check_image(args.runtime, True)
 
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".windows-", dir=destination.parent) as work:
+    with tempfile.TemporaryDirectory(prefix=".windows-", dir=staging) as work:
         pack = Path(work) / "pack"
         subprocess.run([ROOT / "tools/pack_shaders.sh", pack], cwd=ROOT, check=True)
         stage = Path(work) / "app"
