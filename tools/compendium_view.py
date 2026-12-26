@@ -420,6 +420,109 @@ def weapon_report(motion, clip):
             raise ValueError("VIEW-8: sight outside 0.05 degrees")
 
 
+def carry_speed(frames, fps, rate, start, end, i):
+    # UPPER-8. Count local maxima at the actual source knots. Also
+    # measure the largest speed across *all* playback subdivisions.
+    points = [f["r"]["wrist"] for f in frames[start * rate:end * rate + 1]]
+    knots = points[::rate]
+    speeds = [math.dist(a, b) * fps / rate for a, b in zip(knots, knots[1:])]
+    peaks = sum(a < b >= c for a, b, c in zip(speeds, speeds[1:], speeds[2:]))
+    played = [math.dist(a, b) * fps for a, b in zip(points, points[1:])]
+    peak = max(played)
+    path_length = sum(played) / fps
+    if .38 <= path_length <= .85 and not (.63 <= len(played) / fps <= 1.10 and .82 <= peak <= 1.47):
+        raise ValueError(f"UPPER-8: trip {i + 1} outside everyday reach time or speed for {path_length:.3f} m")
+    top = (played.index(peak) + .5) / len(played)
+    if not 1 <= peaks <= 2 or not .21 <= top <= .46:
+        raise ValueError(f"UPPER-8: trip {i + 1} has {peaks} speed peaks, top at {top:.1%}")
+    return f"{peaks} at {top:.1%}, {peak:.3f} m/s"
+
+
+def wrench_report(motion, clip):
+    from hand import wrist_angles
+    from measure import unit, cross, mul
+    from use import strain
+
+    frames, fps = motion["frames"], motion["fps"]
+    intervals = clip["count"] - 1
+    rate, extra = divmod(len(frames), 3 * intervals)
+    if not clip["loops"] or not rate or extra or not math.isclose(rate / fps, clip["step"], rel_tol=1e-6):
+        raise ValueError("WORK-5: expected three complete cycles of the wrench")
+    tool, = clip["held"]
+    holds = motion["holds"]
+    if (tool["prop"] != "wrench" or len(holds) != 2
+            or {(h["hand"], h["thing"]) for h in holds} != {("r", "wrench_0"), ("l", "pipe_0")}
+            or any(h["from"] != 0 or h["to"] != len(frames) - 1 for h in holds)):
+        raise ValueError("HAND-8: missing wrench or stationary pipe contact")
+    ref = frames[0]["marks"]
+    pipe = frames[0]["things"]["pipe_0"]
+    width = frames[0]["things"]["wrench_0"]["capsule"][2] * 2
+    period = round(60 / (25 * clip["step"]))
+    if intervals != 2 * period or [e["name"] for e in clip["events"]] != ["turn", "turn"]:
+        raise ValueError("UPPER-6: expected two turns in two light effort breaths")
+    # Infer stroke time from the played arc and actual tool handle.
+    half = period * rate // 2
+    knots = [f["r"]["wrist"] for f in frames[:half + 1:rate]]
+    path = sum(math.dist(a, b) for a, b in zip(knots, knots[1:]))
+    stroke = math.ceil(1.75 * (-.306 + .297 * math.log10(path * 1000) + .65 * width) / clip["step"])
+    wait = (period - 2 * stroke) // 2
+    if wait < 0 or stroke <= 0:
+        raise ValueError("UPPER-8: strokes no longer fit the breath period")
+    # USE-5 tests the place at which this turn starts.
+    start = frames[0]["r"]
+    shoulder, elbow, wrist = start["shoulder"], start["elbow"], start["wrist"]
+    length = math.dist(shoulder, elbow) + math.dist(elbow, wrist)
+    extent = math.dist(shoulder, wrist) / length
+    forward = sub(start["middle"][0], wrist)
+    reach = sub(wrist, shoulder)
+    cosine = dot(unit((reach[0], 0, reach[2])), unit((forward[0], 0, forward[2])))
+    bend = math.degrees(math.acos(max(-1, min(1, cosine))))
+    if not .8 <= extent <= .9 or bend > 40:
+        raise ValueError(f"USE-5: initial wrist at {extent:.1%} of arm length, fingers {bend:.1f} degrees across")
+    print(f"USE-5: initial wrist at {extent:.3%} of arm length, fingers {bend:.2f} degrees across.")
+    a, b = ref["low"], ref["high"]
+    turn = math.acos(max(-1, min(1, dot(a, b))))
+    side = unit(sub(b, mul(a, dot(a, b))))
+    miss = deviation = worst = 0
+    events = []
+    for i, frame in enumerate(frames):
+        marks = frame["marks"]
+        if (set(frame["things"]) != {"wrench_0", "wrench_1", "pipe_0"}
+                or frame["things"]["pipe_0"] != pipe or any(marks[k] != ref[k] for k in ("low", "high", "nut"))):
+            raise ValueError("HAND-8: moving scene or incomplete guard solids")
+        miss = max(miss, math.dist(marks["jaw"], ref["nut"]))
+        phase = (i / rate) % period
+        t = min(2, max(0, (phase - wait) / stroke))
+        u = (t if t <= 1 else t - 1) ** .8
+        jerk = 10 * u ** 3 - 15 * u ** 4 + 6 * u ** 5
+        share = jerk if t <= 1 else 1 - jerk
+        if i % rate == 0 and i < intervals * rate and t <= 1 and share >= .5 and len(events) <= i // (period * rate):
+            events.append(i / fps)
+        angle = turn * share
+        aim = tuple(-math.cos(angle) * x - math.sin(angle) * y for x, y in zip(a, side))
+        deviation = max(deviation, math.degrees(math.acos(max(-1, min(1, dot(aim, unit(marks["jaw_out"])))))))
+        for hand in ("l", "r"):
+            h = frame[hand]
+            fingers = unit(sub(h["middle"][0], h["wrist"]))
+            thumb = sub(h["index"][0], h["little"][0])
+            thumb = unit(sub(thumb, mul(fingers, dot(thumb, fingers))))
+            palm = cross(thumb, fingers) if hand == "r" else cross(fingers, thumb)
+            axes = dict(pos=h["wrist"], fingers=fingers, thumb=thumb, palm=palm)
+            worst = max(worst, strain(*wrist_angles(h["shoulder"], h["elbow"], axes)))
+    if len(events) != 2 or any(not math.isclose(t, e["time"], abs_tol=1e-6)
+                               for t, e in zip(events, clip["events"])):
+        raise ValueError("USE-2: turn events no longer mark the middle of each working stroke")
+    print(f"USE-2/3: jaw miss {miss * 1000:.4f} mm, deviation {deviation:.4f} degrees, peak strain {worst:.4f}.")
+    if miss > .002 or deviation > 2 or worst > 1:
+        raise ValueError("USE-2/3: tool or wrist beyond the hold limits")
+    tops = []
+    for i in range(12):
+        start = (i // 2) * period + wait + i % 2 * stroke
+        tops.append(carry_speed(frames, fps, rate, start, start + stroke, i))
+    print("UPPER-8: all twelve strokes across three cycles verified. First cycle " + " | ".join(tops[:4]))
+    check_digit_mesh(motion)
+
+
 def pour_report(motion, clip):
     frames = motion["frames"]
     if not clip["loops"] or not math.isclose(3 * (clip["count"] - 1) * clip["step"],
@@ -515,21 +618,7 @@ def carry_report(motion, clip):
             if not miss <= .002:
                 raise ValueError(f"HAND-10: missed {event['name']} by {miss * 1000:.3f} mm")
             contacts.append(round(miss * 1000, 5))
-        # UPPER-8. Count local maxima at the actual source knots. Also
-        # measure the largest speed across *all* playback subdivisions.
-        points = [f["r"]["wrist"] for f in frames[start * rate:end * rate + 1]]
-        knots = points[::rate]
-        speeds = [math.dist(a, b) / clip["step"] for a, b in zip(knots, knots[1:])]
-        peaks = sum(a < b >= c for a, b, c in zip(speeds, speeds[1:], speeds[2:]))
-        played = [math.dist(a, b) * fps for a, b in zip(points, points[1:])]
-        peak = max(played)
-        path_length = sum(played) / fps
-        if .38 <= path_length <= .85 and not (.63 <= len(played) / fps <= 1.10 and .82 <= peak <= 1.47):
-            raise ValueError(f"UPPER-8: trip {i + 1} outside everyday reach time or speed for {path_length:.3f} m")
-        top = (played.index(peak) + .5) / len(played)
-        if not 1 <= peaks <= 2 or not .21 <= top <= .46:
-            raise ValueError(f"UPPER-8: trip {i + 1} has {peaks} speed peaks, top at {top:.1%}")
-        tops.append(f"{peaks} at {top:.1%}, {peak:.3f} m/s")
+        tops.append(carry_speed(frames, fps, rate, start, end, i))
     print(f"WORK-5: bite to mouth distances in mm {contacts}.")
     print("UPPER-8: " + " | ".join(tops))
 
@@ -573,7 +662,8 @@ def main():
     action = clip["name"] in ("clear_jam_pistol", "clear_jam_rifle")
     carry = clip["name"] == "eat"
     pour = clip["name"] == "pour"
-    world = pour or carry or action or weapon or clip["name"] == "rifle_reload"
+    wrench = clip["name"] == "wrench"
+    world = wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
     if args.components and clip["name"] != "clear_jam_rifle":
         parser.error("Only clear_jam_rifle has moving components")
     if not world:
@@ -588,7 +678,9 @@ def main():
         code = unpack(args.book, Path(folder))
         sys.path.insert(0, str(code))
         import view
-        if pour:
+        if wrench:
+            wrench_report(motion, clip)
+        elif pour:
             pour_report(motion, clip)
         elif carry:
             carry_report(motion, clip)
@@ -613,4 +705,4 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
-        sys.exit(f"Reload measurements incomplete: {exc}")
+        sys.exit(f"Action measurements incomplete: {exc}")
