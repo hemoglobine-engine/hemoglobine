@@ -48,6 +48,7 @@ pub fn Path.set_segment_start(mut path: Path, at: math.Vec2) { if path.next_inde
 pub struct RequestPool<B, W> {
     pub pending_count: u64 = 0
     pub last_id: u64 = 0
+    priv cancelled_through: u64 = 0
     priv spare_points: Vec<Vec<math.Vec2>> = []
     priv spare_obstacles: Vec<Vec<B>> = []
 }
@@ -74,7 +75,10 @@ pub fn RequestPool.create_request<B, W>(
     PathRequest { id: pool.last_id, from, to, agent: agent, obstacles: move blocks, extra_links: move links, points: move points, payload: move more }
 }
 
-pub fn RequestPool.cancel_pending<B, W>(mut pool: RequestPool<B, W>) { pool.last_id += 1 }
+pub fn RequestPool.cancel_pending<B, W>(mut pool: RequestPool<B, W>) {
+    pool.cancelled_through = pool.last_id
+    pool.last_id += 1
+}
 
 pub fn RequestPool.accept_result<B, W>(mut pool: RequestPool<B, W>, id: u64) -> bool {
     pool.pending_count -= 1
@@ -145,11 +149,14 @@ pub fn PathFollowers.update_changes<G: interfaces.BlockedCells + NavGrid>(mut fo
     let all_cells = CellRect { col_start: 0, col_end: grid.cols, row_start: 0, row_end: grid.rows }
     let tolerance = followers.goal_tolerance()
     for follower in mut followers.followers {
+        if !follower.has_goal || !is_changed && !follower.changed_while_searching { continue }
         if follower.request_id != 0 {
-            if is_changed { follower.changed_while_searching = true }
+            if is_changed {
+                follower.changed_while_searching = true
+                if follower.path.is_active() && crosses_blocked_cell(ground, changed_cells, follower.agent.half_width, follower.position, follower.path.points, follower.path.next_index) { follower.path.clear() }
+            }
             continue
         }
-        if !follower.has_goal || follower.needs_path || !is_changed && !follower.changed_while_searching { continue }
         let area = if follower.changed_while_searching { all_cells } else { changed_cells }
         follower.changed_while_searching = false
         let is_path_blocked = follower.path.is_active() && crosses_blocked_cell(ground, area, follower.agent.half_width, follower.position, follower.path.points, follower.path.next_index)
@@ -189,10 +196,19 @@ pub fn PathFollowers.create_request<B, W>(mut followers: PathFollowers, mut pool
 
 pub fn PathFollowers.accept_result<B, W>(mut followers: PathFollowers, mut pool: RequestPool<B, W>, move path_result: PathResult<B, W>) -> Option<u64> {
     let reached = path_result.has_path()
+    let stale = path_result.status == .Stale || path_result.id <= pool.cancelled_through
     let PathResult { id, points, obstacles: blocks, .. } = move path_result
     let _ = pool.accept_result(id)
     let who: Option<u64> = .None
+    // Different followers can have outstanding requests at the same time.
+    // Only a newer goal of this follower supersedes its pending result.
     for trip in mut followers.followers { if trip.request_id == id {
+        if stale || trip.needs_path {
+            trip.request_id = 0
+            trip.needs_path = trip.has_goal
+            trip.from = trip.position
+            break
+        }
         trip.finish(reached, mut points)
         who = .Some(trip.actor_id)
     } }
@@ -203,20 +219,22 @@ pub fn PathFollowers.accept_result<B, W>(mut followers: PathFollowers, mut pool:
 pub fn PathFollowers.find_paths<G: interfaces.BlockedCells + NavGrid, B: interfaces.Shape2D>(mut followers: PathFollowers, mut pathfinder: Pathfinder, ground: G, blocks: [B], max_count: u64) {
     followers.update_changes(ground)
     let opened: u64 = 0
-    while opened <= max_count {
+    while opened < max_count {
         let .Some(k) = followers.find_waiting() else { return }
         followers.next_index = k + 1
         followers.followers[k].needs_path = false
         let found = pathfinder.find_path(ground, followers.followers[k].agent, followers.followers[k].from, followers.followers[k].to, blocks, [], mut followers.spare_points, { => false })
-        opened += pathfinder.cells_opened
+        // Count an immediate result too. A grid search already in progress
+        // runs to completion before the next follower gets a turn.
+        opened += std.num.max(pathfinder.cells_opened, 1)
         followers.followers[k].finish(found == .Complete || found == .Partial, mut followers.spare_points)
     }
 }
 
 priv fn Follower.finish(mut follower: Follower, reached: bool, mut points: Vec<math.Vec2>) {
     follower.request_id = 0
-    follower.is_unreachable = !reached
-    if !reached { return follower.path.clear() }
+    follower.is_unreachable = !reached || points.is_empty()
+    if follower.is_unreachable { return follower.path.clear() }
     follower.path_end = points[points.len() - 1]
     follower.path.set(mut points, 1)
 }
