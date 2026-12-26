@@ -1,0 +1,127 @@
+namespace compendium_hand
+
+// USE-3. Cache the bar seat once. A pivot changes orientation while keeping
+// exactly the same centre in the hand, including for a moving wheel.
+@derive(Copy) pub struct Bar {
+    pub center: math.Vec3, pub seat: math.Vec3, pub frame: Frame, pub right: bool, pub along: math.Vec3
+}
+
+pub fn Bar.of(hand: Hand, center: math.Vec3, along: math.Vec3, direction: math.Vec3, radius: f32) -> Bar {
+    let frame = hand.grip_on(center, along, direction, radius, 0.0)
+    Bar { center, seat: frame.local(center), frame, right: hand.right, along: along.normalize_or_zero() }
+}
+
+pub fn Bar.fixed(frame: Frame, right: bool) -> Bar {
+    Bar { center: frame.pos, seat: math.Vec3.ZERO, frame, right, along: frame.thumb }
+}
+
+pub fn Bar.at(bar: Bar, pivot: f32) -> Frame {
+    let a = pivot * DEGREE
+    let direction = bar.frame.fingers.scale(std.f32.cos(a)).add(bar.frame.thumb.scale(std.f32.sin(a)))
+    let frame = Frame.of(bar.right, math.Vec3.ZERO, direction, bar.frame.palm)
+    frame.pos = bar.center.sub(frame.turn(bar.seat))
+    frame
+}
+
+pub fn Bar.rolled(bar: Bar, degrees: f32) -> Bar {
+    let turn = math.Quat.from_axis_angle(bar.along, degrees * DEGREE)
+    Bar { frame: bar.frame.at(armature.Transform { p: bar.center.add(turn.mul_vec3(bar.frame.pos.sub(bar.center))), q: turn }), ..bar }
+}
+
+@derive(Copy) pub struct Arm {
+    pub right: bool, pub upper: f32, pub fore: f32, pub shoulder: math.Vec3, pub bend: math.Vec3
+}
+@derive(Copy) pub struct ArmPose {
+    pub frame: Frame, pub elbow: math.Vec3, pub error: f32, pub wrist: Wrist
+}
+@derive(Copy) pub struct Swing {
+    pub started: bool = false
+    pub angle: f32 = 0.0, speed: f32 = 0.0, pub pivot: f32 = 0.0, turn: f32 = 0.0
+}
+
+pub fn Arm.of(rig: armature.Skeleton, hand: Hand) -> Arm fails { data_tables.DataError } {
+    let i = rig.limbs.find_index({ limb => limb.end == hand.wrist }) ?? fail data_tables.make_error("UPPER-1: hand has no arm")
+    let limb: view armature.Limb = rig.limbs[i]
+    let shoulder = rig.bones[limb.root.to_u64()].rest
+    let elbow = rig.bones[limb.joint.to_u64()].rest
+    let upper = shoulder.distance(elbow)
+    let fore = elbow.distance(hand.rest.pos)
+    Arm { right: hand.right, shoulder, upper, fore, bend: math.Vec3.new(if hand.right { 0.5 } else { -0.5 }, -0.7, 0.5) } // UPPER-2
+}
+
+pub fn Arm.placed(arm: Arm, at: armature.Transform) -> Arm {
+    Arm { shoulder: at.point(arm.shoulder), bend: at.turn(arm.bend), ..arm }
+}
+
+// ik.py two_bone with the signed swing from use.py arm.
+fn Arm.solve(arm: Arm, frame: Frame, swing: f32) -> ArmPose {
+    let d = frame.pos.sub(arm.shoulder)
+    let axis = d.normalize_or_zero()
+    let turn = math.Quat.from_axis_angle(axis, if arm.right { swing * DEGREE } else { -swing * DEGREE })
+    let bend = turn.mul_vec3(arm.bend.sub(axis.scale(arm.bend.dot(axis)))).normalize_or_zero()
+    let reach = std.f32.clamp(d.length(), std.f32.abs(arm.upper - arm.fore) + 0.0001, 0.9998 * (arm.upper + arm.fore))
+    let c = std.f32.clamp((reach * reach + arm.upper * arm.upper - arm.fore * arm.fore) / (2.0 * reach * arm.upper), -1.0, 1.0)
+    let elbow = arm.shoulder.add(axis.scale(arm.upper * c)).add(bend.scale(arm.upper * std.f32.sqrt(1.0 - c * c)))
+    ArmPose { frame, elbow, error: std.f32.abs(d.length() - reach), wrist: frame.wrist_angles(arm.shoulder, elbow) }
+}
+
+// TIME-3, use.py spring. The reference uses w=45 (no source).
+fn follow(value: f32, speed: f32, goal: f32, w: f32, dt: f32) -> (f32, f32) {
+    let a = value - goal
+    let b = speed + w * a
+    let e = std.f32.exp(-w * dt)
+    (goal + (a + b * dt) * e, (speed - w * b * dt) * e)
+}
+
+pub fn Swing.arm(mut last: Swing, arm: Arm, bar: Bar, pivot: f32, dt: f32) -> ArmPose {
+    let (q, v): (f32, f32) = (0.0, 0.0)
+    let (s, z): (f32, f32) = (75.0 / 3.0, pivot / 2.0)
+    for pass in 0..7 {
+        let mut_q = q
+        let mut_v = v
+        let least = std.f32.INFINITY
+        let n: u64 = if pass == 0 { 3 } else { 1 }
+        let m: u64 = if pivot == 0.0 { 0 } else if pass == 0 { 2 } else { 1 }
+        for i in 0..=2 * n { for j in 0..=2 * m {
+            let angle = std.f32.clamp(q + (i.to_f32() - n.to_f32()) * s, -75.0, 75.0)
+            let tilt = std.f32.clamp(v + (j.to_f32() - m.to_f32()) * z, -pivot, pivot)
+            let result = arm.solve(bar.at(tilt), angle)
+            let shift = (angle - last.angle) / 45.0
+            let cost = result.wrist.strain() + fourth(angle / 90.0) + fourth(tilt / 30.0) + (if last.started { 0.1 * shift * shift } else { 0.0 })
+            if cost < least { least = cost; mut_q = angle; mut_v = tilt }
+        } }
+        q = mut_q
+        v = mut_v
+        s *= 0.5
+        z *= 0.5
+    }
+    let next = if last.started { follow(last.angle, last.speed, q, 45.0, dt) } else { (q, 0.0f32) }
+    let next_pivot = if last.started { follow(last.pivot, last.turn, v, 45.0, dt) } else { (v, 0.0f32) }
+    last = Swing { started: true, angle: next.0, speed: next.1, pivot: next_pivot.0, turn: next_pivot.1 }
+    arm.solve(bar.at(last.pivot), last.angle)
+}
+
+@derive(Copy) pub struct HoldChoice { pub pivot: f32, pub roll: f32, pub cost: f32 }
+
+pub fn best_hold(tries: [(Arm, Bar)], rolls: [f32], pivots: [f32] = [-30.0, -20.0, -10.0, 0.0, 10.0, 20.0, 30.0]) -> HoldChoice {
+    let best = HoldChoice { pivot: 0.0, roll: 0.0, cost: std.f32.INFINITY }
+    for roll in rolls { for pivot in pivots {
+        let worst: f32 = 0.0
+        for (arm, bar) in tries {
+            let swing = Swing {}
+            let fixed = Bar.fixed(bar.rolled(roll).at(pivot), arm.right)
+            let wrist = swing.arm(arm, fixed, 0.0, 0.0).wrist
+            worst = std.f32.max(worst, wrist.strain())
+        }
+        let cost = worst + fourth(pivot / 30.0)
+        if cost < best.cost { best = HoldChoice { pivot, roll, cost } }
+    } }
+    best
+}
+
+// USE-10: the button follows only while its cap and fingertip touch.
+pub fn press(button: math.Vec3, inward: math.Vec3, depth: f32, u: f32) -> (math.Vec3, f32) {
+    let down = if u < 0.75 { depth * minimum_jerk((u - 0.5) / 0.25) } else { depth * (1.0 - minimum_jerk((u - 0.75) / 0.25)) }
+    let travel = if u >= 0.5 { down } else { -0.05 * (1.0 - minimum_jerk(u / 0.5)) }
+    (button.add(inward.normalize_or_zero().scale(travel)), std.f32.max(0.0, down))
+}
