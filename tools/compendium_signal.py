@@ -148,6 +148,53 @@ def blade(clip, motion):
         raise ValueError("USE-3 or HAND-5: knife guard")
 
 
+def sites(clip, motion):
+    from compendium_view import head_report, carry_speed, reach_report
+    from measure import sub, dot, angle_deg, unit
+    name = clip["name"]
+    sides = {"adjust_belt": "lr", "adjust_strap": "r", "shout": "l"}[name]
+    if clip["loops"] or clip["held"] or motion["holds"] or motion["site_action"] != name:
+        raise ValueError("Expected continuous point contact on the named body")
+    events = {event["name"]: event["time"] for event in clip["events"]}
+    frames, fps = motion["frames"], motion["fps"]
+    rate, rem = divmod(len(frames) - 1, clip["count"] - 1)
+    if rem or not rate or not math.isclose(rate / fps, clip["step"], rel_tol=1.e-6):
+        raise ValueError("WORK-5: incomplete site playback")
+    head_report(motion)
+    reach_report(frames)
+    start, end = (events["shout"], events["shout_end"]) if name == "shout" else (events["grip"], events["release"])
+    first, last = (round(t/clip["step"])*rate for t in (start, end))
+    for side in sides:
+        errors, heights, turns = [], [], []
+        for i in range(first, last+1):
+            frame = frames[i]
+            mark = frame["marks"]
+            hand = frame[side]
+            target = mark[f"target_{side}"]
+            if frame["things"] or len(frame["trunk"]) != 3:
+                raise ValueError("GATE-42: expected trunk and no external solids")
+            errors.append(math.dist(mark[f"palm_{side}"], target))
+            heights.append(dot(sub(hand["wrist"], target), unit(mark[f"up_{side}"])))
+            palm = sub(hand["middle"][0], hand["wrist"])
+            turns.append(unit(palm))
+        peak = max(wrist_strain(frame, side) for frame in frames)
+        print(f"HAND-8: {side} palm over {len(errors)} contact frames, "
+              f"maximum drift {1000*max(errors):.5f} mm, peak strain {peak:.5f}.")
+        if max(errors) > .002 or peak > 1:
+            raise ValueError("HAND-8 or USE-3: palm left site or wrist strain")
+        if name != "shout":
+            mid = round(events["pull"] * fps) - first
+            rise = heights[mid] - heights[0]
+            turn = angle_deg(turns[0], turns[mid])
+            print(f"USE-4: {side} wrist travel along site up {1000*rise:.4f} mm, turn {turn:.3f} degrees.")
+            if not (0 < mid < last-first and (rise > 0 if name == "adjust_belt" else rise < 0)):
+                raise ValueError("Missing adjustment after palm contact")
+        for i, t in enumerate((start - 1.10, end)):
+            a, b = (round(u/clip["step"]) for u in (t, t + 1.10))
+            result = carry_speed(frames, fps, rate, a, b, i, hand=side, reach=True)
+            print(f"UPPER-8: {side} trip {i+1}, speed peaks {result}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", required=True, type=Path)
@@ -161,7 +208,9 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         sys.path.insert(0, str(unpack(args.book, Path(folder))))
         body = action_balance(motion, args.body, standing=clip["loops"])
-        if clip["name"] in ("guard_knife", "creep_knife"):
+        if clip["name"] in ("adjust_belt", "adjust_strap", "shout"):
+            sites(clip, motion)
+        elif clip["name"] in ("guard_knife", "creep_knife"):
             blade(clip, motion)
         elif clip["name"] == "look_about":
             gaze(clip, motion)

@@ -100,10 +100,12 @@ def palm_check_input(source, destination):
     motion = json.loads(source.read_bytes())
     if not motion["frames"] or motion["holds"] != [] or "view" in motion:
         raise ValueError("Expected a world contact trace without rigid holds")
-    required = {f"{key}_{side}" for side in "lr" for key in ("palm", "target", "inward")}
+    sides = {None: "lr", "adjust_belt": "lr", "adjust_strap": "r", "shout": "l"}[motion.get("site_action")]
+    fields = ("palm", "target", "inward", "up") if motion.get("site_action") else ("palm", "target", "inward")
+    required = {f"{key}_{side}" for side in sides for key in fields}
     for index, frame in enumerate(motion["frames"]):
         if frame["things"] != {} or "camera" in frame or not required <= frame["marks"].keys():
-            raise ValueError(f"GATE-42: frame {index} is not a solid-free two-palm contact")
+            raise ValueError(f"GATE-42: frame {index} is not the expected solid-free palm contact")
         trunk = frame.pop("trunk")
         if len(trunk) != 3 or not all(math.isfinite(x) for x in trunk):
             raise ValueError(f"GATE-42: invalid trunk at frame {index}")
@@ -111,7 +113,8 @@ def palm_check_input(source, destination):
         json.dump(motion, out, allow_nan=False, separators=(",", ":"))
     print(f"GATE-42 not applicable: {len(motion['frames'])} frames with trunk, zero scene solids. "
           f"Only trunk was removed from {destination}. Full trace in {source}.")
-    print("GATE-34 has no solids to measure. Check palm contacts in the full trace with compendium_view.py.")
+    tool = "compendium_signal.py" if motion.get("site_action") else "compendium_view.py"
+    print(f"GATE-34 has no solids to measure. Check palm contacts in the full trace with {tool}.")
 
 
 def main():
