@@ -132,3 +132,14 @@ A picture does not go through the socket. The answer of `look` names a shared su
 A game says with `app.note_unsaved_changes` what would be lost at its end. `quit` refuses then and names it, and goes on with `{"discard_changes":true}`. The MCP tools `stop_game`, `start_game` and `open_folder` do the same, but only for a game that the agent started itself. Changes in a game of the editor belong to the person.
 
 A game without a window ends by itself when nobody asks it anything for ten minutes. One with unsaved changes sleeps until somebody asks. An app of a game, from `make_app` or `tools/app.sh`, has no harness: a player's app opens no socket.
+
+## Measuring a Mac window
+
+Use `HEMOGLOBINE_HARNESS=window`, `HEMOGLOBINE_QUALITY=high` and `HEMOGLOBINE_FULL_DISPLAY=1` for a full-scale capture. The last setting requests full screen and fixes the main camera at 100% of drawable pixels after preset and menu changes. It leaves the effect budget alone. Wait for the full-screen transition. Script pictures and offscreen windows cannot measure display performance.
+
+The `profile` command with `{"seconds":1,"history":true}` returns up to 180 recent frames. Check `dropped`, each frame's `omitted` and `render.omitted` before using it. Treat this short history as a diagnostic sample. A full route also needs a presentation trace counting distinct displayed frames. Queue submissions and the harness frame rate cannot establish that count.
+
+- `render` records drawable and scene dimensions, the display's backing size, full-screen flag, refresh rate, rate reduction and worker pool width. Reject any interval in which the scene is absent, the window leaves full screen or scene pixels differ from drawable pixels. Check the drawable against the active display and account for any screen area the system reserves.
+- `view_parts` identifies the thread, view, cull and sort times in nanoseconds. The CPU sums can overlap. Compare `Views elapsed` for wall time. The merge is included in elapsed time. Instance updates include the first row copies. `slot` and `since_frame` identify the last contents of that ring slot. Zero means a fresh allocation. `row_copies` counts actual copies, including corrections after bone placement.
+- Queue wait and pass readback, drawable acquisition, frame submit and worker recording have separate rows. GPU timings come from completed frames. Use matching GPU and CPU frame identifiers in a Metal trace when attributing an individual hitch.
+- In `describe.visibility`, the CPU lists follow `submitted_serial`. Each of `camera`, `terrain` and `canopy` carries its own most recently completed serial. Compare only valid results. Direct and eligible rows partition the submitted set. Indirect and rejected rows partition the eligible set. A row can feed several material draws. `HEMOGLOBINE_GPU_OCCLUSION=0` selects direct drawing for a matched comparison.
