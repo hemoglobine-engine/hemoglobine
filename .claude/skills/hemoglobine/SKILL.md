@@ -33,7 +33,7 @@ If the server is not there, `tools/agent_server.sh` starts it, and `tools/refere
 
 ## The editor
 
-A person works in the editor, `tools/editor.sh`. It shows the running game and what you do in it. The tool `editor` presses the same buttons: open something there when words are not enough, and leave their selection alone otherwise. With `own` you get an editor without a window for yourself. For facts of a game ask the game, not the editor: that is faster and exact.
+The `editor` tool can show the running game and open supported panels. Leave the person’s selection alone unless a view is needed. Use `own` for an editor session without a window. Ask the game for its state directly. Project creation, manual level changes, asset approvals and other actions listed in `docs/harness.md` require a person in the editor.
 
 ## Rules
 

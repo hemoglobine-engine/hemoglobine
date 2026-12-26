@@ -13,6 +13,6 @@ Read the rules at the top of `docs/modules.md` before the first line. They decid
 4. Put it into the table at a place below everything that it uses. The column Uses names exactly what the code uses. The table of the folders names it too.
 5. Tests stand beside the code in `NAME_tests.blood`. They measure behaviour, not the shape of the code.
 6. A module with a picture gets a place in a sample, so that `start_game` and `look` can show it.
-7. An agent must be able to do what a person can do with it. If the module is something that people edit or steer, give it commands of the harness, as `level_commands` does for `level_editor`. `docs/harness.md` says how.
+7. Expose the module’s supported inspection and control operations through the harness. Keep the human-only actions in `docs/harness.md` restricted to the editor window.
 
 Done means: `check_code`, `lint_code`, `check_modules`, `run_tests` on the tests of the module, and `check` and `look` in the sample that shows it.
