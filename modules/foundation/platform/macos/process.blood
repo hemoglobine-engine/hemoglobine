@@ -62,7 +62,7 @@ pub fn environment_value(name: str) -> Option<str> needs { Rt } {
 pub struct ProgramResult { pub status: u32, pub output: Vec<u8>, pub errors: Vec<u8>, pub is_late: bool }
 
 // Runs a program in `folder` to its end, or until `seconds` are over. The program gets `input` through a pipe and must read all of it before it answers, as a compiler does. It gives nothing if the program does not start.
-// The time counts until the program has closed its output. It is for a call that may not ask for `std.sys.Process`, and any thread may call it.
+// The deadline covers both pipes and process exit. It is for a call that may not ask for `std.sys.Process`, and any thread may call it.
 pub fn run_program(path: str, arguments: [str], input: [u8], folder: str, seconds: f64) -> Option<ProgramResult> needs { Rt } {
     if std.os.target() is .Windows { return win_run_program(path, arguments, input, folder, seconds) }
     let pool = Rt.pool_push()
@@ -88,9 +88,27 @@ pub fn run_program(path: str, arguments: [str], input: [u8], folder: str, second
     let output = std.bytes.Bytes.new()
     let errors = std.bytes.Bytes.new()
     let is_late = !read_both(Rt.o(pipes[1], Rt.sel(c"fileHandleForReading")), Rt.o(pipes[2], Rt.sel(c"fileHandleForReading")), mut output, mut errors, end)
-    if is_late { let _ = Rt.signal_process(Rt.u32_of(task, Rt.sel(c"processIdentifier")).to_i32(), END_AT_ONCE) }
-    Rt.v(task, Rt.sel(c"waitUntilExit"))
+    // Closing both pipes does not guarantee that the child has exited.
+    // An unbounded wait here could hang a reload worker and its owner.
+    if !is_late { is_late = !exited_by(task, end) }
+    if is_late && Rt.b(task, Rt.sel(c"isRunning")) != 0 {
+        let pid = Rt.u32_of(task, Rt.sel(c"processIdentifier")).to_i32()
+        if pid > 0 { let _ = Rt.signal_process(pid, END_AT_ONCE) }
+        // Match the Windows grace period after a forced exit. Never ask a
+        // still-running task for its termination status.
+        if !exited_by(task, system_uptime() + 1.0) {
+            return .Some(ProgramResult { status: 1, output: [], errors: [], is_late: true })
+        }
+    }
     .Some(ProgramResult { status: Rt.u32_of(task, Rt.sel(c"terminationStatus")), output: std.bytes.Bytes.into_vec(move output), errors: std.bytes.Bytes.into_vec(move errors), is_late })
+}
+
+priv fn exited_by(task: Id, end: f64) -> bool needs { Rt } {
+    while Rt.b(task, Rt.sel(c"isRunning")) != 0 {
+        if system_uptime() >= end { return false }
+        let _ = wait_for_input([], 1)
+    }
+    true
 }
 
 priv fn file_url(path: str) -> Id needs { Rt } { Rt.o_o(Rt.cls(c"NSURL"), Rt.sel(c"fileURLWithPath:"), ns_string(path)) }
