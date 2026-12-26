@@ -413,7 +413,7 @@ New shaders are written in Slang, in `shaders/NAME.slang`. `shader_library` give
 
 ### A file
 
-- `Shaders.precompile`, `library` and `enable_reload` take a name without its ending. The first folder that has a file of this name decides, so a file of the game wins. If one folder has both, the `.slang` file wins. `Shaders.spirv(name, entry_point)` gives the bytes for Vulkan.
+- `Shaders.precompile` takes a list of names without extensions. `library` takes a single name. `enable_reload()` watches the registered folders. The first folder that has a file of this name decides, so a file of the game wins. If one folder has both, the `.slang` file wins. `Shaders.spirv(name, entry_point)` gives the bytes for Vulkan.
 - A file names each engine file that it uses with `#include "camera.slang"`, at the start of a row. The library puts the text there, and only once. `slangc` itself finds no file: it runs in an empty folder, because the cache and the reload would not see a change of what it reads. So an `import` of a file, or an `#include` with a blank in front of it, is an error. The shared files of `Shaders.open` go only before `.metal` files.
 - An entry point has `[shader("vertex")]`, `[shader("fragment")]` or `[shader("compute")]` in front of it. The library compiles each one alone. A pipeline finds it by its plain name, also when two of them have helpers of the same name.
 - `samplers.slang` has a function for each way to read a texture with a filter. A new sampler goes there. `fullscreen.slang` has `full_vs`, the triangle over the whole picture. It stands alone, because each file that includes an entry point compiles it.

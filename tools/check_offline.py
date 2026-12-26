@@ -110,6 +110,7 @@ def main():
     if run("inspect_models.main", blood, "build", "inspect_models.main", "--release", "-o", folder / "models"):
         run("room-assets", folder / "models", "samples/room/assets/models", "--scene", "samples/room/assets/room.tscn")
         assets = {
+            "hello": ("barrel",),
             "forest": ("dead_tree_trunk", "boulder_01"),
             "mountains": ("namaqualand_boulder_02", "rock_face_01"),
             "outpost": ("wooden_crate_01_2k", "barrel_03_2k"),
