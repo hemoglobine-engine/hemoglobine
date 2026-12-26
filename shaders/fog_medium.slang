@@ -16,5 +16,7 @@
     if (fog_grid.columns == 0) return float4(0, 0, 0, 1);
     float4 clip = to_clip(position);
     float2 uv = (clip.xy / max(clip.w, fog_grid.range.x)) * float2(0.5, -0.5) + 0.5;
-    return fog_at(uv, fog_coordinate(clip.w));
+    return fog_at(uv - view.jitter * view.size.zw, fog_coordinate(clip.w));
 }
+
+[ForceInline] float4 fog_to_sky(float2 pixel) { return fog_at((pixel - view.jitter) * view.size.zw, 1); }

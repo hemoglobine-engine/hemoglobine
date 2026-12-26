@@ -19,7 +19,10 @@
 float4 light_fs(Full in) : SV_Target {
     float2 pixel = in.at.xy;
     float depth = surface_depth[uint2(pixel)];
-    if (depth <= 0) return float4(sky_behind(pixel), 0);
+    if (depth <= 0) {
+        float4 volume = fog_to_sky(pixel);
+        return float4(sky_behind(pixel) * volume.a + volume.rgb, 0);
+    }
     SurfacePoint surface = read_surface(pixel, depth);
     Open sky = open_sky_at(pixel, surface);
     return float4(fogged(float4(lit_color(weathered(surface, sky.all), sky, surface_normal[uint2(pixel)].w, nearby_visibility(pixel, depth), probe_indirect(surface.position, surface.normal)), 1), surface.position).rgb, 0);
