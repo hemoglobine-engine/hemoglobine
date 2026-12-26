@@ -1,10 +1,24 @@
 #!/usr/bin/env bash
 # Build and check the engine shaders without a GPU, a window or a game.
 # tools/pack_shaders.sh [NEW_OUTPUT_DIRECTORY]
+# tools/pack_shaders.sh --verify COMPILED_SHADERS
 set -euo pipefail
 cd "$(dirname "$0")/.."
 blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
 mkdir -p out
+if [ "${1:-}" = --verify ]; then
+    if [ "$#" -ne 2 ] || [ ! -d "$2" ]; then
+        echo "Usage: tools/pack_shaders.sh --verify COMPILED_SHADERS" >&2
+        exit 2
+    fi
+    # Rebuild from this checkout. A tool in the supplied pack can have
+    # older Blood headers and must never be executed as part of inspection.
+    scratch=$(mktemp -d out/verify-shaders.XXXXXXXX)
+    trap 'rm -rf "$scratch"' EXIT
+    "$blood" build shader_pack.main -o "$scratch/shader_pack"
+    "$scratch/shader_pack" --verify shaders "$2"
+    exit
+fi
 if [ "$#" -eq 0 ]; then
     output=$(mktemp -d out/shaders.XXXXXXXX)
 elif [ "$#" -eq 1 ]; then
@@ -16,6 +30,7 @@ else
 fi
 "$blood" build shader_pack.main --release -o "$output/shader_pack"
 "$output/shader_pack" shaders "$output"
+"$output/shader_pack" --verify shaders "$output/compiled_shaders"
 # A new renderer may use a library outside the default AppConfig.
 for name in $(find modules -name '*.blood' -exec sed -n 's/.*\.library("\([a-zA-Z0-9_]*\)").*/\1/p' {} + | sort -u); do
     if [ ! -s "$output/libraries/$name.metal" ]; then

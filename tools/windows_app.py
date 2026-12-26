@@ -142,6 +142,7 @@ def main():
             cache = args.compiled_shaders.resolve()
             if cache.name != "compiled_shaders" or not cache.is_dir():
                 parser.error("choose compiled_shaders inside a completed engine shader pack")
+            subprocess.run([ROOT / "tools/pack_shaders.sh", "--verify", cache], cwd=ROOT, check=True)
             subprocess.run(["python3", "-I", ROOT / "tools/check_shader_slots.py", cache.parent], check=True)
         else:
             pack = Path(work) / "pack"
