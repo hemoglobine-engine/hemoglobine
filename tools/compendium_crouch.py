@@ -12,7 +12,8 @@ import tempfile
 
 from compendium import ANIMATION, unpack
 
-DIRECTION = {"ahead": 0, "left": math.pi / 2, "right": -math.pi / 2, "back": math.pi}
+DIRECTION = {"ahead": 0, "left": math.pi / 2, "right": -math.pi / 2,
+             "back": math.pi, "back_right": -math.pi}
 
 
 def same(label, a, b, eps=1e-7):
@@ -114,11 +115,11 @@ def action_clock(source, step, plan, rig, fps, frames):
     first = next((i for i, row in enumerate(plan) if abs(xz(row["root"])) > 0), 0) - 1
     if first < 0:
         raise ValueError("MOVE-2: no travel")
-    turn_frames = round(2.22 * target_yaw / math.pi * fps)
+    turn_frames = round(2.22 * abs(target_yaw) / math.pi * fps)
     wish = 0
     if turn_frames:
         wish = plan[1]["yaw"] / (dt * (1 - math.exp(-rate * dt) * (1 + rate * dt)))
-        if not math.pi / 3.05 <= wish <= math.pi / 1.72:
+        if not math.pi / 3.05 <= abs(wish) <= math.pi / 1.72:
             raise ValueError("MOVE-4: requested rate outside the X2 turn interval")
     elif first:
         raise ValueError("Unexpected stationary interval")
@@ -133,11 +134,11 @@ def action_clock(source, step, plan, rig, fps, frames):
             if i > turn_frames:
                 t = (i - turn_frames) * dt
                 turn = (turn + (derivative + rate * turn) * t) * math.exp(-rate * t)
-                if turn < 0.01:
+                if abs(turn) < 0.01:
                     turn = 0
             yaw += turn * dt
-            period = min(2 / 1.45, min(math.radians(75), 2 * (0.45 - 0.08)) / wish)
-            phase = step["duty"] + i * dt / period
+            period = min(2 / 1.45, min(math.radians(75), 2 * (0.45 - 0.08)) / abs(wish))
+            phase = step["duty"] + (0.5 if wish < 0 else 0) + i * dt / period
             speed = 0
         else:
             t = (i - first) * dt
