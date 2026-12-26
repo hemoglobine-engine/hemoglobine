@@ -1,46 +1,79 @@
 namespace studio
 
-fn is_compendium_clip(assets: str, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.exists("$assets/animation/compendium/$name.json")? }
+fn build_compendium_clip(assets: str, kit: authoring.Kit, name: str, folder: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let source = CompendiumSource.load(assets, name)?
+    let path = "$assets/${source.files[0]}"
+    let (file, solved) = match source.compiler {
+        "walk_action" => compile_walk_action(kit.rig, path, "$assets/${source.table}", name, folder)?
+        "compendium_idle" => compile_idle(kit.rig, path, "$assets/${source.table}", name)?
+        "compendium_walk" => compile_gait(kit.rig, path, "$assets/${source.table}", name, folder)?
+        "compendium_run" => compile_gait(kit.rig, path, "$assets/${source.table}", name, folder)?
+        "first_person_reload" => compile_reload(kit, path, name)?
+        _ => fail data_tables.make_error("$name: unknown compendium compiler ${source.compiler}")
+    }
+    let record = record_for(assets, source.files, file, solved)?
+    std.sys.Fs.write("$folder/$name.clip", file)?
+    std.sys.write_text("$folder/$name.sources", record)?
+    solved
+}
 
-@derive(std.Json) struct CompendiumSource { kind: str }
-
-priv fn build_reload(assets: str, name: str, folder: str) -> bool needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
-    let kit = authoring.Kit.load(assets, HUMAN)?
-    let made = first_person_reload.compile(kit, data_tables.load("$assets/animation/compendium/$name.json")?, name)?
+priv fn compile_reload(kit: authoring.Kit, path: str, name: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let made = first_person_reload.compile(kit, data_tables.load(path)?, name)?
     std.sys.Stdio.eprintln("$name: ${made.clip.count - 1} frames of ${made.clip.step} s")
     for line in made.report { std.sys.Stdio.eprintln("  $line") }
     for own in animation_check.measure(kit.rig, made.clip) { std.sys.Stdio.eprintln("  ${own.text()}") }
-    let file = made.clip.encode()
-    std.sys.Fs.write("$folder/$name.clip", file)?
-    std.sys.write_text("$folder/$name.sources", source_record(assets, HUMAN, name, file, made.is_solved)?)?
-    made.is_solved
+    (made.clip.encode(), made.is_solved)
 }
 
-fn build_compendium_clip(assets: str, rig: armature.Skeleton, name: str, folder: str) -> bool needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
-    let path = "$assets/animation/compendium/$name.json"
-    let own: CompendiumSource = data_tables.load(path)?
-    if own.kind == "first_person_reload" { return build_reload(assets, name, folder)? }
-    if own.kind != "run" { fail data_tables.make_error("$name: only a run and a first_person_reload are built from the compendium") }
-    let source: compendium_run.RunSource = data_tables.load(path)?
-    let body = compendium_run.Body.of(rig)?
-    let gait = compendium_run.RunGait.new(source.speed, body.sheet, compendium_run.Tables.load("$assets/animation/compendium/human.json")?)?
-    let clip = body.clip(gait, name)?
-    let file = clip.encode()
-    let troubles = body.troubles(gait, clip)?
-    std.sys.Stdio.eprintln("$name: ${gait.speed} m/s, stride ${gait.stride} m in ${gait.period} s, on the ground ${gait.duty} of it, ${clip.count - 1} frames of ${clip.step} s")
+priv fn compile_gait(rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let source: compendium_run.GaitSource = data_tables.load(path)?
+    let body = compendium_run.Body.of(rig, source.kind == "run")?
+    if source.kind == "walk" {
+        let gait = body.walk_gait(source.speed, table)?
+        return finish_gait(rig, body, gait, name, source.speed, folder)?
+    }
+    let tables = compendium_run.Tables.load(table)?
+    let gait = compendium_run.RunGait.new(source.speed, body.sheet, tables)?
+    if flag("--trace") {
+        // The reference rig bends its toes on the sole. Keep that comparison
+        // separate from the plan with the actual hinge height of this mesh.
+        let reference = body.sheet
+        reference.hinge_up = 0.0
+        let model = compendium_run.RunGait.new(source.speed, reference, tables)?
+        write_stride_plan(model, "$folder/$name.reference.json")?
+    }
     std.sys.Stdio.eprintln("  ankle ${gait.ahead} m ahead of the hips at the contact, hips ${gait.height0} m high there, foot lifted by ${gait.lift} m in the swing, thigh turned by ${gait.hip_error_at_lift} degrees at the toe-off and ${gait.hip_error_at_contact} at the contact")
+    finish_gait(rig, body, gait, name, source.speed, folder)?
+}
+
+priv fn write_stride_plan<G: compendium_run.Stride>(gait: G, file: str) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let plan: Vec<compendium_run.Moment> = []
+    let steps = compendium_run.stride_steps(gait.cycle_seconds())
+    for frame in 0..=steps { plan.push(gait.at_phase(frame.to_f64() / steps.to_f64())?) }
+    std.sys.write_text(file, std.json.encode(plan))?
+}
+
+priv fn finish_gait<G: compendium_run.Stride>(rig: armature.Skeleton, body: compendium_run.Body, gait: G, name: str, speed: f64, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let clip = body.clip(gait, name)?
+    if flag("--trace") {
+        write_stride_plan(gait, "$folder/$name.plan.json")?
+        std.sys.write_text("$folder/$name.rig.json", std.json.encode(body.sheet))?
+    }
+    let troubles = body.troubles(gait, clip)?
+    let period = gait.cycle_seconds()
+    std.sys.Stdio.eprintln("$name: $speed m/s, stride ${speed * period} m in $period s, on the ground ${gait.stance_share()} of it, ${clip.count - 1} frames of ${clip.step} s")
     for own in body.overlaps(clip) { std.sys.Stdio.eprintln("  $own") }
     for own in troubles { std.sys.Stdio.eprintln("  $own") }
     for own in animation_check.measure(rig, clip) { std.sys.Stdio.eprintln("  ${own.text()}") }
-    std.sys.Fs.write("$folder/$name.clip", file)?
-    let fits = !troubles.any({ own => own.starts_with("OUT OF RANGE") })
-    std.sys.write_text("$folder/$name.sources", source_record(assets, HUMAN, name, file, fits)?)?
-    fits
+    (clip.encode(), !troubles.any({ own => own.starts_with("OUT OF RANGE") }))
 }
 
 fn print_rig_sheet(assets: str) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
     let body = compendium_run.Body.of(armature.Skeleton.load("$assets/skeletons/$HUMAN.json")?)?
-    std.sys.Stdio.eprintln(std.json.encode(body.sheet))
+    let kinds = data_tables.open_table("$assets/animation/compendium.json")?
+    let table = kinds.text("walk.table")?
+    let gait = body.walk_gait(0.0, "$assets/$table")?
+    std.sys.Stdio.eprintln(std.json.encode(gait.sheet))
 }
 
 // A built clip by its name, or the path of any .clip file.
@@ -60,7 +93,10 @@ struct Playing { clip: animation.Clip, frames: u64, spans: u64 }
 
 // WORK-5: the frames of the clip itself, or more when it has fewer than 60 a second. A loop goes on for three strides.
 fn Playing.of(clip: animation.Clip, rate: f64) -> Playing {
-    let spans = std.num.max(std.num.max(clip.count, 2) - 1, std.f64.round(clip.duration().to_f64() * rate).to_u64())
+    let intervals = std.num.max(clip.count, 2) - 1
+    let target = std.f64.max(rate, LEAST_RATE)
+    let subdivisions = std.num.max(1u64, std.f64.ceil(clip.duration().to_f64() * target / intervals.to_f64()).to_u64())
+    let spans = intervals * subdivisions
     Playing { clip: clip.clone(), frames: if clip.loops { spans * DUMPED_STRIDES } else { spans + 1 }, spans }
 }
 fn Playing.pose(playing: Playing, rig: armature.Skeleton, frame: u64, mut pose: armature.Pose) {

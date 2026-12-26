@@ -1,0 +1,145 @@
+namespace studio
+
+// RIG-4, RIG-8, HAND-2: compare the fitted capsules with the highest
+// resolution skin itself. Same weights and bone transforms as Character.posed.
+@derive(Copy) priv struct SkinFace {
+    id: u64, owner: u64, corner: [u32; 3], points: [math.Vec3; 3], low: math.Vec3, high: math.Vec3
+}
+
+priv fn skin_point(rig: armature.Skeleton, pose: armature.Pose, surface: character_mesh.Surface, index: u64) -> math.Vec3 {
+    let w = surface.weights[index]
+    let out = math.Vec3.ZERO
+    for k in 0..4 {
+        if w.share[k] == 0.0 { continue }
+        let b = w.bone[k].to_u64()
+        out = out.add(pose.global[b].point(surface.points[index].sub(rig.bones[b].rest)).scale(w.share[k]))
+    }
+    out
+}
+
+// Count all crossings. Separate different digits from folds of the same
+// digit or palm by the strongest total skin weights over the three corners.
+priv fn hand_faces(rig: armature.Skeleton, surface: character_mesh.Surface) -> Vec<(u64, u64)> {
+    let owner: Vec<u64> = Vec.filled(rig.bones.len(), 0)
+    for i in 0..rig.bones.len() {
+        let b = rig.bones[i].bend_of
+        let main = if b == armature.NONE { i.to_u32() } else { b }
+        for h in 0..rig.hands.len() { for f in 0..rig.hands[h].fingers.len() {
+            if rig.under(main, rig.hands[h].fingers[f].bones[0]) { owner[i] = 1 + h * 5 + f }
+        } }
+    }
+    let out: Vec<(u64, u64)> = []
+    for part in surface.parts {
+        if part.name != "hand_l" && part.name != "hand_r" { continue }
+        for i in part.first..part.first + part.count {
+            let weights = [0.0f32; 11]
+            for k in 0..3 {
+                let w = surface.weights[surface.triangles[i * 3 + k].to_u64()]
+                for j in 0..4 { weights[owner[w.bone[j].to_u64()]] += w.share[j] }
+            }
+            let best: u64 = 0
+            for k in 1..11 { if weights[k] > weights[best] { best = k } }
+            out.push((i, best))
+        }
+    }
+    out
+}
+
+priv fn posed_faces(rig: armature.Skeleton, surface: character_mesh.Surface, pose: armature.Pose, indices: [(u64, u64)]) -> Vec<SkinFace> {
+    let faces: Vec<SkinFace> = []
+    for (i, owner) in indices {
+        let corner: [u32; 3] = [0; 3]
+        let points = [math.Vec3.ZERO; 3]
+        for k in 0..3 {
+            let j = surface.triangles[i * 3 + k].to_u64()
+            corner[k] = surface.twins[j]
+            points[k] = skin_point(rig, pose, surface, j)
+        }
+        let low = points[0].min(points[1]).min(points[2])
+        let high = points[0].max(points[1]).max(points[2])
+        faces.push(SkinFace { id: i, owner, corner, points, low, high })
+    }
+    faces.sort_by { a, b => if a.low.x < b.low.x { .Less } else if a.low.x > b.low.x { .Greater } else { .Equal } }
+    faces
+}
+
+// Strict edge/triangle intersection. Touching vertices and coplanar faces
+// have no crossing through the face, so this is a diagnostic, not a depth.
+priv fn SkinFace.cut(face: SkinFace, from: math.Vec3, to: math.Vec3) -> Option<f32> {
+    let p = face.points
+    let a = p[1].sub(p[0])
+    let b = p[2].sub(p[0])
+    let d = to.sub(from)
+    let cross = d.cross(b)
+    let det = a.dot(cross)
+    if det == 0.0 { return .None }
+    let off = from.sub(p[0])
+    let u = off.dot(cross) / det
+    if u <= 0.0 || u >= 1.0 { return .None }
+    let v = d.dot(off.cross(a)) / det
+    if v <= 0.0 || u + v >= 1.0 { return .None }
+    let t = b.dot(off.cross(a)) / det
+    if t <= 0.0 || t >= 1.0 { .None } else { .Some(t) }
+}
+
+priv fn SkinFace.crosses(a: SkinFace, b: SkinFace) -> bool {
+    if a.high.y < b.low.y || a.low.y > b.high.y || a.high.z < b.low.z || a.low.z > b.high.z { return false }
+    for x in a.corner { for y in b.corner { if x == y { return false } } }
+    for i in 0..3 {
+        if a.cut(b.points[i], b.points[(i + 1) % 3]).is_some() || b.cut(a.points[i], a.points[(i + 1) % 3]).is_some() { return true }
+    }
+    false
+}
+
+fn report_hand_skin(assets: str, rig: armature.Skeleton, fingers: [FingerShape]) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let surface = character_mesh.Surface.load("$assets/bodies/human.mesh", rig, 0)?
+    let indices = hand_faces(rig, surface)
+    if indices.is_empty() { fail data_tables.make_error("RIG-8: human mesh has no hand parts") }
+    let pose = rig.rest_pose()
+    let max_offset: f32 = 0.0
+    for i in 0..surface.points.len() { max_offset = std.f32.max(max_offset, surface.points[i].distance(skin_point(rig, pose, surface, i))) }
+    std.sys.Stdio.eprintln("RIG-4: maximum rest skin offset ${max_offset * 1000.0} mm over ${surface.points.len()} vertices")
+    if max_offset >= 0.0001 { fail data_tables.make_error("RIG-4: skin differs from mesh by at least 0.1 mm") }
+    for name in ["rest", "relaxed", "hanging", "running"] {
+        if name == "relaxed" { compendium_hand.Rotations.relaxed(rig)?.put(mut pose) }
+        if name == "hanging" { compendium_hand.Rotations.hanging(rig)?.put(mut pose) }
+        if name == "running" { compendium_hand.Rotations.running(rig)?.put(mut pose) }
+        rig.globals(mut pose)
+        let hits = HandOverlaps {}
+        hits.measure(rig, pose, fingers, [], 0)
+        let faces = posed_faces(rig, surface, pose, indices)
+        let count: u64 = 0
+        let between: u64 = 0
+        let pairs = ""
+        let first = ""
+        for i in 0..faces.len() {
+            let a = faces[i]
+            for j in i + 1..faces.len() {
+                let b = faces[j]
+                if b.low.x > a.high.x { break }
+                if a.crosses(b) {
+                    if count == 0 { first = " first ${a.id} ${b.id}" }
+                    count += 1
+                    if a.owner != b.owner && a.owner != 0 && b.owner != 0 {
+                        if between == 0 { pairs = " first ${a.id} ${b.id} (${compendium_hand.DIGITS[(a.owner - 1) % 5]}/${compendium_hand.DIGITS[(b.owner - 1) % 5]})" }
+                        between += 1
+                    }
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("HAND-5 $name: $count strict crossings among ${faces.len()} hand triangles$first. Different digits $between$pairs. Capsule result ${std.json.encode(hits.fingers)}")
+        if hits.fingers.depth <= 0.0 { continue }
+        let a = rig.bone(hits.fingers.bone)?
+        let b = rig.bone(hits.fingers.other)?
+        let c = rig.capsules[rig.capsules.find_index({ x => x.bone == a }) ?? fail data_tables.make_error("HAND-2: missing skin")]
+        let d = rig.capsules[rig.capsules.find_index({ x => x.bone == b }) ?? fail data_tables.make_error("HAND-2: missing skin")]
+        let one = pose.global[a.to_u64()]
+        let two = pose.global[b.to_u64()]
+        let (s, t) = body_measure.closest_shares(one.point(c.a), one.point(c.b), two.point(d.a), two.point(d.b))
+        let start = one.point(c.a.lerp(c.b, s))
+        let end = two.point(d.a.lerp(d.b, t))
+        let crossings: Vec<f32> = []
+        for face in faces { if face.cut(start, end) is .Some(u) { crossings.push(u * start.distance(end) * 1000.0) } }
+        std.sys.Stdio.eprintln("HAND-2 $name: axis separation ${start.distance(end) * 1000.0} mm, radii ${std.f32.lerp(c.ra, c.rb, s) * 1000.0}, ${std.f32.lerp(d.ra, d.rb, t) * 1000.0} mm at shares $s, $t. Skin crossings on this segment (mm) ${std.json.encode(crossings)}")
+    }
+}

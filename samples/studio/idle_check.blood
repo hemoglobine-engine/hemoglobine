@@ -1,0 +1,115 @@
+namespace studio
+
+// RIG-5. Linear interpolation between angle samples stays inside each interval if both ends do.
+fn compendium_limits(rig: armature.Skeleton, clip: animation.Clip) -> bool needs { std.sys.Stdio } {
+    let inside = true
+    for d in 3..clip.width {
+        let joint = rig.dofs[d]
+        if joint.bone == 0 { continue }
+        let worst: f32 = 0.0
+        for i in 0..clip.count {
+            let value = clip.angles[i * clip.width + d]
+            worst = std.f32.max(worst, std.f32.max(value - joint.hi, joint.lo - value))
+        }
+        if worst > 1.0e-4 { // same numerical tolerance as Body.troubles
+            std.sys.Stdio.eprintln("OUT OF RANGE ${rig.dof_name(d)} by $worst radians")
+            inside = false
+        }
+    }
+    for bone in rig.bones {
+        if bone.parent == armature.NONE { continue }
+        let peak: f32 = 0.0
+        for i in 0..clip.count {
+            let values = clip.angles[i * clip.width..(i + 1) * clip.width]
+            peak = std.f32.max(peak, rig.swing_share(values, bone))
+        }
+        if peak > 1.0 + 1.0e-6 {
+            std.sys.Stdio.eprintln("OUT OF RANGE ${bone.name} reaches ${peak * 100.0} percent of its swing cone")
+            inside = false
+        }
+    }
+    inside
+}
+
+// RIG-10: use one entire column, de Leva male in notes/10 §4 (S18).
+// The unrounded mass fractions sum to one. The hand ends at the third knuckle.
+priv fn idle_balance(body: compendium_run.Body, pose: armature.Pose) -> f32 fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let left: view compendium_run.Side = body.sides[0]
+    let right: view compendium_run.Side = body.sides[1]
+    let pelvis = pose.global[left.thigh.to_u64()].p.lerp(pose.global[right.thigh.to_u64()].p, 0.5)
+    let chest = pose.global[left.upper_arm.to_u64()].p.lerp(pose.global[right.upper_arm.to_u64()].p, 0.5)
+    let crown = rig.site_at(pose, rig.site("crown")?).p
+    let center = pose.global[body.head.to_u64()].p.lerp(crown, 0.598).scale(0.0694).add(chest.lerp(pelvis, 0.449).scale(0.4346))
+    let support = [math.Vec3.ZERO; 6]
+    for i in 0..2 {
+        let side: view compendium_run.Side = body.sides[i]
+        let shoulder = pose.global[side.upper_arm.to_u64()].p
+        let elbow = pose.global[side.lower_arm.to_u64()].p
+        let wrist = pose.global[side.hand.to_u64()].p
+        let knuckle = pose.global[rig.bone("middle_01_${side.name}")?.to_u64()].p
+        let hip = pose.global[side.thigh.to_u64()].p
+        let knee = pose.global[side.calf.to_u64()].p
+        let ankle = pose.global[side.foot.to_u64()].p
+        let heel = rig.site_at(pose, rig.feet[i].points[0]).p
+        let toe = rig.site_at(pose, rig.feet[i].points[3]).p
+        center = center.add(shoulder.lerp(elbow, 0.577).scale(0.0271)).add(elbow.lerp(wrist, 0.457).scale(0.0162)).add(wrist.lerp(knuckle, 0.790).scale(0.0061))
+        center = center.add(hip.lerp(knee, 0.410).scale(0.1416)).add(knee.lerp(ankle, 0.440).scale(0.0433)).add(heel.lerp(toe, 0.442).scale(0.0137))
+        support[i] = heel
+        support[5 - 3 * i] = rig.site_at(pose, rig.feet[i].points[2]).p // outer ball
+        support[4 - i] = toe
+    }
+    // UPPER-16: signed distance inside each edge of the two planted soles.
+    let margin = std.f32.INFINITY
+    for i in 0..support.len() {
+        let edge = support[(i + 1) % support.len()].sub(support[i])
+        let distance = edge.cross(center.sub(support[i])).y / std.f32.hypot(edge.x, edge.z)
+        margin = std.f32.min(margin, distance)
+    }
+    margin
+}
+
+// UPPER-7 and POSE-6, from finished playback including all rig joints.
+fn check_idle(body: compendium_run.Body, clip: animation.Clip) needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let playing = Playing.of(clip, LEAST_RATE)
+    let fps = playing.spans.to_f64() / clip.duration().to_f64()
+    let pose = body.rig.rest_pose()
+    playing.pose(body.rig, 0, mut pose)
+    let start = pose.global.clone()
+    let previous = pose.clone()
+    let peak: f64 = 0.0
+    let bone: u64 = 0
+    let ankle: f32 = 0.0
+    let still = [0u64; 3]
+    let longest: u64 = 0
+    let balance = std.f32.INFINITY
+    let targets = [body.head, body.sides[0].hand, body.sides[1].hand]
+    for i in 0..playing.frames {
+        playing.pose(body.rig, i, mut pose)
+        balance = std.f32.min(balance, idle_balance(body, pose)?)
+        if i == 0 { continue }
+        for side in body.sides {
+            let index = side.foot.to_u64()
+            ankle = std.f32.max(ankle, start[index].p.distance(pose.global[index].p))
+        }
+        for k in 0..targets.len() {
+            let index = targets[k].to_u64()
+            if pose.global[index].p.distance(previous.global[index].p) == 0.0 { still[k] += 1 } else { still[k] = 0 }
+            longest = std.num.max(longest, still[k])
+        }
+        for j in 0..pose.global.len() {
+            let speed = pose.global[j].p.distance(previous.global[j].p).to_f64() * fps
+            if speed > peak {
+                peak = speed
+                bone = j
+            }
+        }
+        std.mem.swap(mut previous, mut pose)
+    }
+    let hold = longest.to_f64() / fps
+    std.sys.Stdio.eprintln("UPPER-7: ${ankle * 1000.0} mm ankle motion, $hold s still at head or wrist, $peak m/s maximum at ${body.rig.bones[bone].name}")
+    std.sys.Stdio.eprintln("UPPER-16: center of mass at least ${balance * 1000.0} mm inside the support area")
+    if std.f32.round(ankle * 10000.0) != 0.0 || hold > 0.5 || peak > 0.1 || balance < 0.0 {
+        fail data_tables.make_error("standing failed UPPER-7 or UPPER-16")
+    }
+}
