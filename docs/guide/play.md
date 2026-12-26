@@ -29,6 +29,21 @@ All of these use one `interfaces.Grid`. A cell is a number: its row times `grid.
 - `hud.Screen.reserve(rect)` keeps the HUD out of an area, for example out of `turns_screen.Screen.areas`. Call it in each frame before `update`.
 - `samples/tactics` does all of this.
 
+## From a grid to a route
+
+See `samples/ai_planning/route.blood`. A tile grid estimates how far the rover can go. Its navigation mesh checks the route for the rover’s width. Use `world_navigation.WorldSources.new()` once, then call `map.sync(world)` when a solid changes. Pass `map.sources` and `world.ground` to `mesh.update`. The ground can be a landscape. When its heights change, call `map.sources.mark_changed(bounds)` for the affected area. With a tile budget, check `mesh.waiting_tiles()` before relying on the whole map.
+
+For a building, `world_navigation.StructureSources.add` takes its collision structure, a wall width and a floor thickness. Keep the handles it returns. Call `sync_damage` after a wall falls and `remove` when the building goes away. Supply moving doors as world solids. Tunnel centre lines need a cutout in the terrain and their own walkable surface.
+
+## Running a plan with a behavior tree
+
+In `samples/ai_planning/run_plan.blood`, the planner chooses an order for the work. The tree checks the battery before each action, reports the outcome and records why a step failed. The state for one rover belongs to its `Agent`. Several agents can share the same `Tree`.
+
+1. Create the blackboard keys and a `TreeSpec<Action, Condition>`. Use `behavior_tree.NoCondition` when every check reads the board.
+2. Add leaves with `spec.add`. A parent takes the indices of its children. Put its root index and name in `spec.trees`. The file form still accepts nested `child` and `children` nodes.
+3. Build with `Tree.build` or read JSON with `Tree.load`. Start a step with `agent.begin_step`, then read `next_order` until it gives `.None`. Answer each test before asking for more orders.
+4. For each start, keep the task until the action finishes, then call `report`. On a stop, cancel the work. A late report returns false. Use `start_trace` before the first step and `trace_text` to inspect the run.
+
 ## Workers and jobs
 
 The game brings the type of a task, and a worker is a number.
