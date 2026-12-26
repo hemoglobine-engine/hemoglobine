@@ -298,6 +298,14 @@ for i in 0..cars.cars.len() { if cars.cars[i].is_active { draw_car(i, cars.pose(
 - For a car near the player that must drive with real physics, call `set_guided(i, true)`. Then drive it with `vehicles.Driver` along `append_path_ahead`, and report its place with `guide` in each step. The other cars keep their distance to it.
 - A save does not need the cars. Call `fill` after a load.
 
+## Navigation across a large map
+
+`navigation_mesh.NavigationMesh.new` requests the whole map. To keep the geometry around a moving group, create the mesh with `navigation_mesh.NavigationMesh.streaming(config, low, high)` and call `mesh.set_active_area(from, to)` with the world-space rectangle around the group. Pass a tile budget to `mesh.update(sources, ground, budget)` each step. `mesh.waiting_tiles()` counts the work still queued in that rectangle.
+
+When the rectangle moves, tiles in the overlap keep their polygon IDs. Unloaded tiles lose their geometry and connections immediately. A path through one of them becomes stale. Each newly requested tile uses the latest sources, including any broken structures. The map still reserves a slot per tile. Choose the bounds and tile size accordingly.
+
+`samples/ai_planning` starts with a corridor containing both rovers’ endpoints and one tile of margin. If the detour needs more space, it opens the rest of the map before trying the route again.
+
 ## People on paths
 
 `pathfinding.PathFollowers` is the `Navigator` for people with an own goal each.
