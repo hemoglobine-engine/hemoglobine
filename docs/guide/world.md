@@ -40,6 +40,26 @@ screen.draw(editor, mut app.canvas, app.renderer.view, pointer)
 - Cmd+W and Cmd+Q end the game, also in the editor. Save before.
 - `samples/level_editor` shows all of this. There F1 opens the editor in each build.
 
+## Which games can edit a level?
+
+The Level panel becomes available after the running game answers `level` with its items. The Object panel then reads their properties with `level_item`. The two games with a root `level.json` share placement, transforms, hierarchy, layers, prefabs, undo, redo, recovery and save commands. Each game decides how a changed level affects play.
+
+| Project | Level commands | What works during play |
+|---|---|---|
+| [Starter](../../samples/starter/main.blood) and games created from it | [Rules game](../../modules/app/rules_game/rules_game.blood) registers 17 commands with `.Workbench`. The desktop editor owns selection. | Level and Object edits refresh the rules and picture. The game reads models and materials, terrain and foliage, particles, sound, timeline and saved Light settings. A game can opt into its own light. |
+| [Level Editor](../../samples/level_editor/main.blood) | Its custom loop registers all 18 with `.Game`. The extra `level_select` synchronizes selection with its F1 screen. | Level and Object edits update the five shape kinds, walls, exit and guard path. The new start position applies on restart. The sample uses its own sky and draws shapes. Its loop does not apply saved Light settings, fixtures, model materials, terrain, particles or timeline files. |
+| [Hills](../../samples/hills/cells.blood) | Open. No level commands. | The optional stream loads three display cells. The editor cannot change or save their contents. |
+| [Room](../../samples/room/main.blood) and [Country Roads](../../samples/country_roads/main.blood) | Open. No level commands. | Room reads a scene file and Country Roads reads a road network. Neither has a Level panel for editing that source. |
+| Forest, Mountains, Outpost, Crates, Driving, Tactics, Short Story, Hello and Widget Gallery | Open. No level commands. | These samples construct their scenes in code or use game-specific data. Project panels such as Assets, Material, Terrain, Particles and Timeline can open independently of support for those files in play. |
+
+The table covers the unprotected windowed samples. [Scene Objects](../../samples/scene_objects/main.blood) is a console example that parses an embedded scene. It has no editor connection.
+
+### Connect a custom loop
+
+Pass `level_commands.commands_for(.Workbench)` to `app.offer_commands` before `app.start`. Choose `.Game` when the game has a selection screen of its own. In the frame loop, pass each level command to [`level_commands.run`](../../modules/scenes/level_commands/level_commands.blood) with the editor and ground. Reply with `app.answer_text` or `app.refuse`. Report `level_commands.unsaved_changes(editor)` through `app.note_unsaved_changes`.
+
+Refresh collision shapes and paths before the next simulation step, including during a drag and its cancellation. The Level Editor sample checks for `PlayerStart`, `Exit` and `Guard` before accepting changes during play. An incomplete F1 draft can stay open while paused. Restore the missing item before saving or returning to play.
+
 ## Ground and water
 
 ```blood
