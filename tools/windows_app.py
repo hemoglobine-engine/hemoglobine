@@ -23,19 +23,66 @@ def check_image(path, dll):
         raise SystemExit(f"{path} must be a Windows x64 {'DLL' if dll else 'executable'}")
 
 
+def copy_missing(source, destination):
+    if not Path(destination).exists():
+        return shutil.copy2(source, destination)
+    return destination
+
+
+def write_icon(source, destination, work):
+    """Use PNG-compressed ICO entries for the small and large window icons."""
+    images = []
+    for side in (16, 32, 48, 256):
+        output = work / f"icon-{side}.png"
+        subprocess.run(["/usr/bin/sips", "-s", "format", "png", "-z", str(side),
+                        str(side), source, "--out", output], check=True)
+        pixels = output.read_bytes()
+        if (not pixels.startswith(b"\x89PNG\r\n\x1a\n") or len(pixels) < 24
+                or struct.unpack_from(">II", pixels, 16) != (side, side)):
+            raise SystemExit(f"Cannot resize {source} to {side} pixels")
+        images.append((side, pixels))
+    offset = 6 + 16 * len(images)
+    with destination.open("wb") as target:
+        target.write(struct.pack("<HHH", 0, 1, len(images)))
+        for side, pixels in images:
+            target.write(struct.pack("<BBBBHHII", side % 256, side % 256, 0, 0,
+                                     1, 32, len(pixels), offset))
+            offset += len(pixels)
+        for _, pixels in images:
+            target.write(pixels)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--program", type=Path, required=True, help="cross-linked .exe")
     parser.add_argument("--app", type=Path, required=True, help="new destination folder")
-    parser.add_argument("--assets", type=Path, required=True, help="game assets to install as Resources/assets")
+    sources = parser.add_mutually_exclusive_group(required=True)
+    sources.add_argument("--assets", type=Path, help="game assets to install as Resources/assets")
+    sources.add_argument("--project", type=Path, help="project folder, including assets and optional game data")
+    parser.add_argument("--quality", choices=("low", "medium", "high", "highest"))
+    parser.add_argument("--icon", type=Path, help="PNG for the Windows game window")
     parser.add_argument("--data", type=Path, action="append", default=[], help="game JSON file to place beside assets, repeat for each")
     parser.add_argument("--runtime", type=Path, help="redistributable x64 VCRUNTIME140.dll")
     args = parser.parse_args()
     destination = args.app.absolute()
     if destination.exists() or destination.is_symlink():
         parser.error(f"{destination} already exists")
-    if not args.assets.is_dir() or destination.resolve().is_relative_to(args.assets.resolve()):
-        parser.error("provide an assets directory outside the destination and keep the destination outside it")
+    project = args.project if args.project else args.assets.parent
+    assets = project / "assets" if args.project else args.assets
+    if not project.is_dir() or (args.assets and not assets.is_dir()):
+        parser.error("provide a game project or assets directory")
+    if destination.resolve().is_relative_to(assets.resolve()):
+        parser.error("keep the destination outside the assets directory")
+    if args.icon and (not args.icon.is_file() or args.icon.suffix.lower() != ".png"):
+        parser.error("choose an existing .png icon")
+    extra = []
+    if args.project:
+        for name in ("levels", "materials", "prefabs"):
+            folder = project / name
+            if folder.is_dir():
+                if destination.resolve().is_relative_to(folder.resolve()):
+                    parser.error(f"keep the destination outside {folder}")
+                extra.append(folder)
     if args.program.suffix.lower() != ".exe":
         parser.error("the program needs an .exe extension")
     data = {}
@@ -43,7 +90,11 @@ def main():
         if not item.is_file() or item.suffix.lower() != ".json" or item.name.lower() in data:
             parser.error(f"expected distinct game JSON files, check {item}")
         data[item.name.lower()] = item
-    terrain = args.assets.parent / "terrain.json"
+    if args.project:
+        for name in ("level.json", "kinds.json", "numbers.json"):
+            if (project / name).is_file():
+                data.setdefault(name, project / name)
+    terrain = project / "terrain.json"
     if terrain.is_file():
         data.setdefault("terrain.json", terrain)
     check_image(args.program, False)
@@ -67,7 +118,19 @@ def main():
             (stage / "Requirements.txt").write_text(
                 "Install the Microsoft Visual C++ x64 Redistributable for VCRUNTIME140.dll before starting the game.\n"
             )
-        shutil.copytree(args.assets, resources / "assets")
+        if assets.is_dir():
+            shutil.copytree(assets, resources / "assets")
+        else:
+            (resources / "assets").mkdir()
+        if args.project:
+            shutil.copytree(ROOT / "samples/hello/assets/fonts", resources / "assets/fonts",
+                            dirs_exist_ok=True, copy_function=copy_missing)
+        for folder in extra:
+            shutil.copytree(folder, resources / folder.name)
+        if args.quality:
+            (resources / "quality.txt").write_text(args.quality + "\n", encoding="utf-8")
+        if args.icon:
+            write_icon(args.icon, resources / "icon.ico", Path(work))
         for item in data.values():
             shutil.copy2(item, resources / item.name)
         if "terrain.json" in data:
