@@ -106,6 +106,8 @@ tools/pack_shaders.sh --verify out/PACK/compiled_shaders
 
 Pass `out/PACK/compiled_shaders` as `--compiled-shaders`. Keep the rest of the pack beside it for the Windows slot checks. The verifier builds from the current checkout and checks the content digests for the required Slang entries and linked Metal libraries. A missing, ambiguous, stale or damaged required entry fails verification. The offline `inventory.json` lists the resolved files, generated header names, entry points, expanded source digest and linked binary for each library. All four quality profiles share the pack. Quality and feature switches select passes, dimensions and settings at run time.
 
+The Mac pack includes one extra Metal kernel. `probe_grid_metal.slang` uses the shared lighting code with hardware triangle queries. It has a separate binding check and a linked library for Highest. The software probe remains available at every quality level and on devices without ray queries.
+
 The Mac profile merges the project's `shaders/` folder with the engine shaders. Declare each extra Slang library and the exact header strings supplied to `AppConfig.shader_files` and `shader_headers` in `shaders/libraries.json`. For example, a project that adds `tint.slang` can use
 
 ```json

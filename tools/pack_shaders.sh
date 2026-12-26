@@ -78,9 +78,9 @@ metal=("$output"/compiled_shaders/*.metal)
 spirv=("$output"/compiled_shaders/*.spv)
 rewritten=("$output"/vulkan/*.spv)
 # Two Metal-only framebuffer reads have separate blend entries for Vulkan.
-if [ "${#rewritten[@]}" -eq 0 ] || [ "$(( ${#rewritten[@]} + 2 ))" -ne "${#spirv[@]}" ] || [ "${#libraries[@]}" -eq 0 ] || [ "${#spirv[@]}" -eq 0 ] || [ "${#metal[@]}" -ne "${#spirv[@]}" ]; then
+if [ "${#rewritten[@]}" -eq 0 ] || [ "$(( ${#rewritten[@]} + 2 ))" -ne "${#spirv[@]}" ] || [ "${#libraries[@]}" -eq 0 ] || [ "${#spirv[@]}" -eq 0 ] || [ "${#metal[@]}" -ne "$(( ${#spirv[@]} + 1 ))" ] || [ ! -s "$output/libraries/probe_grid_metal.metal" ]; then
     echo "Incomplete shader pack in $output" >&2
     exit 1
 fi
 python3 -I tools/check_shader_slots.py "$output"
-echo "Compiled ${#libraries[@]} Metal libraries and validated ${#spirv[@]} Slang entry points for both targets plus ${#rewritten[@]} rewritten Vulkan modules in $output"
+echo "Compiled ${#libraries[@]} Metal libraries and validated ${#spirv[@]} Slang entry points for both targets, one Metal ray kernel and ${#rewritten[@]} rewritten Vulkan modules in $output"

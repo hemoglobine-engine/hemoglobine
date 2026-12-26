@@ -21,6 +21,37 @@ ProbeTriangle probe_triangle(uint face) {
     return probe_faces[face];
 }
 
+#if defined(PROBE_METAL_RAYS)
+// A TLAS carries static and moving triangle trees at instance indices
+// zero and one. Consume the same surface and light-owner data as probe_hit.
+[[vk::binding(7, 0)]] RaytracingAccelerationStructure probe_scene : register(t7);
+[[vk::binding(8, 0)]] StructuredBuffer<uint> probe_shadow_flags : register(t8);
+float probe_hit(float3 origin, float3 ray, float limit, bool shadow, uint owner, out uint face) {
+    RayDesc segment;
+    segment.Origin = origin;
+    segment.Direction = ray;
+    segment.TMin = 0.001;
+    segment.TMax = limit;
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
+    query.TraceRayInline(probe_scene, RAY_FLAG_NONE, 255, segment);
+    while (query.Proceed()) {
+        if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        uint tree = query.CandidateInstanceIndex();
+        uint primitive = query.CandidatePrimitiveIndex();
+        if (shadow) {
+            uint at = primitive + (tree == 0 ? 0 : uint(probe_inputs.counts.z));
+            if (probe_shadow_flags[at] == 0) continue;
+            ProbeTriangle t = probe_triangle(primitive | (tree << 31));
+            if (owner != 0 && asuint(t.emission.w) == owner) continue;
+        }
+        query.CommitNonOpaqueTriangleHit();
+    }
+    face = 0;
+    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return limit;
+    face = query.CommittedPrimitiveIndex() | (query.CommittedInstanceIndex() << 31);
+    return query.CommittedRayT();
+}
+#else
 // Two-sided Möller–Trumbore. No source for numerical tolerances.
 float probe_hit(float3 origin, float3 ray, float limit, bool shadow, uint owner, out uint face) {
     float3 inv = (step(0, ray) * 2 - 1) / max(abs(ray), 1e-9);
@@ -66,6 +97,7 @@ float probe_hit(float3 origin, float3 ray, float limit, bool shadow, uint owner,
     }
     return best;
 }
+#endif
 
 // A hit can be behind the camera, where no camera cluster or lamp tile
 // describes it. The probe lamp rows carry the holder id in first_tile.

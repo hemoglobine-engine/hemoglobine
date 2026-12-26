@@ -27,10 +27,22 @@ def signature(stage, name, slots):
     return stage, name, tuple(sorted(slots))
 
 
+def check_ray_kernel(functions):
+    # Metal alone supports the engine's hardware query bindings. Slang
+    # eliminates the two software BVH buffers when emitting this kernel.
+    expected = {(0, i, "StorageBuffer") for i in (3, 5, 8, 20)}
+    expected.update((0, i, "Uniform") for i in (6, 30))
+    expected.update((1, i, "StorageTexture") for i in (0, 1))
+    expected.add((0, 7, "AccelerationStructure"))
+    if functions != [signature("kernel", "trace_probes", expected)]:
+        sys.exit(f"Unexpected Metal hardware probe interface {functions}")
+
+
 def metal(folder):
     # Count separate functions with the same name across different libraries.
     entries, libraries = Counter(), defaultdict(set)
     entry = re.compile(r'^\[\[host_name\("(\w+)"\)\]\]\s+\[\[(vertex|fragment|kernel)\]\](.*)', re.M)
+    ray = []
     for path in (folder / "libraries").glob("*.metal"):
         for name, stage, line in entry.findall(path.read_text()):
             slots = []
@@ -40,11 +52,17 @@ def metal(folder):
                 # immediately before the parameter name and slot attribute.
                 qualifier = line[:match.start()].split()[-2]
                 kind = "SubpassData" if group == "color" else MSL_KINDS.get(qualifier)
+                if path.stem == "probe_grid_metal" and qualifier == "metal::raytracing::acceleration_structure<metal::raytracing::instancing>":
+                    kind = "AccelerationStructure"
                 if not kind:
                     sys.exit(f"{name}: unknown Metal {group} qualifier {qualifier}")
                 slots.append((SETS[group], int(slot), kind))
+            if path.stem == "probe_grid_metal":
+                ray.append(signature(stage, name, slots))
+                continue
             entries[signature(stage, name, slots)] += 1
             libraries[stage, name].add(path.stem)
+    check_ray_kernel(ray)
     return entries, libraries
 
 
@@ -227,7 +245,7 @@ def main():
                 print(f"{target} {stage} {name}: {slots}", file=sys.stderr)
         sys.exit("Unmatched shader slots")
     pairs, depth_only = check_pipelines(libraries, interfaces)
-    print(f"Matched {sum(msl.values())} Metal and SPIR-V entry points, "
+    print(f"Matched {sum(msl.values())} Metal and SPIR-V entry points, one Metal ray kernel, "
           f"{rewritten} Vulkan rewrites, {pairs} stage pairs and {depth_only} depth-only pipelines")
 
 
