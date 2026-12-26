@@ -24,6 +24,13 @@ Commit `0af00741` passed all 54 steps. This run included the three Windows x64 e
 
 With the packers at `bea07cdd`, the same Outpost executables and shader pack produced arm64 macOS and x64 Windows packages at High quality. The Mac property list and ad hoc signature passed validation. The assets, fonts, shader sources and quality files agreed across platforms. The compiled files matched the input pack, including all 135 SPIR-V files copied into the Windows folder. Windows still needs the Microsoft Visual C++ x64 Redistributable.
 
+## What the build missed
+
+Source review found two problems in the third checkpoint that the compiler and file comparisons could not catch.
+
+- The model packer released the CPU arrays before Room could build diffuse probes. The revised loader keeps first-level geometry for selected groups. The offline inspector now packs the models before extracting opaque triangles. On the distinct Room meshes it extracted 105,656 triangles and counted 2,378,840 bytes of retained CPU array data. This excludes allocator overhead, repeated scene instances and the GPU tree.
+- The Windows launcher used a POSIX parent-path helper for a native executable path. That could send the game to the root of the drive for its assets. It now derives `Resources` with Windows path rules. Earlier packed executables need a rebuild for this fix.
+
 ## Limits of these results
 
 The checks do not start games, open the editor, measure frame speed or exercise Windows hardware. They give no comparison of rendered frames, input or sound. The Metal compiler reports unused atomic return values in generated histogram code. Seven existing animal clip sets lack source records and are skipped by the module tool. The checks include a separate comparison of the protected paths. No unit tests run.
