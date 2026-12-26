@@ -334,6 +334,34 @@ let spark_styles = [effects_view.ParticleStyle { color: math.Vec3.new(14.0, 7.0,
 
 A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`, `draw_opaque`, `begin_scene_pass`, `draw_output`. `draw` calls all four on one thread. `begin_surface_pass` and `draw_light` are the two halves of `draw_opaque`. `prepare` takes the frame, because the workers record all passes of the engine there, up to the scene. So call each step once, and end the passes before you commit the frame.
 
+### GPU particles
+
+The `forest` sample accepts `--particles` for windblown pollen. Combine it with `--waves` to share the opaque depth copy.
+
+For bursts of lit billboards, include `gpu_particles` and `effects_view.gpu_particle_header()` in the app’s shader files and headers. Make one pool per scene with `effects_view.GpuParticles.new(app.renderer.gpu, app.shaders, 4096)?`. The capacity must be a power of two between 256 and 16384.
+
+```blood
+let burst = effects.GpuBurst {
+    origin: position, velocity: math.Vec3.new(0.0, 2.0, 0.0)
+    velocity_jitter: math.Vec3.new(1.0, 1.0, 1.0)
+    acceleration: math.Vec3.new(0.0, -9.81, 0.0), bounce: 0.3
+    curves: effects.ParticleCurves { opacity: effects.LifeCurve { end: 0.0 } }
+}
+let accepted = particles.emit(burst, 64)
+app.renderer.simulate_particles(mut particles, context.dt)
+let scene_pass = app.begin_scene_pass(context.frame, scene)
+app.draw_particles(scene_pass)
+```
+
+Emit as many bursts as needed, then call `simulate_particles` once before preparing shadows or surfaces. Keep the pool alive until the frame is submitted. Draw once in the open scene pass, after water if it should show through the particles. The simulation and sort have separate profiler rows. A custom frame calls `renderer.draw_particles(pass, prepared)`. The shortcut `renderer.draw` draws the scheduled pool automatically.
+
+- The GPU simulates position, velocity and lifetime. A circular pool replaces the oldest slots first. The return value of `emit` counts the births accepted this frame. Invalid inputs accept none.
+- `spread` is the half-width of a birth box. `velocity_jitter` is the range on either side of the base velocity per axis. The three life curves multiply radius, opacity and glow. Color is linear.
+- A negative `bounce` disables collision. Values from zero to one set restitution against this frame’s visible opaque surface. A single depth layer cannot see off-screen obstacles, hidden walls or other particles.
+- `soft_distance` fades the billboard where it meets an opaque surface. Particles share the depth copy with refractive water. Without water they need no extra color copy.
+- The GPU orders all visible particles in the pool from back to front, then draws them indirectly. Other transparent draws retain their position in the scene pass.
+- Call `particles.clear()` to reset the pool on its next update and `particles.free()` on level replacement. The CPU particle renderer remains available for streaks, rings and trails.
+
 ## Models from Blender or from a model pack
 
 1. In Blender, export the model as glTF Binary (`.glb`) with normals and texture coordinates, with images and without compression. A `.glb` or a `.gltf` of a model pack needs no change. A `.gltf` reads its other files from its own folder.
