@@ -12,6 +12,18 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def check_image(save, count):
+    # Every point lands at (x, y) and stores (x, y, 255, 255). Equality
+    # between worker settings alone would also accept the same wrong image.
+    image = save.read_bytes()
+    if len(image) != 256 * 256 * 4 or any(image[4 * count:]):
+        raise SystemExit(f"Unexpected image extent or uncleared pixels in {save.name}")
+    for i in range(count):
+        x, y = i % 256, i // 256
+        if image[4 * i:4 * i + 4] != bytes((x, y, 255, 255)):
+            raise SystemExit(f"Unexpected pixel at ({x}, {y}) in {save.name}")
+
+
 def capture(program, folder, count, trial, single, recording):
     env = os.environ.copy()
     env.pop("BLOOD_THREADS", None)
@@ -29,8 +41,10 @@ def capture(program, folder, count, trial, single, recording):
         raise SystemExit("The runtime ignored the one-worker setting")
     if int(result["draws" if recording else "rollers"]) != count or not save.stat().st_size:
         raise SystemExit(f"Incomplete capture for {save.name}")
-    if recording and (int(result["touched"]) != count or save.stat().st_size != 256 * 256 * 4):
-        raise SystemExit(f"Unexpected image coverage for {save.name}")
+    if recording:
+        if int(result["touched"]) != count:
+            raise SystemExit(f"Unexpected image coverage for {save.name}")
+        check_image(save, count)
     return result, save
 
 
