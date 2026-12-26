@@ -514,3 +514,9 @@ Check with tools/compendium_release.py --book ARCHIVE followed by the animal-mot
 | Hare | 1.300 s | -0.222 | 3.994 |
 
 The bear back side view shows the hind limbs folding before the nose reaches ground. In front view of the left release the shoulder rolls to the side by 0.95 s. The hare folds onto the belly and the ear comes to rest along the ground. The original forward attempt lost 95 mm backward and showed 17 TIME-4 pops. The deer still exceeded FEET-4 at the heel in the sixth trial.
+
+### Climbing and resisting the hold
+
+In `out/merge-grips-1` the rope ascent passed 13 body and 34 hand checks over 720 poses. Seven holds gave a peak contact error of 0.6844 mm, wrist drift of 0.0553 mm, extension of 95.02045% and maximum wrist speed of 6.013 m/s. The extra probes still report 180 same-side folds and 4,320 web contacts. WORK-7 sheets show the rising grip followed by the trailing hand. Draw the same cylinder used in the contact solve.
+
+The held partner reproduced both the clip and dependency record of `held-3`. In 2,025 poses 14 body and 14 hand checks passed. Wrist drift reached 0.00041 mm, angle error 0.00014 degrees and strain 0.91975. Each forearm contact is a measured 80 mm cylinder. The sheet shows the arms raised across the chest and face. A full captor mesh has yet to be checked here. No distinct digit crossings were found. The extra HAND-5 probes still show 12,150 web contacts up to 5.086 mm.
