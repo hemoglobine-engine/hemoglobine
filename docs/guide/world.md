@@ -150,7 +150,7 @@ app.present_scene(mut runner, move context, move scene_pass)
 - With a `Lake`, set `ground_view.Config.has_flat_water` to `false`.
 - Rain and snow fall only where the sky is open, up to about 16 m from `focus_point`. Under a roof the ground stays dry.
 - `App.begin_surface_pass` is for solid things that are no models. A pipeline for it needs `flat_renderer.SURFACE_COLOR_FORMATS` and `SCENE_DEPTH_FORMAT`, and its shader includes `flat_renderer_surface.slang`. `surface_output` is for what stands still. `moving_surface_output` also takes the movement on the screen, which `screen_motion` gives.
-- `samples/forest` shows all of this.
+- `samples/forest` shows all of this. Set `--props` to add [fallen trunks and boulders](../../samples/forest/assets/MATERIALS.md) with simple collision boxes.
 
 ### Refractive lakes
 
@@ -190,7 +190,7 @@ let surface_pass = app.draw_surfaces(context.frame, move shadow_pass)
 
 - A map stays as it is until the camera has moved far enough, the sun has moved, or a still model has changed. `begin_cascade` gives a pass only for a map that is drawn again. So the game draws only still things there. When one of them changes that only the game knows, it calls `app.renderer.renew_shadows()`.
 - The shadows reach 100 metres from the camera, or 1.6 times the distance from the camera to the focus point if that is more, up to 420. `app.renderer.shadow_distance` sets another distance. `ground_heights_near` takes the same number.
-- `samples/mountains` shows all of this on a ground of two kilometres.
+- `samples/mountains` shows all of this on a ground of two kilometres. Set `--props` to place [weathered rocks and cliff faces](../../samples/mountains/assets/MATERIALS.md) on the slopes.
 
 ### Paint the ground
 
