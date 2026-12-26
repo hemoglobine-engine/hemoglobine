@@ -136,6 +136,27 @@ def tuck(m, motion, rows):
     print(f"  R35 front knee {knee:.3f}°")
 
 
+def bridge(m, motion, rows):
+    frames, fps = motion["frames"], motion["fps"]
+    if motion["loop"] or not math.isclose((len(frames) - 1) / fps, .76 + .63, abs_tol=1e-6):
+        raise ValueError("JUMP-9: expected the lift and rear toe placement")
+    rear = []
+    for i, (f, row) in enumerate(zip(frames, rows)):
+        if not {"middle_03_l", "middle_03_r", "heel_l", "toe_l"} <= set(row["bones"]):
+            raise ValueError(f"JUMP-9: missing loaded hand or front print at frame {i}")
+        for s in ("_l", "_r"):
+            a, b, c = (f[j + s] for j in ("shoulder", "elbow", "wrist"))
+            if math.dist(a, c) > .98 * (math.dist(a, b) + math.dist(b, c)) + 1e-6:
+                raise ValueError(f"UPPER-1: overreached brace at frame {i}")
+        rear.append(m.knee_flexion_deg(f["hip_r"], f["knee_r"], f["ankle_r"]))
+    if not 118 <= max(rear) <= 129.0001 or "toe_r" not in rows[-1]["bones"]:
+        raise ValueError("R35: rear knee or trailing toe support")
+    front = max(math.dist(f[j], frames[0][j]) for j in ("heel_l", "ball_l", "toe_l") for f in frames)
+    if front > .005:
+        raise ValueError(f"FEET-1: drift at the front print {front}")
+    print(f"  R35 rear knee {max(rear):.3f}°, front print drift {1000 * front:.4f} mm")
+
+
 def stand_up(m, motion, rows):
     frames, fps = motion["frames"], motion["fps"]
     if motion["loop"] or not math.isclose((len(frames) - 1) / fps, .76 + .84 + .3, abs_tol=1e-6):
@@ -178,7 +199,7 @@ def main():
         sys.path.insert(0, str(unpack(args.book, Path(folder))))
         import measure
         for name in args.names:
-            key = "sit_ground" if name in ("sit_ground_rise", "sit_ground_stand", "sit_ground_tuck") else name
+            key = "sit_ground" if name in ("sit_ground_rise", "sit_ground_stand", "sit_ground_tuck", "sit_ground_bridge") else name
             source = json.loads((ANIMATION / "compendium" / f"{key}.json").read_bytes())
             if source != {"kind": "recovery", "action": key}:
                 parser.error(f"{name}: expected a recovery source")
@@ -194,6 +215,8 @@ def main():
                 stand_up(measure, motion, rows)
             if name == "sit_ground_tuck":
                 tuck(measure, motion, rows)
+            if name == "sit_ground_bridge":
+                bridge(measure, motion, rows)
 
 
 if __name__ == "__main__":
