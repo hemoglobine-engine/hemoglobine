@@ -33,7 +33,7 @@ float4 material_light_fs(MaterialLightVertex in) : SV_Target {
     return light;
 }
 
-struct BlendedVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float4 tangent : TANGENT; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; nointerpolation float opacity : OPACITY; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };
+struct BlendedVertex { float4 at : SV_Position; float3 position : POSITION; float3 normal : NORMAL; float4 tangent : TANGENT; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; nointerpolation float opacity : OPACITY; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; nointerpolation float3 scale : SCALE; };
 
 [shader("vertex")]
 BlendedVertex blended_material_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
@@ -47,6 +47,7 @@ BlendedVertex blended_material_vs(uint i : SV_VulkanVertexID, uint k : SV_Vulkan
     out.uv = corner.uv;
     out.tint = linear_tint(instance);
     out.opacity = instance.more.x;
+    out.scale = float3(length(float3(instance.x.x, instance.y.x, instance.z.x)), length(float3(instance.x.y, instance.y.y, instance.z.y)), length(float3(instance.x.z, instance.y.z, instance.z.z)));
     out.emissive = emissive_light(instance);
     out.flash = flash_color(instance);
     return out;
@@ -78,7 +79,7 @@ float4 blended_material_fs(BlendedVertex in, bool is_behind : SV_IsFrontFace) : 
     return color;
 }
 
-// The light passes through a thin pane of glass. So it goes straight on, and the back of the pane adds nothing. The part of the light that no side reflects gets the colour of the glass (Filament, "Lit model", `Ft`).
+// The part of the light that no side reflects gets the colour of the glass (Filament, "Lit model", `Ft`).
 [ForceInline] float3 passed_share(BlendedVertex in, BlendedPoint point, float3 to_eye) {
     float3 mirrored = mirrored_share(point.surface, to_eye);
     return diffuse_color(point.surface) * transmission_of(in.uv) * (1 - max(mirrored.r, max(mirrored.g, mirrored.b)));
@@ -90,11 +91,39 @@ float4 blended_material_fs(BlendedVertex in, bool is_behind : SV_IsFrontFace) : 
 // The share of what is behind that stays in the picture as it is. The rest comes from the mip levels, from the first of them on.
 [ForceInline] float3 kept_share(float3 passed, float level) { return passed * (1 - saturate(level)); }
 
+// KHR_materials_volume and the glTF Sample Renderer transmission model.
+// Follow the refracted ray through the authored thickness, then project
+// the exit into the opaque image. A zero thickness keeps the thin pane.
+struct ThroughGlass { float2 uv; float3 attenuation; float sample_share; };
+
+[ForceInline] ThroughGlass transmission_path(BlendedVertex in, BlendedPoint point, float3 to_eye) {
+    ThroughGlass path = { in.at.xy * view.size.zw, float3(1), 0 };
+    float thickness = thickness_of(in.uv);
+    if (thickness <= 0) return path;
+    float ior = material_data.thickness_ior.y;
+    if (ior <= 0) { path.attenuation = 0; return path; }
+    float3 refracted = refract(-to_eye, faceforward(point.surface.normal, -to_eye, point.surface.normal), 1.0 / ior);
+    float3 ray = refracted * thickness * in.scale;
+    float4 volume = material_data.attenuation_distance;
+    if (volume.w > 0) path.attenuation = pow(saturate(volume.rgb), float3(length(ray) / volume.w));
+    float4 clip = to_clip(in.position + ray);
+    if (clip.w <= 0) return path;
+    float2 uv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
+    // Fade at the viewport boundary to avoid smearing a clamped edge texel.
+    float2 edge = min(uv, 1 - uv) * view.size.xy;
+    path.sample_share = saturate(min(edge.x, edge.y));
+    path.uv = lerp(path.uv, uv, path.sample_share);
+    return path;
+}
+
 // Two draws take the place of a blend with one factor for each colour. The first gives what is behind the colour of the glass, and the second darkens it and adds the light of the glass. A glass without a colour needs only the second.
 [shader("fragment")]
 float4 glass_color_fs(BlendedVertex in, bool is_behind : SV_IsFrontFace) : SV_Target {
     BlendedPoint point = blended_point(in, is_behind);
-    float3 kept = lerp(float3(1), kept_share(passed_share(in, point, direction_to_eye(in.position)), level_behind(point)) * (1 - in.flash.a), point.opacity);
+    float3 to_eye = direction_to_eye(in.position);
+    ThroughGlass path = transmission_path(in, point, to_eye);
+    float3 kept = kept_share(passed_share(in, point, to_eye) * path.attenuation, level_behind(point)) * (1 - path.sample_share);
+    kept = lerp(float3(1), kept * (1 - in.flash.a), point.opacity);
     float most = max(kept.r, max(kept.g, kept.b));
     if (point.is_cut) discard;
     return float4(most > 0 ? kept / most : float3(1), 1);
@@ -105,11 +134,14 @@ float4 glass_material_fs(BlendedVertex in, bool is_behind : SV_IsFrontFace) : SV
     BlendedPoint point = blended_point(in, is_behind);
     float3 to_eye = direction_to_eye(in.position);
     ReflectedLight light = reflected_light(point.surface, to_eye, open_sky_over(point.surface.normal));
-    float3 passed = passed_share(in, point, to_eye);
+    ThroughGlass path = transmission_path(in, point, to_eye);
+    float3 passed = passed_share(in, point, to_eye) * path.attenuation;
     float level = level_behind(point);
-    float3 kept = kept_share(passed, level);
+    float3 sharp = kept_share(passed, level);
+    float3 kept = sharp * (1 - path.sample_share);
     float3 color = diffuse_color(point.surface) * (1 - transmission_of(in.uv)) * light.diffuse + light.shine;
-    if (level > 0) color += (passed - kept) * sample_mip(blurred_light, in.at.xy * view.size.zw, level - 1).rgb;
+    if (path.sample_share > 0) color += (sharp - kept) * sample_mip(opaque_light_copy, path.uv, 0).rgb;
+    if (level > 0) color += (passed - sharp) * sample_mip(blurred_light, path.uv, max(level - 1, 0.0)).rgb;
     float cover = 1 - max(kept.r, max(kept.g, kept.b));
     float4 glass = float4(misted(in.position, float4(color, cover)), cover);
     glass = fogged(with_instance_light(glass, own_light(in)), in.position) * point.opacity;

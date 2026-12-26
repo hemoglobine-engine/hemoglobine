@@ -43,7 +43,7 @@ These files must compile without an edit. So every public call that they use kee
 ## The renderer
 
 - `flat_renderer` grows. There is no second renderer. A model without maps looks as it did.
-- People are drawn first into the surface targets, in a pass with the two old targets only: normal `Rgba16F` and tint `Rgba8`. Everything else follows with the new targets for material and motion. Their cleared value means "as before".
+- People keep their separate two-target pass with normal `Rgba16F` and tint `Rgba8`. Other surfaces add material, motion and optics. Cleared material flags select the original two-target shading.
 - `flat_renderer_antialiasing.slang` joins the finished light with that of the frames before it, and brings it to the size of the window. It stands behind the scene pass, so glass, water and effects go through it too, and before the exposure, the lens and the film. The material target has a flag for what moves (`SURFACE_HAS_MOTION`) and one for what stands still (`SURFACE_STANDS_STILL`). Without both a pixel shows a person. There the shader looks at two places of the last picture, one for a person who stands still and one for a camera that follows, and takes more of the new frame. The light pass leaves the alpha of the light at 0, and what is drawn over it adds its cover. Light that is only added leaves no alpha, so the shader also compares the light with a copy from before the scene pass. Where something was drawn over the light, a pixel takes up to nine tenths of the new frame. Nothing else may write this alpha. Shining models have a pass of their own before the copy, because their motion is known.
 - What comes after the scene is one chain of pictures, in `finishing.blood`: the antialiasing, the exposure, the depth of field, the motion blur, the halo or the bloom, the table of the film and the output. Each pass takes the picture that the last one gave, and a part that is off has no pass and no textures. The exposure and the halo read the picture before the lens. The halo is on unless a game turns it off, and it keeps its look. A bloom takes its place when a game asks for one.
 - A slot of a shader has one owner. The table of slots stands here, and a new slot is added to it in the same commit.
@@ -76,13 +76,14 @@ These files must compile without an edit. So every public call that they use kee
 A model of version 3 of `docs/model_format.md` has real materials. Its surface goes into the same targets as the others, with the flag `SURFACE_HAS_MATERIAL` in the alpha of the material target. With the flag a surface follows "Physically Based Rendering in Filament", and without it nothing has changed. The calls are in `modules/rendering/model_renderer/materials.blood` and `material_draws.blood`.
 
 - Each draw binds its material directly, and there is no argument buffer. A worker binds only the textures of what it draws, no encoder has to name the textures of a whole group with `useResource`, and Vulkan can do the same.
-- A range of indices with a material costs at the most one pipeline, one cull mode, one offset into the numbers of its group, two samplers, one draw, and these textures: 4 for the surface, 1 for a mask in a shadow map or an outline, 2 for its own light, 5 for what is blended, 6 for glass. What the range before it has bound already is not bound again. Solid ranges that follow each other are one draw in a shadow map.
+- A material draw binds up to six maps for solid surfaces, one for masked shadows or outlines, two for emission, seven for blending and nine for glass. Each draw uses at most two material samplers. Consecutive ranges reuse unchanged bindings.
 - The light of a material needs no target. The ranges that have some are drawn a second time in the scene pass, where the light of the instances is added too. It counts as a share of `glow_strength`, like the glow of a model without materials.
 - Alpha mode `Mask` cuts out in the surface, in all shadow maps and in the outline. `Blend` and glass throw no shadow, like the panes of the older models.
 - What is blended goes from back to front by model, and not by range. A surface with two sides draws its back first.
 - Glass is drawn over what is behind it: one draw gives that the colour of the glass, and one adds what the glass reflects. Glass without a colour needs only the second. Slang cannot give Metal a blend with one factor for each colour, so it takes two.
 - Rough glass reads the mip levels of the light, which `RenderTargets.blurred_light` shows without the largest one. Only a frame with such glass makes them before the scene pass, and it draws the lights of the models in the pass `lights` before that. Glass behind rough glass is missing in what the front one blurs.
-- An opaque surface always reflects 4 % from above, or its own colour if it is a metal. The targets have no room for `KHR_materials_ior` and `KHR_materials_specular`. Only what is blended and glass use them.
+- The fifth target stores square-root encoded dielectric reflectance in RGB and grazing strength in alpha. Direct lighting, ambient lighting and reflections use these values. The default index of refraction of 1.5 gives 4% reflectance at normal incidence. Metals take their reflectance from base colour.
+- An authored thickness enables screen-space refraction. The shader projects the ray exit into the opaque light copy, mixes in rough mip levels and applies absorption over the ray length. At screen edges it fades back to the thin path. Off-screen objects and other panes are absent from that copy.
 
 ### Light from the surroundings
 
@@ -186,7 +187,7 @@ Fragment textures:
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
 | 0 | Opaque depth copy for soft particles | `effects_view` | `gpu_particles` |
-| 0, 1, 2, 4 | Depth, normal, tint, material of the surfaces | `flat_renderer` | `flat_renderer_surface`, for the light pass |
+| 0, 1, 2, 4, 5 | Depth, normal, tint, material and optics | `flat_renderer` | `flat_renderer_surface`, for lighting and reflections |
 | 3 | Light of the sky | `flat_renderer` | `flat_renderer_ambient`, for the light pass |
 | 0, 1, 2 | Depth, normal, picture of a decal | `flat_renderer` | `flat_renderer`, for decals |
 | 0, 1, 2 | Depth, normal, depth maps of the sky | `skylight` | `skylight` |
@@ -210,6 +211,8 @@ Fragment textures:
 | 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
 | 19, 36 | Still and moving shadows of the lamps, with a layer for each page of tiles | `lighting` | `flat_renderer` |
 | 20 | Exposure of the last frame | `flat_renderer` | `flat_renderer` |
+| 21, 22, 31 | Specular colour, thickness and specular strength | `model_renderer` | `materials` |
+| 23 | Full-resolution opaque light behind refractive glass | `flat_renderer` | `flat_renderer_materials` |
 | 24 to 29 | Maps of a material: base colour, normal, surface, occlusion, emission, transmission | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
 | 30 | Smaller mip levels of the light, behind rough glass | `model_renderer`, bound by `flat_renderer` | `flat_renderer_materials` |
 | 32, 33 | Still and moving shadows of the sun, with a layer for each cascade | `shadows` | `flat_renderer`, `lake` |
@@ -276,11 +279,11 @@ The sky uses these slots when a game supplies an atmosphere.
 | Fog in the picture | Fog 26 | Integrated scattering and transmittance 55 |
 | Lighting and scene | Air 25 | Sky 48, haze 49, transmittance 50, cloud shadows 58, cloud view 59 |
 
-These ranges are reserved, with the same numbers for vertex, fragment and compute. The materials use theirs, all but texture 31, and of those for probes the light from the surroundings uses buffers 23 and 24 and textures 40 and 41. What has a slot today keeps it until its owner moves it. The sizes of the ranges have no source: each has some room to grow.
+These ranges reserve the same numbers for vertex, fragment and compute. The light from the surroundings uses buffers 23 and 24 and textures 40 and 41. Existing slots stay with their owners until moved.
 
 | For | Buffers | Textures | Samplers |
 |---|---|---|---|
-| Materials | 16, 17 | 24 to 31 | 0, 1 |
+| Materials | 16, 17 | 21 to 31 | 0, 1 |
 | Cascades, beside the slots above | 19 | 34, 35 | 2 |
 | Clustered lamps, beside the slots above | | 37 to 39 | 3 |
 | Probes | 23, 24, diffuse grid 30 | 40, 41, diffuse colour 42, distance moments 43, reserved 44 to 47 | 4 |
@@ -288,7 +291,7 @@ These ranges are reserved, with the same numbers for vertex, fragment and comput
 | Fog volumes | 26, 27 | 52 to 55 | 6 |
 | Ambient occlusion and contact shadows | NearLight 28 | Previous visibility 56, current visibility 57 | 7 reserved |
 
-Textures 21 to 23 and from 60 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
+Textures from 60 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
 
 ## The editor
 
