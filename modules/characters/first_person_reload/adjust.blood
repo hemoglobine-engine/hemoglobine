@@ -14,17 +14,26 @@ priv const WORK_END: f32 = DEPART + COVER_REACH + BEFORE_AND_AFTER
 
 @derive(Copy) priv struct WorkHand {
     index: u64, palm: u32, site: u32, rest: compendium_hand.Frame
-    roll: f32 = 0.0, pivot: f32 = 0.0, tilt: f32 = 0.0
+    stroke: Option<NeckStroke> = .None
+    spin: f32 = 0.0, roll: f32 = 0.0, pivot: f32 = 0.0, tilt: f32 = 0.0
 }
 
 priv fn WorkHand.goal(h: WorkHand, rig: armature.Skeleton, pose: armature.Pose, time: f32) -> armature.Transform {
     let at = rig.site_at(pose, h.site)
     let mark = rig.sites[h.palm.to_u64()].local.p
+    if h.stroke is .Some(line) {
+        at.p = line.target(at, time)
+        mark = line.mark
+    }
     let share = minimum_jerk(1.0 - std.f32.abs(time - WORK_MIDDLE) * 2.0 / SIGNAL_HOLD)
     let wrist = fixed_palm(at, mark, h.rest, h.roll + share * h.pivot)
     // USE-3: the axis through the contact point remains fixed.
     let axis = wrist.turn(h.rest.thumb)
     let q = math.Quat.from_axis_angle(axis, h.tilt).mul(wrist.q).normalize_or_identity()
+    if h.stroke.is_some() {
+        // A fingertip contact can also roll about the finger itself.
+        q = math.Quat.from_axis_angle(q.mul_vec3(h.rest.fingers), h.spin).mul(q).normalize_or_identity()
+    }
     armature.Transform { p: at.p.sub(q.mul_vec3(mark)), q }
 }
 
@@ -66,7 +75,16 @@ priv fn WorkHand.reach(h: WorkHand, rig: armature.Skeleton, pose: armature.Pose,
     let target = h.goal(rig, pose, time)
     let x = if time < DEPART { reach_share((time - BEFORE_AND_AFTER) / COVER_REACH) }
         else { 1.0 - reach_share((time - DEPART) / COVER_REACH) }
-    reach_arc(start, target, shoulder, wrist_progress(start.p, target.p, shoulder, x))
+    let wrist = reach_arc(start, target, shoulder, wrist_progress(start.p, target.p, shoulder, x))
+    if h.stroke.is_some() {
+        // POSE-1. Pass the forearm through the neutral forward
+        // offer before turning the pad inward to touch the neck.
+        let q = compendium_hand.Frame.of(true, math.Vec3.ZERO, math.Vec3.NEG_Z, math.Vec3.NEG_X).wrist(h.rest).q
+        let a = start.q.slerp(q, x)
+        let b = q.slerp(target.q, x)
+        wrist.q = a.slerp(b, x).normalize_or_identity()
+    }
+    wrist
 }
 
 priv fn work_digits(hand: compendium_hand.Hand, rig: armature.Skeleton, time: f32, mut angles: [f32]) {
@@ -95,45 +113,57 @@ priv fn work_fit(body: compendium_run.Body, mut arms: Arms, base: [armature.Pose
     let touch = std.f32.round(ARRIVE * FRAMES_A_SECOND).to_u64()
     let release = std.f32.round(DEPART * FRAMES_A_SECOND).to_u64()
     let prods = [touch, peak, release, peak - touch / 2, release + touch / 2]
-    for tilt in [0.0f32, 10.0, -10.0, 20.0, -20.0, 30.0, -30.0] {
-        for k in 0..72 { for pivot in [0.0f32, 30.0, -30.0, 20.0, -20.0, 10.0, -10.0] {
-            if (task == "shout") != (pivot == 0.0) { continue }
-            let h = WorkHand { roll: k.to_f32() * std.f32.PI / 36.0, pivot: pivot * DEGREE, tilt: tilt * DEGREE, ..hand }
-            let rise = h.goal(rig, base[peak], WORK_MIDDLE).p.y - h.goal(rig, base[peak], ARRIVE).p.y
-            if (task == "adjust_belt" && rise <= 0.0) || (task == "adjust_strap" && rise >= 0.0) { continue }
-            let worst = 0.0f32
-            let fits = true
-            for j in prods {
-                let goal = h.reach(rig, base[j], j.to_f32() * STEP)
-                let angles = rig.angles_of(base[j])
-                rig.apply(angles, mut pose)
-                let (off, load, _) = stationary_arm(body, mut arms, h.index, mut angles, mut pose, goal)
-                miss = std.f32.min(miss, off)
-                if off >= EXACT { fits = false; break }
-                strain = std.f32.min(strain, load)
-                let amount = forearm_depth(body, pose, h.index)
-                depth = std.f32.min(depth, amount)
-                worst = std.f32.max(worst, load)
-                if worst > 1.0 || worst >= cost || amount > 0.01 * rig.bones[body.head.to_u64()].rest.y { fits = false; break }
-            }
-            if !fits { continue }
-            // Keep the real elbow spring in the full time-ordered trial.
-            arms.playing = true
-            arms.left_swing = compendium_hand.Swing {}
-            arms.right_swing = compendium_hand.Swing {}
-            arms.longest = 0.0
-            for j in 0..base.len() {
-                let goal = h.reach(rig, base[j], j.to_f32() * STEP)
-                let angles = rig.angles_of(base[j])
-                rig.apply(angles, mut pose)
-                let (off, load, _) = stationary_arm(body, mut arms, h.index, mut angles, mut pose, goal)
-                worst = std.f32.max(worst, load)
-                if off >= EXACT || worst > 1.0 || worst >= cost || arms.longest > REACH_SHARE || forearm_depth(body, pose, h.index) > 0.01 * rig.bones[body.head.to_u64()].rest.y { fits = false; break }
-            }
-            arms.playing = false
-            if fits { best = .Some(h); cost = worst }
-        } }
-        if tilt == 0.0 && best.is_some() { break }
+    // USE-10. A fingertip can approach a surface from the
+    // tangent plane to the inward normal. No bar pivot here.
+    let tilts: Vec<f32> = if hand.stroke.is_some() { [i.to_f32() * 5.0 for i in 0..=18] }
+        else { [0.0, 10.0, -10.0, 20.0, -20.0, 30.0, -30.0] }
+    // Numerical search bins for rotation about the finger axis.
+    let spins: Vec<f32> = if hand.stroke.is_some() { [0.0, -15.0, 15.0, -30.0, 30.0, -45.0, 45.0, -60.0, 60.0, -75.0, 75.0, -90.0, 90.0] } else { [0.0] }
+    for spin in spins {
+        for tilt in tilts {
+            for k in 0..72 { for pivot in [0.0f32, 30.0, -30.0, 20.0, -20.0, 10.0, -10.0] {
+                if (task == "shout" || task == "scratch_neck") != (pivot == 0.0) { continue }
+                let h = WorkHand { spin: spin * DEGREE, roll: k.to_f32() * std.f32.PI / 36.0, pivot: pivot * DEGREE, tilt: tilt * DEGREE, ..hand }
+                let rise = h.goal(rig, base[peak], WORK_MIDDLE).p.y - h.goal(rig, base[peak], ARRIVE).p.y
+                if (task == "adjust_belt" && rise <= 0.0) || (task == "adjust_strap" && rise >= 0.0) { continue }
+                let worst = 0.0f32
+                let fits = true
+                for j in prods {
+                    let goal = h.reach(rig, base[j], j.to_f32() * STEP)
+                    let angles = rig.angles_of(base[j])
+                    rig.apply(angles, mut pose)
+                    let (off, load, _) = stationary_arm(body, mut arms, h.index, mut angles, mut pose, goal)
+                    miss = std.f32.min(miss, off)
+                    if off >= EXACT { fits = false; break }
+                    strain = std.f32.min(strain, load)
+                    let amount = forearm_depth(body, pose, h.index)
+                    depth = std.f32.min(depth, amount)
+                    worst = std.f32.max(worst, load)
+                    if worst > 1.0 || worst >= cost || amount > 0.01 * rig.bones[body.head.to_u64()].rest.y { fits = false; break }
+                }
+                if !fits { continue }
+                // Keep the real elbow spring in the full time-ordered trial.
+                arms.playing = true
+                arms.left_swing = compendium_hand.Swing {}
+                arms.right_swing = compendium_hand.Swing {}
+                arms.longest = 0.0
+                for j in 0..base.len() {
+                    let goal = h.reach(rig, base[j], j.to_f32() * STEP)
+                    let angles = rig.angles_of(base[j])
+                    rig.apply(angles, mut pose)
+                    let (off, load, _) = stationary_arm(body, mut arms, h.index, mut angles, mut pose, goal)
+                    worst = std.f32.max(worst, load)
+                    if off >= EXACT || worst > 1.0 || worst >= cost || arms.longest > REACH_SHARE || forearm_depth(body, pose, h.index) > 0.01 * rig.bones[body.head.to_u64()].rest.y {
+                        fits = false
+                        break
+                    }
+                }
+                arms.playing = false
+                if fits { best = .Some(h); cost = worst }
+            } }
+            if tilt == 0.0 && best.is_some() { break }
+        }
+        if best.is_some() { break }
     }
     best ?? fail data_tables.make_error("$task USE-3: no reachable site ${hand.site}, wrist ${miss * 1000.0} mm, strain $strain, forearm depth ${depth * 1000.0} mm")
 }
@@ -143,6 +173,7 @@ fn body_signal(kit: authoring.Kit, request: SignalSource, table: str, clear: (ar
     let valid = match name {
         "adjust_belt" => request.left == "pocket_l" && request.right == "pocket_r"
         "adjust_strap" => request.left == "" && request.right == "chest"
+        "scratch_neck" => request.left == "" && request.right == "neck_r" && request.mark == "middle_tip"
         "shout" => request.left == "cheek_l" && request.right == ""
         _ => false
     }
@@ -168,9 +199,12 @@ fn body_signal(kit: authoring.Kit, request: SignalSource, table: str, clear: (ar
     }
     if request.right != "" {
         let h = WorkHand { index: arms.right, palm: rig.hands[r].palm, site: rig.site(request.right)?, rest: right.rest }
+        if name == "scratch_neck" { h.stroke = .Some(NeckStroke.of(rig, right, h.site)?) }
         hands.push(work_fit(body, mut arms, bases, h, name)?)
     }
-    let events: Vec<animation.Event> = if name == "shout" {
+    let events: Vec<animation.Event> = if name == "scratch_neck" {
+        [animation.Event { name: "scratch", time: ARRIVE + WORK_PAUSE }, animation.Event { name: "scratch_end", time: DEPART - WORK_PAUSE }]
+    } else if name == "shout" {
         [animation.Event { name: "inhale", time: BEFORE_AND_AFTER }, animation.Event { name: "shout", time: ARRIVE }, animation.Event { name: "shout_end", time: DEPART }]
     } else {
         [animation.Event { name: "grip", time: ARRIVE }, animation.Event { name: "pull", time: WORK_MIDDLE }, animation.Event { name: "release", time: DEPART }]
@@ -203,7 +237,12 @@ fn body_signal(kit: authoring.Kit, request: SignalSource, table: str, clear: (ar
         rig.apply(angles, mut pose)
         if i == std.f32.round(WORK_MIDDLE * FRAMES_A_SECOND).to_u64() && !clear(pose) { fail data_tables.make_error("RIG-8: $name digits cross at contact") }
         if time >= ARRIVE && time <= DEPART {
-            for h in hands { error = std.f32.max(error, rig.site_at(pose, h.palm).p.distance(rig.site_at(pose, h.site).p)) }
+            for h in hands {
+                let at = rig.site_at(pose, h.site)
+                let gap = if h.stroke is .Some(line) { rig.tip(pose, line.tip).distance(line.target(at, time)) }
+                    else { rig.site_at(pose, h.palm).p.distance(at.p) }
+                error = std.f32.max(error, gap)
+            }
         }
         for value in angles { clip.angles.push(value) }
         clip.roots.push(animation.Root {})
@@ -211,10 +250,48 @@ fn body_signal(kit: authoring.Kit, request: SignalSource, table: str, clear: (ar
     let report: Vec<str> = [
         "UPPER-8: $COVER_REACH s to site. USE-4: rest $WORK_PAUSE s before work. HAND-11: $DIGIT_DELAY s finger delay (NO SOURCE)"
         "UPPER-1: reach ${arms.longest * 100.0}%, wrist error ${miss * 1000.0} mm. GATE-14: forearm depth ${depth * 1000.0} mm"
-        "HAND-8: palm to named site ${error * 1000.0} mm. USE-3: peak strain $strain. Sites only, no independent garment or jaw."
+        "HAND-8: FK to named site ${error * 1000.0} mm. USE-3: peak strain $strain. Sites only, no independent garment or jaw."
         POLE_SOURCE
     ]
-    for h in hands { report.push("USE-3: site ${h.site}, roll ${h.roll / DEGREE}, tilt ${h.tilt / DEGREE}, pivot ${h.pivot / DEGREE}") }
+    for h in hands { report.push("USE-3: site ${h.site}, roll ${h.roll / DEGREE}, tilt ${h.tilt / DEGREE}, pivot ${h.pivot / DEGREE}, finger spin ${h.spin / DEGREE}") }
+    for h in hands { if h.stroke is .Some(line) {
+        report.push("HAND-2: right middle tip to neck. ${line.passes} passes of ${line.length * 1000.0} mm over $SIGNAL_HOLD s.")
+    } }
     let is_solved = miss < EXACT && strain <= 1.0 && error <= PALM_SKIN && arms.longest <= REACH_SHARE && arms.error < EXACT && depth <= 0.01 * rig.bones[body.head.to_u64()].rest.y
     Palms { clip: move clip, report: move report, is_solved }
+}
+
+// WORK-2. Scratch along the spine of the named neck segment. The
+// stroke stays one measured fingertip radius short of either joint.
+// UPPER-8 computes a reach time from its length and pad width. Take
+// as many complete traversals as fit inside the UPPER-7 fidget.
+@derive(Copy) pub struct NeckStroke {
+    pub mark: math.Vec3, pub tip: u32, pub length: f32, pub passes: u64
+}
+
+pub fn NeckStroke.of(rig: armature.Skeleton, right: compendium_hand.Hand, site: u32) -> NeckStroke fails { data_tables.DataError } {
+    let middle = right.digits[2]
+    let tip = middle.bones[2]
+    let angles = rig.rest_angles()
+    work_digits(right, rig, WORK_MIDDLE, mut angles)
+    let pose = rig.rest_pose()
+    rig.apply(angles, mut pose)
+    let mark = pose.global[right.wrist.to_u64()].inverse().point(rig.tip(pose, tip))
+    let at: view armature.Site = rig.sites[site.to_u64()]
+    let up = at.local.turn(math.Vec3.Y)
+    let above = rig.bones[rig.bone("neck_02")?.to_u64()].offset.sub(at.local.p).dot(up)
+    let below = at.local.p.dot(up)
+    let length = 2.0 * (std.f32.min(above, below) - middle.radius)
+    if length <= 0.0 { fail data_tables.make_error("HAND-2: neck site has no space for the middle pad") }
+    let seconds = reach_seconds(length, 2.0 * middle.radius)
+    if seconds <= 0.0 || seconds > SIGNAL_HOLD { fail data_tables.make_error("UPPER-8: invalid stroke time $seconds") }
+    NeckStroke { mark, tip, length, passes: std.f32.floor(SIGNAL_HOLD / seconds).to_u64() }
+}
+
+pub fn NeckStroke.target(line: NeckStroke, site: armature.Transform, time: f32) -> math.Vec3 {
+    let progress = std.f32.clamp((time - ARRIVE - WORK_PAUSE) / SIGNAL_HOLD, 0.0, 1.0) * line.passes.to_f32()
+    let current = std.f32.floor(progress)
+    let phase = minimum_jerk(progress - current)
+    let x = if current.to_u64() % 2 == 0 { 0.5 - phase } else { phase - 0.5 }
+    site.p.add(site.turn(math.Vec3.Y).scale(line.length * x))
 }
