@@ -570,3 +570,9 @@ For deer, hare and goose keep the measured prints and fold the supporting chains
 The game requests a non-looping additive call when the goose spots a stranger. The eye and bill are fixed to the same head bone. UPPER-4 gives a small look of 20 degrees, already used by the feeding look-up. UPPER-5 gives the quick head speed as three degrees per second per degree of excursion. TIME-11 smoothstep has a 1.5 peak derivative, giving a half-second each way. Check every head channel and every unaffected bone through the animator's additive operation. The gesture uses no invented jaw joint or sound.
 
 In `low-rest-4`, three 3.75 s cycles per rig gave 2,025 poses each. The lowest supported deer stance dropped 345.49 mm with a 3.637 mm shin clearance, following a first trial at 289.75 mm. The hare lowered 59.87 mm and the goose 109.21 mm. Print drift stayed under 0.015 mm. All three are supported crouches with the head up. Each stayed planted and repeated exactly. For the call, a full 20 degree pitch reached the stop during grazing. Use the available RIG-5 excursion at the grazing posture, 17.80524 degrees. Check that independently from the stored feeding clip.
+
+In `call-02` the stored call and its replays at two starting phases over stand, alert, graze, chew, walk and run stayed within 0.000011 radians of the independently sampled channel targets. Feeding no longer cuts off the movement.
+
+## WORK-2 preening on the left
+
+Use the dorsal surface of the measured folded left wing as the cleaning target. FEET-8 and O14 give the FABRIK solve for the neck chain. RIG-5 bounds each swing and twist. Apply the UPPER-8 reach clock to the actual length and width of the covered area, with TIME-11 minimum jerk on the two strokes. Synchronize whole strokes with one UPPER-6 breath. Check contact with the physical wing at all keys, intervals and loop boundaries.
