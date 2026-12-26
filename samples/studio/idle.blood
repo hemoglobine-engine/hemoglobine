@@ -3,9 +3,12 @@ namespace studio
 fn compile_idle(rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
     let source = data_tables.open_table(path)?
     let kind = source.text("kind")?
-    if kind != "idle" && kind != "limp_stand" { fail data_tables.make_error("$path: expected a standing source") }
+    let collect = kind == "collect_self"
+    let duration = if collect { source.number("seconds")? } else { compendium_run.STANDING_SECONDS }
+    if collect && (name != "gather" || duration <= 0.0) { fail data_tables.make_error("$path: invalid recovery clock") }
+    if !collect && kind != "idle" && kind != "limp_stand" { fail data_tables.make_error("$path: expected a standing source") }
     source.finish()?
-    record_idle(rig, table, name, true, kind == "limp_stand", if flag("--trace") { folder } else { "" })?
+    record_idle(rig, table, name, !collect, kind == "limp_stand", if flag("--trace") { folder } else { "" }, duration, collect)?
 }
 
 // UPPER-7. The 20 second observation ends mid-breath. Only a full period can loop.
@@ -20,11 +23,25 @@ fn write_idle(assets: str, path: str, loops: bool) needs { std.sys.Stdio, std.sy
     std.sys.Fs.write(path, data)?
 }
 
-priv fn record_idle(rig: armature.Skeleton, table: str, name: str, loops: bool, hurt: bool = false, folder: str = "") -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+priv fn record_idle(rig: armature.Skeleton, table: str, name: str, loops: bool, hurt: bool = false, folder: str = "", span: f64 = compendium_run.STANDING_SECONDS, collect: bool = false) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
     let body = compendium_run.Body.of(rig)?
     let gait = body.walk_gait(0.0, table)?
     let stand = compendium_run.Standing {}
-    let seconds = if loops { compendium_run.IDLE_PERIOD } else { compendium_run.STANDING_SECONDS }
+    let seconds = if loops { compendium_run.IDLE_PERIOD } else { span }
+    if collect {
+        // UPPER-6 [U10]. Catch a breath at hard effort on the supplied
+        // action clock. No speedup to squeeze in a complete breath.
+        // UPPER-7. Support reaches the middle between the ankles at
+        // the end of this brief adjustment.
+        stand.breaths_per_minute = 38.0
+        stand.inhale_share = 0.52
+        stand.volume = 2.9
+        stand.support = (compendium_run.STANDING_SECONDS/2.0 - 7.5)/2.0/compendium_run.STANDING_SECONDS
+        stand.advance(-seconds)
+        stand.breath = 0.0
+        stand.volume = breath_travel(body, gait, stand, seconds, 1.0/LEAST_RATE)?
+        std.sys.Stdio.eprintln("UPPER-6: 38 breaths/min, 52% inhale, 2.9 volume target, RIG-5 permits ${stand.volume} times resting travel")
+    }
     let step = 1.0 / LEAST_RATE
     let clip = animation.Clip {
         name: name.clone(), skeleton: rig.name.clone(), loops
@@ -53,4 +70,36 @@ priv fn record_idle(rig: armature.Skeleton, table: str, name: str, loops: bool, 
     check_idle(body, clip)?
     std.sys.Stdio.eprintln("$name: ${clip.count} frames over $seconds seconds, both feet planted")
     (clip.encode(), inside && overlaps.len() == 0)
+}
+
+// UPPER-6 gives volume ratios and resting displacements. On an
+// articulated spine those ratios are only a target for the markers.
+// Fit one gain for the whole breath, respecting RIG-5 on all five
+// joints at every key. Never clamp a crest or change the rate.
+priv fn breath_travel(body: compendium_run.Body, gait: compendium_run.WalkGait, initial: compendium_run.Standing, seconds: f64, step: f64) -> f64 fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let (lo, hi) = (1.0f64, initial.volume)
+    let count = std.f64.round(seconds/step).to_u64() + 1
+    for attempt in 0..=24 {
+        let stand = initial.clone()
+        let gain = if attempt == 0 { hi } else { (lo+hi)/2.0 }
+        stand.volume = gain
+        let within = true
+        for _ in 0..count {
+            let angles = rig.angles_of(stand.pose(body, gait)?)
+            for joint in body.spine {
+                let bone: view armature.Bone = rig.bones[joint.to_u64()]
+                if rig.swing_share(angles, bone) > 1.0 { within = false }
+                for index in bone.dofs {
+                    if index == armature.NONE { continue }
+                    let d = index.to_u64()
+                    if angles[d] < rig.dofs[d].lo || angles[d] > rig.dofs[d].hi { within = false }
+                }
+            }
+            if !within { break }
+            stand.advance(step)
+        }
+        if within { lo = gain; if attempt == 0 { break } } else { hi = gain }
+    }
+    lo
 }
