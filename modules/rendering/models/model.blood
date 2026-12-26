@@ -90,12 +90,22 @@ priv fn resolve_lod_end(x: f32, gone: f32) -> f32 { if x <= 0.0 || x > gone { go
 
 priv fn has_tag(d: [u8], at: u64, tag: [u8; 4]) -> bool { at + 8 <= d.len() && d[at] == tag[0] && d[at + 1] == tag[1] && d[at + 2] == tag[2] && d[at + 3] == tag[3] }
 
-priv fn decompress(file: [u8]) -> Option<Vec<u8>> {
+// Include the inflater's output allowance when reserving a streamed file.
+priv const INFLATE_SLACK: u64 = 64
+
+pub fn model_inflate_bytes(file: [u8]) -> Option<u64> {
     if file.len() < 80 || file[0] != 66 || file[1] != 79 || file[2] != 68 || file[3] != 50 && file[3] != 51 { return .None }
     let size = std.bytes.load_u32_le(file, 68).to_u64()
-    let options = std.compress.deflate.Options { max_out: size + 64, size_hint: size }
+    if size < 40 { return .None }
+    .Some(size + INFLATE_SLACK)
+}
+
+priv fn decompress(file: [u8]) -> Option<Vec<u8>> {
+    let limit = model_inflate_bytes(file)?
+    let size = limit - INFLATE_SLACK
+    let options = std.compress.deflate.Options { max_out: limit, size_hint: size }
     let .Some(raw) = (try std.compress.deflate.inflate_zlib(file[72..], options)).ok() else { return .None }
-    if raw.len() != size || size < 40 { .None } else { .Some(raw) }
+    if raw.len() != size { .None } else { .Some(raw) }
 }
 
 pub fn Model.decode(name: str, file: [u8], share: f32) -> Option<Model> {
@@ -108,6 +118,8 @@ pub fn Model.decode(name: str, file: [u8], share: f32) -> Option<Model> {
     let nl = bytes.read_count()
     let ns = bytes.read_count()
     let nw = bytes.read_count()
+    // Reject impossible counts before allocating any drawing arrays.
+    if !bytes.has_room(nl * 8 + nv * 29 + ns * 36 + nw * 40) { return .None }
     let from: Vec<f32> = []
     for _ in 0..nl { from.push(bytes.read_f32()) }
     let counts: Vec<u64> = []
@@ -159,11 +171,17 @@ pub fn Model.decode(name: str, file: [u8], share: f32) -> Option<Model> {
     let levels: Vec<Lod> = []
     bytes.offset = p_index
     for l in 0..nl {
+        if !bytes.has_room(counts[l] * each) { return .None }
         levels.push(Lod { start: from[l], first_index: index.len(), index_count: counts[l] })
-        for k in 0..counts[l] { index.push(read_index(bytes.data, bytes.offset + k * each, wide)) }
+        for k in 0..counts[l] {
+            let vertex = read_index(bytes.data, bytes.offset + k * each, wide)
+            if vertex.to_u64() >= nv { return .None }
+            index.push(vertex)
+        }
         bytes.offset += counts[l] * each
     }
 
+    if !bytes.has_room(ns * 36 + nw * 40) { return .None }
     let lines: Vec<LodLine> = Vec.with_capacity(ns)
     for _ in 0..ns {
         let a = bytes.read_vec3().sub(mid)
@@ -192,13 +210,17 @@ pub fn Model.decode(name: str, file: [u8], share: f32) -> Option<Model> {
     if bytes.offset + 4 <= size {
         let groups = bytes.read_count()
         for _ in 0..groups {
+            if !bytes.has_room(12) { return .None }
             let number = bytes.read_count().to_u32()
             let rule = bytes.read_count().to_u32()
             let walls: Vec<u32> = []
-            for _ in 0..bytes.read_count() { walls.push(bytes.read_count().to_u32()) }
+            let count = bytes.read_count()
+            if !bytes.has_room(count * 4) { return .None }
+            for _ in 0..count { walls.push(bytes.read_count().to_u32()) }
             pieces.push(Piece { group: number, visibility_rule: rule & 3, role: rule >> 2, walls })
         }
         if groups > 0 {
+            if !bytes.has_room(ns + nw) { return .None }
             for k in 0..ns { lines[k].group = bytes.data[bytes.offset + k] }
             for k in 0..nw { panes[k].group = bytes.data[bytes.offset + ns + k] }
             bytes.offset += ns + nw
@@ -207,30 +229,28 @@ pub fn Model.decode(name: str, file: [u8], share: f32) -> Option<Model> {
             bytes.offset += 4
             let count = bytes.read_count()
             cast = .Some(Lod { start: 0.0, first_index: index.len(), index_count: count })
-            for k in 0..count { index.push(read_index(bytes.data, bytes.offset + k * each, wide)) }
+            if !bytes.has_room(count * each) { return .None }
+            for k in 0..count {
+                let vertex = read_index(bytes.data, bytes.offset + k * each, wide)
+                if vertex.to_u64() >= nv { return .None }
+                index.push(vertex)
+            }
             bytes.offset += count * each
         }
         if has_tag(bytes.data, bytes.offset, [84, 73, 78, 84]) {
             bytes.offset += 4
             let count = bytes.read_count()
+            if !bytes.has_room(count * 4) { return .None }
             for k in 0..count { tints.push(std.bytes.load_u32_le(bytes.data, bytes.offset + k * 4)) }
             bytes.offset += count * 4
         }
         if has_tag(bytes.data, bytes.offset, [80, 65, 82, 84]) {
             bytes.offset += 4
-            for _ in 0..bytes.read_count() {
-                let long = bytes.read_count()
-                parts.push(std.text.from_utf8_lossy(bytes.data.view_of()[bytes.offset..bytes.offset + long]))
-                bytes.offset += long
-            }
+            for _ in 0..bytes.read_count() { parts.push(bytes.read_text()?) }
         }
         if has_tag(bytes.data, bytes.offset, [84, 69, 88, 67]) {
             bytes.offset += 4
-            for _ in 0..bytes.read_count() {
-                let length = bytes.read_count()
-                texture_files.push(std.text.from_utf8_lossy(bytes.data.view_of()[bytes.offset..bytes.offset + length]))
-                bytes.offset += length
-            }
+            for _ in 0..bytes.read_count() { texture_files.push(bytes.read_text()?) }
             if bytes.offset + levels.len() * (texture_files.len() + 1) * 4 + nv * 8 > size { return .None }
             for level in levels {
                 let first_index = level.first_index
