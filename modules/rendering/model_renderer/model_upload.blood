@@ -12,17 +12,29 @@ priv fn read_model(folder: str, name: str) -> models.Model needs { std.sys.Fs } 
 }
 
 pub fn prepare_models(group: str, folder: str, names: [str]) -> PreparedModels needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
-    prepare_streamed_models(group, folder, names, std.u64.MAX, 0, { _ => true })?
+    prepare_files(group, folder, names, std.u64.MAX, std.u64.MAX, 0, { _ => true })?
 }
 
-// Keep the ordinary packer and file rules. Check the requesting stream's
-// ticket between phases. A single file already being decoded can finish.
+// Keep ticket checks on the caller's thread. A retired request can finish
+// its current batch of at most Tasks.width() files before stopping.
 pub fn prepare_streamed_models(group: str, folder: str, names: [str], mip_bytes: u64, ticket: u64, current: |u64| -> bool from {}) -> PreparedModels needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
+    prepare_files(group, folder, names, mip_bytes, std.num.max(std.tasks.Tasks.width(), 1), ticket, current)?
+}
+
+// The ordinary loader keeps one parallel batch for all models and one for
+// all maps. Streamed batches preserve file order for the placement indices.
+priv fn prepare_files(group: str, folder: str, names: [str], mip_bytes: u64, batch: u64, ticket: u64, current: |u64| -> bool from {}) -> PreparedModels needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
     if !current(ticket) { fail platform.GpuError { message: "Model load cancelled" } }
     if group.is_empty() || names.is_empty() { fail platform.GpuError { message: "The streamed model group needs a name and at least one model" } }
-    let results = std.tasks.par_map_dynamic(names, 1, { name => try { read_model(folder, name)? } })
     let meshes: Vec<models.Model> = []
-    for result in move results { meshes.push(result?) }
+    let first: u64 = 0
+    while first < names.len() {
+        if first > 0 && !current(ticket) { fail platform.GpuError { message: "Model load cancelled" } }
+        let end = first + std.num.min(batch, names.len() - first)
+        let results = std.tasks.par_map_dynamic(names[first..end], 1, { name => try { read_model(folder, name)? } })
+        for result in move results { meshes.push(result?) }
+        first = end
+    }
     if !current(ticket) { fail platform.GpuError { message: "Model load cancelled" } }
     let files = material_texture_files(meshes)?
     let images: Vec<TextureImage> = []
@@ -30,7 +42,14 @@ pub fn prepare_streamed_models(group: str, folder: str, names: [str], mip_bytes:
     // Charge complete decoded mip chains including DDS headers. Load one
     // file at a time under an explicit cap to limit temporary decode memory.
     if mip_bytes == std.u64.MAX {
-        images = load_textures(folder, files)?
+        first = 0
+        while first < files.len() {
+            if !current(ticket) { fail platform.GpuError { message: "Model load cancelled" } }
+            let end = first + std.num.min(batch, files.len() - first)
+            let loaded = load_textures(folder, files[first..end])?
+            if first == 0 { images = move loaded } else { images.append_move(move loaded) }
+            first = end
+        }
     } else {
         for file in files {
             if !current(ticket) { fail platform.GpuError { message: "Model load cancelled" } }
