@@ -1,0 +1,243 @@
+namespace first_person_reload
+
+// TASK: a one-handed thrust. Use the assigned grip and the actual tip.
+// The victim supplies a single scene contact, not a collision volume.
+@derive(std.Json) pub struct ThrustSource {
+    pub kind: str, pub item: str, pub grip: str, pub mark: str, pub target: str
+    pub x: f32, pub y: f32, pub z: f32, pub nx: f32, pub ny: f32, pub nz: f32
+}
+
+pub struct Thrust {
+    pub clip: animation.Clip, pub report: Vec<str>, pub is_solved: bool
+    pub handle: math.Vec3
+}
+
+pub fn ThrustSource.site(s: ThrustSource) -> math.Vec3 { math.Vec3.new(s.x, s.y, s.z) }
+pub fn ThrustSource.normal(s: ThrustSource) -> math.Vec3 { math.Vec3.new(s.nx, s.ny, s.nz).normalize_or_zero() }
+
+// UPPER-13. A light action using the long ends of the warning and
+// attack intervals and one frame at 30 Hz for the contact pause.
+// TIME-4. Four samples per 60 Hz interval resolve the deceleration
+// into contact instead of jumping immediately to a frozen pose.
+const THRUST_RATE: f32 = 4.0 * FRAMES_A_SECOND
+const THRUST_STEP: f32 = 1.0 / THRUST_RATE
+const WIND: f32 = 0.2
+const THRUST: f32 = 0.4
+const IMPACT: f32 = 1.0 / 30.0
+const CYCLE: f32 = 1.2
+const RETURN: f32 = CYCLE - WIND - THRUST - IMPACT
+const DELAY_LEGS: f32 = 2.0 / 25.0 // POSE-5; arm first for a thrust [U26]
+
+// UPPER-12. End the approach at 70% of the arc. Take the first
+// whole degree inside the 30-60° allowance so f32 FK cannot
+// put the measured follow-through outside it. Peak at midrange.
+const FOLLOW: f32 = 31.0
+const TOTAL_ARC: f32 = FOLLOW / (1.0 - 0.70)
+const APPROACH: f32 = TOTAL_ARC - FOLLOW
+const BLADE_PEAK: f32 = (0.60 + 0.70) * 0.5
+const HIT: f32 = 0.45 // UPPER-13 [U32]: readable as the main danger
+const DRIVE: f32 = 0.25 // HIT - WIND, 60 intervals at THRUST_RATE
+
+// The two halves of minimum jerk meet at the maximum speed, with
+// zero velocity at both ends and continuous acceleration at the peak.
+priv fn arc_speed(u: f32) -> f32 {
+    let peak = BLADE_PEAK * TOTAL_ARC / APPROACH
+    if u <= peak { 2.0 * peak * minimum_jerk(u / (2.0 * peak)) }
+    else { 1.0 - 2.0 * (1.0 - peak) * minimum_jerk((1.0 - u) / (2.0 * (1.0 - peak))) }
+}
+
+priv fn blade_angle(time: f32) -> f32 {
+    if time <= 0.0 || time >= CYCLE { return -FOLLOW }
+    if time < WIND { return std.f32.lerp(-FOLLOW, -APPROACH, minimum_jerk(time / WIND)) }
+    if time < HIT { return std.f32.lerp(-APPROACH, 0.0, arc_speed((time - WIND) / DRIVE)) }
+    if time <= HIT + IMPACT { return 0.0 }
+    if time < CYCLE - RETURN { return FOLLOW * minimum_jerk((time - HIT - IMPACT) / (THRUST - DRIVE)) }
+    std.f32.lerp(FOLLOW, -FOLLOW, minimum_jerk((time - (CYCLE - RETURN)) / RETURN))
+}
+
+@derive(Copy) priv struct BladeArc {
+    target: math.Vec3, inward: math.Vec3, bend: math.Vec3, tip: math.Vec3, turn: math.Quat, radius: f32
+}
+
+priv fn BladeArc.of(source: ThrustSource, tip: armature.Transform, radius: f32, roll: u64) -> BladeArc {
+    let inward = source.normal().neg()
+    let up = math.Quat.from_axis_angle(inward, 2.0 * std.f32.PI * roll.to_f32() / TILT_WAYS.to_f32()).mul_vec3(math.Vec3.Y)
+    let turn = compendium_run.turn_onto(tip.turn(math.Vec3.NEG_Z), tip.turn(math.Vec3.Y), inward, up)
+    let bend = up.sub(inward.scale(inward.dot(up))).normalize_or_zero()
+    BladeArc { target: source.site(), inward, bend, tip: tip.p, turn, radius }
+}
+
+// Thrust [U26]. The tangent is the authored site normal at impact.
+// The turn radius is the blade's own measured length on this model.
+priv fn BladeArc.at(path: BladeArc, time: f32) -> armature.Transform {
+    let angle = blade_angle(time) * DEGREE
+    let tip = path.target.add(path.inward.scale(path.radius * std.f32.sin(angle))).add(path.bend.scale(path.radius * (1.0 - std.f32.cos(angle))))
+    armature.Transform { p: tip.sub(path.turn.mul_vec3(path.tip)), q: path.turn }
+}
+
+@derive(Copy) priv struct Strike {
+    path: BladeArc, hold: HeldBar, place: animation.Root, knee: f64
+}
+
+priv fn attack_poses(body: compendium_run.Body, gait: compendium_run.WalkGait, knee: f64) -> Vec<Vec<f32>> fails { data_tables.DataError } {
+    let low: Option<compendium_run.LowStance> = if knee > 0.0 { .Some(compendium_run.LowStance.at(gait, knee, body.sheet.arm_hang_out)) } else { .None }
+    let stand = compendium_run.Standing {}
+    let count = std.f32.round((CYCLE + 2.0 * BEFORE_AND_AFTER) * THRUST_RATE).to_u64()
+    let poses: Vec<Vec<f32>> = []
+    for i in 0..=count {
+        // UPPER-12, POSE-5: the legs follow the right arm by two frames
+        // at 25 Hz. Apply the UPPER-7 transfer for the whole swing and
+        // impact, so the transfer speed peaks after the working wrist.
+        let time = i.to_f32() * THRUST_STEP - BEFORE_AND_AFTER - DELAY_LEGS
+        let load = if time <= WIND { 0.0f32 } else if time < CYCLE - RETURN { (time - WIND) / (THRUST + IMPACT) }
+        else { std.f32.max(0.0, (CYCLE - time) / RETURN) }
+        stand.support = load.to_f64() * (compendium_run.STANDING_SECONDS / 2.0 - 7.5) / compendium_run.STANDING_SECONDS
+        let pose = if low is .Some(stance) { stance.loaded(body, gait, stand)? } else { stand.pose(body, gait)? }
+        poses.push(body.rig.angles_of(pose))
+        stand.advance(THRUST_STEP.to_f64())
+    }
+    move poses
+}
+
+priv fn strike_from(body: compendium_run.Body, bases: [Vec<f32>], knee: f64, mut arms: Arms, holds: [HeldBar], source: ThrustSource, tip: armature.Transform, radius: f32) -> Strike fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let pose = rig.rest_pose()
+    let limb: view armature.Limb = rig.limbs[arms.right]
+    let reach = arm_length(rig, limb) * REACH_SHARE
+    let target = source.site()
+    let (nearest, least) = (std.f32.INFINITY, std.f32.INFINITY)
+    let farthest: u64 = 0
+    let min_strain = std.f32.INFINITY
+    let clear_wrist: u64 = 0
+    let clear_arm: u64 = 0
+    let positions: u64 = if knee > 0.0 { 72 } else { 1 }
+    for face in 0..positions {
+        let yaw = face.to_f32() * std.f32.PI / 36.0 // use.py stand
+        for j in 0..=25 {
+            // USE-5 use.py stand, from the far end of the 30 mm grid.
+            let distance = 0.03 * (30 - j).to_f32()
+            let place = animation.Root { x: target.x + std.f32.sin(yaw) * distance, z: target.z + std.f32.cos(yaw) * distance, yaw }
+            let cost = std.f32.INFINITY
+            let best: Option<Strike> = .None
+            let contact = std.f32.round((BEFORE_AND_AFTER + HIT) * THRUST_RATE).to_u64()
+            let trial = bases[contact].clone()
+            place.place(rig, mut trial)
+            rig.apply(trial, mut pose)
+            let shoulder = pose.global[limb.root.to_u64()].p
+            for i in 0..TILT_WAYS {
+                let path = BladeArc.of(source, tip, radius, i)
+                for hold in holds {
+                    let extent = path.at(HIT).point(hold.wrist.p).distance(shoulder)
+                    nearest = std.f32.min(nearest, extent / reach)
+                    if extent > reach { continue }
+                    let probes: u64 = 0
+                    let worst = 0.0f32
+                    let fits = true
+                    for t in [HIT, WIND, CYCLE - RETURN, 0.0f32, CYCLE, HIT + IMPACT, -BEFORE_AND_AFTER, CYCLE + BEFORE_AND_AFTER] {
+                        let at = std.f32.round((t + BEFORE_AND_AFTER) * THRUST_RATE).to_u64()
+                        let angles = bases[at].clone()
+                        place.place(rig, mut angles)
+                        rig.apply(angles, mut pose)
+                        let goal = path.at(t).mul(hold.wrist)
+                        if goal.p.distance(pose.global[limb.root.to_u64()].p) > reach { fits = false; break }
+                        let miss = arms.reach(rig, arms.right, mut angles, mut pose, goal)
+                        least = std.f32.min(least, miss)
+                        if miss > EXACT { fits = false; break }
+                        clear_wrist += 1
+                        if !clear_forearm(rig, pose, arms, arms.right, body.sheet.height.to_f32()) { fits = false; break }
+                        clear_arm += 1
+                        let wrist = arms.right_rest.at(pose.global[limb.end.to_u64()])
+                        worst = std.f32.max(worst, wrist.wrist_angles(pose.global[limb.root.to_u64()].p, pose.global[limb.joint.to_u64()].p).strain())
+                        min_strain = std.f32.min(min_strain, worst)
+                        if worst > 1.0 || worst >= cost { fits = false; break }
+                        probes += 1
+                        farthest = std.num.max(farthest, probes)
+                    }
+                    let score = worst + compendium_hand.fourth(hold.pivot / 30.0)
+                    if fits && score < cost {
+                        best = .Some(Strike { path, hold, place, knee })
+                        cost = score
+                    }
+                }
+            }
+            if best is .Some(hit) { return hit }
+        }
+    }
+    fail data_tables.make_error("UPPER-1/3: ${source.kind}, ${holds.len()} grips, nearest / reach $nearest. Wrist miss ${least * 1000.0} mm. Wrist $clear_wrist, arm $clear_arm. Min strain $min_strain. Max $farthest passing probes")
+}
+
+pub fn thrust(kit: authoring.Kit, source: ThrustSource, table: str, name: str, clear: (armature.Pose) -> bool) -> Thrust needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if source.kind != name || (name != "stab" && name != "stab_low") || source.item != "knife" || source.mark != "tip" || source.target != "victim.chest" { fail data_tables.make_error("Unrecognized thrust site") }
+    let rig: view armature.Skeleton = kit.rig
+    let tool: view grip.Prop = kit.props[kit.prop(source.item)?]
+    let right = compendium_hand.Hand.of(rig, "r")?
+    let holds: Vec<HeldBar> = []
+    let handle = HandlePlan.of(right, tool, source.grip, false)?
+    let hand_pose = rig.rest_pose()
+    for pick in grips_for(right, rig, tool, source.grip)? {
+        // HAND-6. Exactly perpendicular box faces can fall short of
+        // 90 degrees after FK. Keep a skin allowance across the handle.
+        if pick.grasp.most_opposed * handle.width >= -PALM_SKIN { continue }
+        let closed = rig.rest_angles()
+        right.write(rig, pick.digits, mut closed)
+        rig.apply(closed, mut hand_pose)
+        if clear(hand_pose) { holds.push(pick) }
+    }
+    if holds.is_empty() { fail data_tables.make_error("HAND-6: no stable opposed face pair clear of digit crossings on ${source.grip}") }
+    let tip = tool.point(source.mark)?
+    let blade = tool.shapes[2]
+    let radius = std.f32.max(blade.a.distance(tip.p), blade.b.distance(tip.p))
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let (l, r) = (kit.hand("l")?, kit.hand("r")?)
+    let arms = Arms.of(rig, l, r)?
+    let knee = if source.kind == "stab_low" { 135.0f64 } else { 0.0f64 }
+    let bases = attack_poses(body, gait, knee)?
+    let fit = strike_from(body, bases, knee, mut arms, holds, source, tip, radius)?
+    let count = bases.len()
+    let end = (count - 1).to_f32() * THRUST_STEP
+    let wrist = fit.hold.wrist
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false, step: THRUST_STEP, width: rig.dofs.len(), count, angles: [], roots: []
+        events: [animation.Event { name: "strike", time: BEFORE_AND_AFTER + HIT }]
+        held: [held_prop(source.item, r, 0.0, end, wrist.inverse())]
+        contacts: [animation.Contact { foot: 0, from: 0.0, to: end }, animation.Contact { foot: 1, from: 0.0, to: end }]
+    }
+    let pose = rig.rest_pose()
+    let limb: view armature.Limb = rig.limbs[arms.right]
+    let (miss, error, depth, worst) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let (lost, crossing, skin): (u64, u64, u64) = (0, 0, 0)
+    arms.playing = true
+    for i in 0..count {
+        let angles = bases[i].clone()
+        fit.place.place(rig, mut angles)
+        right.write(rig, fit.hold.digits, mut angles)
+        rig.apply(angles, mut pose)
+        let path = fit.path.at(i.to_f32() * THRUST_STEP - BEFORE_AND_AFTER)
+        let off = arms.reach(rig, arms.right, mut angles, mut pose, path.mul(wrist), THRUST_STEP)
+        error = std.f32.max(error, off)
+        rig.apply(angles, mut pose)
+        if (i == 0 || i == std.f32.round((BEFORE_AND_AFTER + HIT) * THRUST_RATE).to_u64()) && !clear(pose) { skin += 1 }
+        if !clear_forearm(rig, pose, arms, arms.right, body.sheet.height.to_f32()) { crossing += 1 }
+        let frame = arms.right_rest.at(pose.global[limb.end.to_u64()])
+        worst = std.f32.max(worst, frame.wrist_angles(pose.global[limb.root.to_u64()].p, pose.global[limb.joint.to_u64()].p).strain())
+        let actual = pose.global[right.wrist.to_u64()].mul(wrist.inverse())
+        miss = std.f32.max(miss, actual.point(tip.p).distance(path.point(tip.p)))
+        let g = right.grasp(rig, pose, wrist, tool, handle.part)
+        if !g.valid() { lost += 1 }
+        depth = std.f32.max(depth, std.f32.max(g.depth, g.skin_depth))
+        for value in angles { clip.angles.push(value) }
+        clip.roots.push(animation.Root {})
+    }
+    let report: Vec<str> = [
+        "UPPER-12: arm first, legs ${DELAY_LEGS * 1000.0} ms later. Tip arc ${radius * 1000.0} mm radius, $TOTAL_ARC degrees, $FOLLOW past target"
+        "UPPER-13: light, wind-up $WIND s, swing $THRUST s, freeze $IMPACT s, return $RETURN s. Contact $HIT s after onset"
+        "USE-5: feet at ${fit.place.x}, ${fit.place.z}. UPPER-15 knee target ${fit.knee} degrees (zero for standing)"
+        "UPPER-1/3: ${arms.longest * 100.0}% reach, wrist miss ${error * 1000.0} mm. $crossing forearm crossings"
+        "HAND-8: ${source.item}.${source.mark} to ${source.target} trajectory, maximum error ${miss * 1000.0} mm. USE-3 peak strain $worst"
+        "HAND-5/6: maximum depth ${depth * 1000.0} mm, $lost failed holds, $skin endpoints with RIG-8 digit crossings"
+        POLE_SOURCE
+    ]
+    let is_solved = crossing == 0 && worst <= 1.0 && arms.longest <= REACH_SHARE && error <= EXACT && arms.error < EXACT && miss <= PALM_SKIN && lost == 0 && skin == 0
+    Thrust { clip: move clip, report: move report, is_solved, handle: palm_at(rig, r, wrist) }
+}
