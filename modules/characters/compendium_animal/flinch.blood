@@ -1,0 +1,159 @@
+namespace compendium_animal
+
+// UPPER-14, POSE-5. Reuse the reaction clock from the upright
+// body. The brisket is the surface below the bear's chest. Its
+// lever points down instead of up. Keep all supports on their prints.
+@derive(std.Json) pub struct Blow { pub kind: str, pub direction: str }
+
+priv fn follow(rig: armature.Skeleton, mut pose: armature.Pose, pivot: u64, end: u64, delta: math.Vec3) {
+    let vector = rig.bones[end].rest.sub(rig.bones[pivot].rest)
+    let target = rig.bones[end].rest.add(delta).sub(pose.global[pivot].p)
+    let world = math.Quat.from_rotation_arc(vector.normalize_or_zero(), target.normalize_or_zero())
+    let parent = rig.bones[pivot].parent
+    pose.local[pivot] = pose.global[parent.to_u64()].q.conjugate().mul(world)
+    rig.globals_under(mut pose, pivot.to_u32())
+}
+
+pub fn reaction(rig: armature.Skeleton, source: Blow, name: str) -> (animation.Clip, f32, f32, f32) fails { data_tables.DataError } {
+    let direction = match source.direction {
+        "back" => math.Vec3.Z
+        "forward" => math.Vec3.NEG_Z
+        "left" => math.Vec3.NEG_X
+        _ => fail data_tables.make_error("Unknown bear reaction")
+    }
+    if name != "flinch_${source.direction}" { fail data_tables.make_error("Inconsistent UPPER-14 request") }
+    let legs = [Leg.paw(rig, "hind_l", false)?, Leg.paw(rig, "hind_r", false)?, Leg.paw(rig, "front_l", true)?, Leg.paw(rig, "front_r", true)?]
+    let chest = rig.bone("chest")?.to_u64()
+    let neck = rig.bone("neck")?.to_u64()
+    let head = rig.bone("head")?.to_u64()
+    let neutral = rig.rest_pose()
+    let mark = rig.site_at(neutral, rig.site("brisket")?).p
+    let radius = 0.0f32
+    for cap in rig.capsules {
+        if cap.bone.to_u64() == legs[2].hoof { radius = std.f32.max(radius, std.f32.max(cap.ra,cap.rb)) }
+    }
+    if radius <= 0.0 { fail data_tables.make_error("UPPER-14: need a measured front paw") }
+    // RIG-5. Find the largest of these displacements that still
+    // permits all four fixed prints inside the ankle swing cones.
+    let (base, _, _, _) = quiet(rig, "idle")?
+    let (lo, hi) = (0.0f32, radius)
+    loop {
+        let (clip, miss, gap) = hit_clip(rig, name, legs, direction, radius, mark, chest, neck, head)
+        let valid = miss < 0.0001 && gap >= 0.0
+        let angles = rig.rest_angles()
+        for i in 0..clip.count {
+            for j in 0..clip.width { angles[j] = clip.angles[i*clip.width+j] }
+            rig.clamp(mut angles)
+            for j in 0..clip.width {
+                if angles[j] != clip.angles[i*clip.width+j] { valid = false }
+            }
+        }
+        if valid && keeps_prints(rig, base, clip) {
+            if radius == hi || hi-lo < 0.0001 { return (move clip, radius, miss, gap) }
+            lo = radius
+        } else { hi = radius }
+        if hi < 0.0001 { fail data_tables.make_error("UPPER-14: no reaction fits these supports") }
+        radius = if hi-lo < 0.0001 { lo } else { (lo+hi)/2.0 }
+    }
+}
+
+priv fn hit_clip(rig: armature.Skeleton, name: str, legs: [Leg], direction: math.Vec3, radius: f32, mark: math.Vec3, chest: u64, neck: u64, head: u64) -> (animation.Clip, f32, f32) {
+    let neutral = rig.rest_pose()
+    let step = 1.0f64 / 120.0 // same samples as the UPPER-14 upright solve
+    let count = std.f64.round(compendium_run.FLINCH_SECONDS/step).to_u64()+1
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false, step: step.to_f32()
+        width: rig.dofs.len(), count, angles: [], roots: []
+        events: [animation.Event { name: "hit", time: 0.0 }], contacts: [], held: []
+    }
+    for leg in legs { clip.contacts.push(animation.Contact { foot: leg.support, from: 0.0, to: clip.duration() }) }
+    let poses: Vec<armature.Pose> = []
+    let targets: Vec<Step> = []
+    // UPPER-14. Before the follow-through the neck and the blades
+    // should be able to counter the hit without changing length.
+    // For a sagittal hit the two lines intersect in the pivot. For
+    // side hits, rotate parallel to the blades through the neck.
+    let shoulder = legs[2].root
+    let blade = rig.bones[shoulder].parent.to_u64()
+    let a = rig.bones[neck].rest
+    let b = rig.bones[blade].rest
+    let u = rig.bones[head].rest.sub(a)
+    let v = rig.bones[shoulder].rest.sub(b)
+    let pivot = if direction.x == 0.0 {
+        a.add(u.scale(b.sub(a).cross(v).x / u.cross(v).x))
+    } else { a }
+    let axis = if direction.x == 0.0 { math.Vec3.X } else { math.Vec3.new(0.0,v.y,v.z).normalize_or_zero() }
+    let lever = axis.cross(mark.sub(pivot)).dot(direction)
+    for i in 0..count {
+        let t = i.to_f64()*step
+        let pose = neutral.clone()
+        let amount = compendium_run.recoil(t)*radius/lever
+        let tilt = armature.from_rotation_vector(axis.scale(amount))
+        pose.local[chest] = tilt
+        let arm = pivot.sub(rig.bones[chest].rest)
+        pose.root = pose.root.add(arm.sub(tilt.mul_vec3(arm)))
+        rig.globals(mut pose)
+        for j in 0..4 {
+            let leg = legs[j]
+            if leg.fore {
+                let blade = rig.bones[leg.root].parent.to_u64()
+                follow(rig, mut pose, blade, leg.root, direction.scale(radius*compendium_run.recoil(t-compendium_run.FOLLOW)))
+            }
+            targets.push(Step { at: rig.bones[leg.hoof].rest, fold: 0.0, planted: true })
+        }
+        // POSE-7. The head moves on the neck's arc. Apply the
+        // delayed displacement in the plane tangent to that arc.
+        let normal = u.normalize_or_zero()
+        let tangent = direction.sub(normal.scale(normal.dot(direction))).normalize_or_zero()
+        follow(rig, mut pose, neck, head, tangent.scale(radius*compendium_run.recoil(t-2.0*compendium_run.FOLLOW)))
+        // The scapula has no twist channel. Resolve its joint
+        // limits before the chain below it reaches for a fixed pad.
+        let fitted = rig.angles_of(pose)
+        rig.clamp(mut fitted)
+        rig.apply(fitted, mut pose)
+        poses.push(move pose)
+        clip.roots.push(animation.Root {})
+    }
+    let (_, error, space) = solve(rig, legs, poses, targets, mut clip, 0.0, false)
+    (move clip, error, space)
+}
+
+// FEET-1. Test the actual additive operation over a whole minute
+// of standing. Try the two handovers of weight first. The remaining
+// positions include each stored breath and sway. Keep the 0.1 mm
+// FEET-7 budget for the base and the layer between their keys.
+priv fn keeps_prints(rig: armature.Skeleton, base: animation.Clip, clip: animation.Clip) -> bool {
+    let mask = animation.Mask.full(rig)
+    let reference = rig.rest_angles()
+    let layer = rig.rest_angles()
+    let angles = rig.rest_angles()
+    let rest = rig.rest_pose()
+    let pose = rig.rest_pose()
+    clip.sample(0.0, mut reference)
+    let previous = [rig.site_at(rest, i.to_u32()).p for i in 0..rig.sites.len()]
+    let bound = 0.005f32-2.0*0.0001
+    for key in 0..base.count-1 {
+        let index = if key == 1 { (base.count-1)/2 } else if key == (base.count-1)/2 { 1u64 } else { key }
+        for foot in rig.feet { for site in foot.points {
+            previous[site.to_u64()] = rig.site_at(rest, site).p
+        } }
+        for i in 1..clip.count {
+            for j in 0..clip.width {
+                angles[j] = base.angles[index*base.width+j]
+                layer[j] = clip.angles[i*clip.width+j]
+            }
+            animation.additive_layer(rig, mut angles, layer, reference, mask, 1.0)
+            rig.apply(angles, mut pose)
+            for foot in rig.feet { for site in foot.points {
+                let target = rig.site_at(rest, site).p
+                let at = rig.site_at(pose, site).p
+                if at.distance(target) > bound { return false }
+                // UPPER-14. No support reaches the onset speed
+                // during the hit or the return to the base pose.
+                if at.distance(previous[site.to_u64()]) > 0.1*clip.step { return false }
+                previous[site.to_u64()] = at
+            } }
+        }
+    }
+    true
+}

@@ -350,3 +350,13 @@ The standing checker now reads two supports for birds and four for the quadruped
 ## Goose wing slot
 
 The wings slot selects the upperarm_l and upperarm_r subtrees. Keep the base clip in charge of body movement and foot contacts. Apply the same P16 and BEAST-11 signals as the full-body beat and level glide, respectively. The two full-body outputs rebuilt byte for byte. In 4,800 samples the largest change to any channel outside those subtrees was zero. All 28 comparisons passed. WORK-7 front at 0.036 s shows the low tips and stationary trunk. Side at 0.054 s shows the folded ends pointing back in wings_beat and no change in wings_held. The 14 Hz songbird reference clock remains a retarget on this rig. The goose action slot plays its own rate and does not itself supply a species measurement.
+
+## Bear additive reactions
+
+The three directional hits take the UPPER-14 reaction clock of the upright solver. The chest hit is at the brisket. Follow with both forelimbs after one POSE-5 frame, the head after two, and keep all four prints. The hit event is at time zero. The paw surface supplies an upper bound on displacement. Fit the actual lever and amplitude inside the skeleton constraints.
+
+The first side hit slipped 22.35 mm after angle conversion. Solving the scapula before reaching for the print fixed that at the keys, but additive playback over the idle still slipped as much as 36.91 mm. Check each interior key against every base pose using animation.additive_layer. FEET-1 alone then missed a sole speed of 0.10648 m/s. Adding the UPPER-14 speed test reduced the side displacement to 22.801 mm. Forward and back use 26.203 and 21.277 mm.
+
+Use Studio animal-motion --creature bear --fps 240 on each reaction file alone and with --over pointing to the built bear idle. Use --start at 0, 2.5, 10 and 12.5 seconds to cover each end of a weight transfer. Pass those 15 exports to tools/compendium_reaction.py --book with the recorded archive. This checks a full additive layer on a moving standing base. It leaves walking, mirroring, the gameplay blend ramp and terrain for the animator pass.
+
+All 171 checks passed across 2,175 samples. Maximum drift was 4.68915 mm, peak sole speed 0.08481 m/s and minimum support margin 194.8042 mm. The isolated chest curve was within 0.163 mm of the independent TIME-11 evaluation. The --faults option caught a frozen head, displaced paw and shifted brisket. WORK-7 front at 0.125 s shows the left hit moving the muzzle to the viewer's right. Side at 0.125 and 0.317 s shows the two opposite reactions returning without a step. The two sets of forefeet coincide in side view. Use their separate world tracks.
