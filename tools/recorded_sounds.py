@@ -22,6 +22,7 @@ SOUNDS = [
     ("outpost", "wood", BREAK, "bfh1_wood_hit_01.ogg", 16000, 0, 0, 0),
     ("outpost", "stone", BREAK, "bfh1_rock_hit_01.ogg", 16000, 0, 0, 0),
     ("outpost", "break", BREAK, "bfh1_wood_breaking_01.ogg", 16000, 0, 0, 0),
+    ("outpost", "rubble", BREAK, "bfh1_rock_breaking_01.ogg", 16000, 0, 0, 0),
     ("forest", "trees", "forest-ambience", "Forest_Ambience.mp3", 22050, 6, 13, 1),
     ("forest", "rain", "rain-loopable", "1.ogg", 22050, 3, 10, 1),
     ("forest", "shore", "beach-ocean-waves", WAVE, 22050, 0, 4, 0.5),
