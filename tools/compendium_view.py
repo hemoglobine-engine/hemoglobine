@@ -654,6 +654,40 @@ def thrust_report(motion, clip, trace=None):
     check_digit_mesh(motion)
 
 
+def radio_report(motion, clip):
+    from measure import angle_deg
+    frames = motion["frames"]
+    if not clip["loops"] or not math.isclose(3 * (clip["count"] - 1) * clip["step"],
+                                              len(frames) / motion["fps"], rel_tol=1e-6):
+        raise ValueError("WORK-5: expected three complete handset cycles")
+    item, = clip["held"]
+    grip, = motion["holds"]
+    if (item["prop"] != "handset" or grip["hand"] != "r" or grip["thing"] != "handset_0"
+            or grip["from"] != 0 or grip["to"] != len(frames) - 1):
+        raise ValueError("HAND-8: expected a continuous right handset grip")
+    chest = pocket = direction = worst = face = 0
+    for frame in frames:
+        marks = frame["marks"]
+        if set(frame["things"]) != {"handset_0"}:
+            raise ValueError("HAND-5: missing handset solid")
+        box = frame["things"]["handset_0"]["box"]
+        mic = marks["microphone"]
+        delta = sub(mic, box[0])
+        surface = max(abs(dot(axis, delta)) - half for axis, half in zip(box[1:4], box[4]))
+        face = max(face, abs(surface))
+        chest = max(chest, math.dist(mic, marks["target"]))
+        pocket = max(pocket, math.dist(marks["palm"], marks["pocket"]))
+        direction = max(direction, angle_deg(marks["axis"], sub(marks["mouth"], mic)))
+        worst = max(worst, wrist_strain(frame, "l"), wrist_strain(frame, "r"))
+    print(f"HAND-8: microphone to chest {1000*chest:.5f} mm, to handset surface {1000*face:.5f} mm. "
+          f"Mouth direction {direction:.5f} degrees. Left palm to pocket {1000*pocket:.5f} mm.")
+    print(f"USE-3: peak wrist strain {worst:.5f}.")
+    if max(chest, face, pocket) > .002 or direction > 2 or worst > 1:
+        raise ValueError("HAND-8: lost handset alignment, pocket contact or wrist clearance")
+    box_turns(motion, 1)
+    check_digit_mesh(motion)
+
+
 def optical_report(motion, clip):
     from measure import angle_deg
     frames = motion["frames"]
@@ -931,7 +965,8 @@ def main():
     wrench = clip["name"] == "wrench"
     optics = clip["name"] == "binoculars"
     thrust = clip["name"] in ("stab", "stab_low", "stab_behind", "stab_behind_low")
-    world = thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
+    radio = clip["name"] == "radio_talk"
+    world = radio or thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
     if args.body and not thrust:
         parser.error("--body requires a thrust clip")
     if args.trace and not thrust:
@@ -954,6 +989,8 @@ def main():
             thrust_report(motion, clip, args.trace)
             if args.body:
                 thrust_balance(motion, args.body)
+        elif radio:
+            radio_report(motion, clip)
         elif optics:
             optical_report(motion, clip)
         elif wrench:
