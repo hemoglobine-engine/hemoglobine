@@ -64,6 +64,14 @@ In Starter and other `rules_game` projects with `kinds.json` and `numbers.json` 
 
 Review and confirmation both decode the textures the model will use. Embedded material maps must end in `.dds` and resolve relative to the model folder. Shared material maps resolve relative to the project root. The model needs tangents for a shared material and texture coordinates for its maps. Saving a material decodes its maps. Normal, metallic and roughness, occlusion and transmission maps require linear DDS data. A terrain pair needs an sRGB BC7 `_height.dds` and a linear BC7 `_roughness.dds` with the same stem. Before renaming or deleting a texture, the editor checks references inside binary models. Rebuild any model that still uses the texture first. Assets also keeps the three required files `level.json`, `kinds.json` and `numbers.json` at the project root.
 
+### Refresh previews and linked files
+
+The Material panel watches the open file and its maps. External edits reload a clean material. If you have a draft, save a copy or choose **Reset** to read the changed file. **Retry preview** requests another sphere after a failed preview. The sphere has a fixed sky and does not simulate terrain blending. A rescan of Assets retires thumbnails whose source version or dependencies changed.
+
+When the live rules game refuses an edit, the previous scene remains active. It watches the latest attempted files as well as the active dependencies, including preset terrain map pairs. Repairing a newly referenced file can trigger another reload. The watcher polls twice per second and uses modification time, file identity and size. An edit that preserves all three can go unnoticed.
+
+In a project with `kinds.json` and `numbers.json`, saving the timeline checks movement, sound and light keys against the saved root `level.json` with prefabs expanded. Save level edits first. The expected targets are objects, sound sources and lamps respectively. Review warnings before using **Save anyway** for IDs created by your own game. Movement keys change the visible placement only. Colliders stay at their original positions.
+
 ### Package a macOS app from the command line
 
 Run the engine’s `tools/app.sh` from the game folder. Its first lines list the arguments. It builds `mac_app` with Blood and shares the editor’s steps for files, icon, property list and signature. Both paths include `rules.json`, `terrain.json` and the terrain presets when present. For a single-architecture Blood executable, the app declares the linked macOS deployment target with a minimum of 14.0.
@@ -74,7 +82,7 @@ Use `--quality low`, `medium`, `high` or `highest` to select the editor profile 
 
 To package without starting the supplied program, pass `--compiled-shaders DIR`. The checks depend on the layout.
 
-- **With `--quality`**, supply the universal engine pack described below. The Mac packer verifies the installed copy against the current engine before signing.
+- **With `--quality`**, supply the universal engine pack described below. The Mac packer verifies the installed copy against both the current engine and the staged `Resources/shaders` sources before signing. A project override can invalidate an engine pack.
 - **Without `--quality`**, supply the project files explicitly, including the shader source folders. The Mac packer checks that the directory contains both `.metal` and `.spv` files. You must match the game’s sources, entry points and generated headers yourself.
 
 ### Prepare a reusable engine shader pack
@@ -183,7 +191,7 @@ app.stop(move runner)?
 - `context.dt` and `context.total_time` go on during a pause. Use them for the camera and the screens.
 - `begin_scene` must come before `present` in each frame. Before it, `last_view` gives the view of the last frame, for example to find the ground under the mouse. It is `.None` before the first frame.
 - `has_lost_input` is true in one frame when the window lost the focus or the gamepad in use went away. Open the pause menu then.
-- `set_fullscreen(true)` or `AppConfig.is_fullscreen` fills the screen. `set_cursor(.Hand)` changes the cursor until the next call, and `.Hidden` hides it. `AppConfig.cursor_styles` gives the cursors your own colours.
+- `set_fullscreen(true)` or `AppConfig.is_fullscreen` fills the screen. `set_cursor(.Hand)` changes the cursor until the next call, and `.Hidden` hides it. `AppConfig.cursor_styles` gives the cursors your own colours. The styled hand uses the same arrow outline with its own colours. Windows recreates styled cursors when the window scale changes and keeps a system cursor for a shape it cannot create. The application releases its cursor set on shutdown. A custom window loop should pair `window.styled_cursors` with `window.release_cursors` before closing the window.
 
 A value that changes in a step needs its last two states. `timing.Stepped` keeps them:
 

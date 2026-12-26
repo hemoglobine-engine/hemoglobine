@@ -2,6 +2,48 @@
 
 Run `tools/check_offline.py dd4ca6c3 --windows-sdk "$HOME/.local/share/hemoglobine/windows-sdk"` on a clean checkout on the Mac. Keep `lld-link`, `slangc`, `spirv-val` and `spirv-dis` on the path. The Metal checks also use `xcrun metal`. The report in `out/offline-*/results.txt` identifies both commits and the separate logs. Add `--check-only` to skip native links for apps and samples other than the asset and shader tools. For a smaller build, repeat `--native-program` with the entries you want, for example `--native-program room.main --native-program forest.main`. This still type checks every app and sample. A full run builds each program in turn by default. Use `--link-jobs 3` for up to three simultaneous native builds, or choose a smaller number when other projects are compiling. Add `--windows-program outpost.main --windows-program game_editor.main` to cross-link both alongside the AI sample.
 
+## Latest offline verification
+
+The [scope review](engine-audit.md) traces the changes through `5f748aa1`. All **67 offline operations** passed on this clean revision. The [earlier review](#combined-branch-review) records the command and its baseline. The latest results are in `out/offline-t87peh6u/results.txt` and `complete.txt`. The local report in `out/verified-5f748aa1/index.html` links the logs, archives and scope. No links needed a retry.
+
+An earlier batch at `bf9fbbfc` was stopped after shader validation. Review found a projection outside the viewport could reach unsigned conversion with a negative value. The new shader clamps those coordinates before choosing a mip. The next full batch at `f9232cb2` passed 67 checks in `out/offline-vl7magg1`. That build included per-slot detail changes, smaller cancellable loading batches and terrain triangle sweeps. Further changes added shader-cache limits, Windows cursor handling and indirect commands for multiple surfaces. During the focused compile, Blood rejected methods on borrowed model entries. Private helpers replaced the two methods. The latest batch repeated the complete verification. Earlier passes are excluded from the count above.
+
+| Check | What ran |
+|---|---|
+| Source | Blood checked the package and program entries. Lint against `dd4ca6c3` produced 247 advisories. The module checker covered 166 modules and skipped seven animal clip sets with missing source records. Whitespace and all protected paths were checked independently against `fa7ddbbd`. |
+| Links | All 32 sample and four app entries linked for macOS, including the scene checker. A separate development build of the point recorder exposed the engine audio symbols. Ten AMD64 Windows console programs linked, including the game editor and all eight packaged samples. Each imports VCRUNTIME140.dll. |
+| Graphics | 26 Metal libraries, 135 shader entries for each target, 133 Vulkan rewrites, 68 stage pairs and three depth-only pipelines passed. The two Vulkan header comparisons covered 1,007 and 1,012 places. The generated Metal code and both SPIR-V forms show floating-point clipping before cell conversion. Three histogram warnings remain. |
+| Assets | The inspectors read 33 models, 25 textures and ten recordings. All five level saves were stable. None contained prefab overrides. The wall import matched the shipped six-cell, nine-bond file byte for byte. A separate crate conversion produced 864 vertices, 11 levels of detail and ten texture mips. |
+| Packages | The same eight sample pairs listed [below](#package-evidence) used the supplied compiled shaders. Mac profiles verified the checkout and the installed sources before signing. All 16 ZIPs were extracted, compared to their staging directories and verified by checksum. Windows PE contents and Mac UUIDs matched the linked programs. Deployment targets, signatures, assets and shader inventories were inspected. |
+
+### Latest worker measurements
+
+The standalone release tools ran on an Apple M5. Each size used four alternating pairs. Figures are medians of per-run medians and 95th percentiles in milliseconds. Each set of eight outputs matched byte for byte. This was a shared machine. The point pass now reads its batch origin from the worker upload arena, so its workload differs from the previous checkpoint.
+
+**Metal point draws**
+
+| Draws | Pool width | Active threads | One ms | Default ms | One p95 ms | Default p95 ms | One / default | Output |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 16 | 10 | 1 | 0.0386 | 0.0379 | 0.0703 | 0.0521 | 1.02 | identical |
+| 256 | 10 | 1 | 0.0783 | 0.0821 | 0.1004 | 0.1262 | 0.95 | identical |
+| 1024 | 10 | 1 | 0.2212 | 0.2330 | 0.3197 | 0.4731 | 0.95 | identical |
+| 4096 | 10 | 4 | 0.7427 | 0.3729 | 0.7971 | 0.7059 | 1.99 | identical |
+| 16384 | 10 | 4.5 | 2.8278 | 1.1608 | 2.9327 | 1.5153 | 2.44 | identical |
+| 65536 | 10 | 5 | 11.1253 | 3.1173 | 12.1761 | 3.8759 | 3.57 | identical |
+
+**Powered rollers**
+
+| Rollers | Pool width | Contact / joint chunks | One ms | Default ms | One p95 ms | Default p95 ms | One / default | Output |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 96 | 10 | 0 / 0 | 0.8935 | 0.8957 | 0.9348 | 0.9683 | 1.00 | identical |
+| 384 | 10 | 0 / 0 | 3.6104 | 3.6283 | 3.7863 | 3.9440 | 1.00 | identical |
+| 512 | 10 | 160 / 120 | 4.8240 | 3.7805 | 5.0248 | 4.9922 | 1.28 | identical |
+| 2048 | 10 | 160 / 120 | 19.0742 | 12.8106 | 21.7848 | 14.9305 | 1.49 | identical |
+
+At 65,536 draws, median recording took 11.1253 ms on one thread and 3.1173 ms with the pool. At 2,048 rollers, median step time was 19.0742 ms on one thread and 12.8106 ms with the pool. At 256 and 1,024 draws the adaptive run used one active thread and took slightly longer. The 96 and 384 roller runs offered no parallel constraint chunks. The point pass checks coverage and recording overhead without scene culling, presentation or a timed GPU wait. Roller comparisons cover final states of independent bodies. They omit mixed joint chains, intermediate events and fracture order. Active threads and offered chunks do not establish simultaneous core use. The absolute roller times were higher than in the earlier run on this shared machine. The paired results show a benefit at larger sizes within this batch. They cannot establish a speedup over a previous build.
+
+No game, sample, editor or unit test ran. The six [acceptance questions](engine-audit.md#what-still-needs-direct-observation) remain open, including Windows device behavior and full-scene performance. All images in the report are historical.
+
 ## Combined branch review
 
 [The scope review](engine-audit.md) traces 79 plan items, the 13 known faults from the handoff and all four duplicate groups. Six acceptance questions remain open. In particular, a link or data inspection cannot establish image quality, stable frame times, live editor behavior or Windows device support. Earlier measurements appear separately below.
