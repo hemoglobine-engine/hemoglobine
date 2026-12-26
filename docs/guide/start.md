@@ -68,7 +68,9 @@ Review and confirmation both decode the textures the model will use. Embedded ma
 
 ### Refresh previews and linked files
 
-The Material panel watches the open file and its maps. External edits reload a clean material. If you have a draft, save a copy or choose **Reset** to read the changed file. **Retry preview** requests another sphere after a failed preview. The sphere has a fixed sky and does not simulate terrain blending. A rescan of Assets retires thumbnails whose source version or dependencies changed.
+The Material panel watches the open file and its maps. External edits reload a clean material. If you have a draft, save a copy or choose **Reset** to read the changed file. **Retry preview** requests another sphere after a failed preview. The sphere has a fixed sky and does not simulate terrain blending.
+
+Assets refreshes model and prefab thumbnails when the source or its dependencies change. During a refresh or after a failed update, the panel labels the last successful picture if one is available. A successful replacement takes its place. Renaming or removing the asset retires its old picture.
 
 During an editing session, switching assets, kinds or projects keeps unfinished model overrides. Select the same model and kind to resume. If a model or prefab preview fails, repair the file named in **Assets** and choose **Retry preview**. Fixing a missing texture also triggers a new preview on the next scan. If a texture changes after you reviewed a model override, review the kind again before confirming.
 
