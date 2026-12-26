@@ -158,7 +158,9 @@ app.present_scene(mut runner, move context, move scene_pass)
 
 After `app.begin_scene` and before opening any surface or shadow pass, call `waves.update(context.frame, mut app.renderer, wind)`. This records the row and column transforms and derives normals and curvature. The renderer shares the color copy with temporal antialiasing and saves a matching depth copy. In the scene pass use `lake.draw_waves(waves, pass, app.renderer, wind, rain)`. Multiple lakes can use one field per frame.
 
-`WaveStyle` sets the tile size, strength, full wind speed in metres per second and seed. Wind is a direction scaled from zero to one. `LakeStyle.absorption` sets relative losses in red, green and blue at `clear_depth`. `foam` and `caustics` scale the shallow-water effects. Refraction uses the opaque scene visible on screen. It falls back to the original pixel near screen edges and foreground objects. The shoreline comes from the lake mesh. River flow marks use their existing paths.
+`water.WaveStyle` sets the tile size, strength, full wind speed in metres per second and seed. Wind is a direction scaled from zero to one. `LakeStyle.absorption` sets relative losses in red, green and blue at `clear_depth`. `foam` and `caustics` scale the shallow-water effects. Refraction uses the opaque scene visible on screen. It falls back to the original pixel near screen edges and foreground objects. The shoreline comes from the lake mesh. River flow marks use their existing paths.
+
+For buoyancy use `water.WaveField.new(level, wind, flow, style)` and pass the same style, wind and time in seconds as the renderer. Call `field.set_wind(wind)` when the wind changes. Inside the water body, `field.sample(point, seconds)` returns absolute height, normal and water velocity including the base flow. It evaluates the 48 longest square-grid modes without GPU readback. Ripples, the shore fade and higher frequencies are visual only.
 
 `ground_view` makes its whole mesh at the load, which is good for a few hundred metres. A ground of several kilometres takes `landscape_view.LandscapeGround`, which loads the heights near the camera:
 
