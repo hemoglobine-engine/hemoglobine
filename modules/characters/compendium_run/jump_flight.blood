@@ -1,0 +1,142 @@
+namespace compendium_run
+
+// JUMP-1, JUMP-3/4. Poses are actor-relative. The actor applies
+// the free-fall translation once. Both ends share the same pelvis
+// height, so the flight into a level landing lasts exactly 2*vy/g.
+pub const LAND_PREP: f64 = 0.055 // R27, two legs
+pub const LAND_KNEE: f64 = 17.0 // R27, middle of 16 to 18
+pub const LAND_POINT: f64 = 14.5 // R28, middle of 8 to 21
+const STRETCHED: f64 = 7.0 // R27, middle of 6 to 8
+priv const RISE_SHARE: f64 = 0.12 // notes/02 §11.2 R22, in leg heights
+
+// FEET-6. On a flat floor the ball pivot is at the toe hinge,
+// above the sole. Return the actual ankle over this fixed print.
+fn jump_ankle(sheet: RigSheet, pitch: f64) -> Point {
+    let (s, c) = std.f64.sin_cos(pitch * DEGREE)
+    let b = sheet.ball_fwd - sheet.ankle_fwd
+    let h = sheet.ankle_up - sheet.hinge_up
+    Point { y: sheet.hinge_up + h * c - b * s, z: b * (1.0 - c) - h * s }
+}
+
+@derive(Copy, std.Json) pub struct JumpPose {
+    pub pitch: f64, pub knee: f64, pub ahead: f64, pub rise: f64
+    pub lean: f64 = 0.0, pub arm: f64 = 0.0
+}
+
+fn JumpPose.over_toes(sheet: RigSheet, knee: f64, pitch: f64, ahead: f64) -> JumpPose {
+    let delta = FWD.mul(ahead).sub(jump_ankle(sheet, pitch))
+    JumpPose { pitch, knee, ahead, rise: walk_rise(delta, walk_leg_length(sheet, knee)) }
+}
+
+fn JumpPose.pointed(key: JumpPose, sheet: RigSheet) -> f64 {
+    let ankle = jump_ankle(sheet, key.pitch)
+    let hip = Point { y: key.rise, z: key.ahead }
+    let joint = two_bone(hip, ankle, sheet.thigh, sheet.shank, FWD)
+    let shin = ankle.sub(joint.middle)
+    std.f64.atan2(shin.z, -shin.y) / DEGREE - key.pitch
+}
+
+// The pitch of the foot against the floor is not the flexion of the
+// ankle against the shank. Solve in this rig's leg triangle.
+pub fn JumpPose.touch(sheet: RigSheet) -> JumpPose {
+    let ahead = HIP_AHEAD * sheet.height
+    let (lo, hi) = (-90.0f64, 0.0f64)
+    for _ in 0..CONTACT_ROUNDS {
+        let mid = (lo + hi) / 2.0
+        let key = JumpPose.over_toes(sheet, LAND_KNEE, mid, ahead)
+        if key.pointed(sheet) > LAND_POINT { lo = mid } else { hi = mid }
+    }
+    JumpPose.over_toes(sheet, LAND_KNEE, hi, ahead)
+}
+
+// POSE-2 allows bilateral symmetry for a two-leg jump. FEET-8/9
+// put both legs over the same forward station on their own prints.
+pub fn JumpPose.targets(key: JumpPose, gait: WalkGait, stands: bool) -> Moment {
+    let sheet = gait.sheet
+    let pelvis = Point { y: key.rise, z: key.ahead }
+    let trunk = UP.rotate(LEFT, key.lean * DEGREE)
+    let chest = pelvis.add(trunk.mul(sheet.spine))
+    let legs: Vec<LegPose> = []
+    let arms: Vec<ArmPose> = []
+    let angle = key.arm * DEGREE
+    let forward = FWD.rotate(LEFT, -angle)
+    for (side, _) in SIDES {
+        let lateral = LEFT.mul(side * sheet.hip_half)
+        let hip = pelvis.add(lateral)
+        let ankle = jump_ankle(sheet, key.pitch).add(lateral)
+        let joint = two_bone(hip, ankle, sheet.thigh, sheet.shank, FWD)
+        legs.push(LegPose {
+            hip, knee: joint.middle, ankle: joint.end, pitch: key.pitch, toe: 0.0
+            stands, miss: joint.error
+        })
+        let upper = arm_direction(angle, sheet.arm_hang_out * DEGREE, side)
+        let shoulder = chest.add(LEFT.mul(side * sheet.shoulder_half))
+        let elbow = shoulder.add(upper.mul(sheet.upper_arm))
+        let bend = gait.mean("elbow_flex") * DEGREE
+        let wrist = elbow.add(upper.rotate(upper.cross(forward).unit(), bend).mul(sheet.forearm))
+        arms.push(ArmPose { shoulder, elbow, wrist, upper, elbow_bend: bend, forward })
+    }
+    Moment {
+        root: Point {}, pelvis, hip_axis: LEFT, shoulder_axis: LEFT, trunk
+        spine: pelvis.add(trunk.mul(sheet.spine * SPINE_POINT))
+        chest, head: chest.add(UP.mul(sheet.neck_head)), legs: move legs, arms: move arms
+    }
+}
+
+// RIG-10 on the same segments and landmarks as Moment.mass_ahead.
+fn Moment.mass_height(moment: Moment) -> f64 {
+    let y = 0.069 * moment.head.y + 0.435 * (moment.pelvis.y + moment.chest.y) / 2.0
+    for leg in moment.legs {
+        y += 0.142 * lerp(leg.hip.y, leg.knee.y, 0.41) + 0.043 * lerp(leg.knee.y, leg.ankle.y, 0.44) + 0.014 * leg.ankle.y
+    }
+    for arm in moment.arms {
+        y += 0.027 * lerp(arm.shoulder.y, arm.elbow.y, 0.58) + 0.016 * lerp(arm.elbow.y, arm.wrist.y, 0.46) + 0.006 * arm.wrist.y
+    }
+    y
+}
+
+fn JumpPose.stretch(touch: JumpPose, sheet: RigSheet, knee: f64) -> JumpPose {
+    let (lo, hi) = (touch.pitch, 0.0f64)
+    for _ in 0..CONTACT_ROUNDS {
+        let mid = (lo + hi) / 2.0
+        let key = JumpPose.over_toes(sheet, knee, mid, touch.ahead)
+        if key.rise > touch.rise { lo = mid } else { hi = mid }
+    }
+    JumpPose.over_toes(sheet, knee, hi, touch.ahead)
+}
+
+// R22 gives a takeoff mass height. Resolve the arm drive that reaches
+// it on this skeleton instead of selecting shoulder angles by eye.
+pub fn Body.takeoff(body: Body, gait: WalkGait) -> JumpPose fails { data_tables.DataError } {
+    let touch = JumpPose.touch(gait.sheet)
+    let key = touch.stretch(gait.sheet, STRETCHED)
+    let stand = Standing { support: (STANDING_SECONDS / 2.0 - 7.5) / (2.0 * STANDING_SECONDS) }
+    let quiet = stand.targets(body, gait)?
+    let target = quiet.mass_height() + RISE_SHARE * gait.length
+    let (lo, hi) = (0.0f64, 180.0f64)
+    for _ in 0..CONTACT_ROUNDS {
+        key.arm = (lo + hi) / 2.0
+        if key.targets(gait, true).mass_height() < target { lo = key.arm } else { hi = key.arm }
+    }
+    if std.f64.abs(key.targets(gait, true).mass_height() - target) > 0.0001 {
+        fail data_tables.make_error("JUMP-3: arm drive cannot reach R22 takeoff height")
+    }
+    key
+}
+
+pub fn JumpPose.flight(launch: JumpPose, sheet: RigSheet, t: f64, duration: f64) -> JumpPose {
+    let key = launch
+    let remain = duration - t
+    if remain < LAND_PREP {
+        let knee = lerp(STRETCHED, LAND_KNEE, smooth(1.0 - remain / LAND_PREP))
+        key = JumpPose.touch(sheet).stretch(sheet, knee)
+        key.arm = launch.arm
+    }
+    key
+}
+
+pub fn Body.flight_pose(body: Body, gait: WalkGait, t: f64, duration: f64) -> armature.Pose fails { data_tables.DataError } {
+    let launch = body.takeoff(gait)?
+    let key = launch.flight(gait.sheet, t, duration)
+    body.sequence_pose(key.targets(gait, false))
+}
