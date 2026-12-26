@@ -1,0 +1,280 @@
+namespace crowds
+
+// The speed at which people like to walk, in meters per second, and the time in which they reach the speed that they want, in seconds.
+// Moussaïd and others, "Experimental study of the behavioural mechanisms underlying self-organization in human crowds", 2009.
+pub const WALKING_SPEED: f32 = 1.29
+const SPEED_CHANGE_TIME: f32 = 0.54
+
+// The highest speed as a share of the wanted one: Helbing and Molnár, "Social force model for pedestrian dynamics", 1995.
+pub const MAX_SPEED_SHARE: f32 = 1.3
+pub const MAX_WALKING_SPEED: f32 = WALKING_SPEED * MAX_SPEED_SHARE
+
+// How people walk round each other, after van den Berg, Guy, Lin and Manocha, "Reciprocal n-Body Collision Avoidance", 2011.
+@derive(Copy) pub struct SteeringConfig {
+    // For how many seconds ahead nobody shall meet anybody. People react to a meeting that is up to 3 s away: Karamouzas, Skinner and Guy, "Universal Power Law Governing Pedestrian Interactions", 2014.
+    pub look_ahead: f32 = 3.0
+    // The paper asks for less time before walls. In this time a person can stop, so nobody brakes harder than `speed_change_time` allows.
+    pub wall_look_ahead: f32 = SPEED_CHANGE_TIME
+    // How many of the nearest people count, 16 at most, and how far away they may be in meters. Both are the values of the examples of the RVO2 library (gamma.cs.unc.edu/RVO2).
+    pub max_neighbors: u64 = 10
+    pub neighbor_distance: f32 = 15.0
+    // The room that each person likes to keep around the body. Where it is narrow they come closer.
+    // A person of 0.5 m by 0.6 m, as in "Recommended Procedures for Pedestrian Facilities" of the FHWA, 1998, is 0.05 m wider on each side than a circle of 0.5 m.
+    pub clearance: f32 = 0.05
+    // The same beside a vehicle. It is `box_clearance` of `npc_schedule.CrowdAvoidance`. No source.
+    pub vehicle_clearance: f32 = 0.5
+    // People and things with more than this between their feet are on different floors. It is `floor_height` of `npc_schedule.CrowdAvoidance`. No source.
+    pub floor_height: f32 = 1.5
+    // How long a change from standing to the highest speed takes. It limits each change of a velocity.
+    pub speed_change_time: f32 = SPEED_CHANGE_TIME
+    // In radians per second. Healthy people turn at up to 132 degrees per second at their normal speed: El-Gohary and others, "Continuous Monitoring of Turning in Patients with Movement Disability", 2013, table 3.
+    pub max_turn_rate: f32 = 2.3
+}
+
+// Somebody who walks among others.
+@derive(Copy) pub struct Walker {
+    pub position: math.Vec2
+    pub velocity: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub wanted_velocity: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub radius: f32 = 0.25
+    // To make room for others, a person may go this fast. Whoever wants to go faster does so.
+    pub max_speed: f32 = MAX_WALKING_SPEED
+    pub feet_height: f32 = 0.0
+    // Of two people the one with the lower priority gives way. With 1 or more between them it does so alone, and with less it takes the larger share.
+    // Curtis, Zafar, Gutub and Manocha, "Right of way: Asymmetric agent interactions in crowds", 2013. It must be finite.
+    pub priority: f32 = 0.0
+    // Without this the game moves the person, such as the player or somebody on a bed, and all others go round.
+    pub is_steered: bool = true
+}
+
+// A car or another long thing that gives way to nobody. The direction has the length 1 and points along it. Below zero it drives backwards.
+@derive(Copy) pub struct Vehicle {
+    pub position: math.Vec2
+    pub direction: math.Vec2
+    pub half_length: f32
+    pub half_width: f32
+    pub speed: f32 = 0.0
+    pub feet_height: f32 = 0.0
+}
+
+// What a crowd walks round. The walls stay, and the game fills the two lists again before each step. `others` are people whom the crowd does not move.
+pub struct Obstacles { pub walls: Walls, pub vehicles: Vec<Vehicle> = [], pub others: Vec<Walker> = [] }
+
+// The grid covers the area where people walk, with cells of a few meters.
+pub fn Obstacles.new(grid: interfaces.Grid) -> Obstacles { Obstacles { walls: Walls.new(grid) } }
+
+// A worker takes this many people at a time. No source.
+priv const CHUNK_SIZE: u64 = 64
+
+priv struct SteeringChunk { nearby: Vec<spatial_index.IndexedPoint> = [], velocities: [math.Vec2; 64] = [math.Vec2 { x: 0.0, y: 0.0 }; 64] }
+
+// Finds for many people at once the velocities with which they walk round each other. In each step: `clear`, `add` for each person, `solve`, and then `velocity` for each number that `add` gave.
+// Everybody sees the others as they were before the step, so the order and the number of workers change nothing.
+pub struct Steering {
+    pub config: SteeringConfig
+    priv grid: interfaces.Grid
+    priv walkers: Vec<Walker> = []
+    priv index: spatial_index.PointIndex
+    priv vehicle_index: spatial_index.PointIndex
+    priv chunks: Vec<SteeringChunk> = []
+    priv fastest: f32 = 0.0
+    priv fastest_vehicle: f32 = 0.0
+    priv has_index: bool = false
+}
+
+priv const NO_GRID: interfaces.Grid = interfaces.Grid { cols: 1, rows: 1, cell_size: 1.0 }
+
+// The grid covers the area where people walk, with cells of a few meters. The index is made at the first step, so a crowd that never steers does not pay for it.
+pub fn Steering.new(grid: interfaces.Grid, config: SteeringConfig = SteeringConfig {}) -> Steering {
+    Steering { config, grid, index: spatial_index.PointIndex.new(NO_GRID, 0), vehicle_index: spatial_index.PointIndex.new(NO_GRID, 0) }
+}
+
+pub fn Steering.clear(mut steering: Steering) {
+    steering.walkers.clear()
+    steering.fastest = 0.0
+}
+
+pub fn Steering.add(mut steering: Steering, walker: Walker) -> u64 {
+    steering.fastest = std.f32.max(steering.fastest, std.f32.max(walker.top_speed(), walker.velocity.length()))
+    steering.walkers.push(walker)
+    steering.walkers.len() - 1
+}
+
+// The velocity of a person after `solve`. Somebody who is not steered keeps the own one.
+pub fn Steering.velocity(steering: Steering, i: u64) -> math.Vec2 { if steering.walkers[i].is_steered { steering.chunks[i / CHUNK_SIZE].velocities[i % CHUNK_SIZE] } else { steering.walkers[i].velocity } }
+
+pub fn Steering.solve(mut steering: Steering, obstacles: Obstacles, seconds: f32) needs { std.tasks.Tasks } {
+    let count = steering.prepare(obstacles)
+    if count == 0 || seconds <= 0.0 { return }
+    let chunks = std.mem.take(mut steering.chunks)
+    let from: view Steering = steering
+    std.tasks.par_for_chunks_mut(mut chunks[0..chunk_count(count)], 1, { k, mut out => out[0].solve(from, obstacles, k * CHUNK_SIZE, count, seconds) })
+    steering.chunks = move chunks
+}
+
+// The same on the thread of the caller, for a few people.
+pub fn Steering.solve_here(mut steering: Steering, obstacles: Obstacles, seconds: f32) {
+    let count = steering.prepare(obstacles)
+    if count == 0 || seconds <= 0.0 { return }
+    let chunks = std.mem.take(mut steering.chunks)
+    for k in 0..chunk_count(count) { chunks[k].solve(steering, obstacles, k * CHUNK_SIZE, count, seconds) }
+    steering.chunks = move chunks
+}
+
+priv fn chunk_count(count: u64) -> u64 { (count + CHUNK_SIZE - 1) / CHUNK_SIZE }
+
+// Builds the index, and gives the number of people who were added. Until `solve` has gone over them they keep their velocities.
+priv fn Steering.prepare(mut steering: Steering, obstacles: Obstacles) -> u64 {
+    assert steering.config.look_ahead > 0.0 && steering.config.wall_look_ahead > 0.0 && steering.config.speed_change_time > 0.0
+    if !steering.has_index {
+        steering.index = spatial_index.PointIndex.new(steering.grid)
+        steering.vehicle_index = spatial_index.PointIndex.new(steering.grid, 0)
+        steering.has_index = true
+    }
+    let count = steering.walkers.len()
+    while steering.chunks.len() < chunk_count(count) { steering.chunks.push(SteeringChunk {}) }
+    for i in 0..count { steering.chunks[i / CHUNK_SIZE].velocities[i % CHUNK_SIZE] = steering.walkers[i].velocity }
+    for other in obstacles.others { let _ = steering.add(Walker { is_steered: false, ..other }) }
+    steering.index.clear()
+    for i in 0..steering.walkers.len() { steering.index.add(i, steering.walkers[i].position, steering.walkers[i].radius) }
+    steering.index.build()
+    // An index without anything in it needs no new build.
+    if obstacles.vehicles.is_empty() && steering.vehicle_index.len() == 0 { return count }
+    steering.vehicle_index.clear()
+    steering.fastest_vehicle = 0.0
+    for i in 0..obstacles.vehicles.len() {
+        let vehicle = obstacles.vehicles[i]
+        steering.vehicle_index.add(i, vehicle.position, std.f32.hypot(vehicle.half_length, vehicle.half_width))
+        steering.fastest_vehicle = std.f32.max(steering.fastest_vehicle, vehicle.speed.abs())
+    }
+    steering.vehicle_index.build()
+    count
+}
+
+priv fn SteeringChunk.solve(mut chunk: SteeringChunk, steering: Steering, obstacles: Obstacles, first: u64, count: u64, seconds: f32) {
+    for i in first..std.num.min(first + CHUNK_SIZE, count) {
+        if steering.walkers[i].is_steered { chunk.velocities[i - first] = steering.find_velocity(i, obstacles, seconds, mut chunk.nearby) }
+    }
+}
+
+// People who walk straight at each other could wait for each other forever. As in the examples of the RVO2 library, each one wants to go a tiny bit aside, by this many meters per second.
+priv const ASIDE_SPEED: f32 = 1.0e-4
+
+priv fn Steering.find_velocity(steering: Steering, i: u64, obstacles: Obstacles, seconds: f32, mut nearby: Vec<spatial_index.IndexedPoint>) -> math.Vec2 {
+    let walker = steering.walkers[i]
+    let max_speed = walker.top_speed()
+    let limits = VelocityLimits.new()
+    obstacles.walls.add_limits(walker, max_speed, steering.config, mut limits)
+    limits.hard_count = limits.count
+    steering.add_vehicle_limits(walker, max_speed, obstacles.vehicles, seconds, mut nearby, mut limits)
+    steering.add_people_limits(i, max_speed, seconds, mut nearby, mut limits)
+    let wanted = walker.wanted_velocity
+    if limits.count > limits.hard_count && wanted.length_sq() > 0.0 { wanted = wanted.add(geometry.direction_from_angle(i.to_f32() * GOLDEN_ANGLE).scale(ASIDE_SPEED)) }
+    let velocity = limits.best_velocity(wanted, max_speed)
+    let acceleration = std.f32.max(max_speed, walker.velocity.length()) / steering.config.speed_change_time
+    smooth_velocity(walker.velocity, velocity, acceleration * seconds, steering.config.max_turn_rate * seconds)
+}
+
+priv fn Walker.top_speed(walker: Walker) -> f32 { std.f32.max(walker.max_speed, walker.wanted_velocity.length()) }
+
+// Below this speed a person steps to any side without turning, in meters per second. No source.
+pub const STEP_SPEED: f32 = 0.1
+
+// The solver knows no body, so its answer can jump. A person changes speed only so much in a step, and turns only so far. Who turns more slowly than the way demands gets slower meanwhile.
+priv fn smooth_velocity(from: math.Vec2, to: math.Vec2, max_change: f32, max_turn: f32) -> math.Vec2 {
+    let next = velocity_toward(from, to, max_change)
+    let speed = from.length()
+    if speed <= STEP_SPEED || next.length() <= STEP_SPEED { return next }
+    let turn = std.f32.atan2(from.x * next.y - from.y * next.x, from.dot(next))
+    if turn.abs() <= max_turn { return next }
+    let (sine, cosine) = std.f32.sin_cos(if turn < 0.0 { -max_turn } else { max_turn })
+    let ahead = from.scale(1.0 / speed)
+    let direction = math.Vec2.new(ahead.x * cosine - ahead.y * sine, ahead.x * sine + ahead.y * cosine)
+    direction.scale(std.f32.max(next.dot(direction), 0.0))
+}
+
+// The distance at which two bodies want to pass. Closer than that they give up half of the room between them, so nobody jumps apart only because it got narrow.
+priv fn passing_distance(touch_distance: f32, clearance: f32, distance: f32) -> f32 { std.f32.max(std.f32.min(touch_distance + clearance, (touch_distance + distance) * 0.5), touch_distance) }
+
+// Bodies that already touch leave each other within one step, as in the RVO2 library.
+priv fn Steering.rate(steering: Steering, is_touching: bool, seconds: f32) -> f32 { if is_touching { 1.0 / seconds } else { 1.0 / steering.config.look_ahead } }
+
+const MAX_VEHICLES: u64 = 4
+
+priv fn Steering.add_vehicle_limits(
+    steering: Steering, walker: Walker, max_speed: f32, vehicles: [Vehicle], seconds: f32, mut nearby: Vec<spatial_index.IndexedPoint>, mut limits: VelocityLimits
+) {
+    if vehicles.is_empty() { return }
+    let config = steering.config
+    steering.vehicle_index.find_in_circle(walker.position, walker.radius + config.vehicle_clearance + config.look_ahead * (max_speed + steering.fastest_vehicle), mut nearby)
+    let nearest = Nearest { limit: MAX_VEHICLES }
+    for point in nearby { if (vehicles[point.id].feet_height - walker.feet_height).abs() <= config.floor_height { nearest.add(point.id.to_u32(), vehicles[point.id].distance_to(walker.position)) } }
+    for k in 0..nearest.count {
+        let limit = steering.vehicle_limit(walker, vehicles[nearest.ids[k].to_u64()], nearest.distances[k], seconds) ?? continue
+        limits.add(limit)
+    }
+}
+
+// Below zero inside of it.
+priv fn Vehicle.distance_to(vehicle: Vehicle, at: math.Vec2) -> f32 {
+    let offset = at.sub(vehicle.position)
+    let ahead = offset.dot(vehicle.direction).abs() - vehicle.half_length
+    let aside = offset.dot(geometry.perpendicular(vehicle.direction)).abs() - vehicle.half_width
+    std.f32.hypot(std.f32.max(ahead, 0.0), std.f32.max(aside, 0.0)) + std.f32.min(std.f32.max(ahead, aside), 0.0)
+}
+
+// A vehicle reacts to nobody, so the person makes the whole change, and the plane may lie nearest to what the person wants.
+priv fn Steering.vehicle_limit(steering: Steering, walker: Walker, vehicle: Vehicle, distance: f32, seconds: f32) -> Option<HalfPlane> {
+    let middle = vehicle.position.sub(walker.position)
+    let (long, wide) = (vehicle.direction.scale(vehicle.half_length), geometry.perpendicular(vehicle.direction).scale(vehicle.half_width))
+    let is_touching = distance < walker.radius
+    let obstacle = VelocityObstacle {
+        corners: [middle.add(long).add(wide), middle.add(long).sub(wide), middle.sub(long).sub(wide), middle.sub(long).add(wide)], corner_count: 4
+        radius: passing_distance(walker.radius, steering.config.vehicle_clearance, distance), rate: steering.rate(is_touching, seconds), is_touching
+    }
+    let velocity = vehicle.direction.scale(vehicle.speed)
+    let plane = obstacle.nearest_plane(walker.wanted_velocity.sub(velocity)) ?? return .None
+    .Some(HalfPlane { normal: plane.normal, offset: plane.offset + velocity.dot(plane.normal) })
+}
+
+const MAX_NEIGHBORS: u64 = 16
+
+// Whoever is farther away than both can walk in the time ahead cannot be met.
+priv fn Steering.add_people_limits(steering: Steering, i: u64, max_speed: f32, seconds: f32, mut nearby: Vec<spatial_index.IndexedPoint>, mut limits: VelocityLimits) {
+    let walker = steering.walkers[i]
+    let config = steering.config
+    let reach = walker.radius + 2.0 * config.clearance + std.f32.min(config.look_ahead * (max_speed + steering.fastest), config.neighbor_distance)
+    steering.index.find_in_circle(walker.position, reach, mut nearby)
+    let nearest = Nearest { limit: std.num.min(config.max_neighbors, MAX_NEIGHBORS) }
+    for point in nearby {
+        if point.id == i || (steering.walkers[point.id].feet_height - walker.feet_height).abs() > config.floor_height { continue }
+        nearest.add(point.id.to_u32(), point.position.distance(walker.position) - point.radius)
+    }
+    for k in 0..nearest.count {
+        let limit = steering.person_limit(i, nearest.ids[k].to_u64(), seconds) ?? continue
+        limits.add(limit)
+    }
+}
+
+// The half plane of section 4.2 of the paper. Without a priority both people make half of the change, and the one with more priority makes less and is seen as if it already walked as it wants (equations 5 and 6 of "Right of way").
+priv fn Steering.person_limit(steering: Steering, i: u64, k: u64, seconds: f32) -> Option<HalfPlane> {
+    let (walker, other) = (steering.walkers[i], steering.walkers[k])
+    let right_of_way = if other.is_steered { std.f32.clamp(walker.priority - other.priority, -1.0, 1.0) } else { -1.0 }
+    if right_of_way >= 1.0 { return .None }
+    let velocity = walker.velocity.lerp(walker.wanted_velocity, std.f32.max(right_of_way, 0.0))
+    let other_velocity = if other.is_steered { other.velocity.lerp(other.wanted_velocity, std.f32.max(-right_of_way, 0.0)) } else { other.velocity }
+    let way = other.position.sub(walker.position)
+    let distance = way.length()
+    // Two people at the very same place go apart in opposite directions.
+    if distance <= interfaces.TOUCH_TOLERANCE { way = geometry.direction_from_angle(std.num.min(i, k).to_f32() * GOLDEN_ANGLE).scale(if i < k { interfaces.TOUCH_TOLERANCE } else { -interfaces.TOUCH_TOLERANCE }) }
+    let touch_distance = walker.radius + other.radius
+    let is_touching = distance < touch_distance
+    let obstacle = VelocityObstacle {
+        corners: [way, math.Vec2.ZERO, math.Vec2.ZERO, math.Vec2.ZERO], corner_count: 1
+        radius: passing_distance(touch_distance, 2.0 * steering.config.clearance, distance), rate: steering.rate(is_touching, seconds), is_touching
+    }
+    let relative = velocity.sub(other_velocity)
+    let plane = obstacle.nearest_plane(relative) ?? return .None
+    let room = relative.dot(plane.normal) - plane.offset
+    .Some(HalfPlane { normal: plane.normal, offset: velocity.dot(plane.normal) - room * 0.5 * (1.0 - right_of_way) })
+}

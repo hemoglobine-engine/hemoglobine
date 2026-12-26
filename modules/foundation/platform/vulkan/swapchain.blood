@@ -1,0 +1,259 @@
+namespace platform
+
+// The pictures of one window. It belongs to the thread of the window, and only one of its pictures is out at a time: from `next_vulkan_drawable` until the submission that shows it.
+
+@repr(C) @derive(VulkanData, Copy) struct VulkanSwapchain {
+    device: u64
+    surface: u64
+    swapchain: u64 = 0
+    // What the window asked for, and what the pictures have. A window that somebody pulls larger can be a frame ahead.
+    asked_w: u64 = 0
+    asked_h: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
+    image_count: u64 = 0
+    // The address of a list of `SwapchainImage`.
+    images: u64 = 0
+    current: u32 = 0
+    is_taken: u32 = 0
+    // The size of the window has changed without a call, or the window went to another screen.
+    is_outdated: u32 = 0
+    // The address of a list of `AcquiredSemaphore`, one more than the pictures, and the one of the last `vkAcquireNextImageKHR`.
+    semaphores: u64 = 0
+    semaphore: u64 = 0
+    command_pool: u64 = 0
+}
+
+// `to_general` and `to_screen` are command buffers that only change the layout. They stand in front of the frame and behind it.
+@repr(C) @derive(VulkanData, Copy) struct SwapchainImage { texture: u64, to_general: u64, to_screen: u64, is_drawn: u64 }
+
+// It can be used again when the submission that waited for it is done.
+@repr(C) @derive(VulkanData, Copy) priv struct AcquiredSemaphore { semaphore: u64, submission: u64 = 0 }
+
+// Apple, `CAMetalLayer.maximumDrawableCount`: 3 unless somebody changes it.
+priv const WANTED_IMAGES: u32 = 3
+// Apple, `CAMetalLayer.allowsNextDrawableTimeout`: it gives nothing after one second.
+priv const DRAWABLE_TIMEOUT_NANOSECONDS: u64 = 1000000000
+// Vulkan specification, `VkSurfaceCapabilitiesKHR`: the window has the size that the swapchain takes.
+priv const SIZE_FOLLOWS_SWAPCHAIN: u32 = 0xffffffff
+
+fn SwapchainImage.current(drawable: Id) -> SwapchainImage needs { Rt } {
+    let swapchain = load_struct<VulkanSwapchain>(drawable.memory_address())
+    load_struct(swapchain.images + swapchain.current.to_u64() * std.mem.size_of<SwapchainImage>())
+}
+
+// `layer` is a `CAMetalLayer`, and MoltenVK sets its device and its format.
+fn surface_of_layer(device: VulkanDevice, layer: Id) -> u64 needs { Rt } {
+    device.create_surface(c"vkCreateMetalSurfaceEXT", VkMetalSurfaceCreateInfoEXT { p_layer: layer.address() })
+}
+
+// `program` is the HINSTANCE and `window` the HWND.
+fn surface_of_win32_window(device: VulkanDevice, program: u64, window: u64) -> u64 needs { Rt } {
+    device.create_surface(c"vkCreateWin32SurfaceKHR", VkWin32SurfaceCreateInfoKHR { hinstance: program, hwnd: window })
+}
+
+priv fn VulkanDevice.create_surface<T: VulkanData>(device: VulkanDevice, call: std.ffi.CStr, info: T) -> u64 needs { Rt } {
+    let arguments = Arguments.open()
+    defer arguments.close()
+    let made_at = arguments.reserve(8)
+    let create = VulkanLibrary { find_address: device.find_address }.find(device.instance, call)
+    check_vulkan(call_vulkan_once(create, device.instance, arguments.put(info), 0, made_at), "The surface of the window")
+    word_at(made_at)
+}
+
+// The first `next_vulkan_drawable` makes the pictures, because only then the window has its size.
+fn create_vulkan_swapchain(device: VulkanDevice, surface: u64) -> Id needs { Rt } {
+    let arguments = Arguments.open()
+    defer arguments.close()
+    let answer = arguments.reserve(8)
+    let _ = call_vulkan_once(device.calls.get_surface_support, device.physical_device, device.queue_family.to_u64(), surface, answer)
+    if half_word_at(answer) == VK_FALSE { stop_vulkan("The graphics card cannot draw into this window.") }
+    let address = allocate_memory(std.mem.size_of<VulkanSwapchain>())
+    store_struct(address, VulkanSwapchain { device: device.address, surface })
+    vulkan_id(address)
+}
+
+// It gives nothing while the window has no area, or if no picture is free for a second. The size is that of the window in pixels.
+fn next_vulkan_drawable(id: Id, w: u64, h: u64) -> Option<Drawable> needs { Rt } {
+    let address = id.memory_address()
+    let swapchain = load_struct<VulkanSwapchain>(address)
+    let device = load_struct<VulkanDevice>(swapchain.device)
+    // A frame that was thrown away has shown nothing, so its picture is still free.
+    if swapchain.is_taken != 0 { return .Some(swapchain.drawable(id)) }
+    for _ in 0..2 {
+        if swapchain.swapchain == 0 || swapchain.is_outdated != 0 || swapchain.asked_w != w || swapchain.asked_h != h {
+            let has_images = device.renew_swapchain(mut swapchain, w, h)
+            store_struct(address, swapchain)
+            if !has_images { return .None }
+        }
+        let result = device.acquire_image(mut swapchain)
+        if result == VK_ERROR_OUT_OF_DATE_KHR { swapchain.is_outdated = 1 }
+        store_struct(address, swapchain)
+        if result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR { return .Some(swapchain.drawable(id)) }
+        if result != VK_ERROR_OUT_OF_DATE_KHR { check_vulkan(result, "vkAcquireNextImageKHR") }
+        if result == VK_TIMEOUT || result == VK_NOT_READY { return .None }
+    }
+    .None
+}
+
+priv fn VulkanSwapchain.drawable(swapchain: VulkanSwapchain, id: Id) -> Drawable needs { Rt } {
+    Drawable { id, texture: TextureRef { id: vulkan_id(SwapchainImage.current(id).texture), w: swapchain.w, h: swapchain.h, format: .Bgra8 } }
+}
+
+// `VK_SUBOPTIMAL_KHR` still gives a picture. It is no reason for a new swapchain, because it stays for as long as the window has a size between two pixels.
+priv fn VulkanDevice.acquire_image(device: VulkanDevice, mut swapchain: VulkanSwapchain) -> i32 needs { Rt } {
+    let next = (swapchain.semaphore + 1) % (swapchain.image_count + 1)
+    let acquired = load_struct<AcquiredSemaphore>(swapchain.semaphores + next * std.mem.size_of<AcquiredSemaphore>())
+    device.wait_for(acquired.submission)
+    let arguments = device.take_arguments()
+    let index_at = arguments.reserve(4)
+    let result = call_vulkan_once(device.calls.acquire_image, device.device, swapchain.swapchain, DRAWABLE_TIMEOUT_NANOSECONDS, acquired.semaphore, 0, index_at)
+    if result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR {
+        swapchain.current = half_word_at(index_at)
+        swapchain.semaphore = next
+        swapchain.is_taken = 1
+    }
+    device.return_arguments(arguments)
+    result
+}
+
+// The semaphore that says when the picture is free, for the submission that draws into it.
+fn use_acquired_semaphore(drawable: Id, submission: u64) -> u64 needs { Rt } {
+    let swapchain = load_struct<VulkanSwapchain>(drawable.memory_address())
+    assert swapchain.is_taken != 0
+    let place = swapchain.semaphores + swapchain.semaphore * std.mem.size_of<AcquiredSemaphore>()
+    let acquired = load_struct<AcquiredSemaphore>(place)
+    acquired.submission = submission
+    store_struct(place, acquired)
+    acquired.semaphore
+}
+
+// Under the lock of the queue, right after the submission that draws the picture.
+fn VulkanDevice.present(device: VulkanDevice, mut arguments: Arguments, drawable: Id) needs { Rt } {
+    let address = drawable.memory_address()
+    let swapchain = load_struct<VulkanSwapchain>(address)
+    let info = arguments.put(VkPresentInfoKHR {
+        wait_semaphore_count: 1, p_wait_semaphores: arguments.put(SwapchainImage.current(drawable).is_drawn), swapchain_count: 1, p_swapchains: arguments.put(swapchain.swapchain)
+        p_image_indices: arguments.put(swapchain.current)
+    })
+    let result = call_vulkan_once(device.calls.present, device.queue, info)
+    if result == VK_ERROR_OUT_OF_DATE_KHR { swapchain.is_outdated = 1 } else { check_vulkan(result, "vkQueuePresentKHR") }
+    swapchain.is_taken = 0
+    store_struct(address, swapchain)
+}
+
+// Says false if the window has no area now, as a minimized one on Windows.
+priv fn VulkanDevice.renew_swapchain(device: VulkanDevice, mut swapchain: VulkanSwapchain, w: u64, h: u64) -> bool needs { Rt } {
+    let arguments = Arguments.open()
+    defer arguments.close()
+    let answer = arguments.put(VkSurfaceCapabilitiesKHR {})
+    check_vulkan(call_vulkan_once(device.calls.get_surface_capabilities, device.physical_device, swapchain.surface, answer), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
+    let window = load_struct<VkSurfaceCapabilitiesKHR>(answer)
+    let size = window.current_extent
+    if size.width == SIZE_FOLLOWS_SWAPCHAIN { size = VkExtent2D { width: w.to_u32(), height: h.to_u32() } }
+    size.width = std.num.clamp(size.width, window.min_image_extent.width, window.max_image_extent.width)
+    size.height = std.num.clamp(size.height, window.min_image_extent.height, window.max_image_extent.height)
+    if size.width == 0 || size.height == 0 { return false }
+    if !device.has_screen_format(mut arguments, swapchain.surface) { stop_vulkan("This window takes no pictures of the format B8G8R8A8_UNORM.") }
+
+    let min_image_count = std.num.max(window.min_image_count, WANTED_IMAGES)
+    // 0 stands for no limit.
+    if window.max_image_count != 0 { min_image_count = std.num.min(min_image_count, window.max_image_count) }
+    // Metal lets a shader read the picture of a window too, because `framebufferOnly` is off.
+    let usage = (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) & window.supported_usage_flags | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+    let has_opaque = window.supported_composite_alpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR != 0
+    let old = swapchain.swapchain
+    // The frames that draw into the old pictures end first. Nothing tells when the screen has let go of the last one, but the drivers wait for the queue with that too.
+    let state = device.lock_queue()
+    check_vulkan(call_vulkan_once(device.calls.wait_queue_idle, device.queue), "vkQueueWaitIdle")
+    device.unlock_queue(state)
+    device.destroy_images(mut swapchain)
+    // This mode is the only one that every driver has, and it waits for the screen as `CAMetalLayer` does.
+    let info = arguments.put(VkSwapchainCreateInfoKHR {
+        surface: swapchain.surface, min_image_count, image_format: PixelFormat.Bgra8.vulkan_code(), image_color_space: VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, image_extent: size, image_array_layers: 1, image_usage: usage
+        image_sharing_mode: VK_SHARING_MODE_EXCLUSIVE, pre_transform: window.current_transform, composite_alpha: if has_opaque { VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR } else { VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR }
+        present_mode: VK_PRESENT_MODE_FIFO_KHR, clipped: VK_TRUE, old_swapchain: old
+    })
+    let made_at = arguments.reserve(8)
+    check_vulkan(call_vulkan_once(device.calls.create_swapchain, device.device, info, 0, made_at), "vkCreateSwapchainKHR")
+    if old != 0 { let _ = call_vulkan_once(device.calls.destroy_swapchain, device.device, old, 0) }
+    swapchain.swapchain = word_at(made_at)
+    swapchain.asked_w = w
+    swapchain.asked_h = h
+    swapchain.w = size.width.to_u64()
+    swapchain.h = size.height.to_u64()
+    swapchain.is_outdated = 0
+    device.wrap_images(mut arguments, mut swapchain, usage)
+    true
+}
+
+priv fn VulkanDevice.has_screen_format(device: VulkanDevice, mut arguments: Arguments, surface: u64) -> bool needs { Rt } {
+    let count_at = arguments.reserve(8)
+    let _ = call_vulkan_once(device.calls.get_surface_formats, device.physical_device, surface, count_at, 0)
+    let formats = allocate_memory(std.num.max(half_word_at(count_at).to_u64(), 1) * std.mem.size_of<VkSurfaceFormatKHR>())
+    defer Rt.free_memory(formats)
+    let _ = call_vulkan_once(device.calls.get_surface_formats, device.physical_device, surface, count_at, formats)
+    for i in 0..half_word_at(count_at).to_u64() {
+        let offered = load_struct<VkSurfaceFormatKHR>(formats + i * std.mem.size_of<VkSurfaceFormatKHR>())
+        if offered.format == PixelFormat.Bgra8.vulkan_code() && offered.color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR { return true }
+    }
+    false
+}
+
+priv fn VulkanDevice.wrap_images(device: VulkanDevice, mut arguments: Arguments, mut swapchain: VulkanSwapchain, usage: u32) needs { Rt } {
+    let count_at = arguments.reserve(8)
+    check_vulkan(call_vulkan_once(device.calls.get_swapchain_images, device.device, swapchain.swapchain, count_at, 0), "vkGetSwapchainImagesKHR")
+    let images = arguments.reserve(half_word_at(count_at).to_u64() * 8)
+    check_vulkan(call_vulkan_once(device.calls.get_swapchain_images, device.device, swapchain.swapchain, count_at, images), "vkGetSwapchainImagesKHR")
+    swapchain.image_count = half_word_at(count_at).to_u64()
+    swapchain.images = allocate_memory(swapchain.image_count * std.mem.size_of<SwapchainImage>())
+    swapchain.command_pool = device.create_command_pool(mut arguments, 0)
+    for i in 0..swapchain.image_count {
+        let image = word_at(images + i * 8)
+        // One frame can wait for the queue while the next one has the same picture again.
+        let (to_general, to_screen) = (device.create_command_buffer(mut arguments, swapchain.command_pool), device.create_command_buffer(mut arguments, swapchain.command_pool))
+        device.begin_commands(mut arguments, to_general, VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+        device.record_layout_change(mut arguments, to_general, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL)
+        device.end_commands(to_general)
+        device.begin_commands(mut arguments, to_screen, VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+        device.record_layout_change(mut arguments, to_screen, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
+        device.end_commands(to_screen)
+        let row = SwapchainImage { texture: device.wrap_image(image, usage), to_general, to_screen, is_drawn: device.create_semaphore(mut arguments) }
+        store_struct(swapchain.images + i * std.mem.size_of<SwapchainImage>(), row)
+    }
+    swapchain.semaphores = allocate_memory((swapchain.image_count + 1) * std.mem.size_of<AcquiredSemaphore>())
+    for i in 0..swapchain.image_count + 1 { store_struct(swapchain.semaphores + i * std.mem.size_of<AcquiredSemaphore>(), AcquiredSemaphore { semaphore: device.create_semaphore(mut arguments) }) }
+}
+
+// A texture that a pass draws into. Nobody uploads into it.
+priv fn VulkanDevice.wrap_image(device: VulkanDevice, image: u64, usage: u32) -> u64 needs { Rt } {
+    let address = allocate_memory(std.mem.size_of<VulkanTexture>())
+    let made = VulkanTexture {
+        object: VulkanObject { device: device.address, kind: TEXTURE_OBJECT }, image, target_count: 1, format: PixelFormat.Bgra8.vulkan_code(), aspect: VK_IMAGE_ASPECT_COLOR_BIT, ownership: OWNS_VIEWS, mark: 0
+    }
+    made.targets = allocate_memory(8)
+    set_word_at(made.targets, device.create_target_view(made, 0, 0))
+    if usage & VK_IMAGE_USAGE_SAMPLED_BIT != 0 { made.view = device.create_target_view(made, 0, 0) }
+    store_struct(address, made)
+    address
+}
+
+priv fn VulkanDevice.destroy_images(device: VulkanDevice, mut swapchain: VulkanSwapchain) needs { Rt } {
+    if swapchain.images == 0 { return }
+    for i in 0..swapchain.image_count {
+        let image = load_struct<SwapchainImage>(swapchain.images + i * std.mem.size_of<SwapchainImage>())
+        device.destroy_texture(image.texture)
+        let _ = call_vulkan_once(device.calls.destroy_semaphore, device.device, image.is_drawn, 0)
+    }
+    for i in 0..swapchain.image_count + 1 {
+        let acquired = load_struct<AcquiredSemaphore>(swapchain.semaphores + i * std.mem.size_of<AcquiredSemaphore>())
+        let _ = call_vulkan_once(device.calls.destroy_semaphore, device.device, acquired.semaphore, 0)
+    }
+    // Its command buffers go with it.
+    let _ = call_vulkan_once(device.calls.destroy_command_pool, device.device, swapchain.command_pool, 0)
+    Rt.free_memory(swapchain.images)
+    Rt.free_memory(swapchain.semaphores)
+    swapchain.images = 0
+    swapchain.semaphores = 0
+    swapchain.semaphore = 0
+}

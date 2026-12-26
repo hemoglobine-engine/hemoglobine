@@ -1,0 +1,255 @@
+namespace collision
+
+// No source: enough for a box, for a prism of eight sides and for a stone.
+pub const USUAL_HULL_CORNERS: u64 = 16
+
+// No source: twice the usual number. Such a hull has at most 60 sides, 90 edges and 180 corners in all loops, and two of them cost about four times as much as two usual ones.
+pub const MAX_HULL_CORNERS: u64 = 32
+priv const MAX_HULL_SIDES: u64 = 60
+priv const MAX_HULL_EDGES: u64 = 90
+priv const MAX_LOOP_CORNERS: u64 = 180
+
+// Seen from outside, the loop of the left side runs from `from` to `to`, and that of the right one runs back.
+@derive(Copy) pub struct HullEdge { pub from: u8 = 0, pub to: u8 = 0, pub left: u8 = 0, pub right: u8 = 0 }
+
+// Flat sides around corners. The point `p` lies on side `i` if `normals[i].dot(p) == offsets[i]`. The loop of a side turns counterclockwise, seen from outside.
+// It lies in one piece without a list, so a step can fill a hull again and again and allocates nothing.
+pub struct ConvexHull {
+    pub corner_count: u64 = 0
+    pub side_count: u64 = 0
+    pub edge_count: u64 = 0
+    // The first edges, of which no two join the same corners. Only the hull of a triangle has more edges than that.
+    outline_count: u64 = 0
+    // The normals of the sides, and for a triangle also the third normals of its edges.
+    normal_count: u64 = 0
+    pub corners: [math.Vec3; 32]
+    pub normals: [math.Vec3; 60]
+    pub offsets: [f32; 60]
+    pub loop_starts: [u8; 61]
+    pub loops: [u8; 180]
+    pub edges: [HullEdge; 90]
+    pub mass: MassProperties = MassProperties {}
+}
+
+// The corner `i` of a box lies at the far end of x, y and z where the bits 1, 2 and 4 of `i` are set. The sides are -x, +x, -y, +y, -z and +z.
+priv const BOX_LOOPS: [u8; 24] = [0, 4, 6, 2, 1, 3, 7, 5, 0, 1, 5, 4, 2, 6, 7, 3, 0, 2, 3, 1, 4, 5, 7, 6]
+priv const BOX_EDGES: [(u8, u8, u8, u8); 12] = [
+    (0, 4, 0, 2), (4, 6, 0, 5), (6, 2, 0, 3), (2, 0, 0, 4), (1, 3, 1, 4), (3, 7, 1, 3), (7, 5, 1, 5), (5, 1, 1, 2), (0, 1, 2, 4), (5, 4, 2, 5), (6, 7, 3, 5), (3, 2, 3, 4)
+]
+
+pub fn ConvexHull.empty() -> ConvexHull {
+    ConvexHull { corners: [math.Vec3.ZERO; 32], normals: [math.Vec3.ZERO; 60], offsets: [0.0; 60], loop_starts: [0; 61], loops: [0; 180], edges: [HullEdge {}; 90] }
+}
+
+pub fn ConvexHull.box(size: math.Vec3) -> ConvexHull {
+    let hull = ConvexHull.empty()
+    let half = size.scale(0.5)
+    hull.set_box(math.Vec3.X, math.Vec3.Y, math.Vec3.Z, half)
+    hull.mass = hull.weigh()
+    hull
+}
+
+// The axes have the length 1, stand upright on each other and are right-handed.
+pub fn ConvexHull.set_box(mut hull: ConvexHull, x: math.Vec3, y: math.Vec3, z: math.Vec3, half_size: math.Vec3) {
+    let (along_x, along_y, along_z) = (x.scale(half_size.x), y.scale(half_size.y), z.scale(half_size.z))
+    let corners: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+    for i in 0..8 {
+        let level = (if (i & 1) != 0 { along_x } else { along_x.neg() }).add(if (i & 2) != 0 { along_y } else { along_y.neg() })
+        corners[i] = level.add(if (i & 4) != 0 { along_z } else { along_z.neg() })
+    }
+    hull.set_six_sides(corners, [x.neg(), x, y.neg(), y, z.neg(), z])
+}
+
+// A thing with the corners and the sides of a box, in the order of a box, but with other places and slopes. It writes no weight, only a middle.
+pub fn ConvexHull.set_six_sides(mut hull: ConvexHull, corners: [math.Vec3; 8], normals: [math.Vec3; 6]) {
+    hull.corner_count = 8
+    hull.side_count = 6
+    hull.edge_count = 12
+    hull.outline_count = 12
+    hull.normal_count = 6
+    let sum = math.Vec3.ZERO
+    for i in 0..8 {
+        hull.corners[i] = corners[i]
+        sum = sum.add(corners[i])
+    }
+    for i in 0..24 { hull.loops[i] = BOX_LOOPS[i] }
+    for side in 0..6 {
+        hull.loop_starts[side] = (side * 4).to_u8()
+        hull.normals[side] = normals[side]
+        hull.offsets[side] = normals[side].dot(corners[BOX_LOOPS[side * 4].to_u64()])
+    }
+    hull.loop_starts[6] = 24
+    for i in 0..12 {
+        let (from, to, left, right) = BOX_EDGES[i]
+        hull.edges[i] = HullEdge { from, to, left, right }
+    }
+    hull.mass = MassProperties { center: sum.scale(0.125) }
+}
+
+// No source: how far the third normal of an edge below leans to the back, so that a body that touches the edge from exactly beside it does not stand right on that normal.
+priv const EDGE_NORMAL_LEAN: f32 = 0.05
+
+// A triangle with its first corner at the origin, as a flat hull with a front and a back. Seen from the front, 0, `b` and `c` turn counterclockwise.
+// The way from the front normal to the back normal around an edge is half a circle, which has no one direction. So each edge stands there twice, with a third normal in between.
+pub fn ConvexHull.set_triangle(mut hull: ConvexHull, b: math.Vec3, c: math.Vec3, normal: math.Vec3) {
+    hull.corner_count = 3
+    hull.side_count = 2
+    hull.edge_count = 6
+    hull.outline_count = 3
+    hull.normal_count = 5
+    hull.corners[0] = math.Vec3.ZERO
+    hull.corners[1] = b
+    hull.corners[2] = c
+    hull.normals[0] = normal
+    hull.normals[1] = normal.neg()
+    hull.offsets[0] = 0.0
+    hull.offsets[1] = 0.0
+    for side in 0..3 { hull.loop_starts[side] = (side * 3).to_u8() }
+    let loops: [u8; 6] = [0, 1, 2, 0, 2, 1]
+    for i in 0..6 { hull.loops[i] = loops[i] }
+    for k in 0..3 {
+        let next = (k + 1) % 3
+        let outward = hull.corners[next].sub(hull.corners[k]).cross(normal).normalize_or_zero()
+        hull.normals[k + 2] = outward.sub(normal.scale(EDGE_NORMAL_LEAN)).normalize_or_zero()
+        let (from, to, between) = (k.to_u8(), next.to_u8(), (k + 2).to_u8())
+        hull.edges[k] = HullEdge { from, to, left: 0, right: between }
+        hull.edges[k + 3] = HullEdge { from, to, left: between, right: 1 }
+    }
+    hull.mass = MassProperties { center: b.add(c).scale(1.0 / 3.0) }
+}
+
+// The loops of all sides stand one after the other. `.None` if the sides do not close around a volume, or if there are too many of them.
+pub fn ConvexHull.from_sides(corners: [math.Vec3], loops: [u64], loop_sizes: [u64]) -> Option<ConvexHull> {
+    if corners.len() < 4 || corners.len() > MAX_HULL_CORNERS || loop_sizes.len() < 4 || loop_sizes.len() > MAX_HULL_SIDES || loops.len() > MAX_LOOP_CORNERS { return .None }
+    let hull = ConvexHull.empty()
+    hull.corner_count = corners.len()
+    for i in 0..corners.len() { hull.corners[i] = corners[i] }
+    let start: u64 = 0
+    for size in loop_sizes {
+        if size < 3 || start + size > loops.len() { return .None }
+        let side = hull.side_count
+        for i in start..start + size {
+            if loops[i] >= corners.len() { return .None }
+            hull.loops[i] = loops[i].to_u8()
+        }
+        start += size
+        hull.loop_starts[side + 1] = start.to_u8()
+        hull.side_count += 1
+        if !hull.fit_side(side) { return .None }
+    }
+    if start != loops.len() || !hull.find_edges() { return .None }
+    hull.mass = hull.weigh()
+    if hull.mass.volume > 0.0 { .Some(move hull) } else { .None }
+}
+
+// The mean plane of a loop, by the method of Newell.
+priv fn ConvexHull.fit_side(mut hull: ConvexHull, side: u64) -> bool {
+    let size = hull.loop_size(side)
+    let origin = hull.loop_corner(side, 0)
+    let area = math.Vec3.ZERO
+    let sum = math.Vec3.ZERO
+    for k in 0..size {
+        let from = hull.loop_corner(side, k).sub(origin)
+        area = area.add(from.cross(hull.loop_corner(side, (k + 1) % size).sub(origin)))
+        sum = sum.add(from)
+    }
+    let normal = area.normalize_or_zero()
+    hull.normals[side] = normal
+    hull.offsets[side] = normal.dot(origin.add(sum.scale(1.0 / size.to_f32())))
+    normal != math.Vec3.ZERO
+}
+
+priv fn ConvexHull.find_edges(mut hull: ConvexHull) -> bool {
+    for side in 0..hull.side_count {
+        let size = hull.loop_size(side)
+        for k in 0..size {
+            let from = hull.loop_index(side, k)
+            let to = hull.loop_index(side, (k + 1) % size)
+            if from > to { continue }
+            let .Some(right) = hull.side_along(to, from) else { return false }
+            if hull.edge_count == MAX_HULL_EDGES { return false }
+            hull.edges[hull.edge_count] = HullEdge { from: from.to_u8(), to: to.to_u8(), left: side.to_u8(), right: right.to_u8() }
+            hull.edge_count += 1
+        }
+    }
+    hull.outline_count = hull.edge_count
+    hull.normal_count = hull.side_count
+    hull.edge_count * 2 == hull.loop_starts[hull.side_count].to_u64()
+}
+
+priv fn ConvexHull.side_along(hull: ConvexHull, from: u64, to: u64) -> Option<u64> {
+    for side in 0..hull.side_count {
+        let size = hull.loop_size(side)
+        for k in 0..size { if hull.loop_index(side, k) == from && hull.loop_index(side, (k + 1) % size) == to { return .Some(side) } }
+    }
+    .None
+}
+
+@inline pub fn ConvexHull.loop_size(hull: ConvexHull, side: u64) -> u64 { hull.loop_starts[side + 1].to_u64() - hull.loop_starts[side].to_u64() }
+@inline pub fn ConvexHull.loop_index(hull: ConvexHull, side: u64, k: u64) -> u64 { hull.loops[hull.loop_starts[side].to_u64() + k].to_u64() }
+@inline pub fn ConvexHull.loop_corner(hull: ConvexHull, side: u64, k: u64) -> math.Vec3 { hull.corners[hull.loop_index(side, k)] }
+
+// The same hull, turned about its origin. It writes the middle, but no weight, because nobody asks a turned hull for that.
+pub fn ConvexHull.turn_into(hull: ConvexHull, rotation: math.Quat, mut out: ConvexHull) {
+    let (x, y, z) = (rotation.mul_vec3(math.Vec3.X), rotation.mul_vec3(math.Vec3.Y), rotation.mul_vec3(math.Vec3.Z))
+    out.corner_count = hull.corner_count
+    out.side_count = hull.side_count
+    out.edge_count = hull.edge_count
+    out.outline_count = hull.outline_count
+    out.normal_count = hull.normal_count
+    for i in 0..hull.corner_count { out.corners[i] = along_axes(hull.corners[i], x, y, z) }
+    for i in 0..hull.normal_count { out.normals[i] = along_axes(hull.normals[i], x, y, z) }
+    out.offsets = hull.offsets
+    out.loop_starts = hull.loop_starts
+    out.loops = hull.loops
+    out.edges = hull.edges
+    out.mass = MassProperties { volume: hull.mass.volume, center: along_axes(hull.mass.center, x, y, z) }
+}
+
+@inline priv fn along_axes(p: math.Vec3, x: math.Vec3, y: math.Vec3, z: math.Vec3) -> math.Vec3 { x.scale(p.x).add(y.scale(p.y)).add(z.scale(p.z)) }
+
+// The least of `direction.dot(corner)`.
+pub fn ConvexHull.lowest_along(hull: ConvexHull, direction: math.Vec3) -> f32 {
+    let lowest = std.f32.INFINITY
+    for i in 0..hull.corner_count { lowest = std.f32.min(lowest, direction.dot(hull.corners[i])) }
+    lowest
+}
+
+// The corner that lies farthest in a direction.
+pub fn ConvexHull.support(hull: ConvexHull, direction: math.Vec3) -> math.Vec3 {
+    let best = hull.corners[0]
+    let reach = direction.dot(best)
+    for i in 1..hull.corner_count {
+        let along = direction.dot(hull.corners[i])
+        if along <= reach { continue }
+        reach = along
+        best = hull.corners[i]
+    }
+    best
+}
+
+// The side that faces a direction most.
+pub fn ConvexHull.side_facing(hull: ConvexHull, direction: math.Vec3) -> u64 {
+    let best: u64 = 0
+    let most = std.f32.NEG_INFINITY
+    for i in 0..hull.side_count {
+        let facing = hull.normals[i].dot(direction)
+        if facing <= most { continue }
+        most = facing
+        best = i
+    }
+    best
+}
+
+pub fn ConvexHull.bounds(hull: ConvexHull) -> math.Aabb {
+    let bounds = math.Aabb.EMPTY
+    for i in 0..hull.corner_count { bounds = math.Aabb { min: bounds.min.min(hull.corners[i]), max: bounds.max.max(hull.corners[i]) } }
+    bounds
+}
+
+// The radius of a ball around the centre of mass that touches the nearest side.
+pub fn ConvexHull.inner_radius(hull: ConvexHull) -> f32 {
+    let least = std.f32.INFINITY
+    for i in 0..hull.side_count { least = std.f32.min(least, hull.offsets[i] - hull.normals[i].dot(hull.mass.center)) }
+    std.f32.max(least, 0.0)
+}

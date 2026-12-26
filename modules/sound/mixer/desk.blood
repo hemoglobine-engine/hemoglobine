@@ -14,6 +14,7 @@ pub struct Desk {
     priv clip_shapes: Vec<std.sync.Atomic<u64>>
     streams: Vec<Stream>
     priv voice_count: u64
+    priv space_count: u64
     priv started: Vec<std.sync.Atomic<u64>>
     ended: Vec<std.sync.Atomic<u64>>
     positions: Vec<std.sync.Atomic<u64>>
@@ -28,7 +29,7 @@ pub fn Desk.new(setup: Setup) -> Desk {
     let capacity = std.num.max(setup.order_count, 4 * Snapshot.new(setup).order_count())
     Desk {
         orders: OrderQueue.new(capacity), clips: std.Vec.zeroed_atomic_u64(setup.clip_count), clip_count: std.sync.Atomic.new<u64>(0), clip_lengths: std.Vec.zeroed_atomic_u64(setup.clip_count)
-        clip_shapes: std.Vec.zeroed_atomic_u64(setup.clip_count), streams: [Stream.new(frame_count) for frame_count in setup.streams], voice_count: setup.voice_count, started: std.Vec.zeroed_atomic_u64(setup.voice_count), ended: std.Vec.zeroed_atomic_u64(setup.voice_count)
+        clip_shapes: std.Vec.zeroed_atomic_u64(setup.clip_count), streams: [Stream.new(frame_count) for frame_count in setup.streams], voice_count: setup.voice_count, space_count: setup.spaces.len(), started: std.Vec.zeroed_atomic_u64(setup.voice_count), ended: std.Vec.zeroed_atomic_u64(setup.voice_count)
         positions: std.Vec.zeroed_atomic_u64(setup.voice_count), levels: std.Vec.zeroed_atomic_u64(2 * setup.buses.len()), limiter_gain: std.sync.Atomic.new<u32>((1.0f32).to_bits()), rendered_frames: std.sync.Atomic.new<u64>(0)
     }
 }
@@ -70,12 +71,24 @@ pub fn Desk.find_free_voice(desk: Desk, first: u64, count: u64) -> Option<u64> {
 }
 
 // It starts a clip on the voice with this index. What played there fades out in one block on a spare voice.
-pub fn Desk.start(desk: Desk, voice: u64, start: VoiceStart) -> Option<VoiceId> {
+pub fn Desk.start(desk: Desk, voice: u64, start: VoiceStart) -> Option<VoiceId> { desk.order_start(voice, start, .None, .None, .None) }
+
+// The voice stands in the world, and the mixer finds what the ear gets of it: its distance, its direction and its speed. The gains of
+// `start` count on top of that. A clip or stream with two sides becomes one.
+pub fn Desk.start_in_space(desk: Desk, voice: u64, start: VoiceStart, space: SpaceId, place: Place, passage: Passage = Passage {}) -> Option<VoiceId> {
+    assert space.index < desk.space_count
+    let between: Option<Passage> = if passage == (Passage {}) { .None } else { .Some(clean_passage(passage)) }
+    desk.order_start(voice, start, .Some(space.index), .Some(clean_place(place)), between)
+}
+
+priv fn Desk.order_start(desk: Desk, voice: u64, start: VoiceStart, space: Option<u64>, place: Option<Place>, passage: Option<Passage>) -> Option<VoiceId> {
     assert voice < desk.voice_count && desk.has_clip(start.clip) && start.bus.index < desk.levels.len() / 2
     let started = desk.started.view_of()
     let number = started[voice].load(.Relaxed) + 1
     let clean = VoiceStart { left_gain: clean_gain(start.left_gain), right_gain: clean_gain(start.right_gain), rate: clean_gain(start.rate), low_pass: clean_low_pass(start.low_pass), fade_time: clean_gain(start.fade_time), ..start }
-    if !desk.orders.push(.Start { voice, number, start: clean }) { return .None }
+    let order = Order.Start { voice, number, start: clean, space }
+    let begin: Option<u64> = if start.at is .Some(frame) { .Some(clean_frame(frame)) } else { .None }
+    if !desk.orders.push_start(begin, place, passage, order) { return .None }
     started[voice].store(number, .Relaxed)
     .Some(VoiceId { index: voice, number })
 }
@@ -93,6 +106,15 @@ pub fn Desk.set_rate(desk: Desk, voice: VoiceId, rate: f32, time: f32 = 0.0) -> 
 pub fn Desk.set_low_pass(desk: Desk, voice: VoiceId, frequency: f32, time: f32 = 0.0) -> bool {
     desk.orders.push(.SetLowPass { voice: voice.index, number: voice.number, frequency: clean_low_pass(frequency), time })
 }
+
+// The voice goes to its new place in a straight line of `time` seconds, which is the time of a step of the game. It does nothing for a voice without a space.
+pub fn Desk.set_place(desk: Desk, voice: VoiceId, place: Place, time: f32 = 0.0) -> bool { desk.orders.push(.SetPlace { voice: voice.index, number: voice.number, place: clean_place(place), time }) }
+// What lies between the voice and the ear, and how much of the voice is in each room. It does nothing for a voice without a space.
+pub fn Desk.set_passage(desk: Desk, voice: VoiceId, passage: Passage, time: f32 = 0.0) -> bool { desk.orders.push(.SetPassage { voice: voice.index, number: voice.number, passage: clean_passage(passage), time }) }
+// The reverb becomes another room at once, and what is left of the old one ends. So take the volume of its bus to 0 before.
+pub fn Desk.set_room(desk: Desk, room: RoomId, shape: Room) -> bool { desk.orders.push(.SetRoom { room: room.index, shape: shape.clean() }) }
+// The first ear stands in its place at once, and each one after it takes `time` seconds.
+pub fn Desk.set_ear(desk: Desk, ear: Ear, time: f32 = 0.0) -> bool { desk.orders.push(.SetEar { ear: clean_ear(ear), time }) }
 
 pub fn Desk.set_volume(desk: Desk, bus: BusId, volume: f32, time: f32 = 0.0) -> bool { desk.orders.push(.SetVolume { bus: bus.index, volume: clean_gain(volume), time }) }
 pub fn Desk.set_muted(desk: Desk, bus: BusId, muted: bool, time: f32 = 0.0) -> bool { desk.orders.push(.SetMuted { bus: bus.index, muted, time }) }
@@ -145,4 +167,7 @@ pub fn Desk.limiter_gain(desk: Desk) -> f32 { std.f32.from_bits(desk.limiter_gai
 
 pub fn Desk.rendered_frames(desk: Desk) -> u64 { desk.rendered_frames.load(.Relaxed) }
 
-priv fn clean_low_pass(frequency: f32) -> f32 { if frequency < NO_LOW_PASS { clean_gain(frequency) } else { NO_LOW_PASS } }
+fn clean_low_pass(frequency: f32) -> f32 { if frequency < NO_LOW_PASS { clean_gain(frequency) } else { NO_LOW_PASS } }
+
+// Only the producer sends orders. The consumer can only make this number larger.
+pub fn Desk.order_room(desk: Desk) -> u64 { desk.orders.room() }

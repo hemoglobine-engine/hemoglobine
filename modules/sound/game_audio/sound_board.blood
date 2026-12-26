@@ -2,16 +2,22 @@ namespace game_audio
 
 // What the game, the thread of the sound and the worker of the files share. Everything in it is atomic, so no side waits for another.
 // Each side has its own box with a handle on it, so nobody ever finds a box taken.
-struct SoundBoard { desk: mixer.Desk, files: Vec<FileSlot>, priv host_time: std.sync.Atomic<u64> }
+struct SoundBoard {
+    desk: mixer.Desk
+    files: Vec<FileSlot>
+    priv host_time: std.sync.Atomic<u64>
+    priv first_frame: std.sync.Atomic<u64>
+    priv serial: std.sync.Atomic<u64>
+}
 
 linear struct GameSide { board: std.sync.Shared<SoundBoard> }
-linear struct SoundSide { board: std.sync.Shared<SoundBoard>, mix: mixer.Mixer }
+linear struct SoundSide { board: std.sync.Shared<SoundBoard>, mix: mixer.Mixer, submitted: u64 = 0 }
 priv const SOUND_SIDE: std.hot.BoxKey<SoundSide> = std.hot.box_key()
 
 @derive(Copy) struct BoardLink { priv game_side: u64, sound_side: u64, file_side: u64 }
 
 fn BoardLink.open(setup: mixer.Setup, streams: [mixer.StreamId], worker: Option<platform.AudioWorker>) -> BoardLink fails { platform.AudioError } {
-    let board = std.sync.Shared.new(SoundBoard { desk: mixer.Desk.new(setup), files: [FileSlot.new(stream) for stream in streams], host_time: std.sync.Atomic.new<u64>(0) })
+    let board = std.sync.Shared.new(SoundBoard { desk: mixer.Desk.new(setup), files: [FileSlot.new(stream) for stream in streams], host_time: std.sync.Atomic.new<u64>(0), first_frame: std.sync.Atomic.new<u64>(0), serial: std.sync.Atomic.new<u64>(0) })
     let file_side = box_file_side(board.share(), worker)
     let sound_side = match std.hot.try_box_new_shared_with_key(SoundSide { board: board.share(), mix: mixer.Mixer.new(setup) }, SOUND_SIDE) {
         .Ok(handle) => handle
@@ -36,7 +42,17 @@ fn BoardLink.open(setup: mixer.Setup, streams: [mixer.StreamId], worker: Option<
 // Only for the game. The board stays as long as the program, because the thread of the sound can come at any time.
 fn BoardLink.with<R>(link: BoardLink, f: |SoundBoard| -> R from { f }) -> R { std.hot.with_box<GameSide, R>(link.game_side, { side => side.board.with(f) }) }
 
-fn SoundBoard.last_host_time(board: SoundBoard) -> u64 { board.host_time.load(.Relaxed) }
+fn SoundBoard.last_host_time(board: SoundBoard) -> u64 { board.host_time.load(.Acquire) }
+
+// The host time refers to the first stereo frame requested by the device. A callback can take just part of a mixer block.
+// If another callback replaces the pair while the game reads, the game can take it again in its next frame.
+fn SoundBoard.stamp(board: SoundBoard) -> Option<(u64, u64)> {
+    let serial = board.serial.load(.Acquire)
+    if serial % 2 != 0 { return .None }
+    let (frame, host_time) = (board.first_frame.load(.Acquire), board.host_time.load(.Acquire))
+    if serial != board.serial.load(.Acquire) || host_time == 0 { return .None }
+    .Some((frame, host_time))
+}
 
 // The output calls it on the thread of the sound. It allocates nothing, takes no lock and never waits.
 @c_fn("hemoglobine_render_sound")
@@ -45,10 +61,14 @@ fn render_sound(context: u64, host_time: u64, mut out: [f32]) needs { platform.R
         for i in 0..out.len() { out[i] = 0.0 }
         return
     }
-    let SoundSide { board, mix } = move taken
+    let SoundSide { board, mix, submitted } = move taken
+    let next = submitted + out.len() / 2
     board.with({ shared =>
         mix.render(shared.desk, mut out)
-        shared.host_time.store(host_time, .Relaxed)
+        let _ = shared.serial.fetch_add(1, .AcqRel)
+        shared.first_frame.store(submitted, .Release)
+        shared.host_time.store(host_time, .Release)
+        let _ = shared.serial.fetch_add(1, .Release)
     })
-    std.hot.box_restore(move lease, SoundSide { board: move board, mix: move mix })
+    std.hot.box_restore(move lease, SoundSide { board: move board, mix: move mix, submitted: next })
 }

@@ -1,0 +1,236 @@
+namespace crowds
+
+// A line on the floor that nobody crosses. The free side lies on the left of the way from `from` to `to` where x points to the right and z up, so it is `geometry.perpendicular` of that way.
+@derive(Copy) pub struct Wall {
+    pub from: math.Vec3
+    pub to: math.Vec3
+    // A thin wall that stands in the open.
+    pub is_two_sided: bool = false
+    // How far the line lies before the real wall, as the edge of a navigation mesh does.
+    pub inset: f32 = 0.0
+}
+
+// A wall where it really stands.
+@derive(Copy) priv struct WallLine { from: math.Vec2, to: math.Vec2, from_height: f32, to_height: f32, normal: math.Vec2, is_two_sided: bool }
+
+@derive(Copy) priv struct CellEntry { cell: u32, line: u32 }
+
+// The walls of a world, with an index. Fill it once, call `build`, and fill it again after a change.
+pub struct Walls {
+    priv grid: interfaces.Grid
+    priv given: Vec<Wall> = []
+    priv lines: Vec<WallLine> = []
+    priv entries: Vec<CellEntry> = []
+    priv cell_starts: Vec<u32> = []
+    priv sorted: Vec<u32> = []
+    priv mesh_lines: Vec<navigation_mesh.MeshLine> = []
+}
+
+// The grid covers the area where people walk, with cells of a few meters.
+pub fn Walls.new(grid: interfaces.Grid) -> Walls { Walls { grid } }
+
+pub fn Walls.clear(mut walls: Walls) {
+    walls.given.clear()
+    walls.lines.clear()
+    walls.sorted.clear()
+}
+
+pub fn Walls.add(mut walls: Walls, wall: Wall) { if geometry.xz(wall.from) != geometry.xz(wall.to) { walls.given.push(wall) } }
+
+// Adds the edges between the blocked and the free cells of a grid. Edges in one row become one wall. `height` is that of the floor.
+pub fn Walls.add_blocked_cells<G: interfaces.BlockedCells>(mut walls: Walls, cells: G, height: f32 = 0.0) {
+    let grid = interfaces.BlockedCells.grid(cells)
+    for row in 1..grid.rows {
+        let z = grid.origin.y + row.to_f32() * grid.cell_size
+        walls.add_cell_edges(grid.cols, height, grid.origin.x, grid.cell_size, { col => (interfaces.BlockedCells.is_blocked(cells, (row - 1) * grid.cols + col), interfaces.BlockedCells.is_blocked(cells, row * grid.cols + col)) }, { x => math.Vec2.new(x, z) })
+    }
+    // Along z the free side changes: a way to larger x has larger z on its left, and a way to larger z has smaller x there.
+    for col in 1..grid.cols {
+        let x = grid.origin.x + col.to_f32() * grid.cell_size
+        walls.add_cell_edges(grid.rows, height, grid.origin.y, grid.cell_size, { row => (interfaces.BlockedCells.is_blocked(cells, row * grid.cols + col), interfaces.BlockedCells.is_blocked(cells, row * grid.cols + col - 1)) }, { z => math.Vec2.new(x, z) })
+    }
+}
+
+// Goes along one line of a grid. `sides` tells whether the cells on the right and on the left of the way are blocked, and `place` gives the point at a distance.
+priv fn Walls.add_cell_edges(mut walls: Walls, count: u64, height: f32, origin: f32, cell_size: f32, sides: u64 -> (bool, bool), place: f32 -> math.Vec2) {
+    let start: u64 = 0
+    let last = (false, false)
+    for k in 0..count + 1 {
+        let now = if k < count { sides(k) } else { (false, false) }
+        if now.0 == last.0 && now.1 == last.1 { continue }
+        if last.0 != last.1 {
+            let (from, to) = (place(origin + start.to_f32() * cell_size), place(origin + k.to_f32() * cell_size))
+            let (from, to) = if last.0 { (from, to) } else { (to, from) }
+            walls.given.push(Wall { from: math.Vec3.new(from.x, height, from.y), to: math.Vec3.new(to.x, height, to.y) })
+        }
+        start = k
+        last = now
+    }
+}
+
+// Adds the edges of a navigation mesh over the grid of the walls. When `change_count` of the mesh changes, clear the walls, add the mesh again and build.
+pub fn Walls.add_mesh(mut walls: Walls, mesh: navigation_mesh.NavigationMesh) {
+    walls.mesh_lines.clear()
+    mesh.append_lines(walls.grid.origin, walls.grid.max_corner(), mut walls.mesh_lines)
+    let inset = mesh.config().body.radius
+    // The mesh goes around its polygons the other way.
+    for line in walls.mesh_lines { if line.kind == .Wall && geometry.xz(line.from) != geometry.xz(line.to) { walls.given.push(Wall { from: line.to, to: line.from, inset }) } }
+}
+
+pub fn Walls.build(mut walls: Walls) {
+    walls.lines.clear()
+    let has_inset = false
+    for wall in walls.given {
+        let (from, to) = (geometry.xz(wall.from), geometry.xz(wall.to))
+        has_inset = has_inset || wall.inset > 0.0
+        walls.lines.push(WallLine { from, to, from_height: wall.from.y, to_height: wall.to.y, normal: geometry.perpendicular(to.sub(from)).normalize_or_zero(), is_two_sided: wall.is_two_sided })
+    }
+    walls.index_lines()
+    if !has_inset { return }
+    walls.move_back()
+    walls.index_lines()
+}
+
+priv fn Walls.index_lines(mut walls: Walls) {
+    walls.entries.clear()
+    for line in 0..walls.lines.len() { walls.add_entries(line.to_u32(), walls.lines[line].from, walls.lines[line].to) }
+    let cell_count = walls.grid.cols * walls.grid.rows
+    if walls.cell_starts.len() == cell_count + 1 { std.slice.fill(mut walls.cell_starts, 0) } else { walls.cell_starts = Vec.filled(cell_count + 1, 0) }
+    walls.sorted.clear()
+    for entry in walls.entries {
+        walls.cell_starts[entry.cell.to_u64()] += 1
+        walls.sorted.push(entry.line)
+    }
+    let total: u32 = 0
+    for cell in 0..walls.cell_starts.len() {
+        total += walls.cell_starts[cell]
+        walls.cell_starts[cell] = total
+    }
+    let count = walls.entries.len()
+    for n in 0..count {
+        let entry = walls.entries[count - 1 - n]
+        walls.cell_starts[entry.cell.to_u64()] -= 1
+        walls.sorted[walls.cell_starts[entry.cell.to_u64()].to_u64()] = entry.line
+    }
+}
+
+// Notes a line in each cell that it crosses. The outer cells also hold what lies outside of the grid.
+priv fn Walls.add_entries(mut walls: Walls, line: u32, from: math.Vec2, to: math.Vec2) {
+    let grid = walls.grid
+    let (low, high) = if from.y <= to.y { (from, to) } else { (to, from) }
+    let rise = high.y - low.y
+    for row in grid.row(low.y)..grid.row(high.y) + 1 {
+        let (start, end) = (0.0f32, 1.0f32)
+        if rise > 1.0e-6 {
+            if row > 0 { start = std.f32.clamp((grid.origin.y + row.to_f32() * grid.cell_size - low.y) / rise, 0.0, 1.0) }
+            if row + 1 < grid.rows { end = std.f32.clamp((grid.origin.y + (row + 1).to_f32() * grid.cell_size - low.y) / rise, 0.0, 1.0) }
+        }
+        let (a, b) = (low.lerp(high, start).x, low.lerp(high, end).x)
+        for col in grid.col(std.f32.min(a, b))..grid.col(std.f32.max(a, b)) + 1 { walls.entries.push(CellEntry { cell: (row * grid.cols + col).to_u32(), line }) }
+    }
+}
+
+// Two ends closer than this are the same corner, in meters. No source.
+priv const SAME_CORNER: f32 = 0.01
+
+// Moves the lines with an inset to where the walls really stand. At a corner both walls end where they meet after that, so the edge of a mesh around a column becomes the column again, and people can go round it closely.
+priv fn Walls.move_back(mut walls: Walls) {
+    for k in 0..walls.given.len() {
+        let inset = walls.given[k].inset
+        if inset <= 0.0 { continue }
+        let wall = walls.given[k]
+        let (from, to) = (geometry.xz(wall.from), geometry.xz(wall.to))
+        let length = to.distance(from)
+        let along = to.sub(from).scale(1.0 / length)
+        let (from_cut, to_cut) = (0.0f32, 0.0f32)
+        // Some lines of the list have moved already, so the corners are looked for in what was given.
+        for n in walls.cell_range(from) {
+            let other = walls.given[walls.sorted[n].to_u64()]
+            if other.to.distance(wall.from) <= SAME_CORNER { from_cut = corner_cut(direction_of(other), along) * inset }
+        }
+        for n in walls.cell_range(to) {
+            let other = walls.given[walls.sorted[n].to_u64()]
+            if other.from.distance(wall.to) <= SAME_CORNER { to_cut = corner_cut(along, direction_of(other)) * inset }
+        }
+        // The two cuts of a short edge can meet. Then only the corner of the wall is left.
+        let cuts = from_cut + to_cut
+        if cuts > length {
+            from_cut *= length / cuts
+            to_cut *= length / cuts
+        }
+        let back = walls.lines[k].normal.scale(-inset)
+        walls.lines[k].from = from.add(back).add(along.scale(from_cut))
+        walls.lines[k].to = to.add(back).sub(along.scale(to_cut))
+    }
+}
+
+priv fn direction_of(wall: Wall) -> math.Vec2 { geometry.xz(wall.to).sub(geometry.xz(wall.from)).normalize_or_zero() }
+
+// How much shorter two walls get at their common corner when both move back by one meter: the tangent of half the angle between them. In a corner of a room they get longer, by one meter at most.
+priv fn corner_cut(first: math.Vec2, second: math.Vec2) -> f32 {
+    let turn = first.y * second.x - first.x * second.y
+    std.f32.max(turn / std.f32.max(1.0 + first.dot(second), 1.0e-3), -1.0)
+}
+
+priv fn Walls.cell_range(walls: Walls, at: math.Vec2) -> std.Range {
+    let cell = walls.grid.cell_index(at)
+    walls.cell_starts[cell].to_u64()..walls.cell_starts[cell + 1].to_u64()
+}
+
+@inline priv fn WallLine.nearest_share(line: WallLine, at: math.Vec2) -> f32 {
+    let along = line.to.sub(line.from)
+    let length_sq = along.length_sq()
+    if length_sq <= 0.0 { 0.0 } else { std.f32.clamp(at.sub(line.from).dot(along) / length_sq, 0.0, 1.0) }
+}
+
+// More walls than this never count at once. No source.
+const MAX_WALLS: u64 = 16
+
+// A gap that is exactly as wide as the body must stay a way through, so the body counts as this much slimmer, in meters. The game keeps it out of the walls. No source.
+priv const WALL_SLACK: f32 = 0.02
+
+// Somebody may have been pushed this far behind a wall and still knows which side is the free one, in meters. No source.
+priv const BEHIND_WALL: f32 = 0.05
+
+// Adds a plane for each wall that the body can reach in time. The paper takes the plane nearest to the velocity zero, but then everybody slows down before each corner.
+// Here it is the one nearest to the wanted velocity. It permits the velocity zero too, so the walls alone never leave a body without an answer, and that is all that the paper needs.
+fn Walls.add_limits(walls: Walls, walker: Walker, max_speed: f32, config: SteeringConfig, mut limits: VelocityLimits) {
+    if walls.sorted.is_empty() { return }
+    let (at, grid) = (walker.position, walls.grid)
+    let radius = std.f32.max(walker.radius - WALL_SLACK, 0.0)
+    let reach = radius + max_speed * config.wall_look_ahead
+    let nearest = Nearest { limit: MAX_WALLS }
+    for row in grid.row(at.y - reach)..grid.row(at.y + reach) + 1 {
+        let first = row * grid.cols
+        for n in walls.cell_starts[first + grid.col(at.x - reach)].to_u64()..walls.cell_starts[first + grid.col(at.x + reach) + 1].to_u64() {
+            let line = walls.lines[walls.sorted[n].to_u64()]
+            let share = line.nearest_share(at)
+            let distance = line.from.lerp(line.to, share).distance(at)
+            if distance > reach || (geometry.lerp(line.from_height, line.to_height, share) - walker.feet_height).abs() > config.floor_height { continue }
+            nearest.add(walls.sorted[n], distance)
+        }
+    }
+    for k in 0..nearest.count {
+        let plane = walls.lines[nearest.ids[k].to_u64()].find_limit(walker, radius, nearest.distances[k], 1.0 / config.wall_look_ahead, limits) ?? continue
+        limits.add(plane)
+    }
+}
+
+priv fn WallLine.find_limit(line: WallLine, walker: Walker, radius: f32, distance: f32, rate: f32, limits: VelocityLimits) -> Option<HalfPlane> {
+    let (from, to) = (line.from.sub(walker.position), line.to.sub(walker.position))
+    let (normal, before) = (line.normal, -from.dot(line.normal))
+    if line.is_two_sided && before < 0.0 {
+        normal = normal.neg()
+        before = -before
+    }
+    if before < -BEHIND_WALL { return .None }
+    let share = line.nearest_share(walker.position)
+    if before <= interfaces.TOUCH_TOLERANCE {
+        // Whoever stands beyond the end of a wall is not behind it.
+        return if share > 0.0 && share < 1.0 { .Some(HalfPlane { normal, offset: 0.0 }) } else { .None }
+    }
+    if distance <= radius { return .Some(HalfPlane { normal: from.lerp(to, share).normalize_or_zero().neg(), offset: 0.0 }) }
+    let obstacle = VelocityObstacle { corners: [from, to, math.Vec2.ZERO, math.Vec2.ZERO], corner_count: 2, radius, rate }
+    for k in 0..limits.count { if obstacle.is_behind(limits.planes[k]) { return .None } }
+    obstacle.nearest_plane(walker.wanted_velocity)
+}

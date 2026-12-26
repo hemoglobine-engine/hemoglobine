@@ -22,6 +22,7 @@ pub struct Shaders {
     priv compiled: Vec<CompiledShader>
     priv libraries: Vec<platform.ShaderLibrary>
     priv packed: CompiledFolder = CompiledFolder {}
+    priv fixed_samplers: Vec<platform.FixedSampler> = []
     priv watcher: file_watch.FileWatcher = file_watch.FileWatcher.new()
 }
 
@@ -201,6 +202,23 @@ pub fn Shaders.pack(shaders: Shaders, names: [str], folder: str, target: SlangTa
     }
 }
 
+// The offline compiler and a bundled app must write exactly the same files.
+// Read back through the same key and content checks that a player uses.
+pub fn Shaders.pack_for_app(shaders: Shaders, names: [str], folder: str) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError } {
+    shaders.pack(names, folder, .Metal)?
+    shaders.pack(names, folder, .SpirV)?
+    let packed = CompiledFolder.open(folder)
+    for name in names {
+        let source = shaders.full_source(name)?
+        if source.language == .Metal { continue }
+        for target in [SlangTarget.Metal, SlangTarget.SpirV] {
+            for job in source.jobs(target) {
+                if packed.find(job) is .None { fail platform.GpuError { message: "missing or damaged shader in $folder for $name, ${job.entry_point}${target.ending()}" } }
+            }
+        }
+    }
+}
+
 pub fn Shaders.precompile(mut shaders: Shaders, gpu: platform.Gpu, names: [str]) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let new_names: Vec<str> = []
     let sources: Vec<ShaderSource> = []
@@ -212,7 +230,7 @@ pub fn Shaders.precompile(mut shaders: Shaders, gpu: platform.Gpu, names: [str])
         sources.push(move source)
         new_names.push(name.clone())
     }
-    let results = shaders.compile_libraries(gpu, sources)
+    let results = if gpu.takes_spirv() { shaders.spirv_libraries(gpu, sources) } else { shaders.compile_libraries(gpu, sources) }
     let index: u64 = 0
     for result in move results {
         let source = if is_judged(result) { texts[index].clone() } else { "" }
@@ -254,7 +272,7 @@ pub fn Shaders.reload_changed(mut shaders: Shaders, gpu: platform.Gpu, now: f64)
             return report
         }
     }
-    let results = shaders.compile_libraries(gpu, sources)
+    let results = if gpu.takes_spirv() { shaders.spirv_libraries(gpu, sources) } else { shaders.compile_libraries(gpu, sources) }
     let position: u64 = 0
     for result in move results {
         let index = indexes[position]
@@ -287,4 +305,54 @@ priv fn Shaders.replace_library(mut shaders: Shaders, gpu: platform.Gpu, index: 
     if shaders.compiled[index].state is .Ready(library_index) { return gpu.replace_library(mut shaders.libraries[library_index], move new_library)? }
     shaders.libraries.push(move new_library)
     shaders.compiled[index].state = .Ready(shaders.libraries.len() - 1)
+}
+
+// One SPIR-V module per entry point, in the same order as the Metal jobs.
+// Compilation can run on any worker. Reassemble by file so an unavailable
+// optional library does not stop the others from loading.
+priv fn Shaders.spirv_libraries(mut shaders: Shaders, gpu: platform.Gpu, sources: [ShaderSource]) -> Vec<Result<platform.ShaderLibrary, ShaderFailure>> needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
+    let jobs: Vec<SlangJob> = []
+    for source in sources {
+        if source.language == .Metal { continue }
+        for entry in entry_points(source.text) {
+            jobs.push(SlangJob { name: source.name.clone(), source: source.text.clone(), entry_point: entry.clone(), target: .SpirV })
+        }
+    }
+    let compiled = compile_slang(shaders.packed, jobs)
+    if shaders.fixed_samplers.is_empty() { shaders.fixed_samplers = vulkan_samplers(gpu) }
+    let results: Vec<Result<platform.ShaderLibrary, ShaderFailure>> = []
+    let next: u64 = 0
+    for source in sources {
+        let first = next
+        while next < jobs.len() && jobs[next].name == source.name { next += 1 }
+        results.push(try spirv_library(gpu, source, jobs[first..next], compiled[first..next], shaders.fixed_samplers))
+    }
+    results
+}
+
+priv fn spirv_library(gpu: platform.Gpu, source: ShaderSource, jobs: [SlangJob], compiled: [Result<Vec<u8>, ShaderFailure>], samplers: [platform.FixedSampler]) -> platform.ShaderLibrary needs { platform.Rt } fails { ShaderFailure } {
+    if source.language == .Metal { fail ShaderFailure { message: "${source.file_name()} needs a .slang source for Vulkan." } }
+    if jobs.is_empty() { fail ShaderFailure { message: "${source.file_name()} has no shader entry point." } }
+    let functions: Vec<platform.ShaderFunction> = []
+    for i in 0..jobs.len() {
+        match compiled[i] {
+            .Ok(bytes) => functions.push(platform.ShaderFunction { name: jobs[i].entry_point.clone(), spirv: bytes.clone() })
+            .Err(failure) => fail failure.clone()
+        }
+    }
+    gpu.create_spirv_library(functions, samplers) catch { platform.GpuError { message } => fail ShaderFailure { message } }
+}
+
+// Immutable bindings of samplers.slang. Keep them across reloads because
+// already submitted pipelines may refer to the same sampler objects.
+priv fn vulkan_samplers(gpu: platform.Gpu) -> Vec<platform.FixedSampler> needs { platform.Rt } {
+    [
+        platform.FixedSampler { slot: 8, sampler: gpu.create_sampler(platform.SamplerDescriptor { compare: .Some(.GreaterEqual) }) }
+        platform.FixedSampler { slot: 9, sampler: gpu.create_sampler(platform.SamplerDescriptor { min_filter: .Nearest, mag_filter: .Nearest }) }
+        platform.FixedSampler { slot: 10, sampler: gpu.create_sampler(platform.SamplerDescriptor {}) }
+        platform.FixedSampler { slot: 11, sampler: gpu.create_sampler(platform.SamplerDescriptor { mip_filter: .Linear }) }
+        platform.FixedSampler { slot: 12, sampler: gpu.create_sampler(platform.SamplerDescriptor { mip_filter: .Linear, max_anisotropy: 8 }) }
+        platform.FixedSampler { slot: 13, sampler: gpu.create_sampler(platform.SamplerDescriptor { mip_filter: .Linear, max_anisotropy: 8, address_u: .Repeat, address_v: .Repeat, address_w: .Repeat }) }
+        platform.FixedSampler { slot: 14, sampler: gpu.create_sampler(platform.SamplerDescriptor { mip_filter: .Linear, address_u: .Repeat, address_v: .Repeat, address_w: .Repeat }) }
+    ]
 }

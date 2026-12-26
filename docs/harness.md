@@ -50,7 +50,7 @@ The window is made with the `ui` package of Blood. The picture in its middle com
 | Place | What it holds |
 |---|---|
 | Left | Above, the scene: the objects of the game, and its level if it has one. Below, the files of the project. A click on a file opens it in the program that the person uses for it |
-| Middle | The game. Play sends keys and mouse to it. Inspect turns the camera, chooses objects, and moves, turns and sizes them with handles |
+| Middle | The game. Play sends keys and mouse to it. Inspect turns the camera, chooses one object or many, and moves, turns and sizes them with handles. While one drags, a typed number counts, and Escape takes the drag back |
 | Right | The values of the object, the light and the weather, and a form for each command |
 | Below | The log, the problems of the last build, the published values, what agents ask and get, and the time of each part of a frame |
 
@@ -90,7 +90,7 @@ What an agent cannot do, whichever program it runs in:
 | leave a game behind | a game without a window ends two seconds after the server that started it is gone. One that holds changes which no file has, or that somebody else uses, goes on |
 | choose a folder, or name a path outside of the project | `open_folder` follows the window of the person, and tasks and `check_levels` refuse such a path |
 | pass options to a program or to the compiler | tasks refuse a word that begins with `-` |
-| move an object of a level by hand | `level_add` and `level_change` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent |
+| move an object of a level by hand | `level_add`, `level_change`, `level_transform`, `level_align`, `level_paste` and `level_mark` are for the window of the person, and a game with a level editor of its own takes no keys and no mouse from an agent |
 | write a goal, approve a request, accept a file, write to the agent of the page | only a click in the window does it, and the session of the editor has no command for it |
 
 ## A game for agents

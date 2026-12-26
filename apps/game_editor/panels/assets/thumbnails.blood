@@ -1,0 +1,163 @@
+namespace game_editor
+
+// One job in flight leaves both channels free when the window closes. The editor keeps a
+// small set of uploads and the disk cache keeps older pictures. Sizes are UI choices, no source.
+const THUMB: u64 = 128
+priv const SAMPLES_SHOWN: u64 = 32
+priv const ASSET_SLOT: f32 = 20.0
+
+struct PreviewRequest { project: str, engine: str, asset: workbench.Asset, version: i64 }
+struct PreviewResult { request: PreviewRequest, rgba: Vec<u8>, warning: str }
+struct Thumbnail { path: str, version: i64, image: ui.ImageId }
+struct PreviewWorker { requests: std.sync.Channel<PreviewRequest>, responses: std.sync.Channel<PreviewResult> }
+
+fn PreviewWorker.new() -> PreviewWorker { PreviewWorker { requests: std.sync.Channel.new<PreviewRequest>(1), responses: std.sync.Channel.new<PreviewResult>(1) } }
+
+fn PreviewWorker.stop(worker: PreviewWorker) {
+    worker.requests.close()
+    worker.responses.close()
+}
+
+fn PreviewWorker.release(move worker: PreviewWorker) {
+    let PreviewWorker { requests, responses } = move worker
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move responses)
+}
+
+fn PreviewWorker.run(worker: PreviewWorker) needs { platform.Rt, std.sys.Fs } {
+    let pictures = AssetPictures {}
+    loop {
+        let request = try { worker.requests.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let rgba: Vec<u8> = []
+        let warning = ""
+        provide { std.tasks.Tasks.Deterministic } { rgba = request.thumbnail(mut pictures, mut warning) }
+        let _ = worker.responses.send(PreviewResult { request: move request, rgba: move rgba, warning: move warning })
+    }
+}
+
+priv fn PreviewRequest.thumbnail(request: PreviewRequest, mut pictures: AssetPictures, mut warning: str) -> Vec<u8> needs { std.sys.Fs, platform.Rt, std.tasks.Tasks } {
+    let source = "${request.project}/${request.asset.path}"
+    let bytes = std.sys.Fs.read(source) catch { std.sys.IoError { .. } => return [] }
+    let key = asset_cache.Key.new()
+    key.add_text("preview-1")
+    key.add_text(request.asset.kind)
+    key.add_bytes(std.hash.blake3(bytes))
+    if request.asset.kind == "Prefabs" {
+        let folder = workbench.parent_folder("${request.project}/${request.asset.folder}")
+        try {
+            key.add_file("$folder/kinds.json")?
+            key.add_folder("${request.project}/${request.asset.folder}", ".prefab")?
+            if std.sys.Fs.exists("$folder/assets/models")? { key.add_folder("$folder/assets/models", ".body")? }
+        } catch { std.sys.IoError { .. } => return [] }
+    }
+    let folder = "${request.project}/out/thumbnails"
+    let path = "$folder/${key.short_hex()}.rgba"
+    if (try { std.sys.Fs.read(path)? }).ok() is .Some(pixels) { if pixels.len() == THUMB * THUMB * 4 { return pixels.clone() } }
+    let rgba = match request.asset.kind {
+        "Models" | "Prefabs" => pictures.pixels(request)
+        "Textures" => texture_thumbnail(bytes)
+        "Sounds" => waveform(request.asset.name, bytes)
+        _ => Vec<u8>.new()
+    }
+    if rgba.len() == THUMB * THUMB * 4 {
+        try {
+            std.sys.Fs.make_dir_all(folder)?
+            std.sys.Fs.write_atomic(path, rgba)?
+        } catch { std.sys.IoError { kind, path: place } => {
+            // The worker can still show the picture in memory when the disk cache is unavailable.
+            warning = "Cannot cache previews in $place. ${kind.message()}"
+        } }
+    }
+    rgba
+}
+
+priv fn texture_thumbnail(bytes: [u8]) -> Vec<u8> {
+    let .Some(source) = (try { image.decode(bytes, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })? }).ok() else { return [] }
+    let longest = std.num.max(source.w, source.h).to_u64()
+    let width = std.num.max(1u64, source.w.to_u64() * THUMB / longest)
+    let height = std.num.max(1u64, source.h.to_u64() * THUMB / longest)
+    let .Some(small) = (try { image.resize(source, width.to_u32(), height.to_u32())? }).ok() else { return [] }
+    let pixels: Vec<u8> = Vec.filled(THUMB * THUMB * 4, 0)
+    for y in 0..height { for x in 0..width {
+        let i = ((y + (THUMB - height) / 2) * THUMB + x + (THUMB - width) / 2) * 4
+        for c in 0..4u64 { pixels[i + c] = small.pixels[(y * width + x) * 4 + c] }
+    } }
+    pixels
+}
+
+priv fn waveform(name: str, bytes: [u8]) -> Vec<u8> {
+    let .Some(wave) = (try { game_audio.Wave.decode_wav(name, bytes)? }).ok() else { return [] }
+    let pixels: Vec<u8> = Vec.filled(THUMB * THUMB * 4, 0)
+    for x in 0..THUMB {
+        let peak: f32 = 0.0
+        for at in x * wave.samples.len() / THUMB..(x + 1) * wave.samples.len() / THUMB { peak = std.f32.max(peak, wave.samples[at].abs()) }
+        let high = std.num.min(THUMB / 2, (peak * (THUMB / 2).to_f32()).to_u64() + 1)
+        for y in THUMB / 2 - high..THUMB / 2 + high {
+            let i = (y * THUMB + x) * 4
+            pixels[i] = 232
+            pixels[i + 1] = 167
+            pixels[i + 2] = 85
+            pixels[i + 3] = 255
+        }
+    }
+    pixels
+}
+
+fn AssetsPanel.picture(panel: AssetsPanel, path: str) -> Option<ui.ImageId> {
+    let .Some(i) = panel.images.find_index({ image => image.path == path }) else { return .None }
+    if panel.images[i].image.is_none() { .None } else { .Some(panel.images[i].image) }
+}
+
+fn Editor.update_previews(mut editor: Editor, bench: workbench.Workbench, worker: PreviewWorker, mut runner: ui.app.Runner<Pane, Msg>) needs { ui.WindowHost } {
+    if editor.panels.assets.releases.len() != 0 {
+        let releases = std.mem.take(mut editor.panels.assets.releases)
+        runner.with_window(.Main) { mut window => for id in releases { window.release_image(id) } }
+    }
+    if worker.responses.try_recv().ok() is .Some(done) {
+        editor.panels.assets.busy = false
+        if done.request.project == editor.panels.assets.project {
+            if done.warning != "" && !editor.panels.assets.warned_about_cache {
+                editor.panels.assets.warned_about_cache = true
+                editor.say(done.warning)
+            }
+            let asset = done.request.asset
+            let id = ui.ImageId.none()
+            let replaced = ui.ImageId.none()
+            let images = std.mem.take(mut editor.panels.assets.images)
+            if images.find_index({ image => image.path == asset.path }) is .Some(index) {
+                replaced = images[index].image
+                let _ = (try { images.remove(index)? }).ok()
+            }
+            else if images.len() >= SAMPLES_SHOWN {
+                replaced = images[0].image
+                let _ = (try { images.remove(0)? }).ok()
+            }
+            runner.with_window(.Main) { mut window =>
+                if !replaced.is_none() { window.release_image(replaced) }
+                if done.rgba.len() == THUMB * THUMB * 4 { id = window.upload_image(done.rgba, THUMB, THUMB) }
+            }
+            images.push(Thumbnail { path: asset.path.clone(), version: done.request.version, image: id })
+            editor.panels.assets.images = move images
+            runner.invalidate(.Main)
+        }
+    }
+    if !editor.is_open(ASSETS) || editor.panels.assets.busy { return }
+    let panel: view AssetsPanel = editor.panels.assets
+    let search = std.text.lower(panel.search.trim())
+    let at: u64 = 0
+    for priority in [true, false] {
+        for asset in panel.list.rows {
+            if priority != (asset.path == panel.chosen) || !panel.matches(asset, search) { continue }
+            if asset.kind != "Textures" && asset.kind != "Prefabs" && !asset.name.ends_with(".body") && !asset.name.ends_with(".wav") { continue }
+            at += 1
+            if at > SAMPLES_SHOWN { return }
+            if panel.images.any({ image => image.path == asset.path && image.version == asset.version }) { continue }
+            let request = PreviewRequest { project: panel.project.clone(), engine: bench.workspace.engine.clone(), asset: asset.clone(), version: asset.version }
+            let _ = worker.requests.send(move request)
+            editor.panels.assets.busy = true
+            return
+        }
+    }
+}
+
+fn draw_asset_icon(mut v: ui.View<Msg>, id: ui.ImageId) { v.image("preview", ui.Size { w: ASSET_SLOT, h: ASSET_SLOT }, id) }

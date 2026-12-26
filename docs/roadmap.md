@@ -284,6 +284,107 @@ One line cannot do all of this, because Blood has no trait objects and a method 
 - Two workers can add panels at the same time. They meet only in the lists of `root.blood`, where both lines stay.
 - `apps/agent_server/editor_tool.blood` tells agents the names of the panels in a text. A new name goes there too.
 
+## Platforms
+
+The engine runs on macOS on Apple silicon and draws with Metal. Windows on x86-64 with Vulkan comes next. Everything that differs between them is in `platform`. A program for Windows is built on the Mac, and Windows code has been compiled so far but never run.
+
+### The folders of `platform`
+
+All files have the namespace `platform`, so a file can move without a change for anybody who calls it.
+
+| Folder | What is in it |
+|---|---|
+| `platform` itself | Types that both systems share, and code that calls no system: `graphics` (formats, descriptors, handles), `shader_data`, `ring_buffer`, `upload_memory`, `frame_queue`, `input`, `keys`, `gamepad`, `rumble`, `cursor_shapes`, `display`, `audio_format`, `memory_profiler`, `data_folder`. Also the two services with the calls of both systems: `Rt` in `system_calls`, and `Probe` in `resource_usage` |
+| `metal` | The graphics of macOS |
+| `macos` | The window, cursors, gamepads, haptics, sound, processes, local sockets, languages, and what reads Objective-C objects |
+| `windows` | What Windows does in another way. A function that a public call hands over to begins with `win_` |
+| `vulkan` | The graphics of Windows. It has no code for one system but the place of the library, the surface of a window and the locks, so it also runs on a Mac |
+
+### What each platform gives
+
+"Compiled" means that a console program for Windows with this call links.
+
+| Part | macOS | Windows |
+|---|---|---|
+| Number and name of the process, is another one running, the end of the program | Foundation, `kill`, `_exit` | Compiled |
+| Working folder, values of the environment, folder for saves, languages | Foundation | Compiled. Saves go to `%APPDATA%` |
+| Clock, time of a thread | Foundation, `clock_gettime_nsec_np` | Compiled. The clock is `QueryPerformanceCounter`, as for the sound of Windows |
+| Finding and calling Vulkan | Compiled | Compiled |
+| Device, queue, memory, buffers, textures, views, samplers, uploads, reading back, the pictures of a window | Metal, and Vulkan through MoltenVK | Written, but never compiled for Windows and never run on either system |
+| Shaders, pipelines, frames, passes, fences, pass timer | Metal | Missing. `Gpu.compile_library` fails with a `GpuError`, so a game with Vulkan ends at its start with a reason |
+| Window, screen, events, clipboard | AppKit | Missing: user32. `Key` has the key codes of macOS, which are also in the saved bindings, so Windows needs a table from its own codes to `Key` |
+| Cursors | `NSCursor` | Missing: `CreateIconIndirect`. The outlines are shared, but `create_cursor` still draws the pixels and makes the `NSCursor` in one function |
+| Gamepads, rumble | GameController, Core Haptics | Missing: XInput or GameInput. `Gamepad` and `RumbleMixer` are shared |
+| Sound output, sound files | Audio Unit, AVFAudio, a queue of Dispatch | Missing: WASAPI, Media Foundation, and a thread of its own for the output |
+| Local sockets | POSIX | Missing: `AF_UNIX` of Winsock, with `WSAPoll`, `ioctlsocket` and `closesocket` in place of `poll`, `fcntl` and `close` |
+| Running a program, redirecting the errors | `NSTask`, `dup2` | Missing: `CreateProcessW`, `SetStdHandle` |
+| Files inside of an app, text editor, opening a folder, double click on a title bar | AppKit | Missing |
+| Crash reports | `~/Library/Logs/DiagnosticReports` | Missing: `crash_report_folder` gives nothing |
+| Memory, open files, page reads, slow frames | `proc_pidinfo`, `proc_pid_rusage` | Missing: `K32GetProcessMemoryInfo`. `Gpu.memory_usage` also needs the graphics |
+| A picture that two processes share | IOSurface | Missing. Only the editor and an agent that looks at a game need it |
+| Sparse textures | Metal, tiles of 16 KB | Missing. The standard blocks of Vulkan have 64 KB, so `TILE_BYTES` and `PixelFormat.tile_size` cannot stay constants of Metal |
+
+Outside of `platform` these places know macOS:
+
+- `asset_cache` has a service of its own with `mmap`, `madvise`, `flock` and `pread`. A game needs it, so it comes before the first window on Windows.
+- `game_audio` calls `Rt.pool_push` and `Rt.pool_pop` itself, in `player.blood` and `file_reader.blood`.
+- `harness`, `workbench` and `shader_library` build paths from `HOME` and `Library/Caches`.
+- `workbench`, `apps/game_editor` and `apps/agent_server` start programs of macOS, such as `codesign` and `open`. Making a game stays on the Mac.
+
+### How one adds a call
+
+A name of a namespace exists only once, also when it is for one system. So a public call has one definition, and that branches:
+
+```blood
+pub fn working_folder() -> str needs { Rt } {
+    if std.os.target() is .Windows { return win_working_folder() }
+    ...
+}
+```
+
+1. The public call stays where it is, with the same name, parameters, `needs` and `fails`. Its first line asks for Windows, and the rest is the code of macOS. For a program the compiler keeps only the branch of its system, also with `--dev`. Write the question into the function itself. Behind a helper, such as `on_windows()`, both branches stay and the build for Windows stops.
+2. The code for Windows is a function `win_...` in `windows/`. It is not `pub`.
+3. The function of the system is a line in `Rt`, or in `Probe` if the caller holds only that, with `@target(os: "windows")` in front and a name that begins with `win_`. A normal function cannot provide a service, so a service of its own would change the `needs` of every caller.
+4. The C name goes into `symbols` of `package.blood`. Everything of kernel32 links by itself. Another library goes into `windows: Link { libs: ["user32"] }`.
+5. A type that both systems use has no field of one system, or it has an `Id`, which only the code that made it reads.
+
+If a program for Windows reaches a call that is missing, the build stops and names the function that lacks the first line: `foreign symbol 'sel_registerName' is @target(os = "macos") and reachable on x86_64-pc-windows-msvc (hemoglobine_platform.Gpu.open)`. This is the list of the work that is left. It names one function each time. A call of C without `@target` stops the linker instead, as an undefined symbol. Two kinds need `@target`, because nothing stops them: calls into Objective-C, which Blood replaces by a trap on Windows, and names that Windows has too, such as `open` and `send`. `blood check` looks at none of this. Only a build for Windows does.
+
+### Building for Windows
+
+`blood` 0.0.22 builds for Windows on a Mac. `lld-link` must be in the `PATH`, and the libraries of Microsoft, as `xwin` unpacks them, in the variable `LIB`:
+
+```sh
+SDK=~/.local/share/hemoglobine/windows-sdk
+export LIB="$SDK/crt/lib/x86_64;$SDK/sdk/lib/ucrt/x86_64;$SDK/sdk/lib/um/x86_64"
+blood build GAME.main --target x86_64-pc-windows-msvc -o GAME.exe
+```
+
+- Without `LIB` the linker says `could not open 'kernel32.lib'`.
+- A program opens a console. With `LINK="/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup"` in front of `blood build` it opens none. The flag in `ld_flags` is refused in 0.0.22.
+- `llvm-readobj --file-headers --coff-imports GAME.exe` shows the form of the program and each function that it takes from Windows.
+- A program needs `VCRUNTIME140.dll`, which comes with the Visual C++ Redistributable. Windows does not have it by itself.
+
+### Vulkan, also on a Mac
+
+Vulkan can be proved only on the Mac, so the same code has to run there through MoltenVK. `vulkan/` holds the device and its resources. The shaders, pipelines, frames and passes behind it are missing.
+
+- **The choice is made at the start.** Windows always takes Vulkan. On macOS `Gpu.open` takes Metal, and Vulkan if `HEMOGLOBINE_GRAPHICS` is `vulkan`. If no Vulkan is found, that is a `GpuError` and not a silent Metal. `Gpu.open` is the only place that asks: everything else comes from the `Gpu`.
+- **`HEMOGLOBINE_GRAPHICS_DEBUG=1` turns on the validation layers.** Their warnings and errors go to the errors of the program. Without the layers the game does not start and says how to install them.
+- **`Id` minus 1 is an address.** There lies a `VulkanDevice`, `VulkanBuffer`, `VulkanTexture` or `VulkanSwapchain`, and `load_struct` reads it. For a sampler it is one word, the `VkSampler`.
+- **`tools/vulkan_layouts.py` compares the declarations with the headers of Khronos.** Run it after each change of `structs`, `constants` or the features in `device`. The compiler itself compares only the sizes.
+- **The handle says which it is.** The `Id` of a Metal object is an address and therefore even, and that of a Vulkan object is odd. So a call of the graphics begins with `if std.os.target() is .Windows || pass.encoder.is_vulkan() { return ... }`. A program for Windows has no code for Metal. A program for macOS has both, and pays one test of a bit for each call.
+- **Nobody links Vulkan.** `VulkanLibrary.open` loads `vulkan-1.dll` on Windows, and on a Mac the loader of Khronos or MoltenVK from Homebrew. So a game also starts where no Vulkan is and can say what is missing, and a game for macOS ships no MoltenVK. MoltenVK calls itself a portability driver, so the loader of Khronos shows it only to an instance with `VK_KHR_portability_enumeration`.
+- **A pass writes its calls down.** Blood calls an address that it finds at run time only through an `@indirect` function, and `Rt` can have none, because the callbacks of the sound need `Rt`. So `call_vulkan` hands a list of calls to one function for C, which makes them all. Each entry into that function costs three lookups of values of the thread and a few checks, too much for each draw. So a draw of a `RenderPass` only writes ten words into memory that the frame keeps, and `RenderPass.end` hands them over at once. The compiled code of a trial makes three small copies for each draw. Its time has not been measured.
+- **The list lies behind the `Id` of the pass.** A `RenderPass` is borrowed and not `mut` when it draws, and one worker owns it. What a call takes by address, such as a viewport, must lie in the same memory until the pass ends.
+- **Each function of Vulkan takes at most eight words**, or a command buffer and three `f32`. Only `vkCmdPipelineBarrier` and `vkCmdWaitEvents` of the Khronos functions take more, and `vkCmdPipelineBarrier2` and `vkCmdWaitEvents2` do their work.
+- **Metal orders the passes by itself, and Vulkan does not.** `render_graph` knows what each pass reads and writes. A pass outside of it needs a barrier for everything in front of it. A barrier names no texture, because every texture stays in the layout `GENERAL`.
+- **A frame tells the device when it begins and ends.** `VulkanDevice.begin_work` gives it a number, `submit` hands its command buffers to the queue and gives the number to wait for, and `end_work` comes after that. What anybody frees in between lives on until the graphics card is done, as with Metal. An upload of `Texture.write_level` or a new private buffer goes in front of the next `submit`.
+- **`submit` takes the drawables too.** It waits until the picture of the window is free, changes its layout, and shows it. A `Drawable` must be drawn into by the same `submit` that gets it.
+- **The Y axis of the screen points the other way in Vulkan.** A viewport with a negative height turns it, so no shader changes. Depth goes from 0 to 1 in both.
+
+The Mac cannot prove everything. MoltenVK 1.4.2 gives Vulkan 1.4, but names no extension for ray queries or for mesh shaders, and a graphics card in a PC has memory of its own. Both need a computer with Windows.
+
 ## Shaders
 
 New shaders are written in Slang, in `shaders/NAME.slang`. `shader_library` gives Metal its text and Vulkan its SPIR-V. A `.metal` file loads by the same calls as before, and `character_renderer.metal` stays one. `area_fill.slang` is the smallest example, and `flat_renderer.slang` the largest.
@@ -370,19 +471,23 @@ A storage texture that a shader only writes is a `WTexture2D` with `.Store` and 
 
 Another Mac has neither `slangc` nor the cache, so an app holds the compiled text of its Slang shaders. No `.slang` file needs a `.metal` file beside it.
 
-- `tools/app.sh` and the task `make_app` start the program once inside of the new app, with `--pack-shaders`, if the app holds a `.slang` file. Only the program knows the whole source, because the structs come from its Blood code. `App.new` then starts no game: it opens no window, no GPU and no sound, writes the texts into the folder `compiled_shaders` beside the other files of the app, and ends the program with 0. If a shader does not compile, the program says why and ends with 1, and there is no app. There is none either if the folder is missing after the run, because a program that does not know the word can end with 0 too. Packing needs `slangc` or its cache. Outside of an app `--pack-shaders` is an error.
+- `tools/app.sh` and the task `make_app` start the program once inside of the new app, with `--pack-shaders`, if the app holds a `.slang` file. Only the program knows the whole source, because the structs come from its Blood code. `App.new` then starts no game: it opens no window, no GPU and no sound, writes both targets into the folder `compiled_shaders` beside the other files of the app, and ends the program with 0. If a shader does not compile, the program says why and ends with 1, and there is no app. There is none either if the folder is missing after the run, because a program that does not know the word can end with 0 too. Packing needs `slangc` or its cache. Outside of an app `--pack-shaders` is an error.
 - `Shaders.pack(names, folder, target)` writes, and `Shaders.use_packed(folder)` reads. An app looks into its own folder first, then for `slangc`.
 - A file is called `KEY-HASH.metal`. `KEY` is the hash of the options, the entry point and the whole source, as in the cache, and `HASH` is the hash of the content. So a text that does not fit the program or the `.slang` file, or that is damaged, is never used. The app keeps its `.slang` files, because the library needs them to find the key.
-- `KEY-HASH.spv` is SPIR-V in the same folder. `Shaders.pack` writes it for the target `.SpirV`, and `Shaders.spirv` reads it. `--pack-shaders` writes only Metal until there is a Vulkan app.
+- `KEY-HASH.spv` is SPIR-V in the same folder. `Shaders.pack` writes it for the target `.SpirV`, and `Shaders.spirv` reads it. `--pack-shaders` and the offline compiler call `Shaders.pack_for_app`. Both read back every entry point for both targets using the keys and file checks of the player.
 - Packing knows the shaders of `App.new` and those in `AppConfig.shader_files`. A game that gives another `.slang` file to `Shaders.precompile` later names it in `shader_files` too.
 - `--pack-shaders` does not run the compiler of Metal. A fault that only that compiler finds shows at the first start, as before.
 
 ## Names of shared files
 
-One worker at a time changes these, in the order of the plan: `docs/modules.md`, `package.blood`, `workspace.blood`, `modules/foundation/platform/{metal,objc_rt}.blood`, `modules/rendering/flat_renderer/renderer.blood`, `shaders/flat_renderer*.{slang,metal}`, `modules/sound/game_audio/player.blood`, `apps/game_editor/{root,state,panel}.blood`.
+One worker at a time changes these, in the order of the plan: `docs/modules.md`, `package.blood`, `workspace.blood`, `modules/foundation/platform/{graphics,system_calls,metal/metal}.blood`, `modules/rendering/flat_renderer/renderer.blood`, `shaders/flat_renderer*.{slang,metal}`, `modules/sound/game_audio/player.blood`, `apps/game_editor/{root,state,panel}.blood`.
 
 An iteration that adds a module or a dependency writes the needed rows for `docs/modules.md` into its commit message. The person who merges puts them into the tables.
 
 ## Checkpoints
+
+`tools/check_offline.py dd4ca6c3` checks a clean checkout against the end of wave 0. It checks the protected paths, compiles the workspace and the shaders, runs the scene and room asset readers and builds every app and sample in turn. It never starts a sample, an editor or a server. Each run leaves its commit, its results and the individual logs in a fresh folder under `out/offline-*`.
+
+Pass `--windows-sdk "$HOME/.local/share/hemoglobine/windows-sdk"` to link the AI sample for Windows too. The linker must be on the path. Pass `--check-only` to skip the native app and sample links. These checks leave picture quality, frame times, audio and input unmeasured.
 
 `tools/checkpoint.sh 0 --against COMMIT` plays the samples without a window, before and after, and compares the pictures. It writes the times of each part of a frame with all workers and with one.

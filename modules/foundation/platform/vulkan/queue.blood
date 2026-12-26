@@ -1,0 +1,324 @@
+namespace platform
+
+// The one queue of the graphics card, and everything that waits for it.
+//
+// A timeline semaphore counts the submissions: when it holds 5, the first five are done. So a frame needs only its number to wait, and an upload or a freed texture too.
+// Every call here can come from any thread. Vulkan lets only one thread at a time use a queue (Vulkan specification, "Threading Behavior"), so a lock guards it, and all that lies in `QueueState`.
+
+// Only who has the lock reads or writes it.
+@repr(C) @derive(VulkanData, Copy) struct QueueState {
+    timeline: u64
+    // The number of the newest submission.
+    submitted: u64 = 0
+    // Every work that records commands has a number, from 1.
+    newest_work: u64 = 0
+    // Freed objects that an open work can still use, in the order of their `free`. `retired_at` is the newest work of that moment.
+    first_retired: u64 = 0
+    last_retired: u64 = 0
+    // Freed objects that only the graphics card can still use. `retired_at` is the submission that they wait for.
+    first_waiting: u64 = 0
+    last_waiting: u64 = 0
+    // The uploads that go in front of the next submission, or 0.
+    open_batch: u64 = 0
+    batches_opened: u64 = 0
+    // Memory for the structs of one call. It only grows, so a warm frame allocates nothing.
+    arguments: u64 = 0
+    argument_bytes: u64 = 0
+    // Pieces of memory of `ARGUMENT_BYTES` that wait for a call without the lock. The first word of each is the address of the next.
+    free_arguments: u64 = 0
+    // Recorders and frames that wait until their submission is done, in the order in which they were given back. Then another frame takes them.
+    first_recorder: u64 = 0
+    last_recorder: u64 = 0
+    first_frame: u64 = 0
+    last_frame: u64 = 0
+}
+
+// No source. Each frame and each upload of a worker is one, and a program that has more of them open at once has forgotten to end them.
+priv const MAX_OPEN_WORKS: u64 = 64
+
+// Behind `VulkanDevice.work`: the lock, a place for the answer of a call, the state, the numbers of the open works, and the batches of `uploads.blood`.
+priv const ANSWER_AT: u64 = 8
+priv const QUEUE_STATE_AT: u64 = 16
+priv const OPEN_WORKS_AT: u64 = 256
+const UPLOAD_BATCHES_AT: u64 = 256 + 64 * 8
+const WORK_STATE_BYTES: u64 = 256 + 64 * 8 + 512
+
+// Which commands a barrier waits for or holds back, and what they do with the memory.
+@derive(Copy) struct BarrierSide { stages: u64, access: u64 }
+const ALL_WORK: BarrierSide = BarrierSide { stages: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, access: VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT }
+const COPIES: BarrierSide = BarrierSide { stages: VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, access: VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT }
+const PROCESSOR_READS: BarrierSide = BarrierSide { stages: VK_PIPELINE_STAGE_2_HOST_BIT, access: VK_ACCESS_2_HOST_READ_BIT }
+
+fn VulkanDevice.start_queue(device: VulkanDevice) needs { Rt } {
+    assert QUEUE_STATE_AT + std.mem.size_of<QueueState>() <= OPEN_WORKS_AT && UPLOAD_BATCHES * std.mem.size_of<UploadBatch>() <= WORK_STATE_BYTES - UPLOAD_BATCHES_AT
+    let arguments = Arguments.open()
+    defer arguments.close()
+    let kind = arguments.put(VkSemaphoreTypeCreateInfo { semaphore_type: VK_SEMAPHORE_TYPE_TIMELINE })
+    store_struct(device.work + QUEUE_STATE_AT, QueueState { timeline: device.create_semaphore(mut arguments, kind) })
+}
+
+// `next` is 0 for a semaphore of a swapchain, which knows only on and off.
+fn VulkanDevice.create_semaphore(device: VulkanDevice, mut arguments: Arguments, next: u64 = 0) -> u64 needs { Rt } {
+    let info = arguments.put(VkSemaphoreCreateInfo { p_next: next })
+    let made_at = arguments.reserve(8)
+    check_vulkan(call_vulkan_once(device.calls.create_semaphore, device.device, info, 0, made_at), "vkCreateSemaphore")
+    word_at(made_at)
+}
+
+fn VulkanDevice.lock_queue(device: VulkanDevice) -> QueueState needs { Rt } {
+    lock_vulkan(device.work)
+    load_struct(device.work + QUEUE_STATE_AT)
+}
+
+fn VulkanDevice.unlock_queue(device: VulkanDevice, state: QueueState) needs { Rt } {
+    store_struct(device.work + QUEUE_STATE_AT, state)
+    unlock_vulkan(device.work)
+}
+
+// Holds until the next call that asks for them. So no function gives such arguments to another one that asks too.
+fn QueueState.arguments_for(mut state: QueueState, bytes: u64 = ARGUMENT_BYTES) -> Arguments needs { Rt } {
+    if state.argument_bytes < bytes {
+        Rt.free_memory(state.arguments)
+        // Twice as much, so that a scene that grows does not ask again in each frame.
+        state.argument_bytes = bytes * 2
+        state.arguments = allocate_memory(state.argument_bytes)
+    }
+    Arguments { address: state.arguments, bytes: state.argument_bytes }
+}
+
+// Arguments for a thread without the lock of the queue. What `reserve` gives holds old bytes.
+fn VulkanDevice.take_arguments(device: VulkanDevice) -> Arguments needs { Rt } {
+    let state = device.lock_queue()
+    let address = state.free_arguments
+    if address != 0 { state.free_arguments = word_at(address) }
+    device.unlock_queue(state)
+    if address == 0 { Arguments.open() } else { Arguments { address, bytes: ARGUMENT_BYTES } }
+}
+
+fn VulkanDevice.return_arguments(device: VulkanDevice, arguments: Arguments) needs { Rt } {
+    let state = device.lock_queue()
+    set_word_at(arguments.address, state.free_arguments)
+    state.free_arguments = arguments.address
+    device.unlock_queue(state)
+}
+
+// Call it before the first command of a frame is recorded, and `end_work` when all of its command buffers are submitted or thrown away. Nothing that is freed in between disappears before that, as Metal does it with the resources of a command buffer.
+fn VulkanDevice.begin_work(device: VulkanDevice) -> u64 needs { Rt } {
+    let state = device.lock_queue()
+    state.newest_work += 1
+    let place = device.find_open_work(0)
+    if place != 0 { set_word_at(place, state.newest_work) }
+    device.unlock_queue(state)
+    if place == 0 { stop_vulkan("More than $MAX_OPEN_WORKS frames are open at the same time.") }
+    state.newest_work
+}
+
+fn VulkanDevice.end_work(device: VulkanDevice, work: u64) needs { Rt } {
+    let state = device.lock_queue()
+    let place = device.find_open_work(work)
+    if place != 0 { set_word_at(place, 0) }
+    device.pass_on_retired(mut state)
+    device.unlock_queue(state)
+    assert place != 0
+}
+
+// The place of a number among the open works, or 0.
+priv fn VulkanDevice.find_open_work(device: VulkanDevice, work: u64) -> u64 needs { Rt } {
+    for i in 0..MAX_OPEN_WORKS { if word_at(device.work + OPEN_WORKS_AT + i * 8) == work { return device.work + OPEN_WORKS_AT + i * 8 } }
+    0
+}
+
+priv fn VulkanDevice.oldest_open_work(device: VulkanDevice) -> u64 needs { Rt } {
+    let oldest = std.u64.MAX
+    for i in 0..MAX_OPEN_WORKS {
+        let work = word_at(device.work + OPEN_WORKS_AT + i * 8)
+        if work != 0 { oldest = std.num.min(oldest, work) }
+    }
+    oldest
+}
+
+// For a buffer or a texture that nobody uses any more except work that is open or submitted.
+fn retire_vulkan_object(id: Id) needs { Rt } {
+    let address = id.memory_address()
+    let object = load_struct<VulkanObject>(address)
+    let device = load_struct<VulkanDevice>(object.device)
+    let state = device.lock_queue()
+    store_struct(address, VulkanObject { next: 0, retired_at: state.newest_work, ..object })
+    if state.last_retired == 0 { state.first_retired = address } else { set_next_object(state.last_retired, address) }
+    state.last_retired = address
+    device.pass_on_retired(mut state)
+    device.unlock_queue(state)
+}
+
+priv fn set_next_object(address: u64, next: u64) needs { Rt } {
+    let object = load_struct<VulkanObject>(address)
+    object.next = next
+    store_struct(address, object)
+}
+
+// An object that no open work can use any more waits for the submissions so far, and for the open batch, which can write into it.
+priv fn VulkanDevice.pass_on_retired(device: VulkanDevice, mut state: QueueState) needs { Rt } {
+    if state.first_retired == 0 { return }
+    let oldest = device.oldest_open_work()
+    while state.first_retired != 0 {
+        let address = state.first_retired
+        let object = load_struct<VulkanObject>(address)
+        if object.retired_at >= oldest { return }
+        state.first_retired = object.next
+        if object.next == 0 { state.last_retired = 0 }
+        state.add_waiting(address, state.submitted + if state.open_batch == 0 { 0 } else { 1 })
+    }
+}
+
+// `submission` is never smaller than that of the object before it, so the list is in order.
+fn QueueState.add_waiting(mut state: QueueState, address: u64, submission: u64) needs { Rt } {
+    let object = load_struct<VulkanObject>(address)
+    store_struct(address, VulkanObject { next: 0, retired_at: submission, ..object })
+    if state.last_waiting == 0 { state.first_waiting = address } else { set_next_object(state.last_waiting, address) }
+    state.last_waiting = address
+}
+
+priv fn VulkanDevice.destroy_what_is_done(device: VulkanDevice, mut state: QueueState) needs { Rt } {
+    if state.first_waiting == 0 { return }
+    let done = device.done_submission(state)
+    while state.first_waiting != 0 {
+        let address = state.first_waiting
+        let object = load_struct<VulkanObject>(address)
+        if object.retired_at > done { return }
+        state.first_waiting = object.next
+        if object.next == 0 { state.last_waiting = 0 }
+        match object.kind {
+            TEXTURE_OBJECT => device.destroy_texture(address)
+            FUNCTION_OBJECT => device.destroy_function(address)
+            PIPELINE_OBJECT => device.destroy_pipeline(address)
+            _ => device.destroy_buffer(address)
+        }
+    }
+}
+
+// Waits for the graphics card and then frees all that no open work can use.
+fn VulkanDevice.free_what_waits(device: VulkanDevice) needs { Rt } {
+    let state = device.lock_queue()
+    if state.open_batch != 0 { let _ = device.submit_with_lock(mut state, WordList {}, WordList {}) }
+    device.pass_on_retired(mut state)
+    device.wait_with_lock(mut state, state.submitted)
+    device.destroy_what_is_done(mut state)
+    device.unlock_queue(state)
+}
+
+// The newest submission that is done.
+fn VulkanDevice.done_submission(device: VulkanDevice, state: QueueState) -> u64 needs { Rt } {
+    check_vulkan(call_vulkan_once(device.calls.get_semaphore_value, device.device, state.timeline, device.work + ANSWER_AT), "vkGetSemaphoreCounterValue")
+    word_at(device.work + ANSWER_AT)
+}
+
+fn VulkanDevice.is_done(device: VulkanDevice, submission: u64) -> bool needs { Rt } {
+    let state = device.lock_queue()
+    let done = device.done_submission(state)
+    device.unlock_queue(state)
+    submission <= done
+}
+
+// Another thread can submit while this one waits.
+fn VulkanDevice.wait_for(device: VulkanDevice, submission: u64) needs { Rt } {
+    let state = device.lock_queue()
+    let is_done = submission <= device.done_submission(state)
+    device.unlock_queue(state)
+    if is_done { return }
+    let arguments = device.take_arguments()
+    device.wait_with(mut arguments, state.timeline, submission)
+    device.return_arguments(arguments)
+}
+
+fn VulkanDevice.wait_with_lock(device: VulkanDevice, mut state: QueueState, submission: u64) needs { Rt } {
+    let arguments = state.arguments_for()
+    device.wait_with(mut arguments, state.timeline, submission)
+}
+
+priv fn VulkanDevice.wait_with(device: VulkanDevice, mut arguments: Arguments, timeline: u64, submission: u64) needs { Rt } {
+    let info = arguments.put(VkSemaphoreWaitInfo { semaphore_count: 1, p_semaphores: arguments.put(timeline), p_values: arguments.put(submission) })
+    check_vulkan(call_vulkan_once(device.calls.wait_semaphores, device.device, info, std.u64.MAX), "vkWaitSemaphores")
+}
+
+// Hands command buffers over in their order, behind all uploads that anybody has asked for so far, and gives the number to wait for. A drawable goes to the screen after them. It is one that a command buffer of this call has drawn into.
+fn VulkanDevice.submit_with_lock(device: VulkanDevice, mut state: QueueState, command_buffers: WordList, drawables: WordList) -> u64 needs { Rt } {
+    let submission = state.submitted + 1
+    let uploads = device.close_upload_batch(mut state, submission)
+    // Each drawable brings two command buffers and two semaphores.
+    let list_bytes = (command_buffers.count + drawables.count * 2 + 1) * std.mem.size_of<VkCommandBufferSubmitInfo>() + (drawables.count * 2 + 1) * std.mem.size_of<VkSemaphoreSubmitInfo>()
+    let arguments = state.arguments_for(list_bytes + ARGUMENT_BYTES)
+
+    let buffer_count = (if uploads == 0 { 0u64 } else { 1 }) + command_buffers.count + drawables.count * 2
+    let buffers_at = arguments.reserve(buffer_count * std.mem.size_of<VkCommandBufferSubmitInfo>())
+    let next_at = buffers_at
+    if uploads != 0 { next_at = put_command_buffer(next_at, uploads) }
+    for i in 0..drawables.count { next_at = put_command_buffer(next_at, SwapchainImage.current(drawables.id_at(i)).to_general) }
+    for i in 0..command_buffers.count { next_at = put_command_buffer(next_at, command_buffers.at(i)) }
+    for i in 0..drawables.count { next_at = put_command_buffer(next_at, SwapchainImage.current(drawables.id_at(i)).to_screen) }
+
+    let waits_at = arguments.reserve(drawables.count * std.mem.size_of<VkSemaphoreSubmitInfo>())
+    for i in 0..drawables.count { put_semaphore(waits_at, i, use_acquired_semaphore(drawables.id_at(i), submission), 0) }
+    let signals_at = arguments.reserve((drawables.count + 1) * std.mem.size_of<VkSemaphoreSubmitInfo>())
+    put_semaphore(signals_at, 0, state.timeline, submission)
+    for i in 0..drawables.count { put_semaphore(signals_at, i + 1, SwapchainImage.current(drawables.id_at(i)).is_drawn, 0) }
+
+    let info = arguments.put(VkSubmitInfo2 {
+        wait_semaphore_info_count: drawables.count.to_u32(), p_wait_semaphore_infos: waits_at, command_buffer_info_count: buffer_count.to_u32(), p_command_buffer_infos: buffers_at
+        signal_semaphore_info_count: drawables.count.to_u32() + 1, p_signal_semaphore_infos: signals_at
+    })
+    check_vulkan(call_vulkan_once(device.calls.submit, device.queue, 1, info, 0), "vkQueueSubmit2")
+    state.submitted = submission
+    for i in 0..drawables.count { device.present(mut arguments, drawables.id_at(i)) }
+    device.destroy_what_is_done(mut state)
+    submission
+}
+
+// An `Id` is a word, so a list of words holds drawables too.
+priv fn WordList.id_at(list: WordList, i: u64) -> Id needs { Rt } { Id { raw: list.at(i) } }
+
+// Gives the place for the next one.
+priv fn put_command_buffer(at: u64, command_buffer: u64) -> u64 needs { Rt } {
+    store_struct(at, VkCommandBufferSubmitInfo { command_buffer })
+    at + std.mem.size_of<VkCommandBufferSubmitInfo>()
+}
+
+priv fn put_semaphore(list: u64, i: u64, semaphore: u64, value: u64) needs { Rt } {
+    store_struct(list + i * std.mem.size_of<VkSemaphoreSubmitInfo>(), VkSemaphoreSubmitInfo { semaphore, value, stage_mask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT })
+}
+
+// What comes after it in the queue waits for what is in front of it, and sees its results.
+fn VulkanDevice.record_barrier(device: VulkanDevice, mut arguments: Arguments, command_buffer: u64, before: BarrierSide, after: BarrierSide) needs { Rt } {
+    let barrier = arguments.put(VkMemoryBarrier2 { src_stage_mask: before.stages, src_access_mask: before.access, dst_stage_mask: after.stages, dst_access_mask: after.access })
+    let _ = call_vulkan_once(device.calls.pipeline_barrier, command_buffer, arguments.put(VkDependencyInfo { memory_barrier_count: 1, p_memory_barriers: barrier }))
+}
+
+// Every texture stays in the layout `GENERAL`, so nobody has to remember in which one it is. Most layouts are the same for most drivers (Khronos, proposal of `VK_KHR_unified_image_layouts`), and Metal has none at all. A card that does tell them apart can lose some speed. Only a new texture and the picture of a window need this call.
+fn VulkanDevice.record_layout_change(device: VulkanDevice, mut arguments: Arguments, command_buffer: u64, image: u64, aspect: u32, old_layout: u32, new_layout: u32) needs { Rt } {
+    let range = VkImageSubresourceRange { aspect_mask: aspect, level_count: VK_REMAINING_MIP_LEVELS, layer_count: VK_REMAINING_ARRAY_LAYERS }
+    let barrier = arguments.put(VkImageMemoryBarrier2 {
+        src_stage_mask: ALL_WORK.stages, src_access_mask: ALL_WORK.access, dst_stage_mask: ALL_WORK.stages, dst_access_mask: ALL_WORK.access, old_layout, new_layout
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED, dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED, image, subresource_range: range
+    })
+    let _ = call_vulkan_once(device.calls.pipeline_barrier, command_buffer, arguments.put(VkDependencyInfo { image_memory_barrier_count: 1, p_image_memory_barriers: barrier }))
+}
+
+// A pool for command buffers that one thread records at a time.
+fn VulkanDevice.create_command_pool(device: VulkanDevice, mut arguments: Arguments, flags: u32) -> u64 needs { Rt } {
+    let info = arguments.put(VkCommandPoolCreateInfo { flags, queue_family_index: device.queue_family })
+    let made_at = arguments.reserve(8)
+    check_vulkan(call_vulkan_once(device.calls.create_command_pool, device.device, info, 0, made_at), "vkCreateCommandPool")
+    word_at(made_at)
+}
+
+fn VulkanDevice.create_command_buffer(device: VulkanDevice, mut arguments: Arguments, command_pool: u64, level: u32 = VK_COMMAND_BUFFER_LEVEL_PRIMARY) -> u64 needs { Rt } {
+    let info = arguments.put(VkCommandBufferAllocateInfo { command_pool, level, command_buffer_count: 1 })
+    let made_at = arguments.reserve(8)
+    check_vulkan(call_vulkan_once(device.calls.allocate_command_buffers, device.device, info, made_at), "vkAllocateCommandBuffers")
+    word_at(made_at)
+}
+
+fn VulkanDevice.begin_commands(device: VulkanDevice, mut arguments: Arguments, command_buffer: u64, flags: u32) needs { Rt } {
+    check_vulkan(call_vulkan_once(device.calls.begin_command_buffer, command_buffer, arguments.put(VkCommandBufferBeginInfo { flags })), "vkBeginCommandBuffer")
+}
+
+fn VulkanDevice.end_commands(device: VulkanDevice, command_buffer: u64) needs { Rt } { check_vulkan(call_vulkan_once(device.calls.end_command_buffer, command_buffer), "vkEndCommandBuffer") }

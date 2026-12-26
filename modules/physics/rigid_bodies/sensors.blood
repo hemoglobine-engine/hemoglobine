@@ -1,0 +1,147 @@
+namespace rigid_bodies
+
+// Bodies and parts of bodies that only sense. They follow the sensors of Box2D v3 (src/sensor.c): what they see is worked out once at the end of a step, they do not see each other,
+// and who is removed or set to another place leaves as well.
+
+// `part` is the place of the sensor in the list of `add_compound`, and 0 for a body that is a sensor as a whole. At the end one of the two can be gone, so ask `contains` first.
+@derive(Copy) pub struct SensorEvent { pub kind: EventKind, pub sensor: BodyHandle, pub visitor: BodyHandle, pub part: u64 = 0 }
+
+@derive(Copy, Eq, std.Json) pub struct SensorVisit { pub sensor: BodyHandle, pub part: u64, pub visitor: BodyHandle }
+
+// A place that the game keeps an eye on, or a beam that moves. It stops nothing, falls nowhere, and `move_solid` moves it. `sensor_events` tells which bodies came in and which left.
+// It sees the bodies that its filter meets, and the solids that the game moves too, but neither the ground nor what stands still.
+pub fn RigidBodies.add_sensor(mut bodies: RigidBodies, shape: Shape, pose: Pose, filter: Filter = Filter {}) -> BodyHandle {
+    let handle = bodies.add_moving_solid(shape, pose, Material {}, filter)
+    bodies.slots[handle.index].body.is_sensor = true
+    let leaf = bodies.slots[handle.index].leaf
+    bodies.tree.set_layers(leaf, 0)
+    handle
+}
+
+// Who came into a sensor in the last step and who left, each once. A body that flew through in one step has both, the begin first.
+pub fn RigidBodies.sensor_events(bodies: RigidBodies) -> [SensorEvent] { bodies.sensor_events }
+
+// Who is in a sensor after the last step.
+pub fn RigidBodies.find_visitors(bodies: RigidBodies, sensor: BodyHandle, part: u64, mut out: Vec<BodyHandle>) {
+    out.clear()
+    for visit in bodies.visits { if visit.sensor == sensor && visit.part == part { out.push(visit.visitor) } }
+}
+
+priv fn BodyHandle.order(handle: BodyHandle, other: BodyHandle) -> std.Ordering {
+    if handle.index == other.index { std.Ord.cmp(handle.generation, other.generation) } else { std.Ord.cmp(handle.index, other.index) }
+}
+
+priv fn SensorVisit.order(visit: SensorVisit, other: SensorVisit) -> std.Ordering {
+    if visit.sensor != other.sensor { return visit.sensor.order(other.sensor) }
+    if visit.part != other.part { return std.Ord.cmp(visit.part, other.part) }
+    visit.visitor.order(other.visitor)
+}
+
+fn RigidBodies.update_sensors(mut bodies: RigidBodies, mut scratch: Scratch) {
+    std.mem.swap(mut bodies.visits, mut bodies.last_visits)
+    bodies.visits.clear()
+    bodies.crossings.clear()
+    for i in 0..bodies.slots.len() {
+        if !bodies.slots[i].is_used { continue }
+        let body = bodies.slots[i].body
+        if body.is_sensor { for k in 0..bodies.shapes.part_count(body.shape) { bodies.sense(i, 0, bodies.shapes.moving_part(body, bodies.way_of(i), k), body.filter, mut scratch) } }
+        let .Compound(id) = body.shape else { continue }
+        for k in 0..bodies.shapes.compounds[id].sensor_parts.len() {
+            let part = bodies.shapes.compounds[id].sensor_parts[k]
+            let .Some(filter) = bodies.shapes.compounds[id].parts[part].sensor else { continue }
+            bodies.sense(i, part, bodies.shapes.listed_moving_part(body, bodies.way_of(i), id, part), filter, mut scratch)
+        }
+    }
+    bodies.visits.sort_unstable_by { a, b => a.order(b) }
+    bodies.crossings.sort_unstable_by { a, b => a.order(b) }
+    // A sensor of several parts can see a body with each of them.
+    bodies.visits.dedup()
+    bodies.crossings.dedup()
+    bodies.report_visits()
+}
+
+// Both lists are sorted, so one walk along them finds what only one of them has.
+priv fn RigidBodies.report_visits(mut bodies: RigidBodies) {
+    for visit in bodies.crossings {
+        if holds_visit(bodies.visits, visit) { continue }
+        bodies.sensor_events.push(visit.event(.Begin))
+        bodies.sensor_events.push(visit.event(.End))
+    }
+    let (last, now) = (0u64, 0u64)
+    while last < bodies.last_visits.len() || now < bodies.visits.len() {
+        let order = if last == bodies.last_visits.len() { std.Ordering.Greater } else if now == bodies.visits.len() { std.Ordering.Less } else { bodies.last_visits[last].order(bodies.visits[now]) }
+        match order {
+            .Less => {
+                bodies.sensor_events.push(bodies.last_visits[last].event(.End))
+                last += 1
+            }
+            .Greater => {
+                bodies.sensor_events.push(bodies.visits[now].event(.Begin))
+                now += 1
+            }
+            .Equal => {
+                last += 1
+                now += 1
+            }
+        }
+    }
+}
+
+priv fn SensorVisit.event(visit: SensorVisit, kind: EventKind) -> SensorEvent { SensorEvent { kind, sensor: visit.sensor, visitor: visit.visitor, part: visit.part } }
+
+// The list is sorted.
+priv fn holds_visit(visits: [SensorVisit], visit: SensorVisit) -> bool {
+    let (from, to) = (0u64, visits.len())
+    while from < to {
+        let middle = (from + to) / 2
+        match visits[middle].order(visit) {
+            .Equal => return true
+            .Less => { from = middle + 1 }
+            .Greater => { to = middle }
+        }
+    }
+    false
+}
+
+priv fn RigidBodies.sense(mut bodies: RigidBodies, sensor: u64, part: u64, own: MovingPart, filter: Filter, mut scratch: Scratch) {
+    let place = own.at(1.0)
+    let is_awake = bodies.slots[sensor].body.is_awake
+    let box = if is_awake { bodies.shapes.box_of_way(own) } else { bodies.shapes.box_of_part(place) }
+    for other in bodies.tree.search(box, filter.search_mask()) {
+        if other == sensor || !filter.meets(bodies.slots[other].body.filter) { continue }
+        let visit = SensorVisit { sensor: bodies.handle_at(sensor), part, visitor: bodies.handle_at(other) }
+        let is_settled = !is_awake && !bodies.slots[other].body.is_awake && !bodies.is_changed
+        let was_inside = holds_visit(bodies.last_visits, visit)
+        if is_settled {
+            if was_inside { bodies.visits.push(visit) }
+            continue
+        }
+        scratch.first.set_part(bodies.shapes, place)
+        if bodies.overlaps_first(other, mut scratch) {
+            bodies.visits.push(visit)
+        } else if !was_inside && bodies.swept_slots.len() > 0 && bodies.passes(own, other, mut scratch) {
+            bodies.crossings.push(visit)
+        }
+    }
+}
+
+// If the first form of the scratch overlaps a body.
+priv fn RigidBodies.overlaps_first(bodies: RigidBodies, index: u64, mut scratch: Scratch) -> bool {
+    for i in 0..bodies.shapes.part_count(bodies.slots[index].body.shape) {
+        bodies.set_form(index, i, mut scratch.second)
+        if find_form_separation(mut scratch.first, mut scratch.second, 0.0).distance <= 0.0 { return true }
+    }
+    false
+}
+
+// If a body met the sensor on its way through the last step, although it is not in it at the end.
+priv fn RigidBodies.passes(bodies: RigidBodies, sensor: MovingPart, index: u64, mut scratch: Scratch) -> bool {
+    let body = bodies.slots[index].body
+    let way = bodies.way_of(index)
+    // Who only came close was not inside. So both have to overlap, but no deeper than two thin things can.
+    let depth = std.f32.min(bodies.config.allowed_overlap, (bodies.shapes.inner_radius(sensor.shape) + body.inner_radius) * 0.5)
+    for i in 0..bodies.shapes.part_count(body.shape) {
+        if bodies.shapes.time_of_touch(sensor, bodies.shapes.moving_part(body, way, i), 0.0, 1.0, -depth, mut scratch) != .Never { return true }
+    }
+    false
+}

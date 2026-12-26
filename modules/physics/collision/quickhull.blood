@@ -1,0 +1,331 @@
+namespace collision
+
+// Quickhull of Barber, Dobkin and Huhdanpaa, "The Quickhull Algorithm for Convex Hulls" (1996). The thickness of a side and the start come from Gregorius, "Implementing QuickHull" (GDC 2014).
+// As in Jolt Physics (Jolt/Geometry/ConvexHullBuilder.cpp) the next corner is always the point that lies farthest outside, so a hull that may have no more corners is the best one so far.
+
+// `mHullTolerance` of Jolt Physics (Jolt/Physics/Collision/Shape/ConvexHullShape.h): points may lie this far outside, in metres.
+priv const HULL_TOLERANCE: f64 = 1.0e-3
+
+// Gregorius adds up the largest coordinates and takes three times the rounding error of an `f32`, which is 2 to the power of -23. `DetermineCoplanarDistance` of Jolt Physics has it from him.
+priv const ROUNDING_SHARE: f64 = 3.0 * 1.1920929e-7
+
+priv const NO_GROUP: u64 = std.u64.MAX
+
+@derive(Copy) priv struct ExactPoint { x: f64, y: f64, z: f64 }
+
+priv fn exact(p: math.Vec3) -> ExactPoint { ExactPoint { x: p.x.to_f64(), y: p.y.to_f64(), z: p.z.to_f64() } }
+@inline priv fn ExactPoint.sub(a: ExactPoint, b: ExactPoint) -> ExactPoint { ExactPoint { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline priv fn ExactPoint.dot(a: ExactPoint, b: ExactPoint) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline priv fn ExactPoint.cross(a: ExactPoint, b: ExactPoint) -> ExactPoint { ExactPoint { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+priv fn ExactPoint.length(a: ExactPoint) -> f64 { std.f64.sqrt(a.dot(a)) }
+
+// A triangle of the growing hull. `beside[k]` is the triangle across the edge from corner `k` to the next one, and `outside` holds the points that wait in front of it.
+priv struct GrowingSide {
+    corners: [u64; 3]
+    beside: [u64; 3]
+    normal: ExactPoint
+    offset: f64
+    area: f64
+    outside: Vec<u64> = []
+    farthest: u64 = 0
+    reach: f64 = 0.0
+    is_gone: bool = false
+    group: u64 = NO_GROUP
+}
+
+@derive(Copy) priv struct HorizonEdge { from: u64, to: u64, beyond: u64 }
+
+priv struct GrowingHull { points: Vec<ExactPoint>, sides: Vec<GrowingSide>, rounding: f64, tolerance: f64 }
+
+// The smallest convex hull around the points, or nearly: a point may lie outside of it by a millimetre, and by more if `max_corners` are not enough.
+// `.None` if all points lie in one plane, because such a thing has no volume. The points of a model file fit as they are, also when some stand there twice.
+pub fn ConvexHull.new(points: [math.Vec3], max_corners: u64 = USUAL_HULL_CORNERS) -> Option<ConvexHull> {
+    assert max_corners >= 4 && max_corners <= MAX_HULL_CORNERS
+    let growing = GrowingHull.start(points)?
+    while growing.corner_count() < max_corners {
+        let (best, reach) = (0u64, 0.0f64)
+        for i in 0..growing.sides.len() {
+            if growing.sides[i].is_gone || growing.sides[i].reach <= reach { continue }
+            best = i
+            reach = growing.sides[i].reach
+        }
+        if reach <= growing.tolerance { break }
+        growing.take_point(best)
+    }
+    let merged = growing.merged_hull(points)
+    if merged.is_some() { merged } else { growing.triangle_hull(points) }
+}
+
+priv fn GrowingHull.start(points: [math.Vec3]) -> Option<GrowingHull> {
+    if points.len() < 4 { return .None }
+    let (low, high) = ([0u64, 0, 0], [0u64, 0, 0])
+    let exact_points: Vec<ExactPoint> = Vec.with_capacity(points.len())
+    let largest = math.Vec3.ZERO
+    for i in 0..points.len() {
+        let p = points[i]
+        if !p.is_finite() { return .None }
+        exact_points.push(exact(p))
+        largest = largest.max(p.abs())
+        for axis in 0..3 {
+            if coordinate(p, axis) < coordinate(points[low[axis]], axis) { low[axis] = i }
+            if coordinate(p, axis) > coordinate(points[high[axis]], axis) { high[axis] = i }
+        }
+    }
+    let (first, second, length) = (0u64, 0u64, 0.0f64)
+    for axis in 0..3 {
+        let distance = exact_points[high[axis]].sub(exact_points[low[axis]]).length()
+        if distance <= length { continue }
+        first = low[axis]
+        second = high[axis]
+        length = distance
+    }
+    let rounding = ROUNDING_SHARE * (largest.x.to_f64() + largest.y.to_f64() + largest.z.to_f64())
+    // No source: a thing below one metre gets a smaller share, so that a die keeps its shape.
+    let tolerance = std.f64.max(rounding, HULL_TOLERANCE * std.f64.min(length, 1.0))
+    if length <= tolerance { return .None }
+    let growing = GrowingHull { points: exact_points, sides: [], rounding, tolerance }
+    let origin = growing.points[first]
+    let along = growing.points[second].sub(origin)
+    let (third, width) = (0u64, 0.0f64)
+    for i in 0..growing.points.len() {
+        let distance = along.cross(growing.points[i].sub(origin)).length() / length
+        if distance <= width { continue }
+        third = i
+        width = distance
+    }
+    if width <= tolerance { return .None }
+    let across = along.cross(growing.points[third].sub(origin))
+    let (fourth, height) = (0u64, 0.0f64)
+    for i in 0..growing.points.len() {
+        let distance = across.dot(growing.points[i].sub(origin)) / across.length()
+        if distance.abs() <= height.abs() { continue }
+        fourth = i
+        height = distance
+    }
+    if height.abs() <= tolerance { return .None }
+    // The fourth corner has to lie behind the first triangle.
+    if height > 0.0 { std.mem.swap(mut second, mut third) }
+    let (a, b, c, d) = (first, second, third, fourth)
+    for (corners, beside) in [([a, b, c], [1u64, 2, 3]), ([a, d, b], [3u64, 2, 0]), ([b, d, c], [1u64, 3, 0]), ([c, d, a], [2u64, 1, 0])] {
+        let side = growing.new_side(corners, beside)?
+        growing.sides.push(move side)
+    }
+    for i in 0..growing.points.len() { growing.give_point(i, 0) }
+    .Some(move growing)
+}
+
+fn coordinate(p: math.Vec3, axis: u64) -> f32 { if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z } }
+
+priv fn GrowingHull.new_side(growing: GrowingHull, corners: [u64; 3], beside: [u64; 3]) -> Option<GrowingSide> {
+    let origin = growing.points[corners[0]]
+    let across = growing.points[corners[1]].sub(origin).cross(growing.points[corners[2]].sub(origin))
+    let area = across.length()
+    if !(area > 0.0) { return .None }
+    let normal = ExactPoint { x: across.x / area, y: across.y / area, z: across.z / area }
+    .Some(GrowingSide { corners, beside, normal, offset: normal.dot(origin), area })
+}
+
+priv fn GrowingHull.height_over(growing: GrowingHull, side: u64, point: u64) -> f64 { growing.sides[side].normal.dot(growing.points[point]) - growing.sides[side].offset }
+
+// Each triangle of a closed surface has three halves of an edge, so with Euler's formula the triangles tell the corners.
+priv fn GrowingHull.corner_count(growing: GrowingHull) -> u64 {
+    let count: u64 = 0
+    for side in growing.sides { if !side.is_gone { count += 1 } }
+    count / 2 + 2
+}
+
+// The point waits in front of the side that it lies farthest outside of, among the sides from `first_side` on.
+priv fn GrowingHull.give_point(mut growing: GrowingHull, point: u64, first_side: u64) {
+    let (best, reach) = (0u64, growing.tolerance)
+    for i in first_side..growing.sides.len() {
+        let height = growing.height_over(i, point)
+        if height <= reach { continue }
+        best = i
+        reach = height
+    }
+    if reach <= growing.tolerance { return }
+    growing.sides[best].outside.push(point)
+    if reach <= growing.sides[best].reach { return }
+    growing.sides[best].farthest = point
+    growing.sides[best].reach = reach
+}
+
+// Makes the farthest point of a side a corner. The sides that this point sees go, and new ones join it to the edge of the hole.
+priv fn GrowingHull.take_point(mut growing: GrowingHull, start: u64) {
+    let point = growing.sides[start].farthest
+    let seen: Vec<u64> = [start]
+    let next: u64 = 0
+    while next < seen.len() {
+        for k in 0..3 {
+            let other = growing.sides[seen[next]].beside[k]
+            if seen.contains(other) || growing.height_over(other, point) <= growing.rounding { continue }
+            seen.push(other)
+        }
+        next += 1
+    }
+    let new_sides = growing.sides_around(seen, point)
+    if new_sides.len() == 0 {
+        // Rounding errors have made a hole that no ring of triangles closes. The hull does without this point.
+        growing.drop_point(start, point)
+        return
+    }
+    let first_new = growing.sides.len()
+    for side in move new_sides {
+        let (place, beyond, from) = (growing.sides.len(), side.beside[0], side.corners[0])
+        for k in 0..3 { if growing.sides[beyond].corners[(k + 1) % 3] == from { growing.sides[beyond].beside[k] = place } }
+        growing.sides.push(move side)
+    }
+    for old in seen {
+        growing.sides[old].is_gone = true
+        let waiting = std.mem.take(mut growing.sides[old].outside)
+        for other in waiting { if other != point { growing.give_point(other, first_new) } }
+    }
+}
+
+// The new sides from the horizon to the point, in the order in which they lie around it. Empty if the horizon is not one ring.
+priv fn GrowingHull.sides_around(growing: GrowingHull, seen: Vec<u64>, point: u64) -> Vec<GrowingSide> {
+    let horizon: Vec<HorizonEdge> = []
+    for old in seen { for k in 0..3 {
+        let beyond = growing.sides[old].beside[k]
+        if !seen.contains(beyond) { horizon.push(HorizonEdge { from: growing.sides[old].corners[k], to: growing.sides[old].corners[(k + 1) % 3], beyond }) }
+    } }
+    let out: Vec<GrowingSide> = []
+    if horizon.len() < 3 { return out }
+    let base = growing.sides.len()
+    let count = horizon.len()
+    let edge = horizon[0]
+    for i in 0..count {
+        let made = growing.new_side([edge.from, edge.to, point], [edge.beyond, base + (i + 1) % count, base + (i + count - 1) % count])
+        let .Some(side) = made else { return [] }
+        out.push(move side)
+        let followers: u64 = 0
+        let follower = edge
+        for other in horizon {
+            if other.from != edge.to { continue }
+            follower = other
+            followers += 1
+        }
+        if followers != 1 || (follower.from == horizon[0].from) != (i + 1 == count) { return [] }
+        edge = follower
+    }
+    out
+}
+
+priv fn GrowingHull.drop_point(mut growing: GrowingHull, side: u64, point: u64) {
+    growing.sides[side].outside.retain { other => other != point }
+    let (farthest, reach) = (0u64, 0.0f64)
+    for other in growing.sides[side].outside {
+        let height = growing.height_over(side, other)
+        if height <= reach { continue }
+        farthest = other
+        reach = height
+    }
+    growing.sides[side].farthest = farthest
+    growing.sides[side].reach = reach
+}
+
+priv fn GrowingHull.triangle_hull(growing: GrowingHull, points: [math.Vec3]) -> Option<ConvexHull> {
+    let loops: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    for side in growing.sides {
+        if side.is_gone { continue }
+        for corner in side.corners { loops.push(corner) }
+        sizes.push(3)
+    }
+    hull_of_loops(points, loops, sizes)
+}
+
+// Triangles that lie in one plane become one side, from the largest triangle on. A flat side with all its corners is what lets a thing stand still.
+priv fn GrowingHull.merged_hull(mut growing: GrowingHull, points: [math.Vec3]) -> Option<ConvexHull> {
+    let group_count: u64 = 0
+    loop {
+        let largest: Option<u64> = .None
+        for i in 0..growing.sides.len() {
+            if growing.sides[i].is_gone || growing.sides[i].group != NO_GROUP { continue }
+            if largest is .Some(other) { if growing.sides[i].area <= growing.sides[other].area { continue } }
+            largest = .Some(i)
+        }
+        let .Some(seed) = largest else { break }
+        growing.spread_group(seed, group_count)
+        group_count += 1
+    }
+    let loops: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    for group in 0..group_count { sizes.push(growing.add_outline(group, mut loops)?) }
+    // A corner between two sides only lies in the middle of their edge.
+    let kept: Vec<u64> = []
+    let kept_sizes: Vec<u64> = []
+    let start: u64 = 0
+    for size in sizes {
+        let kept_size: u64 = 0
+        for i in start..start + size {
+            let uses: u64 = 0
+            for other in loops { if other == loops[i] { uses += 1 } }
+            if uses < 3 { continue }
+            kept.push(loops[i])
+            kept_size += 1
+        }
+        start += size
+        kept_sizes.push(kept_size)
+    }
+    hull_of_loops(points, kept, kept_sizes)
+}
+
+priv fn GrowingHull.spread_group(mut growing: GrowingHull, seed: u64, group: u64) {
+    let members: Vec<u64> = [seed]
+    growing.sides[seed].group = group
+    let next: u64 = 0
+    while next < members.len() {
+        for k in 0..3 {
+            let other = growing.sides[members[next]].beside[k]
+            if growing.sides[other].group != NO_GROUP || growing.sides[other].normal.dot(growing.sides[seed].normal) <= 0.0 { continue }
+            let is_flat = true
+            for corner in growing.sides[other].corners { if growing.height_over(seed, corner).abs() > growing.tolerance { is_flat = false } }
+            if !is_flat { continue }
+            growing.sides[other].group = group
+            members.push(other)
+        }
+        next += 1
+    }
+}
+
+// The number of corners in the ring around a group, or `.None` if its outline is not one ring.
+priv fn GrowingHull.add_outline(growing: GrowingHull, group: u64, mut loops: Vec<u64>) -> Option<u64> {
+    let edges: Vec<(u64, u64)> = []
+    for side in growing.sides {
+        if side.is_gone || side.group != group { continue }
+        for k in 0..3 { if growing.sides[side.beside[k]].group != group { edges.push((side.corners[k], side.corners[(k + 1) % 3])) } }
+    }
+    if edges.len() < 3 { return .None }
+    let (start, at) = edges[0]
+    loops.push(start)
+    let size: u64 = 1
+    while at != start {
+        if size == edges.len() { return .None }
+        loops.push(at)
+        size += 1
+        let followers: u64 = 0
+        let follower = at
+        for (from, to) in edges {
+            if from != at { continue }
+            follower = to
+            followers += 1
+        }
+        if followers != 1 { return .None }
+        at = follower
+    }
+    if size == edges.len() { .Some(size) } else { .None }
+}
+
+priv fn hull_of_loops(points: [math.Vec3], loops: [u64], sizes: [u64]) -> Option<ConvexHull> {
+    let used: Vec<u64> = []
+    let own_loops: Vec<u64> = []
+    for point in loops {
+        let place = used.len()
+        for i in 0..used.len() { if used[i] == point { place = i } }
+        if place == used.len() { used.push(point) }
+        own_loops.push(place)
+    }
+    let corners = [points[i] for i in used]
+    ConvexHull.from_sides(corners, own_loops, sizes)
+}

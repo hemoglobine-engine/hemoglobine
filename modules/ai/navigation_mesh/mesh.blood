@@ -1,0 +1,218 @@
+namespace navigation_mesh
+
+// A polygon as long as its tile stands. After the tile was built again, the id is no longer valid.
+@derive(Copy, Eq) pub struct PolygonId { pub tile: u32, pub generation: u16, pub polygon: u16 }
+
+// A place on the floor.
+@derive(Copy) pub struct Location { pub polygon: PolygonId, pub position: math.Vec3 }
+
+// The floors of a world on which one size of body walks, in several storeys. The mesh is made of tiles, and only those where the sources have changed are built again.
+pub struct NavigationMesh {
+    // Counts each change of a tile or of a link, so that others see when they must look again.
+    pub change_count: u64 = 0
+    config: MeshConfig
+    grid: interfaces.Grid
+    tiles: Vec<Tile> = []
+    links: Vec<LinkSlot> = []
+    free_links: Vec<u32> = []
+    priv is_waiting: Vec<bool> = []
+    priv waiting_count: u64 = 0
+    priv next_waiting: u64 = 0
+    priv seen_changes: u64 = 0
+    priv batch: Vec<u32> = []
+    is_updated: Vec<bool> = []
+    priv jobs: Vec<TileJob> = []
+}
+
+// Covers the rectangle with whole tiles. The mesh is empty until the first `update`.
+pub fn NavigationMesh.new(config: MeshConfig, min: math.Vec2, max: math.Vec2) -> NavigationMesh {
+    let grid = interfaces.Grid.covering(min, max, config.tile_size())
+    let count = grid.cols * grid.rows
+    let mesh = NavigationMesh { config, grid, is_waiting: Vec.filled(count, true), waiting_count: count, is_updated: Vec.filled(count, false) }
+    for index in 0..count { mesh.tiles.push(Tile { index }) }
+    mesh
+}
+
+pub fn NavigationMesh.config(mesh: NavigationMesh) -> MeshConfig { mesh.config }
+
+// The grid whose cells are the tiles.
+pub fn NavigationMesh.tile_grid(mesh: NavigationMesh) -> interfaces.Grid { mesh.grid }
+
+// How many tiles are older than the sources.
+pub fn NavigationMesh.waiting_tiles(mesh: NavigationMesh) -> u64 { mesh.waiting_count }
+
+// The first and the last tile in both directions that a rectangle touches.
+@derive(Copy) struct TileRange { first_col: u64, last_col: u64, first_row: u64, last_row: u64 }
+
+fn NavigationMesh.tiles_in(mesh: NavigationMesh, low: math.Vec2, high: math.Vec2) -> Option<TileRange> {
+    let (start, end) = (mesh.grid.origin, mesh.grid.max_corner())
+    if !(low.x <= end.x && high.x >= start.x && low.y <= end.y && high.y >= start.y && low.x <= high.x && low.y <= high.y) { return .None }
+    let (from, to) = (low.max(start), high.min(end))
+    .Some(TileRange { first_col: mesh.grid.col(from.x), last_col: mesh.grid.col(to.x), first_row: mesh.grid.row(from.y), last_row: mesh.grid.row(to.y) })
+}
+
+priv fn NavigationMesh.mark_waiting(mut mesh: NavigationMesh, index: u64) {
+    if mesh.is_waiting[index] { return }
+    mesh.is_waiting[index] = true
+    mesh.waiting_count += 1
+}
+
+// Finds the tiles that the changes of the sources touch. A tile also sees the floors in a margin around it.
+priv fn NavigationMesh.read_changes(mut mesh: NavigationMesh, sources: Sources) {
+    let margin = math.Vec2.splat(mesh.config.border_cells().to_f32() * mesh.config.cell_size)
+    for k in mesh.seen_changes..sources.change_count {
+        let .Some(bounds) = sources.change(k) else {
+            for index in 0..mesh.tiles.len() { mesh.mark_waiting(index) }
+            break
+        }
+        let .Some(range) = mesh.tiles_in(math.Vec2.new(bounds.min.x, bounds.min.z).sub(margin), math.Vec2.new(bounds.max.x, bounds.max.z).add(margin)) else { continue }
+        for row in range.first_row..range.last_row + 1 { for col in range.first_col..range.last_col + 1 { mesh.mark_waiting(row * mesh.grid.cols + col) } }
+    }
+    mesh.seen_changes = sources.change_count
+}
+
+// Builds the tiles again where the sources have changed, at most `max_tiles` of them, on all workers. The first update builds the whole mesh. A game calls this in each step, always with the same sources.
+// Where the height of the ground is not finite, it has a hole, for example for the stairs into a cellar.
+// Paths over a tile that was built again are stale, and `Search` and `PathFollowers` see that themselves. The result is the same on every number of workers.
+pub fn NavigationMesh.update<G: interfaces.Terrain + interfaces.SurfaceKinds>(mut mesh: NavigationMesh, sources: Sources, ground: G, max_tiles: u64 = std.u64.MAX) needs { std.tasks.Tasks } {
+    if mesh.seen_changes != sources.change_count { mesh.read_changes(sources) }
+    if mesh.waiting_count == 0 || max_tiles == 0 { return }
+    mesh.batch.clear()
+    let count = mesh.tiles.len()
+    let start = mesh.next_waiting
+    for n in 0..count {
+        let index = (start + n) % count
+        if !mesh.is_waiting[index] { continue }
+        mesh.is_waiting[index] = false
+        mesh.waiting_count -= 1
+        mesh.batch.push(index.to_u32())
+        mesh.next_waiting = (index + 1) % count
+        if mesh.batch.len() == max_tiles { break }
+    }
+    let worker_count = std.num.min(std.num.max(std.tasks.Tasks.width(), 1), mesh.batch.len())
+    while mesh.jobs.len() < worker_count { mesh.jobs.push(TileJob {}) }
+    let next = std.sync.Atomic.new<u64>(0)
+    let (config, grid, batch) = (mesh.config, mesh.grid, mesh.batch.view_of())
+    std.tasks.par_for_chunks_mut(mut mesh.jobs[0..worker_count], 1, { _, mut out => out[0].run(config, grid, sources, ground, batch, next) })
+    mesh.install_results(worker_count)
+}
+
+priv fn NavigationMesh.install_results(mut mesh: NavigationMesh, worker_count: u64) {
+    for job in 0..worker_count { for k in 0..mesh.jobs[job].result_count {
+        let index = mesh.jobs[job].results[k].index
+        let generation = mesh.tiles[index].generation
+        std.mem.swap(mut mesh.tiles[index], mut mesh.jobs[job].results[k])
+        mesh.tiles[index].generation = if generation == std.u16.MAX { 0 } else { generation + 1 }
+        mesh.is_updated[index] = true
+        mesh.change_count += 1
+    } }
+    for k in 0..mesh.batch.len() {
+        let index = mesh.batch[k].to_u64()
+        for side in 0..4 {
+            let .Some(beside) = mesh.tile_beside(index, side) else { continue }
+            mesh.join_tiles(index, side, beside)
+            mesh.join_tiles(beside, (side + 2) & 3, index)
+        }
+    }
+    mesh.attach_links_again()
+    for k in 0..mesh.batch.len() { mesh.is_updated[mesh.batch[k].to_u64()] = false }
+}
+
+fn NavigationMesh.tile_beside(mesh: NavigationMesh, tile: u64, side: u64) -> Option<u64> {
+    let (col, row) = (tile % mesh.grid.cols, tile / mesh.grid.cols)
+    match side {
+        0 => if col > 0 { .Some(tile - 1) } else { .None }
+        1 => if row + 1 < mesh.grid.rows { .Some(tile + mesh.grid.cols) } else { .None }
+        2 => if col + 1 < mesh.grid.cols { .Some(tile + 1) } else { .None }
+        _ => if row > 0 { .Some(tile - mesh.grid.cols) } else { .None }
+    }
+}
+
+// Finds the edges of the next tile behind the edges on one side. Two edges lead into each other where they share more than half a cell and a body can step from one floor to the other.
+priv fn NavigationMesh.join_tiles(mut mesh: NavigationMesh, from: u64, side: u64, to: u64) {
+    let left: u64 = 0
+    for k in 0..mesh.tiles[from].tile_links.len() {
+        let link = mesh.tiles[from].tile_links[k]
+        if link.side.to_u64() == side { continue }
+        mesh.tiles[from].tile_links[left] = link
+        left += 1
+    }
+    mesh.tiles[from].tile_links.truncate(left)
+    let (own_mark, other_mark) = (TILE_EDGE | side.to_u16(), TILE_EDGE | ((side + 2) & 3).to_u16())
+    for index in 0..mesh.tiles[from].polygons.len() {
+        let polygon = mesh.tiles[from].polygons[index]
+        for edge in 0..polygon.corner_count.to_u64() {
+            if polygon.neighbors[edge] != own_mark { continue }
+            for other_index in 0..mesh.tiles[to].polygons.len() {
+                let other = mesh.tiles[to].polygons[other_index]
+                for other_edge in 0..other.corner_count.to_u64() {
+                    if other.neighbors[other_edge] != other_mark { continue }
+                    let .Some((start, end)) = mesh.shared_part(from, polygon, edge, to, other, other_edge) else { continue }
+                    mesh.tiles[from].tile_links.push(TileLink { polygon: index.to_u16(), edge: edge.to_u8(), side: side.to_u8(), to_polygon: other_index.to_u16(), start, end })
+                }
+            }
+        }
+    }
+}
+
+// As shares of the first edge.
+priv fn NavigationMesh.shared_part(mesh: NavigationMesh, from: u64, polygon: Polygon, edge: u64, to: u64, other: Polygon, other_edge: u64) -> Option<(f32, f32)> {
+    let (a, b) = mesh.tiles[from].edge(polygon, edge)
+    let (c, d) = mesh.tiles[to].edge(other, other_edge)
+    let along_x = (b.x - a.x).abs() > (b.z - a.z).abs()
+    let (a_at, b_at, c_at, d_at) = if along_x { (a.x, b.x, c.x, d.x) } else { (a.z, b.z, c.z, d.z) }
+    let length = b_at - a_at
+    let (one, two) = ((c_at - a_at) / length, (d_at - a_at) / length)
+    let (start, end) = (std.f32.max(std.f32.min(one, two), 0.0), std.f32.min(std.f32.max(one, two), 1.0))
+    if (end - start) * length.abs() < mesh.config.cell_size * 0.5 { return .None }
+    let middle = geometry.xz(a.lerp(b, (start + end) * 0.5))
+    let rise = mesh.tiles[from].height_at(polygon, middle, mesh.config) - mesh.tiles[to].height_at(other, middle, mesh.config)
+    if rise.abs() > mesh.config.body.step_height { .None } else { .Some((start, end)) }
+}
+
+fn NavigationMesh.polygon_id(mesh: NavigationMesh, tile: u64, polygon: u64) -> PolygonId { PolygonId { tile: tile.to_u32(), generation: mesh.tiles[tile].generation, polygon: polygon.to_u16() } }
+
+pub fn NavigationMesh.is_valid(mesh: NavigationMesh, id: PolygonId) -> bool {
+    let tile = id.tile.to_u64()
+    tile < mesh.tiles.len() && mesh.tiles[tile].generation == id.generation && id.polygon.to_u64() < mesh.tiles[tile].polygons.len()
+}
+
+// This and the next call take only a valid id.
+pub fn NavigationMesh.polygon(mesh: NavigationMesh, id: PolygonId) -> Polygon { mesh.tiles[id.tile.to_u64()].polygons[id.polygon.to_u64()] }
+
+// The height of the floor over a polygon, also a little beside it.
+pub fn NavigationMesh.height_at(mesh: NavigationMesh, id: PolygonId, at: math.Vec2) -> f32 { mesh.tiles[id.tile.to_u64()].height_at(mesh.polygon(id), at, mesh.config) }
+
+fn NavigationMesh.location_at(mesh: NavigationMesh, id: PolygonId, at: math.Vec2) -> Location { Location { polygon: id, position: math.Vec3.new(at.x, mesh.height_at(id, at), at.y) } }
+
+fn NavigationMesh.closest_point_of(mesh: NavigationMesh, id: PolygonId, point: math.Vec3) -> math.Vec2 { mesh.tiles[id.tile.to_u64()].closest_point(mesh.polygon(id), geometry.xz(point)) }
+
+// A way out of a polygon over one of its edges. Seen from inside, `end` lies on the side for which `side_of` is above zero.
+@derive(Copy) struct Passage { to: PolygonId, edge: u64, start: math.Vec3, end: math.Vec3 }
+@derive(Copy) struct PassageCursor { edge: u64 = 0, link: u64 = 0 }
+
+fn NavigationMesh.next_passage(mesh: NavigationMesh, from: PolygonId, mut cursor: PassageCursor) -> Option<Passage> {
+    let tile = from.tile.to_u64()
+    let polygon = mesh.polygon(from)
+    while cursor.edge < polygon.corner_count.to_u64() {
+        let edge = cursor.edge
+        let behind = polygon.neighbors[edge]
+        let (a, b) = mesh.tiles[tile].edge(polygon, edge)
+        if behind < TILE_EDGE {
+            cursor.edge += 1
+            return .Some(Passage { to: PolygonId { polygon: behind, ..from }, edge, start: a, end: b })
+        }
+        while behind != WALL_EDGE && cursor.link < mesh.tiles[tile].tile_links.len() {
+            let link = mesh.tiles[tile].tile_links[cursor.link]
+            cursor.link += 1
+            if link.polygon != from.polygon || link.edge.to_u64() != edge { continue }
+            let .Some(beside) = mesh.tile_beside(tile, link.side.to_u64()) else { continue }
+            return .Some(Passage { to: mesh.polygon_id(beside, link.to_polygon.to_u64()), edge, start: a.lerp(b, link.start), end: a.lerp(b, link.end) })
+        }
+        cursor.edge += 1
+        cursor.link = 0
+    }
+    .None
+}
+
+fn can_walk(agent: pathfinding.NavAgent, polygon: Polygon) -> bool { agent.terrain_costs[polygon.terrain_kind.to_u64()] < pathfinding.IMPASSABLE }

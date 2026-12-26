@@ -1,0 +1,182 @@
+namespace platform
+
+priv const LOCAL_ADDRESS_FAMILY: i32 = 1
+priv const STREAM_SOCKET: i32 = 1
+priv const SOCKET_LEVEL: i32 = 0xffff
+priv const NO_BROKEN_PIPE_SIGNAL: i32 = 0x1022
+priv const SET_DESCRIPTOR_FLAGS: i32 = 2
+priv const CLOSE_ON_START: u64 = 1
+priv const SET_FILE_FLAGS: i32 = 4
+priv const NEVER_WAIT: u64 = 4
+priv const READABLE: u8 = 1
+priv const WRITABLE: u8 = 4
+priv const ADDRESS_BYTES: u64 = 106
+priv const POLL_ENTRY_BYTES: u64 = 8
+priv const WAITING_CONNECTIONS: i32 = 16
+priv const RECEIVE_BYTES: u64 = 65536
+
+pub const MAX_SOCKET_PATH_BYTES: u64 = 103
+
+// Only programs on this Mac reach a local socket, and the rights of its folder decide which users.
+pub struct LocalListener { priv file: i32, priv windows: WinSocket = WinSocket {}, pub path: str }
+
+pub struct LocalConnection { priv file: i32, priv windows: WinSocket = WinSocket {}, priv unsent: Vec<u8> = [], priv sent_count: u64 = 0, priv is_open: bool = true, priv can_send: bool = true }
+
+@derive(Copy, Eq) pub enum Received { Nothing, Bytes, Closed }
+
+priv fn socket_address(path: str) -> Option<Vec<u8>> {
+    let bytes = std.bytes.of_str(path)
+    if bytes.len() == 0 || bytes.len() > MAX_SOCKET_PATH_BYTES { return .None }
+    let address: Vec<u8> = Vec.filled(ADDRESS_BYTES, 0)
+    address[0] = ADDRESS_BYTES.to_u8()
+    address[1] = LOCAL_ADDRESS_FAMILY.to_u8()
+    for i in 0..bytes.len() { address[2 + i] = bytes[i] }
+    .Some(address)
+}
+
+priv fn open_socket() -> Option<i32> needs { Rt } {
+    let file = Rt.make_socket(LOCAL_ADDRESS_FAMILY, STREAM_SOCKET, 0)
+    if file < 0 { return .None }
+    keep_from_children(file)
+    .Some(file)
+}
+
+// A program that this one starts must not inherit the socket: it would hold the connection open after this program has ended.
+priv fn keep_from_children(file: i32) needs { Rt } { let _ = Rt.control_file(file, SET_DESCRIPTOR_FLAGS, CLOSE_ON_START, 0, 0, 0, 0, 0, CLOSE_ON_START) }
+
+// macOS ignores the flag of `send` that asks not to wait, so the socket itself must say it.
+priv fn LocalConnection.of_file(file: i32) -> LocalConnection needs { Rt } {
+    let _ = Rt.set_socket_option(file, SOCKET_LEVEL, NO_BROKEN_PIPE_SIGNAL, [1, 0, 0, 0], 4)
+    let _ = Rt.control_file(file, SET_FILE_FLAGS, NEVER_WAIT, 0, 0, 0, 0, 0, NEVER_WAIT)
+    LocalConnection { file }
+}
+
+// The path must be free: the owner of a stale socket file removes the file first.
+pub fn LocalListener.open(path: str) -> Option<LocalListener> needs { Rt } {
+    if std.os.target() is .Windows {
+        let socket = open_windows_socket(path, true)?
+        return .Some(LocalListener { file: socket.handle.to_i32(), windows: socket, path: path.clone() })
+    }
+    let .Some(address) = socket_address(path) else { return .None }
+    let .Some(file) = open_socket() else { return .None }
+    if Rt.bind_socket(file, address, ADDRESS_BYTES.to_u32()) != 0 || Rt.listen_socket(file, WAITING_CONNECTIONS) != 0 {
+        let _ = Rt.close_file(file)
+        return .None
+    }
+    .Some(LocalListener { file, path: path.clone() })
+}
+
+pub fn LocalListener.accept(listener: LocalListener) -> Option<LocalConnection> needs { Rt } {
+    if std.os.target() is .Windows {
+        return listener.windows.accept()
+    }
+    if !is_file_ready(listener.file, READABLE) { return .None }
+    let file = Rt.accept_socket(listener.file, 0, 0)
+    if file < 0 { return .None }
+    keep_from_children(file)
+    .Some(LocalConnection.of_file(file))
+}
+
+pub fn LocalListener.file_number(listener: LocalListener) -> i32 { listener.file }
+
+pub fn LocalListener.close(move listener: LocalListener) needs { Rt } {
+    if std.os.target() is .Windows { listener.windows.close(); return }
+    let _ = Rt.close_file(listener.file)
+}
+
+pub fn LocalConnection.open(path: str) -> Option<LocalConnection> needs { Rt } {
+    if std.os.target() is .Windows {
+        let socket = open_windows_socket(path, false)?
+        return .Some(LocalConnection { file: socket.handle.to_i32(), windows: socket })
+    }
+    let .Some(address) = socket_address(path) else { return .None }
+    let .Some(file) = open_socket() else { return .None }
+    if Rt.connect_socket(file, address, ADDRESS_BYTES.to_u32()) != 0 {
+        let _ = Rt.close_file(file)
+        return .None
+    }
+    .Some(LocalConnection.of_file(file))
+}
+
+// The number of the open file, for a program that waits for several files at once.
+pub fn LocalConnection.file_number(connection: LocalConnection) -> i32 { connection.file }
+
+pub fn LocalConnection.is_open(connection: LocalConnection) -> bool { connection.is_open }
+
+pub fn LocalConnection.has_unsent(connection: LocalConnection) -> bool { connection.is_open && connection.can_send && connection.sent_count < connection.unsent.len() }
+
+// Appends what has arrived, and never waits.
+pub fn LocalConnection.receive(mut connection: LocalConnection, mut out: Vec<u8>) -> Received needs { Rt } {
+    if !connection.is_open { return .Closed }
+    if std.os.target() is .Windows { return connection.receive_windows(mut out) }
+    if !is_file_ready(connection.file, READABLE) { return .Nothing }
+    let part: Vec<u8> = Vec.filled(RECEIVE_BYTES, 0)
+    while is_file_ready(connection.file, READABLE) {
+        let count = Rt.receive_bytes(connection.file, mut part, RECEIVE_BYTES, 0)
+        if count <= 0 {
+            connection.is_open = false
+            return .Closed
+        }
+        out.push_bytes(part[0..count.to_u64()])
+    }
+    .Bytes
+}
+
+// Keeps what the other side cannot take yet. `flush` sends it later.
+pub fn LocalConnection.send(mut connection: LocalConnection, bytes: [u8]) needs { Rt } {
+    if !connection.is_open || !connection.can_send { return }
+    connection.unsent.push_bytes(bytes)
+    connection.flush()
+}
+
+pub fn LocalConnection.flush(mut connection: LocalConnection) needs { Rt } {
+    if std.os.target() is .Windows {
+        connection.flush_windows(); return
+    }
+    while connection.has_unsent() && is_file_ready(connection.file, WRITABLE) {
+        let left = connection.unsent.len() - connection.sent_count
+        let count = Rt.send_bytes(connection.file, connection.unsent[connection.sent_count..], left, 0)
+        // The other side has gone, but its last words may still wait here. `receive` reads them and then notices the end.
+        if count <= 0 {
+            connection.can_send = false
+            connection.unsent.clear()
+            connection.sent_count = 0
+            return
+        }
+        connection.sent_count += count.to_u64()
+    }
+    if connection.sent_count == connection.unsent.len() {
+        connection.unsent.clear()
+        connection.sent_count = 0
+    }
+}
+
+pub fn LocalConnection.close(move connection: LocalConnection) needs { Rt } {
+    if std.os.target() is .Windows { connection.windows.close(); return }
+    let _ = Rt.close_file(connection.file)
+}
+
+priv fn is_file_ready(file: i32, wanted: u8) -> bool needs { Rt } { wait_for_files([file], wanted, 0) }
+
+// Waits until a new program connects or one of the files has something to read, but not longer than the time.
+pub fn LocalListener.wait(listener: LocalListener, connections: [i32], milliseconds: u64) -> bool needs { Rt } {
+    let files: Vec<i32> = [listener.file]
+    for file in connections { files.push(file) }
+    wait_for_input(files, milliseconds)
+}
+
+// Waits until one of the files has something to read, but not longer than the time.
+pub fn wait_for_input(files: [i32], milliseconds: u64) -> bool needs { Rt } {
+    if std.os.target() is .Windows { return win_wait_for_input(files, milliseconds) }
+    wait_for_files(files, READABLE, milliseconds.to_i32())
+}
+
+priv fn wait_for_files(files: [i32], wanted: u8, milliseconds: i32) -> bool needs { Rt } {
+    let entries: Vec<u8> = Vec.filled(files.len() * POLL_ENTRY_BYTES, 0)
+    for i in 0..files.len() {
+        let number = files[i].to_u32()
+        for k in 0..4 { entries[i * POLL_ENTRY_BYTES + k] = (number >> (k * 8).to_u32() & 0xff).to_u8() }
+        entries[i * POLL_ENTRY_BYTES + 4] = wanted
+    }
+    Rt.poll_files(mut entries, files.len().to_u32(), milliseconds) > 0
+}
