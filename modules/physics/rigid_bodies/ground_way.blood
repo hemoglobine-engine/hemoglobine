@@ -1,0 +1,98 @@
+namespace rigid_bodies
+
+// Continuous contact with terrain that supplies heights and rays, even without a grid. Each solid part keeps its own inscribed ball.
+// A single ray at the centre of mass misses ridges under an edge and can stop a compound in the empty space between its parts.
+priv struct GroundWay { from: BodyPart, to: BodyPart, overlap: f32, seam: f32, free: f32 = 1.0 }
+
+// No source: cap the number of chords per point and the refinement of a ray whose final sample is under the ground.
+priv const MAX_GROUND_CHORDS: u64 = 8
+priv const END_REFINEMENTS: u64 = 12
+
+priv fn GroundWay.trace<G: interfaces.Terrain>(mut way: GroundWay, ground: G, from: math.Vec3, to: math.Vec3) {
+    let travel = to.sub(from)
+    let distance = travel.length()
+    if distance <= 1.0e-6 || way.free <= 0.0 { return }
+    let clearance = from.y - ground.height(math.Vec2.new(from.x, from.z))
+    let start = from
+    if clearance <= way.overlap {
+        // The solver owns the contact at the start. A point sliding along it can still run into a higher step.
+        if clearance < -way.seam || travel.y < -way.overlap || travel.x == 0.0 && travel.z == 0.0 { return }
+        start.y += way.seam + way.overlap - clearance
+    }
+    if ground.ray_distance(start, travel.scale(1.0 / distance), distance * way.free) is .Some(reach) {
+        way.free = std.f32.clamp(reach / distance, 0.0, way.free)
+        return
+    }
+    // A land that walks the ray in fixed strides may stop just short of its end.
+    let end = start.add(travel.scale(way.free))
+    if end.y > ground.height(math.Vec2.new(end.x, end.z)) { return }
+    let clear: f32 = 0.0
+    for _ in 0..END_REFINEMENTS {
+        let middle = (clear + way.free) * 0.5
+        let point = start.add(travel.scale(middle))
+        if point.y > ground.height(math.Vec2.new(point.x, point.z)) { clear = middle } else { way.free = middle }
+    }
+}
+
+priv fn GroundWay.corner<G: interfaces.Terrain>(mut way: GroundWay, ground: G, point: math.Vec3, radius: f32 = 0.0) {
+    let down = math.Vec3.NEG_Y.scale(radius)
+    let first = way.from.position.add(way.from.rotation.mul_vec3(point)).add(down)
+    let last = way.to.position.add(way.to.rotation.mul_vec3(point)).add(down)
+    way.trace(ground, first, last)
+}
+
+priv fn GroundWay.trace_part<G: interfaces.Terrain>(mut way: GroundWay, ground: G, shapes: ShapeStore) {
+    let shape = way.from.shape
+    way.corner(ground, shapes.mass_properties(shape).center, shapes.inner_radius(shape))
+    if shape is .Sphere(_) { return }
+    if shape is .Hull(id) {
+        for i in 0..shapes.hulls[id].hull.corner_count { way.corner(ground, shapes.hulls[id].hull.corners[i]) }
+        return
+    }
+    let local = shape.convex(math.Vec3.ZERO, math.Quat.IDENTITY)
+    let half = local.half_size
+    let down = way.from.rotation.conjugate().mul_vec3(math.Vec3.NEG_Y)
+    match local.kind {
+        .Round => {
+            for y in [-half.y, half.y] { way.corner(ground, math.Vec3.Y.scale(y), local.radius) }
+        }
+        .Box => {
+            for x in [-half.x, half.x] { for z in [-half.z, half.z] {
+                way.corner(ground, local.corner(x, z, false))
+                way.corner(ground, local.corner(x, z, true))
+            } }
+            let face = local.face(down)
+            for i in 0..face.count { way.corner(ground, face.points[i].lerp(face.points[(i + 1) % face.count], 0.5)) }
+        }
+        .Cylinder => {
+            if down.y.abs() > STANDING_LIMIT {
+                let face = local.face(down)
+                for i in 0..face.count { way.corner(ground, face.points[i]) }
+            } else {
+                // Axial spin leaves the two low points of a roller where they are.
+                let first = way.from.rotation.mul_vec3(math.Vec3.Y)
+                let last = way.to.rotation.mul_vec3(math.Vec3.Y)
+                let a = way.from.position.add(first.scale(first.y).sub(math.Vec3.Y).normalize_or_zero().scale(local.radius))
+                let b = way.to.position.add(last.scale(last.y).sub(math.Vec3.Y).normalize_or_zero().scale(local.radius))
+                for y in [-half.y, half.y] { way.trace(ground, a.add(first.scale(y)), b.add(last.scale(y))) }
+            }
+        }
+    }
+}
+
+// The maximum offset of a turning point from its chord falls with the square of the number of chords.
+// This samples the footprint. A narrow peak between the rays, or a brief crossing between samples of the terrain itself, can still escape.
+fn ShapeStore.free_ground_way<G: interfaces.Terrain>(shapes: ShapeStore, ground: G, part: MovingPart, config: Config, limit: f32) -> f32 {
+    let angle = part.turn * limit
+    let error = part.swing_radius * angle * angle * 0.125
+    let chords = std.f32.clamp(std.f32.sqrt(error / std.f32.max(config.allowed_overlap, 1.0e-6)).ceil(), 1.0, MAX_GROUND_CHORDS.to_f32()).to_u64()
+    let first = part.at(0.0)
+    for i in 0..chords {
+        let last = part.at(limit * ((i + 1).to_f32() / chords.to_f32()))
+        let way = GroundWay { from: first, to: last, overlap: config.allowed_overlap, seam: config.seam_height }
+        way.trace_part(ground, shapes)
+        if way.free < 1.0 { return limit * ((i.to_f32() + way.free) / chords.to_f32()) }
+        first = last
+    }
+    limit
+}
