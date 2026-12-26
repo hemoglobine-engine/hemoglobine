@@ -50,6 +50,43 @@ def posture(clip, motion):
         raise ValueError("Signal outside UPPER-1, USE-3 or HAND-8 bounds")
 
 
+def point(clip, motion):
+    from measure import angle_deg, sub
+    from compendium_view import carry_speed, reach_report
+    if clip["loops"] or clip["held"] or motion["holds"]:
+        raise ValueError("Expected one free gesture without holds")
+    frames, fps = motion["frames"], motion["fps"]
+    rate, remainder = divmod(len(frames) - 1, clip["count"] - 1)
+    if not rate or remainder or not math.isclose(rate / fps, clip["step"], rel_tol=1e-6):
+        raise ValueError("WORK-5: incomplete gesture playback")
+    reach_report(frames)
+    events = {e["name"]: e["time"] for e in clip["events"]}
+    pistol = clip["name"] == "finger_pistol"
+    if pistol:
+        start = events["bang"] - .75
+        end = events["bang"] + .38 + .75
+    else:
+        start, end = events["point"], events["drop"]
+    for i, t in enumerate((start - 1.10, end)):
+        a, b = (round(u / clip["step"]) for u in (t, t + 1.10))
+        result = carry_speed(frames, fps, rate, a, b, i, reach=True)
+        print(f"UPPER-8: trip {i+1} wrist speed peaks {result}.")
+    hands = [f["r"] for f in frames[math.ceil(fps*start):math.floor(fps*end)+1]]
+    error = max(angle_deg(sub(h["index"][3], h["index"][0]), (0, 0, -1)) for h in hands)
+    peak = max(wrist_strain(frame, "r") for frame in frames)
+    print(f"POSE-2: index off forward by at most {error:.4f} degrees. USE-3: peak strain {peak:.5f}.")
+    if error > 2 or peak > 1:
+        raise ValueError("Missing straight forward index or excess wrist strain")
+    if pistol:
+        def thumb(t):
+            hand = frames[round(t*fps)]["r"]
+            return sub(hand["thumb"][3], hand["thumb"][0])
+        a, b = thumb(events["bang"]), thumb(events["bang"] + .38)
+        print(f"HAND-11: raised thumb returns {(a[1]-b[1])*1000:.3f} mm after bang.")
+        if a[1] <= 0 or a[1] <= b[1]:
+            raise ValueError("Missing thumb gesture")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", required=True, type=Path)
@@ -63,7 +100,10 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         sys.path.insert(0, str(unpack(args.book, Path(folder))))
         action_balance(motion, args.body, standing=clip["loops"])
-        posture(clip, motion)
+        if clip["name"] in ("point", "finger_pistol"):
+            point(clip, motion)
+        else:
+            posture(clip, motion)
         for row in [*skin_report(motion), *chord_report(motion)]:
             print(*row)
         check_digit_mesh(motion)
