@@ -8,11 +8,11 @@ from statistics import mean
 import sys
 import tempfile
 
-from compendium import unpack
+from compendium import ROOT, unpack
 
 
-def horse_row(chapter, gait):
-    label = "Walk, horse" if gait == "walk" else "Trot, horse"
+def gait_row(chapter, gait):
+    label = {"walk": "Walk, horse", "trot": "Trot, horse", "gallop": "Gallop, cheetah, greyhound (rotary)"}[gait]
     row = next(line for line in chapter.splitlines() if line.startswith(f"| {label} |"))
     return tuple(map(float, row.split("|")[2:7]))
 
@@ -82,6 +82,64 @@ def fall(frames, index, fps, first, last):
     return 2 * (mean(x*x*v for x,v in zip(t, y))-m2*mean(y)) / (m4-m2*m2)
 
 
+def rotary_checks(check, data, n, book, offsets, period):
+    # Integrate the support forces independently at playback resolution.
+    # The two integrals have zero mean over a whole cyclic trajectory.
+    support = ((offsets[0], offsets[1]+offsets[-1]), (offsets[3], offsets[2]+offsets[-1]))
+    flight = ((support[0][1], support[1][0]), (support[1][1], 1.0))
+    def force(p):
+        for start, end in support:
+            if start < p < end:
+                return math.pi/(4*(end-start))*math.sin(math.pi*(p-start)/(end-start))
+        return 0
+    def integral(values):
+        y = [0.0]
+        avg = mean(values)
+        for a, b in zip(values, values[1:]):
+            y.append(y[-1] + ((a+b)/2-avg)*period/n)
+        return y
+    height = integral(integral([book.G*(force(i/n)-1) for i in range(n)]))
+    bones, frames = data["bones"], data["frames"]
+    root = bones.index("pelvis")
+    error = max(abs(f["joints"][root][1]-frames[0]["joints"][root][1]-height[i%n]) for i, f in enumerate(frames))
+    check("BEAST-4", error <= .0001, f"height error {error*1000:.4f} mm over {len(frames)} frames")
+    def flex(pose):
+        p = [pose["joints"][bones.index(name)] for name in ("pelvis", "spine", "chest", "neck")]
+        slopes = [math.atan2(b[1]-a[1], a[2]-b[2]) for a,b in zip(p,p[1:])]
+        return [a-b for a,b in zip(slopes, slopes[1:])]
+    neutral = flex(data["rest"])
+    skeleton = json.loads((ROOT/"assets/skeletons"/(data["creature"]+".json")).read_bytes())
+    stops = {b["name"]: b["flex"] for b in skeleton["bones"] if b["name"] in ("chest", "spine")}
+    # TIME-11, Q9 and Q22. The chest rounds at gathered midflight
+    # and the lower back at the following hind landing. Both extend
+    # in the middle of the first flight.
+    def expected(bone, phase):
+        low, high = stops[bone]
+        width = min(-low, high)
+        first = mean(flight[0])
+        peak = (1.0 if bone == "spine" else mean(flight[1])) - first
+        u = (phase-first) % 1
+        t = u/peak if u < peak else (1-u)/(1-peak)
+        return width*(6*t*t-4*t**3-1)
+
+    for start in range(0, len(frames), n):
+        cycle = frames[start:start+n]
+        y = [f["joints"][bones.index("chest")][1] for f in cycle]
+        peaks = [k for k in range(n) if y[k-1] < y[k] >= y[(k+1) % n]]
+        check("BEAST-4", len(peaks) == 1, f"stride {start//n+1}, withers peaks {peaks}")
+        back = [flex(f) for f in cycle]
+        for j, bone in enumerate(("spine", "chest")):
+            angles = [math.degrees(a[j]-neutral[j]) for a in back]
+            low, high = [angles.index(v) for v in (min(angles), max(angles))]
+            # Same angular tolerance as compendium_limits for the
+            # encoded joint and all its interpolated samples.
+            worst = max(abs(math.radians(actual-expected(bone, i/n))) for i, actual in enumerate(angles))
+            check("BEAST-4", worst <= 1e-4, f"{bone} peak residual {worst:.7f} rad over {n} frames")
+            check("BEAST-4", flight[0][0] <= low/n <= flight[0][1] and
+                  (flight[1][0] <= high/n or high == 0) and angles[low] < 0 < angles[high],
+                  f"{bone} extends {angles[low]:.3f} at {low/n:.4f}, rounds {angles[high]:.3f} at {high/n:.4f}")
+
+
 def measure(data, chapter, book, gait, speed, q20=None):
     results = []
 
@@ -100,9 +158,12 @@ def measure(data, chapter, book, gait, speed, q20=None):
     rest = dict(zip(bones, data["rest"]["joints"]))
     hip = sum(rest[f"thigh_hind_{side}"][1] for side in "lr") / 2
     froude = speed**2 / (book.G * hip)
-    check("BEAST-1", froude < .5 if gait == "walk" else .5 <= froude <= 3, f"Fr {froude:.4f}, {gait}")
+    check("BEAST-1", {"walk": froude < .5, "trot": .5 <= froude <= 3, "gallop": froude > 3}[gait], f"Fr {froude:.4f}, {gait}")
     dx, dz, yaw = data["travel"]
     timing = 1 <= period <= 1.3 if gait == "walk" else .6 <= period <= .8
+    if gait == "gallop":
+        q36 = float(chapter.split("Greyhound at 16 m/s ")[1].split()[0])
+        timing = math.isclose(period, q36, rel_tol=1e-6)
     if q20 is not None:
         timing = math.isclose(period, q20, rel_tol=1e-6)
     check("BEAST-3", timing
@@ -117,7 +178,7 @@ def measure(data, chapter, book, gait, speed, q20=None):
     hits = sum(p["gap"] < 0 for p in pairs)
     check("UPPER-3", hits == 0, f'{hits} overlaps, minimum {1000*pair["gap"]:.3f} mm at {worst} {pair["first"]} and {pair["second"]}')
     time_checks(check, frames, bones, hip, fps, book)
-    offsets = horse_row(chapter, gait)
+    offsets = gait_row(chapter, gait)
     duty = offsets[-1]
     legs = ("hind_l", "hind_r", "front_l", "front_r")
     support = [f["bone"] for f in data["feet"]]
@@ -190,6 +251,9 @@ def measure(data, chapter, book, gait, speed, q20=None):
             acc = [fall(frames, bones.index("pelvis"), fps, a, b) for a, b in windows if b-a >= 3]
             check("JUMP-1", len(acc) == 6 and all(abs(g+book.G) <= .1*book.G for g in acc),
                   f"{name} flight lengths {[b-a+1 for a, b in windows]}, acceleration {[round(x,3) for x in acc]} m/s²")
+    if gait == "gallop":
+        rotary_checks(check, data, n, book, offsets, period)
+        return results
     limits = ((66, 79), (27, 36), (79, 117)) if gait == "walk" else ((56, 89), (47, 92), (61, 78))
     for part, (lo, hi) in zip(("pelvis", "chest", "head"), limits):
         ys = [f["joints"][bones.index(part)][1] for f in frames]
@@ -221,7 +285,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", required=True, type=Path)
     parser.add_argument("--speed", type=float, required=True)
-    parser.add_argument("--gait", choices=("walk", "trot"), required=True)
+    parser.add_argument("--gait", choices=("walk", "trot", "gallop"), required=True)
     parser.add_argument("--q20", action="store_true", help="deer trot, notes/03 section 5 and run.py")
     parser.add_argument("--faults", action="store_true")
     parser.add_argument("dump", type=Path)
@@ -255,7 +319,7 @@ def main():
             if failed:
                 raise ValueError("WORK-12 needs a passing measurement before planting faults")
             faults = ["BEAST-2", "FEET-1", "BEAST-4", "BEAST-5"]
-            if args.gait == "trot":
+            if args.gait != "walk":
                 faults.append("JUMP-1")
             for rule in faults:
                 bad = copy.deepcopy(data)
@@ -268,7 +332,7 @@ def main():
                     bad["frames"][at]["joints"][bad["bones"].index("pelvis")][1] += check.SLIP
                 elif rule == "BEAST-4":
                     for f in bad["frames"]:
-                        f["joints"][bad["bones"].index("head")][1] = 0
+                        f["joints"][bad["bones"].index("chest" if args.gait == "gallop" else "head")][1] = 0
                 else:
                     bad["frames"][0]["joints"][bad["bones"].index("shin_hind_l")][2] += 1
                 if not any(key == rule and not ok for key, ok, detail in run(bad)):

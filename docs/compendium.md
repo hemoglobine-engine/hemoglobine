@@ -197,3 +197,17 @@ Preserve the raw GATE-19 test even on stairs. The actual course height is record
 ### World rifle reload
 
 The third-person request uses the measured rifle, magazine and belly mark. Rebuilding both views on the integrated compiler reproduced the original measured files and their dependency records. The first-person file is a separate example. With no first-person camera attached, the world action passed 12 body gates and 26 hand gates over 1,132 poses. Retain the three GATE-39 gaze warnings. The largest box turn was 0.0008 degrees over five holds, the worst handoff midpoint error 0.056 mm and the seating distance 49.949 mm with 0.0141 degrees of box axis deviation. The head turned at most 18.720 degrees with a peak speed of 56.111 degrees/s. Peak wrist reach was 97.479% left and 54.931% right. This result still needs the independent skin comparison.
+
+### WORK-8 rotary trials
+
+At 9 m/s the initial stance-to-swing join caused 5.588 mm of slide at triple rate. Return to the FEET-10 progress curve at the first recorded ball peak. Complete the flat release within the 3% FEET-3 interval. The 6 and 9 m/s requests then cleared the checks. At 11 m/s the unmodified hind and front tracks had 42.05 mm penetration. Moving only the tracks still left the shins 20.97 mm inside each other at 55 mm offset. The Q36 284 ms, 19% duty trial also failed. Retain the original BEAST-2 and BEAST-3 row.
+
+For the 11 m/s request the same UPPER-3 search now turns the FEET-9 knee pole during swing to separate the shins. The angle follows from the passing width and bend radius. TIME-11 gives zero slope at both ends and a peak at the midpoint of the gathered flight. The two-axis hoof uses the yaw required by the resulting hinge orientation. No planted foot gets the correction. The necessary track offset was 29.165 mm. The other two speeds required none.
+
+| Speed (m/s) | Minimum capsule gap (mm) | Maximum slide (mm) |
+|---:|---:|---:|
+| 6 | 75.629 | 1.827 |
+| 9 | 13.216 | 2.744 |
+| 11 | 0.236 | 3.350 |
+
+WORK-7 front and side sheets show the back extended near 0.116 s and gathered at the seam at all three speeds. At 11 m/s the fore and hind legs overlap in side view at the seam while the front view separates the tracks. WORK-5 checks 600 and 1,800 frames at each speed. Use the trot commands with `--gait gallop`, without `--q20`, at requested rates 60 and 1800. Integrate the sampled half-sine forces independently and compare the pelvis on every frame. Check both back joint angles from the measured directions against the cubic from Q9 and Q22. Test all six measured flights and all six registered flights.

@@ -8,13 +8,24 @@ const DEG: f32 = std.f32.PI / 180.0
 // Preserve the measured percent boundaries and solve their midpoints,
 // where interpolation of a nearly straight leg can move a planted hoof.
 const CYCLE: u64 = 2 * 100
-@derive(Copy) struct Timing { samples: u64, trot: bool, offsets: [u64; 4], duty: u64, period: f64, stride: f64 }
+@derive(Copy) struct Timing { samples: u64, trot: bool, gallop: bool, offsets: [u64; 4], duty: u64, period: f64, stride: f64 }
 
 fn timing(request: Request, hip: f64) -> Timing fails { data_tables.DataError } {
     let fr = request.speed * request.speed / (GRAVITY * hip)
-    let trot = fr >= 0.5
-    if request.speed <= 0.0 || fr > 3.0 || request.gait != (if trot { "trot" } else { "walk" }) {
+    let gallop = fr > 3.0
+    let trot = !gallop && fr >= 0.5
+    let gait = if gallop { "gallop" } else if trot { "trot" } else { "walk" }
+    if request.speed <= 0.0 || request.gait != gait {
         fail data_tables.make_error("BEAST-1: ${request.gait} at ${request.speed} m/s gives Fr $fr")
+    }
+    if gallop {
+        // BEAST-2 rotary gallop, BEAST-3 [Q36] greyhound and FEET-15.
+        let period = 0.29f64
+        let samples = CYCLE
+        return Timing {
+            samples, trot, gallop, period, stride: request.speed * period
+            duty: 20*samples/100, offsets: [0, 13*samples/100, 63*samples/100, 49*samples/100]
+        }
     }
     // BEAST-3 walk. Notes/03 section 5 [Q20], FEET-15 for trot.
     // Two trotting steps cover one running biped step at this speed.
@@ -24,7 +35,7 @@ fn timing(request: Request, hip: f64) -> Timing fails { data_tables.DataError } 
     // nominal samples at 200 intervals only two cleared the sole band.
     let samples = if trot { 2 * CYCLE } else { CYCLE }
     Timing {
-        samples, trot, period, stride: request.speed * period
+        samples, trot, gallop, period, stride: request.speed * period
         duty: (if trot { 45u64 } else { 60u64 }) * samples / 100
         offsets: if trot { [0, samples/2, 47*samples/100, 97*samples/100] } else { [0, samples/2, samples/4, 3*samples/4] }
     }
@@ -76,7 +87,7 @@ priv fn recording(rig: armature.Skeleton, legs: [Leg], speed: f64, table: str) -
     compendium_run.WalkGait.load(std.f64.min(speed, limit), sheet, table)?
 }
 
-@derive(Copy) struct Step { at: math.Vec3, fold: f32, planted: bool }
+@derive(Copy) struct Step { at: math.Vec3, fold: f32, planted: bool, pole: f32 = 0.0 }
 
 // FEET-10. Use the full recorded toe clearance at the minimum of
 // the swing, with the MOVE-3 arch and sampling range of swing_foot.
@@ -89,9 +100,11 @@ priv fn arch(s: f64) -> f64 { std.f64.sin(std.f64.PI*s)*std.f64.sin(std.f64.PI*s
 priv fn flat_rise(s: f64, clock: Timing) -> f64 {
     // TIME-11. Reach the full curve over the diagonal flight.
     // A rigid hoof releases and lands with zero vertical velocity.
-    if clock.trot {
-        let air = (clock.offsets[2] - clock.duty).to_f64()
-        let t = std.f64.min(1.0, std.f64.min(s, 1.0-s)*(clock.samples-clock.duty).to_f64()/air)
+    if clock.trot || clock.gallop {
+        // FEET-3. End the flat-foot transition within 3% of a
+        // stride even if the flight of the entire animal is longer.
+        let air = if clock.gallop { 3*clock.samples/100 } else { clock.offsets[2] - clock.duty }
+        let t = std.f64.min(1.0, std.f64.min(s, 1.0-s)*(clock.samples-clock.duty).to_f64()/air.to_f64())
         return t*t*(3.0-2.0*t)
     }
     let t = std.f64.min(2.0*s, 2.0-2.0*s)
@@ -154,7 +167,11 @@ fn step(leg: Leg, gait: compendium_run.WalkGait, clock: Timing, swing: Swing, ph
     let ease = s*s*(3.0-2.0*s)
     let fwd = foot.fwd - std.f64.lerp(gait.stance(gait.duty).fwd, gait.stance(0.0).fwd, ease)
     let share = 1.0 - (p - fwd / length) / gait.duty
-    share += s*(1.0-s)*(1.0-s)*swing.outward + s*s*(s-1.0)*swing.inward // TIME-11
+    // TIME-11. For the short duty in the rotary gait, return to
+    // unmodified FEET-10 progress at the first recorded ball peak.
+    let a = if clock.gallop { std.f64.max(0.0, 1.0 - s/swing.fold_peak.to_f64()) } else { 1.0-s }
+    let b = if clock.gallop { std.f64.max(0.0, 1.0 - (1.0-s)/swing.fold_peak.to_f64()) } else { s }
+    share += s*a*a*swing.outward + b*b*(s-1.0)*swing.inward
     at.z += (travel * (0.5-share)).to_f32()
     at.y += (foot.low_point(gait.sheet)*flat_rise(s, clock) + swing.lift * arch(s)).to_f32()
     let fold = straight + 24.0 * DEG * crest(s.to_f32(), swing.fold_peak) // BEAST-5 Q14 and TIME-11
@@ -189,6 +206,16 @@ pub fn hooves(rig: armature.Skeleton, request: Request, name: str, table: str) -
             let phase = (i + clock.samples - clock.offsets[j]) % clock.samples
             let target = step(legs[j], gait, clock, swing, phase)
             if !target.planted {
+                if clock.gallop {
+                    // Q22. Both pairs pass in the gathered flight.
+                    // FEET-9 and TIME-11. Only change the swing pole,
+                    // with zero velocity at both support boundaries.
+                    let gather = (clock.offsets[2]+clock.duty+clock.samples)/2
+                    let peak = (gather+clock.samples-clock.offsets[j]-clock.duty)%clock.samples
+                    let length = (clock.samples-clock.duty).to_f32()
+                    let u = (phase-clock.duty).to_f32()/length
+                    target.pole = crest(u, peak.to_f32()/length)
+                }
                 // FEET-3. Clip.planted includes the end. Represent the
                 // open end of stance by the preceding float, not the
                 // preceding frame. This also covers subframe playback.
@@ -231,6 +258,7 @@ priv fn solve(rig: armature.Skeleton, legs: [Leg], poses: [armature.Pose], targe
             // prints. Opposite adjustments of the two tracks preserve
             // the average width on the rig. No sideways speed at lift.
             let outside = legs[j].fore == (target.at.x > 0.0)
+            target.pole *= if target.at.x < 0.0 { width } else { -width }
             target.at.x += if outside { width } else { -width }
             lower = std.f32.max(lower, legs[j].lower(rig, poses[i], target))
             marks.push(target)
