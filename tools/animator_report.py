@@ -62,11 +62,20 @@ def compare_plan(checker, playback, down, intervals, loop):
         print("  FEET-3 contact plan was not recorded")
         return 0
     status = 0
-    for begin, end in checker["runs"](p["gait"] != "" or p.get("programmed", False) for p in playback):
+    def active(p):
+        if p.get("ascent_phase") is not None:
+            return True
+        return p["gait"] != "" or p.get("programmed", False)
+
+    for begin, end in checker["runs"](active(p) for p in playback):
         phase = [0.0]
         for i in range(begin + 1, end + 1):
             # MOVE-3 can reset to lift-off when a foot first leaves a short standing print.
-            delta = math.remainder(playback[i]["phase"] - playback[i - 1]["phase"], 1.0)
+            if playback[i].get("ascent_phase") is not None:
+                # The terrain solver owns an unwrapped clock, independent of the background walk.
+                delta = playback[i]["ascent_phase"] - playback[i-1]["ascent_phase"]
+            else:
+                delta = math.remainder(playback[i]["phase"] - playback[i - 1]["phase"], 1.0)
             phase.append(phase[-1] + delta)
         for side in "lr":
             planned = checker["runs"](p["planned_" + side] for p in playback[begin:end + 1])
