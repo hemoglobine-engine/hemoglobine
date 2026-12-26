@@ -334,6 +334,17 @@ let spark_styles = [effects_view.ParticleStyle { color: math.Vec3.new(14.0, 7.0,
 
 A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`, `draw_opaque`, `begin_scene_pass`, `draw_output`. `draw` calls all four on one thread. `begin_surface_pass` and `draw_light` are the two halves of `draw_opaque`. `prepare` takes the frame, because the workers record all passes of the engine there, up to the scene. So call each step once, and end the passes before you commit the frame.
 
+### Volumetric fog
+
+Use `--fog` in `mountains` for low valley mist, or in `forest` for height fog and a thicker layer by the lake. It works with `--trees` and `--materials` in the mountains and `--particles` and `--waves` in the forest.
+
+Set `render_settings.volume_fog = .Some(volumetric_fog.Settings {})` to enable the two profiler passes `fog lighting` and `fog integration`. The light grid follows the camera. Each cell takes the sun through the cascades and cloud shadows, the lamps of its cluster, the sky and any diffuse probe grid. The integrated light and transmittance apply to solids, the sky and translucent materials. A standalone picture uses the centre of each cell. Continuous frames reproject the previous field and restart on camera cuts, changes to fog settings and grid resize.
+
+- `density` is extinction per metre at and below `base_height`. At one `scale_height` above that it falls to about 37%. `distance` must exceed the camera’s near plane.
+- `albedo` gives the fraction scattered per color channel, from zero to one. `anisotropy` ranges from −0.95 to 0.95. Positive values brighten the glow when looking towards a light.
+- `history` sets the maximum share of the last frame, from zero up to but excluding one. Set it to zero to disable accumulation.
+- `app.renderer.volume_fog.set_regions(regions)` replaces up to eight world-space boxes. Each `volumetric_fog.Region` has corners `low` and `high`, added `density`, `albedo` and an inward `feather` distance. An invalid list returns false and preserves the installed set. Use an empty list to clear the boxes.
+
 ### Reflections
 
 Set `render_settings.reflections = .Some(flat_renderer.Reflections {})` for rays against visible opaque depth. Their hits read the mip levels of this frame’s light. The profiler separates `reflection levels` and `reflections`. A hit fades at the screen boundary, distance limit and roughness limit. The remaining reflection comes from the room containing the receiver, then from the sky. Without a room capture the sky is still available.
