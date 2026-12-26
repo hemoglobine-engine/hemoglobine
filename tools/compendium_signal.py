@@ -87,6 +87,29 @@ def point(clip, motion):
             raise ValueError("Missing thumb gesture")
 
 
+def gaze(clip, motion):
+    from compendium_view import head_report
+    from measure import angle_deg, sub, rotate
+    if not clip["loops"] or clip["held"] or motion["holds"]:
+        raise ValueError("Expected a planted search cycle")
+    head_report(motion)
+    worst = peak = 0
+    for i, frame in enumerate(motion["frames"]):
+        ray = sub(frame["look"]["at"], frame["look"]["eye"])
+        t = (i / motion["fps"]) % 7.5
+        part = int(t / 1.875)
+        gap = t - part * 1.875
+        if gap >= 1.875 / 3:
+            turn = math.radians((38, 0, -38, 0)[part])
+            worst = max(worst, angle_deg(ray, rotate((0, 0, -1), (0, 1, 0), turn)))
+        if i:
+            peak = max(peak, angle_deg(previous, ray) * motion["fps"])
+        previous = ray
+    print(f"UPPER-4: settled head error {worst:.4f} degrees. Eye lock and eyelids unavailable on this skeleton.")
+    if worst > 2 or peak > 3*38:
+        raise ValueError("UPPER-4/5: wrong scan angle or speed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", required=True, type=Path)
@@ -100,7 +123,9 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         sys.path.insert(0, str(unpack(args.book, Path(folder))))
         action_balance(motion, args.body, standing=clip["loops"])
-        if clip["name"] in ("point", "finger_pistol"):
+        if clip["name"] == "look_about":
+            gaze(clip, motion)
+        elif clip["name"] in ("point", "finger_pistol"):
             point(clip, motion)
         else:
             posture(clip, motion)
