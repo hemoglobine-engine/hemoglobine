@@ -2,19 +2,31 @@ namespace studio
 
 // BEAST-13. Keep the two preceding poses, including their rotations.
 // Neither a push nor a pose target follows the change of support.
-fn compile_animal_release(rig: armature.Skeleton, path: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+fn compile_animal_release(assets: str, source: CompendiumSource, rig: armature.Skeleton, path: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
     let request: compendium_animal.Blow = data_tables.load(path)?
     let directed = rig.name == "bear"
     if (directed && name != "die_${request.direction}") || (!directed && (name != "death" || request.direction != "standing" || (rig.name != "hare" && rig.name != "deer"))) {
         fail data_tables.make_error("Unexpected support release $name on ${rig.name}")
     }
-    let (base, _, miss, clearance) = if directed {
+    // JUMP-8. The forward loss follows a trip at the first
+    // forefoot landing in the measured BEAST-2 walk.
+    let trip = request.kind == "four_foot_trip"
+    let (base, _, miss, clearance) = if trip {
+        if !directed || request.direction != "forward" { fail data_tables.make_error("Expected forward trip") }
+        let (walk, lower, error, gap, _) = compendium_animal.hooves(rig,data_tables.load("$assets/${source.files[2]}")?,"walk_f","$assets/${source.table}")?
+        (move walk, lower, error, gap)
+    } else if directed {
         compendium_animal.reaction(rig, request, "flinch_${request.direction}")?
     } else { compendium_animal.quiet(rig, "idle")? }
     if miss >= 0.0001 || clearance < 0.0 { fail data_tables.make_error("Initial prints failed") }
     let step = base.step
     // POSE-8. FOLLOW is the middle sample between rest and impact.
-    let release = if directed { std.f64.round(compendium_run.FOLLOW/step.to_f64()).to_u64() } else { 1u64 }
+    let start = 0u64
+    if trip {
+        let .Some(i) = base.events.find_index({ e => e.name == "step_front_l" }) else { fail data_tables.make_error("No front landing") }
+        start = std.f32.round(base.events[i].time/step).to_u64()-1
+    }
+    let release = if directed && !trip { std.f64.round(compendium_run.FOLLOW/step.to_f64()).to_u64() } else { 1u64 }
     let clip = animation.Clip {
         name: name.clone(), skeleton: rig.name.clone(), loops: false, step, width: base.width
         count: 0, angles: [], roots: [], events: [], contacts: [], held: []
@@ -22,15 +34,22 @@ fn compile_animal_release(rig: armature.Skeleton, path: str, name: str, folder: 
     let before = rig.rest_pose()
     let pose = rig.rest_pose()
     for i in 0..release+1 {
-        rig.apply(base.angles[i*base.width..(i+1)*base.width], mut pose)
+        let key = start+i
+        let frame = rig.rest_angles()
+        for j in 0..base.width { frame[j] = base.angles[key*base.width+j] }
+        if trip { base.roots[start].inverse().mul(base.roots[key]).place(rig,mut frame) }
+        rig.apply(frame, mut pose)
         if i == release-1 { before = pose.clone() }
-        for j in 0..base.width { clip.angles.push(base.angles[i*base.width+j]) }
+        for v in frame { clip.angles.push(v) }
         clip.roots.push(animation.Root {})
         clip.count += 1
     }
     if directed { clip.events.push(animation.Event { name: "hit", time: 0.0 }) }
-    for support in base.contacts {
-        clip.contacts.push(animation.Contact { foot: support.foot, from: 0.0, to: clip.duration() })
+    for j in 0..rig.feet.len() {
+        let foot = j.to_u32()
+        if base.planted(j,start.to_f32()*step) && base.planted(j,(start+release).to_f32()*step) {
+            clip.contacts.push(animation.Contact { foot, from: 0.0, to: clip.duration() })
+        }
     }
     clip.events.push(animation.Event { name: "release", time: clip.duration() })
     // RIG-10. Skeleton masses are fractions. Energy is specific energy.
@@ -38,6 +57,16 @@ fn compile_animal_release(rig: armature.Skeleton, path: str, name: str, folder: 
     // measured links for both the impulse solve and the energy.
     let config = ragdoll.Config { mass: 1.0/rig.mass, joint_inertia: 0.0, probe_foot_sites: true, separate_capsules: true }
     let steps = 2*config.substeps
+    // Fixed integration steps per source interval. The trip enters
+    // at 200 Hz. The standing deer enters at 60 Hz (TIME-13).
+    if trip { steps = 2 }
+    if rig.name == "deer" {
+        // Record the physical midpoint too. The shin passes the
+        // spine between standing samples during first impact.
+        release_intervals(rig, mut clip, 2)
+        steps *= 4
+    }
+    let interval = clip.step
     config.iterations *= 2
     config.substeps = 1
     let physical = ragdoll.Ragdoll.new(rig,config)
@@ -49,10 +78,10 @@ fn compile_animal_release(rig: armature.Skeleton, path: str, name: str, folder: 
     let floor = FallFloor {}
     let energy: Vec<f64> = [physical.energy()]
     let low = 0.0f32
-    while !physical.is_resting && energy.len().to_f32()*step <= 5.0 {
+    while !physical.is_resting && energy.len().to_f32()*interval <= 5.0 {
         // Recompute floor contacts after each integration substep.
         for _ in 0..steps {
-            physical.passive_step(rig, target, root, floor, step/steps.to_f32())
+            physical.passive_step(rig, target, root, floor, interval/steps.to_f32())
             low = std.f32.max(low,physical.deepest_overlap(floor))
         }
         physical.write(rig, armature.Transform.IDENTITY, mut angles, mut pose)
@@ -60,10 +89,14 @@ fn compile_animal_release(rig: armature.Skeleton, path: str, name: str, folder: 
         energy.push(physical.energy())
     }
     if flag("--trace") { std.sys.write_text("$folder/$name.energy.json",std.json.encode(energy))? }
-    let elapsed = (energy.len()-1).to_f32()*step
+    let elapsed = (energy.len()-1).to_f32()*interval
     let first = energy[0]
     let last = energy[energy.len()-1]
     std.sys.Stdio.eprintln("$name: BEAST-13 ${energy.len()} samples, $first to $last J/kg, asleep ${physical.is_resting} at $elapsed s, penetration ${1000.0*low} mm")
+    if rig.name == "deer" {
+        if flag("--trace") { std.sys.Fs.write("$folder/$name.physical.clip",clip.encode())? }
+        release_intervals(rig, mut clip, 4)
+    }
     let inside = compendium_limits(rig,clip)
     let falling = true
     for j in 1..energy.len() {
@@ -73,4 +106,50 @@ fn compile_animal_release(rig: armature.Skeleton, path: str, name: str, folder: 
         }
     }
     (clip.encode(),inside && falling && physical.is_resting && elapsed <= 5.0 && last < first && low <= 0.005)
+}
+
+// TIME-11. Derivative times one interval. The first and last
+// samples are at rest. A turning point has zero derivative.
+priv fn release_slope(clip: animation.Clip, i: u64, j: u64) -> f32 {
+    if i == 0 || i+1 == clip.count { return 0.0 }
+    let k = i*clip.width+j
+    let a = clip.angles[k]-clip.angles[k-clip.width]
+    let b = clip.angles[k+clip.width]-clip.angles[k]
+    if a*b <= 0.0 { return 0.0 }
+    let limit = 3.0*std.f32.min(std.f32.abs(a),std.f32.abs(b))
+    std.f32.clamp((a+b)/2.0,-limit,limit)
+}
+
+// The physical keys are exact. Bake the Hermite segments between
+// them for the dense, linearly sampled clip format.
+priv fn release_intervals(rig: armature.Skeleton, mut clip: animation.Clip, divisions: u64) {
+    let angles: Vec<f32> = []
+    let roots: Vec<animation.Root> = []
+    let frame = rig.rest_angles()
+    for i in 0..clip.count {
+        for k in 0..divisions {
+            if i+1 == clip.count && k > 0 { break }
+            let x = k.to_f32()/divisions.to_f32()
+            roots.push(animation.Root {})
+            for j in 0..clip.width {
+                let at = i*clip.width+j
+                let a = clip.angles[at]
+                if k == 0 {
+                    frame[j] = a
+                    continue
+                }
+                let b = clip.angles[at+clip.width]
+                let v = release_slope(clip,i,j)
+                let w = release_slope(clip,i+1,j)
+                frame[j] = a+(b-a)*x*x*(3.0-2.0*x)+x*(1.0-x)*((1.0-x)*v-x*w)
+            }
+            // RIG-5. The pair must also fit the swing ellipse.
+            if k != 0 { rig.clamp(mut frame) }
+            for value in frame { angles.push(value) }
+        }
+    }
+    clip.count = roots.len()
+    clip.step /= divisions.to_f32()
+    clip.angles = move angles
+    clip.roots = move roots
 }
