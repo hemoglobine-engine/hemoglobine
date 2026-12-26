@@ -72,7 +72,7 @@ A game chooses one of two ways:
 |---|---|---|
 | Room | `--bounce --reflections` | A static triangle grid for diffuse light and a room capture behind screen reflections |
 | Forest | `--props --waves --fog --particles` | Fallen trunks, boulders, lake waves, local mist and GPU pollen |
-| Mountains | `--props --fog` | Slope-dependent rock placement and atmospheric depth |
+| Mountains | `--materials --trees --props --fog` | Painted terrain, 122,880 tree instances, rocks on slopes and atmospheric depth |
 | Hills | `HEMOGLOBINE_STREAM_CELLS=1` in the environment | [Streamed level cells](docs/guide/streaming.md), upload and residency budgets |
 | Outpost | Default | The stock platform changes as supplies arrive and leave |
 | AI planning | Default | Navigation tiles, avoidance, squad cover, radio coordination and a behaviour tree |
@@ -150,7 +150,7 @@ mkdir -p samples/$sample/out && blood build $sample.main -o samples/$sample/out/
 | `town_simulation` | A small town for 90 seconds: a generated house, two people who walk to work and home, street lamps on a generator, and a grass fire that spreads with the wind and burns a barn | `data_tables`, `destruction`, `dropped_items`, `fire`, `fog_of_war`, `format`, `geometry`, `house_generator`, `interfaces`, `pathfinding`, `power_grid` |
 | `survival_systems` | Four days on a space station: loot, algae tanks that regrow, crafting, a worn air filter, needs, experience, a welding task, a crew with a schedule, a cat that follows, a climbing rope, and a night of sleep | `companions`, `crafting`, `format`, `gathering`, `interaction`, `interfaces`, `item_condition`, `loot`, `needs`, `npc_schedule`, `rand`, `rest`, `ropes`, `stats` |
 | `animal_behavior` | Sheep flee from a running child, and a goose guards its goslings and charges. Then night comes, and a saved state brings the animals back | `animals`, `format`, `interfaces` |
-| `ai_planning` | A rover finds all cells that its power can reach, picks the best of three sites, and plans its actions there | `format`, `interfaces`, `pathfinding`, `utility_ai` |
+| `ai_planning` | A rover chooses a reachable site and plans its route on a tiled mesh. The rovers avoid each other with ORCA and use a behaviour tree to coordinate a survey | `behavior_tree`, `navigation_mesh`, `pathfinding`, `squads`, `utility_ai`, `world_navigation` |
 | `legged_locomotion` | A robot with six legs walks over the moon. Its rig and walk clip are built in code. It prints each footstep with dust or cracks, two portraits before and after a tank is unequipped, and a map of the footprints | `appearance`, `camera`, `effects`, `format`, `geometry`, `interfaces`, `locomotion`, `portrait`, `rand`, `skeleton` |
 | `gait` | Runs one body through quick changes of direction and prints how far its legs lean, cross and slip. Look at these numbers after each change of `locomotion` or `character_controller` | `character_controller`, `interfaces`, `locomotion`, `skeleton` |
 | `tunes` | A radio with three stations, a dial, a tunnel, and two tapes. A folder as argument adds the music files in it. With `--sound` it runs in real time, and you hear the tapes, the rain and the keys | `music`, `radio`, `rand` |

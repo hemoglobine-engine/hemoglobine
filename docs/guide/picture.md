@@ -405,8 +405,8 @@ The model file takes over these parts of the glTF file:
 | `KHR_texture_transform`, two sets of texture coordinates for each material, the edges of a texture | The texture coordinates and `MaterialMap` |
 | The names of the top nodes | The parts, 128 at most |
 
-- `flat_renderer` draws the materials after "Physically Based Rendering in Filament". A cut out surface is cut out in its shadow and its outline too. The emission has the strength of the glow of the other models, and does not light other things.
-- Metal and smooth materials mirror the sky with its clouds and the ground, and all materials get their light from there. How much of the sky a place sees dims it. They do not mirror other things.
+- `flat_renderer` draws the materials after "Physically Based Rendering in Filament". A cut out surface is cut out in its shadow and its outline too. With diffuse probes enabled, the emission factor on a static opaque model can also light nearby surfaces through one bounce. The probe trace ignores the emission texture.
+- Metal and smooth materials mirror the sky with its clouds and the ground, and all materials get their light from there. How much of the sky a place sees dims it. With reflections enabled, smooth surfaces can also reflect visible opaque geometry. A local room capture can fill gaps where a screen ray misses.
 - A blended material and glass throw no shadow. Glass gives what is behind it its colour, and rough glass blurs it. Behind a rough glass no other glass shows in what it blurs.
 - The index of refraction and `KHR_materials_specular` count only for glass and blended materials, and the colour of `KHR_materials_specular` not at all. The pictures of single models show only the base colour, without a cut.
 - The tool names what it leaves out: vertex colours, the skeleton, textures of `KHR_materials_specular`, the filter `NEAREST`, other extensions. It warns if a material is cut out or blended and its picture has no transparency.

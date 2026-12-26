@@ -237,7 +237,7 @@ app.renderer.instances.update(instance_of_crate) { mut instance =>
 - `apply_impulse` hits a body at a point, and `explode` throws all bodies in a radius. Both take newton seconds: an impulse of 50 gives a body of 25 kg a speed of 2 m/s. A blast goes through walls.
 - A `Hit` tells how fast two things met, for a sound. A body that rests or slides gives none.
 - A pile that is still for half a second falls asleep and costs almost nothing. A touch wakes it. After a change of the world, such as an open door, call `wake_area`.
-- A fast body does not go through a wall or the ground. Between two bodies a very fast small one can still slip through.
+- Fast bodies sweep against static shapes and sample the terrain across their footprint. Rotation follows the shortest arc between poses. A narrow peak between sample points or a return to an obstacle the body already touched can escape detection. Two fast moving bodies can still pass through each other.
 - Call `step` only with fixed steps. The same calls give the same result.
 - `save_state` holds all bodies, and saved handles stay valid. A pile that was awake can settle a little differently after a load.
 - The numbers in `rigid_bodies.Config` are in metres, kilograms and seconds. The mass of two bodies that touch should differ by less than 20 times.
