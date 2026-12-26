@@ -318,3 +318,11 @@ The wing spans at opposite midpoints measured 0.40000002 and 0.39999979 of full 
 Export each clip with Studio animal-motion --geometry --fps 8400. Pass the JSON paths and --book to tools/compendium_wings.py. All 56 comparisons passed over 9,600 poses. WORK-12 rejected a frozen left tip, a locked right elbow, shifted mass and a wing capsule inside the pelvis. A separate challenge to the four-foot reader rejected a reversed clock, 10 mm pad slip, an omitted support and a displaced centre of mass.
 
 WORK-7 front, 0.018 s and 0.054 s on both rigs. The spread wing passes level on the way down and the tips come in on the way up. The side sheets hide the straight wings at 0.018 s but show the folds at 0.054 s. The glide sheets show no change at those two times. The original frame cropped the wingtips. Each view now fits the entire set of capsule endpoints and preserves its scale between poses.
+
+## Food pinch and three bites
+
+HAND-10 uses the measured 52 mm food grip, UPPER-8 the two endpoints of each carry, and the food bite marker targets the mouth. The first pose passed the original hand gates but the index and middle finger surfaces crossed. A constrained spread search now checks the skinned surface when building the grip. The integrated build matched the hand solver output byte for byte. Run Studio motion with --hands --skin --fps 120 and again with --kind action --fps 120. Run the two archive readers and tools/compendium_view.py on the clip and the hands export.
+
+All 24 original checks passed. Across 1,279 played samples the distinct digits had zero surface crossings, the largest pad gap error was 1.968 mm and the largest food penetration was 1.980 mm. Maximum bite miss was 0.00019 mm. All six reaches had one wrist speed maximum. The supplementary HAND-5 finger capsule report still reaches 5.235 mm. All 7,674 such segments ran through the continuous finger web. Keep the raw failure visible.
+
+Studio hand-rig --bounds finds lower bounds of 2.13862 and 2.13876 mm on the left and right index and middle base sphere overlaps across the legal swing cones and palm cupping range. Rotating these joints alone cannot meet the 2 mm test on that geometry. The hand mesh and the capsule reader remain unchanged.
