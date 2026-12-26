@@ -47,7 +47,7 @@ The current reader inspects the models in Room, Forest, Mountains and Outpost, p
 
 For a heavier capture, `tools/checkpoint.sh NAME --stress` starts Crates with `--yard` and Forest with `--dense`. With explicit sample names it only applies these flags to those two samples. Combine with `--showcase` to add the outdoor effects. Both runs must confirm the requested workload in their logs, so an older build that silently ignores an option cannot supply a passing baseline.
 
-- Crates adds four conveyors with 96 powered rollers and 12 cargo crates. Each script log includes the solver batches and chunks offered on the first and last step. These counts describe submitted work. Measuring simultaneous execution requires a trace.
+- Crates adds four conveyors with 576 independently driven rollers and 12 cargo crates. Each script log includes the solver batches and chunks offered on the first and last step. These counts describe submitted work. Measuring simultaneous execution requires a trace.
 - Forest adds 16,384 small stones in 4,096 patches and four larger outcrops. The stones alone occupy 256 instance blocks. Visibility and use of indirect draws depend on the camera. Inspect the separate default and one-worker images before interpreting the times.
 
 ## CPU solver profile

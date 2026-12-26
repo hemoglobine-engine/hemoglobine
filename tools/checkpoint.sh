@@ -74,7 +74,7 @@ play_all() {
 		workload=
 		if "$stress"; then
 			case $sample in
-			crates) options+=(--yard); workload="Crates yard step " ;;
+			crates) options+=(--yard); workload=", 576 rollers, pool width " ;;
 			forest) options+=(--dense); workload="Forest dense placed " ;;
 			esac
 		fi
