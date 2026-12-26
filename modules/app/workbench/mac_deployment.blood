@@ -1,16 +1,37 @@
 namespace workbench
 
-// mach-o/loader.h and mach/machine.h. Blood targets 64-bit little-endian arm64.
+// mach-o/loader.h, mach-o/fat.h and mach/machine.h in the macOS SDK.
 priv const MAC_ARM64: u32 = 0x0100000c
+priv const MAC_X86_64: u32 = 0x01000007
 priv const MAC_EXECUTABLE: u32 = 2
+priv const MAC_DYLIB: u32 = 6
+
+priv struct MacImage {
+    cpu: u32
+    version: u32 = 0
+    libraries: Vec<str> = []
+    paths: Vec<str> = []
+}
+
+// An lc_str is relative to its load command and ends inside it.
+priv fn mac_path(command: [u8], header: u64) -> Option<str> {
+    if command.len() < header { return .None }
+    let start = std.bytes.load_u32_le(command, 8).to_u64()
+    if start < header || start >= command.len() { return .None }
+    let end = start
+    while end < command.len() && command[end] != 0 { end += 1 }
+    if end == start || end == command.len() { return .None }
+    (try { std.text.from_utf8_slice(command[start..end])? }).ok()
+}
 
 // Traverse the complete load command table before accepting its deployment target.
-priv fn mac_target(bytes: [u8]) -> Option<u32> {
+priv fn mac_image(bytes: [u8], kind: u32) -> Option<MacImage> {
     if bytes.len() < 32 || std.bytes.load_u32_le(bytes, 0) != 0xfeedfacf { return .None }
-    if std.bytes.load_u32_le(bytes, 4) != MAC_ARM64 || std.bytes.load_u32_le(bytes, 12) != MAC_EXECUTABLE { return .None }
+    let cpu = std.bytes.load_u32_le(bytes, 4)
+    if (cpu != MAC_ARM64 && cpu != MAC_X86_64) || std.bytes.load_u32_le(bytes, 12) != kind { return .None }
     let end = 32 + std.bytes.load_u32_le(bytes, 20).to_u64()
     if end > bytes.len() { return .None }
-    let version: u32 = 0
+    let image = MacImage { cpu }
     let offset: u64 = 32
     for _ in 0..std.bytes.load_u32_le(bytes, 16).to_u64() {
         if end - offset < 8 { return .None }
@@ -19,25 +40,115 @@ priv fn mac_target(bytes: [u8]) -> Option<u32> {
         if size < 8 || size > end - offset || size % 8 != 0 { return .None }
         if command == 0x32 {
             // LC_BUILD_VERSION, PLATFORM_MACOS and one build_tool_version per tool.
-            if size < 24 || std.bytes.load_u32_le(bytes, offset + 8) != 1 || version != 0 { return .None }
+            if size < 24 || std.bytes.load_u32_le(bytes, offset + 8) != 1 || image.version != 0 { return .None }
             if size != 24 + 8 * std.bytes.load_u32_le(bytes, offset + 20).to_u64() { return .None }
-            version = std.bytes.load_u32_le(bytes, offset + 12)
+            image.version = std.bytes.load_u32_le(bytes, offset + 12)
         } else if command == 0x24 {
             // LC_VERSION_MIN_MACOSX.
-            if size != 16 || version != 0 { return .None }
-            version = std.bytes.load_u32_le(bytes, offset + 8)
+            if size != 16 || image.version != 0 { return .None }
+            image.version = std.bytes.load_u32_le(bytes, offset + 8)
+        } else if command == 0x8000001c {
+            // LC_RPATH.
+            let .Some(path) = mac_path(bytes[offset..offset + size], 12) else { return .None }
+            image.paths.push(move path)
+        } else if command == 0xc || command == 0x80000018 || command == 0x8000001f || command == 0x20 || command == 0x80000023 {
+            // LC_LOAD_DYLIB, weak, re-exported, lazy and upward links.
+            let .Some(path) = mac_path(bytes[offset..offset + size], 24) else { return .None }
+            image.libraries.push(move path)
         }
         offset += size
     }
-    if offset != end || version >> 16 == 0 { return .None }
-    .Some(version)
+    if offset != end || image.version >> 16 == 0 { return .None }
+    .Some(move image)
 }
 
+// Both fat_arch and fat_arch_64 use big-endian offsets. Check their ranges
+// before treating a slice as its own little-endian Mach-O file.
+priv fn mac_images(bytes: [u8], kind: u32) -> Vec<MacImage> {
+    if bytes.len() < 8 { return [] }
+    let magic = std.bytes.load_u32_be(bytes, 0)
+    if magic != 0xcafebabe && magic != 0xcafebabf {
+        let .Some(image) = mac_image(bytes, kind) else { return [] }
+        return [move image]
+    }
+    let wide = magic == 0xcafebabf
+    let stride: u64 = if wide { 32 } else { 20 }
+    let count = std.bytes.load_u32_be(bytes, 4).to_u64()
+    let table = 8 + count * stride
+    if table > bytes.len() { return [] }
+    let images: Vec<MacImage> = []
+    for i in 0..count {
+        let entry = 8 + i * stride
+        let start = if wide { std.bytes.load_u64_be(bytes, entry + 8) } else { std.bytes.load_u32_be(bytes, entry + 8).to_u64() }
+        let size = if wide { std.bytes.load_u64_be(bytes, entry + 16) } else { std.bytes.load_u32_be(bytes, entry + 12).to_u64() }
+        if start < table || start > bytes.len() || size > bytes.len() - start { return [] }
+        let .Some(image) = mac_image(bytes[start..start + size], kind) else { return [] }
+        if std.bytes.load_u32_be(bytes, entry) != image.cpu || std.bytes.load_u32_be(bytes, entry + 4) != std.bytes.load_u32_le(bytes, start + 8) { return [] }
+        images.push(move image)
+    }
+    move images
+}
+
+priv fn mac_system(path: str) -> bool {
+    (path.starts_with("/System/Library/") || path.starts_with("/usr/lib/")) && !path.split("/").any({ part => part == ".." })
+}
+
+priv fn mac_expand(path: str, contents: str, loader: str) -> Option<str> {
+    let expanded = if path == "@executable_path" || path.starts_with("@executable_path/") {
+        "$contents/MacOS${path["@executable_path".len()..]}"
+    } else if path == "@loader_path" || path.starts_with("@loader_path/") {
+        "$loader${path["@loader_path".len()..]}"
+    } else { return .None }
+    let local = without_dots(expanded)
+    if local == contents || local.starts_with("$contents/") { .Some(move local) } else { .None }
+}
+
+priv fn mac_library(path: str, contents: str, loader: str, search: [str]) -> Option<str> needs { std.sys.Fs } {
+    if !path.starts_with("@rpath/") { return mac_expand(path, contents, loader) }
+    for folder in search {
+        let local = without_dots("$folder/${path["@rpath/".len()..]}")
+        if local.starts_with("$contents/") && is_file(local) { return .Some(move local) }
+    }
+    .None
+}
+
+priv struct MacLoad { path: str, cpu: u32 = 0, search: Vec<str> = [] }
+
+// Follow the links from the copy that will ship. Resources have already been
+// copied as plain files. Leave system frameworks to the macOS shared cache.
 fn macos_minimum(program: str, contents: str) -> Result<str, str> needs { std.sys.Fs } {
-    let bytes = std.sys.Fs.read(program) catch { std.sys.IoError { kind, path } => return .Err("$path: ${kind.message()}") }
-    let .Some(version) = mac_target(bytes) else { return .Err("Expected a macOS arm64 executable with a valid deployment target in $contents/MacOS.") }
-    // Hemoglobine's existing application floor. Mach-O uses xxxx.yy.zz.
-    if version <= 0x000e0000 { return .Ok("14.0") }
+    // Existing application floor. Mach-O versions use xxxx.yy.zz.
+    let version: u32 = 0x000e0000
+    let seen: Set<str> = Set.new()
+    let pending: Vec<MacLoad> = [MacLoad { path: program.clone() }]
+    loop {
+        let .Some(load) = (try { pending.pop()? }).ok() else { break }
+        if !seen.insert("${load.cpu}:${load.path}") { continue }
+        let bytes = std.sys.Fs.read(load.path) catch { std.sys.IoError { kind, path } => return .Err("$path: ${kind.message()}") }
+        let images = mac_images(bytes, if load.cpu == 0 { MAC_EXECUTABLE } else { MAC_DYLIB })
+        if load.cpu == 0 {
+            if !images.any({ image => image.cpu == MAC_ARM64 }) { return .Err("Expected a macOS arm64 executable with a valid deployment target at $program.") }
+        } else if !images.any({ image => image.cpu == load.cpu }) {
+            return .Err("${load.path} needs a compatible macOS library with a valid deployment target.")
+        }
+        let loader = parent_folder(load.path)
+        for image in images {
+            if load.cpu != 0 && image.cpu != load.cpu { continue }
+            version = std.num.max(version, image.version)
+            // dyld searches the current image's paths before its callers' paths.
+            let search: Vec<str> = []
+            for path in image.paths {
+                let .Some(folder) = mac_expand(path, contents, loader) else { return .Err("Unsupported run path $path in ${load.path}. Use a folder inside the app.") }
+                search.push(move folder)
+            }
+            for folder in load.search { search.push(folder.clone()) }
+            for path in image.libraries {
+                if mac_system(path) { continue }
+                let .Some(local) = mac_library(path, contents, loader, search) else { return .Err("Cannot resolve $path inside the app for ${load.path}.") }
+                pending.push(MacLoad { path: move local, cpu: image.cpu, search: search.clone() })
+            }
+        }
+    }
     let major = version >> 16
     let minor = (version >> 8) & 255
     let patch = version & 255
