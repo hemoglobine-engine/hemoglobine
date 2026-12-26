@@ -39,10 +39,13 @@ def unpack(archive, directory):
     return root / "code"
 
 
-def invoke(command, folder, log):
+def invoke(command, folder, log, *, leg_dump=None):
     result = subprocess.run(command, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     log.write_text(result.stdout)
     if result.returncode:
+        if (leg_dump is not None and leg_dump.is_file() and "UPPER-3: posed legs cross" in result.stdout
+                and re.search(r"legs cross on [1-9]\d*/\d+ frames", result.stdout)):
+            return  # leg_report below records the failure alongside the original gates.
         raise ValueError(f"{log.name}: {result.stdout.strip()[-400:]}")
 
 
@@ -169,6 +172,35 @@ def skin_report(motion):
         yield ["MEASURE", "RIG-8", f"{key} crossings in {affected}/{len(frames)} frames, peak {peak} at {i}"]
 
 
+def chord_report(motion):
+    """Retain capsule failures. Check what lies along each rest and posed contact line."""
+    samples = motion["skin_chords"]
+    if len(samples) != len(motion["frames"]):
+        raise ValueError("HAND-2 incomplete skin line measurements")
+    counts = Counter()
+    peak = motion["mesh_overlaps"]["fingers"]
+    found = False
+    for frame, rays in enumerate(samples):
+        for ray in rays:
+            depth = ray["depth"]
+            if not math.isfinite(depth) or depth < .002 or depth > peak["depth"] + 1e-6:
+                raise ValueError("HAND-2 inconsistent capsule depth")
+            if frame == peak["frame"] and (ray["first"], ray["second"]) == (peak["bone"], peak["other"]):
+                found |= abs(depth - peak["depth"]) < 1e-6
+            web = ray["first"][-2:] == ray["second"][-2:]
+            for chord in (ray["rest"], ray["posed"]):
+                if not math.isfinite(chord["length"]) or not math.isfinite(chord["gap"]):
+                    raise ValueError("HAND-2 nonfinite line measurement")
+                web = web and chord["length"] > 0 and chord["before"] % 2 == chord["after"] % 2 == 1 and chord["inside"] == 0
+            gap = ray["posed"]["gap"] > 0
+            if web != ray["continuous_web"] or gap != ray["separated"] or web and gap:
+                raise ValueError("HAND-2 invalid classification")
+            counts["web" if web else "separate" if gap else "unresolved"] += 1
+    if found != peak["failed"]:
+        raise ValueError("HAND-2 skin lines do not account for the deepest capsule pair")
+    yield ["MEASURE", "HAND-2", f'{len(samples)} poses, {counts["web"]} web, {counts["separate"]} separated, {counts["unresolved"]} unresolved']
+
+
 def check_scene(info, motion):
     # Each scheduled touch needs a measured shape and mark for the correct
     # hand over the contact interval. A camera or an unrelated hold cannot prove it.
@@ -199,6 +231,8 @@ def check_motion(code, path, hands):
     if hands:
         if "skin_crossings" in motion:
             rows.extend(skin_report(motion))
+        if "skin_chords" in motion:
+            rows.extend(chord_report(motion))
         for pair, hit in motion.get("mesh_overlaps", {}).items():
             depth = hit["depth"] * 1000
             if not math.isfinite(depth) or not 0 <= hit["frame"] < len(motion["frames"]):
@@ -239,7 +273,7 @@ def measure(source, args, code, out):
                 elif args.legs:
                     command.append("--legs")
                 log = out / f"{name}.{kind}.studio.log"
-                invoke(command, STUDIO, log)
+                invoke(command, STUDIO, log, leg_dump=path if kind == "body" and args.legs else None)
                 rows.extend(check_motion(code, path, kind == "hands"))
                 if kind == "body" and args.legs:
                     rows.extend(leg_report(log, json.loads(path.read_bytes())))
