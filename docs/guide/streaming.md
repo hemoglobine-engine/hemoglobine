@@ -15,7 +15,16 @@ The original scatter routines register every accepted prop with its world positi
 
 Both routes reserve up to nine active detail slots and one replacement. Each slot allows 8 MiB of GPU payload, 8 MiB for geometry including staging and 4 MiB of retained mips. Decode allows 4 MiB per request. The stream limits copies to 512 KiB per update and retiring GPU payload to 144 MiB. The persistent group has a separate 8 MiB GPU allowance. Detail cells share repeated assets within each group. Different cells can own separate copies of the same model and material.
 
-Landscape ground pages heights, cliffs, floors and backdrop tiles through its existing sparse texture cache. The canopy selects tree blocks from the existing vegetation pool. The overlay reads both after the view update. Their pool usage and the persistent group's bytes are separate from the detail slot counters.
+Landscape ground pages heights, cliffs, floors and backdrop tiles through the sparse texture cache. The canopy loads camera and sun chunks into one fixed pool. Its slot range comes from each chunk's original row offsets. Unused chunks expire after 120 frames. The pool keeps its allocation, so another visit cannot require a larger buffer or leave a replaced one in flight.
+
+| Route | Tile slots | Mac heap bytes | Height mip bytes | Tree rows | Maximum tree pool bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forest with `--materials` | 125 | 2,179,072 | 442,260 | 1,849 before placement exclusions | 59,168 |
+| Mountains with `--trees` | 232 | 3,932,160 | 1,577,940 | 122,880 before water exclusions | 3,932,160 |
+
+Each of the four heaps reserves two extra 16 KiB tiles. Mip tails are included in the heap allowance. An update can copy each live tile once plus changed tail data, and each newly requested tree row once. Terrain keeps at most 64 staging tiles between updates. Larger transfers use temporary storage. The window frame queue allows two submitted frames, including the current frame after submission. Terrain upload buffers stay charged to their frame until completion. Tree rows are written directly to the pool. These ceilings apply to streamed payloads. The original height grid, persistent paint textures, visibility lists, collision data, allocator overhead and driver memory are separate.
+
+The harness exposes `terrain_stream`, `canopy_stream`, `prop_stream` and a corresponding `_peaks` value for each. Terrain and canopy report occupied slots, capacity, dropped tiles, total pool allocation, transferred bytes, CPU staging, retained mip or tree data and upload storage pending GPU completion. These pools and the persistent model palette are separate from the detail slots. They use their own residency policies and do not spend the 512 KiB model copy budget.
 
 ## Describe the cells
 
