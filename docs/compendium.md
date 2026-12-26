@@ -308,3 +308,13 @@ Run Studio animal-motion with --creature and --fps 60 for each idle and give the
 | Hare | 12.5226% | 44.209 mm | 0.045255 m/s |
 
 All 56 comparisons passed. The front and side WORK-7 sheets show the same stance with the feet superimposed in side view. Use the separate measured tracks to distinguish the two sides. The exports cover individual loops. Independent starting phases and rate changes between states require a separate TIME-14 playback check.
+
+## Wingbeats and glides on the two bird rigs
+
+BEAST-11, Q37 and P16 define one beat. Start at the upper extreme, pass through level at a quarter cycle, reach the lower extreme halfway, fold at three quarters and return fully extended. The glide holds the level spread pose. The 14 Hz clock is the songbird reference used to measure both retargets. It does not establish a goose frequency. The driver in wildlife/bird_body.blood sets wing_rate from its own requested frequency multiplied by clip duration. The current driver range in bird_flight.blood is 5.2 through 9.2 Hz. This separate runtime rate, blend and mesh scaling are still open.
+
+The wing spans at opposite midpoints measured 0.40000002 and 0.39999979 of full reach. The first goose solve missed the tip elevation by 2.016 degrees because the flex axis had been projected perpendicular to the swept upper arm. Using the measured projected axis gave a maximum error of 0.001519 degrees on bird and 0.001159 degrees on goose. The trunk rose by 9.775 and 22.886 mm as the wings went down. RIG-10 vertical centre drift stayed below 0.001 mm. The rig collision lists concern the legs. An additional check using check_hands.segments on nonadjacent wing pairs and the larger capsule radius found minimum gaps of 10.018 and 33.484 mm.
+
+Export each clip with Studio animal-motion --geometry --fps 8400. Pass the JSON paths and --book to tools/compendium_wings.py. All 56 comparisons passed over 9,600 poses. WORK-12 rejected a frozen left tip, a locked right elbow, shifted mass and a wing capsule inside the pelvis. A separate challenge to the four-foot reader rejected a reversed clock, 10 mm pad slip, an omitted support and a displaced centre of mass.
+
+WORK-7 front, 0.018 s and 0.054 s on both rigs. The spread wing passes level on the way down and the tips come in on the way up. The side sheets hide the straight wings at 0.018 s but show the folds at 0.054 s. The glide sheets show no change at those two times. The original frame cropped the wingtips. Each view now fits the entire set of capsule endpoints and preserves its scale between poses.
