@@ -2,12 +2,38 @@ namespace compendium_run
 
 // RUN-9 and MOVE-8 provide the pressure clock. Use RUN-4 within
 // each interval and the same recorded foot roll and swing as Runner.
-pub struct RunSequence { pub plan: RunApproach, pub gait: RunGait, pub rest: WalkGait }
+pub struct RunSequence {
+    pub plan: RunApproach, pub gait: RunGait, pub rest: WalkGait
+    rolls: Vec<RunGait> = []
+    start: Vec<WalkStep> = []
+}
 
-@derive(Copy) priv struct PrintPose { at: Point, pitch: f64, toe: f64, stands: bool = true }
+// During a stop each new landing uses the RUN-5 recording at its own
+// speed, down to the lowest full run table. A loaded heel never changes
+// its chosen roll. Keep space for both measured knees when they pass.
+pub fn RunSequence.brake_rolls(mut seq: RunSequence, body: Body) fails { data_tables.DataError } {
+    let gait: view RunGait = seq.gait
+    for mark in seq.plan.contacts {
+        let speed = if mark.speed > 5.0 { mark.speed } else { std.f64.clamp(mark.speed, RUN_SPEEDS[0], RUN_SPEEDS[2]) }
+        let roll = RunGait.new(speed, gait.sheet, gait.tables, speed > 5.0)?
+        roll.passing = std.f64.max(gait.passing, 2.0 * body.knee_radius() - roll.width)
+        seq.rolls.push(move roll)
+    }
+    seq.gait.passing = seq.rolls[0].passing
+}
+
+@derive(Copy) priv struct PrintPose { at: Point, pitch: f64, toe: f64, yaw: f64 = 0.0, stands: bool = true }
 
 priv fn RunSequence.flat(seq: RunSequence, side: f64, z: f64) -> PrintPose {
     let own = seq.gait.sheet
+    if !seq.start.is_empty() {
+        let foot = seq.start[if side > 0.0 { 0 } else { 1 }]
+        let (s, c) = std.f64.sin_cos(foot.yaw)
+        let fwd = own.ankle_fwd - own.ball_fwd - foot.back
+        let x = foot.x + c * foot.spread + s * fwd
+        let z = foot.z - s * foot.spread + c * fwd
+        return PrintPose { at: Point { x, y: own.ankle_up, z }, pitch: 0.0, toe: 0.0, yaw: foot.yaw }
+    }
     PrintPose { at: Point { x: side * own.hip_half, y: own.ankle_up, z: z - HIP_AHEAD * own.height }, pitch: 0.0, toe: 0.0 }
 }
 
@@ -15,7 +41,11 @@ priv fn RunSequence.flat(seq: RunSequence, side: f64, z: f64) -> PrintPose {
 // the initial push starts on a flat foot (MOVE-2). The final braking
 // pressure ends with the foot flat, as it has no ensuing flight.
 priv fn RunSequence.on_ground(seq: RunSequence, index: u64, u: f64) -> PrintPose {
-    let gait: view RunGait = seq.gait
+    if index < seq.rolls.len() { return seq.pressure(seq.rolls[index], index, u) }
+    seq.pressure(seq.gait, index, u)
+}
+
+priv fn RunSequence.pressure(seq: RunSequence, gait: RunGait, index: u64, u: f64) -> PrintPose {
     let side = SIDES[index % 2].0
     let marks: view Vec<RunContact> = seq.plan.contacts
     let (z, ahead) = if index < marks.len() { (marks[index].z, marks[index].ahead) } else {
@@ -51,13 +81,22 @@ priv fn RunSequence.on_ground(seq: RunSequence, index: u64, u: f64) -> PrintPose
     let pose = PrintPose { at, pitch: contact.pitch, toe: contact.toe }
     if push {
         let flat = seq.flat(side, 0.0)
-        pose.at = Point { x: flat.at.x, y: h, z: flat.at.z + f - gait.sheet.ankle_fwd }
+        let forward = FWD.rotate(UP, flat.yaw)
+        pose.at = flat.at.add(forward.mul(f - gait.sheet.ankle_fwd))
+        pose.at.y = h
+        pose.yaw = flat.yaw
     }
     pose
 }
 
 priv fn RunSequence.free(seq: RunSequence, next: u64, time: f64, z: f64) -> PrintPose {
-    let gait: view RunGait = seq.gait
+    if next > 1 && !seq.rolls.is_empty() {
+        return seq.flying(seq.rolls[std.num.min(next, seq.rolls.len() - 1)], next, time, z)
+    }
+    seq.flying(seq.gait, next, time, z)
+}
+
+priv fn RunSequence.flying(seq: RunSequence, gait: RunGait, next: u64, time: f64, z: f64) -> PrintPose {
     let marks: view Vec<RunContact> = seq.plan.contacts
     let last = marks[marks.len() - 1]
     let side = SIDES[next % 2].0
@@ -80,6 +119,9 @@ priv fn RunSequence.free(seq: RunSequence, next: u64, time: f64, z: f64) -> Prin
     let goal = seq.on_ground(next, 0.0)
     if time <= lift { return PrintPose { stands: false, ..old } }
     let s = std.f64.clamp((time - lift) / (land - lift), 0.0, 1.0)
+    // MOVE-2, TIME-9. The first swing leaves a flat, motionless
+    // ankle. Remove the starting phase velocity over that swing.
+    if !seq.plan.braking && next == 1 { s -= s * (1.0 - s) * (1.0 - s) }
     let k = smooth(s)
     let first = gait.swing_leg(gait.duty)
     let end = gait.swing_leg(0.9999999)
@@ -92,7 +134,7 @@ priv fn RunSequence.free(seq: RunSequence, next: u64, time: f64, z: f64) -> Prin
         z: z + lerp(old.at.z - from, goal.at.z - target, share)
     }
     let pose = PrintPose {
-        at: ankle, stands: false
+        at: ankle, stands: false, yaw: lerp(old.yaw, goal.yaw, k)
         pitch: at.pitch + lerp(old.pitch - first.pitch, goal.pitch - end.pitch, k)
         toe: at.toe + lerp(old.toe - first.toe, goal.toe - end.toe, k)
     }
@@ -227,7 +269,7 @@ pub fn RunSequence.moment(seq: RunSequence, time: f64) -> Moment {
         height = lerp(height, target, smooth(recovery))
     }
     for k in 0..2 {
-        if !feet[k].stands { continue }
+        if !feet[k].stands && !returning { continue }
         let delta = root.add(hip_axis.mul(SIDES[k].0 * sheet.hip_half)).sub(feet[k].at)
         height = std.f64.min(height, walk_rise(delta, full * walk_soft_reach(MAX_REACH)))
     }
@@ -237,7 +279,7 @@ pub fn RunSequence.moment(seq: RunSequence, time: f64) -> Moment {
         let hip = pelvis.add(hip_axis.mul(SIDES[k].0 * sheet.hip_half))
         let foot = feet[k]
         let bent = two_bone(hip, foot.at, sheet.thigh, sheet.shank, FWD)
-        legs.push(LegPose { hip, knee: bent.middle, ankle: bent.end, pitch: foot.pitch, toe: foot.toe, stands: foot.stands, miss: bent.error })
+        legs.push(LegPose { hip, knee: bent.middle, ankle: bent.end, pitch: foot.pitch, toe: foot.toe, yaw: foot.yaw, stands: foot.stands, miss: bent.error })
     }
     let next = if i + 1 < seq.plan.contacts.len() { seq.plan.contacts[i + 1].lean } else { mark.lean_off }
     let lean = lerp(lerp(mark.lean, mark.lean_off, smooth(u)), next, smooth(coast)) * (1.0 - smooth(recovery)) * DEGREE
