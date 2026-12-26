@@ -16,3 +16,15 @@ SurfaceOutput landscape_ground_fs(LandscapeGroundFragment in) {
     float3 color = sample_linear(colors, in.ground_position / land_data.extent).rgb * (0.94 + 0.12 * noise2(in.ground_position * 0.9));
     return surface_output(normalize(float3(-slope.x, 1, -slope.y)), color, 1);
 }
+
+#include "ground_materials.slang"
+
+[shader("fragment")]
+SurfaceOutput landscape_material_fs(LandscapeGroundFragment in) {
+    GroundSample land = sample_landscape(view.eye.xz, in.ground_position, true);
+    float3 normal = normalize(float3(-land.shading_slope.x, 1, -land.shading_slope.y));
+    float3 world = float3(in.ground_position.x, land.height, in.ground_position.y);
+    float2 uv = in.ground_position / land_data.extent;
+    float3 color = sample_linear(colors, uv).rgb * (0.94 + 0.12 * noise2(in.ground_position * 0.9));
+    return painted_ground(world, normal, color, sample_linear(ground_weights, uv));
+}

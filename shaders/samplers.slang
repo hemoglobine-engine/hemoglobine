@@ -165,3 +165,13 @@
     default: return image.SampleLevel(tile_sampler_slot, uv, 0);
     }
 }
+
+// Explicit gradients keep the mip level stable across the edge of a painted layer.
+[ForceInline] float4 sample_tiled_gradient(Texture2D<float4> image, float2 uv, float2 step_x, float2 step_y) {
+    __target_switch {
+    case metal:
+        __requirePrelude("constexpr sampler repeating_sampler(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(8));");
+        __intrinsic_asm "$0.sample(repeating_sampler, $1, gradient2d($2, $3))";
+    default: return image.SampleGrad(repeating_sampler_slot, uv, step_x, step_y);
+    }
+}
