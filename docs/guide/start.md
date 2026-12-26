@@ -53,7 +53,7 @@ The Terrain panel creates an optional `terrain.json` beside the level. Drag on t
 
 ### Package a game from the editor
 
-Open **Build** in the bottom panel and choose **macOS** or **Windows x64**. Pick a package name, quality and an optional square PNG inside the project. To use a PNG from the Assets tab, select the file there, return to Build and choose **Use selected PNG from Assets**. The Mac uses the image for the app icon. Windows uses it for the game window. The executable keeps its original icon in Explorer.
+Open **Build** in the bottom panel or press ⌘K and search for **Show Build panel**. Choose **macOS** or **Windows x64**. Pick a package name, quality and an optional square PNG inside the project. To use a PNG from the Assets tab, select the file there, return to Build and choose **Use selected PNG from Assets**. The Mac uses the image for the app icon. Windows uses it for the game window. The executable keeps its original icon in Explorer.
 
 **Save profiles** writes both targets to `build_profiles.json`. The Windows SDK and redistributable paths stay in the editor session. Clear the SDK field to use `LIB`. Leave the DLL path blank if the PC already has the Visual C++ x64 Redistributable.
 
