@@ -354,6 +354,62 @@ def smoking(clip, motion):
             raise ValueError("HAND-9: carry timing or speed")
 
 
+def drinking(clip, motion, paths):
+    import measure
+    from compendium_recovery import balance
+    from compendium_view import head_report, reach_report
+    body = json.loads(paths.body.read_bytes())
+    rows = json.loads(paths.clip.with_suffix(".support.json").read_bytes())
+    frames, fps = motion["frames"], motion["fps"]
+    rate, remainder = divmod(len(frames) - 1, clip["count"] - 1)
+    if (not rate or remainder or not math.isclose(rate / fps, clip["step"], rel_tol=1e-6)
+            or clip["loops"] or clip["held"] or motion["holds"] or motion["site_action"] != "drink"
+            or body["kind"] != "action" or body["loop"] or body["axes"] != motion["axes"]
+            or body["fps"] != fps or len(body["frames"]) != len(frames)):
+        raise ValueError("WORK-5: expected a complete kneeling drink")
+    # UPPER-16. Unlike a standing signal this is a knee, toe and
+    # open-hand support polygon, checked on every interpolated pose.
+    balance(measure, "drink", rows, body["frames"])
+    head_report(motion)
+    reach_report(frames)
+    required = {f"{part}_{side}" for part in ("hand", "calf_corrective", "ball") for side in "lr"}
+    reach = strain = clearance = 0.
+    heights = []
+    for i, (frame, fk, row) in enumerate(zip(frames, body["frames"], rows)):
+        if not required <= set(row["bones"]):
+            raise ValueError(f"UPPER-16: missing support at frame {i}")
+        if frame["things"] or len(frame["trunk"]) != 3:
+            raise ValueError(f"GATE-42: expected trunk and no external solids at frame {i}")
+        marks = frame["marks"]
+        heights.append(marks["mouth"][1])
+        for side in "lr":
+            if any(math.dist(fk[f"{part}_{side}"], frame[side][part]) > .001
+                   for part in ("shoulder", "elbow", "wrist")):
+                raise ValueError(f"UPPER-1: different hand and body samples at frame {i}")
+            strain = max(strain, wrist_strain(frame, side))
+            point = marks["palm_" + side]
+            target = marks["target_" + side]
+            if target != frames[0]["marks"]["target_" + side]:
+                raise ValueError("HAND-8: moving ground mark")
+            reach = max(reach, math.dist(point, target))
+            clearance = max(clearance, abs(point[1] - target[1]))
+    if strain > 1 or reach > .002 or min(heights) < 0:
+        raise ValueError("USE-3 or HAND-2: failed drink support or lip below floor")
+    if [e["name"] for e in clip["events"]] != ["drink", "breath", "drink_again"]:
+        raise ValueError("POSE-1: missing drink or breath")
+    first, breath, second = (e["time"] for e in clip["events"])
+    if not all(math.isclose(x, y, abs_tol=1e-5) for x, y in
+               ((first, .3 + .76), (breath - first, .75 + .84), (second - breath, .41 * 60 / 16 + .76))):
+        raise ValueError("UPPER-6/7/15: mistimed drink, inhale or repeat")
+    down = [heights[round(t * fps)] for t in (first, second)]
+    if max(down) >= min(heights[0], heights[round(breath * fps)], heights[-1]):
+        raise ValueError("POSE-1: missing lowering or recovery")
+    print(f"USE-3: peak wrist strain {strain:.5f}. HAND-2: 3D ground marks drift {1000 * reach:.4f} mm. "
+          f"Skin on floor, palm height differs from scene reference by at most {1000 * clearance:.4f} mm.")
+    print(f"POSE-1: two lowerings to {1000 * down[0]:.3f} and {1000 * down[1]:.3f} mm above ground. "
+          "No fluid surface or animated jaw supplied.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", required=True, type=Path)
@@ -366,11 +422,14 @@ def main():
     coverage(motion, True)
     with tempfile.TemporaryDirectory() as folder:
         sys.path.insert(0, str(unpack(args.book, Path(folder))))
-        body = action_balance(motion, args.body, standing=clip["loops"])
+        if clip["name"] != "drink":
+            body = action_balance(motion, args.body, standing=clip["loops"])
         if clip["name"] in ("adjust_belt", "adjust_strap", "shout", "scratch_neck"):
             sites(clip, motion)
         elif clip["name"] in ("guard_knife", "creep_knife"):
             blade(clip, motion)
+        elif clip["name"] == "drink":
+            drinking(clip, motion, args)
         elif clip["name"] == "smoke":
             smoking(clip, motion)
         elif clip["name"] == "check_cuff":

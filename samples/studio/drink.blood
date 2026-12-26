@@ -1,0 +1,342 @@
+namespace studio
+
+// WORK-2. R35 kneeling on both knees and toes. Both open hands
+// carry the upper body at ground.left/right. The mouth lowers
+// twice, with one resting inhale between. No vessel, water level,
+// articulated lips or swallowing apparatus is supplied.
+@derive(std.Json) struct DrinkSource {
+    kind: str, left: str, right: str, mark: str
+    x_left: f32, x_right: f32, y: f32, z: f32
+}
+
+@derive(Copy) priv struct SipFlex { hip: f64, spine: [f32; 5], total: f64 }
+
+priv fn sip_delta(body: compendium_run.Body, base: compendium_run.Moment, time: f64) -> [f32; 5] fails { data_tables.DataError } {
+    // UPPER-6. The book's local forward/up displacements refer
+    // to the upright chest. Solve in that frame, then apply the
+    // additional rotations at the corresponding joints.
+    let pose = body.sequence_pose(base)
+    let start = pose.local.clone()
+    body.breathe_at(mut pose, std.f64.rem_euclid((time - BREATHE) / compendium_run.SEATED_PERIOD, 1.0))?
+    let flex = [0.0f32; 5]
+    for i in 0..5 {
+        let j = body.spine[i].to_u64()
+        let q = start[j].conjugate().mul(pose.local[j]).normalize_or_identity()
+        flex[i] = armature.to_rotation_vector(q).dot(body.rig.bones[j].flex)
+    }
+    flex
+}
+
+priv fn sip_pitch(body: compendium_run.Body, mut pose: armature.Pose, delta: [f32; 5]) {
+    for i in 0..5 {
+        let j = body.spine[i].to_u64()
+        let axis = body.rig.bones[j].flex
+        pose.local[j] = pose.local[j].mul(math.Quat.from_axis_angle(axis, delta[i])).normalize_or_identity()
+    }
+    body.rig.globals(mut pose)
+}
+
+priv fn drinking_hips(body: compendium_run.Body, skin: FloorSkin, base: compendium_run.Moment) -> SipFlex fails { data_tables.DataError } {
+    // RIG-5/8. Preserve each vertebra's travel for this breath.
+    let spare = [0.0f32; 5]
+    let steps = std.f64.ceil(FINISH * LEAST_RATE).to_u64()
+    for k in 0..=steps {
+        let tilt = sip_delta(body, base, k.to_f64() / LEAST_RATE)?
+        for i in 0..5 { spare[i] = std.f32.max(spare[i], tilt[i]) }
+    }
+    let available = SipFlex { hip: 0.0, spine: [0.0f32; 5], total: 0.0 }
+    for i in 0..5 {
+        let bone: view armature.Bone = body.rig.bones[body.spine[i].to_u64()]
+        available.spine[i] = body.rig.dofs[bone.dofs[0].to_u64()].hi - spare[i]
+        available.total += available.spine[i].to_f64() * 180.0 / std.f64.PI
+    }
+    // Last degree of hip travel before the mesh folds when the
+    // lumbar chain takes the remainder of the forward bend.
+    let cycles = [sip_delta(body, base, BREATHE + INHALE * p)? for p in [0.0f64, 0.5, 1.0]]
+    let (lo, hi) = (0u64, 90u64)
+    while hi > lo + 1 {
+        let trial = (lo + hi) / 2
+        available.hip = trial.to_f64()
+        let clear = true
+        // A skin fold can start and end between the two extremes.
+        // Bracket the range in eighths before full playback checks.
+        for step in 0..=8 {
+            let pose = drink_pose(body, base, available.hip + available.total * step.to_f64() / 8.0, 0.0, available)
+            for delta in cycles {
+                let raised = pose.clone()
+                sip_pitch(body, mut raised, delta)
+                if !clear_leg_pose(body, skin.surface, raised) { clear = false; break }
+            }
+            if !clear { break }
+        }
+        if clear { lo = trial } else { hi = trial }
+    }
+    if lo == 0 { fail data_tables.make_error("RIG-8: no clear pelvis over the knees") }
+    available.hip = lo.to_f64()
+    available
+}
+
+priv fn drink_pose(body: compendium_run.Body, base: compendium_run.Moment, bend: f64, shift: f32, limit: SipFlex) -> armature.Pose {
+    let m = base.clone()
+    let angle = bend * std.f64.PI / 180.0
+    m.trunk = compendium_run.Point { y: std.f64.cos(angle), z: std.f64.sin(angle) }
+    // UPPER-4. Face the surface while sharing the bend across
+    // pelvis, spine, neck and head with the RIG-5 projections.
+    m.head_up = compendium_run.Point { z: 1.0 }
+    m.head_forward = compendium_run.Point { y: -1.0 }
+    let look = body.sequence_pose(m)
+    let hip = std.f64.min(bend, limit.hip)
+    let pose = body.turn_to_knee(base, -hip * std.f64.PI / 180.0, 0.0, 0.0)
+    let fraction = ((bend - hip) / limit.total).to_f32()
+    for i in 0..5 {
+        let j = body.spine[i].to_u64()
+        let bone: view armature.Bone = body.rig.bones[j]
+        let rotation = limit.spine[i] * fraction
+        pose.local[j] = math.Quat.from_axis_angle(bone.flex, rotation).mul(pose.local[j])
+    }
+    for index in [body.neck, body.rig.bones[body.head.to_u64()].parent, body.head] {
+        pose.local[index.to_u64()] = look.local[index.to_u64()]
+    }
+    pose.root.z += shift
+    body.rig.globals(mut pose)
+    move pose
+}
+
+@derive(Copy) priv struct DrinkBrace {
+    target: math.Vec3, grip: math.Quat, palm: u32, site: math.Vec3
+}
+
+// RIG-4/8 and HAND-2. Retain the supplied three-dimensional palm
+// mark. Roll the open hand as little as possible until its actual
+// skin and the measured ground plane meet. Require the palm itself
+// to carry weight. A lone fingertip cannot support the trunk here.
+priv fn drinking_brace(skin: FloorSkin, body: compendium_run.Body, hand: compendium_hand.Hand, side: u64, site: math.Vec3) -> DrinkBrace fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let index = rig.hands.find_index({ h => h.bone == hand.wrist }) ?? fail data_tables.make_error("HAND-2: missing ground hand")
+    let palm = rig.hands[index].palm
+    let pose = rig.rest_pose()
+    body.open_brace(mut pose, hand)
+    rig.globals(mut pose)
+    let into = pose.global[hand.wrist.to_u64()].inverse()
+    let q = compendium_hand.Frame.of(hand.right, site, math.Vec3.NEG_Z, math.Vec3.NEG_Y).wrist(hand.rest).q
+    let local = rig.sites[palm.to_u64()].local.p
+    let points: Vec<(math.Vec3, bool)> = []
+    for j in skin.arms[side] {
+        let w = skin.surface.weights[j]
+        let best: u64 = 0
+        for k in 1..4 { if w.share[k] > w.share[best] { best = k } }
+        if !rig.under(w.bone[best], hand.wrist) { continue }
+        let p = into.point(skin_point(rig, pose, skin.surface, j))
+        points.push((q.mul_vec3(p.sub(local)), w.bone[best] == hand.wrist))
+    }
+    if points.is_empty() { fail data_tables.make_error("HAND-2: no ground hand skin") }
+    let best = std.f32.INFINITY
+    let selected = math.Quat.IDENTITY
+    // Search bins determine precision only. The two hands use
+    // mirrored axes so neither hand is favoured at a tie.
+    for radius in 0..=90 {
+        for j in 0..72 {
+            let azimuth = std.f32.PI * j.to_f32() / 36.0
+            let axis = math.Vec3.new(std.f32.cos(azimuth), 0.0, std.f32.sin(azimuth) * (if hand.right { -1.0f32 } else { 1.0f32 }))
+            let roll = math.Quat.from_axis_angle(axis, std.f32.PI * radius.to_f32() / 180.0)
+            let up = roll.conjugate().mul_vec3(math.Vec3.Y)
+            let (low, support) = (std.f32.INFINITY, std.f32.INFINITY)
+            for (p, root) in points {
+                let y = up.dot(p) + site.y
+                low = std.f32.min(low, y)
+                if root { support = std.f32.min(support, y) }
+            }
+            if support > 0.005 || std.f32.abs(low) >= best { continue }
+            best = std.f32.abs(low)
+            selected = roll
+        }
+        if best <= 0.0001 { break }
+    }
+    if best > 0.002 { fail data_tables.make_error("HAND-2: no palm support at the scene point. Closest ${1000.0 * best} mm") }
+    let grip = selected.mul(q).normalize_or_identity()
+    let target = site.sub(grip.mul_vec3(local))
+    DrinkBrace { target, grip, palm, site }
+}
+
+priv fn DrinkBrace.turn(print: DrinkBrace, yaw: f32) -> DrinkBrace {
+    let r = math.Quat.from_rotation_y(yaw)
+    let target = print.site.add(r.mul_vec3(print.target.sub(print.site)))
+    DrinkBrace { grip: r.mul(print.grip).normalize_or_identity(), target, ..print }
+}
+
+priv fn wrist_load(body: compendium_run.Body, pose: armature.Pose, i: u64, rest: compendium_hand.Frame) -> f32 {
+    let limb: view compendium_run.Side = body.sides[i]
+    let shoulder = pose.global[limb.upper_arm.to_u64()].p
+    let elbow = pose.global[limb.lower_arm.to_u64()].p
+    rest.at(pose.global[limb.hand.to_u64()]).wrist_angles(shoulder, elbow).strain()
+}
+
+@derive(Copy) priv struct DrinkPlan {
+    top: f64, bottom: f64, limit: SipFlex, shift: f32, braces: [DrinkBrace; 2], cost: f32
+}
+
+// UPPER-1/15/16. Lower until skin would meet the ground. Keep
+// the pelvis over the measured knee and toe supports, derive the
+// highest pose from the hand reach available on both sides.
+priv fn choose_drink(body: compendium_run.Body, skin: FloorSkin, base: compendium_run.Moment, hands: [compendium_hand.Hand], contacts: [DrinkBrace; 2], mouth: u32) -> DrinkPlan fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let span = (body.sheet.upper_arm + body.sheet.forearm).to_f32()
+    let bottom = 0.0f64
+    let height = std.f32.INFINITY
+    let limit = drinking_hips(body, skin, base)?
+    let stop = (limit.hip + limit.total).to_u64()
+    for step in 90..=stop {
+        let trial = drink_pose(body, base, step.to_f64(), 0.0, limit)
+        let h = rig.site_at(trial, mouth).p.y
+        if h < 0.0 || skin.lowest(rig, trial, skin.seat).y < 0.0 { break }
+        if h >= height { continue }
+        height = h
+        bottom = step.to_f64()
+    }
+    if bottom <= 90.0 { fail data_tables.make_error("R35: cannot lower to drink, lip height $height") }
+    let cost = std.f32.INFINITY
+    let fitted: Option<DrinkPlan> = .None
+    let count = 0u64
+    let low = drink_pose(body, base, bottom, 0.0, limit)
+    let shoulder = body.sides[0].upper_arm.to_u64()
+    for upper in 0..bottom.to_u64() {
+        let high = drink_pose(body, base, upper.to_f64(), 0.0, limit)
+        let dy = high.global[shoulder].p.y - contacts[0].target.y
+        if dy > 0.9 * span { continue }
+        for i in 0..=16 {
+            // USE-5. Up to 40 degrees from the working direction.
+            let yaw = (i.to_f32() * 5.0 - 40.0) * std.f32.PI / 180.0
+            let prints = [contacts[0].turn(yaw), contacts[1].turn(-yaw)]
+            let vector = high.global[shoulder].p.sub(prints[0].target)
+            for fraction in [0.85f32, 0.80, 0.90] {
+                let length = span * fraction
+                let square = length * length - vector.y * vector.y - vector.x * vector.x
+                if square <= 0.0 { continue }
+                let shift = std.f32.sqrt(square) - vector.z
+                let worst = 0.0f32
+                let valid = true
+                for end in [false, true] {
+                    let pose = if end { low.clone() } else { high.clone() }
+                    pose.root.z += shift
+                    rig.globals(mut pose)
+                    for j in 0..2 {
+                        let p = prints[j]
+                        let reach = pose.global[body.sides[j].upper_arm.to_u64()].p.distance(p.target) / span
+                        if reach > 0.98 { valid = false; break }
+                        let (miss, strain) = body.brace(mut pose, j, p.target, p.grip, true)
+                        worst = std.f32.max(worst, std.f32.max(strain, wrist_load(body, pose, j, hands[j].rest)))
+                        count += 1
+                        if miss > 0.001 || worst >= cost || worst > 1.0 { valid = false; break }
+                    }
+                    if !valid { break }
+                }
+                if valid {
+                    fitted = .Some(DrinkPlan { top: upper.to_f64(), bottom, limit, shift, braces: prints, cost: worst })
+                    cost = worst
+                }
+            }
+        }
+        if fitted.is_some() { break }
+    }
+    fitted ?? fail data_tables.make_error("USE-3: no supported reach, $count poses, lower pitch $bottom, mouth ${height * 1000.0} mm")
+}
+
+// POSE-1/6. Two controlled UPPER-15 transfers. A brief UPPER-7
+// work interval at the bottom. UPPER-6 takes a complete inhale
+// between; the transfer and rise timings are R35's 0.76/0.84 s.
+priv const SIP: f64 = 0.75
+priv const DOWN: f64 = compendium_run.SHIFT
+priv const UP: f64 = compendium_run.EXTEND
+priv const INHALE: f64 = 0.41 * compendium_run.SEATED_PERIOD
+priv const FIRST: f64 = compendium_run.SETTLE + DOWN
+priv const BREATHE: f64 = FIRST + SIP + UP
+priv const SECOND: f64 = BREATHE + INHALE + DOWN
+priv const FINISH: f64 = SECOND + SIP + UP + compendium_run.SETTLE
+
+priv fn sip_lean(time: f64, bottom: f64) -> f64 {
+    if time < bottom { return rise_smooth((time - bottom + DOWN) / DOWN).to_f64() }
+    if time <= bottom + SIP { return 1.0 }
+    1.0 - rise_smooth((time - bottom - SIP) / UP).to_f64()
+}
+
+fn compile_drink(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let request: DrinkSource = data_tables.load(path)?
+    if request.kind != "drink" || name != request.kind || request.left != "ground.left" || request.right != "ground.right" || request.mark != "mouth" ||
+        request.x_left >= request.x_right {
+        fail data_tables.make_error("WORK-2: expected drink with both ground marks and a mouth")
+    }
+    let body = compendium_run.Body.of(rig)?
+    let skin = FloorSkin.load(assets, body)?
+    let gait = body.walk_gait(0.0, table)?
+    let base = skin.kneel_both(body, gait)
+    let hands = [compendium_hand.Hand.of(rig, "l")?, compendium_hand.Hand.of(rig, "r")?]
+    let mouth = rig.site(request.mark)?
+    let contacts = [
+        drinking_brace(skin, body, hands[0], 0, math.Vec3 { x: request.x_left, y: request.y, z: request.z })?
+        drinking_brace(skin, body, hands[1], 1, math.Vec3 { x: request.x_right, y: request.y, z: request.z })?
+    ]
+    let plan = choose_drink(body, skin, base, hands, contacts, mouth)?
+    std.sys.Stdio.eprintln("R35: kneeling on both knees. Lean ${plan.top} to ${plan.bottom} degrees. Pelvis limit ${plan.limit.hip} degrees, spine ${plan.limit.total} degrees. USE-5: 80 to 90% of span and up to 40 degrees on approach (NO SOURCE).")
+    let steps = std.f64.ceil(FINISH * LEAST_RATE).to_u64()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false
+        step: (1.0 / LEAST_RATE).to_f32(), width: rig.dofs.len(), count: steps + 1
+        angles: [], roots: [], held: [], contacts: []
+        events: [
+            animation.Event { name: "drink", time: FIRST.to_f32() }
+            animation.Event { name: "breath", time: BREATHE.to_f32() }
+            animation.Event { name: "drink_again", time: SECOND.to_f32() }
+        ]
+    }
+    let cost = 0.0f32
+    let error = 0.0f64
+    let length = 0.0f32
+    for k in 0..=steps {
+        let time = k.to_f64() / LEAST_RATE
+        let bend = sip_lean(time, FIRST) + sip_lean(time, SECOND)
+        let lean = plan.top + (plan.bottom - plan.top) * bend
+        let pose = drink_pose(body, base, lean, plan.shift, plan.limit)
+        let delta = sip_delta(body, base, time)?
+        sip_pitch(body, mut pose, delta)
+        for i in 0..2 {
+            let p = plan.braces[i]
+            let shoulder = pose.global[body.sides[i].upper_arm.to_u64()].p
+            length = std.f32.max(length, shoulder.distance(p.target) / (body.sheet.upper_arm + body.sheet.forearm).to_f32())
+            let (miss, load) = body.brace(mut pose, i, p.target, p.grip, true)
+            cost = std.f32.max(cost, load)
+            error = std.f64.max(error, miss)
+            body.open_brace(mut pose, hands[i])
+        }
+        for angle in rig.angles_of(pose) { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    let played = Playing.of(clip, LEAST_RATE)
+    let (low, high) = (std.f32.INFINITY, -std.f32.INFINITY)
+    let (gap, center, strain) = (0.0f32, 0.0f32, 0.0f32)
+    let pose = rig.rest_pose()
+    for k in 0..played.frames {
+        played.pose(rig, k, mut pose)
+        let h = rig.site_at(pose, mouth).p.y
+        low = std.f32.min(low, h)
+        high = std.f32.max(high, h)
+        for i in 0..2 {
+            let p = plan.braces[i]
+            let at = rig.site_at(pose, p.palm).p
+            let delta = at.sub(p.site)
+            center = std.f32.max(center, std.f32.abs(delta.y))
+            gap = std.f32.max(gap, delta.length())
+            strain = std.f32.max(strain, wrist_load(body, pose, i, hands[i].rest))
+        }
+    }
+    std.sys.Stdio.eprintln("UPPER-1: ${100.0 * length}% reach, ${1000.0 * error} mm wrist error. USE-3: strain $strain, worst RIG-5 share $cost")
+    std.sys.Stdio.eprintln("HAND-2: ${1000.0 * gap} mm drift at ground marks. Vertical difference from scene centers ${1000.0 * center} mm.")
+    std.sys.Stdio.eprintln("POSE-1: mouth ${1000.0 * low} to ${1000.0 * high} mm above floor. No water height supplied.")
+    let inside = compendium_limits(rig, clip)
+    let (overlaps, hip_only) = body.capsule_report(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    let supported = skin.check_recovery(body, played, folder, name, 2, true)?
+    let clear = check_leg_skin(assets, body, played, true)?
+    let solved = inside && clear && supported && (overlaps.is_empty() || hip_only) && error <= 0.001 && cost <= 1.0 &&
+        length <= 0.98 && strain <= 1.0 && gap <= 0.002 && high > low && low >= 0.0
+    (clip.encode(), solved)
+}
