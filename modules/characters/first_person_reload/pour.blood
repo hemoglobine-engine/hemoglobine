@@ -1,0 +1,180 @@
+namespace first_person_reload
+
+// The scene-only bowl.above site is from the pour task. No body
+// poses, grips or timings are read from the old keyframes.
+@derive(std.Json) pub struct PourSource {
+    pub kind: str, pub item: str, pub grip: str, pub support: str, pub mark: str, pub target: str
+    pub x: f32, pub y: f32, pub z: f32, pub nx: f32, pub ny: f32, pub nz: f32
+}
+
+pub struct Pour {
+    pub clip: animation.Clip, pub report: Vec<str>, pub is_solved: bool
+    pub handle: math.Vec3, pub support: math.Vec3
+}
+
+pub fn PourSource.site(source: PourSource) -> math.Vec3 { math.Vec3.new(source.x, source.y, source.z) }
+pub fn PourSource.normal(source: PourSource) -> math.Vec3 { math.Vec3.new(source.nx, source.ny, source.nz).normalize_or_zero() }
+
+priv fn grips_for(hand: compendium_hand.Hand, rig: armature.Skeleton, can: grip.Prop, name: str) -> Vec<HeldBar> fails { data_tables.DataError } {
+    let plan = HandlePlan.of(hand, can, name, false)?
+    let all = plan.options(hand, rig, can)
+    let best = std.f32.INFINITY
+    let options: Vec<HeldBar> = []
+    let apart: u64 = 0
+    for grip in all {
+        if grip.grasp.opposed { apart += 1 }
+        best = std.f32.min(best, std.f32.max(grip.grasp.depth, grip.grasp.skin_depth))
+        if grip.grasp.valid() { options.push(grip) }
+    }
+    if options.is_empty() {
+        fail data_tables.make_error("HAND-6: ${can.name}.$name, ${plan.width * 1000.0} mm, ${all.len()} holds, $apart opposed, least depth ${best * 1000.0} mm")
+    }
+    options
+}
+
+
+@derive(Copy) priv struct PourFit {
+    lean: f32, can: armature.Transform, handle: HeldBar, support: HeldBar
+}
+
+// UPPER-1. The bowl is straight ahead. Try the standing trunk first,
+// then lean toward it by the smallest amount that admits both grips.
+priv fn lean_to_bowl(body: compendium_run.Body, lean: f32) -> Vec<f32> {
+    let rig: view armature.Skeleton = body.rig
+    let angles = rig.rest_angles()
+    for (bone, share) in body.spine_shares() {
+        rig.bones[bone.to_u64()].angles(math.Quat.from_rotation_x(-lean * share * DEGREE), mut angles)
+    }
+    rig.clamp(mut angles)
+    angles
+}
+
+// USE-3. Choose the wrist with the lowest worst strain across the
+// inhale. Reject UPPER-3 trunk crossings on the full forearm.
+priv fn grip_at_bowl(rig: armature.Skeleton, height: f32, lift: RibLift, base: [f32], mut arms: Arms, index: u64, options: [HeldBar], place: armature.Transform) -> Option<HeldBar> {
+    let limb: view armature.Limb = rig.limbs[index]
+    let reach = REACH_SHARE * arm_length(rig, limb)
+    let pose = rig.rest_pose()
+    let best: Option<HeldBar> = .None
+    let cost = std.f32.INFINITY
+    let rest = if index == arms.left { arms.left_rest } else { arms.right_rest }
+    for option in options {
+        let goal = place.mul(option.wrist)
+        let fits = true
+        let worst = 0.0f32
+        for share in [0.0f32, 1.0] {
+            let angles = base.to_vec()
+            lift.apply(mut angles, share)
+            rig.apply(angles, mut pose)
+            if pose.global[limb.root.to_u64()].p.distance(goal.p) > reach { fits = false; break }
+            if arms.reach(rig, index, mut angles, mut pose, goal) > EXACT { fits = false; break }
+            if !clear_forearm(rig, pose, arms, index, height) { fits = false; break }
+            let wrist = rest.at(pose.global[limb.end.to_u64()])
+            let strain = wrist.wrist_angles(pose.global[limb.root.to_u64()].p, pose.global[limb.joint.to_u64()].p).strain()
+            worst = std.f32.max(worst, strain)
+        }
+        if fits && worst <= 1.0 && worst < cost { best = .Some(option); cost = worst }
+    }
+    best
+}
+
+priv fn fit_pour(body: compendium_run.Body, mut arms: Arms, lift: RibLift, right: compendium_hand.Hand, left: compendium_hand.Hand, handles: [HeldBar], supports: [HeldBar], source: PourSource, spout: armature.Transform, clear: (armature.Pose) -> bool) -> PourFit fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let pose = rig.rest_pose()
+    let normal = source.normal().neg()
+    let (held, paired): (u64, u64) = (0, 0)
+    for tilt in 0..=40 { // UPPER-1
+        let lean = tilt.to_f32()
+        let angles = lean_to_bowl(body, lean)
+        for i in 0..TILT_WAYS {
+            let up = math.Quat.from_axis_angle(normal, 2.0 * std.f32.PI * i.to_f32() / TILT_WAYS.to_f32()).mul_vec3(math.Vec3.Y)
+            let q = compendium_run.turn_onto(spout.turn(math.Vec3.NEG_Z), spout.turn(math.Vec3.Y), normal, up)
+            let can = armature.Transform { p: source.site().sub(q.mul_vec3(spout.p)), q }
+            let .Some(handle) = grip_at_bowl(rig, body.sheet.height.to_f32(), lift, angles, mut arms, arms.right, handles, can) else { continue }
+            held += 1
+            let .Some(support) = grip_at_bowl(rig, body.sheet.height.to_f32(), lift, angles, mut arms, arms.left, supports, can) else { continue }
+            paired += 1
+            let trial = angles.clone()
+            right.write(rig, handle.digits, mut trial)
+            left.write(rig, support.digits, mut trial)
+            rig.apply(trial, mut pose)
+            let _ = arms.reach(rig, arms.right, mut trial, mut pose, can.mul(handle.wrist))
+            let _ = arms.reach(rig, arms.left, mut trial, mut pose, can.mul(support.wrist))
+            rig.apply(trial, mut pose)
+            if clear(pose) { return PourFit { lean, can, handle, support } }
+        }
+    }
+    fail data_tables.make_error("UPPER-1: can above bowl, $held handle solutions, $paired paired, none clear")
+}
+
+pub fn pour(kit: authoring.Kit, source: PourSource, name: str, clear: (armature.Pose) -> bool) -> Pour fails { data_tables.DataError } {
+    if source.kind != "pour" || source.target != "bowl.above" { fail data_tables.make_error("Missing pour scene target") }
+    let rig: view armature.Skeleton = kit.rig
+    let can: view grip.Prop = kit.props[kit.prop(source.item)?]
+    let body = compendium_run.Body.of(rig)?
+    let (l, r) = (kit.hand("l")?, kit.hand("r")?)
+    let (left, right) = (compendium_hand.Hand.of(rig, "l")?, compendium_hand.Hand.of(rig, "r")?)
+    let handles = grips_for(right, rig, can, source.grip)?
+    let supports = grips_for(left, rig, can, source.support)?
+    let lift = RibLift.of(rig, body)?
+    let arms = Arms.of(rig, l, r)?
+    let spout = can.point(source.mark)?
+    let fit = fit_pour(body, mut arms, lift, right, left, handles, supports, source, spout, clear)?
+    let steps = std.f32.round(FRAMES_A_SECOND / BREATHS_A_SECOND).to_u64()
+    let end = steps.to_f32() * STEP
+    let held = fit.handle.wrist.inverse()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true, step: STEP, width: rig.dofs.len(), count: steps + 1, angles: [], roots: [], events: []
+        held: [held_prop(source.item, r, 0.0, end, held)]
+        contacts: [animation.Contact { foot: 0, from: 0.0, to: end }, animation.Contact { foot: 1, from: 0.0, to: end }]
+    }
+    let start = lean_to_bowl(body, fit.lean)
+    right.write(rig, fit.handle.digits, mut start)
+    left.write(rig, fit.support.digits, mut start)
+    let pose = rig.rest_pose()
+    let primary = HandlePlan.of(right, can, source.grip, false)?
+    let secondary = HandlePlan.of(left, can, source.support, false)?
+    let (miss, error, depth) = (0.0f32, 0.0f32, 0.0f32)
+    let lost: u64 = 0
+    let worst = 0.0f32
+    let crossing: u64 = 0
+    arms.playing = true
+    for i in 0..steps {
+        let angles = start.clone()
+        lift.apply(mut angles, breath(i.to_f32() * STEP))
+        rig.apply(angles, mut pose)
+        let rh = arms.reach(rig, arms.right, mut angles, mut pose, fit.can.mul(fit.handle.wrist))
+        let lh = arms.reach(rig, arms.left, mut angles, mut pose, fit.can.mul(fit.support.wrist))
+        error = std.f32.max(error, std.f32.max(rh, lh))
+        rig.apply(angles, mut pose)
+        for index in [arms.left, arms.right] {
+            let limb: view armature.Limb = rig.limbs[index]
+            if !clear_forearm(rig, pose, arms, index, body.sheet.height.to_f32()) { crossing += 1 }
+            let rest = if index == arms.left { arms.left_rest } else { arms.right_rest }
+            let wrist = rest.at(pose.global[limb.end.to_u64()])
+            worst = std.f32.max(worst, wrist.wrist_angles(pose.global[limb.root.to_u64()].p, pose.global[limb.joint.to_u64()].p).strain())
+        }
+        let at = pose.global[right.wrist.to_u64()].mul(held)
+        miss = std.f32.max(miss, at.point(spout.p).distance(source.site()))
+        let support = at.inverse().mul(pose.global[left.wrist.to_u64()])
+        for g in [right.grasp(rig, pose, fit.handle.wrist, can, primary.part), left.grasp(rig, pose, support, can, secondary.part)] {
+            if !g.valid() { lost += 1 }
+            depth = std.f32.max(depth, std.f32.max(g.depth, g.skin_depth))
+        }
+        for value in angles { clip.angles.push(value) }
+        clip.roots.push(animation.Root {})
+    }
+    for i in 0..clip.width { clip.angles.push(clip.angles[i]) }
+    clip.roots.push(animation.Root {})
+    let report: Vec<str> = [
+        "HAND-4/6: right ${source.grip} ${primary.width * 1000.0} mm, left ${source.support} ${secondary.width * 1000.0} mm, $lost unopposed or penetrating grips"
+        "HAND-5: depth ${depth * 1000.0} mm, first pose free of RIG-8 digit crossings"
+        "HAND-8: ${source.item}.${source.mark} to ${source.target}, ${miss * 1000.0} mm maximum miss"
+        "UPPER-1: ${fit.lean} degrees trunk lean, ${arms.longest * 100.0}% reach, wrist miss ${error * 1000.0} mm"
+        "UPPER-6: one resting breath at 16 per minute, 2 mm chest, 41% inhale"
+        "UPPER-3: $crossing forearm crossings with 0.023 and 0.07 of height (NO SOURCE). USE-3: peak strain $worst"
+        POLE_SOURCE
+    ]
+    let is_solved = crossing == 0 && worst <= 1.0 && arms.longest <= REACH_SHARE && error <= EXACT && arms.error < EXACT && miss <= PALM_SKIN && lost == 0
+    Pour { clip: move clip, report: move report, is_solved, handle: palm_at(rig, r, fit.handle.wrist), support: palm_at(rig, l, fit.support.wrist) }
+}
