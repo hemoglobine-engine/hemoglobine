@@ -318,6 +318,37 @@ def check_terrain(checker, motion, drive, down):
     return 0
 
 
+def requests(playback, fps):
+    """Report actual travel and speed after each wish, including an interrupted launch."""
+    if not any(p.get("wish") is not None for p in playback):
+        return 0
+    if any(p.get("wish") is None for p in playback):
+        print("NOT USABLE. Missing wishes in a command sequence.")
+        return 2
+    first = [i for i, p in enumerate(playback) if not i or p["wish"] != playback[i-1]["wish"]]
+    for start, end in zip(first, first[1:] + [len(playback)]):
+        if start == 0:
+            continue
+        wish = playback[start]["wish"]
+        previous = playback[start-1]
+        block = playback[start:end]
+        distance = math.dist(previous["root"][::2], block[-1]["root"][::2])
+        speeds = [math.hypot(*p["velocity"]) for p in block]
+        print(f"  request frame {start}, {wish:.3f} m/s, actual {speeds[0]:.3f} to {speeds[-1]:.3f} m/s, "
+              f"peak {max(speeds):.3f} m/s, travel {distance:.3f} m")
+        if not wish:
+            stopped = next((i for i, speed in enumerate(speeds) if not speed), None)
+            settled = next((i for i, p in enumerate(block) if not gait(p)), None)
+            if stopped is not None and settled is not None:
+                print(f"  speed zero after {(stopped+1)/fps:.4f} s, standing after {(settled+1)/fps:.4f} s")
+            elif end == len(playback):
+                print("FAIL  MOVE-1  final stop did not reach standing")
+                return 1
+            else:
+                print("  another request arrived before the stop completed")
+    return 0
+
+
 def rig_limits(playback):
     # Same thresholds as the rig report on the studio source clips.
     status = 0
@@ -366,7 +397,7 @@ def report(checker, path, args, sweep=False, turn=None, drive=None):
         status = max(1, status)
     plot = path.with_suffix(".yaw.svg") if args.plot_turns and turn is not None else None
     status = max(status, support(checker, motion, args.intervals, turn, plot, drive))
-    status = max(status, rig_limits(playback))
+    status = max(status, rig_limits(playback), requests(playback, fps))
     if args.before_ground:
         heights = {height for ground in motion["ground"] for height in ground.values()}
         if len(motion.get("before_ground", [])) != len(playback) or len(heights) != 1:
