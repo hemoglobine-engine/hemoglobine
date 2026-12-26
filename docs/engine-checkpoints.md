@@ -80,6 +80,8 @@ The current reader inspects the models in Hello, Room, Forest, Mountains and Out
 
 `tools/checkpoint.sh` starts games even though they have no visible window. Its separate `--showcase` option adds the Room, Forest and Mountains options from the README to both worker runs and writes `timings.md`. Pick a fresh checkpoint name. The default run clears any inherited `BLOOD_THREADS` value and the other sets it to one. Both take the same shot before measuring. Check `capture.txt` and use matched options, view size, quality and hardware for comparisons. The offline checker never invokes that script.
 
+On macOS the optional Vulkan capture uses `HEMOGLOBINE_GRAPHICS=vulkan HEMOGLOBINE_GRAPHICS_DEBUG=1 tools/checkpoint.sh NAME hello`. This launches Hello twice. Both logs must confirm the validation layer and debug messenger are active. Either a warning or an error fails the capture. Older revisions without that confirmation cannot pass this check. The offline shader inspection does not exercise a Vulkan driver.
+
 For a heavier capture, `tools/checkpoint.sh NAME --stress` starts Crates with `--yard` and Forest with `--dense`. With explicit sample names it only applies these flags to those two samples. Combine with `--showcase` to add the outdoor effects. Both runs must confirm the requested workload in their logs, so an older build that silently ignores an option cannot supply a passing baseline.
 
 - Crates adds four conveyors with 576 independently driven rollers and 12 cargo crates. Each script log includes the solver batches and chunks offered on the first and last step. These counts describe submitted work. Measuring simultaneous execution requires a trace.

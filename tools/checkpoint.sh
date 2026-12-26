@@ -57,6 +57,7 @@ play_all() {
 		echo "stress $stress"
 		echo "quality ${HEMOGLOBINE_QUALITY:-scene}"
 		echo "graphics ${HEMOGLOBINE_GRAPHICS:-default}"
+		echo "graphics_debug ${HEMOGLOBINE_GRAPHICS_DEBUG:-0}"
 		echo "samples ${samples[*]}"
 	} > "$to/capture.txt"
 	for sample in "${samples[@]}"; do
@@ -86,11 +87,15 @@ play_all() {
 		mv "$folder/out/checkpoint.png" "$to/$sample.png" 2>/dev/null || failures+=("$to: $sample has no picture")
 		(cd "$folder" && BLOOD_THREADS=1 play "./out/$entry" ${options[@]+"${options[@]}"} --script "$steps; shot checkpoint; profile on; wait 1.2; profile checkpoint_one") >"$to/${sample}_one_worker.log" 2>&1 || failures+=("$to: $sample ended with an error on one worker")
 		cat "$to/${sample}_default.log" "$to/${sample}_one_worker.log" >>"$to/$sample.log"
-		if [ -n "$workload" ]; then
-			for log in "$to/${sample}_default.log" "$to/${sample}_one_worker.log"; do
+		for log in "$to/${sample}_default.log" "$to/${sample}_one_worker.log"; do
+			if [ -n "$workload" ]; then
 				grep -Fq "$workload" "$log" || failures+=("$log has no confirmation of the requested workload")
-			done
-		fi
+			fi
+			if [ "${HEMOGLOBINE_GRAPHICS:-}" = vulkan ] && [ "${HEMOGLOBINE_GRAPHICS_DEBUG:-}" = 1 ]; then
+				grep -Fxq 'Vulkan validation enabled' "$log" || failures+=("$log lacks the Vulkan validation startup message")
+				if grep -Eq 'Vulkan (warning|error):' "$log"; then failures+=("$log contains Vulkan validation diagnostics"); fi
+			fi
+		done
 		mv "$folder/out/checkpoint.png" "$to/${sample}_one_worker.png" 2>/dev/null || failures+=("$to: $sample has no single-worker picture")
 		mv "$folder/out/checkpoint_all.txt" "$to/$sample.txt" 2>/dev/null || failures+=("$to: $sample has no default profile")
 		mv "$folder/out/checkpoint_one.txt" "$to/${sample}_one_worker.txt" 2>/dev/null || failures+=("$to: $sample has no single-worker profile")
