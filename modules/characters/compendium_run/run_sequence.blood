@@ -1,0 +1,260 @@
+namespace compendium_run
+
+// RUN-9 and MOVE-8 provide the pressure clock. Use RUN-4 within
+// each interval and the same recorded foot roll and swing as Runner.
+pub struct RunSequence { pub plan: RunApproach, pub gait: RunGait, pub rest: WalkGait }
+
+@derive(Copy) priv struct PrintPose { at: Point, pitch: f64, toe: f64, stands: bool = true }
+
+priv fn RunSequence.flat(seq: RunSequence, side: f64, z: f64) -> PrintPose {
+    let own = seq.gait.sheet
+    PrintPose { at: Point { x: side * own.hip_half, y: own.ankle_up, z: z - HIP_AHEAD * own.height }, pitch: 0.0, toe: 0.0 }
+}
+
+// RUN-2, RUN-5. Each successive print uses the opposite side. At launch,
+// the initial push starts on a flat foot (MOVE-2). The final braking
+// pressure ends with the foot flat, as it has no ensuing flight.
+priv fn RunSequence.on_ground(seq: RunSequence, index: u64, u: f64) -> PrintPose {
+    let gait: view RunGait = seq.gait
+    let side = SIDES[index % 2].0
+    let marks: view Vec<RunContact> = seq.plan.contacts
+    let (z, ahead) = if index < marks.len() { (marks[index].z, marks[index].ahead) } else {
+        let last = marks[marks.len() - 1]
+        (last.advance(last.end_time()) + (index - marks.len()).to_f64() * gait.stride / 2.0, gait.ahead)
+    }
+    if seq.plan.braking && index >= marks.len() { return seq.flat(side, z) }
+    let contact = gait.stance(u * gait.duty)
+    let (f, h) = gait.ankle(u * gait.duty)
+    let release = seq.plan.braking && index + 1 == marks.len()
+    let push = !seq.plan.braking && index == 0
+    if release || push {
+        // FEET-6. Keep the pivot fixed even while the pitch is fading.
+        let scale = if push { smooth(u) } else { 1.0 - smooth(u) }
+        contact.pitch *= scale
+        contact.toe *= scale
+        let (s, c) = std.f64.sin_cos(contact.pitch * DEGREE)
+        let (st, ct) = std.f64.sin_cos(contact.toe * DEGREE)
+        let sheet = gait.sheet
+        if contact.pitch > 0.0 {
+            f = sheet.ankle_fwd * c - sheet.ankle_up * s
+            h = sheet.ankle_fwd * s + sheet.ankle_up * c
+        } else {
+            let forward = sheet.ball_fwd - sheet.ankle_fwd
+            let up = sheet.ankle_up - sheet.hinge_up
+            let tip = sheet.toe_fwd - sheet.ball_fwd
+            f = sheet.toe_fwd - tip * ct - sheet.hinge_up * st - forward * c - up * s
+            h = -tip * st + sheet.hinge_up * ct - forward * s + up * c
+        }
+    }
+    let offset = f - gait.ankle(0.0).0
+    let at = Point { x: side * gait.width / 2.0, y: h, z: z + ahead + offset }
+    let pose = PrintPose { at, pitch: contact.pitch, toe: contact.toe }
+    if push {
+        let flat = seq.flat(side, 0.0)
+        pose.at = Point { x: flat.at.x, y: h, z: flat.at.z + f - gait.sheet.ankle_fwd }
+    }
+    pose
+}
+
+priv fn RunSequence.free(seq: RunSequence, next: u64, time: f64, z: f64) -> PrintPose {
+    let gait: view RunGait = seq.gait
+    let marks: view Vec<RunContact> = seq.plan.contacts
+    let last = marks[marks.len() - 1]
+    let side = SIDES[next % 2].0
+    let (land, target) = if next < marks.len() { (marks[next].time, marks[next].z) }
+        else {
+            let beyond = (next - marks.len()).to_f64() / 2.0
+            (last.end_time() + beyond * gait.period, last.advance(last.end_time()) + beyond * gait.stride)
+        }
+    let (lift, from, old) = if next > 1 {
+        let step = marks[next - 2]
+        let lift = step.time + step.contact
+        (lift, step.advance(lift), seq.on_ground(next - 2, 1.0))
+    } else if !seq.plan.braking { (0.0f64, 0.0f64, seq.flat(side, 0.0)) } else {
+        // At the first braking strike the other leg is already swinging.
+        let (f, h) = gait.ankle(gait.duty)
+        let roll = gait.stance(gait.duty)
+        let at = Point { x: side * gait.width / 2.0, y: h, z: gait.ahead - gait.stride / 2.0 + f - gait.ankle(0.0).0 }
+        (-gait.flight, -gait.speed * gait.flight, PrintPose { at, pitch: roll.pitch, toe: roll.toe })
+    }
+    let goal = seq.on_ground(next, 0.0)
+    if time <= lift { return PrintPose { stands: false, ..old } }
+    let s = std.f64.clamp((time - lift) / (land - lift), 0.0, 1.0)
+    let k = smooth(s)
+    let first = gait.swing_leg(gait.duty)
+    let end = gait.swing_leg(0.9999999)
+    let at = gait.swing_leg(std.f64.min(0.9999999, lerp(gait.duty, 1.0, s)))
+    let share = (at.ahead - first.ahead) / (end.ahead - first.ahead)
+    let arch = std.f64.sin(std.f64.PI * s)
+    let ankle = Point {
+        x: lerp(old.at.x, goal.at.x, k) + side * gait.passing * arch * arch
+        y: at.up + lerp(old.at.y - first.up, goal.at.y - end.up, k)
+        z: z + lerp(old.at.z - from, goal.at.z - target, share)
+    }
+    let pose = PrintPose {
+        at: ankle, stands: false
+        pitch: at.pitch + lerp(old.pitch - first.pitch, goal.pitch - end.pitch, k)
+        toe: at.toe + lerp(old.toe - first.toe, goal.toe - end.toe, k)
+    }
+    // MOVE-3. A short step never loses the full swing's clearance.
+    let sheet = gait.sheet
+    let (sp, cp) = std.f64.sin_cos(pose.pitch * DEGREE)
+    let (st, ct) = std.f64.sin_cos(pose.toe * DEGREE)
+    let heel = pose.at.y - sheet.ankle_fwd * sp - sheet.ankle_up * cp
+    let hinge = pose.at.y + (sheet.ball_fwd - sheet.ankle_fwd) * sp - (sheet.ankle_up - sheet.hinge_up) * cp
+    let toe = hinge + (sheet.toe_fwd - sheet.ball_fwd) * st - sheet.hinge_up * ct
+    let bottom = std.f64.min(heel, std.f64.min(hinge - sheet.hinge_up * cp, toe))
+    let normal = at.up - sheet.ankle_fwd * std.f64.sin(at.pitch * DEGREE) - sheet.ankle_up * std.f64.cos(at.pitch * DEGREE)
+    pose.at.y += std.f64.max(0.0, std.f64.min(normal, at.tip_up) - bottom)
+    pose
+}
+
+// Knee angles at the first two strikes and releases are R11. The closest
+// reachable common height at release and the next strike puts the apex
+// halfway through each R10 flight, as in RUN-4.
+priv fn RunSequence.strike_height(seq: RunSequence, i: u64) -> f64 {
+    let gait: view RunGait = seq.gait
+    let sheet = gait.sheet
+    let full = sheet.thigh + sheet.shank
+    let strike = seq.on_ground(i, 0.0)
+    let marks: view Vec<RunContact> = seq.plan.contacts
+    let still = !seq.plan.braking && i == 0
+    let axis = LEFT.rotate(UP, if still { 0.0 } else { hip_yaw(0.0) * DEGREE })
+    let z = if i < marks.len() { marks[i].z } else { marks[i - 1].advance(marks[i - 1].end_time()) }
+    let delta = axis.mul(sheet.hip_half).add(Point { z }).sub(Point { x: std.f64.abs(strike.at.x), y: strike.at.y, z: strike.at.z })
+    if still { return walk_rise(delta, walk_leg_length(sheet, seq.rest.knee(0.0))) }
+    let knee: f64 = if i == 1 { 68.0f64 } else { 58.0f64 }
+    let rise = if seq.plan.braking { walk_rise(delta, full * walk_soft_reach(MAX_REACH)) } else if i <= 2 { walk_rise(delta, walk_leg_length(sheet, knee)) } else { gait.height0 }
+    if i == 0 { return rise }
+    let from = marks[i - 1]
+    let back = seq.on_ground(i - 1, 1.0)
+    let old = LEFT.rotate(UP, hip_yaw(gait.duty) * DEGREE).mul(sheet.hip_half).add(Point { z: from.advance(from.time + from.contact) })
+    let span = old.sub(Point { x: std.f64.abs(back.at.x), y: back.at.y, z: back.at.z })
+    let limit = walk_rise(span, full * walk_soft_reach(MAX_REACH))
+    std.f64.min(limit, rise)
+}
+
+// R11 gives the knee at release for the first two pressures. Invert the
+// law of cosines to put the heel at the location that realizes it, still
+// at or behind the centre of mass. FEET-7 bounds subsequent rear reaches.
+fn RunSequence.release_print(seq: RunSequence, index: u64) -> f64 {
+    let gait: view RunGait = seq.gait
+    let own = gait.sheet
+    let height = if index == 1 {
+        let ankle = seq.on_ground(2, 0.0)
+        let hip = LEFT.rotate(UP, hip_yaw(0.0) * DEGREE).mul(own.hip_half)
+        walk_rise(hip.add(Point { z: seq.plan.contacts[2].z }).sub(ankle.at), walk_leg_length(own, 58.0))
+    } else { gait.height0 }
+    let reach = if index <= 2 { walk_leg_length(own, if index == 1 { 33.0 } else { 29.0 }) } else { (own.thigh + own.shank) * walk_soft_reach(MAX_REACH) }
+    let (f, up) = gait.ankle(gait.duty)
+    let hip = LEFT.rotate(UP, hip_yaw(gait.duty) * DEGREE).mul(own.hip_half)
+    let side = hip.x - gait.width / 2.0
+    let ahead = std.f64.sqrt(std.f64.max(0.0, reach * reach - side * side - (height - up) * (height - up)))
+    hip.z - ahead - (f - gait.ankle(0.0).0)
+}
+
+// Integrate a half-sine pressure force (RUN-4). Unequal contact heights
+// join with the book's zero-end-velocity curve. Flight acceleration is -g.
+priv fn RunSequence.rise(seq: RunSequence, i: u64, time: f64) -> f64 {
+    let mark = seq.plan.contacts[i]
+    let t = time - mark.time
+    let c = mark.contact
+    let y0 = seq.strike_height(i)
+    let y1 = seq.strike_height(i + 1)
+    if t >= c { return y1 + G * (t - c) * (c + mark.flight - t) / 2.0 }
+    let previous = if i > 0 { seq.plan.contacts[i - 1].flight } else if seq.plan.braking { seq.gait.flight } else { 0.0 }
+    let a = -G * previous / 2.0
+    let b = G * mark.flight / 2.0
+    y0 + a * t - G * t * t / 2.0 + (b - a + G * c) / 2.0 * (t - c / std.f64.PI * std.f64.sin(std.f64.PI * t / c))
+        + (y1 - y0 - (a + b) * c / 2.0) * smooth(t / c)
+}
+
+pub fn RunSequence.duration(seq: RunSequence) -> f64 {
+    seq.plan.duration() + (if seq.plan.braking { seq.rest.period / 2.0 } else { 0.0 })
+}
+
+// MOVE-1. Once the rear foot accepts the load, bring the last braking
+// print under its hip in one recorded slow walking step (WALK-3).
+priv fn RunSequence.recover(seq: RunSequence, side: f64, z: f64, u: f64) -> PrintPose {
+    let rest: view WalkGait = seq.rest
+    let flat = seq.flat(side, z)
+    let from = seq.on_ground(seq.plan.contacts.len() - 1, 1.0)
+    let p = 0.5 + 0.5 * u
+    if p <= rest.duty { return from }
+    if p >= 1.0 { return flat }
+    let foot = rest.swing(p, flat.at.sub(from.at).length(), 0.0, 0.0)
+    let s = smooth((p - rest.duty) / (1.0 - rest.duty))
+    let at = from.at.add(flat.at.sub(from.at).mul(s))
+    let (sin, cos) = std.f64.sin_cos(foot.pitch * DEGREE)
+    at.y = foot.up - (rest.sheet.ball_fwd - rest.sheet.ankle_fwd) * sin + rest.sheet.ankle_up * cos
+    PrintPose { at, pitch: foot.pitch, toe: foot.toe, stands: false }
+}
+
+// RUN-7/8. Time the opposing arms and pelvic rotation to the pressure
+// clock. The arm going back covers 69 degrees on the first sprint step.
+pub fn RunSequence.moment(seq: RunSequence, time: f64) -> Moment {
+    let gait: view RunGait = seq.gait
+    let sheet = gait.sheet
+    let i = seq.plan.index(time)
+    let mark = seq.plan.contacts[i]
+    let end = seq.plan.duration()
+    let now = std.f64.min(end, time)
+    let t = now - mark.time
+    let u = std.f64.clamp(t / mark.contact, 0.0, 1.0)
+    let coast = if mark.flight > 0.0 { std.f64.max(0.0, (t - mark.contact) / mark.flight) } else { 0.0 }
+    let phase = i.to_f64() / 2.0 + u * gait.duty + coast * (0.5 - gait.duty)
+    let returning = seq.plan.braking && time >= end
+    let recovery = std.f64.clamp((time - end) * 2.0 / seq.rest.period, 0.0, 1.0)
+    let running = if seq.plan.braking { 1.0 - smooth(recovery) } else { smooth(time / seq.plan.contacts[0].contact) }
+    let z = mark.advance(now)
+    let root = Point { z }
+    let axis = hip_yaw(phase) * DEGREE * running
+    let hip_axis = LEFT.rotate(UP, axis)
+    let feet: Vec<PrintPose> = []
+    for k in 0..2 {
+        let active = k == i % 2
+        let side = SIDES[k].0
+        let at = if returning {
+            if active { seq.recover(side, z, recovery) } else { seq.flat(side, z) }
+        } else if active && t < mark.contact { seq.on_ground(i, u) }
+        else { seq.free(i + (if active { 2 } else { 1 }), now, z) }
+        feet.push(at)
+    }
+    let full = sheet.thigh + sheet.shank
+    let height = seq.rise(i, now)
+    if returning {
+        let target = walk_rise(Point { y: -sheet.ankle_up, z: HIP_AHEAD * sheet.height }, walk_leg_length(sheet, seq.rest.knee(0.0)))
+        height = lerp(height, target, smooth(recovery))
+    }
+    for k in 0..2 {
+        if !feet[k].stands { continue }
+        let delta = root.add(hip_axis.mul(SIDES[k].0 * sheet.hip_half)).sub(feet[k].at)
+        height = std.f64.min(height, walk_rise(delta, full * walk_soft_reach(MAX_REACH)))
+    }
+    let pelvis = root.add(UP.mul(height))
+    let legs: Vec<LegPose> = []
+    for k in 0..2 {
+        let hip = pelvis.add(hip_axis.mul(SIDES[k].0 * sheet.hip_half))
+        let foot = feet[k]
+        let bent = two_bone(hip, foot.at, sheet.thigh, sheet.shank, FWD)
+        legs.push(LegPose { hip, knee: bent.middle, ankle: bent.end, pitch: foot.pitch, toe: foot.toe, stands: foot.stands, miss: bent.error })
+    }
+    let next = if i + 1 < seq.plan.contacts.len() { seq.plan.contacts[i + 1].lean } else { mark.lean_off }
+    let lean = lerp(lerp(mark.lean, mark.lean_off, smooth(u)), next, smooth(coast)) * (1.0 - smooth(recovery)) * DEGREE
+    let trunk = UP.mul(std.f64.cos(lean)).add(FWD.mul(std.f64.sin(lean)))
+    let chest = pelvis.add(trunk.mul(sheet.spine))
+    let shoulder_axis = LEFT.rotate(UP, -axis)
+    let arms: Vec<ArmPose> = []
+    let range = if seq.plan.braking { ARM_RANGE } else { lerp(69.0, ARM_RANGE, smooth(phase * 2.0 - 2.0)) }
+    let out = if seq.plan.braking { seq.rest.sheet.arm_hang_out } else { lerp(seq.rest.sheet.arm_hang_out, sheet.arm_hang_out, running) }
+    for (side, shift) in SIDES {
+        let swing = (ARM_CENTRE - range / 2.0 * std.f64.cos(std.f64.TAU * (phase + shift))) * running
+        let elbow = ELBOW_CENTRE + ELBOW_SWING * std.f64.cos(std.f64.TAU * (phase + shift - ELBOW_PHASE))
+        let bend = lerp(seq.rest.mean("elbow_flex"), elbow, running) * DEGREE
+        let upper = arm_direction(swing * DEGREE, out * DEGREE, side)
+        let shoulder = chest.add(shoulder_axis.mul(side * sheet.shoulder_half))
+        let middle = shoulder.add(upper.mul(sheet.upper_arm))
+        arms.push(ArmPose { shoulder, elbow: middle, wrist: middle.add(upper.rotate(upper.cross(FWD).unit(), bend).mul(sheet.forearm)), upper, elbow_bend: bend })
+    }
+    Moment { root, pelvis, hip_axis, shoulder_axis, trunk, spine: pelvis.add(trunk.mul(sheet.spine * SPINE_POINT)), chest, head: chest.add(UP.mul(sheet.neck_head)), legs: move legs, arms: move arms }
+}

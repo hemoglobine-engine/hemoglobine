@@ -1,6 +1,11 @@
 namespace studio
 
 @derive(std.Json) priv struct RunRequest { kind: str, action: str, facing: str, speed: f64 }
+@derive(std.Json) priv struct PressureControls {
+    rate: f64, contact: f64, period: f64
+    strikes: Vec<compendium_run.Moment> = []
+    releases: Vec<compendium_run.Moment> = []
+}
 
 // MOVE-4, MOVE-6. From rest, complete a stepping turn if requested.
 // Then let the same RUN-1 load transfer as the live animator take over.
@@ -22,14 +27,63 @@ priv fn run_start(rig: armature.Skeleton, mut body: compendium_run.Body, table: 
     move recording
 }
 
+priv fn timed_run(rig: armature.Skeleton, mut body: compendium_run.Body, table: str, name: str, request: RunRequest, yaw: f64, folder: str) -> WalkRecording needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let rest = body.walk_gait(0.0, table)?
+    let rate = LEAST_RATE * 2.0
+    let passage = begin_action(body, mut rest, name, 0.0, yaw, rate)?
+    let recording = move passage.recording
+    let origin = recording.clip.roots[recording.clip.count - 1]
+    let sprint = request.speed > 5.0
+    let run = compendium_run.Body.of(rig, true)?
+    let gait = compendium_run.RunGait.new(request.speed, run.sheet, compendium_run.Tables.load(table)?, sprint)?
+    if sprint { run.clear_sprint(mut gait)? }
+    let braking = request.action == "stop"
+    let plan = if braking { compendium_run.RunApproach.stop(gait) } else { compendium_run.RunApproach.launch(gait) }
+    let sequence = compendium_run.RunSequence { plan: move plan, gait: move gait, rest: move rest }
+    sequence.balance()
+    let frames = std.f64.ceil(sequence.duration() * rate).to_u64()
+    let trace: Vec<compendium_run.Moment> = []
+    if braking {
+        recording.clip.roots = []
+        recording.clip.angles = []
+        recording.clip.contacts = []
+        recording.clip.count = 0
+        recording.planted = [.None; 2]
+    }
+    let first: u64 = if braking { 0 } else { 1 }
+    for i in first..=frames {
+        let time = std.f64.min(sequence.duration(), i.to_f64() / rate)
+        let moment = sequence.moment(time)
+        let angles = rig.angles_of(run.sequence_pose(moment))
+        let local = animation.Root { z: -moment.root.z.to_f32() }
+        local.inverse().place(rig, mut angles)
+        recording.record_pose(origin.mul(local), angles, [moment.legs[0].stands, moment.legs[1].stands])
+        trace.push(move moment)
+    }
+    if flag("--trace") {
+        let data = PressureControls { rate, contact: sequence.gait.contact, period: sequence.gait.period }
+        for mark in sequence.plan.contacts {
+            data.strikes.push(sequence.moment(mark.time))
+            data.releases.push(sequence.moment(mark.time + mark.contact))
+        }
+        std.sys.write_text("$folder/$name.controls.json", std.json.encode(data))?
+        std.sys.write_text("$folder/$name.plan.json", std.json.encode(trace))?
+        std.sys.write_text("$folder/$name.rig.json", std.json.encode(sequence.gait.sheet))?
+        std.sys.write_text("$folder/$name.contacts.json", std.json.encode(sequence.plan))?
+    }
+    move recording
+}
+
 fn compile_run_action(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
     let request: RunRequest = data_tables.load(path)?
     let yaw = facing_angle(request.facing, name)?
-    if request.action != "start" || request.speed < 2.4 || request.speed > 5.0 {
+    if (request.action != "start" && request.action != "stop") || (request.action == "stop" && yaw != 0.0) || request.speed < 2.4 {
         fail data_tables.make_error("$name: inconsistent running action")
     }
     let body = compendium_run.Body.of(rig)?
-    let recording = run_start(rig, mut body, table, name, request.speed, yaw)?
+    let recording = if request.action == "start" && request.speed <= 5.0 {
+        run_start(rig, mut body, table, name, request.speed, yaw)?
+    } else { timed_run(rig, mut body, table, name, request, yaw, folder)? }
     let made: view animation.Clip = recording.clip
     std.sys.Stdio.eprintln("$name: ${made.count} frames, ${made.events.len()} footfalls")
     let (overlaps, only_hip_caps) = body.capsule_report(made)
