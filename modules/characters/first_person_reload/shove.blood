@@ -1,0 +1,234 @@
+namespace first_person_reload
+
+// USE-7. Two flat palms and two supplied target normals. The scene
+// contains no body displacement, stiffness or collision geometry.
+pub fn PalmSource.chest(s: PalmSource) -> (armature.Transform, armature.Transform) fails { data_tables.DataError } {
+    let l = math.Vec3.new(s.lnx, s.lny, s.lnz)
+    let r = math.Vec3.new(s.rnx, s.rny, s.rnz)
+    if s.left != "victim.chest_left" || s.right != "victim.chest_right" || l.length_sq() == 0.0 || r.length_sq() == 0.0 {
+        fail data_tables.make_error("USE-7: missing pair of chest sites")
+    }
+    (armature.Transform { p: math.Vec3.new(s.lx, s.ly, s.lz), q: armature.frame_of(l, math.Vec3.Y) },
+     armature.Transform { p: math.Vec3.new(s.rx, s.ry, s.rz), q: armature.frame_of(r, math.Vec3.Y) })
+}
+
+priv const PUSH_TOUCH: f32 = COVER_REACH // UPPER-8. Everyday reach, long end
+priv const PUSH_HOLD: f32 = 0.1 // USE-4. Contact pause, no motion of either site
+priv const PUSH_LEAVE: f32 = PUSH_TOUCH + PUSH_HOLD
+priv const PUSH_TIME: f32 = PUSH_LEAVE + COVER_REACH
+
+// UPPER-8. The hand opens on the way. HAND-11 [U18]. Release
+// the fingers 20 ms apart, back to the hanging angles of UPPER-9.
+priv fn open_palm(hand: compendium_hand.Hand, rig: armature.Skeleton, time: f32, mut angles: [f32]) {
+    let digits = hand.relaxed()
+    let open = [14.0f32, 24.0, 28.0]
+    for i in 1..5 {
+        let delay = 0.02 * (i - 1).to_f32()
+        let share = if time <= PUSH_LEAVE { reach_share(time / (0.81 * PUSH_TOUCH)) }
+            else { 1.0 - minimum_jerk((time - PUSH_LEAVE - delay) / 0.38) }
+        for k in 0..3 { digits.flex[i][k] = (digits.flex[i][k] - open[k]) * (1.0 - share) }
+    }
+    hand.write(rig, digits, mut angles)
+}
+
+@derive(Copy) priv struct PushHand {
+    site: armature.Transform, limb: u64, palm: u32, rest: compendium_hand.Frame
+}
+
+// HAND-2/5. The two palms can reach their sites individually yet
+// their fingertips can pass through each other. Require a separating
+// plane through the midpoint of the sites. Use every measured bone.
+priv fn PushHand.separate(h: PushHand, hand: compendium_hand.Hand, pose: armature.Pose, mid: math.Vec3) -> bool {
+    let side = h.site.p.sub(mid).normalize_or_zero()
+    for digit in hand.digits { for shape in digit.shapes {
+        let own = pose.global[shape.bone.to_u64()]
+        if own.point(shape.a).sub(mid).dot(side) < shape.ra || own.point(shape.b).sub(mid).dot(side) < shape.rb { return false }
+    } }
+    true
+}
+
+priv fn PushHand.solve(h: PushHand, body: compendium_run.Body, mut arms: Arms, mut angles: [f32], mut pose: armature.Pose, palm: armature.Transform, t: f32) -> (f32, f32) {
+    let rig: view armature.Skeleton = body.rig
+    let limb: view armature.Limb = rig.limbs[h.limb]
+    let shoulder = pose.global[limb.root.to_u64()].p
+    let start = pose.global[limb.end.to_u64()]
+    let share = if t <= PUSH_LEAVE { reach_share(t / PUSH_TOUCH) }
+        else { 1.0 - reach_share((t - PUSH_LEAVE) / COVER_REACH) }
+    let target = reach_arc(start, palm, shoulder, share)
+    if t > PUSH_LEAVE {
+        // HAND-11. The wrist relaxes before the arm finishes its return.
+        let relax = minimum_jerk((t - PUSH_LEAVE) / 0.48)
+        // Transport both wrist frames to the current arm direction.
+        // A blend in world space bends the wrist before the elbow
+        // can follow the return and reaches the forearm twist stop.
+        let line = target.p.sub(shoulder).normalize_or_zero()
+        let out = math.Quat.from_rotation_arc(palm.p.sub(shoulder).normalize_or_zero(), line).mul(palm.q)
+        let home = math.Quat.from_rotation_arc(start.p.sub(shoulder).normalize_or_zero(), line).mul(start.q)
+        target.q = out.slerp(home, relax).normalize_or_identity()
+    }
+    let miss = arms.reach(rig, h.limb, mut angles, mut pose, target, THRUST_STEP)
+    let wrist = h.rest.at(pose.global[limb.end.to_u64()])
+    (miss, wrist.wrist_angles(shoulder, pose.global[limb.joint.to_u64()].p).strain())
+}
+
+// USE-5. Test the measured arm lengths for both hands at the same
+// stance. USE-3. Minimise the worst strain over each entire trip.
+priv struct PushProbe {
+    reached: u64 = 0, clear: u64 = 0, least: f32 = std.f32.INFINITY
+    last: u64 = 0, miss: f32 = 0.0, strain: f32 = 0.0, extent: f32 = 0.0, arm_clear: bool = false, smooth: bool = false
+}
+
+priv fn PushHand.fit(h: PushHand, body: compendium_run.Body, bases: [Vec<f32>], place: animation.Root, mut arms: Arms, hand: compendium_hand.Hand, mid: math.Vec3, mut probe: PushProbe) -> Option<armature.Transform> {
+    let rig: view armature.Skeleton = body.rig
+    let limb: view armature.Limb = rig.limbs[h.limb]
+    let length = arm_length(rig, limb)
+    let pose = rig.rest_pose()
+    let cost = std.f32.INFINITY
+    let best: Option<armature.Transform> = .None
+    let touch = std.f32.round(PUSH_TOUCH * THRUST_RATE).to_u64()
+    let leave = std.f32.round(PUSH_LEAVE * THRUST_RATE).to_u64()
+    for i in 0..72 {
+        let roll = std.f32.PI * i.to_f32() / 36.0 // use.py stand angular grid
+        let goal = fixed_palm(h.site, rig.sites[h.palm.to_u64()].local.p, h.rest, roll)
+        let fits = true
+        let worst = 0.0f32
+        for index in [touch, leave, touch / 2, leave + touch / 2] {
+            let angles = bases[index].clone()
+            place.place(rig, mut angles)
+            rig.apply(angles, mut pose)
+            if index == touch || index == leave {
+                let share = goal.p.distance(pose.global[limb.root.to_u64()].p) / length
+                if share < 0.80 || share > 0.90 { fits = false; break }
+                if index == touch { probe.reached += 1 }
+            }
+            let (off, strain) = h.solve(body, mut arms, mut angles, mut pose, goal, index.to_f32() * THRUST_STEP)
+            worst = std.f32.max(worst, strain)
+            if index == touch {
+                rig.apply(angles, mut pose)
+                if !h.separate(hand, pose, mid) { fits = false; break }
+            }
+            if index == touch && off <= EXACT && thrust_clear(body, pose, arms, h.limb) {
+                probe.clear += 1
+                probe.least = std.f32.min(probe.least, strain)
+            }
+            if off > EXACT || worst >= cost || worst > 1.0 || !thrust_clear(body, pose, arms, h.limb) { fits = false; break }
+        }
+        if !fits { continue }
+        arms.playing = true
+        let path = ArmPath {}
+        for index in 0..bases.len() {
+            let angles = bases[index].clone()
+            place.place(rig, mut angles)
+            rig.apply(angles, mut pose)
+            let (off, strain) = h.solve(body, mut arms, mut angles, mut pose, goal, index.to_f32() * THRUST_STEP)
+            worst = std.f32.max(worst, strain)
+            let smooth = path.clear(index, pose.global[limb.joint.to_u64()].p)
+            rig.apply(angles, mut pose)
+            let clear = thrust_clear(body, pose, arms, h.limb) && h.separate(hand, pose, mid)
+            if index >= probe.last {
+                probe.last = index
+                probe.miss = off
+                probe.strain = strain
+                probe.extent = arms.longest
+                probe.arm_clear = clear
+                probe.smooth = smooth
+            }
+            if !smooth || off > EXACT || worst >= cost || worst > 1.0 || arms.error > EXACT || arms.longest > REACH_SHARE || !clear {
+                fits = false; break
+            }
+        }
+        arms.playing = false
+        arms.left_swing = compendium_hand.Swing {}
+        arms.right_swing = compendium_hand.Swing {}
+        arms.error = 0.0
+        arms.longest = 0.0
+        if fits { best = .Some(goal); cost = worst }
+    }
+    best
+}
+
+priv fn push_fit(body: compendium_run.Body, bases: [Vec<f32>], mut arms: Arms, l: PushHand, r: PushHand, left: compendium_hand.Hand, right: compendium_hand.Hand) -> (animation.Root, armature.Transform, armature.Transform) fails { data_tables.DataError } {
+    let p = PushProbe {}
+    let at = l.site.p.lerp(r.site.p, 0.5)
+    // use.py stand. Face the midpoint, first along the scene normal.
+    let front = l.site.turn(math.Vec3.NEG_Z).add(r.site.turn(math.Vec3.NEG_Z))
+    let yaw = std.f32.atan2(front.x, front.z)
+    for j in 0..=25 {
+        let distance = 0.03 * (30 - j).to_f32()
+        let place = animation.Root { x: at.x + std.f32.sin(yaw) * distance, z: at.z + std.f32.cos(yaw) * distance, yaw }
+        let .Some(a) = l.fit(body, bases, place, mut arms, left, at, mut p) else { continue }
+        let .Some(b) = r.fit(body, bases, place, mut arms, right, at, mut p) else { continue }
+        return (place, a, b)
+    }
+    fail data_tables.make_error("USE-7: ${p.reached} in range, ${p.clear} clear at contact, min strain ${p.least}. Last frame ${p.last}, error ${p.miss}, strain ${p.strain}, reach ${p.extent}, clear ${p.arm_clear}, smooth ${p.smooth}")
+}
+
+fn shove(kit: authoring.Kit, source: PalmSource, table: str, clear: (armature.Pose) -> bool) -> Palms needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let (l, r) = (kit.hand("l")?, kit.hand("r")?)
+    let arms = Arms.of(rig, l, r)?
+    let left = compendium_hand.Hand.of(rig, "l")?
+    let right = compendium_hand.Hand.of(rig, "r")?
+    let (a, b) = source.chest()?
+    let first = PushHand { site: a, limb: arms.left, palm: rig.hands[l].palm, rest: left.rest }
+    let second = PushHand { site: b, limb: arms.right, palm: rig.hands[r].palm, rest: right.rest }
+    let count = std.f32.round(PUSH_TIME * THRUST_RATE).to_u64() + 1
+    let bases: Vec<Vec<f32>> = []
+    // UPPER-7, USE-7. One full fore/aft sway peaking in contact.
+    // Stay midway through the support transfer for a two-handed push.
+    let stand = compendium_run.Standing { sway: 0.75, sway_hz: 1.0 / PUSH_TIME.to_f64() }
+    let mid = (compendium_run.STANDING_SECONDS / 2.0 - 7.5) / (2.0 * compendium_run.STANDING_SECONDS)
+    stand.support = mid
+    let knee = stand.push_knee(body, gait)?
+    for i in 0..count {
+        stand.support = mid
+        let angles = rig.angles_of(stand.braced(body, gait, knee)?)
+        open_palm(left, rig, i.to_f32() * THRUST_STEP, mut angles)
+        open_palm(right, rig, i.to_f32() * THRUST_STEP, mut angles)
+        bases.push(move angles)
+        stand.advance(THRUST_STEP.to_f64())
+    }
+    let (place, lhs, rhs) = push_fit(body, bases, mut arms, first, second, left, right)?
+    let clip = animation.Clip {
+        name: source.kind.clone(), skeleton: rig.name.clone(), loops: false, step: THRUST_STEP, width: rig.dofs.len(), count
+        angles: [], roots: [], held: []
+        events: [animation.Event { name: "contact", time: PUSH_TOUCH }, animation.Event { name: "release", time: PUSH_LEAVE }]
+        contacts: [animation.Contact { foot, from: 0.0, to: PUSH_TIME } for foot in [0u32, 1u32]]
+    }
+    let pose = rig.rest_pose()
+    let (gap, error, worst) = (0.0f32, 0.0f32, 0.0f32)
+    let (crossing, skin): (u64, u64) = (0, 0)
+    let touch = std.f32.round(PUSH_TOUCH * THRUST_RATE).to_u64()
+    let leave = std.f32.round(PUSH_LEAVE * THRUST_RATE).to_u64()
+    arms.playing = true
+    for i in 0..count {
+        let angles = bases[i].clone()
+        place.place(rig, mut angles)
+        let time = i.to_f32() * THRUST_STEP
+        rig.apply(angles, mut pose)
+        for (h, goal) in [(first, lhs), (second, rhs)] {
+            let (miss, strain) = h.solve(body, mut arms, mut angles, mut pose, goal, time)
+            error = std.f32.max(error, miss)
+            worst = std.f32.max(worst, strain)
+            if !thrust_clear(body, pose, arms, h.limb) { crossing += 1 }
+            if i >= touch && i <= leave {
+                gap = std.f32.max(gap, rig.site_at(pose, h.palm).p.distance(h.site.p))
+            }
+        }
+        rig.apply(angles, mut pose)
+        if (i == 0 || i == touch || i + 1 == count) && !clear(pose) { skin += 1 }
+        for value in angles { clip.angles.push(value) }
+        clip.roots.push(animation.Root {})
+    }
+    let report: Vec<str> = [
+        "USE-7: flat palms, two chest contacts ${gap * 1000.0} mm, feet at ${place.x}, ${place.z}"
+        "FEET-1: deepest flat-foot brace $knee degrees. USE-5: working distance 80 to 90% of arm length (NO SOURCE)"
+        "UPPER-8: reach $PUSH_TOUCH s. USE-4: pause $PUSH_HOLD s. HAND-11: wrist 0.48 s, fingers 0.38 s, 20 ms stagger (NO SOURCE)"
+        "USE-3: peak strain $worst. UPPER-1/3: reach ${arms.longest * 100.0}%, wrist miss ${error * 1000.0} mm, $crossing forearm crossings, $skin endpoint digit crossings"
+        POLE_SOURCE
+    ]
+    let is_solved = crossing == 0 && worst <= 1.0 && arms.longest <= REACH_SHARE && error <= EXACT && arms.error < EXACT && gap <= PALM_SKIN && skin == 0
+    Palms { clip: move clip, report: move report, is_solved }
+}
