@@ -1,0 +1,193 @@
+namespace game_editor
+
+const PARTICLES: str = "particles"
+priv const CURVE_NAMES: [str; 3] = ["Size", "Opacity", "Glow"]
+priv const KEY_NAMES: [str; 3] = ["Birth", "Half-life", "Death"]
+
+struct ParticlePanel {
+    project: str = ""
+    path: str = "assets/effects/new.particles"
+    opened: str = ""
+    original: Option<Vec<u8>> = .None
+    curves: effects.ParticleCurves = effects.ParticleCurves {}
+    changed: bool = false
+    selected: u64 = 0
+    preview: str = "sparks"
+    time: f32 = 0.0
+    playing: bool = true
+}
+
+enum ParticleMsg { New, Open(str), Reset, Save, Apply, Path(str), Choose(u64), Key { index: u64, value: f32 }, Preview(str), Play, Time(f32) }
+
+fn particles_panel() -> Panel {
+    Panel { name: PARTICLES, place: .Right, label: { editor => if editor.panels.particles.changed { "Particles •" } else { "Particles" } }, draw: Editor.draw_particles, has_tab: .Some({ editor => editor.project.is_some() }), watch: .Some(Editor.watch_particles), tick: .Some(Editor.advance_preview) }
+}
+
+priv fn Editor.watch_particles(mut editor: Editor, bench: workbench.Workbench) {
+    let .Some(i) = editor.project else { return }
+    if editor.panels.particles.project == editor.projects[i].folder { return }
+    let root = editor.projects[i].folder.clone()
+    if editor.panels.particles.changed {
+        let previous = editor.panels.particles.clone()
+        editor.panels.particle_drafts.push(move previous)
+    }
+    if editor.panels.particle_drafts.find_index({ draft => draft.project == root }) is .Some(index) {
+        if (try { editor.panels.particle_drafts.remove(index)? }).ok() is .Some(draft) {
+            editor.panels.particles = move draft
+            return
+        }
+    }
+    editor.panels.particles = ParticlePanel { project: move root }
+}
+
+priv fn Editor.advance_preview(mut editor: Editor) {
+    if editor.is_open(PARTICLES) && editor.panels.particles.playing { editor.panels.particles.time = (editor.panels.particles.time + 0.1) % 10.0 }
+}
+
+priv fn ParticlePanel.selected_curve(panel: ParticlePanel) -> effects.LifeCurve {
+    match panel.selected { 0 => panel.curves.size, 1 => panel.curves.opacity, _ => panel.curves.glow }
+}
+
+priv fn ParticlePanel.set_key(mut panel: ParticlePanel, index: u64, value: f32) {
+    let curve = panel.selected_curve()
+    match index { 0 => { curve.start = value }, 1 => { curve.middle = value }, _ => { curve.end = value } }
+    match panel.selected { 0 => { panel.curves.size = curve }, 1 => { panel.curves.opacity = curve }, _ => { panel.curves.glow = curve } }
+    panel.changed = true
+}
+
+priv fn Editor.can_assign_curves(editor: Editor) -> bool {
+    let .Some(row) = editor.chosen_row() else { return false }
+    let .Some(item) = editor.panels.object.item else { return false }
+    row.fixture == .Some("emitter") && item.ids.len() == 1 && item.ids[0] == row.id && item.properties.any({ field => field.name == "curves" })
+}
+
+fn Editor.receive_particles(mut editor: Editor, bench: workbench.Workbench, move msg: ParticleMsg) needs { std.sys.Fs } {
+    let .Some(i) = editor.project else { return }
+    if editor.serves_agent || editor.is_headless { return editor.refuse("Only a person in the editor can change particle curves.") }
+    editor.watch_particles(bench)
+    match msg {
+        .Path(path) => {
+            editor.panels.particles.path = path.clone()
+            editor.panels.particles.changed = true
+        }
+        .Key { index, value } => editor.panels.particles.set_key(index, value)
+        .Choose(index) => { editor.panels.particles.selected = index }
+        .Preview(name) => { editor.panels.particles.preview = name.clone() }
+        .Play => { editor.panels.particles.playing = !editor.panels.particles.playing }
+        .Time(value) => {
+            editor.panels.particles.time = value
+            editor.panels.particles.playing = false
+        }
+        .New | .Open(_) | .Reset => {
+            if editor.panels.particles.changed && !(msg is .Reset) { return editor.refuse("Save or reset these curves first.") }
+            let path = if msg is .Open(file) { file.clone() } else if msg is .Reset { editor.panels.particles.opened.clone() } else { "" }
+            let panel = ParticlePanel { project: editor.projects[i].folder.clone() }
+            if path != "" {
+                if !levels.particle_path(path) { return editor.refuse("Choose a .particles or .particles.json file.") }
+                try {
+                    let bytes = std.sys.Fs.read("${panel.project}/$path")?
+                    panel.curves = effects.ParticleCurves.read(bytes)?
+                    panel.original = .Some(move bytes)
+                } catch {
+                    effects.CurveError { message } => return editor.refuse("$path: $message")
+                    std.sys.IoError { kind, .. } => return editor.refuse("$path: ${kind.message()}")
+                }
+                panel.path = path.clone()
+                panel.opened = path.clone()
+            }
+            editor.panels.particles = move panel
+            editor.open_panel(PARTICLES)
+        }
+        .Save => {
+            if editor.asset_edit_problem() is .Some(reason) { return editor.refuse(reason) }
+            let panel: view ParticlePanel = editor.panels.particles
+            if panel.curves.problem() is .Some(reason) { return editor.refuse(reason) }
+            let path = panel.path.clone()
+            if !levels.particle_path(path) { return editor.refuse("Choose a project path such as assets/effects/fire.particles.") }
+            let before = if path == panel.opened { panel.original.clone() } else { Option<Vec<u8>>.None }
+            let bytes = std.bytes.of_str("${std.json.encode(panel.curves)}\n")
+            if bench.write_asset(editor.projects[i], path, before, bytes) is .Some(reason) { return editor.refuse(reason) }
+            editor.panels.particles.original = .Some(move bytes)
+            editor.panels.particles.opened = path.clone()
+            editor.panels.particles.changed = false
+            editor.say("Saved $path")
+        }
+        .Apply => {
+            if !editor.can_assign_curves() { return editor.refuse("Select one emitter in the level.") }
+            if editor.panels.particles.changed || editor.panels.particles.opened == "" { return editor.refuse("Save the curves before attaching them to an emitter.") }
+            let path = editor.panels.particles.opened.clone()
+            editor.receive_object(.EditItem { name: "curves", text: move path })
+            editor.receive_object(.CommitItem("curves"))
+        }
+    }
+}
+
+priv fn Editor.draw_particles(editor: Editor, mut v: ui.View<Msg>) {
+    let panel: view ParticlePanel = editor.panels.particles
+    let width = editor.right_width - 21.0
+    let spec = field_style(mut v, panel.path, true)
+    v.field("path", "Particle curves", panel.path, spec) { move path => .Particles(.Path(move path)) }
+    v.row("file", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+        text_button(mut v, "new", "New", .Plain, .Particles(.New), .Fill)
+        text_button(mut v, "reset", "Reset", .Plain, .Particles(.Reset), .Fill)
+        text_button(mut v, "save", if panel.opened != "" && panel.opened != panel.path { "Save copy" } else { "Save" }, .Strong, .Particles(.Save), .Fill)
+    }
+    let size = ui.Size { w: width, h: 138.0 }
+    v.canvas("preview", size) { mut canvas, _ => panel.draw_preview(mut canvas, size) }
+    v.row("preview-kind", ui.Box { h: .Hug, gap: 3.0 }) { mut v => for kind in ["sparks", "dust", "smoke"] {
+        text_button(mut v, kind, titled(kind), if panel.preview == kind { .Strong } else { .Plain }, .Particles(.Preview(kind.clone())), .Fill)
+    } }
+    text_button(mut v, "play", if panel.playing { "Pause preview" } else { "Play preview" }, .Plain, .Particles(.Play), .Fill)
+    ui.kit.slider(mut v, "time", "Preview time", panel.time, ui.kit.SliderSpec { min: 0.0, max: 10.0, step: 0.01, width }, .Dark) { time => .Particles(.Time(time)) }
+    v.row("curves", ui.Box { h: .Hug, gap: 3.0 }) { mut v => for i in 0..3u64 {
+        text_button(mut v, CURVE_NAMES[i], CURVE_NAMES[i], if panel.selected == i { .Strong } else { .Plain }, .Particles(.Choose(i)), .Fill)
+    } }
+    let curve = panel.selected_curve()
+    let keys = [curve.start, curve.middle, curve.end]
+    let peak = std.f32.max(1.0, std.f32.max(curve.start, std.f32.max(curve.middle, curve.end)))
+    v.canvas("plot", ui.Size { w: width, h: 64.0 }) { mut canvas, _ =>
+        canvas.line(point((4.0, 59.0)), point((width - 4.0, 59.0)), stroke(QUIET, 1.0, 0.5))
+        for i in 0..3u64 {
+            let x = 4.0 + i.to_f32() * (width - 8.0) * 0.5
+            let y = 59.0 - keys[i] * 54.0 / peak
+            if i > 0 { canvas.line(point((x - (width - 8.0) * 0.5, 59.0 - keys[i - 1] * 54.0 / peak)), point((x, y)), stroke(0xefaa61, 2.0)) }
+            canvas.arc(point((x, y)), 2.0, 0.0, std.f32.TAU, stroke(INK, 2.0))
+        }
+    }
+    for i in 0..3u64 {
+        let limit = if panel.selected == 1 { 1.0f32 } else { 16.0 }
+        let title = "${KEY_NAMES[i]} · ${format.decimal(keys[i], 2)}"
+        ui.kit.slider(mut v, KEY_NAMES[i], title, keys[i], ui.kit.SliderSpec { min: 0.0, max: limit, step: 0.01, width }, .Dark) { value => .Particles(.Key { index: i, value }) }
+    }
+    if editor.can_assign_curves() { text_button(mut v, "apply", "Use on selected emitter", .Strong, .Particles(.Apply), .Fill) }
+    else { note(mut v, "target", "Choose an emitter to assign the saved curves. The preview preset stays here.") }
+}
+
+// The same seeded burst is sampled at each preview time. Scrubbing and playing agree.
+priv fn ParticlePanel.draw_preview(panel: ParticlePanel, mut canvas: ui.canvas.Ctx, size: ui.Size) {
+    let spark = panel.preview == "sparks"
+    let kind = effects.ParticleKind.preset(panel.preview, 1.5, 0.07, 0.8)
+    let random = rand.Pcg.new(37)
+    let burst = effects.Particles.new([kind], 32)
+    for _ in 0..32 { burst.emit(0, math.Vec3.ZERO, .None, mut random) }
+    for i in 0..burst.all.len() {
+        let fleck = burst.all[i]
+        let fraction = (panel.time / fleck.lifetime + i.to_f32() / burst.all.len().to_f32()) % 1.0
+        let age = fraction * fleck.lifetime
+        let at = fleck.position_at(kind, age)
+        if at.y < -kind.max_drop { continue }
+        let scale = if spark { 69.0f32 } else { 95.0 }
+        let base = if spark { 0.24f32 } else if panel.preview == "smoke" { 0.9 } else { 0.58 }
+        let x = size.w * 0.5 + at.x * scale
+        let y = size.h * base - at.y * scale
+        let alpha = panel.curves.opacity.sample(fraction) * std.f32.min(1.0, (1.0 - fraction) / kind.fade_fraction)
+        let brightness = panel.curves.glow.sample(fraction)
+        let width = fleck.width * scale * panel.curves.size.sample(fraction)
+        if x < 0.0 || x > size.w || y < 0.0 || y > size.h || width <= 0.0 || alpha <= 0.0 || brightness <= 0.0 { continue }
+        let tip = at.sub(fleck.velocity_at(kind, age).normalize_or_zero().scale(kind.tail_length))
+        let tail = if spark { point((size.w * 0.5 + tip.x * scale, size.h * base - tip.y * scale)) } else { point((x + 0.1, y)) }
+        let rgb: u32 = if spark { 0xffca78 } else if panel.preview == "smoke" { 0xb6c0cc } else { 0xc0ac92 }
+        if brightness > 1.0 { canvas.line(tail, point((x, y)), stroke(rgb, width * 1.9, alpha * std.f32.min(0.5, (brightness - 1.0) * 0.08))) }
+        canvas.line(tail, point((x, y)), stroke(rgb, width, alpha * std.f32.min(1.0, brightness)))
+    }
+}
