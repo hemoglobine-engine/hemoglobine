@@ -52,12 +52,42 @@ priv fn Visibility.resize(mut visibility: Visibility, gpu: platform.Gpu, source:
     visibility.depth = .Some(DepthLevels { image, levels })
 }
 
-// A plain batch takes one index range. Materials may split that range or
-// change the pipeline. Those draws supply the first depth along with small sets.
-fn Renderer.can_compact(renderer: Renderer, call: DrawCall) -> bool {
-    if call.instance_count < ROWS_PER_BLOCK { return false }
-    let entry: view ModelEntry = renderer.entries[call.level.model]
-    entry.materials.is_empty() && !entry.model.has_textures()
+// Each indirect command describes one complete LOD index range. A masked,
+// blended or multi-material surface stays in the ordinary draw path.
+@derive(Copy) enum CompactSurface { Plain, Textured(u64), Material }
+
+fn Renderer.compact_surface(renderer: Renderer, call: DrawCall) -> Option<CompactSurface> {
+    let level = call.level
+    if call.instance_count < ROWS_PER_BLOCK || level.index_count == 0 { return .None }
+    let entry: view ModelEntry = renderer.entries[level.model]
+    if !entry.materials.is_empty() {
+        if entry.materials.len() != 1 || entry.materials[0].kind != .Solid || entry.buffers.materials.is_none() { return .None }
+        let range = entry.model.material_range(level.lod, 0)
+        if entry.first_index + range.first_index != level.first_index || range.index_count != level.index_count { return .None }
+        return .Some(.Material)
+    }
+    if !entry.model.has_textures() { return .Some(.Plain) }
+    // Legacy ranges include empty entries for pictures absent from this LOD.
+    let ranges = entry.model.ranges_per_lod()
+    let surface: Option<CompactSurface> = .None
+    for number in level.lod * ranges..(level.lod + 1) * ranges {
+        let range = entry.model.texture_ranges[number]
+        if range.index_count == 0 { continue }
+        if surface.is_some() || entry.first_index + range.first_index != level.first_index || range.index_count != level.index_count { return .None }
+        if range.texture is .Some(texture) {
+            if texture >= entry.textures.len() || entry.buffers.texture_coordinates.is_none() { return .None }
+            surface = .Some(.Textured(texture))
+        } else { surface = .Some(.Plain) }
+    }
+    surface
+}
+
+// Both passes use the same partition. Keep the first block in the direct
+// pass when the first draw qualifies, so even a single large batch supplies
+// depth. A prefix preserves the draw's instance order. No source for its size.
+fn Renderer.direct_rows(renderer: Renderer, call: DrawCall) -> u64 {
+    if renderer.compact_surface(call).is_none() { return call.instance_count }
+    if call.first_instance == 0 { ROWS_PER_BLOCK } else { 0 }
 }
 
 pub fn Visibility.active(visibility: Visibility) -> bool { !visibility.batches.is_empty() }
@@ -70,9 +100,10 @@ pub fn Visibility.prepare(mut visibility: Visibility, renderer: Renderer, gpu: p
     let candidates: u64 = 0
     for call in draws.draw_calls {
         visibility.offsets.push(visibility.batches.len() / 4)
-        if !renderer.can_compact(call) { continue }
-        let first = call.first_instance
-        let end = first + call.instance_count
+        let direct = renderer.direct_rows(call)
+        if direct == call.instance_count { continue }
+        let first = call.first_instance + direct
+        let end = call.first_instance + call.instance_count
         while first < end {
             let count = std.num.min(BATCH_ROWS, end - first)
             visibility.batches.push(first.to_u32())
@@ -81,7 +112,7 @@ pub fn Visibility.prepare(mut visibility: Visibility, renderer: Renderer, gpu: p
             visibility.batches.push(call.level.index_count.to_u32())
             first += count
         }
-        candidates += call.instance_count
+        candidates += call.instance_count - direct
     }
     let groups = visibility.batches.len() / 4
     if candidates < MIN_OCCLUSION_ROWS || candidates == draws.visible_instances.len() || groups > MAX_GROUPS {
