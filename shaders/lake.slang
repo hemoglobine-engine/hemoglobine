@@ -62,3 +62,76 @@ float4 lake_fs(LakeFragment in) : SV_Target {
     float4 color = float4(body * cover * (1 - mirror) * shore + shine * shore, opacity);
     return fogged(float4(misted(in.world, color), color.a), in.world);
 }
+
+// The same periodic field displaces vertices and gives the fragment its normal.
+[shader("vertex")]
+LakeFragment wave_lake_vs(uint vertex_id : SV_VulkanVertexID) {
+    float4 p = vertices[vertex_id].position;
+    float displacement = sample_tile_base(wave_map, p.xz * optics.absorption.w).z * smoothstep(0.0, 0.5, p.w);
+    float3 world = p.xyz + float3(0, displacement, 0);
+    return { to_clip(world), world, p.w + displacement };
+}
+
+// Trace to the estimated bed, then use the opaque depth there to shorten the
+// underwater path against submerged objects. Reject foreground silhouettes
+// and screen edges instead of smearing them into the lake.
+[ForceInline] float3 through_water(LakeFragment surface, float3 ray, out float path) {
+    float2 here = surface.position.xy * view.size.zw;
+    float from_eye = view_depth(surface.world);
+    path = surface.depth / max(-ray.y, 0.05);
+    float4 projected = to_clip(surface.world + path * ray);
+    float2 uv = projected.xy / max(projected.w, 1e-5) * float2(0.5, -0.5) + 0.5;
+    float2 edge = min(uv, 1 - uv);
+    uv = lerp(here, uv, smoothstep(0.0, 0.04, min(edge.x, edge.y)) * step(0.0, projected.w));
+    float stored = bed_depth[min(uint2(uv * view.size.xy), uint2(view.size.xy) - 1)];
+    float depth = view.near_distance / max(stored, 1e-7);
+    if (depth <= from_eye || stored <= 0) {
+        uv = here;
+        stored = bed_depth[uint2(surface.position.xy)];
+        depth = view.near_distance / max(stored, 1e-7);
+    }
+    if (stored > 0) path = min(path, max(0, depth - from_eye) / max(-dot(ray, view.back.xyz), 0.05));
+    return sample_linear(bed_color, uv).rgb;
+}
+
+[shader("fragment")]
+float4 wave_lake_fs(LakeFragment in) : SV_Target {
+    if (in.depth <= 0) discard;
+    float3 to_eye = normalize(view.eye.xyz - in.world);
+    float2 uv = in.world.xz * optics.absorption.w;
+    float4 wave = sample_repeating(wave_map, uv, view.texture_bias);
+    float pixel_size = distance(in.world, view.eye.xyz) / (view.pixels_per_meter_at_1m * max(abs(to_eye.y), 0.05));
+    float2 slope = wave.xy * smoothstep(0.0, 0.5, in.depth) + rain_ring_slope(in.world.xz, view.time, lake.rain, pixel_size);
+    float3 normal = normalize(float3(-slope.x, 1, -slope.y));
+    // Snell refraction from air to water and Schlick's Fresnel approximation.
+    float3 ray = refract(-to_eye, normal, 1.0 / 1.333);
+    float path;
+    float3 background = through_water(in, ray, path);
+    float mirror = 0.02 + 0.98 * pow(1 - saturate(dot(normal, to_eye)), 5.0);
+    float3 reflected = reflect(-to_eye, normal);
+    reflected.y = abs(reflected.y);
+    float open = sunlight(in.world, float3(0, 1, 0), view_depth(in.world)) * light_under_clouds(in.world);
+    float3 sun = sky_colors.sun.rgb * open;
+    float3 ambient = lerp(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6);
+    float3 light = ambient + sun * saturate(view.sun.y);
+    // Beer-Lambert attenuation. No source for the artistic foam thresholds or
+    // for this shallow-water approximation of focused sunlight at the bed.
+    float density = path / max(lake.clear_depth, 1e-3);
+    float3 kept = exp(-max(0, optics.absorption.rgb) * density);
+    float3 body = to_linear(lerp(lake.deep_color.rgb, lake.shallow_color.rgb, exp(-density))) * light;
+    float3 shine = sky_to(reflected) * mirror + sun * gloss(normal, to_eye, view.sun.xyz, 0.12 + 0.2 * length(lake.wind.xy)) * saturate(dot(normal, view.sun.xyz));
+    float focus = max(0, 1 / max(0.25, 1 + 0.25 * path * wave.w) - 1);
+    background *= 1 + focus * optics.caustics * open * saturate(view.sun.y) * exp(-density);
+    float shore = smoothstep(0.0, 0.08, in.depth);
+    float wash = 1 - smoothstep(0.06, 0.45, in.depth);
+    float crest = smoothstep(0.55, 1.8, -wave.w) * smoothstep(0.02, 0.12, wave.z);
+    float bubbles = noise2(in.world.xz * 9 + 2 * slope + view.time * 0.4);
+    float foam = saturate(optics.foam * (wash + crest) * smoothstep(0.18, 0.75, bubbles));
+    float3 water = lerp(body * (1 - kept) * (1 - mirror) + shine, 0.8 * light, foam);
+    float3 transmitted = kept * ((1 - mirror) * (1 - foam));
+    // Opaque light already includes atmospheric haze. Add it only to the part
+    // that comes from the lake, and preserve premultiplied coverage at shore.
+    float weight = 1 - dot(transmitted, float3(1.0 / 3));
+    float3 surface = fogged(float4(misted(in.world, float4(water, weight)), weight), in.world).rgb;
+    return float4((surface + background * transmitted) * shore, shore);
+}

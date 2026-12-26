@@ -175,3 +175,12 @@
     default: return image.SampleGrad(repeating_sampler_slot, uv, step_x, step_y);
     }
 }
+
+[ForceInline] float4 sample_tile_base(Texture2D<float4> image, float2 uv) {
+    __target_switch {
+    case metal:
+        __requirePrelude("constexpr sampler tile_sampler(filter::linear, mip_filter::linear, address::repeat);");
+        __intrinsic_asm "$0.sample(tile_sampler, $1, level(0.0))";
+    default: return image.SampleLevel(tile_sampler_slot, uv, 0);
+    }
+}
