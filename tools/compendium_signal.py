@@ -110,6 +110,33 @@ def gaze(clip, motion):
         raise ValueError("UPPER-4/5: wrong scan angle or speed")
 
 
+def blade(clip, motion):
+    from compendium_view import reach_report
+    from measure import sub
+    held = clip["held"]
+    if not clip["loops"] or len(held) != 1 or held[0]["prop"] != "knife":
+        raise ValueError("Expected a continuous right knife guard")
+    frames = motion["frames"]
+    hold = motion["holds"]
+    if len(hold) != 1 or hold[0]["hand"] != "r" or (hold[0]["from"], hold[0]["to"]) != (0, len(frames) - 1):
+        raise ValueError("HAND-8: missing a played knife hold")
+    reach_report(frames)
+    worst = 0
+    forward = math.inf
+    for i, frame in enumerate(frames):
+        marks = frame["marks"]
+        direction = sub(marks["tip"], marks["center"])
+        if direction[2] >= 0 or direction[1] < 0:
+            raise ValueError(f"Blade turns behind the guard at {i}")
+        forward = min(forward, -direction[2])
+        if frame["l"]["wrist"][2] >= frame["l"]["shoulder"][2]:
+            raise ValueError(f"POSE-9: guard arm behind body at {i}")
+        worst = max(worst, *(wrist_strain(frame, side) for side in "lr"))
+    print(f"USE-3: peak wrist strain {worst:.4f}. Blade tip ahead of handle by at least {forward*1000:.3f} mm.")
+    if worst > 1 or motion["mesh_overlaps"]["prop"]["failed"]:
+        raise ValueError("USE-3 or HAND-5: knife guard")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", required=True, type=Path)
@@ -123,7 +150,9 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         sys.path.insert(0, str(unpack(args.book, Path(folder))))
         action_balance(motion, args.body, standing=clip["loops"])
-        if clip["name"] == "look_about":
+        if clip["name"] in ("guard_knife", "creep_knife"):
+            blade(clip, motion)
+        elif clip["name"] == "look_about":
             gaze(clip, motion)
         elif clip["name"] in ("point", "finger_pistol"):
             point(clip, motion)
