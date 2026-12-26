@@ -9,7 +9,14 @@ const PATCH_INDEX_COUNT: u64 = PATCH_CELLS * PATCH_CELLS * 6
 
 @derive(Copy) priv struct LandscapeBounds { min_x: f32, min_z: f32, max_x: f32, max_z: f32 }
 
-pub struct PatchList { detail: PatchDetail, buffer: platform.RingBuffer, patches: Vec<LandscapePatch> }
+pub struct PatchList {
+    detail: PatchDetail
+    buffer: platform.RingBuffer
+    patches: Vec<LandscapePatch>
+    // Only camera height fields have bounds for depth-pyramid rejection.
+    height_field: bool = false
+    boxes: Vec<(math.Vec3, math.Vec3)> = []
+}
 
 pub fn PatchList.new(gpu: platform.Gpu, detail: PatchDetail) -> PatchList needs { platform.Rt } {
     PatchList { detail, buffer: gpu.create_ring_buffer(INITIAL_PATCHES * platform.shader_size<LandscapePatch>()), patches: Vec.with_capacity(INITIAL_PATCHES) }
@@ -55,8 +62,10 @@ priv fn PatchList.add_or_split(mut patch_list: PatchList, view: camera.View, fru
     let (low, high) = terrain.height_range(x, z, side)
     let lo = math.Vec3.new(x, low - cell, z)
     let hi = math.Vec3.new(x + side, high, z + side)
-    if !frustum.intersects_box(lo, hi) { return }
     let reach = cell * unit / patch_list.detail.pixels_per_cell
+    let patch = LandscapePatch { origin: platform.float2(x, z), cell_size: cell, range: reach }
+    let (box_min, box_max) = if patch_list.height_field { patch.camera_bounds(terrain, view.cam.eye) } else { (lo, hi) }
+    if !frustum.intersects_box(box_min, box_max) { return }
     if level > 0 && camera.distance_to_box(view.cam.eye, lo, hi) < reach * 0.5 {
         let half = side * 0.5
         patch_list.add_or_split(view, frustum, terrain, landscape_bounds, unit, x, z, level - 1)
@@ -65,11 +74,12 @@ priv fn PatchList.add_or_split(mut patch_list: PatchList, view: camera.View, fru
         patch_list.add_or_split(view, frustum, terrain, landscape_bounds, unit, x + half, z + half, level - 1)
         return
     }
-    patch_list.patches.push(LandscapePatch { origin: platform.float2(x, z), cell_size: cell, range: reach })
+    patch_list.patches.push(patch)
+    if patch_list.height_field { patch_list.boxes.push((box_min, box_max)) }
 }
 
 pub fn PatchList.select_visible(mut patch_list: PatchList, view: camera.View, unit: f32, terrain: landscape.Terrain) needs { platform.Rt } {
-    patch_list.patches.clear()
+    patch_list.clear()
     let sight = view.frustum()
     let side = patch_list.detail.min_cell_size * (1u64 << (LOD_COUNT - 1)).to_f32() * PATCH_CELLS.to_f32()
     let frame = landscape_bounds(terrain)
@@ -81,7 +91,10 @@ pub fn PatchList.select_visible(mut patch_list: PatchList, view: camera.View, un
     patch_list.upload()
 }
 
-pub fn PatchList.clear(mut patch_list: PatchList) { patch_list.patches.clear() }
+pub fn PatchList.clear(mut patch_list: PatchList) {
+    patch_list.patches.clear()
+    patch_list.boxes.clear()
+}
 
 pub fn PatchList.add_around(mut patch_list: PatchList, terrain: landscape.Terrain, at: math.Vec2, reach: f32) {
     let side = LIGHT_PATCH_CELL_SIZE * PATCH_CELLS.to_f32()
@@ -98,3 +111,22 @@ pub fn PatchList.add_around(mut patch_list: PatchList, terrain: landscape.Terrai
 }
 
 pub fn PatchList.upload(mut patch_list: PatchList) needs { platform.Rt } { patch_list.buffer.next_buffer(patch_list.patches.len() * platform.shader_size<LandscapePatch>()).write_values(0, patch_list.patches) }
+
+// A morph only shifts odd vertices toward the preceding even one. Include
+// the four-by-four sample footprint at the coarsest possible blended mip.
+// The two Catmull-Rom axes each have an absolute weight sum <= 1.25. Their
+// product gives at most 0.282 of the local span in overshoot on either side.
+priv fn LandscapePatch.camera_bounds(patch: LandscapePatch, terrain: landscape.Terrain, eye: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let pos = std.simd.f32x2.to_array(patch.origin)
+    let side = patch.cell_size * PATCH_CELLS.to_f32()
+    let dx = std.f32.max((pos[0] - eye.x).abs(), (pos[0] + side - eye.x).abs())
+    let dz = std.f32.max((pos[1] - eye.z).abs(), (pos[1] + side - eye.z).abs())
+    let distance = math.Vec2.new(dx, dz).length() + patch.cell_size
+    let stride: f32 = 1.0
+    while stride < 64.0 && distance >= 0.94 * NEAR_DISTANCE * stride { stride *= 2.0 }
+    let pad = terrain.spacing * stride * 2.0 + patch.cell_size
+    let (lo, hi) = terrain.height_range(pos[0] - pad, pos[1] - pad, side + pad * 2.0)
+    let extra = (hi - lo) * 0.3 + patch.cell_size
+    let margin = patch.cell_size * 0.1
+    (math.Vec3.new(pos[0] - margin, lo - extra, pos[1] - margin), math.Vec3.new(pos[0] + side + margin, hi + extra, pos[1] + side + margin))
+}

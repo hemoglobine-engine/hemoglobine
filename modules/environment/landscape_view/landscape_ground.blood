@@ -2,6 +2,7 @@ namespace landscape_view
 
 priv const MAX_COLOR_TEXTURE_SIZE: u64 = 2048
 priv const COLOR_TEXTURE_SLOT: u64 = 0
+priv const KEPT_PATCH_SLOT: u64 = 14
 
 @derive(Copy) pub struct LandscapePoint { pub position: math.Vec3, pub steepness: f32 }
 
@@ -13,6 +14,9 @@ pub struct LandscapeGround {
     priv shown_shape: u32 = 0
     priv color_texture: platform.Texture
     paint: Option<GroundPaint> = .None
+    priv nearest_cell: f32 = 0.0
+    priv indirect_pipeline: platform.Pipeline
+    priv indirect_material_pipeline: platform.Pipeline
     priv material_pipeline: platform.Pipeline
     priv pipeline: platform.Pipeline
     priv shadow_pipeline: platform.Pipeline
@@ -27,9 +31,13 @@ pub fn LandscapeGround.new(
         vertex_function: "landscape_ground_vs", fragment_function: "landscape_ground_fs", color_formats: flat_renderer.SURFACE_COLOR_FORMATS.to_vec(), depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT)
     }
     let material_descriptor = platform.PipelineDescriptor { vertex_function: "landscape_ground_vs", fragment_function: "landscape_material_fs", color_formats: flat_renderer.SURFACE_COLOR_FORMATS.to_vec(), depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT) }
+    let indirect = platform.PipelineDescriptor { vertex_function: "landscape_ground_indirect_vs", fragment_function: "landscape_ground_fs", color_formats: flat_renderer.SURFACE_COLOR_FORMATS.to_vec(), depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT) }
+    let indirect_material = platform.PipelineDescriptor { vertex_function: "landscape_ground_indirect_vs", fragment_function: "landscape_material_fs", color_formats: flat_renderer.SURFACE_COLOR_FORMATS.to_vec(), depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT) }
     let shadow_descriptor = platform.PipelineDescriptor { vertex_function: "landscape_ground_vs", fragment_function: "", color_formats: [], depth_format: .Some(flat_renderer.SCENE_DEPTH_FORMAT) }
     LandscapeGround {
         land: Renderer.new(gpu, terrain, mut cache, math.Vec2.ZERO), patches: PatchList.new(gpu, detail), shadow_patches: [PatchList.new(gpu, detail) for _ in 0..shadows.CASCADE_COUNT], color_texture: build_color_texture(gpu, terrain, color_at)
+        indirect_pipeline: gpu.create_pipeline(shaders.library("landscape_ground")?, indirect)?
+        indirect_material_pipeline: gpu.create_pipeline(shaders.library("landscape_ground")?, indirect_material)?
         material_pipeline: gpu.create_pipeline(shaders.library("landscape_ground")?, material_descriptor)?
         pipeline: gpu.create_pipeline(shaders.library("landscape_ground")?, descriptor)?, shadow_pipeline: gpu.create_pipeline(shaders.library("landscape_ground")?, shadow_descriptor)?, depth_state: gpu.create_depth_state(.Greater, true)
     }
@@ -46,6 +54,8 @@ pub fn LandscapeGround.update(mut ground: LandscapeGround, gpu: platform.Gpu, fr
         ground.paint = .Some(move paint)
     }
     ground.land.update(gpu, frame, terrain, math.Vec2.new(view.cam.eye.x, view.cam.eye.z))
+    ground.patches.height_field = terrain.backdrop.cols == 0 && terrain.floors.is_empty() && terrain.trenches.is_empty() &&
+        !ground.land.textures.tile_has_cliff.contains(true) && ground.land.dropped_tiles() == 0
     ground.patches.select_visible(view, view.pixels_per_meter(1.0), terrain)
 }
 
@@ -81,10 +91,16 @@ pub fn LandscapeGround.has_materials(ground: LandscapeGround) -> bool { ground.p
 
 pub fn LandscapeGround.draw(ground: LandscapeGround, pass: platform.RenderPass, view: camera.View) needs { platform.Rt } {
     if ground.patches.count() == 0 { return }
+    ground.bind_camera(pass, view, false)
+    ground.land.draw(pass, ground.patches)
+}
+
+priv fn LandscapeGround.bind_camera(ground: LandscapeGround, pass: platform.RenderPass, view: camera.View, indirect: bool) needs { platform.Rt } {
     if ground.paint is .Some(paint) {
-        pass.set_pipeline(ground.material_pipeline)
+        if indirect { pass.set_pipeline(ground.indirect_material_pipeline) } else { pass.set_pipeline(ground.material_pipeline) }
         paint.bind(pass)
-    } else { pass.set_pipeline(ground.pipeline) }
+    } else if indirect { pass.set_pipeline(ground.indirect_pipeline) }
+    else { pass.set_pipeline(ground.pipeline) }
     pass.set_depth_state(ground.depth_state)
     pass.set_cull_mode(.None)
     pass.set_vertex_data(camera.VIEW_SLOT, view.constants)
@@ -92,7 +108,53 @@ pub fn LandscapeGround.draw(ground: LandscapeGround, pass: platform.RenderPass, 
     ground.land.bind_vertex(pass)
     ground.land.bind_fragment(pass)
     pass.set_fragment_texture(COLOR_TEXTURE_SLOT, ground.color_texture)
-    ground.land.draw(pass, ground.patches)
+}
+
+// The finest visible ring supplies depth. Keep the original patch IDs and
+// camera buffers intact, including the selection made after a tile update.
+pub fn LandscapeGround.prepare_patches(
+    mut ground: LandscapeGround, mut list: model_renderer.OutdoorList, gpu: platform.Gpu, frame: platform.Frame, bypass: str
+) needs { platform.Rt } {
+    let total = ground.patches.count()
+    let finest = std.f32.INFINITY
+    let direct: u64 = 0
+    for patch in ground.patches.patches {
+        if patch.cell_size < finest { finest = patch.cell_size; direct = 0 }
+        if patch.cell_size == finest { direct += 1 }
+    }
+    ground.nearest_cell = finest
+    let reason = if bypass != "" { bypass }
+        else if ground.land.dropped_tiles() != 0 { "incomplete tiles" }
+        else if !ground.patches.height_field { "modified terrain" }
+        else { "" }
+    if !list.begin(gpu, frame, reason, total, direct, total - direct, PATCH_INDEX_COUNT) { return }
+    for row in 0..total {
+        let patch = ground.patches.patches[row]
+        if patch.cell_size == finest { continue }
+        let (lo, hi) = ground.patches.boxes[row]
+        list.add(row.to_u32(), lo, hi)
+    }
+    list.upload(gpu)
+}
+
+pub fn LandscapeGround.draw_occluders(ground: LandscapeGround, pass: platform.RenderPass, view: camera.View, list: model_renderer.OutdoorList) needs { platform.Rt } {
+    if !list.active() { ground.draw(pass, view); return }
+    ground.bind_camera(pass, view, false)
+    pass.set_vertex_buffer(PATCH_SLOT, ground.patches.buffer.current_buffer(), 0)
+    let i: u64 = 0
+    while i < ground.patches.count() {
+        if ground.patches.patches[i].cell_size != ground.nearest_cell { i += 1; continue }
+        let first = i
+        while i < ground.patches.count() && ground.patches.patches[i].cell_size == ground.nearest_cell { i += 1 }
+        pass.draw_indexed(ground.land.index_buffer, 0, PATCH_INDEX_COUNT, i - first, 0, first)
+    }
+}
+
+pub fn LandscapeGround.draw_remaining(ground: LandscapeGround, pass: platform.RenderPass, view: camera.View, list: model_renderer.OutdoorList) needs { platform.Rt } {
+    if !list.active() { return }
+    ground.bind_camera(pass, view, true)
+    pass.set_vertex_buffer(PATCH_SLOT, ground.patches.buffer.current_buffer(), 0)
+    list.draw_patches(pass, KEPT_PATCH_SLOT, ground.land.index_buffer)
 }
 
 priv fn build_color_texture(gpu: platform.Gpu, terrain: landscape.Terrain, color_at: LandscapePoint -> math.Vec3) -> platform.Texture needs { platform.Rt } {

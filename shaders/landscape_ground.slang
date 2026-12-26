@@ -10,6 +10,14 @@ LandscapeGroundFragment landscape_ground_vs(uint vertex_id : SV_VulkanVertexID, 
     return { to_clip(corner.position), corner.ground_position };
 }
 
+[[vk::binding(14, 0)]] StructuredBuffer<uint> kept_patches : register(t14);
+
+[shader("vertex")]
+LandscapeGroundFragment landscape_ground_indirect_vs(uint vertex_id : SV_VulkanVertexID, uint instance_id : SV_VulkanInstanceID) {
+    PatchVertex corner = patch_vertex(land_patches[kept_patches[instance_id]], vertex_id);
+    return { to_clip(corner.position), corner.ground_position };
+}
+
 [shader("fragment")]
 SurfaceOutput landscape_ground_fs(LandscapeGroundFragment in) {
     float2 slope = sample_landscape(view.eye.xz, in.ground_position, true).shading_slope;
