@@ -6,7 +6,8 @@ from pathlib import Path
 import sys
 import tempfile
 
-from compendium import unpack
+from compendium import ANIMATION, clip_info, unpack
+from compendium_release import channels
 from compendium_beast import time_checks
 from compendium_quiet import margin, muzzle
 
@@ -40,11 +41,41 @@ def inspect(data, geometry, book, smooth):
         pairs = data["proximity"]
         check("UPPER-3", len(pairs) == len(frames) and all(
             p["tested"] and p["gap"] >= 0 for p in pairs), f'min {1000*min(p["gap"] for p in pairs):.4f} mm')
-        feet = [sites.index(p) for foot in data["feet"] for p in foot["points"]]
-        slip = max(math.dist(f["sites"][j], rest["sites"][j]) for f in frames for j in feet)
-        space = min(margin([f["sites"][j] for j in feet], f["com"]) for f in frames)
-        check("FEET-1", slip < .00005, f"maximum slip {1000*slip:.6f} mm")
-        check("UPPER-16", space > 0, f"{1000*space:.5f} mm")
+        if Path(data["over"]).stem not in ("walk_f", "run_f"):
+            feet = [sites.index(p) for foot in data["feet"] for p in foot["points"]]
+            slip = max(math.dist(f["sites"][j], rest["sites"][j]) for f in frames for j in feet)
+            space = min(margin([f["sites"][j] for j in feet], f["com"]) for f in frames)
+            check("FEET-1", slip < .00005, f"maximum slip {1000*slip:.6f} mm")
+            check("UPPER-16", space > 0, f"{1000*space:.5f} mm")
+    if data["clip"] == "honk":
+        index = names.index("head.flex")
+        graze = ANIMATION/"goose"/"built"/"graze.clip"
+        sample = clip_info(graze)
+        limit = next(b["flex"][0] for b in rig["bones"] if b["name"]=="head")
+        available = min(channels(graze,sample["count"])[index::len(names)])-math.radians(limit)
+        amplitude = min(math.radians(20),available)
+        check("RIG-5", amplitude > 0, f"headroom {math.degrees(amplitude):.5f} degrees")
+        gap = 0.
+        if data["over"]:
+            source = Path(data["over"])
+            base = clip_info(source)
+            width = len(names)
+            if not base["loops"] or base["width"] != width or base["skeleton"] != "goose":
+                raise ValueError("Expected a goose loop")
+            values = channels(source,base["count"])
+        for i,row in enumerate(rows[1:]):
+            t = i/fps
+            if data["over"]:
+                phase = (data["start"]+t)/base["step"] % (base["count"]-1)
+                start = int(phase)*width
+                x = phase-int(phase)
+                expected = [(1-x)*values[j]+x*values[j+width] for j in range(start,start+width)]
+            else:
+                expected = rows[0]["turns"].copy()
+            expected[index] -= amplitude*smooth(2*min(t,1-t))
+            gap = max(gap,max(abs(a-b) for a,b in zip(expected,row["turns"])))
+        check("TIME-11", gap < .0001, f"UPPER-4/5 every channel, max error {gap:.8f}")
+        return errors
     if not peck:
         key = "flex" if data["clip"] == "tail_nod" else "side"
         j = names.index("tail."+key)
@@ -126,7 +157,7 @@ def main():
                     for f in d["frames"]:
                         f["sites"][j] = d["rest"]["sites"][j]
                 else:
-                    j = g["names"].index("tail.flex" if d["clip"]=="tail_nod" else "tail.side")
+                    j = g["names"].index({"honk":"head.flex","tail_nod":"tail.flex"}.get(d["clip"],"tail.side"))
                     for r in g["rest_and_samples"]:
                         r["turns"][j] = 0
                 if "TIME-11" not in inspect(d,g,check,walk.smooth):

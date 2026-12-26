@@ -95,9 +95,11 @@ def measure(data, book, walk):
 
     bones, sites, rest = data["bones"], data["sites"], data["rest"]
     frames, n, fps = data["frames"], data["spans"], data["fps"]
-    if not (data["loop"] and len(frames) == 3*n and math.isclose(n/fps, 60, abs_tol=1e-5)
+    resting = data["clip"] == "rest"
+    duration = 60/16 if resting else 60
+    if not (data["loop"] and len(frames) == 3*n and math.isclose(n/fps, duration, abs_tol=1e-5)
             and fps >= 60-1e-4 and not any(data["travel"])):
-        raise ValueError("WORK-5 requires three stationary one-minute loops at >=60 Hz")
+        raise ValueError("WORK-5 requires three complete stationary loops at >=60 Hz")
     for f in [rest, *frames]:
         for k, names in (("joints", bones), ("tips", bones), ("sites", sites)):
             if len(f[k]) != len(names):
@@ -133,22 +135,23 @@ def measure(data, book, walk):
         check("FEET-1", slip < .00005, f'{foot["bone"]} ankle and sole max {1000*slip:.6f} mm')
     balance = min(margin([f["sites"][i] for i in points], f["com"]) for f in frames)
     check("UPPER-16", balance > 0, f"minimum margin {1000*balance:.3f} mm")
-    # UPPER-7, U12. The widest pair gives a conservative load transfer.
-    track = max(ankles)-min(ankles)
-    holds = n//6
-    load = min((1 if k%2 == 0 else -1)*(frames[k*holds+i]["com"][0] -
-               frames[(k-1)*holds+i]["com"][0])/track
-               for k in range(1, 18) for i in range(holds//4, holds))
-    check("UPPER-7", load > .1, f"minimum transfer over 7.5 s holds {100*load:.4f}%")
     head = bones.index("head")
-    peak = max(math.dist(a, b)*fps for f, g in zip(frames, frames[1:])
-               for key in ("joints", "tips", "sites") for a, b in zip(f[key], g[key]))
-    # Compare the entire half-second window, including turning points.
-    width = round(fps/2)
-    moving = all(f["joints"][head] != g["joints"][head] or
-                 f["joints"][head] != frames[i+width//2]["joints"][head]
-                 for i, (f, g) in enumerate(zip(frames, frames[width:])))
-    check("UPPER-7", peak <= .1 and moving, f"peak {peak:.6f} m/s, head moves {moving}")
+    if not resting:
+        # UPPER-7, U12. The widest pair gives a conservative load transfer.
+        track = max(ankles)-min(ankles)
+        holds = n//6
+        load = min((1 if k%2 == 0 else -1)*(frames[k*holds+i]["com"][0] -
+                   frames[(k-1)*holds+i]["com"][0])/track
+                   for k in range(1, 18) for i in range(holds//4, holds))
+        check("UPPER-7", load > .1, f"minimum transfer over 7.5 s holds {100*load:.4f}%")
+        peak = max(math.dist(a, b)*fps for f, g in zip(frames, frames[1:])
+                   for key in ("joints", "tips", "sites") for a, b in zip(f[key], g[key]))
+        # Compare the entire half-second window, including turning points.
+        width = round(fps/2)
+        moving = all(f["joints"][head] != g["joints"][head] or
+                     f["joints"][head] != frames[i+width//2]["joints"][head]
+                     for i, (f, g) in enumerate(zip(frames, frames[width:])))
+        check("UPPER-7", peak <= .1 and moving, f"peak {peak:.6f} m/s, head moves {moving}")
     belly = sites.index("belly")
     drop = rest["sites"][belly][1] - frames[0]["sites"][belly][1]
     marks = [("belly", "sites", belly, .005, 0),
@@ -158,17 +161,22 @@ def measure(data, book, walk):
         marks.append(("ribs", "joints", rib, .003, 1))
     err = {"head": 0, "sway": 0}
     for i, f in enumerate(frames):
-        t = i*60/n
+        t = i*duration/n
         for name, key, j, size, delay in marks:
             p = (t - .04*delay)*16/60 % 1
             amount = size*walk.smooth(p/.41 if p < .41 else (1-p)/.59)
             err[name] = max(err.get(name, 0), abs(rest[key][j][1]-drop-amount-f[key][j][1]))
             if name == ("belly" if bird else "ribs"):
-                z = rest[key][j][2] - (0 if bird else amount) - .01*math.sin(math.tau*.6*t)
+                z = rest[key][j][2] - (0 if bird else amount) - (0 if resting else .01*math.sin(math.tau*.6*t))
                 err["sway"] = max(err["sway"], abs(f[key][j][2]-z))
         err["head"] = max(err["head"], abs(f["joints"][head][1]-frames[0]["joints"][head][1]))
     check("UPPER-6/7", max(err.values()) < .00005, f"{len(frames)} poses, max errors mm " +
           " ".join(f"{k} {1000*x:.6f}" for k, x in err.items()))
+    if resting:
+        check("FEET-7", drop > .0001, f"supported descent {drop*1000:.4f} mm")
+        seam = max(math.dist(a,b) for i in range(2*n) for key in ("joints","tips","sites")
+                   for a,b in zip(frames[i][key],frames[i+n][key]))
+        check("TIME-6", seam < .0001, f"repeat difference {seam*1000:.5f} mm")
     if data["clip"] == "graze":
         check("WORK-3", *muzzle(data, frames))
     if data["clip"] in ("charge", "chew"):
@@ -241,6 +249,12 @@ def main():
                     at[1] = height
                     print("WORK-12", name, "caught" if detected else "missed")
                     bad |= not detected
+            if data["clip"] == "rest":
+                geo = json.loads(Path(str(path)+".geometry").read_bytes())["rest_and_samples"][1:]
+                floor = min(min(c[1]-c[3], c[5]-c[7]) for f in geo for c in f["capsules"])
+                valid = len(geo) == len(data["frames"]) and floor >= -.0001
+                print("PASS" if valid else "FAIL", "FEET-4 capsule floor", floor)
+                bad |= not valid
             bad |= measure(data, check, walk)
         return bad
 
