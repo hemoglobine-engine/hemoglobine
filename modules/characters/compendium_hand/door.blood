@@ -1,0 +1,135 @@
+namespace compendium_hand
+
+// use.py Door. Angles in degrees. All positions and directions are in
+// engine axes. The defaults describe the exercise in demo_hands.py.
+@derive(Copy) pub struct Door {
+    pub hinge: math.Vec3, pub latch: math.Vec3, pub toward: math.Vec3, pub pull: bool
+    pub width: f32 = 0.86, pub height: f32 = 1.0, pub setback: f32 = 0.07
+    pub lever: f32 = 0.12, pub bar: f32 = 0.010, pub out: f32 = 0.07, pub thick: f32 = 0.04
+}
+
+@derive(Copy) pub struct Leaf {
+    pub panel: grip.Shape, pub handle: grip.Shape, pub middle: math.Vec3, pub normal: math.Vec3, pub along: math.Vec3
+}
+
+pub fn Door.at(d: Door, angle: f32, turn: f32) -> Leaf {
+    let axis = d.latch.cross(d.toward).normalize_or_zero()
+    let q = math.Quat.from_axis_angle(axis, angle * DEGREE)
+    let a = q.mul_vec3(d.latch.normalize_or_zero())
+    let n = q.mul_vec3(d.toward.normalize_or_zero()).scale(if d.pull { 1.0 } else { -1.0 })
+    let p = d.hinge.add(a.scale(d.width - d.setback)).add(math.Vec3.Y.scale(d.height)).add(n.scale(d.out))
+    let s: f32 = if a.neg().cross(math.Vec3.Y).dot(n) > 0.0 { -1.0 } else { 1.0 }
+    let tip = p.add(math.Quat.from_axis_angle(n, s * turn * DEGREE).mul_vec3(a.neg()).scale(d.lever))
+    let center = d.hinge.add(a.scale(d.width * 0.5)).add(math.Vec3.Y)
+    let panel = grip.Shape {
+        is_box: true, a: center, b: center, radius: 0.0, half: math.Vec3.new(d.width * 0.5, 1.0, d.thick * 0.5)
+        turn: armature.from_basis(a, math.Vec3.Y, a.cross(math.Vec3.Y))
+    }
+    let handle = grip.Shape { is_box: false, a: p, b: tip, radius: d.bar, half: math.Vec3.ZERO, turn: math.Quat.IDENTITY }
+    Leaf { panel, handle, middle: p.lerp(tip, 0.55), normal: n, along: a }
+}
+
+pub fn Leaf.bar(leaf: Leaf, hand: Hand) -> Bar {
+    let axis = leaf.handle.b.sub(leaf.handle.a)
+    let fingers = leaf.normal.neg()
+    let palm = if hand.right { axis.cross(fingers) } else { fingers.cross(axis) }
+    Bar.of(hand, leaf.middle, if palm.y < 0.0 { axis } else { axis.neg() }, fingers, leaf.handle.radius)
+}
+
+priv fn flat(point: math.Vec3) -> math.Vec3 { math.Vec3.new(point.x, 0.0, point.z) }
+
+@derive(Copy) struct Stand { p: math.Vec3, facing: math.Vec3 }
+
+// USE-5. The shoulder includes its measured depth in the rest rig.
+priv fn Door.stand(d: Door, angle: f32, hand: Hand, arm: Arm, trunk: f32, near: math.Vec3, idle: [(math.Vec3, f32)], clearance: f32) -> Option<Stand> {
+    let leaf = d.at(angle, 0.0)
+    let goal = leaf.bar(hand).frame
+    // UPPER-1 includes the lowest position of the lever during USE-6.
+    let turn = 45.0 * (1.0 - minimum_jerk((angle - 5.0) / 20.0))
+    let pressed = d.at(angle, turn).bar(hand).frame.pos
+    let best: Option<Stand> = .None
+    let least = std.f32.INFINITY
+    for i in 0..72 {
+        let a = i.to_f32() * 5.0 * DEGREE
+        let f = math.Vec3.new(std.f32.sin(a), 0.0, std.f32.cos(a))
+        let offset = armature.frame_of(f, math.Vec3.Y).mul_vec3(arm.shoulder)
+        for k in 5..=30 {
+            let p = flat(goal.pos).sub(f.scale(k.to_f32() * 0.03))
+            let v = p.sub(d.hinge)
+            if v.sub(leaf.along.scale(std.f32.clamp(v.dot(leaf.along), 0.0, d.width))).length() < trunk + 0.05 { continue }
+            if leaf.handle.distance(p.add(math.Vec3.Y.scale(d.height))) < trunk + 0.03 { continue }
+            let reach = goal.pos.sub(p.add(offset))
+            let share = reach.length() / (arm.upper + arm.fore)
+            if share < 0.80 || share > 0.90 { continue }
+            if pressed.distance(p.add(offset)) > 0.98 * (arm.upper + arm.fore) { continue }
+            if flat(reach).normalize_or_zero().dot(flat(goal.fingers).normalize_or_zero()) < std.f32.cos(40.0 * DEGREE) { continue }
+            let cost = p.distance(near)
+            if cost >= least { continue }
+            // USE-5, HAND-5: the non-working hand must clear the door too.
+            let body = armature.Transform { p, q: armature.frame_of(f, math.Vec3.Y) }
+            let clear = true
+            for (point, radius) in idle {
+                let q = body.point(point)
+                if leaf.panel.distance(q) < radius + clearance || leaf.handle.distance(q) < radius + clearance { clear = false; break }
+            }
+            if clear { least = cost; best = .Some(Stand { p, facing: f }) }
+        }
+    }
+    best
+}
+
+pub struct Through { places: Vec<Stand>, pub full: f32, pub hold: HoldChoice }
+
+// use.py way_through. Stop where no further stand exists. Smooth both
+// position and direction with the reference window of +/- three samples.
+pub fn Through.at(way: Through, angle: f32) -> armature.Transform {
+    let (p, f) = (math.Vec3.ZERO, math.Vec3.ZERO)
+    let sum: f32 = 0.0
+    for i in 0..=48 {
+        let k = i.to_f32() - 24.0
+        let x = std.f32.clamp(angle / 5.0 + k / 8.0, 0.0, way.places.len().to_f32() - 1.0001)
+        let j = x.to_u64()
+        let t = x - j.to_f32()
+        let w = 1.0 + std.f32.cos(k * 180.0 * DEGREE / 25.0)
+        p = p.add(way.places[j].p.lerp(way.places[j + 1].p, t).scale(w))
+        f = f.add(way.places[j].facing.lerp(way.places[j + 1].facing, t).scale(w))
+        sum += w
+    }
+    armature.Transform { p: p.scale(1.0 / sum), q: armature.frame_of(f, math.Vec3.Y) }
+}
+
+pub fn Door.through(d: Door, hand: Hand, arm: Arm, trunk: f32, near: math.Vec3, degrees: u64, idle: [(math.Vec3, f32)], pivots: [f32]) -> Option<Through> {
+    // The smoothing window moves the initial stand too. Feed the measured
+    // intrusion back into the search instead of moving a constrained hand.
+    let clearance: f32 = 0.0
+    loop {
+        let places: Vec<Stand> = []
+        let previous = near
+        for step in 0..=degrees / 5 {
+            let .Some(place) = d.stand(step.to_f32() * 5.0, hand, arm, trunk, previous, idle, clearance) else { break }
+            previous = place.p
+            places.push(place)
+        }
+        if places.len() < 2 { return .None }
+        let full = (places.len() - 1).to_f32() * 5.0
+        let way = Through { places: move places, full, hold: HoldChoice { pivot: 0.0, roll: 0.0, cost: std.f32.INFINITY } }
+        let intrusion: f32 = 0.0
+        for step in 0..way.places.len() {
+            let a = step.to_f32() * 5.0
+            let at = way.at(a)
+            let leaf = d.at(a, 0.0)
+            for (point, radius) in idle {
+                let q = at.point(point)
+                let gap = std.f32.min(leaf.panel.distance(q), leaf.handle.distance(q)) - radius
+                intrusion = std.f32.max(intrusion, -gap)
+            }
+        }
+        if clearance + intrusion > clearance { clearance += intrusion; continue }
+        let tries: Vec<(Arm, Bar)> = []
+        for (angle, turn) in [(0.0f32, 0.0f32), (0.0, 45.0), (full * 0.5, 0.0), (full, 0.0)] {
+            tries.push((arm.placed(way.at(angle)), d.at(angle, turn).bar(hand)))
+        }
+        way.hold = best_hold(tries, [0.0], pivots)
+        return .Some(move way)
+    }
+}
