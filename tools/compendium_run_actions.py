@@ -1,4 +1,4 @@
-"""Check RUN-9 launch and MOVE-8 braking traces from studio build --trace.
+"""Check MOVE-2/6, RUN-9 launch and MOVE-8 braking traces from studio build --trace.
 
 The supplied Runner has no braking pose or block launch. Integrate the
 published pressure and flight rows here independently of the studio solver.
@@ -62,11 +62,14 @@ def brake(speed, n, contact):
 
 
 def projected(frame, facing):
-    axis, direction = {"ahead": (2, -1), "left": (0, -1), "back": (2, 1)}[facing]
+    axis, direction = {
+        "ahead": (2, -1), "left": (0, -1), "right": (0, 1),
+        "back": (2, 1), "back_right": (2, 1),
+    }[facing]
 
     def point(name):
         x, y, z = frame[name]
-        return {"x": (x if axis == 2 else z), "y": y, "z": direction * frame[name][axis]}
+        return {"x": direction * (x if axis == 2 else -z), "y": y, "z": direction * frame[name][axis]}
 
     def limb(side, names):
         return {key: point(f"{key}_{side}") for key in names}
@@ -108,6 +111,69 @@ def measured(actions, source, name, marks, native, rate, stopping):
                                            f["chest"]["y"] - f["pelvis"]["y"]))
         print(f"  posed contact {i} frames {first}–{last}, COM lead {lead:.3f} m, "
               f"knee {on:.1f}→{off:.1f}°, trunk {lean(start):.1f}→{lean(end):.1f}°")
+
+
+def run_change(actions, source, name, playback):
+    """Audit the requested straight segment after the separately traced MOVE-4 turn."""
+    targets = json.loads((actions / f"{name}.plan.json").read_bytes())
+    rig = json.loads((actions / f"{name}.rig.json").read_bytes())
+    rate = 60
+    segments = (("legs", "hip", "knee", "thigh"), ("legs", "knee", "ankle", "shank"),
+                ("arms", "shoulder", "elbow", "upper_arm"), ("arms", "elbow", "wrist", "forearm"))
+    loads = []
+    first_air = None
+    speeds = []
+    prior = [True, True]
+    z = 0
+    for i, target in enumerate(targets):
+        for pair, a, b, length in segments:
+            for limb in target[pair]:
+                equal(f"Frame {i} {length}", math.dist(xyz(limb[a]), xyz(limb[b])), rig[length])
+        for side, leg in enumerate(target["legs"]):
+            equal(f"Frame {i} reach", leg["miss"], 0)
+            if leg["stands"] and not prior[side]:
+                if loads and loads[-1][1] == side:
+                    raise ValueError(f"{name}: load {i} did not alternate")
+                loads.append((i, side))
+            prior[side] = leg["stands"]
+        if not any(prior) and first_air is None:
+            first_air = i
+        forward = target["root"]["z"]
+        speeds.append((forward - z) * rate)
+        z = forward
+    if first_air is None:
+        raise ValueError(f"{name}: RUN-2 missing flight")
+    steps = [(i, side) for i, side in loads if i < first_air]
+    if not 4 <= len(steps) <= 6:
+        raise ValueError(f"{name}: MOVE-2 expected 5 ± 1 steps before running")
+    change, side = steps[-1]
+    equal("RUN-1 loaded speed", round(speeds[change], 1), 2.0)
+    equal("RUN-1 change speed", round(speeds[change + 1], 1), 2.4)
+    equal("Final speed", round(speeds[-1], 1), source["speed"])
+    equal("Final load", loads[-1][0], len(targets) - 1)
+    if not all(t["legs"][side]["stands"] for t in targets[change:first_air]):
+        raise ValueError(f"{name}: MOVE-6 change foot left before the first flight")
+    print(f"{name}: {len(targets)} frames, {len(steps)} walking steps, frame {change} transfer, "
+          f"first flight {first_air}, final {speeds[-1]:.4f} m/s")
+    if playback:
+        # Targets precede TIME-9 pose offsets, FEET-7 and UPPER-3. These
+        # corrections preserve planar pelvis travel at every native key.
+        prefix = 1 if source["facing"] == "ahead" else len(json.loads(
+            (actions / f"{name}_turn.plan.json").read_bytes()))
+        motion = json.loads((actions / f"{name}.json").read_bytes())
+        samples = round(motion["fps"] / rate)
+        if samples < 1 or not math.isclose(motion["fps"], samples * rate, rel_tol=1e-6):
+            raise ValueError(f"{name}: export must include native keys")
+        equal("Playback keys", len(motion["frames"]), samples * (prefix + len(targets) - 1) + 1)
+        worst = 0
+        for i, target in enumerate(targets):
+            frame = projected(motion["frames"][samples * (prefix + i)], source["facing"])
+            for axis in ("x", "z"):
+                diff = abs(frame["pelvis"][axis] - target["pelvis"][axis])
+                if diff > 1e-5:
+                    raise ValueError(f"{name}: frame {i} posed {axis} travel error {diff:.8g} m")
+                worst = max(worst, diff)
+        print(f"  posed planar pelvis, max error {worst * 1000:.5f} mm")
 
 
 def compare(actions, source, name, playback):
@@ -232,9 +298,12 @@ def main():
     print(f"R19 model at 7.35 m/s: {duration:.3f} s and {distance:.3f} m")
     for name in args.actions:
         source = json.loads((ANIMATION / "compendium" / f"{name}.json").read_bytes())
-        if source["kind"] != "run_action" or source["action"] == "start" and source["speed"] <= 5:
-            parser.error(f"{name}: expected a sprint start or braking action")
-        compare(args.folder, source, name, args.playback)
+        if source["kind"] != "run_action":
+            parser.error(f"{name}: expected a running action")
+        if source["action"] == "start" and source["speed"] <= 5:
+            run_change(args.folder, source, name, args.playback)
+        else:
+            compare(args.folder, source, name, args.playback)
 
 
 if __name__ == "__main__":
