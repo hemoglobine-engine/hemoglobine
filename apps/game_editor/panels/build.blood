@@ -1,0 +1,210 @@
+namespace game_editor
+
+const BUILD: str = "build"
+
+struct BuildPanel { documents: Vec<BuildDocument> = [] }
+
+struct BuildDocument {
+    project: str
+    profiles: workbench.BuildProfiles
+    target: workbench.BuildTarget = .MacOS
+    original: Option<Vec<u8>> = .None
+    problem: str = ""
+    changed: bool = false
+    sdk: str = "~/.local/share/hemoglobine/windows-sdk"
+    runtime: str = ""
+    job: Option<u64> = .None
+    running: bool = false
+    failed: bool = false
+    state: str = ""
+    log: str = ""
+    show_all: bool = false
+}
+
+enum BuildMsg { Look, Reset, Save, Package, Stop, ToggleLog, Target(workbench.BuildTarget), Title(str), Icon(str), Quality(str), SDK(str), Runtime(str) }
+
+fn build_panel() -> Panel {
+    Panel {
+        name: BUILD, place: .Bottom, label: { _ => "Build" }, draw: Editor.draw_build
+        has_tab: .Some({ editor => if editor.project is .Some(i) { editor.projects[i].is_game } else { false } })
+        watch: .Some(Editor.watch_build), each_second: .Some(.Build(.Look))
+    }
+}
+
+priv fn BuildDocument.load(project: workbench.Project) -> BuildDocument needs { std.sys.Fs } {
+    let name = workbench.BUILD_PROFILES_FILE
+    let path = "${project.folder}/$name"
+    let doc = BuildDocument { project: project.folder.clone(), profiles: workbench.BuildProfiles.new(project.package), sdk: workbench.WINDOWS_SDK }
+    try {
+        if std.sys.Fs.exists(path)? {
+            let bytes = std.sys.Fs.read(path)?
+            doc.profiles = std.json.decode_bytes<workbench.BuildProfiles>(bytes)?
+            doc.original = .Some(move bytes)
+        }
+    } catch {
+        std.json.Bad { field, .. } => { doc.problem = "Cannot read ${field ?? "the profiles"} in $name. Repair the file and reload." }
+        std.sys.IoError { kind, .. } => { doc.problem = "$name: ${kind.message()}" }
+    }
+    doc
+}
+
+priv fn Editor.watch_build(mut editor: Editor, bench: workbench.Workbench) {
+    for doc in mut editor.panels.build.documents {
+        if !doc.running { continue }
+        let .Some(number) = doc.job else { continue }
+        let .Some(at) = bench.find_job(number) else { continue }
+        let job: view workbench.Job = bench.jobs[at]
+        let state = match job.state {
+            .Running => job.doing.clone()
+            .Passed => "Package ready"
+            .Failed => "Build failed"
+            .Stopped => "Stopped"
+        }
+        doc.running = job.is_running()
+        doc.failed = job.state == .Failed
+        doc.state = "${job.title}  ·  $state  ·  ${format.decimal(job.seconds.to_f32(), 1)} s"
+        if doc.log.len() != job.output.len() || !doc.running { doc.log = job.output.clone() }
+    }
+}
+
+priv fn BuildDocument.change(mut doc: BuildDocument, move msg: BuildMsg) {
+    let profile: workbench.BuildProfile = doc.profiles.for_target(doc.target).to_owned()
+    match move msg {
+        .Title(text) => { profile.title = move text }
+        .Quality(text) => { profile.quality = move text }
+        .Icon(text) => { profile.icon = move text }
+        .SDK(text) => { doc.sdk = move text; return }
+        .Runtime(text) => { doc.runtime = move text; return }
+        .Target(target) => { doc.target = target; return }
+        _ => return
+    }
+    if doc.target == .Windows { doc.profiles.windows = move profile } else { doc.profiles.mac = move profile }
+    doc.changed = true
+}
+
+priv fn Editor.unsaved_build_assets(editor: Editor, folder: str) -> bool {
+    let panels: view Panels = editor.panels
+    if panels.material.project == folder && panels.material.changed { return true }
+    if panels.terrain.project == folder && (panels.terrain.busy || panels.terrain.changed()) { return true }
+    if panels.terrain.parked.any({ parked => parked.0 == folder }) { return true }
+    if panels.particles.project == folder && panels.particles.changed { return true }
+    if panels.particle_drafts.any({ panel => panel.project == folder }) || panels.timeline_drafts.any({ panel => panel.project == folder }) { return true }
+    panels.timeline.project == folder && (panels.timeline.changed || panels.timeline.editing)
+}
+
+fn Editor.receive_build(mut editor: Editor, mut bench: workbench.Workbench, move msg: BuildMsg) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    if !editor.is_open(BUILD) || editor.serves_agent || editor.is_headless { return }
+    let .Some(index) = editor.project else { return }
+    if !editor.projects[index].is_game { return }
+    let folder = editor.projects[index].folder.clone()
+    let at = editor.panels.build.documents.find_index({ doc => doc.project == folder }) ?? editor.panels.build.documents.len()
+    if at == editor.panels.build.documents.len() {
+        let doc = BuildDocument.load(editor.projects[index])
+        editor.panels.build.documents.push(move doc)
+    }
+    if msg is .Look { return }
+    if msg is .ToggleLog {
+        editor.panels.build.documents[at].show_all = !editor.panels.build.documents[at].show_all
+        return
+    }
+    if editor.panels.build.documents[at].running {
+        if msg is .Stop && editor.panels.build.documents[at].job is .Some(job) { bench.stop_job(job) }
+        return
+    }
+    if msg is .Reset {
+        editor.panels.build.documents[at] = BuildDocument.load(editor.projects[index])
+        return
+    }
+    if editor.panels.build.documents[at].problem != "" { return }
+    match move msg {
+        .Save => {
+            if editor.asset_edit_problem() is .Some(reason) { return editor.refuse(reason) }
+            let doc: view BuildDocument = editor.panels.build.documents[at]
+            for target in [workbench.BuildTarget.MacOS, .Windows] {
+                if doc.profiles.for_target(target).problem() is .Some(reason) { return editor.refuse(reason) }
+            }
+            let bytes = std.bytes.of_str("${std.json.encode(doc.profiles)}\n")
+            if bench.write_asset(editor.projects[index], workbench.BUILD_PROFILES_FILE, doc.original, bytes) is .Some(reason) { return editor.refuse(reason) }
+            editor.panels.build.documents[at].original = .Some(move bytes)
+            editor.panels.build.documents[at].changed = false
+            editor.say("Saved both build profiles")
+        }
+        .Package => {
+            if editor.asset_edit_problem() is .Some(reason) { return editor.refuse(reason) }
+            if editor.unsaved_build_assets(folder) { return editor.refuse("Finish or reset the current asset edits before building.") }
+            let doc: view BuildDocument = editor.panels.build.documents[at]
+            match bench.pack_profile(index, doc.target, doc.profiles.for_target(doc.target), doc.sdk, doc.runtime) {
+                .Err(reason) => editor.refuse(reason)
+                .Ok(number) => {
+                    editor.panels.build.documents[at].running = true
+                    editor.panels.build.documents[at].job = .Some(number)
+                    editor.panels.build.documents[at].log = ""
+                    editor.panels.build.documents[at].show_all = false
+                    editor.panels.build.documents[at].failed = false
+                    editor.panels.build.documents[at].state = "Starting build…"
+                }
+            }
+        }
+        other => editor.panels.build.documents[at].change(move other)
+    }
+}
+
+priv fn Editor.draw_build(editor: Editor, mut v: ui.View<Msg>) {
+    let .Some(index) = editor.project else { return }
+    let .Some(at) = editor.panels.build.documents.find_index({ doc => doc.project == editor.projects[index].folder }) else {
+        note(mut v, "loading", "Reading the project build profiles…")
+        return
+    }
+    let doc: view BuildDocument = editor.panels.build.documents[at]
+    if doc.problem != "" {
+        note(mut v, "error", doc.problem)
+        text_button(mut v, "reset", "Reload", .Plain, .Build(.Reset))
+        return
+    }
+    let profile: view workbench.BuildProfile = doc.profiles.for_target(doc.target)
+    let win = doc.target == .Windows
+    if !doc.running {
+        v.row("target", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            text_button(mut v, "mac", "macOS", if win { .Plain } else { .Strong }, .Build(.Target(.MacOS)))
+            text_button(mut v, "windows", "Windows x64", if win { .Strong } else { .Plain }, .Build(.Target(.Windows)))
+            text_button(mut v, "reset", "Reset", .Plain, .Build(.Reset))
+            text_button(mut v, "save", if doc.changed { "Save profiles •" } else { "Save profiles" }, .Plain, .Build(.Save))
+        }
+        line_of(mut v, "app", "Package name", SMALL_SIZE, QUIET)
+        let title = field_style(mut v, profile.title, true)
+        v.field("title", "Package name", profile.title, title) { move text => .Build(.Title(move text)) }
+        v.row("quality", ui.Box { h: .Hug, gap: 4.0 }) { mut v => for quality in workbench.QUALITY_NAMES {
+            text_button(mut v, quality, titled(quality), if quality == profile.quality { .Strong } else { .Plain }, .Build(.Quality(quality.clone())))
+        } }
+        line_of(mut v, "icon-label", if win { "Window icon · optional PNG" } else { "App icon · optional PNG" }, SMALL_SIZE, QUIET)
+        let icon = field_style(mut v, profile.icon, true)
+        v.field("icon", "assets/icon.png", profile.icon, icon) { move text => .Build(.Icon(move text)) }
+        if editor.panels.assets.project == doc.project && std.text.lower(editor.panels.assets.chosen).ends_with(".png") {
+            text_button(mut v, "selection", "Use selected PNG from Assets", .Plain, .Build(.Icon(editor.panels.assets.chosen.clone())))
+        }
+        if win {
+            line_of(mut v, "sdk-label", "Windows SDK folder · clear to use LIB", SMALL_SIZE, QUIET)
+            let sdk = field_style(mut v, doc.sdk, true)
+            v.field("sdk", "Windows SDK", doc.sdk, sdk) { move text => .Build(.SDK(move text)) }
+            line_of(mut v, "dll-label", "Redistributable DLL · optional", SMALL_SIZE, QUIET)
+            let dll = field_style(mut v, doc.runtime, true)
+            v.field("runtime", "Path to x64 VCRUNTIME140.dll", doc.runtime, dll) { move text => .Build(.Runtime(move text)) }
+            note(mut v, "windows-help", "Paths to the SDK and runtime stay on this machine. Leave the DLL blank to require the Visual C++ x64 Redistributable on the PC.")
+        }
+        if profile.problem() is .Some(reason) { note(mut v, "invalid", reason) }
+        else {
+            text_button(mut v, "package", "Build ${profile.destination(doc.target)}", .Strong, .Build(.Package), .Fill)
+            note(mut v, "package-help", "Uses the current profile and saved project files. Compiles shaders and leaves existing packages in place.")
+        }
+    } else { text_button(mut v, "stop", "Stop build", .Plain, .Build(.Stop)) }
+    if doc.state != "" {
+        hairline(mut v, "divider")
+        line_of(mut v, "state", doc.state, TEXT_SIZE, if doc.failed { RED } else { INK })
+        let lines = doc.log.split("\n")
+        let start = if doc.show_all { 0u64 } else { lines.len() - std.num.min(200u64, lines.len()) }
+        if lines.len() > 200 { text_button(mut v, "toggle", if doc.show_all { "Last 200 lines" } else { "Show complete output" }, .Plain, .Build(.ToggleLog)) }
+        for i in start..lines.len() {
+            v.col_ix(i, ui.Box { h: .Hug }) { mut v => line_of(mut v, "text", lines[i], SMALL_SIZE, QUIET, ui.FACE_TABULAR_MONO) }
+        }
+    }
+}
