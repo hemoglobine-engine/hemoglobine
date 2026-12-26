@@ -326,3 +326,11 @@ HAND-10 uses the measured 52 mm food grip, UPPER-8 the two endpoints of each car
 All 24 original checks passed. Across 1,279 played samples the distinct digits had zero surface crossings, the largest pad gap error was 1.968 mm and the largest food penetration was 1.980 mm. Maximum bite miss was 0.00019 mm. All six reaches had one wrist speed maximum. The supplementary HAND-5 finger capsule report still reaches 5.235 mm. All 7,674 such segments ran through the continuous finger web. Keep the raw failure visible.
 
 Studio hand-rig --bounds finds lower bounds of 2.13862 and 2.13876 mm on the left and right index and middle base sphere overlaps across the legal swing cones and palm cupping range. Rotating these joints alone cannot meet the 2 mm test on that geometry. The hand mesh and the capsule reader remain unchanged.
+
+## BEAST-10 lateral wave
+
+Start the ordinary fish at the snout zero crossing. Q32 gives both the amplitude and phase at each of the six stations. Solve world yaw between consecutive stations and subtract the preceding yaw. Only the lateral translation of the trunk, its heading and the relative headings of the head, two spine joints and tail are needed. Use the P15 clock from notes/07 section 9, with t in seconds and the faster 1.5 multiplier on thrash. This gives reference periods of 6.283185 and 4.188790 seconds. The game asks for thrash while airborne. Its external launch, roll, state changes and timing are outside this comparison.
+
+Run animal-motion --geometry --fps 120 and tools/compendium_fish.py --book with the two exports. Across 2,262 and 1,512 samples respectively, maximum six-station errors were 0.003914 and 0.008738 mm. Both head half widths measured 25 mm and both tail half widths 100 mm. The successive crests reached the tail after one beat in both. All fourteen checks passed. The --faults pass reversed time, froze the tail and put the last capsule into the first. All three were detected.
+
+WORK-7 front and side, 1.250 and 4.700 s on swim. The tail is mostly hidden behind the body from the front. Its elevation stays level in side view. The extra top sheet shows the tail tip on opposite sides of the trunk at those times. On thrash the same reversal occurs between 0.831 and 3.140 s.
