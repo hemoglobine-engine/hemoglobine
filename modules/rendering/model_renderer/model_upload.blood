@@ -1,0 +1,119 @@
+namespace model_renderer
+
+// A worker reads the model files, decodes their material maps and packs the
+// draw data. No graphics handles cross the worker queue.
+pub struct PreparedModels { group: str, packed: PackedModels, images: Vec<TextureImage>, offsets: Vec<Vec<u64>> }
+
+priv fn read_model(folder: str, name: str) -> models.Model needs { std.sys.Fs } fails { platform.GpuError } {
+    load_model(folder, name) catch {
+        std.sys.IoError { path, .. } => fail platform.GpuError { message: "Cannot read the model $path" }
+        platform.GpuError { message } => fail platform.GpuError { message: message.clone() }
+    }
+}
+
+pub fn prepare_models(group: str, folder: str, names: [str]) -> PreparedModels needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
+    if group.is_empty() || names.is_empty() { fail platform.GpuError { message: "The streamed model group needs a name and at least one model" } }
+    let results = std.tasks.par_map_dynamic(names, 1, { name => try { read_model(folder, name)? } })
+    let meshes: Vec<models.Model> = []
+    for result in move results { meshes.push(result?) }
+    let images = load_material_textures(folder, meshes)?
+    let offsets = [image.level_offsets() for image in images]
+    let packed = pack_models(group, move meshes, images)?
+    PreparedModels { group: group.clone(), packed, images, offsets }
+}
+
+fn PackedModels.buffer_count(packed: PackedModels) -> u64 {
+    if !packed.material_corners.is_empty() { 7 } else if !packed.texture_coordinates.is_empty() { 5 } else { 4 }
+}
+
+priv fn PackedModels.layout(packed: PackedModels, index: u64) -> (u64, u64) {
+    match index {
+        0 => (packed.vertices.len(), 4)
+        1 => (packed.tints.len(), 4)
+        2 => (packed.indices.len(), 4)
+        3 => (packed.panes.len(), platform.shader_size<ModelPane>())
+        4 => (packed.texture_coordinates.len(), 4)
+        5 => (packed.material_numbers.len(), platform.shader_size<MaterialData>())
+        _ => (packed.material_corners.len(), platform.shader_size<MaterialCorner>())
+    }
+}
+
+fn PackedModels.resident_bytes(packed: PackedModels) -> u64 {
+    let total: u64 = 0
+    for i in 0..packed.buffer_count() {
+        let (count, stride) = packed.layout(i)
+        total += std.num.max(4, count * stride)
+    }
+    total
+}
+
+// Buffers are filled in the order expected by Renderer.install_models.
+// A partial write ends at a whole element, including structured shader data.
+struct GeometryUpload { buffers: Vec<platform.Buffer> = [], index: u64 = 0, first: u64 = 0 }
+
+fn GeometryUpload.write(mut transfer: GeometryUpload, packed: PackedModels, gpu: platform.Gpu, mut left: u64) -> bool needs { platform.Rt } {
+    while transfer.index < packed.buffer_count() {
+        let (count, stride) = packed.layout(transfer.index)
+        if left < stride { return false }
+        if transfer.buffers.len() == transfer.index {
+            if count == 0 {
+                transfer.buffers.push(gpu.create_buffer(4))
+                transfer.index += 1
+                left -= 4
+                continue
+            }
+            transfer.buffers.push(gpu.reserve_upload_buffer(count * stride))
+        }
+        let buffer: view platform.Buffer = transfer.buffers[transfer.index]
+        let first = transfer.first
+        let end = first + std.num.min(count - first, left / stride)
+        let at = first * stride
+        match transfer.index {
+            0 => buffer.write_u32(at, packed.vertices[first..end])
+            1 => buffer.write_u32(at, packed.tints[first..end])
+            2 => buffer.write_u32(at, packed.indices[first..end])
+            3 => buffer.write_values(at, packed.panes[first..end])
+            4 => buffer.write_f32(at, packed.texture_coordinates[first..end])
+            5 => buffer.write_values(at, packed.material_numbers[first..end])
+            _ => buffer.write_values(at, packed.material_corners[first..end])
+        }
+        left -= (end - first) * stride
+        transfer.first = end
+        if end == count { transfer.first = 0; transfer.index += 1 }
+    }
+    true
+}
+
+struct MipUpload {
+    index: u64
+    start: u64
+    level: u64
+    y: u64 = 0
+    texture: platform.Texture
+}
+
+fn MipUpload.new(gpu: platform.Gpu, image: TextureImage, index: u64, start: u64) -> MipUpload needs { platform.Rt } {
+    let w = std.num.max(image.width >> start.to_u32(), 1)
+    let h = std.num.max(image.height >> start.to_u32(), 1)
+    let texture = gpu.create_texture_with(platform.TextureDescriptor { format: image.format, w, h, levels: image.level_count - start, storage: .Shared })
+    MipUpload { index, start, level: start, texture }
+}
+
+fn MipUpload.write(mut transfer: MipUpload, image: TextureImage, offsets: [u64], mut left: u64) -> bool needs { platform.Rt } {
+    let block: u64 = if image.format.is_compressed() { 4 } else { 1 }
+    while transfer.level < image.level_count {
+        let level = transfer.level - transfer.start
+        let size = transfer.texture.as_ref().level_size(level)
+        let row = image.format.row_bytes(size.w)
+        if left < row { return false }
+        let remaining = size.h - transfer.y
+        let height = std.num.min(remaining, std.num.min(left / row, remaining) * block)
+        let bytes = image.format.image_bytes(size.w, height)
+        let first = image.first_byte + offsets[transfer.level] + transfer.y / block * row
+        transfer.texture.write_rows(level, transfer.y, height, image.data[first..first + bytes])
+        left -= bytes
+        transfer.y += height
+        if transfer.y == size.h { transfer.level += 1; transfer.y = 0 }
+    }
+    true
+}
