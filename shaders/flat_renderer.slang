@@ -10,6 +10,7 @@
 #include "flat_renderer_outlines.slang"
 #include "flat_renderer_materials.slang"
 #include "flat_renderer_surroundings.slang"
+#include "flat_renderer_reflections.slang"
 
 // The alpha stays 0 until something is drawn over the light, so that the antialiasing knows where that is.
 [shader("fragment")]
