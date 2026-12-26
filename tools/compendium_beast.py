@@ -4,6 +4,7 @@ import copy
 import json
 import math
 from pathlib import Path
+from statistics import mean
 import sys
 import tempfile
 
@@ -58,7 +59,30 @@ def time_checks(check, frames, bones, hip, fps, book):
     check("TIME-4", not pops, f"{len(pops)} pops, largest {max(pops, default=None)}")
 
 
-def measure(data, chapter, book, gait, speed):
+def rise(phase, duty, pair_start, period, height, gravity):
+    """TIME-11 cubic through the BEAST-4 low with the JUMP-1 takeoff slope."""
+    support = (duty - pair_start) * period
+    air = period/2 - support
+    t = abs(((phase - pair_start) % .5)*period - support/2)
+    if t >= support/2:
+        return height - .5*gravity*(t - period/4)**2
+    # Solve h = a*t^2 + b*t^3 at takeoff and use h' = g * air/2.
+    x = support/2
+    high, velocity = height-gravity*air**2/8, gravity*air/2
+    a, b = (3*high-velocity*x)/x**2, (velocity*x-2*high)/x**3
+    return a*t*t + b*t**3
+
+
+def fall(frames, index, fps, first, last):
+    # check.py GATE-06. Fit the vertical acceleration of the actual pelvis,
+    # not the requested height or an acceleration stored in a motion plan.
+    t = [(i-(first+last)/2)/fps for i in range(first, last+1)]
+    y = [f["joints"][index][1] for f in frames[first:last+1]]
+    m2, m4 = mean(x*x for x in t), mean(x**4 for x in t)
+    return 2 * (mean(x*x*v for x,v in zip(t, y))-m2*mean(y)) / (m4-m2*m2)
+
+
+def measure(data, chapter, book, gait, speed, q20=None):
     results = []
 
     def check(rule, ok, detail):
@@ -78,7 +102,10 @@ def measure(data, chapter, book, gait, speed):
     froude = speed**2 / (book.G * hip)
     check("BEAST-1", froude < .5 if gait == "walk" else .5 <= froude <= 3, f"Fr {froude:.4f}, {gait}")
     dx, dz, yaw = data["travel"]
-    check("BEAST-3", (1 <= period <= 1.3 if gait == "walk" else .6 <= period <= .8)
+    timing = 1 <= period <= 1.3 if gait == "walk" else .6 <= period <= .8
+    if q20 is not None:
+        timing = math.isclose(period, q20, rel_tol=1e-6)
+    check("BEAST-3", timing
           and math.isclose(-dz, speed * period, rel_tol=1e-6) and dx == yaw == 0,
           f"stride {period:.6f} s, {-dz:.4f} m, {-dz / period:.4f} m/s")
     check("RIG-5", data["limits"], "joint intervals and cones")
@@ -96,7 +123,7 @@ def measure(data, chapter, book, gait, speed):
     support = [f["bone"] for f in data["feet"]]
     if sorted(support) != sorted(f"hoof_{leg}" for leg in legs):
         raise ValueError("Need four distinct hoof chains")
-    actual = {}
+    actual, plan = {}, {}
     for leg, offset in zip(legs, offsets):
         index = support.index(f"hoof_{leg}")
         intervals = [(c["from"] * fps, c["to"] * fps) for c in data["contacts"] if c["foot"] == index]
@@ -107,6 +134,7 @@ def measure(data, chapter, book, gait, speed):
         planned = [any(a - 1e-4 <= i % n <= b + 1e-4 for a, b in intervals) for i in range(len(frames))]
         if "active" in data:
             planned = [frame[index] for frame in data["active"]]
+        plan[leg] = planned
         bad = sum(a != b for a, b in zip(expected, planned))
         check("BEAST-2", bad == 0, f"{leg} offset {offset}, duty {duty}, {bad} incorrect frames")
         down = [False] * len(frames)
@@ -157,9 +185,20 @@ def measure(data, chapter, book, gait, speed):
     else:
         flights = book.runs([not count for count in counts])
         check("BEAST-2", len(flights) == 6 and max(counts) == 2, f"{len(flights)} flight windows")
+        for name, windows in (("registered", book.runs([not any(row) for row in zip(*plan.values())])),
+                              ("measured", flights)):
+            acc = [fall(frames, bones.index("pelvis"), fps, a, b) for a, b in windows if b-a >= 3]
+            check("JUMP-1", len(acc) == 6 and all(abs(g+book.G) <= .1*book.G for g in acc),
+                  f"{name} flight lengths {[b-a+1 for a, b in windows]}, acceleration {[round(x,3) for x in acc]} m/s²")
     limits = ((66, 79), (27, 36), (79, 117)) if gait == "walk" else ((56, 89), (47, 92), (61, 78))
     for part, (lo, hi) in zip(("pelvis", "chest", "head"), limits):
         ys = [f["joints"][bones.index(part)][1] for f in frames]
+        if q20 is not None:
+            # Measured low removes only the constant FEET-7 reach correction.
+            base = min(ys)
+            error = max(abs(y-base-rise(i/n, duty, offsets[2]-.5, q20, lo/1000, book.G))
+                        for i, y in enumerate(ys))
+            check("BEAST-4", error <= .0001, f"{part} worst height error {error*1000:.4f} mm over {len(ys)} frames")
         for i in range(0, len(frames), n):
             y = ys[i:i+n]
             peaks = [k for k in range(n) if y[k-1] < y[k] >= y[(k+1) % n]]
@@ -167,7 +206,10 @@ def measure(data, chapter, book, gait, speed):
             # BEAST-4: troughs at landing in walk and at mid-stance
             # in trot. Sampled extrema are within one frame of the plan.
             lows = [k for k in range(n) if y[k-1] > y[k] <= y[(k+1) % n]]
-            start = duty / 2 if gait == "trot" else (offsets[2] if part == "chest" else 0)
+            # The first fore foot of the pair arrives slightly before
+            # the hind foot. Mid-support is half-way from first contact
+            # through last release. Both go into flight together.
+            start = (duty + offsets[2] - .5) / 2 if gait == "trot" else (offsets[2] if part == "chest" else 0)
             match = len(lows) == 2 and all(min(abs(((k/n - p + .5) % 1) - .5)*n for k in lows) <= 1.0001
                                           for p in (start, start+.5))
             check("BEAST-4", len(peaks) == 2 and match and lo - .001 <= travel <= hi + .001,
@@ -180,6 +222,7 @@ def main():
     parser.add_argument("--book", required=True, type=Path)
     parser.add_argument("--speed", type=float, required=True)
     parser.add_argument("--gait", choices=("walk", "trot"), required=True)
+    parser.add_argument("--q20", action="store_true", help="deer trot, notes/03 section 5 and run.py")
     parser.add_argument("--faults", action="store_true")
     parser.add_argument("dump", type=Path)
     args = parser.parse_args()
@@ -189,8 +232,20 @@ def main():
         import check
         chapter = next((code.parent/"chapters").glob("12-*.md")).read_text()
         data = json.loads(args.dump.read_bytes())
+        period = None
+        if args.q20:
+            if args.gait != "trot" or not 2.2 <= args.speed <= 5:
+                parser.error("Q20 here uses a trot at a recorded biped running speed")
+            notes = (code.parent/"notes/03-animals.md").read_text()
+            assert "Trotters take steps about half as long as running bipeds" in notes
+            import run as reference
+            i = 0 if args.speed < reference.SPEED[1] else 1
+            rate = reference.lerp(*reference.STEPS_PER_S[i:i+2], args.speed-reference.SPEED[i])
+            period = 1 / rate
+            actual = data["spans"] / data["fps"]
+            print(f"Q20 trotter target {period:.6f} s, Q2 horse comparison 0.60–0.80 s, measured {actual:.6f} s")
         def run(d):
-            return measure(d, chapter, check, args.gait, args.speed)
+            return measure(d, chapter, check, args.gait, args.speed, period)
         rows = run(data)
         for rule, ok, detail in rows:
             print("PASS" if ok else "FAIL", rule, detail)
@@ -199,12 +254,18 @@ def main():
         if args.faults:
             if failed:
                 raise ValueError("WORK-12 needs a passing measurement before planting faults")
-            for rule in ("BEAST-2", "FEET-1", "BEAST-4", "BEAST-5"):
+            faults = ["BEAST-2", "FEET-1", "BEAST-4", "BEAST-5"]
+            if args.gait == "trot":
+                faults.append("JUMP-1")
+            for rule in faults:
                 bad = copy.deepcopy(data)
                 if rule == "BEAST-2":
                     bad["active"][0][0] = not bad["active"][0][0]
                 elif rule == "FEET-1":
                     bad["frames"][1]["sites"][bad["sites"].index("heel_hind_l")][0] += 2*check.SLIP
+                elif rule == "JUMP-1":
+                    at = next(i for i, row in enumerate(bad["active"]) if not any(row))
+                    bad["frames"][at]["joints"][bad["bones"].index("pelvis")][1] += check.SLIP
                 elif rule == "BEAST-4":
                     for f in bad["frames"]:
                         f["joints"][bad["bones"].index("head")][1] = 0

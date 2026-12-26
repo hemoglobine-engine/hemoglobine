@@ -139,3 +139,25 @@ At 0.20 to 0.32 s in the side sheet of the walk, the advancing front hoof moves 
 The new UPPER-3 measurement confirmed the crossing seen in the side sheet. There were 480 intersections in 1,800 samples, with 42.238 mm maximum penetration. An offset in mid-swing still had 1.57 mm penetration and exceeded the hoof cones. Putting a waypoint in the shared swing cleared the capsules but caused 6.17 mm drift and six speed discontinuities. The accepted iteration instead separates the two lines of prints, keeping their mean width constant. The search over the measured half-track required 35.933 mm per track. The revised front sheet separates all four hoof tips at 0.40 s. The side projection still overlaps at 0.40 s. The measured 3D gap is now positive at every sample. The minimum was 0.224 mm at 600 Hz. Maximum contact drift was 4.169 mm. All 46 checks including UPPER-3 passed at both rates.
 
 The straight 6 m/s sprint uses a direct start, steady running and a stop requested at an available contact. The three live input rates each passed 13 checks before and after ground handling. Free changes of speed and interruption of the initial launch still require their own coverage.
+
+### WORK-2 revision for the deer trot
+
+Both speed requests need shorter steps on this rig. The 0.60 s trial from the horse row pushed the hind thigh to 111.7% of its cone at 3.2 m/s and 155.3% at 4.0 m/s. Both trials lost the two measured flights. Keep those failures in the comparison. For the next trial use the general trotter relationship in notes/03 section 5, Q20. At the same speed a trotter takes about half the step length of a running biped. A full trotting stride of two steps then covers the distance of one biped step. FEET-15 gives the stride period from that distance and speed. Verify against the cadence in the supplied run.py and report the horse period separately. The leg order and duty still come from BEAST-2. The two diagonal supports cover phases 0.97 through 0.45 and 0.47 through 0.95. Each interval ends with a JUMP-1 flight. BEAST-4 puts the common low point halfway through each support.
+
+The 200 interval trotter exposed a TIME-4 discontinuity at release. Match the rigid hoof to the FEET-10 clearance curve over the BEAST-2 flight with TIME-11 endpoint slopes. Round time once at the end of the phase calculation so all subdivisions agree with the stored contact edges. Measured flight lasted only two samples with 200 intervals. GATE-06 needs four samples. Doubling the stored rate gives four measured and eight planned samples in every flight. The higher-rate replay measures 13 airborne samples per flight.
+
+| Request | Q20 period | Lowest capsule clearance | Maximum drift | Measured acceleration at keys and at triple rate |
+|---|---:|---:|---:|---:|
+| trot_f | 0.356151 s | 46.647 mm | 0.253 mm | −9.795 and −9.895 m/s² |
+| trot_f_4 | 0.338181 s | 0.227 mm | 0.300 mm | −9.800 and −9.900 m/s² |
+
+For each speed, all 50 checks passed over 1,200 stored and 3,600 interpolated samples. In addition to the extrema, compare every pelvis, chest and head height to an independent solution for the support cubic and the airborne parabola. Worst residual 0.0045 mm. All five deliberate faults were detected at both rates. For WORK-7 at 3.2 m/s the fore and hind legs line up in front view. At 4 m/s the front view separates their tracks and the side view brings the hooves close at 0.135 s. UPPER-3 measured positive clearance throughout both loops.
+
+Reproduce using the same variables as for the deer walk, with BOOK pointing to the zip. From the studio sample folder run the following for each request, using the speed in the request.
+
+```sh
+for rate in 60 3100; do
+    "$T" ./out/studio animal-motion "$D/$name.clip" "$D/$name-$rate.json" --creature deer --fps "$rate"
+    python3 -B ../../tools/compendium_beast.py --book "$BOOK" --speed "$speed" --gait trot --q20 --faults "$D/$name-$rate.json"
+done
+```

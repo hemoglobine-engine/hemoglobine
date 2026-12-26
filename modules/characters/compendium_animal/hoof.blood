@@ -8,7 +8,7 @@ const DEG: f32 = std.f32.PI / 180.0
 // Preserve the measured percent boundaries and solve their midpoints,
 // where interpolation of a nearly straight leg can move a planted hoof.
 const CYCLE: u64 = 2 * 100
-@derive(Copy) struct Timing { trot: bool, offsets: [u64; 4], duty: u64, period: f64, stride: f64 }
+@derive(Copy) struct Timing { samples: u64, trot: bool, offsets: [u64; 4], duty: u64, period: f64, stride: f64 }
 
 fn timing(request: Request, hip: f64) -> Timing fails { data_tables.DataError } {
     let fr = request.speed * request.speed / (GRAVITY * hip)
@@ -16,12 +16,17 @@ fn timing(request: Request, hip: f64) -> Timing fails { data_tables.DataError } 
     if request.speed <= 0.0 || fr > 3.0 || request.gait != (if trot { "trot" } else { "walk" }) {
         fail data_tables.make_error("BEAST-1: ${request.gait} at ${request.speed} m/s gives Fr $fr")
     }
-    // BEAST-2 horse rows. BEAST-3 minimum measured periods to limit reach.
-    let period = if trot { 0.6f64 } else { 1.0f64 }
+    // BEAST-3 walk. Notes/03 section 5 [Q20], FEET-15 for trot.
+    // Two trotting steps cover one running biped step at this speed.
+    if trot && (request.speed < 2.2 || request.speed > 5.0) { fail data_tables.make_error("Outside RUN-3 cadence range") }
+    let period = if trot { 1.0 / compendium_run.running_cadence(request.speed) } else { 1.0f64 }
+    // GATE-06 needs four observed frames of flight. Of the four
+    // nominal samples at 200 intervals only two cleared the sole band.
+    let samples = if trot { 2 * CYCLE } else { CYCLE }
     Timing {
-        trot, period, stride: request.speed * period
-        duty: (if trot { 45u64 } else { 60u64 }) * CYCLE / 100
-        offsets: if trot { [0, CYCLE/2, 47*CYCLE/100, 97*CYCLE/100] } else { [0, CYCLE/2, CYCLE/4, 3*CYCLE/4] }
+        samples, trot, period, stride: request.speed * period
+        duty: (if trot { 45u64 } else { 60u64 }) * samples / 100
+        offsets: if trot { [0, samples/2, 47*samples/100, 97*samples/100] } else { [0, samples/2, samples/4, 3*samples/4] }
     }
 }
 
@@ -81,7 +86,14 @@ priv fn arch(s: f64) -> f64 { std.f64.sin(std.f64.PI*s)*std.f64.sin(std.f64.PI*s
 
 // MOVE-3: flat supports at both ends. The original recording uses
 // the first half of swing to reach full height from a flat lift.
-priv fn flat_rise(s: f64) -> f64 {
+priv fn flat_rise(s: f64, clock: Timing) -> f64 {
+    // TIME-11. Reach the full curve over the diagonal flight.
+    // A rigid hoof releases and lands with zero vertical velocity.
+    if clock.trot {
+        let air = (clock.offsets[2] - clock.duty).to_f64()
+        let t = std.f64.min(1.0, std.f64.min(s, 1.0-s)*(clock.samples-clock.duty).to_f64()/air)
+        return t*t*(3.0-2.0*t)
+    }
     let t = std.f64.min(2.0*s, 2.0-2.0*s)
     t*t*(3.0-2.0*t)
 }
@@ -94,8 +106,8 @@ priv fn Swing.of(gait: compendium_run.WalkGait, clock: Timing) -> Swing {
     let high = 0.0f64
     // WORK-5. Use the first ball-height peak of the recording for
     // BEAST-5 distal timing, before the middle of swing.
-    for i in 1..CYCLE/2 {
-        let s = i.to_f64() / CYCLE.to_f64()
+    for i in 1..clock.samples/2 {
+        let s = i.to_f64() / clock.samples.to_f64()
         let y = gait.curve("ball_up_mL", gait.duty + s*(1.0-gait.duty))
         if y < high { break }
         high = y
@@ -104,7 +116,7 @@ priv fn Swing.of(gait: compendium_run.WalkGait, clock: Timing) -> Swing {
     for i in 4..20 {
         let s = i.to_f64() / 20.0
         let foot = gait.swing(gait.duty + s*(1.0-gait.duty), length, 0.0, 1.0)
-        lift = std.f64.max(lift, (height - foot.low_point(gait.sheet)*flat_rise(s)) / arch(s))
+        lift = std.f64.max(lift, (height - foot.low_point(gait.sheet)*flat_rise(s, clock)) / arch(s))
     }
     // TIME-11. A rigid hoof has no moving ball at either end. Match
     // the recorded derivatives to the velocity of a stationary print.
@@ -112,7 +124,7 @@ priv fn Swing.of(gait: compendium_run.WalkGait, clock: Timing) -> Swing {
     let first = std.f64.floor(gait.duty * 100.0) / 100.0
     let v0 = 100.0 * (gait.curve("ball_fwd_stride", first+0.01) - gait.curve("ball_fwd_stride", first))
     let v1 = 100.0 * (gait.curve("ball_fwd_stride", 1.0, true) - gait.curve("ball_fwd_stride", 0.99))
-    let wanted = -(CYCLE-clock.duty).to_f64() / clock.duty.to_f64()
+    let wanted = -(clock.samples-clock.duty).to_f64() / clock.duty.to_f64()
     let factor = (1.0-gait.duty) / gait.duty
     Swing { lift, fold_peak: peak.to_f32(), outward: wanted-(v0-1.0)*factor, inward: wanted-(v1-1.0)*factor }
 }
@@ -121,19 +133,19 @@ fn step(leg: Leg, gait: compendium_run.WalkGait, clock: Timing, swing: Swing, ph
     // A straight carpus is collinear in the sagittal plane. The
     // measured rest offsets are rounded, so zero flex differs slightly.
     let straight = if leg.fore { std.f32.atan2(leg.b.cross(leg.c).x, leg.b.y*leg.c.y+leg.b.z*leg.c.z) } else { 0.0f32 }
-    let travel = clock.stride * clock.duty.to_f64() / CYCLE.to_f64()
+    let travel = clock.stride * clock.duty.to_f64() / clock.samples.to_f64()
     let at = leg.home
     if phase < clock.duty {
         // FEET-1. The print in the world is home + half the support
         // travel at landing. Subtract the accumulated path for local IK.
-        at.z += (clock.stride * phase.to_f64() / CYCLE.to_f64() - travel / 2.0).to_f32()
+        at.z += (clock.stride * phase.to_f64() / clock.samples.to_f64() - travel / 2.0).to_f32()
         // BEAST-5, notes/03 Q15. The rear hock loads as a spring
         // then opens before lift. The front wrist carries straight.
         let load = phase.to_f32()/clock.duty.to_f32()
         let fold = if leg.fore { straight } else { 24.0*DEG*crest(load, 0.5) }
         return Step { at, fold, planted: true }
     }
-    let s = (phase-clock.duty).to_f64() / (CYCLE-clock.duty).to_f64()
+    let s = (phase-clock.duty).to_f64() / (clock.samples-clock.duty).to_f64()
     let p = gait.duty + s * (1.0-gait.duty)
     let length = gait.num("stride_length_L") * gait.length
     let foot = gait.swing(p, length, 0.0, 1.0)
@@ -144,7 +156,7 @@ fn step(leg: Leg, gait: compendium_run.WalkGait, clock: Timing, swing: Swing, ph
     let share = 1.0 - (p - fwd / length) / gait.duty
     share += s*(1.0-s)*(1.0-s)*swing.outward + s*s*(s-1.0)*swing.inward // TIME-11
     at.z += (travel * (0.5-share)).to_f32()
-    at.y += (foot.low_point(gait.sheet)*flat_rise(s) + swing.lift * arch(s)).to_f32()
+    at.y += (foot.low_point(gait.sheet)*flat_rise(s, clock) + swing.lift * arch(s)).to_f32()
     let fold = straight + 24.0 * DEG * crest(s.to_f32(), swing.fold_peak) // BEAST-5 Q14 and TIME-11
     Step { at, fold, planted: false }
 }
@@ -162,19 +174,19 @@ pub fn hooves(rig: armature.Skeleton, request: Request, name: str, table: str) -
         neck: rig.bone("neck")?.to_u64(), head: rig.bone("head")?.to_u64()
     }
     let clip = animation.Clip {
-        name: name.clone(), skeleton: rig.name.clone(), loops: true, step: (clock.period/CYCLE.to_f64()).to_f32()
-        width: rig.dofs.len(), count: CYCLE+1, angles: [], roots: [], events: [], contacts: [], held: []
+        name: name.clone(), skeleton: rig.name.clone(), loops: true, step: (clock.period/clock.samples.to_f64()).to_f32()
+        width: rig.dofs.len(), count: clock.samples+1, angles: [], roots: [], events: [], contacts: [], held: []
     }
     let poses: Vec<armature.Pose> = []
     let targets: Vec<Step> = []
     let contacts: [Option<u64>; 4] = [.None; 4]
-    for i in 0..CYCLE+1 {
+    for i in 0..clock.samples+1 {
         let pose = rig.rest_pose()
-        trunk.place(rig, clock, (i % CYCLE).to_f32()/CYCLE.to_f32(), mut pose)
-        let time = clip.duration()*i.to_f32()/CYCLE.to_f32()
-        clip.roots.push(animation.Root { z: -(clock.stride*i.to_f64()/CYCLE.to_f64()).to_f32() })
+        trunk.place(rig, clock, (i % clock.samples).to_f32()/clock.samples.to_f32(), mut pose)
+        let time = (clip.duration().to_f64()*i.to_f64()/clock.samples.to_f64()).to_f32()
+        clip.roots.push(animation.Root { z: -(clock.stride*i.to_f64()/clock.samples.to_f64()).to_f32() })
         for j in 0..4 {
-            let phase = (i + CYCLE - clock.offsets[j]) % CYCLE
+            let phase = (i + clock.samples - clock.offsets[j]) % clock.samples
             let target = step(legs[j], gait, clock, swing, phase)
             if !target.planted {
                 // FEET-3. Clip.planted includes the end. Represent the
@@ -187,7 +199,7 @@ pub fn hooves(rig: armature.Skeleton, request: Request, name: str, table: str) -
             else {
                 contacts[j] = .Some(clip.contacts.len())
                 clip.contacts.push(animation.Contact { foot: legs[j].support, from: time, to: time })
-                if i > 0 && i < CYCLE { clip.events.push(animation.Event { time, name: "step_${ids[j]}" }) }
+                if i > 0 && i < clock.samples { clip.events.push(animation.Event { time, name: "step_${ids[j]}" }) }
             }
             targets.push(target)
         }
@@ -212,7 +224,7 @@ pub fn hooves(rig: armature.Skeleton, request: Request, name: str, table: str) -
 priv fn solve(rig: armature.Skeleton, legs: [Leg], poses: [armature.Pose], targets: [Step], mut clip: animation.Clip, width: f32) -> (f32, f32, f32) {
     let marks: Vec<Step> = []
     let lower = 0.0f32
-    for i in 0..CYCLE+1 {
+    for i in 0..poses.len() {
         for j in 0..4 {
             let target = targets[4*i+j]
             // FEET-1, FEET-10, UPPER-3. Move the entire line of
@@ -228,7 +240,7 @@ priv fn solve(rig: armature.Skeleton, legs: [Leg], poses: [armature.Pose], targe
     // periodic wave before solving a single leg. Preserve Q2 travel.
     let (miss, gap) = (0.0f32, std.f32.INFINITY)
     clip.angles.clear()
-    for i in 0..CYCLE+1 {
+    for i in 0..poses.len() {
         let pose = poses[i].clone()
         pose.root.y -= lower
         rig.globals(mut pose)
