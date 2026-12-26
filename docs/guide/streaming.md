@@ -6,7 +6,7 @@
 
 Give `application.LevelStream.new` a list of `application.LevelCell` entries and one `application.StreamBudget`. [The Hills list](../../samples/hills/cells.blood) uses the [ordinary level format](../../samples/hills/cells/near.json). Each object kind names a model in the cell's model folder, without the `.body` extension. Give each cell a distinct group name. A worker reads the level, resolves parent transforms, relations and prefabs, then packs geometry and decodes material images. Cells place decorative models. They do not create solid bodies or change game rules.
 
-The center is a world XZ position. A cell enters at `load_distance` and stays until `keep_distance`. If the slots fill up, the nearest cells win. Late results for cells outside the selection are discarded. A replacement needs a free slot before it starts.
+Each cell has a world XZ center and an optional floor elevation in metres. Heights in its JSON file are local to the floor. The worker adds the elevation after resolving parent transforms, so the scene checker can use the same model bounds at any height. Keep the matching kinds.json beside the cell files. A cell enters at `load_distance` and stays until `keep_distance`. If the slots fill up, the nearest cells win. Late results for cells outside the selection are discarded. A replacement needs a free slot before it starts.
 
 ## Fit the budget
 
