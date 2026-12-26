@@ -54,6 +54,14 @@ The Level panel becomes available after the running game answers `level` with it
 
 The table covers the unprotected windowed samples. [Scene Objects](../../samples/scene_objects/main.blood) is a console example that parses an embedded scene. It has no editor connection.
 
+### Keep a selection through edits
+
+The last selected item supplies the active axes. Undo, redo and label changes keep the IDs in the order you chose, even when the Level panel lists objects and groups in another order. Surface snapping includes the objects carried by a group and skips those same objects when looking for a surface to land on. A refused delete leaves the selection available for repair.
+
+When the editor closes, it saves ordered item IDs and their types for up to 16 recent levels in the editor’s data folder. Reopening the same project and level restores matching IDs after all pages arrive. Deleted items and items on unloaded layers stay out of the selection. Headless sessions leave these preferences alone. The editor harness reports the ordered IDs in `state.level_items` and the active ID in `state.level_item`.
+
+Nested prefab overrides refer to item IDs in the source prefab. Combine changes for one ID into a single entry. If applying a prefab would orphan another instance’s override, restore the source item or remove the conflicting override first. A layer that is unloaded still reserves the IDs of its instances.
+
 ### Connect a custom loop
 
 Pass `level_commands.commands_for(.Workbench)` to `app.offer_commands` before `app.start`. Choose `.Game` when the game has a selection screen of its own. In the frame loop, pass each level command to [`level_commands.run`](../../modules/scenes/level_commands/level_commands.blood) with the editor and ground. Reply with `app.answer_text` or `app.refuse`. Report `level_commands.unsaved_changes(editor)` through `app.note_unsaved_changes`.
