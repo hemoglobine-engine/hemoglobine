@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Trim the local Slang developer cache while the compiler and games are closed.
+"""Report the Slang cache and preview legacy cleanup while the compiler and games are closed.
 
     python3 tools/shader_cache.py
     python3 tools/shader_cache.py --keep out/shaders/compiled_shaders
@@ -7,7 +7,8 @@
 
 Use a current successful tools/pack_shaders.sh output. Repeat --keep for other
 projects. Only the keys in those packs are known to be current. Without a pack
-the preview gives an upper bound. The tool never writes to the packs.
+the preview gives an upper bound. The packs and the automatic managed-v1 cache
+are always read-only here. Only --apply removes legacy shader outputs.
 
 Keep at least 30 days of output even over the 256 MiB target. Trim older files
 least recently used first. Access times alone can be unreliable on some disks.
@@ -28,10 +29,13 @@ DAY_NS = 86400 * 10**9
 DIGEST = r"[0-9a-f]{64}"
 OUTPUT = re.compile(rf"({DIGEST})-[0-9]{{4}}\.[0-9]+\.[0-9]+-{DIGEST}\.(metal|spv)")
 PACKED = re.compile(rf"({DIGEST})-{DIGEST}\.(metal|spv)")
+VERSION = re.compile(rf"version-[0-9]+--?[0-9]+-{DIGEST}")
+MANAGED = re.compile(rf"hg1-{DIGEST}-{DIGEST}-{DIGEST}-[0-9a-f]{{32}}\.(metal|spv|version)(\.part)?")
+MANAGED_FOLDER = "managed-v1"
 
 
 def cache_folder():
-    # Same locations as SlangCompiler.open_cache. Never accept a cleanup path.
+    # Same locations as DeveloperCache.open. Never accept a cleanup path.
     if sys.platform == "darwin":
         root = Path(os.environ.get("HOME", "")) / "Library/Caches"
     elif sys.platform == "win32":
@@ -80,6 +84,50 @@ def last_use(info):
     return max(info.st_mtime_ns, info.st_ctime_ns, info.st_atime_ns)
 
 
+def footprint(count, size):
+    return f"{count:,} files, {size:,} bytes ({size / MIB:.2f} MiB)"
+
+
+def report_managed(folder):
+    """Report logical bytes by filename. Ownership and payload checks belong to the engine."""
+    path = folder / MANAGED_FOLDER
+    try:
+        root = path.lstat()
+    except FileNotFoundError:
+        print(f"No {MANAGED_FOLDER} cache")
+        return
+    if linked(root) or not stat.S_ISDIR(root.st_mode):
+        print(f"Skipped {path} because it is a link or not a directory")
+        return
+    files = size = pending = pending_size = other = other_size = skipped = 0
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if not os.path.samestat(root, os.fstat(fd)):
+            raise ValueError("Managed cache changed during inspection")
+        for name in os.listdir(fd):
+            info = os.lstat(name, dir_fd=fd)
+            if linked(info) or not stat.S_ISREG(info.st_mode):
+                skipped += 1
+                continue
+            match = MANAGED.fullmatch(name)
+            guard = name == ".budget.lock" and info.st_size == 0
+            if info.st_nlink != 1 or not (match or guard):
+                other += 1
+                other_size += info.st_size
+                continue
+            files += 1
+            size += info.st_size
+            if match and match[2]:
+                pending += 1
+                pending_size += info.st_size
+    finally:
+        os.close(fd)
+    print(f"{MANAGED_FOLDER} inventory by name (read-only, includes lock and pending files)")
+    print(f"  {footprint(files, size)} of 4,096 files and 256 MiB")
+    print(f"  Pending writes included above, {footprint(pending, pending_size)}")
+    print(f"  Other regular files, {footprint(other, other_size)}. Skipped {skipped} links or non-files.")
+
+
 @contextmanager
 def checked_path(path, root):
     # Pin the cache directory across the metadata check and removal on macOS.
@@ -100,13 +148,22 @@ def checked_path(path, root):
 
 def trim(folder, root, keep, limit, days, apply):
     cutoff = time.time_ns() - days * DAY_NS
-    files = size = other = current = 0
+    files = size = current = versions = version_size = other = other_size = skipped = 0
     old = []
     for path in folder.iterdir():
         match = OUTPUT.fullmatch(path.name)
         info = path.lstat()
-        if not match or linked(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        if linked(info) or not stat.S_ISREG(info.st_mode):
+            if not (sys.platform == "darwin" and path.name == MANAGED_FOLDER):
+                skipped += 1
+            continue
+        if info.st_nlink == 1 and VERSION.fullmatch(path.name):
+            versions += 1
+            version_size += info.st_size
+            continue
+        if not match or info.st_nlink != 1:
             other += 1
+            other_size += info.st_size
             continue
         files += 1
         size += info.st_size
@@ -115,7 +172,9 @@ def trim(folder, root, keep, limit, days, apply):
         elif last_use(info) < cutoff:
             old.append((last_use(info), path, info))
 
-    print(f"{folder}\n{files} generated files, {size / MIB:.2f} MiB, {current} protected by pack, {other} ignored")
+    print(f"Legacy flat shader outputs, {footprint(files, size)}, {current} protected by pack")
+    print(f"  Compiler version records retained, {footprint(versions, version_size)}")
+    print(f"  Other regular files retained, {footprint(other, other_size)}. Skipped {skipped} links or non-files.")
     print(f"Keep {days} days or more, target {limit // MIB} MiB")
     count = freed = 0
     for _, path, info in sorted(old):
@@ -143,7 +202,7 @@ def main():
     parser.add_argument("--keep", type=Path, action="append", default=[], help="protect keys in a current compiled_shaders pack")
     parser.add_argument("--max-mib", type=int, default=256, help="soft size target in MiB (default 256)")
     parser.add_argument("--keep-days", type=int, default=30, help="minimum age in days (default and minimum 30)")
-    parser.add_argument("--apply", action="store_true", help="remove the listed files, requires --keep")
+    parser.add_argument("--apply", action="store_true", help="remove the listed legacy shader outputs, requires --keep")
     args = parser.parse_args()
     if args.keep_days < 30 or args.max_mib < 1:
         parser.error("Keep at least 30 days and 1 MiB")
@@ -159,6 +218,9 @@ def main():
         except FileNotFoundError:
             print(f"No developer cache at {folder}")
             return
+        print(folder)
+        if sys.platform == "darwin":
+            report_managed(folder)
         trim(folder, root, keep, args.max_mib * MIB, args.keep_days, args.apply)
     except (OSError, ValueError) as problem:
         parser.error(str(problem))

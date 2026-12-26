@@ -487,6 +487,12 @@ Run `tools/pack_shaders.sh` at the root of the engine. It builds the shader pack
 
 The `compiled_shaders` folder holds the generated entries and linked `.metallib` binaries. The `libraries` folder keeps the exact Metal inputs, including layout checks. Each linked filename binds that input to a digest of the binary. Profile builds verify both digests and load the matching library directly. The script also validates each SPIR-V file. A game with extra shader files must still pack its own headers and sources. When a module adds a library, include it in `tools/shader_pack/main.blood` as well.
 
+### Developer shader cache on Mac
+
+Compilers share `~/Library/Caches/hemoglobine/shaders/managed-v1`. The limits are 4,096 files including the lock, 256 MiB of file contents and 512 KiB per entry. Each writer reserves space under the same lock, removes the oldest generated files when necessary and publishes its completed file by renaming it. A later writer can recover interrupted `.part` files. Reads check the payload digest. A damaged entry requires another copy or a working compiler. Cache write errors leave the compiled shader usable for the current invocation.
+
+Run `python3 -I tools/shader_cache.py` with compilers and games closed for a read-only inventory by filename. It reports managed files, the older flat cache and unrelated regular files separately. The Mac compiler can still read the flat cache. Automatic eviction only removes single-link files in `managed-v1` with a matching engine name checksum. To preview manual cleanup of old flat outputs, pass `--keep out/PACK/compiled_shaders` for each current pack. Only an explicit `--apply` removes eligible flat outputs. The tool leaves the managed folder and supplied packs alone.
+
 ## Sun, air, stars and moon
 
 Use `skylight.Sky.from_day(day, .Some(atmosphere.Air {}))` or pass the same last argument to `weather_view.sky_in` to compute daylight, haze and the night sky. With no air argument the sky uses its original colors. The atmosphere uses kilometers internally. Give `Air.height_above_sea` in meters and set `Air.haze` to 1 for a clear day or 0 for clean air.
