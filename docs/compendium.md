@@ -161,3 +161,17 @@ for rate in 60 3100; do
     python3 -B ../../tools/compendium_beast.py --book "$BOOK" --speed "$speed" --gait trot --q20 --faults "$D/$name-$rate.json"
 done
 ```
+
+### H3 source isolation and depth
+
+The compendium build path now opens the rig and only the props named in its dependency record. The previous USE-3 return had read the authoring style. The replacement reads the joint delay in POSE-5 and arm decay in use.py and solves TIME-3. Rebuilding without style, gestures and authoring arm poses reproduced the revised rifle clip and its source hash exactly. The walk, run and all three deer outputs also matched.
+
+The integrated rifle example passed 12 body and 29 hand gates over 755 poses, with three GATE-39 gaze warnings. The 5.048 mm HAND-5 base capsule flag remains visible. The skin comparison recorded 4,530 continuous webs, zero separate or unresolved lines and zero distinct digit triangle crossings. Maximum prop penetration was 1.492 mm. The head-mounted eye has no independent eye rotation. This example does not replace the world rifle action.
+
+The VIEW-6 studio depth report at a requested 120 Hz rounds up to three subdivisions, or 1,132 samples. With 0.25 m of room and 0.05 m near, 778 samples lost visible vertices to the world near plane. All needed a separate range. The posed sleeves, arms and held props cleared both the five rays and the full two degree cone in every sample. This measures the offline renderer.
+
+### WORK-2 for the deer gallop
+
+Test 6, 9 and 11 m/s separately. BEAST-1 gives a gallop on the measured hip. Use the rotary gallop of BEAST-2, including its 0.20 duty and offsets 0, 0.13, 0.63 and 0.49. Use the matching BEAST-3 greyhound reference period of 0.29 s (Q36, 16 m/s) as a fixed cross-species trial. FEET-15 sets total travel from each request. Retain the two observed support durations 0.33 and 0.34, separated by flights of 0.16 and 0.17. The 0.01 differences follow from the actual row arithmetic. Measure both flights independently.
+
+Use the half-sine ground force in run.py once per support pair. Each pair has half the impulse required by the stride. Integrate to a periodic height with JUMP-1 free fall between supports. Q22 and BEAST-4 put the extended spine in the first flight and the rounded spine in the second. Q9 puts the peak farther back later in the cycle, at the trailing hind landing. Use the measured flexion range about neutral of the deer's two back hinges for the first reach trial. Check the directions, extrema, one withers peak per stride, all four hoof tracks, joint limits and self-contact on the complete played pose.
