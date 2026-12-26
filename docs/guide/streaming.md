@@ -22,7 +22,19 @@ Hills allows 24 MiB of GPU payload. It sets `reserve_replacement` to true for tw
 
 With the reserve enabled, the loader waits for a free slot before starting a read. The old display can stay visible through the replacement's first complete upload. This requires space for at least two cells. The default `reserve_replacement = false` uses all slots for resident groups. When those slots are full, the stream validates the incoming group before evicting a fallback, then uploads into that slot. A display gap is possible in that mode.
 
-`StreamBudget.mip_bytes_per_cell` separately limits the decoded image bytes kept for future changes of detail. The default is unlimited. Hills sets 8 MiB per cell, up to 24 MiB across resident and replacement slots. With this limit, the loader decodes one map at a time and checks its size before retaining it. The **Mips** counter sums the retained data in loaded cells. Allow additional memory for a decoder in progress, CPU geometry, allocator and driver overhead, resources waiting for the GPU and content outside the stream.
+The three optional CPU limits default to unlimited. Hills uses the following allowances.
+
+| Budget | Hills | What it covers |
+| --- | --- | --- |
+| `decode_bytes` | 8 MiB per request | All model files plus their declared inflation allowances, checked before parallel decode. Texture reads reuse the allowance one file at a time. A raster source and its RGBA base level must fit together. |
+| `geometry_bytes_per_cell` | 8 MiB per slot | Placement records plus the source drawing arrays and the packed arrays that coexist during the copy. Uploaded staging arrays are released after the first complete upload. |
+| `mip_bytes_per_cell` | 8 MiB per slot | Unique decoded mip chains including DDS headers. The loader checks raster dimensions and the entire generated chain before decoding. Repeated placements and repeated references to the same map within a group share the charge. |
+
+One worker can have a single active decode and one queued request. Each stream has one reply slot. A cancelled decode can finish its current batch before the worker starts the next request. The bounded path allows twice each model's inflated size for expansion of 16-bit indices and other drawing arrays, then checks the actual source and packed sizes before packing. The first check can reject a model that would have used less space. Loading model bounds for object relations uses the same model ceilings.
+
+`cells.stats.staging_bytes` counts pending geometry and placements. `cells.peaks` records the largest decode and geometry charges of an admitted cell plus stream totals for staging, retained mips, reserved GPU payload and bytes copied. The stream samples totals before and after uploads and includes both mip tails during a swap, even when it finishes in one frame. A staging buffer contributes to both the per-cell geometry check and the stream-wide staging count. Do not add those counters. The decode and mip limits also apply at different stages to bytes transferred directly into a retained chain.
+
+These limits cover payload sizes. Allow additional memory for level and prefab parsing, model metadata, decoder internals, spare allocation capacity, driver overhead, in-flight GPU retirement and content outside the stream. A failed or cancelled request can use its allowance without producing a sample in `cells.peaks`.
 
 The first complete group can appear with only the smallest mip of each map. Inside `detail_distance` the stream requests full detail. Each doubling of distance drops one requested level. The stream writes a new, smaller or larger texture before swapping all bindings. Its model and instance handles stay valid. The old image stays visible while the new one fills. If the camera turns back, the stream discards an unfinished replacement that no longer moves toward the requested detail. The slot keeps enough free space to build the largest next smaller copy so that every promotion can be reversed.
 

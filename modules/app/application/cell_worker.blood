@@ -16,23 +16,34 @@ pub struct LevelCell {
 }
 
 @derive(Copy) struct CellPlacement { model: u64, position: math.Vec3, rotation: math.Quat, scale: math.Vec3 }
-struct CellRequest { slot: u64, mip_bytes: u64, ticket: u64, group: str, file: str, models: str, elevation: f32 }
+struct CellRequest { slot: u64, mip_bytes: u64, limits: model_renderer.StreamLimits, ticket: u64, group: str, file: str, models: str, elevation: f32 }
 struct CellContents { models: model_renderer.PreparedModels, placements: Vec<CellPlacement> }
 struct CellResponse { slot: u64, ticket: u64, result: Result<CellContents, platform.GpuError> }
 
-fn LevelCell.request(cell: LevelCell, slot: u64, mip_bytes: u64, ticket: u64) -> CellRequest {
-    CellRequest { slot, mip_bytes, ticket, group: cell.group.clone(), file: cell.file.clone(), models: cell.models.clone(), elevation: cell.elevation }
+fn LevelCell.request(cell: LevelCell, slot: u64, budget: StreamBudget, ticket: u64) -> CellRequest {
+    let limits = model_renderer.StreamLimits { decode_bytes: budget.decode_bytes, geometry_bytes: budget.geometry_bytes_per_cell }
+    CellRequest { slot, mip_bytes: budget.mip_bytes_per_cell, limits, ticket, group: cell.group.clone(), file: cell.file.clone(), models: cell.models.clone(), elevation: cell.elevation }
 }
 
-priv fn CellRequest.load(request: CellRequest, current: |u64| -> bool from {}) -> CellContents needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
+// Drop the parsed level before allocating the model decode batch.
+priv fn CellRequest.placements(request: CellRequest, current: |u64| -> bool from {}) -> (Vec<str>, Vec<CellPlacement>) needs { std.sys.Fs } fails { platform.GpuError } {
     if !current(request.ticket) { fail platform.GpuError { message: "Cell load cancelled" } }
-    let level: levels.Level<str, std.json.Value> = levels.Level.load(request.file) catch {
+    if request.limits.decode_bytes != std.u64.MAX {
+        let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(request.file)) catch {
+            std.sys.IoError { path, kind } => fail platform.GpuError { message: "$path: ${kind.message()}" }
+        }
+        if info.kind != .File || info.len > request.limits.decode_bytes { fail platform.GpuError { message: "Expected a level file within ${request.limits.decode_bytes} bytes at ${request.file}." } }
+    }
+    let level: levels.Level<str, std.json.Value> = levels.Level.load(request.file, request.limits.decode_bytes, request.limits.geometry_bytes) catch {
         data_tables.DataError { message } => fail platform.GpuError { message: message.clone() }
         std.sys.IoError { path, .. } => fail platform.GpuError { message: "Cannot read the level cell $path" }
     }
     if !current(request.ticket) { fail platform.GpuError { message: "Cell load cancelled" } }
+    if level.objects.len() > request.limits.geometry_bytes / std.mem.size_of<CellPlacement>() {
+        fail platform.GpuError { message: "The placements in ${request.file} exceed the cell geometry budget." }
+    }
     let names: Vec<str> = []
-    let placements: Vec<CellPlacement> = []
+    let placements: Vec<CellPlacement> = Vec.with_capacity(level.objects.len())
     for object in level.objects {
         let name: view str = object.kind
         if name.is_empty() || name == "." || name == ".." || std.text.contains(name, "/") || std.text.contains(name, "\\") || std.text.contains(name, ":") {
@@ -43,7 +54,14 @@ priv fn CellRequest.load(request: CellRequest, current: |u64| -> bool from {}) -
         if index == names.len() { names.push(object.kind.clone()) }
         placements.push(CellPlacement { model: index, position: object.position.add(math.Vec3.Y.scale(request.elevation)), rotation: object.orientation(), scale: object.scale })
     }
-    let models = model_renderer.prepare_streamed_models(request.group, request.models, names, request.mip_bytes, request.ticket, current)?
+    (move names, move placements)
+}
+
+priv fn CellRequest.load(request: CellRequest, current: |u64| -> bool from {}) -> CellContents needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
+    let (names, placements) = request.placements(current)?
+    let limits = request.limits
+    if limits.geometry_bytes != std.u64.MAX { limits.geometry_bytes -= placements.len() * std.mem.size_of<CellPlacement>() }
+    let models = model_renderer.prepare_streamed_models(request.group, request.models, names, request.mip_bytes, request.ticket, current, limits)?
     CellContents { models, placements }
 }
 

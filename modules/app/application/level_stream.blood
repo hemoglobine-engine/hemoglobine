@@ -8,10 +8,29 @@ namespace application
     pub cell_bytes: u64
     pub bytes_per_frame: u64
     pub mip_bytes_per_cell: u64 = std.u64.MAX
+    pub decode_bytes: u64 = std.u64.MAX
+    pub geometry_bytes_per_cell: u64 = std.u64.MAX
     // Keep one slot inside gpu_bytes free for replacing a complete cell.
     pub reserve_replacement: bool = false
 }
-@derive(Copy) pub struct StreamStats { pub ready: u64 = 0, pub failed: u64 = 0, pub loading: u64 = 0, pub reserved_bytes: u64 = 0, pub uploaded_bytes: u64 = 0, pub retained_mip_bytes: u64 = 0 }
+@derive(Copy) pub struct StreamStats {
+    pub ready: u64 = 0
+    pub failed: u64 = 0
+    pub loading: u64 = 0
+    pub staging_bytes: u64 = 0
+    pub reserved_bytes: u64 = 0
+    pub uploaded_bytes: u64 = 0
+    pub retained_mip_bytes: u64 = 0
+}
+
+@derive(Copy) pub struct StreamPeaks {
+    pub cell_decode_bytes: u64 = 0
+    pub cell_geometry_bytes: u64 = 0
+    pub staging_bytes: u64 = 0
+    pub retained_mip_bytes: u64 = 0
+    pub reserved_bytes: u64 = 0
+    pub uploaded_bytes: u64 = 0
+}
 
 priv struct ResidentCell { stream: model_renderer.ModelStream, placements: Vec<CellPlacement> }
 priv struct CellSlot {
@@ -31,6 +50,7 @@ pub struct LevelStream {
     priv first: u64 = 0
     priv new_problem: Option<u64> = .None
     pub stats: StreamStats = StreamStats {}
+    pub peaks: StreamPeaks = StreamPeaks {}
 }
 
 pub fn LevelStream.new(move cells: Vec<LevelCell>, budget: StreamBudget) -> LevelStream fails { platform.GpuError } {
@@ -163,6 +183,9 @@ priv fn LevelStream.accept(mut cells: LevelStream, move response: CellResponse, 
                 return
             }
         }
+        let placements = contents.placements.len() * std.mem.size_of<CellPlacement>()
+        cells.peaks.cell_geometry_bytes = std.num.max(cells.peaks.cell_geometry_bytes, stream.work.geometry_bytes + placements)
+        cells.peaks.cell_decode_bytes = std.num.max(cells.peaks.cell_decode_bytes, stream.work.decode_bytes)
         cells.slots[i].content = .Some(ResidentCell { stream, placements: move contents.placements })
     } catch { platform.GpuError { message } => cells.reject(i, message) }
 }
@@ -200,7 +223,7 @@ priv fn LevelStream.fetch(mut cells: LevelStream, worker: CellWorker, mut render
     }
     let .Some(index) = candidate else { return }
     let ticket = cells.generation.with({ value => value.fetch_add(1, .AcqRel) }) + 1
-    let request = cells.slots[index].source.request(index, cells.budget.mip_bytes_per_cell, ticket)
+    let request = cells.slots[index].source.request(index, cells.budget, ticket)
     if !background || worker.inline_run.load(.Acquire) != 0 {
         cells.reading = .Some(index)
         return cells.accept(request.read({ _ => true }), mut renderer)
@@ -229,8 +252,27 @@ priv fn ResidentCell.upload(mut cell: ResidentCell, mut renderer: flat_renderer.
             let model = cell.stream.handles[place.model]
             let _ = renderer.instances.add(model_renderer.ModelInstance { model, position: place.position, rotation: place.rotation, axis_scale: place.scale })
         }
-        cell.placements.clear()
+        cell.placements = []
     }
+}
+
+priv fn LevelStream.measure(mut cells: LevelStream) {
+    cells.stats = StreamStats {}
+    if cells.reading.is_some() { cells.stats.loading += 1 }
+    for slot in cells.slots {
+        if slot.problem != "" { cells.stats.failed += 1 }
+        let .Some(cell) = slot.content else { continue }
+        cells.stats.reserved_bytes += cell.stream.reserved_bytes()
+        cells.stats.retained_mip_bytes += cell.stream.retained_mip_bytes()
+        if cell.stream.is_ready() { cells.stats.ready += 1 }
+        else {
+            cells.stats.loading += 1
+            cells.stats.staging_bytes += cell.stream.work.staging_bytes + cell.placements.len() * std.mem.size_of<CellPlacement>()
+        }
+    }
+    cells.peaks.staging_bytes = std.num.max(cells.peaks.staging_bytes, cells.stats.staging_bytes)
+    cells.peaks.retained_mip_bytes = std.num.max(cells.peaks.retained_mip_bytes, cells.stats.retained_mip_bytes)
+    cells.peaks.reserved_bytes = std.num.max(cells.peaks.reserved_bytes, cells.stats.reserved_bytes)
 }
 
 // Call before App.next_frame. Reserve the load worker for interactive use.
@@ -242,31 +284,30 @@ pub fn LevelStream.update(mut cells: LevelStream, worker: CellWorker, mut render
     cells.new_problem = .None
     cells.fetch(worker, mut renderer, background)
     let left = cells.budget.bytes_per_frame
-    cells.stats = StreamStats {}
+    // Capture the overlap even when a small group can publish in this update.
+    cells.measure()
     for k in 0..cells.slots.len() {
         let i = (cells.first + k) % cells.slots.len()
         if !cells.slots[i].selected { continue }
         let .Some(loaded) = move cells.slots[i].content.take() else { continue }
         let cell = move loaded
+        cells.stats.reserved_bytes -= cell.stream.reserved_bytes()
         let result = try { cell.upload(mut renderer, cells.slots[i].distance, cells.slots[i].source.detail_distance, mut left)? }
         if move result is .Err(reason) {
             model_renderer.ModelStream.release(move cell.stream, mut renderer.model_draws, mut renderer.instances)
             cells.reject(i, reason.message)
             continue
         }
+        // Other cells keep their current payload while this one advances.
+        cells.peaks.reserved_bytes = std.num.max(cells.peaks.reserved_bytes, cells.stats.reserved_bytes + cell.stream.transfer_peak)
+        cells.stats.reserved_bytes += cell.stream.reserved_bytes()
         cells.slots[i].content = .Some(move cell)
     }
     cells.trim(mut renderer)
-    if cells.reading.is_some() { cells.stats.loading += 1 }
-    for slot in cells.slots {
-        if slot.problem != "" { cells.stats.failed += 1 }
-        let .Some(cell) = slot.content else { continue }
-        cells.stats.reserved_bytes += cell.stream.reserved_bytes()
-        cells.stats.retained_mip_bytes += cell.stream.retained_mip_bytes()
-        if cell.stream.is_ready() { cells.stats.ready += 1 } else { cells.stats.loading += 1 }
-    }
+    cells.measure()
     cells.first = (cells.first + 1) % cells.slots.len()
     cells.stats.uploaded_bytes = cells.budget.bytes_per_frame - left
+    cells.peaks.uploaded_bytes = std.num.max(cells.peaks.uploaded_bytes, cells.stats.uploaded_bytes)
     // Preserve the fallible update contract, but report a new failure only
     // after advancing healthy uploads and updating their accounting.
     if cells.new_problem is .Some(index) { fail platform.GpuError { message: cells.slots[index].problem.clone() } }
