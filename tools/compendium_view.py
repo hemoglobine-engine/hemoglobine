@@ -238,7 +238,7 @@ def slot_report(motion, clip):
         raise ValueError("VIEW-10: final push outside angle or HAND-9 position tolerance")
 
 
-def box_turns(motion):
+def box_turns(motion, expected=5):
     # HAND-8. check_hands.py measures rotation for capsules. For a box,
     # the full orientation is known. Use its three axes in the same
     # hand basis as GATE-37 and the trace of the relative rotation.
@@ -253,8 +253,8 @@ def box_turns(motion):
         box = frame["things"][hold["thing"]]["box"]
         return [components(unit(axis), (forward, palm, thumb)) for axis in box[1:4]]
 
-    if len(motion["holds"]) != 5:
-        raise ValueError("HAND-8: expected trigger, two supports and two magazine holds")
+    if len(motion["holds"]) != expected:
+        raise ValueError(f"HAND-8: expected {expected} weapon and magazine holds")
     worst = (0, 0, "")
     for hold in motion["holds"]:
         start, end = hold["from"], hold["to"]
@@ -268,10 +268,38 @@ def box_turns(motion):
                 raise ValueError("HAND-8: invalid box orientation")
             angle = math.degrees(math.acos(min(1, max(-1, (trace - 1) / 2))))
             worst = max(worst, (angle, i, hold["thing"]))
-    print(f"HAND-8: five box holds, largest turn {worst[0]:.4f} degrees "
+    print(f"HAND-8: {expected} box holds, largest turn {worst[0]:.4f} degrees "
           f"on {worst[2]} at frame {worst[1]}.")
     if worst[0] > 2:
         raise ValueError("HAND-8: box turned more than two degrees in the hand")
+
+
+def weapon_report(motion, clip):
+    frames = motion["frames"]
+    if not clip["loops"] or not math.isclose(3 * (clip["count"] - 1) * clip["step"],
+                                              len(frames) / motion["fps"], rel_tol=1e-6):
+        raise ValueError("WORK-5: expected three complete cycles")
+    held = {(h["prop"], h["hand"]) for h in clip["held"]}
+    if len(held) != 2 or len({hand for _, hand in held}) != 1:
+        raise ValueError("HAND-8: expected rifle and seated magazine on one parent")
+    if {h["hand"] for h in motion["holds"]} != {"l", "r"} or any(
+            h["from"] != 0 or h["to"] != len(frames) - 1 for h in motion["holds"]):
+        raise ValueError("HAND-8: incomplete paired hold")
+    if clip["name"] != "rifle_aim":
+        return
+    for name in ("rear_sight", "front_sight"):
+        largest = (0, 0)
+        for i, f in enumerate(frames):
+            origin = f["look"]["eye"]
+            aim = sub(f["look"]["at"], origin)
+            delta = sub(f["marks"][name], origin)
+            if not math.isfinite(dot(aim, delta)) or dot(aim, delta) <= 0:
+                raise ValueError("VIEW-8: sight missing in front of the eye")
+            cosine = dot(aim, delta) / (math.hypot(*aim) * math.hypot(*delta))
+            largest = max(largest, (math.degrees(math.acos(min(1, max(-1, cosine)))), i))
+        print(f"VIEW-8: {name} worst deviation {largest[0]:.5f} degrees at frame {largest[1]}.")
+        if largest[0] > .05:
+            raise ValueError("VIEW-8: sight outside 0.05 degrees")
 
 
 def head_report(motion):
@@ -308,7 +336,8 @@ def main():
     parser.add_argument("--pitch", type=float, nargs=2, help="Minimum and maximum camera pitch")
     args = parser.parse_args()
     clip = clip_info(args.clip)
-    world = clip["name"] == "rifle_reload"
+    weapon = clip["name"] in ("rifle_ready", "rifle_aim")
+    world = weapon or clip["name"] == "rifle_reload"
     if not world:
         if args.pitch is None or args.near is None or args.room is None:
             parser.error("The player camera requires --pitch, --near and --room")
@@ -321,8 +350,12 @@ def main():
         code = unpack(args.book, Path(folder))
         sys.path.insert(0, str(code))
         import view
-        slot_report(motion, clip)
-        box_turns(motion)
+        if weapon:
+            weapon_report(motion, clip)
+            box_turns(motion, 2)
+        else:
+            slot_report(motion, clip)
+            box_turns(motion)
         if world:
             head_report(motion)
         else:
