@@ -1,10 +1,12 @@
 namespace level_editor
 
-enum Item<K, D> { Object(levels.LevelObject<K, D>), Point(levels.Point), Area(levels.Area), Path(levels.Path) }
+enum Item<K, D> { Object(levels.LevelObject<K, D>), Point(levels.Point), Area(levels.Area), Path(levels.Path), Group(levels.Group) }
 
 struct ItemChange<K, D> { id: levels.ItemId, section: levels.Section, index: u64, before: Option<Item<K, D>> = .None, after: Option<Item<K, D>> = .None }
 
-struct Change<K, D> { items: Vec<ItemChange<K, D>> }
+struct Change<K, D> { light: Option<(levels.LevelLight, levels.LevelLight)> = .None, items: Vec<ItemChange<K, D>>, marks: Vec<MarkChange> = [], structure: Vec<Structure<K, D>> = [] }
+
+fn Change.changes_file<K, D>(change: Change<K, D>) -> bool { change.light.is_some() || change.items.len() > 0 || change.structure.len() > 0 }
 
 fn Item.position<K, D>(item: Item<K, D>) -> math.Vec3 {
     match item {
@@ -12,6 +14,7 @@ fn Item.position<K, D>(item: Item<K, D>) -> math.Vec3 {
         .Point(point) => point.position
         .Area(area) => area.position
         .Path(path) => path.points[0]
+        .Group(group) => group.position
     }
 }
 
@@ -21,6 +24,7 @@ fn copy_item<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable
         .Points => .Point(level.points[place.index].clone())
         .Areas => .Area(level.areas[place.index].clone())
         .Paths => .Path(level.paths[place.index].clone())
+        .Groups => .Group(level.groups[place.index].clone())
     }
 }
 
@@ -34,6 +38,7 @@ fn insert_item<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.Storab
         .Point(point) => insert_at(mut level.points, index, point.clone())
         .Area(area) => insert_at(mut level.areas, index, area.clone())
         .Path(path) => insert_at(mut level.paths, index, path.clone())
+        .Group(group) => insert_at(mut level.groups, index, group.clone())
     }
 }
 
@@ -43,6 +48,7 @@ fn replace_item<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.Stora
         .Point(point) => { level.points[index] = point.clone() }
         .Area(area) => { level.areas[index] = area.clone() }
         .Path(path) => { level.paths[index] = path.clone() }
+        .Group(group) => { level.groups[index] = group.clone() }
     }
 }
 
@@ -52,27 +58,56 @@ fn remove_item<K, D>(mut level: levels.Level<K, D>, place: levels.ItemPlace) {
         .Points => remove_at(mut level.points, place.index)
         .Areas => remove_at(mut level.areas, place.index)
         .Paths => remove_at(mut level.paths, place.index)
+        .Groups => remove_at(mut level.groups, place.index)
     }
 }
 
 // The places of related objects follow each change, and they are no change of their own: the file keeps the relations.
 fn Editor.record<K: std.Json, D>(mut editor: Editor<K, D>, move items: Vec<ItemChange<K, D>>) {
     if items.len() == 0 { return }
-    if editor.saved_undo_count is .Some(count) { if count > editor.undo_stack.len() { editor.saved_undo_count = .None } }
     for item in items { editor.mark_changed(item.id) }
-    editor.redo_stack.clear()
-    editor.undo_stack.push(Change { items: move items })
+    if items.any({ change => change.before.is_none() || change.after.is_none() }) { editor.refresh_layers() }
+    editor.push_change(Change { items: move items })
     editor.arrange()
+}
+
+// What was undone before is lost with it. If the file has it, the level can never be again as the file is.
+fn Editor.push_change<K, D>(mut editor: Editor<K, D>, move change: Change<K, D>) {
+    let count = editor.undo_stack.len()
+    if editor.saved_undo_count is .Some(saved) { if saved > count { editor.saved_undo_count = if editor.has_unsaved_changes() { .None } else { .Some(count) } } }
+    editor.redo_stack.clear()
+    editor.undo_stack.push(move change)
+}
+
+// Makes one step of `undo` of all steps after the first `count`, for what a person does at once and the editor does in parts.
+pub fn Editor.join_steps<K, D>(mut editor: Editor<K, D>, count: u64) {
+    if editor.drag.is_some() || editor.undo_stack.len() < count + 2 { return }
+    for i in count..editor.undo_stack.len() { if editor.undo_stack[i].light.is_some() || editor.undo_stack[i].structure.len() > 0 { return } }
+    let steps: Vec<Change<K, D>> = []
+    while editor.undo_stack.len() > count { if editor.undo_stack.try_pop() is .Some(step) { steps.push(move step) } }
+    let whole: Change<K, D> = Change { items: [] }
+    while steps.try_pop() is .Some(step) {
+        let Change { items, marks } = move step
+        for item in move items { whole.items.push(move item) }
+        for mark in marks { whole.marks.push(mark) }
+    }
+    if editor.saved_undo_count is .Some(saved) { if saved > count { editor.saved_undo_count = .None } }
+    editor.undo_stack.push(move whole)
 }
 
 // Puts each object with relations to its place again, and marks those that moved with it. `scene_checks` names the ones that have no room.
 fn Editor.arrange<K: std.Json, D>(mut editor: Editor<K, D>) {
-    if !editor.level.has_relations() { return }
-    let before: Vec<(math.Vec3, math.Vec3)> = [(object.position, object.rotation) for object in editor.level.objects]
+    if !editor.level.has_relations() && !editor.level.has_parents() { return }
+    let before = [object.frame() for object in editor.level.objects]
+    let groups = [group.frame() for group in editor.level.groups]
     let _ = editor.level.arrange()
     for i in 0..before.len() {
         let id = editor.level.objects[i].id
-        if editor.level.objects[i].position != before[i].0 || editor.level.objects[i].rotation != before[i].1 { editor.mark_changed(id) }
+        if editor.level.objects[i].frame() != before[i] { editor.mark_changed(id) }
+    }
+    for i in 0..groups.len() {
+        let id = editor.level.groups[i].id
+        if editor.level.groups[i].frame() != groups[i] { editor.mark_changed(id) }
     }
 }
 
@@ -94,6 +129,7 @@ priv fn Editor.apply_change<K: std.Json + std.Clone + std.Storable, D: std.Clone
 }
 
 priv fn Editor.select_changed_items<K, D>(mut editor: Editor<K, D>, change: Change<K, D>) {
+    if change.items.len() == 0 { return }
     let ids = [item.id for item in change.items if editor.level.find(item.id).is_some()]
     editor.select(ids, .Replace)
 }
@@ -108,11 +144,18 @@ pub fn Editor.undo<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.St
     if editor.drag.is_some() { return false }
     let .Some(taken) = editor.undo_stack.try_pop() else { return false }
     let change = move taken
+    editor.swap_structure(mut change)
+    if change.light is .Some((before, _)) {
+        editor.level.light = before
+        editor.revision += 1
+    }
     let i = change.items.len()
     while i > 0 {
         i -= 1
         editor.apply_change(change.items[i], true)
     }
+    for mark in change.marks { editor.apply_mark(mark.id, mark.mark, !mark.is_on) }
+    if change.items.any({ item => item.before.is_none() || item.after.is_none() }) { editor.refresh_layers() }
     editor.arrange()
     editor.select_changed_items(change)
     editor.redo_stack.push(move change)
@@ -123,7 +166,14 @@ pub fn Editor.redo<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.St
     if editor.drag.is_some() { return false }
     let .Some(taken) = editor.redo_stack.try_pop() else { return false }
     let change = move taken
+    editor.swap_structure(mut change)
+    if change.light is .Some((_, after)) {
+        editor.level.light = after
+        editor.revision += 1
+    }
     for i in 0..change.items.len() { editor.apply_change(change.items[i], false) }
+    for mark in change.marks { editor.apply_mark(mark.id, mark.mark, mark.is_on) }
+    if change.items.any({ item => item.before.is_none() || item.after.is_none() }) { editor.refresh_layers() }
     editor.arrange()
     editor.select_changed_items(change)
     editor.undo_stack.push(move change)
@@ -133,6 +183,7 @@ pub fn Editor.redo<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.St
 // Changes the level by relations, as one step of `undo`. A refusal leaves the level as it was and says why.
 pub fn Editor.place<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(mut editor: Editor<K, D>, request: levels.PlaceRequest) -> Result<levels.Placement, str> {
     if editor.drag.is_some() { return .Err("a person drags an item right now. Try again") }
+    if request.id is .Some(number) { if editor.is_locked(levels.ItemId { number }) { return .Err("a person has locked the object $number, so it stays as it is") } }
     let changed = editor.level.clone()
     match changed.place(request) {
         .Err(reason) => .Err(reason.clone())
@@ -156,4 +207,44 @@ pub fn Editor.place<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Cl
             .Ok(placement.clone())
         }
     }
+}
+
+// A command may change several items before a later field is refused. A refusal keeps the old redo history too.
+pub struct EditStart<K, D> {
+    count: u64
+    next_id: u64
+    saved: Option<u64>
+    redo: Vec<Change<K, D>>
+    selection: Vec<levels.ItemId>
+    path_point: Option<u64>
+}
+
+pub fn Editor.begin_edit<K: std.Storable, D: std.Storable>(mut editor: Editor<K, D>) -> EditStart<K, D> {
+    // Leave a saved position that lies in the old redo stack there with it.
+    let start = EditStart { count: editor.undo_count(), next_id: editor.level.next_id, saved: editor.saved_undo_count, redo: [], selection: editor.selection.clone(), path_point: editor.active_path_point }
+    if start.saved is .Some(saved) { if saved > start.count { editor.saved_undo_count = if editor.has_unsaved_changes() { .None } else { .Some(start.count) } } }
+    start.redo = std.mem.take(mut editor.redo_stack)
+    start
+}
+
+pub fn Editor.end_edit<K: std.Json + std.Clone + std.Storable, D: std.Clone + std.Storable>(mut editor: Editor<K, D>, move start: EditStart<K, D>, accepted: bool) {
+    if accepted && editor.undo_count() > start.count {
+        editor.join_steps(start.count)
+        return
+    }
+    while editor.undo_count() > start.count && editor.undo() {}
+    editor.redo_stack = move start.redo
+    editor.saved_undo_count = start.saved
+    editor.level.next_id = start.next_id
+    editor.selection = move start.selection
+    editor.active_path_point = start.path_point
+}
+
+// Keep only the two settings. A light change does not copy the world or move the selection.
+pub fn Editor.keep_light<K, D>(mut editor: Editor<K, D>, light: levels.LevelLight) {
+    if editor.drag.is_some() || light.problem().is_some() || editor.level.light == light { return }
+    let old = editor.level.light
+    editor.level.light = light
+    editor.revision += 1
+    editor.push_change(Change { light: .Some((old, light)), items: [] })
 }

@@ -1,0 +1,182 @@
+namespace levels
+
+// Use a copy of the level. The editor puts it in the history only if all instances can open again.
+pub enum PrefabEdit { Place, Make, Apply, Revert, Unpack }
+
+pub fn Level.edit_prefab<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(mut level: Level<K, D>, edit: PrefabEdit, ids: [ItemId], name: str, position: math.Vec3) -> Result<ItemId, str> needs { std.sys.Fs } {
+    if level.is_needed_aside(ids) { return .Err("Load the layers that depend on the selection first.") }
+    level.take_back()
+    for fault in level.arrange() { if fault.is_broken { return .Err(fault.message.clone()) } }
+    let result: Result<ItemId, str> = match edit {
+        .Place => {
+            if level.load_prefab(name) is .Err(problem) { return .Err(problem.clone()) }
+            let id = level.take_id()
+            level.groups.push(Group { id, name: name.clone(), prefab: name.clone(), position })
+            .Ok(id)
+        }
+        .Make => level.make_prefab(ids, name)
+        .Apply | .Revert | .Unpack => {
+            if ids.len != 1 { return .Err("Choose one prefab instance.") }
+            let id = ids[0]
+            let .Some(i) = level.groups.find_index({ group => group.id == id && group.is_own_instance() }) else { return .Err("Choose the outer group of a prefab instance.") }
+            let source = level.groups[i].prefab.clone()
+            match edit {
+                .Unpack => level.unpack(id)
+                .Apply => { if level.apply_changes(id, source) is .Some(problem) { return .Err(problem.clone()) } }
+                .Revert => {
+                    level.close_instances()
+                    for k in 0..level.groups.len() { if level.groups[k].id == id { level.groups[k].differences.clear() } }
+                }
+                _ => {}
+            }
+            .Ok(id)
+        }
+    }
+    if result is .Err(_) { return result }
+    let problems: Vec<LevelProblem> = []
+    level.open_instances(mut problems)
+    if problems.len() > 0 { return .Err(problems[0].message.clone()) }
+    for fault in level.arrange() { if fault.is_broken { return .Err(fault.message.clone()) } }
+    level.put_aside()
+    if level.loose_ends() is .Some(problem) { return .Err(problem.clone()) }
+    result
+}
+
+// Keep the whole tree and its numbers. A relation solved inside a prefab loses its own ground
+// and directions in the level, so keep the place that it gave the object.
+priv fn Level.unpack<K, D>(mut level: Level<K, D>, id: ItemId) {
+    for i in 0..level.objects.len() {
+        let .Some(origin) = level.objects[i].origin else { continue }
+        if origin.instance != id { continue }
+        level.objects[i].origin = .None
+        if level.objects[i].relations.is_some() {
+            level.objects[i].relations = .None
+            level.hold(ItemPlace { section: .Objects, index: i })
+        }
+    }
+    for i in 0..level.groups.len() {
+        if level.groups[i].id != id {
+            let .Some(origin) = level.groups[i].origin else { continue }
+            if origin.instance != id { continue }
+        }
+        level.groups[i].origin = .None
+        level.groups[i].prefab = ""
+        level.groups[i].ids.clear()
+        level.groups[i].differences.clear()
+        level.groups[i].is_open = false
+    }
+}
+
+// Capture the differences of every other instance against the old prefab before touching it.
+// A layer belongs to the level, so that part of a change stays with the instance.
+priv fn Level.apply_changes<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(mut level: Level<K, D>, id: ItemId, source: str) -> Option<str> {
+    level.close_instances(source)
+    let .Some(at) = level.groups.find_index({ group => group.id == id }) else { return .Some("No instance to apply.") }
+    let .Some(k) = level.prefabs.find_index({ prefab => prefab.name == source }) else { return .Some("No prefab named $source.") }
+    let changes = std.mem.replace(mut level.groups[at].differences, [])
+    let base = std.mem.replace(mut level.prefabs[k].level, Level.new(""))
+    let gone = base.with_descendants([ItemId { number: change.number } for change in changes if change.is_removed])
+    base.objects.retain({ object => !gone.contains(object.id.number) })
+    base.groups.retain({ group => !gone.contains(group.id.number) })
+    for change in changes {
+        if gone.contains(change.number) { continue }
+        let delta = change.clone()
+        if change.layer.is_some() {
+            level.groups[at].differences.push(Difference { number: change.number, layer: change.layer.clone() })
+            delta.layer = .None
+        }
+        let .Some(place) = base.find(ItemId { number: change.number }) else { continue }
+        match place.section {
+            .Objects => base.objects[place.index].take_difference(delta) catch { DataProblem { key, problem } => return .Some("data.$key $problem") }
+            .Groups => base.groups[place.index].take_difference(delta) catch { DataProblem { key, problem } => return .Some("$key $problem") }
+            _ => return .Some("A prefab holds only objects and groups.")
+        }
+    }
+    level.prefabs[k].level = move base
+    .None
+}
+
+// Number the selection from one in the new file. The first instance maps these numbers back to
+// the old ones, so things elsewhere in the level can still refer to them after saving and opening.
+priv fn Level.make_prefab<K: std.Json + std.Clone + std.Storable, D: std.Json + std.Clone + std.Storable>(mut level: Level<K, D>, ids: [ItemId], name: str) -> Result<ItemId, str> needs { std.sys.Fs } {
+    if prefab_name_problem(name) is .Some(problem) { return .Err(problem.clone()) }
+    let path = level.prefab_path(name)
+    let on_disk = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return .Err("Cannot check whether $path exists.") }
+    if on_disk || level.prefabs.any({ prefab => prefab.name == name }) { return .Err("There is already a prefab named $name.") }
+    let roots = level.topmost(ids)
+    if roots.len() == 0 { return .Err("Choose objects or groups for the prefab.") }
+    let parent = level.parent_of(roots[0])
+    for id in roots {
+        if level.frame_of(id).is_none() { return .Err("A prefab holds only objects and groups.") }
+        if level.origin_of(id).is_some() { return .Err("Select the outer instance or unpack it first.") }
+        if level.parent_of(id) != parent { return .Err("Group the selection under one parent first.") }
+    }
+    let .Some(first) = level.frame_of(roots[0]) else { return .Err("No position for the selection.") }
+    let wanted = level.with_descendants(roots)
+    let outside = [object.id for object in level.objects if !wanted.contains(object.id.number)]
+    for point in level.points { outside.push(point.id) }
+    for area in level.areas { outside.push(area.id) }
+    if level.followers(outside).len() != 0 { return .Err("A placement rule needs something outside the selection.") }
+    if wanted.len() >= INSTANCE_NUMBERS { return .Err("Choose fewer than $INSTANCE_NUMBERS items for a prefab.") }
+    let id = level.take_id()
+    let wrapper = Group { id, name: name.clone(), prefab: name.clone(), position: first.position, parent }
+    let base: Level<K, D> = Level.new(path)
+    let numbers: Map<u64, u64> = Map.new()
+    let pairs: Vec<(u64, u64)> = []
+    let rows = [(group.id, group.layer.clone()) for group in level.groups if wanted.contains(group.id.number)]
+    for object in level.objects { if wanted.contains(object.id.number) { rows.push((object.id, object.layer.clone())) } }
+    for (old, layer) in rows {
+        let number = base.take_id().number
+        numbers.insert(old.number, number)
+        pairs.push((number, old.number))
+        if layer != "" { wrapper.differences.push(Difference { number, layer: .Some(layer.clone()) }) }
+    }
+    wrapper.keep_numbers(pairs)
+    let changes = level.differences(level.prefabs)
+    for i in 0..level.groups.len() {
+        let old = level.groups[i].clone()
+        if old.origin.is_some() || !wanted.contains(old.id.number) { continue }
+        let group = old.clone()
+        group.id = ItemId { number: numbers.lookup(old.id.number) ?? 0 }
+        group.layer = ""
+        group.parent = local_parent(old.parent, numbers)
+        if group.parent.is_none() { group.position = old.position.sub(first.position) }
+        if group.is_instance() {
+            let inside: Vec<(u64, u64)> = []
+            for (number, own) in level.numbers_of(old.id) {
+                let .Some(local) = numbers.lookup(own) else { return .Err("Choose the entire nested instance.") }
+                inside.push((number, local))
+            }
+            group.keep_numbers(inside)
+            group.is_open = false
+            group.differences.clear()
+            for change in changes[i] {
+                let copy = change.clone()
+                copy.layer = .None
+                if !copy.is_empty() { group.differences.push(move copy) }
+            }
+        }
+        base.groups.push(move group)
+    }
+    for old in level.objects {
+        if old.origin.is_some() || !wanted.contains(old.id.number) { continue }
+        let object = old.clone()
+        object.id = ItemId { number: numbers.lookup(old.id.number) ?? 0 }
+        object.layer = ""
+        object.parent = local_parent(old.parent, numbers)
+        if object.parent.is_none() { object.position = old.position.sub(first.position) }
+        if old.relations is .Some(relations) { object.relations = .Some(with_numbers(relations, { kind, number => if level.is_thing(kind, number) { numbers.lookup(number) } else { .None } })) }
+        base.objects.push(move object)
+    }
+    level.groups.retain({ group => !wanted.contains(group.id.number) })
+    level.objects.retain({ object => !wanted.contains(object.id.number) })
+    level.prefabs.push(Prefab { name: name.clone(), level: move base })
+    level.groups.push(move wrapper)
+    level.hold(ItemPlace { section: .Groups, index: level.groups.len() - 1 })
+    .Ok(id)
+}
+
+priv fn local_parent(parent: Option<ItemId>, numbers: Map<u64, u64>) -> Option<ItemId> {
+    let .Some(id) = parent else { return .None }
+    .Some(ItemId { number: numbers.lookup(id.number)? })
+}

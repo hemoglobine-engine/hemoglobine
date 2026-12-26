@@ -18,6 +18,8 @@ pub struct GameConfig {
     // The sun stands at this hour at the start of a round, and moves on.
     pub start_hour: f64 = 9.0
     pub hours_per_second: f64 = 0.02
+    // With this switch the game keeps its own sun, sky and exposure even in a level with settings.
+    pub uses_own_light: bool = false
 }
 
 // The camera looks at the player from above: how steeply in degrees, from how far in meters, and with which field of view in degrees.
@@ -53,9 +55,14 @@ priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules:
     let watched: Vec<str> = []
     for path in file_paths(config.folder) { watched.push(path.clone()) }
     let audio_setup = game_audio.Setup.new()
-    let sounds = Sounds.new(mut audio_setup)
+    // Two rooms overlap while the listener crosses a zone. Reserve them in the editor before the first zone is added.
+    let editing = std.sys.Env.var("HEMOGLOBINE_HARNESS").is_some()
+    if editing || level.groups.any({ group => group.fixture is .Some(.Reverb(_)) }) || level.aside.groups.any({ group => group.fixture is .Some(.Reverb(_)) }) {
+        audio_setup.room_count = 2
+    }
+    let sounds = Sounds.new(mut audio_setup, level, editing)
     let app_config = application.AppConfig {
-        title: config.title.clone(), shader_dirs: [config.shaders.clone()], font: config.font.clone(), log_folder: data_folder.clone(), saves: .Some(move saves), script: move script, watched_files: move watched, audio_setup: .Some(move audio_setup)
+        title: config.title.clone(), shader_headers: [effects_view.shader_header()], shader_dirs: [config.shaders.clone()], font: config.font.clone(), log_folder: data_folder.clone(), saves: .Some(move saves), script: move script, watched_files: move watched, audio_setup: .Some(move audio_setup)
     }
     let app = application.App.new(app_config)?
     let game = Game.new(mut app, config, rules, move level, move files, move sounds, move data_folder)?
@@ -103,6 +110,8 @@ struct Game<S: std.Storable> {
     picture: Picture
     shake: camera.Shake
     sounds: Sounds
+    rooms: RoomZones = RoomZones {}
+    emitters: SceneEffects = SceneEffects {}
     commands: Commands
     menu: Menu
     data_folder: Option<str>
@@ -156,16 +165,35 @@ priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, m
     }
     let _ = app.autosave(game.save_title(config), SavedRound { state: game.round.state.clone(), seconds: game.round.seconds })
     game.shake.update(app.frame_time.seconds)
-    game.picture.show(mut app, game.files, game.round, app.steps.fraction)
+    game.picture.show(mut app, game.files, game.editor, game.round, app.steps.fraction)
     let focus_point = game.focus_point(app.steps.fraction)
-    let _ = app.begin_scene(game.shake.apply(camera.Camera.orbit(focus_point, 0.0, config.view.pitch, config.view.distance, config.view.field_of_view)))
+    let orbit = camera.Camera.orbit(focus_point, 0.0, config.view.pitch, config.view.distance, config.view.field_of_view)
+    let lens = game.place_fixtures(mut app.renderer.lights, orbit)
+    let eye = game.shake.apply(lens)
+    // An orbit can stand far above the room. Keep its ears with the player, facing the same way.
+    let ear = if game.round.shown.player().is_some() { focus_point } else { eye.eye }
+    let listener = game_audio.Listener { position: ear, right_direction: eye.right, up_direction: eye.up }
+    app.set_listener(.Some(listener))
+    let _ = app.begin_scene(eye)
+    game.rooms.follow(mut app, game.editor, game.round.shown.hidden)
+    game.sounds.sources.follow(mut app, config.folder, game.editor, game.round.shown.hidden, listener)
     game.publish(mut app, focus_point)
     game.draw_texts(mut app)
     game.menu.draw(mut app.canvas, app.saves.slot_list, game.commands.map, app.input.last_device, app.frame_time.seconds, now)
-    let hour = std.f64.rem_euclid(config.start_hour + config.hours_per_second * game.round.seconds, HOURS_IN_DAY)
-    let sky = skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour, latitude: 47.0 })
-    let render_settings = flat_renderer.RenderSettings { exposure: std.f32.lerp(0.5, 1.5, game.menu.settings.fraction(BRIGHTNESS)) }
-    app.begin_scene_pass(frame, application.Scene { focus_point, sky, render_settings })
+    let light = if config.uses_own_light { levels.LevelLight {} } else { game.editor.level.light }
+    let hour = if light.hour is .Some(value) { value.to_f64() } else { std.f64.rem_euclid(config.start_hour + config.hours_per_second * game.round.seconds, HOURS_IN_DAY) }
+    let sky = skylight.Sky.from_day(time_of_day.Day { month: 6, day_of_month: 12, hour, latitude: (light.latitude ?? 47.0).to_f64() })
+    let defaults = flat_renderer.RenderSettings {}
+    let render_settings = flat_renderer.RenderSettings {
+        exposure: light.exposure ?? std.f32.lerp(0.5, 1.5, game.menu.settings.fraction(BRIGHTNESS))
+        fill_light: light.fill_light ?? defaults.fill_light, glow_strength: light.glow_strength ?? defaults.glow_strength
+        halo_strength: light.halo_strength ?? defaults.halo_strength, mist_density: light.mist_density ?? defaults.mist_density
+        cloud_cover: light.cloud_cover ?? defaults.cloud_cover, wetness: light.wetness ?? defaults.wetness, snow_cover: light.snow_cover ?? defaults.snow_cover
+    }
+    game.emitters.prepare(mut app, game.editor, game.round.shown.hidden)
+    let pass = app.begin_scene_pass(frame, application.Scene { focus_point, sky, render_settings })
+    game.emitters.draw(pass.pass, app.renderer.view)
+    pass
 }
 
 // The middle of the player, or the middle of the level without one.
