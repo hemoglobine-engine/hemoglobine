@@ -464,3 +464,20 @@ Standalone playback passed 28 comparisons across 64,800 poses. Minimum balance m
 WORK-5. Export animal-motion with the travel clip first, --slot neck and --slot-clip followed by the full path to a second loop. Compare to the unlayered travel export, both with --geometry, with tools/compendium_slot.py. The two clocks advance independently over three strides. The script reads the original channel samples from the secondary clip, resolves the actual mask and compares every joint on either side of it. The eight combinations of walk_f and run_f with charge, chew, graze and alert gave 19,200 poses, maximum difference 0.00000070 and minimum capsule separation 2.17261 mm. This comparison only establishes channel placement. The moving graze has the mouth 91.615 to 114.116 mm above the ground on walk and 81.175 to 112.197 mm on run. Its standing solution lowers the torso. The neck mask excludes that correction. The moving floor task remains open.
 
 In the shield front view at 0 and 2.25 s the raised hand and pistol sit above the open palm. The 2,025 poses passed the 14 and 12 original checks at a peak strain of 0.18739, worst muzzle deviation 0.00043 mm and palm deviation 0.00041 mm. The muzzle landmark is 15 mm beyond the slide. The second body is represented by scene sites. The continuous finger web still flags HAND-5.
+
+## Ladder motion in the travelling frame
+
+WORK-7. All three ladder sheets now show the actual rung cylinders. In ascent side at 0.248 s the hands pass on the same rung, at 0.397 s the new high grip and raised foot separate. In descent at 0.347 s the feet pass, and at 0.595 s the reaching foot has dropped below the support. The two idle grips stay one rung apart.
+
+The three clips and records reproduced exactly. Replay the two moving clips using motion with --legs and separately --hands --skin, first with --fps 120, then --fps 240. Run the supplied check.py and check_hands.py plus tools/compendium_climb.py on both. Each of the four passes cleared 13 body and 34 hand checks. Each recorded seven holds.
+
+| At 241.94 Hz, 720 samples each | Up | Down |
+|---|---:|---:|
+| Maximum ball error in mm | 0.4457 | 0.5730 |
+| Maximum wrist drift in mm | 0.0767 | 0.0667 |
+| Arm reach in percent | 91.17312 | 87.76317 |
+| Peak wrist speed in m/s | 6.422 | 6.372 |
+| Frames with same-side folds | 438 | 429 |
+| Ambiguous hand lines | 36 | 18 |
+
+The denser pass found errors between the stored keys. The original 360 samples per clip showed 0.0007 and 0.0006 mm at the ball. Retain the larger errors and all fold flags. Neither the legs nor separate digits crossed. The ambiguous lines had no interior hit. Motion rate comes from the graph under POSE-11.
