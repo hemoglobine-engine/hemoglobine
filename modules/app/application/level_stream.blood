@@ -15,7 +15,18 @@ namespace application
     // Keep one slot inside gpu_bytes free for replacing a complete cell.
     pub reserve_replacement: bool = false
 }
+// Admission ceilings, separate from measured payload. The single request
+// may be waiting for a worker, decoding, or waiting for the next upload.
+@derive(Copy, std.Json) pub struct StreamReservations {
+    pub requests: u64 = 0
+    pub decode_bytes: u64 = 0
+    pub geometry_bytes: u64 = 0
+    pub mip_bytes: u64 = 0
+    pub gpu_slot_bytes: u64 = 0
+}
+
 @derive(Copy, std.Json) pub struct StreamStats {
+    pub reservations: StreamReservations = StreamReservations {}
     pub ready: u64 = 0
     pub failed: u64 = 0
     pub loading: u64 = 0
@@ -29,6 +40,7 @@ namespace application
 }
 
 @derive(Copy, std.Json) pub struct StreamPeaks {
+    pub reservations: StreamReservations = StreamReservations {}
     pub cell_decode_bytes: u64 = 0
     pub cell_geometry_bytes: u64 = 0
     pub staging_bytes: u64 = 0
@@ -241,6 +253,8 @@ priv fn LevelStream.fetch(mut cells: LevelStream, worker: CellWorker, mut render
     let request = cells.slots[index].source.request(index, cells.budget, ticket)
     if !background || worker.inline_run.load(.Acquire) != 0 {
         cells.reading = .Some(index)
+        // Inline reads release their reservation before the next measurement.
+        cells.measure_reservations()
         return cells.accept(request.read({ _ => true }), mut renderer)
     }
     // Each request owns a single sink. Releasing it closes that reply
@@ -272,8 +286,32 @@ priv fn ResidentCell.upload(mut cell: ResidentCell, mut renderer: flat_renderer.
     }
 }
 
+priv fn LevelStream.measure_reservations(mut cells: LevelStream) {
+    let budget = cells.budget
+    let charge = StreamReservations {}
+    if cells.reading.is_some() {
+        charge.requests = 1
+        if budget.decode_bytes != std.u64.MAX { charge.decode_bytes = budget.decode_bytes }
+        if budget.geometry_bytes_per_cell != std.u64.MAX { charge.geometry_bytes = budget.geometry_bytes_per_cell }
+        if budget.mip_bytes_per_cell != std.u64.MAX { charge.mip_bytes = budget.mip_bytes_per_cell }
+    }
+    // A stream without the replacement reserve can read while full. In that
+    // mode the incoming group must reuse a fallback slot before uploading.
+    let slots = std.num.min(cells.occupied() + charge.requests, budget.gpu_bytes / budget.cell_bytes)
+    charge.gpu_slot_bytes = slots * budget.cell_bytes
+    cells.stats.reservations = charge
+    let peak = cells.peaks.reservations
+    peak.requests = std.num.max(peak.requests, charge.requests)
+    peak.decode_bytes = std.num.max(peak.decode_bytes, charge.decode_bytes)
+    peak.geometry_bytes = std.num.max(peak.geometry_bytes, charge.geometry_bytes)
+    peak.mip_bytes = std.num.max(peak.mip_bytes, charge.mip_bytes)
+    peak.gpu_slot_bytes = std.num.max(peak.gpu_slot_bytes, charge.gpu_slot_bytes)
+    cells.peaks.reservations = peak
+}
+
 priv fn LevelStream.measure(mut cells: LevelStream) {
     cells.stats = StreamStats { retiring_bytes: cells.retirement.pending_bytes() }
+    cells.measure_reservations()
     cells.peaks.retiring_bytes = std.num.max(cells.peaks.retiring_bytes, cells.stats.retiring_bytes)
     if cells.reading.is_some() { cells.stats.loading += 1 }
     for slot in cells.slots {
