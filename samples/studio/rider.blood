@@ -89,7 +89,8 @@ fn compile_rider(assets: str, rig: armature.Skeleton, path: str, table: str, nam
     let driving = name == "seat_drive"
     let pedals = name == "ride_bicycle" && ride.kind == "pedals" && ride.crank_ahead > 0.0 && ride.crank_down > 0.0
         && ride.speed > 0.0 && ride.drive > 0.0 && ride.driven > 0.0 && ride.wheel > 0.0
-    let cycle = (name == "ride_motorbike" && ride.kind == "bike" || pedals) && ride.diameter > 0.0
+    let rising = name == "ride_motorbike_air"
+    let cycle = ((name == "ride_motorbike" || rising) && ride.kind == "bike" || pedals) && ride.diameter > 0.0
     let seat = ride.kind == "rider" && (name == "seat_ride" || driving)
     if (!seat && !cycle) || ride.action != name || ride.foot_up < 0.0 || ride.seat <= ride.foot_up ||
             ride.foot_left <= 0.0 || ride.foot_right <= 0.0 || ride.grip_half <= 0.0 {
@@ -118,11 +119,14 @@ fn compile_rider(assets: str, rig: armature.Skeleton, path: str, table: str, nam
         let surface = character_mesh.Surface.load("$assets/bodies/human.mesh", rig, 0)?
         pose = hold_bar(body, gait, ride, profiles, surface)?
     } else { passenger_hands(body, mut pose, ride)? }
-    let seconds = if pedals { ride.cadence_period() } else { compendium_run.SEATED_PERIOD }
-    let spans = std.f64.ceil(seconds * LEAST_RATE).to_u64()
+    let stand: Option<PegStand> = if rising { .Some(PegStand.of(assets, body, gait, ride, pose)?) } else { .None }
+    let seconds = if pedals { ride.cadence_period() } else if rising { stand_period() } else { compendium_run.SEATED_PERIOD }
+    // Use the actual fixed spring ticks for the non-looping rise.
+    let spans = if rising { std.f64.round(seconds / skeleton.SPRING_TIME_STEP.to_f64()).to_u64() }
+        else { std.f64.ceil(seconds * LEAST_RATE).to_u64() }
     let outward = if pedals { pedal_stance(body, ride, pose, spans)? } else { 0.0f64 }
     let clip = animation.Clip {
-        name: name.clone(), skeleton: rig.name.clone(), loops: true
+        name: name.clone(), skeleton: rig.name.clone(), loops: !rising
         step: (seconds / spans.to_f64()).to_f32(), width: rig.dofs.len(), count: spans + 1
         angles: [], roots: [], events: [], held: []
         contacts: [animation.Contact { foot, from: 0.0, to: seconds.to_f32() } for foot in [0u32, 1u32]]
@@ -130,7 +134,9 @@ fn compile_rider(assets: str, rig: armature.Skeleton, path: str, table: str, nam
     for i in 0..=spans {
         let next = pose.clone()
         let phase = (i % spans).to_f64() / spans.to_f64()
-        if pedals {
+        if stand is .Some(motion) {
+            next = motion.at(body, ride, i.to_f32() / spans.to_f32())?
+        } else if pedals {
             // Time is a share of one revolution, even if the
             // bicycle stops. No free-running oscillator here.
             for j in 0..2 { body.fit_pedal(mut next, j, ride.pedal(j, phase), false, outward) }
@@ -138,17 +144,26 @@ fn compile_rider(assets: str, rig: armature.Skeleton, path: str, table: str, nam
         for angle in rig.angles_of(next) { clip.angles.push(angle) }
         clip.roots.push(animation.Root {})
     }
+    if rising { clip.events.push(animation.Event { name: "standing", time: clip.duration() }) }
     let inside = compendium_limits(rig, clip)
-    let played = Playing.of(clip, 2.0 * LEAST_RATE)
+    let played = Playing.of(clip, if rising { 4.0 * LEAST_RATE } else { 2.0 * LEAST_RATE })
     let palms = [rig.site("palm_l")?, rig.site("palm_r")?]
     let (base, feet, hands) = (0.0f32, 0.0f32, 0.0f32)
     let trace: Vec<Vec<f32>> = []
     let wheel = driver_scene(rig, clip)?
     let bar = cycle_scene(rig, ride, clip)?
     let opposition = true
+    let margin = std.f32.INFINITY
     for i in 0..played.frames {
         played.pose(rig, i, mut pose)
-        let root = pose.root.distance(math.Vec3.Y.scale(ride.seat.to_f32()))
+        let anchor = math.Vec3.Y.scale(ride.seat.to_f32())
+        if stand is .Some(motion) {
+            let u = i.to_f32() / played.spans.to_f32()
+            let rise = compendium_hand.minimum_jerk((u * 1.6 - 0.76) / 0.84)
+            anchor = anchor.add(motion.shift.scale(rise))
+            if u * 1.6 >= 0.76 { margin = std.f32.min(margin, idle_balance(body, pose)?) }
+        }
+        let root = pose.root.distance(anchor)
         base = std.f32.max(base, root)
         let row: Vec<f32> = [pose.root.x, pose.root.y, pose.root.z]
         for j in 0..2 {
@@ -171,9 +186,13 @@ fn compile_rider(assets: str, rig: armature.Skeleton, path: str, table: str, nam
         trace.push(move row)
     }
     if flag("--trace") { std.sys.write_text("$folder/$name.seat.json", std.json.encode(trace))? }
-    let overlaps = body.overlaps(clip)
+    let (overlaps, hip_only) = body.capsule_report(clip)
     for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    if hip_only { std.sys.Stdio.eprintln("  UPPER-3: both endpoints above the hip pivots") }
+    let clear = if rising { check_leg_skin(assets, body, played)? } else { true }
     std.sys.Stdio.eprintln("  USE-9: ${played.frames} samples, pelvis ${base * 1000.0} mm, ball ${feet * 1000.0} mm, hand ${hands * 1000.0} mm")
     if !opposition { std.sys.Stdio.eprintln("  HAND-5: lost contact with steering control") }
-    (clip.encode(), inside && opposition && feet < 0.005 && hands < 0.002 && base < 0.001 && overlaps.is_empty())
+    if rising { std.sys.Stdio.eprintln("  UPPER-16: balance inside planted soles ${margin * 1000.0} mm") }
+    (clip.encode(), inside && opposition && margin >= 0.0 && feet < 0.005 && hands < 0.002 && base < 0.001 &&
+        clear && (overlaps.is_empty() || rising && hip_only))
 }

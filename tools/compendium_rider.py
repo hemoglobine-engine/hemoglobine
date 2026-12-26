@@ -44,19 +44,39 @@ def check(name, motion, trace, vehicles):
         period = round(seconds * motion['fps'])
         if abs(period / motion['fps'] - seconds) > 1e-6:
             raise ValueError('TIME-7: period inconsistent with crank gearing')
-    if len(trace) != len(frames) or not motion['loop'] or len(frames) != 3 * period:
+    rising = name == 'ride_motorbike_air'
+    if rising:
+        x = v = 0.
+        ticks = 0
+        while x < 1:
+            v += (81 * (1 - x) - 14.4 * v) / 120
+            x += v / 120
+            ticks += 1
+        period = len(frames) - 1
+        if motion['loop'] or len(trace) != len(frames) or abs(period / motion['fps'] - ticks / 120) > 1e-6:
+            raise ValueError('TIME-7: wrong air_weight clock')
+        if trace[-1][1] <= seat or trace[-1][2] >= 0:
+            raise ValueError('UPPER-15: never rises from the seat')
+        print(f'UPPER-15: shift {trace[-1][2]:.6f} m, lift {trace[-1][1]-seat:.6f} m in {ticks} suspension ticks')
+    elif len(trace) != len(frames) or not motion['loop'] or len(frames) != 3 * period:
         raise ValueError('TIME-6: expected three complete cycles')
     errors = [0.] * 4
     for k, (frame, row) in enumerate(zip(frames, trace)):
         if name == 'ride_bicycle':
             _, feet, _ = targets(vehicles, name, math.tau * (k % period) / period)
         root, left_sole, left_palm, right_sole, right_palm = row[:3], row[3:6], row[6:9], row[9:12], row[12:15]
-        errors[0] = max(errors[0], math.dist(root, (0, seat, 0)))
+        origin = [0, seat, 0]
+        if rising:
+            u = max(0, min(1, (k / period * 1.6 - .76) / .84))
+            share = u**3 * (10 - 15*u + 6*u**2)
+            origin = [a + (b-a)*share for a, b in zip(origin, trace[-1])]
+        errors[0] = max(errors[0], math.dist(root, origin))
         for i, (sole, palm) in enumerate(((left_sole, left_palm), (right_sole, right_palm))):
             errors[1] = max(errors[1], math.dist(sole, feet[i]))
             errors[2] = max(errors[2], math.dist(palm, palms[i]))
-        for key in frame:
-            errors[3] = max(errors[3], math.dist(frame[key], frames[k % period][key]))
+        if not rising:
+            for key in frame:
+                errors[3] = max(errors[3], math.dist(frame[key], frames[k % period][key]))
     limits = (.001, .005, .002, .001)
     if any(err > lim for err, lim in zip(errors, limits)):
         raise ValueError(f'USE-9: seat, ball, palm, seam errors {errors}')
