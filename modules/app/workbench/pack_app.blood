@@ -13,6 +13,14 @@ priv const PACKED_SHADERS_FOLDER: str = "compiled_shaders"
 priv const PACK_SECONDS: u64 = 300
 priv const ICON_SIZES: [u64; 5] = [16, 32, 128, 256, 512]
 
+// The editor and command line reserve the same generated names.
+priv fn reserved_resource(path: str) -> bool {
+    let parts = path.split("/")
+    if parts.is_empty() { return true }
+    let first = std.text.lower(parts[0])
+    [PROGRAM_FOLDER, PACKED_SHADERS_FOLDER, "icon.icns", "quality.txt", "resource_manifest.json"].any({ reserved => first == reserved })
+}
+
 // A macOS app that does not exist yet. All paths are whole, except for `files`: they lie inside of `folder`, and the app holds them under
 // the same path, where application.App reads them.
 struct AppPlan {
@@ -75,9 +83,17 @@ priv fn AppPlan.check(plan: AppPlan) -> Option<str> needs { std.sys.Fs } {
     if plan.files.len() == 0 && plan.texts.len() == 0 { return .Some("The app needs at least one file or folder of the game, such as assets.") }
     if !plan.replaces && exists(plan.app) { return .Some("${plan.app} is there already. Remove it first.") }
     if plan.icon != "" && !is_file(plan.icon) { return .Some("There is no picture ${plan.icon}.") }
+    if plan.icon.starts_with("${plan.folder}/") {
+        try {
+            let root = std.sys.Fs.resolve(plan.folder)?
+            let icon = std.sys.Fs.resolve(plan.icon)?
+            if !icon.starts_with("$root/") { return .Some("${plan.icon} leads outside the project.") }
+        } catch { std.sys.IoError { kind, path } => return .Some("$path: ${kind.message()}") }
+    }
     for file in plan.files {
         let .Some(inner) = inner_path(file) else { return .Some("$file is not a path inside of ${plan.folder}.") }
         if inner == "" || inner == PROGRAM_FOLDER { return .Some("The folder $file holds the app itself. Name only what the game needs, such as assets.") }
+        if plan.profile_engine != "" && reserved_resource(inner) { return .Some("$inner conflicts with build output.") }
         if !exists("${plan.folder}/$inner") { return .Some("There is no ${plan.folder}/$inner.") }
     }
     .None
@@ -209,10 +225,11 @@ fn AppPlan.write(plan: AppPlan) -> Result<Vec<FileCopy>, str> needs { std.sys.Fs
         std.sys.Fs.make_dir_all(resources)?
         if plan.icon != "" { std.sys.Fs.make_dir_all(plan.iconset())? }
         for (name, text) in plan.texts { std.sys.Fs.write_atomic("$resources/$name", std.bytes.of_str(text))? }
+        let project = std.sys.Fs.resolve(plan.folder)?
         for file in plan.files {
             let inner = inner_path(file) ?? ""
             std.sys.Fs.make_dir_all(parent_folder("$resources/$inner"))?
-            if add_copies("${plan.folder}/$inner", "$resources/$inner", [work.file_id()], mut copies)? is .Some(reason) { return .Err(move reason) }
+            if add_copies("${plan.folder}/$inner", "$resources/$inner", project, [work.file_id()], mut copies)? is .Some(reason) { return .Err(move reason) }
         }
         let sources: Vec<(str, str)> = []
         if plan.compiled_shaders != "" { sources.push((plan.compiled_shaders.clone(), PACKED_SHADERS_FOLDER.clone())) }
@@ -222,28 +239,38 @@ fn AppPlan.write(plan: AppPlan) -> Result<Vec<FileCopy>, str> needs { std.sys.Fs
             sources.push(("${plan.profile_engine}/samples/hello/assets/fonts", "assets/fonts"))
             if plan.sample_assets(mut sources) is .Some(reason) { return .Err(move reason) }
         }
-        let included: Set<str> = Set.new()
-        if !sources.is_empty() { for file in copies { let _ = included.insert(file.to.clone()) } }
+        let included: Map<str, str> = Map.new()
+        if !sources.is_empty() { for file in copies { included.insert(file.to.clone(), file.from.clone()) } }
         for (folder, inner) in sources {
             let extra: Vec<FileCopy> = []
             std.sys.Fs.make_dir_all(parent_folder("$resources/$inner"))?
-            if add_copies(folder, "$resources/$inner", [work.file_id()], mut extra)? is .Some(reason) { return .Err(move reason) }
-            // A project may already supply its own preset or font.
+            let root = if inner == PACKED_SHADERS_FOLDER || plan.profile_engine == "" { std.sys.Fs.resolve(folder)? } else { std.sys.Fs.resolve(plan.profile_engine)? }
+            if add_copies(folder, "$resources/$inner", root, [work.file_id()], mut extra)? is .Some(reason) { return .Err(move reason) }
+            // Allow only the documented project overrides. Repeating an identical source is harmless.
             for file in move extra {
-                if included.insert(file.to.clone()) { copies.push(move file) }
+                if included.get_view(file.to) is .Some(old) {
+                    if old == file.from || inner == "assets/terrain" || inner == "assets/fonts" || inner == "shaders" { continue }
+                    return .Err("$old and ${file.from} both supply ${file.to}.")
+                }
+                included.insert(file.to.clone(), file.from.clone())
+                copies.push(move file)
             }
         }
-    } catch { std.sys.IoError { kind, path } => return .Err("$path: ${kind.message()}") }
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("$path: ${kind.message()}")
+    }
     .Ok(move copies)
 }
 
 // Makes the folders below `to`, and lists the files that go into them. It follows links, so the app needs nothing outside of itself.
 // `above` are the folders on the way to this one. It says what is wrong with the files, or nothing.
-priv fn add_copies(from: str, to: str, above: [Option<std.sys.FileId>], mut copies: Vec<FileCopy>) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(from))?
+priv fn add_copies(from: str, to: str, root: str, above: [Option<std.sys.FileId>], mut copies: Vec<FileCopy>) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let actual = std.sys.Fs.resolve(from)?
+    if actual != root && !actual.starts_with("$root/") { return .Some("$from leads outside $root.") }
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(actual))?
     if stat.kind == .File {
         // A copy takes no links.
-        copies.push(FileCopy { from: std.sys.Fs.resolve(from)?, to: "$to", is_program: stat.mode & 0o111 != 0 })
+        copies.push(FileCopy { from: move actual, to: "$to", is_program: stat.mode & 0o111 != 0 })
         return .None
     }
     if stat.kind != .Dir { return .Some("$from is no file and no folder.") }
@@ -254,7 +281,7 @@ priv fn add_copies(from: str, to: str, above: [Option<std.sys.FileId>], mut copi
     std.sys.Fs.make_dir_all(to)?
     let next: Vec<Option<std.sys.FileId>> = [folder for folder in above]
     next.push(id)
-    for entry in listing.entries { if add_copies("$from/${entry.name}", "$to/${entry.name}", next, mut copies)? is .Some(reason) { return .Some(move reason) } }
+    for entry in listing.entries { if add_copies("$from/${entry.name}", "$to/${entry.name}", root, next, mut copies)? is .Some(reason) { return .Some(move reason) } }
     .None
 }
 
@@ -326,6 +353,21 @@ pub fn pack_program(engine: str, folder: str, move bundle: MacBundle, files: [st
     if quality != "" {
         if !QUALITY_NAMES.any({ name => name == quality }) { return .Err("Choose low, medium, high or highest quality.") }
         if files.is_empty() { plan.files = profile_files(folder) }
+        let settings = "$folder/$BUILD_PROFILES_FILE"
+        if exists(settings) {
+            try {
+                let project = std.sys.Fs.resolve(folder)?
+                let source = std.sys.Fs.resolve(settings)?
+                if !source.starts_with("$project/") { return .Err("$settings leads outside the project.") }
+                let saved = std.json.decode_bytes<BuildProfiles>(std.sys.Fs.read(source)?)?
+                if saved.mac.problem() is .Some(reason) { return .Err("$BUILD_PROFILES_FILE: $reason") }
+                for resource in saved.mac.resources { plan.files.push(resource.clone()) }
+                if plan.icon == "" && saved.mac.icon != "" { plan.icon = "$folder/${saved.mac.icon}" }
+            } catch {
+                std.sys.IoError { kind, path } => return .Err("$path: ${kind.message()}")
+                std.json.Bad { field, .. } => return .Err("Cannot read ${field ?? "the profiles"} in $BUILD_PROFILES_FILE.")
+            }
+        }
         plan.profile_engine = engine.clone()
         plan.texts.push(("quality.txt", "$quality\n"))
     }
