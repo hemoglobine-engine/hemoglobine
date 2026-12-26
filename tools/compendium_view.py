@@ -654,6 +654,49 @@ def thrust_report(motion, clip, trace=None):
     check_digit_mesh(motion)
 
 
+def palm_error(frame, side):
+    from measure import angle_deg, cross
+    hand, marks = frame[side], frame["marks"]
+    fingers = sub(hand["middle"][0], hand["wrist"])
+    thumb = sub(hand["index"][0], hand["little"][0])
+    palm = cross(thumb, fingers) if side == "r" else cross(fingers, thumb)
+    gap = math.dist(marks[f"palm_{side}"], marks[f"target_{side}"])
+    return gap, angle_deg(palm, marks[f"inward_{side}"])
+
+
+def akimbo_report(motion, clip):
+    fps, frames = motion["fps"], motion["frames"]
+    rate, extra = divmod(len(frames), 3 * (clip["count"] - 1))
+    if (not clip["loops"] or extra or not rate or fps < 60 - 1e-4
+            or not math.isclose(rate / fps, clip["step"], rel_tol=1e-6)
+            or not math.isclose(len(frames) / fps, 3 * 60, rel_tol=1e-6)):
+        raise ValueError("WORK-5: expected three full standing cycles of the hands-on-hips pose")
+    if clip["held"] or motion["holds"] or any(f.get("things") for f in frames):
+        raise ValueError("HAND-8: unexpected object grip in akimbo")
+    gap = turn = worst = 0
+    for frame in frames:
+        for side in "lr":
+            miss, angle = palm_error(frame, side)
+            gap = max(gap, miss)
+            turn = max(turn, angle)
+            worst = max(worst, wrist_strain(frame, side))
+    print(f"HAND-8: two palms to rig hip sites {1000*gap:.5f} mm, {turn:.5f} degrees. "
+          f"USE-3: peak strain {worst:.5f}.")
+    if gap > .002 or turn > 2 or worst > 1:
+        raise ValueError("HAND-8: palm off the hip site or wrist beyond its limits")
+    for part in ("l", "r", "head"):
+        track = [f[part]["wrist"] if part != "head" else f["look"]["eye"] for f in frames]
+        peak = still = dead = 0
+        for a, b in zip(track, track[1:]):
+            peak = max(peak, math.dist(a, b) * fps)
+            still = still + 1 if a == b else 0
+            dead = max(still, dead)
+        print(f"UPPER-7: {part} peak {peak:.5f} m/s, longest still span {dead/fps:.4f} s.")
+        if peak > .1 or dead / fps > .5:
+            raise ValueError("UPPER-7: excessive speed or stillness")
+    check_digit_mesh(motion)
+
+
 def shield_report(motion, clip):
     from measure import angle_deg, cross, mul
     frames = motion["frames"]
@@ -905,11 +948,11 @@ def pour_report(motion, clip):
 def check_digit_mesh(motion):
     frames = motion["frames"]
     if "skin_crossings" not in motion:
-        raise ValueError("RIG-8: use --hands --skin for the carry")
+        raise ValueError("RIG-8: use --hands --skin for digit clearance")
     mesh = motion["skin_crossings"]
     if (len(mesh["frames"]) != len(frames) or mesh["triangles"] <= 0
             or any(f["distinct_digits"] != 0 for f in mesh["frames"])):
-        raise ValueError("RIG-8: missing hand faces or distinct digits crossing in the carry")
+        raise ValueError("RIG-8: missing hand faces or distinct digits crossing in playback")
     print(f"RIG-8: no distinct digit crossings in all {len(frames)} frames.")
 
 
@@ -1011,7 +1054,8 @@ def main():
     thrust = clip["name"] in ("stab", "stab_low", "stab_behind", "stab_behind_low")
     radio = clip["name"] == "radio_talk"
     shield = clip["name"] == "shield_hold"
-    world = shield or radio or thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
+    akimbo = clip["name"] == "akimbo"
+    world = akimbo or shield or radio or thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
     if args.body and not thrust:
         parser.error("--body requires a thrust clip")
     if args.trace and not thrust:
@@ -1034,6 +1078,8 @@ def main():
             thrust_report(motion, clip, args.trace)
             if args.body:
                 thrust_balance(motion, args.body)
+        elif akimbo:
+            akimbo_report(motion, clip)
         elif shield:
             shield_report(motion, clip)
         elif radio:
