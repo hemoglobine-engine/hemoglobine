@@ -2,6 +2,21 @@
 
 [Hills](../../samples/hills/main.blood) has three displays along the path north, toward negative Z. Set `HEMOGLOBINE_STREAM_CELLS=1` to include them. Each display holds a different number of brass vases on a crate. The overlay counts complete groups, pending reads and first uploads, reserved GPU bytes, retained mip bytes and bytes uploaded this frame.
 
+## Stream the outdoor routes
+
+`--props` in [Forest](../../samples/forest/props.blood) and [Mountains](../../samples/mountains/props.blood) uses the same cell worker and upload path as Hills. Set `HEMOGLOBINE_STREAM_CELLS=1` to see the detail groups, terrain tile pools and tree instance pool together. Press **P** to retry a failed detail load. Forest keeps **R** for rain.
+
+| Route | Scene options | Cell side | Load and keep radii |
+| --- | --- | --- | --- |
+| Forest | `--dense --materials --waves --fog --particles --props` | 40 m | 60 m and 70 m |
+| Mountains | `--trees --materials --waves --fog --props` | 256 m | 384 m and 448 m |
+
+The original scatter routines register every accepted prop with its world position and instance handle. One persistent group per route supplies the original model geometry and a mip tail starting at 32 pixels on the longest side. The loader discards that group's source images after startup. Each nearby cell prepares the models it uses and binds them to the same instances once all starting mips are ready. It then refines the textures in place. On eviction the stream restores the coarse bindings before releasing the detailed group. A camera move or failed load cannot remove a prop's collision shape. Forest keeps the dense stones, ground and collision data resident.
+
+Both routes reserve up to nine active detail slots and one replacement. Each slot allows 8 MiB of GPU payload, 8 MiB for geometry including staging and 4 MiB of retained mips. Decode allows 4 MiB per request. The stream limits copies to 512 KiB per update and retiring GPU payload to 144 MiB. The persistent group has a separate 8 MiB GPU allowance. Detail cells share repeated assets within each group. Different cells can own separate copies of the same model and material.
+
+Landscape ground pages heights, cliffs, floors and backdrop tiles through its existing sparse texture cache. The canopy selects tree blocks from the existing vegetation pool. The overlay reads both after the view update. Their pool usage and the persistent group's bytes are separate from the detail slot counters.
+
 ## Describe the cells
 
 Give `application.LevelStream.new` a list of `application.LevelCell` entries and one `application.StreamBudget`. [The Hills list](../../samples/hills/cells.blood) uses the [ordinary level format](../../samples/hills/cells/near.json). Each object kind names a model in the cell's model folder, without the `.body` extension. Give each cell a distinct group name. A worker reads the level, resolves parent transforms, relations and prefabs, then packs geometry and decodes material images. Cells place decorative models. They do not create solid bodies or change game rules.
