@@ -1,0 +1,62 @@
+namespace platform
+
+// Each output or file queue owns one thread and one auto-reset event for
+// its lifetime. A file stays on the same thread from open through close.
+// Behind the queue are its lock, event, output worker (zero for files),
+// context and earliest due time. The file callback can schedule itself.
+fn windows_audio_queue(output_worker: u64) -> u64 needs { Rt } {
+    let event = call_windows(kernel32(c"CreateEventW"), 0, 0, 0, 0)
+    if event == 0 { return 0 }
+    let queue = allocate_memory(40)
+    set_word_at(queue + 8, event)
+    set_word_at(queue + 16, output_worker)
+    let thread = call_windows(kernel32(c"CreateThread"), 0, 0, Rt.win_audio_thread().raw(), queue, 0, 0)
+    if thread == 0 {
+        let _ = Rt.win_close(event)
+        Rt.free_memory(queue)
+        return 0
+    }
+    let _ = Rt.win_close(thread)
+    queue
+}
+
+fn wake_windows_audio(queue: u64) needs { Rt } {
+    if queue != 0 { let _ = call_windows(kernel32(c"SetEvent"), word_at(queue + 8)) }
+}
+
+fn schedule_windows_files(queue: u64, context: u64, delay: f64) needs { Rt } {
+    if queue == 0 { return }
+    let when = win_uptime() + std.f64.max(delay, 0.0)
+    lock_vulkan(queue)
+    let due = std.f64.from_bits(word_at(queue + 32))
+    if due == 0.0 || when < due {
+        set_word_at(queue + 24, context)
+        set_word_at(queue + 32, when.to_bits())
+    }
+    unlock_vulkan(queue)
+    wake_windows_audio(queue)
+}
+
+@c_fn("hemoglobine_windows_audio")
+priv fn windows_audio_thread(queue: u64) -> u32 needs { Rt } {
+    let worker = word_at(queue + 16)
+    let event = word_at(queue + 8)
+    if worker != 0 {
+        run_windows_output(worker, event)
+        return 0
+    }
+    let callback = Rt.file_job().raw()
+    let wait: u32 = 0xffffffff
+    while Rt.win_wait_for(event, wait) != 0xffffffff {
+        lock_vulkan(queue)
+        let context = word_at(queue + 24)
+        let due = std.f64.from_bits(word_at(queue + 32))
+        let remaining = due - win_uptime()
+        let ready = due > 0.0 && remaining <= 0.0
+        if ready { set_word_at(queue + 32, 0) }
+        unlock_vulkan(queue)
+        wait = if due == 0.0 || ready { 0xffffffff } else { std.f64.min((remaining * 1000.0).ceil(), 4294967294.0).to_u32() }
+        if ready { let _ = call_windows(callback, context) }
+    }
+    0
+}
