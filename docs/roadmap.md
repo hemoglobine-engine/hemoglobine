@@ -208,6 +208,7 @@ Compute buffers:
 
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
+| 0, 2, 3, 4, 5, 6 | View, particles, sorted indices, dispatch settings, bursts, indirect draw arguments | `effects_view` | `gpu_particles` |
 | 0 | Wave spectrum and time | `water_view` | `water_waves` |
 | 0 | What one dispatch computes | `environment_light` | `environment_light` |
 | 1 | Light on a matt surface, written | `environment_light` | `environment_light` |
@@ -218,6 +219,7 @@ Compute textures:
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
 | 0 | Light | `flat_renderer` | `flat_renderer_histogram` |
+| 0, 1 | Opaque depth and normals, for particle collisions | `effects_view` | `gpu_particles` |
 | 0, 1 | Wave transform output and input | `water_view` | `water_waves` |
 | 0 | One mip level of what is mirrored, or the table, written | `environment_light` | `environment_light` |
 | 1 | The sky in a cube map | `environment_light` | `environment_light` |
