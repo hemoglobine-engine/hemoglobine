@@ -26,6 +26,7 @@ struct AppPlan {
     files: Vec<str> = []
     terrain_presets: str = ""
     profile_engine: str = ""
+    compiled_shaders: str = ""
     // Names and contents of text files that no folder has.
     texts: Vec<(str, str)> = []
     // A picture, or nothing.
@@ -88,14 +89,16 @@ priv fn is_file(path: str) -> bool needs { std.sys.Fs } { if followed(path) is .
 
 // The steps from the source to the app at its place.
 fn AppPlan.steps(plan: AppPlan, blood: str, entry: str) -> Vec<Step> {
-    let steps: Vec<Step> = if plan.profile_engine != "" {
+    let steps: Vec<Step> = if entry == "" {
+        [.MakeWorkFolder(plan.work.clone())]
+    } else if plan.profile_engine != "" {
         [
             .MakeWorkFolder(plan.work.clone())
             .Run { about: "Linking macOS", words: [blood.clone(), "build", entry.clone(), "--release", "-o", plan.program.clone()] }
         ]
     } else { Build { blood: "$blood", entry: "$entry", program: plan.program.clone(), work: plan.work.clone() }.steps() }
     steps.push(.WriteApp(plan.clone()))
-    steps.push(.PackShaders(plan.clone()))
+    if plan.compiled_shaders == "" { steps.push(.PackShaders(plan.clone())) }
     if plan.icon != "" {
         for size in ICON_SIZES { for (pixels, name) in [(size, "icon_${size}x${size}.png"), (size * 2, "icon_${size}x${size}@2x.png")] {
             steps.push(.Run { about: "Making the icon", words: ["/usr/bin/sips", "-z", "$pixels", "$pixels", plan.icon.clone(), "--out", "${plan.iconset()}/$name"], is_quiet: true })
@@ -154,6 +157,7 @@ fn AppPlan.write(plan: AppPlan) -> Result<Vec<FileCopy>, str> needs { std.sys.Fs
             if add_copies("${plan.folder}/$inner", "$resources/$inner", [work.file_id()], mut copies)? is .Some(reason) { return .Err(move reason) }
         }
         let sources: Vec<(str, str)> = []
+        if plan.compiled_shaders != "" { sources.push((plan.compiled_shaders.clone(), PACKED_SHADERS_FOLDER.clone())) }
         if plan.terrain_presets != "" { sources.push((plan.terrain_presets.clone(), "assets/terrain")) }
         if plan.profile_engine != "" {
             sources.push(("${plan.profile_engine}/shaders", "shaders"))
@@ -227,6 +231,53 @@ fn Workbench.pack(mut bench: Workbench, title: str, move plan: AppPlan, entry: s
     .Ok(number)
 }
 
+// Both editor commands and the command line include project-level data.
+fn AppPlan.include_project_data(mut plan: AppPlan, engine: str) needs { std.sys.Fs } {
+    for name in ["rules.json", "terrain.json"] {
+        if !is_file("${plan.folder}/$name") { continue }
+        let supplied = false
+        for file in plan.files { if inner_path(file) is .Some(inner) && inner == name { supplied = true; break } }
+        if !supplied { plan.files.push(name.clone()) }
+        if name == "terrain.json" { plan.terrain_presets = "$engine/assets/terrain" }
+    }
+}
+
+// The command-line packer already has its executable. Reuse the editor's
+// copy, shader, icon, signing and final placement steps without a new link.
+pub fn pack_program(engine: str, folder: str, app: str, program: str, id: str, icon: str, version: str, category: str, compiled: str, files: [str]) -> Result<str, str>
+        needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let destination = whole_path(app, folder)
+    if !destination.ends_with(".app") || format.last_part(destination) == ".app" { return .Err("Choose a named .app destination.") }
+    if id == "" || program == "" || files.len() == 0 { return .Err("Give the program, its identifier and the files to pack.") }
+    let plan = AppPlan {
+        app: destination.clone(), folder: folder.clone(), program: whole_path(program, folder), id: id.clone()
+        icon: if icon == "" { "" } else { whole_path(icon, folder) }, version: version.clone(), category: category.clone()
+        work: work_folder(parent_folder(destination), std.sys.Clock.now()), files: [file.clone() for file in files]
+    }
+    if compiled != "" {
+        let source = whole_path(compiled, folder)
+        if !holds_file(source, ".metal") || !holds_file(source, ".spv") { return .Err("Choose compiled_shaders with both Metal and SPIR-V files.") }
+        for file in files {
+            if inner_path(file) is .Some(path) && (path == PACKED_SHADERS_FOLDER || path.starts_with("$PACKED_SHADERS_FOLDER/")) {
+                return .Err("Give compiled_shaders only once.")
+            }
+        }
+        plan.compiled_shaders = move source
+    }
+    if !is_file(plan.program) { return .Err("There is no program ${plan.program}.") }
+    plan.include_project_data(engine)
+    if plan.check() is .Some(reason) { return .Err(move reason) }
+    let job = Job.start_steps(1, "Packing $app", plan.steps("", ""), folder)
+    while job.is_running() {
+        job.update()
+        if job.is_running() { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    let passed = job.state == .Passed
+    let report = job.output.clone()
+    Job.drop(move job)
+    if passed { .Ok(move report) } else { .Err(move report) }
+}
+
 // Builds a game and packs it with its files.
 fn Workbench.make_app(mut bench: Workbench, arguments: std.json.Value) -> Result<u64, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let name = data_tables.text_or(arguments, "game", "")
@@ -243,12 +294,7 @@ fn Workbench.make_app(mut bench: Workbench, arguments: std.json.Value) -> Result
         app, program: project.program.clone(), id: "local.${project.package.replace("_", "-")}", folder: project.folder.clone()
         files: [file.clone() for file in data_tables.optional_texts(arguments, "files")], icon: if icon == "" { "" } else { whole_path(icon, project.folder) }
     }
-    if is_file("${project.folder}/terrain.json") {
-        let supplied = false
-        for file in plan.files { if inner_path(file) is .Some(inner) && inner == "terrain.json" { supplied = true; break } }
-        if !supplied { plan.files.push("terrain.json") }
-        plan.terrain_presets = "${bench.workspace.engine}/assets/terrain"
-    }
+    plan.include_project_data(bench.workspace.engine)
     bench.pack("app of $name", move plan, project.entry, bench.workspace.root.clone())
 }
 
