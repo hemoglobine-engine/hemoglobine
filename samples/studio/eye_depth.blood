@@ -1,0 +1,95 @@
+namespace studio
+
+// VIEW-6. The wall distance is measured from the eye, in metres. It
+// must be supplied by the caller. No wall is assumed for an ordinary
+// contact sheet. The studio eye uses a 30 mm near plane.
+@derive(Copy) struct EyeSpace { near: f32, room: f32 }
+
+fn EyeSpace.read() -> EyeSpace needs { std.sys.Env } fails { data_tables.DataError } {
+    let near = number_option("--near", if flag("--near") { -1.0 } else { EYE_NEAR.to_f64() }).to_f32()
+    let room = number_option("--room", if flag("--room") { -1.0 } else { 0.0 }).to_f32()
+    if !near.is_finite() || near <= 0.0 { fail data_tables.make_error("VIEW-6: supply a positive --near in metres") }
+    if !room.is_finite() || room < 0.0 || (flag("--room") || flag("--depth-report")) && room == 0.0 {
+        fail data_tables.make_error("VIEW-6: supply a positive --room in metres for the eye-to-wall clearance")
+    }
+    EyeSpace { near, room }
+}
+
+@derive(std.Json) struct EyeDepth {
+    frame: u64, points: u64 = 0, far: f32 = 0.0, first: f32 = std.f32.INFINITY, seen: f32 = std.f32.INFINITY
+    scale: f32 = 1.0, arm_near: f32 = EYE_NEAR, separate: bool = false, blocked: u64 = 0, cone_hit: bool = false
+}
+
+fn EyeDepth.add(mut depth: EyeDepth, eye: contact_sheet.Eye, point: math.Vec3) {
+    let d = point.sub(eye.at)
+    let z = -d.dot(eye.back)
+    depth.points += 1
+    depth.far = std.f32.max(depth.far, d.length())
+    if z <= 0.0 { return }
+    depth.first = std.f32.min(depth.first, z)
+    let half = z * eye.tan_half
+    if std.f32.abs(d.dot(eye.up)) <= half && std.f32.abs(d.dot(eye.right)) <= half * EYE_WIDTH.to_f32() / EYE_HEIGHT.to_f32() {
+        depth.seen = std.f32.min(depth.seen, z)
+    }
+}
+
+fn EyeDepth.layer(mut depth: EyeDepth, eye: contact_sheet.Eye, space: EyeSpace) -> contact_sheet.Eye fails { data_tables.DataError } {
+    depth.arm_near = eye.near
+    if space.room <= 0.0 { return eye }
+    // view.py shrink, over the actual arms, sleeves and held props.
+    depth.scale = std.f32.min(1.0, space.room / depth.far)
+    if depth.far * depth.scale > space.room { depth.scale = std.f32.from_bits(depth.scale.to_bits() - 1) }
+    if !depth.first.is_finite() || depth.first * depth.scale <= 0.0 { fail data_tables.make_error("VIEW-6: no usable positive arm depth") }
+    depth.separate = depth.first * depth.scale <= eye.near
+    if depth.separate {
+        // Keep the studio plane with the same projection. If even
+        // that cuts an off-screen sleeve vertex, bisect the open
+        // interval from zero to that vertex for numerical clearance.
+        let first = depth.first * depth.scale
+        depth.arm_near = if EYE_NEAR * depth.scale < first { EYE_NEAR * depth.scale } else { first * 0.5 }
+    }
+    if depth.arm_near <= 0.0 || depth.first * depth.scale <= depth.arm_near || depth.far * depth.scale > space.room {
+        fail data_tables.make_error("VIEW-6: no valid depth range at frame ${depth.frame}")
+    }
+    contact_sheet.Eye { near: depth.arm_near, depth_scale: depth.scale, ..eye }
+}
+
+// VIEW-4: the five GATE-43 rays against the actual visible triangles.
+// Camera axes agree with Eye.through, which faces -Z in eye_view.
+priv fn edge(a: math.Vec3, b: math.Vec3, x: f32, y: f32) -> f32 { (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x) }
+
+// VIEW-4 asks for the full cone. Between the sampled rays the
+// projected triangle can still intersect the disk at one of its edges.
+priv fn in_cone(a: math.Vec3, b: math.Vec3, radius: f32) -> bool {
+    let (x, y) = (b.x - a.x, b.y - a.y)
+    let den = x * x + y * y
+    let t = if den == 0.0 { 0.0f32 } else { std.f32.clamp(-(a.x * x + a.y * y) / den, 0.0, 1.0) }
+    let (u, v) = (a.x + t * x, a.y + t * y)
+    u * u + v * v <= radius * radius
+}
+
+fn EyeDepth.rays(mut depth: EyeDepth, eye: contact_sheet.Eye, points: [math.Vec3], triangles: [u32]) {
+    let cone = std.f32.tan(AIM_CLEAR_DEGREES * std.f32.PI / 180.0)
+    let projected: Vec<math.Vec3> = Vec.with_capacity(points.len())
+    for p in points {
+        let v = p.sub(eye.at)
+        let z = -v.dot(eye.back)
+        if z * eye.depth_scale < eye.near { projected.push(math.Vec3.ZERO); continue }
+        projected.push(math.Vec3.new(v.dot(eye.right) / z, v.dot(eye.up) / z, z))
+    }
+    for i in 0..triangles.len() / 3 {
+        let a = projected[triangles[i * 3].to_u64()]
+        let b = projected[triangles[i * 3 + 1].to_u64()]
+        let c = projected[triangles[i * 3 + 2].to_u64()]
+        if a.z == 0.0 || b.z == 0.0 || c.z == 0.0 { continue }
+        let low = a.min(b).min(c)
+        let high = a.max(b).max(c)
+        if low.x > cone || low.y > cone || high.x < -cone || high.y < -cone { continue }
+        if edge(a, b, c.x, c.y) == 0.0 { continue }
+        if in_cone(a, b, cone) || in_cone(b, c, cone) || in_cone(c, a, cone) { depth.cone_hit = true }
+        for (x, y) in [(0.0f32, 0.0f32), (cone, 0.0f32), (-cone, 0.0f32), (0.0f32, cone), (0.0f32, -cone)] {
+            let (ab, bc, ca) = (edge(a, b, x, y), edge(b, c, x, y), edge(c, a, x, y))
+            if (ab >= 0.0 && bc >= 0.0 && ca >= 0.0) || (ab <= 0.0 && bc <= 0.0 && ca <= 0.0) { depth.blocked += 1; depth.cone_hit = true }
+        }
+    }
+}
