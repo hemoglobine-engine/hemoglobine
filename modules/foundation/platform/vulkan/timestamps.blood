@@ -1,0 +1,134 @@
+namespace platform
+
+// Normal frames need two queries. Each profiler owns a second pool, large
+// enough for the same 1024 passes as Metal. It reads that pool only after
+// waiting for the frame. Recording workers reserve pairs under a short lock.
+priv const PASS_LIMIT: u64 = 1024
+priv const SECONDS_PER_NS: f64 = 1.0e-9
+@repr(C) @derive(VulkanData, Copy) struct VulkanTimer {
+    device: u64
+    pool: u64
+    count: u64 = 0
+    entries: u64
+    order: WordList = WordList {}
+}
+@repr(C) @derive(VulkanData, Copy) struct TimedPass { recorder: u64, name: u64, compute: u64 }
+
+fn VulkanDevice.timestamp_pool(device: VulkanDevice, count: u64) -> u64 needs { Rt } {
+    let arguments = Arguments.open()
+    defer arguments.close()
+    let made = arguments.reserve(8)
+    let info = arguments.put(VkQueryPoolCreateInfo { query_type: VK_QUERY_TYPE_TIMESTAMP, query_count: count.to_u32() })
+    check_vulkan(call_vulkan_once(device.calls.create_query_pool, device.device, info, 0, made), "vkCreateQueryPool")
+    word_at(made)
+}
+
+fn create_vulkan_timer(gpu: Gpu) -> PassTimer needs { Rt } fails { GpuError } {
+    let device = VulkanDevice.of(gpu.device)
+    if device.timestamp_bits == 0 { fail GpuError { message: "${gpu.name} has no timestamps on its drawing queue." } }
+    let address = allocate_memory(8 + std.mem.size_of<VulkanTimer>())
+    store_struct(address + 8, VulkanTimer {
+        device: device.address, pool: device.timestamp_pool(PASS_LIMIT * 2)
+        entries: allocate_memory(PASS_LIMIT * std.mem.size_of<TimedPass>())
+    })
+    PassTimer { sample_buffer: vulkan_id(address), pass_names: gpu.device, compute_passes: gpu.device }
+}
+
+priv fn VulkanTimer.entry(timer: VulkanTimer, index: u64) -> u64 { timer.entries + index * std.mem.size_of<TimedPass>() }
+
+fn reset_vulkan_timer(address: u64, recorder: u64) needs { Rt } {
+    let timer = load_struct<VulkanTimer>(address + 8)
+    for i in 0..timer.count { Rt.free_memory(load_struct<TimedPass>(timer.entry(i)).name) }
+    timer.count = 0
+    timer.order.count = 0
+    store_struct(address + 8, timer)
+    record(recorder, RESET_QUERIES, timer.pool, 0, PASS_LIMIT * 2)
+}
+
+// Results follow queue order, even when the last worker reserved its pair first.
+fn order_vulkan_times(address: u64, primary: WordList) needs { Rt } {
+    let timer = load_struct<VulkanTimer>(address + 8)
+    for i in 0..primary.count {
+        let recorder = primary.at(i)
+        for j in 0..timer.count {
+            if word_at(timer.entry(j)) == recorder { timer.order.push(j) }
+        }
+    }
+    store_struct(address + 8, timer)
+}
+
+fn time_vulkan_pass(recorder: u64, name: str, compute: bool) needs { Rt } {
+    let address = word_at(recorder + QUERY_POOL_AT)
+    if address == 0 { return }
+    lock_vulkan(address)
+    let timer = load_struct<VulkanTimer>(address + 8)
+    let index = timer.count
+    if index < PASS_LIMIT {
+        timer.count += 1
+        store_struct(address + 8, timer)
+    }
+    unlock_vulkan(address)
+    if index >= PASS_LIMIT {
+        set_word_at(recorder + END_QUERY_AT, 0)
+        return
+    }
+    store_struct(timer.entry(index), TimedPass { recorder, name: c_copy_of(name), compute: if compute { 1 } else { 0 } })
+    set_word_at(recorder + END_QUERY_AT, index * 2 + 1)
+    record_timestamp(recorder, timer.pool, index * 2)
+}
+
+fn end_vulkan_time(recorder: u64) needs { Rt } {
+    let address = word_at(recorder + QUERY_POOL_AT)
+    if address == 0 { return }
+    let query = word_at(recorder + END_QUERY_AT)
+    if query == 0 { return }
+    lock_vulkan(address)
+    let pool = load_struct<VulkanTimer>(address + 8).pool
+    unlock_vulkan(address)
+    record_timestamp(recorder, pool, query)
+}
+
+// A counter with fewer than 64 valid bits can wrap during the frame.
+priv fn VulkanDevice.elapsed(device: VulkanDevice, address: u64) -> f64 needs { Rt } {
+    let mask = std.u64.MAX >> (64 - device.timestamp_bits)
+    let start = word_at(address) & mask
+    let finish = word_at(address + 8) & mask
+    let ticks = if finish >= start { finish - start } else { (mask - start) + finish + 1 }
+    ticks.to_f64() * device.timestamp_period.to_f64() * SECONDS_PER_NS
+}
+
+priv fn VulkanDevice.query_times(device: VulkanDevice, pool: u64, count: u64, into: u64) -> bool needs { Rt } {
+    call_vulkan_once(device.calls.get_query_results, device.device, pool, 0, count, count * 8, into, 8, VK_QUERY_RESULT_64_BIT.to_u64()) == VK_SUCCESS
+}
+
+fn VulkanDevice.frame_time(device: VulkanDevice, pool: u64) -> f64 needs { Rt } {
+    if pool == 0 { return 0.0 }
+    let arguments = device.take_arguments()
+    let data = arguments.reserve(16)
+    let elapsed = if device.query_times(pool, 2, data) { device.elapsed(data) } else { 0.0 }
+    device.return_arguments(arguments)
+    elapsed
+}
+
+fn read_vulkan_timer(id: Id) -> Vec<PassTime> needs { Rt } {
+    let timer = load_struct<VulkanTimer>(id.memory_address() + 8)
+    if timer.count == 0 { return [] }
+    let device = load_struct<VulkanDevice>(timer.device)
+    let data = allocate_memory(16 * timer.count)
+    defer Rt.free_memory(data)
+    if !device.query_times(timer.pool, timer.count * 2, data) { return [] }
+    let times: Vec<PassTime> = []
+    for i in 0..timer.order.count {
+        let index = timer.order.at(i)
+        let entry = load_struct<TimedPass>(timer.entry(index))
+        let seconds = device.elapsed(data + index * 16)
+        // Vulkan timestamps bracket the whole render pass. The fragment
+        // column holds the total because there is no hardware stage split.
+        times.push(PassTime {
+            name: c_text_at(entry.name), vertex_seconds: 0.0
+            fragment_seconds: if entry.compute == 0 { seconds } else { 0.0 }
+            compute_seconds: if entry.compute != 0 { seconds } else { 0.0 }
+        })
+    }
+    times
+}

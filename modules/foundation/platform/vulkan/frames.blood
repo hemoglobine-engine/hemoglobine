@@ -13,6 +13,7 @@ namespace platform
     submit: WordList = WordList {}
     drawables: WordList = WordList {}
     queries: u64 = 0
+    timer: u64 = 0
 }
 
 // The device address in front of a frame stays the same for its whole life.
@@ -46,11 +47,23 @@ fn open_vulkan_frame(gpu: Gpu, pass_timer: Option<PassTimer>) -> Frame needs { R
     frame.secondary.count = 0
     frame.submit.count = 0
     frame.drawables.count = 0
-    frame.primary.push(device.take_recorder(mut state, address))
+    frame.timer = if pass_timer is .Some(timer) { timer.sample_buffer.memory_address() } else { 0 }
+    let first = device.take_recorder(mut state, address)
+    frame.primary.push(first)
+    if device.timestamp_bits != 0 {
+        if frame.queries == 0 { frame.queries = device.timestamp_pool(2) }
+        start_recorder(first, .None)
+        record(first, RESET_QUERIES, frame.queries, 0, 2)
+        record_timestamp(first, frame.queries, 0)
+        if frame.timer != 0 {
+            reset_vulkan_timer(frame.timer, first)
+            set_word_at(first + QUERY_POOL_AT, frame.timer)
+        }
+    }
     store_struct(address, frame)
     device.unlock_queue(state)
     let commands = FrameCommands { queue: gpu.queue, command_buffers: vulkan_id(address), drawables: vulkan_id(address) }
-    Frame { commands, part: .None, has_commands: std.sync.Atomic.new(false), autorelease_pool: 0, pass_timer }
+    Frame { commands, part: .None, has_commands: std.sync.Atomic.new(frame.queries != 0), autorelease_pool: 0, pass_timer }
 }
 
 fn VulkanDevice.take_recorder(device: VulkanDevice, mut state: QueueState, frame: u64) -> u64 needs { Rt } {
@@ -112,10 +125,13 @@ fn Frame.reserve_vulkan(frame: Frame, count: u64, mut parts: Vec<FramePart>) nee
     }
     while parts.len() < count {
         let recorder = device.take_recorder(mut state, address)
+        set_word_at(recorder + QUERY_POOL_AT, current.timer)
         current.primary.push(recorder)
         parts.push(FramePart { command_buffer: vulkan_id(recorder), commands: frame.commands, timer_section: .None })
     }
-    current.primary.push(device.take_recorder(mut state, address))
+    let last = device.take_recorder(mut state, address)
+    set_word_at(last + QUERY_POOL_AT, current.timer)
+    current.primary.push(last)
     store_struct(address, current)
     device.unlock_queue(state)
     frame.has_commands.store(false, .Relaxed)
@@ -139,6 +155,12 @@ fn submit_vulkan_frame(move frame: Frame) -> PendingFrame needs { Rt } {
     let address = commands.command_buffers.memory_address()
     let state = device.lock_queue()
     let current = load_struct<VulkanFrame>(address)
+    if current.queries != 0 {
+        let last = current.primary.at(current.primary.count - 1)
+        start_recorder(last, .None)
+        record_timestamp(last, current.queries, 1)
+        if current.timer != 0 { order_vulkan_times(current.timer, current.primary) }
+    }
     for i in 0..current.primary.count {
         let recorder = current.primary.at(i)
         if word_at(recorder + STATE_AT) == IS_IDLE { continue }
@@ -200,5 +222,5 @@ fn wait_for_vulkan_frame(id: Id) -> FrameResult needs { Rt } {
     let frame = load_struct<VulkanFrame>(id.memory_address())
     device.unlock_queue(state)
     device.wait_for(frame.submission)
-    FrameResult { gpu_time: 0.0, error: .None }
+    FrameResult { gpu_time: device.frame_time(frame.queries), error: .None }
 }
