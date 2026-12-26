@@ -49,7 +49,9 @@ The Terrain panel creates an optional `terrain.json` beside the level. Drag on t
 | `game.blood` | One frame: saves, input, menu, steps, scene |
 | `main.blood` | The window, a script without a window, and the save worker |
 
-`tools/app.sh` of the engine packs the app, for any game. Its first lines list the options. If the app holds a shader in Slang, packing starts the new program once with `--pack-shaders`. It opens no window, compiles the shaders into the app and ends, so a player needs no `slangc`. The game names each shader file of its own in `AppConfig.shader_files`.
+`tools/app.sh` of the engine packs the app, for any game. Its first lines list the options. It builds the `mac_app` tool with Blood and uses the editor’s packaging steps for the files, icon, property list and signature. Both paths include `rules.json`, `terrain.json` and the terrain presets when present. By default, if the app holds a shader in Slang, packing starts the new program once with `--pack-shaders`. It opens no window, compiles the shaders into the app and ends, so a player needs no `slangc`. The game names each shader file of its own in `AppConfig.shader_files`.
+
+To package without starting the program, pass `--compiled-shaders DIR` to `tools/app.sh`. Give the `compiled_shaders` folder from a pack with the same shader sources, entry points and Blood headers. The tool checks for both Metal and SPIR-V files. It cannot infer whether a custom game needs additional shaders. Keep the shader source folders in the file list so the application can find the matching cache entries.
 
 ### Package a game from the editor
 
