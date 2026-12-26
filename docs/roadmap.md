@@ -417,7 +417,7 @@ New shaders are written in Slang, in `shaders/NAME.slang`. `shader_library` give
 
 In live sessions using a reload worker, a superseded Slang request can stop its compiler during input, output or exit waits. The frame thread checks for stale sources before installing a result. Only successful installations advance `Shaders.revision()`. A GPU installation already in progress can finish, and some callers still compile synchronously.
 
-The developer cache takes a snapshot of directory names when the compiler opens. It skips new writes if listing fails, when existing names plus write reservations reach 4,096 or when one payload exceeds 512 KiB. Failed writes consume a reservation. These limits bound admission by one compiler. Independent snapshots can overlap, and the check leaves existing files in place. A skipped entry can require another compilation. Packaging writes its own complete inventory independently.
+Mac compilers share a [managed developer cache](guide/picture.md#compile-the-engine-shaders-offline). Each writer checks the current inventory under a lock and reserves space before publishing. The limits are 4,096 files including the lock and pending writes, 256 MiB in total and 512 KiB per entry. Writers can recover interrupted writes and evict the oldest verified engine entries while leaving unrelated files and the legacy cache alone. Packaging writes a separate inventory.
 
 ### A file
 
