@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 
 
-def targets(vehicles, name):
+def targets(vehicles, name, turn=0.0):
     model = 'sedan' if name.startswith('seat_') else 'bicycle' if name == 'ride_bicycle' else 'motorbike'
     row = vehicles[model]
     if model == 'sedan' and name != 'seat_drive':
@@ -19,6 +19,13 @@ def targets(vehicles, name):
             x, y, z = point
             return [left - y, z, ahead - x]
         feet = [relative(p) for p in row.get('feet', [])]
+        if model == 'bicycle':
+            # rider_pose.blood measures crank angle from the right pedal.
+            x, y, z = relative(row['crank']['at'])
+            fwd, half, up = row['crank']['pedal']
+            radius = math.hypot(fwd, up)
+            feet = [[x + side * half, y - side * radius * math.sin(turn), z - side * radius * math.cos(turn)]
+                    for side in (-1, 1)]
         palms = [relative(p) for p in row['grips']]
     return height, feet, palms
 
@@ -27,10 +34,22 @@ def check(name, motion, trace, vehicles):
     seat, feet, palms = targets(vehicles, name)
     frames = motion['frames']
     period = round(motion['fps'] * 60 / 16)
+    if name == 'ride_bicycle':
+        bike = vehicles['bicycle']
+        wheel, = (w for w in bike['wheels'] if w['driven'])
+        chainring, cog = bike['crank']['teeth']
+        # Preview road speed is 4 m/s. Dwar clocks the actual animation
+        # by crank angle, including stops, rather than elapsed time.
+        seconds = math.tau * wheel['r'] * chainring / cog / 4
+        period = round(seconds * motion['fps'])
+        if abs(period / motion['fps'] - seconds) > 1e-6:
+            raise ValueError('TIME-7: period inconsistent with crank gearing')
     if len(trace) != len(frames) or not motion['loop'] or len(frames) != 3 * period:
-        raise ValueError('UPPER-6: expected three complete breath cycles')
+        raise ValueError('TIME-6: expected three complete cycles')
     errors = [0.] * 4
     for k, (frame, row) in enumerate(zip(frames, trace)):
+        if name == 'ride_bicycle':
+            _, feet, _ = targets(vehicles, name, math.tau * (k % period) / period)
         root, left_sole, left_palm, right_sole, right_palm = row[:3], row[3:6], row[6:9], row[9:12], row[12:15]
         errors[0] = max(errors[0], math.dist(root, (0, seat, 0)))
         for i, (sole, palm) in enumerate(((left_sole, left_palm), (right_sole, right_palm))):
