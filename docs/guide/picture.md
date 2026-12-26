@@ -410,7 +410,7 @@ The model file takes over these parts of the glTF file:
 - `flat_renderer` draws the materials after "Physically Based Rendering in Filament". A cut out surface is cut out in its shadow and its outline too. With diffuse probes enabled, the emission factor on a static opaque model can also light nearby surfaces through one bounce. The probe trace ignores the emission texture.
 - Metal and smooth materials mirror the sky with its clouds and the ground, and all materials get their light from there. How much of the sky a place sees dims it. With reflections enabled, smooth surfaces can also reflect visible opaque geometry. A local room capture can fill gaps where a screen ray misses.
 - A blended material and glass throw no shadow. Glass gives what is behind it its colour, and rough glass blurs it. Behind a rough glass no other glass shows in what it blurs.
-- The pictures of single models show only the base colour, without a cut. Inspect specular and glass settings on the material sphere or in a lit scene.
+- The editor draws thumbnails of imported materials in the same lit scene as prefab previews. The standalone `model_picture` API draws only the base colour and skips cutouts.
 - The importer names the material and map when a required UV set is missing or a sampler is invalid. The renderer uses linear magnification and trilinear minification. If a file requests another valid filter, the importer reports the substitution.
 - Vertex colours, the skeleton and unsupported material extensions appear in the list of omissions. A cutout or blended texture with no transparency produces a warning.
 - glTF says that a material without a word about metal is metal. A model pack that forgets it looks dark.
