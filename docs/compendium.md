@@ -526,3 +526,37 @@ The held partner reproduced both the clip and dependency record of `held-3`. In 
 In `out/pair-1`, contact and release are taken from the shoving actor. At 25 simultaneous samples the worst palm to chest site distance was 0.01199 mm. The first hand reached the ground 0.70 s after contact, the pelvis at 0.74 s. Across 231 poses the original 12 body and 9 hand checks passed. The 1,386 additional finger web probes found zero separated or unresolved contacts. The raw HAND-5 overlap reached 5.249 mm. This compares the supplied partner sites and the fitted chest surface. It does not certify two complete meshes or the game clock.
 
 The akimbo file matched `hips-2` byte for byte, including its source record. The motion holds both palms on the moving hip sites, peak drift 0.00046 mm and peak turn error 0.00005 degrees. In 32,400 poses the original 14 body and 9 applicable hand checks passed. GATE-34 and GATE-42 have no solid pair here. The complete trace retains 194,400 web chords and shows no distinct digit crossing.
+
+## Closing verification
+
+The [feature report and backlog](compendium-report.md) distinguish current source records, independent comparisons and open issues. These results supersede the earlier passive fall trials.
+
+### Passive falls
+
+The forward bear fall starts one recorded interval before the first left front step of the BEAST-2 walk. JUMP-8 supplies the trip. World root travel goes into the two incoming poses and BEAST-13 transfers their velocity at contact. The other bears inherit their matching reactions. The hare and deer inherit standing. No repeated pushes or hand-positioned landing poses are used.
+
+A 200 Hz incoming trip uses two fixed integration steps per interval. The standing deer uses 64 steps per 60 Hz source interval. Recording the physical midpoint kept the shin clear of the spine. TIME-11 supplies the intervening Hermite samples, then RIG-5 constrains the swing pair. The independent check recovered 180 unchanged physical keys and a maximum channel error of 0.000000288 between keys. The contact clock evaluates source keys as the exact product of index and step. Rounding the duration first could sample just beyond an inclusive end.
+
+| Input | Time from release to sleep | Smallest separation between measured capsules |
+|---|---:|---:|
+| Bear forward | 1.700 s | 1.712 mm |
+| Bear back | 1.142 s | 3.987 mm |
+| Bear left | 2.333 s | 1.556 mm |
+| Deer | 1.475 s | 1.325 mm |
+| Hare | 1.300 s | 3.993 mm |
+
+The forward bear gained 427.6 mm in the requested direction. In the side sheets the forelegs folded under the chest at 0.28 s and the muzzle reached the ground by 0.68 s. The deer folded its legs before lowering its head at 0.596 s. The left bear rolled onto its shoulder. The hare's ears settled beside the head. All energy traces were non-increasing. The integrated build reproduced all five clips, records and energy traces exactly.
+
+To repeat a release comparison, build with `--trace`, export `animal-motion` with `--geometry` into the same folder and preserve the compiler output in `build.log`. Supply the exported JSON paths to `tools/compendium_release.py --book "$BOOK"`. The runs in `out/release-final3` requested 60, 240 and 600 Hz. Studio rounds up to a whole number of samples per stored interval. Some requested rates give the same samples, including the first two on the 480 Hz deer. The 147 comparisons across 15 exports passed.
+
+For passive falls, measured human rigs now include sole sites in their physical ground probes. The quadruped compiler requests these probes explicitly. The studio's optional `--surface` pass for human front and back falls adds posed skin contacts. The largest residual skin depths on those two passes were 3.86 and 2.69 mm. The game has no such skin pass.
+
+### Vaults, held hands and kneeling
+
+Independent checks replayed the two vaults against their measured edge and the JUMP-1 arc. The low vault crossed the wall with 0.111 mm arc error and 0.194 mm wrist drift over 49 contact samples. The high vault had 0.080 mm error and 1.272 mm drift over 48 samples. Lowest measured edge clearances were −0.011 and −0.006 mm. The open palm used VIEW-11. Each clip passed 13 body checks and 10 hand checks. The side sheets show the weight transfer to the palm before the tuck and the feet returning under the body for landing. No opposing legs or distinct digits crossed. RIG-8 still reported same-side folds on 274 of 1,129 low vault frames and 176 of 1,237 high vault frames.
+
+For kneeling work, fitting the stance around the knee and planted foot removed the same-side fold from all 1,350 poses. The fitted pelvic rotation was 9 degrees. Worst palm error was 0.02843 mm with 41.19 mm of balance margin. The scene target came from the existing preview. For the bound pose, the measured palm surfaces initially overlapped by 8.214 mm. Seating the right palm 10.333 mm along the measured normal left 1.980 mm between hands without penetration. Retain that displacement from the original mark in comparisons. The supplementary finger probes still report overlaps at the web. For the solid-free bound pose the archive checker receives the applicable hand rows, with the original trunk and both palm traces retained separately.
+
+The integrated checks in `out/checked-01` repeated the 14 body and 9 applicable hand checks for the restrained pose over 2,025 samples, and 13 body and 9 hand checks for the kneel over 1,350 samples. Both passed without warnings. The same-side fold count was zero on both clips. The hand clock recheck in `out/closing-clock` passed 34 hand checks for the rope and 14 for the held partner. Rifle reload retained the three GATE-39 warnings over 26 checks.
+
+The studio and animation sample each passed the Blood check and all 161 modules passed the module check. The legacy inventory still reports 39 clips missing holds and 17 older than their sources. The two standalone examples have no stored production builds. To compare the 160 candidate pairs, `out/checked-01/matched.tsv` records 107 identical pairs from `rebuild-03`, 44 from the isolated `rebuild-04` and nine from `checked-01`. Both the clip and source record had to match. The incomplete third run was interrupted by a registry update. The isolated run rechecked the missing outputs. The three old passive artifacts that changed with the energy correction were rebuilt and checked again in the final nine.
