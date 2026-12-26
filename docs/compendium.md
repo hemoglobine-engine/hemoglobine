@@ -492,3 +492,13 @@ Reproduce with tools/compendium_paw.py and tools/compendium_beast.py using --spe
 ## Four-legged passive loss of support plan
 
 WORK-2 and BEAST-13. A neutral release inherits the last two standing samples on the actual rig. A directional hit inherits the displacement and angular velocity of the UPPER-14 contact at the fastest part of the TIME-11 strike. Keep the existing four prints until release. Transfer all body velocities once. Integrate contacts with the ground under gravity until sleep and store each physical pose. Measure energy per unit total mass using the rig's own shares, height, limits, first contacts and direction. Check the entire recorded clip again at its stored rate and at intervals between frames.
+
+## Prone travel, second fall, rope and two-palm contact
+
+The crawl graph gives 0.378788 m/s at normal playback. A 0.202249 m stride took 0.533938 s. Across 702 samples the minimum balance margin was 22.064 mm, lowest support -1.509 mm, tip drift 1.963 mm and wrist drift 0.466 mm. The thigh capsules overlapped by 34.8 mm above the pivots. A separate pass through 468 poses showed no leg or distinct digit crossings or same-side folds and passed 13 body and 9 hand gates. In side view the nearer forearm loads as the opposite toe advances between 0 and 0.315 s.
+
+The backward release includes 76 planned poses and 139 through passive sleep. The side view shows heel support through 0.60 s, the arms reaching the floor at 0.70 s and the pelvis following at 0.74 s. The rear and forward releases still flag 5.249 mm HAND-5. The supplemental full skin replay found floor penetration outside the capsules at the forearm in the forward release and lower torso in the backward release. Both remain open for mesh contact.
+
+Rope grab holds the lower grip first and brings up the second during 1.5 to 2.3 s. With UPPER-6 breathing throughout both grips the new build matched the source pair. The 835-pose pass measured 0.0004 mm wrist drift and 96.52984 percent maximum reach, clearing 12 body and 18 hand gates.
+
+The shove holds from 1.100 s until 1.200 s and returns by 2.300 s. Both palms turned out in side view at 1.100 s. The current game clock ends at the first contact. In 1,105 poses the minimum support margin was 38.718 mm and peak strain 0.81655. The two palms missed by at most 0.00033 mm and 0.00012 degrees over 49 poses. All 12 body and 9 applicable hand gates passed. Retain the raw trace including the trunk, 5.252 mm web overlap and 202 ambiguous lines. Only the separate check_hands.py input excludes the trunk via tools/compendium_hands.py --check-input for this solid-free case. GATE-42 would otherwise take the minimum of an empty list. GATE-34 also has no solids to check. Only point contacts were verified.
