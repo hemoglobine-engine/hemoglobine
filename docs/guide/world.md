@@ -182,6 +182,16 @@ let surface_pass = app.draw_surfaces(context.frame, move shadow_pass)
 - The shadows reach 100 metres from the camera, or 1.6 times the distance from the camera to the focus point if that is more, up to 420. `app.renderer.shadow_distance` sets another distance. `ground_heights_near` takes the same number.
 - `samples/mountains` shows all of this on a ground of two kilometres.
 
+### Paint the ground
+
+`samples/mountains` accepts `--materials` to add four [CC0 terrain sets](../../assets/terrain/SOURCE.md). Its `materials.blood` builds a weight map on the worker pool. Without the flag the sample keeps its original ground.
+
+Load up to four `landscape_view.GroundMaterial` layers with `GroundMaterial.load(gpu, folder, name, meters_per_tile)`, then call `ground.set_materials(gpu, move layers, width, height, weights)?` before a frame. The ground takes ownership of the textures. `ground.clear_materials()` releases them and returns to the original colors.
+
+Each pixel has four bytes in red, green, blue, alpha order, one per layer. Rows run along x and increase toward positive z over the terrain extent. Zero leaves the original ground visible. Partial coverage fades to the original color. To repaint a rectangle, call `ground.update_weights(x, y, width, height, weights)?` with tightly packed rows before `ground.update`. Several edits share one upload in the next frame.
+
+The shader uses displacement to blend the boundaries, projects the maps from three sides on cliffs and fades detail with distance. The same sky exposure, wetness and snow applied to other materials reach these layers too.
+
 ### A large ground behind a loading page
 
 ```blood
