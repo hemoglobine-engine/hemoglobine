@@ -11,6 +11,56 @@ from compendium_beast import time_checks
 from compendium_quiet import margin
 
 
+def swipe(check, data, geo, times, book, walk):
+    frames,bones,sites = data["frames"],data["bones"],data["sites"]
+    turns, names = geo["rest_and_samples"][1:], geo["names"]
+    rest, fps = data["rest"], data["fps"]
+    side = data["clip"][-1]
+    wrist, elbow, arm = [bones.index(b+"_"+side) for b in ("foot_front","lowerarm","upperarm")]
+    wind, hit, end = [round(t*fps) for t in (.2,.4,.4+1/30)]
+    check("UPPER-13",abs(times["hit"]-.4)<1e-5 and abs((len(frames)-1)/fps-(.8+1/30))<1e-5,
+          f"wind {wind}, hit {hit}, end pause {end}, final {len(frames)-1}")
+    loaded = [f["bone"] != bones[wrist] for f in data["feet"]]
+    check("FEET-3",sum(loaded)==3 and data["active"]==[loaded]*len(frames),"two hind soles and opposite paw")
+    marks = [sites.index(p) for f,flag in zip(data["feet"],loaded) if flag for p in f["points"]]
+    drift = max(math.dist(f["sites"][j],rest["sites"][j]) for f in frames for j in marks)
+    check("FEET-1",drift<.0001,f"print drift {drift*1000:.6f} mm")
+    low = min((f["sites"][sites.index(p)][1],i,p) for i,f in enumerate(frames)
+              for foot in data["feet"] for p in foot["points"])
+    check("FEET-4",low[0]>=-.0001,f"{low[2]} at {low[1]}, {low[0]*1000:.5f} mm")
+    support = min(margin([f["sites"][j] for j in marks],f["com"]) for f in frames)
+    check("UPPER-16",support>0,f"support margin {support*1000:.6f} mm")
+    def at(i):
+        return frames[i]["joints"][wrist]
+    recoil = at(wind)[2]-at(0)[2]
+    check("POSE-3",recoil>0 and at(hit)[2]<at(0)[2] and abs(at(wind)[0])>abs(at(0)[0]),
+          f"back {recoil*1000:.2f} mm, out {abs(at(wind)[0])*1000:.2f} mm")
+    joints = frames[hit]["joints"]
+    a,b = book.sub(joints[elbow],joints[arm]),book.sub(joints[wrist],joints[elbow])
+    miss = abs(math.dist(joints[arm],joints[wrist])-.98*(math.hypot(*a)+math.hypot(*b)))
+    level = abs(at(hit)[1]-rest["sites"][sites.index("brisket")][1])
+    check("UPPER-1",max(miss,level)<.001,f"extension {miss*1000:.6f} mm, height {level*1000:.6f} mm")
+    peak, when = max((math.dist(at(i),at(i+1))*fps,i) for i in range(len(frames)-1))
+    angle = book.angle_deg(a,b)
+    check("UPPER-11",angle>10 and wind<=when<hit,f"elbow {angle:.3f} degrees, {peak:.3f} m/s at {when}")
+    freeze = max(math.dist(f["joints"][j],joints[j]) for f in frames[hit:end+1] for j in range(len(bones)))
+    error = max(math.dist(frames[i]["joints"][j],rest["joints"][j]) for i in (0,-1) for j in range(len(bones)))
+    check("POSE-1",max(freeze,error)<.0001,f"freeze {freeze*1000:.5f} mm, recovery {error*1000:.5f} mm")
+    worst = 0
+    peaks = []
+    for k,bone in enumerate(("scapula","upperarm","lowerarm","foot_front")):
+        index = names.index(f"{bone}_{side}.flex")
+        points = [f["turns"][index] for f in turns]
+        peaks.append(max(range(wind,hit),key=lambda i: abs(points[i+1]-points[i])))
+        for i in range(wind,hit+1):
+            u = max(0,min(1,(i/fps-.2-k*.04)/(.2-k*.04)))
+            expected = walk.lerp(points[wind],points[hit],walk.smooth(u))
+            worst = max(worst,abs(expected-points[i]))
+    check("POSE-5",all(a<b for a,b in zip(peaks,peaks[1:])),f"drive peaks {peaks}")
+    # The export interpolates neighbouring 300 Hz keys.
+    check("TIME-11",worst<=3*math.pi/(.08*300)**2,f"largest swing deviation {math.degrees(worst):.5f} degrees")
+
+
 def inspect(data, geo, meta, book, walk):
     frames,bones,sites = data["frames"],data["bones"],data["sites"]
     rows, rest = geo["rest_and_samples"][1:],data["rest"]
@@ -34,6 +84,9 @@ def inspect(data, geo, meta, book, walk):
                        for b,c in zip(geo["attached"],row["capsules"]))
     check("FEET-4",floor>=-.0001,f"capsule {bone} at {k}, {floor*1000:.5f} mm")
     times = {e["name"]:e["time"] for e in meta["events"]}
+    if data["clip"] in ("swipe_l","swipe_r"):
+        swipe(check,data,geo,times,book,walk)
+        return failed
     if data["clip"]!="rear":
         raise ValueError("Expected rear")
     ready = round(.76*fps)
@@ -86,7 +139,10 @@ def main():
         import walk
         data = json.loads(args.dump.read_bytes())
         geo = json.loads(args.dump.with_suffix(".json.geometry").read_bytes())
-        return bool(inspect(data,geo,clip_info(args.dump.with_suffix(".clip")),check,walk))
+        source = args.dump.with_suffix(".clip")
+        if data["clip"]=="swipe_r":
+            source = source.with_name("swipe_l.clip")
+        return bool(inspect(data,geo,clip_info(source),check,walk))
 
 
 if __name__=="__main__":
