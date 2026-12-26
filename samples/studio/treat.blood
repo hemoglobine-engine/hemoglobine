@@ -1,0 +1,185 @@
+namespace studio
+
+// R35. Work alongside a supine patient. Both supplied sites are on
+// the patient's skin, and both move with its UPPER-6 breathing cycle.
+@derive(std.Json) priv struct Treatment { kind: str, left: str, right: str }
+priv struct Dressing {
+    hand: compendium_hand.Hand, palm: math.Vec3, site: u32, mark: SkinMark, side: u64
+}
+
+priv fn Dressing.of(rig: armature.Skeleton, skin: FloorSkin, patient: armature.Pose, point: str, side: u64) -> Dressing fails { data_tables.DataError } {
+    let site = rig.site(point)?
+    let spot = rig.site_at(patient, site)
+    let mark = skin.cast_to_body(rig, patient, spot.p, spot.turn(math.Vec3.NEG_Z), true)?
+    let which = if side == 0 { "l" } else { "r" }
+    let hand = compendium_hand.Hand.of(rig, which)?
+    let center = rig.sites[rig.site("palm_$which")?.to_u64()].local.p
+    let depth = hand.digits[2].base.y + hand.palm_skin - center.dot(hand.rest.palm)
+    let palm = center.add(hand.rest.palm.scale(depth))
+    Dressing { hand: move hand, site, mark, side, palm }
+}
+
+priv fn Dressing.target(h: Dressing, rig: armature.Skeleton, skin: FloorSkin, patient: armature.Pose, place: armature.Transform) -> armature.Transform {
+    let out = rig.site_at(patient, h.site).turn(math.Vec3.NEG_Z)
+    place.mul(h.mark.frame(rig, skin, patient, out))
+}
+
+priv fn Dressing.wrist(h: Dressing, target: armature.Transform, spin: f32) -> armature.Transform {
+    let normal = target.turn(math.Vec3.Z)
+    let along = normal.cross(math.Vec3.NEG_Z).cross(normal).normalize_or_zero()
+    let fingers = math.Quat.from_axis_angle(normal, spin).mul_vec3(along)
+    let q = compendium_run.turn_onto(h.hand.rest.palm, h.hand.rest.fingers, normal, fingers)
+    armature.Transform { p: target.p.sub(q.mul_vec3(h.palm)), q }
+}
+
+priv fn Dressing.strain(h: Dressing, body: compendium_run.Body, pose: armature.Pose) -> f32 {
+    let side: view compendium_run.Side = body.sides[h.side]
+    let shoulder = pose.global[side.upper_arm.to_u64()].p
+    let elbow = pose.global[side.lower_arm.to_u64()].p
+    h.hand.rest.at(pose.global[side.hand.to_u64()]).wrist_angles(shoulder, elbow).strain()
+}
+
+priv fn Dressing.fit(h: Dressing, body: compendium_run.Body, base: armature.Pose, target: armature.Transform) -> (f32, f32) {
+    let shoulder = base.global[body.sides[h.side].upper_arm.to_u64()].p
+    let arm = (body.sheet.upper_arm + body.sheet.forearm).to_f32()
+    let (angle, best) = (0.0f32, std.f32.INFINITY)
+    for j in 0..72 {
+        let spin = std.f32.PI * j.to_f32() / 36.0
+        let wrist = h.wrist(target, spin)
+        let line = wrist.p.sub(shoulder)
+        if line.length() < arm * 0.8 || line.length() > arm * 0.9 { continue }
+        let flat = math.Vec3.new(line.x, 0.0, line.z).normalize_or_zero()
+        let fingers = wrist.turn(h.hand.rest.fingers)
+        let heading = math.Vec3.new(fingers.x, 0.0, fingers.z).normalize_or_zero()
+        if heading.dot(flat) < std.f32.cos(40.0 * std.f32.PI / 180.0) { continue }
+        let pose = base.clone()
+        let (miss, cost) = body.brace(mut pose, h.side, wrist.p, wrist.q, true)
+        let strain = std.f32.max(cost, h.strain(body, pose))
+        if miss <= 0.00001 && strain < best { best = strain; angle = spin }
+    }
+    (angle, best)
+}
+
+priv fn beside_patient(skin: FloorSkin, body: compendium_run.Body, gait: compendium_run.WalkGait, patient: armature.Pose, hands: [Dressing]) -> (armature.Pose, armature.Transform, [f32; 2]) needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let moment = skin.kneel_both(body, gait)
+    let place = armature.Transform { p: math.Vec3.ZERO, q: math.Quat.from_rotation_y(std.f32.PI / 2.0) }
+    let left = hands[0].target(rig, skin, patient, place).p
+    let right = hands[1].target(rig, skin, patient, place).p
+    place.p.x = -(left.x + right.x) / 2.0
+    let best = std.f32.INFINITY
+    let first = std.f32.INFINITY
+    // UPPER-3, USE-3/5. Use the measured shoulder line. Search a
+    // 1-degree tilt and the 3 cm use.py placement grid. Choose the
+    // first stable working angle with both palms inside the range.
+    for j in 0..=90 {
+        let base = body.turn_to_knee(moment, -std.f64.PI * j.to_f64() / 180.0, 0.0, 0.0)
+        let shoulder = base.global[body.sides[0].upper_arm.to_u64()].p
+        if shoulder.y - left.y > (body.sheet.upper_arm + body.sheet.forearm).to_f32() { continue }
+        for k in 0..=25 {
+            let distance = (30 - k).to_f32() * 0.03
+            place.p.z = shoulder.z - distance - (left.z + right.z) / 2.0
+            let (a, ca) = hands[0].fit(body, base, hands[0].target(rig, skin, patient, place))
+            first = std.f32.min(first, ca)
+            if ca > 1.0 { continue }
+            let (b, cb) = hands[1].fit(body, base, hands[1].target(rig, skin, patient, place))
+            best = std.f32.min(best, std.f32.max(ca, cb))
+            if cb > 1.0 { continue }
+            if !clear_leg_pose(body, skin.surface, base) { break }
+            std.sys.Stdio.eprintln("R35: tilt $j deg, patient at ${place.p.x}, ${place.p.z}. USE-3: cost $best")
+            return (move base, place, [a, b])
+        }
+    }
+    fail data_tables.make_error("USE-3: no patient within reach, least first $first, pair $best")
+}
+
+fn compile_treat(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let source: Treatment = data_tables.load(path)?
+    if name != "treat" || source.kind != name { fail data_tables.make_error("$name: invalid treatment request") }
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let skin = FloorSkin.load(assets, body)?
+    let rest = body.downed(gait, loaded_supine(assets, body, gait)?, false)
+    let patient = rest.pose(body, 0.0)?
+    let hands: Vec<Dressing> = [Dressing.of(rig, skin, patient, source.left, 0)?, Dressing.of(rig, skin, patient, source.right, 1)?]
+    let (base, place, rolls) = beside_patient(skin, body, gait, patient, hands)?
+    let seconds = rest.duration()
+    let spans = std.f64.round(LEAST_RATE * seconds).to_u64()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true
+        step: (seconds / spans.to_f64()).to_f32(), width: rig.dofs.len(), count: spans + 1
+        angles: [], roots: [], events: [], held: [], contacts: []
+    }
+    let worst = 0.0f32
+    let miss = 0.0f64
+    for i in 0..=spans {
+        let phase = (i % spans).to_f64() / spans.to_f64()
+        let pose = base.clone()
+        body.breathe_at(mut pose, phase)?
+        let partner = rest.pose(body, phase)?
+        for h in hands {
+            let target = h.target(rig, skin, partner, place)
+            let wrist = h.wrist(target, rolls[h.side])
+            let (error, share) = body.brace(mut pose, h.side, wrist.p, wrist.q, true)
+            body.open_brace(mut pose, h.hand)
+            worst = std.f32.max(worst, share)
+            miss = std.f64.max(miss, error)
+        }
+        rig.globals(mut pose)
+        for angle in rig.angles_of(pose) { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    let played = Playing.of(clip, LEAST_RATE)
+    let samples: Vec<PressureSample> = []
+    let trace: Vec<GroundSupport> = []
+    let margins: Vec<f32> = []
+    let ground = std.f32.INFINITY
+    let loaded = std.f32.INFINITY
+    let lowest = std.f32.INFINITY
+    let save = flag("--trace")
+    let gap = 0.0f32
+    let pose = rig.rest_pose()
+    for i in 0..played.frames {
+        let phase = (i % played.spans).to_f64() / played.spans.to_f64()
+        let partner = rest.pose(body, phase)?
+        played.pose(rig, i, mut pose)
+        // UPPER-16. The leaning hand belongs to the outline only
+        // when actually pressing a surface that bears upward load.
+        // Retain the floor-only margin independently in the trace.
+        let row = skin.support(body, pose, true)?
+        ground = std.f32.min(ground, row.margin)
+        let points = [math.Vec3.new(p[0], p[1], p[2]) for p in row.contacts]
+        for p in points { lowest = std.f32.min(lowest, p.y) }
+        for h in hands {
+            let target = h.target(rig, skin, partner, place)
+            let point = pose.global[h.hand.wrist.to_u64()].point(h.palm)
+            let which = if h.side == 0 { "l" } else { "r" }
+            let sample = PressureSample.at(played.time(i), which, true, point, target)
+            if sample.gap > 0.002 || sample.outward[1] <= 0.0 {
+                fail data_tables.make_error("UPPER-16: unsupported hand $which at frame $i")
+            }
+            points.push(point)
+            worst = std.f32.max(worst, h.strain(body, pose))
+            gap = std.f32.max(gap, sample.gap)
+            samples.push(move sample)
+        }
+        let margin = projection_margin(points, math.Vec3.new(row.center[0], row.center[1], row.center[2]))
+        if !std.f32.is_finite(margin) { fail data_tables.make_error("UPPER-16: no loaded support at frame $i") }
+        loaded = std.f32.min(loaded, margin)
+        if save { trace.push(move row); margins.push(margin) }
+    }
+    std.sys.Stdio.eprintln("UPPER-16: floor alone ${ground * 1000.0} mm, with both palms ${loaded * 1000.0} mm, lowest support ${lowest * 1000.0} mm")
+    std.sys.Stdio.eprintln("HAND-5: ${samples.len()} pressure samples, palm gap ${gap * 1000.0} mm, USE-3 cost $worst, wrist miss $miss")
+    if save {
+        std.sys.write_text("$folder/$name.press.json", std.json.encode(samples))?
+        std.sys.write_text("$folder/$name.support.json", std.json.encode(trace))?
+        std.sys.write_text("$folder/$name.loaded.json", std.json.encode(margins))?
+    }
+    let inside = compendium_limits(rig, clip)
+    let (overlaps, hip_only) = body.capsule_report(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    let supported = loaded >= 0.0 && lowest >= -0.005
+    let clear = check_leg_skin(assets, body, played, true)?
+    let touched = gap <= 0.002 && worst <= 1.0 && miss <= 0.00001
+    (clip.encode(), touched && inside && supported && clear && (overlaps.is_empty() || hip_only))
+}
