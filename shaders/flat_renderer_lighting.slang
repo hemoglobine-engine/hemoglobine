@@ -1,4 +1,4 @@
-// The sum of all light at a surface. Each light has a file of its own, and this one only adds them up. flat_renderer_lighting.metal holds the same for the shaders in Metal: change both.
+// The sum of all light at a surface. Each light has a file of its own, and this one only adds them up.
 // A light that needs one more buffer or texture declares its slot in its own file or in the header of its module, so no shader that lights a surface has to change.
 #include "flat_renderer_ambient.slang"
 #include "flat_renderer_lamps.slang"

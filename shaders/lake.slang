@@ -1,16 +1,19 @@
-#include "flat_renderer_lighting.metal"
+#include "flat_renderer_sun.slang"
+#include "flat_renderer_mist.slang"
+#include "flat_renderer_fog.slang"
 
-struct LakeFragment { float4 position [[position]]; float3 world; float depth; };
+struct LakeFragment { float4 position : SV_Position; float3 world : WORLD; float depth : DEPTH; };
 
-vertex LakeFragment lake_vs(uint vertex_id [[vertex_id]], constant View& view [[buffer(VIEW_SLOT)]], LAKE_VERTEX_ARGS) {
+[shader("vertex")]
+LakeFragment lake_vs(uint vertex_id : SV_VulkanVertexID) {
     LakeFragment out;
     out.world = vertices[vertex_id].position.xyz;
     out.depth = vertices[vertex_id].position.w;
-    out.position = to_clip(view, out.world);
+    out.position = to_clip(out.world);
     return out;
 }
 
-static inline float2 ripple_slope(float2 place, float time, float2 wind, float pixel_size) {
+[ForceInline] float2 ripple_slope(float2 place, float time, float2 wind, float pixel_size) {
     const float2 directions[5] = { float2(0.8, 0.6), float2(-0.45, 0.893), float2(0.96, -0.28), float2(0.2, -0.98), float2(-0.87, -0.493) };
     float2 slope = 0;
     float frequency = 1.1, amplitude = 0.02 + 0.07 * length(wind);
@@ -24,13 +27,13 @@ static inline float2 ripple_slope(float2 place, float time, float2 wind, float p
     return slope;
 }
 
-static inline float2 rain_ring_slope(float2 place, float time, float rain, float pixel_size) {
+[ForceInline] float2 rain_ring_slope(float2 place, float time, float rain, float pixel_size) {
     float strength = rain * (1 - smoothstep(0.02, 0.08, pixel_size));
     if (strength <= 0) return 0;
     float2 slope = 0;
     for (int layer = 0; layer < 3; layer++) {
         float2 shifted = place * 2.5 + float(layer) * float2(5.2, 1.3), cell = floor(shifted);
-        float start = hash21(cell + float(layer) * 31), cycle = time * 1.3 + start, age = fract(cycle);
+        float start = hash21(cell + float(layer) * 31), cycle = time * 1.3 + start, age = frac(cycle);
         float2 center = 0.3 + 0.4 * float2(hash21(cell + floor(cycle)), hash21(cell.yx + floor(cycle) + 9)), offset = shifted - cell - center;
         float radius = length(offset), wave = (radius - age * 0.3) * 40;
         slope += offset / max(radius, 1e-3) * sin(wave) * exp(-wave * wave * 0.15) * (1 - age);
@@ -38,8 +41,9 @@ static inline float2 rain_ring_slope(float2 place, float time, float rain, float
     return slope * strength * 0.35;
 }
 
-fragment float4 lake_fs(LakeFragment in [[stage_in]], constant View& view [[buffer(VIEW_SLOT)]], SKY_ARGS, AIR_ARGS, SETTINGS_ARGS, SUN_ARGS, FOG_ARGS, LAKE_FRAGMENT_ARGS) {
-    if (in.depth <= 0) discard_fragment();
+[shader("fragment")]
+float4 lake_fs(LakeFragment in) : SV_Target {
+    if (in.depth <= 0) discard;
     float3 ray = in.world - view.eye.xyz;
     float distance = length(ray);
     float3 to_eye = -ray / distance;
@@ -49,12 +53,12 @@ fragment float4 lake_fs(LakeFragment in [[stage_in]], constant View& view [[buff
     float facing = saturate(dot(normal, to_eye)), mirror = 0.02 + 0.98 * pow(1 - facing, 5.0);
     float3 reflected = reflect(-to_eye, normal);
     reflected.y = abs(reflected.y);
-    float open = sunlight(view, sun, SUN_SHADOW_MAPS, in.world, float3(0, 1, 0), view_depth(view, in.world)) * light_under_clouds(view, AIR, in.world);
-    float3 sun_light = sky_colors.sun.rgb * open, sky_light = mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6);
+    float open = sunlight(in.world, float3(0, 1, 0), view_depth(in.world)) * light_under_clouds(in.world);
+    float3 sun_light = sky_colors.sun.rgb * open, sky_light = lerp(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 0.6);
     float cover = 1 - exp(-in.depth / lake.clear_depth);
-    float3 body = to_linear(mix(lake.shallow_color.rgb, lake.deep_color.rgb, cover)) * (sky_light + sun_light * saturate(view.sun.y));
-    float3 shine = sky_to(view, sky_colors, AIR, reflected) * mirror + sun_light * gloss(normal, to_eye, view.sun.xyz, 0.12 + 0.2 * length(lake.wind.xy)) * saturate(dot(normal, view.sun.xyz));
+    float3 body = to_linear(lerp(lake.shallow_color.rgb, lake.deep_color.rgb, cover)) * (sky_light + sun_light * saturate(view.sun.y));
+    float3 shine = sky_to(reflected) * mirror + sun_light * gloss(normal, to_eye, view.sun.xyz, 0.12 + 0.2 * length(lake.wind.xy)) * saturate(dot(normal, view.sun.xyz));
     float shore = saturate(in.depth / 0.08), opacity = saturate(cover + mirror) * shore;
     float4 color = float4(body * cover * (1 - mirror) * shore + shine * shore, opacity);
-    return fogged(float4(misted(view, sky_colors, AIR, settings, in.world, color), color.a), fog, fog_levels, in.world);
+    return fogged(float4(misted(in.world, color), color.a), in.world);
 }

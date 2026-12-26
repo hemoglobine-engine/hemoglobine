@@ -479,12 +479,12 @@ Call `next_buffer` once a frame and write the data at once: the buffer is only l
 
 ## Shaders
 
-A shader file belongs to the module of the same name. `models.metal` and `sky.metal` hold what other shaders share about models and the sky. A game names the files that all its shaders share in `shader_library.Shaders.open`.
+An engine shader belongs to its module. The character renderer and the studio share `camera.metal`. The other shaders use Slang and name their dependencies with `#include "name.slang"`.
 
 `Shaders.precompile` compiles the named files on all cores. `Shaders.library` gives a compiled file, and it fails with the name of the file if `precompile` did not get that name. `App` compiles its own files and the files in `AppConfig.shader_files`, and keeps them in `App.shaders`.
 
-A shader can hold `#include "name.metal"`. A file of the game wins over a file of the engine. So a game adds its own icons to `game_ui` with its own `ui_icons.metal`, and sets the depth of `line_renderer` with its own `line_renderer_style.metal`.
+A file of the game wins over a file of the engine. So a game adds its own icons to `game_ui` with its own `ui_icons.slang`, and sets the depth of `line_renderer` with its own `line_renderer_style.slang`.
 
 `Shaders.enable_reload` is for development. After it, `Shaders.reload_changed` compiles the files that changed and gives their pipelines the new functions. A `platform.Pipeline` that a module keeps draws with the new shader, so no module does anything for it. If a shader has an error, its old form stays and the report holds the text of the error. Structs that Blood shares with a shader come from the program, so a change there needs a build.
 
-A shader can also be written in Slang, as `NAME.slang`. It includes each file that it uses with `#include "name.slang"`, and its structs come from the field `slang` of `platform.ShaderHeader`. It needs slangc. `docs/roadmap.md` says how to write one. Until packing puts the compiled text into an app, a `.slang` file that a Mac without slangc needs keeps a `.metal` file of the same name beside it. Both draw the same.
+A module supplies shared structs and bindings in the `slang` field of `platform.ShaderHeader`. Build the Metal and SPIR-V sources with `tools/pack_shaders.sh`. This also checks the headers for the game helpers in `tools/shader_pack/game_headers.slang`. See `docs/roadmap.md` for resource slots and shader packaging.
