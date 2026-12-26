@@ -57,6 +57,7 @@ app.renderer.unload_models("harbor")
 - `load_models` fails when the group is loaded already.
 - `unload_models` frees the memory of the group. It also removes each instance that shows one of its models.
 - `model_renderer.load_model` only reads and decodes a file, so it can run on another task. `app.renderer.load_models(group, meshes)` then copies the decoded models to the graphics card.
+- For large scenes, [stream level cells](streaming.md) on a worker and set limits for GPU memory and bytes copied per frame.
 - `menus.LoadingTransition` times the change to another level: cover the screen, load, show the new level.
 - `instances.add` gives a handle. It stays valid until the game removes the instance, whatever else the game adds or removes.
 - The program stops when it uses the handle of a removed instance with `get`, `update` or `remove`. `contains` says whether a handle is still valid.
@@ -334,6 +335,29 @@ let spark_styles = [effects_view.ParticleStyle { color: math.Vec3.new(14.0, 7.0,
 
 A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`, `draw_opaque`, `begin_scene_pass`, `draw_output`. `draw` calls all four on one thread. `begin_surface_pass` and `draw_light` are the two halves of `draw_opaque`. `prepare` takes the frame, because the workers record all passes of the engine there, up to the scene. So call each step once, and end the passes before you commit the frame.
 
+### Volumetric fog
+
+Use `--fog` in `mountains` for low valley mist, or in `forest` for height fog and a thicker layer by the lake. It works with `--trees` and `--materials` in the mountains and `--particles` and `--waves` in the forest.
+
+Set `render_settings.volume_fog = .Some(volumetric_fog.Settings {})` to enable the two profiler passes `fog lighting` and `fog integration`. The light grid follows the camera. Each cell takes the sun through the cascades and cloud shadows, the lamps of its cluster, the sky and any diffuse probe grid. The integrated light and transmittance apply to solids, the sky and translucent materials. A standalone picture uses the centre of each cell. Continuous frames reproject the previous field and restart on camera cuts, changes to fog settings and grid resize.
+
+- `density` is extinction per metre at and below `base_height`. At one `scale_height` above that it falls to about 37%. `distance` must exceed the camera’s near plane.
+- `albedo` gives the fraction scattered per color channel, from zero to one. `anisotropy` ranges from −0.95 to 0.95. Positive values brighten the glow when looking towards a light.
+- `history` sets the maximum share of the last frame, from zero up to but excluding one. Set it to zero to disable accumulation.
+- `app.renderer.volume_fog.set_regions(regions)` replaces up to eight world-space boxes. Each `volumetric_fog.Region` has corners `low` and `high`, added `density`, `albedo` and an inward `feather` distance. An invalid list returns false and preserves the installed set. Use an empty list to clear the boxes.
+
+### Reflections
+
+Set `render_settings.reflections = .Some(flat_renderer.Reflections {})` for rays against visible opaque depth. Their hits read the mip levels of this frame’s light. The profiler separates `reflection levels` and `reflections`. A hit fades at the screen boundary, distance limit and roughness limit. The remaining reflection comes from the room containing the receiver, then from the sky. Without a room capture the sky is still available.
+
+The `room` sample accepts `--reflections`. At level load, outside a frame, it calls `renderer.capture_room_probes(rooms, sky)?` after positioning the models and lights. Each `environment_light.RoomBox` has world-space corners `low` and `high`, a capture `eye` strictly inside, and a `blend` distance in metres to fade inside the walls. The helper submits and waits for six 128-pixel-square views per room. It captures the models placed in the renderer, including movable actors in their current poses. Custom draws in open passes are absent. The maps stay fixed until explicitly refreshed.
+
+A game with existing maps can call `renderer.set_room_probes(frame, probes)?` before preparing the frame. Supply up to eight `environment_light.RoomProbe` values, each with a box and a linear RGBA16F cube with a full mip chain. The engine filters all levels once. An empty list releases the room maps.
+
+- `distance` sets the maximum ray length in metres. Zero keeps only local and sky probes.
+- `steps` bounds screen samples from 1 to 128, plus five refinements at a crossing. `thickness` must be positive and rejects hits too far behind the opaque surface.
+- `max_roughness` sets the upper limit for screen rays, above zero and at most one. Rough surfaces can still use the filtered cube.
+
 ### GPU particles
 
 The `forest` sample accepts `--particles` for windblown pollen. Combine it with `--waves` to share the opaque depth copy.
@@ -359,7 +383,7 @@ Emit as many bursts as needed, then call `simulate_particles` once before prepar
 - `spread` is the half-width of a birth box. `velocity_jitter` is the range on either side of the base velocity per axis. The three life curves multiply radius, opacity and glow. Color is linear.
 - A negative `bounce` disables collision. Values from zero to one set restitution against this frame’s visible opaque surface. A single depth layer cannot see off-screen obstacles, hidden walls or other particles.
 - `soft_distance` fades the billboard where it meets an opaque surface. Particles share the depth copy with refractive water. Without water they need no extra color copy.
-- The GPU orders all visible particles in the pool from back to front, then draws them indirectly. Other transparent draws retain their position in the scene pass.
+- The GPU orders all visible particles in the pool from back to front, then draws them indirectly. They take light from the sun, clustered lamps, the environment and any active diffuse probe grid. Other transparent draws retain their position in the scene pass.
 - Call `particles.clear()` to reset the pool on its next update and `particles.free()` on level replacement. The CPU particle renderer remains available for streaks, rings and trails.
 
 ## Models from Blender or from a model pack
@@ -451,3 +475,22 @@ Look for **cloud noise** and **cloud weather** in the profiler the first time th
 Build the inspector with `~/.blood/bin/blood build inspect_models.main --release -o out/inspect_models`. Pass the folder of model files and the model names without endings, for example `out/inspect_models samples/room/assets/models parquet windows`. For a scene that names models by instance or `metadata/model`, use `out/inspect_models samples/room/assets/models --scene samples/room/assets/room.tscn`.
 
 The inspector loads the models and decodes each distinct texture with the same readers as `App.load_models`. It reports the mesh sizes, material counts, texture dimensions and mip counts. It opens no window or graphics device.
+
+## Graphics quality
+
+A game can choose a preset with `app.renderer.set_quality(.High)` between frames. The build profile writes its name to `Resources/quality.txt`. At startup `HEMOGLOBINE_QUALITY` takes precedence over that file. A menu can change the choice later. Room saves the selected preset and treats its resolution setting as an upper limit. Room’s `--share` sets the render scale explicitly.
+
+| Preset | Sun cascade side | Sky directions refreshed per frame | Initial render scale | Cloud volume | Diffuse probes and volume fog |
+|---|---:|---:|---:|---|---|
+| Low | 512 px | 1 | 62.5% | Off | Off |
+| Medium | 1024 px | 2 | 75% | Available | Off |
+| High | 1536 px | 3 | 87.5% | Available | Available |
+| Highest | 2048 px | 6 | 100% | Available | Available |
+
+These budgets are starting values with no measured performance guarantee. A new scene, moving casters or invalidated shadows can require more directions. Low and Medium use one filtered comparison per sky sample and disable reflection tracing, lens blur and motion blur. Low also skips bloom and nearby occlusion. `Scene` keeps the original defaults. A preset permits effects requested by the scene. It does not create a grid, a local fog region or a reflection capture.
+
+### Bounced light
+
+Room’s `--bounce` calls `renderer.build_probes` once after placing the building. Set a `probe_light.Grid` with the first point in world coordinates, spacing in metres, and 2 to 32 columns, rows and layers. A compute pass traces rays against static opaque triangles. Rebuild after a static geometry change. Call `renderer.diffuse.clear()` at teardown. The [probe notes](../roadmap.md#diffuse-light-in-a-room) describe the representation, limitations and resource budget.
+
+For opt-in outdoor effects see [the world guide](world.md). For the memory used by incoming models see [streaming](streaming.md).

@@ -44,6 +44,7 @@ for file in "${files[@]}"; do
 	mkdir -p "$resources/$(dirname "$file")"
 	cp -RL "$file" "$resources/$(dirname "$file")/"
 done
+if [ -f rules.json ]; then cp rules.json "$resources/rules.json"; fi
 if [ -f terrain.json ]; then
     cp terrain.json "$resources/terrain.json"
     mkdir -p "$resources/assets/terrain"

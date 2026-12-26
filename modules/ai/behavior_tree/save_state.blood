@@ -48,7 +48,10 @@ pub fn Agent.save_state<A, C>(agent: Agent, tree: Tree<A, C>) -> AgentSaveState 
             // JSON has no number that is infinite or no number.
             .Some(.Number(number)) => if std.f32.is_nan(number) { continue } else { SavedValue.Number(std.f32.clamp(number, -std.f32.MAX, std.f32.MAX)) }
             .Some(.Truth(truth)) => SavedValue.Truth(truth)
-            .Some(.Point(point)) => SavedValue.Point { x: point.x, y: point.y, z: point.z }
+            .Some(.Point(point)) => {
+                if !point.x.is_finite() || !point.y.is_finite() || !point.z.is_finite() { continue }
+                SavedValue.Point { x: point.x, y: point.y, z: point.z }
+            }
             .Some(.Id(id)) => SavedValue.Id(save.JsonU64 { value: id })
             .Some(.Name(name)) => SavedValue.Name(tree.keys.name_text(key, name).to_owned())
             .None => continue
@@ -75,8 +78,8 @@ pub fn Agent.restore<A, C>(mut agent: Agent, tree: Tree<A, C>, saved: AgentSaveS
         }
         if value.kind() == tree.keys.info(key).kind { agent.board.set(key, value) }
     }
-    agent.random.state = saved.random.value
     if !agent.restore_run(tree.plan, saved) { return false }
+    agent.random.state = saved.random.value
     // The saved state does not say which values had changed, so everything is tested again, and a failed child of a utility selector gets another chance.
     agent.board.mark_all_changed()
     true
@@ -85,11 +88,44 @@ pub fn Agent.restore<A, C>(mut agent: Agent, tree: Tree<A, C>, saved: AgentSaveS
 priv fn Agent.restore_run(mut agent: Agent, plan: Plan, saved: AgentSaveState) -> bool {
     let count = plan.nodes.len()
     if saved.tree_shape != plan.shape || saved.statuses.len() != count || saved.slots.len() != plan.slot_count { return false }
-    for task in saved.tasks { if task.node >= count || !(plan.nodes[task.node].rule is .Action) { return false } }
-    for report in saved.reports { if report.node >= count { return false } }
-    for n in saved.resting { if n >= count || !(plan.nodes[n].rule is .Repeat { .. }) { return false } }
+    if saved.random.value == 0 || saved.last_run == std.u64.MAX || !saved.time.is_finite() || saved.time < 0.0 { return false }
+    for slot in saved.slots { if !slot.is_finite() || slot < 0.0 { return false } }
     let statuses: Vec<Status> = Vec.with_capacity(count)
     for i in 0..count { statuses.push(read_status(saved.statuses.byte(i)) ?? return false) }
+    // A running action has either a live task or a report to deliver. A
+    // repeat can instead be waiting to start its next round. Without one
+    // source of progress, a restored branch would stay running forever.
+    let pending = Vec.filled(count, false)
+    for task in saved.tasks {
+        if task.node >= count || pending[task.node] || !(plan.nodes[task.node].rule is .Action) || task.run == 0 || task.run > saved.last_run { return false }
+        pending[task.node] = true
+    }
+    for report in saved.reports {
+        if report.node >= count || pending[report.node] || !(plan.nodes[report.node].rule is .Action) { return false }
+        pending[report.node] = true
+    }
+    for n in saved.resting {
+        if n >= count || pending[n] || !(plan.nodes[n].rule is .Repeat { .. }) { return false }
+        pending[n] = true
+    }
+    for n in 0..count {
+        let node = plan.nodes[n]
+        if statuses[n] != .Running {
+            if pending[n] { return false }
+            continue
+        }
+        if node.parent != NONE && statuses[node.parent] != .Running { return false }
+        if node.rule is .Wait { .. } { continue }
+        let active: u64 = 0
+        let child = n + 1
+        while child < node.end {
+            if statuses[child] == .Running { active += 1 }
+            child = plan.nodes[child].next_sibling
+        }
+        if pending[n] {
+            if active != 0 { return false }
+        } else if active == 0 || active > 1 && !(node.rule is .Parallel { .. }) { return false }
+    }
     agent.statuses = move statuses
     agent.slots = saved.slots.clone()
     agent.time = saved.time

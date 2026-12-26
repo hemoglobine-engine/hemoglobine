@@ -44,6 +44,12 @@ In `samples/ai_planning/run_plan.blood`, the planner chooses an order for the wo
 3. Build with `Tree.build` or read JSON with `Tree.load`. Start a step with `agent.begin_step`, then read `next_order` until it gives `.None`. Answer each test before asking for more orders.
 4. For each start, keep the task until the action finishes, then call `report`. On a stop, cancel the work. A late report returns false. Use `start_trace` before the first step and `trace_text` to inspect the run.
 
+## Coordinating lookouts
+
+[The rover survey](../../samples/ai_planning/survey.blood) plans cover with `squads.Formation.choose`. Pass the reachable cost from each rover and a visibility query. The first rover takes the anchor role. Pass its claimed shelter and lookout to later calls so the other two can spread out on opposite sides. A missing position means the caller should hold that rover back.
+
+Keep a single `squads.Coordination` for the assignment and one `behavior_tree.Agent` per rover. Call `begin` for active agents, handle each order and call `report` to queue a radio transmission. Advance the shared channel with `listen` once per step. The flankers wait in cover until the anchor’s message has finished. Reset the team for the next assignment.
+
 ## Workers and jobs
 
 The game brings the type of a task, and a worker is a number.

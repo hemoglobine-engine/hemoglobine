@@ -1,7 +1,7 @@
 #include "color_space.slang"
 #include "samplers.slang"
 
-// As with decals, overlapping draws need ordered attachment reads on Vulkan.
+// Only the Metal entry reads the ordered color attachment.
 [[vk::input_attachment_index(0)]] [[vk::binding(0, 3)]] SubpassInput<float4> ui_below;
 
 struct UiFragment { float4 position : SV_Position; float2 uv : TEXCOORD; float2 size : SIZE; float4 color : COLOR; nointerpolation uint kind : KIND; };
@@ -22,9 +22,7 @@ UiFragment ui_vs(uint vertex_id : SV_VulkanVertexID) {
 
 #include "ui_icons.slang"
 
-[shader("fragment")]
-float4 ui_fs(UiFragment in) : SV_Target {
-    float4 background = ui_below.SubpassLoad();
+[ForceInline] float4 ui_color(UiFragment in, float4 background) {
     float4 color = in.color;
     float coverage = 1;
     switch (in.kind) {
@@ -55,4 +53,17 @@ float4 ui_fs(UiFragment in) : SV_Target {
         default: if (in.kind >= UI_FIRST_CUSTOM) color = draw_custom_kind(in.kind, color, in.uv, in.size, picture, background); break;
     }
     return float4(color.rgb, color.a * coverage);
+}
+
+[shader("fragment")]
+float4 ui_fs(UiFragment in) : SV_Target {
+    return ui_color(in, ui_below.SubpassLoad());
+}
+
+// Dynamic rendering on Vulkan has no ordered color fetch. Use mid grey
+// for the luminance dim and custom icons that ask about their background.
+// All kinds retain the regular alpha blend against the real destination.
+[shader("fragment")]
+float4 ui_blend_fs(UiFragment in) : SV_Target {
+    return ui_color(in, float4(0.5, 0.5, 0.5, 1.0));
 }

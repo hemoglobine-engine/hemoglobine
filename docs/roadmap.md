@@ -176,6 +176,7 @@ Fragment buffers:
 | 18 | Cascades of the sun | `shadows` | `flat_renderer`, `lake` |
 | 20, 21, 22 | Lamps, the list of each cluster, the shadow tiles of the lamps | `lighting` | `flat_renderer` |
 | 23 | Light from the surroundings on a matt surface | `environment_light` | `surroundings`, for `flat_renderer` |
+| 24 | Screen trace and room boxes | `flat_renderer` | `flat_renderer_reflections` |
 | 24 | The face of the cube map that is drawn | `flat_renderer` | `flat_renderer_surroundings` |
 | 29 | Size of the output | `flat_renderer` | `flat_renderer`, `flat_renderer_outlines`, `flat_renderer_antialiasing`, `flat_renderer_depth_of_field`, `flat_renderer_motion_blur`, `flat_renderer_bloom`, `flat_renderer_film` |
 
@@ -211,6 +212,7 @@ Fragment textures:
 | 24 to 29 | Maps of a material: base colour, normal, surface, occlusion, emission, transmission | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
 | 30 | Smaller mip levels of the light, behind rough glass | `model_renderer`, bound by `flat_renderer` | `flat_renderer_materials` |
 | 32, 33 | Still and moving shadows of the sun, with a layer for each cascade | `shadows` | `flat_renderer`, `lake` |
+| 46, 47 | Prefiltered room cube array and opaque light | `flat_renderer` | `flat_renderer_reflections` |
 | 40, 41 | What a surface mirrors of its surroundings, the table of its reflectance | `environment_light` | `surroundings`, for `flat_renderer` |
 
 Compute buffers:
@@ -235,7 +237,7 @@ Compute textures:
 | 0 | One mip level of what is mirrored, or the table, written | `environment_light` | `environment_light` |
 | 1 | The sky in a cube map | `environment_light` | `environment_light` |
 
-Targets of the pass that a fragment shader reads. The number is that of the target. What overlaps in such a pass needs an order, which Vulkan does not keep by itself. See "What works on one target only".
+Targets that a Metal fragment shader reads during its pass. The number is that of the target. Vulkan uses fixed blending instead. See "What works on one target only".
 
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
@@ -269,6 +271,8 @@ The sky uses these slots when a game supplies an atmosphere.
 | Atmosphere compute | View 0, sky colors 1, air 25 | Output 0, volume output 1, multiple scattering 2, sky 48, transmittance 50 |
 | Stars and moon | View 0, stars 2, night 3, air 25 | Transmittance 50, moon 51, cloud view 59 |
 | Cloud compute | View 0, wind, motion and sampling 2, air 25 | Noise output 0, map output 1, noise 2, weather 3, previous clouds 4, sky 48 |
+| Fog lighting and integration | View 0, sky 1, lamps 13 and 20–22, sun 18, surroundings 23, air 25, fog 26–27, diffuse probes 30 | Sun and lamp maps, probes 42–43, previous and current light 52–53, volume output 54 on Vulkan or 0 on Metal, cloud shadows 58 |
+| Fog in the picture | Fog 26 | Integrated scattering and transmittance 55 |
 | Lighting and scene | Air 25 | Sky 48, haze 49, transmittance 50, cloud shadows 58, cloud view 59 |
 
 These ranges are reserved, with the same numbers for vertex, fragment and compute. The materials use theirs, all but texture 31, and of those for probes the light from the surroundings uses buffers 23 and 24 and textures 40 and 41. What has a slot today keeps it until its owner moves it. The sizes of the ranges have no source: each has some room to grow.
@@ -278,12 +282,12 @@ These ranges are reserved, with the same numbers for vertex, fragment and comput
 | Materials | 16, 17 | 24 to 31 | 0, 1 |
 | Cascades, beside the slots above | 19 | 34, 35 | 2 |
 | Clustered lamps, beside the slots above | | 37 to 39 | 3 |
-| Probes | 23, 24 | 40 to 47 | 4 |
+| Probes | 23, 24, diffuse grid 30 | 40, 41, diffuse colour 42, distance moments 43, reserved 44 to 47 | 4 |
 | Atmosphere | 25 | 48 to 51, 58, 59 | 5 |
 | Fog volumes | 26, 27 | 52 to 55 | 6 |
 | Ambient occlusion and contact shadows | NearLight 28 | Previous visibility 56, current visibility 57 | 7 reserved |
 
-Buffer 30 and the textures 21 to 23 and from 60 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
+Textures 21 to 23 and from 60 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
 
 ## The editor
 
@@ -466,13 +470,10 @@ These come from trials with Slang 2026.24.2 on an M5. SPIR-V was checked with `s
 | Reading a target where fragments overlap | Each fragment sees what the one before it wrote, also inside of one draw | On Vulkan one of the three ways below |
 | `[SpecializationConstant]` | `platform` cannot load such a function yet | |
 
-Vulkan promises no order between fragments that read their own target. Two decals that overlap can both read the old tint, so one of them is missing there and can flicker. The backend needs one of these:
+The engine uses dynamic rendering on Vulkan. It rejects `SubpassInput` at pipeline creation. Metal selects `decal_fs` and `ui_fs`, which read color attachment 0. Vulkan selects two entries with no input attachment.
 
-- `VK_EXT_rasterization_order_attachment_access`, with `VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT` in the pipeline. Then each fragment sees what the earlier ones wrote, and no barrier is needed (Khronos, proposal of this extension). It is optional, so the device has to be asked.
-- `VK_EXT_fragment_shader_interlock`. It orders only what the shader does between its two calls, and the target is written after the shader. So the target must become a storage texture that the shader reads and writes itself.
-- A barrier for the target in front of each draw that overlaps an earlier one. No barrier can stand inside of a draw, and `Decals.draw` puts all decals with the same picture into one, so it would have to split them.
-
-Fixed blending keeps the order by itself, but it changes the picture: the decals blend in linear light, and the target holds sRGB.
+- `decal_blend_fs` writes premultiplied linear RGB and coverage. Its sRGB target is another view of the RGBA8 tint bytes. The fixed blend reads the destination in linear light, blends in draw order, and encodes the result as sRGB. `PremultipliedRgb` preserves the shine or glow stored in destination alpha. The graph tracks both views as the same tint resource.
+- `ui_blend_fs` uses the same alpha blend as Metal. The luminance dim and custom icons that read the background receive mid grey on Vulkan. All other built-in UI kinds are independent of the background color.
 
 A storage texture that a shader only writes is a `WTexture2D` with `.Store` and a `[format("rgba16f")]`. An `RWTexture2D` costs a fence at each write on Metal.
 
@@ -509,3 +510,11 @@ An iteration that adds a module or a dependency writes the needed rows for `docs
 Pass `--windows-sdk "$HOME/.local/share/hemoglobine/windows-sdk"` to link the AI sample for Windows too. The linker must be on the path. Pass `--check-only` to skip the native app and sample links. These checks leave picture quality, frame times, audio and input unmeasured.
 
 `tools/checkpoint.sh 0 --against COMMIT` plays the samples without a window, before and after, and compares the pictures. It writes the times of each part of a frame with all workers and with one.
+
+## Diffuse light in a room
+
+The room sample accepts `--bounce`. After placing the static models, call `Renderer.build_probes` with a `probe_light.Grid` in world metres. Each dimension takes 2 to 32 samples. The first frame fills all layers. During continuous rendering a change of sun or sky updates one layer per frame until the whole field catches up. A still sky reuses the textures. A camera cut or separate picture can request a full update. The contribution fades over one spacing outside the grid.
+
+The implementation follows the visibility idea in [Majercik et al., Dynamic Diffuse Global Illumination with Ray-Traced Irradiance Fields](https://research.nvidia.com/publication/2019-05_dynamic-diffuse-global-illumination-ray-traced-irradiance-fields). Each point stores six lobes of cosine-weighted colour and the first two distance moments. Slang compute traces 64 directions per probe on both backends. A stackless triangle tree uses buffers 2 and 3 and writes textures 0 and 1 in this pass. The opaque lighting pass reads the field at buffer 30 and textures 42 and 43. Disabled grids bind the normal texture to both read slots with zero strength.
+
+This is one diffuse bounce of the sun, sky approximation and static emission. It uses vertex colours and material factors. Texture maps, glass, alpha masks, moving or posed models, custom geometry and local lamps do not participate in the trace. Workers transform the first level of each static mesh. The scene may contain at most 1,048,576 such triangles. Rebuild the field after a static change or call `renderer.diffuse.clear()` at level teardown. A failed validation leaves the previous field intact. The room grid and ray budget are initial tuning choices with no source. A visual pass and timings are still needed.

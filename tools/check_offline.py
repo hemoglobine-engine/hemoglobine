@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Compile and inspect a checkout without starting a sample, editor or game server."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+from threading import Lock
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "x86_64-pc-windows-msvc"
@@ -37,7 +39,15 @@ def main():
     parser.add_argument("since", help="baseline commit for the Blood lint and whitespace checks")
     parser.add_argument("--windows-sdk", type=Path, help="also cross-build the AI sample for Windows")
     parser.add_argument("--check-only", action="store_true", help="omit the application and sample links")
+    parser.add_argument("--windows-program", action="append", default=[], metavar="ENTRY",
+                        help="cross-link another workspace entry with --windows-sdk, repeatable")
+    parser.add_argument("--link-jobs", type=int, default=1, metavar="N",
+                        help="run at most N native program builds together (default 1)")
     args = parser.parse_args()
+    if args.link_jobs < 1:
+        parser.error("--link-jobs needs a positive number")
+    if args.windows_program and not args.windows_sdk:
+        parser.error("--windows-program needs --windows-sdk")
     os.chdir(ROOT)
     blood = os.getenv("BLOOD") or shutil.which("blood") or str(Path.home() / ".blood/bin/blood")
     env = dict(os.environ, BLOOD=blood, PYTHONDONTWRITEBYTECODE="1")
@@ -49,6 +59,7 @@ def main():
     folder = Path(tempfile.mkdtemp(prefix="offline-", dir="out"))
     print(f"{head} in {folder}", flush=True)
     failed = []
+    reporting = Lock()
     report = folder / "results.txt"
     report.write_text(f"baseline {base}\ncheckout {head}\n")
 
@@ -61,15 +72,19 @@ def main():
             except OSError as problem:
                 print(problem, file=output)
                 ok = False
-        if not ok:
-            failed.append(name)
-        line = f"{'pass' if ok else 'FAIL'} {name}  {log}"
-        with report.open("a") as output:
-            print(line, file=output)
-        print(line, flush=True)
+        with reporting:
+            if not ok:
+                failed.append(name)
+            line = f"{'pass' if ok else 'FAIL'} {name}  {log}"
+            with report.open("a") as output:
+                print(line, file=output)
+            print(line, flush=True)
         return ok
 
     programs = list(entries())
+    for entry in args.windows_program:
+        if entry not in programs:
+            parser.error(f"Unknown workspace program {entry}")
     changed = git("diff", "--name-only", "--diff-filter=ACMR", base, "--", "*.blood").splitlines()
     files = [x for x in changed if Path(x).name not in ("workspace.blood", "package.blood")]
     run("whitespace", "git", "diff", "--check", base)
@@ -88,15 +103,35 @@ def main():
         run("scenes", folder / "scenes", "samples")
     if run("inspect_models.main", blood, "build", "inspect_models.main", "--release", "-o", folder / "models"):
         run("room-assets", folder / "models", "samples/room/assets/models", "--scene", "samples/room/assets/room.tscn")
+        assets = {
+            "forest": ("dead_tree_trunk", "boulder_01"),
+            "mountains": ("namaqualand_boulder_02", "rock_face_01"),
+            "outpost": ("wooden_crate_01_2k", "barrel_03_2k"),
+        }
+        for sample, names in assets.items():
+            run(f"{sample}-assets", folder / "models", f"samples/{sample}/assets/models", *names)
+    run("recordings", "python3", "-I", "tools/recorded_sounds.py", "--inspect")
     if args.windows_sdk:
         sdk = args.windows_sdk.resolve()
         libs = [sdk / lib / "x86_64" for lib in ("crt/lib", "sdk/lib/ucrt", "sdk/lib/um")]
-        run("windows-ai", blood, "build", "ai_planning.main", "--target", TARGET, "-o", folder / "ai_planning.exe",
-            extra={"LIB": ";".join(map(str, libs))})
+        # The editor UI also compiles native Windows sources. Blood and
+        # the host Clang driver use different delimiters for include paths.
+        include = [sdk / "crt/include", *(sdk / "sdk/include" / part for part in ("ucrt", "shared", "um", "winrt"))]
+        windows_env = {"LIB": ";".join(map(str, libs)),
+                       "INCLUDE": ";".join(map(str, include)),
+                       "C_INCLUDE_PATH": os.pathsep.join(map(str, include))}
+        for entry in dict.fromkeys(["ai_planning.main", *args.windows_program]):
+            name = entry.removesuffix(".main")
+            tag = "ai" if entry == "ai_planning.main" else name
+            run(f"windows-{tag}", blood, "build", entry, "--target", TARGET, "-o", folder / f"{name}.exe",
+                extra=windows_env)
     if not args.check_only:
-        for entry in programs:
-            if entry != "check_scenes.main":
-                run(entry, blood, "build", entry, "-o", folder / entry)
+        def link(entry):
+            return run(entry, blood, "build", entry, "-o", folder / entry)
+
+        native = [entry for entry in programs if entry != "check_scenes.main"]
+        with ThreadPoolExecutor(max_workers=min(args.link_jobs, os.cpu_count() or 1)) as pool:
+            list(pool.map(link, native))
     if git("rev-parse", "HEAD") != head or git("status", "--porcelain"):
         failed.append("checkout changed during compilation")
     if failed:

@@ -1,0 +1,73 @@
+namespace flat_renderer
+
+// The axes follow way_to_face in shaders/cube_map.slang. Reflect the X axis
+// of the whole cube so right x up = back and ordinary front faces remain
+// front faces. The reflection shader applies the same flip when sampling.
+priv fn room_camera(eye: math.Vec3, face: u64) -> camera.Camera {
+    let x = math.Vec3.X
+    let y = math.Vec3.Y
+    let z = math.Vec3.Z
+    let (right, up, back) = match face {
+        0 => (z.neg(), y, x)
+        1 => (z, y, x.neg())
+        2 => (x.neg(), z.neg(), y.neg())
+        3 => (x.neg(), z, y)
+        4 => (x.neg(), y, z.neg())
+        _ => (x, y, z)
+    }
+    camera.Camera { eye, right, up, back, tan_half_fov: 1.0 }
+}
+
+// Capture outside the game frame, after loading and placing the models. This
+// is level setup work: each face is a complete, synchronous offscreen view.
+// Use the scene's linear radiance before film, overlays or auto-exposure. No
+// recursive reflections, temporal joins, or game-specific open-pass draws.
+pub fn Renderer.capture_room_probes(
+    mut renderer: Renderer, rooms: [environment_light.RoomBox], sky: skylight.Sky,
+    settings: RenderSettings = RenderSettings {}, seconds: f32 = 0.0
+) needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
+    if rooms.len() > environment_light.MAX_ROOMS { fail platform.GpuError { message: "too many room probes" } }
+    for room in rooms {
+        if !room.valid() { fail platform.GpuError { message: "room probe eye must lie inside its box and blend must be nonnegative" } }
+    }
+    if renderer.particles.is_some() || renderer.refraction.requested {
+        fail platform.GpuError { message: "capture probes outside a frame, before scheduling water or particles" }
+    }
+    let saved = std.mem.replace(mut renderer.view, camera.View.new())
+    let side = environment_light.ROOM_SIDE
+    let options = RenderSettings { reflections: .None, ..settings }
+    let captures: Vec<platform.Texture> = []
+    let probes: Vec<environment_light.RoomProbe> = []
+    renderer.renew_all_shadows()
+    for room in rooms {
+        let cube = renderer.gpu.create_texture_with(platform.TextureDescriptor {
+            format: SCENE_COLOR_FORMAT, w: side, h: side, shape: .Cube, levels: platform.full_level_count(side, side)
+        })
+        for face in 0..6 {
+            renderer.view.set(room_camera(room.eye, face), sky.sun_direction, 1.0, side, side, 1.0, seconds)
+            let frame = renderer.gpu.begin_frame()
+            let prepared = renderer.prepare(frame, sky, options, room.eye)
+            renderer.draw_opaque(frame, prepared)
+            renderer.begin_scene_pass(frame, prepared).end()
+            let source = renderer.targets.light.create_view(platform.TextureRange {})
+            let destination = cube.create_view(platform.TextureRange { first: platform.TexturePlace { slice: face } })
+            frame.copy_texture(source, destination)
+            if face == 5 { frame.generate_mipmaps(cube) }
+            frame.commit(true)
+            source.free()
+            destination.free()
+        }
+        probes.push(environment_light.RoomProbe { room, cube: cube.as_ref(), mirror_x: true })
+        captures.push(move cube)
+    }
+    renderer.view = move saved
+    renderer.renew_all_shadows()
+    renderer.auto_exposure.reset()
+    renderer.antialiasing.reset()
+    let frame = renderer.gpu.begin_frame()
+    let problem: Option<str> = .None
+    renderer.set_room_probes(frame, probes) catch { platform.GpuError { message } => { problem = .Some(message.clone()) } }
+    frame.commit(true)
+    for cube in move captures { cube.free() }
+    if problem is .Some(reason) { fail platform.GpuError { message: reason.clone() } }
+}

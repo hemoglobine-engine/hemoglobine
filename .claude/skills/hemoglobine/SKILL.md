@@ -1,11 +1,15 @@
 ---
 name: hemoglobine
-description: Work on the Hemoglobine engine, its samples or a game made with it. Use for any task that touches `.blood` files that import engine modules, `.metal` shaders of the engine, a level, a model, or a running game. Says which tool of the `hemoglobine` MCP server answers which question, and the rules that code of the engine follows.
+description: Work on the Hemoglobine engine, its samples or a game made with it. Use for any task that touches `.blood` files that import engine modules, Slang and Metal shaders of the engine, a level, a model, or a running game. Says which tool of the `hemoglobine` MCP server answers which question, and the rules that code of the engine follows.
 ---
 
 # Working with Hemoglobine
 
 Hemoglobine is a game engine in Blood for macOS. The MCP server `hemoglobine` reaches all of it: the documents, the compiler, the running games. Follow the skill `blood` for the language itself.
+
+## Engine checkpoints
+
+Use the scope of verification requested for this project. The offline path is documented in `docs/engine-checkpoints.md`. It validates both shader targets, the module table, level data, recordings and model payloads. `tools/pack_shaders.sh` runs the standalone shader compiler. `tools/checkpoint.sh` launches games even with no visible window.
 
 ## Which tool answers what
 

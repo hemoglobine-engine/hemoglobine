@@ -1,0 +1,136 @@
+namespace probe_light
+
+// Six signed axes per probe, RGBA16F. The second depth moment limits
+// reach to sqrt(65504) metres. No source for the grid budget or defaults.
+@derive(Copy) pub struct Grid {
+    pub origin: math.Vec3
+    pub spacing: f32
+    pub columns: u64
+    pub rows: u64
+    pub layers: u64
+    pub strength: f32 = 1.0
+    pub reach: f32 = 80.0
+}
+
+priv struct Field {
+    grid: Grid
+    scene: Geometry
+    colors: platform.Texture
+    depths: platform.Texture
+    next: u64 = 0
+    remaining: u64 = 0
+    count: u64 = 0
+    fresh: bool = true
+}
+
+pub struct Diffuse {
+    priv enabled: bool = true
+    priv pipeline: platform.ComputePipeline
+    priv field: Option<Field> = .None
+    priv data: [f32; 20] = [0.0; 20]
+}
+
+pub fn Diffuse.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Diffuse needs { platform.Rt } fails { platform.GpuError } {
+    Diffuse { pipeline: gpu.create_compute_pipeline(shaders.library("probe_grid")?, "trace_probes")? }
+}
+
+pub fn Diffuse.clear(mut light: Diffuse) needs { platform.Rt } {
+    if light.field.take() is .Some(field) {
+        let Field { scene, colors, depths, .. } = move field
+        scene.free()
+        colors.free()
+        depths.free()
+    }
+    light.data = [0.0; 20]
+}
+
+// Rebuild explicitly after a static scene edit. A rejected replacement
+// leaves the previous field intact.
+pub fn Diffuse.build(mut light: Diffuse, grid: Grid, gpu: platform.Gpu, draws: model_renderer.Renderer, instances: model_renderer.Instances) needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
+    if grid.columns < 2 || grid.rows < 2 || grid.layers < 2 || grid.columns > 32 || grid.rows > 32 || grid.layers > 32 ||
+        !(grid.spacing > 0.0 && grid.reach >= grid.spacing && grid.reach <= 255.0 && grid.strength > 0.0) {
+        fail platform.GpuError { message: "Probe grids need 2 to 32 samples per axis, positive spacing and strength, and a reach from one spacing to 255 m." }
+    }
+    let scene = geometry(gpu, draws, instances)?
+    light.clear()
+    let (w, h) = (grid.columns * 6, grid.rows * grid.layers)
+    let colors = gpu.create_texture(.Rgba16F, w, h, false, false, .Private, true)
+    let depths = gpu.create_texture(.Rgba16F, w, h, false, false, .Private, true)
+    light.field = .Some(Field { grid, scene, colors, depths })
+}
+
+pub fn Diffuse.set_enabled(mut light: Diffuse, enabled: bool) {
+    if enabled == light.enabled { return }
+    light.enabled = enabled
+    light.data = [0.0; 20]
+    if light.field.take() is .Some(field) {
+        field.fresh = true
+        field.count = 0
+        light.field = .Some(move field)
+    }
+}
+
+pub fn Diffuse.images(light: Diffuse) -> Option<[platform.TextureRef; 2]> {
+    if !light.enabled { return .None }
+    let .Some(field) = light.field else { return .None }
+    .Some([field.colors.as_ref(), field.depths.as_ref()])
+}
+
+pub fn Diffuse.needs_update(light: Diffuse) -> bool { if light.field is .Some(field) { field.count > 0 } else { false } }
+
+// Fill every layer before the first read. Changing skies then update
+// one slice per frame until each slice has seen the final light.
+pub fn Diffuse.prepare(mut light: Diffuse, sky: skylight.Sky, continuous: bool) {
+    if !light.enabled { return }
+    let .Some(field) = light.field.take() else { return }
+    let g = field.grid
+    let d = sky.sun_direction
+    let c = sky.sun_color
+    let z = sky.zenith_color
+    let data: [f32; 20] = [
+        g.origin.x, g.origin.y, g.origin.z, g.spacing,
+        g.columns.to_f32(), g.rows.to_f32(), g.layers.to_f32(), g.strength,
+        d.x, d.y, d.z, g.reach,
+        c.x, c.y, c.z, field.scene.count.to_f32(),
+        z.x, z.y, z.z, 0.0
+    ]
+    for i in 8..19 { if light.data[i] != data[i] { field.remaining = g.layers } }
+    if field.fresh || !continuous {
+        field.count = g.layers
+        field.next = 0
+        field.remaining = 0
+        field.fresh = false
+    } else if field.remaining > 0 {
+        data[19] = field.next.to_f32()
+        field.next = (field.next + 1) % g.layers
+        field.remaining -= 1
+        field.count = 1
+    } else { field.count = 0 }
+    light.data = data
+    light.field = .Some(move field)
+}
+
+pub fn Diffuse.trace(light: Diffuse, pass: platform.ComputePass) needs { platform.Rt } {
+    let .Some(field) = light.field else { return }
+    pass.set_pipeline(light.pipeline)
+    pass.set_data(30, light.data)
+    pass.set_buffer(2, field.scene.nodes, 0)
+    pass.set_buffer(3, field.scene.faces, 0)
+    pass.set_texture(0, field.colors)
+    pass.set_texture(1, field.depths)
+    pass.dispatch_groups(platform.Extent { w: field.grid.columns, h: field.grid.rows, d: field.count }, platform.Extent { w: 64 })
+}
+
+pub fn Diffuse.bind(light: Diffuse, pass: platform.RenderPass, fallback: platform.TextureRef) needs { platform.Rt } {
+    let pictures = light.images() ?? [fallback, fallback]
+    pass.set_fragment_data(30, light.data)
+    pass.set_fragment_texture(42, pictures[0])
+    pass.set_fragment_texture(43, pictures[1])
+}
+
+pub fn Diffuse.bind_compute(light: Diffuse, pass: platform.ComputePass, fallback: platform.TextureRef) needs { platform.Rt } {
+    let pictures = light.images() ?? [fallback, fallback]
+    pass.set_data(30, light.data)
+    pass.set_texture(42, pictures[0])
+    pass.set_texture(43, pictures[1])
+}

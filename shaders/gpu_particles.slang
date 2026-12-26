@@ -154,6 +154,7 @@ void particle_count_cs() {
 
 #include "flat_renderer_lighting.slang"
 #include "flat_renderer_fog.slang"
+#include "probe_light.slang"
 
 struct ParticleFragment {
     float4 position : SV_Position;
@@ -181,7 +182,7 @@ ParticleFragment particle_vs(uint vertex_id : SV_VulkanVertexID, uint instance_i
 // and the lamp cluster at the fragment's world position.
 [ForceInline] float3 particle_light(float3 world, float3 normal, float3 tint, float glow) {
     SurfacePoint surface = { world, normal, tint, 1, 1, 0, glow, REFLECTANCE_OF_GLASS, true };
-    return lit_color(surface, open_sky_over(normal));
+    return lit_color(surface, open_sky_over(normal), 0, float2(1), probe_indirect(world, normal));
 }
 
 [shader("fragment")]
