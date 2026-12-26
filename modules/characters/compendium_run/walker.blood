@@ -1,0 +1,211 @@
+namespace compendium_run
+
+// WALK-5. The ball in world space, yaw in radians and pitches in degrees.
+@derive(Copy) pub struct WalkStep { pub x: f64, pub z: f64, pub yaw: f64, pub pitch: f64, pub toe: f64, pub up: f64, pub stands: bool }
+
+pub struct WalkFrame { pub root: Point, pub yaw: f64, pub phase: f64, pub lean: f64, pub lead: f64, pub feet: Vec<WalkStep> }
+
+priv const NO_STEP: f64 = 0.02 // MOVE-3, metres
+priv const FIXED_FROM: f64 = 0.9 // MOVE-3, leg phase
+priv const HEAD_LEAD: f64 = 0.23 // MOVE-5, seconds
+priv const STRAIGHT_TURN: f64 = 1.0e-6 // code/walk.py Root.at, radians
+
+// code/walk.py Root. Constant speed and turn rate from the current frame, positive yaw to the left.
+@derive(Copy) pub struct WalkRoot {
+    pub x: f64 = 0.0, pub z: f64 = 0.0, pub yaw: f64 = 0.0
+    pub speed: f64 = 0.0, pub turn: f64 = 0.0
+}
+
+pub fn WalkRoot.at(root: WalkRoot, t: f64) -> WalkRoot {
+    let yaw = root.yaw + root.turn * t
+    let (s, c) = std.f64.sin_cos(root.yaw)
+    let out = root
+    out.yaw = yaw
+    if std.f64.abs(yaw - root.yaw) < STRAIGHT_TURN {
+        out.x += root.speed * t * s
+        out.z += root.speed * t * c
+    } else {
+        let r = root.speed / root.turn
+        out.x += r * (c - std.f64.cos(yaw))
+        out.z += r * (std.f64.sin(yaw) - s)
+    }
+    out
+}
+
+@derive(Copy) priv struct HeelPrint { x: f64, z: f64, yaw: f64 }
+
+priv fn WalkRoot.seen(root: WalkRoot, heel: HeelPrint) -> (f64, f64) {
+    let (s, c) = std.f64.sin_cos(root.yaw)
+    let a = heel.x - root.x
+    let b = heel.z - root.z
+    (a * c - b * s, a * s + b * c)
+}
+
+priv fn WalkRoot.back(root: WalkRoot, left: f64, fwd: f64) -> HeelPrint {
+    let (s, c) = std.f64.sin_cos(root.yaw)
+    HeelPrint { x: root.x + left * c + fwd * s, z: root.z - left * s + fwd * c, yaw: root.yaw }
+}
+
+priv fn HeelPrint.way(old: HeelPrint, goal: HeelPrint, sheet: RigSheet) -> f64 {
+    std.f64.hypot(goal.x - old.x, goal.z - old.z) + std.f64.abs(goal.yaw - old.yaw) * sheet.toe_fwd
+}
+
+// WALK-6. Solve the contact geometry once per gait before placing either foot.
+@derive(Copy) priv struct HeelPlan { half: f64, fwd: f64 }
+
+priv fn WalkGait.heel_plan(gait: WalkGait) -> HeelPlan {
+    let (s, c) = std.f64.sin_cos(gait.curve("foot_pitch", 0.0) * gait.slow * DEGREE)
+    let ankle = gait.curve("pelvis_fwd_mL", 0.0) * gait.length / 1000.0 * gait.slow + gait.ahead()
+    HeelPlan { half: gait.width / 2.0, fwd: ankle - (gait.sheet.ankle_fwd * c - gait.sheet.ankle_up * s) }
+}
+
+priv fn HeelPlan.place(plan: HeelPlan, root: WalkRoot, side: f64, t: f64) -> HeelPrint {
+    root.at(t).back(side * plan.half, plan.fwd)
+}
+
+// MOVE-3. Store the planted heel and its next landing. Older stride cycles are never read again.
+@derive(Copy) priv struct WalkLift { left: f64, fwd: f64, slow: f64 }
+@derive(Copy) priv struct WalkLeg {
+    cycle: i64 = 0, planted: Option<HeelPrint> = .None, landing: Option<HeelPrint> = .None
+    lift: Option<WalkLift> = .None, stay: bool = false, flat: bool = false
+}
+
+pub struct Walker { pub root: WalkRoot = WalkRoot {}, pub phase: f64 = 0.0, legs: [WalkLeg; 2] = [WalkLeg {}; 2] }
+
+priv fn walk_side(k: u64) -> f64 { if k == 0 { 1.0 } else { -1.0 } }
+
+priv fn walk_phase(phase: f64, k: u64) -> (i64, f64) {
+    let t = phase + k.to_f64() * 0.5
+    let cycle = std.f64.floor(t)
+    (cycle.to_i64(), t - cycle)
+}
+
+priv fn WalkLeg.print_at(leg: WalkLeg, cycle: i64) -> Option<HeelPrint> {
+    if cycle == leg.cycle { leg.planted } else if cycle == leg.cycle + 1 { leg.landing } else { .None }
+}
+
+fn Walker.standing(walker: Walker, gait: WalkGait) -> bool {
+    let plan = gait.heel_plan()
+    for k in 0..2 {
+        let (cycle, p) = walk_phase(walker.phase, k)
+        if p >= gait.duty { return false }
+        if walker.legs[k].print_at(cycle) is .Some(old) {
+            if old.way(plan.place(walker.root, walk_side(k), 0.0), gait.sheet) > NO_STEP { return false }
+        } else { return false }
+    }
+    true
+}
+
+// MOVE-2. Reset the clock at the lift-off of the foot on the side of the turn. Keep both heels.
+priv fn Walker.start(mut walker: Walker, gait: WalkGait, turn: f64) {
+    let phase = gait.duty + (if turn < 0.0 { 0.5 } else { 0.0 })
+    for k in 0..2 {
+        let (old, _) = walk_phase(walker.phase, k)
+        let (cycle, _) = walk_phase(phase, k)
+        let planted = walker.legs[k].print_at(old)
+        let flat = cycle == 0 && (k == 1) == (turn < 0.0) // code/walk.py Walker.step, flat print keys
+        walker.legs[k] = WalkLeg { cycle, planted, flat }
+    }
+    walker.phase = phase
+}
+
+priv fn Walker.release_feet(mut walker: Walker, gait: WalkGait, plan: HeelPlan) {
+    for k in 0..2 {
+        let (cycle, p) = walk_phase(walker.phase, k)
+        let leg = walker.legs[k]
+        if leg.cycle != cycle || !leg.stay || p < gait.duty { continue }
+        let goal = plan.place(walker.root, walk_side(k), (1.0 - p) * gait.period)
+        if leg.planted is .Some(old) && old.way(goal, gait.sheet) > NO_STEP {
+            walker.legs[k].stay = false
+            walker.legs[k].flat = true
+            walker.phase -= p - gait.duty
+        }
+    }
+}
+
+// MOVE-3. Use the recorded forward motion over a full stride for the share of the swing in body space.
+priv fn WalkRoot.swing_place(root: WalkRoot, gait: WalkGait, side: f64, p: f64, lift: WalkLift, goal: HeelPrint, other: HeelPrint) -> HeelPrint {
+    let stride = gait.num("stride_length_L") * gait.length
+    let recorded = gait.swing(p, stride, 0.0, gait.slow)
+    let share = 1.0 - (p - (recorded.fwd - gait.sheet.ball_fwd) / stride) / gait.duty
+    let (left1, fwd1) = root.at((1.0 - p) * gait.period).seen(goal)
+    let left = lerp(lift.left, left1, share)
+    let fwd = lerp(lift.fwd, fwd1, share)
+    let (support, _) = root.seen(other)
+    let gap = side * (left - support)
+    let arc = std.f64.sin(std.f64.PI * (p - gait.duty) / (1.0 - gait.duty))
+    left += side * std.f64.max(0.0, gait.width - gap) * arc * arc // UPPER-3
+    root.back(left, fwd)
+}
+
+priv fn HeelPrint.ball(heel: HeelPrint, foot: FootPlacement, stands: bool) -> WalkStep {
+    let (s, c) = std.f64.sin_cos(heel.yaw)
+    WalkStep {
+        x: heel.x + s * foot.fwd, z: heel.z + c * foot.fwd, yaw: heel.yaw
+        pitch: foot.pitch, toe: foot.toe, up: foot.up, stands
+    }
+}
+
+priv fn Walker.foot(mut walker: Walker, gait: WalkGait, plan: HeelPlan, k: u64) -> WalkStep {
+    let root = walker.root
+    let side = walk_side(k)
+    let (cycle, p) = walk_phase(walker.phase, k)
+    let leg = walker.legs[k]
+    let old = if leg.print_at(cycle) is .Some(heel) { heel } else { plan.place(root, side, -p * gait.period) }
+    if cycle != leg.cycle { leg = WalkLeg { cycle } }
+    leg.planted = .Some(old)
+    let target = plan.place(root, side, (1.0 - p) * gait.period)
+    if p >= gait.duty && leg.lift.is_none() && old.way(target, gait.sheet) <= NO_STEP { leg.stay = true }
+    if leg.stay || p < gait.duty {
+        if leg.stay { leg.landing = .Some(old) }
+        walker.legs[k] = leg
+        return old.ball(gait.stance(if leg.stay { 0.25 } else { p }), true)
+    }
+
+    // The print can move until the last tenth of the cycle. Lift-off is fixed in body space.
+    let goal = if p >= FIXED_FROM && leg.landing is .Some(heel) { heel } else { target }
+    let lift = if leg.lift is .Some(start) { start } else {
+        let (left, fwd) = root.at((gait.duty - p) * gait.period).seen(old)
+        WalkLift { left, fwd, slow: if leg.flat { 0.0 } else { gait.slow } }
+    }
+    leg.landing = .Some(goal)
+    leg.lift = .Some(lift)
+    walker.legs[k] = leg
+
+    let (other_cycle, _) = walk_phase(walker.phase, 1 - k)
+    let other = if walker.legs[1 - k].print_at(other_cycle) is .Some(heel) { heel } else { plan.place(root, -side, 0.0) }
+    let travel = std.f64.hypot(goal.x - old.x, goal.z - old.z)
+    let foot = gait.swing(p, travel, goal.yaw - old.yaw, lift.slow)
+    let at = root.swing_place(gait, side, p, lift, goal, other)
+    at.yaw = lerp(old.yaw, goal.yaw, smooth((p - gait.duty) / (1.0 - gait.duty)))
+    foot.fwd = gait.sheet.ball_fwd
+    at.ball(foot, false)
+}
+
+// code/walk.py Walker.step, chapter 08. Supply speed and turn already smoothed by TIME-3.
+pub fn Walker.step(mut walker: Walker, mut gait: WalkGait, speed: f64, dt: f64, turn: f64 = 0.0) -> WalkFrame fails { data_tables.DataError } {
+    if !std.f64.is_finite(dt) || dt < 0.0 { fail data_tables.make_error("Walker.step needs a nonnegative time step in seconds") }
+    let standing = false
+    if walker.root.speed == 0.0 && walker.root.turn == 0.0 && walker.legs[0].planted.is_some() {
+        gait.set_speed(0.0)?
+        standing = walker.standing(gait)
+    }
+    gait.set_speed(speed, turn)?
+    let still = standing && speed == 0.0 && turn == 0.0
+    if standing && !still { walker.start(gait, turn) }
+    let plan = gait.heel_plan()
+    walker.release_feet(gait, plan)
+    walker.root.speed = speed
+    walker.root.turn = turn
+    walker.root = walker.root.at(dt)
+    if !still { walker.phase += dt / gait.period } // MOVE-1
+    let feet: Vec<WalkStep> = []
+    for k in 0..2 { feet.push(walker.foot(gait, plan, k)) }
+    WalkFrame {
+        root: Point { x: walker.root.x, z: walker.root.z }, yaw: walker.root.yaw, phase: walker.phase
+        lean: std.f64.atan2(speed * turn, G), lead: turn * HEAD_LEAD, feet: move feet // MOVE-7, MOVE-5
+    }
+}
+
+// MOVE-3, a short print-to-print distance remains planted.
+pub fn WalkGait.has_steps(gait: WalkGait) -> bool { gait.stride > NO_STEP }
