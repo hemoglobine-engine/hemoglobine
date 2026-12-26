@@ -468,17 +468,21 @@ def draw_thrust(trace, tip, target, normal, peak, stop):
         print(*svg, sep="\n", file=file)
 
 
-def wrist_strain(frame, hand):
+def wrist_rotation(frame, hand):
     from hand import wrist_angles
     from measure import unit, cross, mul
-    from use import strain
     h = frame[hand]
     fingers = unit(sub(h["middle"][0], h["wrist"]))
     thumb = sub(h["index"][0], h["little"][0])
     thumb = unit(sub(thumb, mul(fingers, dot(thumb, fingers))))
     palm = cross(thumb, fingers) if hand == "r" else cross(fingers, thumb)
     axes = dict(pos=h["wrist"], fingers=fingers, thumb=thumb, palm=palm)
-    return strain(*wrist_angles(h["shoulder"], h["elbow"], axes))
+    return wrist_angles(h["shoulder"], h["elbow"], axes)
+
+
+def wrist_strain(frame, hand):
+    from use import strain
+    return strain(*wrist_rotation(frame, hand))
 
 
 def cover_report(frames, fps, rate, event, start, end):
@@ -560,7 +564,7 @@ def support_margin(frame, ground):
                for a, b in zip(outline, outline[1:] + outline[:1]))
 
 
-def thrust_balance(motion, path):
+def action_balance(motion, path):
     body = json.loads(path.read_text())
     if (body["kind"] != "action" or body["loop"] or body["axes"] != motion["axes"]
             or body["fps"] != motion["fps"] or len(body["frames"]) != len(motion["frames"])):
@@ -573,6 +577,7 @@ def thrust_balance(motion, path):
     print(f"UPPER-16: least body mass margin inside sole contacts {1000*gap:.3f} mm at frame {index}.")
     if gap < 0:
         raise ValueError("UPPER-16: body mass outside the measured contacts")
+    return body
 
 
 def thrust_report(motion, clip, trace=None):
@@ -662,6 +667,58 @@ def palm_error(frame, side):
     palm = cross(thumb, fingers) if side == "r" else cross(fingers, thumb)
     gap = math.dist(marks[f"palm_{side}"], marks[f"target_{side}"])
     return gap, angle_deg(palm, marks[f"inward_{side}"])
+
+
+def shove_report(motion, clip, path):
+    fps, frames = motion["fps"], motion["frames"]
+    rate, extra = divmod(len(frames) - 1, clip["count"] - 1)
+    if (clip["loops"] or extra or not rate or fps < 60 - 1e-4
+            or not math.isclose(rate / fps, clip["step"], rel_tol=1e-6)):
+        raise ValueError("WORK-5: expected every frame from first reach through return")
+    if clip["held"] or motion["holds"] or any(f.get("things") for f in frames):
+        raise ValueError("HAND-8: unexpected object grip during shove")
+    if [e["name"] for e in clip["events"]] != ["contact", "release"]:
+        raise ValueError("USE-4: missing contact or release")
+    start, end = (round(e["time"] * fps) for e in clip["events"])
+    if (not 0 < start <= end < len(frames) - 1 or start % rate or end % rate
+            or end - start > round(.1 * fps)):
+        raise ValueError("USE-4: invalid contact interval")
+    fixed = frames[0]["marks"]
+    gap = turn = extension = worst = 0
+    shortest, longest = 1, 0
+    for i, frame in enumerate(frames):
+        for side in "lr":
+            for key in ("inward", "target"):
+                name = f"{key}_{side}"
+                if frame["marks"][name] != fixed[name]:
+                    raise ValueError("USE-2: moving chest site")
+            h = frame[side]
+            worst = max(worst, wrist_strain(frame, side))
+            if start <= i <= end:
+                miss, angle = palm_error(frame, side)
+                gap = max(gap, miss)
+                turn = max(turn, angle)
+                span = math.dist(h["shoulder"], h["elbow"]) + math.dist(h["elbow"], h["wrist"])
+                share = math.dist(h["shoulder"], h["wrist"]) / span
+                shortest, longest = min(shortest, share), max(longest, share)
+                extension = max(extension, -wrist_rotation(frame, side)[0])
+    print(f"USE-7: {end-start+1} poses with both palms, {1000*gap:.5f} mm, {turn:.5f} degrees. "
+          f"Extension {extension:.2f} degrees. USE-3: peak strain {worst:.5f}.")
+    print(f"USE-5: contact reach {shortest:.2%} to {longest:.2%}. Scene points only.")
+    if gap > .002 or turn > 2 or worst > 1 or extension > 70 or shortest < .8 or longest > .90:
+        raise ValueError("USE-7: lost palm contact or arm outside the working range")
+    for side in "lr":
+        for i, (a, b) in enumerate(((0, start), (end, len(frames) - 1))):
+            speed = carry_speed(frames, fps, rate, a // rate, b // rate, i, side, reach=True)
+            print(f"UPPER-8: {side} trip {i+1}, {(b-a)/fps:.3f} s, peaks {speed}.")
+    body = action_balance(motion, path)
+    forward = body["axes"]["forward"]
+    ahead = min(dot(f["pelvis"], forward) - min(dot(f[f"ankle_{s}"], forward) for s in "lr")
+                for f in body["frames"][start:end+1])
+    print(f"USE-7: pelvis {1000*ahead:.2f} mm ahead of rear ankle or more.")
+    if ahead <= 0:
+        raise ValueError("USE-7: pelvis behind the rear ankle during contact")
+    check_digit_mesh(motion)
 
 
 def akimbo_report(motion, clip):
@@ -1037,7 +1094,7 @@ def main():
     parser.add_argument("clip", type=Path)
     parser.add_argument("hands", type=Path)
     parser.add_argument("--book", type=Path, required=True)
-    parser.add_argument("--body", type=Path, help="Matching CHECK-1 action dump for thrust balance")
+    parser.add_argument("--body", type=Path, help="Matching CHECK-1 action dump for balance")
     parser.add_argument("--trace", type=Path, help="New SVG path for UPPER-12 tip positions")
     parser.add_argument("--components", type=Path, help="Eye depth export for the moving rifle bolt")
     parser.add_argument("--room", type=float, help="Eye-to-wall clearance in metres")
@@ -1055,9 +1112,12 @@ def main():
     radio = clip["name"] == "radio_talk"
     shield = clip["name"] == "shield_hold"
     akimbo = clip["name"] == "akimbo"
-    world = akimbo or shield or radio or thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
-    if args.body and not thrust:
-        parser.error("--body requires a thrust clip")
+    shove = clip["name"] == "shove"
+    world = shove or akimbo or shield or radio or thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
+    if args.body and not (thrust or shove):
+        parser.error("--body requires a thrust or shove clip")
+    if shove and not args.body:
+        parser.error("USE-7: supply --body to check the planted shove")
     if args.trace and not thrust:
         parser.error("--trace requires a thrust clip")
     if args.components and clip["name"] != "clear_jam_rifle":
@@ -1077,7 +1137,9 @@ def main():
         if thrust:
             thrust_report(motion, clip, args.trace)
             if args.body:
-                thrust_balance(motion, args.body)
+                action_balance(motion, args.body)
+        elif shove:
+            shove_report(motion, clip, args.body)
         elif akimbo:
             akimbo_report(motion, clip)
         elif shield:
