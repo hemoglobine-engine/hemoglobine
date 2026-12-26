@@ -10,19 +10,24 @@ from compendium import unpack
 from compendium_beast import gait_row
 
 
-def flat_sole(rig, gait, walk, duty, distance):
+def flat_sole(rig, gait, walk, duty, distance, rotary_keys=None):
     length = gait.num("stride_length_L")*rig.L
     d = gait.duty
     first = math.floor(100*d)/100
     def adjust(p, end=False):
         rate = (gait.curve("ball_fwd_stride",p+.01,end)-gait.curve("ball_fwd_stride",p))*100
         return -(1-duty)/duty-(rate-1)*(1-d)/d
+    if rotary_keys:
+        curve = [gait.curve("ball_up_mL",d+i*(1-d)/rotary_keys) for i in range(rotary_keys//2)]
+        peak = next(i-1 for i in range(1,len(curve)) if curve[i]<curve[i-1])/rotary_keys
     def raw(u):
         p = d+u*(1-d)
-        x, y, a, b = walk.swing_foot(rig, gait, p, length, slow0=1)
+        x, y, pitch, toe = walk.swing_foot(rig, gait, p, length, slow0=1)
         x -= walk.lerp(walk.stance_foot(rig,gait,d)[0],walk.stance_foot(rig,gait,0)[0],walk.smooth(u))
-        share = 1-(p-x/length)/d+adjust(first)*u*(1-u)**2+adjust(.99,True)*u*u*(u-1)
-        return share, walk.low_point(rig,y,a,b)*walk.smooth(min(1, min(u,1-u)*(1-duty)/.03))
+        a = max(0, 1-u/peak) if rotary_keys else 1-u
+        b = max(0, 1-(1-u)/peak) if rotary_keys else u
+        share = 1-(p-x/length)/d+adjust(first)*u*a*a+adjust(.99,True)*b*b*(u-1)
+        return share, walk.low_point(rig,y,pitch,toe)*walk.smooth(min(1, min(u,1-u)*(1-duty)/.03))
     def arch(u):
         return math.sin(math.pi*u)*math.sin(math.pi*u/2)
     lift = max(0,max((gait.num("toe_clearance_mm")/1000-raw(i/20)[1])/arch(i/20) for i in range(4,20)))
@@ -35,8 +40,10 @@ def flat_sole(rig, gait, walk, duty, distance):
         height = (y+lift*arch(u))*factor
         if u < .5:
             t = .03/(1-duty)
-            missing = max(0,.0011-(raw(t)[1]+lift*arch(t))*factor)
+            missing = max(0,(.0051 if duty==.45 else .0011)-(raw(t)[1]+lift*arch(t))*factor)
             height += missing*walk.smooth(u/t if u < t else (.5-u)/(.5-t))
+        elif duty == .45:
+            height *= walk.smooth(min(1,2*(1-p)/(.47-duty)))
         return (.5-fraction)*duty*distance, height
     return at
 
@@ -79,8 +86,17 @@ def measure(data, walk, chapter, speed, gait_name):
         limit = walk.TABLES["walk_5"]["scalars"]["speed_hat"]["mean"]*math.sqrt(walk.G*rig.L)
         gait = walk.Gait(min(limit, speed), rig.L)
         if hare:
-            at = flat_sole(rig, gait, walk, duty, stride)
+            at = flat_sole(rig, gait, walk, duty, stride, 400 if gait_name=="gallop" else None)
             start = rest[ankle]
+            if not fore:
+                # The full line may move laterally to clear the other pair.
+                # Measure that one displacement, then require every frame
+                # including all left and right swing phases to keep it.
+                mark = data["frames"][0]["joints"][bones.index(ankle)][0]
+                opposite = data["frames"][0]["joints"][bones.index(ankle[:-1]+("l" if leg.endswith("r") else "r"))][0]
+                if abs(mark+opposite)>.0001 or not -1e-7<=abs(mark)-abs(start[0])<=abs(start[0])+1e-7:
+                    raise ValueError("Asymmetric or out-of-range paw track")
+                start = mark,start[1],start[2]
             errors = []
             for j, f in enumerate(data["frames"]):
                 z, y = at((j-round(offset*spans)) % spans/spans)
@@ -158,7 +174,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", required=True, type=Path)
     parser.add_argument("--speed", type=float, required=True)
-    parser.add_argument("--gait", choices=["walk", "gallop"], required=True)
+    parser.add_argument("--gait", choices=["walk", "trot", "gallop"], required=True)
     parser.add_argument("keys", type=Path, help="animal-motion at the stored interval")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:

@@ -173,13 +173,23 @@ def measure(data, chapter, book, gait, speed, q20=None):
     check("BEAST-1", {"walk": froude < .5, "trot": .5 <= froude <= transition, "gallop": froude > transition}[gait], f"Fr {froude:.4f}, {gait}")
     dx, dz, yaw = data["travel"]
     timing = 1 <= period <= 1.3 if gait == "walk" else .6 <= period <= .8
-    if hare and gait == "walk":
-        timing = math.isclose(period, 1/2.6, rel_tol=1.e-6)  # Q12
     if dog and gait == "walk":
         timing = math.isclose(period, .8, rel_tol=1.e-6)  # Q14
     if gait == "gallop":
         q36 = float(chapter.split("Greyhound at 16 m/s ")[1].split()[0])
         timing = math.isclose(period, q36, rel_tol=1e-6)
+    if hare:
+        from re import search
+        label = {"walk":"lateral walk","trot":"trot","gallop":"rotary gallop"}[gait]
+        match = search(label+r" [0-9.]+, ([0-9.]+) Hz",chapter.split("whole ladder, hind duty factor and stride frequency (Q12):")[1])
+        target = 1/float(match[1])
+        if gait=="gallop":
+            import walk
+            a,b,c,d = (rest[k] for k in ("thigh_hind_l","shin_hind_l","hoof_hind_l","toes_front_l"))
+            shorter = math.dist(a,b)+math.dist(b,c)+min(c[1],d[1])
+            cap = walk.TABLES["walk_5"]["scalars"]["speed_hat"]["mean"]*math.sqrt(book.G*shorter)
+            target = min(target,walk.Gait(min(speed,cap),shorter).num("stride_length_L")*shorter/speed)
+        timing = math.isclose(period,target,rel_tol=1e-6)
     if q20 is not None:
         timing = math.isclose(period, q20, rel_tol=1e-6)
     check("BEAST-3", timing
@@ -336,6 +346,8 @@ def main():
         chapter = next((code.parent/"chapters").glob("12-*.md")).read_text()
         data = json.loads(args.dump.read_bytes())
         period = None
+        if data["creature"] == "hare":
+            chapter += (code.parent/"notes/03-animals.md").read_text()
         if data["creature"] == "dog":
             notes = (code.parent/"notes/03-animals.md").read_text()
             assert "Walking German Shepherd at 1.3 m/s, stride 1.0 m, 0.8 s" in notes
@@ -355,6 +367,22 @@ def main():
         def run(d):
             return measure(d, chapter, check, args.gait, args.speed, period)
         rows = run(data)
+        if data["creature"] == "hare" and args.gait != "walk":
+            geometry = json.loads(Path(str(args.dump)+".geometry").read_bytes())
+            samples = geometry["rest_and_samples"][1:]
+            if len(samples)!=len(data["frames"]):
+                raise ValueError("Need every played capsule")
+            ground, bone, index = min((min(c[1]-c[3], c[5]-c[7]),name,i)
+                for i,sample in enumerate(samples)
+                for name,c in zip(geometry["attached"],sample["capsules"]))
+            rows.append(("FEET-4",ground >= -.0001, f"capsule floor {ground*1000:.5f} mm at {index} on {bone}"))
+            if args.gait == "gallop":
+                def inclination(pose):
+                    x,y = (pose["joints"][data["bones"].index(b)] for b in ("pelvis","neck"))
+                    return math.atan2(y[1]-x[1],x[2]-y[2])
+                angle = inclination(data["rest"])
+                drift = max(abs(inclination(frame)-angle) for frame in data["frames"])
+                rows.append(("BEAST-4",drift<.0001,f"girdle pitch error {drift:.7f} rad"))
         for rule, ok, detail in rows:
             print("PASS" if ok else "FAIL", rule, detail)
         failed = sum(not ok for _, ok, _ in rows)

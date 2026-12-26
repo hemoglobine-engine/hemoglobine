@@ -20,6 +20,19 @@ fn timing(request: Request, hip: f64, rig: armature.Skeleton) -> Timing fails { 
     if request.speed <= 0.0 || request.gait != gait {
         fail data_tables.make_error("BEAST-1: ${request.gait} at ${request.speed} m/s gives Fr $fr")
     }
+    if rig.name == "hare" {
+        // Q12 small mammal cadence, BEAST-2 order and support.
+        // RIG-9. Reference L from the 2 m/s walk-to-trot transition.
+        let period = 1.0f64/(if gallop { 8.5f64 } else if trot { 4.8f64 } else { 2.6f64 })
+        let samples = if trot { 4*CYCLE } else if gallop { 2*CYCLE } else { CYCLE }
+        let duty = if gallop { 20u64 } else if trot { 45u64 } else { 60u64 }
+        let offsets = if gallop { [0u64,13,63,49] } else if trot { [0u64,50,47,97] } else { [0u64,50,25,75] }
+        for i in 0..4 { offsets[i] *= samples/100 }
+        return Timing {
+            samples, short: true, scale: (hip/(2.0*2.0/(0.5*GRAVITY))).to_f32(), trot, gallop, period, stride: request.speed*period
+            duty: duty*samples/100, offsets
+        }
+    }
     if gallop {
         // BEAST-2 rotary gallop, BEAST-3 [Q36] greyhound and FEET-15.
         let period = 0.29f64
@@ -27,16 +40,6 @@ fn timing(request: Request, hip: f64, rig: armature.Skeleton) -> Timing fails { 
         return Timing {
             samples, trot, gallop, period, stride: request.speed * period
             duty: 20*samples/100, offsets: [0, 13*samples/100, 63*samples/100, 49*samples/100]
-        }
-    }
-    if rig.name == "hare" && !trot {
-        // Small quadruped walk Q12. BEAST-2 contact order.
-        // RIG-9 and BEAST-1. Compute the reference L from the
-        // equine walk-to-trot transition at 2 m/s and Fr 0.5.
-        let period = 1.0f64/2.6
-        return Timing {
-            samples: CYCLE, short: true, scale: (hip/(2.0*2.0/(0.5*GRAVITY))).to_f32(), trot, gallop, period, stride: request.speed*period
-            duty: 60*CYCLE/100, offsets: [0, CYCLE/2, CYCLE/4, 3*CYCLE/4]
         }
     }
     // BEAST-3 walk. Notes/03 section 5 [Q20], FEET-15 for trot.
@@ -222,6 +225,13 @@ pub fn hooves(rig: armature.Skeleton, request: Request, name: str, table: str) -
     let clock = timing(request, rig.bones[legs[0].root].rest.y.to_f64(), rig)?
     let gait = recording(rig, legs, request.speed, table)?
     let front = if paw { recording(rig, legs, request.speed, table, true)? } else { gait.clone() }
+    if clock.short && clock.gallop {
+        // FEET-15. Above the length of the measured stride on
+        // the shorter chain, compute period from stride and speed.
+        let length = std.f64.min(front.length*front.num("stride_length_L"),gait.length*gait.num("stride_length_L"))
+        clock.stride = std.f64.min(clock.stride,length)
+        clock.period = clock.stride/request.speed
+    }
     let swing = Swing.of(gait, clock)
     let front_swing = if paw { Swing.of(front, clock) } else { swing }
     let trunk = Trunk {
@@ -297,7 +307,7 @@ pub fn hooves(rig: armature.Skeleton, request: Request, name: str, table: str) -
         let gap = dog_tail(rig, mut clip)?
         return (move clip, height, error, gap, width)
     }
-    let (lower, miss, gap) = solve(rig, legs, poses, targets, mut clip, 0.0, false)
+    let (lower, miss, gap) = solve(rig, legs, poses, targets, mut clip, 0.0, false, false, clock.trot, clock.gallop)
     if gap >= 0.0 {
         if dog { gap = dog_tail(rig, mut clip)? }
         return (move clip, lower, miss, gap, 0.0)
@@ -305,15 +315,15 @@ pub fn hooves(rig: armature.Skeleton, request: Request, name: str, table: str) -
     let (narrow, wide) = (0.0f32, std.f32.abs(legs[0].home.x))
     while wide-narrow > 0.0001 {
         let trial = (narrow+wide)/2.0
-        let (_, _, space) = solve(rig, legs, poses, targets, mut clip, trial, dog)
+        let (_, _, space) = solve(rig, legs, poses, targets, mut clip, trial, dog, false, clock.trot, clock.gallop)
         if space >= 2.0*0.0001 { wide = trial } else { narrow = trial }
     }
-    let (height, error, space) = solve(rig, legs, poses, targets, mut clip, wide, false)
+    let (height, error, space) = solve(rig, legs, poses, targets, mut clip, wide, false, false, clock.trot, clock.gallop)
     if dog { space = dog_tail(rig, mut clip)? }
     (move clip, height, error, space, wide)
 }
 
-priv fn solve(rig: armature.Skeleton, legs: [Leg], poses: [armature.Pose], targets: [Step], mut clip: animation.Clip, width: f32, fitting_legs: bool, pass_ribs: bool = false) -> (f32, f32, f32) {
+priv fn solve(rig: armature.Skeleton, legs: [Leg], poses: [armature.Pose], targets: [Step], mut clip: animation.Clip, width: f32, fitting_legs: bool, pass_ribs: bool = false, trot: bool = false, gallop: bool = false) -> (f32, f32, f32) {
     let marks: Vec<Step> = []
     let lower = 0.0f32
     for i in 0..poses.len() {
@@ -323,7 +333,11 @@ priv fn solve(rig: armature.Skeleton, legs: [Leg], poses: [armature.Pose], targe
             // prints. Opposite adjustments of the two tracks preserve
             // the average width on the rig. No sideways speed at lift.
             let outside = legs[j].fore == (target.at.x > 0.0)
-            if rig.name != "dog" { target.pole *= if target.at.x < 0.0 { width } else { -width } }
+            if rig.name == "hare" {
+                // Keep the longer hind feet outside the front paws.
+                target.pole = 0.0
+                if !legs[j].fore { target.at.x += if target.at.x < 0.0 { -width } else { width } }
+            } else if rig.name != "dog" { target.pole *= if target.at.x < 0.0 { width } else { -width } }
             if rig.name == "dog" {
                 if legs[j].fore {
                     target.at.x += if outside { width } else { -width }
@@ -333,7 +347,7 @@ priv fn solve(rig: armature.Skeleton, legs: [Leg], poses: [armature.Pose], targe
                     let share = below/(below+legs[j].a.length())
                     target.pole *= if outside { -width*share } else { width*share }
                 }
-            } else { target.at.x += if outside { width } else { -width } }
+            } else if rig.name != "hare" { target.at.x += if outside { width } else { -width } }
             lower = std.f32.max(lower, legs[j].lower(rig, poses[i], target))
             marks.push(target)
         }
@@ -349,7 +363,16 @@ priv fn solve(rig: armature.Skeleton, legs: [Leg], poses: [armature.Pose], targe
         rig.globals(mut pose)
         for j in 0..4 { legs[j].solve(rig, mut pose, marks[4*i+j]) }
         if rig.name == "hare" && !marks[4*i].stationary {
-            for j in 0..2 { legs[j].level(rig,mut pose,mut scratch,marks[4*i+j].at) }
+            for j in 0..2 { legs[j].level(rig,mut pose,mut scratch,marks[4*i+j].at,math.Quat.IDENTITY,trot) }
+            if trot || gallop {
+                for j in 2..4 {
+                    let arm = legs[j]
+                    let goal = marks[4*i+j].at
+                    let frame = pose.local[arm.hoof].conjugate()
+                    arm.hoof = arm.distal
+                    arm.level(rig,mut pose,mut scratch,goal.sub(frame.mul_vec3(arm.c)),frame,trot)
+                }
+            }
         }
         if pass_ribs {
             for j in 2..4 { legs[j].clear_ribs(rig, mut pose, marks[4*i+j], width) }
