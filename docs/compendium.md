@@ -372,3 +372,11 @@ The integrated output matched the separate build. Across 2,592 played samples th
 Treat alert as a high eye line looking straight ahead. UPPER-4 and UPPER-7 constrain the view, breathing, supports and peak speed. Keep the previously checked standing motion below the neck. Find the highest continuous eye line reachable throughout the loop from the measured chain. The fixed eye stays with the head. Check both the head tip and the eye offset against the starting view.
 
 All 45 comparisons in tools/compendium_quiet.py passed across 64,800 samples. Maximum view change was 0.000055 degrees. Relative to the rest skeleton at the solved support height, the measured eye elevations were 42.043 mm on the deer, 14.673 mm on the hare and 1.576 mm on the goose. WORK-7 side, 0 and 12 s, the deer and hare necks are upright with level gaze. The goose starts close to full extension. Its front view at 12 s still shows both elbows. The folded geometry observation above applies here too.
+
+## Binoculars
+
+Both hands carry the instrument through the two sight lines. Check the optics on the actual prop, separately from the fixed eye joint. The two builds match. Over 2,025 samples at 120 Hz, worst eyepiece miss was 0.0759 mm and neither optical endpoint missed by 0.0001 degrees. Both wrists have one speed peak per scan, from 31 to 40.5 percent. All 28 reference checks passed. The 12,150 supplementary capsule reports lie in the continuous web, up to 5.156 mm. No separate digits crossed. This rig cannot report eye rotation independently.
+
+## Grazing work plan
+
+WORK-2, WORK-3. One sustained feeding loop on level ground for each animal. Start already feeding. Throughout the standing period the pelvis transfers between the feet, both rear prints and both front prints stay fixed on the quadrupeds, both feet stay fixed on the goose and both wings stay folded. The trunk breathes. Reach the feeding surface with the measured muzzle or bill, keeping the face clear of the floor. The eyes travel with the head. No flight or root travel. Return to the same feeding pose at the end of the standing period. Check contact, balance, breathing, ground clearance and loop closure on playback.

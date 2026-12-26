@@ -14,6 +14,7 @@ def main():
     parser.add_argument("--studio", required=True, type=Path)
     parser.add_argument("--runner", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--since", type=Path, help="Skip unchanged pairs already verified in a previous build directory")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -22,6 +23,17 @@ def main():
     # Freeze the list before starting slow high-resolution skin builds.
     jobs = {rig: sorted(n for group in sources(rig).values() for n in group
                         if state(rig, n) == "candidate") for rig in clips.creatures()}
+    if args.since:
+        # Only skip if both artifacts still match the prior successful build.
+        with (args.since/"comparison.tsv").open(newline="") as previous:
+            for row in csv.DictReader(previous, delimiter="\t"):
+                rig, name = row["rig"], row["clip"]
+                if row["result"] != "identical" or name not in jobs.get(rig, ()):
+                    continue
+                if all((args.since/rig/(name + ext)).read_bytes() ==
+                       (clips.folder_of(rig)/"built"/(name + ext)).read_bytes()
+                       for ext in (".clip", ".sources")):
+                    jobs[rig].remove(name)
     with (out/"comparison.tsv").open("w", newline="") as report:
         writer = csv.writer(report, delimiter="\t")
         writer.writerow(["rig", "clip", "result"])
