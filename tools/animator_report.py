@@ -26,7 +26,7 @@ def gates(checker, motion, verbose):
 def support(checker, motion, intervals):
     frames, ground = motion["frames"], motion["ground"]
     axes = motion["axes"]
-    down = [False] * len(frames)
+    down = {side: [False] * len(frames) for side in "lr"}
     for key in ground[0]:
         heights = [
             checker["to_book"](frame[key], axes["left"], axes["up"], axes["forward"],
@@ -37,11 +37,62 @@ def support(checker, motion, intervals):
         if intervals:
             print(f"  {key} " + " ".join(f"{a}-{b}" for a, b in contacts))
         for a, b in contacts:
-            down[a:b + 1] = [True] * (b - a + 1)
-    air = checker["runs"](not value for value in down)
-    print(f"  air {down.count(False)}/{len(down)} frames over {len(air)} intervals")
-    if intervals:
+            down[key[-1]][a:b + 1] = [True] * (b - a + 1)
+    air = checker["runs"](not left and not right for left, right in zip(down["l"], down["r"]))
+    count = sum(b - a + 1 for a, b in air)
+    print(f"  air {count}/{len(frames)} frames over {len(air)} intervals")
+    if intervals and air:
         print("  air " + " ".join(f"{a}-{b}" for a, b in air))
+    return compare_plan(checker, motion["playback"], down, intervals, motion["loop"])
+
+
+def endpoints(spans, last, loop):
+    # A print spanning the loop seam is one interval. Keep both physical endpoints.
+    if loop and len(spans) > 1 and spans[0][0] == 0 and spans[-1][1] == last:
+        return [(spans[-1][0], spans[0][1])] + spans[1:-1]
+    return spans
+
+
+def compare_plan(checker, playback, down, intervals, loop):
+    # FEET-3 compares the endpoints in stride phase, including each change of speed.
+    if "planned_l" not in playback[0]:
+        print("  FEET-3 contact plan was not recorded")
+        return 0
+    status = 0
+    for begin, end in checker["runs"](p["gait"] != "" for p in playback):
+        phase = [0.0]
+        for i in range(begin + 1, end + 1):
+            phase.append(phase[-1] + (playback[i]["phase"] - playback[i - 1]["phase"]) % 1)
+        for side in "lr":
+            planned = checker["runs"](p["planned_" + side] for p in playback[begin:end + 1])
+            measured = checker["runs"](down[side][begin:end + 1])
+            if intervals:
+                for label, spans in (("planned", planned), ("measured", measured)):
+                    print(f"  {label} {side} " + " ".join(f"{begin+a}-{begin+b}" for a, b in spans))
+            wraps = loop and begin == 0 and end + 1 == len(playback)
+            planned = endpoints(planned, end - begin, wraps)
+            measured = endpoints(measured, end - begin, wraps)
+            if len(planned) != len(measured):
+                print(f"FAIL  FEET-3  {side} planned {len(planned)} intervals, measured {len(measured)}")
+                status = 1
+                continue
+            if planned:
+                def error(a, b):
+                    diff = abs(phase[a] - phase[b])
+                    return min(diff, abs(round(phase[-1]) - diff)) if wraps else diff
+
+                # The first contact can lie on either side of the wrap at frame zero.
+                shifts = range(len(planned)) if wraps else (0,)
+                drift, target, actual = min(
+                    max((error(a, b), begin + a, begin + b)
+                        for expected, observed in zip(planned, measured[k:] + measured[:k])
+                        for a, b in zip(expected, observed)) for k in shifts
+                )
+                if drift > 0.03:
+                    print(f"FAIL  FEET-3  {side} planned frame {target}, measured {actual}, "
+                          f"drift {100*drift:.2f}% of stride, limit 3%")
+                    status = 1
+    return status
 
 
 def gait(frame):
@@ -105,7 +156,7 @@ def report(checker, path, args, sweep=False):
     if mixed:
         print("FAIL  MOVE-6  walking and running feet mixed")
         status = max(1, status)
-    support(checker, motion, args.intervals)
+    status = max(status, support(checker, motion, args.intervals))
     if sweep:
         status = max(status, changes(checker, motion, args.verbose))
     return status
