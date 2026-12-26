@@ -181,9 +181,9 @@ A new game needs the core modules. Take the others one by one when the game need
 | `waves` | Waves of enemies: a budget, weighted kinds with a cost, a pause between two spawns, a limit of the living, and a free place that the game confirms | `rand` |
 | `traps` | Triggers, fuses, chain reactions, who is safe from a trap, and who detects it | |
 | `perception` | What an observer knows about a target, from unsure to certain to lost: sight, peripheral movement, hearing, smell, and the direction of a sound | `interfaces`, `rand` |
-| `squads` | Group behaviour: alert levels, shouts, radio calls for help, missions with advances, patrol routes, search, prisoners. The game brings the type of the id | `geometry` |
 | `utility_ai` | Utility scoring of actions and positions over several frames, plans of several actions, think time, cover positions | `interfaces` |
 | `behavior_tree` | Behavior trees from JSON or indexed nodes in code. Typed actions and conditions, a blackboard with watched keys, timers, priorities, saved runs and a trace of results | `data_tables`, `rand`, `save`, `utility_ai` |
+| `squads` | Group behaviour: alert levels, shouts, radio calls for help, missions with advances, patrol routes, search, prisoners. The game brings the type of the id | `geometry`, `utility_ai` |
 | `vehicles` | Vehicle kinds, driving on any ground or in a `static_world`, grip and slides, a handbrake, suspension, jumps, hits that two vehicles share, water, the pose of the body and the wheels, getting in and out, doors, fuel, damage, keys, lamps, and a driver AI that follows a path | `character_controller`, `geometry`, `interfaces`, `rigid_bodies`, `static_world` |
 | `vehicles_view` | The rig of a moving vehicle: wheels, doors, steering, lamps, and the hands and feet of each rider | `locomotion`, `skeleton`, `vehicles` |
 | `animals` | Kinds with their own pace and turn rates. Herds that graze and flee, animals that guard a den, young that follow, steering around obstacles, bird flocks, and poultry with a leader | `easing`, `geometry`, `interfaces`, `rand`, `save` |
