@@ -149,6 +149,7 @@ Fragment buffers:
 | 4 | Exposure | `flat_renderer` | `flat_renderer_exposure`, `flat_renderer_histogram` |
 | 4 | The share of the smaller picture | `flat_renderer` | `flat_renderer_bloom` |
 | 5 | The way of the eye since the last frame, the share of the new one | `flat_renderer` | `flat_renderer_antialiasing` |
+| 0 to 4 | Camera, world bounds, batches, visible rows and indexed draw commands | `model_renderer` | `model_visibility` |
 | 5 | Counts of the histogram | `flat_renderer` | `flat_renderer_histogram` |
 | 6 | The shutter | `flat_renderer` | `flat_renderer_motion_blur` |
 | 7 | The lens | `flat_renderer` | `flat_renderer_depth_of_field` |
@@ -204,6 +205,7 @@ Compute buffers:
 |---|---|---|---|
 | 0 | What one dispatch computes | `environment_light` | `environment_light` |
 | 1 | Light on a matt surface, written | `environment_light` | `environment_light` |
+| 0 to 4 | Camera, world bounds, batches, visible rows and indexed draw commands | `model_renderer` | `model_visibility` |
 | 5 | Counts of the histogram | `flat_renderer` | `flat_renderer_histogram` |
 
 Compute textures:
@@ -211,6 +213,7 @@ Compute textures:
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
 | 0 | Light | `flat_renderer` | `flat_renderer_histogram` |
+| 0 and 1 | Written depth level and source depth or pyramid | `model_renderer` | `model_visibility` |
 | 0 | One mip level of what is mirrored, or the table, written | `environment_light` | `environment_light` |
 | 1 | The sky in a cube map | `environment_light` | `environment_light` |
 
