@@ -293,3 +293,18 @@ python3 -B tools/compendium_pad.py --book "$BOOK" --request assets/animation/dog
 ```
 
 For the walk, substitute the walk request and keys, the walk gait, 0.74 m/s and the 47.04492 mm passing width printed by studio.
+
+## Four planted feet
+
+For the deer, bear, dog and hare idle, start with four measured prints and keep them in place. Use the 60 second UPPER-6 and UPPER-7 standing clock above. Apply ventral motion down and cranial motion toward the head. The measured belly, rib joint and chest follow the 5, 3 and 2 mm excursions with POSE-5 delays of 40 ms. Counter at the neck. Solve the FEET-7 standing height once over all keys. Size the U12 transfer from the wider support track and the fraction of mass carried by the trunk. Check the result at the actual centre of mass. The dog tail also uses the BEAST-12 chain above.
+
+Run Studio animal-motion with --creature and --fps 60 for each idle and give the exports to tools/compendium_quiet.py with --book pointing to the supplied archive. This run took 21,600 samples per animal including the midpoints over three loops. The first hare solve swung the hind feet outside their cones. Its shin has a twist axis along the lower leg. Using it to keep the sole level preserved both the knee direction and the foot contact. The first dog solution fixed the pads but its front ankles moved up to 15.158 mm. Holding the metacarpals at their measured neutral inclination brought the ankle error below 0.001 mm.
+
+| Rig | Minimum weight transfer held 7.5 s | Smallest support margin | Maximum joint, tip or site speed |
+| --- | ---: | ---: | ---: |
+| Bear | 11.0655% | 206.410 mm | 0.048914 m/s |
+| Deer | 11.7916% | 117.025 mm | 0.044725 m/s |
+| Dog | 11.4588% | 76.807 mm | 0.042323 m/s |
+| Hare | 12.5226% | 44.209 mm | 0.045255 m/s |
+
+All 56 comparisons passed. The front and side WORK-7 sheets show the same stance with the feet superimposed in side view. Use the separate measured tracks to distinguish the two sides. The exports cover individual loops. Independent starting phases and rate changes between states require a separate TIME-14 playback check.
