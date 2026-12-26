@@ -116,15 +116,27 @@ pub fn Renderer.has_group(renderer: Renderer, group: str) -> bool {
     false
 }
 
-pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: str, move meshes: Vec<models.Model>, textures: Vec<TextureImage> = []) -> Vec<ModelHandle> needs { platform.Rt } fails { platform.GpuError } {
-    if renderer.has_group(group) { fail platform.GpuError { message: "the model group $group is loaded already" } }
+// Packing reads no device state and runs identically on a loading worker.
+struct PackedModels {
+    meshes: Vec<models.Model>
+    first_indices: Vec<u64>
+    first_panes: Vec<u32>
+    vertices: Vec<u32>
+    tints: Vec<u32>
+    indices: Vec<u32>
+    panes: Vec<ModelPane>
+    texture_coordinates: Vec<f32>
+    material_corners: Vec<MaterialCorner>
+    material_numbers: Vec<MaterialData>
+}
+
+fn pack_models(group: str, move meshes: Vec<models.Model>, textures: [TextureImage]) -> PackedModels fails { platform.GpuError } {
     for i in 0..meshes.len() {
         if meshes[i].vertex_count() == 0 || meshes[i].lods.len() == 0 { fail platform.GpuError { message: "the model ${meshes[i].name} has no surface" } }
         for k in 0..i { if meshes[k].name == meshes[i].name { fail platform.GpuError { message: "the model group $group holds the model ${meshes[i].name} twice" } } }
         for file in texture_files_of(meshes[i]) { if find_texture(textures, file).is_none() { fail platform.GpuError { message: "the model ${meshes[i].name} needs the texture $file: load it with model_renderer.load_material_textures" } } }
         check_materials(meshes[i])?
     }
-    for texture_image in textures { if texture_image.format.is_compressed() && !gpu.has_bc_formats() { fail platform.GpuError { message: "this graphics card cannot read the texture ${texture_image.file}, because it lacks the BC formats" } } }
     let vertices: Vec<u32> = []
     let tints: Vec<u32> = []
     let indices: Vec<u32> = []
@@ -151,41 +163,59 @@ pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: st
         for i in 0..mesh.vertex_count() { tints.push(if mesh.tints.len() > 0 { mesh.tints[i] } else { 0xffffff }) }
         for pane in mesh.panes { panes.push(ModelPane { a: platform.float4_from(pane.a, pane.lod_end), b: platform.float4_from(pane.b, pane.group.to_f32()), c: platform.float4_from(pane.c, 0.0) }) }
     } }
-    let (vertex_buffer, tint_buffer, index_buffer, pane_buffer) = (gpu.create_buffer_u32(vertices), gpu.create_buffer_u32(tints), gpu.create_buffer_u32(indices), gpu.create_buffer_of(panes))
-    let buffers = GroupBuffers {
-        id: renderer.next_group_id, vertices: vertex_buffer.as_ref(), tints: tint_buffer.as_ref(), indices: index_buffer.as_ref(), panes: pane_buffer.as_ref(), texture_coordinates: .None
-    }
-    let resources = GroupResources { group_id: buffers.id, buffers: [move vertex_buffer, move tint_buffer, move index_buffer, move pane_buffer], textures: [] }
-    if !texture_coordinates.is_empty() {
-        let coordinate_buffer = gpu.create_buffer_f32(texture_coordinates)
-        buffers.texture_coordinates = .Some(coordinate_buffer.as_ref())
-        resources.buffers.push(move coordinate_buffer)
-    }
-    if !material_corners.is_empty() {
-        let (number_buffer, corner_buffer) = (gpu.create_buffer_of(collect_material_data(meshes)), gpu.create_buffer_of(material_corners))
-        buffers.materials = .Some(MaterialBuffers { numbers: number_buffer.as_ref(), corners: corner_buffer.as_ref() })
-        resources.buffers.push(move number_buffer)
-        resources.buffers.push(move corner_buffer)
-    }
-    renderer.next_group_id += 1
-    let uploaded: Vec<platform.TextureRef> = []
-    for texture_image in textures {
-        let texture = texture_image.upload(gpu)
-        uploaded.push(texture.as_ref())
-        resources.textures.push(move texture)
-    }
-    renderer.group_resources.push(move resources)
-    let handles: Vec<ModelHandle> = []
-    let material_count: u64 = 0
-    for mesh in move meshes {
-        let number = handles.len()
-        let model = move mesh
+    let material_numbers = if material_corners.is_empty() { [] } else { collect_material_data(meshes) }
+    // Keep the metadata for draw lists. Only the packed arrays travel to the GPU.
+    for model in mut meshes {
         model.vertices = []
         model.indices = []
         model.tints = []
         model.texture_coordinates = []
         model.tangent_frames = []
         model.second_texture_coordinates = []
+    }
+    PackedModels { meshes, first_indices, first_panes, vertices, tints, indices, panes, texture_coordinates, material_corners, material_numbers }
+}
+
+fn check_texture_formats(gpu: platform.Gpu, textures: [TextureImage]) needs { platform.Rt } fails { platform.GpuError } {
+    for texture_image in textures { if texture_image.format.is_compressed() && !gpu.has_bc_formats() { fail platform.GpuError { message: "this graphics card cannot read the texture ${texture_image.file}, because it lacks the BC formats" } } }
+}
+
+pub fn Renderer.load_models(mut renderer: Renderer, gpu: platform.Gpu, group: str, move meshes: Vec<models.Model>, textures: Vec<TextureImage> = []) -> Vec<ModelHandle> needs { platform.Rt } fails { platform.GpuError } {
+    if renderer.has_group(group) { fail platform.GpuError { message: "the model group $group is loaded already" } }
+    check_texture_formats(gpu, textures)?
+    let packed = pack_models(group, move meshes, textures)?
+    let buffers: Vec<platform.Buffer> = [
+        gpu.create_buffer_u32(packed.vertices), gpu.create_buffer_u32(packed.tints), gpu.create_buffer_u32(packed.indices), gpu.create_buffer_of(packed.panes)
+    ]
+    if !packed.texture_coordinates.is_empty() { buffers.push(gpu.create_buffer_f32(packed.texture_coordinates)) }
+    if !packed.material_corners.is_empty() {
+        buffers.push(gpu.create_buffer_of(packed.material_numbers))
+        buffers.push(gpu.create_buffer_of(packed.material_corners))
+    }
+    let maps = [texture.upload(gpu) for texture in textures]
+    renderer.install_models(group, move packed, textures, move buffers, move maps)
+}
+
+// Both immediate and progressive uploads publish through this one operation.
+// Nothing in the draw lists can see a partially written resource.
+fn Renderer.install_models(mut renderer: Renderer, group: str, move packed: PackedModels, textures: [TextureImage], move owned: Vec<platform.Buffer>, move maps: Vec<platform.Texture>) -> Vec<ModelHandle> {
+    let buffers = GroupBuffers {
+        id: renderer.next_group_id, vertices: owned[0].as_ref(), tints: owned[1].as_ref(), indices: owned[2].as_ref(), panes: owned[3].as_ref(), texture_coordinates: .None
+    }
+    if !packed.texture_coordinates.is_empty() { buffers.texture_coordinates = .Some(owned[4].as_ref()) }
+    if !packed.material_corners.is_empty() {
+        buffers.materials = .Some(MaterialBuffers { numbers: owned[5].as_ref(), corners: owned[6].as_ref() })
+    }
+    renderer.next_group_id += 1
+    let uploaded = [texture.as_ref() for texture in maps]
+    let resources = GroupResources { group_id: buffers.id, buffers: move owned, textures: move maps }
+    let PackedModels { meshes, first_indices, first_panes, .. } = move packed
+    renderer.group_resources.push(move resources)
+    let handles: Vec<ModelHandle> = []
+    let material_count: u64 = 0
+    for mesh in move meshes {
+        let number = handles.len()
+        let model = move mesh
         let model_textures: Vec<platform.TextureRef> = []
         for file in model.texture_files { if find_texture(textures, file) is .Some(index) { model_textures.push(uploaded[index]) } }
         let pictures: Vec<platform.TextureRef> = []
