@@ -100,3 +100,38 @@ Use the hoofed gait from BEAST-1 through BEAST-5 and notes/03 sections 3, 4, 6 a
 | Trot | Land at 0 | Land at 0.50 | Land at 0.47 | Land at 0.97 | Head, withers and pelvis fall together to mid support, then rise toward flight. Spine stays stiff. |
 
 Every landing fixes a print in the world for 0.60 of the walk or 0.45 of the trot. The front leg carries on a straight wrist. The hind knee faces forward and the hock back. In swing fold the distal joints first, reach the proximal peak in mid swing and stretch for landing. BEAST-4 gives the vertical ranges in metres after dividing its millimetres by 1000. FEET-7 limits height before the legs are solved. Use all four contact sites of each hoof on playback. Count the supports, test the timing and travel of every plant including the seam and count the two crests on every stride. Keep the original clip as a control measurement only.
+
+### Deer walk playback and deliberate faults
+
+The deer request at 1.4 m/s gives Fr 0.2561 on the standing hip. The offsets and duty above produce a 1.4 m stride in 1 s. With a rigid hoof the ball of the foot cannot roll independently. The compiler removes the two roll offsets from FEET-10 progress, uses TIME-11 to match the velocity of the planted print and applies MOVE-3 clearance to the rigid sole. The first height peak of the recorded ball times the distal fold. The 24 degree excursion is the Q14 walking measurement cited by BEAST-5. The Q14 side bends come from notes/03 section 6. These are cross-species reference measurements. The locations, hinge axes, stops and the width of the prints are from the deer.
+
+| WORK-8 round | Observed outcome |
+| --- | --- |
+| Existing deer clip as a control | 24 failures on the original 33 measurements. Its 0.90 s stride and vertical ranges differed from the BEAST rows. |
+| Initial solve | 0.344 mm maximum hoof error. The effective reach omitted the proximal hinge stop. Mid-swing contact produced 222 mm drift. |
+| Measured reach and clearance | Error below 0.001 mm. The additional TIME-4 check caught a speed change of 8.01 m/s in the foreleg. |
+| Match the endpoint velocities | 3.44 m/s change at 100 Hz. The 300 Hz replay measured 5.447 mm drift during release. |
+| Solve the intermediate poses | 45 checks passed on 600 samples at 200 Hz and on 1,800 at 600 Hz. Maximum drift 4.168 mm. All 4 deliberate faults detected at both rates. |
+
+The reference contact reader counts a foot whose sole is still within the contact band at the end of a recording. FEET-3 pairs the entry and release edges cyclically, keeping every edge and the 3% limit. The new BEAST checks measure every frame, including swing direction, support plans, actual site heights and the speed changes of each named bone. Chapter 12 limits the original body script to bipeds.
+
+```sh
+D="$PWD/out/deer-review"
+mkdir -p "$D"
+"$T" samples/studio/run.sh build walk_f --creature deer --out "$D"
+for rate in 200 600
+do
+    (cd samples/studio && "$T" ./out/studio animal-motion "$D/walk_f.clip" "$D/$rate.json" --creature deer --fps "$rate")
+    python3 -B tools/compendium_beast.py --book "$BOOK" --speed 1.4 --gait walk --faults "$D/$rate.json"
+done
+```
+
+### Human stops and skin measurements
+
+The fast walk brake used to trigger GATE-41 at playback sample 96. The last trailing leg unloaded during a 1.1 m/s change of speed at the little finger. Using the 0.50 s upper end of the chapter 08 walking brake range, both requests now pass the 12 original body and 9 hand checks. All 30 reference vectors agree at all 184 and 174 planned poses. The measured stops have 367 and 347 playback samples. RIG-8 still sees 9 and 25 same-side leg folds.
+
+In the same two stops and run_f, HAND-5 flags depths of 5.249, 5.249 and 4.073 mm between fitted capsules. The rest and posed surfaces bound 2,202, 2,082 and 756 such segments respectively. None of those segments intersects an intervening surface. Preserve the raw capsule reports alongside these measurements. The running fist still has skin folds with shared weights.
+
+The running and sprinting brakes stop in 1.4255 m over 0.8182 s and 4.1658 m over 1.3636 s. Each passes the 13 body gates. The seven measured braking contacts land between 0.39 and 0.44 m in front of the projected mass. The 3.5 and 3.6 m/s walk and run transitions covered 21,439 samples over 24 direct and gradual actions. Both reference and fitted rigs passed before and after ground handling. The moving turn checks cover 8,856 samples, with a maximum fitted sole rotation of 0.024689 degrees over a contact.
+
+At 0.20 to 0.32 s in the side sheet of the walk, the advancing front hoof moves forward and reaches the ground. Between 0.32 and 0.40 s the rear hoof rises and swings under the body. At 0.40 s two lower legs overlap in projection. In the front sheet at 0.40 s the rear pair is obscured by the front pair. The sheets show the measured capsules. An intersection measurement is required before treating the projected overlap as resolved.
