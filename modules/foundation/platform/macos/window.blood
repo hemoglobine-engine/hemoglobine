@@ -1,0 +1,279 @@
+namespace platform
+
+priv const DEFAULT_SCREEN_FRACTION: f64 = 0.9
+
+pub fn Window.open(gpu: Gpu, title: str, w: f64, h: f64, front: bool) -> Window needs { Rt } {
+    if std.os.target() is .Windows { return open_windows_window(gpu, title, w, h, front) }
+    let app = Rt.o(Rt.cls(c"NSApplication"), Rt.sel(c"sharedApplication"))
+    let _ = Rt.v_u(app, Rt.sel(c"setActivationPolicy:"), if front { 0 } else { 1 })
+    let raw = Rt.o(Rt.cls(c"NSWindow"), Rt.sel(c"alloc"))
+    let win = Rt.o_window(raw, Rt.sel(c"initWithContentRect:styleMask:backing:defer:"), Rect { x: 80.0, y: 80.0, w, h }, 15, 2, 0)
+    Rt.v_o(win, Rt.sel(c"setTitle:"), .Some(ns_string(title)))
+    Rt.v_b(win, Rt.sel(c"setReleasedWhenClosed:"), 0)
+    Rt.v_b(win, Rt.sel(c"setAcceptsMouseMovedEvents:"), 1)
+    let _ = Rt.v_u(win, Rt.sel(c"setCollectionBehavior:"), 1 << 7)
+    let view = Rt.o(win, Rt.sel(c"contentView"))
+    let layer = Rt.o(Rt.o(Rt.cls(c"CAMetalLayer"), Rt.sel(c"layer")), Rt.sel(c"retain"))
+    // MoltenVK draws into the same layer, and it gives the layer its device itself.
+    let swapchain: Option<Id> = .None
+    if gpu.device.is_vulkan() {
+        let device = VulkanDevice.of(gpu.device)
+        swapchain = .Some(create_vulkan_swapchain(device, surface_of_layer(device, layer)))
+    } else {
+        Rt.v_o(layer, Rt.sel(c"setDevice:"), .Some(gpu.device))
+    }
+    Rt.v_u(layer, Rt.sel(c"setPixelFormat:"), PixelFormat.Bgra8.code())
+    Rt.v_b(layer, Rt.sel(c"setFramebufferOnly:"), 0)
+    Rt.v_b(view, Rt.sel(c"setWantsLayer:"), 1)
+    Rt.v_o(view, Rt.sel(c"setLayer:"), .Some(layer))
+    Rt.v(app, Rt.sel(c"finishLaunching"))
+    if front {
+        Rt.v_o(win, Rt.sel(c"makeKeyAndOrderFront:"), .None)
+        Rt.v_b(app, Rt.sel(c"activateIgnoringOtherApps:"), 1)
+    } else {
+        Rt.v_o(win, Rt.sel(c"orderBack:"), .None)
+    }
+    let mode = Rt.o(ns_string("kCFRunLoopDefaultMode"), Rt.sel(c"retain"))
+    let out = Window { app, handle: win, view, layer, swapchain, run_loop_mode: mode, gamepads: GamepadDevices {}, w: 0, h: 0, scale: 1.0 }
+    out.update_size()
+    out
+}
+
+pub fn Window.show(window: Window) needs { Rt } {
+    if std.os.target() is .Windows { let _ = call_windows(user32(c"ShowWindow"), window.handle.address(), 5); return }
+    Rt.v_o(window.handle, Rt.sel(c"makeKeyAndOrderFront:"), .None)
+}
+
+pub fn Window.set_title(window: Window, words: str) needs { Rt } {
+    if std.os.target() is .Windows { window.title_windows(words); return }
+    Rt.v_o(window.handle, Rt.sel(c"setTitle:"), .Some(ns_string(words)))
+}
+
+priv fn Window.update_size(mut window: Window) needs { Rt } {
+    if std.os.target() is .Windows { window.update_windows_size(); return }
+    let r = Rt.rect(window.view, Rt.sel(c"bounds"))
+    let s = Rt.f(window.handle, Rt.sel(c"backingScaleFactor"))
+    let pw = std.num.max((r.w * s).to_u64(), 16)
+    let ph = std.num.max((r.h * s).to_u64(), 16)
+    if pw != window.w || ph != window.h || s != window.scale {
+        window.w = pw
+        window.h = ph
+        window.scale = s
+        Rt.v_f(window.layer, Rt.sel(c"setContentsScale:"), s)
+        Rt.v_size(window.layer, Rt.sel(c"setDrawableSize:"), Size { w: pw.to_f64(), h: ph.to_f64() })
+    }
+}
+
+pub fn Window.next_drawable(window: Window) -> Option<Drawable> needs { Rt } {
+    if window.swapchain is .Some(swapchain) { return next_vulkan_drawable(swapchain, window.w, window.h) }
+    if std.os.target() is .Windows { return .None }
+    let .Some(d) = Rt.maybe(window.layer, Rt.sel(c"nextDrawable")) else { return .None }
+    .Some(Drawable { id: d, texture: TextureRef { id: Rt.o(d, Rt.sel(c"texture")), w: window.w, h: window.h, format: .Bgra8 } })
+}
+
+pub fn Window.refresh_rate(window: Window) -> u64 needs { Rt } {
+    if std.os.target() is .Windows { return window.windows_refresh_rate() }
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    if Rt.maybe(window.handle, Rt.sel(c"screen")) is .Some(s) { return std.num.max(Rt.u(s, Rt.sel(c"maximumFramesPerSecond")), 30) }
+    60
+}
+
+pub fn Window.display(window: Window) -> Display needs { Rt } {
+    if std.os.target() is .Windows { return window.windows_display() }
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    let .Some(s) = Rt.maybe(window.handle, Rt.sel(c"screen")) else { return Display {} }
+    let k = Rt.f(s, Rt.sel(c"backingScaleFactor"))
+    let all = Rt.rect(s, Rt.sel(c"frame"))
+    let free = Rt.rect(s, Rt.sel(c"visibleFrame"))
+    Display { w: (all.w * k).round().to_u64(), h: (all.h * k).round().to_u64(), available_w: (free.w * k).round().to_u64(), available_h: (free.h * k).round().to_u64() }
+}
+
+pub fn Window.resize_centered(window: Window, size: Option<(u64, u64)>) -> bool needs { Rt } {
+    if std.os.target() is .Windows { return window.resize_windows(size) }
+    if window.is_fullscreen() { return false }
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    let .Some(s) = Rt.maybe(window.handle, Rt.sel(c"screen")) else { return true }
+    let free = Rt.rect(s, Rt.sel(c"visibleFrame"))
+    let k = Rt.f(window.handle, Rt.sel(c"backingScaleFactor"))
+    let was = Rt.rect(window.handle, Rt.sel(c"frame"))
+    let bar = was.h - Rt.rect(window.view, Rt.sel(c"bounds")).h
+    let width = free.w * DEFAULT_SCREEN_FRACTION
+    let height = free.h * DEFAULT_SCREEN_FRACTION
+    if size is .Some((a, b)) {
+        width = a.to_f64() / k
+        height = b.to_f64() / k + bar
+    }
+    let to = Rect { x: (free.x + (free.w - width) * 0.5).floor(), y: (free.y + (free.h - height) * 0.5).floor(), w: width.floor(), h: height.floor() }
+    if (was.x - to.x).abs() < 1.5 && (was.y - to.y).abs() < 1.5 && (was.w - to.w).abs() < 1.5 && (was.h - to.h).abs() < 1.5 { return true }
+    Rt.v_rect(window.handle, Rt.sel(c"setFrame:display:"), to, 1)
+    false
+}
+
+pub fn Window.is_visible(window: Window) -> bool needs { Rt } {
+    if std.os.target() is .Windows { return window.windows_visible() }
+    (Rt.u(window.handle, Rt.sel(c"occlusionState")) & 2) != 0
+}
+
+pub fn Window.is_fullscreen(window: Window) -> bool needs { Rt } {
+    if std.os.target() is .Windows { return window.windows_fullscreen() }
+    (Rt.u(window.handle, Rt.sel(c"styleMask")) & (1 << 14)) != 0
+}
+
+pub fn Window.set_fullscreen(window: Window, on: bool) needs { Rt } {
+    if std.os.target() is .Windows { window.fullscreen_windows(on); return }
+    if window.is_fullscreen() != on { Rt.v_o(window.handle, Rt.sel(c"toggleFullScreen:"), .None) }
+}
+
+pub fn Window.set_mouse_locked(on: bool) needs { Rt } {
+    if std.os.target() is .Windows { windows_lock_mouse(on); return }
+    let _ = Rt.pointer_moves(if on { 0 } else { 1 })
+    Rt.v(Rt.cls(c"NSCursor"), if on { Rt.sel(c"hide") } else { Rt.sel(c"unhide") })
+}
+
+// The program ends here, with its other threads.
+// Does what macOS does for a double click on a title bar. A window that draws its own title bar calls it. The person chooses in the settings of macOS whether the window grows, goes into the Dock, or stays.
+pub fn act_on_title_double_click() needs { Rt } {
+    if std.os.target() is .Windows { windows_toggle_maximized(); return }
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    let app = Rt.o(Rt.cls(c"NSApplication"), Rt.sel(c"sharedApplication"))
+    // While another app is in front, this one has no key window.
+    let key_window = Rt.maybe(app, Rt.sel(c"keyWindow"))
+    let .Some(window) = if key_window.is_some() { key_window } else { Rt.maybe(Rt.o(app, Rt.sel(c"orderedWindows")), Rt.sel(c"firstObject")) } else { return }
+    let settings = Rt.o(Rt.cls(c"NSUserDefaults"), Rt.sel(c"standardUserDefaults"))
+    let wish = if Rt.maybe_o(settings, Rt.sel(c"stringForKey:"), ns_string("AppleActionOnDoubleClick")) is .Some(text) { Rt.cstr(text, Rt.sel(c"UTF8String")).to_str() ?? "" } else { "" }
+    match wish {
+        "None" => {}
+        "Minimize" => Rt.v_o(window, Rt.sel(c"performMiniaturize:"), .None)
+        _ => Rt.v_o(window, Rt.sel(c"performZoom:"), .None)
+    }
+}
+
+pub fn quit_app() needs { Rt } {
+    if std.os.target() is .Windows { let _ = call_windows(user32(c"PostQuitMessage"), 0); return }
+    Rt.v_o(Rt.o(Rt.cls(c"NSApplication"), Rt.sel(c"sharedApplication")), Rt.sel(c"terminate:"), .None)
+}
+
+pub fn Window.copy_to_clipboard(s: str) needs { Rt } {
+    if std.os.target() is .Windows { copy_windows_clipboard(s); return }
+    let pool = Rt.pool_push()
+    let p = Rt.o(Rt.cls(c"NSPasteboard"), Rt.sel(c"generalPasteboard"))
+    let _ = Rt.u(p, Rt.sel(c"clearContents"))
+    let _ = Rt.b_oo(p, Rt.sel(c"setString:forType:"), ns_string(s), ns_string(PLAIN_TEXT_TYPE))
+    Rt.pool_pop(pool)
+}
+priv const PLAIN_TEXT_TYPE: str = "public.utf8-plain-text"
+priv fn read_clipboard() -> str needs { Rt } {
+    let p = Rt.o(Rt.cls(c"NSPasteboard"), Rt.sel(c"generalPasteboard"))
+    let .Some(s) = Rt.maybe_o(p, Rt.sel(c"stringForType:"), ns_string(PLAIN_TEXT_TYPE)) else { return "" }
+    Rt.cstr(s, Rt.sel(c"UTF8String")).to_str() ?? ""
+}
+
+pub fn Window.open_folder(folder: str) needs { Rt } {
+    if std.os.target() is .Windows { windows_open_folder(folder); return }
+    let pool = Rt.pool_push()
+    let url = Rt.o_o(Rt.cls(c"NSURL"), Rt.sel(c"fileURLWithPath:"), ns_string(folder))
+    Rt.v_o(Rt.o(Rt.cls(c"NSWorkspace"), Rt.sel(c"sharedWorkspace")), Rt.sel(c"openURL:"), .Some(url))
+    Rt.pool_pop(pool)
+}
+
+// The drawable goes to the screen after the last command buffer of the frame.
+pub fn Frame.present(frame: Frame, drawable: Drawable) needs { Rt } {
+    assert frame.part.is_none()
+    if std.os.target() is .Windows || frame.commands.queue.is_vulkan() { frame.present_vulkan(drawable); return }
+    Rt.v_o(frame.commands.drawables, Rt.sel(c"addObject:"), .Some(drawable.id))
+}
+
+pub fn Window.poll_events(mut window: Window, mut input: Input) needs { Rt } {
+    if std.os.target() is .Windows { window.poll_windows(mut input); return }
+    let pool = Rt.pool_push()
+    while Rt.o_event(window.app, Rt.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"), std.u64.MAX, .None, window.run_loop_mode, 1) is .Some(e) {
+        let kind = Rt.u(e, Rt.sel(c"type"))
+        let mods = Rt.u(e, Rt.sel(c"modifierFlags"))
+        input.update_modifier(.Shift, (mods & 0x20000) != 0)
+        input.update_modifier(.Control, (mods & 0x40000) != 0)
+        input.update_modifier(.Command, (mods & 0x100000) != 0)
+        input.update_modifier(.Option, (mods & 0x80000) != 0)
+        let forward = true
+        match kind {
+            1 => {
+                input.left_held = true
+                input.left_pressed = true
+            }
+            2 => {
+                input.left_held = false
+                input.left_released = true
+            }
+            3 => {
+                input.right_held = true
+                input.right_pressed = true
+            }
+            4 => {
+                input.right_held = false
+                input.right_released = true
+            }
+            25 => {
+                input.middle_held = true
+                input.middle_pressed = true
+            }
+            26 => {
+                input.middle_held = false
+                input.middle_released = true
+            }
+            5 => { input.mouse_moved = true }
+            6 | 7 | 27 => {
+                input.mouse_moved = true
+                input.mouse_delta_x += Rt.f(e, Rt.sel(c"deltaX"))
+                input.mouse_delta_y += Rt.f(e, Rt.sel(c"deltaY"))
+            }
+            10 => {
+                let key = Key.from_code(Rt.u16_of(e, Rt.sel(c"keyCode")).to_u64())
+                if Rt.b(e, Rt.sel(c"isARepeat")) == 0 { input.press_key(key) }
+                if !input.cmd && !input.ctrl { input.typed_text.push(Rt.cstr(Rt.o(e, Rt.sel(c"characters")), Rt.sel(c"UTF8String")).to_str() ?? "") }
+                if input.cmd && key == .V { input.pasted_text = read_clipboard() }
+                if input.cmd && (key == .Q || key == .W) { input.quit_requested = true }
+                forward = false
+            }
+            11 => {
+                input.release_key(Key.from_code(Rt.u16_of(e, Rt.sel(c"keyCode")).to_u64()))
+                forward = false
+            }
+            22 => {
+                input.precise_scrolling = Rt.b(e, Rt.sel(c"hasPreciseScrollingDeltas")) != 0
+                let y = Rt.f(e, Rt.sel(c"scrollingDeltaY"))
+                input.wheel_y += if input.precise_scrolling || y == 0.0 { y } else if y > 0.0 { 1.0 } else { -1.0 }
+                input.wheel_x += Rt.f(e, Rt.sel(c"scrollingDeltaX"))
+            }
+            30 => { input.pinch_delta += Rt.f(e, Rt.sel(c"magnification")) }
+            _ => ()
+        }
+        if forward { Rt.v_o(window.app, Rt.sel(c"sendEvent:"), .Some(e)) }
+    }
+    window.gamepads.poll(mut input)
+    input.update_last_device()
+    window.update_size()
+    let focus = Rt.b(window.handle, Rt.sel(c"isKeyWindow")) != 0
+    if input.focused && !focus {
+        input.focus_lost = true
+        input.release_all()
+    }
+    input.focused = focus
+    let at = Rt.point(window.handle, Rt.sel(c"mouseLocationOutsideOfEventStream"))
+    input.mouse_x = at.x * window.scale
+    input.mouse_y = window.h.to_f64() - at.y * window.scale
+    input.mouse_inside = input.mouse_x >= 0.0 && input.mouse_y >= 0.0 && input.mouse_x < window.w.to_f64() && input.mouse_y < window.h.to_f64()
+    if Rt.b(window.handle, Rt.sel(c"isVisible")) == 0 && Rt.b(window.handle, Rt.sel(c"isMiniaturized")) == 0 { input.quit_requested = true }
+    Rt.pool_pop(pool)
+}
+
+pub fn Window.rumble(mut window: Window, rumble: Rumble) { window.gamepads.add_rumble(rumble) }
+
+pub fn Window.update_rumble(mut window: Window, seconds: f32) needs { Rt } {
+    if std.os.target() is .Windows { window.gamepads.update_rumble(seconds); return }
+    let pool = Rt.pool_push()
+    window.gamepads.update_rumble(seconds)
+    Rt.pool_pop(pool)
+}

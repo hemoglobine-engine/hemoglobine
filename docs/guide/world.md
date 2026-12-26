@@ -149,7 +149,7 @@ app.present_scene(mut runner, move context, move scene_pass)
 - `Grass` keeps chunks near the camera, up to 46 m away. Call `reset` after a change of the ground.
 - With a `Lake`, set `ground_view.Config.has_flat_water` to `false`.
 - Rain and snow fall only where the sky is open, up to about 16 m from `focus_point`. Under a roof the ground stays dry.
-- `App.begin_surface_pass` is for solid things that are no models. A pipeline for it needs `flat_renderer.SURFACE_COLOR_FORMATS` and `SCENE_DEPTH_FORMAT`, and its shader includes `flat_renderer_surface.metal`. `surface_output` is for what stands still. `moving_surface_output` also takes the movement on the screen, which `screen_motion` gives.
+- `App.begin_surface_pass` is for solid things that are no models. A pipeline for it needs `flat_renderer.SURFACE_COLOR_FORMATS` and `SCENE_DEPTH_FORMAT`, and its shader includes `flat_renderer_surface.slang`, or `flat_renderer_surface.metal` if it is written in Metal. `surface_output` is for what stands still. `moving_surface_output` also takes the movement on the screen, which `screen_motion` gives.
 - `samples/forest` shows all of this.
 
 `ground_view` makes its whole mesh at the load, which is good for a few hundred metres. A ground of several kilometres takes `landscape_view.LandscapeGround`, which loads the heights near the camera:
@@ -163,17 +163,23 @@ ground.draw(surface_pass.pass, app.renderer.view)
 
 - `terrain` is a `landscape.Terrain` that starts at x 0 and z 0. `cache_key` must change with the heights.
 - The config needs the shader file `landscape_ground` and the header `landscape_view.shader_header()`, and `main` provides `asset_cache.Pages` too.
-- The hills cast shadows when the game draws them into the shadow map of the sun. `Scene.ground_heights` keeps the map sharp under a low sun:
+- The hills cast shadows when the game draws them into the shadow maps of the sun. There are four, one for each distance from the camera, and each has a pass of its own. `Scene.ground_heights` tells the renderer where the ground is, so that the maps fit it:
 
 ```blood
 let ground_heights = landscape_view.ground_heights_near(terrain, app.renderer.view, focus_point)
 let scene = application.Scene { focus_point, sky, ground_heights: .Some(ground_heights) }
+if ground.take_shape_change() { app.renderer.renew_shadows() }
 let shadow_pass = app.begin_shadow_pass(context.frame, scene)
-ground.draw_shadows(shadow_pass.pass, app.renderer.sun_view(), app.renderer.view, terrain)
+for cascade in 0..shadows.CASCADE_COUNT {
+    let .Some(pass) = app.begin_cascade(mut shadow_pass, cascade) else { continue }
+    ground.draw_shadows(pass, app.renderer.sun_view(cascade), app.renderer.view, terrain, cascade)
+    pass.end()
+}
 let surface_pass = app.draw_surfaces(context.frame, move shadow_pass)
 ```
 
-- The shadows reach 1.6 times the distance from the camera to the focus point, and at most 420 metres.
+- A map stays as it is until the camera has moved far enough, the sun has moved, or a still model has changed. `begin_cascade` gives a pass only for a map that is drawn again. So the game draws only still things there. When one of them changes that only the game knows, it calls `app.renderer.renew_shadows()`.
+- The shadows reach 100 metres from the camera, or 1.6 times the distance from the camera to the focus point if that is more, up to 420. `app.renderer.shadow_distance` sets another distance. `ground_heights_near` takes the same number.
 - `samples/mountains` shows all of this on a ground of two kilometres.
 
 ### A large ground behind a loading page
@@ -272,6 +278,7 @@ for i in 0..cars.cars.len() { if cars.cars[i].is_active { draw_car(i, cars.pose(
 - Call `remove(id)` when a person dies or leaves.
 - `npc_schedule.Npcs` walks people through their day with such a `Navigator`. `Npcs.new(grid)` takes a grid over the area where they walk, with cells of a few metres. `crew.update(mut followers, mut random, others, minute, seconds, { position, feet_height, radius => place.push_out_of_solids(position, feet_height, radius) })` keeps them out of walls when they make room for each other.
 - Before each `crew.update`, set `feet_height` of each person in `crew.list` to the floor under the person, for example with `place.find_floor(person.position, person.feet_height).height`. Walls are looked for at this height, and it starts at 0.0. So on ground at another height people would walk through walls. It also keeps people from making room for somebody who stands a floor above. `find_floor` finds no floor that is more than a step above the height that it gets. So after a jump of the clock to a stop on a higher floor, the game sets the height itself.
+- With `crew.avoidance.steering = .Some(crowds.SteeringConfig {})` these people see each other coming and walk round each other. `crew.update_on_workers(mut followers, mut random, others, obstacles, minute, seconds, push_out)` does it on all workers and also takes walls and vehicles, as `crowds.Obstacles`. `npc_schedule.MovingBox.to_vehicle` makes a vehicle for it.
 - For your own paths, `pathfinding.PathChanges` answers the same question: `update(ground)` tells whether the world changed, and `blocks_path` whether a path is cut.
 
 ## A short year

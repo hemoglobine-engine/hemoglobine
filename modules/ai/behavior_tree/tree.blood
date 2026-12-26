@@ -1,0 +1,326 @@
+namespace behavior_tree
+
+const NONE: u64 = std.u64.MAX
+// Stops a file whose trees contain each other so often that the table grows without end. No source for the number.
+priv const MAX_NODES: u64 = 4096
+
+@derive(Copy) enum Rule {
+    Sequence
+    Selector
+    RandomSequence
+    RandomSelector
+    UtilitySelector { min_advantage: f32 }
+    Parallel { needed: u64 }
+    Invert
+    Repeat { until: RepeatUntil, limit: Option<u64> }
+    Cooldown { seconds: f32, aborts: Aborts }
+    TimeLimit { seconds: f32 }
+    Compare { key: Key, comparison: Comparison, value: Value, aborts: Aborts }
+    Condition { aborts: Aborts }
+    Wait { seconds: f32 }
+    Action
+}
+
+// The nodes lie in the order of the tree, so a branch is one piece: from its node to `end`, and its first child directly behind it.
+@derive(Copy) struct Node {
+    rule: Rule
+    parent: u64
+    end: u64 = 0
+    next_sibling: u64 = NONE
+    // The changes for which this node is tested again: those of its own gate, and for a selector those that can open or rate its children.
+    keys: u64 = 0
+    // For a child of a selector: the changes after which it gets another chance.
+    wake_keys: u64 = 0
+    weight: f32
+    grade: i64
+    first_factor: u64
+    factor_count: u64
+    // Where the state of an agent keeps a time or a count for this node.
+    slot: u64 = NONE
+    // The action or the condition of the game, and the key that goes with it.
+    leaf: u64 = NONE
+    leaf_key: Option<Key> = .None
+}
+
+@derive(Copy) struct Factor { key: Key, low: f32, high: f32 }
+
+struct Plan {
+    nodes: Vec<Node> = []
+    names: Vec<str> = []
+    factors: Vec<Factor> = []
+    // The nodes that a change on the blackboard can touch, and those that wait for a time.
+    watchers: Vec<u64> = []
+    timers: Vec<u64> = []
+    watched_keys: u64 = 0
+    slot_count: u64 = 0
+    // Two trees with the same nodes in the same order have the same shape, and a saved agent goes on in both.
+    shape: u32 = 0
+}
+
+// A checked tree. Any number of agents share it, and nothing in it changes while they run.
+pub struct Tree<A, C> { pub keys: Keys, priv plan: Plan = Plan {}, priv actions: Vec<A> = [], priv conditions: Vec<C> = [] }
+
+fn Rule.word(rule: Rule) -> NodeWord {
+    match rule {
+        .Sequence => .Sequence
+        .Selector => .Selector
+        .RandomSequence => .RandomSequence
+        .RandomSelector => .RandomSelector
+        .UtilitySelector { .. } => .UtilitySelector
+        .Parallel { .. } => .Parallel
+        .Invert => .Invert
+        .Repeat { .. } => .Repeat
+        .Cooldown { .. } => .Cooldown
+        .TimeLimit { .. } => .TimeLimit
+        .Compare { .. } => .Compare
+        .Condition { .. } => .Condition
+        .Wait { .. } => .Wait
+        .Action => .Action
+    }
+}
+
+priv fn Rule.aborts(rule: Rule) -> Aborts { match rule { .Cooldown { aborts, .. } | .Compare { aborts, .. } | .Condition { aborts } => aborts, _ => .Never } }
+
+fn Rule.is_gate(rule: Rule) -> bool { rule is .Compare { .. } | .Condition { .. } | .Cooldown { .. } }
+
+// The first of the gates that stand directly above each other.
+fn Plan.gate_head(plan: Plan, n: u64) -> u64 {
+    let head = n
+    while plan.nodes[head].parent != NONE && plan.nodes[plan.nodes[head].parent].rule.is_gate() { head = plan.nodes[head].parent }
+    head
+}
+
+pub fn Tree.node_count<A, C>(tree: Tree<A, C>) -> u64 { tree.plan.nodes.len() }
+
+// `where` stands in front of each error, such as the path of the file. Trees that the root does not use are checked too.
+pub fn Tree.build<A: Copy + std.Clone, C: Copy + std.Clone>(spec: TreeSpec<A, C>, keys: Keys, where: str = "the tree") -> Tree<A, C> fails { data_tables.DataError } {
+    for i in 0..spec.nodes.len() {
+        for child in spec.nodes[i].children {
+            if child >= i { fail data_tables.make_error("$where: node $i needs an earlier child, got $child") }
+        }
+    }
+    for named in spec.trees {
+        if named.node >= spec.nodes.len() { fail data_tables.make_error("$where: missing root node of ${named.name}") }
+    }
+    for i in 0..spec.trees.len() {
+        if spec.trees.find_index({ other => other.name == spec.trees[i].name }) != .Some(i) { fail data_tables.make_error("$where: there are two trees with the name ${spec.trees[i].name}") }
+        if spec.trees[i].name != spec.root { let _ = build_from(spec, spec.trees[i].name, keys, where)? }
+    }
+    build_from(spec, spec.root, keys, where)?
+}
+
+priv fn build_from<A: Copy + std.Clone, C: Copy + std.Clone>(spec: TreeSpec<A, C>, name: str, keys: Keys, where: str) -> Tree<A, C> fails { data_tables.DataError } {
+    let tree: Tree<A, C> = Tree { keys: keys.clone() }
+    let root = spec.find(name) ?? fail data_tables.make_error("$where: there is no tree with the name $name")
+    let open: Vec<str> = [name.clone()]
+    let first: view NodeSpec<A, C> = spec.nodes[spec.trees[root].node]
+    tree.add_node(spec, first, first, "", NONE, "$where: $name", mut open)?
+    tree.plan.link()
+    tree
+}
+
+priv fn TreeSpec.find<A, C>(spec: TreeSpec<A, C>, name: str) -> Option<u64> { spec.trees.find_index({ tree => tree.name == name }) }
+
+// The weight and the grade come from `rated`, because a sub-tree is rated where it is used and not at its own root.
+priv fn Tree.add_node<A: Copy + std.Clone, C: Copy + std.Clone>(
+    mut tree: Tree<A, C>, spec: TreeSpec<A, C>, node: NodeSpec<A, C>, rated: NodeSpec<A, C>, given_name: str, parent: u64, where: str, mut open: Vec<str>
+) fails { data_tables.DataError } {
+    let name = if given_name == "" { node.name.clone() } else { given_name.clone() }
+    if node.kind is .SubTree(wanted) {
+        if node.children.len() > 0 { fail data_tables.make_error("$where: a SubTree has no children of its own") }
+        if open.contains(wanted) { fail data_tables.make_error("$where: the tree $wanted contains itself") }
+        let found = spec.find(wanted) ?? fail data_tables.make_error("$where: there is no tree with the name $wanted")
+        let root: view NodeSpec<A, C> = spec.nodes[spec.trees[found].node]
+        if root.weight != 1.0 || root.grade != 0 || root.considerations.len() > 0 { fail data_tables.make_error("$where: the root of $wanted has a weight, a grade or considerations. They belong to the SubTree node") }
+        open.push(wanted.clone())
+        tree.add_node(spec, root, rated, if name == "" { wanted.clone() } else { move name }, parent, "$where, tree $wanted", mut open)?
+        let _ = open.try_pop()
+        return
+    }
+    let n = tree.plan.nodes.len()
+    if n >= MAX_NODES { fail data_tables.make_error("$where: the tree has more than $MAX_NODES nodes") }
+    let first_factor = tree.plan.factors.len()
+    tree.add_rating(rated, parent, where)?
+    tree.plan.nodes.push(Node { rule: .Invert, parent, weight: rated.weight, grade: rated.grade, first_factor, factor_count: tree.plan.factors.len() - first_factor })
+    tree.plan.names.push(move name)
+    tree.add_rule(node, n, where)?
+    tree.check_gate(n, where)?
+    let previous = NONE
+    for i in 0..node.children.len() {
+        let child = tree.plan.nodes.len()
+        let next: view NodeSpec<A, C> = spec.nodes[node.children[i]]
+        tree.add_node(spec, next, next, "", n, "$where, child ${i + 1}", mut open)?
+        if previous != NONE { tree.plan.nodes[previous].next_sibling = child }
+        previous = child
+    }
+    tree.plan.nodes[n].end = tree.plan.nodes.len()
+}
+
+priv fn Tree.add_rating<A, C>(mut tree: Tree<A, C>, rated: NodeSpec<A, C>, parent: u64, where: str) fails { data_tables.DataError } {
+    let word: Option<NodeWord> = if parent == NONE { .None } else { .Some(tree.plan.nodes[parent].rule.word()) }
+    let is_utility = word == .Some(.UtilitySelector)
+    if !std.f32.is_finite(rated.weight) || rated.weight <= 0.0 { fail data_tables.make_error("$where: weight must be above 0") }
+    if rated.weight != 1.0 && !is_utility && word != .Some(.RandomSequence) && word != .Some(.RandomSelector) { fail data_tables.make_error("$where: weight counts only below a random node or a UtilitySelector") }
+    if (rated.grade != 0 || rated.considerations.len() > 0) && !is_utility { fail data_tables.make_error("$where: grade and considerations count only below a UtilitySelector") }
+    for consideration in rated.considerations {
+        let key = find_key(tree.keys, consideration.key, where)?
+        let kind = tree.keys.info(key).kind
+        if kind != .Number && kind != .Truth { fail data_tables.make_error("$where: a consideration needs a number or a truth, and ${consideration.key} is of the kind $kind") }
+        if !std.f32.is_finite(consideration.low) || !std.f32.is_finite(consideration.high) || consideration.low == consideration.high { fail data_tables.make_error("$where: low and high of ${consideration.key} must be two different numbers") }
+        tree.plan.factors.push(Factor { key, low: consideration.low, high: consideration.high })
+    }
+}
+
+priv fn find_key(keys: Keys, name: str, where: str) -> Key fails { data_tables.DataError } { keys.find(name) ?? fail data_tables.make_error("$where: the blackboard has no key $name") }
+
+priv fn find_optional_key(keys: Keys, name: Option<str>, where: str) -> Option<Key> fails { data_tables.DataError } { if name is .Some(text) { .Some(find_key(keys, text, where)?) } else { .None } }
+
+priv fn check_seconds(seconds: f32, where: str) -> f32 fails { data_tables.DataError } {
+    if !std.f32.is_finite(seconds) || seconds <= 0.0 { fail data_tables.make_error("$where: seconds must be above 0") }
+    seconds
+}
+
+priv fn Tree.add_slot<A, C>(mut tree: Tree<A, C>, n: u64) {
+    tree.plan.nodes[n].slot = tree.plan.slot_count
+    tree.plan.slot_count += 1
+}
+
+priv fn Tree.add_rule<A: Copy + std.Clone, C: Copy + std.Clone>(mut tree: Tree<A, C>, node: NodeSpec<A, C>, n: u64, where: str) fails { data_tables.DataError } {
+    let count = node.children.len()
+    // The smallest and the largest number of children.
+    let (least, most): (u64, u64) = match node.kind {
+        .Sequence | .Selector | .RandomSequence | .RandomSelector | .UtilitySelector { .. } | .Parallel { .. } => (1, MAX_NODES)
+        .Invert | .Repeat { .. } | .Cooldown { .. } | .TimeLimit { .. } => (1, 1)
+        .Compare { .. } | .Condition { .. } => (0, 1)
+        .Wait { .. } | .Action { .. } | .SubTree(_) => (0, 0)
+    }
+    let rule: Rule = match node.kind {
+        .Sequence => .Sequence
+        .Selector => .Selector
+        .RandomSequence => .RandomSequence
+        .RandomSelector => .RandomSelector
+        .UtilitySelector { min_advantage } => {
+            if !std.f32.is_finite(min_advantage) || min_advantage < 0.0 { fail data_tables.make_error("$where: min_advantage must not lie below 0") }
+            .UtilitySelector { min_advantage }
+        }
+        .Parallel { needed } => {
+            let enough = needed ?? count
+            if count > 0 && (enough == 0 || enough > count) { fail data_tables.make_error("$where: needed must be from 1 to the number of children") }
+            .Parallel { needed: enough }
+        }
+        .Invert | .SubTree(_) => .Invert
+        .Repeat { until, limit } => {
+            if limit == .Some(0) { fail data_tables.make_error("$where: limit must be above 0") }
+            tree.add_slot(n)
+            .Repeat { until, limit }
+        }
+        .Cooldown { seconds, aborts } => {
+            if aborts == .OwnBranch || aborts == .Both { fail data_tables.make_error("$where: a Cooldown never closes while its own child runs, so aborts can only be Never or LowerPriority") }
+            tree.add_slot(n)
+            .Cooldown { seconds: check_seconds(seconds, where)?, aborts }
+        }
+        .TimeLimit { seconds } => {
+            tree.add_slot(n)
+            .TimeLimit { seconds: check_seconds(seconds, where)? }
+        }
+        .Compare { key: name, comparison, value, aborts } => {
+            let key = find_key(tree.keys, name, where)?
+            tree.plan.nodes[n].keys = key_bit(key)
+            .Compare { key, comparison, value: wanted_value(tree.keys, key, comparison, value, where)?, aborts }
+        }
+        .Condition { condition, key, watch, aborts } => {
+            tree.plan.nodes[n].leaf = tree.conditions.len()
+            tree.plan.nodes[n].leaf_key = find_optional_key(tree.keys, key, where)?
+            tree.conditions.push(condition.clone())
+            let keys: u64 = 0
+            for name in watch { keys |= key_bit(find_key(tree.keys, name, where)?) }
+            tree.plan.nodes[n].keys = keys
+            .Condition { aborts }
+        }
+        .Wait { seconds } => {
+            tree.add_slot(n)
+            .Wait { seconds: check_seconds(seconds, where)? }
+        }
+        .Action { action, key } => {
+            tree.plan.nodes[n].leaf = tree.actions.len()
+            tree.plan.nodes[n].leaf_key = find_optional_key(tree.keys, key, where)?
+            tree.actions.push(action.clone())
+            .Action
+        }
+    }
+    let word = rule.word()
+    if count < least || count > most { fail data_tables.make_error("$where: a $word cannot have $count children") }
+    tree.plan.nodes[n].rule = rule
+}
+
+priv fn wanted_value(keys: Keys, key: Key, comparison: Comparison, literal: Literal, where: str) -> Value fails { data_tables.DataError } {
+    let info: view KeyInfo = keys.info(key)
+    let (name, kind) = (info.name.clone(), info.kind)
+    if comparison == .IsSet || comparison == .IsNotSet {
+        if kind == .Truth { fail data_tables.make_error("$where: $name is a truth, which always has a value") }
+        if !(literal is .None) { fail data_tables.make_error("$where: $comparison needs no value") }
+        return .Truth(true)
+    }
+    if kind != .Number && comparison != .Equal && comparison != .NotEqual { fail data_tables.make_error("$where: only numbers have an order, and $name is of the kind $kind") }
+    match kind {
+        .Number => {
+            if literal is .Number(number) { if std.f32.is_finite(number) { return .Number(number) } }
+            fail data_tables.make_error("$where: $name needs a number as its value")
+        }
+        .Truth => match literal {
+            .None => .Truth(true)
+            .Truth(truth) => .Truth(truth)
+            _ => fail data_tables.make_error("$where: $name needs true or false as its value")
+        }
+        .Name => {
+            let .Name(text) = literal else { fail data_tables.make_error("$where: $name needs a name as its value") }
+            .Name(keys.find_name(key, text) ?? fail data_tables.make_error("$where: $name can never be $text"))
+        }
+        .Point | .Id => fail data_tables.make_error("$where: $name is of the kind $kind, which can only be IsSet or IsNotSet")
+    }
+}
+
+priv fn Tree.check_gate<A, C>(tree: Tree<A, C>, n: u64, where: str) fails { data_tables.DataError } {
+    let node = tree.plan.nodes[n]
+    let aborts = node.rule.aborts()
+    if aborts != .LowerPriority && aborts != .Both { return }
+    if node.rule is .Condition { .. } && node.keys == 0 { fail data_tables.make_error("$where: aborts is $aborts, so watch must name the keys after whose change the game is asked again") }
+    let owner = tree.plan.nodes[tree.plan.gate_head(n)].parent
+    let has_selector = if owner == NONE { false } else { tree.plan.nodes[owner].rule is .Selector | .UtilitySelector { .. } }
+    if !has_selector { fail data_tables.make_error("$where: aborts is $aborts, which needs a Selector or a UtilitySelector directly above the gates") }
+}
+
+priv fn Plan.link(mut plan: Plan) {
+    for n in 0..plan.nodes.len() {
+        let node = plan.nodes[n]
+        let aborts = node.rule.aborts()
+        if aborts == .LowerPriority || aborts == .Both {
+            let head = plan.gate_head(n)
+            plan.add_wake_keys(head, node.keys)
+        }
+        let rating_keys: u64 = 0
+        for i in node.first_factor..node.first_factor + node.factor_count { rating_keys |= key_bit(plan.factors[i].key) }
+        if rating_keys != 0 { plan.add_wake_keys(n, rating_keys) }
+    }
+    let text = ""
+    for n in 0..plan.nodes.len() {
+        let node = plan.nodes[n]
+        let aborts = node.rule.aborts()
+        let is_guard = node.end > n + 1 && (aborts == .OwnBranch || aborts == .Both)
+        let is_selector = node.rule is .Selector | .UtilitySelector { .. }
+        if node.keys != 0 && (is_guard || is_selector) {
+            plan.watchers.push(n)
+            plan.watched_keys |= node.keys
+        }
+        if node.rule is .TimeLimit { .. } | .Wait { .. } || node.rule is .Cooldown { .. } && aborts == .LowerPriority { plan.timers.push(n) }
+        let word = node.rule.word()
+        text.push("$word ${node.end};")
+    }
+    plan.shape = rand.hash_key(0, text)
+}
+
+priv fn Plan.add_wake_keys(mut plan: Plan, child: u64, keys: u64) {
+    plan.nodes[child].wake_keys |= keys
+    let owner = plan.nodes[child].parent
+    plan.nodes[owner].keys |= keys
+}

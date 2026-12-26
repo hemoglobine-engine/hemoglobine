@@ -1,0 +1,144 @@
+namespace platform
+
+priv const STANDARD_ERROR: i32 = 2
+priv const WRITE_AND_APPEND: i32 = 9
+priv const SET_NO_BROKEN_PIPE_SIGNAL: i32 = 73
+priv const PIPE_WAIT_MILLISECONDS: u64 = 100
+// PIPE_BUF of macOS. A pipe that is ready takes so many bytes without a wait.
+priv const PIPE_BLOCK_BYTES: u64 = 512
+priv const END_AT_ONCE: i32 = 9
+
+pub fn process_name() -> str needs { Rt } {
+    if std.os.target() is .Windows { return win_process_name() }
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    text_of(Rt.o(Rt.o(Rt.cls(c"NSProcessInfo"), Rt.sel(c"processInfo")), Rt.sel(c"processName")))
+}
+
+pub fn process_id() -> u64 needs { Rt } {
+    if std.os.target() is .Windows { return Rt.win_process_id().to_u64() }
+    Rt.u32_of(Rt.o(Rt.cls(c"NSProcessInfo"), Rt.sel(c"processInfo")), Rt.sel(c"processIdentifier")).to_u64()
+}
+
+// The signal 0 only asks if the process is there.
+pub fn is_process_running(process: u64) -> bool needs { Rt } { if std.os.target() is .Windows { win_is_process_running(process) } else { Rt.signal_process(process.to_i32(), 0) == 0 } }
+
+pub fn working_folder() -> str needs { Rt } {
+    if std.os.target() is .Windows { return win_working_folder() }
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    text_of(Rt.o(Rt.o(Rt.cls(c"NSFileManager"), Rt.sel(c"defaultManager")), Rt.sel(c"currentDirectoryPath")))
+}
+
+pub fn crash_report_folder() -> Option<str> needs { std.sys.Env } {
+    if std.os.target() is .Windows { return .Some("${std.sys.Env.var("LOCALAPPDATA")?}/CrashDumps") }
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    .Some("$home/Library/Logs/DiagnosticReports")
+}
+
+// The file must exist.
+pub fn redirect_stderr(path: str) -> bool needs { Rt } {
+    if std.os.target() is .Windows { return win_redirect_stderr(path) }
+    let path_bytes = std.bytes.of_str(path)
+    path_bytes.push(0)
+    let file = Rt.open_file(path_bytes, WRITE_AND_APPEND)
+    if file < 0 { return false }
+    let is_redirected = Rt.duplicate_file(file, STANDARD_ERROR) >= 0
+    let _ = Rt.close_file(file)
+    is_redirected
+}
+
+// For a call that may not ask for `std.sys.Env`.
+pub fn environment_value(name: str) -> Option<str> needs { Rt } {
+    if std.os.target() is .Windows { return win_environment_value(name) }
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    let values = Rt.o(Rt.o(Rt.cls(c"NSProcessInfo"), Rt.sel(c"processInfo")), Rt.sel(c"environment"))
+    let .Some(value) = Rt.maybe_o(values, Rt.sel(c"objectForKey:"), ns_string(name)) else { return .None }
+    .Some(text_of(value))
+}
+
+// `is_late` says that the time was over and the program had to end at once.
+pub struct ProgramResult { pub status: u32, pub output: Vec<u8>, pub errors: Vec<u8>, pub is_late: bool }
+
+// Runs a program in `folder` to its end, or until `seconds` are over. The program gets `input` through a pipe and must read all of it before it answers, as a compiler does. It gives nothing if the program does not start.
+// The time counts until the program has closed its output. It is for a call that may not ask for `std.sys.Process`, and any thread may call it.
+pub fn run_program(path: str, arguments: [str], input: [u8], folder: str, seconds: f64) -> Option<ProgramResult> needs { Rt } {
+    if std.os.target() is .Windows { return win_run_program(path, arguments, input, folder, seconds) }
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    let task = Rt.o(Rt.o(Rt.cls(c"NSTask"), Rt.sel(c"new")), Rt.sel(c"autorelease"))
+    let words = Rt.o(Rt.cls(c"NSMutableArray"), Rt.sel(c"array"))
+    for argument in arguments { Rt.v_o(words, Rt.sel(c"addObject:"), .Some(ns_string(argument))) }
+    Rt.v_o(task, Rt.sel(c"setExecutableURL:"), .Some(file_url(path)))
+    Rt.v_o(task, Rt.sel(c"setCurrentDirectoryURL:"), .Some(file_url(folder)))
+    Rt.v_o(task, Rt.sel(c"setArguments:"), .Some(words))
+    let pipes = [Rt.o(Rt.cls(c"NSPipe"), Rt.sel(c"pipe")), Rt.o(Rt.cls(c"NSPipe"), Rt.sel(c"pipe")), Rt.o(Rt.cls(c"NSPipe"), Rt.sel(c"pipe"))]
+    Rt.v_o(task, Rt.sel(c"setStandardInput:"), .Some(pipes[0]))
+    Rt.v_o(task, Rt.sel(c"setStandardOutput:"), .Some(pipes[1]))
+    Rt.v_o(task, Rt.sel(c"setStandardError:"), .Some(pipes[2]))
+    let error: u64 = 0
+    let end = system_uptime() + seconds
+    if Rt.b_e(task, Rt.sel(c"launchAndReturnError:"), mut error) == 0 { return .None }
+    let writer = Rt.o(pipes[0], Rt.sel(c"fileHandleForWriting"))
+    // A program that ends before it has read everything must not end this one with a signal.
+    let _ = Rt.control_file(file_number(writer), SET_NO_BROKEN_PIPE_SIGNAL, 1, 0, 0, 0, 0, 0, 1)
+    write_input(writer, input, end)
+    let _ = Rt.b_e(writer, Rt.sel(c"closeAndReturnError:"), mut error)
+    let output = std.bytes.Bytes.new()
+    let errors = std.bytes.Bytes.new()
+    let is_late = !read_both(Rt.o(pipes[1], Rt.sel(c"fileHandleForReading")), Rt.o(pipes[2], Rt.sel(c"fileHandleForReading")), mut output, mut errors, end)
+    if is_late { let _ = Rt.signal_process(Rt.u32_of(task, Rt.sel(c"processIdentifier")).to_i32(), END_AT_ONCE) }
+    Rt.v(task, Rt.sel(c"waitUntilExit"))
+    .Some(ProgramResult { status: Rt.u32_of(task, Rt.sel(c"terminationStatus")), output: std.bytes.Bytes.into_vec(move output), errors: std.bytes.Bytes.into_vec(move errors), is_late })
+}
+
+priv fn file_url(path: str) -> Id needs { Rt } { Rt.o_o(Rt.cls(c"NSURL"), Rt.sel(c"fileURLWithPath:"), ns_string(path)) }
+
+priv fn file_number(handle: Id) -> i32 needs { Rt } { Rt.u32_of(handle, Rt.sel(c"fileDescriptor")).to_i32() }
+
+// Writes in small blocks, so that a program that reads nothing cannot hold this one after `end`.
+priv fn write_input(writer: Id, input: [u8], end: f64) needs { Rt } {
+    let error: u64 = 0
+    let at: u64 = 0
+    while at < input.len() && system_uptime() < end {
+        if !wait_for_files([file_number(writer)], WRITABLE, PIPE_WAIT_MILLISECONDS.to_i32()) { continue }
+        let block = input[at..std.num.min(at + PIPE_BLOCK_BYTES, input.len())]
+        let pool = Rt.pool_push()
+        defer Rt.pool_pop(pool)
+        let data = Rt.o(Rt.o_bytes(Rt.o(Rt.cls(c"NSData"), Rt.sel(c"alloc")), Rt.sel(c"initWithBytes:length:"), block, block.len(), 0), Rt.sel(c"autorelease"))
+        // The program has closed its input and wants no more.
+        if Rt.b_oe(writer, Rt.sel(c"writeData:error:"), data, mut error) == 0 { return }
+        at += block.len()
+    }
+}
+
+// A pipe holds little, and a program waits when one is full. So it reads both until the program has closed them. It says false if `end` comes first.
+priv fn read_both(output_handle: Id, error_handle: Id, mut output: std.bytes.Bytes, mut errors: std.bytes.Bytes, end: f64) -> bool needs { Rt } {
+    let (output_file, error_file) = (file_number(output_handle), file_number(error_handle))
+    let is_output_open = true
+    let is_error_open = true
+    while is_output_open || is_error_open {
+        if system_uptime() >= end { return false }
+        let files: Vec<i32> = []
+        if is_output_open { files.push(output_file) }
+        if is_error_open { files.push(error_file) }
+        if !wait_for_input(files, PIPE_WAIT_MILLISECONDS) { continue }
+        if is_output_open && wait_for_input([output_file], 0) { is_output_open = read_available(output_handle, mut output) }
+        if is_error_open && wait_for_input([error_file], 0) { is_error_open = read_available(error_handle, mut errors) }
+    }
+    true
+}
+
+// Says false at the end of the pipe.
+priv fn read_available(handle: Id, mut into: std.bytes.Bytes) -> bool needs { Rt } {
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    let data = Rt.o(handle, Rt.sel(c"availableData"))
+    let count = Rt.u(data, Rt.sel(c"length"))
+    if count == 0 { return false }
+    let bytes: Vec<u8> = Vec.filled(count, 0)
+    let _ = Rt.bytes_at(mut bytes, Rt.u(data, Rt.sel(c"bytes")), count)
+    into.push_bytes(bytes)
+    true
+}

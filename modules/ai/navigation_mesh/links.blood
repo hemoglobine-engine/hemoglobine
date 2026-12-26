@@ -1,0 +1,128 @@
+namespace navigation_mesh
+
+// Kinds of links. `pathfinding.NavAgent.skills` has a place for each one, and a game may use the fourth for itself.
+pub const LADDER: u8 = 0
+pub const JUMP: u8 = 1
+pub const DOOR: u8 = 2
+
+// A way between two places on the mesh that is no walking. It costs its length and `extra_cost`.
+// A door can be such a link between two rooms, which opens and closes at once. As a solid that is enabled and disabled it also blocks people beside it, but then its tiles are built again.
+@derive(Copy) pub struct Link {
+    pub from: math.Vec3
+    pub to: math.Vec3
+    pub kind: u8 = 0
+    pub extra_cost: f32 = 0.0
+    // An agent uses the link if it has at least this skill for the kind.
+    pub required_skill: f32 = 0.0
+    pub is_two_way: bool = true
+    // How far the floor may lie from an end. It is `pathfinding.SearchConfig.start_radius`, with cells of 0.25 m.
+    pub reach: f32 = 1.5
+    // For the game, such as the number of its ladder.
+    pub source_id: u64 = 0
+}
+
+@derive(Copy) struct LinkSlot { link: Link, generation: u32 = 0, is_used: bool = true, is_closed: bool = false, start: Option<Location> = .None, end: Option<Location> = .None }
+
+pub fn NavigationMesh.add_link(mut mesh: NavigationMesh, link: Link) -> u64 {
+    assert link.kind.to_u64() < pathfinding.SKILL_COUNT
+    let slot = mesh.links.len()
+    if mesh.free_links.len() > 0 {
+        slot = mesh.free_links[mesh.free_links.len() - 1].to_u64()
+        mesh.free_links.truncate(mesh.free_links.len() - 1)
+        let generation = mesh.links[slot].generation
+        mesh.links[slot] = LinkSlot { link, generation }
+    } else { mesh.links.push(LinkSlot { link }) }
+    mesh.attach_end(slot, true)
+    mesh.attach_end(slot, false)
+    mesh.change_count += 1
+    mesh.link_id(slot)
+}
+
+fn NavigationMesh.link_id(mesh: NavigationMesh, slot: u64) -> u64 { mesh.links[slot].generation.to_u64() << 32 | slot }
+
+fn NavigationMesh.find_link(mesh: NavigationMesh, id: u64) -> Option<u64> {
+    let slot = id & 0xFFFF_FFFF
+    if slot < mesh.links.len() && mesh.links[slot].is_used && mesh.links[slot].generation.to_u64() == id >> 32 { .Some(slot) } else { .None }
+}
+
+pub fn NavigationMesh.link(mesh: NavigationMesh, id: u64) -> Option<Link> {
+    let slot = mesh.find_link(id) ?? return .None
+    .Some(mesh.links[slot].link)
+}
+
+pub fn NavigationMesh.remove_link(mut mesh: NavigationMesh, id: u64) {
+    let .Some(slot) = mesh.find_link(id) else { return }
+    mesh.detach_end(slot, true)
+    mesh.detach_end(slot, false)
+    mesh.links[slot].is_used = false
+    mesh.links[slot].generation += 1
+    mesh.free_links.push(slot.to_u32())
+    mesh.change_count += 1
+}
+
+pub fn NavigationMesh.set_link_closed(mut mesh: NavigationMesh, id: u64, closed: bool) {
+    let .Some(slot) = mesh.find_link(id) else { return }
+    if mesh.links[slot].is_closed == closed { return }
+    mesh.links[slot].is_closed = closed
+    mesh.change_count += 1
+}
+
+pub fn NavigationMesh.is_link_closed(mesh: NavigationMesh, id: u64) -> bool {
+    let slot = mesh.find_link(id) ?? return true
+    mesh.links[slot].is_closed
+}
+
+// If both ends lie on the mesh. A link of which one end does not is never used.
+pub fn NavigationMesh.is_link_attached(mesh: NavigationMesh, id: u64) -> bool {
+    let slot = mesh.find_link(id) ?? return false
+    mesh.links[slot].start.is_some() && mesh.links[slot].end.is_some()
+}
+
+fn NavigationMesh.can_use_link(mesh: NavigationMesh, agent: pathfinding.NavAgent, slot: u64, forward: bool) -> bool {
+    let link = mesh.links[slot]
+    link.is_used && !link.is_closed && (forward || link.link.is_two_way) && link.start.is_some() && link.end.is_some() && link.link.required_skill <= agent.skills[link.link.kind.to_u64()]
+}
+
+fn Link.cost(link: Link) -> f32 { link.from.distance(link.to) + std.f32.max(link.extra_cost, 0.0) }
+
+priv fn NavigationMesh.attach_end(mut mesh: NavigationMesh, slot: u64, is_start: bool) {
+    let LinkSlot { link, .. } = mesh.links[slot]
+    let found = mesh.find_nearest(if is_start { link.from } else { link.to }, link.reach)
+    if is_start { mesh.links[slot].start = found } else { mesh.links[slot].end = found }
+    let .Some(location) = found else { return }
+    mesh.tiles[location.polygon.tile.to_u64()].link_ends.push(LinkEnd { polygon: location.polygon.polygon, is_start, link: slot.to_u32() })
+}
+
+priv fn NavigationMesh.detach_end(mut mesh: NavigationMesh, slot: u64, is_start: bool) {
+    let end = if is_start { mesh.links[slot].start } else { mesh.links[slot].end }
+    let .Some(location) = end else { return }
+    let tile = location.polygon.tile.to_u64()
+    let left: u64 = 0
+    for k in 0..mesh.tiles[tile].link_ends.len() {
+        let link_end = mesh.tiles[tile].link_ends[k]
+        if link_end.link.to_u64() == slot && link_end.is_start == is_start { continue }
+        mesh.tiles[tile].link_ends[left] = link_end
+        left += 1
+    }
+    mesh.tiles[tile].link_ends.truncate(left)
+    if is_start { mesh.links[slot].start = .None } else { mesh.links[slot].end = .None }
+}
+
+// An end near a tile that was built again can have a nearer floor now, or none.
+fn NavigationMesh.attach_links_again(mut mesh: NavigationMesh) {
+    for slot in 0..mesh.links.len() {
+        if !mesh.links[slot].is_used { continue }
+        for is_start in [true, false] {
+            let link = mesh.links[slot].link
+            if !mesh.is_near_update(geometry.xz(if is_start { link.from } else { link.to }), link.reach) { continue }
+            mesh.detach_end(slot, is_start)
+            mesh.attach_end(slot, is_start)
+        }
+    }
+}
+
+priv fn NavigationMesh.is_near_update(mesh: NavigationMesh, at: math.Vec2, reach: f32) -> bool {
+    let .Some(range) = mesh.tiles_in(at.sub(math.Vec2.splat(reach)), at.add(math.Vec2.splat(reach))) else { return false }
+    for row in range.first_row..range.last_row + 1 { for col in range.first_col..range.last_col + 1 { if mesh.is_updated[row * mesh.grid.cols + col] { return true } } }
+    false
+}

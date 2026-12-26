@@ -5,7 +5,7 @@ const ROWS_PER_BLOCK: u64 = 64
 priv const ROW_FLOATS_PER_BLOCK: u64 = 2048
 priv const ROWS_AT_ONCE: u64 = 8
 
-// Must match `Stand` in shaders/models.metal.
+// Must match `Stand` in shaders/models.slang.
 priv const SIZE_FLOAT: u64 = 13
 
 // 64 instances whose slots follow each other. The row of an instance is its slot, as long as it lives, and the graphics card finds it there too.
@@ -24,6 +24,10 @@ struct InstanceBlock {
     has_new_bone_places: bool = false
     // The rows whose transform or bones differ from those of the last frame.
     moved: u64 = 0
+    // Where a still caster came, went or changed in this frame.
+    still_change: ChangedBox = NO_CHANGE
+    // Where a caster came to rest or began to move in this frame.
+    switch_change: ChangedBox = NO_CHANGE
     // The bounds in the world, one array for each side, because the processor compares eight rows with a plane at once.
     min_x: [f32; 64] = [0.0; 64]
     min_y: [f32; 64] = [0.0; 64]
@@ -48,19 +52,19 @@ struct InstanceBlock {
     priv spare_bones: Vec<f32> = []
 }
 
-// These bits change only with the instance and never with the camera.
-@derive(Copy) struct RowBits { used: u64 = 0, shown: u64 = 0, opaque: u64 = 0, transparent: u64 = 0, casting: u64 = 0, moving: u64 = 0, emissive: u64 = 0, outlined: u64 = 0 }
+// These bits change only with the instance and never with the camera. `lit` says that the instance has a light or a flash of its own, and `emissive` that the instance or a material of its model gives light.
+@derive(Copy) struct RowBits { used: u64 = 0, shown: u64 = 0, opaque: u64 = 0, transparent: u64 = 0, casting: u64 = 0, moving: u64 = 0, emissive: u64 = 0, lit: u64 = 0, outlined: u64 = 0 }
 
-// `seen_change` is the last change that the renderer has read before.
-@derive(Copy) struct FrameUpdate { number: u64, seen_change: u64, eye: math.Vec3, detail_per_meter: f32, has_new_camera: bool }
+// `seen_change` is the last change that the renderer has read before. With `measures_all` also the blocks that nobody has changed measure their distances.
+@derive(Copy) struct FrameUpdate { number: u64, seen_change: u64, eye: math.Vec3, detail_per_meter: f32, has_new_camera: bool, measures_all: bool }
 
-// Must match `Stand` in shaders/models.metal. The transform of the last frame is for the caller.
+// Must match `Stand` in shaders/models.slang. The transform of the last frame is for the caller.
 fn write_instance_row(mut row: [f32], matrix: math.Mat3, center: math.Vec3, instance: ModelInstance, detail: f32, size: f32, bone_reference: u32) {
     write_transform(mut row, matrix, center)
     row[DETAIL_FLOAT] = detail
     row[SIZE_FLOAT] = size
     row[FIRST_BONE_FLOAT] = std.f32.from_bits(bone_reference)
-    row[15] = std.f32.from_bits(instance.tint.pack_with_share(instance.flash_share))
+    row[TINT_FLOAT] = std.f32.from_bits(instance.tint.pack_with_share(instance.flash_share))
     row[16] = instance.opacity
     row[17] = std.f32.max(instance.emissive_strength, 0.0)
     row[18] = std.f32.from_bits(instance.emissive_color.pack())
@@ -92,8 +96,11 @@ fn InstanceBlock.detail(block: InstanceBlock, row: u64) -> f32 { block.rows[row 
 
 fn InstanceBlock.update(mut block: InstanceBlock, number: u64, instances: Instances, entries: [ModelEntry], frame: FrameUpdate) {
     block.end_last_frame(frame.number)
-    if number < instances.changes.of_blocks.len() && instances.changes.of_blocks[number] > frame.seen_change { block.read_changes(number * ROWS_PER_BLOCK, instances, entries, frame) }
-    block.measure_distances(entries, frame)
+    block.still_change = NO_CHANGE
+    block.switch_change = NO_CHANGE
+    let has_changes = number < instances.changes.of_blocks.len() && instances.changes.of_blocks[number] > frame.seen_change
+    if has_changes { block.read_changes(number * ROWS_PER_BLOCK, instances, entries, frame) }
+    if has_changes || frame.measures_all { block.measure_distances(entries, frame) }
 }
 
 // What moved in the last frame stands still in this one, unless its instance changes again.
@@ -114,31 +121,45 @@ priv fn InstanceBlock.end_last_frame(mut block: InstanceBlock, frame_number: u64
 priv fn InstanceBlock.read_changes(mut block: InstanceBlock, first_slot: u64, instances: Instances, entries: [ModelEntry], frame: FrameUpdate) {
     let row_count = std.num.min(instances.slots.len() - first_slot, ROWS_PER_BLOCK)
     let needs_bone_places = false
-    // What the last frame did not show has no motion, wherever it was. Another instance or another model in the same row counts as that too.
+    // A newly visible surface has no motion history. A hidden shadow caster still has
+    // a previous pose, so a change to just its tint must not invalidate its shadow.
     let new_rows: u64 = 0
     for row in 0..row_count {
         if instances.changes.of_slots[first_slot + row] <= frame.seen_change { continue }
         let was_shown = block.bits.shown >> row & 1 == 1
+        let was_used = block.bits.used >> row & 1 == 1
+        let last = block.still_caster(row)
+        let last_mover = block.moving_caster(row)
         block.bits.clear_row(row)
         let slot: view InstanceSlot = instances.slots[first_slot + row]
         if !slot.is_used {
             // No buffer gets the last changes of a removed row, so the next instance in this slot is new for all of them.
             block.changed_at[row] = 0
+            block.still_change.add_difference(last, .None)
             continue
         }
         let entry: view ModelEntry = entries[slot.instance.model.index]
         assert entry.is_loaded && entry.generation == slot.instance.model.generation
-        let is_new = !was_shown || block.generations[row] != slot.generation || block.models[row].to_u64() != slot.instance.model.index
+        let appears = !was_shown && slot.instance.is_visible && slot.instance.opacity > 0.0
+        let is_new = !was_used || appears || block.generations[row] != slot.generation || block.models[row].to_u64() != slot.instance.model.index
         if is_new { new_rows |= 1u64 << row }
         block.generations[row] = slot.generation
         block.read_instance(row, slot.instance, entry.model, frame.number, is_new)
-        if block.bone_counts[row].to_u64() != slot.instance.pose.len() { needs_bone_places = true }
+        let now = block.still_caster(row)
+        block.still_change.add_difference(last, now)
+        block.switch_change.add_switch(last, block.moving_caster(row))
+        block.switch_change.add_switch(last_mover, now)
+        if block.bone_counts[row].to_u64() != slot.instance.pose.len() {
+            needs_bone_places = true
+            if slot.instance.pose.is_empty() { block.still_change.add_difference(.None, now) }
+        }
     }
     if needs_bone_places { new_rows |= block.place_bones(first_slot, row_count, instances, frame.number) }
     for row in 0..row_count {
         if block.changed_at[row] != frame.number || block.bits.used >> row & 1 == 0 { continue }
         let instance: view ModelInstance = instances.slots[first_slot + row].instance
         block.read_pose(row, instance.pose, entries[instance.model.index].model.center, new_rows >> row & 1 == 1)
+        if !instance.pose.is_empty() && (block.moved | new_rows) >> row & 1 == 1 { block.still_change.add_difference(.None, block.still_caster(row)) }
     }
     block.box_min = math.Vec3.splat(std.f32.INFINITY)
     block.box_max = math.Vec3.splat(-std.f32.INFINITY)
@@ -158,7 +179,28 @@ priv fn RowBits.clear_row(mut bits: RowBits, row: u64) {
     bits.casting &= others
     bits.moving &= others
     bits.emissive &= others
+    bits.lit &= others
     bits.outlined &= others
+}
+
+priv fn transformed_half_size(matrix: math.Mat3, half: math.Vec3) -> math.Vec3 {
+    matrix.x_axis.abs().scale(half.x).add(matrix.y_axis.abs().scale(half.y)).add(matrix.z_axis.abs().scale(half.z))
+}
+
+// The shader moves each vertex with exactly one bone, then with the instance.
+// Enclose the model box under each of those transforms. This costs one box per bone
+// when a row changes, irrespective of vertex count and number of views.
+priv fn posed_reach(matrix: math.Mat3, center: math.Vec3, half: math.Vec3, pose: [skeleton.BoneTransform]) -> math.Vec3 {
+    let reach = math.Vec3.ZERO
+    // At the last level the vertices can also shrink to the model origin.
+    let extent = half.max(center.abs())
+    for bone in pose {
+        let turn = bone.rotation.to_mat3()
+        let shift = bone.position.add(turn.mul_vec3(center)).sub(center)
+        let axes = math.Mat3.from_cols(matrix.mul_vec3(turn.x_axis), matrix.mul_vec3(turn.y_axis), matrix.mul_vec3(turn.z_axis))
+        reach = reach.max(matrix.mul_vec3(shift).abs().add(transformed_half_size(axes, extent)))
+    }
+    reach
 }
 
 priv fn InstanceBlock.read_instance(mut block: InstanceBlock, row: u64, instance: ModelInstance, model: models.Model, frame_number: u64, is_new: bool) {
@@ -170,9 +212,7 @@ priv fn InstanceBlock.read_instance(mut block: InstanceBlock, row: u64, instance
     let length = model.longest_side() * size
     let is_posed = instance.pose.len() > 0
     let half = model.bounds_max.sub(model.center)
-    let reach = if is_posed { math.Vec3.new(length, length, length).scale(0.6) } else {
-        matrix.x_axis.abs().scale(half.x).add(matrix.y_axis.abs().scale(half.y)).add(matrix.z_axis.abs().scale(half.z))
-    }
+    let reach = if is_posed { posed_reach(matrix, model.center, half, instance.pose) } else { transformed_half_size(matrix, half) }
     let low = center.sub(reach)
     let high = center.add(reach)
     block.min_x[row] = low.x
@@ -207,8 +247,9 @@ priv fn InstanceBlock.read_instance(mut block: InstanceBlock, row: u64, instance
     if !instance.is_visible || !(instance.opacity > 0.0) { return }
     block.bits.shown |= bit
     if instance.opacity >= 1.0 { block.bits.opaque |= bit }
-    if instance.opacity < 1.0 || !model.panes.is_empty() { block.bits.transparent |= bit }
-    if instance.emissive_strength > 0.0 || instance.flash_share > 0.0 { block.bits.emissive |= bit }
+    if instance.opacity < 1.0 || !model.panes.is_empty() || shows_through(model) { block.bits.transparent |= bit }
+    if instance.emissive_strength > 0.0 || instance.flash_share > 0.0 { block.bits.lit |= bit }
+    if block.bits.lit & bit != 0 || has_emission(model) { block.bits.emissive |= bit }
     if instance.outline.is_some() { block.bits.outlined |= bit }
 }
 
@@ -319,8 +360,9 @@ priv fn RowBits.select(bits: RowBits, draw_filter: DrawFilter) -> u64 {
         .Emissive => bits.opaque & bits.emissive
         .Outlined => bits.outlined
         .Transparent(_) => bits.transparent
-        .StaticCaster | .AnyCaster | .CasterNear(_, _, _) => bits.casting
-        .DynamicCaster => bits.casting & bits.moving
+        .StaticCaster | .AnyCaster => bits.casting
+        .StaticCasterNear(_, _, _) => bits.casting & ~bits.moving
+        .DynamicCaster | .DynamicCasterNear(_, _, _) => bits.casting & bits.moving
     }
 }
 
@@ -345,17 +387,19 @@ priv fn InstanceBlock.takes(block: InstanceBlock, row: u64, view: CullView) -> b
     match view.draw_filter {
         .StaticCaster => !is_sharp
         .DynamicCaster => is_sharp
-        .CasterNear(at, reach, holder) => (block.owner_ids[row] == 0 || block.owner_ids[row] != holder) && at.sub(at.max(block.low(row)).min(block.high(row))).length_sq() <= reach * reach
+        .StaticCasterNear(at, reach, holder) | .DynamicCasterNear(at, reach, holder) => (block.owner_ids[row] == 0 || block.owner_ids[row] != holder) && at.sub(at.max(block.low(row)).min(block.high(row))).length_sq() <= reach * reach
         .Visible | .Emissive | .Outlined | .Transparent(_) | .AnyCaster => true
     }
 }
 
 const NO_HEIGHTS: shadows.HeightRange = shadows.HeightRange { min: std.f32.INFINITY, max: -std.f32.INFINITY }
 
-fn InstanceBlock.static_height_range(block: InstanceBlock, center: math.Vec3, radius: f32) -> shadows.HeightRange {
-    let heights = NO_HEIGHTS
+// Widens the heights that other blocks have already. Most blocks lie within them, and then nobody looks at their rows.
+fn InstanceBlock.widen_heights(block: InstanceBlock, center: math.Vec3, radius: f32, known: shadows.HeightRange) -> shadows.HeightRange {
+    let heights = known
     let rest = block.drawn & block.bits.shown & ~block.bits.moving
-    if rest == 0 || flat_distance(center, block.box_min, block.box_max) > radius { return heights }
+    let is_within = block.box_min.y >= known.min && block.box_max.y <= known.max
+    if rest == 0 || is_within || flat_distance(center, block.box_min, block.box_max) > radius { return heights }
     while rest != 0 {
         let row = rest.trailing_zeros()
         rest &= rest - 1
@@ -370,20 +414,21 @@ priv fn flat_distance(center: math.Vec3, low: math.Vec3, high: math.Vec3) -> f32
     math.Vec2.new(nearest.x - center.x, nearest.z - center.z).length()
 }
 
-// Writes the rows that have changed after the frame `written`, so that the buffer holds the same as this block. Only the detail of a row follows the camera, so a row that stays gets this one number when the camera has moved.
+// Writes the rows that have changed after the frame `written`, so that the buffer holds the same as this block. The detail of each row follows the camera, so after a move all rows go in one copy, which costs less than a call for each of them.
 fn InstanceBlock.write_rows(block: InstanceBlock, number: u64, buffer: platform.Buffer, written: u64, has_new_details: bool) needs { platform.Rt } {
-    if block.last_change <= written && !has_new_details { return }
+    if has_new_details {
+        let row_count = ROWS_PER_BLOCK - block.bits.used.leading_zeros()
+        buffer.write_f32(number * ROW_FLOATS_PER_BLOCK * 4, block.rows[0..row_count * models.INSTANCE_STRIDE])
+        return
+    }
+    if block.last_change <= written { return }
     let rest = block.bits.used
     while rest != 0 {
         let row = rest.trailing_zeros()
         rest &= rest - 1
+        if block.changed_at[row] <= written { continue }
         let first = row * models.INSTANCE_STRIDE
-        let offset = (number * ROW_FLOATS_PER_BLOCK + first) * 4
-        if block.changed_at[row] > written {
-            buffer.write_f32(offset, block.rows[first..first + models.INSTANCE_STRIDE])
-        } else if has_new_details {
-            buffer.write_f32(offset + DETAIL_FLOAT * 4, block.rows[first + DETAIL_FLOAT..first + DETAIL_FLOAT + 1])
-        }
+        buffer.write_f32((number * ROW_FLOATS_PER_BLOCK + first) * 4, block.rows[first..first + models.INSTANCE_STRIDE])
     }
 }
 

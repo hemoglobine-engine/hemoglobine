@@ -1,0 +1,82 @@
+namespace platform
+
+// Unlike uploads at resource creation, these copies have a place among the
+// draws of this frame, including when a worker records them out of order.
+fn copy_vulkan_buffer(recorder: u64, source: Id, from: u64, destination: Id, to: u64, bytes: u64) needs { Rt } {
+    record_ready_barrier(recorder, BARRIER_OF_ALL_WORK)
+    let area = put_data(recorder, VkBufferCopy { src_offset: from, dst_offset: to, size: bytes })
+    record(recorder, COPY_BUFFER, VulkanBuffer.of(source).buffer, VulkanBuffer.of(destination).buffer, 1, area)
+}
+
+priv fn VulkanTexture.layers(texture: VulkanTexture, level: u64, count: u64) -> VkImageSubresourceLayers {
+    VkImageSubresourceLayers {
+        aspect_mask: texture.aspect, mip_level: texture.first_level + level.to_u32(), base_array_layer: texture.first_slice
+        layer_count: if texture.is_volume != 0 { 1 } else { count.to_u32() }
+    }
+}
+
+fn copy_vulkan_texture(recorder: u64, from: TextureRef, to: TextureRef) needs { Rt } {
+    assert from.format == to.format && from.w == to.w && from.h == to.h && from.levels == to.levels && from.samples == to.samples
+    let source = VulkanTexture.of(from.id)
+    let destination = VulkanTexture.of(to.id)
+    let layout = VK_IMAGE_LAYOUT_GENERAL.to_u64()
+    record_ready_barrier(recorder, BARRIER_OF_ALL_WORK)
+    for level in 0..from.levels {
+        let count = from.slice_count(level)
+        let size = from.level_size(level)
+        assert count == to.slice_count(level)
+        let area = VkImageCopy {
+            src_subresource: source.layers(level, count), dst_subresource: destination.layers(level, count)
+            extent: VkExtent3D { width: size.w.to_u32(), height: size.h.to_u32(), depth: size.d.to_u32() }
+        }
+        record(recorder, COPY_IMAGE, source.image, layout, destination.image, layout, 1, put_data(recorder, area))
+    }
+}
+
+priv fn offsets(size: Extent) -> TwoOffsets { TwoOffsets { second: VkOffset3D { x: size.w.to_i32(), y: size.h.to_i32(), z: size.d.to_i32() } } }
+
+fn generate_vulkan_mipmaps(recorder: u64, texture: TextureRef) needs { Rt } {
+    if texture.levels <= 1 { return }
+    let image = VulkanTexture.of(texture.id)
+    let layout = VK_IMAGE_LAYOUT_GENERAL.to_u64()
+    let filter = if texture.format is .R32U | .Depth32F { VK_FILTER_NEAREST } else { VK_FILTER_LINEAR }
+    record_ready_barrier(recorder, BARRIER_OF_ALL_WORK)
+    for level in 1..texture.levels {
+        if level > 1 { record_ready_barrier(recorder, BARRIER_OF_COPIES) }
+        let area = VkImageBlit {
+            src_subresource: image.layers(level - 1, texture.slice_count(level - 1)), src_offsets: offsets(texture.level_size(level - 1))
+            dst_subresource: image.layers(level, texture.slice_count(level)), dst_offsets: offsets(texture.level_size(level))
+        }
+        record(recorder, BLIT_IMAGE, image.image, layout, image.image, layout, 1, put_data(recorder, area), filter.to_u64())
+    }
+}
+
+// Pack the slices again so even one-byte textures have a whole-word offset.
+// The frame's open work keeps this staging allocation alive through submission.
+fn upload_vulkan_texture(recorder: u64, destination: TextureRef, data: [u8], parts: [TextureUpload]) needs { Rt } {
+    let device = load_struct<VulkanDevice>(word_at(recorder + OWNER_AT))
+    let image = VulkanTexture.of(destination.id)
+    let format = destination.format
+    let alignment = std.num.max(4, format.bytes_per_block())
+    let total: u64 = 0
+    for part in parts {
+        assert destination.has_place(part.to)
+        let size = destination.level_size(part.to.level)
+        let bytes = format.image_bytes(size.w, size.h)
+        assert part.offset % format.bytes_per_block() == 0 && part.offset + bytes <= data.len()
+        total += round_up(bytes, alignment)
+    }
+    let staging = device.create_vulkan_buffer(total, .Staging, false)
+    let buffer = VulkanBuffer.of(staging.id).buffer
+    let offset: u64 = 0
+    record_ready_barrier(recorder, BARRIER_OF_ALL_WORK)
+    for part in parts {
+        let size = destination.level_size(part.to.level)
+        let bytes = format.image_bytes(size.w, size.h)
+        let _ = Rt.copy_bytes(staging.address + offset, data[part.offset..part.offset + bytes], bytes)
+        let area = TextureArea { level: part.to.level, slice: part.to.slice, w: size.w, h: size.h }
+        record(recorder, COPY_BUFFER_TO_IMAGE, buffer, image.image, VK_IMAGE_LAYOUT_GENERAL.to_u64(), 1, put_data(recorder, image.copy_of(area, offset)))
+        offset += round_up(bytes, alignment)
+    }
+    staging.free()
+}

@@ -1,0 +1,113 @@
+namespace flat_renderer
+
+// The widest circle, as a share of the height of the picture: its radius goes up to 5 % (Unity, "Post Processing Stack" 2, DepthOfField.cs, `CalculateMaxCoCRadius`). A wider one has too few samples.
+priv const LARGEST_SPREAD: f32 = 0.05
+// Limits that only keep a division by 0 away: how far the focus lies in front of the lens in meters, the f-stop, and the film in millimeters. The f-stop is that of the same file, and the other two have no source.
+priv const LEAST_FOCUS_GAP: f32 = 0.001
+priv const LEAST_F_STOP: f32 = 0.05
+priv const LEAST_SENSOR_HEIGHT: f32 = 1.0
+
+// The passes of `DepthOfField`. shaders/flat_renderer_depth_of_field.slang says how they work.
+struct DepthOfFieldPasses {
+    priv half_pipeline: platform.Pipeline
+    priv tile_pipeline: platform.Pipeline
+    priv near_tile_pipeline: platform.Pipeline
+    priv soften_pipeline: platform.Pipeline
+    priv gather_pipeline: platform.Pipeline
+    priv clean_pipeline: platform.Pipeline
+    priv join_pipeline: platform.Pipeline
+    priv textures: Option<LensTextures> = .None
+}
+
+// `far` and `near` are gathered first and then cleaned. All but `picture` have half of its size, and the tiles are much smaller.
+priv struct LensTextures {
+    half: platform.Texture
+    softened: platform.Texture
+    tiles: platform.Texture
+    near_tiles: platform.Texture
+    gathered_far: platform.Texture
+    gathered_near: platform.Texture
+    far: platform.Texture
+    near: platform.Texture
+    picture: platform.Texture
+}
+
+fn DepthOfFieldPasses.new(gpu: platform.Gpu, library: platform.ShaderLibrary) -> DepthOfFieldPasses needs { platform.Rt } fails { platform.GpuError } {
+    let color = SCENE_COLOR_FORMAT
+    DepthOfFieldPasses {
+        half_pipeline: fullscreen_pipeline(gpu, library, "half_size_fs", [color])?, tile_pipeline: fullscreen_pipeline(gpu, library, "tile_spread_fs", [.Rg16F])?
+        near_tile_pipeline: fullscreen_pipeline(gpu, library, "near_spread_fs", [.Rg16F])?, soften_pipeline: fullscreen_pipeline(gpu, library, "softened_fs", [color])?
+        gather_pipeline: fullscreen_pipeline(gpu, library, "gathered_fs", [color, color])?, clean_pipeline: fullscreen_pipeline(gpu, library, "without_dots_fs", [color, color])?
+        join_pipeline: fullscreen_pipeline(gpu, library, "depth_of_field_fs", [color])?
+    }
+}
+
+// The radius of the widest circle in pixels of the half picture, and the side of a tile, which no circle leaves by more than one tile.
+priv fn largest_spread(half_height: u64) -> f32 { std.f32.max(half_height.to_f32() * LARGEST_SPREAD, 1.0) }
+priv fn lens_tile_size(half_height: u64) -> u64 { std.f32.ceil(largest_spread(half_height)).to_u64() }
+
+fn DepthOfFieldPasses.resize(mut passes: DepthOfFieldPasses, gpu: platform.Gpu, width: u64, height: u64) needs { platform.Rt } {
+    if passes.textures is .Some(textures) && textures.picture.w == width && textures.picture.h == height { return }
+    passes.free_textures()
+    let (w, h) = (half_of(width), half_of(height))
+    let tile_size = lens_tile_size(h)
+    let (columns, rows) = (tiles_along(w, tile_size), tiles_along(h, tile_size))
+    passes.textures = .Some(LensTextures {
+        half: lens_target(gpu, w, h), softened: lens_target(gpu, w, h), tiles: gpu.create_texture(.Rg16F, columns, rows, true, false, .Private), near_tiles: gpu.create_texture(.Rg16F, columns, rows, true, false, .Private)
+        gathered_far: lens_target(gpu, w, h), gathered_near: lens_target(gpu, w, h), far: lens_target(gpu, w, h), near: lens_target(gpu, w, h), picture: lens_target(gpu, width, height)
+    })
+}
+
+priv fn lens_target(gpu: platform.Gpu, w: u64, h: u64) -> platform.Texture needs { platform.Rt } { gpu.create_texture(SCENE_COLOR_FORMAT, w, h, true, false, .Private) }
+
+fn DepthOfFieldPasses.free_textures(mut passes: DepthOfFieldPasses) needs { platform.Rt } {
+    let .Some(taken) = passes.textures.take() else { return }
+    let LensTextures { half, softened, tiles, near_tiles, gathered_far, gathered_near, far, near, picture } = move taken
+    half.free()
+    softened.free()
+    tiles.free()
+    near_tiles.free()
+    gathered_far.free()
+    gathered_near.free()
+    far.free()
+    near.free()
+    picture.free()
+}
+
+fn DepthOfFieldPasses.picture(passes: DepthOfFieldPasses) -> Option<platform.TextureRef> { if passes.textures is .Some(textures) { .Some(textures.picture.as_ref()) } else { .None } }
+
+// For a thin lens a point at the distance d makes a circle with the diameter f / N * f * |d - s| / (d * (s - f)) on the film, where f is the focal length, N the f-stop and s the distance of the focus. Without end only f / N * f / (s - f) stays.
+priv fn DepthOfField.lens_data(settings: DepthOfField, view: camera.View, half_height: u64) -> LensData {
+    let film_height = std.f32.max(settings.sensor_height, LEAST_SENSOR_HEIGHT) / 1000.0
+    let focal_length = if settings.focal_length is .Some(millimeters) { millimeters / 1000.0 } else { film_height * 0.5 / view.cam.tan_half_fov }
+    let focus_distance = std.f32.max(settings.focus_distance, focal_length + LEAST_FOCUS_GAP)
+    let farthest_circle = focal_length * focal_length / (std.f32.max(settings.f_stop, LEAST_F_STOP) * (focus_distance - focal_length))
+    LensData {
+        focus_distance, farthest_spread: farthest_circle * 0.5 / film_height * half_height.to_f32(), largest_spread: largest_spread(half_height), tile_size: lens_tile_size(half_height).to_f32()
+    }
+}
+
+fn DepthOfFieldPasses.draw(passes: DepthOfFieldPasses, frame: platform.Frame, view: camera.View, settings: DepthOfField, depth: platform.TextureRef, light: platform.TextureRef) needs { platform.Rt } {
+    let .Some(textures) = passes.textures else { return }
+    let lens = settings.lens_data(view, textures.half.h)
+    let (softened, near_tiles) = (textures.softened.as_ref(), textures.near_tiles.as_ref())
+    // The order of the textures is that of the slots in shaders/flat_renderer_depth_of_field.slang.
+    draw_lens_pass(frame, passes.half_pipeline, view, lens, [textures.half.as_ref()], [depth, light], "lens, half size")
+    draw_lens_pass(frame, passes.tile_pipeline, view, lens, [textures.tiles.as_ref()], [textures.half.as_ref()], "lens, tiles")
+    draw_lens_pass(frame, passes.near_tile_pipeline, view, lens, [near_tiles], [textures.tiles.as_ref()], "lens, near tiles")
+    draw_lens_pass(frame, passes.soften_pipeline, view, lens, [softened], [textures.half.as_ref(), near_tiles], "lens, soften")
+    draw_lens_pass(frame, passes.gather_pipeline, view, lens, [textures.gathered_far.as_ref(), textures.gathered_near.as_ref()], [softened, near_tiles], "lens, gather")
+    draw_lens_pass(frame, passes.clean_pipeline, view, lens, [textures.far.as_ref(), textures.near.as_ref()], [textures.gathered_far.as_ref(), textures.gathered_near.as_ref()], "lens, clean")
+    draw_lens_pass(frame, passes.join_pipeline, view, lens, [textures.picture.as_ref()], [depth, light, textures.far.as_ref(), textures.near.as_ref()], "lens, join")
+}
+
+priv fn draw_lens_pass(frame: platform.Frame, pipeline: platform.Pipeline, view: camera.View, lens: LensData, to: [platform.TextureRef], from: [platform.TextureRef], name: str) needs { platform.Rt } {
+    let first = platform.ColorTarget { texture: to[0], clear_color: .Some(NOTHING) }
+    let pass = if to.len() == 1 { frame.begin_pass([first], .None, .None, name) } else { frame.begin_pass([first, platform.ColorTarget { texture: to[1], clear_color: .Some(NOTHING) }], .None, .None, name) }
+    pass.set_pipeline(pipeline)
+    for i in 0..from.len() { pass.set_fragment_texture(i, from[i]) }
+    pass.set_fragment_data(0, view.constants)
+    pass.set_fragment_value(LENS_SLOT, lens)
+    set_output_size(pass, to[0])
+    shader_library.draw_fullscreen(move pass)
+}

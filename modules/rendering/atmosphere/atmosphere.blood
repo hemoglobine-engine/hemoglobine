@@ -1,0 +1,115 @@
+namespace atmosphere
+
+// The numbers of `[numthreads]` in shaders/atmosphere_tables.slang.
+priv const TABLE_GROUP: platform.Extent = platform.Extent { w: 8, h: 8 }
+priv const COLORS_GROUP: platform.Extent = platform.Extent { w: 16, h: 16 }
+// Slots of shaders/atmosphere_tables.slang.
+priv const COLORS_SLOT: u64 = 1
+priv const MULTIPLE_SCATTERING_SLOT: u64 = 2
+priv const OUTPUT_SLOT: u64 = 0
+priv const VOLUME_OUTPUT_SLOT: u64 = 1
+// Four colours, as `SkyData` of the module skylight holds them.
+priv const COLORS_BYTES: u64 = 64
+
+// The tables of the sky: how much light the air lets through, what it throws around more than once, the sky around the camera, the haze in front of the camera, and the colours for the light of the sky.
+pub struct Atmosphere {
+    priv clouds: Clouds
+    priv transmittance: platform.Texture
+    priv multiple_scattering: platform.Texture
+    sky_view: platform.Texture
+    priv haze: platform.Texture
+    priv colors: platform.PrivateBuffer
+    priv transmittance_pipeline: platform.ComputePipeline
+    priv multiple_scattering_pipeline: platform.ComputePipeline
+    priv sky_view_pipeline: platform.ComputePipeline
+    priv haze_pipeline: platform.ComputePipeline
+    priv colors_pipeline: platform.ComputePipeline
+    priv data: Option<AirData> = .None
+    // The first two tables hold the air of this haze. They depend on nothing else.
+    priv made_for: Option<f32> = .None
+    priv has_new_haze: bool = false
+}
+
+pub fn Atmosphere.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Atmosphere needs { platform.Rt } fails { platform.GpuError } {
+    let library = shaders.library("atmosphere_tables")?
+    let transmittance_pipeline = gpu.create_compute_pipeline(library, "transmittance_cs")?
+    let multiple_scattering_pipeline = gpu.create_compute_pipeline(library, "multiple_scattering_cs")?
+    let sky_view_pipeline = gpu.create_compute_pipeline(library, "sky_view_cs")?
+    let haze_pipeline = gpu.create_compute_pipeline(library, "haze_cs")?
+    let colors_pipeline = gpu.create_compute_pipeline(library, "sky_colors_cs")?
+    Atmosphere {
+        clouds: Clouds.new(gpu, shaders)?
+        transmittance: new_table(gpu, TRANSMITTANCE_SIZE), multiple_scattering: new_table(gpu, MULTIPLE_SCATTERING_SIZE), sky_view: new_table(gpu, SKY_VIEW_SIZE)
+        haze: gpu.create_texture_with(platform.TextureDescriptor { format: .Rgba16F, w: HAZE_SIZE, h: HAZE_SIZE, shape: .Volume(HAZE_SIZE), shader_write: true })
+        colors: gpu.create_private_buffer(COLORS_BYTES), transmittance_pipeline, multiple_scattering_pipeline, sky_view_pipeline, haze_pipeline, colors_pipeline
+    }
+}
+
+fn new_table(gpu: platform.Gpu, size: [u64]) -> platform.Texture needs { platform.Rt } { gpu.create_texture_with(platform.TextureDescriptor { format: .Rgba16F, w: size[0], h: size[1], shader_write: true }) }
+
+// Once in each frame, before anything records. Without data the sky has no air, and nothing is computed.
+pub fn Atmosphere.prepare(mut atmosphere: Atmosphere, data: Option<AirData>, gpu: platform.Gpu, view: camera.View, air: Option<LitAir>, cover: f32) needs { platform.Rt } {
+    atmosphere.clouds.prepare(gpu, view, air, cover)
+    atmosphere.data = data
+    let .Some(air) = data else { return }
+    let haze = std.simd.f32x4.to_array(air.sun_light)[3]
+    atmosphere.has_new_haze = atmosphere.made_for != .Some(haze)
+    atmosphere.made_for = .Some(haze)
+}
+
+pub fn Atmosphere.is_on(atmosphere: Atmosphere) -> bool { atmosphere.data.is_some() }
+
+pub fn Atmosphere.dispatch_count(atmosphere: Atmosphere) -> u64 { if atmosphere.has_new_haze { 5 } else { 3 } }
+
+// What `record` writes and a later pass reads: the sky, the haze, what comes through the air, and the colours.
+pub fn Atmosphere.resources(atmosphere: Atmosphere) -> [platform.ResourceId; 4] {
+    [atmosphere.sky_view.as_ref().resource_id(), atmosphere.haze.as_ref().resource_id(), atmosphere.transmittance.as_ref().resource_id(), atmosphere.colors.as_ref().resource_id()]
+}
+
+// The pass has to be `Serial`, because each table reads the ones before it.
+pub fn Atmosphere.record(atmosphere: Atmosphere, pass: platform.ComputePass, view: camera.View) needs { platform.Rt } {
+    let .Some(air) = atmosphere.data else { return }
+    pass.set_data(camera.VIEW_SLOT, view.constants)
+    pass.set_value(AIR_SLOT, air)
+    if atmosphere.has_new_haze {
+        atmosphere.fill_table(pass, atmosphere.transmittance_pipeline, atmosphere.transmittance)
+        pass.set_texture(TRANSMITTANCE_SLOT, atmosphere.transmittance)
+        atmosphere.fill_table(pass, atmosphere.multiple_scattering_pipeline, atmosphere.multiple_scattering)
+    }
+    pass.set_texture(TRANSMITTANCE_SLOT, atmosphere.transmittance)
+    pass.set_texture(MULTIPLE_SCATTERING_SLOT, atmosphere.multiple_scattering)
+    atmosphere.fill_table(pass, atmosphere.sky_view_pipeline, atmosphere.sky_view)
+    pass.set_texture(SKY_VIEW_SLOT, atmosphere.sky_view)
+    pass.set_buffer(COLORS_SLOT, atmosphere.colors, 0)
+    pass.set_pipeline(atmosphere.colors_pipeline)
+    pass.dispatch_groups(platform.Extent { w: 1 }, COLORS_GROUP)
+    pass.set_pipeline(atmosphere.haze_pipeline)
+    pass.set_texture(VOLUME_OUTPUT_SLOT, atmosphere.haze)
+    // Each thread walks through all layers behind its pixel.
+    pass.dispatch_threads(platform.Extent { w: HAZE_SIZE, h: HAZE_SIZE }, TABLE_GROUP)
+}
+
+priv fn Atmosphere.fill_table(atmosphere: Atmosphere, pass: platform.ComputePass, pipeline: platform.ComputePipeline, table: platform.Texture) needs { platform.Rt } {
+    pass.set_pipeline(pipeline)
+    pass.set_texture(OUTPUT_SLOT, table)
+    pass.dispatch_threads(platform.Extent { w: table.w, h: table.h }, TABLE_GROUP)
+}
+
+// For each pass whose shaders look at the sky or at something in the haze. The tables have to be there also without an air.
+pub fn Atmosphere.bind(atmosphere: Atmosphere, pass: platform.RenderPass) needs { platform.Rt } {
+    pass.set_fragment_texture(CLOUD_VIEW_SLOT, atmosphere.cloud_view())
+    pass.set_fragment_texture(CLOUD_SHADOW_SLOT, atmosphere.cloud_shadows())
+    pass.set_fragment_value(AIR_SLOT, atmosphere.data ?? NO_AIR)
+    pass.set_fragment_texture(SKY_VIEW_SLOT, atmosphere.sky_view)
+    pass.set_fragment_texture(HAZE_SLOT, atmosphere.haze)
+    pass.set_fragment_texture(TRANSMITTANCE_SLOT, atmosphere.transmittance)
+}
+
+pub fn Atmosphere.bind_vertex(atmosphere: Atmosphere, pass: platform.RenderPass) needs { platform.Rt } {
+    pass.set_vertex_value(AIR_SLOT, atmosphere.data ?? NO_AIR)
+    pass.set_vertex_texture(CLOUD_VIEW_SLOT, atmosphere.cloud_view())
+    pass.set_vertex_texture(TRANSMITTANCE_SLOT, atmosphere.transmittance)
+}
+
+// The colours of the sky as the graphics card has measured them, laid out as `SkyData` of the module skylight.
+pub fn Atmosphere.colors(atmosphere: Atmosphere) -> platform.BufferRef { atmosphere.colors.as_ref() }

@@ -1,0 +1,230 @@
+namespace behavior_tree
+
+fn Agent.begin_plan_step(mut agent: Agent, plan: Plan, seconds: f32) {
+    agent.time += seconds.to_f64()
+    agent.is_time_over = agent.time >= agent.next_time
+    let changed = agent.board.take_changes() & plan.watched_keys
+    if changed != 0 { agent.find_checks(plan, changed) }
+    for i in 0..agent.resting.len() { agent.begin(plan, agent.resting[i] + 1) }
+    agent.resting.clear()
+    if agent.statuses[0] != .Running { agent.begin(plan, 0) }
+}
+
+// First what has changed on the blackboard, then what the game has reported, then the times that are over, and at last the nodes that begin. So an action begins only if nothing else ends it in the same step.
+fn Agent.advance(mut agent: Agent, plan: Plan) -> Option<Step> {
+    loop {
+        if agent.stopped.try_remove(0) is .Some(task) { return .Some(.Stop(task)) }
+        if agent.checks.try_pop() is .Some(check) {
+            if agent.run_check(plan, check) is .Some(node) { return .Some(.Test(node)) }
+            continue
+        }
+        // The node that has asked the game gets its answer before anything else happens.
+        if agent.asked.is_none() {
+            if agent.reports.try_remove(0) is .Some(report) {
+                agent.finish(plan, report.node, if report.outcome == .Succeeded { .Succeeded } else { .Failed }, .Reported)
+                continue
+            }
+            if agent.is_time_over {
+                agent.is_time_over = false
+                agent.run_timers(plan)
+                continue
+            }
+        }
+        let work = agent.agenda.try_pop() ?? return .None
+        match work {
+            .Enter(n) => if agent.enter(plan, n) is .Some(step) { return .Some(step) }
+            .EnterInTurn(child) => {
+                if agent.statuses[plan.nodes[child].parent] != .Running { continue }
+                if plan.nodes[child].next_sibling != NONE { agent.agenda.push(.EnterInTurn(plan.nodes[child].next_sibling)) }
+                agent.begin(plan, child)
+            }
+        }
+    }
+}
+
+// The node runs from now on, and it does its first work when its turn comes.
+fn Agent.begin(mut agent: Agent, plan: Plan, n: u64) {
+    let node = plan.nodes[n]
+    agent.statuses[n] = .Running
+    match node.rule {
+        .TimeLimit { seconds } | .Wait { seconds } => agent.start_timer(node.slot, seconds)
+        .Repeat { .. } => agent.slots[node.slot] = 0.0
+        _ => {}
+    }
+    agent.note(n, .Running, .None)
+    agent.agenda.push(.Enter(n))
+}
+
+priv fn Agent.start_timer(mut agent: Agent, slot: u64, seconds: f32) {
+    agent.slots[slot] = agent.time + seconds.to_f64()
+    agent.next_time = std.f64.min(agent.next_time, agent.slots[slot])
+}
+
+priv fn Agent.reset_children(mut agent: Agent, plan: Plan, n: u64) {
+    let child = n + 1
+    while child != NONE {
+        agent.statuses[child] = .Idle
+        child = plan.nodes[child].next_sibling
+    }
+}
+
+priv fn Agent.enter(mut agent: Agent, plan: Plan, n: u64) -> Option<Step> {
+    if agent.statuses[n] != .Running { return .None }
+    let node = plan.nodes[n]
+    match node.rule {
+        .Action => {
+            agent.last_run += 1
+            let task = Task { node: n, run: agent.last_run }
+            agent.tasks.push(task)
+            return .Some(.Start(task))
+        }
+        .Wait { .. } => {}
+        .Compare { .. } | .Condition { .. } | .Cooldown { .. } => {
+            let .Some(is_open) = agent.test(plan, n) else {
+                agent.agenda.push(.Enter(n))
+                return .Some(.Test(n))
+            }
+            if !is_open { agent.finish(plan, n, .Blocked, agent.why_closed(plan, n)) } else if node.end == n + 1 { agent.finish(plan, n, .Succeeded, .None) } else { agent.begin(plan, n + 1) }
+        }
+        .RandomSequence | .RandomSelector => {
+            agent.reset_children(plan, n)
+            let _ = agent.begin_random_child(plan, n)
+        }
+        .UtilitySelector { .. } => {
+            agent.reset_children(plan, n)
+            if !agent.begin_best_child(plan, n) { agent.finish(plan, n, .Failed, .NothingLeft) }
+        }
+        .Parallel { .. } => {
+            agent.reset_children(plan, n)
+            agent.agenda.push(.EnterInTurn(n + 1))
+        }
+        .Sequence | .Selector | .Invert | .Repeat { .. } | .TimeLimit { .. } => agent.begin(plan, n + 1)
+    }
+    .None
+}
+
+// Ends a node, and each node above it that ends with it.
+fn Agent.finish(mut agent: Agent, plan: Plan, n: u64, status: Status, cause: Cause) {
+    let (at, result, why) = (n, status, cause)
+    loop {
+        agent.statuses[at] = result
+        agent.note(at, result, why)
+        let parent = plan.nodes[at].parent
+        if parent == NONE { return }
+        let .Some((next_result, next_why)) = agent.finish_child(plan, parent, at, result) else { return }
+        at = parent
+        result = next_result
+        why = next_why
+    }
+}
+
+// Goes on after a child. It gives how the node itself went if this was its end.
+priv fn Agent.finish_child(mut agent: Agent, plan: Plan, n: u64, child: u64, result: Status) -> Option<(Status, Cause)> {
+    let node = plan.nodes[n]
+    let has_succeeded = result == .Succeeded
+    let failure: (Status, Cause) = (.Failed, .Child(child))
+    let success: (Status, Cause) = (.Succeeded, .None)
+    match node.rule {
+        .Sequence | .Selector => {
+            let ends = has_succeeded == (node.rule is .Selector)
+            let next = plan.nodes[child].next_sibling
+            if ends || next == NONE { return .Some(if has_succeeded { success } else { failure }) }
+            agent.begin(plan, next)
+            .None
+        }
+        .RandomSequence | .RandomSelector => {
+            let ends = has_succeeded == (node.rule is .RandomSelector)
+            if ends || !agent.begin_random_child(plan, n) { return .Some(if has_succeeded { success } else { failure }) }
+            .None
+        }
+        .UtilitySelector { .. } => {
+            if has_succeeded { return .Some(success) }
+            if agent.begin_best_child(plan, n) { .None } else { .Some((.Failed, .NothingLeft)) }
+        }
+        .Parallel { needed } => {
+            let (count, successes, failures): (u64, u64, u64) = (0, 0, 0)
+            let one = n + 1
+            while one != NONE {
+                count += 1
+                match agent.statuses[one] {
+                    .Succeeded => successes += 1
+                    .Failed | .Blocked => failures += 1
+                    _ => {}
+                }
+                one = plan.nodes[one].next_sibling
+            }
+            // Colledanchise and Ogren, section 1.3: success after M of N children, failure after more than N - M.
+            if successes < needed && failures <= count - needed { return .None }
+            agent.halt(plan, n + 1, node.end, n)
+            .Some(if successes >= needed { success } else { failure })
+        }
+        .Invert => .Some(if has_succeeded { failure } else { success })
+        .Repeat { until, limit } => {
+            agent.slots[node.slot] += 1.0
+            if until == .Failure && !has_succeeded { return .Some(failure) }
+            if until == .Success && has_succeeded { return .Some(success) }
+            if limit is .Some(rounds) { if agent.slots[node.slot] >= rounds.to_f64() { return .Some(if until == .Success { (.Failed, .LimitReached) } else { success }) } }
+            agent.resting.push(n)
+            .None
+        }
+        .Cooldown { seconds, .. } => {
+            // A closed gate below it means that nothing has run yet.
+            if result != .Blocked { agent.start_timer(node.slot, seconds) }
+            .Some((result, if has_succeeded { .None } else { .Child(child) }))
+        }
+        .Compare { .. } | .Condition { .. } => .Some((result, if has_succeeded { .None } else { .Child(child) }))
+        .TimeLimit { .. } | .Wait { .. } | .Action => .Some(if has_succeeded { success } else { failure })
+    }
+}
+
+// Stops what runs from `first` to `end`, because of the node `by`.
+fn Agent.halt(mut agent: Agent, plan: Plan, first: u64, end: u64, by: u64) {
+    for n in first..end {
+        if agent.statuses[n] != .Running { continue }
+        agent.statuses[n] = .Stopped
+        agent.note(n, .Stopped, .StoppedBy(by))
+        // A cooldown that has not let its child begin yet stays as it was.
+        if plan.nodes[n].rule is .Cooldown { seconds, .. } { if agent.statuses[n + 1] == .Running { agent.start_timer(plan.nodes[n].slot, seconds) } }
+    }
+    let i: u64 = 0
+    while i < agent.tasks.len() {
+        let task = agent.tasks[i]
+        if task.node < first || task.node >= end {
+            i += 1
+            continue
+        }
+        agent.stopped.push(task)
+        let _ = agent.tasks.try_remove(i)
+    }
+    agent.reports.retain { report => report.node < first || report.node >= end }
+    agent.resting.retain { n => n < first || n >= end }
+    agent.agenda.retain { work => match work { .Enter(n) | .EnterInTurn(n) => n < first || n >= end } }
+}
+
+priv fn Agent.run_timers(mut agent: Agent, plan: Plan) {
+    for n in plan.timers {
+        let node = plan.nodes[n]
+        if agent.slots[node.slot] > agent.time { continue }
+        match node.rule {
+            .TimeLimit { .. } => if agent.statuses[n] == .Running {
+                agent.halt(plan, n + 1, node.end, n)
+                agent.finish(plan, n, .Failed, .TimeOver)
+            }
+            .Wait { .. } => if agent.statuses[n] == .Running { agent.finish(plan, n, .Succeeded, .None) }
+            _ => if agent.slots[node.slot] > 0.0 {
+                agent.slots[node.slot] = 0.0
+                agent.wake(plan, n)
+            }
+        }
+    }
+    agent.find_next_time(plan)
+}
+
+fn Agent.find_next_time(mut agent: Agent, plan: Plan) {
+    agent.next_time = std.f64.INFINITY
+    for n in plan.timers {
+        let until = agent.slots[plan.nodes[n].slot]
+        let counts = if plan.nodes[n].rule is .Cooldown { .. } { until > 0.0 } else { agent.statuses[n] == .Running }
+        if counts { agent.next_time = std.f64.min(agent.next_time, until) }
+    }
+}

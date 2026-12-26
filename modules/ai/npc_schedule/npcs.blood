@@ -22,6 +22,11 @@ pub struct Npc<D: Copy> {
     pub time_at_stop: f32 = 0.0
     pub moving: bool = false
     pub goal: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    // Who gives way, as in `crowds.Walker`. Only steering asks for it.
+    pub priority: f32 = 0.0
+    // These two count only with steering.
+    priv velocity: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    priv wanted_velocity: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
     // Where the last step that `push_out` has seen ended. A person who stands elsewhere was put there, for example onto a bed.
     priv walked_position: Option<math.Vec2> = .None
     priv yield_offset: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
@@ -42,6 +47,7 @@ pub struct Npcs<D: Copy> {
     pub teleport_minutes: f32 = 15.0
     pub minute: f32 = -1.0
     priv neighbors: Neighbors
+    priv steering: crowds.Steering
 }
 
 priv const STUCK_TIMEOUT: f32 = 1.0
@@ -51,22 +57,57 @@ priv const MAX_STEP: f32 = 0.1
 priv const PUSH_TOLERANCE: f32 = 1.0e-3
 
 // The grid covers the area where people walk, as in `Neighbors.new`.
-pub fn Npcs.new<D: Copy>(grid: interfaces.Grid) -> Npcs<D> { Npcs { neighbors: Neighbors.new(grid) } }
+pub fn Npcs.new<D: Copy>(grid: interfaces.Grid) -> Npcs<D> { Npcs { neighbors: Neighbors.new(grid), steering: crowds.Steering.new(grid) } }
 
 pub fn Npcs.add<D: Copy>(mut npcs: Npcs<D>, who: u64, at: math.Vec2, move stops: Vec<ScheduleStop<D>>) {
     npcs.list.push(Npc { id: who, stops: move stops, position: at, previous_position: at, goal: at })
 }
 
 // `push_out` takes a position, the height of the feet and a radius, and gives the nearest position that is free of walls.
+// If `avoidance.steering` is chosen, the people walk round each other, but they know no walls and no vehicles, and one thread does it all. A game with many people calls `update_on_workers`.
 pub fn Npcs.update<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
     mut npcs: Npcs<D>, mut guide: G, mut dice: S, more: [Neighbor], minute: f32, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2
 ) {
+    if !npcs.begin_update(minute) { return }
+    let step_count = std.f32.ceil(dt / MAX_STEP).to_u64()
+    let seconds = dt / step_count.to_f32()
+    if npcs.avoidance.steering is .Some(config) {
+        let nothing = crowds.Obstacles.new(interfaces.Grid { cols: 1, rows: 1, cell_size: 1.0 })
+        for _ in 0..step_count {
+            npcs.begin_steered_step(mut guide, mut dice, more, config, seconds, push_out)
+            npcs.steering.solve_here(nothing, seconds)
+            npcs.finish_steered_step(config, seconds, push_out)
+        }
+        return
+    }
+    for _ in 0..step_count { npcs.step(mut guide, mut dice, more, seconds, push_out) }
+}
+
+// The same for people who also walk round vehicles and along walls. With `avoidance.steering` all workers find the ways, and the result does not depend on how many there are. Without it this is `update`.
+pub fn Npcs.update_on_workers<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
+    mut npcs: Npcs<D>, mut guide: G, mut dice: S, more: [Neighbor], obstacles: crowds.Obstacles, minute: f32, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2
+) needs { std.tasks.Tasks } {
+    let .Some(config) = npcs.avoidance.steering else { return npcs.update(mut guide, mut dice, more, minute, dt, push_out) }
+    if !npcs.begin_update(minute) { return }
+    let step_count = std.f32.ceil(dt / MAX_STEP).to_u64()
+    let seconds = dt / step_count.to_f32()
+    for _ in 0..step_count {
+        npcs.begin_steered_step(mut guide, mut dice, more, config, seconds, push_out)
+        npcs.steering.solve(obstacles, seconds)
+        npcs.finish_steered_step(config, seconds, push_out)
+    }
+}
+
+// False if the clock has jumped. Then everybody already stands where the new time wants them.
+priv fn Npcs.begin_update<D: Copy>(mut npcs: Npcs<D>, minute: f32) -> bool {
     let jumps = npcs.minute < 0.0 || minutes_between(npcs.minute, minute).abs() > npcs.teleport_minutes
     npcs.minute = minute
-    if jumps { return npcs.teleport_all() }
+    if jumps {
+        npcs.teleport_all()
+        return false
+    }
     for person in mut npcs.list { person.previous_position = person.position }
-    let step_count = std.f32.ceil(dt / MAX_STEP).to_u64()
-    for _ in 0..step_count { npcs.step(mut guide, mut dice, more, dt / step_count.to_f32(), push_out) }
+    true
 }
 
 priv fn Npcs.step<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
@@ -79,6 +120,84 @@ priv fn Npcs.step<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
         if want != npcs.list[i].stop_index { npcs.depart(i, want) }
         if npcs.list[i].has_arrived { npcs.idle(mut guide, mut dice, i, dt, push_out) } else { npcs.travel(mut guide, i, dt, push_out) }
         npcs.neighbors.move_to(i, npcs.list[i].position)
+    }
+}
+
+// With steering everybody first says where to go, then `crowds.Steering` finds the velocities of all at once, and then all move.
+priv fn Npcs.begin_steered_step<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
+    mut npcs: Npcs<D>, mut guide: G, mut dice: S, more: [Neighbor], config: crowds.SteeringConfig, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2
+) {
+    for i in 0..npcs.list.len() {
+        let want = npcs.scheduled_stop(i)
+        npcs.list[i].moving = false
+        npcs.list[i].wanted_velocity = math.Vec2.ZERO
+        if want != npcs.list[i].stop_index { npcs.depart(i, want) }
+        if npcs.list[i].has_arrived { npcs.idle(mut guide, mut dice, i, dt, push_out) } else { npcs.travel(mut guide, i, dt, push_out) }
+    }
+    npcs.steering.config = config
+    npcs.steering.clear()
+    for i in 0..npcs.list.len() { let _ = npcs.steering.add(npcs.walker(i, push_out)) }
+    for other in more {
+        if other.is_prone { continue }
+        let _ = npcs.steering.add(crowds.Walker { position: other.position, velocity: other.direction.scale(other.speed), radius: other.radius, feet_height: other.feet_height, is_steered: false })
+    }
+}
+
+priv fn Npcs.walker<D: Copy>(npcs: Npcs<D>, i: u64, push_out: (math.Vec2, f32, f32) -> math.Vec2) -> crowds.Walker {
+    let at = npcs.list[i].position
+    let walker = crowds.Walker {
+        position: at, velocity: npcs.list[i].velocity, wanted_velocity: npcs.list[i].wanted_velocity, radius: npcs.avoidance.radius, max_speed: npcs.list[i].speed * crowds.MAX_SPEED_SHARE
+        feet_height: npcs.list[i].feet_height, priority: npcs.list[i].priority
+    }
+    if !npcs.list[i].has_arrived || npcs.list[i].stops[npcs.list[i].stop_index].patrol.is_some() { return walker }
+    // Somebody whom the game has put onto a bed or a chair stays there, and the others go round.
+    if npcs.list[i].walked_position != .Some(at) && npcs.is_in_solid(i, at, push_out) { return crowds.Walker { velocity: math.Vec2.ZERO, is_steered: false, ..walker } }
+    // The farther somebody has stepped aside, the less the person gives way, and at `max_yield` the others do it alone.
+    let distance = at.distance(npcs.list[i].goal)
+    let yielded = if distance < npcs.avoidance.max_yield { distance / npcs.avoidance.max_yield } else { 1.0 }
+    crowds.Walker { priority: walker.priority + yielded, ..walker }
+}
+
+// A person gets slower before the end of the way, so that nobody runs past it.
+priv fn Npcs.want_to_walk<D: Copy>(mut npcs: Npcs<D>, i: u64, to: math.Vec2, end: math.Vec2, config: crowds.SteeringConfig, dt: f32) {
+    let way = to.sub(npcs.list[i].position)
+    let distance = way.length()
+    if distance < 1.0e-4 { return }
+    let speed = std.f32.min(npcs.list[i].speed, std.f32.min(distance / dt, end.distance(npcs.list[i].position) / config.speed_change_time))
+    npcs.list[i].wanted_velocity = way.scale(speed / distance)
+    npcs.list[i].moving = true
+}
+
+// Whoever has made room goes back when the others are gone.
+priv fn Npcs.want_to_stay<D: Copy>(mut npcs: Npcs<D>, i: u64, config: crowds.SteeringConfig) {
+    let way = npcs.list[i].goal.sub(npcs.list[i].position)
+    let distance = way.length()
+    if distance <= PUSH_TOLERANCE { return }
+    npcs.list[i].wanted_velocity = way.scale(std.f32.min(npcs.avoidance.return_speed, distance / config.speed_change_time) / distance)
+}
+
+priv fn Npcs.finish_steered_step<D: Copy>(mut npcs: Npcs<D>, config: crowds.SteeringConfig, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2) {
+    for i in 0..npcs.list.len() {
+        let from = npcs.list[i].position
+        let velocity = npcs.steering.velocity(i)
+        if velocity != math.Vec2.ZERO {
+            let to = from.add(velocity.scale(dt))
+            npcs.move_past_walls(i, to, push_out)
+            // A wall has stopped a part of the movement, or a solid has pushed the person out. That push is no speed of the person.
+            if npcs.list[i].position.distance(to) > PUSH_TOLERANCE {
+                let moved = npcs.list[i].position.sub(from).scale(1.0 / dt)
+                velocity = moved.scale(std.f32.min(velocity.length() / std.f32.max(moved.length(), 1.0e-6), 1.0))
+            }
+        }
+        npcs.list[i].velocity = velocity
+        if !npcs.list[i].moving { continue }
+        let wanted = npcs.list[i].wanted_velocity
+        npcs.list[i].stuck_time = update_stuck_time(npcs.list[i].stuck_time, npcs.list[i].position.sub(from).dot(wanted.normalize_or_zero()), wanted.length() * dt, dt)
+        if velocity.length() > crowds.STEP_SPEED {
+            let turn = geometry.wrap_angle(geometry.angle_from_direction(velocity) - npcs.list[i].facing)
+            npcs.list[i].facing = geometry.wrap_angle(npcs.list[i].facing + std.f32.clamp(turn, -config.max_turn_rate * dt, config.max_turn_rate * dt))
+        }
+        if npcs.list[i].stuck_time > STUCK_TIMEOUT { npcs.retry_goal(i) }
     }
 }
 
@@ -100,6 +219,7 @@ priv fn Npcs.teleport_all<D: Copy>(mut npcs: Npcs<D>) {
         npcs.depart(i, want)
         npcs.list[i].position = npcs.list[i].goal
         npcs.list[i].previous_position = npcs.list[i].goal
+        npcs.list[i].velocity = math.Vec2.ZERO
         npcs.list[i].moving = false
         npcs.arrive(i)
     }
@@ -140,7 +260,7 @@ priv fn Npcs.travel<D: Copy, G: interfaces.Navigator>(mut npcs: Npcs<D>, mut gui
     npcs.list[i].wait_time -= dt
     if npcs.list[i].wait_time > 0.0 { return }
     match guide.next_step(npcs.list[i].id, npcs.list[i].position, npcs.list[i].goal) {
-        .MoveTo(to) => npcs.walk_to(i, to, dt, push_out)
+        .MoveTo(to) => npcs.walk_to(i, to, npcs.list[i].goal, dt, push_out)
         .Arrived => npcs.arrive(i)
         .ArrivedNear(goal_distance) => if goal_distance <= npcs.goal_tolerance { npcs.arrive(i) } else { npcs.retry_goal(i) }
         .Wait => ()
@@ -184,7 +304,9 @@ priv fn Npcs.is_in_solid<D: Copy>(npcs: Npcs<D>, i: u64, at: math.Vec2, push_out
     push_out(at, npcs.list[i].feet_height, npcs.avoidance.radius).distance(at) > PUSH_TOLERANCE
 }
 
-priv fn Npcs.walk_to<D: Copy>(mut npcs: Npcs<D>, i: u64, to: math.Vec2, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2) {
+// `end` is the last point of the way, and `to` the next one.
+priv fn Npcs.walk_to<D: Copy>(mut npcs: Npcs<D>, i: u64, to: math.Vec2, end: math.Vec2, dt: f32, push_out: (math.Vec2, f32, f32) -> math.Vec2) {
+    if npcs.avoidance.steering is .Some(config) { return npcs.want_to_walk(i, to, end, config, dt) }
     let at = npcs.list[i].position
     let feet_height = npcs.list[i].feet_height
     let distance = to.distance(at)
@@ -209,6 +331,7 @@ priv fn Npcs.idle<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
 ) {
     npcs.list[i].time_at_stop += dt
     if npcs.list[i].stops[npcs.list[i].stop_index].patrol is .Some(r) { return npcs.patrol(mut guide, mut dice, i, r, dt, push_out) }
+    if npcs.avoidance.steering is .Some(config) { return npcs.want_to_stay(i, config) }
     let (at, goal) = (npcs.list[i].position, npcs.list[i].goal)
     let own = npcs.neighbors.find_near(i, npcs.avoidance.resting_reach(at.distance(goal)))
     let agent = AvoidingAgent { index: own, position: at, feet_height: npcs.list[i].feet_height }
@@ -228,7 +351,7 @@ priv fn Npcs.patrol<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
         let to = npcs.list[j].position
         if to.distance(npcs.list[i].position) <= npcs.follow_distance { return }
         // A wall can stand on the straight line to the person in front, for example at a corner.
-        if guide.next_step(npcs.list[i].id, npcs.list[i].position, to) is .MoveTo(next) { npcs.walk_to(i, next, dt, push_out) }
+        if guide.next_step(npcs.list[i].id, npcs.list[i].position, to) is .MoveTo(next) { npcs.walk_to(i, next, to, dt, push_out) }
         return
     }
     let _ = npcs.patrols[r].take_lead(npcs.list[i].id, npcs.list[i].position)
@@ -241,7 +364,7 @@ priv fn Npcs.patrol<D: Copy, G: interfaces.Navigator, S: rand.Generator>(
     }
 }
 
-@derive(Copy, std.Json) pub struct NpcSaveState { pub id: u64, pub x: f32, pub y: f32, pub goal_x: f32, pub goal_y: f32, pub facing: f32, pub start_minute: f32, pub has_arrived: bool, pub time_at_stop: f32, pub feet_height: f32 = 0.0 }
+@derive(Copy, std.Json) pub struct NpcSaveState { pub id: u64, pub x: f32, pub y: f32, pub goal_x: f32, pub goal_y: f32, pub facing: f32, pub start_minute: f32, pub has_arrived: bool, pub time_at_stop: f32, pub feet_height: f32 = 0.0, pub velocity_x: f32 = 0.0, pub velocity_y: f32 = 0.0 }
 @derive(std.Json) pub struct SaveState { pub minute: f32, pub list: Vec<NpcSaveState>, pub patrols: Vec<save.SavedRow<u64>> }
 
 pub fn Npcs.save_state<D: Copy>(npcs: Npcs<D>) -> SaveState {
@@ -250,7 +373,7 @@ pub fn Npcs.save_state<D: Copy>(npcs: Npcs<D>) -> SaveState {
         list: [
             NpcSaveState {
                 id: p.id, x: p.position.x, y: p.position.y, goal_x: p.goal.x, goal_y: p.goal.y, facing: p.facing, start_minute: p.stops[p.stop_index].start_minute, has_arrived: p.has_arrived, time_at_stop: p.time_at_stop
-                feet_height: p.feet_height
+                feet_height: p.feet_height, velocity_x: p.velocity.x, velocity_y: p.velocity.y
             }
             for p in npcs.list
         ]
@@ -275,5 +398,6 @@ pub fn Npcs.restore<D: Copy>(mut npcs: Npcs<D>, saved: SaveState) {
         p.has_arrived = was.has_arrived
         p.time_at_stop = was.time_at_stop
         p.feet_height = was.feet_height
+        p.velocity = math.Vec2.new(was.velocity_x, was.velocity_y)
     } }
 }

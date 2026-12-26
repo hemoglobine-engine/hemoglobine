@@ -1,6 +1,15 @@
+// sky.slang holds the same for the shaders in Slang: change both.
 struct Open { float3 light; float all; };
 
-static inline float3 sky_to(constant View& view, constant SkyData& sky_colors, float3 direction) {
+// The last number of each cloud texel is the share of the sky behind it that shows through.
+static inline float3 sky_with_air(constant SkyData& sky_colors, Air air, float3 direction) {
+    float4 cloud = clouds_to(air.data, air.cloud_view, direction);
+    float3 behind = mix(clear_sky(air.sky_view, direction), sky_colors.horizon.rgb * sky_colors.ground.rgb * 2, smoothstep(0.0, 0.3, -direction.y));
+    return cloud.rgb + cloud.a * behind;
+}
+
+static inline float3 sky_to(constant View& view, constant SkyData& sky_colors, Air air, float3 direction) {
+    if (has_air(air)) return sky_with_air(sky_colors, air, direction);
     float elevation = saturate(direction.y), sun_cosine = saturate(dot(direction, view.sun.xyz));
     float3 color = mix(sky_colors.horizon.rgb, sky_colors.zenith.rgb, 1 - pow(1 - elevation, 2.6));
     color += sky_colors.sun.rgb * (0.05 * pow(sun_cosine, 10.0) + 0.12 * pow(sun_cosine, 160.0));

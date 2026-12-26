@@ -1,0 +1,101 @@
+namespace flat_renderer
+
+// The file format allows 2 to 256 steps (Adobe, "Cube LUT Specification" 1.0).
+priv const LEAST_TABLE_SIZE: u64 = 2
+priv const LARGEST_TABLE_SIZE: u64 = 256
+
+// Colours that another program has graded, for `Film.color_table`. After `unload_color_table` it changes nothing.
+@derive(Copy, Eq) pub struct ColorTable { priv index: u64, priv generation: u32 }
+
+priv struct ColorTableEntry { generation: u32 = 0, table: Option<LoadedColorTable> = .None }
+
+struct LoadedColorTable { size: u64, domain_min: math.Vec3, domain_max: math.Vec3, colors: platform.Buffer }
+
+// The text of a .cube file. `colors` has four numbers for each colour, and red changes fastest.
+priv struct CubeTable { size: u64, domain_min: math.Vec3, domain_max: math.Vec3, colors: Vec<f32> }
+
+struct ColorTables { priv entries: Vec<ColorTableEntry> = [] }
+
+// Reads a .cube file with a 3D table, as DaVinci Resolve, Photoshop and other programs write it. Such a table takes and gives sRGB colours as the screen shows them.
+pub fn Renderer.load_color_table(mut renderer: Renderer, path: str) -> ColorTable needs { platform.Rt, std.sys.Fs } fails { platform.GpuError } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail platform.GpuError { message: "cannot read the colour table $path" } }
+    let CubeTable { size, domain_min, domain_max, colors } = CubeTable.parse(text, path)?
+    renderer.finishing.color_tables.add(LoadedColorTable { size, domain_min, domain_max, colors: renderer.gpu.create_buffer_f32(colors) })
+}
+
+pub fn Renderer.unload_color_table(mut renderer: Renderer, table: ColorTable) needs { platform.Rt } { renderer.finishing.color_tables.remove(table) }
+
+priv fn ColorTables.add(mut tables: ColorTables, move table: LoadedColorTable) -> ColorTable {
+    for index in 0..tables.entries.len() {
+        if tables.entries[index].table.is_some() { continue }
+        tables.entries[index].table = .Some(move table)
+        return ColorTable { index, generation: tables.entries[index].generation }
+    }
+    tables.entries.push(ColorTableEntry { table: .Some(move table) })
+    ColorTable { index: tables.entries.len() - 1, generation: 0 }
+}
+
+priv fn ColorTables.remove(mut tables: ColorTables, handle: ColorTable) needs { platform.Rt } {
+    if handle.index >= tables.entries.len() || tables.entries[handle.index].generation != handle.generation { return }
+    let .Some(taken) = tables.entries[handle.index].table.take() else { return }
+    tables.entries[handle.index].generation += 1
+    let LoadedColorTable { colors, .. } = move taken
+    colors.free()
+}
+
+fn ColorTables.find(tables: ColorTables, handle: ColorTable) -> Option<view LoadedColorTable> {
+    if handle.index >= tables.entries.len() || tables.entries[handle.index].generation != handle.generation { return .None }
+    if tables.entries[handle.index].table is .Some(table) { .Some(table) } else { .None }
+}
+
+priv fn CubeTable.parse(text: str, path: str) -> CubeTable fails { platform.GpuError } {
+    let table = CubeTable { size: 0, domain_min: math.Vec3.ZERO, domain_max: math.Vec3.new(1.0, 1.0, 1.0), colors: [] }
+    let rows = text.lines()
+    for i in 0..rows.len() {
+        let row = rows[i].trim()
+        if row.is_empty() || row.starts_with("#") { continue }
+        let words = std.text.split_whitespace(row)
+        let place = "the colour table $path, line ${i + 1}"
+        match words[0] {
+            "TITLE" => {}
+            "LUT_3D_SIZE" => {
+                let size = if words.len() == 2 { (try std.num.parse_u64(words[1])).ok() ?? 0 } else { 0 }
+                if size < LEAST_TABLE_SIZE || size > LARGEST_TABLE_SIZE { fail platform.GpuError { message: "$place: the size goes from $LEAST_TABLE_SIZE to $LARGEST_TABLE_SIZE" } }
+                table.size = size
+                table.colors = Vec.with_capacity(size * size * size * 4)
+            }
+            "LUT_1D_SIZE" => fail platform.GpuError { message: "$place: this is a table with one row for each colour alone, and the engine takes only LUT_3D_SIZE" }
+            "DOMAIN_MIN" => table.domain_min = parse_color(words[1..words.len()], place)?
+            "DOMAIN_MAX" => table.domain_max = parse_color(words[1..words.len()], place)?
+            // DaVinci Resolve writes one range for all three colours.
+            "LUT_3D_INPUT_RANGE" => {
+                if words.len() != 3 { fail platform.GpuError { message: "$place: a range has 2 numbers" } }
+                let range = parse_color([words[1].clone(), words[2].clone(), words[2].clone()], place)?
+                table.domain_min = math.Vec3.new(range.x, range.x, range.x)
+                table.domain_max = math.Vec3.new(range.y, range.y, range.y)
+            }
+            _ => {
+                if table.size == 0 { fail platform.GpuError { message: "$place: LUT_3D_SIZE must come before the colours, and \"${words[0]}\" is no word of the format" } }
+                let color = parse_color(words, place)?
+                for part in [color.x, color.y, color.z, 1.0] { table.colors.push(part) }
+            }
+        }
+    }
+    let wanted = table.size * table.size * table.size
+    if wanted == 0 { fail platform.GpuError { message: "the colour table $path has no LUT_3D_SIZE" } }
+    if table.colors.len() != wanted * 4 { fail platform.GpuError { message: "the colour table $path has ${table.colors.len() / 4} colours, and its size asks for $wanted" } }
+    let (low, high) = (table.domain_min, table.domain_max)
+    if high.x <= low.x || high.y <= low.y || high.z <= low.z { fail platform.GpuError { message: "the colour table $path has a DOMAIN_MAX that is not above its DOMAIN_MIN" } }
+    table
+}
+
+priv fn parse_color(words: [str], place: str) -> math.Vec3 fails { platform.GpuError } {
+    if words.len() != 3 { fail platform.GpuError { message: "$place: a colour has 3 numbers" } }
+    let numbers: [f32; 3] = [0.0; 3]
+    for i in 0..3 {
+        let number = (try std.num.parse_f32(words[i])).ok() ?? std.f32.NAN
+        if !std.f32.is_finite(number) { fail platform.GpuError { message: "$place: \"${words[i]}\" is no number" } }
+        numbers[i] = number
+    }
+    math.Vec3.new(numbers[0], numbers[1], numbers[2])
+}

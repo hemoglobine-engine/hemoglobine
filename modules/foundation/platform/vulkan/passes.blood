@@ -1,0 +1,143 @@
+namespace platform
+
+// Keep the targets in GENERAL, including between rendering, sampling and
+// transfers. Visibility still needs an explicit barrier between producers
+// and consumers. All such barriers must lie outside dynamic rendering.
+priv fn attachment(texture: TextureRef, place: TexturePlace, store: StoreAction) -> VkRenderingAttachmentInfo needs { Rt } {
+    assert texture.has_place(place)
+    VkRenderingAttachmentInfo {
+        image_view: VulkanTexture.of(texture.id).target_view(place), image_layout: VK_IMAGE_LAYOUT_GENERAL
+        load_op: VK_ATTACHMENT_LOAD_OP_LOAD, store_op: match store { .Discard => VK_ATTACHMENT_STORE_OP_DONT_CARE, .Store => VK_ATTACHMENT_STORE_OP_STORE }
+    }
+}
+
+priv fn color_attachment(target: ColorTarget) -> VkRenderingAttachmentInfo needs { Rt } {
+    let info = attachment(target.texture, target.place, target.store)
+    if target.clear_color is .Some(color) {
+        info.load_op = VK_ATTACHMENT_LOAD_OP_CLEAR
+        info.clear_value = if target.texture.format == .R32U { FourWords { first: color.r.to_u32() } } else {
+            FourWords { first: color.r.to_f32().to_bits(), second: color.g.to_f32().to_bits(), third: color.b.to_f32().to_bits(), fourth: color.a.to_f32().to_bits() }
+        }
+    }
+    if target.resolve_to is .Some(resolved) {
+        assert target.texture.samples > 1 && resolved.samples == 1 && target.texture.format == resolved.format
+        info.resolve_mode = VK_RESOLVE_MODE_AVERAGE_BIT
+        info.resolve_image_view = VulkanTexture.of(resolved.id).target_view(TexturePlace {})
+        info.resolve_image_layout = VK_IMAGE_LAYOUT_GENERAL
+    }
+    info
+}
+
+fn begin_vulkan_rendering(recorder: u64, targets: [ColorTarget], depth: Option<TextureRef>, depth_clear: Option<f64>, depth_store: StoreAction, depth_place: TexturePlace, parallel: bool, name: str, wait_for_writes: bool) needs { Rt } {
+    assert targets.len() <= 8 && (!targets.is_empty() || depth.is_some())
+    let size = if depth is .Some(texture) { texture.level_size(depth_place.level) } else { targets[0].texture.level_size(targets[0].place.level) }
+    let samples = if depth is .Some(texture) { texture.samples } else { targets[0].texture.samples }
+    let pass = PassTargets { w: size.w, h: size.h, samples: samples.to_u32(), color_count: targets.len().to_u32() }
+    let formats: [u32; 8] = [VK_FORMAT_UNDEFINED; 8]
+    if wait_for_writes { record_ready_barrier(recorder, BARRIER_OF_ALL_WORK) }
+    time_vulkan_pass(recorder, name, false)
+    let stride = std.mem.size_of<VkRenderingAttachmentInfo>()
+    let info_at = reserve_data(recorder, std.mem.size_of<VkRenderingInfo>() + stride * (targets.len() + 1))
+    let colors_at = info_at + std.mem.size_of<VkRenderingInfo>()
+    let info = VkRenderingInfo {
+        flags: if parallel { VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT } else { 0 }
+        render_area: VkRect2D { extent: VkExtent2D { width: size.w.to_u32(), height: size.h.to_u32() } }, layer_count: 1
+        color_attachment_count: pass.color_count, p_color_attachments: colors_at
+    }
+    for i in 0..targets.len() {
+        let target = targets[i]
+        let extent = target.texture.level_size(target.place.level)
+        assert extent.w == size.w && extent.h == size.h && target.texture.samples == samples
+        formats[i] = target.texture.format.vulkan_code()
+        store_struct(colors_at + i * stride, color_attachment(target))
+    }
+    pass.first_formats = FourWords { first: formats[0], second: formats[1], third: formats[2], fourth: formats[3] }
+    pass.last_formats = FourWords { first: formats[4], second: formats[5], third: formats[6], fourth: formats[7] }
+    if depth is .Some(texture) {
+        pass.depth_format = texture.format.vulkan_code()
+        let description = attachment(texture, depth_place, depth_store)
+        if depth_clear is .Some(z) {
+            description.load_op = VK_ATTACHMENT_LOAD_OP_CLEAR
+            description.clear_value = FourWords { first: z.to_f32().to_bits() }
+        }
+        info.p_depth_attachment = colors_at + targets.len() * stride
+        store_struct(info.p_depth_attachment, description)
+    }
+    store_struct(info_at, info)
+    store_struct(recorder + TARGETS_AT, pass)
+    record(recorder, BEGIN_RENDERING, info_at)
+    if !parallel { begin_draws(recorder) }
+}
+
+// The last secondary is for the caller. Each worker resets its own pool on
+// the thread where it records. The parent never records draws of its own.
+fn reserve_vulkan_parts(parent: u64, count: u64, mut parts: Vec<PassPart>) -> RenderPass needs { Rt } {
+    parts.clear()
+    let device = load_struct<VulkanDevice>(word_at(parent + OWNER_AT))
+    let address = word_at(parent + FRAME_AT)
+    let state = device.lock_queue()
+    let frame = load_struct<VulkanFrame>(address)
+    let previous: u64 = 0
+    let targets = load_struct<PassTargets>(parent + TARGETS_AT)
+    set_word_at(parent + PART_COUNT_AT, count + 1)
+    for i in 0..count + 1 {
+        let part = device.take_recorder(mut state, address)
+        frame.secondary.push(part)
+        set_word_at(part + WHOLE_PASS_AT, parent)
+        store_struct(part + TARGETS_AT, targets)
+        if previous == 0 { set_word_at(parent + FIRST_PART_AT, part) } else { set_word_at(previous + NEXT_RECORDER_AT, part) }
+        if i < count { parts.push(PassPart { encoder: vulkan_id(part) }) }
+        previous = part
+    }
+    store_struct(address, frame)
+    device.unlock_queue(state)
+    begin_vulkan_part(previous)
+    RenderPass { encoder: vulkan_id(previous), parallel_encoder: .Some(vulkan_id(parent)) }
+}
+
+fn begin_vulkan_part(recorder: u64) needs { Rt } {
+    start_recorder(recorder, .Some(load_struct<PassTargets>(recorder + TARGETS_AT)))
+    begin_draws(recorder)
+}
+
+fn end_vulkan_rendering(recorder: u64, parallel_encoder: Option<Id>) needs { Rt } {
+    let parent = word_at(recorder + WHOLE_PASS_AT)
+    if parent == 0 {
+        record(recorder, END_RENDERING)
+        end_vulkan_time(recorder)
+        return
+    }
+    end_recorder(recorder)
+    if parallel_encoder.is_none() { return }
+    // The caller has joined all workers. Submit all secondaries inside one
+    // rendering instance, with one load, one resolve and one store.
+    let part = word_at(parent + FIRST_PART_AT)
+    for _ in 0..word_at(parent + PART_COUNT_AT) {
+        assert part != 0 && word_at(part + STATE_AT) == IS_ENDED
+        record(parent, EXECUTE_COMMANDS, 1, put_data(parent, command_buffer_of(part)))
+        part = word_at(part + NEXT_RECORDER_AT)
+    }
+    record(parent, END_RENDERING)
+    end_vulkan_time(parent)
+    set_word_at(parent + FIRST_PART_AT, 0)
+}
+
+fn begin_vulkan_compute(recorder: u64, order: DispatchOrder, name: str, wait_for_writes: bool) -> ComputePass needs { Rt } {
+    if wait_for_writes { record_ready_barrier(recorder, BARRIER_OF_ALL_WORK) }
+    time_vulkan_pass(recorder, name, true)
+    set_word_at(recorder + TARGETS_AT, 0)
+    begin_dispatches(recorder, order)
+    ComputePass { encoder: vulkan_id(recorder) }
+}
+
+// Texture views share their parent's storage. For synchronization, compare
+// the underlying image even though the graph tracks separate views for
+// diagnostics. Buffers use their own allocation id.
+pub fn ResourceId.storage_key(resource: ResourceId) -> u64 needs { Rt } {
+    if !resource.id.is_vulkan() { return resource.id.address() }
+    let address = resource.id.memory_address()
+    if load_struct<VulkanObject>(address).kind == TEXTURE_OBJECT { return VulkanTexture.of(resource.id).image }
+    resource.id.address()
+}
+
+pub fn Frame.needs_barriers(frame: Frame) -> bool { std.os.target() is .Windows || frame.commands.queue.is_vulkan() }

@@ -1,0 +1,149 @@
+namespace lighting
+
+// Clustered shading: Olsson, Billeter and Assarsson, "Clustered Deferred and Forward Shading", HPG 2012. The view is cut into clusters, and each has a list of the lamps that reach it, so a pixel reads only the list of its cluster.
+// The numbers are those of DOOM (Sousa and Geffroy, "The Devil is in the Details: idTech 666", SIGGRAPH 2016, as Courrèges counts them in "DOOM (2016) - Graphics Study").
+const CLUSTER_COLUMNS: u64 = 16
+const CLUSTER_ROWS: u64 = 8
+const CLUSTER_SLICES: u64 = 24
+// In one slice. The arrays of `ClusterSlice` repeat the numbers, because a type takes no name for a length.
+priv const CLUSTERS_PER_SLICE: u64 = 128
+
+// The first slice goes from the camera up to this distance at most, in meters. No source.
+priv const MAX_FIRST_DISTANCE: f32 = 5.0
+// With fewer lamps one worker is done before another one has begun. No source.
+priv const MIN_LAMPS_FOR_WORKERS: u64 = 64
+
+// What a lamp reaches, as the camera sees it: x to the right, y up and z ahead. A lamp without a cone has the cosine `NO_CONE_COSINE`.
+@derive(Copy) struct LampReach { center: math.Vec3, range: f32, direction: math.Vec3, cosine: f32, sine: f32 }
+
+// Slice 0 begins at the camera, and each other one ends `ratio` times as far away as it begins. The sizes count at a distance of 1.
+@derive(Copy) priv struct ClusterGrid { half_width: f32, half_height: f32, first_distance: f32, ratio: f32 }
+
+struct LampClusters {
+    priv slices: Vec<ClusterSlice>
+    // Where the list of each cluster begins in the buffer. The next one begins where it ends.
+    priv starts: Vec<u32> = []
+    slice_scale: f32 = 0.0
+    slice_offset: f32 = 0.0
+}
+
+// The lists of one slice. One worker fills it, and it keeps its memory for the next frame.
+priv struct ClusterSlice {
+    // A lamp and the cluster that it reaches, in the order of the lamps.
+    hits: Vec<u32> = []
+    counts: [u32; 128] = [0; 128]
+    // The same lamps in the order of the clusters.
+    lamps: Vec<u32> = []
+}
+
+fn LampClusters.new() -> LampClusters { LampClusters { slices: [ClusterSlice {} for _ in 0..CLUSTER_SLICES] } }
+
+// Each slice belongs to one worker, and its lists follow the order of the lamps. So the number of workers changes nothing.
+fn LampClusters.assign(mut clusters: LampClusters, view: camera.View, reaches: [LampReach]) needs { std.tasks.Tasks } {
+    let farthest = 0.0f32
+    for reach in reaches { farthest = std.f32.max(farthest, reach.center.z + reach.range) }
+    let grid = ClusterGrid.new(view, farthest)
+    clusters.slice_scale = 1.0 / std.f32.log2(grid.ratio)
+    clusters.slice_offset = 1.0 - std.f32.log2(grid.first_distance) * clusters.slice_scale
+    let slices_per_task = if reaches.len() < MIN_LAMPS_FOR_WORKERS { CLUSTER_SLICES } else { 1 }
+    std.tasks.par_for_chunks_mut(mut clusters.slices, slices_per_task, { task, mut own => for i in 0..own.len() { own[i].fill(grid, task * slices_per_task + i, reaches) } })
+    clusters.starts.clear()
+    let next = (CLUSTER_SLICES * CLUSTERS_PER_SLICE + 1).to_u32()
+    for slice in clusters.slices {
+        for count in slice.counts {
+            clusters.starts.push(next)
+            next += count
+        }
+    }
+    clusters.starts.push(next)
+}
+
+fn LampClusters.byte_count(clusters: LampClusters) -> u64 { clusters.starts[clusters.starts.len() - 1].to_u64() * 4 }
+
+// First the beginning of each list, and then the lists.
+fn LampClusters.write(clusters: LampClusters, buffer: platform.Buffer) needs { platform.Rt } {
+    buffer.write_u32(0, clusters.starts)
+    for i in 0..CLUSTER_SLICES { if !clusters.slices[i].lamps.is_empty() { buffer.write_u32(clusters.starts[i * CLUSTERS_PER_SLICE].to_u64() * 4, clusters.slices[i].lamps) } }
+}
+
+// A cluster is as deep as it is high, as in the paper of Olsson. Where that does not reach the farthest lamp, all clusters get deeper.
+priv fn ClusterGrid.new(view: camera.View, farthest: f32) -> ClusterGrid {
+    let half_height = view.cam.tan_half_fov
+    let steps = (CLUSTER_SLICES - 1).to_f32()
+    let far = std.f32.max(farthest, 2.0 * view.cam.near)
+    let cubic_ratio = 1.0 + 2.0 * half_height / CLUSTER_ROWS.to_f32()
+    let first_distance = std.f32.clamp(far * std.f32.exp(-steps * std.f32.ln(cubic_ratio)), view.cam.near, std.f32.max(MAX_FIRST_DISTANCE, view.cam.near))
+    let ratio = std.f32.exp(std.f32.ln(std.f32.max(far / first_distance, 1.001)) / steps)
+    ClusterGrid { half_width: half_height * view.w / view.h, half_height, first_distance, ratio }
+}
+
+priv fn ClusterGrid.slice_start(grid: ClusterGrid, slice: u64) -> f32 { if slice == 0 { 0.0 } else { grid.first_distance * std.f32.exp(std.f32.ln(grid.ratio) * (slice - 1).to_f32()) } }
+
+// The two sides of a column or a row, `low` and `high` at a distance of 1, over the whole depth of a slice.
+priv fn side_range(low: f32, high: f32, near: f32, far: f32) -> (f32, f32) { (std.f32.min(low * near, low * far), std.f32.max(high * near, high * far)) }
+
+priv fn distance_to_range(value: f32, range: (f32, f32)) -> f32 { std.f32.max(std.f32.max(range.0 - value, value - range.1), 0.0) }
+
+priv fn ClusterSlice.fill(mut slice: ClusterSlice, grid: ClusterGrid, number: u64, reaches: [LampReach]) {
+    slice.hits.clear()
+    slice.lamps.clear()
+    slice.counts = [0; 128]
+    let depths = (grid.slice_start(number), grid.slice_start(number + 1))
+    let columns: [(f32, f32); 16] = [(0.0, 0.0); 16]
+    for i in 0..CLUSTER_COLUMNS { columns[i] = side_range(edge(i, CLUSTER_COLUMNS) * grid.half_width, edge(i + 1, CLUSTER_COLUMNS) * grid.half_width, depths.0, depths.1) }
+    // Row 0 is at the top of the picture.
+    let rows: [(f32, f32); 8] = [(0.0, 0.0); 8]
+    for i in 0..CLUSTER_ROWS { rows[i] = side_range(-edge(i + 1, CLUSTER_ROWS) * grid.half_height, -edge(i, CLUSTER_ROWS) * grid.half_height, depths.0, depths.1) }
+    for lamp in 0..reaches.len() {
+        let reach: view LampReach = reaches[lamp]
+        let ahead = distance_to_range(reach.center.z, depths)
+        let free = reach.range * reach.range - ahead * ahead
+        if ahead >= reach.range { continue }
+        let across: [f32; 16] = [0.0; 16]
+        for i in 0..CLUSTER_COLUMNS {
+            let distance = distance_to_range(reach.center.x, columns[i])
+            across[i] = distance * distance
+        }
+        for row in 0..CLUSTER_ROWS {
+            let above = distance_to_range(reach.center.y, rows[row])
+            for column in 0..CLUSTER_COLUMNS {
+                if across[column] + above * above >= free || !reach.cone_touches(columns[column], rows[row], depths) { continue }
+                let cluster = row * CLUSTER_COLUMNS + column
+                slice.counts[cluster] += 1
+                slice.hits.push((cluster << 16 | lamp).to_u32())
+            }
+        }
+    }
+    slice.sort_hits()
+}
+
+// From -1 at the first edge to 1 at the last one.
+priv fn edge(number: u64, count: u64) -> f32 { 2.0 * number.to_f32() / count.to_f32() - 1.0 }
+
+// The test of a cone against the ball around the cluster by Wronski, "Cull that cone!", 2017. It can say yes for a cluster that the cone only just misses. A lamp without a cone, or with one that is wider than a half space, counts with its whole range.
+priv fn LampReach.cone_touches(reach: LampReach, x: (f32, f32), y: (f32, f32), z: (f32, f32)) -> bool {
+    if reach.cosine < 0.0 { return true }
+    let low = math.Vec3.new(x.0, y.0, z.0)
+    let high = math.Vec3.new(x.1, y.1, z.1)
+    let radius = 0.5 * high.sub(low).length()
+    let offset = low.add(high).scale(0.5).sub(reach.center)
+    let along = offset.dot(reach.direction)
+    let aside = std.f32.sqrt(std.f32.max(offset.length_sq() - along * along, 0.0))
+    reach.cosine * aside - along * reach.sine <= radius && along <= radius + reach.range && along >= -radius
+}
+
+// Counts first and then puts each lamp into its place, so the lamps of a cluster keep their order.
+priv fn ClusterSlice.sort_hits(mut slice: ClusterSlice) {
+    let places: [u32; 128] = [0; 128]
+    let next: u32 = 0
+    for cluster in 0..CLUSTERS_PER_SLICE {
+        places[cluster] = next
+        next += slice.counts[cluster]
+    }
+    for _ in 0..slice.hits.len() { slice.lamps.push(0) }
+    for hit in slice.hits {
+        let cluster = (hit >> 16).to_u64()
+        slice.lamps[places[cluster].to_u64()] = hit & 0xffff
+        places[cluster] += 1
+    }
+}

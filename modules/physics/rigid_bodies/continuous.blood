@@ -1,0 +1,270 @@
+namespace rigid_bodies
+
+// Fast bodies against other bodies, and against the solids that the game moves. The solver only sees where things are at the start of a step, so what is fast could end it on the other side of what is thin.
+// Box2D v3 does this for its bullets (`b2SolveContinuous` in src/solver.c). Here each fast body is one, and two of them see each other too.
+
+// Both are from `b2TimeOfImpact` of Box2D v3 (src/distance.c): `k_maxIterations`, and the limit of its search for a root.
+priv const MAX_AXES: u64 = 20
+priv const MAX_ROOT_STEPS: u64 = 50
+
+// Its `tolerance` is a quarter of `B2_LINEAR_SLOP`, which is `Config.allowed_overlap` here.
+priv const TOLERANCE_SHARE: f32 = 0.25
+
+// `B2_CORE_FRACTION` of Box2D v3 (src/solver.c), the share of its inner radius that stands for a shape which touches from the start.
+priv const CORE_SHARE: f32 = 0.25
+
+// `b2_maxSubSteps` of Box2D v2.4 (include/box2d/b2_common.h).
+priv const MAX_CONTINUOUS_STEPS: u64 = 8
+
+// How a centre of mass goes through a step, and how the body turns about it. Times are shares of the step, and `start` is the one at which the way begins.
+@derive(Copy) struct Way { from: Pose, to: Pose, start: f32 = 0.0 }
+
+fn Way.at(way: Way, time: f32) -> Pose {
+    if time >= 1.0 { return way.to }
+    let share = (time - way.start) / (1.0 - way.start)
+    Pose { position: way.from.position.lerp(way.to.position, share), rotation: way.from.rotation.slerp(way.to.rotation, share) }
+}
+
+// The rest of the way of a thing that from `time` on goes and turns with this one, as if both were one piece.
+priv fn Way.carry(way: Way, thing: Pose, time: f32) -> Way {
+    let then = way.at(time)
+    let turn = way.to.rotation.mul(then.rotation.conjugate())
+    let position = way.to.position.add(turn.mul_vec3(thing.position.sub(then.position)))
+    Way { from: thing, to: Pose { position, rotation: turn.mul(thing.rotation).normalize_or_identity() }, start: time }
+}
+
+// A convex part of a body on its way. `offset` and `rotation` say how it lies in the body, seen from the centre of mass. No point of it turns farther from there than `swing_radius`.
+@derive(Copy) struct MovingPart { way: Way, shape: Shape, offset: math.Vec3, rotation: math.Quat, swing_radius: f32, turn: f32 }
+
+fn MovingPart.at(part: MovingPart, time: f32) -> BodyPart {
+    let pose = part.way.at(time)
+    BodyPart { shape: part.shape, position: pose.position.add(pose.rotation.mul_vec3(part.offset)), rotation: pose.rotation.mul(part.rotation), material: Material {} }
+}
+
+// The turn in radians for a whole step at the speed of this way.
+priv fn Way.turn(way: Way) -> f32 { if way.start >= 1.0 { 0.0 } else { turn_between(way.from.rotation, way.to.rotation).length() / (1.0 - way.start) } }
+
+fn ShapeStore.moving_part(shapes: ShapeStore, body: Body, way: Way, part: u64) -> MovingPart {
+    let .Compound(id) = body.shape else {
+        return MovingPart { way, shape: body.shape, offset: body.mass_center.neg(), rotation: math.Quat.IDENTITY, swing_radius: body.swing_radius, turn: way.turn() }
+    }
+    shapes.listed_moving_part(body, way, id, shapes.compounds[id].solid_parts[part])
+}
+
+fn ShapeStore.listed_moving_part(shapes: ShapeStore, body: Body, way: Way, id: u64, index: u64) -> MovingPart {
+    let own = shapes.compounds[id].parts[index]
+    let offset = own.position.sub(body.mass_center)
+    MovingPart { way, shape: own.shape, offset, rotation: own.rotation, swing_radius: shapes.part_swing_radius(own.shape, offset, own.rotation), turn: way.turn() }
+}
+
+priv fn ShapeStore.core_of(shapes: ShapeStore, part: MovingPart) -> MovingPart {
+    let offset = part.offset.add(part.rotation.mul_vec3(shapes.mass_properties(part.shape).center))
+    MovingPart { shape: .Sphere { radius: shapes.inner_radius(part.shape) * CORE_SHARE }, offset, swing_radius: offset.length(), ..part }
+}
+
+fn ShapeStore.box_of_part(shapes: ShapeStore, part: BodyPart) -> math.Aabb {
+    let convex = shapes.convex(part.shape, part.position, part.rotation)
+    let half = convex.half_extents()
+    math.Aabb { min: convex.center.sub(half), max: convex.center.add(half) }
+}
+
+// A point on a circle leaves the line between two of its places by at most an eighth of the radius times the square of the angle.
+priv fn swing_out(swing_radius: f32, turn: f32) -> f32 { swing_radius * turn * turn * 0.125 }
+
+fn ShapeStore.box_of_way(shapes: ShapeStore, part: MovingPart) -> math.Aabb {
+    let (from, to) = (shapes.box_of_part(part.at(part.way.start)), shapes.box_of_part(part.at(1.0)))
+    let margin = math.Vec3.splat(swing_out(part.swing_radius, part.turn))
+    math.Aabb { min: from.min.min(to.min).sub(margin), max: from.max.max(to.max).add(margin) }
+}
+
+// When two parts first come as near as asked.
+@derive(Copy, Eq) enum TouchTime { Never, At(f32), FromStart }
+
+// Two parts and a direction that keeps them apart at `time`.
+@derive(Copy) priv struct Parting { first: MovingPart, second: MovingPart, normal: math.Vec3, distance: f32, time: f32, touch_distance: f32 }
+
+// How much farther than `touch_distance` both stay apart along the direction, at each moment up to `until`. The corners swing between the two ends of that time, and the last term takes off how far.
+// Box2D leaves this out, so a corner that turns in and out again can slip through there.
+priv fn ShapeStore.clearance(shapes: ShapeStore, parting: Parting, until: f32) -> f32 {
+    let Parting { first, second, normal, distance, time, touch_distance } = parting
+    let at_end = -shapes.highest_along(second.at(until), normal.neg()) - shapes.highest_along(first.at(until), normal)
+    let seconds = until - time
+    std.f32.min(distance, at_end) - swing_out(first.swing_radius, first.turn * seconds) - swing_out(second.swing_radius, second.turn * seconds) - touch_distance
+}
+
+// How far both can go until they are as near as asked along this direction. It finds the root by turns with the secant and with halves, as Box2D does.
+priv fn ShapeStore.free_until(shapes: ShapeStore, parting: Parting, limit: f32, tolerance: f32) -> f32 {
+    let (free, blocked) = (parting.time, limit)
+    let (free_clearance, blocked_clearance) = (parting.distance - parting.touch_distance, shapes.clearance(parting, limit))
+    if blocked_clearance >= 0.0 { return limit }
+    for step in 0..MAX_ROOT_STEPS {
+        let time = if step % 2 == 0 { free + (blocked - free) * free_clearance / (free_clearance - blocked_clearance) } else { (free + blocked) * 0.5 }
+        let clearance = shapes.clearance(parting, time)
+        if clearance.abs() < tolerance { return time }
+        if clearance > 0.0 {
+            free = time
+            free_clearance = clearance
+        } else {
+            blocked = time
+            blocked_clearance = clearance
+        }
+    }
+    free
+}
+
+// The first time from the start of the ways up to `limit` at which two parts are only `touch_distance` apart. Below zero they have to overlap by so much.
+// It goes by conservative steps, as `b2TimeOfImpact` does: a direction that parts both now stays good for a while, and where it ends the next one is looked for. No step goes past a touch.
+// If the directions run out, the last time that is known to be free counts.
+fn ShapeStore.time_of_touch(shapes: ShapeStore, first: MovingPart, second: MovingPart, start: f32, limit: f32, touch_distance: f32, mut scratch: Scratch) -> TouchTime {
+    let tolerance = touch_distance.abs() * TOLERANCE_SHARE
+    let time = start
+    for pass in 0..MAX_AXES {
+        scratch.first.set_part(shapes, first.at(time))
+        scratch.second.set_part(shapes, second.at(time))
+        let gap = find_form_separation(mut scratch.first, mut scratch.second, std.f32.INFINITY)
+        if gap.distance <= touch_distance + tolerance { return if pass == 0 { .FromStart } else { .At(time) } }
+        time = shapes.free_until(Parting { first, second, normal: gap.normal, distance: gap.distance, time, touch_distance }, limit, tolerance)
+        if time >= limit { return .Never }
+    }
+    .At(time)
+}
+
+fn RigidBodies.way_of(bodies: RigidBodies, index: u64) -> Way {
+    let body = bodies.slots[index].body
+    Way { from: Pose { position: body.previous_center(), rotation: body.previous_rotation }, to: Pose { position: body.center_of_mass(), rotation: body.rotation } }
+}
+
+// As in `b2FinalizeBodies`, a body is fast if one of its points can go farther than half of its inner radius.
+priv fn RigidBodies.is_fast(bodies: RigidBodies, index: u64) -> bool {
+    if !bodies.is_active(index) { return false }
+    let body = bodies.slots[index].body
+    let way = bodies.way_of(index)
+    way.from.position.distance(way.to.position) + way.turn() * body.swing_radius > body.inner_radius * 0.5
+}
+
+// Two bodies that can meet on their ways. The follower gives way: it stops at the leader, or goes on with it.
+@derive(Copy) struct Meeting { leader: u64, follower: u64, rank: u64, mass: f32 }
+
+// A solid of the game goes where the game wants, a slow body stays where it is, and of two fast ones the heavy one goes on. So whom a follower meets has already found its place.
+priv fn RigidBodies.rank(bodies: RigidBodies, index: u64) -> u64 { if bodies.slots[index].body.is_moving_solid { 0 } else if bodies.is_fast(index) { 2 } else { 1 } }
+
+priv fn RigidBodies.meeting(bodies: RigidBodies, one: u64, other: u64) -> Meeting {
+    let (rank, other_rank) = (bodies.rank(one), bodies.rank(other))
+    let (mass, other_mass) = (bodies.slots[one].body.mass, bodies.slots[other].body.mass)
+    let leads = if rank != other_rank { rank < other_rank } else if mass != other_mass { mass > other_mass } else { one < other }
+    if leads { Meeting { leader: one, follower: other, rank: other_rank, mass: other_mass } } else { Meeting { leader: other, follower: one, rank, mass } }
+}
+
+// The meetings of one follower stand together, and those of a leader come before those in which it follows.
+priv fn Meeting.order(meeting: Meeting, other: Meeting) -> std.Ordering {
+    if meeting.rank != other.rank { return std.Ord.cmp(meeting.rank, other.rank) }
+    if meeting.mass != other.mass { return if meeting.mass > other.mass { .Less } else { .Greater } }
+    if meeting.follower != other.follower { return std.Ord.cmp(meeting.follower, other.follower) }
+    std.Ord.cmp(meeting.leader, other.leader)
+}
+
+priv fn RigidBodies.way_box(bodies: RigidBodies, index: u64) -> math.Aabb {
+    let body = bodies.slots[index].body
+    let way = bodies.way_of(index)
+    let half = math.Vec3.splat(bodies.config.allowed_overlap + swing_out(body.swing_radius, way.turn()))
+    let start = bodies.shapes.box_of_part(BodyPart { position: body.previous_position, rotation: body.previous_rotation, ..body.as_part() })
+    let end = bodies.shapes.box_of_part(body.as_part())
+    math.Aabb { min: start.min.min(end.min).sub(half), max: start.max.max(end.max).add(half) }
+}
+
+fn RigidBodies.stop_at_bodies<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, mut scratch: Scratch) {
+    bodies.swept_slots.clear()
+    for i in 0..bodies.slots.len() { if bodies.is_fast(i) { bodies.swept_slots.push(i) } }
+    if bodies.swept_slots.len() == 0 { return }
+    for i in 0..bodies.slots.len() { if bodies.is_active(i) { bodies.cover_way(i) } }
+    bodies.find_meetings()
+    let start: u64 = 0
+    while start < bodies.meetings.len() {
+        let end = start + 1
+        while end < bodies.meetings.len() && bodies.meetings[end].follower == bodies.meetings[start].follower { end += 1 }
+        bodies.follow(ground, solids, start, end, mut scratch)
+        start = end
+    }
+}
+
+// Until the end of the step the leaf of a body holds its whole way.
+priv fn RigidBodies.cover_way(mut bodies: RigidBodies, index: u64) {
+    let (leaf, box, bounds) = (bodies.slots[index].leaf, bodies.way_box(index), bodies.bounds[index])
+    bodies.tree.move_leaf(leaf, math.Aabb { min: box.min.min(bounds.min), max: box.max.max(bounds.max) })
+}
+
+fn RigidBodies.fit_swept_leaves(mut bodies: RigidBodies) {
+    for i in 0..bodies.swept_slots.len() {
+        let index = bodies.swept_slots[i]
+        let (leaf, bounds) = (bodies.slots[index].leaf, bodies.bounds[index])
+        bodies.tree.fit_leaf(leaf, math.Aabb { min: bounds.min, max: bounds.max })
+    }
+}
+
+priv fn RigidBodies.find_meetings(mut bodies: RigidBodies) {
+    bodies.meetings.clear()
+    for index in 0..bodies.slots.len() {
+        if !bodies.is_fast(index) || bodies.slots[index].body.is_sensor { continue }
+        let box = bodies.way_box(index)
+        let (filter, is_moving_solid) = (bodies.slots[index].body.filter, bodies.slots[index].body.is_moving_solid)
+        for other in bodies.tree.search(box, filter.search_mask()) {
+            if other == index || is_moving_solid && bodies.slots[other].body.is_moving_solid || !filter.meets(bodies.slots[other].body.filter) || bodies.joints.blocks(index, other) { continue }
+            // Two fast bodies find each other twice.
+            if other < index && bodies.is_fast(other) || !bodies.way_box(other).intersects(box) { continue }
+            bodies.meetings.push(bodies.meeting(index, other))
+        }
+    }
+    bodies.meetings.sort_unstable_by { a, b => a.order(b) }
+}
+
+// The follower goes its way up to the first touch. From there on it goes with what it touched, so both lie to each other as they did then, and the next step finds their contact.
+// Box2D leaves its bullet at the place of the touch, which would be wrong beside a solid that goes on. On the rest of the way the follower can meet the next thing.
+priv fn RigidBodies.follow<G: interfaces.Terrain, S: Solids>(mut bodies: RigidBodies, ground: G, solids: S, start: u64, end: u64, mut scratch: Scratch) {
+    let index = bodies.meetings[start].follower
+    let way = bodies.way_of(index)
+    let carrier: Option<u64> = .None
+    for _ in 0..MAX_CONTINUOUS_STEPS {
+        let nearest: f32 = 1.0
+        let met: Option<u64> = .None
+        for i in start..end {
+            let leader = bodies.meetings[i].leader
+            if carrier == .Some(leader) { continue }
+            let .Some(time) = bodies.time_of_meeting(leader, index, way, nearest, mut scratch) else { continue }
+            nearest = time
+            met = .Some(leader)
+        }
+        let .Some(leader) = met else { break }
+        way = bodies.way_of(leader).carry(way.at(nearest), nearest)
+        carrier = met
+    }
+    if carrier.is_none() { return }
+    // A body that sleeps can only be here because a solid of the game ran into it.
+    if !bodies.slots[index].body.is_awake { bodies.wake_slot(index) }
+    bodies.slots[index].body.rotation = way.to.rotation
+    bodies.slots[index].body.set_center(way.to.position)
+    bodies.stop_at_world(ground, solids, index, mut scratch)
+    bodies.refresh_convex(index)
+    bodies.refresh_bounds(index, 0.0)
+    bodies.cover_way(index)
+    bodies.swept_slots.push(index)
+}
+
+// The solver has already stopped two bodies with a contact. Then only the cores of the follower count, which no contact lets through, and a pair without trouble keeps the end that the solver gave it.
+// The cores also count for what touches from the start, as in `b2ContinuousQueryCallback`.
+priv fn RigidBodies.time_of_meeting(bodies: RigidBodies, leader: u64, follower: u64, way: Way, limit: f32, mut scratch: Scratch) -> Option<f32> {
+    let (first, second) = (bodies.slots[leader].body, bodies.slots[follower].body)
+    let touch_distance = bodies.config.allowed_overlap
+    let has_contact = way.start == 0.0 && bodies.solver.joins(leader + 1, follower + 1)
+    let leader_way = bodies.way_of(leader)
+    let nearest: Option<f32> = .None
+    for i in 0..bodies.shapes.part_count(first.shape) {
+        let other = bodies.shapes.moving_part(first, leader_way, i)
+        for k in 0..bodies.shapes.part_count(second.shape) {
+            let part = bodies.shapes.moving_part(second, way, k)
+            let found = if has_contact { TouchTime.FromStart } else { bodies.shapes.time_of_touch(other, part, way.start, nearest ?? limit, touch_distance, mut scratch) }
+            if found is .FromStart { found = bodies.shapes.time_of_touch(other, bodies.shapes.core_of(part), way.start, nearest ?? limit, touch_distance, mut scratch) }
+            if found is .At(time) { nearest = .Some(time) }
+        }
+    }
+    nearest
+}
