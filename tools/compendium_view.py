@@ -255,8 +255,13 @@ def box_turns(motion, expected=5):
 
     if len(motion["holds"]) != expected:
         raise ValueError(f"HAND-8: expected {expected} weapon and magazine holds")
+    spans = list(motion["holds"])
+    if "support" in motion:
+        # The supporting hand clasps the hand carrying the rigid box.
+        # It must share that orientation even without a second shaft.
+        spans.append({**motion["support"], "thing": spans[0]["thing"]})
     worst = (0, 0, "")
-    for hold in motion["holds"]:
+    for hold in spans:
         start, end = hold["from"], hold["to"]
         if not 0 <= start <= end < len(motion["frames"]):
             raise ValueError("HAND-8: invalid hold interval")
@@ -268,10 +273,40 @@ def box_turns(motion, expected=5):
                 raise ValueError("HAND-8: invalid box orientation")
             angle = math.degrees(math.acos(min(1, max(-1, (trace - 1) / 2))))
             worst = max(worst, (angle, i, hold["thing"]))
-    print(f"HAND-8: {expected} box holds, largest turn {worst[0]:.4f} degrees "
+    print(f"HAND-8: {len(spans)} hand-to-box orientations, largest turn {worst[0]:.4f} degrees "
           f"on {worst[2]} at frame {worst[1]}.")
     if worst[0] > 2:
         raise ValueError("HAND-8: box turned more than two degrees in the hand")
+
+
+def clasp_report(motion):
+    # CHECK-7 has no rigid shape for a clasp on another hand. Measure
+    # its opposed skin contacts and the grip position in the left hand.
+    from measure import unit, cross, mul
+    frames = motion["frames"]
+    if motion["support"] != {"hand": "l", "on": "r", "from": 0, "to": len(frames) - 1}:
+        raise ValueError("HAND-8: incomplete left clasp")
+    depth = drift = 0
+    initial = None
+    for i, frame in enumerate(frames):
+        clasp = frame["clasp"]
+        if clasp["parts"] < 2 or not clasp["opposed"]:
+            raise ValueError(f"HAND-6: left clasp loses opposition at frame {i}")
+        if not math.isfinite(clasp["depth"]):
+            raise ValueError("HAND-5: invalid inter-hand depth")
+        depth = max(depth, clasp["depth"])
+        hand = frame["l"]
+        forward = unit(sub(hand["middle"][0], hand["wrist"]))
+        across = sub(hand["index"][0], hand["little"][0])
+        thumb = unit(sub(across, mul(forward, dot(across, forward))))
+        mark = sub(frame["marks"]["clasp"], hand["wrist"])
+        at = components(mark, (forward, cross(forward, thumb), thumb))
+        initial = initial or at
+        drift = max(drift, math.dist(at, initial))
+    print(f"HAND-6/8: clasp opposed in all {len(frames)} frames, inter-hand "
+          f"depth {depth*1000:.3f} mm, slip {drift*1000:.3f} mm.")
+    if depth > .002 or drift > .002:
+        raise ValueError("HAND-5/8: clasp exceeds 2 mm")
 
 
 def weapon_report(motion, clip):
@@ -280,14 +315,22 @@ def weapon_report(motion, clip):
                                               len(frames) / motion["fps"], rel_tol=1e-6):
         raise ValueError("WORK-5: expected three complete cycles")
     held = {(h["prop"], h["hand"]) for h in clip["held"]}
-    if len(held) != 2 or len({hand for _, hand in held}) != 1:
-        raise ValueError("HAND-8: expected rifle and seated magazine on one parent")
-    if {h["hand"] for h in motion["holds"]} != {"l", "r"} or any(
+    clasp = clip["name"] in ("pistol_ready", "pistol_aim")
+    props = {"pistol"} if clasp else {"rifle", "magazine"}
+    if {name for name, _ in held} != props or len({hand for _, hand in held}) != 1:
+        raise ValueError("HAND-8: incorrect held props or parents")
+    sides = {"r"} if clasp else {"l", "r"}
+    if {h["hand"] for h in motion["holds"]} != sides or any(
             h["from"] != 0 or h["to"] != len(frames) - 1 for h in motion["holds"]):
         raise ValueError("HAND-8: incomplete paired hold")
-    if clip["name"] != "rifle_aim":
+    if clasp:
+        clasp_report(motion)
+    if clip["name"] not in ("rifle_aim", "pistol_aim"):
         return
-    for name in ("rear_sight", "front_sight"):
+    if clasp:
+        print("VIEW-8: the pistol has one named sight. Its axis at the muzzle is geometric, not a second sight.")
+    marks = ("sight", "sight_axis_at_muzzle") if clasp else ("rear_sight", "front_sight")
+    for name in marks:
         largest = (0, 0)
         for i, f in enumerate(frames):
             origin = f["look"]["eye"]
@@ -336,7 +379,7 @@ def main():
     parser.add_argument("--pitch", type=float, nargs=2, help="Minimum and maximum camera pitch")
     args = parser.parse_args()
     clip = clip_info(args.clip)
-    weapon = clip["name"] in ("rifle_ready", "rifle_aim")
+    weapon = clip["name"] in ("rifle_ready", "rifle_aim", "pistol_ready", "pistol_aim")
     world = weapon or clip["name"] == "rifle_reload"
     if not world:
         if args.pitch is None or args.near is None or args.room is None:
@@ -352,7 +395,7 @@ def main():
         import view
         if weapon:
             weapon_report(motion, clip)
-            box_turns(motion, 2)
+            box_turns(motion, 1 if clip["name"].startswith("pistol_") else 2)
         else:
             slot_report(motion, clip)
             box_turns(motion)
