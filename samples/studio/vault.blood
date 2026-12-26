@@ -1,0 +1,239 @@
+namespace studio
+
+@derive(std.Json) struct WallRequest { kind: str, action: str, left: f64, height: f64, station: f64, gravity: f64 }
+
+priv struct WallGrip { hand: compendium_hand.Hand, at: armature.Transform }
+
+priv fn WallGrip.of(wall: compendium_run.Vault, body: compendium_run.Body, skin: FloorSkin) -> WallGrip fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let hand = compendium_hand.Hand.of(rig, "l")?
+    let pose = rig.rest_pose()
+    body.open_brace(mut pose, hand)
+    let frame = compendium_hand.Frame.of(false, math.Vec3.ZERO, math.Vec3.NEG_Z, math.Vec3.NEG_Y)
+    let front = frame.wrist(hand.rest)
+    let wrist = hand.wrist.to_u64()
+    let parent = rig.bones[wrist].parent.to_u64()
+    pose.local[wrist] = pose.global[parent].q.conjugate().mul(front.q)
+    rig.globals(mut pose)
+    let surfaces = skin.palms(body)
+    let p = skin.lowest(rig, pose, surfaces[0])
+    // VIEW-11: the supporting point belongs to the wall.
+    let top = math.Vec3.new(-wall.left.to_f32(), wall.height.to_f32(), -wall.station.to_f32())
+    front.p = top.sub(p.sub(pose.global[wrist].p))
+    WallGrip { hand: move hand, at: front }
+}
+
+priv fn WallGrip.brace(grip: WallGrip, body: compendium_run.Body, mut pose: armature.Pose, travel: f64) -> (f64, f32) {
+    let target = grip.at.p.add(math.Vec3.Z.scale(travel.to_f32()))
+    let (error, cost) = body.brace(mut pose, 0, target, grip.at.q, true)
+    body.open_brace(mut pose, grip.hand)
+    body.rig.globals(mut pose)
+    (error, cost)
+}
+
+priv fn WallGrip.lean(grip: WallGrip, body: compendium_run.Body, wall: compendium_run.Vault, jump: compendium_run.Jump, gait: compendium_run.WalkGait, t: f64) -> (f64, f64) {
+    let best = std.f64.INFINITY
+    let picked = 0.0f64
+    for angle in 0..=90 {
+        let trial = wall
+        trial.take = angle.to_f64()
+        trial.leave = trial.take
+        let pose = body.sequence_pose(trial.frame(body, jump, gait, t))
+        let shoulder = pose.global[body.sides[0].upper_arm.to_u64()].p
+        let dist = shoulder.sub(math.Vec3.Z.scale(wall.travel(t).to_f32())).distance(grip.at.p).to_f64()
+        let reach = dist / (0.98 * (body.sheet.forearm + body.sheet.upper_arm))
+        if reach >= best { continue }
+        let (_, cost) = grip.brace(body, mut pose, wall.travel(t))
+        let score = std.f64.max(reach, cost.to_f64())
+        if score < best { picked = trial.take; best = score }
+    }
+    (picked, best)
+}
+
+priv fn mix_brace(body: compendium_run.Body, mut pose: armature.Pose, support: armature.Pose, weight: f32) {
+    let rig: view armature.Skeleton = body.rig
+    let upper = body.sides[0].upper_arm
+    for i in 0..rig.bones.len() {
+        if rig.under(i.to_u32(), upper) { pose.local[i] = pose.local[i].slerp(support.local[i], weight).normalize_or_identity() }
+    }
+    rig.globals(mut pose)
+}
+
+fn compile_vault(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let source: WallRequest = data_tables.load(path)?
+    if source.kind != "vault" || source.action != name || (name != "vault_low" && name != "vault_high")
+        || source.gravity <= 0.0 || source.station <= 0.0 || source.height <= 0.0 || source.left <= 0.0 {
+        fail data_tables.make_error("$name: invalid wall geometry")
+    }
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let jump = compendium_run.Jump.of(body, gait, true)?
+    let toes = jump.launch.ahead + gait.sheet.toe_fwd - gait.sheet.ankle_fwd
+    if source.station <= toes { fail data_tables.make_error("$name: the obstacle is inside the takeoff print") }
+    let wall = compendium_run.Vault.of(body, jump, source.height, source.station, source.left, source.gravity)
+    if !(wall.speed > 0.0) || (wall.station - toes) / wall.horizontal <= wall.hold {
+        fail data_tables.make_error("$name: no room for support before the toe crosses")
+    }
+    let skin = FloorSkin.load(assets, body)?
+    let palm = WallGrip.of(wall, body, skin)?
+    let (take, start) = palm.lean(body, wall, jump, gait, 0.0)
+    let (leave, end) = palm.lean(body, wall, jump, gait, wall.hold)
+    wall.take = take
+    wall.leave = leave
+    std.sys.Stdio.eprintln("  JUMP-1: ${wall.speed} m/s, ${wall.air} s, fold ${wall.folded}, pitch ${wall.downward}")
+    std.sys.Stdio.eprintln("  VIEW-11: wrist ${palm.at.p.x},${palm.at.p.y},${palm.at.p.z}, lean $take $leave, costs $start $end")
+    let first = body.sequence_pose(wall.frame(body, jump, gait, 0.0))
+    let last = body.sequence_pose(wall.frame(body, jump, gait, wall.hold))
+    let _ = palm.brace(body, mut first, 0.0)
+    let _ = palm.brace(body, mut last, wall.travel(wall.hold))
+    let duration = compendium_run.LEAVE + wall.air + jump.duration(false)
+    let count = std.f64.ceil(duration * 4.0 * LEAST_RATE).to_u64()
+    let step = duration / count.to_f64()
+    let recording = WalkRecording { clip: animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false, step: step.to_f32()
+        width: rig.dofs.len(), count: 0, angles: [], roots: [], contacts: [], held: []
+        events: [animation.Event { time: compendium_run.LEAVE.to_f32(), name: "hand" }]
+    } }
+    let miss = 0.0f64
+    let worst = 0.0f32
+    let ready = body.sequence_pose(wall.frame(body, jump, gait, wall.arm_start - compendium_run.LEAVE))
+    let hand = palm.hand.wrist.to_u64()
+    let arc = 0.10f32 * ready.global[hand].p.distance(palm.at.p)
+    for i in 0..=count {
+        let time = i.to_f64() * step
+        let t = time - compendium_run.LEAVE
+        let moment = wall.frame(body, jump, gait, t)
+        for leg in moment.legs { miss = std.f64.max(miss, leg.miss) }
+        let pose = body.sequence_pose(moment)
+        if t >= 0.0 && t <= wall.hold {
+            let (error, cost) = palm.brace(body, mut pose, wall.travel(t))
+            miss = std.f64.max(error, miss)
+            worst = std.f32.max(cost, worst)
+        } else if time >= wall.arm_start && t < 0.0 {
+            let u = ((time - wall.arm_start) / (compendium_run.LEAVE - wall.arm_start)).to_f32()
+            let w = compendium_hand.minimum_jerk(u)
+            mix_brace(body, mut pose, first, w)
+            // POSE-7. Route the hand above the lip with the
+            // midpoint of the 5..15% arc. Arrive flat and still.
+            let wrist = pose.global[hand]
+            let reach = compendium_hand.minimum_jerk(1.0 + (t / 0.04).to_f32())
+            let lift = std.f32.sin(std.f32.PI * u)
+            let above = wrist.p.lerp(palm.at.p, reach)
+            let entry = compendium_hand.minimum_jerk((u - 0.45) / (0.76 - 0.45))
+            above.y = std.f32.lerp(wrist.p.y, palm.at.p.y, entry) + arc * lift * lift
+            let q = wrist.q.slerp(palm.at.q, w).normalize_or_identity()
+            body.wall_reach(mut pose, above, q)
+        } else if t > wall.hold && t < wall.air / 2.0 {
+            let w = compendium_hand.minimum_jerk(((t - wall.hold) / (wall.air / 2.0 - wall.hold)).to_f32())
+            mix_brace(body, mut pose, last, 1.0 - w)
+            let wrist = pose.global[hand]
+            let depart = compendium_hand.minimum_jerk(((t - wall.hold) / 0.04).to_f32())
+            let target = palm.at.p.add(math.Vec3.Z.scale(wall.travel(t).to_f32()))
+            body.wall_reach(mut pose, target.lerp(wrist.p, depart), palm.at.q.slerp(wrist.q, depart))
+        }
+        let root = animation.Root { z: -wall.travel(t).to_f32() }
+        let stands = t <= 0.0 || t >= wall.air
+        recording.record_pose(root, rig.angles_of(pose), [stands, stands])
+    }
+    if flag("--trace") { std.sys.write_text("$folder/$name.plan.json", std.json.encode(wall))? }
+    round_free_twist(body, mut recording.clip)
+    let made: view animation.Clip = recording.clip
+    let inside = compendium_limits(rig, made)
+    let clear = skin.wall_check(body, made, wall, palm, folder)?
+    let overlaps = body.overlaps(made)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    std.sys.Stdio.eprintln("  VIEW-11: miss $miss, cost $worst")
+    (made.encode(), inside && clear && overlaps.is_empty() && miss < 0.001 && worst <= 1.0)
+}
+
+// TIME-11. The driven arm reaches the measured axial stop
+// with a flexed elbow. Round off its approach and departure
+// over one POSE-5 interval rather than clipping its velocity.
+priv fn round_free_twist(body: compendium_run.Body, mut clip: animation.Clip) {
+    let shoulder = body.rig.bones[body.sides[1].upper_arm.to_u64()]
+    let index = shoulder.dofs[2].to_u64()
+    let limit = body.rig.dofs[index].lo
+    let count = std.f32.ceil(0.04 / clip.step).to_u64()
+    let width = clip.width
+    let track = [clip.angles[i * width + index] for i in 0..clip.count]
+    for i in count + 1..clip.count - count - 1 {
+        if std.f32.abs(track[i] - limit) > 1.0e-5 { continue }
+        for before in [true, false] {
+            let next = if before { i - 1 } else { i + 1 }
+            if std.f32.abs(track[next] - limit) <= 1.0e-5 { continue }
+            let k = if before { i - count } else { i + count }
+            let previous = if before { k - 1 } else { k + 1 }
+            let d = track[k] - limit
+            let velocity = std.f32.clamp((track[previous] - track[k]) * count.to_f32(), 0.0, 3.0 * d)
+            for j in 1..count {
+                let x = j.to_f32() / count.to_f32()
+                let slot = if before { i - j } else { i + j }
+                clip.angles[slot * width + index] = limit + x * x * ((3.0 - 2.0 * x) * d - (1.0 - x) * velocity)
+            }
+        }
+    }
+}
+
+// VIEW-11 and UPPER-3. The supplied obstacle is a vertical
+// edge. Test the swept path of every vertex across its plane
+// between adjacent interpolated playback samples.
+priv fn FloorSkin.wall_check(skin: FloorSkin, body: compendium_run.Body, clip: animation.Clip, wall: compendium_run.Vault, grip: WallGrip, folder: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let played = Playing.of(clip, 8.0 * LEAST_RATE)
+    let rig: view armature.Skeleton = body.rig
+    let pose = rig.rest_pose()
+    let old = Vec.filled(skin.surface.points.len(), math.Vec3.ZERO)
+    let level = -wall.station.to_f32()
+    let height = wall.height.to_f32()
+    let wrist = grip.hand.wrist.to_u64()
+    let lowest = std.f32.INFINITY
+    let drift = 0.0f32
+    let offender = 0u64
+    let at = 0u64
+    let samples: Vec<Vec<f32>> = []
+    for i in 0..played.frames {
+        let t = played.time(i).to_f64() - compendium_run.LEAVE
+        played.pose(rig, i, mut pose)
+        let shift = pose.global[wrist].p.distance(grip.at.p)
+        if t >= 0.0 && t <= wall.hold { drift = std.f32.max(drift, shift) }
+        let limit = 0.0f32
+        let worst = 0u64
+        for k in 0..old.len() {
+            let p = skin_point(rig, pose, skin.surface, k)
+            let q = old[k]
+            old[k] = p
+            if i == 0 || (p.z < level) == (q.z < level) { continue }
+            let hit = std.f32.lerp(q.y, p.y, (level - q.z) / (p.z - q.z)) - height
+            if hit < limit { limit = hit; worst = k }
+        }
+        if limit < lowest { lowest = limit; offender = worst; at = i }
+        samples.push([t.to_f32(), shift, limit, worst.to_f32()])
+    }
+    if flag("--trace") { std.sys.write_text("$folder/${clip.name}.edge.json", std.json.encode(samples))? }
+    std.sys.Stdio.eprintln("  VIEW-11: ${played.frames} samples, drift ${drift * 1000.0} mm, edge ${lowest * 1000.0} mm, point $offender at $at")
+    lowest >= -0.002 && drift <= 0.002
+}
+
+fn wall_of(assets: str, name: str, clip: animation.Clip) -> Option<WallRequest> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if !clip.name.starts_with("vault_") || !is_compendium_clip(assets, HUMAN, clip.name)? { return .None }
+    let source = CompendiumSource.load(assets, HUMAN, clip.name)?
+    if source.compiler != "compendium_vault" { return .None }
+    let path = if name.ends_with(".clip") { name.clone() } else { "$assets/animation/built/$name.clip" }
+    if !has_solved_record(assets, HUMAN, clip.name, path)? { fail data_tables.make_error("$name: $NO_SOLVED_RECORD") }
+    let wall: WallRequest = data_tables.load("$assets/${source.files[0]}")?
+    .Some(wall)
+}
+
+// A flat palm supports the character. There is no enclosing
+// grasp. Give CHECK-7 the same vertical plane, bounded only by
+// the capture at the character's full height either side.
+fn WallRequest.frame(wall: WallRequest, height: f32) -> HandFrame {
+    let frame = HandFrame {}
+    let half = wall.height.to_f32() / 2.0
+    let p = math.Vec3.new(0.0, half, -wall.station.to_f32())
+    let shape = grip.Shape { a: p, b: p, half: math.Vec3.new(height, half, 0.0), turn: math.Quat.IDENTITY, radius: 0.0, is_box: true }
+    let prop = grip.Prop { name: "wall", model: "", mass: 0.0, shapes: [shape], points: [], grips: [] }
+    frame.add_prop("wall", prop, armature.Transform.IDENTITY)
+    let at = math.Vec3.new(-wall.left.to_f32(), 2.0 * half, p.z)
+    frame.mark("wall", GripMark { shape: 0, point: at }, armature.Transform.IDENTITY)
+    move frame
+}
