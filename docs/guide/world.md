@@ -152,6 +152,14 @@ app.present_scene(mut runner, move context, move scene_pass)
 - `App.begin_surface_pass` is for solid things that are no models. A pipeline for it needs `flat_renderer.SURFACE_COLOR_FORMATS` and `SCENE_DEPTH_FORMAT`, and its shader includes `flat_renderer_surface.slang`. `surface_output` is for what stands still. `moving_surface_output` also takes the movement on the screen, which `screen_motion` gives.
 - `samples/forest` shows all of this.
 
+### Refractive lakes
+
+`samples/forest` accepts `--waves` for a spectral water surface. A game adds `water_waves` and `water_view.wave_shader_header()` beside its existing lake shader and header, then creates `water_view.Waves.new(gpu, shaders)?` once.
+
+After `app.begin_scene` and before opening any surface or shadow pass, call `waves.update(context.frame, mut app.renderer, wind)`. This records the row and column transforms and derives normals and curvature. The renderer shares the color copy with temporal antialiasing and saves a matching depth copy. In the scene pass use `lake.draw_waves(waves, pass, app.renderer, wind, rain)`. Multiple lakes can use one field per frame.
+
+`WaveStyle` sets the tile size, strength, full wind speed in metres per second and seed. Wind is a direction scaled from zero to one. `LakeStyle.absorption` sets relative losses in red, green and blue at `clear_depth`. `foam` and `caustics` scale the shallow-water effects. Refraction uses the opaque scene visible on screen. It falls back to the original pixel near screen edges and foreground objects. The shoreline comes from the lake mesh. River flow marks use their existing paths.
+
 `ground_view` makes its whole mesh at the load, which is good for a few hundred metres. A ground of several kilometres takes `landscape_view.LandscapeGround`, which loads the heights near the camera:
 
 ```blood
