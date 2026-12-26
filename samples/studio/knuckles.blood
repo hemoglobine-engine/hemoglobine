@@ -1,0 +1,120 @@
+namespace studio
+
+// HAND-2. Each fitted capsule includes a sphere at its proximal end.
+// Bound how far apart adjacent spheres could ever move when both
+// knuckles and the palm respect their limits and swing cones.
+// This is independent of the HAND-5 measurement of the played pose.
+@derive(Copy) priv struct CapRange {
+    base: u32, palm: u32, cap: armature.Capsule
+    low: [f32; 3], high: [f32; 3], arms: [f32; 3]
+}
+
+priv fn CapRange.of(rig: armature.Skeleton, wrist: u32, cap: armature.Capsule) -> CapRange fails { data_tables.DataError } {
+    let bone: view armature.Bone = rig.bones[cap.bone.to_u64()]
+    if bone.parent == armature.NONE { fail data_tables.make_error("${bone.name}: no palm bone") }
+    let palm: view armature.Bone = rig.bones[bone.parent.to_u64()]
+    if palm.parent != wrist || bone.dofs[2] != armature.NONE || palm.dofs[1] != armature.NONE || palm.dofs[2] != armature.NONE {
+        fail data_tables.make_error("${bone.name}: expected flexion and side at the base plus optional palm flexion")
+    }
+    // Mirrored capsule axes can point towards the wrist.
+    let cap = if cap.a.length_sq() <= cap.b.length_sq() { cap }
+        else { armature.Capsule { a: cap.b, b: cap.a, ra: cap.rb, rb: cap.ra, ..cap } }
+    let range = CapRange {
+        base: cap.bone, palm: bone.parent, cap
+        low: [0.0; 3], high: [0.0; 3]
+        arms: [cap.a.length(), cap.a.length(), bone.offset.length() + cap.a.length()]
+    }
+    let ids = [bone.dofs[0], bone.dofs[1], palm.dofs[0]]
+    for i in 0..3 {
+        if ids[i] == armature.NONE { continue }
+        range.low[i] = rig.dofs[ids[i].to_u64()].lo
+        range.high[i] = rig.dofs[ids[i].to_u64()].hi
+    }
+    range
+}
+
+// Bone.turn uses a rotation vector. The angular difference from the
+// midpoint is no greater than the sum of the angular half widths.
+// Arc length bounds displacement even when the palm is also turning.
+priv fn CapRange.ball(range: CapRange, rig: armature.Skeleton) -> (math.Vec3, f32, u64, f32) {
+    let bone: view armature.Bone = rig.bones[range.base.to_u64()]
+    let palm: view armature.Bone = rig.bones[range.palm.to_u64()]
+    let (mid, error) = ([0.0f32; 3], 0.0f32)
+    let (axis, largest) = (0u64, 0.0f32)
+    for i in 0..3 {
+        mid[i] = (range.high[i] + range.low[i]) / 2.0
+        let bound = (range.high[i] - range.low[i]) * range.arms[i] / 2.0
+        error += bound
+        if bound > largest { axis = i; largest = bound }
+    }
+    let q = armature.from_rotation_vector(bone.flex.scale(mid[0]).add(bone.side.scale(mid[1])))
+    let cup = armature.from_rotation_vector(palm.flex.scale(mid[2]))
+    let at = palm.rest.add(cup.mul_vec3(bone.offset.add(q.mul_vec3(range.cap.a))))
+    (at, error, axis, largest)
+}
+
+// The nearest point of this box to zero is also the one with
+// smallest swing_share, including asymmetric signed limits.
+priv fn CapRange.outside(range: CapRange, rig: armature.Skeleton, midpoint: bool) -> bool {
+    let sum: f32 = 0.0
+    for i in 0..2 {
+        let id = rig.bones[range.base.to_u64()].dofs[i]
+        if id == armature.NONE { return false }
+        let limit = rig.dofs[id.to_u64()]
+        let x = if midpoint { (range.high[i] + range.low[i]) / 2.0 } else { std.f32.clamp(0.0, range.low[i], range.high[i]) }
+        let edge = if x >= 0.0 { limit.hi } else { -limit.lo }
+        if edge <= 0.0 { return false }
+        sum += x * x / (edge * edge)
+    }
+    std.f32.sqrt(sum) > 1.0 + 1.0e-6
+}
+
+// Split only ranges that could improve the largest known separation.
+// Keep the unresolved interval as error, never as measured clearance.
+priv fn separation(rig: armature.Skeleton, a: CapRange, b: CapRange, best: f32) -> f32 {
+    if a.outside(rig, false) || b.outside(rig, false) { return best }
+    let (pa, ea, ia, da) = a.ball(rig)
+    let (pb, eb, ib, db) = b.ball(rig)
+    let distance = pa.distance(pb)
+    let upper = distance + ea + eb
+    if upper <= best { return best }
+    let threshold = a.cap.ra + b.cap.ra - HAND_CLEARANCE
+    if best >= threshold { return best }
+    if ea + eb <= 0.00001 { return upper } // 0.01 mm numerical precision
+    let first = if da > db { a } else { b }
+    let other = if da > db { b } else { a }
+    let i = if da > db { ia } else { ib }
+    let second = first
+    first.high[i] = (first.low[i] + first.high[i]) / 2.0
+    second.low[i] = first.high[i]
+    // Search the wider separation first. A single allowed sample
+    // below the overlap threshold already makes this bound inconclusive.
+    let reference = if da > db { pb } else { pa }
+    let (left, _, _, _) = first.ball(rig)
+    let (right, _, _, _) = second.ball(rig)
+    if right.distance(reference) > left.distance(reference) { std.mem.swap(mut first, mut second) }
+    let within = !a.outside(rig, true) && !b.outside(rig, true)
+    let found = separation(rig, first, other, if within { std.f32.max(best, distance) } else { best })
+    separation(rig, second, other, found)
+}
+
+fn print_hand_bounds(assets: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, data_tables.DataError } {
+    let rig = armature.Skeleton.load("$assets/skeletons/$HUMAN.json")?
+    for side in ["l", "r"] {
+        let hand = compendium_hand.Hand.of(rig, side)?
+        let bases = [CapRange.of(rig, hand.wrist, hand.digits[i].shapes[0])? for i in 1..5]
+        for i in 1..bases.len() {
+            let a = bases[i - 1]
+            let b = bases[i]
+            let upper = separation(rig, a, b, 0.0)
+            let overlap = a.cap.ra + b.cap.ra - upper
+            let one = rig.bones[a.base.to_u64()].name.clone()
+            let two = rig.bones[b.base.to_u64()].name.clone()
+            if overlap <= HAND_CLEARANCE {
+                std.sys.Stdio.eprintln("HAND-2 $one $two: base spheres alone do not prove unavoidable overlap above HAND-5")
+                continue
+            }
+            std.sys.Stdio.eprintln("HAND-2 $one $two: centres at most ${upper * 1000.0} mm apart, base sphere overlap at least ${overlap * 1000.0} mm")
+        }
+    }
+}
