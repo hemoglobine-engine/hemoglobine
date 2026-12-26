@@ -2,8 +2,12 @@ namespace game_editor
 
 // The editor reviews one catalog entry. The game watches kinds.json and rebuilds its palette on reload.
 struct ModelKindDraft {
+    project: str = ""
     model: str = ""
     version: i64 = 0
+    stamp: str = ""
+    changed: bool = false
+    reviewed_inputs: str = ""
     before: Vec<u8> = []
     matches: Vec<(str, str)> = []
     name: str = ""
@@ -12,19 +16,45 @@ struct ModelKindDraft {
     unpacked: Vec<str> = []
 }
 
-enum ModelKindMsg { Open, Name(str), Choose(u64), Material(str), Review, Back, Save }
+enum ModelKindMsg { Open, Reopen, Name(str), Choose(u64), Material(str), Review, Back, Save }
 
 priv fn ModelKindDraft.choose(mut draft: ModelKindDraft, index: u64) {
     if index >= draft.matches.len() { return }
     draft.name = draft.matches[index].0.clone()
     draft.material = draft.matches[index].1.clone()
+    draft.changed = false
+    draft.reviewed = .None
+}
+
+// Asset and project switches can happen while the author is repairing a
+// texture. Keep the typed values, but always require a fresh review.
+fn Editor.park_kind(mut editor: Editor) {
+    let draft = std.mem.replace(mut editor.panels.assets.kind, ModelKindDraft {})
+    if draft.model == "" || !draft.changed && draft.reviewed.is_none() { return }
+    draft.reviewed = .None
+    editor.panels.kind_drafts.retain({ saved => saved.project != draft.project || saved.model != draft.model || saved.name != draft.name })
+    editor.panels.kind_drafts.push(move draft)
+}
+
+fn Editor.restore_kind(mut editor: Editor, wanted: str = "") {
+    let panel: view AssetsPanel = editor.panels.assets
+    let found: Option<u64> = .None
+    for i in 0..editor.panels.kind_drafts.len() {
+        let draft: view ModelKindDraft = editor.panels.kind_drafts[i]
+        if draft.project == panel.project && (panel.chosen == "" || panel.chosen == draft.model) && (wanted == "" || draft.name == wanted) { found = .Some(i) }
+    }
+    let .Some(at) = found else { return }
+    if (try { editor.panels.kind_drafts.remove(at)? }).ok() is .Some(draft) {
+        editor.panels.assets.chosen = draft.model.clone()
+        editor.panels.assets.kind = move draft
+    }
 }
 
 priv fn ModelKindDraft.open(project: workbench.Project, asset: workbench.Asset) -> ModelKindDraft needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
     let before = std.sys.Fs.read("${project.folder}/${levels.KINDS_FILE}")?
     let source = std.json.Value.parse_bytes(before) catch { std.json.Bad { .. } => fail data_tables.make_error("Cannot read kinds.json.") }
     let table = levels.KindTable.read(source, levels.KINDS_FILE)?
-    let draft = ModelKindDraft { model: asset.path.clone(), version: asset.version, before, name: asset.stem.clone() }
+    let draft = ModelKindDraft { project: project.folder.clone(), model: asset.path.clone(), version: asset.version, stamp: asset.stamp.clone(), before, name: asset.stem.clone() }
     for look in table.looks {
         if look.body is .Model { file } { if file == asset.path { draft.matches.push((look.name.clone(), look.material.clone())) } }
     }
@@ -91,10 +121,17 @@ priv fn check_profile_folder(mut unpacked: Vec<str>, file: str) {
     if !["assets/", "materials/", "levels/", "prefabs/"].any({ prefix => file.starts_with(prefix) }) && !unpacked.contains(file) { unpacked.push(file.clone()) }
 }
 
-priv fn ModelKindDraft.check(draft: ModelKindDraft, project: workbench.Project) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError, platform.GpuError } {
+priv fn note_kind_input(mut key: asset_cache.Key, asset: workbench.Asset) {
+    key.add_text(std.json.encode(asset.path))
+    key.add_text("${asset.version}/${asset.stamp}\n")
+}
+
+priv fn ModelKindDraft.check(draft: ModelKindDraft, project: workbench.Project) -> (Vec<str>, str) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError, platform.GpuError } {
     let list = project.assets()
-    let .Some(index) = list.rows.find_index({ row => row.path == draft.model && row.version == draft.version }) else { fail data_tables.make_error("The model changed. Choose it again.") }
+    let .Some(index) = list.rows.find_index({ row => row.path == draft.model && row.version == draft.version && row.stamp == draft.stamp }) else { fail data_tables.make_error("The model changed or is missing. Restore it and reload the sources.") }
     let asset: view workbench.Asset = list.rows[index]
+    let inputs = asset_cache.Key.new()
+    note_kind_input(mut inputs, asset)
     if !levels.project_path(asset.path) || !asset.path.ends_with(".body") || asset.stem.contains(".body") { fail data_tables.make_error("Choose a project model ending in .body.") }
     if !list.sources.contains(levels.KINDS_FILE) || std.sys.Fs.read("${project.folder}/${levels.KINDS_FILE}")? != draft.before { fail data_tables.make_error("The palette changed. Reopen the model kind.") }
     let unpacked: Vec<str> = []
@@ -102,11 +139,15 @@ priv fn ModelKindDraft.check(draft: ModelKindDraft, project: workbench.Project) 
     let directory = if asset.folder == "" { project.folder.clone() } else { "${project.folder}/${asset.folder}" }
     let mesh = model_renderer.load_model(directory, asset.stem)?
     if draft.material != "" {
-        if !levels.material_path(draft.material) || !list.rows.any({ row => row.path == draft.material }) { fail data_tables.make_error("Choose a saved material inside this project.") }
+        let .Some(at) = list.rows.find_index({ row => row.path == draft.material && levels.material_path(row.path) }) else { fail data_tables.make_error("Choose a saved material inside this project.") }
+        note_kind_input(mut inputs, list.rows[at])
         check_profile_folder(mut unpacked, draft.material)
         let material = levels.SharedMaterial.load(project.folder, draft.material)?
-        for file in material.maps() {
-            if !list.rows.any({ row => row.path == file }) { fail data_tables.make_error("Cannot find project texture $file.") }
+        let files = material.maps()
+        if material.terrain_pair() is .Some(stem) { files.push("${stem}_roughness.dds") }
+        for file in files {
+            let .Some(row) = list.rows.find_index({ row => row.path == file }) else { fail data_tables.make_error("Cannot find project texture $file.") }
+            note_kind_input(mut inputs, list.rows[row])
             check_profile_folder(mut unpacked, file)
         }
         material.apply(draft.material, mut mesh)?
@@ -120,42 +161,79 @@ priv fn ModelKindDraft.check(draft: ModelKindDraft, project: workbench.Project) 
         let maps = if mesh.has_materials() { mesh.pictures.clone() } else { mesh.texture_files.clone() }
         for picture in 0..maps.len() {
             let map = maps[picture].clone()
-            if !levels.project_path(map) || !list.rows.any({ row => row.path == "$prefix$map" }) { fail data_tables.make_error("Cannot find project texture $prefix$map.") }
+            let .Some(row) = list.rows.find_index({ row => row.path == "$prefix$map" && levels.project_path(map) }) else { fail data_tables.make_error("Cannot find project texture $prefix$map.") }
+            note_kind_input(mut inputs, list.rows[row])
             check_profile_folder(mut unpacked, "$prefix$map")
             let image = model_renderer.load_texture(directory, map)?
             image.check_model_optics(mesh, picture)?
         }
     }
     model_renderer.check_materials(mesh)?
-    unpacked
+    (move unpacked, inputs.short_hex())
 }
 
 fn Editor.receive_model_kind(mut editor: Editor, bench: workbench.Workbench, move msg: ModelKindMsg) needs { std.sys.Fs } {
     if editor.asset_edit_problem() is .Some(problem) { return editor.refuse(problem) }
     let .Some(index) = editor.project else { return }
     let project: view workbench.Project = editor.projects[index]
-    let .Some(asset) = editor.panels.assets.selected_asset() else { return }
+    let .Some(asset) = editor.panels.assets.selected_asset() else { return editor.refuse("Restore the model file to continue. Your draft is still here.") }
     if !project.is_game || !asset.path.ends_with(".body") || editor.panels.assets.importing.is_some() || editor.panels.assets.plan.is_some() { return }
     try {
-        if msg is .Open {
-            editor.panels.assets.kind = ModelKindDraft.open(project, asset)?
+        if msg is .Open || msg is .Reopen {
+            let fresh = ModelKindDraft.open(project, asset)?
+            if msg is .Reopen {
+                let old: view ModelKindDraft = editor.panels.assets.kind
+                if old.project != project.folder || old.model != asset.path { return }
+                if !old.matches.is_empty() {
+                    let .Some(i) = fresh.matches.find_index({ row => row.0 == old.name }) else { return editor.refuse("This kind no longer uses the selected model. Your draft is unchanged.") }
+                    fresh.choose(i)
+                } else if !fresh.matches.is_empty() {
+                    return editor.refuse("The model already has a kind now. Cancel this draft to review the saved kind.")
+                }
+                if old.changed {
+                    fresh.name = old.name.clone()
+                    fresh.material = old.material.clone()
+                    fresh.changed = true
+                }
+            }
+            editor.panels.assets.kind = move fresh
             return
         }
         if asset.path != editor.panels.assets.kind.model { return }
         let save = msg is .Save
         match move msg {
-            .Open => {}
-            .Name(text) => { if editor.panels.assets.kind.matches.is_empty() { editor.panels.assets.kind.name = move text } }
-            .Material(path) => { editor.panels.assets.kind.material = move path }
-            .Choose(at) => editor.panels.assets.kind.choose(at)
+            .Open | .Reopen => {}
+            .Name(text) => { if editor.panels.assets.kind.matches.is_empty() {
+                editor.panels.assets.kind.name = move text
+                editor.panels.assets.kind.changed = true
+                editor.panels.assets.kind.reviewed = .None
+            } }
+            .Material(path) => {
+                editor.panels.assets.kind.material = move path
+                editor.panels.assets.kind.changed = true
+                editor.panels.assets.kind.reviewed = .None
+            }
+            .Choose(at) => {
+                if at >= editor.panels.assets.kind.matches.len() { return }
+                let name = editor.panels.assets.kind.matches[at].0.clone()
+                if name == editor.panels.assets.kind.name { return }
+                let next = editor.panels.assets.kind.clone()
+                next.choose(at)
+                editor.park_kind()
+                editor.restore_kind(name)
+                if editor.panels.assets.kind.model == "" { editor.panels.assets.kind = move next }
+            }
             .Back => { editor.panels.assets.kind.reviewed = .None }
             .Review | .Save => {
                 let draft: view ModelKindDraft = editor.panels.assets.kind
                 let bytes = draft.catalog()?
-                let unpacked = draft.check(project)?
+                let (unpacked, inputs) = draft.check(project)?
                 if save {
                     let .Some(reviewed) = draft.reviewed else { return editor.refuse("Review the kind first.") }
-                    if bytes != reviewed || unpacked != draft.unpacked { return editor.refuse("The draft changed. Review it again first.") }
+                    if bytes != reviewed || unpacked != draft.unpacked || inputs != draft.reviewed_inputs {
+                        editor.panels.assets.kind.reviewed = .None
+                        return editor.refuse("The draft, material or texture changed. Review the kind again.")
+                    }
                     if bench.write_asset(project, levels.KINDS_FILE, .Some(draft.before.clone()), bytes) is .Some(reason) { return editor.refuse(reason) }
                     editor.panels.assets.kind = ModelKindDraft {}
                     editor.panels.assets.list = project.assets()
@@ -166,6 +244,7 @@ fn Editor.receive_model_kind(mut editor: Editor, bench: workbench.Workbench, mov
                     editor.say("Saved kinds.json. Once the game reloads, drag the model onto the scene or add the kind in Level.")
                 } else {
                     editor.panels.assets.kind.reviewed = .Some(move bytes)
+                    editor.panels.assets.kind.reviewed_inputs = move inputs
                     editor.panels.assets.kind.unpacked = move unpacked
                 }
             }
@@ -181,6 +260,11 @@ fn Editor.draw_model_kind(editor: Editor, mut v: ui.View<Msg>) {
     let draft: view ModelKindDraft = editor.panels.assets.kind
     let adding = draft.matches.is_empty()
     note(mut v, "model", draft.model)
+    if editor.panels.assets.selected_asset().is_none() {
+        note(mut v, "gone", "The model is missing. Restore it and reload the sources to keep using this draft.")
+    }
+    editor.panels.assets.draw_preview_problem(mut v)
+    text_button(mut v, "reopen", "Reload sources and keep edits", .Plain, .Assets(.ModelKind(.Reopen)), .Fill)
     if draft.reviewed.is_some() {
         note(mut v, "change", if adding { "Add ${draft.name} as a solid model to kinds.json." } else { "Change the material of every ${draft.name} in this game." })
         note(mut v, "surface", if draft.material == "" { "Use the model’s original materials." } else { "Use ${draft.material} on the entire model." })

@@ -8,7 +8,7 @@ priv const ASSET_SLOT: f32 = 20.0
 
 struct PreviewRequest { project: str, engine: str, asset: workbench.Asset, version: i64, inputs: str = "", material: Option<levels.SharedMaterial> = .None, angle: f32 = 0.0 }
 struct PreviewResult { request: PreviewRequest, rgba: Vec<u8>, warning: str }
-struct Thumbnail { path: str, version: i64, inputs: str, image: ui.ImageId }
+struct Thumbnail { path: str, version: i64, inputs: str, image: ui.ImageId, problem: str = "" }
 struct PreviewWorker { requests: std.sync.Channel<PreviewRequest>, responses: std.sync.Channel<PreviewResult> }
 
 // A saved map can change a mesh or a nested prefab without changing its own file.
@@ -20,10 +20,10 @@ fn AssetsPanel.refresh_inputs(mut panel: AssetsPanel) {
     for asset in panel.list.rows {
         if asset.kind == "Textures" {
             maps.add_text(std.json.encode(asset.path))
-            maps.add_text("${asset.version}\n")
-        } else if asset.kind == "Models" || asset.kind == "Prefabs" || asset.kind == "Materials" || asset.name == levels.KINDS_FILE || asset.name == levels.RULES_FILE {
+            maps.add_text("${asset.version}/${asset.stamp}\n")
+        } else if asset.kind == "Models" || asset.kind == "Prefabs" || asset.kind == "Materials" || levels.material_path(asset.path) || asset.name == levels.KINDS_FILE || asset.name == levels.RULES_FILE {
             prefabs.add_text(std.json.encode(asset.path))
-            prefabs.add_text("${asset.version}\n")
+            prefabs.add_text("${asset.version}/${asset.stamp}\n")
         }
     }
     panel.model_inputs = maps.short_hex()
@@ -56,8 +56,12 @@ priv fn AssetsPanel.current_thumbnail(panel: AssetsPanel, path: str, version: i6
     false
 }
 
-priv fn AssetsPanel.inputs(panel: AssetsPanel, asset: workbench.Asset) -> view str {
-    match asset.kind { "Models" => panel.model_inputs, "Prefabs" => panel.prefab_inputs, _ => "" }
+priv fn AssetsPanel.inputs(panel: AssetsPanel, asset: workbench.Asset) -> str {
+    match asset.kind {
+        "Models" => "${asset.stamp}/${panel.model_inputs}"
+        "Prefabs" => "${asset.stamp}/${panel.prefab_inputs}"
+        _ => asset.stamp.clone()
+    }
 }
 
 fn PreviewWorker.new() -> PreviewWorker { PreviewWorker { requests: std.sync.Channel.new<PreviewRequest>(1), responses: std.sync.Channel.new<PreviewResult>(1) } }
@@ -87,7 +91,10 @@ fn PreviewWorker.run(worker: PreviewWorker) needs { platform.Rt, std.sys.Fs } {
 priv fn PreviewRequest.thumbnail(request: PreviewRequest, mut pictures: AssetPictures, mut warning: str) -> Vec<u8> needs { std.sys.Fs, platform.Rt, std.tasks.Tasks } {
     if request.material.is_some() { return pictures.pixels(request, mut warning) }
     let source = "${request.project}/${request.asset.path}"
-    let bytes = std.sys.Fs.read(source) catch { std.sys.IoError { .. } => return [] }
+    let bytes = std.sys.Fs.read(source) catch { std.sys.IoError { path, kind } => {
+        warning = "$path: ${kind.message()}"
+        return []
+    } }
     let key = asset_cache.Key.new()
     key.add_text(if request.asset.kind == "Models" || request.asset.kind == "Prefabs" { "preview-materials-2" } else { "preview-1" })
     key.add_text(request.asset.kind)
@@ -103,7 +110,10 @@ priv fn PreviewRequest.thumbnail(request: PreviewRequest, mut pictures: AssetPic
             if std.sys.Fs.exists("$folder/rules.json")? { key.add_file("$folder/rules.json")? }
             key.add_folder("${request.project}/${request.asset.folder}", ".prefab")?
             if std.sys.Fs.exists("$folder/assets/models")? { key.add_folder("$folder/assets/models", ".body")? }
-        } catch { std.sys.IoError { .. } => return [] }
+        } catch { std.sys.IoError { path, kind } => {
+            warning = "$path: ${kind.message()}"
+            return []
+        } }
     }
     let folder = "${request.project}/out/thumbnails"
     let path = "$folder/${key.short_hex()}.rgba"
@@ -158,6 +168,12 @@ priv fn waveform(name: str, bytes: [u8]) -> Vec<u8> {
     pixels
 }
 
+fn AssetsPanel.draw_preview_problem(panel: AssetsPanel, mut v: ui.View<Msg>) {
+    let .Some(i) = panel.images.find_index({ image => image.path == panel.chosen && image.problem != "" }) else { return }
+    note(mut v, "preview_error", panel.images[i].problem)
+    text_button(mut v, "retry_preview", "Retry preview", .Plain, .Assets(.RetryPreview), .Fill)
+}
+
 fn AssetsPanel.picture(panel: AssetsPanel, path: str) -> Option<ui.ImageId> {
     let .Some(i) = panel.images.find_index({ image => image.path == path }) else { return .None }
     if panel.images[i].image.is_none() { .None } else { .Some(panel.images[i].image) }
@@ -196,7 +212,7 @@ fn Editor.update_previews(mut editor: Editor, bench: workbench.Workbench, worker
                 runner.invalidate(.Main)
             }
         } else if done.request.project == editor.panels.assets.project && editor.panels.assets.current_thumbnail(done.request.asset.path, done.request.version, done.request.inputs) {
-            if done.warning != "" && !editor.panels.assets.warned_about_cache {
+            if !done.rgba.is_empty() && done.warning != "" && !editor.panels.assets.warned_about_cache {
                 editor.panels.assets.warned_about_cache = true
                 editor.say(done.warning)
             }
@@ -216,7 +232,11 @@ fn Editor.update_previews(mut editor: Editor, bench: workbench.Workbench, worker
                 if !replaced.is_none() { window.release_image(replaced) }
                 if done.rgba.len() == THUMB * THUMB * 4 { id = window.upload_image(done.rgba, THUMB, THUMB) }
             }
-            images.push(Thumbnail { path: asset.path.clone(), version: done.request.version, inputs: done.request.inputs.clone(), image: id })
+            let problem = if !id.is_none() { "" }
+                else if done.warning != "" { done.warning.clone() }
+                else if asset.kind == "Models" || asset.kind == "Prefabs" { "Could not draw the asset preview." }
+                else { "" }
+            images.push(Thumbnail { path: asset.path.clone(), version: done.request.version, inputs: done.request.inputs.clone(), image: id, problem })
             editor.panels.assets.images = move images
             runner.invalidate(.Main)
         }
@@ -243,9 +263,9 @@ fn Editor.update_previews(mut editor: Editor, bench: workbench.Workbench, worker
             if asset.kind != "Textures" && asset.kind != "Prefabs" && !asset.name.ends_with(".body") && !asset.name.ends_with(".wav") { continue }
             at += 1
             if at > SAMPLES_SHOWN { return }
-            let inputs: view str = panel.inputs(asset)
+            let inputs = panel.inputs(asset)
             if panel.images.any({ image => image.path == asset.path && image.version == asset.version && image.inputs == inputs }) { continue }
-            let request = PreviewRequest { project: panel.project.clone(), engine: bench.workspace.engine.clone(), asset: asset.clone(), version: asset.version, inputs: inputs.to_owned() }
+            let request = PreviewRequest { project: panel.project.clone(), engine: bench.workspace.engine.clone(), asset: asset.clone(), version: asset.version, inputs: move inputs }
             let _ = worker.requests.send(move request)
             editor.panels.assets.busy = true
             return
