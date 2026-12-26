@@ -1,0 +1,73 @@
+namespace studio
+
+// BEAST-13. Keep the two preceding poses, including their rotations.
+// Neither a push nor a pose target follows the change of support.
+fn compile_animal_release(rig: armature.Skeleton, path: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let request: compendium_animal.Blow = data_tables.load(path)?
+    let directed = rig.name == "bear"
+    if (directed && name != "die_${request.direction}") || (!directed && (name != "death" || request.direction != "standing" || (rig.name != "hare" && rig.name != "deer"))) {
+        fail data_tables.make_error("Unexpected support release $name on ${rig.name}")
+    }
+    let (base, _, miss, clearance) = if directed {
+        compendium_animal.reaction(rig, request, "flinch_${request.direction}")?
+    } else { compendium_animal.quiet(rig, "idle")? }
+    if miss >= 0.0001 || clearance < 0.0 { fail data_tables.make_error("Initial prints failed") }
+    let step = base.step
+    // POSE-8. FOLLOW is the middle sample between rest and impact.
+    let release = if directed { std.f64.round(compendium_run.FOLLOW/step.to_f64()).to_u64() } else { 1u64 }
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false, step, width: base.width
+        count: 0, angles: [], roots: [], events: [], contacts: [], held: []
+    }
+    let before = rig.rest_pose()
+    let pose = rig.rest_pose()
+    for i in 0..release+1 {
+        rig.apply(base.angles[i*base.width..(i+1)*base.width], mut pose)
+        if i == release-1 { before = pose.clone() }
+        record_fall(mut clip, rig, pose)
+    }
+    if directed { clip.events.push(animation.Event { name: "hit", time: 0.0 }) }
+    for support in base.contacts {
+        clip.contacts.push(animation.Contact { foot: support.foot, from: 0.0, to: clip.duration() })
+    }
+    clip.events.push(animation.Event { name: "release", time: clip.duration() })
+    // RIG-10. Skeleton masses are fractions. Energy is specific energy.
+    // A passive skeleton has no motor flywheels. Use only the
+    // measured links for both the impulse solve and the energy.
+    let config = ragdoll.Config { mass: 1.0/rig.mass, joint_inertia: 0.0 }
+    let steps = config.substeps
+    config.substeps = 1
+    let physical = ragdoll.Ragdoll.new(rig,config)
+    physical.start(rig, before, pose, step)
+    physical.go_limp()
+    let angles = rig.angles_of(pose)
+    let target = angles.clone()
+    let root = pose.global[0]
+    let floor = FallFloor {}
+    let energy: Vec<f64> = [physical.energy()]
+    let low = 0.0f32
+    while !physical.is_resting && energy.len().to_f32()*step <= 5.0 {
+        // Recompute floor contacts after each integration substep.
+        for _ in 0..steps {
+            physical.step(rig, target, root, floor, step/steps.to_f32())
+            low = std.f32.max(low,physical.deepest_overlap(floor))
+        }
+        physical.write(rig, armature.Transform.IDENTITY, mut angles, mut pose)
+        record_fall(mut clip, rig, pose)
+        energy.push(physical.energy())
+    }
+    if flag("--trace") { std.sys.write_text("$folder/$name.energy.json",std.json.encode(energy))? }
+    let elapsed = (energy.len()-1).to_f32()*step
+    let first = energy[0]
+    let last = energy[energy.len()-1]
+    std.sys.Stdio.eprintln("$name: BEAST-13 ${energy.len()} samples, $first to $last J/kg, asleep ${physical.is_resting} at $elapsed s, penetration ${1000.0*low} mm")
+    let inside = compendium_limits(rig,clip)
+    let falling = true
+    for j in 1..energy.len() {
+        if energy[j] > energy[j-1] {
+            if falling { std.sys.Stdio.eprintln("$name: BEAST-13 energy increased at sample $j") }
+            falling = false
+        }
+    }
+    (clip.encode(),inside && falling && physical.is_resting && elapsed <= 5.0 && last < first && low <= 0.005)
+}
