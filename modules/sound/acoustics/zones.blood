@@ -1,0 +1,176 @@
+namespace acoustics
+
+// A place with the reverb of a room. The position is the middle of its floor and the heading is in degrees, as for an area of a level.
+@derive(Copy, Eq) pub struct Zone {
+    pub position: math.Vec3 = math.Vec3.ZERO
+    pub heading: f32 = 0.0
+    pub room: mixer.Room = mixer.Room.LIVING_ROOM
+    // Without a size the box is as large as the room.
+    pub size: Option<math.Vec3> = .None
+    // A zone without an opening has a soft border of so many meters, half of them inside. A zone with an opening is a closed room.
+    pub blend: f32 = 1.0
+}
+
+// A door, a window or a gate. The position is the middle of its lower edge, and the heading is the way through it. It joins the closed
+// rooms whose border it lies on, and with only one of them it leads outdoors. The defaults have no source.
+@derive(Copy, Eq) pub struct Opening {
+    pub position: math.Vec3 = math.Vec3.ZERO
+    pub heading: f32 = 0.0
+    pub width: f32 = 0.9
+    pub height: f32 = 2.0
+    pub is_open: bool = true
+}
+
+// What a level holds about its rooms.
+pub struct Zones { pub zones: Vec<Zone> = [], pub openings: Vec<Opening> = [] }
+
+@derive(Copy) priv struct ZoneBox { middle: math.Vec3, half: math.Vec3, turn: math.Quat, room: mixer.Room, blend: f32, is_closed: bool = false }
+@derive(Copy) priv struct Gate { middle: math.Vec3, along: math.Vec3, through: math.Vec3, half_width: f32, half_height: f32, is_open: bool, first: Option<u64> = .None, second: Option<u64> = .None }
+
+// The zones of a level, ready for questions. A question allocates nothing.
+pub struct ZoneMap { priv boxes: Vec<ZoneBox> = [], priv gates: Vec<Gate> = [], priv order: Vec<u64> = [] }
+
+// No source: a way through an opening keeps this far from its frame, so no ray runs along a wall.
+priv const FRAME_GAP: f32 = 0.05
+
+priv fn turn_of(heading: f32) -> math.Quat { math.Quat.from_rotation_y(heading * std.f32.PI / 180.0) }
+
+pub fn ZoneMap.new(zones: Zones) -> ZoneMap {
+    let map = ZoneMap {}
+    for zone in zones.zones {
+        let size = zone.size ?? zone.room.size
+        map.boxes.push(ZoneBox { middle: zone.position.add(math.Vec3.Y.scale(0.5 * size.y)), half: size.scale(0.5), turn: turn_of(-zone.heading), room: zone.room, blend: zone.blend })
+    }
+    for opening in zones.openings {
+        let turn = turn_of(opening.heading)
+        let gate = Gate {
+            middle: opening.position.add(math.Vec3.Y.scale(0.5 * opening.height)), along: turn.mul_vec3(math.Vec3.X), through: turn.mul_vec3(math.Vec3.Z)
+            half_width: 0.5 * opening.width, half_height: 0.5 * opening.height, is_open: opening.is_open
+        }
+        // The two zones whose borders are the nearest, if they are not farther than half of the width.
+        let (first_gap, second_gap) = (gate.half_width, gate.half_width)
+        for i in 0..map.boxes.len() {
+            let gap = map.boxes[i].distance(gate.middle).abs()
+            if gap <= first_gap {
+                gate.second = gate.first
+                second_gap = first_gap
+                gate.first = .Some(i)
+                first_gap = gap
+            } else if gap <= second_gap {
+                gate.second = .Some(i)
+                second_gap = gap
+            }
+        }
+        if gate.first is .Some(zone) { map.boxes[zone].is_closed = true }
+        if gate.second is .Some(zone) { map.boxes[zone].is_closed = true }
+        map.gates.push(gate)
+    }
+    for i in 0..map.boxes.len() {
+        map.order.push(i)
+        let at = i
+        while at > 0 && map.boxes[map.order[at - 1]].volume() > map.boxes[i].volume() {
+            map.order.swap(at - 1, at)
+            at -= 1
+        }
+    }
+    map
+}
+
+pub fn ZoneMap.zone_count(map: ZoneMap) -> u64 { map.boxes.len() }
+pub fn ZoneMap.room(map: ZoneMap, zone: u64) -> mixer.Room { map.boxes[zone].room }
+
+// The index is the one in `Zones.openings`.
+pub fn ZoneMap.set_open(mut map: ZoneMap, opening: u64, is_open: bool) { map.gates[opening].is_open = is_open }
+
+priv fn ZoneBox.volume(zone: ZoneBox) -> f32 { zone.half.x * zone.half.y * zone.half.z }
+
+// Below 0 inside of the box.
+priv fn ZoneBox.distance(zone: ZoneBox, at: math.Vec3) -> f32 {
+    let beyond = zone.turn.mul_vec3(at.sub(zone.middle)).abs().sub(zone.half)
+    beyond.max(math.Vec3.ZERO).length() + std.f32.min(std.f32.max(beyond.x, std.f32.max(beyond.y, beyond.z)), 0.0)
+}
+
+// The smallest zone around a place.
+priv fn ZoneMap.zone_at(map: ZoneMap, at: math.Vec3, only_closed: bool) -> Option<u64> {
+    for i in map.order { if (map.boxes[i].is_closed || !only_closed) && map.boxes[i].distance(at) <= 0.0 { return .Some(i) } }
+    .None
+}
+
+// The closed room around a place. In the wall between two rooms, inside of their opening, it is the nearer one.
+priv fn ZoneMap.room_around(map: ZoneMap, at: math.Vec3) -> Option<u64> {
+    let inside = map.zone_at(at, true)
+    if inside.is_some() { return inside }
+    for gate in map.gates {
+        let .Some(first) = gate.first else { continue }
+        let .Some(second) = gate.second else { continue }
+        let offset = at.sub(gate.middle)
+        if offset.dot(gate.along).abs() > gate.half_width || offset.y.abs() > gate.half_height || offset.dot(gate.through).abs() > gate.half_width { continue }
+        return if map.boxes[first].distance(at) <= map.boxes[second].distance(at) { .Some(first) } else { .Some(second) }
+    }
+    .None
+}
+
+// The share of all directions that an opening takes for somebody at a place: its solid angle by four corners.
+priv fn Gate.view(gate: Gate, at: math.Vec3) -> f32 {
+    let offset = gate.middle.sub(at)
+    let (x, y, z) = (offset.dot(gate.along), offset.y, offset.dot(gate.through).abs())
+    let (left, right, low, high) = (x - gate.half_width, x + gate.half_width, y - gate.half_height, y + gate.half_height)
+    (corner(right, high, z) - corner(left, high, z) - corner(right, low, z) + corner(left, low, z)) / (4.0 * std.f32.PI)
+}
+
+priv fn corner(x: f32, y: f32, z: f32) -> f32 { std.f32.atan2(x * y, z * std.f32.sqrt(x * x + y * y + z * z)) }
+
+priv fn Gate.joins(gate: Gate, zone: u64, other: Option<u64>) -> bool { gate.first == .Some(zone) && gate.second == other || gate.second == .Some(zone) && gate.first == other }
+
+// How much of the sound that fills a zone is at a place, as a share of the power. All shares together are at most 1. The sound of a closed
+// room comes through its openings alone. It comes from all directions there, so each opening lets through what it takes of all directions,
+// and in the middle of a doorway half of the sound is the one of each side.
+pub fn ZoneMap.find_shares(map: ZoneMap, at: math.Vec3, mut shares: Vec<f32>) {
+    let inside = map.room_around(at)
+    let rest = 1.0f32
+    for i in map.order {
+        let part = if !map.boxes[i].is_closed { map.boxes[i].soft_share(at) } else if inside == .Some(i) { 1.0 - map.view_out(i, at) } else { map.view_into(i, inside, at) }
+        shares[i] = std.f32.clamp(part, 0.0, rest)
+        rest = std.f32.max(rest - shares[i], 0.0)
+    }
+}
+
+priv fn ZoneBox.soft_share(zone: ZoneBox, at: math.Vec3) -> f32 {
+    let distance = zone.distance(at)
+    if zone.blend <= 0.0 { return if distance <= 0.0 { 1.0 } else { 0.0 } }
+    std.f32.clamp(0.5 - distance / zone.blend, 0.0, 1.0)
+}
+
+priv fn ZoneMap.view_out(map: ZoneMap, zone: u64, at: math.Vec3) -> f32 {
+    let sum = 0.0f32
+    for gate in map.gates { if gate.is_open && (gate.first == .Some(zone) || gate.second == .Some(zone)) { sum += gate.view(at) } }
+    sum
+}
+
+priv fn ZoneMap.view_into(map: ZoneMap, zone: u64, from: Option<u64>, at: math.Vec3) -> f32 {
+    let sum = 0.0f32
+    for gate in map.gates { if gate.is_open && gate.joins(zone, from) { sum += gate.view(at) } }
+    sum
+}
+
+// If nothing but things in the open or in one and the same room can stand between two places. Nobody knows that without zones.
+fn ZoneMap.is_one_place(map: ZoneMap, from: math.Vec3, to: math.Vec3) -> bool { map.boxes.len() > 0 && map.zone_at(from, false) == map.zone_at(to, false) }
+
+// The shortest way from one side of an open opening to the other: where it goes through, and how much longer it is than the straight one.
+@derive(Copy) struct Detour { through: math.Vec3, extra_length: f32 }
+
+fn ZoneMap.find_detour(map: ZoneMap, from: math.Vec3, to: math.Vec3) -> Option<Detour> {
+    let best: Option<Detour> = .None
+    let straight = from.distance(to)
+    for gate in map.gates {
+        let (before, after) = (from.sub(gate.middle).dot(gate.through), to.sub(gate.middle).dot(gate.through))
+        if !gate.is_open || before * after >= 0.0 { continue }
+        let crossing = from.lerp(to, before / (before - after)).sub(gate.middle)
+        let (wide, high) = (std.f32.max(gate.half_width - FRAME_GAP, 0.0), std.f32.max(gate.half_height - FRAME_GAP, 0.0))
+        let through = gate.middle.add(gate.along.scale(std.f32.clamp(crossing.dot(gate.along), -wide, wide))).add(math.Vec3.Y.scale(std.f32.clamp(crossing.y, -high, high)))
+        let extra_length = std.f32.max(from.distance(through) + through.distance(to) - straight, 0.0)
+        if best is .Some(other) && other.extra_length <= extra_length { continue }
+        best = .Some(Detour { through, extra_length })
+    }
+    best
+}

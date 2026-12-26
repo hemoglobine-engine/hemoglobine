@@ -1,0 +1,164 @@
+namespace mixer
+
+// So many reverbs sound at once. No source: it only bounds the work, and each voice holds its level for every one of them.
+pub const MOST_ROOMS: u64 = 4
+
+// A room as its reverb needs it: a box in meters, with y up, and the seconds in which its sound falls by 60 dB. A ready room has the
+// sizes and times of a real one. Where a source gives only the volume and the floor, the square shape of the floor has no source.
+@derive(Copy, Eq) pub struct Room {
+    pub size: math.Vec3 = math.Vec3 { x: 4.97, y: 2.71, z: 3.78 }
+    // At 250 Hz and at 4000 Hz.
+    pub decay_time: f32 = 0.55
+    pub high_decay_time: f32 = 0.46
+    // 1 is as loud as in a real room.
+    pub level: f32 = 1.0
+}
+
+// The living room, the pub and the station Theresienstraße in Munich: van de Par and others, Auditory-visual scenes for hearing
+// research (arXiv 2111.01237), and Hládek, Ewert and Seeber (arXiv 2106.15916, Table I). The living room has its high time at 8000 Hz,
+// and the pub has one time for all tones.
+pub const Room.LIVING_ROOM: Room = Room { size: math.Vec3 { x: 4.97, y: 2.71, z: 3.78 }, decay_time: 0.55, high_decay_time: 0.46 }
+pub const Room.PUB: Room = Room { size: math.Vec3 { x: 15.0, y: 2.95, z: 10.0 }, decay_time: 0.7, high_decay_time: 0.7 }
+pub const Room.UNDERGROUND_STATION: Room = Room { size: math.Vec3 { x: 120.0, y: 4.16, z: 15.7 }, decay_time: 2.44, high_decay_time: 1.11 }
+// The Kuppelsaal and Halle E in Vienna without people: a master thesis on multi-purpose halls (TU Wien, 2020, Tables 2 to 8).
+pub const Room.HALL: Room = Room { size: math.Vec3 { x: 21.4, y: 7.4, z: 21.4 }, decay_time: 1.47, high_decay_time: 0.93 }
+pub const Room.THEATRE: Room = Room { size: math.Vec3 { x: 29.2, y: 20.0, z: 29.2 }, decay_time: 1.86, high_decay_time: 1.33 }
+// St Paul's Cathedral in London, from under the dome to the nave: Foteinou, Stevens and Murphy, Acoustics 7, 49, 2025, Table 4.
+pub const Room.CATHEDRAL: Room = Room { size: math.Vec3 { x: 71.0, y: 30.0, z: 71.0 }, decay_time: 10.5, high_decay_time: 4.4 }
+
+// No source: they only keep the numbers finite.
+priv const SMALLEST_SIDE: f32 = 0.5
+priv const LONGEST_SIDE: f32 = 1000.0
+priv const LONGEST_DECAY: f32 = 60.0
+priv const LOWEST_ABSORPTION: f32 = 0.001
+priv const HIGHEST_ABSORPTION: f32 = 0.99
+// Sabine's number for the speed of sound in air, in seconds for each meter (ISO 3382-2).
+priv const SABINE: f32 = 0.161
+// The power that a decibel is, as a natural logarithm.
+priv const DB_PER_NEPER: f32 = 4.3429448
+// At this distance the room is as loud as the source: 0.057 times the root of volume by decay time (Kuttruff, Room Acoustics).
+priv const CRITICAL_SCALE: f32 = 0.057
+// The sound of a room gets quieter with the distance too, by e to the power of -0.04 r / T (Barron and Lee, Energy Relations in Concert
+// Auditoriums, JASA 84, 1988). Half of it is left for the amplitude.
+priv const DISTANCE_DECAY: f32 = 0.02
+
+// A room from its walls, by the formula of Eyring and with the loss in the air. The absorption is the share of the power that the walls
+// take at 250 Hz and at 4000 Hz, as a mean over all of them. Bare concrete has 0.02 and 0.05, brick 0.02 and 0.04, and wood of 16 mm 0.12
+// and 0.07 (Vorländer, Auralization, 2008, Annex).
+pub fn Room.of_walls(size: math.Vec3, absorption: f32, high_absorption: f32, air: Air = Air {}) -> Room {
+    let room = Room { size, ..Room {} }.clean()
+    Room { decay_time: room.eyring_time(absorption, air.loss(LOW_TONE)), high_decay_time: room.eyring_time(high_absorption, air.loss(HIGH_TONE)), ..room }
+}
+
+// The two tones that all numbers of rooms and walls belong to.
+pub const LOW_TONE: f32 = 250.0
+pub const HIGH_TONE: f32 = 4000.0
+
+priv fn Room.eyring_time(room: Room, absorption: f32, air_loss: f32) -> f32 {
+    let walls = -std.f32.log1p(-std.f32.clamp(absorption, LOWEST_ABSORPTION, HIGHEST_ABSORPTION)) * room.surface()
+    std.f32.min(SABINE * room.volume() / (walls + 4.0 * room.volume() * air_loss / DB_PER_NEPER), LONGEST_DECAY)
+}
+
+pub fn Room.volume(room: Room) -> f32 { room.size.x * room.size.y * room.size.z }
+fn Room.surface(room: Room) -> f32 { 2.0 * (room.size.x * room.size.y + room.size.y * room.size.z + room.size.z * room.size.x) }
+
+// The mean way between two walls.
+fn Room.mean_path(room: Room) -> f32 { 4.0 * room.volume() / room.surface() }
+
+pub fn Room.critical_distance(room: Room) -> f32 { CRITICAL_SCALE * std.f32.sqrt(room.volume() / room.decay_time) }
+
+// The share of the amplitude that a wall sends back, from the volume and the decay time by the formula of Eyring.
+fn Room.reflection(room: Room) -> f32 {
+    let time = 0.5 * (room.decay_time + room.high_decay_time)
+    std.f32.exp(-0.5 * SABINE * room.volume() / (room.surface() * time))
+}
+
+priv fn clean_side(side: f32) -> f32 { std.f32.clamp(clean_gain(side), SMALLEST_SIDE, LONGEST_SIDE) }
+
+// No tone decays more slowly than the low one, because the filters of the reverb only take high tones away.
+fn Room.clean(room: Room) -> Room {
+    let decay_time = std.f32.clamp(clean_gain(room.decay_time), SHORTEST_DECAY, LONGEST_DECAY)
+    Room {
+        size: math.Vec3.new(clean_side(room.size.x), clean_side(room.size.y), clean_side(room.size.z)), decay_time
+        high_decay_time: std.f32.clamp(clean_gain(room.high_decay_time), SHORTEST_DECAY, decay_time), level: clean_gain(room.level)
+    }
+}
+
+@derive(Copy) struct RoomSetup { bus: u64, effect: u64, room: Room }
+// `Desk.set_volume` with its bus says how much of the room the ear gets.
+@derive(Copy, Eq) pub struct RoomId { index: u64, pub bus: BusId }
+
+// The reverb of a room for voices in space. What a voice sends to it says its `Passage`.
+pub fn Setup.add_room(mut setup: Setup, room: Room, volume: f32 = 1.0) -> RoomId {
+    assert setup.rooms.len() < MOST_ROOMS
+    let bus = setup.add_bus(MASTER, volume)
+    let effect = setup.add_effect(bus, .Room(room))
+    setup.rooms.push(RoomSetup { bus: bus.index, effect: effect.index, room })
+    RoomId { index: setup.rooms.len() - 1, bus }
+}
+
+// What lies between a voice in space and the ear. The walls change only the direct way.
+@derive(Copy, Eq) pub struct Passage {
+    pub gain: f32 = 1.0
+    // The frequency in hertz above which the walls take the sound away.
+    pub low_pass: f32 = NO_LOW_PASS
+    // How much of the voice is in each room, in the order of `Setup.add_room`.
+    pub rooms: [f32; 4] = [0.0; 4]
+}
+
+fn clean_passage(passage: Passage) -> Passage {
+    let rooms = passage.rooms
+    for i in 0..MOST_ROOMS { rooms[i] = clean_gain(rooms[i]) }
+    Passage { gain: clean_gain(passage.gain), low_pass: clean_low_pass(passage.low_pass), rooms }
+}
+
+@derive(Copy) struct PassageRamp {
+    gain: Ramp = Ramp { value: 1.0, target: 1.0 }
+    low_pass: Ramp = Ramp { value: NO_LOW_PASS, target: NO_LOW_PASS }
+    rooms: [Ramp; 4] = [Ramp { value: 0.0, target: 0.0 }; 4]
+}
+
+fn PassageRamp.new(passage: Passage) -> PassageRamp {
+    let ramp = PassageRamp { gain: Ramp.new(passage.gain), low_pass: Ramp.new(passage.low_pass) }
+    for i in 0..MOST_ROOMS { ramp.rooms[i] = Ramp.new(passage.rooms[i]) }
+    ramp
+}
+
+fn PassageRamp.approach(mut ramp: PassageRamp, target: Passage, time: f32) {
+    ramp.gain.approach(target.gain, time)
+    ramp.low_pass.approach(target.low_pass, time)
+    for i in 0..MOST_ROOMS { ramp.rooms[i].approach(target.rooms[i], time) }
+}
+
+fn PassageRamp.advance(mut ramp: PassageRamp) {
+    let _ = ramp.gain.advance()
+    let _ = ramp.low_pass.advance()
+    for i in 0..MOST_ROOMS { let _ = ramp.rooms[i].advance() }
+}
+
+// What the voices need to know of a room.
+@derive(Copy) struct RoomReach { bus: u64, effect: u64, critical_distance: f32, decay_time: f32 }
+
+fn RoomReach.new(setup: RoomSetup) -> RoomReach {
+    let room = setup.room.clean()
+    RoomReach { bus: setup.bus, effect: setup.effect, critical_distance: room.critical_distance(), decay_time: room.decay_time }
+}
+
+fn RoomReach.tune(mut reach: RoomReach, room: Room) {
+    reach.critical_distance = room.critical_distance()
+    reach.decay_time = room.decay_time
+}
+
+// How loud a source at this distance fills the room. No room makes a sound louder than it is at its reference distance, and beyond the
+// greatest distance the source is silent in the room too. A curve that the game has drawn counts for both.
+fn RoomReach.gain(reach: RoomReach, space: Space, distance: f32) -> f32 {
+    let way = std.f32.max(distance - space.size, 0.0)
+    let bound = match space.falloff {
+        .Inverse { reference, greatest } => {
+            let rest = std.f32.clamp((greatest - way) / (greatest - reference), 0.0, 1.0)
+            rest * rest
+        }
+        _ => space.falloff.gain(way)
+    }
+    std.f32.min(space.falloff.gain(reach.critical_distance), bound) * std.f32.exp(-DISTANCE_DECAY * distance / reach.decay_time)
+}
