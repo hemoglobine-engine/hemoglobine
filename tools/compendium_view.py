@@ -309,6 +309,61 @@ def clasp_report(motion):
         raise ValueError("HAND-5/8: clasp exceeds 2 mm")
 
 
+def press_report(motion, clip):
+    # USE-10. Recompute the control path from the two moving gun marks
+    # independently of the pad. Both are measured in the same FK frame.
+    from use import press
+    from measure import unit
+
+    frames, fps = motion["frames"], motion["fps"]
+    if clip["loops"] or not math.isclose((clip["count"] - 1) * clip["step"],
+                                          (len(frames) - 1) / fps, rel_tol=1e-6):
+        raise ValueError("WORK-5: expected the full non-looping action")
+    event, = clip["events"]
+    if event["name"] != "bolt" or not math.isclose(event["time"], .5 + .75 * .3, abs_tol=1e-6):
+        raise ValueError("USE-10: bolt event must mark the open position")
+    held = clip["held"]
+    props = {"pistol"} if clip["name"] == "clear_jam_pistol" else {"rifle", "magazine"}
+    if len(held) != len(props) or {h["prop"] for h in held} != props or len({h["hand"] for h in held}) != 1:
+        raise ValueError("HAND-8: incorrect held props or parents")
+    hold, = motion["holds"]
+    if hold["hand"] != "r" or hold["from"] != 0 or hold["to"] != len(frames) - 1 or "support" in motion:
+        raise ValueError("HAND-8: expected one continuous trigger hold")
+    worst, miss, lead, off, lag = 0, 0, 0, 0, 0
+    for i, frame in enumerate(frames):
+        if "camera" in frame:
+            raise ValueError("Unexpected player camera in world action")
+        data = frame["press"]
+        button, opened = (frame["marks"][k] for k in ("control", "opened"))
+        pad, cap = data["pad"], data["cap"]
+        u = min(1, max(0, (i / fps - .5) / .3))
+        depth = math.dist(opened, button)
+        if not all(math.isfinite(x) for x in (*pad, *cap, *button, *opened, data["u"], data["travel"], data["wanted"])):
+            raise ValueError(f"USE-10: invalid press data at frame {i}")
+        if depth <= 0 or abs(u - data["u"]) > 1e-6:
+            raise ValueError(f"USE-10: invalid stroke or timing at frame {i}")
+        axis = unit(sub(opened, button))
+        target, travel = press(button, axis, depth, u)
+        pushed = max(0, dot(sub(pad, button), axis))
+        constrained = min(depth, pushed) if data["u"] >= .5 else 0
+        if abs(data["wanted"] - travel) > 1e-6 or abs(data["travel"] - constrained) > 1e-6:
+            raise ValueError(f"USE-10: inconsistent intended or actual travel at frame {i}")
+        lag = max(lag, travel - pushed)
+        expected = tuple(x + y * data["travel"] for x, y in zip(button, axis))
+        if math.dist(cap, expected) > 1e-6 or not 0 <= data["travel"] <= depth + 1e-6:
+            raise ValueError(f"USE-10: cap left its guide at frame {i}")
+        worst = max(worst, math.dist(pad, target))
+        off = max(off, abs(data["travel"] - travel))
+        lead = max(lead, data["travel"] - pushed)
+        if u >= .5:
+            miss = max(miss, math.dist(pad, cap))
+    print(f"USE-10: {depth * 1000:.3f} mm point stroke. Worst pad path error {worst * 1000:.3f} mm, "
+          f"raw finger lag {lag * 1000:.3f} mm, cap travel error {off * 1000:.3f} mm, "
+          f"contact gap {miss * 1000:.3f} mm, lead {lead * 1000:.5f} mm.")
+    if max(miss, worst, off) > .002 or lead > 1e-6:
+        raise ValueError("USE-10: pad missed by over 2 mm or cap led the finger")
+
+
 def weapon_report(motion, clip):
     frames = motion["frames"]
     if not clip["loops"] or not math.isclose(3 * (clip["count"] - 1) * clip["step"],
@@ -380,7 +435,8 @@ def main():
     args = parser.parse_args()
     clip = clip_info(args.clip)
     weapon = clip["name"] in ("rifle_ready", "rifle_aim", "pistol_ready", "pistol_aim")
-    world = weapon or clip["name"] == "rifle_reload"
+    action = clip["name"] in ("clear_jam_pistol", "clear_jam_rifle")
+    world = action or weapon or clip["name"] == "rifle_reload"
     if not world:
         if args.pitch is None or args.near is None or args.room is None:
             parser.error("The player camera requires --pitch, --near and --room")
@@ -393,7 +449,10 @@ def main():
         code = unpack(args.book, Path(folder))
         sys.path.insert(0, str(code))
         import view
-        if weapon:
+        if action:
+            press_report(motion, clip)
+            box_turns(motion, 1)
+        elif weapon:
             weapon_report(motion, clip)
             box_turns(motion, 1 if clip["name"].startswith("pistol_") else 2)
         else:
