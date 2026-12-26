@@ -56,6 +56,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--program", type=Path, required=True, help="cross-linked .exe")
     parser.add_argument("--app", type=Path, required=True, help="new destination folder")
+    parser.add_argument("--compiled-shaders", type=Path,
+                        help="reuse the compiled_shaders directory of a matching tools/pack_shaders.sh build")
     parser.add_argument("--work", type=Path, help="existing staging folder next to the destination")
     sources = parser.add_mutually_exclusive_group(required=True)
     sources.add_argument("--assets", type=Path, help="game assets to install as Resources/assets")
@@ -109,8 +111,15 @@ def main():
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".windows-", dir=staging) as work:
-        pack = Path(work) / "pack"
-        subprocess.run([ROOT / "tools/pack_shaders.sh", pack], cwd=ROOT, check=True)
+        if args.compiled_shaders:
+            cache = args.compiled_shaders.resolve()
+            if cache.name != "compiled_shaders" or not cache.is_dir():
+                parser.error("choose compiled_shaders inside a completed engine shader pack")
+            subprocess.run(["python3", "-I", ROOT / "tools/check_shader_slots.py", cache.parent], check=True)
+        else:
+            pack = Path(work) / "pack"
+            subprocess.run([ROOT / "tools/pack_shaders.sh", pack], cwd=ROOT, check=True)
+            cache = pack / "compiled_shaders"
         stage = Path(work) / "app"
         resources = stage / "Resources"
         compiled = resources / "compiled_shaders"
@@ -144,7 +153,7 @@ def main():
                 if item.is_file() and not (presets / item.name).exists():
                     shutil.copy2(item, presets / item.name)
         shutil.copytree(ROOT / "shaders", resources / "shaders")
-        binaries = sorted((pack / "compiled_shaders").glob("*.spv"))
+        binaries = sorted(cache.glob("*.spv"))
         if not binaries:
             raise SystemExit("No Vulkan entry points in the shader pack")
         for path in binaries:

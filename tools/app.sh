@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
 # Makes a macOS app from a built program and its files.
-#   tools/app.sh --app "out/My Game.app" --program out/my_game --id local.my_game [--icon PICTURE.png] [--version 0.1] [--category CATEGORY] [--compiled-shaders DIR] FILE ...
+#   tools/app.sh --app "out/My Game.app" --program out/my_game --id local.my_game [--icon PICTURE.png] [--version 0.1] [--category CATEGORY] [--compiled-shaders DIR] [--quality PRESET] FILE ...
 # Start it in the folder of the game. Each FILE is a file or a folder with a path inside that folder. The app holds it under the same
 # path, and application.App reads it there. If a FILE holds a Slang shader, the program compiles the shaders into the app, so another Mac needs no slangc.
 # With --compiled-shaders, give the compiled_shaders directory matching this build.
 # Packaging then copies both shader targets without starting the supplied program.
+# --quality low|medium|high|highest adds the editor profile's engine shaders and fonts.
 # CATEGORY is a type of Apple, for example public.app-category.puzzle-games.
 # The script does not overwrite an app. Remove the old one first.
 set -euo pipefail
 fail() { echo "app.sh: error: $1" >&2; exit 1; }
-app='' program='' id='' icon='' version=0.1 compiled='' category=public.app-category.games
+app='' program='' id='' icon='' version=0.1 compiled='' quality='' category=public.app-category.games
 files=()
 while [ $# -gt 0 ]; do
 	case $1 in
-		--app|--program|--id|--icon|--version|--category|--compiled-shaders)
+		--app|--program|--id|--icon|--version|--category|--compiled-shaders|--quality)
 			[ $# -ge 2 ] || fail "$1 needs a value"
 			case $1 in
 				--app) app=$2 ;;
@@ -22,6 +23,7 @@ while [ $# -gt 0 ]; do
 				--icon) icon=$2 ;;
 				--version) version=$2 ;;
 				--category) category=$2 ;;
+				--quality) [ -n "$2" ] || fail 'give a quality preset'; quality=$2 ;;
 				--compiled-shaders) [ -n "$2" ] || fail 'give a shader directory'; compiled=$2 ;;
 			esac
 			shift 2 ;;
@@ -37,4 +39,4 @@ blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
 packer=$(mktemp -d "${TMPDIR:-/tmp}/hemoglobine-app.XXXXXXXX")
 trap 'rm -rf "$packer"' EXIT
 (cd "$engine" && "$blood" build mac_app.main -o "$packer/mac_app")
-"$packer/mac_app" "$engine" "$project" "$app" "$program" "$id" "$icon" "$version" "$category" "$compiled" "${files[@]}"
+"$packer/mac_app" "$engine" "$project" "$app" "$program" "$id" "$icon" "$version" "$category" "$compiled" "$quality" "${files[@]}"
