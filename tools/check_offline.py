@@ -90,7 +90,7 @@ def main():
     run("whitespace", "git", "diff", "--check", base)
     run("frozen", "git", "diff", "--exit-code", "--name-status", base, "--", *FROZEN)
     run("package", blood, "check", ".")
-    run("programs", blood, "check", *programs, "mac_app.main")
+    run("programs", blood, "check", *programs, "mac_app.main", "profile_solver.main")
     if files:
         run("lint", blood, "lint", *files)
     run("modules", "tools/modules.py")
