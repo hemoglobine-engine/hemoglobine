@@ -1,0 +1,177 @@
+namespace first_person_reload
+
+// WORK-2. The loading task names an initial left contact, the
+// left pocket and three index contacts at the slide or bolt. No
+// cartridges or control stroke are requested. The control remains
+// seated. Touch its measured surface along the receiver normal.
+// UPPER-8. Midpoint of 0.63 to 1.10 s rounded to a complete
+// 120 Hz interval. The body targets do not specify widths.
+priv const ROUND_REACH: f32 = 104.0 * PRESS_STEP
+priv const POCKET_PAUSE: f32 = 0.10 // USE-4
+priv const POCKET_HIT: f32 = BEFORE_AND_AFTER + ROUND_REACH
+priv const TAP_START: f32 = POCKET_HIT + POCKET_PAUSE + ROUND_REACH
+priv const TAP_PERIOD: f32 = PRESS_TIME + PRESS_TIME * 0.5
+priv const TAP_RETURN: f32 = TAP_START + 3.0 * TAP_PERIOD
+priv const HOME: f32 = TAP_RETURN + ROUND_REACH
+priv const ROUNDS_END: f32 = HOME + BEFORE_AND_AFTER
+
+@derive(Copy) priv struct RestMark {
+    index: u32, palm: math.Vec3, roll: f32, tilt: f32
+}
+
+priv fn RestMark.on(site: RestMark, rig: armature.Skeleton, pose: armature.Pose, rest: compendium_hand.Frame) -> armature.Transform {
+    let at = rig.site_at(pose, site.index)
+    let wrist = fixed_palm(at, site.palm, rest, site.roll)
+    let axis = wrist.turn(rest.thumb)
+    let q = math.Quat.from_axis_angle(axis, site.tilt).mul(wrist.q).normalize_or_identity()
+    armature.Transform { p: at.p.sub(q.mul_vec3(site.palm)), q }
+}
+
+priv fn round_trip(a: armature.Transform, b: armature.Transform, shoulder: math.Vec3, u: f32) -> armature.Transform {
+    let t = wrist_progress(a.p, b.p, shoulder, reach_share(u))
+    reach_arc(a, b, shoulder, t)
+}
+
+// USE-3 and UPPER-8. Search around the actual site normal, including
+// the approach to or return from the next measured contact.
+priv fn fit_rest(body: compendium_run.Body, mut arms: Arms, pair: TapPair, hand: compendium_hand.Hand, site: u32, palm: math.Vec3,
+    endpoint: armature.Transform, other: Option<armature.Transform>) -> RestMark fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let arm = arms.left
+    let mark = RestMark { index: site, palm, roll: 0.0, tilt: 0.0 }
+    let choice: Option<RestMark> = .None
+    let pose = rig.rest_pose()
+    let initial = pair.angles.clone()
+    rig.apply(initial, mut pose)
+    let shoulder = pose.global[rig.limbs[arms.left].root.to_u64()].p
+    let cost = std.f32.INFINITY
+    let (least, depth, load) = (std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let paths: Vec<armature.Transform> = [endpoint]
+    if other is .Some(p) { paths.push(p) }
+    for tilt in [0.0f32, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0] {
+        for j in 0..72 {
+            let own = RestMark { roll: j.to_f32() * std.f32.PI / 36.0, tilt: tilt * DEGREE, ..mark }
+            let goal = own.on(rig, pose, hand.rest)
+            let peak = 0.0f32
+            let fits = true
+            for previous in paths {
+                for k in 0..=GUN_CHECKS {
+                    let u = k.to_f32() / GUN_CHECKS.to_f32()
+                    let target = round_trip(goal, previous, shoulder, u)
+                    let angles = initial.clone()
+                    rig.apply(angles, mut pose)
+                    let (miss, strain, _) = stationary_arm(body, mut arms, arm, mut angles, mut pose, target)
+                    least = std.f32.min(least, miss)
+                    if miss > EXACT { fits = false; break }
+                    load = std.f32.min(load, strain)
+                    let inside = forearm_depth(body, pose, arms.left)
+                    depth = std.f32.min(depth, inside)
+                    peak = std.f32.max(peak, strain)
+                    if peak > 1.0 || peak >= cost || inside > 0.01 * rig.bones[body.head.to_u64()].rest.y { fits = false; break }
+                }
+                if !fits { break }
+            }
+            if fits { choice = .Some(own); cost = peak }
+        }
+        if choice.is_some() { break }
+    }
+    choice ?? fail data_tables.make_error("USE-3: no approach from ${rig.sites[site.to_u64()].name}, least miss $least, depth $depth, load $load")
+}
+
+pub fn load_rounds(kit: authoring.Kit, source: WeaponSource, name: str, button: math.Vec3) -> Weapon fails { data_tables.DataError } {
+    if name != source.kind || source.gun != "pistol" || source.control != "slide" || source.support != "belly" || source.pocket != "pocket_l" {
+        fail data_tables.make_error("WORK-2: unsupported round loading task")
+    }
+    let rig: view armature.Skeleton = kit.rig
+    let body = compendium_run.Body.of(rig)?
+    let (left, right) = (kit.hand("l")?, kit.hand("r")?)
+    let gun: view grip.Prop = kit.props[kit.prop(source.gun)?]
+    let hand = compendium_hand.Hand.of(rig, "l")?
+    let arms = Arms.of(rig, left, right)?
+    let control = Control { button, inward: gun.normal(button).neg(), depth: 0.0 }
+    let pair = choose_control(kit, source, body, mut arms, hand, control)?
+    let lift = RibLift.of(rig, body)?
+    let steps = std.f32.round(ROUNDS_END / PRESS_STEP).to_u64()
+    let end = steps.to_f32() * PRESS_STEP
+    let held = pair.trigger.inverse()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false, step: PRESS_STEP, width: rig.dofs.len(), count: steps + 1, angles: [], roots: []
+        events: [animation.Event { time: POCKET_HIT, name: "rounds_taken" }]
+        held: [held_prop(source.gun, right, 0.0, end, held)]
+        contacts: [animation.Contact { foot: 0, from: 0.0, to: end }, animation.Contact { foot: 1, from: 0.0, to: end }]
+    }
+    for k in 0..3 { clip.events.push(animation.Event { name: "round_${k + 1}", time: TAP_START + k.to_f32() * TAP_PERIOD + 0.75 * PRESS_TIME }) }
+    let pose = rig.rest_pose()
+    let palm = rig.sites[rig.hands[left].palm.to_u64()].local.p
+    let away = pair.gun.mul(armature.Transform { p: pair.tap.at.p.add(control.press(0.0).0.sub(button)), q: pair.tap.at.q })
+    let pocket = fit_rest(body, mut arms, pair, hand, rig.site(source.pocket)?, palm, away, .None)?
+    rig.apply(pair.angles, mut pose)
+    let home = fit_rest(body, mut arms, pair, hand, rig.site(source.support)?, palm, away, .Some(pocket.on(rig, pose, hand.rest)))?
+    let (error, miss, depth, load, trunk) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let fingers = grip.finger_dofs(rig, left)
+    let open = rig.rest_angles()
+    cover_fingers(hand, rig, 0.0, mut open)
+    let peak_step = 0u64
+    arms.playing = true
+    for i in 0..=steps {
+        let time = i.to_f32() * PRESS_STEP
+        let angles = pair.angles.clone()
+        lift.apply(mut angles, breath(time))
+        rig.apply(angles, mut pose)
+        let initial = home.on(rig, pose, hand.rest)
+        let take = pocket.on(rig, pose, hand.rest)
+        let shoulder = pose.global[rig.limbs[arms.left].root.to_u64()].p
+        let u = (time - POCKET_HIT - POCKET_PAUSE) / ROUND_REACH
+        let v = (time - TAP_RETURN) / ROUND_REACH
+        let point = button
+        let target = if time < POCKET_HIT {
+            round_trip(initial, take, shoulder, (time - BEFORE_AND_AFTER) / ROUND_REACH)
+        } else if time < TAP_START {
+            round_trip(take, away, shoulder, u)
+        } else if time < TAP_RETURN {
+            // USE-10: first half of the press in reverse to withdraw.
+            let t = std.f32.rem_euclid(time - TAP_START, TAP_PERIOD)
+            let phase = if t <= PRESS_TIME { t } else { TAP_PERIOD - t }
+            point = compendium_hand.press(button, control.inward, 0.0, phase / PRESS_TIME).0
+            pair.gun.mul(armature.Transform { p: pair.tap.at.p.add(point.sub(button)), q: pair.tap.at.q })
+        } else {
+            round_trip(away, initial, shoulder, v)
+        }
+        let close = if time < TAP_RETURN { reach_share(u) } else { 1.0 - reach_share(v) }
+        for k in 0..angles.len() { if fingers[k] { angles[k] = std.f32.lerp(open[k], pair.angles[k], close) } }
+        rig.apply(angles, mut pose)
+        let e = arms.reach(rig, arms.right, mut angles, mut pose, pair.gun.mul(pair.trigger), PRESS_STEP)
+        let f = arms.reach(rig, arms.left, mut angles, mut pose, target, PRESS_STEP)
+        error = std.f32.max(error, std.f32.max(e, f))
+        rig.apply(angles, mut pose)
+        let actual = pose.global[rig.hands[right].bone.to_u64()].mul(held)
+        if time >= TAP_START && time < TAP_RETURN {
+            miss = std.f32.max(miss, actual.point(point).distance(hand.digits[1].pad_skin(rig, pose)))
+        }
+        if time <= BEFORE_AND_AFTER || time >= HOME || (time >= POCKET_HIT && time <= POCKET_HIT + POCKET_PAUSE) {
+            let mark = if time <= BEFORE_AND_AFTER || time >= HOME { home.index } else { pocket.index }
+            miss = std.f32.max(miss, rig.site_at(pose, mark).p.distance(rig.site_at(pose, rig.hands[left].palm).p))
+        }
+        let limb: view armature.Limb = rig.limbs[arms.left]
+        let wrist = hand.rest.at(pose.global[hand.wrist.to_u64()])
+        load = std.f32.max(load, wrist.wrist_angles(shoulder, pose.global[limb.joint.to_u64()].p).strain())
+        trunk = std.f32.max(trunk, forearm_depth(body, pose, arms.left))
+        let report = hand.grasp(rig, pose, actual.inverse().mul(pose.global[hand.wrist.to_u64()]), gun, 0)
+        let before = depth
+        depth = std.f32.max(depth, std.f32.max(report.depth, report.skin_depth))
+        depth = std.f32.max(depth, support_contacts(rig, pose, hand, rig.hands[right].bone).depth)
+        if depth > before { peak_step = i }
+        for angle in angles { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    let report: Vec<str> = [
+        "USE-1/4: familiar pocket by touch, then 100 ms before leaving. No separate cartridge or pocket mesh."
+        "USE-10: stationary ${source.control} contact three times. ${PRESS_TIME} s per touch (NO SOURCE). No slide or bolt travel."
+        "HAND-5/8: right trigger hold, maximum penetration ${depth * 1000.0} mm at $peak_step, worst contact ${1000.0 * miss} mm"
+        "UPPER-1/3: chest turn ${pair.turn} degrees, ${arms.longest * 100.0}% reach, wrist miss ${error * 1000.0} mm, forearm depth ${1000.0 * trunk} mm"
+        "USE-3: peak strain $load. UPPER-8: three ${ROUND_REACH} s reaches."
+        POLE_SOURCE
+    ]
+    let is_solved = arms.longest <= REACH_SHARE && error <= EXACT && arms.error < EXACT && miss <= PALM_SKIN && depth <= PALM_SKIN && load <= 1.0 && trunk <= 0.01 * rig.bones[body.head.to_u64()].rest.y
+    Weapon { trigger: palm_at(rig, right, pair.trigger), support: button, clip: move clip, report: move report, is_solved }
+}

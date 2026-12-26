@@ -410,6 +410,54 @@ def drinking(clip, motion, paths):
           "No fluid surface or animated jaw supplied.")
 
 
+def loading(clip, motion):
+    from use import press
+    from compendium_view import head_report, reach_report, carry_speed
+    frames, fps = motion["frames"], motion["fps"]
+    rate, rem = divmod(len(frames) - 1, clip["count"] - 1)
+    if clip["loops"] or not rate or rem or not math.isclose(rate / fps, clip["step"], rel_tol=1e-6):
+        raise ValueError("WORK-5: expected the complete round loading action")
+    if len(clip["held"]) != 1 or clip["held"][0]["prop"] != "pistol":
+        raise ValueError("HAND-8: missing trigger parent")
+    trigger, = motion["holds"]
+    if trigger["hand"] != "r" or trigger["from"] != 0 or trigger["to"] != len(frames) - 1:
+        raise ValueError("HAND-8: incomplete trigger hold")
+    reach_report(frames)
+    head_report(motion)
+    reach = round((.63 + 1.10) * .5 / clip["step"]) * clip["step"]
+    take = .5 + reach
+    start = take + .1 + reach
+    finish = start + 3 * .45
+    home = finish + reach
+    events = [(e["name"], e["time"]) for e in clip["events"]]
+    expected = [("rounds_taken", take)] + [(f"round_{i+1}", start + .45*i + .75*.30) for i in range(3)]
+    if len(events) != len(expected) or any(n != m or not math.isclose(t, u, abs_tol=1e-6)
+                                          for (n, t), (m, u) in zip(events, expected)):
+        raise ValueError("USE-10: missing or mistimed round loading marks")
+    peak = load = gap = fixed = 0.
+    for i, frame in enumerate(frames):
+        marks = frame["marks"]
+        t = i / fps
+        fixed = max(fixed, math.dist(marks["control"], frames[0]["marks"]["control"]))
+        load = max(load, *(wrist_strain(frame, side) for side in "lr"))
+        if t <= .5 or t >= home:
+            gap = max(gap, math.dist(marks["palm_l"], marks["belly"]))
+        if take <= t <= take + .1:
+            gap = max(gap, math.dist(marks["palm_l"], marks["pocket_l"]))
+        if start <= t <= finish:
+            phase = (t - start) % .45
+            u = (phase if phase <= .30 else .45 - phase) / .30
+            point, _ = press(marks["control"], marks["inward"], 0, u)
+            peak = max(peak, math.dist(marks["index_pad"], point))
+    print(f"USE-3: peak wrist strain {load:.5f}. HAND-8: stationary control drift {1000*fixed:.4f} mm. "
+          f"USE-4: palm error {1000*gap:.4f} mm. USE-10: three index touches, worst path error {1000*peak:.4f} mm.")
+    if load > 1 or max(fixed, gap, peak) > .002 or motion["mesh_overlaps"]["prop"]["failed"]:
+        raise ValueError("HAND-5/8 or USE-3/4/10: loading contact failed")
+    for i, t in enumerate((.5, take + .1, finish)):
+        a, b = (round(u / clip["step"]) for u in (t, t + reach))
+        print(f"UPPER-8: trip {i+1}, {carry_speed(frames, fps, rate, a, b, i, hand='l', reach=True)}.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", required=True, type=Path)
@@ -428,6 +476,8 @@ def main():
             sites(clip, motion)
         elif clip["name"] in ("guard_knife", "creep_knife"):
             blade(clip, motion)
+        elif clip["name"] == "load_rounds_pistol":
+            loading(clip, motion)
         elif clip["name"] == "drink":
             drinking(clip, motion, args)
         elif clip["name"] == "smoke":
