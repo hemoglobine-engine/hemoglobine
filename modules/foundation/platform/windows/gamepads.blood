@@ -1,0 +1,115 @@
+namespace platform
+
+// Xinput.h. A connection gets a fresh gamepad id even when its slot was just
+// in use by another controller. The two speeds share one XINPUT_VIBRATION.
+struct XInput {
+    opened: bool = false
+    get_state: u64 = 0
+    set_state: u64 = 0
+    scratch: u64 = 0
+}
+
+priv fn XInput.open(mut api: XInput) needs { Rt } {
+    if api.opened { return }
+    api.opened = true
+    let library = windows_system_library("xinput1_4.dll")
+    if library == 0 { library = windows_system_library("xinput9_1_0.dll") }
+    if library == 0 { return }
+    api.get_state = Rt.win_find_in_library(library, c"XInputGetState")
+    api.set_state = Rt.win_find_in_library(library, c"XInputSetState")
+    api.scratch = allocate_memory(16 * 4)
+}
+
+fn GamepadDevices.poll_windows(mut devices: GamepadDevices, mut input: Input) needs { Rt } {
+    devices.xinput.open()
+    let read = devices.xinput.get_state
+    if read == 0 { return }
+    let address = devices.xinput.scratch
+    let current = input.gamepad.id
+    devices.connected.clear()
+    for slot in 0..4u64 {
+        if call_windows(read, slot, address + slot * 16) & 0xffffffff != 0 { continue }
+        let controller = Id { raw: slot }
+        devices.connected.push(controller)
+        let index = devices.devices.find_index({ device => device.controller == controller }) ?? devices.devices.len()
+        if index == devices.devices.len() {
+            devices.last_id += 1
+            devices.devices.push(GamepadDevice { id: devices.last_id, controller, motor: HapticMotor {} })
+        }
+        let id = devices.devices[index].id
+        let place = input.find_gamepad(id) ?? input.gamepads.len()
+        if place == input.gamepads.len() { input.gamepads.push(Gamepad { id, connected: true, style: .Xbox }) }
+        input.gamepads[place].read_xinput(address + slot * 16)
+        if input.gamepads[place].was_used() { current = id }
+    }
+    let connected = std.mem.take(mut devices.connected)
+    devices.devices.retain({ device => connected.contains(device.controller) })
+    devices.connected = move connected
+    input.gamepads.retain({ pad => devices.devices.any({ device => device.id == pad.id }) })
+    if devices.devices.is_empty() {
+        devices.current = .None
+        input.gamepad.release_all()
+        input.gamepad.connected = false
+        return
+    }
+    let index = devices.devices.find_index({ device => device.id == current }) ?? 0
+    devices.current = .Some(index)
+    let selected = devices.devices[index]
+    if !input.gamepad.connected || input.gamepad.id != selected.id {
+        input.gamepad.release_all()
+        input.gamepad.connected = true
+        input.gamepad.id = selected.id
+        input.gamepad.style = .Xbox
+    }
+    input.gamepad.read_xinput(address + selected.controller.address() * 16)
+}
+
+// XINPUT_STATE holds a packet number and XINPUT_GAMEPAD. Its first word
+// after the packet is two bytes of buttons and one byte for each trigger.
+priv fn Gamepad.read_xinput(mut pad: Gamepad, address: u64) needs { Rt } {
+    let flags = half_word_at(address + 4)
+    pad.set_button(.DpadUp, flags & 1 != 0)
+    pad.set_button(.DpadDown, flags & 2 != 0)
+    pad.set_button(.DpadLeft, flags & 4 != 0)
+    pad.set_button(.DpadRight, flags & 8 != 0)
+    pad.set_button(.Menu, flags & 16 != 0)
+    pad.set_button(.Options, flags & 32 != 0)
+    pad.set_button(.LeftStick, flags & 64 != 0)
+    pad.set_button(.RightStick, flags & 128 != 0)
+    pad.set_button(.LeftShoulder, flags & 256 != 0)
+    pad.set_button(.RightShoulder, flags & 512 != 0)
+    pad.set_button(.A, flags & 0x1000 != 0)
+    pad.set_button(.B, flags & 0x2000 != 0)
+    pad.set_button(.X, flags & 0x4000 != 0)
+    pad.set_button(.Y, flags & 0x8000 != 0)
+    pad.set_axis(.LeftTrigger, ((flags >> 16) & 255).to_f32() / 255.0)
+    pad.set_axis(.RightTrigger, (flags >> 24).to_f32() / 255.0)
+    let left = half_word_at(address + 8)
+    let right = half_word_at(address + 12)
+    pad.set_axis(.LeftX, signed_axis(left & 65535))
+    pad.set_axis(.LeftY, signed_axis(left >> 16))
+    pad.set_axis(.RightX, signed_axis(right & 65535))
+    pad.set_axis(.RightY, signed_axis(right >> 16))
+}
+
+priv fn signed_axis(bits: u32) -> f32 {
+    if bits >= 32768 { (bits.to_f32() - 65536.0) / 32768.0 } else { bits.to_f32() / 32767.0 }
+}
+
+fn GamepadDevices.rumble_windows(mut devices: GamepadDevices, seconds: f32) needs { Rt } {
+    let send = devices.xinput.set_state
+    let address = devices.xinput.scratch
+    if send == 0 { return }
+    for device in mut devices.devices {
+        let (strength, sharpness) = device.motor.mixer.strongest()
+        device.motor.mixer.step(seconds)
+        if strength == device.motor.strength && sharpness == device.motor.sharpness { continue }
+        let low = (strength * (1.0 - sharpness) * 65535.0).to_u32()
+        let high = (strength * sharpness * 65535.0).to_u32()
+        set_half_word_at(address, low | high << 16)
+        if call_windows(send, device.controller.address(), address) & 0xffffffff == 0 {
+            device.motor.strength = strength
+            device.motor.sharpness = sharpness
+        }
+    }
+}
