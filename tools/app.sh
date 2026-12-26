@@ -44,6 +44,11 @@ for file in "${files[@]}"; do
 	mkdir -p "$resources/$(dirname "$file")"
 	cp -RL "$file" "$resources/$(dirname "$file")/"
 done
+if [ -f terrain.json ]; then
+    cp terrain.json "$resources/terrain.json"
+    mkdir -p "$resources/assets/terrain"
+    cp -n "$(dirname "$0")"/../assets/terrain/* "$resources/assets/terrain/"
+fi
 plutil -create xml1 "$plist"
 set_key() { plutil -insert "$1" "-$2" "$3" "$plist"; }
 set_key CFBundleName string "$(basename "$app" .app)"

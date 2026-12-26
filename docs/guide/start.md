@@ -61,6 +61,8 @@ tools/windows_app.py --program out/hello.exe --assets samples/hello/assets --app
 
 The destination must be new. Packing checks the executable, compiles the engine shaders on the Mac and validates the SPIR-V. It leaves the executable beside `Resources`. At startup that folder becomes the working directory. A game can open `assets`, and the engine reads `shaders` and `compiled_shaders`. A game with custom shader headers needs its own entries in `tools/shader_pack`.
 
+For a game with separate data files, repeat `--data` for each JSON file such as `level.json` or `kinds.json`. The Windows packer also looks for `terrain.json` beside the assets directory. The Mac packers look in the project root. When they find that file, they include it and fill missing presets in `assets/terrain` from the engine.
+
 Use `--runtime PATH/TO/VCRUNTIME140.dll` with the x64 DLL from the redistributable, or install the Microsoft Visual C++ x64 Redistributable on the PC. Windows needs Vulkan 1.3. The character renderer still requires Metal. A cross-build checks linking. The packaging tool verifies the shaders. A Windows machine is needed to check display, audio and input.
 
 
