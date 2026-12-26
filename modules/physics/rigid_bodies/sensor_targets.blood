@@ -1,0 +1,137 @@
+namespace rigid_bodies
+
+// Ordinary bodies and moving solids keep using SensorEvent and BodyHandle.
+// A sensor can also request targets that cannot be represented by a body ID.
+@derive(Copy, Eq, std.Json) pub struct SensorTargets {
+    pub sensors: bool = false
+}
+
+@derive(Copy, Eq, std.Json) pub enum SensorTarget { Sensor { handle: BodyHandle, part: u64 } }
+
+@derive(Copy, Eq, std.Json) pub struct SensorTargetVisit { pub sensor: BodyHandle, pub part: u64, pub target: SensorTarget }
+@derive(Copy) pub struct SensorTargetEvent { pub kind: EventKind, pub sensor: BodyHandle, pub part: u64, pub target: SensorTarget }
+
+// Applies to one sensor, or to all sensor parts of one compound owner.
+pub fn RigidBodies.set_sensor_targets(mut bodies: RigidBodies, owner: BodyHandle, targets: SensorTargets) {
+    assert bodies.contains(owner)
+    bodies.slots[owner.index].body.sensor_targets = targets
+    bodies.is_changed = true
+}
+
+pub fn RigidBodies.sensor_target_events(bodies: RigidBodies) -> [SensorTargetEvent] { bodies.sensed.events }
+
+pub fn RigidBodies.find_sensor_targets(bodies: RigidBodies, sensor: BodyHandle, part: u64, mut out: Vec<SensorTarget>) {
+    out.clear()
+    for visit in bodies.sensed.active { if visit.sensor == sensor && visit.part == part { out.push(visit.target) } }
+}
+
+struct TargetVisits {
+    active: Vec<SensorTargetVisit> = []
+    previous: Vec<SensorTargetVisit> = []
+    crossed: Vec<SensorTargetVisit> = []
+    events: Vec<SensorTargetEvent> = []
+}
+
+priv fn SensorTarget.key(target: SensorTarget) -> (u64, u64, u32, u64) {
+    match target {
+        .Sensor { handle, part } => (3, handle.index, handle.generation, part)
+    }
+}
+
+priv fn SensorTarget.order(target: SensorTarget, other: SensorTarget) -> std.Ordering {
+    let (one, two) = (target.key(), other.key())
+    if one.0 != two.0 { return std.Ord.cmp(one.0, two.0) }
+    if one.1 != two.1 { return std.Ord.cmp(one.1, two.1) }
+    if one.2 != two.2 { return std.Ord.cmp(one.2, two.2) }
+    std.Ord.cmp(one.3, two.3)
+}
+
+priv fn SensorTargetVisit.order(visit: SensorTargetVisit, other: SensorTargetVisit) -> std.Ordering {
+    if visit.sensor != other.sensor { return visit.sensor.order(other.sensor) }
+    if visit.part != other.part { return std.Ord.cmp(visit.part, other.part) }
+    visit.target.order(other.target)
+}
+
+priv fn SensorTargetVisit.event(visit: SensorTargetVisit, kind: EventKind) -> SensorTargetEvent {
+    SensorTargetEvent { kind, sensor: visit.sensor, part: visit.part, target: visit.target }
+}
+
+fn TargetVisits.begin(mut visits: TargetVisits) {
+    std.mem.swap(mut visits.previous, mut visits.active)
+    visits.active.clear()
+    visits.crossed.clear()
+}
+
+fn TargetVisits.sort_active(mut visits: TargetVisits) {
+    visits.active.sort_unstable_by { a, b => a.order(b) }
+    visits.active.dedup()
+}
+
+fn TargetVisits.finish(mut visits: TargetVisits) {
+    visits.sort_active()
+    visits.crossed.sort_unstable_by { a, b => a.order(b) }
+    visits.crossed.dedup()
+    // A compound can be inside with one part and crossing with another.
+    // End removed generations before reporting any new uses of their slots.
+    for old in visits.previous { if !visits.active.contains(old) { visits.events.push(old.event(.End)) } }
+    for visit in visits.crossed {
+        if visits.previous.contains(visit) || visits.active.contains(visit) { continue }
+        visits.events.push(visit.event(.Begin))
+        visits.events.push(visit.event(.End))
+    }
+    for now in visits.active { if !visits.previous.contains(now) { visits.events.push(now.event(.Begin)) } }
+}
+
+// Sensors have no broad-phase layers. Compare sensor parts directly, including
+// the full offset of parts that lie outside the solid owner's bounding box.
+fn RigidBodies.sense_others(mut bodies: RigidBodies, sensor: u64, part: u64, own: MovingPart, filter: Filter, mut scratch: Scratch) {
+    let box = bodies.shapes.box_of_way(own)
+    let handle = bodies.handle_at(sensor)
+    for other in 0..bodies.slots.len() {
+        if other == sensor || !bodies.slots[other].is_used { continue }
+        let body = bodies.slots[other].body
+        let way = bodies.way_of(other)
+        if body.is_sensor {
+            if !filter.meets(body.filter) { continue }
+            let visit = SensorTargetVisit { sensor: handle, part, target: .Sensor { handle: bodies.handle_at(other), part: 0 } }
+            for k in 0..bodies.shapes.part_count(body.shape) {
+                let candidate = bodies.shapes.moving_part(body, way, k)
+                bodies.sense_pair(visit, own, box, candidate, mut scratch)
+            }
+        } else if body.shape is .Compound(id) {
+            for k in 0..bodies.shapes.compounds[id].sensor_parts.len() {
+                let index = bodies.shapes.compounds[id].sensor_parts[k]
+                let .Some(other_filter) = bodies.shapes.compounds[id].parts[index].sensor else { continue }
+                if !filter.meets(other_filter) { continue }
+                let candidate = bodies.shapes.listed_moving_part(body, way, id, index)
+                let visit = SensorTargetVisit { sensor: handle, part, target: .Sensor { handle: bodies.handle_at(other), part: index } }
+                bodies.sense_pair(visit, own, box, candidate, mut scratch)
+            }
+        }
+    }
+}
+
+priv fn RigidBodies.sense_pair(mut bodies: RigidBodies, visit: SensorTargetVisit, own: MovingPart, box: math.Aabb, other: MovingPart, mut scratch: Scratch) {
+    if !box.intersects(bodies.shapes.box_of_way(other)) { return }
+    scratch.first.set_part(bodies.shapes, own.at(1.0))
+    scratch.second.set_part(bodies.shapes, other.at(1.0))
+    if find_form_separation(mut scratch.first, mut scratch.second, 0.0).distance <= 0.0 {
+        bodies.sensed.active.push(visit)
+        return
+    }
+    let depth = std.f32.min(bodies.config.allowed_overlap, (bodies.shapes.inner_radius(own.shape) + bodies.shapes.inner_radius(other.shape)) * 0.5)
+    if bodies.shapes.crossed_sensor(own, other, depth, mut scratch) { bodies.sensed.crossed.push(visit) }
+}
+
+// A conservative stop can be short of contact. A sensor requires overlap.
+fn ShapeStore.crossed_sensor(shapes: ShapeStore, first: MovingPart, second: MovingPart, depth: f32, mut scratch: Scratch) -> bool {
+    match shapes.time_of_touch(first, second, 0.0, 1.0, -depth, mut scratch) {
+        .Never => false
+        .FromStart => true
+        .At(time) => {
+            scratch.first.set_part(shapes, first.at(time))
+            scratch.second.set_part(shapes, second.at(time))
+            find_form_separation(mut scratch.first, mut scratch.second, 0.0).distance <= 0.0
+        }
+    }
+}
