@@ -1,0 +1,204 @@
+namespace compendium_run
+
+// MOVE-2..5. Root requests are constant between the changes of wish.
+// Keep the exact TIME-3 samples, then evaluate the landing window of
+// each foot, including the two instants that fall between samples.
+@derive(Copy) priv struct LowKey {
+    phase: f64, period: f64, speed: f64 = 0.0
+    root: Point = Point {}, yaw: f64 = 0.0, turn: f64 = 0.0
+}
+
+priv fn low_period(speed: f64) -> f64 {
+    2.0 / std.f64.max(1.45 + 0.35 * speed, speed / 0.72)
+}
+
+priv fn LowKey.at(keys: [LowKey], phase: f64) -> LowKey {
+    let last = keys.len() - 1
+    if phase <= keys[0].phase || phase >= keys[last].phase {
+        let key = if phase <= keys[0].phase { keys[0] } else { keys[last] }
+        let delta = (phase - key.phase) * key.period
+        key.root = key.root.add(FWD.rotate(UP, key.yaw).mul(key.speed * delta))
+        key.yaw += key.turn * delta
+        key.phase = phase
+        return key
+    }
+    let (lo, hi) = (0u64, last)
+    while hi > lo + 1 {
+        let mid = (hi + lo) / 2
+        if keys[mid].phase < phase { lo = mid } else { hi = mid }
+    }
+    let (a, b) = (keys[lo], keys[hi])
+    let t = (phase - a.phase) / (b.phase - a.phase)
+    LowKey {
+        phase, period: lerp(a.period, b.period, t), speed: lerp(a.speed, b.speed, t)
+        root: a.root.add(b.root.sub(a.root).mul(t)), yaw: lerp(a.yaw, b.yaw, t), turn: lerp(a.turn, b.turn, t)
+    }
+}
+
+@derive(Copy) priv struct LowPrint { point: Point, yaw: f64, moving: f64, still: bool = false }
+
+priv fn LowStep.landing(step: LowStep, key: LowKey, side: f64) -> LowPrint {
+    // notes/04 §5 F22. The body prediction is known from the exact
+    // spring. Predict the stance lead from the landing velocity.
+    let lead = 0.45 * step.duty * key.period
+    let heading = key.yaw + key.turn * lead
+    let here = key.root.add(LEFT.rotate(UP, heading).mul(side * LOW_HALF))
+    LowPrint {
+        point: here.add(FWD.rotate(UP, heading).mul(key.speed * lead))
+        yaw: heading + side * LOW_YAW, moving: key.speed / step.velocity.length()
+    }
+}
+
+// F1, notes/04 §4. The sampled world contact may straddle two frames.
+// Ease the horizontal offset into and away from the known print over
+// the five-frame window at 30 Hz. Use MOVE-3's 20 mm at either end
+// of the path, independently of height, so the F22 lift is untouched.
+@derive(Copy) priv struct LowArc { a: Point, b: Point, start: f64, end: f64 }
+
+priv fn LowArc.point(arc: LowArc, key: LowKey) -> Point {
+    let u = (key.phase - arc.start) / (arc.end - arc.start)
+    key.root.add(arc.a.add(arc.b.sub(arc.a).mul(low_swing(u))).rotate(UP, key.yaw))
+}
+
+priv fn LowArc.lock(arc: LowArc, keys: [LowKey], key: LowKey, target: Point, landing: bool) -> Point {
+    let (near, far) = if landing { (arc.end, arc.start) } else { (arc.start, arc.end) }
+    for _ in 0..24 {
+        let mid = (near + far) / 2.0
+        let distance = arc.point(LowKey.at(keys, mid)).sub(target).length()
+        if distance < 0.02 { near = mid } else { far = mid }
+    }
+    let away = if landing { near - key.phase } else { key.phase - near }
+    if away <= 0.0 { return target }
+    let limit = LowKey.at(keys, near)
+    let window = 5.0 / 30.0 / limit.period
+    target.sub(arc.point(limit)).mul(1.0 - smooth(away / window)).add(arc.point(key))
+}
+
+priv fn LowStep.place(step: LowStep, keys: [LowKey], key: LowKey, i: u64, sheet: RigSheet, previous: Option<LowFrame>) -> LowFoot {
+    let (side, shift) = SIDES[i]
+    let cycle = std.f64.floor(key.phase + shift) - shift
+    let q = key.phase - cycle
+    let start = std.f64.floor(keys[0].phase + shift) - shift
+    let last = step.landing(LowKey.at(keys, start), side)
+    // MOVE-1 and MOVE-4. After a turn the actual support need not match
+    // the nominal resting pair. Keep the last print until the foot lifts.
+    if previous is .Some(end) {
+        let foot = end.feet[i]
+        let flat = LowFoot.rolled(sheet, Point {}, foot.yaw, foot.pitch * DEGREE, 0.0, true)
+        last = LowPrint { point: foot.ankle.sub(flat.ankle), yaw: foot.yaw, moving: 0.0 }
+    }
+    let next = last
+    let t = start + 1.0
+    // MOVE-3. A foot already at home stays on its actual last print.
+    // MOVE-4. The timing of the stepping turn bounds the angle per step.
+    while t <= cycle + 1.0 {
+        next = step.landing(LowKey.at(keys, t), side)
+        let turn = std.f64.clamp(next.yaw - last.yaw, -75.0 * DEGREE, 75.0 * DEGREE)
+        next.yaw = last.yaw + turn
+        if next.point.sub(last.point).length() + std.f64.abs(turn) * sheet.toe_fwd < 0.02 {
+            next = last
+            next.still = true
+        }
+        if t <= cycle { last = next }
+        t += 1.0
+    }
+    if q < step.duty || next.still {
+        let angle = if next.still { 0.0 } else { low_pitch(q / step.duty) * last.moving }
+        return LowFoot.rolled(sheet, last.point, last.yaw, angle, 0.0, true)
+    }
+    let off = LowKey.at(keys, cycle + step.duty)
+    let land = LowKey.at(keys, cycle + 1.0)
+    let a = last.point.sub(off.root).rotate(UP, -off.yaw)
+    let b = next.point.sub(land.root).rotate(UP, -land.yaw)
+    let u = (q - step.duty) / (1.0 - step.duty)
+    let arc = LowArc { a, b, start: off.phase, end: land.phase }
+    let print = arc.point(key)
+    if key.speed > 0.0 && next.point.sub(last.point).length() > 2.0 * 0.02 {
+        print = arc.lock(keys, key, if u < 0.5 { last.point } else { next.point }, u >= 0.5)
+    }
+    let yaw = lerp(last.yaw, next.yaw, smooth((u - 0.10) / (0.80 - 0.10)))
+    let angle = lerp(low_pitch(1.0) * last.moving, low_pitch(0.0) * next.moving, smooth(u))
+    let lift = 0.6 * (0.08 + 0.02 * key.speed)
+    LowFoot.rolled(sheet, print, yaw, angle, lift * low_lift(u), false)
+}
+
+priv fn LowStep.footprints(step: LowStep, gait: WalkGait, keys: [LowKey], mut out: Vec<LowFrame>) {
+    let previous: Option<LowFrame> = if out.is_empty() { .None } else { .Some(out[out.len()-1]) }
+    let count = keys.len()
+    // The last cycle is only a prediction window. End on the first
+    // stationary double support once all requested lifts are complete.
+    while count > 1 {
+        let key = keys[count-2]
+        if key.speed != 0.0 || key.turn != 0.0 { break }
+        let left = step.place(keys, key, 0, gait.sheet, previous)
+        let right = step.place(keys, key, 1, gait.sheet, previous)
+        if !left.down || !right.down { break }
+        count -= 1
+    }
+    for key in keys[0..count] {
+        let feet = low_pair(gait.sheet)
+        for i in 0..2 { feet[i] = step.place(keys, key, i, gait.sheet, previous) }
+        let moving = key.speed / gait.speed
+        let frame = LowFrame {
+            root: key.root, yaw: key.yaw, phase: key.phase, lead: 0.23 * key.turn
+            feet, moving
+        }
+        frame.counter(gait, moving)
+        out.push(frame)
+    }
+}
+
+// MOVE-4 and TIME-3. One rate at a time, zero speed until the last
+// turning step has found its new home.
+priv fn LowStep.turn(step: LowStep, gait: WalkGait, yaw: f64, dt: f64, mut out: Vec<LowFrame>) {
+    let (n, wish) = walk_turn(yaw, dt)
+    // F22 §§5,11: the predictive half-turn, including outward toe
+    // orientation, stays within 0.45 rad of the facing direction.
+    // MOVE-4 also caps the entire step at 75°.
+    let span = std.f64.min(75.0 * DEGREE, 2.0 * (0.45 - LOW_YAW))
+    let period = std.f64.min(low_period(0.0), span / wish)
+    let key = LowKey { phase: step.duty, period }
+    let keys: Vec<LowKey> = [key]
+    let spring = WalkSpring {}
+    let target = std.f64.INFINITY
+    let i: u64 = 0
+    while key.phase < target {
+        key.turn = spring.step(if i < n { wish } else { 0.0 }, dt)
+        key.yaw += key.turn * dt
+        key.phase += dt / period
+        if i >= n && key.turn == 0.0 && !std.f64.is_finite(target) { target = key.phase + 1.0 }
+        keys.push(key)
+        i += 1
+    }
+    step.footprints(gait, keys, mut out)
+}
+
+pub fn LowStep.action(step: LowStep, gait: WalkGait, stop: bool, yaw: f64, dt: f64) -> Vec<LowFrame> {
+    let out: Vec<LowFrame> = []
+    if yaw > 0.0 { step.turn(gait, yaw, dt, mut out) }
+    let first = if stop { gait.speed } else { 0.0 }
+    let key = LowKey { phase: if stop { 0.0 } else { step.duty }, speed: first, yaw, period: low_period(first) }
+    let keys: Vec<LowKey> = [key]
+    let spring = WalkSpring { value: first }
+    // MOVE-2. The fifth load is the last sample of a start. On a stop
+    // let each foot finish its last swing and allow the clock to freeze.
+    let target = if stop { std.f64.INFINITY } else { 3.0 }
+    while key.phase < target {
+        key.speed = spring.step(if stop { 0.0 } else { gait.speed }, dt)
+        key.root = key.root.add(FWD.rotate(UP, yaw).mul(key.speed * dt))
+        key.period = low_period(key.speed)
+        key.phase += dt / key.period
+        if stop && key.speed == 0.0 && !std.f64.is_finite(target) { target = key.phase + 1.0 }
+        keys.push(key)
+    }
+    step.footprints(gait, keys, mut out)
+    move out
+}
+
+pub fn LowStance.settle(stance: LowStance, rest: LowStance, width: f64, mut frame: LowFrame) {
+    let weight = 1.0 - frame.moving
+    let drift = Standing {}.drift(width).add(Point { y: rest.height - stance.height, z: stance.back - rest.back })
+    frame.drift = frame.drift.add(drift.rotate(UP, frame.yaw).mul(weight))
+    frame.lean = (rest.lean - stance.lean) * weight
+    for i in 0..2 { frame.bend[i] += (rest.elbow - stance.elbow) * weight }
+}
