@@ -52,13 +52,65 @@ def brake(speed, n, contact):
     for i in range(n):
         end = interval * (i + 1)
         leaving = max(0, speed - 3.9 * min(change, end) - 6 * max(0, end - change))
-        stance = interval if i == n - 1 else min(interval, max(contact, (previous - leaving) / 8.5))
+        peak = (previous - leaving) / 8.5
+        stance = interval if i == n - 1 else min(interval, max(contact, peak))
+        if i == 0 and speed > 5:
+            stance = peak
         distance += (previous + leaving) * stance / 2 + leaving * (interval - stance)
         previous = leaving
         yield leaving, stance, interval - stance, distance
 
 
-def compare(actions, source, name):
+def projected(frame, facing):
+    axis, direction = {"ahead": (2, -1), "left": (0, -1), "back": (2, 1)}[facing]
+
+    def point(name):
+        x, y, z = frame[name]
+        return {"x": (x if axis == 2 else z), "y": y, "z": direction * frame[name][axis]}
+
+    def limb(side, names):
+        return {key: point(f"{key}_{side}") for key in names}
+
+    return {
+        "pelvis": point("pelvis"), "chest": point("chest"), "head": point("head"),
+        "legs": [limb(side, ("hip", "knee", "ankle")) for side in "lr"],
+        "arms": [limb(side, ("shoulder", "elbow", "wrist")) for side in "lr"]
+    }
+
+
+def measured(actions, source, name, marks, native, rate, stopping):
+    # The rendered solver observes the pressure in discrete samples. Report
+    # the first planted sample and last before lift, including the prefix
+    # turn and measured spine, alongside the exact source time values.
+    motion = json.loads((actions / f"{name}.json").read_bytes())
+    frames, fps = motion["frames"], motion["fps"]
+    prefix = (len(frames) - 1) / fps - (native - int(stopping)) / rate
+    if prefix < -1e-5:
+        raise ValueError(f"{name}: playback shorter than the pressure clock")
+    for i, contact in enumerate(marks):
+        if not stopping and i not in (1, 2, 3, 4, 5):
+            continue
+        first = math.ceil((prefix + contact["time"]) * fps - 1e-4)
+        last = math.floor((prefix + contact["time"] + contact["contact"]) * fps + 1e-4)
+        side = i % 2
+        start, end = [projected(frames[j], source["facing"]) for j in (first, last)]
+        on, off = (knee(f["legs"][side]) for f in (start, end))
+        lead = start["legs"][side]["ankle"]["z"] - mass(start)
+        # The playback vertices are f32, whereas the plan uses metres in f64.
+        if stopping and not 0.39 - 1e-5 <= lead <= 0.44 + 1e-5:
+            raise ValueError(f"{name}: measured braking COM lead {lead:.8f} m at {first}")
+        if not stopping and ((i <= 4 and lead > 1e-5) or (i > 4 and lead <= 0)):
+            raise ValueError(f"{name}: measured sprint COM lead {lead:.8f} m at {first}")
+        if stopping and start["legs"][side]["ankle"]["z"] <= start["pelvis"]["z"]:
+            raise ValueError(f"{name}: braking ankle behind pelvis at {first}")
+        def lean(f):
+            return math.degrees(math.atan2(f["chest"]["z"] - f["pelvis"]["z"],
+                                           f["chest"]["y"] - f["pelvis"]["y"]))
+        print(f"  posed contact {i} frames {first}–{last}, COM lead {lead:.3f} m, "
+              f"knee {on:.1f}→{off:.1f}°, trunk {lean(start):.1f}→{lean(end):.1f}°")
+
+
+def compare(actions, source, name, playback):
     def read(what):
         return json.loads((actions / f"{name}.{what}.json").read_bytes())
 
@@ -154,12 +206,15 @@ def compare(actions, source, name):
         equal("Final speed", v, 0)
         if not all(leg["stands"] for leg in frames[-1]["legs"]):
             raise ValueError("MOVE-1: both feet must be down at rest")
+    if playback:
+        measured(actions, source, name, marks, len(frames), rate, stopping)
     print(f"{name}: {len(frames)} samples, {time:.4f} s through pressure sequence, {z:.4f} m")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", type=Path, required=True)
+    parser.add_argument("--playback", action="store_true", help="Also compare matching studio motion NAME.json exports")
     parser.add_argument("folder", type=Path)
     parser.add_argument("actions", nargs="+")
     args = parser.parse_args()
@@ -179,7 +234,7 @@ def main():
         source = json.loads((ANIMATION / "compendium" / f"{name}.json").read_bytes())
         if source["kind"] != "run_action" or source["action"] == "start" and source["speed"] <= 5:
             parser.error(f"{name}: expected a sprint start or braking action")
-        compare(args.folder, source, name)
+        compare(args.folder, source, name, args.playback)
 
 
 if __name__ == "__main__":
