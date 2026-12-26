@@ -1,0 +1,143 @@
+namespace studio
+
+// HAND-1 and USE-3. The game attaches its targets at palm_l/r,
+// while the grip closes on the bar at HAND-5's fitted hand seat.
+// Keep both. The scene gives the diameter. use.py bar_grip gives
+// a 0.2 m half-length around each grip.
+priv fn handlebar(a: math.Vec3, b: math.Vec3, width: f32) -> grip.Prop {
+    let extension = b.sub(a).normalize_or_zero().scale(0.2)
+    let shape = grip.Shape {
+        a: a.sub(extension), b: b.add(extension), radius: width / 2.0
+        half: math.Vec3.ZERO, turn: math.Quat.IDENTITY, is_box: false
+    }
+    grip.Prop { name: "handlebar", model: "", mass: 0.0, shapes: [shape], points: [], grips: [] }
+}
+
+@derive(Copy) struct CycleBar { handles: [math.Vec3; 2], width: f32 }
+
+fn CycleBar.of(rig: armature.Skeleton, ride: compendium_run.Rider, pose: armature.Pose) -> CycleBar fails { data_tables.DataError } {
+    let width = ride.diameter.to_f32()
+    let handles = [math.Vec3.ZERO; 2]
+    for i in 0..2 {
+        let profile = compendium_hand.Hand.of(rig, if i == 0 { "l" } else { "r" })?
+        let frame = profile.rest.at(pose.global[profile.wrist.to_u64()])
+        handles[i] = frame.world(profile.seat(width))
+    }
+    let delta = handles[1].sub(handles[0])
+    if std.f32.hypot(delta.y, delta.z) > 0.002 || delta.x <= 0.0 { fail data_tables.make_error("HAND-5: bar across the grips is not horizontal") }
+    CycleBar { handles, width }
+}
+
+fn CycleBar.prop(bar: CycleBar) -> grip.Prop { handlebar(bar.handles[0], bar.handles[1], bar.width) }
+
+fn CycleBar.frame(bar: CycleBar) -> HandFrame {
+    let frame = HandFrame {}
+    let prop = bar.prop()
+    for i in 0..2 {
+        let name = if i == 0 { "bar_l" } else { "bar_r" }
+        frame.add_shape(name, prop.shapes[0], armature.Transform.IDENTITY)
+        frame.marks.push("\"$name\":${hand_point(bar.handles[i])}")
+    }
+    move frame
+}
+
+fn cycle_scene(rig: armature.Skeleton, ride: compendium_run.Rider, clip: animation.Clip) -> Option<CycleBar> fails { data_tables.DataError } {
+    if ride.kind != "bike" { return .None }
+    let pose = rig.rest_pose()
+    clip.pose_with_root(rig, 0.0, clip.roots[0], mut pose)
+    .Some(CycleBar.of(rig, ride, pose)?)
+}
+
+priv fn bar_grips(body: compendium_run.Body, hand: compendium_hand.Hand, ride: compendium_run.Rider, i: u64) -> Vec<first_person_reload.HeldBar> fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let target = ride.hand(i)
+    let width = ride.diameter.to_f32()
+    let bar = compendium_hand.Bar.of(hand, target, if hand.right { math.Vec3.NEG_X } else { math.Vec3.X }, math.Vec3.NEG_Z, width / 2.0)
+    let plan = first_person_reload.HandlePlan { bar, part: 0, width, trigger: false }
+    let prop = handlebar(ride.hand(0), ride.hand(1), width)
+    let palm = rig.sites[rig.site("palm_${body.sides[i].name}")?.to_u64()].local.p
+    let out: Vec<first_person_reload.HeldBar> = []
+    for candidate in plan.options(hand, rig, prop) {
+        if !candidate.grasp.valid() { continue }
+        let at = candidate
+        at.wrist.p = target.sub(at.wrist.q.mul_vec3(palm))
+        at.frame.pos = at.wrist.p
+        out.push(at)
+    }
+    move out
+}
+
+fn hold_bar(body: compendium_run.Body, gait: compendium_run.WalkGait, ride: compendium_run.Rider, hands: [compendium_hand.Hand], surface: character_mesh.Surface) -> armature.Pose needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let grips = [bar_grips(body, hands[0], ride, 0)?, bar_grips(body, hands[1], ride, 1)?]
+    let reach = (0.98 * (body.sheet.upper_arm + body.sheet.forearm)).to_f32() - 0.002
+    let probe = LegProbe {}
+    // UPPER-1 and UPPER-6. The least lean for which both arms
+    // reach throughout a full 2 mm chest excursion. Within that
+    // pose choose the least strain (USE-3).
+    for angle in 0..=40 {
+        let pose = body.rider_pose(gait, ride, angle.to_f64())
+        let chosen: Vec<first_person_reload.HeldBar> = []
+        for i in 0..2 {
+            let shoulder = pose.global[body.sides[i].upper_arm.to_u64()].p
+            let mirror: Option<first_person_reload.HeldBar> = if i == 0 { .None } else { .Some(chosen[0]) }
+            let picked: Option<first_person_reload.HeldBar> = .None
+            let best = std.f32.INFINITY
+            for g in grips[i] {
+                if mirror is .Some(left) && (left.roll != -g.roll || left.pivot != g.pivot) { continue }
+                if shoulder.distance(g.wrist.p) > reach { continue }
+                let (error, cost) = body.brace(mut pose, i, g.wrist.p, g.wrist.q, true)
+                if error > 0.001 || cost > 1.0 { continue }
+                let elbow = pose.global[body.sides[i].lower_arm.to_u64()].p
+                let strain = g.frame.wrist_angles(shoulder, elbow)
+                if strain.roll < -88.0 || strain.roll > 80.0 || strain.deviation < -30.0 || strain.deviation > 20.0 { continue }
+                let score = strain.strain()
+                if score < best { best = score; picked = .Some(g) }
+            }
+            let .Some(grip) = picked else { break }
+            let _ = body.brace(mut pose, i, grip.wrist.p, grip.wrist.q, true)
+            chosen.push(grip)
+        }
+        if chosen.len() != 2 { continue }
+        let angles = rig.angles_of(pose)
+        for i in 0..2 { hands[i].write(rig, chosen[i].digits, mut angles) }
+        rig.apply(angles, mut pose)
+        let out = footrest_stance(body, surface, mut pose, ride, mut probe)?
+        std.sys.Stdio.eprintln("  UPPER-1: lean $angle degrees, grip roll ${chosen[0].roll}, pivot ${chosen[0].pivot}, foot $out")
+        return pose
+    }
+    fail data_tables.make_error("UPPER-1: no supported handlebar posture")
+}
+
+// FEET-9. At each candidate toe-out the knee follows the bisector
+// of pelvis and foot. With the ball fixed on each footrest, prefer
+// the least rotation that clears both sides of the measured pelvis.
+fn footrest_stance(body: compendium_run.Body, surface: character_mesh.Surface, mut pose: armature.Pose, ride: compendium_run.Rider, mut probe: LegProbe) -> f64 fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    for step in 0..=90 {
+        let angle = ((step + 1) / 2).to_f64() * (if step % 2 == 0 { 1.0 } else { -1.0 })
+        let trial = pose.clone()
+        for i in 0..2 { body.rider_leg(mut trial, i, ride.foot(i), 0.0, angle, true) }
+        let angles = rig.angles_of(trial)
+        let valid = true
+        for limb in body.sides {
+            for index in [limb.thigh, limb.foot] {
+                let bone: view armature.Bone = rig.bones[index.to_u64()]
+                let k = bone.dofs[2].to_u64()
+                let twist = rig.dofs[k]
+                if rig.swing_share(angles, bone) > 1.0 || angles[k] > twist.hi || angles[k] < twist.lo { valid = false }
+            }
+        }
+        if !valid { continue }
+        // Thigh correctives are parented to the pelvis. Refresh
+        // those too before evaluating the deformed surface.
+        rig.globals(mut trial)
+        if !probe.separate(body, surface, trial) { continue }
+        body.breathe_at(mut trial, 0.41)?
+        if !probe.separate(body, surface, trial) { continue }
+        for i in 0..2 { body.rider_leg(mut pose, i, ride.foot(i), 0.0, angle, true) }
+        rig.globals(mut pose)
+        return angle
+    }
+    fail data_tables.make_error("FEET-9: no separated stance on footrests")
+}
