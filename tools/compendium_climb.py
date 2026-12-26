@@ -35,14 +35,99 @@ def check_idle(source, motion):
           f"arm reach {100 * longest:.5f}%, chest travel {1000 * chest_travel:.4f} mm")
 
 
+def check_steps(source, motion, hands):
+    frames, fps = motion["frames"], motion["fps"]
+    pitch, speed = source["spacing"], source["speed"]
+    direction = math.copysign(1, speed)
+    duration = 2 * pitch / abs(speed)
+    period = round(fps * duration)
+    native = 2 * math.ceil(60 * duration)
+    stride, remainder = divmod(period, native)
+    if (not motion["loop"] or len(frames) != 3 * period or remainder or
+            hands["fps"] != fps or len(hands["frames"]) != len(frames)):
+        raise ValueError("TIME-7: expected three matched cycles")
+    base = source["anchor"] % pitch + source["diameter"] / 2
+    foot_zero = base + (pitch if speed > 0 else 0)
+    hand_zero = source["anchor"] - (0 if speed > 0 else pitch)
+    half = period // 2
+    wrist_starts = {}
+    foot_error, hand_error, stretch = 0, 0, 0
+    for i, f in enumerate(frames):
+        if f != frames[i % period]:
+            raise ValueError(f"TIME-6: discontinuous ladder loop at frame {i}")
+        view = hands["frames"][i]
+        lift = speed * i / fps
+        loaded, grips = 0, 0
+        for j, side in enumerate("lr"):
+            turns, local = divmod(i + j * half, period)
+            if local / fps <= duration - min(.3, duration / 2):
+                loaded += 1
+                y = foot_zero + direction * pitch * (2 * turns - j)
+                ball = f["ball_" + side]
+                if abs(ball[0]) > source["span"] / 2:
+                    raise ValueError(f"FEET-1: {side} outside rung at frame {i}")
+                foot_error = max(foot_error, math.hypot(ball[2] + source["reach"], ball[1] + lift - y))
+            shoulder, elbow, wrist = (f[k + "_" + side] for k in ("shoulder", "elbow", "wrist"))
+            reach = math.dist(shoulder, elbow) + math.dist(elbow, wrist)
+            stretch = max(stretch, math.dist(shoulder, wrist) / reach)
+            world = (wrist[0], wrist[1] + lift, wrist[2])
+            if math.dist(world, view[side]["wrist"]) > 1e-6:
+                raise ValueError(f"VIEW-11: world and body disagree at frame {i}, {side}")
+            turns, local = divmod(i + (1 - j) * half, period)
+            active = [h["thing"] for h in hands["holds"] if h["hand"] == side and h["from"] <= i <= h["to"]]
+            rung = 2 * turns + j - 1
+            expected = [f"rung_{rung + 2}_0"] if local <= half + stride else []
+            if active != expected:
+                raise ValueError(f"HAND-9: {side}, frame {i}, holds {active}, expected {expected}")
+            if active:
+                grips += 1
+                mark = ((2 * j - 1) * source["span"] / 4, hand_zero + direction * pitch * rung, -source["reach"])
+                if math.dist(mark, view["marks"][active[0]]) > 1e-6:
+                    raise ValueError(f"HAND-8: rung moved at frame {i}")
+                hand_error = max(hand_error, math.dist(world, wrist_starts.setdefault(rung, world)))
+        if not loaded or not grips:
+            raise ValueError(f"VIEW-11: no support at frame {i}")
+    if foot_error > .005 or hand_error > .002 or stretch > .980001:
+        raise ValueError(f"FEET-1: print {foot_error}, wrist {hand_error}, reach {stretch}")
+    # HAND-7. Difference over a native interval, advancing by
+    # one sample at a time so every interpolation phase is used.
+    peaks = []
+    for k in range(len(frames) // half - 1):
+        opening = k * half + stride + .1 * fps
+        closing = (k + 1) * half
+        # hand.py finishes wrist entry at .92. The remaining
+        # finger closure must keep the wrist on the grip.
+        arrival = opening + .92 * (closing - opening)
+        wrist_path = [frame["lr"[k % 2]]["wrist"] for frame in hands["frames"]]
+        path = wrist_path[math.ceil(opening):math.floor(arrival) + 1]
+        if any(math.dist(wrist_path[i], wrist_path[closing]) > .002 for i in range(math.ceil(arrival), closing)):
+            raise ValueError(f"HAND-7: wrist moved during final closure of transfer {k}")
+        velocity = [math.dist(a, b) * fps / stride for a, b in zip(path, path[stride:])]
+        tops = [b for a, b, c in zip(velocity, velocity[1:], velocity[2:]) if a < b >= c]
+        if not 1 <= len(tops) <= 2:
+            raise ValueError(f"HAND-7: {len(tops)} wrist speed peaks in transfer {k}")
+        peaks.extend(tops)
+    print(f"{len(frames)} samples, {len(wrist_starts)} holds, ball error {1000 * foot_error:.4f} mm, "
+          f"wrist drift {1000 * hand_error:.4f} mm, arm reach {100 * stretch:.5f}%, "
+          f"top wrist speed {max(peaks):.3f} m/s")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("motion", type=Path)
+    parser.add_argument("--name", choices=("climb_idle", "climb_ladder", "climb_down"))
+    parser.add_argument("--hands", type=Path)
     args = parser.parse_args()
-    source = json.loads((ANIMATION / "compendium" / "climb_idle.json").read_bytes())
-    if source["kind"] != "ladder" or source["action"] != "climb_idle":
+    name = args.name or (args.motion.stem if args.motion.stem in {"climb_ladder", "climb_down"} else "climb_idle")
+    source = json.loads((ANIMATION / "compendium" / f"{name}.json").read_bytes())
+    if source["kind"] != "ladder" or source["action"] != name:
         parser.error("missing ladder source")
-    check_idle(source, json.loads(args.motion.read_bytes()))
+    motion = json.loads(args.motion.read_bytes())
+    if name == "climb_idle":
+        check_idle(source, motion)
+    else:
+        hands = args.hands or args.motion.with_suffix(".hands.json")
+        check_steps(source, motion, json.loads(hands.read_bytes()))
 
 
 if __name__ == "__main__":

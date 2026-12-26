@@ -1,0 +1,235 @@
+namespace studio
+
+// VIEW-11 and HAND-9. Opposite hand and foot take the next pair
+// of supports. Leave a whole frame with both hands closed. The
+// controller sets the length of the exchange (POSE-11).
+struct RungExchange {
+    hand: compendium_hand.Hand, bar: first_person_reload.HeldBar
+    way: compendium_hand.Approach, rail: compendium_run.Ladder
+    closed: f64
+}
+
+priv fn first_grip(rail: compendium_run.Ladder) -> f64 {
+    if rail.speed > 0.0 { rail.anchor } else { rail.anchor - rail.spacing }
+}
+
+priv fn RungExchange.at(plan: RungExchange, time: f64) -> (armature.Transform, compendium_hand.Fingers) {
+    let bar = plan.bar
+    let rail: view compendium_run.Ladder = plan.rail
+    let wrist = bar.wrist
+    let pose = bar.digits
+    let elapsed = time - plan.closed
+    wrist.p.y -= (time * rail.speed).to_f32()
+    if elapsed <= 0.0 { return (wrist, pose) }
+    let opening = compendium_hand.minimum_jerk((elapsed / 0.1).to_f32())
+    let share = ((elapsed - 0.1) / (rail.period() - plan.closed - 0.1)).to_f32()
+    // HAND-7, HAND-9. Retract through the open gap first and
+    // enter the next grip along that same line. The middle
+    // interval remains clear of the intervening solid.
+    let out = bar.frame.turn(plan.way.direction).scale(-plan.way.distance)
+    let leave = compendium_hand.minimum_jerk(share / 0.30)
+    let enter = compendium_hand.minimum_jerk((share - 0.62) / 0.30)
+    wrist.p = wrist.p.add(out.scale(leave - enter))
+    // HAND-7: keep at most two speed peaks. Overlap the
+    // travel with the deceleration of the stroke pointing
+    // along it. For descent this is the reverse path.
+    let overlap = 0.30f32 / 2.0
+    let start = if rail.speed > 0.0 { overlap } else { 0.30 }
+    let advance = compendium_hand.minimum_jerk((share - start) / (0.62 - overlap))
+    wrist.p.y += (2.0 * rail.spacing * rail.up()).to_f32() * advance
+    let close = compendium_hand.minimum_jerk((share - 0.76) / 0.24)
+    (wrist, bar.digits.mix(plan.way.wide, opening - close))
+}
+
+priv fn exchange(body: compendium_run.Body, mut pose: armature.Pose, rail: compendium_run.Ladder, i: u64, step: f64) -> RungExchange needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let hand = compendium_hand.Hand.of(body.rig, body.sides[i].name)?
+    let rung = ladder_rung(rail, first_grip(rail))
+    let shape = rung.shapes[0]
+    let center = shape.a.lerp(shape.b, if hand.right { 0.75 } else { 0.25 })
+    let inward = if hand.right { math.Vec3.NEG_X } else { math.Vec3.X }
+    let bar = compendium_hand.Bar.of(hand, center, inward, math.Vec3.NEG_Z, shape.radius)
+    let plan = first_person_reload.HandlePlan { bar, part: 0, width: 2.0 * shape.radius, trigger: false }
+    let shoulder = pose.global[body.sides[i].upper_arm.to_u64()].p
+    let best = std.f32.INFINITY
+    let picked: Option<RungExchange> = .None
+    let closed = rail.period() / 2.0 + step
+    for grip in plan.options(hand, body.rig, rung) {
+        if !grip.grasp.valid() { continue }
+        let score = 0.0f32
+        for share in [0.0f64, 0.5, 1.0] {
+            let pos = grip.wrist.p
+            pos.y -= ((closed + 0.1) * share * rail.speed).to_f32()
+            let (_, cost) = body.brace(mut pose, i, pos, grip.wrist.q)
+            let stretch = shoulder.distance(pos).to_f64() / (0.98 * (body.sheet.upper_arm + body.sheet.forearm))
+            score = std.f32.max(score, std.f32.max(cost, stretch.to_f32()))
+        }
+        if score >= best || score > 1.0 { continue }
+        // Project the whole open hand behind the plane of ALL
+        // rungs, including one HAND-2 pad radius of free space.
+        let way = hand.way_in(grip.digits, rail.diameter.to_f32(), grip.frame.local(center), .None)?
+        let exit = grip.frame.turn(way.direction).neg()
+        if exit.z <= 0.0 { continue }
+        let withdrawal = 0.0f32
+        for digit in 0..5 {
+            for p in hand.points(way.wide, digit) {
+                withdrawal = std.f32.max(withdrawal, center.z - grip.frame.world(p).z + 2.0 * hand.radius + shape.radius)
+            }
+        }
+        way.distance = std.f32.max(way.distance, withdrawal / exit.z)
+        let trial = RungExchange { hand: hand.clone(), bar: grip, way, rail: rail.clone(), closed }
+        for k in 1..=20 {
+            let time = closed + 0.1 + (rail.period() - closed - 0.1) * k.to_f64() / 20.0
+            let (wrist, _) = trial.at(time)
+            let (_, cost) = body.brace(mut pose, i, wrist.p, wrist.q)
+            let stretch = shoulder.distance(wrist.p).to_f64() / (0.98 * (body.sheet.upper_arm + body.sheet.forearm))
+            score = std.f32.max(score, std.f32.max(cost, stretch.to_f32()))
+            if score >= best { break }
+        }
+        if score < best { best = score; picked = .Some(move trial) }
+    }
+    let .Some(grasp) = picked else { fail data_tables.make_error("HAND-5: no hold on rung $i") }
+    let out = grasp.bar.frame.turn(grasp.way.direction).scale(-grasp.way.distance)
+    std.sys.Stdio.eprintln("  HAND-5: $i, ${grasp.bar.roll} roll ${grasp.bar.pivot} pivot, score $best, release ${out.y} ${out.z}, room ${grasp.way.room}")
+    move grasp
+}
+
+fn ladder_steps(assets: str, body: compendium_run.Body, gait: compendium_run.WalkGait, rail: compendium_run.Ladder, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let seconds = rail.period()
+    if seconds / 2.0 <= 0.3 { fail data_tables.make_error("BEAST-7: no neighbouring support at this speed") }
+    let spans = 2u64 * std.f64.ceil(seconds * LEAST_RATE).to_u64()
+    let step = seconds / spans.to_f64()
+    let loaded = (seconds - rail.swing()).to_f32()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true
+        step: step.to_f32(), width: rig.dofs.len(), count: spans + 1
+        angles: [], roots: [], events: [], held: []
+        contacts: [
+            animation.Contact { foot: 0, from: 0.0, to: loaded }
+            animation.Contact { foot: 1, from: 0.0, to: loaded - seconds.to_f32() / 2.0 }
+            animation.Contact { foot: 1, from: seconds.to_f32() / 2.0, to: seconds.to_f32() }
+        ]
+    }
+    let pose = body.sequence_pose(rail.step(body, gait, 0.0))
+    let grips: Vec<RungExchange> = []
+    for i in 0..2 { grips.push(exchange(body, mut pose, rail, i, step)?) }
+    let worst = 0.0f32
+    let missed = 0.0f64
+    for i in 0..=spans {
+        let time = (i % spans).to_f64() * step
+        let moment = rail.step(body, gait, time)
+        for leg in moment.legs { missed = std.f64.max(missed, leg.miss) }
+        let wrists = [grips[j].at(rail.local(time, 1 - j)).0 for j in 0..2]
+        let current = body.look_at_rung(moment, rail, time, wrists)
+        let digits: Vec<compendium_hand.Fingers> = []
+        for j in 0..2 {
+            let (wrist, grasp) = grips[j].at(rail.local(time, 1 - j))
+            let (error, cost) = body.brace(mut current, j, wrist.p, wrist.q)
+            missed = std.f64.max(error, missed)
+            worst = std.f32.max(cost, worst)
+            digits.push(grasp)
+        }
+        let angles = rig.angles_of(current)
+        for j in 0..2 { grips[j].hand.write(rig, digits[j], mut angles) }
+        for angle in angles { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    std.sys.Stdio.eprintln("  VIEW-11: worst unconstrained cost $worst, miss $missed")
+    let skin = FloorSkin.load(assets, body)?
+    let played = Playing.of(clip, 4.0 * LEAST_RATE)
+    let depths: Vec<f32> = []
+    let low = std.f32.INFINITY
+    let drift = 0.0f32
+    let longest = 0.0f64
+    let solid = true
+    let supported = true
+    // TIME-6: all FK channels repeat identically across wraps.
+    // The grid shifts by exactly two bars, so one full cycle
+    // covers every distinct vertex to bar clearance.
+    for i in 0..played.spans {
+        played.pose(rig, i, mut pose)
+        let at = seconds * i.to_f64() / played.spans.to_f64()
+        let travel = (rail.speed * at).to_f32()
+        for j in 0..2 {
+            let hand = grips[j].hand.wrist
+            let wrist = pose.global[hand.to_u64()]
+            let shoulder = pose.global[body.sides[j].upper_arm.to_u64()].p
+            longest = std.f64.max(longest, shoulder.distance(wrist.p).to_f64() / (body.sheet.upper_arm + body.sheet.forearm))
+            let local = rail.local(at, 1 - j)
+            if local <= grips[j].closed {
+                let mark = ladder_rung(rail, first_grip(rail) - rail.speed * local)
+                let grasp = grips[j].hand.grasp(rig, pose, wrist, mark, 0)
+                if !grasp.valid() { solid = false }
+                drift = std.f32.max(drift, wrist.p.distance(grips[j].at(local).0.p))
+            }
+            let d = std.f32.INFINITY
+            for k in skin.lower[j] {
+                let p = skin_point(rig, pose, skin.surface, k)
+                p.y += travel
+                let mid = rail.anchor + rail.spacing * std.f64.round((p.y.to_f64() - rail.anchor) / rail.spacing)
+                let half = rail.span.to_f32() / 2.0
+                let c = math.Vec3.new(std.f32.clamp(p.x, -half, half), mid.to_f32(), -rail.reach.to_f32())
+                d = std.f32.min(d, p.distance(c) - 0.5 * rail.diameter.to_f32())
+            }
+            if rail.local(at, j) <= seconds - rail.swing() && d > 0.005 { supported = false }
+            low = std.f32.min(low, d)
+            depths.push(d)
+        }
+    }
+    std.sys.Stdio.eprintln("  FEET-1: minimum rung gap ${low * 1000.0} mm, planted $supported")
+    std.sys.Stdio.eprintln("  VIEW-11: opposition $solid, peak reach ${longest * 100.0}%, hold drift ${drift * 1000.0} mm")
+    if flag("--trace") { std.sys.write_text("$folder/$name.rung.json", std.json.encode(depths))? }
+    let inside = compendium_limits(rig, clip)
+    let overlaps = body.overlaps(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    let clear = low >= 0.0 && supported && solid && longest <= 0.980001 && drift <= 0.002 && overlaps.is_empty()
+    (clip.encode(), inside && clear && missed <= 0.001 && worst <= 1.0)
+}
+
+// CHECK-2. In the actor's frame the rung under a loaded foot
+// descends on ascent and rises on descent. Report the lower of
+// the two supports during transfer, just as at the edge of a step.
+fn ladder_ground(rail: compendium_run.Ladder, playing: Playing) -> str {
+    if rail.speed == 0.0 { return "${rail.base()}" }
+    let levels: Vec<str> = []
+    for f in 0..playing.frames {
+        let time = rail.period() * (f % playing.spans).to_f64() / playing.spans.to_f64()
+        let l = rail.ground(rail.local(time, 0))
+        let r = rail.ground(rail.local(time, 1))
+        levels.push("{\"heel_l\":$l,\"ball_l\":$l,\"toe_l\":$l,\"heel_r\":$r,\"ball_r\":$r,\"toe_r\":$r}")
+    }
+    "[${std.text.join(levels, ",")}]"
+}
+
+// CHECK-7. Report all bars swept by either hand as fixed
+// world-space solids, including at the two cycle boundaries.
+fn climbing_frame(rail: compendium_run.Ladder) -> HandFrame {
+    let frame = HandFrame {}
+    for k in 0..2 * DUMPED_STRIDES + 3 {
+        let height = first_grip(rail) + rail.up() * rail.spacing * (k.to_f64() - 2.0)
+        let rung = ladder_rung(rail, height)
+        let along = if k % 2 == 1 { 0.25f32 } else { 0.75f32 }
+        let mark = GripMark { shape: 0, point: rung.shapes[0].a.lerp(rung.shapes[0].b, along) }
+        frame.add_prop("rung_$k", rung, armature.Transform.IDENTITY)
+        frame.mark("rung_$k", mark, armature.Transform.IDENTITY)
+    }
+    move frame
+}
+
+fn ladder_holds(rail: compendium_run.Ladder, playing: Playing) -> Vec<CheckedHold> {
+    let holds: Vec<CheckedHold> = []
+    if rail.speed == 0.0 {
+        for side in ["l", "r"] {
+            holds.push(CheckedHold { hand: side.clone(), thing: "rung_${side}_0", from: 0, to: playing.frames - 1 })
+        }
+        return move holds
+    }
+    let half = playing.spans / 2
+    let one = playing.spans / (playing.clip.count - 1)
+    for k in 1..=2 * DUMPED_STRIDES + 1 {
+        let from = if k == 1 { 0u64 } else { (k - 2) * half }
+        let to = std.num.min(playing.frames - 1, (k - 1) * half + one)
+        holds.push(CheckedHold { hand: if k % 2 == 1 { "l" } else { "r" }, thing: "rung_${k}_0", from, to })
+    }
+    move holds
+}
