@@ -31,6 +31,8 @@ fn compile_death(assets: str, rig: armature.Skeleton, path: str, table: str, nam
     let finish = if direction.z > 0.0 {
         let back = body.supine(gait)?
         skin.settle(body, mut back, true)?
+        skin.supine_elbows(body, mut back)?
+        skin.settle_heels(body, gait, mut back)?
         move back
     } else {
         let face = body.impact_pose(gait, direction)?
@@ -128,4 +130,98 @@ priv fn audit_release(assets: str, body: compendium_run.Body, mut clip: animatio
     let clear = check_leg_skin(assets, body, Playing.of(clip, LEAST_RATE))?
     let settled = physical.is_resting && clip.duration() <= 5.0 && energy[energy.len() - 1] < energy[0]
     inside && clear && (overlaps.is_empty() || hip_only) && settled && penetration <= 0.005
+}
+
+// JUMP-8. Both hands arrest a backward slip. Fit the bend so the
+// elbow shares the load instead of falling onto the floor afterwards.
+priv fn FloorSkin.supine_elbows(skin: FloorSkin, body: compendium_run.Body, mut pose: armature.Pose) needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let hands = skin.palms(body)
+    for i in 0..2 {
+        let side = body.sides[i]
+        let arm = side.upper_arm
+        let elbow = rig.bones[side.lower_arm.to_u64()]
+        let forearm = [j for j in skin.arms[i] if !hands[i].contains(j)]
+        let range = rig.dofs[elbow.dofs[0].to_u64()]
+        let (low, high) = (range.lo, range.hi)
+        let q = pose.global[arm.to_u64()].q
+        for _ in 0..20 {
+            let bend = (low + high) / 2.0
+            pose.local[side.lower_arm.to_u64()] = math.Quat.from_axis_angle(elbow.flex, bend)
+            let (a, b) = (-std.f32.PI / 2.0, std.f32.PI / 2.0)
+            for _ in 0..20 {
+                let mid = (a + b) / 2.0
+                body.impact_joint(mut pose, arm, math.Vec3.X, q, mid)
+                if skin.lowest(rig, pose, hands[i]).y < 0.0 { a = mid } else { b = mid }
+            }
+            if skin.lowest(rig, pose, forearm).y < 0.0 { high = bend } else { low = bend }
+        }
+        std.sys.Stdio.eprintln("UPPER-2: arm $i loaded at ${low * 180.0 / std.f32.PI} degrees, forearm ${1000.0 * skin.lowest(rig, pose, forearm).y} mm")
+    }
+}
+
+// R35, FEET-1. Fit the heel skin and the passive sole supports
+// to the same plane, through the last sleeping sample.
+// Use the full measured range from neutral to 30° plantar flexion.
+priv fn FloorSkin.settle_heels(skin: FloorSkin, body: compendium_run.Body, gait: compendium_run.WalkGait, mut pose: armature.Pose) needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let rest = pose.clone()
+    let (lo, hi) = (0.0f32, std.f32.PI / 6.0)
+    for _ in 0..20 {
+        let mid = (lo + hi) / 2.0
+        pose = rest.clone()
+        let gap = 0.0f32
+        for i in 0..2 {
+            body.rest_heel(mut pose, i, mid)
+            body.roll_out(mut pose, i)
+            let y = skin.lowest(body.rig, pose, skin.lower[i]).y
+            gap = std.f32.max(gap, y)
+        }
+        if gap > 0.005 { hi = mid; continue }
+        let (drift, final_gap) = skin.heel_motion(body, gait, pose)?
+        std.sys.Stdio.eprintln("R35: ankle ${mid * 180.0 / std.f32.PI} degrees, skin ${1000.0 * gap} mm, heel drift ${1000.0 * drift} mm, final support ${1000.0 * final_gap} mm")
+        // CHECK-2. A foot still lifting away at sleep does not
+        // carry the body. The end must return within 1 mm of its
+        // landed height, as in code/check.py contacts.
+        if drift <= 0.005 && final_gap <= 0.001 { return }
+        lo = mid
+    }
+    fail data_tables.make_error("FEET-1: backward heel cannot support the passive release")
+}
+
+priv fn FloorSkin.heel_motion(skin: FloorSkin, body: compendium_run.Body, gait: compendium_run.WalkGait, finish: armature.Pose) -> (f32, f32) fails { data_tables.DataError } {
+    let direction = math.Vec3.Z
+    let rig: view armature.Skeleton = body.rig
+    let tip = body.tip(gait, finish, direction)?
+    let hands = skin.palms(body)
+    let step = compendium_run.LOSS_STEP.to_f32()
+    let last = tip.turns.len() - 1
+    let pose = tip.frame(body, last)
+    skin.support_fall(body, mut pose, direction, hands, last)
+    let before = tip.frame(body, last - 1)
+    skin.support_fall(body, mut before, direction, hands, last - 1)
+    let physical = ragdoll.Ragdoll.new(rig)
+    physical.start(rig, before, pose, step)
+    physical.go_limp()
+    let angles = rig.angles_of(pose)
+    let target = angles.clone()
+    let root = pose.global[0]
+    let floor = FallFloor {}
+    let start = [rig.site_at(pose, foot.points[0]).p for foot in rig.feet]
+    let worst = 0.0f32
+    let t = 0.0f32
+    let heights = [0.0f32; 2]
+    let last_gap = [0.0f32; 2]
+    while !physical.is_resting && t < 5.0 {
+        t += step
+        physical.step(rig, target, root, floor, step)
+        physical.write(rig, armature.Transform.IDENTITY, mut angles, mut pose)
+        for i in 0..2 {
+            let p = rig.site_at(pose, rig.feet[i].points[0]).p
+            heights[i] = std.f32.max(heights[i], p.y)
+            last_gap[i] = p.y
+            worst = std.f32.max(worst, std.f32.hypot(p.x - start[i].x, p.z - start[i].z))
+        }
+    }
+    let lowest = if last_gap[0] < last_gap[1] { 0u64 } else { 1u64 }
+    (std.f32.max(worst, heights[lowest]), last_gap[lowest])
 }
