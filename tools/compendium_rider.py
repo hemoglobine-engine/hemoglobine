@@ -106,11 +106,39 @@ def check_wheel(hands):
     print(f'USE-8/9: {len(frames)} driver samples, {tilt:.2f} degree wheel, both grips held, eyes ahead')
 
 
+def check_aim(name, hands):
+    frames = hands['frames']
+    left = name == 'seat_aim_left'
+    trigger, support = ('r', 'l') if left else ('l', 'r')
+    for side in [trigger, support]:
+        if not any(h['hand'] == side and h['thing'].startswith('weapon_') and h['from'] == 0
+                   and h['to'] == len(frames) - 1 for h in hands['holds']):
+            raise ValueError(f'HAND-8: missing hold for {side}')
+    worst = 0.
+    for i, f in enumerate(frames):
+        eye, at = f['look']['eye'], f['look']['at']
+        gaze = [(b-a)/math.dist(eye, at) for a, b in zip(eye, at)]
+        if gaze[0] * (-1 if left else 1) < math.cos(math.radians(5)):
+            raise ValueError(f'UPPER-4: missed side of vehicle at frame {i}')
+        if f'cheek_{trigger}' not in f['marks']:
+            raise ValueError(f'VIEW-8: missing stock side at frame {i}')
+        for mark in ('front_sight', 'rear_sight'):
+            site = f['marks'][mark]
+            angle = math.degrees(math.acos(min(1., sum(v*(b-a) for v, a, b in zip(gaze, eye, site))/math.dist(eye, site))))
+            if angle > .05:
+                raise ValueError(f'VIEW-8: {mark} {angle} degrees at frame {i}')
+            worst = max(worst, angle)
+    print(f'{name}, {len(frames)} passenger samples, {worst:.5f} degrees worst sight error')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('vehicles', type=Path)
     parser.add_argument('motion', type=Path)
     args = parser.parse_args()
+    if args.motion.stem.startswith('seat_aim_'):
+        check_aim(args.motion.stem, json.loads(args.motion.with_suffix('.hands.json').read_bytes()))
+        return
     check(args.motion.stem, json.loads(args.motion.read_bytes()), json.loads(args.motion.with_suffix('.seat.json').read_bytes()), json.loads(args.vehicles.read_bytes()))
     if args.motion.stem == 'seat_drive':
         check_wheel(json.loads(args.motion.with_suffix('.hands.json').read_bytes()))
