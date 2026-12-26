@@ -4,6 +4,17 @@ priv const REFRESH_RATE_CHECK_INTERVAL: u64 = 64
 priv const MAX_DELTA_TIME: f32 = 0.1
 priv const HIDDEN_FRAME_SECONDS: f32 = 0.05
 
+// The queue can complete before a drawable is available. Hold the measurement
+// through retries and publish it once, with the next successful interval.
+priv struct Completion {
+    serial: u64 = 0
+    gpu_time: f64 = 0.0
+    pass_times: Vec<platform.PassTime> = []
+    queue_wait_ns: u64 = 0
+    drawable_wait_ns: u64 = 0
+    skipped_drawables: u64 = 0
+}
+
 pub struct Runner {
     pub window: platform.Window
     pub frame_index: u64 = 0
@@ -19,6 +30,10 @@ pub struct Runner {
     priv mouse_locked: bool = false
     priv has_unread_input: bool = false
     priv gpu_error: Option<str> = .None
+    priv submitted: [u64; 2] = [0, 0]
+    priv ready: Completion = Completion {}
+    pub gpu_serial: u64 = 0
+    pub skipped_drawables: u64 = 0
     pub pass_times: Vec<platform.PassTime> = []
     pub queue_wait_ns: u64 = 0
     pub drawable_wait_ns: u64 = 0
@@ -35,6 +50,11 @@ pub fn Runner.new(move window: platform.Window) -> Runner needs { platform.Rt, s
 }
 
 pub fn Runner.begin_frame(mut runner: Runner, gpu: platform.Gpu, mut input: platform.Input) -> Option<FrameContext> needs { platform.Rt, std.sys.Clock } {
+    runner.gpu_serial = 0
+    runner.skipped_drawables = 0
+    runner.pass_times.clear()
+    runner.queue_wait_ns = 0
+    runner.drawable_wait_ns = 0
     let seen = runner.window.is_visible()
     runner.suspended = !seen && !runner.run_when_hidden
     if runner.suspended {
@@ -51,17 +71,25 @@ pub fn Runner.begin_frame(mut runner: Runner, gpu: platform.Gpu, mut input: plat
     }
     let k = runner.frame_index % 2
     let before_wait = if runner.times_passes { std.perf.now_ns() } else { 0 }
-    let gpu_time = runner.finish_older_frame(k)
-    if runner.times_passes { runner.queue_wait_ns = std.perf.now_ns() - before_wait }
+    runner.finish_older_frame(k)
+    if runner.times_passes { runner.ready.queue_wait_ns += std.perf.now_ns() - before_wait }
     let frame = runner.start_frame(gpu, k)
     let before_drawable = if runner.times_passes { std.perf.now_ns() } else { 0 }
-    let .Some(drawable) = runner.window.next_drawable() else {
+    let target = runner.window.next_drawable()
+    if runner.times_passes { runner.ready.drawable_wait_ns += std.perf.now_ns() - before_drawable }
+    let .Some(drawable) = target else {
+        runner.ready.skipped_drawables += 1
         frame.commit(false)
         runner.read_input(mut input)
         std.sys.Clock.sleep(std.time.millis(5))
         return .None
     }
-    if runner.times_passes { runner.drawable_wait_ns = std.perf.now_ns() - before_drawable }
+    let Completion { serial, gpu_time, pass_times, queue_wait_ns, drawable_wait_ns, skipped_drawables } = std.mem.replace(mut runner.ready, Completion {})
+    runner.gpu_serial = serial
+    runner.pass_times = move pass_times
+    runner.queue_wait_ns = queue_wait_ns
+    runner.drawable_wait_ns = drawable_wait_ns
+    runner.skipped_drawables = skipped_drawables
     frame.present(drawable)
     let began = std.sys.Clock.now()
     let now = runner.pacer.next_display_time(began)
@@ -83,6 +111,7 @@ priv fn Runner.read_input(mut runner: Runner, mut input: platform.Input) needs {
 
 pub fn Runner.end_frame(mut runner: Runner, move frame: platform.Frame) needs { platform.Rt } {
     runner.frames_in_flight.push(frame.commit_async())
+    runner.submitted[runner.frame_index % 2] = runner.frame_index + 1
     runner.frame_index += 1
     if runner.frame_index % REFRESH_RATE_CHECK_INTERVAL == 0 {
         runner.refresh_rate = runner.window.refresh_rate()
@@ -90,11 +119,13 @@ pub fn Runner.end_frame(mut runner: Runner, move frame: platform.Frame) needs { 
     }
 }
 
-priv fn Runner.finish_older_frame(mut runner: Runner, slot: u64) -> f64 needs { platform.Rt } {
-    let .Some(result) = runner.frames_in_flight.wait_for_space() else { return 0.0 }
-    if result.error is .Some(message) { runner.gpu_error = .Some(message.clone()) }
-    if runner.has_timed_passes[slot] { if runner.pass_timers is .Some(timers) { runner.pass_times = timers[slot].read() } }
-    result.gpu_time
+priv fn Runner.finish_older_frame(mut runner: Runner, slot: u64) needs { platform.Rt } {
+    let .Some(result) = runner.frames_in_flight.wait_for_space() else { return }
+    runner.ready.serial = runner.submitted[slot]
+    runner.submitted[slot] = 0
+    if result.error is .Some(message) { runner.gpu_error = .Some(message.clone()); return }
+    runner.ready.gpu_time = result.gpu_time
+    if runner.has_timed_passes[slot] && runner.pass_timers is .Some(timers) { runner.ready.pass_times = timers[slot].read() }
 }
 
 priv fn Runner.start_frame(mut runner: Runner, gpu: platform.Gpu, slot: u64) -> platform.Frame needs { platform.Rt } {
@@ -106,7 +137,13 @@ priv fn Runner.start_frame(mut runner: Runner, gpu: platform.Gpu, slot: u64) -> 
 pub fn Runner.set_pass_timing(mut runner: Runner, gpu: platform.Gpu, on: bool) needs { platform.Rt } fails { platform.GpuError } {
     if on && runner.pass_timers.is_none() { runner.pass_timers = .Some([gpu.create_pass_timer()?, gpu.create_pass_timer()?]) }
     runner.times_passes = on
-    if !on { runner.pass_times.clear() }
+    if !on {
+        runner.has_timed_passes = [false, false]
+        runner.pass_times.clear()
+        runner.ready.pass_times.clear()
+        runner.ready.queue_wait_ns = 0
+        runner.ready.drawable_wait_ns = 0
+    }
 }
 
 pub fn Runner.take_gpu_error(mut runner: Runner) -> Option<str> { runner.gpu_error.take() }
