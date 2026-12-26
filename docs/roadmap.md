@@ -483,7 +483,8 @@ A storage texture that a shader only writes is a `WTexture2D` with `.Store` and 
 - What it writes lies in `~/Library/Caches/hemoglobine/shaders`, under a hash of the options, the entry point and the whole source, the version of `slangc`, and a hash of the content. A damaged file does not fit its name, so it is compiled again. Any number of programs can use the folder at once. If it cannot be written, each start compiles again. It is safe to delete, and nothing cleans it.
 - Without `slangc` the cache answers for each source that it knows. For another one `Shaders.library` fails and says what to install.
 - An error names the `.slang` file and its row, also when the compiler of Metal finds it. A running game keeps its last good shader.
-- A reload waits for `slangc` in the frame, for 10 seconds at most. Then the shader has an error. `platform.run_program` takes the limit.
+- The watcher polls every half second and scans changed shader directories for new source and include files. A missing file triggers one change and a later replacement triggers another.
+- A reload still waits for `slangc` on the frame. Each compiler process has a 10 second timeout from `platform.run_program`.
 - The ways around in the table use calls that are internal to Slang. Check them again before you take another version.
 
 ### In an app
