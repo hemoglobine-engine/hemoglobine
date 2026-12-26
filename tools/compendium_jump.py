@@ -109,7 +109,9 @@ def audit(w, folder, name):
         low = max(plan, key=lambda p: p["knee"])
         same("R25 time down", next(i for i, p in enumerate(plan) if p["knee"] == low["knee"]) * dt, 0.577, dt)
         same("R25 jump height", source["speed"]**2 / (2 * source["gravity"]), 0.522, 0.088)
-        print(f"JUMP-2: {depth:.3f} m dip")
+        final = (keys[-1]["pelvis"][1] - keys[-2]["pelvis"][1]) * playback["fps"]
+        same("JUMP-1 release speed", final, source["speed"], 0.20 * source["speed"])
+        print(f"JUMP-2: {depth:.3f} m dip, {final:.4g} m/s before release")
     else:
         speed = (keys[0]["pelvis"][1] - keys[1]["pelvis"][1]) * playback["fps"]
         same("JUMP-4 knee", plan[0]["knee"], 17)
