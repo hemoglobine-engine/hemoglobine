@@ -21,6 +21,9 @@ priv fn callsign(role: squads.Role) -> str {
     match role { .Anchor => "Relay", .LeftFlank => "Left surveyor", .RightFlank => "Right surveyor" }
 }
 
+// Keep the small saved state of a waiting rover until the radio wakes it.
+priv enum Station { Active(behavior_tree.Agent), Standby(behavior_tree.AgentSaveState), Finished }
+
 fn survey(start: math.Vec2, target: math.Vec2) needs { std.sys.Stdio } fails { data_tables.DataError } {
     let (ground, barriers) = survey_ground()
     let range = pathfinding.FlatMovementRange.new(64, pathfinding.NavAgent {})
@@ -30,7 +33,7 @@ fn survey(start: math.Vec2, target: math.Vec2) needs { std.sys.Stdio } fails { d
     let formation = squads.Formation { start, target }
     let roles: [squads.Role; 3] = [.Anchor, .LeftFlank, .RightFlank]
     let assigned: Vec<squads.Position> = []
-    let agents: Vec<behavior_tree.Agent> = []
+    let agents: Vec<Station> = []
     for role in roles {
         let position = formation.choose(role, barriers, assigned, { spot => range.cost_to(ground, spot) },
             { a, b => pathfinding.line_cost(ground, pathfinding.NavAgent {}, a, b).is_some() })
@@ -40,7 +43,7 @@ fn survey(start: math.Vec2, target: math.Vec2) needs { std.sys.Stdio } fails { d
             continue
         }
         assigned.push(found)
-        agents.push(behavior_tree.Agent.new(team.tree, assigned.len()))
+        agents.push(.Active(behavior_tree.Agent.new(team.tree, assigned.len())))
     }
 
     // A rover may wait in cover while the relay transmits. The blackboard
@@ -48,29 +51,41 @@ fn survey(start: math.Vec2, target: math.Vec2) needs { std.sys.Stdio } fails { d
     for _ in 0..16 {
         for i in 0..assigned.len() {
             let spot = assigned[i]
-            if agents[i].status() == .Succeeded { continue }
-            team.begin(mut agents[i], spot.role, THINK_DT)
-            while agents[i].next_order(team.tree) is .Some(order) {
+            if agents[i] is .Standby(_) && !team.has_report(.Anchor) { continue }
+            let agent = match std.mem.replace(mut agents[i], Station.Finished) {
+                .Finished => continue
+                .Active(active) => move active
+                .Standby(saved) => {
+                    let resumed = behavior_tree.Agent.new(team.tree, i + 1)
+                    if !resumed.restore(team.tree, saved) { fail data_tables.make_error("Cannot resume the survey rover") }
+                    resumed
+                }
+            }
+            let waiting = false
+            team.begin(mut agent, spot.role, THINK_DT)
+            while agent.next_order(team.tree) is .Some(order) {
                 match order {
                     .Start { task, action, .. } => {
                         match action {
                             .TakeCover => {
                                 let .Some(route) = range.find_path(ground, spot.shelter) else {
-                                    let _ = agents[i].report(task, .Failed)
+                                    let _ = agent.report(task, .Failed)
                                     continue
                                 }
                                 print("${callsign(spot.role)} takes cover at ${format.position(spot.shelter)} after ${route.points.len() - 1} segments")
                             }
                             .Observe => print("${callsign(spot.role)} can survey from ${format.position(spot.lookout)}")
                             .Report => team.report(spot.role)
-                            .Wait => continue
+                            .Wait => { waiting = true; continue }
                         }
-                        let _ = agents[i].report(task, .Succeeded)
+                        let _ = agent.report(task, .Succeeded)
                     }
-                    .Test { .. } => agents[i].answer(false)
+                    .Test { .. } => agent.answer(false)
                     .Stop { .. } => ()
                 }
             }
+            if waiting { agents[i] = .Standby(agent.save_state(team.tree)) }
+            else if agent.status() != .Succeeded { agents[i] = .Active(move agent) }
         }
         if team.listen(0.2, true, THINK_DT) is .Some(who) { print("${callsign(who)} radio report received") }
     }
