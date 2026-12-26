@@ -1,0 +1,142 @@
+namespace studio
+
+fn ladder_of(assets: str, name: str, clip: animation.Clip) -> Option<compendium_run.Ladder> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if !clip.name.starts_with("climb_") || !is_compendium_clip(assets, HUMAN, clip.name)? { return .None }
+    let source = CompendiumSource.load(assets, HUMAN, clip.name)?
+    if source.compiler != "compendium_ladder" { return .None }
+    let path = if name.ends_with(".clip") { name.clone() } else { "$assets/animation/built/$name.clip" }
+    if !has_solved_record(assets, HUMAN, clip.name, path)? { fail data_tables.make_error("$name: $NO_SOLVED_RECORD") }
+    let rail: compendium_run.Ladder = data_tables.load("$assets/${source.files[0]}")?
+    .Some(move rail)
+}
+
+fn ladder_rung(rail: compendium_run.Ladder, height: f64) -> grip.Prop {
+    let at = math.Vec3.new(0.0, height.to_f32(), -rail.reach.to_f32())
+    let half = math.Vec3.X.scale(rail.span.to_f32() / 2.0)
+    let shape = grip.Shape {
+        a: at.sub(half), b: at.add(half), radius: rail.diameter.to_f32() / 2.0
+        half: math.Vec3.ZERO, turn: math.Quat.IDENTITY, is_box: false
+    }
+    grip.Prop { name: "rung", model: "", mass: 0.0, shapes: [shape], points: [], grips: [] }
+}
+
+priv fn ladder_grip(body: compendium_run.Body, mut pose: armature.Pose, hand: compendium_hand.Hand, rung: grip.Prop, i: u64) -> first_person_reload.HeldBar needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let shape = rung.shapes[0]
+    let center = shape.a.lerp(shape.b, if hand.right { 0.75 } else { 0.25 })
+    let inward = if hand.right { math.Vec3.NEG_X } else { math.Vec3.X }
+    let bar = compendium_hand.Bar.of(hand, center, inward, math.Vec3.NEG_Z, shape.radius)
+    let plan = first_person_reload.HandlePlan { bar, part: 0, width: 2.0 * shape.radius, trigger: false }
+    // USE-3: start with the grip which leaves the most travel.
+    // UPPER-1 moves the shoulders in a second pass.
+    let shoulder = pose.global[body.sides[i].upper_arm.to_u64()].p
+    let best = std.f32.INFINITY
+    let picked: Option<first_person_reload.HeldBar> = .None
+    let count: u64 = 0
+    for grip in plan.options(hand, body.rig, rung) {
+        if !grip.grasp.valid() { continue }
+        count += 1
+        let (_, cost) = body.brace(mut pose, i, grip.wrist.p, grip.wrist.q)
+        let stretch = shoulder.distance(grip.wrist.p).to_f64() / (0.98 * (body.sheet.upper_arm + body.sheet.forearm))
+        let score = std.f32.max(cost, stretch.to_f32())
+        if score < best { best = score; picked = .Some(grip) }
+    }
+    let .Some(grip) = picked else { fail data_tables.make_error("HAND-5: no hold on rung $i") }
+    std.sys.Stdio.eprintln("  HAND-5: $i, $count grips, ${grip.roll} roll ${grip.pivot} pivot, uncompensated score $best")
+    grip
+}
+
+fn compile_ladder(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let rail: compendium_run.Ladder = data_tables.load(path)?
+    if rail.action != name || rail.kind != "ladder" || name != "climb_idle" || rail.speed != 0.0 || rail.spacing <= rail.diameter || rail.diameter <= 0.0 || rail.reach <= 0.0 || rail.anchor <= 0.0 || rail.span <= 0.0 {
+        fail data_tables.make_error("$name: invalid ladder request")
+    }
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let seconds = 60.0 / 16.0 // UPPER-6, one full breath
+    let spans = std.f64.ceil(seconds * LEAST_RATE).to_u64()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true
+        step: (seconds / spans.to_f64()).to_f32(), width: rig.dofs.len(), count: spans + 1
+        angles: [], roots: [], events: [], held: []
+        contacts: [animation.Contact { foot, from: 0.0, to: seconds.to_f32() } for foot in [0u32, 1u32]]
+    }
+    let stance = rail.stance(body, gait)
+    let pose = body.sequence_pose(stance)
+    let hands = [compendium_hand.Hand.of(rig, "l")?, compendium_hand.Hand.of(rig, "r")?]
+    let rungs = [ladder_rung(rail, rail.anchor + rail.spacing), ladder_rung(rail, rail.anchor)]
+    let chosen: Vec<first_person_reload.HeldBar> = []
+    for i in 0..2 { chosen.push(ladder_grip(body, mut pose, hands[i], rungs[i], i)?) }
+    let (lo, hi) = (0.0f64, 40.0 * std.f64.PI / 180.0)
+    for _ in 0..22 {
+        let mid = (lo + hi) / 2.0
+        let here = body.on_ladder(stance, mid)
+        let inside = true
+        for i in 0..2 {
+            let shoulder = here.global[body.sides[i].upper_arm.to_u64()].p
+            if shoulder.distance(chosen[i].wrist.p).to_f64() > 0.98 * (body.sheet.upper_arm + body.sheet.forearm) { inside = false }
+        }
+        if inside { hi = mid } else { lo = mid }
+    }
+    pose = body.on_ladder(stance, hi)
+    for i in 0..2 {
+        let (error, cost) = body.brace(mut pose, i, chosen[i].wrist.p, chosen[i].wrist.q)
+        if error > 0.001 || cost > 1.0 { fail data_tables.make_error("UPPER-1: missed ladder support") }
+    }
+    let skin = FloorSkin.load(assets, body)?
+    for i in 0..2 {
+        let low = std.f32.INFINITY
+        for j in skin.lower[i] {
+            let p = skin_point(rig, pose, skin.surface, j)
+            let rung = rail.anchor + rail.spacing * std.f64.round((p.y.to_f64() - rail.anchor) / rail.spacing)
+            let half = rail.span.to_f32() / 2.0
+            let center = math.Vec3.new(std.f32.clamp(p.x, -half, half), rung.to_f32(), -rail.reach.to_f32())
+            low = std.f32.min(low, p.distance(center) - 0.5 * rail.diameter.to_f32())
+        }
+        std.sys.Stdio.eprintln("  FEET-1: $i rung skin gap ${low * 1000.0} mm")
+        if std.f32.abs(low) > 0.005 { fail data_tables.make_error("FEET-1: invalid ladder support") }
+    }
+    let angles = rig.angles_of(pose)
+    for i in 0..2 { hands[i].write(rig, chosen[i].digits, mut angles) }
+    rig.apply(angles, mut pose)
+    for i in 0..=spans {
+        let next = pose.clone()
+        body.breathe_at(mut next, (i % spans).to_f64() / spans.to_f64())?
+        for angle in rig.angles_of(next) { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    let inside = compendium_limits(rig, clip)
+    let current = Playing.of(clip, 2.0 * LEAST_RATE)
+    let maximum = 0.0f32
+    let contacts = true
+    for i in 0..current.frames {
+        current.pose(rig, i, mut pose)
+        for j in 0..2 {
+            let wrist = pose.global[hands[j].wrist.to_u64()]
+            let shoulder = pose.global[body.sides[j].upper_arm.to_u64()].p
+            if shoulder.distance(wrist.p).to_f64() > 0.98 * (body.sheet.upper_arm + body.sheet.forearm) + 1.0e-6 { contacts = false }
+            let sites: view Vec<u32> = rig.feet[j].points
+            let ball = rig.site_at(pose, sites[1]).p.lerp(rig.site_at(pose, sites[2]).p, 0.5)
+            let top = rail.base() + rail.spacing * j.to_f64()
+            if std.f32.abs(ball.x) > 0.5 * rail.span.to_f32() || std.f32.hypot(ball.y - top.to_f32(), ball.z + rail.reach.to_f32()) > 0.005 { contacts = false }
+            let grasp = hands[j].grasp(rig, pose, wrist, rungs[j], 0)
+            if !grasp.valid() { contacts = false }
+            maximum = std.f32.max(maximum, wrist.p.distance(chosen[j].wrist.p))
+        }
+    }
+    std.sys.Stdio.eprintln("  VIEW-11: ${current.frames}, maximum wrist error ${1000.0 * maximum} mm, opposition $contacts")
+    let overlaps = body.overlaps(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    (clip.encode(), inside && contacts && maximum <= 0.002 && overlaps.is_empty())
+}
+
+fn rung_frame(rail: compendium_run.Ladder) -> HandFrame {
+    let frame = HandFrame {}
+    for (side, height) in [("l", rail.anchor + rail.spacing), ("r", rail.anchor)] {
+        let prop = ladder_rung(rail, height)
+        let along = if side == "l" { 0.25f32 } else { 0.75f32 }
+        let mark = GripMark { shape: 0, point: prop.shapes[0].a.lerp(prop.shapes[0].b, along) }
+        frame.add_prop("rung_$side", prop, armature.Transform.IDENTITY)
+        frame.mark("rung_$side", mark, armature.Transform.IDENTITY)
+    }
+    frame
+}
