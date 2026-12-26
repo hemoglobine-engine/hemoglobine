@@ -438,6 +438,103 @@ def carry_speed(frames, fps, rate, start, end, i, hand="r"):
     return f"{peaks} at {top:.1%}, {peak:.3f} m/s"
 
 
+def draw_thrust(trace, tip, target, normal, peak, stop):
+    # UPPER-12. Plot every measured tip in the plane spanned by the
+    # target normal and the played follow-through. One unit per mm.
+    from measure import unit, mul
+    x = unit(mul(normal, -1))
+    end = sub(tip[stop], target)
+    y = unit(sub(end, mul(x, dot(end, x))))
+    points = [(1000 * dot(sub(t, target), x), -1000 * dot(sub(t, target), y)) for t in tip]
+    lo_x, lo_y = (min(a) - 4 for a in zip(*points))
+    w, h = (max(a) - min(a) + 8 for a in zip(*points))
+    svg = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{lo_x} {lo_y} {w} {h}">',
+           f'<rect x="{lo_x}" y="{lo_y}" width="{w}" height="{h}" fill="white"/>',
+           '<polyline fill="none" stroke="#666" stroke-width=".25" points="' +
+           ' '.join(f'{u:.5f},{v:.5f}' for u, v in points) + '"/>']
+    for i, (u, v) in enumerate(points):
+        svg.append(f'<circle cx="{u:.5f}" cy="{v:.5f}" r=".32" fill="#134862"><title>Frame {i}</title></circle>')
+    u, v = points[peak]
+    svg.extend([f'<circle cx="{u}" cy="{v}" r="1.5" fill="#ad5911"><title>Peak speed</title></circle>',
+                '<circle cx="0" cy="0" r="1.5" fill="#922"><title>Target</title></circle>', '</svg>'])
+    with trace.open("x", encoding="utf-8") as file:
+        print(*svg, sep="\n", file=file)
+
+
+def thrust_report(motion, clip, trace=None):
+    # UPPER-12/13. Use the played FK tip, including every interpolation
+    # sample. Skip only a reversal itself or the still impact plateau.
+    from measure import angle_deg, mul
+    frames, fps = motion["frames"], motion["fps"]
+    rate, remainder = divmod(len(frames) - 1, clip["count"] - 1)
+    if (clip["loops"] or not rate or remainder
+            or not math.isclose(rate / fps, clip["step"], rel_tol=1e-6)):
+        raise ValueError("WORK-5: incomplete thrust playback")
+    tool, = clip["held"]
+    hold, = motion["holds"]
+    if (tool["prop"] != "knife" or hold["thing"] != "knife_0" or hold["hand"] != "r"
+            or hold["from"] != 0 or hold["to"] != len(frames) - 1):
+        raise ValueError("HAND-8: expected one uninterrupted knife hold")
+    event, = clip["events"]
+    if event["name"] != "strike":
+        raise ValueError("UPPER-13: missing strike event")
+    margin = round(.5 * fps)
+    wind = round(.2 * fps)
+    swing = round(.4 * fps)
+    pause = round(fps / 30)
+    release = margin + wind
+    contact = round(event["time"] * fps)
+    stop = release + swing + pause
+    end = len(frames) - 1 - margin
+    if (not release < contact < stop - pause or (contact - margin) / fps < .34
+            or not .7 <= (end - margin) / fps <= 1.2 + 1e-6):
+        raise ValueError("UPPER-13: light timing or warning interval outside the book")
+    tip = [f["marks"]["tip"] for f in frames]
+    target = frames[0]["marks"]["target"]
+    normal = frames[0]["marks"]["target_out"]
+    for frame in frames:
+        marks = frame["marks"]
+        if (marks["target"] != target or marks["target_out"] != normal
+                or set(frame["things"]) != {"knife_0", "knife_1", "knife_2"}):
+            raise ValueError("HAND-5: moving target or missing knife geometry")
+    miss = max(math.dist(target, t) for t in tip[contact:contact + pause + 1])
+    direction = angle_deg(mul(normal, -1), frames[contact]["marks"]["tip_out"])
+    if miss > .002 or direction > 2:
+        raise ValueError(f"UPPER-12: contact missed by {miss * 1000:.4f} mm or {direction:.3f} degrees")
+    if dot(sub(tip[release], tip[margin]), sub(target, tip[release])) >= 0:
+        raise ValueError("POSE-3: warning no longer opposes the stroke")
+    delta = [sub(b, a) for a, b in zip(tip, tip[1:])]
+    distances = [math.hypot(*v) for v in delta]
+    peak = max(range(release, stop), key=distances.__getitem__)
+    along = (sum(distances[release:peak]) + .5 * distances[peak]) / sum(distances[release:stop])
+    worst = max((angle_deg(delta[i - 1], delta[i]), i) for a, b in (
+        (margin, release), (release, contact), (contact + pause, stop), (stop, end))
+                for i in range(a + 1, b) if min(distances[i - 1], distances[i]) > 0)
+    def top(points):
+        return max(range(release, stop), key=lambda i: math.dist(points[i], points[i + 1]))
+    arm = top([f["r"]["wrist"] for f in frames])
+    legs = top([f["marks"]["pelvis"] for f in frames])
+    lag = (legs - arm) / fps
+    print(f"UPPER-12: peak speeds of right wrist at frame {arm}, pelvis at {legs} ({1000*lag:.1f} ms later).")
+    if not .04 <= lag <= .08:
+        raise ValueError("POSE-5: thrust load does not follow the right arm after 40–80 ms")
+    if trace:
+        draw_thrust(trace, tip, target, normal, peak, stop)
+    travel = sum(distances[release:contact])
+    after = sum(distances[contact + pause:stop])
+    # Check actual angular sweep independently from chord and arc length.
+    follow = 2 * angle_deg(mul(normal, -1), sub(tip[stop], target))
+    print(f"UPPER-13: wind {wind / fps:.3f} s, swing {swing / fps:.3f} s, freeze {pause / fps:.3f} s, "
+          f"return {(end - stop) / fps:.3f} s. Contact error {miss * 1000:.5f} mm.")
+    print(f"UPPER-12: tip {travel * 1000:.2f} mm to contact + {after * 1000:.2f} mm, "
+          f"peak {along:.2%}, follow-through {follow:.4f} degrees, "
+          f"largest neighbour angle {worst[0]:.4f} at frame {worst[1]}.")
+    if not .6 <= along <= .7 or not 30 <= follow <= 60 or worst[0] > 30:
+        raise ValueError("UPPER-12: tip arc, spacing or follow-through outside the book")
+    box_turns(motion, 1)
+    check_digit_mesh(motion)
+
+
 def optical_report(motion, clip):
     from measure import angle_deg
     frames = motion["frames"]
@@ -708,6 +805,7 @@ def main():
     parser.add_argument("clip", type=Path)
     parser.add_argument("hands", type=Path)
     parser.add_argument("--book", type=Path, required=True)
+    parser.add_argument("--trace", type=Path, help="New SVG path for UPPER-12 tip positions")
     parser.add_argument("--components", type=Path, help="Eye depth export for the moving rifle bolt")
     parser.add_argument("--room", type=float, help="Eye-to-wall clearance in metres")
     parser.add_argument("--near", type=float, help="Engine near plane in metres")
@@ -720,7 +818,10 @@ def main():
     pour = clip["name"] == "pour"
     wrench = clip["name"] == "wrench"
     optics = clip["name"] == "binoculars"
-    world = optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
+    thrust = clip["name"] in ("stab", "stab_low")
+    world = thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
+    if args.trace and not thrust:
+        parser.error("--trace requires a thrust clip")
     if args.components and clip["name"] != "clear_jam_rifle":
         parser.error("Only clear_jam_rifle has moving components")
     if not world:
@@ -735,7 +836,9 @@ def main():
         code = unpack(args.book, Path(folder))
         sys.path.insert(0, str(code))
         import view
-        if optics:
+        if thrust:
+            thrust_report(motion, clip, args.trace)
+        elif optics:
             optical_report(motion, clip)
         elif wrench:
             wrench_report(motion, clip)
