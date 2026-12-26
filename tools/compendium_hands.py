@@ -1,4 +1,4 @@
-"""WORK-12 and CHECK-5 for CHECK-7. Exercise the book's gun and a two-hand export."""
+"""Prepare a solid-free CHECK-7 input or prove the gun and rifle faults in WORK-12."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -93,17 +93,42 @@ def exercise(code, source, pool, reference):
         print(f"{source.name} {name}: FAIL {gate} {caught[0]}", flush=True)
 
 
+def palm_check_input(source, destination):
+    # check_hands.py:99-100 executes min() if any frame supplies trunk.
+    # With only point targets there are no trunk/solid pairs to reduce.
+    # Keep the original trace intact, including trunk and raw mesh data.
+    motion = json.loads(source.read_bytes())
+    if not motion["frames"] or motion["holds"] != [] or "view" in motion:
+        raise ValueError("Expected a world contact trace without rigid holds")
+    required = {f"{key}_{side}" for side in "lr" for key in ("palm", "target", "inward")}
+    for index, frame in enumerate(motion["frames"]):
+        if frame["things"] != {} or "camera" in frame or not required <= frame["marks"].keys():
+            raise ValueError(f"GATE-42: frame {index} is not a solid-free two-palm contact")
+        trunk = frame.pop("trunk")
+        if len(trunk) != 3 or not all(math.isfinite(x) for x in trunk):
+            raise ValueError(f"GATE-42: invalid trunk at frame {index}")
+    with destination.open("x", encoding="utf-8") as out:
+        json.dump(motion, out, allow_nan=False, separators=(",", ":"))
+    print(f"GATE-42 not applicable: {len(motion['frames'])} frames with trunk, zero scene solids. "
+          f"Only trunk was removed from {destination}. Full trace in {source}.")
+    print("GATE-34 has no solids to measure. Check palm contacts in the full trace with compendium_view.py.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", type=Path, required=True, help="Unmodified animation-compendium.zip")
     parser.add_argument("--jobs", type=int, default=3)
-    parser.add_argument("hands", type=Path, help="Rifle reload from studio motion --hands")
+    parser.add_argument("--check-input", type=Path, help="Write a new checker input for solid-free palm contacts")
+    parser.add_argument("hands", type=Path, help="Full studio motion --hands trace, rifle reload for WORK-12")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("Use at least one job")
     with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(max_workers=args.jobs) as pool:
         root = Path(folder)
         code = unpack(args.book, root)
+        if args.check_input:
+            palm_check_input(args.hands, args.check_input)
+            return
         gun = root / "gun.json"
         invoke([sys.executable, "-E", "-s", "-B", "demo_hands.py", "gun", gun], code, root / "demo.log")
         exercise(code, gun, pool, True)
@@ -115,4 +140,4 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
-        sys.exit(f"WORK-12 incomplete: {exc}")
+        sys.exit(f"CHECK-7 incomplete: {exc}")
