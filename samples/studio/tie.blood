@@ -1,0 +1,155 @@
+namespace studio
+
+// A knot under tension. Each hand stays on the same marked strand.
+// The knot itself is outside the two rigid regions under the hands.
+@derive(std.Json) struct TieRope { kind: str, anchor: str }
+
+struct TieScene {
+    reach: f32, tail: grip.Prop
+    height: f32, spacing: f32
+}
+
+fn TieScene.of(assets: str, task: TieRope, rig: armature.Skeleton) -> TieScene needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let rope: Rope = data_tables.load("$assets/animation/compendium/rope_grab.json")?
+    if task.kind != "tie_hands" || rope.kind != "rope" || rope.diameter <= 0.0 || rope.reach <= 0.0 {
+        fail data_tables.make_error("USE-2: missing knot geometry")
+    }
+    let pose = rig.rest_pose()
+    let height = rig.site_at(pose, rig.site(task.anchor)?).p.y
+    let spacing = std.f32.abs(rig.site_at(pose, rig.site("shoulder_l")?).p.x)
+    let half = spacing - rope.diameter.to_f32() / 2.0
+    if half <= 0.0 { fail data_tables.make_error("HAND-2: rope too wide for the knot") }
+    let shape = grip.Shape {
+        a: math.Vec3.NEG_X.scale(half), b: math.Vec3.X.scale(half)
+        radius: rope.diameter.to_f32() / 2.0, half: math.Vec3.ZERO, turn: math.Quat.IDENTITY, is_box: false
+    }
+    let tail = grip.Prop { name: "strand", model: "", mass: 0.0, shapes: [shape], points: [], grips: [] }
+    TieScene { reach: rope.reach.to_f32(), tail: move tail, height, spacing }
+}
+
+fn tie_scene(assets: str, name: str, clip: animation.Clip, rig: armature.Skeleton) -> Option<TieScene> needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if clip.name != "tie_hands" { return .None }
+    let path = if name.ends_with(".clip") { name.clone() } else { "$assets/animation/built/$name.clip" }
+    if !has_solved_record(assets, HUMAN, clip.name, path)? { fail data_tables.make_error("$name: $NO_SOLVED_RECORD") }
+    .Some(TieScene.of(assets, data_tables.load("$assets/animation/compendium/${clip.name}.json")?, rig)?)
+}
+
+fn TieScene.mark(scene: TieScene, side: u64, phase: f32) -> armature.Transform {
+    // UPPER-6, TIME-9. Draw at inhalation and ease back.
+    let share = if phase <= 0.41 { compendium_hand.minimum_jerk(phase / 0.41) }
+        else { 1.0 - compendium_hand.minimum_jerk((phase - 0.41) / 0.59) }
+    // HAND-2/5. The two cap surfaces are initially tangent. To pull
+    // one strand between them, move each side by exactly one radius.
+    let half = scene.spacing + share * scene.tail.shapes[0].radius
+    let x = if side == 0 { -half } else { half }
+    armature.Transform { p: math.Vec3.new(x, scene.height, -scene.reach), q: math.Quat.IDENTITY }
+}
+
+fn TieScene.frame(scene: TieScene, phase: f32) -> HandFrame {
+    let frame = HandFrame {}
+    for i in 0..2 {
+        let tag = "strand_$i"
+        let place = scene.mark(i, phase)
+        frame.add_prop(tag, scene.tail, place)
+        frame.mark(tag, GripMark { shape: 0, point: math.Vec3.ZERO }, place)
+    }
+    move frame
+}
+
+fn TieScene.holds(scene: TieScene, playing: Playing) -> Vec<CheckedHold> {
+    [CheckedHold { hand: if i == 0 { "l" } else { "r" }, thing: "strand_${i}_0", from: 0, to: playing.frames - 1 } for i in 0..2]
+}
+
+priv struct KnotGrip { hand: compendium_hand.Hand, side: u64, held: first_person_reload.HeldBar }
+
+priv fn KnotGrip.cost(h: KnotGrip, body: compendium_run.Body, mut pose: armature.Pose, mark: armature.Transform) -> f32 {
+    let wrist = mark.mul(h.held.wrist)
+    let (miss, cost) = body.brace(mut pose, h.side, wrist.p, wrist.q, true)
+    let side: view compendium_run.Side = body.sides[h.side]
+    let upper = pose.global[side.upper_arm.to_u64()].p
+    let elbow = pose.global[side.lower_arm.to_u64()].p
+    let strain = h.hand.rest.at(pose.global[h.hand.wrist.to_u64()]).wrist_angles(upper, elbow).strain()
+    if miss > 0.00001 { std.f32.INFINITY } else { std.f32.max(cost, strain) }
+}
+
+priv fn TieScene.fit(scene: TieScene, body: compendium_run.Body, initial: armature.Pose, side: u64) -> KnotGrip needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let limb: view compendium_run.Side = body.sides[side]
+    let hand = compendium_hand.Hand.of(rig, limb.name)?
+    let shoulder = initial.global[limb.upper_arm.to_u64()].p
+    let best = std.f32.INFINITY
+    let picked: Option<KnotGrip> = .None
+    let axis = if side == 0 { math.Vec3.X } else { math.Vec3.NEG_X }
+    let width = 2.0 * scene.tail.shapes[0].radius
+    let at = scene.mark(side, 0.0)
+    for thumb in [axis, axis.neg()] {
+        let bar = compendium_hand.Bar.of(hand, math.Vec3.ZERO, thumb, at.p.sub(shoulder), width / 2.0)
+        let plan = first_person_reload.HandlePlan { bar, part: 0, width, trigger: false }
+        for held in plan.options(hand, rig, scene.tail) {
+            if !held.grasp.valid() { continue }
+            let h = KnotGrip { hand: hand.clone(), side, held }
+            let cost = 0.0f32
+            for phase in [0.0f32, 0.41] {
+                let pose = initial.clone()
+                body.breathe_at(mut pose, phase.to_f64())?
+                cost = std.f32.max(cost, h.cost(body, mut pose, scene.mark(side, phase)))
+            }
+            if cost < best { best = cost; picked = .Some(move h) }
+        }
+    }
+    let .Some(result) = picked else { fail data_tables.make_error("HAND-5: no rope grip for ${limb.name}") }
+    std.sys.Stdio.eprintln("USE-3: strand $side pivot ${result.held.pivot}, roll ${result.held.roll}, strain $best")
+    move result
+}
+
+fn compile_tie(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    if name != "tie_hands" { fail data_tables.make_error("$name: expected knot task") }
+    let scene = TieScene.of(assets, data_tables.load(path)?, rig)?
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let skin = FloorSkin.load(assets, body)?
+    let stand = compendium_run.Standing {}
+    let initial = stand.pose(body, gait)?
+    let hands: Vec<KnotGrip> = [scene.fit(body, initial, 0)?, scene.fit(body, initial, 1)?]
+    let seconds = compendium_run.SEATED_PERIOD
+    let spans = std.f64.round(LEAST_RATE * seconds).to_u64()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true
+        step: (seconds / spans.to_f64()).to_f32(), width: rig.dofs.len(), count: spans + 1
+        angles: [], roots: [], events: [], held: []
+        contacts: [animation.Contact { foot, from: 0.0, to: seconds.to_f32() } for foot in [0u32, 1u32]]
+    }
+    let cost = 0.0f32
+    for i in 0..=spans {
+        let phase = (i % spans).to_f64() / spans.to_f64()
+        let pose = initial.clone()
+        body.breathe_at(mut pose, phase)?
+        for h in hands {
+            cost = std.f32.max(cost, h.cost(body, mut pose, scene.mark(h.side, phase.to_f32())))
+        }
+        let angles = rig.angles_of(pose)
+        for h in hands { h.hand.write(rig, h.held.digits, mut angles) }
+        for angle in angles { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    let played = Playing.of(clip, LEAST_RATE)
+    let pose = rig.rest_pose()
+    let gap = 0.0f32
+    let missed: u64 = 0
+    for i in 0..played.frames {
+        let phase = (i % played.spans).to_f32() / played.spans.to_f32()
+        played.pose(rig, i, mut pose)
+        for h in hands {
+            let frame = scene.mark(h.side, phase).inverse().mul(pose.global[h.hand.wrist.to_u64()])
+            if !h.hand.grasp(rig, pose, frame, scene.tail, 0).valid() { missed += 1 }
+            gap = std.f32.max(gap, frame.p.distance(h.held.wrist.p))
+        }
+    }
+    std.sys.Stdio.eprintln("HAND-5/6: $missed missed of ${2 * played.frames} strand holds, wrist drift ${1000.0 * gap} mm, USE-3 cost $cost")
+    let (overlaps, hip_only) = body.capsule_report(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    let inside = compendium_limits(rig, clip)
+    let supported = skin.check_recovery(body, played, folder, name, 0, true)?
+    let clear = check_leg_skin(assets, body, played, true)?
+    (clip.encode(), inside && supported && clear && missed == 0 && gap <= 0.002 && cost <= 1.0 && (overlaps.is_empty() || hip_only))
+}
