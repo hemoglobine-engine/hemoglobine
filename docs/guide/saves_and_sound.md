@@ -59,3 +59,23 @@ Call `setup.duck_under(music_group, speech_group)` to lower a group under dialog
 `app.sound_frame()` gives the first sample the mixer can still change. There are 48,000 frames per second. Call `app.prepare_stream` for each layer, wait until all report `app.is_stream_ready`, then pass the same frame to each `app.start_stream_at`. An order can fail if the queue is full. Retry with the original frame to stay in sync. A late voice skips ahead by the missed time. `app.stop_stream_at` starts its fade on the requested frame.
 
 `game_audio.BeatClock.new(meter, first_frame)` returns a clock for a valid `game_audio.Meter`. Its tempo counts the beat units per minute. Call `clock.next(frame, .Beat)` or `clock.next(frame, .Bar)` to find the first boundary at or after a frame. Allow time to send the orders before the mixer reaches it. `app.read_beats(mut clock, mut events)` appends each newly rendered beat, counting beats and bars from zero. On live output, `event.heard_time` estimates the time in seconds of `platform.system_uptime` when the beat reaches the device. This includes the limiter and output latency.
+
+### Sections, layers and stingers
+
+Call `setup.load_score(path, group)?` before giving the setup to the app. Use a group without a space so Doppler cannot change the tempo. Keep the returned `game_audio.Score` with that app. The loader checks the JSON and the audio file headers before taking streams. It needs two streams per layer of the largest section, plus one per stinger.
+
+The JSON object has these fields.
+
+| Field | Meaning |
+|---|---|
+| `meter` | Object with `tempo` in beats per minute, `beats_per_bar` and optional `beat_unit` (default 4). |
+| `sections` | Nonempty list of objects with a unique `name`, a positive number of `bars` and a nonempty `layers` list. |
+| `transitions` | Optional list of allowed moves. Each object names `from` and `to` sections and can set `boundary` (Beat or Bar, default Bar) and `fade_time` in seconds. To restrict where the change can happen, supply `exits`, an increasing list of zero-based beat numbers in the repeating source section. Each must fall on the specified boundary. |
+| `stingers` | Optional list of one-shot sounds. Each object has a unique `name` and a `file`. Optional fields are `boundary` (default Beat) and `gain` (default 1). |
+
+Each layer names a `file` relative to the JSON file and can set a `first_frame` and a `gain` from 0 to 1. Starting there the file must hold all the bars of its section. Optional `rise` and `fall` objects each have a `low` and a `high` between 0 and 1. The gain fades up over the first range and down over the second as the game value increases. Silent layers continue playing in time.
+
+1. Call `app.request_section(mut score, name)`. The first request can name any section. Later requests return false if the transition is missing or another change is still in progress.
+2. Each frame call `app.step_score(mut score, value, mut events)` with a game value from 0 to 1 and a reusable vector of beat events. It starts each change at the first allowed beat after the files are ready. A false result indicates missing audio or a failed stream.
+3. Call `score.trigger_stinger(name)` to play a short sound on its next available beat or bar. Each stinger can hold one request while it plays.
+4. Call `app.stop_score(mut score)` to end playback and release the files.
