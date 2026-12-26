@@ -41,24 +41,81 @@ priv fn leg_faces(body: compendium_run.Body, surface: character_mesh.Surface, in
     indices
 }
 
+// The two face sets share the pelvis, including welded and seam
+// vertices. Skin each referenced point once per pose. The projection
+// and exact intersection both read those same world coordinates.
+@derive(Copy) priv struct LegFace {
+    id: u64, owner: u64, vertex: [u64; 3], corner: [u32; 3]
+}
+
+priv struct LegSurface {
+    vertices: Vec<u64>, points: Vec<math.Vec3>, dots: Vec<f32>
+    left: Vec<LegFace>, right: Vec<LegFace>
+}
+
+priv fn leg_bind(surface: character_mesh.Surface, faces: [(u64, u64, u32)], mut used: [bool]) -> Vec<LegFace> {
+    let bound: Vec<LegFace> = Vec.with_capacity(faces.len())
+    for (i, owner, _) in faces {
+        let vertex = [0u64; 3]
+        let corner = [0u32; 3]
+        for k in 0..3 {
+            let j = surface.triangles[3 * i + k].to_u64()
+            used[j] = true
+            vertex[k] = j
+            corner[k] = surface.twins[j]
+        }
+        bound.push(LegFace { id: i, owner, vertex, corner })
+    }
+    move bound
+}
+
+priv fn LegSurface.of(surface: character_mesh.Surface, body: compendium_run.Body) -> LegSurface {
+    let used = Vec.filled(surface.points.len(), false)
+    let left = leg_bind(surface, leg_faces(body, surface, 0), mut used)
+    let right = leg_bind(surface, leg_faces(body, surface, 1), mut used)
+    LegSurface {
+        vertices: [i for i in 0..used.len() if used[i]]
+        points: Vec.filled(used.len(), math.Vec3.ZERO), dots: Vec.filled(used.len(), 0.0f32)
+        left: move left, right: move right
+    }
+}
+
+priv fn LegSurface.project(mut legs: LegSurface, rig: armature.Skeleton, surface: character_mesh.Surface, pose: armature.Pose, axis: math.Vec3) {
+    for i in legs.vertices {
+        let p = skin_point(rig, pose, surface, i)
+        legs.points[i] = p
+        legs.dots[i] = p.dot(axis)
+    }
+}
+
 // Project onto the line through the two hip joints before sorting. A face
 // outside the interval covered by the opposite leg cannot cross that leg.
-priv fn projection(rig: armature.Skeleton, surface: character_mesh.Surface, pose: armature.Pose, indices: [(u64, u64, u32)], axis: math.Vec3) -> (Vec<f32>, f32) {
-    let spans: Vec<f32> = Vec.with_capacity(indices.len())
-    let used = Vec.filled(surface.points.len(), false)
-    let dots = Vec.filled(surface.points.len(), 0.0f32)
-    let edge: f32 = 0.0
-    for (i, _, _) in indices {
-        let near: f32 = 0.0
-        for k in 0..3 {
-            let j = surface.triangles[i * 3 + k].to_u64()
-            if !used[j] { dots[j] = skin_point(rig, pose, surface, j).dot(axis); used[j] = true }
-            if k == 0 || dots[j] < near { near = dots[j] }
-        }
-        if spans.is_empty() || near < edge { edge = near }
-        spans.push(near)
+priv fn leg_spans(faces: [LegFace], dots: [f32], sign: f32, mut spans: [f32]) -> f32 {
+    let edge = std.f32.INFINITY
+    for i in 0..faces.len() {
+        let v = faces[i].vertex
+        let near = std.f32.min(dots[v[0]] * sign, std.f32.min(dots[v[1]] * sign, dots[v[2]] * sign))
+        edge = std.f32.min(edge, near)
+        spans[i] = near
     }
-    (move spans, edge)
+    edge
+}
+
+priv fn leg_candidates(faces: [LegFace], points: [math.Vec3], spans: [f32], limit: f32) -> Vec<SkinFace> {
+    let out: Vec<SkinFace> = []
+    for i in 0..faces.len() {
+        if spans[i] > limit { continue }
+        let f = faces[i]
+        let a = points[f.vertex[0]]
+        let b = points[f.vertex[1]]
+        let c = points[f.vertex[2]]
+        out.push(SkinFace {
+            id: f.id, owner: f.owner, digits: 0, corner: f.corner
+            points: [a, b, c], low: a.min(b).min(c), high: a.max(b).max(c)
+        })
+    }
+    out.sort_by { a, b => if a.low.x < b.low.x { .Less } else if a.low.x > b.low.x { .Greater } else { .Equal } }
+    move out
 }
 
 // Both arrays are in ascending order of minimum x. Consider every possible
@@ -84,20 +141,22 @@ priv fn leg_crossing(left: [SkinFace], right: [SkinFace]) -> LegHits {
 fn check_leg_skin(assets: str, body: compendium_run.Body, playing: Playing) -> bool needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
     let rig: view armature.Skeleton = body.rig
     let surface = character_mesh.Surface.load("$assets/bodies/human.mesh", rig, 0)?
-    let left = leg_faces(body, surface, 0)
-    let right = leg_faces(body, surface, 1)
-    if left.is_empty() || right.is_empty() { fail data_tables.make_error("RIG-8: missing leg skin") }
+    let legs = LegSurface.of(surface, body)
+    let l = Vec.filled(legs.left.len(), 0.0f32)
+    let r = Vec.filled(legs.right.len(), 0.0f32)
+    if l.is_empty() || r.is_empty() { fail data_tables.make_error("RIG-8: missing leg skin") }
     let pose = rig.rest_pose()
     let hits: u64 = 0
     let folds: u64 = 0
     for frame in 0..playing.frames {
         playing.pose(rig, frame, mut pose)
         let axis = pose.global[body.sides[0].thigh.to_u64()].p.sub(pose.global[body.sides[1].thigh.to_u64()].p)
-        let (l, lo) = projection(rig, surface, pose, left, axis)
-        let (r, hi) = projection(rig, surface, pose, right, axis.scale(-1.0))
+        legs.project(rig, surface, pose, axis)
+        let lo = leg_spans(legs.left, legs.dots, 1.0, mut l)
+        let hi = leg_spans(legs.right, legs.dots, -1.0, mut r)
         if lo > -hi { continue }
-        let a = posed_faces(rig, surface, pose, [left[i] for i in 0..l.len() if l[i] <= -hi])
-        let b = posed_faces(rig, surface, pose, [right[i] for i in 0..r.len() if r[i] <= -lo])
+        let a = leg_candidates(legs.left, legs.points, l, -hi)
+        let b = leg_candidates(legs.right, legs.points, r, -lo)
         let result = leg_crossing(a, b)
         if result.fold is .Some((x, y)) {
             if folds == 0 { std.sys.Stdio.eprintln("RIG-8: first same-side fold at frame $frame, faces $x and $y") }
@@ -108,7 +167,7 @@ fn check_leg_skin(assets: str, body: compendium_run.Body, playing: Playing) -> b
             hits += 1
         }
     }
-    std.sys.Stdio.eprintln("UPPER-3: ${left.len()} left and ${right.len()} right triangles, legs cross on $hits/${playing.frames} frames")
+    std.sys.Stdio.eprintln("UPPER-3: ${l.len()} left and ${r.len()} right triangles, legs cross on $hits/${playing.frames} frames")
     std.sys.Stdio.eprintln("RIG-8: same-side folds on $folds/${playing.frames} frames")
     hits == 0
 }
