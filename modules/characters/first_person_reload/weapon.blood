@@ -1,0 +1,249 @@
+namespace first_person_reload
+
+// VIEW-8. Local centres of the notch and post, measured in
+// samples/animation/models/rifle.forma (Y forward there, -Z here).
+// The stock is extruded symmetrically on X. Its width affects the
+// cheek contact, not the palm or sight offsets.
+@derive(std.Json) pub struct WeaponSource {
+    pub kind: str, pub gun: str, pub trigger: str, pub support: str, pub part: str
+    pub rear_y: f32 = 0.0, pub rear_z: f32 = 0.0, pub front_y: f32 = 0.0, pub front_z: f32 = 0.0, pub stock_half: f32 = 0.0
+}
+
+pub struct Weapon {
+    pub clip: animation.Clip, pub report: Vec<str>, pub is_solved: bool
+    pub trigger: math.Vec3, pub support: math.Vec3
+}
+
+@derive(Copy) priv struct Sights {
+    on: bool, rear: math.Vec3, front: math.Vec3, toe: math.Vec3, half: f32, shoulder: u32, cheek: u32, roll: f32 = 0.0
+}
+
+priv fn Sights.of(source: WeaponSource, rig: armature.Skeleton, gun: grip.Prop) -> Sights fails { data_tables.DataError } {
+    let on = source.kind == "rifle_aim"
+    if on && (source.rear_z <= source.front_z || source.stock_half <= 0.0) { fail data_tables.make_error("VIEW-8: need measured sights and stock") }
+    let rear = math.Vec3.new(0.0, source.rear_y, source.rear_z)
+    let front = math.Vec3.new(0.0, source.front_y, source.front_z)
+    Sights { on, rear, front, toe: gun.stock_toe()?, half: source.stock_half, shoulder: rig.site("shoulder_r")?, cheek: rig.site("cheek_r")? }
+}
+
+priv fn Sights.place(sight: Sights, rig: armature.Skeleton, pose: armature.Pose) -> armature.Transform {
+    let shoulder = rig.site_at(pose, sight.shoulder).p
+    if !sight.on { return armature.Transform { p: shoulder.sub(sight.toe), q: math.Quat.IDENTITY } }
+    let eye = animation.eye(rig, pose)
+    let line = eye.turn(math.Vec3.NEG_Z)
+    let up = math.Quat.from_rotation_z(sight.roll * DEGREE).mul_vec3(math.Vec3.Y)
+    let q = compendium_run.turn_onto(sight.front.sub(sight.rear), math.Vec3.Y, line, up)
+    let depth = shoulder.sub(eye.p).add(q.mul_vec3(sight.rear.sub(sight.toe))).dot(line)
+    armature.Transform { p: eye.p.add(line.scale(depth)).sub(q.mul_vec3(sight.rear)), q }
+}
+
+priv fn Sights.off(sight: Sights, rig: armature.Skeleton, pose: armature.Pose, gun: armature.Transform) -> f32 {
+    let eye = animation.eye(rig, pose)
+    let line = eye.turn(math.Vec3.NEG_Z)
+    let worst = 0.0f32
+    for mark in [sight.rear, sight.front] {
+        let ray = gun.point(mark).sub(eye.p)
+        worst = std.f32.max(worst, std.f32.atan2(ray.cross(line).length(), ray.dot(line)) / DEGREE)
+    }
+    worst
+}
+
+// VIEW-8. Tilt the head around its own sight axis. Solve the roll
+// that brings the measured right cheek against the left stock face.
+// RIG-5 bounds the shares in the two neck joints and the head.
+priv fn Sights.lean(sight: Sights, rig: armature.Skeleton, mut angles: [f32]) fails { data_tables.DataError } {
+    if !sight.on { return }
+    let neck = [rig.bone("neck_01")?, rig.bone("neck_02")?, rig.bone("head")?]
+    let start = rig.rest_pose()
+    rig.apply(angles, mut start)
+    let pose = rig.rest_pose()
+    let (lo, hi): (f32, f32) = (0.0, 1.0)
+    for _ in 0..30 {
+        let part = (lo + hi) * 0.5
+        for bone in neck {
+            let joint: view armature.Bone = rig.bones[bone.to_u64()]
+            let parent = start.global[joint.parent.to_u64()].q
+            let amount = rig.dofs[joint.dofs[1].to_u64()].hi
+            let local = parent.conjugate().mul(math.Quat.from_rotation_z(-amount * part)).mul(start.global[bone.to_u64()].q)
+            joint.angles(local, mut angles)
+            rig.clamp_bone(mut angles, bone.to_u64())
+        }
+        rig.apply(angles, mut pose)
+        let cheek = sight.place(rig, pose).inverse().point(rig.site_at(pose, sight.cheek).p)
+        if cheek.x > -sight.half { lo = part } else { hi = part }
+    }
+}
+
+@derive(Copy) priv struct RibLift { ribs: u64, neck: u64, full: f32 }
+
+priv fn RibLift.of(rig: armature.Skeleton, body: compendium_run.Body) -> RibLift fails { data_tables.DataError } {
+    let ribs = rig.bones[body.spine[2].to_u64()].dofs[0].to_u64()
+    let neck = rig.bones[body.neck.to_u64()].dofs[0].to_u64()
+    let chest = rig.sites[rig.site("chest")?.to_u64()].local.p.y + rig.bones[rig.bone("spine_05")?.to_u64()].rest.y - rig.bones[body.spine[2].to_u64()].rest.y
+    RibLift { ribs, neck, full: CHEST_RISE / chest }
+}
+
+priv fn RibLift.apply(lift: RibLift, mut angles: [f32], share: f32) {
+    angles[lift.ribs] -= share * lift.full
+    angles[lift.neck] += share * lift.full
+}
+
+priv struct HoldPair { stance: Stance, fire: u64, support: u64 }
+
+priv fn at_roll(rig: armature.Skeleton, body: compendium_run.Body, sight: Sights, mut arms: Arms, triggers: [Hold], supports: [Hold]) -> HoldPair fails { data_tables.DataError } {
+    let collar = rig.bones[rig.bones[rig.limbs[arms.right].root.to_u64()].parent.to_u64()].dofs[0].to_u64()
+    let back = std.f32.floor(-rig.dofs[collar].lo / DEGREE + 0.5).to_u64()
+    let pose = rig.rest_pose()
+    let breath = RibLift.of(rig, body)?
+    let upper = rig.bones[rig.limbs[arms.left].root.to_u64()].parent.to_u64()
+    let flex = rig.bones[upper].dofs[0].to_u64()
+    let side = rig.bones[upper].dofs[1].to_u64()
+    let (right_error, left_error) = (std.f32.INFINITY, std.f32.INFINITY)
+    for turn in 0..=MOST_TURN {
+        let start = turned(body, turn.to_f32())?
+        sight.lean(rig, mut start)?
+        let trigger: Option<u64> = .None
+        for drawn in 0..=back {
+            start[collar] = -drawn.to_f32() * DEGREE
+            rig.clamp_bone(mut start, rig.bones[rig.limbs[arms.right].root.to_u64()].parent.to_u64())
+            rig.apply(start, mut pose)
+            let place = sight.place(rig, pose)
+            for fire in 0..triggers.len() {
+                let fits = true
+                for share in [0.0f32, 1.0] {
+                    let angles = start.clone()
+                    breath.apply(mut angles, share)
+                    rig.apply(angles, mut pose)
+                    let now = if sight.on { sight.place(rig, pose) } else { place }
+                    let goal = now.mul(triggers[fire].hand)
+                    let limb: view armature.Limb = rig.limbs[arms.right]
+                    if pose.global[limb.root.to_u64()].p.distance(goal.p) > REACH_SHARE * arm_length(rig, limb) { fits = false; break }
+                    let off = arms.reach(rig, arms.right, mut angles, mut pose, goal)
+                    right_error = std.f32.min(right_error, off)
+                    if off > EXACT { fits = false; break }
+                }
+                if fits { trigger = .Some(fire); break }
+            }
+            if trigger.is_some() { break }
+        }
+        let .Some(fire) = trigger else { continue }
+        // UPPER-1. Check both ends of the inhale. Search measured
+        // clavicle limits on a coarse numerical grid if aiming.
+        let samples: u64 = if sight.on { 8 } else { 0 }
+        for i in 0..=samples { for j in 0..=samples {
+            let angles = start.clone()
+            if samples > 0 {
+                angles[flex] = rig.dofs[flex].hi * i.to_f32() / samples.to_f32()
+                angles[side] = rig.dofs[side].hi * j.to_f32() / samples.to_f32()
+                rig.clamp_bone(mut angles, upper)
+            }
+            rig.apply(angles, mut pose)
+            let place = sight.place(rig, pose)
+            let stance = Stance {
+                angles: angles.clone(), pose: pose.clone(), turn: turn.to_f32(), drawn: -start[collar] / DEGREE, eye: animation.eye(rig, pose).p
+                gun: place, pocket: rig.site_at(pose, sight.shoulder).p
+            }
+            let (choice, error) = stance.easiest_hold(rig, mut arms, supports)
+            left_error = std.f32.min(left_error, error)
+            let .Some(support) = choice else { continue }
+            breath.apply(mut angles, 1.0)
+            rig.apply(angles, mut pose)
+            let goal = (if sight.on { sight.place(rig, pose) } else { place }).mul(supports[support].hand)
+            let limb: view armature.Limb = rig.limbs[arms.left]
+            if pose.global[limb.root.to_u64()].p.distance(goal.p) > REACH_SHARE * arm_length(rig, limb) { continue }
+            if arms.reach(rig, arms.left, mut angles, mut pose, goal) > EXACT { continue }
+            return HoldPair { stance: move stance, fire, support }
+        } }
+    }
+    fail data_tables.make_error("UPPER-1: no paired hold, smallest right error $right_error m, left error $left_error m")
+}
+
+// VIEW-8 constrains the sight axis. USE-3 tries roll around that
+// axis before rejecting a grip. As for the handles, the search grid
+// only chooses a pose, it is not an animation curve.
+priv fn select_pair(rig: armature.Skeleton, body: compendium_run.Body, mut sight: Sights, mut arms: Arms, triggers: [Hold], supports: [Hold]) -> HoldPair fails { data_tables.DataError } {
+    if !sight.on { return at_roll(rig, body, sight, mut arms, triggers, supports)? }
+    let previous = ""
+    for i in 0..=6 {
+        sight.roll = i.to_f32() * 15.0
+        let pair = at_roll(rig, body, sight, mut arms, triggers, supports) catch {
+            data_tables.DataError { message } => { previous = "$previous $i $message"; continue }
+        }
+        return pair
+    }
+    fail data_tables.make_error(previous)
+}
+
+pub fn weapon(kit: authoring.Kit, source: WeaponSource, name: str) -> Weapon fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let body = compendium_run.Body.of(rig)?
+    let (left, right) = (kit.hand("l")?, kit.hand("r")?)
+    let gun: view grip.Prop = kit.props[kit.prop(source.gun)?]
+    let attached = gun.attachments.find_index({ part => part.prop == source.part }) ?? fail data_tables.make_error("HAND-8: missing attachment")
+    let sight = Sights.of(source, rig, gun)?
+    let triggers = holds_for(rig, gun, source.trigger, "r", true)?
+    let supports = holds_for(rig, gun, source.support, "l", false)?
+    let arms = Arms.of(rig, left, right)?
+    let pair = select_pair(rig, body, mut sight, mut arms, triggers, supports)?
+    let fire: view Hold = triggers[pair.fire]
+    let support: view Hold = supports[pair.support]
+    let hand = fire.hand.inverse()
+    // UPPER-6. One full rest breath, sampled with the duplicate loop key.
+    let steps = std.f32.round(FRAMES_A_SECOND / BREATHS_A_SECOND).to_u64()
+    let end = steps.to_f32() * STEP
+    let held = held_prop(source.gun, right, 0.0, end, hand)
+    if sight.on {
+        let mark = hand.point(sight.rear)
+        held.sight = [mark.x, mark.y, mark.z]
+    }
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true, step: STEP, width: rig.dofs.len(), count: steps + 1, angles: [], roots: [], events: []
+        held: [move held, held_prop(source.part, right, 0.0, end, hand.mul(gun.attachments[attached].at))]
+        contacts: [animation.Contact { foot: 0, from: 0.0, to: end }, animation.Contact { foot: 1, from: 0.0, to: end }]
+    }
+    let lift = RibLift.of(rig, body)?
+    let start = pair.stance.angles.clone()
+    for (index, shape) in [(right, pair.fire), (left, pair.support)] {
+        let fingers = grip.finger_dofs(rig, index)
+        for i in 0..fingers.len() {
+            if fingers[i] { start[i] = if index == right { triggers[shape].closed[i] } else { supports[shape].closed[i] } }
+        }
+    }
+    let pose = rig.rest_pose()
+    let (off, error, cheek, gap): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, std.f32.INFINITY)
+    let at = math.Vec3.ZERO
+    arms.playing = true
+    for i in 0..steps {
+        let angles = start.clone()
+        lift.apply(mut angles, breath(i.to_f32() * STEP))
+        rig.apply(angles, mut pose)
+        let place = if sight.on { sight.place(rig, pose) } else { pair.stance.gun }
+        let r = arms.reach(rig, arms.right, mut angles, mut pose, place.mul(fire.hand))
+        let l = arms.reach(rig, arms.left, mut angles, mut pose, place.mul(support.hand))
+        error = std.f32.max(error, std.f32.max(r, l))
+        let actual = pose.global[rig.hands[right].bone.to_u64()].mul(hand)
+        gap = std.f32.min(gap, guard_gap(rig, left, pose, actual, gun))
+        if sight.on {
+            off = std.f32.max(off, sight.off(rig, pose, actual))
+            at = actual.inverse().point(rig.site_at(pose, sight.cheek).p)
+            cheek = std.f32.max(cheek, std.f32.abs(at.x + sight.half))
+        }
+        for value in angles { clip.angles.push(value) }
+        clip.roots.push(animation.Root {})
+    }
+    for i in 0..clip.width { clip.angles.push(clip.angles[i]) }
+    clip.roots.push(animation.Root {})
+    let report: Vec<str> = [
+        "HAND-8: ${source.gun} on trigger hand, ${source.part} seated, support follows the foregrip"
+        "UPPER-1: chest turn ${pair.stance.turn} degrees, collarbone draw ${pair.stance.drawn}, stretch ${arms.longest * 100.0}%, wrist miss ${error * 1000.0} mm"
+        "UPPER-6: one resting breath at 16 per minute, 2 mm chest, 41% inhale"
+        "WORK-10: no source for the USE-3 spring frequency or UPPER-2 weights. Numerical search and stops as in rifle_reload"
+        "HAND-5: left hand at least ${gap * 1000.0} mm from the guard"
+    ]
+    if sight.on { report.push("VIEW-8: roll ${sight.roll} degrees, notch and post deviation $off degrees. Right cheek offset ${cheek * 1000.0} mm, last local point ${at.x}, ${at.y}, ${at.z}") }
+    let is_solved = error <= EXACT && arms.longest <= REACH_SHARE && arms.error < EXACT && gap >= 0.0 && off <= 0.05 && cheek <= PALM_SKIN
+    Weapon {
+        trigger: palm_at(rig, right, fire.hand), support: palm_at(rig, left, support.hand)
+        clip: move clip, report: move report, is_solved
+    }
+}
