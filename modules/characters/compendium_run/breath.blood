@@ -1,0 +1,103 @@
+namespace compendium_run
+
+priv const BELLY_FORWARD: f64 = 0.005 // UPPER-6, metres above the exhaled position, no exaggeration
+priv const RIB_TRAVEL: f64 = 0.003 // UPPER-6, up and forward
+priv const CHEST_TRAVEL: f64 = 0.002 // UPPER-6, up and forward
+priv const MIN_STEP: f64 = 1.0e-9 // TIME-1, numerical zero
+
+// Five pitch freedoms, five constraints. The derivative of a point about a pivot
+// is the rotation axis crossed with its offset. Solve one Newton step with pivoting.
+priv fn pitch_step(mut rows: [[f64; 6]; 5]) fails { data_tables.DataError } {
+    for k in 0..5 {
+        let pivot = k
+        for i in k + 1..5 { if std.f64.abs(rows[i][k]) > std.f64.abs(rows[pivot][k]) { pivot = i } }
+        let scale = rows[pivot][k]
+        if std.f64.abs(scale) < MIN_STEP { fail data_tables.make_error("UPPER-6: singular spine geometry") }
+        let saved = rows[k]
+        rows[k] = rows[pivot]
+        rows[pivot] = saved
+        for j in k..6 { rows[k][j] /= scale }
+        for i in 0..5 {
+            if i == k { continue }
+            let factor = rows[i][k]
+            for j in k..6 { rows[i][j] -= factor * rows[k][j] }
+        }
+    }
+}
+
+priv fn Standing.spine_pitch(stand: Standing, body: Body, pose: armature.Pose) -> [f64; 5] fails { data_tables.DataError } {
+    let belly = to_book(body.rig.site_at(pose, body.rig.site("belly")?).p)
+    let chest = to_book(body.rig.site_at(pose, body.rig.site("chest")?).p)
+    let original = [Point {}; 5]
+    for i in 0..5 { original[i] = to_book(pose.global[body.spine[i].to_u64()].p) }
+    // The first segment above the belly carries the lower ribs. Project it onto the line between the two measured surface sites.
+    let rib = belly.add(chest.sub(belly).mul((original[2].y - belly.y) / (chest.y - belly.y)))
+    let travel = [BELLY_FORWARD * stand.inhale(0.0), RIB_TRAVEL * stand.inhale(1.0), CHEST_TRAVEL * stand.inhale(2.0)]
+    let sites = [belly, rib, chest]
+    let bones = [1u64, 2u64, 4u64]
+    let angles = [0.0f64; 5]
+    let previous = std.f64.INFINITY
+    loop {
+        let at = original
+        let marks = sites
+        for i in 0..5 {
+            for j in i + 1..5 { at[j] = at[i].add(at[j].sub(at[i]).rotate(LEFT, angles[i])) }
+            for j in 0..3 { if bones[j] >= i { marks[j] = at[i].add(marks[j].sub(at[i]).rotate(LEFT, angles[i])) } }
+        }
+        let rows = [[0.0f64; 6]; 5]
+        let largest: f64 = 0.0
+        for i in 0..5 {
+            let j = (i + 1) / 2
+            let axis = if i == 0 || i % 2 == 1 { FWD } else { UP }
+            for k in 0..=bones[j] { rows[i][k] = LEFT.cross(marks[j].sub(at[k])).dot(axis) }
+            rows[i][5] = travel[j] - marks[j].sub(sites[j]).dot(axis)
+            largest = std.f64.max(largest, std.f64.abs(rows[i][5]))
+        }
+        if largest <= MIN_STEP { return angles }
+        if largest >= previous { fail data_tables.make_error("UPPER-6: cannot fit the breath to the spine") }
+        previous = largest
+        pitch_step(mut rows)?
+        for i in 0..5 { angles[i] += rows[i][5] }
+    }
+}
+
+priv fn keep_world_turn(rig: armature.Skeleton, mut pose: armature.Pose, bone: u64, world: math.Quat) {
+    let parent = rig.bones[bone].parent.to_u64()
+    pose.local[bone] = pose.global[parent].q.conjugate().mul(world).normalize_or_identity()
+    rig.globals_under(mut pose, bone.to_u32())
+}
+
+// UPPER-6. Solve the neck and both arms back to the locations they had before breathing.
+// Weight transfer and sway are preserved because they were applied before recording these locations.
+fn Standing.breathe(stand: Standing, body: Body, mut pose: armature.Pose) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let pitch = stand.spine_pitch(body, pose)?
+    let before = pose.global.clone()
+    for i in 0..5 {
+        let bone = body.spine[i].to_u64()
+        pose.local[bone] = pose.local[bone].mul(math.Quat.from_axis_angle(math.Vec3.NEG_X, pitch[i].to_f32()))
+    }
+    rig.globals(mut pose)
+    for i in 0..2 {
+        let side: view Side = body.sides[i]
+        let shoulder = to_book(pose.global[side.upper_arm.to_u64()].p)
+        let wrist = before[side.hand.to_u64()]
+        let bend = to_book(before[side.lower_arm.to_u64()].p).sub(shoulder)
+        let arm = two_bone(shoulder, to_book(wrist.p), body.sheet.upper_arm, body.sheet.forearm, bend)
+        let upper = arm.middle.sub(shoulder).unit()
+        let lower = arm.end.sub(arm.middle).unit()
+        body.place_arm(mut pose, i, upper, std.f64.atan2(upper.cross(lower).length(), upper.dot(lower)), lower)
+        keep_world_turn(rig, mut pose, side.hand.to_u64(), wrist.q)
+    }
+    let head = body.head.to_u64()
+    let first = body.neck.to_u64()
+    let second = rig.bones[head].parent.to_u64()
+    let neck = to_book(pose.global[first].p)
+    let offset = rig.bones[second].offset
+    let tip = rig.bones[head].offset
+    let chain = two_bone(neck, to_book(before[head].p), offset.length().to_f64(), tip.length().to_f64(), FWD)
+    let axis = math.Vec3.NEG_X
+    keep_world_turn(rig, mut pose, first, turn_onto(offset, axis, to_engine(chain.middle.sub(neck)), axis))
+    keep_world_turn(rig, mut pose, second, turn_onto(tip, axis, to_engine(chain.end.sub(chain.middle)), axis))
+    keep_world_turn(rig, mut pose, head, before[head].q)
+}
