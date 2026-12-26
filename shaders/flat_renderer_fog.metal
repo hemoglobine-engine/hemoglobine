@@ -1,4 +1,4 @@
-// The fog of war over the cells of a grid. The haze of the air is in flat_renderer_mist.metal.
+// The fog of war over the cells of a grid. The haze of the air is in flat_renderer_mist.metal. flat_renderer_fog.slang holds the same for the shaders in Slang: change both.
 static inline float fog_level(constant FogData& fog, const device float* levels, float3 position) {
     if (fog.cols == 0) return 0;
     uint2 last = uint2(fog.cols, fog.rows) - 1;

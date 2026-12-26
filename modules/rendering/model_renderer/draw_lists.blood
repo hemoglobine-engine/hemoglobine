@@ -1,9 +1,11 @@
 namespace model_renderer
 
 priv const WHOLE_MODEL: u32 = 0xffffffff
+priv const KEYS_PER_WORD: u64 = 64
 
 // `Transparent` takes the eye of the camera. Its list goes from back to front, and `Renderer.draw_transparent` draws it.
-@derive(Copy) pub enum DrawFilter { Visible, Emissive, Outlined, Transparent(math.Vec3), StaticCaster, DynamicCaster, AnyCaster, CasterNear(math.Vec3, f32, u32) }
+// The last two take the position, the range and the owner of a lamp. They leave out what belongs to this owner, and `within` does not count for them.
+@derive(Copy) pub enum DrawFilter { Visible, Emissive, Outlined, Transparent(math.Vec3), StaticCaster, DynamicCaster, AnyCaster, StaticCasterNear(math.Vec3, f32, u32), DynamicCasterNear(math.Vec3, f32, u32) }
 
 // One view of a frame, such as that of the camera or of one lamp. A moving caster up to the distance `within` is a `DynamicCaster`, and all others are a `StaticCaster`. The view leaves out models whose longest side has less than `min_size` meters.
 @derive(Copy) pub struct CullView { pub frustum: camera.Frustum, pub draw_filter: DrawFilter, pub within: f32 = 0.0, pub min_size: f32 = 0.0 }
@@ -27,55 +29,82 @@ struct DrawList {
     visible_instances: Vec<u32> = []
     // Where `visible_instances` begins in the buffer that all lists share.
     first_visible: u64 = 0
-    priv key_starts: Vec<u32> = []
+    // A bit for each row that the view takes, one number for each block.
+    rows: Vec<u64> = []
+    // For each key first how many rows have it, and then where the next of them goes. Outside of `sort_by_model` all are 0.
+    priv key_places: Vec<u32> = []
+    // A bit for each key that occurs. One view holds few of all levels of detail that are loaded, and only these cost something.
+    priv used_keys: Vec<u64> = []
     priv transparent_items: Vec<TransparentItem> = []
 }
 
-// `rows` has a bit for each row that the view takes, one number for each block.
-fn DrawList.fill(mut list: DrawList, renderer: Renderer, draw_filter: DrawFilter, rows: [u64]) {
+// One worker culls the view and sorts what it takes, so nobody has to wait between the two.
+fn DrawList.cull(mut list: DrawList, renderer: Renderer, view: CullView) {
+    list.rows.clear()
+    for number in 0..renderer.blocks.len() { list.rows.push(renderer.blocks[number].cull(view)) }
+    list.fill(renderer, view.draw_filter)
+}
+
+// Makes the draws of `rows`.
+fn DrawList.fill(mut list: DrawList, renderer: Renderer, draw_filter: DrawFilter) {
     list.draw_calls.clear()
     list.transparent_draws.clear()
-    list.visible_instances.clear()
-    if draw_filter is .Transparent(eye) { list.sort_by_distance(renderer, eye, rows) } else { list.sort_by_model(renderer, rows) }
+    if draw_filter is .Transparent(eye) { list.sort_by_distance(renderer, eye) } else { list.sort_by_model(renderer) }
 }
 
 // Counts the instances of each level of detail and then puts each instance into its place, so instances with the same key keep the order of their rows.
-priv fn DrawList.sort_by_model(mut list: DrawList, renderer: Renderer, rows: [u64]) {
+priv fn DrawList.sort_by_model(mut list: DrawList, renderer: Renderer) {
     let key_count = renderer.lod_draws.len()
-    list.key_starts.clear()
-    for _ in 0..key_count + 1 { list.key_starts.push(0) }
-    for number in 0..rows.len() {
-        let rest = rows[number]
+    while list.key_places.len() < key_count { list.key_places.push(0) }
+    while list.used_keys.len() * KEYS_PER_WORD < key_count { list.used_keys.push(0) }
+    for number in 0..list.rows.len() {
+        let rest = list.rows[number]
         while rest != 0 {
-            list.key_starts[renderer.blocks[number].lod_keys[rest.trailing_zeros()].to_u64() + 1] += 1
+            let key = renderer.blocks[number].lod_keys[rest.trailing_zeros()].to_u64()
             rest &= rest - 1
+            list.key_places[key] += 1
+            list.used_keys[key / KEYS_PER_WORD] |= 1u64 << (key % KEYS_PER_WORD)
         }
     }
-    for key in 0..key_count { list.key_starts[key + 1] += list.key_starts[key] }
-    for _ in 0..list.key_starts[key_count] { list.visible_instances.push(0) }
-    for number in 0..rows.len() {
-        let rest = rows[number]
+    let next: u64 = 0
+    for word in 0..list.used_keys.len() {
+        let rest = list.used_keys[word]
+        while rest != 0 {
+            let key = word * KEYS_PER_WORD + rest.trailing_zeros()
+            rest &= rest - 1
+            let instance_count = list.key_places[key].to_u64()
+            list.draw_calls.push(DrawCall { level: renderer.lod_draws[key], first_instance: next, instance_count })
+            list.key_places[key] = next.to_u32()
+            next += instance_count
+        }
+    }
+    list.visible_instances.truncate(next)
+    while list.visible_instances.len() < next { list.visible_instances.push(0) }
+    for number in 0..list.rows.len() {
+        let rest = list.rows[number]
         while rest != 0 {
             let row = rest.trailing_zeros()
             rest &= rest - 1
             let key = renderer.blocks[number].lod_keys[row].to_u64()
-            list.visible_instances[list.key_starts[key].to_u64()] = (number * ROWS_PER_BLOCK + row).to_u32()
-            list.key_starts[key] += 1
+            list.visible_instances[list.key_places[key].to_u64()] = (number * ROWS_PER_BLOCK + row).to_u32()
+            list.key_places[key] += 1
         }
     }
-    let first: u64 = 0
-    for lod_key in 0..key_count {
-        // The start of a key has moved to its end.
-        let end = list.key_starts[lod_key].to_u64()
-        if end > first { list.draw_calls.push(DrawCall { level: renderer.lod_draws[lod_key], first_instance: first, instance_count: end - first }) }
-        first = end
+    for word in 0..list.used_keys.len() {
+        let rest = list.used_keys[word]
+        list.used_keys[word] = 0
+        while rest != 0 {
+            list.key_places[word * KEYS_PER_WORD + rest.trailing_zeros()] = 0
+            rest &= rest - 1
+        }
     }
 }
 
-priv fn DrawList.sort_by_distance(mut list: DrawList, renderer: Renderer, eye: math.Vec3, rows: [u64]) {
+priv fn DrawList.sort_by_distance(mut list: DrawList, renderer: Renderer, eye: math.Vec3) {
     list.transparent_items.clear()
-    for number in 0..rows.len() {
-        let rest = rows[number]
+    list.visible_instances.clear()
+    for number in 0..list.rows.len() {
+        let rest = list.rows[number]
         while rest != 0 {
             let row = rest.trailing_zeros()
             rest &= rest - 1
@@ -110,10 +139,10 @@ priv fn TransparentItem.order_in_model(item: TransparentItem) -> u64 { if item.p
 priv fn DrawList.add_transparent_items(mut list: DrawList, renderer: Renderer, eye: math.Vec3, number: u64, row: u64) {
     let block: view InstanceBlock = renderer.blocks[number]
     let instance = (number * ROWS_PER_BLOCK + row).to_u32()
-    if block.bits.opaque >> row & 1 == 0 {
+    let model: view models.Model = renderer.entries[block.models[row].to_u64()].model
+    if block.bits.opaque >> row & 1 == 0 || shows_through(model) {
         list.transparent_items.push(TransparentItem { distance: to_millimeters(block.low(row).lerp(block.high(row), 0.5).distance(eye)), instance, pane: WHOLE_MODEL })
     }
-    let model: view models.Model = renderer.entries[block.models[row].to_u64()].model
     let detail = block.detail(row)
     for k in 0..model.panes.len() {
         let pane = model.panes[k]

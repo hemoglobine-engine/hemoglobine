@@ -1,0 +1,61 @@
+// Reads the tables of the air, which atmosphere_tables.slang fills. Only a sky with `air.sun.w` above 0 has them. atmosphere.metal holds the same for the shaders in Metal: change both.
+#include "camera.slang"
+#include "samplers.slang"
+
+// Heights and distances are in kilometres. A height counts from the ground, because the radius of the earth leaves no digits for the metres. `cosine` belongs to the angle between a direction and the zenith.
+[ForceInline] bool has_air() { return air.sun.w > 0; }
+
+// The same as in `Sky.with_clouds` in modules/rendering/skylight/sky.blood.
+static const float3 CLOUD_COLOR = float3(0.95, 0.99, 1.08);
+
+[ForceInline] float camera_height() { return clamp(air.moon_light.w + view.eye.y / 1000, 0.001, AIR_HEIGHT - 0.001); }
+
+[ForceInline] float distance_to_top(float height, float cosine) {
+    float along = (GROUND_RADIUS + height) * cosine;
+    return max(sqrt(max(along * along + (AIR_HEIGHT - height) * (2 * GROUND_RADIUS + AIR_HEIGHT + height), 0.0)) - along, 0.0);
+}
+
+// From a share of a side of a table to its place in the texture, so that 0 and 1 are the middles of the outer texels.
+[ForceInline] float2 table_place(float2 share, float2 size) { return (0.5 + share * (size - 1)) / size; }
+
+// A map of directions stays still as the camera turns. The first and last columns meet behind the negative x axis.
+[ForceInline] float2 cloud_place(float3 direction) {
+    float around = abs(direction.x) + abs(direction.z) < 1e-6 ? 0.5 : atan2(direction.z, direction.x) / 6.2831853 + 0.5;
+    return table_place(float2(around, asin(clamp(direction.y, -1.0, 1.0)) / 3.14159265 + 0.5), CLOUD_VIEW_SIZE);
+}
+
+// RGB is the light of the clouds and alpha is the share of the sky behind them that reaches the eye.
+[ForceInline] float4 clouds_to(float3 direction) {
+    if (air.ground_color.w <= 0) return float4(0, 0, 0, 1);
+    return sample_linear(cloud_view, cloud_place(direction));
+}
+
+// The share of the light that comes from outside of the air. The places in the table are those of Bruneton and Neyret, "Precomputed Atmospheric Scattering" (2008).
+[ForceInline] float3 transmittance_to_top(float height, float cosine) {
+    float to_horizon = sqrt(height * (2 * GROUND_RADIUS + height)), longest = sqrt(AIR_HEIGHT * (2 * GROUND_RADIUS + AIR_HEIGHT)), shortest = AIR_HEIGHT - height;
+    float2 share = float2((distance_to_top(height, cosine) - shortest) / max(to_horizon + longest - shortest, 1e-6), to_horizon / longest);
+    return sample_linear(transmittance_table, table_place(saturate(share), TRANSMITTANCE_SIZE)).rgb;
+}
+
+// The share of the sun or the moon that stands above the horizon. `radius` is that of the disc in radians.
+[ForceInline] float disc_above_horizon(float height, float cosine, float radius) {
+    float sine_down = GROUND_RADIUS / (GROUND_RADIUS + height), cosine_down = -sqrt(height * (2 * GROUND_RADIUS + height)) / (GROUND_RADIUS + height);
+    return smoothstep(-sine_down * radius, sine_down * radius, cosine - cosine_down);
+}
+
+// The sky above the horizon, without the discs, the stars and the clouds. The rows lie close together at the horizon, as in the table of Hillaire.
+[ForceInline] float3 clear_sky(float3 direction) {
+    float around = abs(direction.x) + abs(direction.z) < 1e-6 ? 0.5 : atan2(direction.z, direction.x) / 6.2831853 + 0.5;
+    float up = sqrt(asin(saturate(direction.y)) / 1.5707963);
+    return sample_linear(sky_view, table_place(float2(around, up), SKY_VIEW_SIZE)).rgb;
+}
+
+// The light that the air adds between the camera and a point, and in the last number the share of the light that comes through.
+[ForceInline] float4 haze_before(float3 position) {
+    float4 clip = to_clip(position);
+    float2 share = saturate(float2(0.5, -0.5) * clip.xy / max(clip.w, 1e-6) + 0.5);
+    float depth = sqrt(saturate(length(position - view.eye.xyz) / (1000 * HAZE_DEPTH))), first = 0.5 / HAZE_SIZE;
+    float4 haze = sample_volume(haze_volume, float3(table_place(share, float2(HAZE_SIZE)), depth));
+    // Before the middle of the first layer there is no other layer to go on from.
+    return lerp(float4(0, 0, 0, 1), haze, saturate(depth * depth / (first * first)));
+}

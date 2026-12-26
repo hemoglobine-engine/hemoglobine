@@ -1,0 +1,104 @@
+namespace flat_renderer
+
+// The profiler shows a name of up to 23 bytes without an allocation.
+priv const STILL_PASS_NAMES: [str; 4] = ["sun shadows 1", "sun shadows 2", "sun shadows 3", "sun shadows 4"]
+priv const MOVING_PASS_NAMES: [str; 4] = ["moving shadows 1", "moving shadows 2", "moving shadows 3", "moving shadows 4"]
+
+// The lists of the cascades that are drawn in this frame.
+@derive(Copy) struct CascadeLists { still: [Option<u64>; 4] = [.None; 4], moving: [Option<u64>; 4] = [.None; 4] }
+
+// Finds out what moved and what changed, and then fits the cascades to the view. Call it after `begin_frame` of the models and the characters.
+fn Renderer.update_cascades(mut renderer: Renderer, sun: math.Vec3, focus: math.Vec3, ground_heights: Option<shadows.HeightRange>) needs { std.tasks.Tasks } {
+    renderer.add_standing_characters()
+    for i in 0..shadows.CASCADE_COUNT {
+        let frustum = renderer.sun_shadows.view(i).frustum()
+        if renderer.model_draws.has_changed_still_caster(frustum) { renderer.sun_shadows.mark_changed(i) }
+        if renderer.model_draws.has_switched_caster(frustum) { renderer.sun_shadows.mark_urgent(i) }
+    }
+    let reach = shadows.shadow_reach(renderer.view, focus, renderer.shadow_distance)
+    let heights = joined(renderer.model_draws.static_height_range(renderer.view.cam.eye, shadows.corner_distance(renderer.view, reach)), ground_heights)
+    renderer.sun_shadows.update(renderer.view, sun, reach, joined(heights, renderer.dynamic_casters.height_range()))
+}
+
+priv fn joined(first: Option<shadows.HeightRange>, second: Option<shadows.HeightRange>) -> Option<shadows.HeightRange> {
+    let .Some(a) = first else { return second }
+    let .Some(b) = second else { return first }
+    .Some(a.join(b))
+}
+
+// A character that stands can still move its arms, so no map keeps its shadow. Its renderer has listed only those that walk.
+priv fn Renderer.add_standing_characters(mut renderer: Renderer) {
+    for i in 0..renderer.characters.len() {
+        let character: view character_renderer.CharacterInstance = renderer.characters[i]
+        if character.is_moving || !character.casts_shadow { continue }
+        if renderer.character_draws.character_bounds(character) is .Some(bounds) {
+            renderer.dynamic_casters.add(bounds.min.add(bounds.max).scale(0.5), 0.5 * (bounds.max.x - bounds.min.x), 0.0)
+        }
+    }
+}
+
+// The views for everything that moves, one for each cascade that something moving touches.
+fn Renderer.add_moving_views(mut renderer: Renderer, mut views: Vec<model_renderer.CullView>, mut lists: CascadeLists, sun: math.Vec3) {
+    for i in 0..shadows.CASCADE_COUNT {
+        let frustum = renderer.sun_shadows.view(i).frustum()
+        let has_moving = sun.y > 0.0 && renderer.dynamic_casters.touches(frustum)
+        renderer.sun_shadows.set_moving(i, has_moving)
+        if !has_moving { continue }
+        lists.moving[i] = .Some(views.len())
+        views.push(model_renderer.CullView { frustum, draw_filter: .DynamicCaster, within: std.f32.INFINITY, min_size: MIN_CASTER_TEXELS * renderer.sun_shadows.texel_size(i) })
+    }
+}
+
+// The views for the still models of the cascades whose maps are renewed.
+fn Renderer.add_still_views(renderer: Renderer, mut views: Vec<model_renderer.CullView>, mut lists: CascadeLists) {
+    for i in 0..shadows.CASCADE_COUNT {
+        if !renderer.sun_shadows.is_renewed(i) { continue }
+        lists.still[i] = .Some(views.len())
+        views.push(model_renderer.CullView { frustum: renderer.sun_shadows.view(i).frustum(), draw_filter: .StaticCaster, within: std.f32.INFINITY, min_size: MIN_CASTER_TEXELS * renderer.sun_shadows.texel_size(i) })
+    }
+}
+
+fn Renderer.add_cascade_passes(renderer: Renderer, mut graph: render_graph.Graph<EnginePass>, lists: CascadeLists) {
+    for i in 0..shadows.CASCADE_COUNT {
+        let .Some(list) = lists.still[i] else { continue }
+        let draws = renderer.model_draws.draw_count(list)
+        graph.add_render_pass(.SunShadows(i), STILL_PASS_NAMES[i], [], .Some(cleared_slice(renderer.sun_shadows.still_maps, i)), [], render_graph.PassSize { draws, parts: std.num.max(draws, 1) })
+        graph.leave_open()
+    }
+    for i in 0..shadows.CASCADE_COUNT {
+        let .Some(list) = lists.moving[i] else { continue }
+        graph.add_render_pass(.MovingShadows(i), MOVING_PASS_NAMES[i], [], .Some(cleared_slice(renderer.sun_shadows.moving_maps, i)), [], renderer.list_size(list))
+    }
+}
+
+fn cleared_slice(maps: platform.Texture, slice: u64) -> render_graph.DepthTarget { render_graph.DepthTarget { texture: maps.as_ref(), clear: .Some(0.0), place: platform.TexturePlace { slice } } }
+
+fn Renderer.record_still_cascade(renderer: Renderer, pass: platform.RenderPass, cascade: u64, first_part: u64, end_part: u64, lists: CascadeLists) needs { platform.Rt } {
+    if lists.still[cascade] is .Some(list) { renderer.model_draws.draw(pass, renderer.sun_shadows.view(cascade), list, true, model_renderer.DrawRange { first: first_part, end: end_part }) }
+}
+
+fn Renderer.record_moving_cascade(renderer: Renderer, pass: platform.RenderPass, cascade: u64, first_part: u64, end_part: u64, lists: CascadeLists) needs { platform.Rt } {
+    if lists.moving[cascade] is .Some(list) { renderer.draw_view(pass, renderer.sun_shadows.view(cascade), list, list, first_part, end_part) }
+}
+
+// The view of the sun for one cascade, with 0 as the nearest one.
+pub fn Renderer.sun_view(renderer: Renderer, cascade: u64 = 0) -> view camera.View { renderer.sun_shadows.view(cascade) }
+
+// The next frame draws the shadows of all still things again. The renderer notices each change of `instances` itself. So call it only when something still has changed that the game draws into the shadow passes.
+pub fn Renderer.renew_shadows(mut renderer: Renderer) { renderer.sun_shadows.renew_all() }
+
+// The next frame draws the shadows of the sun and of all lamps again. It is for a single picture, because no later one would bring them up to date.
+pub fn Renderer.renew_all_shadows(mut renderer: Renderer) {
+    renderer.renew_shadows()
+    renderer.lights.renew_shadows()
+}
+
+// The pass of one cascade, which holds the still models already. What the caller draws comes after them, and the caller ends the pass.
+// It gives nothing when the map of an older frame is still right. Everything that the caller has drawn into it then is still there too.
+pub fn Renderer.begin_shadow_pass(renderer: Renderer, prepared: PreparedFrame, cascade: u64) -> Option<platform.RenderPass> needs { platform.Rt } {
+    let .Some(open_pass) = prepared.shadow_passes[cascade] else { return .None }
+    let .Some(list) = prepared.data.lists.cascades.still[cascade] else { return .None }
+    let pass = open_pass.resume()
+    renderer.model_draws.draw(pass, renderer.sun_shadows.view(cascade), list, true, NO_DRAWS)
+    .Some(pass)
+}

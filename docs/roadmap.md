@@ -23,12 +23,13 @@ These files must compile without an edit. So every public call that they use kee
 
 ## Threads
 
-- Every core culls, sorts, writes instance rows and records commands. There is no thread for rendering, and none for the game. Only events of the window stay on the main thread, because macOS demands it.
+- All workers can cull, sort, write instance rows and record commands. Each stage divides its work when there is enough to share. A small job stays on the calling thread. Only events of the window stay on the main thread, because macOS demands it.
 - Parallel work goes through `std.tasks`. Only the entry of a program can provide `std.tasks.PoolTasks`, so each call that a normal frame of a game goes through asks for `std.tasks.Tasks` and hands it on. These are `App.present`, `App.present_scene`, `App.begin_scene_pass`, the calls between them, and the calls of `flat_renderer.Renderer` below them. `BLOOD_THREADS` sets the number of workers.
-- `App.draw`, `App.begin_frame`, `App.begin_scene` and `flat_renderer.Renderer.draw` do not ask for it, because files that nobody changes call them without it. They provide `std.tasks.Tasks.Deterministic` inside and record on one worker. They serve pictures for files and the studio. No other path does this: a frame of a game that silently records on one core is a fault.
+- `App.draw`, `App.begin_frame`, `App.begin_scene` and `flat_renderer.Renderer.draw` do not ask for it, because files that nobody changes call them without it. They provide `std.tasks.Tasks.Deterministic` inside and record on one worker. They serve pictures for files and the studio. A normal game frame keeps access to the pool even when a stage chooses to run on one worker.
+- The graph measures scene and output recording separately. The first recording supplies the timing for the next one. Fewer than 30 draws or less than three tasks of estimated work stay on the caller. Otherwise the graph uses the current draw count and the lowest cost per draw of the last five recordings to divide the work. See `render_graph/jobs.blood` for the sources and thresholds.
 - The picture does not depend on the number of workers. Each chunk writes to its own place, and the order of draws comes from the data, not from who finished first.
 - No worker waits for a lock in a frame. Each worker has its own upload memory.
-- A warm frame allocates nothing, on any worker.
+- A warm frame allocates nothing, on any worker. Blood 0.0.22 breaks this itself, and the engine cannot avoid it: each job that `std.tasks.par_for_chunks_mut` hands to a worker holds more than the 40 bytes of `std.rt.JOB_INLINE`, so `std.rt.pool_fork` takes memory for it with `malloc` and frees it after the job. The repair belongs into Blood. This is a known fault and no permission for other allocations. `std.perf.heap_allocs` does not count this memory, so a 0 in the profiler does not prove that a frame allocates nothing.
 
 ## Recording a frame
 
@@ -42,30 +43,62 @@ These files must compile without an edit. So every public call that they use kee
 
 - `flat_renderer` grows. There is no second renderer. A model without maps looks as it did.
 - People are drawn first into the surface targets, in a pass with the two old targets only: normal `Rgba16F` and tint `Rgba8`. Everything else follows with the new targets for material and motion. Their cleared value means "as before".
+- `flat_renderer_antialiasing.slang` joins the finished light with that of the frames before it, and brings it to the size of the window. It stands behind the scene pass, so glass, water and effects go through it too, and before the exposure, the lens and the film. The material target has a flag for what moves (`SURFACE_HAS_MOTION`) and one for what stands still (`SURFACE_STANDS_STILL`). Without both a pixel shows a person. There the shader looks at two places of the last picture, one for a person who stands still and one for a camera that follows, and takes more of the new frame. The light pass leaves the alpha of the light at 0, and what is drawn over it adds its cover. Light that is only added leaves no alpha, so the shader also compares the light with a copy from before the scene pass. Where something was drawn over the light, a pixel takes up to nine tenths of the new frame. Nothing else may write this alpha. Shining models have a pass of their own before the copy, because their motion is known.
+- What comes after the scene is one chain of pictures, in `finishing.blood`: the antialiasing, the exposure, the depth of field, the motion blur, the halo or the bloom, the table of the film and the output. Each pass takes the picture that the last one gave, and a part that is off has no pass and no textures. The exposure and the halo read the picture before the lens. The halo is on unless a game turns it off, and it keeps its look. A bloom takes its place when a game asks for one.
 - A slot of a shader has one owner. The table of slots stands here, and a new slot is added to it in the same commit.
-- The light has one file for each concern, so that several people can change it side by side. A new input goes into the struct and the `ARGS` of its own file, and no shader that lights a surface has to change.
+- The light has one file for each concern, so that several people can change it side by side. A new input is declared once, in its own file or in the header of its module, and no shader that lights a surface has to change.
+- The renderer is written in Slang. The app packs compiled Slang. Files marked with a star keep a Metal version for modules that still include it. Change both versions together.
 
 | Concern | File in `shaders/` | What it gives |
 |---|---|---|
-| What a surface is | `flat_renderer_surface.metal` | `SurfaceOutput` for the targets, `SurfacePoint` for the light, `read_surface`, `surface_point` |
-| How it answers to light | `flat_renderer_reflection.metal` | `ArrivingLight`, `ReflectedLight`, `add_light`, `gloss`, `fresnel` |
-| The sun and its shadow | `flat_renderer_sun.metal`, `shadows.metal` | `SunShadows`, `add_sun` |
-| Lamps and their shadows | `flat_renderer_lamps.metal`, `lighting.metal` | `Lamps`, `add_lamps` |
-| Light of the sky, and what the ground and the walls throw back | `flat_renderer_ambient.metal`, `skylight.metal` | `open_sky_at`, `open_sky_over`, `ambient_light`, `lamp_light_from_walls`, `mirrored_sky` |
-| The haze of the air | `flat_renderer_mist.metal` | `mist_kept`, `misted` |
-| The picture of the sky and the clouds | `flat_renderer_sky.metal`, `sky.metal` | `sky_behind`, `sky_with_sun` |
-| Rain and snow on a surface | `flat_renderer_weather.metal` | `weathered` |
-| Fog of war | `flat_renderer_fog.metal` | `fogged` |
-| The light and the flash of an instance | `flat_renderer_instance_light.metal` | `instance_light`, `with_instance_light` |
-| The sum | `flat_renderer_lighting.metal` | `Lighting`, `LIGHTING_ARGS`, `LIGHTING`, `lit_color` |
+| What a surface is | `flat_renderer_surface.slang`* | `SurfaceOutput` for the targets, `SurfacePoint` for the light, `read_surface`, `surface_point` |
+| How it answers to light | `flat_renderer_reflection.slang`* | `ArrivingLight`, `ReflectedLight`, `add_light`, `gloss`, `fresnel`. For a real material `diffuse_color`, `material_gloss`, `mirrored_share`, `all_bounces`, `mirrored_opening` |
+| The sun and its shadow | `flat_renderer_sun.slang`*, `shadows.slang`* | `add_sun`, `sunlight` |
+| Lamps and their shadows | `flat_renderer_lamps.slang`*, `lighting.slang`* | `add_lamps`, `lamps_in_glass`, `lamp_open`, `lamp_reflection` |
+| Light of the sky, and what the ground and the walls throw back | `flat_renderer_ambient.slang`*, `skylight.slang` | `open_sky_at`, `open_sky_over`, `ambient_light`, `lamp_light_from_walls`, `mirrored_sky`. For a real material `light_from_surroundings` |
+| What a point in the open sees around it, for real materials | `surroundings.slang`*, `environment_light.slang`, `flat_renderer_surroundings.slang` | `light_from`, `light_onto`, `reflectance_parts`, and the entry points that make what they read |
+| The haze of the air | `flat_renderer_mist.slang`* | `mist_kept`, `misted` |
+| The picture of the sky and the clouds | `flat_renderer_sky.slang`, `sky.slang`* | `sky_behind`, `sky_with_sun`, `sky_without_sun` |
+| Rain and snow on a surface | `flat_renderer_weather.slang` | `weathered` |
+| Fog of war | `flat_renderer_fog.slang`* | `fogged` |
+| The light and the flash of an instance | `flat_renderer_instance_light.slang` | `instance_light`, `with_instance_light` |
+| The sum | `flat_renderer_lighting.slang`* | `reflected_light`, `lit_color` |
+| What the maps of a material say | `materials.slang` | `placed_corner`, `base_color`, `bumped_normal`, `occlusion_roughness_metal`, `emission_of`, `transmission_of`, `steadied_roughness` |
+| What a material draws over the lit picture | `flat_renderer_materials.slang` | The entry points for its light, for what is blended, for glass and for the mask of its outline |
+| How far a pixel has moved | `flat_renderer_motion.slang` | `place_in_last_view`, `distance_of` |
+| The lens and the shutter | `flat_renderer_depth_of_field.slang`, `flat_renderer_motion_blur.slang`, `flat_renderer_halo.slang`, `flat_renderer_bloom.slang` | the passes of `DepthOfFieldPasses`, `MotionBlurPasses`, `HaloPass` and `BloomPasses` |
+| The film | `flat_renderer_film.slang`, `flat_renderer_tone_curves.slang` | the passes of `FilmPasses`, `fits`, `agx`, `aces` |
+| The exposure | `flat_renderer_exposure.slang`, `flat_renderer_histogram.slang` | the passes of `AutoExposure`, `exposure_for` |
+
+### Materials
+
+A model of version 3 of `docs/model_format.md` has real materials. Its surface goes into the same targets as the others, with the flag `SURFACE_HAS_MATERIAL` in the alpha of the material target. With the flag a surface follows "Physically Based Rendering in Filament", and without it nothing has changed. The calls are in `modules/rendering/model_renderer/materials.blood` and `material_draws.blood`.
+
+- Each draw binds its material directly, and there is no argument buffer. A worker binds only the textures of what it draws, no encoder has to name the textures of a whole group with `useResource`, and Vulkan can do the same.
+- A range of indices with a material costs at the most one pipeline, one cull mode, one offset into the numbers of its group, two samplers, one draw, and these textures: 4 for the surface, 1 for a mask in a shadow map or an outline, 2 for its own light, 5 for what is blended, 6 for glass. What the range before it has bound already is not bound again. Solid ranges that follow each other are one draw in a shadow map.
+- The light of a material needs no target. The ranges that have some are drawn a second time in the scene pass, where the light of the instances is added too. It counts as a share of `glow_strength`, like the glow of a model without materials.
+- Alpha mode `Mask` cuts out in the surface, in all shadow maps and in the outline. `Blend` and glass throw no shadow, like the panes of the older models.
+- What is blended goes from back to front by model, and not by range. A surface with two sides draws its back first.
+- Glass is drawn over what is behind it: one draw gives that the colour of the glass, and one adds what the glass reflects. Glass without a colour needs only the second. Slang cannot give Metal a blend with one factor for each colour, so it takes two.
+- Rough glass reads the mip levels of the light, which `RenderTargets.blurred_light` shows without the largest one. Only a frame with such glass makes them before the scene pass, and it draws the lights of the models in the pass `lights` before that. Glass behind rough glass is missing in what the front one blurs.
+- An opaque surface always reflects 4 % from above, or its own colour if it is a metal. The targets have no room for `KHR_materials_ior` and `KHR_materials_specular`. Only what is blended and glass use them.
+
+### Light from the surroundings
+
+A surface with a real material mirrors the sky and the ground. `modules/rendering/environment_light` filters a cube map and knows no sky, and `flat_renderer/surroundings.blood` draws the sky into it.
+
+- `sky_without_sun` in `flat_renderer_sky.slang` is the only place where the light from the surroundings gets the sky from. Who gives the sky a new input also adds it to the inputs in `Renderer.plan_surroundings`. Without that the light stays as it was when the sky changes.
+- One sky takes five frames: the six faces of 256 texels with the light on matt surfaces, then the rougher levels. The last result is on the screen until the next one is complete. The first result comes in one frame, and so does that of `Renderer.draw`. With clouds the sky changes in each frame, so one result follows the other. A sky that stands still costs nothing, and neither does a game without a real material.
+- The 24 directions of `skylight` still say how much of the sky a place sees. That share darkens the light on matt surfaces and, after Lagarde and de Rousiers, what is mirrored. A mirror in a room shows the sky dimmed, but not the walls.
+- The sun and the lamps are not in the cube map. They light each surface by themselves, and `all_bounces` gives them the light that a single bounce loses.
 
 ### Slots of the shaders
 
-These tables hold every slot of `shaders/`. There is no compute shader yet, so no slot for compute is in use. No sampler has a slot either: each stands in its shader as a `constexpr sampler`.
+These tables hold every slot of `shaders/`. On Metal only the samplers of the materials have a slot. Each other one stands in its shader as a `constexpr sampler`.
 
-One function can have 31 buffers, 128 textures and 16 samplers, and a `constexpr sampler` counts too (Apple, Metal Feature Set Tables, October 2026, page 6). The light pass has 2 of them, and the textured transparent models have 3.
+One function can have 31 buffers, 128 textures and 16 samplers, and a `constexpr sampler` counts too (Apple, Metal Feature Set Tables, October 2026, page 6). The light pass has 4 of them, the textured transparent models have 5, and glass has 6.
 
-A number below 10 belongs to the shader file, so two files use it for different things. From 10 on a number means the same in each file, but for vertex buffer 10. A slot stays bound until the pass ends. So `line_renderer`, which takes the fragment buffers 1 to 3, hides the sky and the settings from a lake or rain that is drawn after it in the same pass. Draw lines last. Who holds the `PreparedFrame` can also call `flat_renderer.Renderer.bind_lighting` after them.
+A number below 10 belongs to the shader file, so two files use it for different things. From 10 on a number means the same in each file, but for vertex buffer 10. A slot stays bound until the pass ends. So `line_renderer`, which takes the fragment buffers 1 to 3, hides the sky from a lake or rain that is drawn after it in the same pass. Draw lines last. Who holds the `PreparedFrame` can also call `flat_renderer.Renderer.bind_lighting` after them.
 
 Vertex buffers:
 
@@ -85,9 +118,10 @@ Vertex buffers:
 | 2 | Patches of the ground | `landscape_view` | `landscape_ground` |
 | 2 to 8 | Corners, instances, visible instances, tints, bones, panes, texture coordinates | `model_renderer` | `model_renderer`, `model_pictures`, `flat_renderer`, `flat_renderer_outlines` |
 | 2 to 6 | Corners, characters, visible characters, colours, bones | `character_renderer` | `character_renderer` |
-| 3 | Size of the output | `flat_renderer` | `flat_renderer_outlines` |
 | 9, 10 | Outlines, the outline of each instance | `model_renderer` | `flat_renderer_outlines` |
 | 10 | The ground | `landscape_view` | `landscape_ground` |
+| 17 | Normals, tangents and second texture coordinates of the materials | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
+| 29 | Size of the output | `flat_renderer` | `flat_renderer_outlines` |
 
 Vertex textures:
 
@@ -106,54 +140,125 @@ Fragment buffers:
 | 1 | Colours of the sky | `skylight` | `flat_renderer`, `skylight`, `lake`, `falling_weather` |
 | 1 | Decals | `flat_renderer` | `flat_renderer` |
 | 1, 2, 3 | Lines, style, colours | `line_renderer` | `line_renderer` |
-| 2 | Settings of the picture | `flat_renderer` | `flat_renderer`, `lake`, `falling_weather` |
 | 2 | Views of the sky light | `skylight` | `skylight` |
-| 3 | Size of the output | `flat_renderer` | `flat_renderer`, `flat_renderer_outlines` |
 | 3 | The lake | `water_view` | `lake` |
 | 3 | Colour of rain or snow | `weather_view` | `falling_weather` |
 | 3 | Light and colours | `portrait` | `portrait` |
-| 4 | Exposure | `flat_renderer` | `flat_renderer_exposure` |
+| 4 | Exposure | `flat_renderer` | `flat_renderer_exposure`, `flat_renderer_histogram` |
+| 4 | The share of the smaller picture | `flat_renderer` | `flat_renderer_bloom` |
+| 5 | The way of the eye since the last frame, the share of the new one | `flat_renderer` | `flat_renderer_antialiasing` |
+| 5 | Counts of the histogram | `flat_renderer` | `flat_renderer_histogram` |
+| 6 | The shutter | `flat_renderer` | `flat_renderer_motion_blur` |
+| 7 | The lens | `flat_renderer` | `flat_renderer_depth_of_field` |
+| 6, 7 | What the film does with the colours, the table of a game | `flat_renderer` | `flat_renderer_film`, for its table |
+| 8 | Vignette and grain | `flat_renderer` | `flat_renderer_film`, for the output |
 | 9 | Outlines | `model_renderer` | `flat_renderer_outlines` |
 | 10 | The ground | `landscape_view` | `landscape_ground` |
-| 12 | Shadow of the sun | `shadows` | `flat_renderer`, `lake` |
-| 13 | Lamps | `lighting` | `flat_renderer` |
+| 11 | Settings of the picture | `flat_renderer` | `flat_renderer`, `flat_renderer_film`, `lake`, `falling_weather` |
+| 13 | The clusters of the lamps | `lighting` | `flat_renderer` |
 | 14, 15 | Fog of war, its levels | `flat_renderer` | `flat_renderer`, `lake`, `falling_weather` |
+| 16 | Numbers of a material | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
+| 18 | Cascades of the sun | `shadows` | `flat_renderer`, `lake` |
+| 20, 21, 22 | Lamps, the list of each cluster, the shadow tiles of the lamps | `lighting` | `flat_renderer` |
+| 23 | Light from the surroundings on a matt surface | `environment_light` | `surroundings`, for `flat_renderer` |
+| 24 | The face of the cube map that is drawn | `flat_renderer` | `flat_renderer_surroundings` |
+| 29 | Size of the output | `flat_renderer` | `flat_renderer`, `flat_renderer_outlines`, `flat_renderer_antialiasing`, `flat_renderer_depth_of_field`, `flat_renderer_motion_blur`, `flat_renderer_bloom`, `flat_renderer_film` |
 
 Fragment textures:
 
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
 | 0, 1, 2, 4 | Depth, normal, tint, material of the surfaces | `flat_renderer` | `flat_renderer_surface`, for the light pass |
-| 3 | Light of the sky | `flat_renderer` | `flat_renderer`, for the light pass |
+| 3 | Light of the sky | `flat_renderer` | `flat_renderer_ambient`, for the light pass |
 | 0, 1, 2 | Depth, normal, picture of a decal | `flat_renderer` | `flat_renderer`, for decals |
 | 0, 1, 2 | Depth, normal, depth maps of the sky | `skylight` | `skylight` |
-| 0, 1, 2 | Light, halo, exposure | `flat_renderer` | `flat_renderer`, for halo and output |
-| 0, 1 | Light, last exposure | `flat_renderer` | `flat_renderer_exposure` |
+| 0 to 3 | Light, halo or bloom, exposure, table of the film | `flat_renderer` | `flat_renderer_film` |
+| 0 | Light with its mip levels | `flat_renderer` | `flat_renderer_halo` |
+| 0, 1 | Light or the size itself, the next smaller size | `flat_renderer` | `flat_renderer_bloom` |
+| 0 to 3 | Depth, picture, far and near blur | `flat_renderer` | `flat_renderer_depth_of_field`, for the first and the last pass |
+| 0, 1 | Half picture or tiles, tiles around the pixel | `flat_renderer` | `flat_renderer_depth_of_field`, for the passes between them |
+| 0, 1 | Gathered far and near light | `flat_renderer` | `flat_renderer_depth_of_field`, for the median |
+| 0, 2, 4 | Depth, motion, material | `flat_renderer` | `flat_renderer_motion_blur`, for the ways |
+| 0, 1, 2 | Ways, longest ways of the tiles, picture | `flat_renderer` | `flat_renderer_motion_blur` |
+| 0, 1 | Light, last exposure | `flat_renderer` | `flat_renderer_exposure`, `flat_renderer_histogram` |
+| 0 to 5 | Depth, light, motion, last picture, material, light before the effects | `flat_renderer` | `flat_renderer_antialiasing` |
 | 0, 1, 2 | Mask, depth of the mask, depth of the scene | `flat_renderer` | `flat_renderer_outlines` |
 | 0 | Colour texture of a model | `model_renderer` | `model_renderer`, `model_pictures`, `flat_renderer` |
 | 0 | Large picture of a model | `flat_renderer` | `model_pictures` |
 | 0 | Colours of the ground | `landscape_view` | `landscape_ground` |
 | 0 to 3 | Glyphs, grain, picture, glyphs as distances | `game_ui` | `ui` |
 | 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
-| 15, 17 | Static and moving shadows of the sun | `shadows` | `flat_renderer`, `lake` |
-| 19 | Shadows of the lamps | `lighting` | `flat_renderer` |
+| 19, 36 | Still and moving shadows of the lamps, with a layer for each page of tiles | `lighting` | `flat_renderer` |
 | 20 | Exposure of the last frame | `flat_renderer` | `flat_renderer` |
+| 24 to 29 | Maps of a material: base colour, normal, surface, occlusion, emission, transmission | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
+| 30 | Smaller mip levels of the light, behind rough glass | `model_renderer`, bound by `flat_renderer` | `flat_renderer_materials` |
+| 32, 33 | Still and moving shadows of the sun, with a layer for each cascade | `shadows` | `flat_renderer`, `lake` |
+| 40, 41 | What a surface mirrors of its surroundings, the table of its reflectance | `environment_light` | `surroundings`, for `flat_renderer` |
+
+Compute buffers:
+
+| Slot | What | Owner | Files in `shaders/` |
+|---|---|---|---|
+| 0 | What one dispatch computes | `environment_light` | `environment_light` |
+| 1 | Light on a matt surface, written | `environment_light` | `environment_light` |
+| 5 | Counts of the histogram | `flat_renderer` | `flat_renderer_histogram` |
+
+Compute textures:
+
+| Slot | What | Owner | Files in `shaders/` |
+|---|---|---|---|
+| 0 | Light | `flat_renderer` | `flat_renderer_histogram` |
+| 0 | One mip level of what is mirrored, or the table, written | `environment_light` | `environment_light` |
+| 1 | The sky in a cube map | `environment_light` | `environment_light` |
+
+Targets of the pass that a fragment shader reads. The number is that of the target. What overlaps in such a pass needs an order, which Vulkan does not keep by itself. See "What works on one target only".
+
+| Slot | What | Owner | Files in `shaders/` |
+|---|---|---|---|
+| 0 | Tint of the surfaces | `flat_renderer` | `flat_renderer`, for decals |
+| 0 | The picture behind the interface | `game_ui` | `ui` |
+
+Samplers of `samplers.slang`. They have a slot on Vulkan only, where the pipeline holds each as an immutable sampler. All clamp to the edge, but for the last one:
+
+| Slot | What | Filter |
+|---|---|---|
+| 8 | Shadow maps | Linear, compares with greater or equal |
+| 9 | Depths without a filter | Nearest |
+| 10 | Pictures without mip levels | Linear |
+| 11 | Pictures and cube maps with mip levels | Linear, also between the levels |
+| 12 | Decals | As 11, with an anisotropy of 8 |
+| 13 | Colour textures of models | As 12, and repeats |
+
+Samplers with a slot on both targets, which a draw binds:
+
+| Slot | What | Owner | Files in `shaders/` |
+|---|---|---|---|
+| 0, 1 | The two ways in which the maps of a material end at their edges. Linear, with an anisotropy of 8 | `model_renderer` | `materials`, for `model_renderer` and `flat_renderer_materials` |
 
 The game picks the numbers for `fog_of_war_view.FanRenderer`, `water_view.Surface`, `water_view.FlowMarks`, `plants_view.TreeRenderer` and `plants_view.InstanceStreamer`. The shaders of `samples/studio` take fragment buffers 0 and 1 and fragment textures 0 to 2.
 
-These ranges are reserved, with the same numbers for vertex, fragment and compute. Nothing uses them yet. What has a slot today keeps it until its owner moves it. The sizes of the ranges have no source: each has some room to grow.
+The sky uses these slots when a game supplies an atmosphere.
+
+| Stage | Buffers | Textures |
+|---|---|---|
+| Atmosphere compute | View 0, sky colors 1, air 25 | Output 0, volume output 1, multiple scattering 2, sky 48, transmittance 50 |
+| Stars and moon | View 0, stars 2, night 3, air 25 | Transmittance 50, moon 51, cloud view 59 |
+| Cloud compute | View 0, wind, motion and sampling 2, air 25 | Noise output 0, map output 1, noise 2, weather 3, previous clouds 4, sky 48 |
+| Lighting and scene | Air 25 | Sky 48, haze 49, transmittance 50, cloud shadows 58, cloud view 59 |
+
+These ranges are reserved, with the same numbers for vertex, fragment and compute. The materials use theirs, all but texture 31, and of those for probes the light from the surroundings uses buffers 23 and 24 and textures 40 and 41. What has a slot today keeps it until its owner moves it. The sizes of the ranges have no source: each has some room to grow.
 
 | For | Buffers | Textures | Samplers |
 |---|---|---|---|
 | Materials | 16, 17 | 24 to 31 | 0, 1 |
-| Cascades | 18, 19 | 32 to 35 | 2 |
-| Clustered lamps | 20 to 22 | 36 to 39 | 3 |
+| Cascades, beside the slots above | 19 | 34, 35 | 2 |
+| Clustered lamps, beside the slots above | | 37 to 39 | 3 |
 | Probes | 23, 24 | 40 to 47 | 4 |
-| Atmosphere | 25 | 48 to 51 | 5 |
+| Atmosphere | 25 | 48 to 51, 58, 59 | 5 |
 | Fog volumes | 26, 27 | 52 to 55 | 6 |
 | Ambient occlusion | 28 | 56, 57 | 7 |
 
-Buffers 11, 29 and 30 and the textures 21 to 23 and from 58 on are free. Samplers 8 to 15 stay without a slot, as room for the `constexpr` ones.
+Buffer 30 and the textures 21 to 23 and from 60 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
 
 ## The editor
 
@@ -175,13 +280,15 @@ One line cannot do all of this, because Blood has no trait objects and a method 
 
 ## Shaders
 
-New shaders are written in Slang, in `shaders/NAME.slang`. `shader_library` gives Metal its text and Vulkan its SPIR-V. A `.metal` file loads by the same calls as before, and `character_renderer.metal` stays one. `area_fill.slang` is the smallest example.
+New shaders are written in Slang, in `shaders/NAME.slang`. `shader_library` gives Metal its text and Vulkan its SPIR-V. A `.metal` file loads by the same calls as before, and `character_renderer.metal` stays one. `area_fill.slang` is the smallest example, and `flat_renderer.slang` the largest.
 
 ### A file
 
-- `Shaders.precompile`, `library` and `enable_reload` take a name without its ending. The first folder that has a file of this name decides, so a file of the game wins. If one folder has both, the `.slang` file wins, and the `.metal` file serves only a start that has neither `slangc` nor the text in the cache. `Shaders.spirv(name, entry_point)` gives the bytes for Vulkan.
+- `Shaders.precompile`, `library` and `enable_reload` take a name without its ending. The first folder that has a file of this name decides, so a file of the game wins. If one folder has both, the `.slang` file wins. `Shaders.spirv(name, entry_point)` gives the bytes for Vulkan.
 - A file names each engine file that it uses with `#include "camera.slang"`, at the start of a row. The library puts the text there, and only once. `slangc` itself finds no file: it runs in an empty folder, because the cache and the reload would not see a change of what it reads. So an `import` of a file, or an `#include` with a blank in front of it, is an error. The shared files of `Shaders.open` go only before `.metal` files.
 - An entry point has `[shader("vertex")]`, `[shader("fragment")]` or `[shader("compute")]` in front of it. The library compiles each one alone. A pipeline finds it by its plain name, also when two of them have helpers of the same name.
+- `samplers.slang` has a function for each way to read a texture with a filter. A new sampler goes there. `fullscreen.slang` has `full_vs`, the triangle over the whole picture. It stands alone, because each file that includes an entry point compiles it.
+- Every `.slang` file but two has a twin in Metal, and who changes one changes the other too. `samplers` and `fullscreen` have none, because each `.metal` file holds its own samplers, and `camera.metal` holds `full_vs`. `sky.metal` and `models.metal` also hold `is_sheltered` and `skinned`, which no Slang shader needs yet.
 - The structs of Blood come through `platform.ShaderHeader`. Its field `slang` stands before the `.slang` file, and `text` before the `.metal` file. Both take `platform.shader_struct<T>()`. The library checks the size of each struct again in the Metal text. No struct of `ShaderData` has a gap, so an equal size means equal places.
 - Write helpers as `[ForceInline]`. Without it Slang puts all slots into a struct in the memory of the thread.
 - Use `SV_VulkanVertexID` and `SV_VulkanInstanceID`. They count as `[[vertex_id]]` and `[[instance_id]]` do. `SV_InstanceID` leaves out the first instance of the draw.
@@ -194,19 +301,25 @@ A slot is declared at the level of the file, never on a parameter of an entry po
 |---|---|---|---|
 | Constants | `platform.slang_constants("View", "view", 0)` writes `[[vk::binding(0, 0)]] ConstantBuffer<View> view : register(b0);` | `buffer(0)` | set 0 |
 | Rows | `platform.slang_buffer("Line", "lines", 1)` writes `[[vk::binding(1, 0)]] StructuredBuffer<Line> lines : register(t1);` | `buffer(1)` | set 0 |
-| Texture | `[[vk::binding(2, 1)]] Texture2D<float4> tints : register(t2);` | `texture(2)` | set 1 |
-| Depth map | `[[vk::binding(3, 1)]] DepthTexture2D sun_map : register(t3);` | `texture(3)`, as `depth2d` | set 1 |
-| Sampler | `[[vk::binding(0, 2)]] SamplerState smooth : register(s0);` | `sampler(0)`, which `platform` does not bind | set 2 |
+| Texture | `platform.slang_texture("Texture2D<float4>", "tints", 2)` writes `[[vk::binding(2, 1)]] Texture2D<float4> tints : register(t2);` | `texture(2)` | set 1 |
+| Depth map | `platform.slang_texture("DepthTexture2D", "sun_map", 3)` writes `[[vk::binding(3, 1)]] DepthTexture2D sun_map : register(t3);` | `texture(3)`, as `depth2d` | set 1 |
+| Sampler | `platform.slang_sampler("SamplerState", "smooth", 0)` writes `[[vk::binding(0, 2)]] SamplerState smooth : register(s0);` | `sampler(0)`, with `RenderPass.set_fragment_sampler` | set 2 |
+| Target of the pass | `[[vk::input_attachment_index(0)]] [[vk::binding(0, 3)]] SubpassInput<float4> tint_below;` | `color(0)` | set 3 |
 
+- The header writes a slot whose number is a constant of the module. A texture that `shader_library.begin_fullscreen_pass` binds by its order has no such constant, so its slot stands in the `.slang` file itself.
 - Without `register` Metal takes any free number and nothing says so. Without `vk::binding` the compiler stops with an error.
-- A storage texture (`RWTexture2D`, `WTexture2D`) ignores every number on Metal. It takes the first free texture number in the order of the declarations. Look at the Metal text in the cache before you bind one.
+- A storage texture (`RWTexture2D`, `WTexture2D`) ignores every number on Metal. It takes the first free texture number in the order of the declarations. Every texture of the whole file counts, also those that the entry point does not use, so a new texture anywhere changes the number. In a file with many of them write into a buffer, or use a fullscreen pass. Look at the Metal text in the cache before you bind one.
 - Two things in one slot of one entry point stop the compiler of Metal. Nothing finds them for Vulkan.
+- Metal counts the slots of the vertex shader and those of the fragment shader apart, and Vulkan does not. So in one pipeline a number of a buffer, or of a texture, means the same thing in both shaders. If the vertex shader has its corners in buffer 2, the fragment shader cannot have constants there: Vulkan could not make the pipeline. Nothing finds this, because `spirv-val` sees one entry point at a time.
+- The pipelines of `flat_renderer` that draw models also keep this rule for their buffers among each other, so one layout can serve them all.
+- Two shaders that are still in Metal break the rule, and need another number for the vertex buffer when they move to Slang: `lake` has its corners in buffer 1, and `falling_weather` its rain or snow. In both the fragment shader has the colours of the sky there.
 
 ### Layouts
 
 - Structs of Blood lie equally on both targets, because SPIR-V is made with `-fvk-use-scalar-layout`. The Vulkan device needs `scalarBlockLayout`, and `spirv-val` needs `--scalar-block-layout`.
 - Never put a `float3` into a constant buffer: the next field lies at 16 on Metal and at 12 on Vulkan. `ShaderData` refuses it.
 - Write a matrix as `float4 name[4]`, as the headers do.
+- Give a row of several words a struct, such as `VertexWords` in `models.slang`. With a buffer of `uint` and an index `first + 3` the graphics card adds in 32 bits for each read, and the code of a vertex shader grows by a sixth.
 
 ### What works on one target only
 
@@ -216,8 +329,8 @@ These come from trials with Slang 2026.24.2 on an M5. SPIR-V was checked with `s
 |---|---|---|
 | `AppendStructuredBuffer` | Binds the wrong buffers without a word | `RWStructuredBuffer` and an `Atomic<uint>` in the arguments of the draw |
 | Size of a compute group | The Metal text does not hold it, and `ComputePipeline.threads_per_group` gives another one | The caller passes the numbers of `[numthreads]` |
-| Samplers in the shader | `SamplerState { Filter = ... }` is refused | `__target_switch` with `__requirePrelude("constexpr sampler ...;")` and `__intrinsic_asm "$0.sample_compare(name, $1, $2)"` for Metal |
-| `Gather` on a `DepthTexture2D` | Does not compile | `__intrinsic_asm "$0.gather(name, $1)"` for Metal |
+| Samplers in the shader | `SamplerState { Filter = ... }` is refused | `__target_switch` with `__requirePrelude("constexpr sampler ...;")` and `__intrinsic_asm "$0.sample_compare(name, $1, $2)"` for Metal, as `samplers.slang` does |
+| `Gather` on a `DepthTexture2D` or a `DepthTexture2DArray` | Does not compile | `__intrinsic_asm "$0.gather(name, $1)"` for Metal. On an array the layer follows as `uint($2)`, in `sample_compare` too |
 | `Texture2D all[]`, `ResourceDescriptorHeap` | Does not compile | `DescriptorHandle<Texture2D<float4>>` in the rows of a buffer, 8 bytes on both targets |
 | `RayDesc` beside a `DescriptorHandle` | Does not compile | Declare the struct with `__requirePrelude` |
 | `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH` | Ignored without a word | `accept_any_intersection(true)` in a function for Metal |
@@ -225,7 +338,16 @@ These come from trials with Slang 2026.24.2 on an M5. SPIR-V was checked with `s
 | `WaveMatch`, `WaveMultiPrefixSum`, `WaveActiveAllEqual`, `WaveClusteredSum`, `[WaveSize]` | Missing | Other wave calls work |
 | `AllMemoryBarrier`, `DeviceMemoryBarrier` | Each thread of the group must reach it | Never inside of a branch |
 | `SubpassInput<uint>` | Works, but its SPIR-V is not valid | `SubpassInput<uint4>`, at the level of the file |
+| Reading a target where fragments overlap | Each fragment sees what the one before it wrote, also inside of one draw | On Vulkan one of the three ways below |
 | `[SpecializationConstant]` | `platform` cannot load such a function yet | |
+
+Vulkan promises no order between fragments that read their own target. Two decals that overlap can both read the old tint, so one of them is missing there and can flicker. The backend needs one of these:
+
+- `VK_EXT_rasterization_order_attachment_access`, with `VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT` in the pipeline. Then each fragment sees what the earlier ones wrote, and no barrier is needed (Khronos, proposal of this extension). It is optional, so the device has to be asked.
+- `VK_EXT_fragment_shader_interlock`. It orders only what the shader does between its two calls, and the target is written after the shader. So the target must become a storage texture that the shader reads and writes itself.
+- A barrier for the target in front of each draw that overlaps an earlier one. No barrier can stand inside of a draw, and `Decals.draw` puts all decals with the same picture into one, so it would have to split them.
+
+Fixed blending keeps the order by itself, but it changes the picture: the decals blend in linear light, and the target holds sRGB.
 
 A storage texture that a shader only writes is a `WTexture2D` with `.Store` and a `[format("rgba16f")]`. An `RWTexture2D` costs a fence at each write on Metal.
 
@@ -233,14 +355,25 @@ A storage texture that a shader only writes is a `WTexture2D` with `.Store` and 
 
 - The engine is checked with Slang 2026.24.2. `shader_library` takes `slangc` from `SLANGC`, then from the `PATH`, then from `~/.local/slang/bin`.
 - What it writes lies in `~/Library/Caches/hemoglobine/shaders`, under a hash of the options, the entry point and the whole source, the version of `slangc`, and a hash of the content. A damaged file does not fit its name, so it is compiled again. Any number of programs can use the folder at once. If it cannot be written, each start compiles again. It is safe to delete, and nothing cleans it.
-- Without `slangc` the cache answers for each source that it knows. For another one the `.metal` file beside it serves, and without such a file `Shaders.library` fails and says what to install. Packing does not put the compiled text into an app yet. Until it does, each `.slang` file that an app for another Mac needs keeps a `.metal` file beside it that draws the same, as `area_fill` does.
+- Without `slangc` the cache answers for each source that it knows. For another one `Shaders.library` fails and says what to install.
 - An error names the `.slang` file and its row, also when the compiler of Metal finds it. A running game keeps its last good shader.
 - A reload waits for `slangc` in the frame, for 10 seconds at most. Then the shader has an error. `platform.run_program` takes the limit.
 - The ways around in the table use calls that are internal to Slang. Check them again before you take another version.
 
+### In an app
+
+Another Mac has neither `slangc` nor the cache, so an app holds the compiled text of its Slang shaders. No `.slang` file needs a `.metal` file beside it.
+
+- `tools/app.sh` and the task `make_app` start the program once inside of the new app, with `--pack-shaders`, if the app holds a `.slang` file. Only the program knows the whole source, because the structs come from its Blood code. `App.new` then starts no game: it opens no window, no GPU and no sound, writes the texts into the folder `compiled_shaders` beside the other files of the app, and ends the program with 0. If a shader does not compile, the program says why and ends with 1, and there is no app. There is none either if the folder is missing after the run, because a program that does not know the word can end with 0 too. Packing needs `slangc` or its cache. Outside of an app `--pack-shaders` is an error.
+- `Shaders.pack(names, folder, target)` writes, and `Shaders.use_packed(folder)` reads. An app looks into its own folder first, then for `slangc`.
+- A file is called `KEY-HASH.metal`. `KEY` is the hash of the options, the entry point and the whole source, as in the cache, and `HASH` is the hash of the content. So a text that does not fit the program or the `.slang` file, or that is damaged, is never used. The app keeps its `.slang` files, because the library needs them to find the key.
+- `KEY-HASH.spv` is SPIR-V in the same folder. `Shaders.pack` writes it for the target `.SpirV`, and `Shaders.spirv` reads it. `--pack-shaders` writes only Metal until there is a Vulkan app.
+- Packing knows the shaders of `App.new` and those in `AppConfig.shader_files`. A game that gives another `.slang` file to `Shaders.precompile` later names it in `shader_files` too.
+- `--pack-shaders` does not run the compiler of Metal. A fault that only that compiler finds shows at the first start, as before.
+
 ## Names of shared files
 
-One worker at a time changes these, in the order of the plan: `docs/modules.md`, `package.blood`, `workspace.blood`, `modules/foundation/platform/{metal,objc_rt}.blood`, `modules/rendering/flat_renderer/renderer.blood`, `shaders/flat_renderer*.metal`, `modules/sound/game_audio/player.blood`, `apps/game_editor/{root,state,panel}.blood`.
+One worker at a time changes these, in the order of the plan: `docs/modules.md`, `package.blood`, `workspace.blood`, `modules/foundation/platform/{metal,objc_rt}.blood`, `modules/rendering/flat_renderer/renderer.blood`, `shaders/flat_renderer*.{slang,metal}`, `modules/sound/game_audio/player.blood`, `apps/game_editor/{root,state,panel}.blood`.
 
 An iteration that adds a module or a dependency writes the needed rows for `docs/modules.md` into its commit message. The person who merges puts them into the tables.
 

@@ -1,6 +1,6 @@
 namespace models
 
-// Must match `body_point` in `shaders/models.metal`.
+// Must match `VertexWords` and `body_point` in `shaders/models.slang`.
 
 pub const VERTEX_STRIDE: u64 = 9
 
@@ -32,10 +32,20 @@ pub struct Model {
     pub texture_files: Vec<str> = []
     pub texture_ranges: Vec<TextureRange> = []
     pub texture_coordinates: Vec<f32> = []
+    // Everything from here on is empty in a model of version 2 of the file, whose look is in `tints` and the textures alone.
+    pub materials: Vec<Material> = []
+    pub material_ranges: Vec<MaterialRange> = []
+    // The files of all maps.
+    pub pictures: Vec<str> = []
+    // Two words for each vertex: a finer normal, and the tangent with the side of the bitangent. docs/model_format.md has their layout.
+    pub tangent_frames: Vec<u32> = []
+    // Only if a map needs it.
+    pub second_texture_coordinates: Vec<f32> = []
 }
 
 pub fn Model.vertex_count(solid: Model) -> u64 { solid.vertices.len() / VERTEX_STRIDE }
-pub fn Model.has_textures(model: Model) -> bool { model.texture_files.len() > 0 }
+// Such a model has texture coordinates and texture ranges. If no material has a base colour texture, all of it is in the ranges without one.
+pub fn Model.has_textures(model: Model) -> bool { model.texture_ranges.len() > 0 }
 // Each level of detail has this many texture ranges in a row, and the first of them has no texture.
 pub fn Model.ranges_per_lod(model: Model) -> u64 { model.texture_files.len() + 1 }
 pub fn Model.longest_side(solid: Model) -> f32 { std.f32.max(solid.bounds_max.x - solid.bounds_min.x, std.f32.max(solid.bounds_max.y - solid.bounds_min.y, solid.bounds_max.z - solid.bounds_min.z)) }
@@ -51,17 +61,17 @@ pub fn vertex_position(verts: [u32], i: u32) -> math.Vec3 {
     math.Vec3.new(std.f32.from_bits(verts[o]), std.f32.from_bits(verts[o + 1]), std.f32.from_bits(verts[o + 2]))
 }
 
-priv struct ByteReader { data: Vec<u8>, offset: u64 }
-priv fn ByteReader.read_i32(mut bytes: ByteReader) -> i32 {
+struct ByteReader { data: Vec<u8>, offset: u64 }
+fn ByteReader.read_i32(mut bytes: ByteReader) -> i32 {
     bytes.offset += 4
     std.bytes.load_i32_le(bytes.data, bytes.offset - 4)
 }
-priv fn ByteReader.read_count(mut bytes: ByteReader) -> u64 { std.num.max(bytes.read_i32(), 0).to_u64() }
-priv fn ByteReader.read_f32(mut bytes: ByteReader) -> f32 {
+fn ByteReader.read_count(mut bytes: ByteReader) -> u64 { std.num.max(bytes.read_i32(), 0).to_u64() }
+fn ByteReader.read_f32(mut bytes: ByteReader) -> f32 {
     bytes.offset += 4
     std.f32.from_bits(std.bytes.load_u32_le(bytes.data, bytes.offset - 4))
 }
-priv fn ByteReader.read_vec3(mut bytes: ByteReader) -> math.Vec3 {
+fn ByteReader.read_vec3(mut bytes: ByteReader) -> math.Vec3 {
     let x = bytes.read_f32()
     let y = bytes.read_f32()
     math.Vec3.new(x, y, bytes.read_f32())
@@ -76,7 +86,7 @@ priv fn resolve_lod_end(x: f32, gone: f32) -> f32 { if x <= 0.0 || x > gone { go
 priv fn has_tag(d: [u8], at: u64, tag: [u8; 4]) -> bool { at + 8 <= d.len() && d[at] == tag[0] && d[at + 1] == tag[1] && d[at + 2] == tag[2] && d[at + 3] == tag[3] }
 
 priv fn decompress(file: [u8]) -> Option<Vec<u8>> {
-    if file.len() < 80 || file[0] != 66 || file[1] != 79 || file[2] != 68 || file[3] != 50 { return .None }
+    if file.len() < 80 || file[0] != 66 || file[1] != 79 || file[2] != 68 || file[3] != 50 && file[3] != 51 { return .None }
     let size = std.bytes.load_u32_le(file, 68).to_u64()
     let options = std.compress.deflate.Options { max_out: size + 64, size_hint: size }
     let .Some(raw) = (try std.compress.deflate.inflate_zlib(file[72..], options)).ok() else { return .None }
@@ -171,6 +181,9 @@ pub fn Model.decode(name: str, file: [u8], share: f32) -> Option<Model> {
     let texture_files: Vec<str> = []
     let texture_ranges: Vec<TextureRange> = []
     let texture_coordinates: Vec<f32> = []
+    let section = MaterialSection { pictures: [], materials: [], ranges: [] }
+    let tangent_frames: Vec<u32> = []
+    let second_texture_coordinates: Vec<f32> = []
     if bytes.offset + 4 <= size {
         let groups = bytes.read_count()
         for _ in 0..groups {
@@ -226,6 +239,35 @@ pub fn Model.decode(name: str, file: [u8], share: f32) -> Option<Model> {
             texture_coordinates.reserve(nv * 2)
             for _ in 0..nv * 2 { texture_coordinates.push(bytes.read_f32()) }
         }
+        if has_tag(bytes.data, bytes.offset, [77, 65, 84, 83]) {
+            bytes.offset += 4
+            section = bytes.read_material_section(levels)?
+        }
+        if has_tag(bytes.data, bytes.offset, [84, 65, 78, 71]) {
+            bytes.offset += 4
+            if bytes.read_count() != nv || !bytes.has_room(nv * 8) { return .None }
+            tangent_frames.reserve(nv * 2)
+            for k in 0..nv * 2 { tangent_frames.push(std.bytes.load_u32_le(bytes.data, bytes.offset + k * 4)) }
+            bytes.offset += nv * 8
+        }
+        if has_tag(bytes.data, bytes.offset, [83, 69, 84, 83]) {
+            bytes.offset += 4
+            let set_count = bytes.read_count()
+            if set_count == 0 || set_count > 2 || !bytes.has_room(set_count * nv * 8) { return .None }
+            let (files, ranges) = section.texture_ranges(levels)?
+            texture_files = move files
+            texture_ranges = move ranges
+            texture_coordinates.reserve(nv * 2)
+            for _ in 0..nv * 2 { texture_coordinates.push(bytes.read_f32()) }
+            if set_count == 2 {
+                second_texture_coordinates.reserve(nv * 2)
+                for _ in 0..nv * 2 { second_texture_coordinates.push(bytes.read_f32()) }
+            }
+        }
     }
-    .Some(Model { name: name.clone(), bounds_min: lo, bounds_max: hi, center: mid, lod_end: gone, vertices: verts, indices: index, lods: levels, shadow_lod: cast, lines, panes, pieces, tints, part_names: parts, texture_files, texture_ranges, texture_coordinates })
+    let MaterialSection { pictures, materials, ranges } = move section
+    .Some(Model {
+        name: name.clone(), bounds_min: lo, bounds_max: hi, center: mid, lod_end: gone, vertices: verts, indices: index, lods: levels, shadow_lod: cast, lines, panes, pieces, tints, part_names: parts,
+        texture_files, texture_ranges, texture_coordinates, materials, material_ranges: ranges, pictures, tangent_frames, second_texture_coordinates
+    })
 }

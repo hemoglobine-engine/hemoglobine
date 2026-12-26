@@ -1,0 +1,245 @@
+namespace model_renderer
+
+// How a draw gets the material of its surface: the numbers and maps of docs/model_format.md, in the slots that docs/roadmap.md reserves.
+//
+// Each draw binds what it needs directly, and there is no argument buffer. A worker then binds only the textures of what it draws. With an argument buffer it would have to name each texture of each group with `useResource`, again in each part of a pass.
+// A range of indices with a material costs at the most one pipeline, one cull mode, one offset into the numbers of its group, two samplers, one draw, and one call for each map that its pass reads. What the range before it has bound already is not bound again.
+
+const MATERIAL_SLOT: u64 = 16
+const MATERIAL_CORNER_SLOT: u64 = 17
+const FIRST_MAP_SLOT: u64 = 24
+// What lies behind a rough glass, as mip levels of the picture. The caller of `draw_transparent` binds it.
+pub const BLURRED_LIGHT_SLOT: u64 = 30
+const MATERIAL_SAMPLER_SLOT: u64 = 0
+
+// In `MaterialData.flags`. The bits from 0 to 5 say which maps there are, in the order of their slots, and those from `SECOND_SAMPLER_BIT` on which of them take the second sampler.
+priv const JOINS_OCCLUSION: u32 = 64
+priv const IS_BLENDED: u32 = 128
+priv const SECOND_SAMPLER_BIT: u32 = 8
+
+priv const MAP_COUNT: u64 = 6
+priv const OCCLUSION_MAP: u64 = 3
+priv const SURFACE_MAP: u64 = 2
+// As for the textures of the models without materials, in shaders/samplers.slang.
+priv const MAX_ANISOTROPY: u64 = 8
+// `ADDRESS_MODES` for u, times this, and those for v give the number of a sampler.
+priv const WRAP_COUNT: u64 = 3
+priv const ADDRESS_MODES: [platform.AddressMode; 3] = [.Repeat, .MirrorRepeat, .ClampToEdge]
+
+// The numbers of a material. The fourth of `emission_cutoff` is the opacity below which nothing is there, and 0 without a mask.
+// `reflectance` is what the surface reflects when the light comes straight from above. `blur` times the roughness says how much a glass mixes what is behind it.
+// `places` has two rows for each map but the base colour. They turn (u, v, 1) into the place on the picture. The fourth number of the first row is the set of texture coordinates.
+// It has 256 bytes, because that is the largest step that a graphics card asks for between two offsets (Vulkan, "Required Limits", `minUniformBufferOffsetAlignment`).
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+pub struct MaterialData {
+    pub base_color: simd<f32, 4>
+    pub emission_cutoff: simd<f32, 4>
+    pub roughness: f32
+    pub metallic: f32
+    pub normal_scale: f32
+    pub occlusion_strength: f32
+    pub transmission: f32
+    pub reflectance: f32
+    pub blur: f32
+    pub flags: u32
+    pub places: [simd<f32, 4>; 10]
+    pub reserved: [simd<f32, 4>; 2]
+}
+
+// What a vertex of a model with materials has more than another one. The words are those of `models.Model.tangent_frames`.
+@repr(C, nopad) @derive(abi.Metal, platform.ShaderData, Copy)
+pub struct MaterialCorner { pub normal: u32, pub tangent: u32, pub second_uv: simd<f32, 2> }
+
+pub fn material_shader_header() -> platform.ShaderHeader {
+    let structs = "${platform.shader_struct<MaterialData>()}\n${platform.shader_struct<MaterialCorner>()}"
+    let buffers = "${platform.slang_constants("MaterialData", "material_data", MATERIAL_SLOT)}\n${platform.slang_buffer("MaterialCorner", "material_corners", MATERIAL_CORNER_SLOT)}"
+    let maps: Vec<str> = []
+    for name in ["base_color_map", "normal_map", "surface_map", "occlusion_map", "emission_map", "transmission_map"] { maps.push(platform.slang_texture("Texture2D<float4>", name, FIRST_MAP_SLOT + maps.len())) }
+    maps.push(platform.slang_texture("Texture2D<float4>", "blurred_light", BLURRED_LIGHT_SLOT))
+    let samplers = "${platform.slang_sampler("SamplerState", "material_sampler", MATERIAL_SAMPLER_SLOT)}\n${platform.slang_sampler("SamplerState", "second_material_sampler", MATERIAL_SAMPLER_SLOT + 1)}"
+    let flags = "static const uint MATERIAL_JOINS_OCCLUSION = $JOINS_OCCLUSION, MATERIAL_IS_BLENDED = $IS_BLENDED, MATERIAL_SAMPLER_BIT = $SECOND_SAMPLER_BIT;"
+    platform.ShaderHeader { shader: "materials", slang: "$structs\n$buffers\n${std.text.join(maps, "\n")}\n$samplers\n$flags\n" }
+}
+
+// `Solid` and `Masked` surfaces go into the targets of the surfaces, and the light pass lights them. The others are drawn over the lit picture. `Glass` lets light through and `Blended` covers a part of what is behind it.
+@derive(Copy, Eq) enum MaterialKind { Solid, Masked, Blended, Glass }
+
+fn MaterialKind.shows_through(kind: MaterialKind) -> bool { kind is .Blended | .Glass }
+
+// What the renderer binds for a material. `is_colorless` says that a glass gives what is behind it no colour. `samplers` counts in `MaterialDraws.samplers`.
+@derive(Copy) struct BoundMaterial {
+    kind: MaterialKind
+    is_double_sided: bool
+    has_emission: bool
+    is_rough_glass: bool
+    is_colorless: bool
+    first_byte: u64
+    maps: [platform.TextureRef; 6]
+    samplers: [u64; 2]
+}
+
+@derive(Copy) struct MaterialBuffers { numbers: platform.BufferRef, corners: platform.BufferRef }
+
+// Everything of the renderer that only models with materials need. A map that is missing has `no_map` in its slot, because each slot of a shader must hold a texture.
+struct MaterialDraws {
+    surface_pipeline: platform.Pipeline
+    masked_surface_pipeline: platform.Pipeline
+    masked_shadow_pipeline: platform.Pipeline
+    priv samplers: Vec<platform.Sampler>
+    priv no_map: platform.Texture
+}
+
+fn MaterialDraws.new(gpu: platform.Gpu, library: platform.ShaderLibrary) -> MaterialDraws needs { platform.Rt } fails { platform.GpuError } {
+    let formats = shader_library.SURFACE_COLOR_FORMATS
+    let surface = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "material_vs", fragment_function: "material_surface_fs", color_formats: formats.to_vec(), depth_format: .Some(.Depth32F) })?
+    let masked = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "material_vs", fragment_function: "masked_surface_fs", color_formats: formats.to_vec(), depth_format: .Some(.Depth32F) })?
+    let shadow = gpu.create_pipeline(library, platform.PipelineDescriptor { vertex_function: "masked_cast_vs", fragment_function: "masked_cast_fs", color_formats: [], depth_format: .Some(.Depth32F) })?
+    let samplers: Vec<platform.Sampler> = []
+    for address_u in ADDRESS_MODES { for address_v in ADDRESS_MODES { samplers.push(gpu.create_sampler(platform.SamplerDescriptor { mip_filter: .Linear, address_u, address_v, max_anisotropy: MAX_ANISOTROPY })) } }
+    let no_map = gpu.create_texture(.Rgba8, 1, 1, false, false)
+    no_map.write_level(0, 1, 1, [255, 255, 255, 255])
+    MaterialDraws { surface_pipeline: surface, masked_surface_pipeline: masked, masked_shadow_pipeline: shadow, samplers, no_map }
+}
+
+// In the order of their slots.
+priv fn material_maps(material: models.Material) -> [Option<models.MaterialMap>; 6] { [material.base_color_map, material.normal_map, material.metallic_roughness_map, material.occlusion_map, material.emission_map, material.transmission_map] }
+
+priv fn wrap_number(wrap: models.WrapMode) -> u64 { match wrap { .Repeat => 0, .MirroredRepeat => 1, .ClampToEdge => 2 } }
+
+priv fn sampler_number(map: models.MaterialMap) -> u64 { wrap_number(map.wrap_u) * WRAP_COUNT + wrap_number(map.wrap_v) }
+
+// The one or two samplers that the maps of a material need, or nothing if they need more.
+priv fn find_samplers(material: models.Material) -> Option<[u64; 2]> {
+    let first: Option<u64> = .None
+    let second: Option<u64> = .None
+    for map in material_maps(material) {
+        let .Some(own) = map else { continue }
+        let number = sampler_number(own)
+        if first.is_none() || first == .Some(number) { first = .Some(number) } else if second.is_none() || second == .Some(number) { second = .Some(number) } else { return .None }
+    }
+    let number = first ?? 0
+    .Some([number, second ?? number])
+}
+
+// What a model needs before anything of it goes to the graphics card.
+fn check_materials(model: models.Model) fails { platform.GpuError } {
+    if !model.has_materials() { return }
+    if model.tangent_frames.len() != model.vertex_count() * 2 { fail platform.GpuError { message: "the model ${model.name} has materials and no tangents: make it again with tools/models.sh" } }
+    for material in model.materials { if find_samplers(material).is_none() { fail platform.GpuError { message: "the maps of the material ${material.name} of the model ${model.name} end in more than two ways at their edges, and a material has two samplers" } } }
+}
+
+// A material that does not blend has no opacity but that of its mask.
+priv fn kind_of(material: models.Material) -> MaterialKind {
+    if material.transmission > 0.0 { return .Glass }
+    match material.alpha_mode { .Opaque => .Solid, .Mask => .Masked, .Blend => .Blended }
+}
+
+// Tells if a part of the model is drawn over the lit picture.
+fn shows_through(model: models.Model) -> bool {
+    for material in model.materials { if kind_of(material).shows_through() { return true } }
+    false
+}
+
+fn has_emission(model: models.Model) -> bool {
+    for material in model.materials { if material.emission != math.Vec3.ZERO { return true } }
+    false
+}
+
+priv fn is_same_place(a: models.MaterialMap, b: models.MaterialMap) -> bool {
+    if a.picture != b.picture || a.coordinate_set != b.coordinate_set || sampler_number(a) != sampler_number(b) { return false }
+    for i in 0..a.transform.len() { if a.transform[i] != b.transform[i] { return false } }
+    true
+}
+
+// KHR_materials_ior and KHR_materials_specular. Without a word in the file it is 0.04.
+priv fn reflectance_of(material: models.Material) -> f32 {
+    let share = (material.ior - 1.0) / (material.ior + 1.0)
+    share * share * material.specular
+}
+
+// A material without a refraction mixes nothing, and one with an index of 1.5 as much as its roughness says (Khronos glTF Sample Renderer, `applyIorToRoughness`).
+priv fn blur_of(material: models.Material) -> f32 { std.f32.min(std.f32.max(material.ior * 2.0 - 2.0, 0.0), 1.0) }
+
+priv fn new_material_data(material: models.Material) -> MaterialData {
+    let maps = material_maps(material)
+    let samplers = find_samplers(material) ?? [0, 0]
+    let flags: u32 = if material.alpha_mode == .Blend { IS_BLENDED } else { 0 }
+    let places: [simd<f32, 4>; 10] = [std.simd.f32x4.splat(0.0); 10]
+    for number in 0..MAP_COUNT {
+        let .Some(map) = maps[number] else { continue }
+        if sampler_number(map) != samplers[0] { flags |= 1u32 << (SECOND_SAMPLER_BIT + number.to_u32()) }
+        if number > 0 {
+            let row = map.transform
+            places[2 * number - 2] = platform.float4(row[0], row[1], row[2], map.coordinate_set.to_f32())
+            places[2 * number - 1] = platform.float4(row[3], row[4], row[5], 0.0)
+        }
+        if number == OCCLUSION_MAP { if maps[SURFACE_MAP] is .Some(surface) { if is_same_place(map, surface) {
+            flags |= JOINS_OCCLUSION
+            continue
+        } } }
+        flags |= 1u32 << number.to_u32()
+    }
+    let color = material.base_color
+    MaterialData {
+        base_color: platform.float4(color[0], color[1], color[2], color[3]), emission_cutoff: platform.float4_from(material.emission, if material.alpha_mode == .Mask { material.alpha_cutoff } else { 0.0 })
+        roughness: material.roughness, metallic: material.metallic, normal_scale: material.normal_scale, occlusion_strength: material.occlusion_strength
+        transmission: material.transmission, reflectance: reflectance_of(material), blur: blur_of(material), flags, places, reserved: [std.simd.f32x4.splat(0.0); 2]
+    }
+}
+
+// The numbers of all materials of a group. They follow each other as the models do.
+fn collect_material_data(meshes: [models.Model]) -> Vec<MaterialData> {
+    let all: Vec<MaterialData> = []
+    for mesh in meshes { for material in mesh.materials { all.push(new_material_data(material)) } }
+    all
+}
+
+// A model whose maps all read the first set gets that one twice.
+fn push_material_corners(mut corners: Vec<MaterialCorner>, model: models.Model) {
+    let coordinates: view Vec<f32> = if model.second_texture_coordinates.is_empty() { model.texture_coordinates } else { model.second_texture_coordinates }
+    for i in 0..model.vertex_count() {
+        let second_uv = if coordinates.is_empty() { platform.float2(0.0, 0.0) } else { platform.float2(coordinates[i * 2], coordinates[i * 2 + 1]) }
+        corners.push(MaterialCorner { normal: model.tangent_frames[i * 2], tangent: model.tangent_frames[i * 2 + 1], second_uv })
+    }
+}
+
+// `pictures` has a texture for each of `Model.pictures`, and `first_number` is the place of the first material of the model in the buffer of its group.
+fn MaterialDraws.bound_materials(draws: MaterialDraws, model: models.Model, pictures: [platform.TextureRef], first_number: u64) -> Vec<BoundMaterial> {
+    let all: Vec<BoundMaterial> = []
+    for material in model.materials {
+        let maps = [draws.no_map.as_ref(); 6]
+        let own_maps = material_maps(material)
+        for number in 0..MAP_COUNT { if own_maps[number] is .Some(map) { maps[number] = pictures[map.picture] } }
+        let color = material.base_color
+        let kind = kind_of(material)
+        all.push(BoundMaterial {
+            kind, is_double_sided: material.is_double_sided, has_emission: material.emission != math.Vec3.ZERO, is_rough_glass: kind == .Glass && material.roughness * blur_of(material) > 0.0
+            is_colorless: material.base_color_map.is_none() && color[0] == color[1] && color[1] == color[2], first_byte: (first_number + all.len()) * platform.shader_size<MaterialData>(), maps, samplers: find_samplers(material) ?? [0, 0]
+        })
+    }
+    all
+}
+
+// What the draws before have left bound in this part of a pass.
+struct MaterialBindings { priv numbers: Option<platform.ResourceId> = .None, priv first_byte: u64 = 0, priv maps: [Option<platform.ResourceId>; 6] = [.None; 6], priv samplers: [Option<u64>; 2] = [.None; 2] }
+
+// `maps` has a bit for each map that the shader of the pass names, in the order of their slots.
+fn MaterialBindings.bind(mut bindings: MaterialBindings, draws: MaterialDraws, pass: platform.RenderPass, buffers: MaterialBuffers, material: BoundMaterial, maps: u32) needs { platform.Rt } {
+    let numbers = buffers.numbers.resource_id()
+    if bindings.numbers != .Some(numbers) || bindings.first_byte != material.first_byte {
+        pass.set_fragment_buffer(MATERIAL_SLOT, buffers.numbers, material.first_byte)
+        bindings.numbers = .Some(numbers)
+        bindings.first_byte = material.first_byte
+    }
+    for number in 0..material.samplers.len() {
+        if bindings.samplers[number] == .Some(material.samplers[number]) { continue }
+        pass.set_fragment_sampler(MATERIAL_SAMPLER_SLOT + number, draws.samplers[material.samplers[number]])
+        bindings.samplers[number] = .Some(material.samplers[number])
+    }
+    for number in 0..MAP_COUNT {
+        let map = material.maps[number]
+        if maps >> number.to_u32() & 1 == 0 || bindings.maps[number] == .Some(map.resource_id()) { continue }
+        pass.set_fragment_texture(FIRST_MAP_SLOT + number, map)
+        bindings.maps[number] = .Some(map.resource_id())
+    }
+}

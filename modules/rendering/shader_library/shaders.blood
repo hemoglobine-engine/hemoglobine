@@ -21,6 +21,7 @@ pub struct Shaders {
     priv shared_sources: Vec<str>
     priv compiled: Vec<CompiledShader>
     priv libraries: Vec<platform.ShaderLibrary>
+    priv packed: CompiledFolder = CompiledFolder {}
     priv watcher: file_watch.FileWatcher = file_watch.FileWatcher.new()
 }
 
@@ -35,6 +36,9 @@ pub fn Shaders.open(dirs: [str], shared: [str], move headers: Vec<platform.Shade
     shaders.shared_sources = shaders.read_shared_sources()?
     shaders
 }
+
+// The folder that `Shaders.pack` has filled answers before anybody looks for slangc, because the Mac of a player has none. Call it before `precompile`.
+pub fn Shaders.use_packed(mut shaders: Shaders, folder: str) needs { std.sys.Fs } { shaders.packed = CompiledFolder.open(folder) }
 
 priv fn Shaders.read_shared_sources(shaders: Shaders) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let sources: Vec<str> = [FIRST_LINES.clone()]
@@ -88,9 +92,8 @@ priv fn Shaders.find_language(shaders: Shaders, name: str) -> Language needs { s
     .Metal
 }
 
-priv fn Shaders.full_source(shaders: Shaders, name: str) -> ShaderSource needs { std.sys.Fs } fails { std.sys.IoError } { shaders.full_source_in(name, shaders.find_language(name)?)? }
-
-priv fn Shaders.full_source_in(shaders: Shaders, name: str, language: Language) -> ShaderSource needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn Shaders.full_source(shaders: Shaders, name: str) -> ShaderSource needs { std.sys.Fs } fails { std.sys.IoError } {
+    let language = shaders.find_language(name)?
     let parts: Vec<str> = []
     if language == .Metal { for text in shaders.shared_sources { parts.push(text.clone()) } }
     let seen: Vec<str> = []
@@ -98,25 +101,8 @@ priv fn Shaders.full_source_in(shaders: Shaders, name: str, language: Language) 
     ShaderSource { name: name.clone(), language, text: std.text.join(parts, "\n") }
 }
 
-// Without slangc a .slang file that is not in the cache cannot load. Then the .metal file beside it serves, if there is one.
-// Only a start does this. In a reload the person who edits the .slang file has to read what is missing.
-priv fn Shaders.use_metal_twins(shaders: Shaders, mut sources: Vec<ShaderSource>) needs { platform.Rt, std.sys.Fs } fails { std.sys.IoError } {
-    if !sources.any({ source => source.language == .Slang }) { return }
-    let compiler = SlangCompiler.find()
-    for i in 0..sources.len() {
-        if sources[i].language == .Metal || compiler.can_compile(sources[i].metal_jobs()) { continue }
-        if shaders.has_metal_twin(sources[i].name)? { sources[i] = shaders.full_source_in(sources[i].name, .Metal)? }
-    }
-}
-
-// Only the folder that holds the .slang file counts, so a file of the engine never stands in for one of the game.
-priv fn Shaders.has_metal_twin(shaders: Shaders, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    for directory in shaders.directories { if std.sys.Fs.exists("$directory/$name.slang")? { return std.sys.Fs.exists("$directory/$name.metal")? } }
-    false
-}
-
-priv fn compile_libraries(gpu: platform.Gpu, sources: [ShaderSource]) -> Vec<Result<platform.ShaderLibrary, ShaderFailure>> needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
-    let texts = metal_texts(sources)
+priv fn Shaders.compile_libraries(shaders: Shaders, gpu: platform.Gpu, sources: [ShaderSource]) -> Vec<Result<platform.ShaderLibrary, ShaderFailure>> needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
+    let texts = metal_texts(shaders.packed, sources)
     std.tasks.par_map_dynamic(texts, 1, { text => match text {
         .Ok(metal) => match gpu.try_compile_library(metal) {
             .Ok(library) => .Ok(library)
@@ -127,16 +113,16 @@ priv fn compile_libraries(gpu: platform.Gpu, sources: [ShaderSource]) -> Vec<Res
 }
 
 // slangc runs once for each entry point, because a file with all of them would give each one the slots of the others.
-priv fn ShaderSource.metal_jobs(source: ShaderSource) -> Vec<SlangJob> { [SlangJob { name: source.name.clone(), source: source.text.clone(), entry_point: entry_point.clone(), target: .Metal } for entry_point in entry_points(source.text)] }
+priv fn ShaderSource.jobs(source: ShaderSource, target: SlangTarget) -> Vec<SlangJob> { [SlangJob { name: source.name.clone(), source: source.text.clone(), entry_point: entry_point.clone(), target } for entry_point in entry_points(source.text)] }
 
 // A .metal file is its own text.
-priv fn metal_texts(sources: [ShaderSource]) -> Vec<Result<str, ShaderFailure>> needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
+priv fn metal_texts(packed: CompiledFolder, sources: [ShaderSource]) -> Vec<Result<str, ShaderFailure>> needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
     let jobs: Vec<SlangJob> = []
     for source in sources {
         if source.language == .Metal { continue }
-        for job in move source.metal_jobs() { jobs.push(move job) }
+        for job in move source.jobs(.Metal) { jobs.push(move job) }
     }
-    let compiled = compile_slang(jobs)
+    let compiled = compile_slang(packed, jobs)
     let texts: Vec<Result<str, ShaderFailure>> = []
     let next: u64 = 0
     for source in sources {
@@ -151,14 +137,17 @@ priv fn metal_texts(sources: [ShaderSource]) -> Vec<Result<str, ShaderFailure>> 
     texts
 }
 
-priv fn compile_slang(jobs: [SlangJob]) -> Vec<Result<Vec<u8>, ShaderFailure>> needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
-    if jobs.is_empty() { return [] }
+priv fn compile_slang(packed: CompiledFolder, jobs: [SlangJob]) -> Vec<Result<Vec<u8>, ShaderFailure>> needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
+    let found = std.tasks.par_map_dynamic(jobs, 1, { job => packed.find(job) })
+    if found.all({ bytes => bytes.is_some() }) { return [.Ok(bytes.clone() ?? []) for bytes in found] }
     let compiler = SlangCompiler.find()
-    std.tasks.par_map_dynamic(jobs, 1, { job => try compiler.compile(job) })
+    std.tasks.par_map_dynamic(jobs, 1, { job => if packed.find(job) is .Some(bytes) { .Ok(bytes) } else { try compiler.compile(job) } })
 }
 
+priv fn ShaderSource.missing_entry_point(source: ShaderSource) -> str { "${source.file_name()} has no entry point: write [shader(\"vertex\")], [shader(\"fragment\")] or [shader(\"compute\")] in front of one" }
+
 priv fn join_entry_points(source: ShaderSource, jobs: [SlangJob], compiled: [Result<Vec<u8>, ShaderFailure>]) -> str fails { ShaderFailure } {
-    if jobs.is_empty() { fail ShaderFailure { message: "${source.file_name()} has no entry point: write [shader(\"vertex\")], [shader(\"fragment\")] or [shader(\"compute\")] in front of one" } }
+    if jobs.is_empty() { fail ShaderFailure { message: source.missing_entry_point() } }
     let names: Vec<str> = []
     let texts: Vec<str> = []
     for i in 0..jobs.len() {
@@ -171,11 +160,45 @@ priv fn join_entry_points(source: ShaderSource, jobs: [SlangJob], compiled: [Res
     join_metal_texts(source.text, names, texts)
 }
 
+// The exact source passed to Metal, including the namespaces and layout checks of the linked entry points.
+pub fn Shaders.metal_source(shaders: Shaders, name: str) -> str needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError } {
+    let source = shaders.full_source(name)?
+    let texts = metal_texts(shaders.packed, [move source])
+    match texts[0] {
+        .Ok(text) => text.clone()
+        .Err(failure) => fail platform.GpuError { message: failure.message.clone() }
+    }
+}
+
 // The SPIR-V of one entry point, for Vulkan. It comes from the same source and the same cache as the Metal text.
 pub fn Shaders.spirv(shaders: Shaders, name: str, entry_point: str) -> Vec<u8> needs { platform.Rt, std.sys.Fs } fails { std.sys.IoError, platform.GpuError } {
     let source = shaders.full_source(name)?
     if source.language == .Metal { fail platform.GpuError { message: "${source.file_name()} has no SPIR-V: only a .slang file has it" } }
-    SlangCompiler.find().compile(SlangJob { name: name.clone(), source: source.text.clone(), entry_point: entry_point.clone(), target: .SpirV }) catch { ShaderFailure { message, .. } => fail platform.GpuError { message } }
+    let job = SlangJob { name: name.clone(), source: source.text.clone(), entry_point: entry_point.clone(), target: .SpirV }
+    if shaders.packed.find(job) is .Some(bytes) { return bytes }
+    SlangCompiler.find().compile(job) catch { ShaderFailure { message, .. } => fail platform.GpuError { message } }
+}
+
+// Compiles the .slang files among these shaders into `folder`, where `use_packed` finds them again. A .metal file is its own text, so it adds nothing.
+// One folder can hold both targets, and it needs no GPU.
+pub fn Shaders.pack(shaders: Shaders, names: [str], folder: str, target: SlangTarget = .Metal) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError } {
+    let jobs: Vec<SlangJob> = []
+    for name in names {
+        let source = shaders.full_source(name)?
+        if source.language == .Metal { continue }
+        let source_jobs = source.jobs(target)
+        if source_jobs.is_empty() { fail platform.GpuError { message: source.missing_entry_point() } }
+        for job in move source_jobs { jobs.push(move job) }
+    }
+    let compiled = compile_slang(CompiledFolder {}, jobs)
+    std.sys.Fs.make_dir_all(folder)?
+    let packed = CompiledFolder.open(folder)
+    for i in 0..jobs.len() {
+        match compiled[i] {
+            .Ok(bytes) => packed.add(jobs[i], bytes)?
+            .Err(failure) => fail platform.GpuError { message: failure.message.clone() }
+        }
+    }
 }
 
 pub fn Shaders.precompile(mut shaders: Shaders, gpu: platform.Gpu, names: [str]) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -189,8 +212,7 @@ pub fn Shaders.precompile(mut shaders: Shaders, gpu: platform.Gpu, names: [str])
         sources.push(move source)
         new_names.push(name.clone())
     }
-    shaders.use_metal_twins(mut sources)?
-    let results = compile_libraries(gpu, sources)
+    let results = shaders.compile_libraries(gpu, sources)
     let index: u64 = 0
     for result in move results {
         let source = if is_judged(result) { texts[index].clone() } else { "" }
@@ -232,7 +254,7 @@ pub fn Shaders.reload_changed(mut shaders: Shaders, gpu: platform.Gpu, now: f64)
             return report
         }
     }
-    let results = compile_libraries(gpu, sources)
+    let results = shaders.compile_libraries(gpu, sources)
     let position: u64 = 0
     for result in move results {
         let index = indexes[position]

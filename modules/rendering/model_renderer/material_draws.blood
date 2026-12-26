@@ -1,0 +1,114 @@
+namespace model_renderer
+
+// The maps that a shader names, one bit for each, in the order of their slots. The mask needs only the base colour.
+priv const SURFACE_MAPS: u32 = 0b001111
+priv const MASK_MAPS: u32 = 0b000001
+priv const LIGHT_MAPS: u32 = 0b010001
+priv const BLENDED_MAPS: u32 = 0b011111
+priv const GLASS_MAPS: u32 = 0b111111
+
+// `Surface` fills the targets of the surfaces. `Shadow` leaves out what shows through, as it leaves out the panes of the older models. `Shape` takes everything. `Light` adds the light of the materials and of the instances.
+@derive(Copy, Eq) enum MaterialPassKind { Surface, Shadow, Shape, Light }
+
+@derive(Copy) struct MaterialPass { kind: MaterialPassKind, solid: platform.Pipeline, masked: platform.Pipeline }
+
+// For what is drawn over the lit picture. `glass_color` multiplies what is behind the glass, and `glass` follows it.
+@derive(Copy) pub struct BlendedPipelines { pub blended: platform.Pipeline, pub glass_color: platform.Pipeline, pub glass: platform.Pipeline }
+
+// Ranges that follow each other, where only the depth counts. They are one draw.
+@derive(Copy) priv struct IndexRun { first: u64 = 0, end: u64 = 0, is_double_sided: bool = false }
+
+// Tells if a loaded model has a real material.
+pub fn Renderer.has_materials(renderer: Renderer) -> bool {
+    for entry in renderer.entries { if entry.is_loaded && !entry.materials.is_empty() { return true } }
+    false
+}
+
+// Draws one level of a model with materials. It leaves a pipeline and a cull mode of its own in the pass.
+fn Renderer.draw_materials(renderer: Renderer, pass: platform.RenderPass, call: DrawCall, instances: [u32], material_pass: MaterialPass, mut bindings: MaterialBindings) needs { platform.Rt } {
+    let entry: view ModelEntry = renderer.entries[call.level.model]
+    let .Some(buffers) = entry.buffers.materials else { return }
+    let kind = material_pass.kind
+    let is_lit = kind == .Light && renderer.has_instance_light(instances)
+    let run = IndexRun {}
+    for number in 0..entry.materials.len() {
+        let range = entry.model.material_range(call.level.lod, number)
+        if range.index_count == 0 { continue }
+        let material = entry.materials[number]
+        if material.kind.shows_through() && kind != .Shape || kind == .Light && !is_lit && !material.has_emission { continue }
+        let first = entry.first_index + range.first_index
+        // A shadow has no back.
+        let is_double_sided = material.is_double_sided || kind == .Shadow
+        if material.kind != .Masked && (kind is .Shadow | .Shape) {
+            if run.end != first || run.is_double_sided != is_double_sided {
+                run.draw(pass, entry.buffers.indices, call.instance_count, material_pass.solid)
+                run = IndexRun { first, end: first, is_double_sided }
+            }
+            run.end += range.index_count
+            continue
+        }
+        pass.set_pipeline(if material.kind == .Masked { material_pass.masked } else { material_pass.solid })
+        pass.set_cull_mode(if is_double_sided { .None } else { .Front })
+        bindings.bind(renderer.material_draws, pass, buffers, material, match kind { .Surface => SURFACE_MAPS, .Light => LIGHT_MAPS, .Shadow | .Shape => MASK_MAPS })
+        pass.draw_indexed(entry.buffers.indices, first, range.index_count, call.instance_count)
+    }
+    run.draw(pass, entry.buffers.indices, call.instance_count, material_pass.solid)
+}
+
+priv fn IndexRun.draw(run: IndexRun, pass: platform.RenderPass, indices: platform.BufferRef, instance_count: u64, pipeline: platform.Pipeline) needs { platform.Rt } {
+    if run.end == run.first { return }
+    pass.set_pipeline(pipeline)
+    pass.set_cull_mode(if run.is_double_sided { .None } else { .Front })
+    pass.draw_indexed(indices, run.first, run.end - run.first, instance_count)
+}
+
+priv fn Renderer.has_instance_light(renderer: Renderer, instances: [u32]) -> bool {
+    for instance in instances {
+        let row = instance.to_u64() % ROWS_PER_BLOCK
+        if renderer.blocks[instance.to_u64() / ROWS_PER_BLOCK].bits.lit >> row & 1 == 1 { return true }
+    }
+    false
+}
+
+// The parts of one instance that show through, or all of it if the instance itself does. The back of a surface with two sides goes first, because the front lies over it.
+fn Renderer.draw_blended_materials(renderer: Renderer, pass: platform.RenderPass, level: LodDraw, instance: u32, pipelines: BlendedPipelines, mut bindings: MaterialBindings) needs { platform.Rt } {
+    let entry: view ModelEntry = renderer.entries[level.model]
+    let .Some(buffers) = entry.buffers.materials else { return }
+    let block: view InstanceBlock = renderer.blocks[instance.to_u64() / ROWS_PER_BLOCK]
+    let row = instance.to_u64() % ROWS_PER_BLOCK
+    let is_whole = block.bits.opaque >> row & 1 == 0
+    for number in 0..entry.materials.len() {
+        let range = entry.model.material_range(level.lod, number)
+        let material = entry.materials[number]
+        if range.index_count == 0 || !is_whole && !material.kind.shows_through() { continue }
+        let first = entry.first_index + range.first_index
+        let is_glass = material.kind == .Glass
+        bindings.bind(renderer.material_draws, pass, buffers, material, if is_glass { GLASS_MAPS } else { BLENDED_MAPS })
+        for side in [platform.CullMode.Back, .Front] {
+            if side == .Back && !material.is_double_sided { continue }
+            pass.set_cull_mode(side)
+            if is_glass && !(material.is_colorless && block.has_gray_tint(row)) {
+                pass.set_pipeline(pipelines.glass_color)
+                pass.draw_indexed(entry.buffers.indices, first, range.index_count, 1)
+            }
+            pass.set_pipeline(if is_glass { pipelines.glass } else { pipelines.blended })
+            pass.draw_indexed(entry.buffers.indices, first, range.index_count, 1)
+        }
+    }
+}
+
+priv fn InstanceBlock.has_gray_tint(block: InstanceBlock, row: u64) -> bool {
+    let tint = block.rows[row * models.INSTANCE_STRIDE + TINT_FLOAT].to_bits()
+    tint & 255 == tint >> 8 & 255 && tint & 255 == tint >> 16 & 255
+}
+
+// Tells if a list from a view with the filter `Transparent` holds glass that mixes what is behind it. Then the shader of the glass reads the mip levels of the picture.
+pub fn Renderer.has_rough_glass(renderer: Renderer, list: u64) -> bool {
+    for draw in renderer.lists[list].transparent_draws { for material in renderer.entries[draw.level.model].materials { if material.is_rough_glass { return true } } }
+    false
+}
+
+// The light that instances and materials give by themselves, over the lit picture. `list` comes from a view with the filter `Emissive`. The caller sets the depth state.
+pub fn Renderer.draw_lights(renderer: Renderer, pass: platform.RenderPass, view: camera.View, list: u64, pipeline: platform.Pipeline, material_pipeline: platform.Pipeline, range: DrawRange = DrawRange {}) needs { platform.Rt } {
+    renderer.draw_list(pass, view, list, range, pipeline, .None, .Front, .Some(MaterialPass { kind: .Light, solid: material_pipeline, masked: material_pipeline }))
+}

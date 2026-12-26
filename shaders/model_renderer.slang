@@ -1,0 +1,90 @@
+#include "camera.slang"
+#include "materials.slang"
+#include "model_placement.slang"
+#include "model_textures.slang"
+#include "model_vertices.slang"
+#include "flat_renderer_surface.slang"
+
+struct CastV { float4 at : SV_Position; };
+
+[shader("vertex")]
+CastV solid_cast_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
+    float3 n;
+    CastV o;
+    o.at = to_clip(placed(stands[shown[k]], verts[i], n));
+    return o;
+}
+
+[shader("fragment")]
+SurfaceOutput solid_surface_fs(SolidV in) { return moving_surface_output(normalize(in.n), float4(in.color, in.material), screen_motion(in.now, in.before)); }
+
+[shader("fragment")]
+SurfaceOutput textured_surface_fs(TexturedVertex in) { return moving_surface_output(normalize(in.normal), textured_tint(in.uv, float4(in.color, in.material)), screen_motion(in.now, in.before)); }
+
+// For a pass that has only the first two surface targets.
+struct Surface { float4 normal : SV_Target0; float4 tint : SV_Target1; };
+
+[shader("fragment")]
+Surface solid_fs(SolidV in) {
+    Surface o;
+    o.normal = float4(normalize(in.n), 0);
+    o.tint = float4(in.color, in.material);
+    return o;
+}
+
+[shader("fragment")]
+Surface textured_solid_fs(TexturedVertex in) {
+    Surface out;
+    out.normal = float4(normalize(in.normal), 0);
+    out.tint = textured_tint(in.uv, float4(in.color, in.material));
+    return out;
+}
+
+struct MaterialVertex { float4 at : SV_Position; float3 normal : NORMAL; float4 tangent : TANGENT; float4 uv : TEXCOORD; nointerpolation float3 tint : TINT; float3 now : NOW; float3 before : BEFORE; };
+
+[shader("vertex")]
+MaterialVertex material_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
+    Stand instance = stands[shown[k]];
+    PlacedCorner corner = placed_corner(instance, i);
+    MaterialVertex out;
+    out.at = to_clip(corner.position);
+    out.normal = corner.normal;
+    out.tangent = corner.tangent;
+    out.uv = corner.uv;
+    out.tint = linear_tint(instance);
+    out.now = place_now(out.at);
+    out.before = place_before(last_placed(instance, verts[i]));
+    return out;
+}
+
+// The front of a model turns clockwise, and the engine counts what turns the other way as the front. So `is_behind` is `SV_IsFrontFace`.
+[ForceInline] SurfaceOutput material_surface(MaterialVertex in, float3 color, bool is_behind) {
+    float3 numbers = occlusion_roughness_metal(in.uv);
+    return material_surface_output(bumped_normal(in.normal, in.tangent, in.uv, is_behind), color, numbers.x, steadied_roughness(numbers.y, normalize(in.normal)), numbers.z, screen_motion(in.now, in.before));
+}
+
+[shader("fragment")]
+SurfaceOutput material_surface_fs(MaterialVertex in, bool is_behind : SV_IsFrontFace) { return material_surface(in, base_color(in.uv, in.tint).rgb, is_behind); }
+
+// It stands alone, because a shader that can leave a point out makes the graphics card test the depth later. The point goes last, so that its neighbours still know how fast the maps change.
+[shader("fragment")]
+SurfaceOutput masked_surface_fs(MaterialVertex in, bool is_behind : SV_IsFrontFace) {
+    float4 color = base_color(in.uv, in.tint);
+    SurfaceOutput out = material_surface(in, color.rgb, is_behind);
+    if (is_cut_out(color.a)) discard;
+    return out;
+}
+
+struct MaskedCastVertex { float4 at : SV_Position; float2 uv : TEXCOORD; };
+
+[shader("vertex")]
+MaskedCastVertex masked_cast_vs(uint i : SV_VulkanVertexID, uint k : SV_VulkanInstanceID) {
+    float3 normal;
+    MaskedCastVertex out;
+    out.at = to_clip(placed(stands[shown[k]], verts[i], normal));
+    out.uv = texture_coordinates[i];
+    return out;
+}
+
+[shader("fragment")]
+void masked_cast_fs(MaskedCastVertex in) { if (is_cut_out(base_color(float4(in.uv, in.uv), float3(1)).a)) discard; }

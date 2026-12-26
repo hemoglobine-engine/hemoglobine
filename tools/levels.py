@@ -1,19 +1,17 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["numpy", "meshoptimizer", "shapely"]
+# dependencies = ["numpy", "meshoptimizer", "shapely", "pillow"]
 # ///
-"""Makes one model, NAME.body, from a GLB of Forma, of Blender or of a model pack. tools/models.sh runs it.
+"""Makes one model, NAME.body, from a GLB of Forma, or from a .glb or .gltf of Blender or of a model pack. tools/models.sh runs it.
 
-It reads the triangles with their places, normals and texture coordinates, and of each material the base colour with its texture,
-the roughness as shine and the emissive factor as glow. It names what it leaves out. The textures go into textures/ beside the model.
+gltf_model.py reads the file. A model of Forma has colours: of each material it takes the base colour, the roughness as shine and the emissive factor as glow.
+Each other model has materials with all that glTF says about them, and tangents. It names what it leaves out. textures.py compresses the pictures into textures/ beside the model.
 A model has levels of detail. A level misses at most half a pixel at the distance where the engine begins to draw it, so no
-change of level shows. Two colours in one plane would flicker, so such a model is an error. Each point has a colour, and either a shine or a glow. The points of each named part of the scene have
-its number, so that a rig can move the parts apart. Only a model with a texture has texture coordinates. modules/rendering/models/model.blood reads the file.
+change of level shows. Two colours in one plane would flicker, so such a model of Forma is an error. Each point has a colour, and either a shine or a glow. The points of each named part of the scene have
+its number, so that a rig can move the parts apart. docs/model_format.md says how the file is built, and modules/rendering/models reads it.
 """
-import base64
 import ctypes
 import hashlib
-import json
 import re
 import struct
 import sys
@@ -22,9 +20,14 @@ from pathlib import Path
 
 import meshoptimizer as mo
 import numpy as np
+import shapely
 from meshoptimizer._loader import lib
-from shapely import STRtree
-from shapely.geometry import Polygon
+
+# With `python -I` the folder of the script is not on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.dont_write_bytecode = True
+import gltf_model
+import textures
 
 SHADER_DATA = Path(__file__).resolve().parent.parent / "modules/rendering/model_renderer/shader_data.blood"
 DETAIL_PIXELS = float(re.search(r"DETAIL_PIXELS: f32 = ([\d.]+)", SHADER_DATA.read_text())[1])
@@ -32,140 +35,15 @@ MISS_PX = 0.5
 SHARP = np.cos(np.radians(35))
 FIRST, MOST_LEVELS, SAVES = 0.02, 12, 0.12
 SAME_PLANE, SAME_AREA = 0.0003, 1e-5
-FLOATS = {5120: "i1", 5121: "u1", 5122: "<i2", 5123: "<u2", 5125: "<u4", 5126: "<f4"}
-WIDTHS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
-EXTENSIONS = {"KHR_texture_transform", "KHR_materials_emissive_strength"}
 SMALLEST_UV_AREA, STRONGEST_UV = 1e-6, 100.0
+OPTIONS = mo.SIMPLIFY_ERROR_ABSOLUTE | mo.SIMPLIFY_PRUNE
+# How much a normal counts beside a place, in sizes of the model: the example of meshoptimizer (README.md, "Attribute-aware simplification") and gltfpack (gltf/mesh.cpp) have this number.
+# It also is half a pixel on a sphere as large as the model: if its normals turn by an angle, its light moves by that angle times half of its size.
+NORMAL_STRENGTH = 0.5
 # The Python package does not declare the types of this function.
 UINTS, FLOAT32S, SIZE = ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_float), ctypes.c_size_t
 lib.meshopt_simplifyWithAttributes.argtypes = [UINTS, UINTS, SIZE, FLOAT32S, SIZE, SIZE, FLOAT32S, SIZE, FLOAT32S, SIZE, ctypes.POINTER(ctypes.c_ubyte), SIZE, ctypes.c_float, ctypes.c_uint, FLOAT32S]
 lib.meshopt_simplifyWithAttributes.restype = SIZE
-
-
-def stop(model, message):
-    sys.exit(f"levels.py: error: {model}: {message}")
-
-
-def turn(q):
-    x, y, z, w = q
-    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)], [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)], [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
-
-
-class Textures:
-    """The base colour textures of a GLB, each with its number from 1 on. Equal pictures count once."""
-
-    def __init__(self, model, j, rest):
-        self.model, self.j, self.rest, self.files, self.numbers = model, j, rest, {}, {}
-
-    def number(self, info):
-        source = self.j["textures"][info["index"]].get("source")
-        if source is None:
-            stop(self.model, "a texture is neither PNG nor JPEG")
-        if source not in self.numbers:
-            name, data = self.picture(self.j["images"][source])
-            self.files.setdefault(name, data)
-            self.numbers[source] = list(self.files).index(name) + 1
-        return self.numbers[source]
-
-    def picture(self, image):
-        name = image.get("name") or "texture"
-        if "bufferView" in image:
-            view = self.j["bufferViews"][image["bufferView"]]
-            start = view.get("byteOffset", 0)
-            data = self.rest[start : start + view["byteLength"]]
-        elif image["uri"].startswith("data:"):
-            data = base64.b64decode(image["uri"].split(",", 1)[1])
-        else:
-            stop(self.model, f"the texture {image['uri']} is not inside the file. Export the model as glTF Binary (.glb)")
-        kind = ".png" if data[:4] == b"\x89PNG" else ".jpg" if data[:2] == b"\xff\xd8" else stop(self.model, f"the texture {name} is neither PNG nor JPEG")
-        return re.sub(r"[^A-Za-z0-9_-]+", "_", Path(name).stem) + "_" + hashlib.sha256(data).hexdigest()[:8] + kind, data
-
-
-def read(path, model):
-    """The corners of all triangles: their places, normals, surfaces, parts and texture coordinates. Then the names of the parts, and the textures.
-    A surface is the tint, and above its 32 bits the number of the texture, or 0."""
-    d = Path(path).read_bytes()
-    if d[:4] != b"glTF" or struct.unpack_from("<I", d, 4)[0] != 2:
-        stop(model, "the file is no glTF Binary of version 2")
-    n = struct.unpack_from("<I", d, 12)[0]
-    j, rest = json.loads(d[20 : 20 + n]), d[28 + n :]
-    if unknown := set(j.get("extensionsRequired", [])) - EXTENSIONS:
-        stop(model, f"the file needs {', '.join(sorted(unknown))}. Export it without compression")
-    textures, left_out = Textures(model, j, rest), set()
-
-    def array(k):
-        a = j["accessors"][k]
-        if "bufferView" not in a or "sparse" in a:
-            stop(model, "the file has a sparse or empty accessor")
-        v = j["bufferViews"][a["bufferView"]]
-        wide, kind, start = WIDTHS[a["type"]], np.dtype(FLOATS[a["componentType"]]), v.get("byteOffset", 0) + a.get("byteOffset", 0)
-        out = np.ndarray((a["count"], wide), kind, rest, start, (v.get("byteStride") or wide * kind.itemsize, kind.itemsize))
-        return out / np.iinfo(kind).max if a.get("normalized") else out
-
-    def coordinates(attributes, info, corners):
-        moved = info.get("extensions", {}).get("KHR_texture_transform", {})
-        name = f"TEXCOORD_{moved.get('texCoord', info.get('texCoord', 0))}"
-        if name not in attributes:
-            stop(model, f"a mesh with a texture has no texture coordinates {name}")
-        if moved.get("rotation"):
-            stop(model, "a material turns its texture. Turn the texture coordinates instead")
-        return array(attributes[name])[corners].astype(float) * moved.get("scale", (1, 1)) + moved.get("offset", (0, 0))
-
-    ps, ns, cs, gs, us = [], [], [], [], []
-
-    def walk(k, m, at, part):
-        node = j["nodes"][k]
-        if "matrix" in node:
-            whole = np.array(node["matrix"], float).reshape(4, 4).T
-            m, at = m @ whole[:3, :3], m @ whole[:3, 3] + at
-        else:
-            own = turn(node.get("rotation", (0, 0, 0, 1))) * np.array(node.get("scale", (1, 1, 1)))
-            m, at = m @ own, m @ np.array(node.get("translation", (0, 0, 0)), float) + at
-        if "skin" in node:
-            left_out.add("the skeleton")
-        for p in j["meshes"][node["mesh"]]["primitives"] if "mesh" in node else []:
-            attributes, material = p["attributes"], j["materials"][p["material"]] if "material" in p else {}
-            if p.get("mode", 4) != 4:
-                stop(model, "a mesh has lines, points or triangle strips. Export it as triangles")
-            corners = array(p["indices"])[:, 0] if "indices" in p else np.arange(j["accessors"][attributes["POSITION"]]["count"])
-            if np.linalg.det(m) < 0:
-                corners = corners.reshape(-1, 3)[:, ::-1].reshape(-1)
-            place = array(attributes["POSITION"])[corners].astype(float) @ m.T + at
-            normal = array(attributes["NORMAL"])[corners].astype(float) @ np.linalg.inv(m) if "NORMAL" in attributes else normals(place)
-            picture = material.get("pbrMetallicRoughness", {}).get("baseColorTexture")
-            ps.append(place)
-            ns.append(normal / np.maximum(np.linalg.norm(normal, axis=1), 1e-20)[:, None])
-            cs.append(np.full(len(corners), tint(material) | (textures.number(picture) if picture else 0) << 32, "<i8"))
-            gs.append(np.full(len(corners), part, "<u4"))
-            us.append(coordinates(attributes, picture, corners) if picture else np.zeros((len(corners), 2)))
-            left_out.update(ignored(material, attributes))
-        for child in node.get("children", []):
-            walk(child, m, at, part)
-
-    tops = j["scenes"][j.get("scene", 0)]["nodes"]
-    names = [j["nodes"][k].get("name", f"part {k}") for k in tops]
-    for part, k in enumerate(tops):
-        walk(k, np.eye(3), np.zeros(3), part)
-    if len(names) > 128:
-        stop(model, f"{len(names)} parts, and 128 is the most. Join some of them")
-    if not ps:
-        stop(model, "the file has no triangles")
-    if left_out:
-        print(f"levels.py: {model}: left out: {', '.join(sorted(left_out))}", file=sys.stderr)
-    return np.concatenate(ps), np.concatenate(ns), np.concatenate(cs), np.concatenate(gs), np.concatenate(us), names, textures.files
-
-
-def ignored(material, attributes):
-    pbr = material.get("pbrMetallicRoughness", {})
-    found = {"normalTexture": "normal maps", "emissiveTexture": "emissive textures", "occlusionTexture": "occlusion textures"}
-    out = {what for key, what in found.items() if key in material}
-    if "metallicRoughnessTexture" in pbr:
-        out.add("roughness textures")
-    if material.get("alphaMode", "OPAQUE") != "OPAQUE":
-        out.add("transparency")
-    if "COLOR_0" in attributes:
-        out.add("vertex colours")
-    return out
 
 
 def tint(m):
@@ -208,19 +86,23 @@ def shared(p, c, g, names):
     f = f / np.maximum(size, 1e-20)[:, None]
     off = (f * t[:, 0]).sum(1)
     use = (size > 1e-8) & ~((f[:, 1] < -0.999) & (t[:, :, 1].max(1) < p[:, 1].min() + 0.001))
-    ways, at = np.unique(f.round(2) + 0.0, axis=0, return_inverse=True)
+    _, at = np.unique(f.round(2) + 0.0, axis=0, return_inverse=True)
+    at = at.reshape(-1)
+    order = np.argsort(at, kind="stable")
     found = {}
-    for k in range(len(ways)):
-        ids = np.flatnonzero((at.reshape(-1) == k) & use)
-        if len(np.unique(c[ids * 3])) < 2:
+    for ids in np.split(order, np.flatnonzero(np.diff(at[order])) + 1):
+        ids = ids[use[ids]]
+        if len(ids) < 2 or (c[ids * 3] == c[ids[0] * 3]).all():
             continue
         n = f[ids[0]]
         u = np.cross(n, [0, 1, 0] if abs(n[1]) < 0.9 else [1, 0, 0])
         u /= np.linalg.norm(u)
-        flat = [Polygon(np.c_[t[i] @ u, t[i] @ np.cross(n, u)]) for i in ids]
-        for x, y in STRtree(flat).query(flat).T:
-            i, j = ids[x], ids[y]
-            if x < y and c[i * 3] != c[j * 3] and abs(off[i] - off[j]) < SAME_PLANE and (area := flat[x].intersection(flat[y]).area) > 0:
+        flat = shapely.polygons(np.stack([t[ids] @ u, t[ids] @ np.cross(n, u)], axis=2))
+        x, y = shapely.STRtree(flat).query(flat)
+        i, j = ids[x], ids[y]
+        near = (x < y) & (c[i * 3] != c[j * 3]) & (np.abs(off[i] - off[j]) < SAME_PLANE)
+        for i, j, area in zip(i[near], j[near], shapely.area(shapely.intersection(flat[x[near]], flat[y[near]]))):
+            if area > 0:
                 pair = tuple(sorted((names[g[i * 3]], names[g[j * 3]])))
                 found[pair] = found.get(pair, 0) + area
     return [(a, b, area) for (a, b), area in found.items() if area > SAME_AREA]
@@ -237,77 +119,193 @@ def uv_strength(v, at):
     return min(metres / max((v[:, :3].max(0) - v[:, :3].min(0)).max(), 1e-9), STRONGEST_UV)
 
 
-def coarser(p, c, g, uv, miss):
+def coarser(p, c, g, miss):
     """The same surface with fewer triangles, at most `miss` metres off."""
-    ps, ns, cs, gs, us = [], [], [], [], []
-    options = mo.SIMPLIFY_ERROR_ABSOLUTE | mo.SIMPLIFY_PRUNE
+    ps, ns, cs, gs = [], [], [], []
     for part in np.unique(g):
         own = []
         for k in np.unique(c[g == part]):
-            chosen = (g == part) & (c == k)
-            points = p[chosen].astype("<f4").round(6)
-            v, at = np.unique(np.column_stack([points, uv[chosen].astype("<f4")]) if k >> 32 else points, axis=0, return_inverse=True)
+            v, at = np.unique(p[(g == part) & (c == k)].astype("<f4").round(6), axis=0, return_inverse=True)
             at = at.reshape(-1).astype("<u4")
             out = np.zeros_like(at)
-            if k >> 32:
-                strength = np.full(2, uv_strength(v, at), "<f4")
-                n = mo.simplify_with_attributes(out, at, np.ascontiguousarray(v[:, :3]), np.ascontiguousarray(v[:, 3:]), strength, target_index_count=0, target_error=miss, options=options)
-            else:
-                n = mo.simplify(out, at, np.ascontiguousarray(v), target_index_count=0, target_error=miss, options=options)
-            own.append(v[out[:n], :3].astype(float))
-            us.append(v[out[:n], 3:].astype(float) if k >> 32 else np.zeros((n, 2)))
+            n = mo.simplify(out, at, np.ascontiguousarray(v), target_index_count=0, target_error=miss, options=OPTIONS)
+            own.append(v[out[:n]].astype(float))
             cs.append(np.full(n, k, "<i8"))
             gs.append(np.full(n, part, "<u4"))
         ps.append(np.concatenate(own))
         ns.append(normals(ps[-1]))
-    return np.concatenate(ps), np.concatenate(ns), np.concatenate(cs), np.concatenate(gs), np.concatenate(us)
+    return np.concatenate(ps), np.concatenate(ns), np.concatenate(cs), np.concatenate(gs)
 
 
-def main(glb, out, made_of, overlap="refuse"):
-    model = Path(out).stem
-    p, n, c, g, uv, names, textures = read(glb, model)
-    if flat := shared(p, c, g, names):
-        kind = "error" if overlap == "refuse" else "warning"
-        print("\n".join(f"levels.py: {kind}: {model}: {a} and {b} share {area * 1e4:.1f} cm2 of one plane and would flicker" for a, b, area in flat), file=sys.stderr)
-        if overlap == "refuse":
-            sys.exit(1)
-    lo, hi = p.min(0), p.max(0)
-    levels = [(0.0, (p, n, c, g, uv))]
-    f, longest = FIRST, (hi - lo).max()
+class Patch:
+    """The triangles of one material in one part, as corners that are rows of `points`: a place, a normal and texture coordinates. `ways` says to which side the bitangent of a point goes.
+
+    All points of a coarser level come from the finest one, so the two sides of a seam keep their own normals, tangents and texture coordinates."""
+
+    def __init__(self, corners, points, ways):
+        self.own, at = np.unique(corners, return_inverse=True)
+        self.at, self.points = at.reshape(-1).astype("<u4"), points[self.own]
+        _, first, joint = np.unique(np.column_stack([self.points[:, :3], self.points[:, 6:], ways[self.own]]), axis=0, return_index=True, return_inverse=True)
+        self.joint = joint.reshape(-1).astype("<u4")
+        # The same surface, with one point where only the normals differ.
+        self.joined = self.points[first]
+        total = np.column_stack([np.bincount(self.joint, self.points[:, k], len(first)) for k in range(3, 6)])
+        self.joined[:, 3:6] = total / np.maximum(np.linalg.norm(total, axis=1), 1e-20)[:, None]
+        sets = [uv_strength(np.column_stack([self.points[:, :3], self.points[:, k : k + 2]]), self.at) for k in range(6, points.shape[1], 2)]
+        self.strengths = np.r_[[NORMAL_STRENGTH] * 3, np.repeat(sets, 2)].astype("<f4")
+        self.order = np.argsort(self.joint, kind="stable")
+        self.counts = np.bincount(self.joint, minlength=len(first))
+        self.starts = np.cumsum(self.counts) - self.counts
+
+    def simplified(self, points, at, miss):
+        out = np.zeros_like(at)
+        n = mo.simplify_with_attributes(out, at, np.ascontiguousarray(points[:, :3]), np.ascontiguousarray(points[:, 3:]), self.strengths, target_index_count=0, target_error=miss, options=OPTIONS)
+        return out[:n]
+
+    def coarser(self, miss):
+        """The same surface with fewer triangles, at most `miss` metres off. meshoptimizer keeps each seam. Where a surface has hard edges all over, as many a scanned rock has, it can then save nothing.
+        So a second try joins the points that differ in their normals alone. Of the two the one with fewer triangles counts."""
+        kept = self.simplified(self.points, self.at, miss)
+        if len(self.joined) < len(self.points):
+            freed = self.simplified(self.joined, self.joint[self.at], miss)
+            if len(freed) < len(kept):
+                kept = self.parted(freed)
+        return self.own[kept]
+
+    def parted(self, corners):
+        """Gives each corner back a point of its own. Of the points that were joined it takes the one whose normal fits its triangle best."""
+        if len(corners) == 0:
+            return corners
+        face, counts = np.repeat(faces(self.joined[corners, :3]), 3, axis=0), self.counts[corners]
+        begin = np.cumsum(counts) - counts
+        rows = self.order[np.repeat(self.starts[corners] - begin, counts) + np.arange(counts.sum())]
+        fit = (self.points[rows, 3:6] * np.repeat(face, counts, axis=0)).sum(1)
+        best = np.flatnonzero(fit == np.repeat(np.maximum.reduceat(fit, begin), counts))
+        return rows[best[np.searchsorted(best, begin)]]
+
+
+def levels_of(longest, finest, corner_count, make):
+    """Pairs of the size where a level begins and the level. Each one saves triangles against the last."""
+    levels, f = [(0.0, finest)], FIRST
     while f < longest * DETAIL_PIXELS and len(levels) < MOST_LEVELS:
-        q = coarser(p, c, g, uv, f * MISS_PX / DETAIL_PIXELS)
-        if 0 < len(q[0]) < (1 - SAVES) * len(levels[-1][1][0]):
-            levels.append((f, q))
+        level = make(f * MISS_PX / DETAIL_PIXELS)
+        if 0 < corner_count(level) < (1 - SAVES) * corner_count(levels[-1][1]):
+            levels.append((f, level))
         f *= 2 ** 0.5
-    rows, counts, ranges = [], [], []
-    for _, (q, m, t, part, place_on_texture) in levels:
-        # The front faces turn clockwise in a .body. The triangles of one texture stand together.
-        texture = t[::3] >> 32
-        back = np.arange(len(q)).reshape(-1, 3)[np.argsort(texture, kind="stable"), ::-1].reshape(-1)
-        place = np.round((q[back] - lo) / np.maximum(hi - lo, 1e-9) * 65535).astype("<u2")
-        columns = [place.view("u1").reshape(len(q), -1), np.round(m[back] * 127).astype("i1").view("u1"), (t[back] & 0xFFFFFFFF).astype("<u4").view("u1").reshape(-1, 4), part[back].astype("u1")]
-        if textures:
-            columns.append((place_on_texture[back] + 0.0).astype("<f4").view("u1").reshape(-1, 8))
-        rows.append(np.column_stack(columns))
-        counts.append(len(q))
-        ranges.append(np.bincount(texture, minlength=len(textures) + 1) * 3)
-    rows, at = np.unique(np.concatenate(rows), axis=0, return_inverse=True)
-    at, count = at.reshape(-1), len(rows)
-    b = np.concatenate([lo, hi]).astype("<f4").tobytes() + struct.pack("<4i", count, len(levels), 0, 0)
-    b += np.array([f for f, _ in levels], "<f4").tobytes() + np.array(counts, "<i4").tobytes()
+    return levels
+
+
+def in_box(p, lo, hi):
+    return np.round((p - lo) / np.maximum(hi - lo, 1e-9) * 65535).astype("<u2")
+
+
+def text(words):
+    return struct.pack("<i", len(words.encode())) + words.encode()
+
+
+def body(lo, hi, starts, counts, rows, at, names):
+    """What both versions of the file have. A row is a point: its place, its normal, its colour and its part."""
+    count = len(rows)
+    b = np.concatenate([lo, hi]).astype("<f4").tobytes() + struct.pack("<4i", count, len(starts), 0, 0)
+    b += np.array(starts, "<f4").tobytes() + np.array(counts, "<i4").tobytes()
     b += rows[:, :6].copy().view("<u2").T.copy().tobytes() + rows[:, 6:9].T.copy().tobytes() + bytes(count * 19) + rows[:, 13].tobytes()
     b += at.astype("<u2" if count < 65536 else "<i4").tobytes()
     b += struct.pack("<i", 0) + b"TINT" + struct.pack("<i", count) + rows[:, 9:13].tobytes()
-    b += b"PART" + struct.pack("<i", len(names)) + b"".join(struct.pack("<i", len(x.encode())) + x.encode() for x in names)
-    if textures:
-        files = [f"textures/{name}".encode() for name in textures]
-        b += b"TEXC" + struct.pack("<i", len(files)) + b"".join(struct.pack("<i", len(x)) + x for x in files)
-        b += np.concatenate(ranges).astype("<i4").tobytes() + rows[:, 14:22].tobytes()
-        (Path(out).parent / "textures").mkdir(exist_ok=True)
-        for name, data in textures.items():
-            (Path(out).parent / "textures" / name).write_bytes(data)
-    Path(out).write_bytes(b"BOD2" + made_of.encode() + struct.pack("<i", len(b)) + zlib.compress(b, 9))
-    print(f"{model}: {len(names)} parts, {' '.join(str(k // 3) for k in counts)} triangles" + (f", {len(textures)} textures" if textures else ""))
+    return b + b"PART" + struct.pack("<i", len(names)) + b"".join(text(x) for x in names)
 
 
-main(*sys.argv[1:])
+def with_colours(m):
+    """A model of Forma, in version 2 of the file."""
+    if any(x.get("alphaMode", "OPAQUE") != "OPAQUE" for x in m.json_materials):
+        m.left_out.add("transparency")
+    lo, hi = m.places.min(0), m.places.max(0)
+    colours = np.array([tint(x) for x in m.json_materials], "<i8")[m.material]
+    levels = levels_of((hi - lo).max(), (m.places, m.normals, colours, m.part), lambda level: len(level[0]), lambda miss: coarser(m.places, colours, m.part, miss))
+    rows = []
+    for _, (q, n, t, part) in levels:
+        # The front faces turn clockwise in a .body.
+        back = np.arange(len(q)).reshape(-1, 3)[:, ::-1].reshape(-1)
+        rows.append(np.column_stack([in_box(q[back], lo, hi).view("u1").reshape(len(q), -1), np.round(n[back] * 127).astype("i1").view("u1"), t[back].astype("<u4").view("u1").reshape(-1, 4), part[back].astype("u1")]))
+    counts = [len(x) for x in rows]
+    rows, at = np.unique(np.concatenate(rows), axis=0, return_inverse=True)
+    return b"BOD2", body(lo, hi, [f for f, _ in levels], counts, rows, at.reshape(-1), m.names), counts
+
+
+def octahedral(v):
+    """Two numbers of 16 bits for each direction (Cigolle and others, "A Survey of Efficient Representations for Independent Unit Vectors", JCGT 2014)."""
+    v = v / np.maximum(np.abs(v).sum(1, keepdims=True), 1e-20)
+    folded = (1 - np.abs(v[:, 1::-1])) * np.where(v[:, :2] < 0, -1, 1)
+    return np.round(np.where(v[:, 2:] < 0, folded, v[:, :2]) * 32767).astype("<i2")
+
+
+def material_bytes(m):
+    b = text(m.name) + struct.pack("<4f", *m.base_color) + struct.pack("<4f", m.metallic, m.roughness, m.normal_scale, m.occlusion_strength) + struct.pack("<3f", *m.emission)
+    b += struct.pack("<4f", m.alpha_cutoff, m.transmission, m.ior, m.specular) + struct.pack("<3f", *m.specular_color) + struct.pack("<2i", m.alpha_mode, m.is_double_sided)
+    for x in m.maps:
+        b += struct.pack("<4i6f", x.picture, x.set, *x.wraps, *x.places.reshape(-1)) if x else struct.pack("<4i6f", -1, 0, 0, 0, 1, 0, 0, 0, 1, 0)
+    return b
+
+
+def with_materials(m):
+    """A model with materials, in version 3 of the file. The triangles of one material stand together, and so do the materials with one base colour texture."""
+    ranks = sorted(range(len(m.materials)), key=lambda k: m.materials[k].maps[0].picture if m.materials[k].maps[0] else -1)
+    materials = [m.materials[k] for k in ranks]
+    material = np.argsort(ranks)[m.material]
+    set_count = max(len(x.sets) for x in materials)
+    lo, hi = m.places.min(0), m.places.max(0)
+    place = in_box(m.places, lo, hi)
+    # A point without a normal is on a triangle without an area.
+    n = np.where(np.linalg.norm(m.normals, axis=1, keepdims=True) > 0.5, m.normals, [0.0, 1.0, 0.0])
+    tangent = octahedral(m.tangents[:, :3])
+    tangent[:, 1] = tangent[:, 1] & ~1 | (m.tangents[:, 3] > 0)
+    uv = (m.coordinates[:, : set_count * 2] + 0.0).astype("<f4")
+    colours = np.array([tint(m.json_materials[k]) for k in ranks], "<u4")[material]
+    columns = [place, np.round(n * 127).astype("i1"), colours[:, None], m.part.astype("u1")[:, None], octahedral(n), tangent, uv]
+    rows = np.column_stack([np.ascontiguousarray(x).view("u1").reshape(len(x), -1) for x in columns])
+    whole = np.ascontiguousarray(rows).view(np.dtype((np.void, rows.shape[1]))).reshape(-1)
+    _, first, at = np.unique(whole, return_index=True, return_inverse=True)
+    at, rows = at.reshape(-1), rows[first]
+    points = np.column_stack([place[first] / 65535 * (hi - lo), n[first], uv[first]]).astype("<f4")
+    kinds = material * gltf_model.MOST_PARTS + m.part
+    order = np.argsort(kinds[::3], kind="stable")
+    kinds = kinds[::3][order]
+    finest = np.split(at.reshape(-1, 3)[order], np.flatnonzero(np.diff(kinds)) + 1)
+    finest = [x.reshape(-1) for x in finest]
+    of_group = np.unique(kinds) // gltf_model.MOST_PARTS
+    patches = [Patch(x, points, m.tangents[first, 3]) for x in finest]
+    levels = levels_of((hi - lo).max(), finest, lambda level: sum(map(len, level)), lambda miss: [patch.coarser(miss) for patch in patches])
+    # The front faces turn clockwise in a .body.
+    indices = np.concatenate([x.reshape(-1, 3)[:, ::-1].reshape(-1) for _, level in levels for x in level])
+    counts = [sum(map(len, level)) for _, level in levels]
+    ranges = [np.bincount(of_group, [len(x) for x in level], len(materials)) for _, level in levels]
+    b = body(lo, hi, [f for f, _ in levels], counts, rows, indices, m.names)
+    b += b"MATS" + struct.pack("<i", len(m.pictures)) + b"".join(text(f"textures/{name}") for name in m.pictures)
+    b += struct.pack("<i", len(materials)) + b"".join(material_bytes(x) for x in materials) + np.concatenate(ranges).astype("<i4").tobytes()
+    b += b"TANG" + struct.pack("<i", len(rows)) + rows[:, 14:22].tobytes()
+    if set_count:
+        b += b"SETS" + struct.pack("<i", set_count) + b"".join(rows[:, 22 + 8 * k : 30 + 8 * k].tobytes() for k in range(set_count))
+    return b"BOD3", b, counts
+
+
+def main(source, out, made_of, kind="forma", max_texture_size=0):
+    model = Path(out).stem
+    is_forma = kind == "forma"
+    m = gltf_model.read(source, model, is_plain=True, missing_normals=normals) if is_forma else gltf_model.read(source, model)
+    if flat := shared(m.places, np.array([tint(x) for x in m.json_materials], "<i8")[m.material] if is_forma else m.material, m.part, m.names):
+        print("\n".join(f"levels.py: {'error' if is_forma else 'warning'}: {model}: {a} and {b} share {area * 1e4:.1f} cm2 of one plane and would flicker" for a, b, area in flat), file=sys.stderr)
+        if is_forma:
+            sys.exit(1)
+    if not is_forma:
+        m.pictures = textures.compress(m, Path(out).parent / "textures", model, int(max_texture_size))
+    version, b, counts = with_colours(m) if is_forma else with_materials(m)
+    if m.left_out:
+        print(f"levels.py: {model}: left out: {', '.join(sorted(m.left_out))}", file=sys.stderr)
+    Path(out).write_bytes(version + made_of.encode() + struct.pack("<i", len(b)) + zlib.compress(b, 9))
+    print(f"{model}: {len(m.names)} parts, {' '.join(str(k // 3) for k in counts)} triangles" + ("" if is_forma else f", {len(m.materials)} materials, {len(m.pictures)} textures"))
+
+
+if sys.argv[1] == "--hash":
+    # A .gltf changes with each file that it names.
+    print(hashlib.sha256(b"".join(hashlib.sha256(x.read_bytes()).digest() for x in [Path(sys.argv[2]), *gltf_model.File(sys.argv[2], Path(sys.argv[2]).stem).other_files()])).hexdigest())
+else:
+    main(*sys.argv[1:])
