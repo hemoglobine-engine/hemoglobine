@@ -59,10 +59,12 @@ def compare_plan(checker, playback, down, intervals, loop):
         print("  FEET-3 contact plan was not recorded")
         return 0
     status = 0
-    for begin, end in checker["runs"](p["gait"] != "" for p in playback):
+    for begin, end in checker["runs"](p["gait"] != "" or p.get("programmed", False) for p in playback):
         phase = [0.0]
         for i in range(begin + 1, end + 1):
-            phase.append(phase[-1] + (playback[i]["phase"] - playback[i - 1]["phase"]) % 1)
+            # MOVE-3 can reset to lift-off when a foot first leaves a short standing print.
+            delta = math.remainder(playback[i]["phase"] - playback[i - 1]["phase"], 1.0)
+            phase.append(phase[-1] + delta)
         for side in "lr":
             planned = checker["runs"](p["planned_" + side] for p in playback[begin:end + 1])
             measured = checker["runs"](down[side][begin:end + 1])
