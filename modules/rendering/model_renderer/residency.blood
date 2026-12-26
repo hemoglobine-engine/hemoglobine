@@ -65,7 +65,7 @@ priv fn Renderer.replace_map(mut renderer: Renderer, handle: ModelHandle, index:
 
 // Start one change at a time, freeing detail before adding it. Leave room
 // for the largest smaller copy so every promotion can be reversed later.
-priv fn ModelStream.choose(mut stream: ModelStream, gpu: platform.Gpu, wanted: u64) needs { platform.Rt } {
+priv fn ModelStream.choose(mut stream: ModelStream, gpu: platform.Gpu, wanted: u64, left: u64) needs { platform.Rt } {
     for shrinking in [true, false] { for k in 0..stream.images.len() {
         let i = (stream.next_map + k) % stream.images.len()
         let target = std.num.min(wanted, stream.images[i].level_count - 1)
@@ -76,6 +76,8 @@ priv fn ModelStream.choose(mut stream: ModelStream, gpu: platform.Gpu, wanted: u
         let old = tail_bytes(stream.offsets[i], current)
         let room = stream.limit - stream.reserved
         if next > room || !shrinking && stream.scratch > room - next + old { continue }
+        let width = std.num.max(stream.images[i].width >> start.to_u32(), 1)
+        if stream.images[i].format.row_bytes(width) > left { continue }
         stream.pending = .Some(MipUpload.new(gpu, stream.images[i], i, start))
         stream.next_map = (i + 1) % stream.images.len()
         return
@@ -83,15 +85,33 @@ priv fn ModelStream.choose(mut stream: ModelStream, gpu: platform.Gpu, wanted: u
 }
 
 priv fn ModelStream.refine(mut stream: ModelStream, mut renderer: Renderer, gpu: platform.Gpu, wanted: u64, mut left: u64) needs { platform.Rt } {
-    if stream.pending.is_none() { stream.choose(gpu, wanted) }
+    // A pending image moves by one level. If the camera reversed course,
+    // keep the displayed image and stop spending bytes on the obsolete one.
+    if stream.pending is .Some(map) {
+        let current = stream.levels[map.index]
+        let obsolete = if map.start < current { wanted >= current } else { wanted <= current }
+        if obsolete {
+            if move stream.pending.take() is .Some(cancelled) { cancelled.texture.free() }
+        }
+    }
+    if stream.pending.is_none() { stream.choose(gpu, wanted, left) }
     let .Some(map) = move stream.pending.take() else { return }
     let i = map.index
     if !map.write(stream.images[i], stream.offsets[i], mut left) { stream.pending = .Some(move map); return }
     let old = tail_bytes(stream.offsets[i], stream.levels[i])
     let next = tail_bytes(stream.offsets[i], map.start)
-    if next > old { stream.scratch = std.num.max(stream.scratch, old) }
     stream.reserved = stream.reserved - old + next
     stream.levels[i] = map.start
+    if next > old {
+        stream.scratch = std.num.max(stream.scratch, old)
+    } else if next == stream.scratch {
+        // The largest smaller copy just became resident. Recalculate the
+        // headroom from the current tails. The final offset gives zero.
+        stream.scratch = 0
+        for k in 0..stream.levels.len() {
+            stream.scratch = std.num.max(stream.scratch, tail_bytes(stream.offsets[k], stream.levels[k] + 1))
+        }
+    }
     renderer.replace_map(stream.handles[0], i, move map.texture)
 }
 

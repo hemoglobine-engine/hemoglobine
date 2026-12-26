@@ -17,6 +17,7 @@ priv struct CellSlot {
 pub struct LevelStream {
     priv slots: Vec<CellSlot>
     priv budget: StreamBudget
+    priv replies: std.sync.Channel<CellResponse>
     priv reading: Option<u64> = .None
     priv first: u64 = 0
     pub stats: StreamStats = StreamStats {}
@@ -34,7 +35,7 @@ pub fn LevelStream.new(move cells: Vec<LevelCell>, budget: StreamBudget) -> Leve
         }
         slots.push(CellSlot { source: move source })
     }
-    LevelStream { slots, budget }
+    LevelStream { slots, budget, replies: std.sync.Channel.new<CellResponse>(1) }
 }
 
 // Keep a loaded cell beyond its load distance to avoid repeated reads at
@@ -74,7 +75,12 @@ priv fn LevelStream.accept(mut cells: LevelStream, move response: CellResponse, 
 
 priv fn LevelStream.fetch(mut cells: LevelStream, worker: CellWorker, gpu: platform.Gpu, background: bool) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
     if cells.reading.is_some() {
-        if move worker.results.try_recv() is .Ok(response) { cells.accept(move response, gpu)? } else { return }
+        if move cells.replies.try_recv() is .Ok(response) {
+            cells.accept(move response, gpu)?
+        } else {
+            if cells.replies.is_closed() { fail platform.GpuError { message: "The level cell worker stopped before finishing a request" } }
+            return
+        }
     }
     let nearest = std.f32.INFINITY
     let candidate: Option<u64> = .None
@@ -87,7 +93,16 @@ priv fn LevelStream.fetch(mut cells: LevelStream, worker: CellWorker, gpu: platf
     let .Some(index) = candidate else { return }
     let request = cells.slots[index].source.request(index)
     if !background { return cells.accept(request.read(), gpu)? }
-    if worker.requests.try_send(move request) is .Ok(_) { cells.reading = .Some(index) }
+    let job = CellJob { request, reply: cells.replies.sink() }
+    if move worker.requests.try_send(move job) is .Err(error) {
+        match move error {
+            .Full { item } => item.discard()
+            .Closed { item } => {
+                item.discard()
+                fail platform.GpuError { message: "Cannot queue a level cell on a stopped worker" }
+            }
+        }
+    } else { cells.reading = .Some(index) }
 }
 
 priv fn ResidentCell.upload(mut cell: ResidentCell, mut renderer: flat_renderer.Renderer, distance: f32, radius: f32, mut bytes: u64) needs { platform.Rt } fails { platform.GpuError } {
@@ -127,6 +142,7 @@ pub fn LevelStream.update(mut cells: LevelStream, worker: CellWorker, mut render
 }
 
 pub fn LevelStream.release(move cells: LevelStream, mut renderer: flat_renderer.Renderer) needs { platform.Rt } {
+    std.sync.Channel.release(move cells.replies)
     for slot in move cells.slots {
         if move slot.content is .Some(old) { model_renderer.ModelStream.release(move old.stream, mut renderer.model_draws, mut renderer.instances) }
     }
