@@ -1,0 +1,120 @@
+namespace compendium_run
+
+// UPPER-15 [U28], RIG-10, FEET-7. The external target is a clearance,
+// measured at the eye site. Resolve knee and trunk between half-squat
+// (90°, 45°) and the boundary of squat (135°, below 30°). Neither hip
+// height nor a sequence of angles is supplied by the old clips.
+@derive(Copy, std.Json) pub struct LowStance {
+    pub eye: f64, pub back: f64, pub height: f64
+    pub knee: f64, pub lean: f64
+    pub elbow: f64, pub outward: f64
+}
+
+const LOW_HALF: f64 = 0.10 // F22 walking and stationary half-width, metres
+const LOW_YAW: f64 = 0.08 // F22 outward toe angle in radians
+
+@derive(Copy, std.Json) pub struct LowFoot {
+    pub ankle: Point, pub yaw: f64
+    pub pitch: f64 = 0.0, pub toe: f64 = 0.0, pub down: bool = true
+}
+
+fn low_pair(sheet: RigSheet) -> [LowFoot; 2] {
+    [
+        LowFoot { ankle: Point { x: LOW_HALF, y: sheet.ankle_up }, yaw: LOW_YAW },
+        LowFoot { ankle: Point { x: -LOW_HALF, y: sheet.ankle_up }, yaw: -LOW_YAW }
+    ]
+}
+
+@derive(Copy) pub struct LowFrame {
+    pub root: Point = Point {}, pub yaw: f64 = 0.0
+    pub feet: [LowFoot; 2], pub phase: f64 = 0.0
+    pub drift: Point = Point {}, pub lead: f64 = 0.0
+}
+
+fn LowStance.targets(stance: LowStance, sheet: RigSheet, frame: LowFrame) -> Moment {
+    let axis = LEFT.rotate(UP, frame.yaw)
+    let ahead = FWD.rotate(UP, frame.yaw)
+    let base = frame.root.add(frame.drift).sub(ahead.mul(stance.back))
+    let height = stance.height
+    let full = sheet.thigh + sheet.shank
+    for k in 0..2 {
+        let delta = base.add(axis.mul(SIDES[k].0 * sheet.hip_half)).sub(frame.feet[k].ankle)
+        let distance = delta.add(UP.mul(height)).length()
+        height = std.f64.min(height, walk_rise(delta, full * walk_soft_reach(distance / full)))
+    }
+    let pelvis = base.add(UP.mul(height))
+    let angle = stance.lean * DEGREE
+    let trunk = UP.mul(std.f64.cos(angle)).add(ahead.mul(std.f64.sin(angle)))
+    let chest = pelvis.add(trunk.mul(sheet.spine))
+    let legs: Vec<LegPose> = []
+    let arms: Vec<ArmPose> = []
+    for i in 0..2 {
+        let side = SIDES[i].0
+        let foot = frame.feet[i]
+        let hip = pelvis.add(axis.mul(side * sheet.hip_half))
+        // FEET-9 and notes/04 §15, F22's procedural outward bend.
+        let pole = ahead.add(FWD.rotate(UP, foot.yaw)).unit().add(axis.mul(0.12 * side))
+        let bent = two_bone(hip, foot.ankle, sheet.thigh, sheet.shank, pole)
+        legs.push(LegPose {
+            hip, knee: bent.middle, ankle: bent.end, pitch: foot.pitch, toe: foot.toe, yaw: foot.yaw
+            stands: foot.down, miss: bent.error, sole_hinge: true, pole: .Some(pole)
+        })
+        let upper = arm_direction(0.0, stance.outward * DEGREE, side).rotate(UP, frame.yaw)
+        let bend = stance.elbow * DEGREE
+        let shoulder = chest.add(axis.mul(side * sheet.shoulder_half))
+        let elbow = shoulder.add(upper.mul(sheet.upper_arm))
+        let wrist = elbow.add(upper.rotate(upper.cross(ahead).unit(), bend).mul(sheet.forearm))
+        arms.push(ArmPose { shoulder, elbow, wrist, upper, elbow_bend: bend, forward: ahead })
+    }
+    Moment {
+        root: frame.root, pelvis, hip_axis: axis, hip_forward: ahead, shoulder_axis: axis, trunk
+        spine: pelvis.add(trunk.mul(sheet.spine * SPINE_POINT)), chest, head: chest.add(UP.mul(sheet.neck_head))
+        head_forward: ahead.rotate(UP, frame.lead), legs: move legs, arms: move arms
+    }
+}
+
+priv fn LowStance.at(gait: WalkGait, knee: f64, outward: f64) -> LowStance {
+    let sheet = gait.sheet
+    let frame = LowFrame { feet: low_pair(sheet) }
+    let length = walk_leg_length(sheet, knee)
+    let stance = LowStance {
+        eye: 0.0, back: 0.0, height: 0.0, knee, outward
+        lean: lerp(45.0, 30.0, (knee - 90.0) / (135.0 - 90.0))
+        elbow: gait.mean("elbow_flex")
+    }
+    // UPPER-16. Project the mass onto the line between the ankles.
+    // The knee sets reach, so moving the hips also changes their height.
+    let (lo, hi) = (0.0f64, length)
+    for _ in 0..50 {
+        stance.back = (lo + hi) / 2.0
+        let span = Point { x: sheet.hip_half - LOW_HALF, y: -sheet.ankle_up, z: -stance.back }
+        stance.height = walk_rise(span, length)
+        let moment = stance.targets(sheet, frame)
+        if moment.mass_ahead() > stance.back { lo = stance.back } else { hi = stance.back }
+    }
+    stance
+}
+
+pub fn LowStance.fit(body: Body, gait: WalkGait, eye: f64) -> LowStance fails { data_tables.DataError } {
+    let site = body.rig.site("eye")?
+    let frame = LowFrame { feet: low_pair(body.sheet) }
+    let (lo, hi) = (90.0f64, 135.0f64)
+    let best = LowStance.at(gait, lo, body.sheet.arm_hang_out)
+    let error = std.f64.INFINITY
+    for _ in 0..30 {
+        let trial = LowStance.at(gait, (lo + hi) / 2.0, body.sheet.arm_hang_out)
+        let pose = body.sequence_pose(trial.targets(body.sheet, frame))
+        trial.eye = body.rig.site_at(pose, site).p.y.to_f64()
+        if std.f64.abs(trial.eye - eye) < error { best = trial; error = std.f64.abs(trial.eye - eye) }
+        if trial.eye > eye { lo = trial.knee } else { hi = trial.knee }
+    }
+    if error > 0.0001 { fail data_tables.make_error("UPPER-15: the requested crouch height is outside the measured squat interval") }
+    best
+}
+
+pub fn LowStance.quiet(stance: LowStance, body: Body, gait: WalkGait, stand: Standing) -> armature.Pose fails { data_tables.DataError } {
+    let frame = LowFrame { feet: low_pair(body.sheet), drift: stand.drift(gait.width) }
+    let pose = body.sequence_pose(stance.targets(body.sheet, frame))
+    stand.breathe(body, mut pose)?
+    move pose
+}
