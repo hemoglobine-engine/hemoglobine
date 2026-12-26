@@ -1,0 +1,105 @@
+namespace rigid_bodies
+
+// A scene can change while every body sleeps, without a body API call.
+fn RigidBodies.tracks_scene(bodies: RigidBodies) -> bool {
+    bodies.slots.any({ slot => slot.is_used && (slot.body.sensor_targets.scenery || slot.body.sensor_targets.ground) })
+}
+
+// Sweeps report the first possible crossing. Check the shape there and just
+// inside the interval so a tolerance or a budget stop cannot invent an event.
+priv const INSIDE_STEP: f32 = 1.0e-5
+
+priv fn Scratch.touches_solid(mut scratch: Scratch, shapes: ShapeStore, place: BodyPart, solid: Convex) -> bool {
+    scratch.first.set_part(shapes, place)
+    scratch.second.set_convex(solid)
+    find_form_separation(mut scratch.first, mut scratch.second, 0.0).distance <= 0.0
+}
+
+priv fn Scratch.touches_shape(mut scratch: Scratch, shapes: ShapeStore, place: BodyPart, scene: collision.StillShapes, still: collision.StillShape) -> bool {
+    scratch.first.set_part(shapes, place.seen_from(still))
+    match still.form {
+        .Hull(id) => {
+            scratch.first.need_hull()
+            touch_form(scene.hull(id), math.Vec3.ZERO, math.Vec3.ZERO, scratch.first, 0.0).gap.distance <= 0.0
+        }
+        .Mesh(id) => {
+            scratch.surface.clear()
+            scratch.find_mesh_contacts(scene.mesh(id), 0.0, 0.0)
+            scratch.surface.count != 0
+        }
+    }
+}
+
+fn RigidBodies.sense_scenery<S: Solids>(mut bodies: RigidBodies, solids: S, sensor: u64, part: u64, own: MovingPart, filter: Filter, mut scratch: Scratch) {
+    let box = bodies.shapes.box_of_way(own)
+    let handle = bodies.handle_at(sensor)
+    let moves = bodies.slots[sensor].body.is_awake
+    let config = Config { allowed_overlap: 0.0, seam_height: 0.0 }
+    solids.find_solids(math.Vec2.new(box.min.x, box.min.z), math.Vec2.new(box.max.x, box.max.z), mut bodies.nearby_solids)
+    for k in 0..bodies.nearby_solids.len() {
+        let id = bodies.nearby_solids[k]
+        let solid = solids.solid(id)
+        if (solid.layers() & filter.mask) == 0 || solid.highest_top() < box.min.y || solid.shape.bottom > box.max.y { continue }
+        let visit = SensorTargetVisit { sensor: handle, part, target: .Solid(id) }
+        let convex = solid_convex(solid)
+        if scratch.touches_solid(bodies.shapes, own.at(1.0), convex) {
+            bodies.sensed.active.push(visit)
+        } else if moves && !bodies.sensed.previous.contains(visit) {
+            let time = if scratch.touches_solid(bodies.shapes, own.at(0.0), convex) { 0.0f32 } else { scratch.turn_at_solid(bodies.shapes, own, convex, config, 1.0) }
+            if time < 1.0 && (scratch.touches_solid(bodies.shapes, own.at(time), convex) || scratch.touches_solid(bodies.shapes, own.at(time + INSIDE_STEP), convex)) {
+                bodies.sensed.crossed.push(visit)
+            }
+        }
+    }
+    let .Some(scene) = solids.shapes() else { return }
+    scene.find_in_box(box, filter.mask, mut bodies.nearby_shapes)
+    for k in 0..bodies.nearby_shapes.len() {
+        let id = bodies.nearby_shapes[k]
+        let still = scene.get(id)
+        let visit = SensorTargetVisit { sensor: handle, part, target: .Shape(id) }
+        if scratch.touches_shape(bodies.shapes, own.at(1.0), scene, still) {
+            bodies.sensed.active.push(visit)
+        } else if moves && !bodies.sensed.previous.contains(visit) {
+            let time = if scratch.touches_shape(bodies.shapes, own.at(0.0), scene, still) { 0.0f32 } else { scratch.turn_at_shape(bodies.shapes, own, scene, still, config, 1.0) }
+            if time < 1.0 && (scratch.touches_shape(bodies.shapes, own.at(time), scene, still) || scratch.touches_shape(bodies.shapes, own.at(time + INSIDE_STEP), scene, still)) {
+                bodies.sensed.crossed.push(visit)
+            }
+        }
+    }
+}
+
+priv fn Scratch.touches_ground<G: interfaces.Terrain>(mut scratch: Scratch, ground: G, cells: Option<GroundCells>, shapes: ShapeStore, place: BodyPart, mut heights: Vec<f32>) -> bool {
+    scratch.first.set_part(shapes, place)
+    let center = scratch.first.convex.center
+    if cells is .Some(grid) {
+        if center.y >= ground.height(math.Vec2.new(center.x, center.z)) {
+            scratch.first.need_hull()
+            scratch.surface.clear()
+            if scratch.surface.add_ground(ground, grid, scratch.first, mut scratch.triangle, mut heights, 0.0, 0.0) { return scratch.surface.count != 0 }
+        }
+        scratch.sweeps.ground_contact_fallbacks += 1
+    }
+    if scratch.first.is_hull { find_hull_ground_contacts(ground, scratch.first, 0.0).count != 0 }
+    else { find_ground_contacts(ground, scratch.first.convex, 0.0).count != 0 }
+}
+
+fn RigidBodies.sense_ground<G: interfaces.Terrain>(mut bodies: RigidBodies, ground: G, sensor: u64, part: u64, own: MovingPart, mut scratch: Scratch) {
+    let visit = SensorTargetVisit { sensor: bodies.handle_at(sensor), part, target: .Ground }
+    let cells = bodies.config.cells_for(ground, mut scratch.sweeps)
+    if scratch.touches_ground(ground, cells, bodies.shapes, own.at(1.0), mut bodies.ground_heights) {
+        bodies.sensed.active.push(visit)
+        return
+    }
+    if !bodies.slots[sensor].body.is_awake || bodies.sensed.previous.contains(visit) { return }
+    if scratch.touches_ground(ground, cells, bodies.shapes, own.at(0.0), mut bodies.ground_heights) {
+        bodies.sensed.crossed.push(visit)
+        return
+    }
+    let time = bodies.shapes.free_ground_way(ground, own, bodies.config, 1.0, mut scratch.sweeps)
+    if cells is .Some(grid) {
+        time = scratch.sweep_ground_cells(ground, grid, bodies.shapes, own, own.turn > 0.0, 0.0, time, mut bodies.ground_heights)
+    }
+    if time < 1.0 && (scratch.touches_ground(ground, cells, bodies.shapes, own.at(time), mut bodies.ground_heights) || scratch.touches_ground(ground, cells, bodies.shapes, own.at(time + INSIDE_STEP), mut bodies.ground_heights)) {
+        bodies.sensed.crossed.push(visit)
+    }
+}
