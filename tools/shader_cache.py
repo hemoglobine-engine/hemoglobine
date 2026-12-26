@@ -16,6 +16,7 @@ least recently used first. Access times alone can be unreliable on some disks.
 
 import argparse
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import re
@@ -62,6 +63,37 @@ def check_folder(folder):
     return info
 
 
+def metal_only_count(pack, metal_count):
+    # Older packs have one Metal job per SPIR-V job and no inventory.
+    inventory = pack.parent / "inventory.json"
+    try:
+        info = inventory.lstat()
+    except FileNotFoundError:
+        return 0
+    if linked(info) or not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Invalid inventory {inventory}")
+    records = json.loads(inventory.read_text(encoding="utf-8"))
+    if not isinstance(records, list):
+        raise ValueError(f"Expected a list of libraries in {inventory}")
+    total = metal_only = 0
+    for record in records:
+        if not isinstance(record, dict) or not isinstance(record.get("library"), str):
+            raise ValueError(f"Invalid library in {inventory}")
+        if not record["library"].endswith(".slang"):
+            continue
+        entries = record.get("entries")
+        if not isinstance(entries, list) or not all(isinstance(entry, str) and entry for entry in entries):
+            raise ValueError(f"Invalid Slang entries in {inventory}")
+        total += len(entries)
+        if record["library"] == "probe_grid_metal.slang":
+            if metal_only or entries != ["trace_probes"]:
+                raise ValueError(f"Invalid Metal probe kernel in {inventory}")
+            metal_only = 1
+    if total != metal_count:
+        raise ValueError(f"Metal entries in {pack} do not match {inventory}")
+    return metal_only
+
+
 def current_keys(pack):
     if pack.name != "compiled_shaders":
         raise ValueError(f"Expected a compiled_shaders directory at {pack}")
@@ -74,8 +106,11 @@ def current_keys(pack):
         info = path.lstat()
         if not match or linked(info) or not stat.S_ISREG(info.st_mode) or not info.st_size:
             raise ValueError(f"Invalid packed shader {path}")
+        if match[1] in keys[match[2]]:
+            raise ValueError(f"Duplicate packed shader key at {path}")
         keys[match[2]].add(match[1])
-    if not keys["metal"] or len(keys["metal"]) != len(keys["spv"]):
+    metal_only = metal_only_count(pack, len(keys["metal"]))
+    if not keys["spv"] or len(keys["metal"]) != len(keys["spv"]) + metal_only:
         raise ValueError(f"Missing or mismatched Metal and SPIR-V entries in {pack}")
     return keys["metal"] | keys["spv"]
 
