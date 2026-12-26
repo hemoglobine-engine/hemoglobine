@@ -564,9 +564,9 @@ def support_margin(frame, ground):
                for a, b in zip(outline, outline[1:] + outline[:1]))
 
 
-def action_balance(motion, path):
+def action_balance(motion, path, standing=False):
     body = json.loads(path.read_text())
-    if (body["kind"] != "action" or body["loop"] or body["axes"] != motion["axes"]
+    if (body["kind"] != ("stand" if standing else "action") or body["loop"] != standing or body["axes"] != motion["axes"]
             or body["fps"] != motion["fps"] or len(body["frames"]) != len(motion["frames"])):
         raise ValueError("WORK-5: body and hands do not describe the same playback")
     for frame, hands in zip(body["frames"], motion["frames"]):
@@ -718,6 +718,49 @@ def shove_report(motion, clip, path):
     print(f"USE-7: pelvis {1000*ahead:.2f} mm ahead of rear ankle or more.")
     if ahead <= 0:
         raise ValueError("USE-7: pelvis behind the rear ankle during contact")
+    check_digit_mesh(motion)
+
+
+def bound_report(motion, clip, path):
+    # HAND-8: the left hand follows loin. The right follows the left
+    # palm, seated on the measured skin at a fixed USE-3 pivot.
+    from measure import angle_deg, mul
+    frames = motion["frames"]
+    if not clip["loops"] or not math.isclose(3 * (clip["count"] - 1) * clip["step"],
+                                              len(frames) / motion["fps"], rel_tol=1e-6):
+        raise ValueError("WORK-5: expected three complete restrained cycles")
+    if clip["held"] or motion["holds"] or any(f.get("things") for f in frames):
+        raise ValueError("HAND-8: unexpected rigid object attached to the wrists")
+    initial = frames[0]["marks"]
+    offset = dot(sub(initial["target_r"], initial["back_r"]), initial["inward_r"])
+    pivot = angle_deg(initial["normal_r"], initial["inward_r"])
+    worst = gap = turn = skin = depth = 0
+    for frame in frames:
+        marks = frame["marks"]
+        if marks["palm_l"] != marks["target_r"]:
+            raise ValueError("HAND-8: right hand disconnected from the left palm")
+        goal = sub(marks["target_r"], mul(marks["inward_r"], offset))
+        gap = max(gap, math.dist(marks["back_l"], marks["target_l"]),
+                  math.dist(marks["back_r"], goal))
+        turn = max(turn, angle_deg(marks["normal_l"], marks["inward_l"]),
+                   angle_deg(marks["normal_r"], initial["normal_r"]))
+        for side in "lr":
+            worst = max(worst, wrist_strain(frame, side))
+            hand = frame[side]
+            fingers = sub(hand["middle"][0], hand["wrist"])
+            start = frames[0][side]
+            turn = max(turn, angle_deg(fingers, sub(start["middle"][0], start["wrist"])))
+        pair = frame["back_skin"]
+        skin = max(skin, abs(pair["gap"]))
+        depth = max(depth, pair["depth"])
+    print(f"HAND-5: right mark {offset*1000:.5f} mm along normal, skin gap {skin*1000:.5f} mm, "
+          f"maximum inter-hand penetration {depth*1000:.5f} mm.")
+    print(f"HAND-8: seated drift {gap*1000:.5f} mm, turn {turn:.5f} degrees. "
+          f"USE-3: pivot {pivot:.3f} degrees, peak strain {worst:.5f}.")
+    if offset < 0 or pivot > 30 or max(gap, skin, depth) > .002 or turn > 2 or worst > 1:
+        raise ValueError("HAND-8: restraint shifted, missed contact or strained the wrist")
+    if path:
+        action_balance(motion, path, standing=True)
     check_digit_mesh(motion)
 
 
@@ -1159,9 +1202,10 @@ def main():
     akimbo = clip["name"] == "akimbo"
     shove = clip["name"] == "shove"
     forearm = clip["name"] == "shield_held"
-    world = forearm or shove or akimbo or shield or radio or thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
-    if args.body and not (thrust or shove):
-        parser.error("--body requires a thrust or shove clip")
+    bound = clip["name"] == "bound"
+    world = bound or forearm or shove or akimbo or shield or radio or thrust or optics or wrench or pour or carry or action or weapon or clip["name"] == "rifle_reload"
+    if args.body and not (thrust or shove or bound):
+        parser.error("--body requires a thrust, restrained or shove clip")
     if shove and not args.body:
         parser.error("USE-7: supply --body to check the planted shove")
     if args.trace and not thrust:
@@ -1186,6 +1230,8 @@ def main():
                 action_balance(motion, args.body)
         elif shove:
             shove_report(motion, clip, args.body)
+        elif bound:
+            bound_report(motion, clip, args.body)
         elif akimbo:
             akimbo_report(motion, clip)
         elif forearm:
