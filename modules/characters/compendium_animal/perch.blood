@@ -1,0 +1,105 @@
+namespace compendium_animal
+
+// BEAST-8. The visible backward hinge on this rig is the hock.
+// The two rigid segments end at the foot. Solve back from the print.
+fn Leg.bird(rig: armature.Skeleton, side: str) -> Leg fails { data_tables.DataError } {
+    let root = rig.bone("thigh_$side")?.to_u64()
+    let joint = rig.bone("calf_$side")?.to_u64()
+    let hoof = rig.bone("foot_$side")?.to_u64()
+    let .Some(index) = rig.feet.find_index({ f => f.bone.to_u64() == hoof }) else {
+        fail data_tables.make_error("No bird print for $side")
+    }
+    Leg {
+        root, joint, distal: hoof, hoof, support: index.to_u32(), fore: true
+        a: rig.bones[joint].offset, b: rig.bones[hoof].offset, c: math.Vec3.ZERO
+        home: rig.bones[hoof].rest
+    }
+}
+
+// UPPER-6 and UPPER-7 at four standing markers. Both the chest
+// and the belly are on a single rigid pelvis. Pitch and translate it
+// to recover their separate trajectories. Hold the gaze level.
+pub fn perch(rig: armature.Skeleton, name: str) -> (animation.Clip, f32, f32, f32) fails { data_tables.DataError } {
+    let support = [Leg.bird(rig, "l")?, Leg.bird(rig, "r")?]
+    let pair = [Wing.of(rig, "l")?, Wing.of(rig, "r")?]
+    let start = rig.rest_pose()
+    // Use the measured mid-upstroke fold of BEAST-11 for the
+    // closed wing. No authored shoulder, elbow or wrist angles.
+    // P16 couples sweep with spread. Bring the folded tip toward
+    // the tail axis until the shoulder stop or first capsule contact.
+    let (open, shut) = (0.0f32, std.f32.INFINITY)
+    for w in pair {
+        let ray = w.spread(rig, mut start, 1.0)
+        let stop = rig.dofs[rig.bones[w.arm].dofs[1].to_u64()].hi
+        shut = std.f32.min(shut, std.f32.min(stop, std.f32.atan2(std.f32.abs(ray.x),ray.z)))
+    }
+    loop {
+        let trial = (open+shut)/2.0
+        if trial == open || trial == shut { break }
+        for w in pair { start.local[w.arm] = math.Quat.from_axis_angle(rig.bones[w.arm].side,trial) }
+        rig.globals(mut start)
+        // As in the gait fit, budget two FEET-7 endpoint errors.
+        if closest(rig, start).gap >= 2.0*0.0001 { open = trial } else { shut = trial }
+    }
+    for w in pair { start.local[w.arm] = math.Quat.from_axis_angle(rig.bones[w.arm].side,open) }
+    rig.globals(mut start)
+    let neck = rig.bone("neck_1")?.to_u64()
+    let head = rig.bone("head")?.to_u64()
+    let axis = rig.bones[head].rest.sub(rig.bones[neck].rest)
+    let belly = rig.site_at(start, rig.site("belly")?).p
+    let chest = rig.site_at(start, rig.site("chest")?).p
+    let back = chest.sub(belly)
+    let mass = rig.mass
+    for leg in support { for i in 0..rig.bones.len() {
+        if rig.under(i.to_u32(), leg.root.to_u32()) { mass -= rig.bones[i].mass }
+    } }
+    let width = (0.1*(support[1].home.x-support[0].home.x)*rig.mass/mass).to_f64() // U12
+    let rate = 60u64 // TIME-13
+    let n = compendium_run.IDLE_PERIOD.to_u64()*rate
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true, step: 1.0/rate.to_f32()
+        width: rig.dofs.len(), count: n+1, angles: [], roots: [], events: [], contacts: [], held: []
+    }
+    for leg in support { clip.contacts.push(animation.Contact { foot: leg.support, from: 0.0, to: clip.duration() }) }
+    let poses: Vec<armature.Pose> = []
+    let phase = compendium_run.Standing {}
+    let (drop, gaze) = (0.0f32, rig.bones[head].rest.y)
+    for i in 0..n+1 {
+        if i == n { phase = compendium_run.Standing {} }
+        let pose = start.clone()
+        let low = 0.005*phase.inhale(0.0).to_f32() // U11
+        let high = 0.002*phase.inhale(2.0).to_f32()
+        let turn = math.Quat.from_rotation_x(pitch_for(back, back.y+low-high))
+        let sway = phase.drift(width)
+        let at = belly.add(math.Vec3.new(sway.x.to_f32(), -low, -sway.z.to_f32()))
+        pose.local[0] = turn
+        pose.root = at.sub(turn.mul_vec3(belly.sub(start.root)))
+        rig.globals(mut pose)
+        for leg in support {
+            let target = Step { at: leg.home, fold: 0.0, planted: true }
+            drop = std.f32.max(drop, leg.lower(rig, pose, target))
+        }
+        // FEET-7 F22. Keep the neck within reach even at the
+        // lowest point of a breath, with the same head height.
+        gaze = std.f32.min(gaze, pose.global[neck].p.y+0.985*axis.length())
+        poses.push(move pose)
+        phase.advance(1.0/rate.to_f64())
+    }
+    let (miss, gap) = (0.0f32, std.f32.INFINITY)
+    for i in 0..poses.len() {
+        let pose = poses[i].clone()
+        let look = math.Quat.from_rotation_x(pitch_for(axis, gaze-pose.global[neck].p.y))
+        pose.local[neck] = pose.local[0].conjugate().mul(look)
+        pose.local[head] = look.conjugate()
+        pose.root.y -= drop
+        rig.globals(mut pose)
+        for leg in support { leg.solve(rig, mut pose, Step { at: leg.home, fold: 0.0, planted: true }) }
+        let angles = rig.angles_of(pose)
+        rig.apply(angles, mut pose)
+        for leg in support { miss = std.f32.max(miss, pose.global[leg.hoof].p.distance(leg.home)) }
+        gap = std.f32.min(gap, closest(rig, pose).gap)
+        for angle in angles { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    (move clip, drop, miss, gap)
+}

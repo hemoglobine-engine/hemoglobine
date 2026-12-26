@@ -1,4 +1,4 @@
-"""Compare standing quadrupeds to UPPER-6/7, every foot site and the support polygon."""
+"""Compare standing animals to UPPER-6/7, every foot site and the support polygon."""
 import argparse
 import json
 import math
@@ -58,10 +58,12 @@ def measure(data, book, walk):
         f'minimum gap {1000*min(p["gap"] for p in pairs):.5f} mm')
     time_checks(check, frames, bones, rest["joints"][0][1], fps, book)
     feet = data["feet"]
-    if len({foot["bone"] for foot in feet}) != 4:
-        raise ValueError("Expected four print records")
+    bird = data["creature"] in ("bird", "goose")
+    count = 2 if bird else 4
+    if len(feet) != count or len({foot["bone"] for foot in feet}) != count:
+        raise ValueError(f"Expected {count} distinct print records")
     check("FEET-3", len(data["active"]) == len(frames) and
-          all(row == [True]*4 for row in data["active"]), "four continuous plants")
+          all(row == [True]*count for row in data["active"]), f"{count} continuous plants")
     points, ankles = [], []
     for foot in feet:
         indices = [sites.index(name) for name in foot["points"]]
@@ -93,22 +95,33 @@ def measure(data, book, walk):
                  f["joints"][head] != frames[i+width//2]["joints"][head]
                  for i, (f, g) in enumerate(zip(frames, frames[width:])))
     check("UPPER-7", peak <= .1 and moving, f"peak {peak:.6f} m/s, head moves {moving}")
-    rib = bones.index("spine_04" if data["creature"] == "dog" else "chest")
-    drop = rest["joints"][head][1] - frames[0]["joints"][head][1]
-    marks = [("sites", sites.index("belly"), .005), ("joints", rib, .003),
-             ("sites", sites.index("chest"), .002), ("joints", head, 0)]
-    err = [0.0]*5
+    belly = sites.index("belly")
+    drop = rest["sites"][belly][1] - frames[0]["sites"][belly][1]
+    marks = [("belly", "sites", belly, .005, 0),
+             ("chest", "sites", sites.index("chest"), .002, 2)]
+    if not bird:
+        rib = bones.index("spine_04" if data["creature"] == "dog" else "chest")
+        marks.append(("ribs", "joints", rib, .003, 1))
+    err = {"head": 0, "sway": 0}
     for i, f in enumerate(frames):
         t = i*60/n
-        for k, (key, j, size) in enumerate(marks):
-            p = (t - .04*k)*16/60 % 1
+        for name, key, j, size, delay in marks:
+            p = (t - .04*delay)*16/60 % 1
             amount = size*walk.smooth(p/.41 if p < .41 else (1-p)/.59)
-            err[k] = max(err[k], abs(rest[key][j][1]-drop-amount-f[key][j][1]))
-            if k == 1:
-                z = rest[key][j][2] - amount - .01*math.sin(math.tau*.6*t)
-                err[4] = max(err[4], abs(f[key][j][2]-z))
-    check("UPPER-6/7", max(err) < .00005, f"{len(frames)} poses, max belly/ribs/chest/head/sway mm " +
-          " ".join(f"{1000*x:.6f}" for x in err))
+            err[name] = max(err.get(name, 0), abs(rest[key][j][1]-drop-amount-f[key][j][1]))
+            if name == ("belly" if bird else "ribs"):
+                z = rest[key][j][2] - (0 if bird else amount) - .01*math.sin(math.tau*.6*t)
+                err["sway"] = max(err["sway"], abs(f[key][j][2]-z))
+        err["head"] = max(err["head"], abs(f["joints"][head][1]-frames[0]["joints"][head][1]))
+    check("UPPER-6/7", max(err.values()) < .00005, f"{len(frames)} poses, max errors mm " +
+          " ".join(f"{k} {1000*x:.6f}" for k, x in err.items()))
+    if bird:
+        for side in "lr":
+            arm, tip = bones.index("upperarm_"+side), sites.index("wing_tip_"+side)
+            spread = math.dist(rest["joints"][arm], rest["sites"][tip])
+            spans = [math.dist(f["joints"][arm], f["sites"][tip])/spread for f in frames]
+            check("BEAST-11", min(spans) >= .3-1.e-6 and max(spans) <= .4+1.e-6,
+                  f"{side} folded span {min(spans):.6f} to {max(spans):.6f}")
     if data["creature"] == "dog":
         for k in range(1, 5):
             j = bones.index(f"tail_{k:02d}")
