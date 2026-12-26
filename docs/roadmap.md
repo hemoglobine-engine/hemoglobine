@@ -277,7 +277,7 @@ These ranges are reserved, with the same numbers for vertex, fragment and comput
 | Probes | 23, 24 | 40 to 47 | 4 |
 | Atmosphere | 25 | 48 to 51, 58, 59 | 5 |
 | Fog volumes | 26, 27 | 52 to 55 | 6 |
-| Ambient occlusion | 28 | 56, 57 | 7 |
+| Ambient occlusion and contact shadows | NearLight 28 | Previous visibility 56, current visibility 57 | 7 reserved |
 
 Buffer 30 and the textures 21 to 23 and from 60 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
 

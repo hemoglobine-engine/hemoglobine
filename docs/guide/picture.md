@@ -219,6 +219,12 @@ app.renderer.instances.update(figure) { mut instance => skin.write_pose(mut inst
 - Call `app.renderer.auto_exposure.reset()` when the camera jumps to another place. The next frame then has the right exposure at once.
 - `metering` says how it measures. `.Samples` is the usual way and looks at 144 places. `.Histogram` counts every pixel, so a small bright thing that moves does not change the exposure by jumps. Then `low_percentile` and `high_percentile` say which pixels count: 50 and 95 take the lighter half without the brightest 5 %.
 
+## Ambient occlusion and contact shadows
+
+`samples/room` enables both. Set `ambient_occlusion` on `flat_renderer.RenderSettings` to `.Some(flat_renderer.AmbientOcclusion {})`. Its `radius` limits the distance in metres at which nearby surfaces darken indirect diffuse light. Its `contact_length` limits a short ray towards the sun. Zero disables that part. Other games keep their existing light until they enable the setting.
+
+Both estimates use only surfaces visible in the depth image. Shadows near the edge of the screen can disappear as their caster leaves the picture. The half-resolution pass uses the horizon integral from [Jimenez et al., Practical Real-Time Strategies for Accurate Indirect Occlusion](https://www.activision.com/cdn/research/Practical_Real_Time_Strategies_for_Accurate_Indirect_Occlusion_NEW%20VERSION_COLOR.pdf). It reprojects earlier results with motion vectors or the last view of a still surface. A camera jump, a changed depth or a new image size discards old samples.
+
 ## The lens and the film
 
 `RenderSettings` also holds what a camera does with the light. Everything here is off until a game asks for it, but for the halo, and what is off costs nothing.
