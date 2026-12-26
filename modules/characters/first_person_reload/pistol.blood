@@ -1,0 +1,158 @@
+namespace first_person_reload
+
+// HAND-8. The right hand owns the pistol. The left closes around
+// that hand. There is no second handle or separate magazine object.
+priv struct Coupled {
+    angles: Vec<f32>, turn: f32, distance: f32, gun: armature.Transform
+    fire: Hold, support: Clasp
+}
+
+@derive(Copy) priv struct PistolLine { aim: bool, chest: u32, point: math.Vec3 }
+
+// VIEW-8. Only one sight site is present on this prop. Use the barrel
+// direction at that site and report the missing second sight explicitly.
+priv fn PistolLine.gun(own: PistolLine, rig: armature.Skeleton, pose: armature.Pose, depth: f32) -> armature.Transform {
+    let eye = animation.eye(rig, pose)
+    let origin = if own.aim { eye.p } else { rig.site_at(pose, own.chest).p }
+    let turn = if own.aim { eye.q } else { math.Quat.IDENTITY }
+    armature.Transform { p: origin.add(turn.mul_vec3(math.Vec3.NEG_Z.scale(depth).sub(own.point))), q: turn }
+}
+
+// UPPER-1. The line of the sight (or the chest site at ready)
+// intersects the measured arm sphere in a finite interval.
+priv fn extent(arm: compendium_hand.Arm, start: math.Vec3, line: math.Vec3) -> f32 {
+    let d = start.sub(arm.shoulder)
+    // Reserve the UPPER-1 solver tolerance inside the reach sphere.
+    // Otherwise interpolated FK can just exceed 98% between exact keys.
+    let length = (arm.upper + arm.fore) * REACH_SHARE - EXACT
+    let across = d.sub(line.scale(d.dot(line)))
+    if across.length_sq() >= length * length { return 0.0 }
+    std.f32.sqrt(length * length - across.length_sq()) - d.dot(line)
+}
+
+priv fn pair_pistol(rig: armature.Skeleton, body: compendium_run.Body, lift: RibLift, line: PistolLine, mut arms: Arms, prop: grip.Prop, source: WeaponSource, hand: compendium_hand.Hand, right: u64) -> Coupled fails { data_tables.DataError } {
+    let triggers = holds_for(rig, prop, source.trigger, "r", true)?
+    let pose = rig.rest_pose()
+    let count: u64 = 0
+    let (best_l, best_r) = (std.f32.INFINITY, std.f32.INFINITY)
+    for fire in triggers {
+        let options = clasps(rig, hand, rig.hands[right].bone, fire, prop, source.support)?
+        count += options.len()
+        if options.is_empty() { continue }
+        for turn in 0..=MOST_TURN {
+            let start = turned(body, turn.to_f32())?
+            rig.apply(start, mut pose)
+            let origin = line.gun(rig, pose, 0.0)
+            let ray = origin.turn(math.Vec3.NEG_Z)
+            let left_arm = compendium_hand.Arm { shoulder: pose.global[rig.limbs[arms.left].root.to_u64()].p, ..arms.left_arm }
+            let right_arm = compendium_hand.Arm { shoulder: pose.global[rig.limbs[arms.right].root.to_u64()].p, ..arms.right_arm }
+            let reach = extent(right_arm, origin.point(fire.hand.p), ray)
+            for support in options {
+                let max_depth = std.f32.min(reach, extent(left_arm, origin.point(support.at.p), ray))
+                if max_depth <= 0.0 { continue }
+                // Numerical search along the whole common interval.
+                let steps: u64 = 24
+                for i in 0..steps {
+                    let depth = max_depth * (steps - i).to_f32() / steps.to_f32()
+                    let gun = armature.Transform { p: origin.p.add(ray.scale(depth)), q: origin.q }
+                    let fits = true
+                    for share in [0.0f32, 1.0] {
+                        let angles = start.clone()
+                        lift.apply(mut angles, share)
+                        rig.apply(angles, mut pose)
+                        let target = if line.aim { line.gun(rig, pose, depth) } else { gun }
+                        let r = target.mul(fire.hand)
+                        let l = target.mul(support.at)
+                        if r.p.distance(pose.global[rig.limbs[arms.right].root.to_u64()].p) > REACH_SHARE * (right_arm.fore + right_arm.upper) ||
+                            l.p.distance(pose.global[rig.limbs[arms.left].root.to_u64()].p) > REACH_SHARE * (left_arm.fore + left_arm.upper) {
+                            fits = false
+                            break
+                        }
+                        let off = arms.reach(rig, arms.right, mut angles, mut pose, r)
+                        best_r = std.f32.min(best_r, off)
+                        if off > EXACT { fits = false; break }
+                        let error = arms.reach(rig, arms.left, mut angles, mut pose, l)
+                        best_l = std.f32.min(best_l, error)
+                        if error > EXACT { fits = false; break }
+                    }
+                    if fits {
+                        return Coupled { angles: move start, turn: turn.to_f32(), distance: depth, gun, fire: fire.clone(), support: support.clone() }
+                    }
+                }
+            }
+        }
+    }
+    fail data_tables.make_error("HAND-6: $count opposed clasp options on ${triggers.len()} trigger holds. UPPER-1 best errors $best_r m right, $best_l m left")
+}
+
+fn pistol(kit: authoring.Kit, source: WeaponSource, name: str) -> Weapon fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let body = compendium_run.Body.of(rig)?
+    let (left, right) = (kit.hand("l")?, kit.hand("r")?)
+    let prop: view grip.Prop = kit.props[kit.prop(source.gun)?]
+    let aim = source.kind == "pistol_aim"
+    let sight = prop.point("sight")?.p
+    let line = PistolLine { aim, chest: rig.site("chest")?, point: if aim { sight } else { prop.point("trigger")?.p } }
+    let hand = compendium_hand.Hand.of(rig, "l")?
+    let arms = Arms.of(rig, left, right)?
+    let lift = RibLift.of(rig, body)?
+    let pair = pair_pistol(rig, body, lift, line, mut arms, prop, source, hand, right)?
+    let steps = std.f32.round(FRAMES_A_SECOND / BREATHS_A_SECOND).to_u64()
+    let end = steps.to_f32() * STEP
+    let held = held_prop(source.gun, right, 0.0, end, pair.fire.hand.inverse())
+    if aim {
+        let mark = pair.fire.hand.inverse().point(sight)
+        held.sight = [mark.x, mark.y, mark.z]
+    }
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true, step: STEP, width: rig.dofs.len(), count: steps + 1, angles: [], roots: [], events: []
+        held: [move held], contacts: [animation.Contact { foot: 0, from: 0.0, to: end }, animation.Contact { foot: 1, from: 0.0, to: end }]
+    }
+    let start = pair.angles.clone()
+    let r = grip.finger_dofs(rig, right)
+    let l = grip.finger_dofs(rig, left)
+    for i in 0..start.len() {
+        if r[i] { start[i] = pair.fire.closed[i] }
+        if l[i] { start[i] = pair.support.angles[i] }
+    }
+    let pose = rig.rest_pose()
+    let (error, depth, off) = (0.0f32, 0.0f32, 0.0f32)
+    let missing: u64 = 0
+    arms.playing = true
+    for i in 0..steps {
+        let angles = start.clone()
+        lift.apply(mut angles, breath(STEP * i.to_f32()))
+        rig.apply(angles, mut pose)
+        let gun = if aim { line.gun(rig, pose, pair.distance) } else { pair.gun }
+        let right_error = arms.reach(rig, arms.right, mut angles, mut pose, gun.mul(pair.fire.hand))
+        let left_error = arms.reach(rig, arms.left, mut angles, mut pose, gun.mul(pair.support.at))
+        error = std.f32.max(error, std.f32.max(right_error, left_error))
+        rig.apply(angles, mut pose) // Rebuild finger FK after the two limb solves
+        let contact = support_contacts(rig, pose, hand, rig.hands[right].bone)
+        if !contact.valid() { missing += 1 }
+        depth = std.f32.max(depth, contact.depth)
+        if aim {
+            let eye = animation.eye(rig, pose)
+            let target = pose.global[rig.hands[right].bone.to_u64()].mul(pair.fire.hand.inverse())
+            let ray = target.point(sight).sub(eye.p)
+            let axis = eye.turn(math.Vec3.NEG_Z)
+            off = std.f32.max(off, std.f32.atan2(ray.cross(axis).length(), ray.dot(axis)) / DEGREE)
+        }
+        for angle in angles { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    for i in 0..clip.width { clip.angles.push(clip.angles[i]) }
+    clip.roots.push(animation.Root {})
+    let report: Vec<str> = [
+        "HAND-6/8: right trigger grip, left hand on the right. $missing frames without opposition or clearance. Worst depth ${depth * 1000.0} mm"
+        "USE-3: left roll ${pair.support.roll}, pivot ${pair.support.pivot}. WORK-10: no source for elbow weights or spring frequency"
+        "UPPER-1: chest turn ${pair.turn} degrees, ${pair.distance} m along target, ${arms.longest * 100.0}% reach, wrist misses by ${error * 1000.0} mm"
+        "UPPER-6: one resting breath at 16 per minute, 2 mm chest, 41% inhale"
+    ]
+    if aim { report.push("VIEW-8: named sight off $off degrees. Pistol has no second sight to measure") }
+    let is_solved = arms.longest <= REACH_SHARE && error <= EXACT && arms.error < EXACT && missing == 0 && off <= 0.05
+    Weapon {
+        trigger: palm_at(rig, right, pair.fire.hand), support: palm_at(rig, left, pair.support.at)
+        clip: move clip, report: move report, is_solved
+    }
+}
