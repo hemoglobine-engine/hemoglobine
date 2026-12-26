@@ -130,6 +130,9 @@ def main():
         }
         for sample, names in assets.items():
             run(f"{sample}-assets", folder / "models", f"samples/{sample}/assets/models", *names)
+    if run("bake_fracture.main", blood, "build", "bake_fracture.main", "--release", "-o", folder / "fracture"):
+        if run("wall-import", folder / "fracture", "samples/crates/wall.source.json", folder / "wall.json"):
+            run("wall-asset", "cmp", "samples/crates/assets/wall.json", folder / "wall.json")
     run("recordings", "python3", "-I", "tools/recorded_sounds.py", "--inspect")
     if args.windows_sdk:
         sdk = args.windows_sdk.resolve()
