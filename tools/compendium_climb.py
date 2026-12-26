@@ -37,7 +37,9 @@ def check_idle(source, motion):
 
 def check_steps(source, motion, hands):
     frames, fps = motion["frames"], motion["fps"]
-    pitch, speed = source["spacing"], source["speed"]
+    rope = source["kind"] == "rope"
+    pitch = source["pitch"] / 2 if rope else source["spacing"]
+    speed = source["speed"]
     direction = math.copysign(1, speed)
     duration = 2 * pitch / abs(speed)
     period = round(fps * duration)
@@ -46,11 +48,14 @@ def check_steps(source, motion, hands):
     if (not motion["loop"] or len(frames) != 3 * period or remainder or
             hands["fps"] != fps or len(hands["frames"]) != len(frames)):
         raise ValueError("TIME-7: expected three matched cycles")
-    base = source["anchor"] % pitch + source["diameter"] / 2
-    foot_zero = base + (pitch if speed > 0 else 0)
-    hand_zero = source["anchor"] - (0 if speed > 0 else pitch)
+    if rope:
+        foot_zero = pitch - (source["top"] - source["bottom"]) / 2 + speed * (duration - min(.3, duration / 2))
+    else:
+        base = source["anchor"] % pitch + source["diameter"] / 2
+        foot_zero = base + (pitch if speed > 0 else 0)
+        hand_zero = source["anchor"] - (0 if speed > 0 else pitch)
     half = period // 2
-    wrist_starts = {}
+    wrist_starts, ball_starts = {}, {}
     foot_error, hand_error, stretch = 0, 0, 0
     for i, f in enumerate(frames):
         if f != frames[i % period]:
@@ -64,9 +69,10 @@ def check_steps(source, motion, hands):
                 loaded += 1
                 y = foot_zero + direction * pitch * (2 * turns - j)
                 ball = f["ball_" + side]
-                if abs(ball[0]) > source["span"] / 2:
+                if not rope and abs(ball[0]) > source["span"] / 2:
                     raise ValueError(f"FEET-1: {side} outside rung at frame {i}")
-                foot_error = max(foot_error, math.hypot(ball[2] + source["reach"], ball[1] + lift - y))
+                x = ball_starts.setdefault((side, turns), ball[0])
+                foot_error = max(foot_error, math.hypot(ball[0] - x, ball[2] + source["reach"], ball[1] + lift - y))
             shoulder, elbow, wrist = (f[k + "_" + side] for k in ("shoulder", "elbow", "wrist"))
             reach = math.dist(shoulder, elbow) + math.dist(elbow, wrist)
             stretch = max(stretch, math.dist(shoulder, wrist) / reach)
@@ -76,12 +82,16 @@ def check_steps(source, motion, hands):
             turns, local = divmod(i + (1 - j) * half, period)
             active = [h["thing"] for h in hands["holds"] if h["hand"] == side and h["from"] <= i <= h["to"]]
             rung = 2 * turns + j - 1
-            expected = [f"rung_{rung + 2}_0"] if local <= half + stride else []
+            label = f"rope_{rung + 1}_0" if rope else f"rung_{rung + 2}_0"
+            expected = [label] if local <= half + stride else []
             if active != expected:
                 raise ValueError(f"HAND-9: {side}, frame {i}, holds {active}, expected {expected}")
             if active:
                 grips += 1
-                mark = ((2 * j - 1) * source["span"] / 4, hand_zero + direction * pitch * rung, -source["reach"])
+                if rope:
+                    mark = (0, source["top" if j else "bottom"] + turns * source["pitch"], -source["reach"])
+                else:
+                    mark = ((2 * j - 1) * source["span"] / 4, hand_zero + direction * pitch * rung, -source["reach"])
                 if math.dist(mark, view["marks"][active[0]]) > 1e-6:
                     raise ValueError(f"HAND-8: rung moved at frame {i}")
                 hand_error = max(hand_error, math.dist(world, wrist_starts.setdefault(rung, world)))
@@ -166,13 +176,13 @@ def check_grab(source, motion, hands):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("motion", type=Path)
-    actions = ("climb_idle", "climb_ladder", "climb_down", "rope_grab")
+    actions = ("climb_idle", "climb_ladder", "climb_down", "rope_grab", "climb_rope")
     parser.add_argument("--name", choices=actions)
     parser.add_argument("--hands", type=Path)
     args = parser.parse_args()
     name = args.name or (args.motion.stem if args.motion.stem in actions else "climb_idle")
     source = json.loads((ANIMATION / "compendium" / f"{name}.json").read_bytes())
-    if source["kind"] != ("rope" if name == "rope_grab" else "ladder") or source["action"] != name:
+    if source["kind"] != ("rope" if "rope" in name else "ladder") or source["action"] != name:
         parser.error("missing climbing source")
     motion = json.loads(args.motion.read_bytes())
     if name == "climb_idle":
