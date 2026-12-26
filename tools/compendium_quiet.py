@@ -218,7 +218,7 @@ def measure(data, book, walk):
         check("WORK-3", *muzzle(data, frames))
     if data["clip"] in ("charge", "chew"):
         check("Q26/UPPER-4", *bill_aim(data, book))
-    if data["clip"] == "alert":
+    if data["clip"] in ("alert","stance"):
         # Eye and mouth are fixed on the head. Check the complete
         # head frame using the tip and the eye offset, including pitch.
         eye = sites.index("eye")
