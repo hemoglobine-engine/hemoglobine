@@ -159,39 +159,47 @@ class File:
         out = np.ndarray((a["count"], wide), kind, self.buffer(v["buffer"]), start, (v.get("byteStride") or wide * kind.itemsize, kind.itemsize))
         return out / np.iinfo(kind).max if a.get("normalized") else out
 
-    def vertex_attribute(self, attributes, name, count):
-        """glTF 2.0 mesh attributes have one value per position. UVs can also use normalized unsigned integers."""
+    def vertex_attribute(self, attributes, name, count=None, part="mesh"):
+        """glTF 2.0 mesh attributes have one value per position. Indices have one unsigned value per corner."""
         index = attributes.get(name)
+        label = f"{part} {name}"
         if index is None:
-            stop(self.model, f"a mesh has no {name}")
-        if type(index) is not int or not 0 <= index < len(self.j["accessors"]):
-            stop(self.model, f"invalid accessor for {name}")
-        accessor = self.j["accessors"][index]
-        if not isinstance(accessor, dict):
-            stop(self.model, f"invalid accessor for {name}")
+            stop(self.model, f"{part} has no {name}")
+        accessor = self.entry("accessors", index, label)
+        if "sparse" in accessor or "bufferView" not in accessor:
+            stop(self.model, f"{label} needs a dense accessor. Export a complete buffer view")
         texcoord = name.startswith("TEXCOORD_")
-        shape = "VEC2" if texcoord else "VEC4" if name == "TANGENT" else "VEC3"
         kind, normalized = accessor.get("componentType"), accessor.get("normalized", False)
-        if not ((kind == 5126 and not normalized) or (texcoord and kind in (5121, 5123) and normalized)):
-            stop(self.model, f"invalid component type for {name}")
-        if accessor.get("type") != shape or accessor.get("count") != count:
-            stop(self.model, f"expected one {shape} per position for {name}")
-        view = accessor.get("bufferView")
-        if type(view) is not int or not 0 <= view < len(self.j["bufferViews"]):
-            stop(self.model, f"invalid buffer view for {name}")
+        if name == "indices":
+            shape = "SCALAR"
+            if kind not in (5121, 5123, 5125) or normalized:
+                stop(self.model, f"{label} must use unsigned integers without normalization")
+        else:
+            shape = "VEC2" if texcoord else "VEC4" if name == "TANGENT" else "VEC3"
+            if not ((kind == 5126 and not normalized) or (texcoord and kind in (5121, 5123) and normalized)):
+                stop(self.model, f"invalid component type for {label}")
+        rows = accessor.get("count")
+        if type(rows) is not int or rows < 1 or accessor.get("type") != shape:
+            stop(self.model, f"{label} needs a nonempty {shape} accessor")
+        if count is not None and rows != count:
+            stop(self.model, f"{label} has {rows} values for {count} positions")
+        data = self.entry("bufferViews", accessor["bufferView"], label)
+        self.entry("buffers", data.get("buffer"), label)
         try:
-            data = self.j["bufferViews"][view]
             size = WIDTHS[shape] * np.dtype(NUMBERS[kind]).itemsize
             offset, stride = accessor.get("byteOffset", 0), data.get("byteStride", size)
-            if offset < 0 or stride < size or offset + (count - 1) * stride + size > data["byteLength"]:
-                stop(self.model, f"{name} exceeds its buffer view")
+            start, length = data.get("byteOffset", 0), data["byteLength"]
+            if start < 0 or start + length > len(self.buffer(data["buffer"])):
+                stop(self.model, f"{label} buffer view exceeds its buffer")
+            if offset < 0 or stride < size or offset + (rows - 1) * stride + size > length:
+                stop(self.model, f"{label} exceeds its buffer view")
             values = self.array(index)
         except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
-            stop(self.model, f"cannot read {name}")
+            stop(self.model, f"cannot read {label}")
         if not np.isfinite(values).all():
-            stop(self.model, f"{name} contains a non-finite value")
+            stop(self.model, f"{label} contains a non-finite value")
         if name == "TANGENT" and not (np.abs(values[:, 3]) == 1).all():
-            stop(self.model, "the fourth component of TANGENT must be 1 or -1")
+            stop(self.model, f"the fourth component of {label} must be 1 or -1")
         return values
 
     def picture(self, texture, label):
@@ -338,10 +346,13 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
 
     def surface(p, m, at, part):
         nonlocal missing_uv
-        attributes, k = p["attributes"], p.get("material", -1)
+        attributes, k = p.get("attributes"), p.get("material", -1)
+        piece = f"part {names[part]}"
+        if not isinstance(attributes, dict) or "POSITION" not in attributes:
+            stop(model, f"{piece} needs a POSITION attribute. Export the mesh as uncompressed triangles")
         if p.get("mode", 4) != 4:
             stop(model, "a mesh has lines, points or triangle strips. Export it as triangles")
-        source = file.entry("materials", k, f"part {names[part]}") if "material" in p else {}
+        source = file.entry("materials", k, piece) if "material" in p else {}
         label = f"material {k}" if k >= 0 else "default material"
         if source.get("name"):
             label += f" ({source['name']})"
@@ -349,17 +360,21 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
             order.append(k)
             made[k] = None if is_plain else file.material(source, label)
         material = made[k]
-        own = file.array(attributes["POSITION"])
-        corners = file.array(p["indices"])[:, 0].astype("<i8") if "indices" in p else np.arange(len(own))
+        own = file.array(attributes["POSITION"]) if is_plain else file.vertex_attribute(attributes, "POSITION", part=piece)
+        if "indices" in p:
+            indices = file.array(p["indices"]) if is_plain else file.vertex_attribute(p, "indices", part=piece)
+            corners = indices[:, 0].astype("<i8")
+        else:
+            corners = np.arange(len(own))
         if not is_plain and (len(corners) == 0 or len(corners) % 3 or corners.min() < 0 or corners.max() >= len(own)):
-            stop(model, "a mesh needs complete triangles with valid position indices")
+            stop(model, f"{piece} needs complete triangles with valid position indices")
         is_mirrored = np.linalg.det(m) < 0
         if is_mirrored:
             corners = corners.reshape(-1, 3)[:, ::-1].reshape(-1)
         place = own[corners].astype(float) @ m.T + at
         has_normals = "NORMAL" in attributes
         if has_normals:
-            normals = file.array(attributes["NORMAL"]) if is_plain else file.vertex_attribute(attributes, "NORMAL", len(own))
+            normals = file.array(attributes["NORMAL"]) if is_plain else file.vertex_attribute(attributes, "NORMAL", len(own), piece)
             normal = normals[corners].astype(float) @ np.linalg.inv(m)
         else:
             normal = missing_normals(place)
@@ -381,8 +396,8 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
             name = f"TEXCOORD_{number}"
             if name not in attributes:
                 used_by = ", ".join(key for key, layer in zip(MAP_NAMES, material.maps) if layer and sources[layer.set][0] == number)
-                stop(model, f"part {names[part]} lacks {name} for {label} {used_by}. Export that UV set or change the map's texCoord")
-            raw = file.vertex_attribute(attributes, name, len(own)).astype(float)
+                stop(model, f"{piece} lacks {name} for {label} {used_by}. Export that UV set or change the map's texCoord")
+            raw = file.vertex_attribute(attributes, name, len(own), piece).astype(float)
             points = raw @ moved[:, :2].T + moved[:, 2]
             if not np.isfinite(points).all() or np.abs(points).max() > np.finfo("<f4").max:
                 stop(model, f"{name} is out of range after its texture transform")
@@ -394,7 +409,7 @@ def read(path, model, is_plain=False, missing_normals=flat_normals):
         # scaled first set can need a different frame from the supplied one.
         primary = bool(sources) and sources[0][0] == 0 and np.array_equal(sources[0][1][:, :2], np.eye(2))
         if has_normals and "TANGENT" in attributes and (normal_map or primary):
-            given = file.vertex_attribute(attributes, "TANGENT", len(own))[corners].astype(float)
+            given = file.vertex_attribute(attributes, "TANGENT", len(own), piece)[corners].astype(float)
             # A mirror turns the bitangent over.
             found, sign = given[:, :3] @ m.T, np.where(given[:, 3] < 0, -1, 1) * (-1 if is_mirrored else 1)
         elif sets:
