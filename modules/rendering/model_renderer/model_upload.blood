@@ -2,7 +2,7 @@ namespace model_renderer
 
 // A worker reads the model files, decodes their material maps and packs the
 // draw data. No graphics handles cross the worker queue.
-pub struct PreparedModels { group: str, packed: PackedModels, images: Vec<TextureImage>, offsets: Vec<Vec<u64>> }
+pub struct PreparedModels { group: str, packed: PackedModels, images: Vec<TextureImage>, offsets: Vec<Vec<u64>>, work: StreamWork }
 
 priv fn read_model(folder: str, name: str) -> models.Model needs { std.sys.Fs } fails { platform.GpuError } {
     load_model(folder, name) catch {
@@ -12,22 +12,29 @@ priv fn read_model(folder: str, name: str) -> models.Model needs { std.sys.Fs } 
 }
 
 pub fn prepare_models(group: str, folder: str, names: [str]) -> PreparedModels needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
-    prepare_files(group, folder, names, std.u64.MAX, std.u64.MAX, 0, { _ => true })?
+    prepare_files(group, folder, names, std.u64.MAX, std.u64.MAX, 0, { _ => true }, StreamLimits {})?
 }
 
 // Keep ticket checks on the caller's thread. A retired request can finish
 // its current batch of at most Tasks.width() files before stopping.
-pub fn prepare_streamed_models(group: str, folder: str, names: [str], mip_bytes: u64, ticket: u64, current: |u64| -> bool from {}) -> PreparedModels needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
-    prepare_files(group, folder, names, mip_bytes, std.num.max(std.tasks.Tasks.width(), 1), ticket, current)?
+pub fn prepare_streamed_models(group: str, folder: str, names: [str], mip_bytes: u64, ticket: u64, current: |u64| -> bool from {}, limits: StreamLimits = StreamLimits {}) -> PreparedModels needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
+    prepare_files(group, folder, names, mip_bytes, std.num.max(std.tasks.Tasks.width(), 1), ticket, current, limits)?
 }
 
 // The ordinary loader keeps one parallel batch for all models and one for
 // all maps. Streamed batches preserve file order for the placement indices.
-priv fn prepare_files(group: str, folder: str, names: [str], mip_bytes: u64, batch: u64, ticket: u64, current: |u64| -> bool from {}) -> PreparedModels needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
+priv fn prepare_files(group: str, folder: str, names: [str], mip_bytes: u64, batch: u64, ticket: u64, current: |u64| -> bool from {}, limits: StreamLimits) -> PreparedModels needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
     if !current(ticket) { fail platform.GpuError { message: "Model load cancelled" } }
     if group.is_empty() || names.is_empty() { fail platform.GpuError { message: "The streamed model group needs a name and at least one model" } }
+    let work = StreamWork {}
+    let bounded = limits.decode_bytes != std.u64.MAX || limits.geometry_bytes != std.u64.MAX
     let meshes: Vec<models.Model> = []
     let first: u64 = 0
+    if bounded {
+        meshes = read_stream_models(folder, names, batch, limits, ticket, current, mut work)?
+        reserve_geometry(meshes, limits.geometry_bytes, mut work)?
+        first = names.len()
+    }
     while first < names.len() {
         if first > 0 && !current(ticket) { fail platform.GpuError { message: "Model load cancelled" } }
         let end = first + std.num.min(batch, names.len() - first)
@@ -41,7 +48,7 @@ priv fn prepare_files(group: str, folder: str, names: [str], mip_bytes: u64, bat
     let remaining = mip_bytes
     // Charge complete decoded mip chains including DDS headers. Load one
     // file at a time under an explicit cap to limit temporary decode memory.
-    if mip_bytes == std.u64.MAX {
+    if mip_bytes == std.u64.MAX && !bounded {
         first = 0
         while first < files.len() {
             if !current(ticket) { fail platform.GpuError { message: "Model load cancelled" } }
@@ -53,7 +60,7 @@ priv fn prepare_files(group: str, folder: str, names: [str], mip_bytes: u64, bat
     } else {
         for file in files {
             if !current(ticket) { fail platform.GpuError { message: "Model load cancelled" } }
-            let image = load_texture(folder, file)?
+            let image = load_stream_texture(folder, file, limits.decode_bytes, remaining, mut work)?
             if image.data.len() > remaining { fail platform.GpuError { message: "The decoded textures of $group exceed the cell budget of $mip_bytes bytes at $file" } }
             remaining -= image.data.len()
             images.push(move image)
@@ -62,7 +69,7 @@ priv fn prepare_files(group: str, folder: str, names: [str], mip_bytes: u64, bat
     if !current(ticket) { fail platform.GpuError { message: "Model load cancelled" } }
     let offsets = [image.level_offsets() for image in images]
     let packed = pack_models(group, move meshes, images)?
-    PreparedModels { group: group.clone(), packed, images, offsets }
+    PreparedModels { group: group.clone(), packed, images, offsets, work }
 }
 
 fn PackedModels.buffer_count(packed: PackedModels) -> u64 {

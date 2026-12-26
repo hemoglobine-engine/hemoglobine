@@ -1,0 +1,86 @@
+namespace model_renderer
+
+// One admitted stream request owns this decode allowance. Retained image
+// chains have their own limit. A model file and its inflated output coexist.
+@derive(Copy) pub struct StreamLimits {
+    pub decode_bytes: u64 = std.u64.MAX
+    pub geometry_bytes: u64 = std.u64.MAX
+}
+
+@derive(Copy) pub struct StreamWork {
+    pub decode_bytes: u64 = 0
+    pub geometry_bytes: u64 = 0
+    pub staging_bytes: u64 = 0
+}
+
+fn read_stream_source(path: str, allowance: u64) -> Vec<u8> needs { std.sys.Fs } fails { platform.GpuError } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, .. } => fail platform.GpuError { message: "$path: ${kind.message()}" }
+    }
+    if info.kind != .File || info.len > allowance { fail platform.GpuError { message: "$path needs a regular file within the remaining $allowance decode bytes." } }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail platform.GpuError { message: "$path: ${kind.message()}" }
+    }
+    if bytes.len() != info.len { fail platform.GpuError { message: "$path changed size while loading. Retry when the file is ready." } }
+    move bytes
+}
+
+priv struct StreamSource { name: str, bytes: Vec<u8> }
+
+// Admit all inputs and outputs against one ceiling before dispatching any
+// inflate tasks. The charge is independent of the width of the task pool.
+fn read_stream_models(folder: str, names: [str], batch: u64, limits: StreamLimits, ticket: u64, current: |u64| -> bool from {}, mut work: StreamWork) -> Vec<models.Model> needs { std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
+    let sources: Vec<StreamSource> = []
+    let remaining = limits.decode_bytes
+    let geometry = limits.geometry_bytes
+    for name in names {
+        if !current(ticket) { fail platform.GpuError { message: "Model load cancelled" } }
+        let path = "$folder/$name.body"
+        let bytes = read_stream_source(path, remaining)?
+        let .Some(inflated) = models.model_inflate_bytes(bytes) else { fail platform.GpuError { message: "$path is not a model." } }
+        remaining -= bytes.len()
+        if inflated > remaining { fail platform.GpuError { message: "$path exceeds the ${limits.decode_bytes} byte cell decode budget." } }
+        remaining -= inflated
+        // A 16-bit index expands to 32 bits. Vertex words, panes, UVs and
+        // tints expand by less. Check the actual pack overlap separately.
+        if inflated > geometry / 2 { fail platform.GpuError { message: "$path exceeds the ${limits.geometry_bytes} byte cell geometry allowance." } }
+        geometry -= inflated * 2
+        sources.push(StreamSource { name: name.clone(), bytes: move bytes })
+    }
+    work.decode_bytes = limits.decode_bytes - remaining
+    let meshes: Vec<models.Model> = []
+    let first: u64 = 0
+    while first < sources.len() {
+        if !current(ticket) { fail platform.GpuError { message: "Model load cancelled" } }
+        let end = first + std.num.min(batch, sources.len() - first)
+        let results = std.tasks.par_map_dynamic(sources[first..end], 1, { item => models.Model.decode(item.name, item.bytes, MIN_SIZE_FRACTION) })
+        for result in move results {
+            let .Some(mesh) = move result else { fail platform.GpuError { message: "Cannot decode $folder/${names[meshes.len()]}.body." } }
+            meshes.push(move mesh)
+        }
+        first = end
+    }
+    move meshes
+}
+
+// Calculate the actual draw-array payload before pack_models allocates its
+// second set. Meshes are unique even when a cell places one multiple times.
+fn reserve_geometry(meshes: [models.Model], limit: u64, mut work: StreamWork) fails { platform.GpuError } {
+    let source: u64 = 0
+    let packed: u64 = 0
+    for mesh in meshes {
+        let copied = (mesh.vertices.len() + mesh.indices.len() + mesh.texture_coordinates.len()) * 4
+        source += copied + (mesh.tints.len() + mesh.tangent_frames.len() + mesh.second_texture_coordinates.len()) * 4
+        source += mesh.panes.len() * std.mem.size_of<models.GlassTriangle>() + mesh.lines.len() * std.mem.size_of<models.LodLine>()
+        packed += copied + mesh.vertex_count() * 4 + mesh.panes.len() * platform.shader_size<ModelPane>()
+        if mesh.has_materials() {
+            if mesh.texture_coordinates.is_empty() { packed += mesh.vertex_count() * 8 }
+            packed += mesh.vertex_count() * platform.shader_size<MaterialCorner>() + mesh.materials.len() * platform.shader_size<MaterialData>()
+        }
+        if source > limit || packed > limit - source {
+            fail platform.GpuError { message: "Packing ${mesh.name} needs ${source + packed} bytes for source and staging geometry. The cell permits $limit." }
+        }
+    }
+    work.geometry_bytes = source + packed
+    work.staging_bytes = packed
+}
