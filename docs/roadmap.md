@@ -47,22 +47,22 @@ These files must compile without an edit. So every public call that they use kee
 - What comes after the scene is one chain of pictures, in `finishing.blood`: the antialiasing, the exposure, the depth of field, the motion blur, the halo or the bloom, the table of the film and the output. Each pass takes the picture that the last one gave, and a part that is off has no pass and no textures. The exposure and the halo read the picture before the lens. The halo is on unless a game turns it off, and it keeps its look. A bloom takes its place when a game asks for one.
 - A slot of a shader has one owner. The table of slots stands here, and a new slot is added to it in the same commit.
 - The light has one file for each concern, so that several people can change it side by side. A new input is declared once, in its own file or in the header of its module, and no shader that lights a surface has to change.
-- The renderer is written in Slang. The app packs compiled Slang. Files marked with a star keep a Metal version for modules that still include it. Change both versions together.
+- The renderer is written in Slang. The app packs compiled Slang.
 
 | Concern | File in `shaders/` | What it gives |
 |---|---|---|
-| What a surface is | `flat_renderer_surface.slang`* | `SurfaceOutput` for the targets, `SurfacePoint` for the light, `read_surface`, `surface_point` |
-| How it answers to light | `flat_renderer_reflection.slang`* | `ArrivingLight`, `ReflectedLight`, `add_light`, `gloss`, `fresnel`. For a real material `diffuse_color`, `material_gloss`, `mirrored_share`, `all_bounces`, `mirrored_opening` |
-| The sun and its shadow | `flat_renderer_sun.slang`*, `shadows.slang`* | `add_sun`, `sunlight` |
-| Lamps and their shadows | `flat_renderer_lamps.slang`*, `lighting.slang`* | `add_lamps`, `lamps_in_glass`, `lamp_open`, `lamp_reflection` |
-| Light of the sky, and what the ground and the walls throw back | `flat_renderer_ambient.slang`*, `skylight.slang` | `open_sky_at`, `open_sky_over`, `ambient_light`, `lamp_light_from_walls`, `mirrored_sky`. For a real material `light_from_surroundings` |
-| What a point in the open sees around it, for real materials | `surroundings.slang`*, `environment_light.slang`, `flat_renderer_surroundings.slang` | `light_from`, `light_onto`, `reflectance_parts`, and the entry points that make what they read |
-| The haze of the air | `flat_renderer_mist.slang`* | `mist_kept`, `misted` |
-| The picture of the sky and the clouds | `flat_renderer_sky.slang`, `sky.slang`* | `sky_behind`, `sky_with_sun`, `sky_without_sun` |
+| What a surface is | `flat_renderer_surface.slang` | `SurfaceOutput` for the targets, `SurfacePoint` for the light, `read_surface`, `surface_point` |
+| How it answers to light | `flat_renderer_reflection.slang` | `ArrivingLight`, `ReflectedLight`, `add_light`, `gloss`, `fresnel`. For a real material `diffuse_color`, `material_gloss`, `mirrored_share`, `all_bounces`, `mirrored_opening` |
+| The sun and its shadow | `flat_renderer_sun.slang`, `shadows.slang` | `add_sun`, `sunlight` |
+| Lamps and their shadows | `flat_renderer_lamps.slang`, `lighting.slang` | `add_lamps`, `lamps_in_glass`, `lamp_open`, `lamp_reflection` |
+| Light of the sky, and what the ground and the walls throw back | `flat_renderer_ambient.slang`, `skylight.slang` | `open_sky_at`, `open_sky_over`, `ambient_light`, `lamp_light_from_walls`, `mirrored_sky`. For a real material `light_from_surroundings` |
+| What a point in the open sees around it, for real materials | `surroundings.slang`, `environment_light.slang`, `flat_renderer_surroundings.slang` | `light_from`, `light_onto`, `reflectance_parts`, and the entry points that make what they read |
+| The haze of the air | `flat_renderer_mist.slang` | `mist_kept`, `misted` |
+| The picture of the sky and the clouds | `flat_renderer_sky.slang`, `sky.slang` | `sky_behind`, `sky_with_sun`, `sky_without_sun` |
 | Rain and snow on a surface | `flat_renderer_weather.slang` | `weathered` |
-| Fog of war | `flat_renderer_fog.slang`* | `fogged` |
+| Fog of war | `flat_renderer_fog.slang` | `fogged` |
 | The light and the flash of an instance | `flat_renderer_instance_light.slang` | `instance_light`, `with_instance_light` |
-| The sum | `flat_renderer_lighting.slang`* | `reflected_light`, `lit_color` |
+| The sum | `flat_renderer_lighting.slang` | `reflected_light`, `lit_color` |
 | What the maps of a material say | `materials.slang` | `placed_corner`, `base_color`, `bumped_normal`, `occlusion_roughness_metal`, `emission_of`, `transmission_of`, `steadied_roughness` |
 | What a material draws over the lit picture | `flat_renderer_materials.slang` | The entry points for its light, for what is blended, for glass and for the mask of its outline |
 | How far a pixel has moved | `flat_renderer_motion.slang` | `place_in_last_view`, `distance_of` |
@@ -90,6 +90,7 @@ A surface with a real material mirrors the sky and the ground. `modules/renderin
 - `sky_without_sun` in `flat_renderer_sky.slang` is the only place where the light from the surroundings gets the sky from. Who gives the sky a new input also adds it to the inputs in `Renderer.plan_surroundings`. Without that the light stays as it was when the sky changes.
 - One sky takes five frames: the six faces of 256 texels with the light on matt surfaces, then the rougher levels. The last result is on the screen until the next one is complete. The first result comes in one frame, and so does that of `Renderer.draw`. With clouds the sky changes in each frame, so one result follows the other. A sky that stands still costs nothing, and neither does a game without a real material.
 - The 24 directions of `skylight` still say how much of the sky a place sees. That share darkens the light on matt surfaces and, after Lagarde and de Rousiers, what is mirrored. A mirror in a room shows the sky dimmed, but not the walls.
+- The sky keeps each still depth tile with the projection that produced it. A stationary view reuses all tiles. A moving focus recenters up to three per frame. A jump or a change in a still caster refreshes all directions. Moving models and characters draw over a fresh copy of the cached atlas, so their old shadows disappear on the next frame. Both the sky light and precipitation read that combined depth.
 - The sun and the lamps are not in the cube map. They light each surface by themselves, and `all_bounces` gives them the light that a single bounce loses.
 
 ### Slots of the shaders
@@ -110,8 +111,8 @@ Vertex buffers:
 | 1 | Streaks or rings | `effects_view` | `effects_view` |
 | 1 | Cells of an area | `indicators` | `area_fill` |
 | 1 | Lines | `line_renderer` | `line_renderer` |
-| 1 | Corners of the lake | `water_view` | `lake` |
-| 1 | Rain or snow | `weather_view` | `falling_weather` |
+| 4 | Corners of the lake | `water_view` | `lake` |
+| 4 | Rain or snow | `weather_view` | `falling_weather` |
 | 2 | Views of the sky light | `skylight` | `falling_weather` |
 | 1, 2 | Tufts, style | `plants_view` | `grass` |
 | 1, 2, 3 | Corners, bones, light and colours | `portrait` | `portrait` |
@@ -136,6 +137,7 @@ Fragment buffers:
 |---|---|---|---|
 | 0 | The view | `camera` | all that take one |
 | 0 | The scope | `scope_view` | `scope_view` |
+| 3 | Ground tints and repeat scales | `landscape_view` | `landscape_ground` |
 | 0, 1 | Holes and their count | `landscape_view` | none, only for a shader of a game |
 | 1 | Colours of the sky | `skylight` | `flat_renderer`, `skylight`, `lake`, `falling_weather` |
 | 1 | Decals | `flat_renderer` | `flat_renderer` |
@@ -185,6 +187,7 @@ Fragment textures:
 | 0, 1, 2 | Mask, depth of the mask, depth of the scene | `flat_renderer` | `flat_renderer_outlines` |
 | 0 | Colour texture of a model | `model_renderer` | `model_renderer`, `model_pictures`, `flat_renderer` |
 | 0 | Large picture of a model | `flat_renderer` | `model_pictures` |
+| 1, 2 to 5, 6 to 9 | Ground weights, color and height, normal and roughness | `landscape_view` | `landscape_ground` |
 | 0 | Colours of the ground | `landscape_view` | `landscape_ground` |
 | 0 to 3 | Glyphs, grain, picture, glyphs as distances | `game_ui` | `ui` |
 | 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
@@ -218,7 +221,7 @@ Targets of the pass that a fragment shader reads. The number is that of the targ
 | 0 | Tint of the surfaces | `flat_renderer` | `flat_renderer`, for decals |
 | 0 | The picture behind the interface | `game_ui` | `ui` |
 
-Samplers of `samplers.slang`. They have a slot on Vulkan only, where the pipeline holds each as an immutable sampler. All clamp to the edge, but for the last one:
+Samplers of `samplers.slang`. They have a slot on Vulkan only, where the pipeline holds each as an immutable sampler. The last two repeat. The others clamp to the edge.
 
 | Slot | What | Filter |
 |---|---|---|
@@ -228,6 +231,7 @@ Samplers of `samplers.slang`. They have a slot on Vulkan only, where the pipelin
 | 11 | Pictures and cube maps with mip levels | Linear, also between the levels |
 | 12 | Decals | As 11, with an anisotropy of 8 |
 | 13 | Colour textures of models | As 12, and repeats |
+| 14 | Tiled interface pictures and grain | As 11, and repeats |
 
 Samplers with a slot on both targets, which a draw binds:
 
@@ -389,7 +393,7 @@ New shaders are written in Slang, in `shaders/NAME.slang`. `shader_library` give
 - A file names each engine file that it uses with `#include "camera.slang"`, at the start of a row. The library puts the text there, and only once. `slangc` itself finds no file: it runs in an empty folder, because the cache and the reload would not see a change of what it reads. So an `import` of a file, or an `#include` with a blank in front of it, is an error. The shared files of `Shaders.open` go only before `.metal` files.
 - An entry point has `[shader("vertex")]`, `[shader("fragment")]` or `[shader("compute")]` in front of it. The library compiles each one alone. A pipeline finds it by its plain name, also when two of them have helpers of the same name.
 - `samplers.slang` has a function for each way to read a texture with a filter. A new sampler goes there. `fullscreen.slang` has `full_vs`, the triangle over the whole picture. It stands alone, because each file that includes an entry point compiles it.
-- Every `.slang` file but two has a twin in Metal, and who changes one changes the other too. `samplers` and `fullscreen` have none, because each `.metal` file holds its own samplers, and `camera.metal` holds `full_vs`. `sky.metal` and `models.metal` also hold `is_sheltered` and `skinned`, which no Slang shader needs yet.
+- The character renderer and the studio use `camera.metal`. Keep the camera transforms, fullscreen triangle and color conversion there in sync with `camera.slang`, `fullscreen.slang` and `color_space.slang`.
 - The structs of Blood come through `platform.ShaderHeader`. Its field `slang` stands before the `.slang` file, and `text` before the `.metal` file. Both take `platform.shader_struct<T>()`. The library checks the size of each struct again in the Metal text. No struct of `ShaderData` has a gap, so an equal size means equal places.
 - Write helpers as `[ForceInline]`. Without it Slang puts all slots into a struct in the memory of the thread.
 - Use `SV_VulkanVertexID` and `SV_VulkanInstanceID`. They count as `[[vertex_id]]` and `[[instance_id]]` do. `SV_InstanceID` leaves out the first instance of the draw.
@@ -413,7 +417,7 @@ A slot is declared at the level of the file, never on a parameter of an entry po
 - Two things in one slot of one entry point stop the compiler of Metal. Nothing finds them for Vulkan.
 - Metal counts the slots of the vertex shader and those of the fragment shader apart, and Vulkan does not. So in one pipeline a number of a buffer, or of a texture, means the same thing in both shaders. If the vertex shader has its corners in buffer 2, the fragment shader cannot have constants there: Vulkan could not make the pipeline. Nothing finds this, because `spirv-val` sees one entry point at a time.
 - The pipelines of `flat_renderer` that draw models also keep this rule for their buffers among each other, so one layout can serve them all.
-- Two shaders that are still in Metal break the rule, and need another number for the vertex buffer when they move to Slang: `lake` has its corners in buffer 1, and `falling_weather` its rain or snow. In both the fragment shader has the colours of the sky there.
+- The lake corners and the rain or snow use vertex buffer 4. Both pipelines use fragment buffer 1 for the sky colors.
 
 ### Layouts
 
@@ -465,10 +469,10 @@ A storage texture that a shader only writes is a `WTexture2D` with `.Store` and 
 
 Another Mac has neither `slangc` nor the cache, so an app holds the compiled text of its Slang shaders. No `.slang` file needs a `.metal` file beside it.
 
-- `tools/app.sh` and the task `make_app` start the program once inside of the new app, with `--pack-shaders`, if the app holds a `.slang` file. Only the program knows the whole source, because the structs come from its Blood code. `App.new` then starts no game: it opens no window, no GPU and no sound, writes the texts into the folder `compiled_shaders` beside the other files of the app, and ends the program with 0. If a shader does not compile, the program says why and ends with 1, and there is no app. There is none either if the folder is missing after the run, because a program that does not know the word can end with 0 too. Packing needs `slangc` or its cache. Outside of an app `--pack-shaders` is an error.
+- `tools/app.sh` and the task `make_app` start the program once inside of the new app, with `--pack-shaders`, if the app holds a `.slang` file. Only the program knows the whole source, because the structs come from its Blood code. `App.new` then starts no game: it opens no window, no GPU and no sound, writes both targets into the folder `compiled_shaders` beside the other files of the app, and ends the program with 0. If a shader does not compile, the program says why and ends with 1, and there is no app. There is none either if the folder is missing after the run, because a program that does not know the word can end with 0 too. Packing needs `slangc` or its cache. Outside of an app `--pack-shaders` is an error.
 - `Shaders.pack(names, folder, target)` writes, and `Shaders.use_packed(folder)` reads. An app looks into its own folder first, then for `slangc`.
 - A file is called `KEY-HASH.metal`. `KEY` is the hash of the options, the entry point and the whole source, as in the cache, and `HASH` is the hash of the content. So a text that does not fit the program or the `.slang` file, or that is damaged, is never used. The app keeps its `.slang` files, because the library needs them to find the key.
-- `KEY-HASH.spv` is SPIR-V in the same folder. `Shaders.pack` writes it for the target `.SpirV`, and `Shaders.spirv` reads it. `--pack-shaders` writes only Metal until there is a Vulkan app.
+- `KEY-HASH.spv` is SPIR-V in the same folder. `Shaders.pack` writes it for the target `.SpirV`, and `Shaders.spirv` reads it. `--pack-shaders` and the offline compiler call `Shaders.pack_for_app`. Both read back every entry point for both targets using the keys and file checks of the player.
 - Packing knows the shaders of `App.new` and those in `AppConfig.shader_files`. A game that gives another `.slang` file to `Shaders.precompile` later names it in `shader_files` too.
 - `--pack-shaders` does not run the compiler of Metal. A fault that only that compiler finds shows at the first start, as before.
 

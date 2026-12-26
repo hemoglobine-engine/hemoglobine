@@ -1,4 +1,3 @@
-// sky.metal holds the same for the shaders in Metal, and `is_sheltered` for falling_weather.metal: change both.
 #include "camera.slang"
 #include "atmosphere.slang"
 

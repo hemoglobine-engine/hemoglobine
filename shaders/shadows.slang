@@ -1,4 +1,4 @@
-// The shadow of the sun, from the cascades of modules/rendering/shadows. shadows.metal holds the same for the shaders in Metal: change both.
+// The shadow of the sun, from the cascades of modules/rendering/shadows.
 #include "camera.slang"
 #include "samplers.slang"
 

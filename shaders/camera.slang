@@ -22,8 +22,7 @@
 [ForceInline] float view_depth(float3 position) { return dot(view.eye.xyz - position, view.back.xyz); }
 [ForceInline] float pixels_per_meter_at(float distance) { return view.pixels_per_meter_at_1m / max(distance, 1e-4); }
 
-[ForceInline] float3 to_srgb(float3 color) { return select(color < 0.0031308, color * 12.92, 1.055 * pow(max(color, 0.0), 1.0 / 2.4) - 0.055); }
-[ForceInline] float3 to_linear(float3 color) { return select(color < 0.04045, color / 12.92, pow((color + 0.055) / 1.055, 2.4)); }
+#include "color_space.slang"
 
 [ForceInline] float hash21(float2 point) {
     float3 hash = frac(point.xyx * 0.1031);

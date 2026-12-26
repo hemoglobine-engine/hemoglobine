@@ -1,4 +1,4 @@
-// What a point in the open sees around it. modules/rendering/environment_light computes it from the sky, and flat_renderer_ambient.slang puts it onto a surface. surroundings.metal holds the same for the shaders in Metal: change both.
+// What a point in the open sees around it. modules/rendering/environment_light computes it from the sky, and flat_renderer_ambient.slang puts it onto a surface.
 #include "samplers.slang"
 
 // The steps between the mip levels follow Filament (`perceptualRoughnessToLod`). environment_light.slang turns this round.

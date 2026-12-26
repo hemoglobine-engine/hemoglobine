@@ -47,6 +47,23 @@ The new game is a copy of `samples/starter`: a ball that rolls, jumps and collec
 
 `tools/app.sh` of the engine packs the app, for any game. Its first lines list the options. If the app holds a shader in Slang, packing starts the new program once with `--pack-shaders`. It opens no window, compiles the shaders into the app and ends, so a player needs no `slangc`. The game names each shader file of its own in `AppConfig.shader_files`.
 
+### Pack a Windows folder on macOS
+
+Build a Windows x64 executable with the Windows SDK and the linker on your path. This example uses the built-in shaders and the assets of `hello`. Run it at the root of the engine.
+
+```bash
+sdk="$HOME/.local/share/hemoglobine/windows-sdk"
+export LIB="$sdk/crt/lib/x86_64;$sdk/sdk/lib/ucrt/x86_64;$sdk/sdk/lib/um/x86_64"
+mkdir -p out
+~/.blood/bin/blood build hello.main --target x86_64-pc-windows-msvc -o out/hello.exe
+tools/windows_app.py --program out/hello.exe --assets samples/hello/assets --app out/Hello-Windows
+```
+
+The destination must be new. Packing checks the executable, compiles the engine shaders on the Mac and validates the SPIR-V. It leaves the executable beside `Resources`. At startup that folder becomes the working directory. A game can open `assets`, and the engine reads `shaders` and `compiled_shaders`. A game with custom shader headers needs its own entries in `tools/shader_pack`.
+
+Use `--runtime PATH/TO/VCRUNTIME140.dll` with the x64 DLL from the redistributable, or install the Microsoft Visual C++ x64 Redistributable on the PC. Windows needs Vulkan 1.3. The character renderer still requires Metal. A cross-build checks linking. The packaging tool verifies the shaders. A Windows machine is needed to check display, audio and input.
+
+
 ## The editor
 
 ```zsh

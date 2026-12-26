@@ -9,7 +9,7 @@ namespace platform
 
 pub struct AudioStartup { priv engine: AudioEngine }
 
-@derive(Copy, Eq) priv enum OutputOrder { Nothing, Prepare, Start, Rebuild, Stop }
+@derive(Copy, Eq) enum OutputOrder { Nothing, Prepare, Start, Rebuild, Stop }
 
 // What the game and the worker of the output share. A start can take long, so only the worker does it.
 struct OutputState { order: std.sync.Atomic<u64>, pending: std.sync.Atomic<u64>, context: std.sync.Atomic<u64>, latency: std.sync.Atomic<u64> }
@@ -18,7 +18,7 @@ linear struct OutputWorker { state: std.sync.Shared<OutputState>, unit: u64, is_
 priv const OUTPUT_WORKER: std.hot.BoxKey<OutputWorker> = std.hot.box_key()
 
 priv fn OutputOrder.code(order: OutputOrder) -> u64 { match order { .Nothing => 0, .Prepare => 1, .Start => 2, .Rebuild => 3, .Stop => 4 } }
-priv fn order_of(code: u64) -> OutputOrder { match code { 1 => .Prepare, 2 => .Start, 3 => .Rebuild, 4 => .Stop, _ => .Nothing } }
+fn order_of(code: u64) -> OutputOrder { match code { 1 => .Prepare, 2 => .Start, 3 => .Rebuild, 4 => .Stop, _ => .Nothing } }
 
 pub fn AudioStartup.begin(live: bool) -> AudioStartup needs { Rt } {
     if !live { return AudioStartup { engine: AudioEngine { control: 0, worker: 0, queue: 0, realtime: false } } }
@@ -39,7 +39,8 @@ pub fn AudioStartup.begin(live: bool) -> AudioStartup needs { Rt } {
             0
         }
     }
-    let engine = AudioEngine { control, worker, queue: Rt.create_queue(c"hemoglobine.audio.output", 0), realtime: true }
+    let queue = if std.os.target() is .Windows { if worker == 0 { 0 } else { windows_audio_queue(worker) } } else { Rt.create_queue(c"hemoglobine.audio.output", 0) }
+    let engine = AudioEngine { control, worker, queue, realtime: true }
     if control != 0 && worker != 0 { engine.give_order(.Prepare) }
     AudioStartup { engine }
 }
@@ -50,7 +51,7 @@ pub fn AudioStartup.is_live(startup: AudioStartup) -> bool { startup.engine.real
 pub fn AudioEngine.open(audio_startup: AudioStartup, context: u64) -> AudioEngine fails { AudioError } {
     let engine = audio_startup.engine
     if !engine.realtime { return engine }
-    if engine.control == 0 || engine.worker == 0 { fail AudioError { message: "no room for the state of the sound output" } }
+    if engine.control == 0 || engine.worker == 0 || engine.queue == 0 { fail AudioError { message: "no room for the state of the sound output" } }
     engine.with_state({ state => state.context.store(context, .Release) })
     engine
 }
@@ -58,6 +59,11 @@ pub fn AudioEngine.open(audio_startup: AudioStartup, context: u64) -> AudioEngin
 priv fn AudioEngine.with_state<R>(engine: AudioEngine, f: |OutputState| -> R from { f }) -> R { std.hot.with_box<OutputControl, R>(engine.control, { control => control.state.with(f) }) }
 
 priv fn AudioEngine.give_order(engine: AudioEngine, order: OutputOrder) needs { Rt } {
+    if std.os.target() is .Windows {
+        engine.with_state({ state => state.order.store(order.code(), .Release) })
+        wake_windows_audio(engine.queue)
+        return
+    }
     engine.with_state({ state =>
         state.order.store(order.code(), .Release)
         let _ = state.pending.fetch_add(1, .AcqRel)
@@ -73,12 +79,19 @@ priv fn AudioEngine.give_order(engine: AudioEngine, order: OutputOrder) needs { 
 // It works in the background: the output runs when its blocks come. `rebuild` makes the unit anew, for an output that has gone silent.
 pub fn AudioEngine.start(engine: AudioEngine, rebuild: bool = false) needs { Rt } { if engine.realtime { engine.give_order(if rebuild { .Rebuild } else { .Start }) } }
 pub fn AudioEngine.pause(engine: AudioEngine) needs { Rt } { if engine.realtime { engine.give_order(.Stop) } }
-pub fn AudioEngine.is_busy(engine: AudioEngine) -> bool { engine.realtime && engine.with_state({ state => state.pending.load(.Acquire) > 0 }) }
+pub fn AudioEngine.is_busy(engine: AudioEngine) -> bool { engine.realtime && engine.with_state({ state => state.pending.load(.Acquire) > 0 || state.order.load(.Acquire) != 0 }) }
 
 // When a block is heard whose host time came with `hemoglobine_render_sound`, in seconds of `system_uptime`.
 pub fn AudioEngine.heard_time(engine: AudioEngine, host_time: u64) -> f64 needs { Rt } {
     let latency = if engine.realtime { engine.with_state({ state => std.f64.from_bits(state.latency.load(.Relaxed)) }) } else { 0.0 }
+    if std.os.target() is .Windows { return host_time.to_f64() / 10000000.0 + latency }
     Rt.f_u(Rt.cls(c"AVAudioTime"), Rt.sel(c"secondsForHostTime:"), host_time) + latency
+}
+
+fn run_windows_output(worker: u64, event: u64) needs { Rt } {
+    let .Claimed((lease, taken)) = std.hot.try_box_lease(worker, OUTPUT_WORKER) else { return }
+    play_windows_audio(taken.state, event)
+    std.hot.box_restore(move lease, move taken)
 }
 
 // The jobs of one queue run one after the other, so nobody else holds the box of the worker.
@@ -176,10 +189,11 @@ pub fn system_uptime() -> f64 needs { Rt } {
 // A queue of the system that runs one job after the other, away from the frames and from the thread of the sound.
 @derive(Copy) pub struct AudioWorker { priv queue: u64 }
 
-pub fn AudioWorker.new() -> AudioWorker needs { Rt } { AudioWorker { queue: Rt.create_queue(c"hemoglobine.audio.files", 0) } }
+pub fn AudioWorker.new() -> AudioWorker needs { Rt } { AudioWorker { queue: if std.os.target() is .Windows { windows_audio_queue(0) } else { Rt.create_queue(c"hemoglobine.audio.files", 0) } } }
 
 // It calls `hemoglobine_read_sound_files` with `context` after so many seconds.
 pub fn AudioWorker.read_files(worker: AudioWorker, context: u64, delay: f64 = 0.0) needs { Rt } {
+    if std.os.target() is .Windows { schedule_windows_files(worker.queue, context, delay); return }
     if delay > 0.0 { Rt.run_later(Rt.time_after(0, (delay * 1.0e9).to_i64()), worker.queue, context, Rt.file_job()) } else { Rt.run_soon(worker.queue, context, Rt.file_job()) }
 }
 

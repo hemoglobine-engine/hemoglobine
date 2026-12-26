@@ -1,0 +1,80 @@
+namespace flat_renderer
+
+@derive(Copy) struct SkyLists {
+    still: skylight.Directions
+    moving: skylight.Directions = skylight.Directions {}
+    first_still: u64 = 0
+    first_moving: u64 = 0
+}
+
+// A static edit invalidates all affected projections together. This also covers
+// both sides of a change from a moving model to a still one or the reverse.
+fn Renderer.plan_sky_shadows(mut renderer: Renderer, focus: math.Vec3, follows: bool) -> SkyLists needs { platform.Rt } {
+    let keep = follows
+    if keep {
+        for old in renderer.ambient_sky.views {
+            if renderer.model_draws.has_changed_still_caster(old.frustum()) { keep = false; break }
+        }
+    }
+    let lists = SkyLists { still: renderer.ambient_sky.update_views(renderer.view, focus, keep) }
+    for i in 0..skylight.DIRECTION_COUNT {
+        if renderer.dynamic_casters.touches(renderer.ambient_sky.views[i].frustum()) {
+            lists.moving.indexes[lists.moving.count] = i
+            lists.moving.count += 1
+        }
+    }
+    renderer.ambient_sky.include_motion(renderer.gpu, lists.moving.count > 0)
+    lists
+}
+
+// Moving lists precede the model-only ones, so the character renderer never
+// has to cull a character against a cached tile.
+fn Renderer.add_sky_views(renderer: Renderer, mut views: Vec<model_renderer.CullView>, mut lists: SkyLists, moving: bool) {
+    if moving { lists.first_moving = views.len() } else { lists.first_still = views.len() }
+    let directions = if moving { lists.moving } else { lists.still }
+    for n in 0..directions.count {
+        let i = directions.indexes[n]
+        views.push(model_renderer.CullView {
+            frustum: renderer.ambient_sky.views[i].frustum()
+            draw_filter: if moving { .DynamicCaster } else { .StaticCaster }
+            within: std.f32.INFINITY, min_size: MIN_CASTER_TEXELS * skylight.Skylight.texel_size()
+        })
+    }
+}
+
+fn Renderer.add_sky_shadow_passes(renderer: Renderer, mut graph: render_graph.Graph<EnginePass>, lists: SkyLists) {
+    let atlas = renderer.ambient_sky.depth_atlas.as_ref()
+    if lists.still.count > 0 {
+        let all = lists.still.count == skylight.DIRECTION_COUNT
+        let draws: u64 = if all { 0 } else { lists.still.count }
+        for n in 0..lists.still.count { draws += renderer.model_draws.draw_count(lists.first_still + n) }
+        let target = render_graph.DepthTarget { texture: atlas, clear: if all { .Some(0.0) } else { .None } }
+        graph.add_render_pass(.SkyShadows, "sky shadows", [], .Some(target), [], render_graph.PassSize { draws, parts: lists.still.count })
+    }
+    if lists.moving.count == 0 { return }
+    let combined = renderer.ambient_sky.visible_depth()
+    graph.add_commands(.CopySkyShadows, "sky depth copy", [atlas.resource_id()], [combined.resource_id()])
+    let draws: u64 = 0
+    for n in 0..lists.moving.count { draws += renderer.list_size(lists.first_moving + n).draws }
+    let target = render_graph.DepthTarget { texture: combined }
+    graph.add_render_pass(.MovingSkyShadows, "moving sky shadows", [], .Some(target), [], render_graph.PassSize { draws, parts: lists.moving.count })
+}
+
+fn Renderer.record_sky_shadows(renderer: Renderer, pass: platform.RenderPass, first: u64, end: u64, lists: SkyLists, moving: bool) needs { platform.Rt } {
+    let directions = if moving { lists.moving } else { lists.still }
+    let first_list = if moving { lists.first_moving } else { lists.first_still }
+    for n in first..end {
+        let i = directions.indexes[n]
+        let (x, y) = skylight.Skylight.atlas_origin(i)
+        pass.set_viewport(x, y, skylight.DEPTH_MAP_SIZE, skylight.DEPTH_MAP_SIZE)
+        if !moving && directions.count < skylight.DIRECTION_COUNT {
+            // The same depth-zero triangle as a renewed tile of a lamp.
+            pass.set_cull_mode(.None)
+            pass.set_pipeline(renderer.lamp_shadows.clear_pipeline)
+            pass.set_depth_state(renderer.lamp_shadows.clear_state)
+            pass.draw(.Triangles, 0, 3, 1, 0)
+        }
+        renderer.model_draws.draw(pass, renderer.ambient_sky.views[i], first_list + n, true)
+        if moving { renderer.character_draws.draw(pass, renderer.ambient_sky.views[i], first_list + n, true) }
+    }
+}

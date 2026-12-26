@@ -1,4 +1,4 @@
-// The sun and its shadow. `shadows.slang` says how much of the sun reaches a point. flat_renderer_sun.metal holds the same for the shaders in Metal: change both.
+// The sun and its shadow. `shadows.slang` says how much of the sun reaches a point.
 #include "flat_renderer_reflection.slang"
 #include "shadows.slang"
 #include "sky.slang"
