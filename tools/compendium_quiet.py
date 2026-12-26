@@ -115,6 +115,23 @@ def measure(data, book, walk):
         err["head"] = max(err["head"], abs(f["joints"][head][1]-frames[0]["joints"][head][1]))
     check("UPPER-6/7", max(err.values()) < .00005, f"{len(frames)} poses, max errors mm " +
           " ".join(f"{k} {1000*x:.6f}" for k, x in err.items()))
+    if data["clip"] == "alert":
+        # Eye and mouth are fixed on the head. Check the complete
+        # head frame using the tip and the eye offset, including pitch.
+        eye = sites.index("eye")
+        direction = ["tips", "sites"]
+        angle = 0
+        for key, j in zip(direction, (head, eye)):
+            start = book.sub(rest[key][j], rest["joints"][head])
+            angle = max(angle, max(book.angle_deg(start, book.sub(f[key][j], f["joints"][head]))
+                                   for f in frames))
+        check("UPPER-4", angle < 2, f"view change {angle:.6f} degrees")
+        neck = bones.index("neck_1" if bird else "neck")
+        length = sum(math.dist(rest["joints"][j], rest["joints"][j+1]) for j in range(neck, head))
+        left = min(length-(f["joints"][head][1]-f["joints"][neck][1]) for f in frames)
+        lift = min(f["sites"][eye][1]-rest["sites"][eye][1]+drop for f in frames)
+        check("UPPER-7", lift > 0 and left >= -.0001,
+              f"eye elevation {1000*lift:.4f} mm, neck travel left {1000*left:.4f} mm")
     if bird:
         for side in "lr":
             arm, tip = bones.index("upperarm_"+side), sites.index("wing_tip_"+side)

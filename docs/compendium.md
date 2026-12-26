@@ -366,3 +366,9 @@ All 171 checks passed across 2,175 samples. Maximum drift was 4.68915 mm, peak s
 The right hand follows the wrench as it turns between the two nut normals. Keep the opposite hand on the measured pipe. The standing solution lost its reach and the first braced pose intersected the jaw. Evaluate both grips through the entire sweep on the UPPER-15 low stance, including the interpolated poses. A first version missed the jaw by 21.7 mm between otherwise exact keys. The revised solve rejected that branch change.
 
 The integrated output matched the separate build. Across 2,592 played samples the jaw miss was at most 0.3853 mm and 0.0448 degrees. Peak USE-3 strain was 0.7224. Actual initial wrist reach was 81.821% with the fingers 19.67 degrees across. Each of the twelve strokes had one wrist speed peak. All 28 original checks passed and there were no separate finger crossings. The 15,552 raw supplemental finger capsule reports all fall within the continuous web.
+
+## Standing alert
+
+Treat alert as a high eye line looking straight ahead. UPPER-4 and UPPER-7 constrain the view, breathing, supports and peak speed. Keep the previously checked standing motion below the neck. Find the highest continuous eye line reachable throughout the loop from the measured chain. The fixed eye stays with the head. Check both the head tip and the eye offset against the starting view.
+
+All 45 comparisons in tools/compendium_quiet.py passed across 64,800 samples. Maximum view change was 0.000055 degrees. Relative to the rest skeleton at the solved support height, the measured eye elevations were 42.043 mm on the deer, 14.673 mm on the hare and 1.576 mm on the goose. WORK-7 side, 0 and 12 s, the deer and hare necks are upright with level gaze. The goose starts close to full extension. Its front view at 12 s still shows both elbows. The folded geometry observation above applies here too.
