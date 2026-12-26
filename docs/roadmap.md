@@ -204,6 +204,7 @@ Compute buffers:
 
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
+| 0 | Wave spectrum and time | `water_view` | `water_waves` |
 | 0 | What one dispatch computes | `environment_light` | `environment_light` |
 | 1 | Light on a matt surface, written | `environment_light` | `environment_light` |
 | 5 | Counts of the histogram | `flat_renderer` | `flat_renderer_histogram` |
@@ -213,6 +214,7 @@ Compute textures:
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
 | 0 | Light | `flat_renderer` | `flat_renderer_histogram` |
+| 0, 1 | Wave transform output and input | `water_view` | `water_waves` |
 | 0 | One mip level of what is mirrored, or the table, written | `environment_light` | `environment_light` |
 | 1 | The sky in a cube map | `environment_light` | `environment_light` |
 
