@@ -69,6 +69,7 @@ pub struct Renderer {
     priv moved_blocks: Vec<u64> = []
     // The lists of older frames keep their memory, so only the first `list_count` count.
     priv lists: Vec<DrawList> = []
+    priv cull_parts: Vec<CullPart> = []
     priv list_count: u64 = 0
     priv visible_count: u64 = 0
     // It tells how much there will be to sort, because two frames that follow each other are much alike.
@@ -493,14 +494,22 @@ pub fn Renderer.static_height_range(renderer: Renderer, center: math.Vec3, radiu
 }
 
 // Culls all views at once and makes a list of draws for each. The lists get numbers that follow each other in the order of `views`, and the call gives back the first. Call it after `begin_frame` and before `upload`.
-// A worker takes whole views, so one waking of the workers serves for all of it.
+// Give a worker a whole view when possible. Split costly views across spare workers,
+// even if there is only one view. Dispatch all ranges and whole views together.
 // The lists do not depend on the number of workers: they are sorted by level of detail and then by the slot of the instance.
 pub fn Renderer.cull_views(mut renderer: Renderer, views: [CullView]) -> u64 needs { std.tasks.Tasks } {
     let first_list = renderer.add_lists(views.len())
     let lists_per_task = renderer.views_per_task(views.len())
     let lists = std.mem.take(mut renderer.lists)
+    let parts = std.mem.take(mut renderer.cull_parts)
     let shared: view Renderer = renderer
-    std.tasks.par_for_chunks_mut(mut lists[first_list..first_list + views.len()], lists_per_task, { task, mut own => for i in 0..own.len() { own[i].cull(shared, views[task * lists_per_task + i]) } })
+    let count = shared.plan_parts(mut parts, lists[first_list..first_list + views.len()], std.tasks.Tasks.width())
+    if count > 0 {
+        shared.cull_parts_into(mut lists[first_list..first_list + views.len()], views, mut parts[0..count])
+    } else {
+        std.tasks.par_for_chunks_mut(mut lists[first_list..first_list + views.len()], lists_per_task, { task, mut own => for i in 0..own.len() { own[i].cull(shared, views[task * lists_per_task + i]) } })
+    }
+    renderer.cull_parts = move parts
     renderer.lists = move lists
     renderer.place_lists(first_list)
     first_list
@@ -510,8 +519,68 @@ priv fn Renderer.views_per_task(renderer: Renderer, view_count: u64) -> u64 {
     count_per_task(view_count, renderer.blocks.len() * view_count * CYCLES_TO_COMPARE_BLOCK + renderer.last_visible_count * CYCLES_TO_SORT_INSTANCE)
 }
 
+// Estimate each view from the previous use of its list. A cold single view
+// has no history, so budget for all occupied blocks until its first result.
+priv fn Renderer.view_cost(renderer: Renderer, list: DrawList, single: bool) -> u64 {
+    let instances = if single && renderer.has_other_instances { renderer.blocks.len() * ROWS_PER_BLOCK } else { list.visible_instances.len() }
+    renderer.blocks.len() * CYCLES_TO_COMPARE_BLOCK + instances * CYCLES_TO_SORT_INSTANCE
+}
+
+// Splitting a view adds a merge. Reserve it for a view that would cost at
+// least two workers' shares of the full batch. This bounds extra scratch
+// lists by the size of the pool, even for many simultaneous shadow views.
+priv fn Renderer.plan_parts(renderer: Renderer, mut parts: Vec<CullPart>, lists: [DrawList], width: u64) -> u64 {
+    let blocks = renderer.blocks.len()
+    if width <= 1 || blocks < 2 || lists.is_empty() { return 0 }
+    let total: u64 = 0
+    let largest: u64 = 0
+    for list in lists {
+        let cost = renderer.view_cost(list, lists.len() == 1)
+        total += cost
+        largest = std.num.max(largest, cost)
+    }
+    let share = std.num.max(CYCLES_PER_TASK, total / width)
+    if largest < LEAST_TASKS * CYCLES_PER_TASK || largest / share < 2 { return 0 }
+    let used: u64 = 0
+    for i in 0..lists.len() {
+        let cost = renderer.view_cost(lists[i], lists.len() == 1)
+        let count = if cost < LEAST_TASKS * CYCLES_PER_TASK { 1 } else { std.num.clamp(cost / share, 1, std.num.min(width, blocks)) }
+        for k in 0..count {
+            if used == parts.len() { parts.push(CullPart {}) }
+            parts[used].view_index = i
+            parts[used].first_block = blocks * k / count
+            parts[used].end_block = blocks * (k + 1) / count
+            parts[used].count = count
+            used += 1
+        }
+    }
+    used
+}
+
+priv fn Renderer.cull_parts_into(renderer: Renderer, mut lists: [DrawList], views: [CullView], mut parts: [CullPart]) needs { std.tasks.Tasks } {
+    // Lend a whole view its usual storage and avoid a copy on return.
+    for part in mut parts { if part.count == 1 { std.mem.swap(mut lists[part.view_index], mut part.list) } }
+    std.tasks.par_for_chunks_mut(mut parts, 1, { _, mut chunk =>
+        for part in mut chunk {
+            let (index, first, end, split) = (part.view_index, part.first_block, part.end_block, part.count > 1)
+            part.list.cull_range(renderer, views[index], first, end, split)
+        }
+    })
+    let first: u64 = 0
+    for i in 0..lists.len() {
+        let count = parts[first].count
+        if count == 1 { std.mem.swap(mut lists[i], mut parts[first].list) }
+        else { lists[i].join_parts(renderer, parts[first..first + count], views[i].draw_filter) }
+        first += count
+    }
+}
+
 // Whether `cull_views` has enough to do for more than the thread of the caller. Call it after `begin_frame`.
-pub fn Renderer.culls_on_workers(renderer: Renderer, view_count: u64) -> bool { renderer.views_per_task(view_count) < view_count }
+pub fn Renderer.culls_on_workers(renderer: Renderer, view_count: u64) -> bool {
+    if view_count != 1 { return renderer.views_per_task(view_count) < view_count }
+    let instances = if renderer.has_other_instances { renderer.blocks.len() * ROWS_PER_BLOCK } else { renderer.last_visible_count }
+    renderer.blocks.len() > 1 && renderer.blocks.len() * CYCLES_TO_COMPARE_BLOCK + instances * CYCLES_TO_SORT_INSTANCE >= LEAST_TASKS * CYCLES_PER_TASK
+}
 
 // One more view, on the thread of the caller alone.
 pub fn Renderer.cull(mut renderer: Renderer, frustum: camera.Frustum, draw_filter: DrawFilter, within: f32, min_value: f32) -> u64 {
