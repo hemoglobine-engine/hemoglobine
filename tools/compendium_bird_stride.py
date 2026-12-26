@@ -46,6 +46,12 @@ def reference(data, speed, walk):
     def at(t):
         u,y = raw(t)
         return stride/2*u, factor*(y+lift*arch(t))
+    if data["clip"] == "take_off":
+        length = speed*2/14
+        def fitted(t):
+            u, y = at(t)
+            return u*length/stride, y
+        return length, fitted
     return stride, at
 
 
@@ -131,6 +137,53 @@ def inspect(data, book, walk):
     return errors
 
 
+def stroke(data, geometry, hands):
+    from compendium_wings import wing_clearance
+    rows = geometry["rest_and_samples"][1:]
+    frames, beat = data["frames"], data["spans"]//2
+    errors = []
+    def check(rule, ok, detail):
+        print("PASS" if ok else "FAIL",rule,detail)
+        if not ok:
+            errors.append(rule)
+    check("BEAST-11",abs(data["fps"]/beat-14)<.0001 and all(
+        frames[i+beat//2]["joints"][0][1]>frames[i]["joints"][0][1]
+        for i in range(0,len(frames),beat)),"rise on each Q37 downstroke")
+    for side in "lr":
+        root = data["bones"].index("upperarm_"+side)
+        tip = data["sites"].index("wing_tip_"+side)
+        rest = data["rest"]
+        span = math.dist(rest["joints"][root],rest["sites"][tip])
+        shoulder = [f["joints"][root] for f in frames]
+        ext = [math.dist(f["sites"][tip],s) for f,s in zip(frames,shoulder)]
+        wrist = geometry["attached"].index("hand_"+side)
+        cap = geometry["rest_and_samples"][0]["capsules"][wrist]
+        tilt = max(0,37-math.degrees(math.asin(min(1,(min(s[1] for s in shoulder)-max(cap[3],cap[7]))/span))))
+        worst = max(abs(math.degrees(math.asin((f["sites"][tip][1]-s[1])/r))
+                    -tilt-37*math.cos(i*math.tau/beat))
+                    for i,(f,s,r) in enumerate(zip(frames,shoulder,ext)))
+        check("BEAST-11",worst<.01,f"{side} stroke centre {tilt:.5f}°, error {worst:.6f}°")
+        down = max(abs(x/span-1) for i,x in enumerate(ext) if i%beat<=beat//2)
+        up = [ext[i+3*beat//4]/span for i in range(0,len(frames),beat)]
+        check("BEAST-11",down<1.e-5 and min(up)>=.3-1e-6 and max(up)<=.4+1e-6,
+              f"{side} span error {down:.6f}, folded {max(up):.6f}")
+        clear = min(min(c[1]-c[3],c[5]-c[7]) for r in rows for k,c in
+                    zip(geometry["attached"],r["capsules"]) if k in
+                    ("upperarm_"+side,"lowerarm_"+side,"hand_"+side))
+        check("UPPER-3",clear>=0 and min(f["sites"][tip][1] for f in frames)>0,
+              f"{side} lowest wing {1000*clear:.4f} mm")
+        for bone in ("lowerarm_","hand_"):
+            joint = geometry["names"].index(bone+side+".side")
+            peak = rows[3*beat//4]["turns"][joint]
+            error = max(abs(math.degrees(r["turns"][joint]-
+                (0 if i%beat<=beat//2 else peak*(1-math.cos(2*math.tau*i/beat))/2)))
+                for i,r in enumerate(rows))
+            check("P16",error<.01,f"{bone}{side} max {error:.6f}°")
+    space, where = wing_clearance(geometry,hands)
+    check("UPPER-3",space>=0,f"minimum gap {1000*space:.6f} mm at {where}")
+    return errors
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book",required=True,type=Path)
@@ -146,6 +199,17 @@ def main():
             print(p)
             data = json.loads(p.read_bytes())
             errors.extend(inspect(data,check,walk))
+            if data["clip"] == "take_off":
+                import check_hands
+                g = json.loads(p.with_suffix(".json.geometry").read_bytes())
+                errors.extend(stroke(data,g,check_hands))
+                if args.faults:
+                    print("WORK-12 displaced left wing tip")
+                    pt = data["frames"][0]["sites"][data["sites"].index("wing_tip_l")]
+                    pt[1] -= .01
+                    if "BEAST-11" not in stroke(data,g,check_hands):
+                        raise ValueError("Missed displaced wing tip")
+                    pt[1] += .01
             if args.faults:
                 print("WORK-12 displaced print, frozen swing and displaced head")
                 mid = data["spans"]//4
