@@ -116,10 +116,30 @@ priv fn Shaders.find_language(shaders: Shaders, name: str) -> Language needs { s
     .Metal
 }
 
-priv fn Shaders.full_source(shaders: Shaders, name: str) -> ShaderSource needs { std.sys.Fs } fails { std.sys.IoError } {
+// A reload uses the same search order and generated headers as startup.
+// Keep the worker independent of the live library table and mutable watcher.
+fn Shaders.reload_reader(shaders: Shaders) -> Shaders {
+    let headers: Vec<platform.ShaderHeader> = []
+    for header in shaders.headers {
+        headers.push(platform.ShaderHeader { shader: header.shader.clone(), slang: header.slang.clone(), text: header.text.clone() })
+    }
+    Shaders {
+        directories: [dir.clone() for dir in shaders.directories], headers: move headers
+        shared_names: [name.clone() for name in shaders.shared_names], shared_sources: [], compiled: [], libraries: []
+    }
+}
+
+fn Shaders.read_reload(shaders: Shaders, name: str) -> ShaderSource needs { std.sys.Fs } fails { std.sys.IoError } {
+    shaders.full_source(name, true)?
+}
+
+priv fn Shaders.full_source(shaders: Shaders, name: str, refresh_shared: bool = false) -> ShaderSource needs { std.sys.Fs } fails { std.sys.IoError } {
     let language = shaders.find_language(name)?
     let parts: Vec<str> = []
-    if language == .Metal { for text in shaders.shared_sources { parts.push(text.clone()) } }
+    if language == .Metal {
+        if refresh_shared { parts = shaders.read_shared_sources()? }
+        else { for text in shaders.shared_sources { parts.push(text.clone()) } }
+    }
     let seen: Vec<str> = []
     parts.push(shaders.read_with_includes(name, language, mut seen)?)
     ShaderSource { name: name.clone(), language, text: std.text.join(parts, "\n") }
@@ -399,12 +419,12 @@ pub fn Shaders.reload_changed(mut shaders: Shaders, gpu: platform.Gpu, now: f64)
 pub fn Shaders.reload_worker(mut shaders: Shaders) -> ReloadWorker {
     assert !shaders.scan.active
     if shaders.linked_metal {
-        let worker = ReloadWorker.new(CompiledFolder {})
+        let worker = ReloadWorker.new(CompiledFolder {}, shaders.reload_reader())
         worker.stop()
         return move worker
     }
     shaders.scan = ReloadScan { active: true, changed: shaders.scan.changed, next: shaders.compiled.len() }
-    ReloadWorker.new(shaders.packed)
+    ReloadWorker.new(shaders.packed, shaders.reload_reader())
 }
 
 pub fn Shaders.finish_reloads(mut shaders: Shaders, move worker: ReloadWorker) {
@@ -431,77 +451,68 @@ pub fn Shaders.poll_reloads(mut shaders: Shaders, worker: ReloadWorker, gpu: pla
     if shaders.scan.waiting {
         let .Ok(answer) = worker.answers.try_recv() else { return report }
         shaders.scan.waiting = false
-        if answer.request.generation == worker.generation.load(.Acquire) {
-            shaders.install_reload(gpu, answer, mut report)
-        }
+        if answer.generation == worker.generation.load(.Acquire) {
+            shaders.install_reload(gpu, move answer, mut report)
+        } else { answer.discard() }
     }
-    try { shaders.queue_reload(worker, gpu)? } catch {
-        std.sys.IoError { path, .. } => report.errors.push("cannot read $path")
-    }
+    shaders.queue_reload(worker, gpu)
     report
 }
 
-priv fn Shaders.queue_reload(mut shaders: Shaders, worker: ReloadWorker, gpu: platform.Gpu) needs { platform.Rt, std.sys.Fs } fails { std.sys.IoError } {
-    if shaders.scan.next >= shaders.compiled.len() { return }
-    if shaders.scan.next == 0 {
-        // Do not retry a broken shared include on every frame.
-        shaders.scan.next = shaders.compiled.len()
-        shaders.shared_sources = shaders.read_shared_sources()?
-        shaders.scan.next = 0
+priv fn Shaders.queue_reload(mut shaders: Shaders, worker: ReloadWorker, gpu: platform.Gpu) {
+    let index = shaders.scan.next
+    if index >= shaders.compiled.len() { return }
+    let entry: view CompiledShader = shaders.compiled[index]
+    let target: SlangTarget = if gpu.takes_spirv() { .SpirV } else { .Metal }
+    let metal = gpu.metal_reload()
+    if target == .Metal && entry.state is .Ready(slot) { metal = metal.with_slots(shaders.libraries[slot]) }
+    let request = ReloadRequest {
+        index, generation: worker.generation.load(.Acquire), name: entry.name.clone(), installed: entry.source.clone(), target, metal
     }
-    while shaders.scan.next < shaders.compiled.len() {
-        let index = shaders.scan.next
+    if worker.requests.try_send(move request) is .Ok(_) {
+        shaders.scan.waiting = true
         shaders.scan.next += 1
-        let source = shaders.full_source(shaders.compiled[index].name)?
-        if source.text == shaders.compiled[index].source { continue }
-        let target: SlangTarget = if gpu.takes_spirv() { .SpirV } else { .Metal }
-        let request = ReloadRequest { index, generation: worker.generation.load(.Acquire), source, target }
-        if worker.requests.try_send(move request) is .Ok(_) { shaders.scan.waiting = true }
-        else { shaders.scan.next = index }
-        return
     }
 }
 
-// Re-read includes after creating the GPU library. The file watcher polls
-// periodically, so an edit or a revert can precede the next notification.
-priv fn Shaders.matches_reload(mut shaders: Shaders, source: ShaderSource) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    if source.language == .Metal { shaders.shared_sources = shaders.read_shared_sources()? }
-    let current = shaders.full_source(source.name)?
-    current.language == source.language && current.text == source.text
-}
-
-priv fn Shaders.install_reload(mut shaders: Shaders, gpu: platform.Gpu, answer: ReloadAnswer, mut report: ReloadReport) needs { platform.Rt, std.sys.Fs } {
-    let source: view ShaderSource = answer.request.source
-    // An include can change before the next file watcher poll. Skip
-    // obsolete GPU compilation and still recheck after a successful build.
-    let same = shaders.matches_reload(source) catch { std.sys.IoError { path, .. } => {
-        report.errors.push("cannot read $path")
+// Only one completed library can arrive per frame. Check metadata at
+// publication to catch another save while a prepared answer was queued.
+priv fn Shaders.install_reload(mut shaders: Shaders, gpu: platform.Gpu, move answer: ReloadAnswer, mut report: ReloadReport) needs { platform.Rt, std.sys.Fs } {
+    let ReloadAnswer { result, index, .. } = move answer
+    if result is .Same { return }
+    if !shaders.watcher.refresh().is_empty() {
+        result.discard()
+        shaders.scan.next = 0
         return
-    } }
-    if !same { shaders.scan.next = 0; return }
-    let result: Result<platform.ShaderLibrary, platform.GpuError> = match answer.code {
-        .Err(failure) => .Err(platform.GpuError { message: failure.message.clone() })
-        .Ok(.Metal(text)) => gpu.try_compile_library(text)
-        .Ok(.SpirV(functions)) => {
+    }
+    match move result {
+        .Same => {}
+        .Superseded => shaders.scan.next = 0
+        .Error(message) => report.errors.push(move message)
+        .Prepared(source, library) => {
+            if shaders.compiled[index].state is .Ready(slot) {
+                if !shaders.libraries[slot].install_prepared(move library) {
+                    shaders.scan.next = index
+                    return
+                }
+            } else {
+                shaders.libraries.push(move library)
+                shaders.compiled[index].state = .Ready(shaders.libraries.len() - 1)
+            }
+            shaders.installed += 1
+            shaders.compiled[index].source = source.text.clone()
+            report.reloaded.push(source.file_name())
+        }
+        .Functions(source, functions) => {
             if shaders.fixed_samplers.is_empty() { shaders.fixed_samplers = vulkan_samplers(gpu) }
-            try gpu.create_spirv_library(functions, shaders.fixed_samplers)
+            try {
+                let library = gpu.create_spirv_library(functions, shaders.fixed_samplers)?
+                shaders.replace_library(gpu, index, .Ok(move library))?
+                shaders.compiled[index].source = source.text.clone()
+                report.reloaded.push(source.file_name())
+            } catch { platform.GpuError { message } => report.errors.push("${source.file_name()}: $message") }
         }
     }
-    let current = try shaders.matches_reload(source)
-    if !(current is .Ok(true)) {
-        if move result is .Ok(library) { library.free() }
-        if current is .Err(error) { report.errors.push("cannot read ${error.path}") }
-        else { shaders.scan.next = 0 }
-        return
-    }
-    let index = answer.request.index
-    let file = source.file_name()
-    try {
-        let library = result?
-        shaders.replace_library(gpu, index, .Ok(move library))?
-        shaders.compiled[index].source = source.text.clone()
-        report.reloaded.push(file.clone())
-    } catch { platform.GpuError { message } => report.errors.push("$file: $message") }
 }
 
 priv fn Shaders.collect_changed_sources(mut shaders: Shaders, mut indexes: Vec<u64>, mut sources: Vec<ShaderSource>) needs { std.sys.Fs } fails { std.sys.IoError } {

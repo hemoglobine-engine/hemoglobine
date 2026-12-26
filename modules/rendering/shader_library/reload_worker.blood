@@ -2,41 +2,103 @@ namespace shader_library
 
 // One library in flight. The caller keeps a cursor over the remaining
 // libraries instead of queuing a copy of every source on each edit.
-struct ReloadRequest { index: u64, generation: u64, source: ShaderSource, target: SlangTarget }
+struct ReloadRequest {
+    index: u64
+    generation: u64
+    name: str
+    installed: str
+    target: SlangTarget
+    metal: platform.MetalReload
+}
 enum ReloadCode { Metal(str), SpirV(Vec<platform.ShaderFunction>) }
-struct ReloadAnswer { request: ReloadRequest, code: Result<ReloadCode, ShaderFailure> }
+enum ReloadResult {
+    Same
+    Superseded
+    Error(str)
+    Prepared(ShaderSource, platform.ShaderLibrary)
+    Functions(ShaderSource, Vec<platform.ShaderFunction>)
+}
+struct ReloadAnswer { generation: u64, index: u64, result: ReloadResult }
+
+fn ReloadResult.discard(move result: ReloadResult) needs { platform.Rt } {
+    if move result is .Prepared(_, library) { library.free() }
+}
+
+fn ReloadAnswer.discard(move answer: ReloadAnswer) needs { platform.Rt } {
+    let ReloadAnswer { result, .. } = move answer
+    result.discard()
+}
 
 pub struct ReloadWorker {
     requests: std.sync.Channel<ReloadRequest>
     answers: std.sync.Channel<ReloadAnswer>
     generation: std.sync.Atomic<u64>
     priv caller: u64
+    priv reader: Shaders
     priv packed: CompiledFolder
 }
 
-fn ReloadWorker.new(packed: CompiledFolder) -> ReloadWorker {
+fn ReloadWorker.new(packed: CompiledFolder, move reader: Shaders) -> ReloadWorker {
     ReloadWorker {
         requests: std.sync.Channel.new<ReloadRequest>(1), answers: std.sync.Channel.new<ReloadAnswer>(1)
-        generation: std.sync.Atomic.new<u64>(0), caller: std.perf.thread_id(), packed: packed.clone()
+        generation: std.sync.Atomic.new<u64>(0), caller: std.perf.thread_id(), reader: move reader, packed: packed.clone()
     }
 }
 
 // Run in a fork enclosing the frame loop. A pool with no carrier can
 // execute a fork inline, where waiting for the first request would deadlock.
 pub fn ReloadWorker.run(worker: ReloadWorker) needs { platform.Rt, std.sys.Fs } {
-    defer worker.stop()
+    defer {
+        worker.stop()
+        if move worker.answers.try_recv() is .Ok(unused) { unused.discard() }
+        worker.answers.close()
+    }
     if std.perf.thread_id() == worker.caller { return }
     loop {
         let request = worker.requests.recv() catch { std.sync.ChannelClosed {} => return }
         if worker.requests.is_closed() { return }
-        let code = try worker.compile(request)
-        if worker.answers.try_send(ReloadAnswer { request, code }) is .Err(_) { return }
+        let result = worker.process(request)
+        let answer = ReloadAnswer { index: request.index, generation: request.generation, result }
+        if move worker.answers.try_send(move answer) is .Err(error) {
+            match move error {
+                .Full { item } => item.discard()
+                .Closed { item } => item.discard()
+            }
+            return
+        }
     }
 }
 
-pub fn ReloadWorker.stop(worker: ReloadWorker) {
-    worker.requests.close()
-    worker.answers.close()
+pub fn ReloadWorker.stop(worker: ReloadWorker) { worker.requests.close() }
+
+priv fn ReloadWorker.process(worker: ReloadWorker, request: ReloadRequest) -> ReloadResult needs { platform.Rt, std.sys.Fs } {
+    if !worker.current(request.generation) { return .Superseded }
+    let source = worker.reader.read_reload(request.name) catch {
+        std.sys.IoError { path, .. } => return .Error("cannot read $path")
+    }
+    if request.installed == source.text { return .Same }
+    let code = worker.compile(request, source) catch {
+        ShaderFailure { message, .. } => return .Error("${source.file_name()}: $message")
+    }
+    if !worker.current(request.generation) { return .Superseded }
+    let result: ReloadResult = match move code {
+        .Metal(text) => {
+            let library = request.metal.prepare(text) catch {
+                platform.GpuError { message } => return .Error("${source.file_name()}: $message")
+            }
+            .Prepared(ShaderSource { name: source.name.clone(), language: source.language, text: source.text.clone() }, move library)
+        }
+        .SpirV(functions) => .Functions(ShaderSource { name: source.name.clone(), language: source.language, text: source.text.clone() }, move functions)
+    }
+    // Re-expand after the driver returns. This catches changes to include
+    // paths, edits and reverts even between watcher polls.
+    let fresh = try worker.reader.read_reload(request.name)
+    if worker.current(request.generation) && fresh is .Ok(current) && source.language == current.language && source.text == current.text {
+        return move result
+    }
+    result.discard()
+    if fresh is .Err(error) { return .Error("cannot read ${error.path}") }
+    .Superseded
 }
 
 fn ReloadWorker.release(move worker: ReloadWorker) {
@@ -56,10 +118,9 @@ priv fn ReloadWorker.check(worker: ReloadWorker, generation: u64) fails { Shader
 }
 
 // Never fan a live reload out across the pool. Check for stop or a newer
-// edit between processes, including the version query. Only CPU data crosses
-// the channel. The frame thread makes and swaps the GPU library.
-priv fn ReloadWorker.compile(worker: ReloadWorker, request: ReloadRequest) -> ReloadCode needs { platform.Rt, std.sys.Fs } fails { ShaderFailure } {
-    let source: view ShaderSource = request.source
+// edit between processes, including the version query. On Metal the worker
+// prepares every pipeline before handing the new library to the frame.
+priv fn ReloadWorker.compile(worker: ReloadWorker, request: ReloadRequest, source: ShaderSource) -> ReloadCode needs { platform.Rt, std.sys.Fs } fails { ShaderFailure } {
     if source.language == .Metal {
         if request.target == .SpirV { fail ShaderFailure { message: "${source.file_name()} needs a .slang source for Vulkan." } }
         return .Metal(source.text.clone())

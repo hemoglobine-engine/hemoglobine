@@ -34,38 +34,94 @@ pub fn Gpu.replace_library(gpu: Gpu, mut library: ShaderLibrary, move new_librar
         }
         return
     }
-    gpu.rebuild_pipelines(library, new_library) catch {
+    gpu.prepare_pipelines(library.pipelines, new_library) catch {
         GpuError { message } => {
             new_library.free()
             fail GpuError { message: message.clone() }
         }
     }
-    Rt.v(library.id, Rt.sel(c"release"))
-    library.id = new_library.id
-    Rt.v(new_library.pipelines, Rt.sel(c"release"))
+    if !library.install_prepared(move new_library) {
+        fail GpuError { message: "The pipeline list changed during shader reload. Retry the edit." }
+    }
 }
 
-priv fn Gpu.rebuild_pipelines(gpu: Gpu, library: ShaderLibrary, new_library: ShaderLibrary) needs { Rt } fails { GpuError } {
+// The worker lives inside the frame loop. It borrows the device and
+// append-only pipeline list until the worker joins, before renderer teardown.
+@derive(Copy) pub struct MetalReload {
+    priv device: Id
+    priv queue: Id
+    priv slots: Option<Id> = .None
+}
+
+pub fn Gpu.metal_reload(gpu: Gpu) -> MetalReload {
+    MetalReload { device: gpu.device, queue: gpu.queue }
+}
+
+pub fn MetalReload.with_slots(target: MetalReload, library: ShaderLibrary) -> MetalReload {
+    MetalReload { slots: .Some(library.pipelines), ..target }
+}
+
+// Make a complete replacement in private storage. No live slot changes
+// until every descriptor has been rebuilt and the caller accepts the edit.
+pub fn MetalReload.prepare(target: MetalReload, source: str) -> ShaderLibrary needs { Rt } fails { GpuError } {
+    let gpu = Gpu { device: target.device, queue: target.queue, name: "Metal" }
+    let library = gpu.try_compile_library(source)?
+    if target.slots is .Some(slots) {
+        gpu.prepare_pipelines(slots, library) catch {
+            GpuError { message } => {
+                library.free()
+                fail GpuError { message: message.clone() }
+            }
+        }
+    }
+    move library
+}
+
+priv fn Gpu.prepare_pipelines(gpu: Gpu, slots: Id, new_library: ShaderLibrary) needs { Rt } fails { GpuError } {
     let pool = Rt.pool_push()
     defer Rt.pool_pop(pool)
-    let count = Rt.u(library.pipelines, Rt.sel(c"count"))
-    let states: Vec<Id> = []
-    let descriptors: Vec<Id> = []
+    // Pipelines can be registered during an edit. Copy the array under
+    // the same lock as add_slot, then let the renderer continue.
+    let _ = Rt.lock_object(slots)
+    let snapshot = Rt.o(slots, Rt.sel(c"copy"))
+    let _ = Rt.unlock_object(slots)
+    defer Rt.v(snapshot, Rt.sel(c"release"))
+    let count = Rt.u(snapshot, Rt.sel(c"count"))
     for i in 0..count {
-        let slot = Rt.o_u(library.pipelines, Rt.sel(c"objectAtIndex:"), i)
+        let slot = Rt.o_u(snapshot, Rt.sel(c"objectAtIndex:"), i)
         let descriptor = Rt.o(Rt.o(Rt.o_u(slot, Rt.sel(c"objectAtIndex:"), DESCRIPTOR_INDEX), Rt.sel(c"copy")), Rt.sel(c"autorelease"))
         use_functions_of(new_library, descriptor)?
         let err: u64 = 0
         let made = if is_compute(descriptor) { gpu.create_compute_state(descriptor, mut err) } else { Rt.o_oe(gpu.device, Rt.sel(c"newRenderPipelineStateWithDescriptor:error:"), descriptor, mut err) }
         let .Some(state) = made else { fail GpuError { message: "pipeline: ${error_text(err)}" } }
-        states.push(Rt.o(state, Rt.sel(c"autorelease")))
-        descriptors.push(descriptor)
+        let staged = create_slot(state, descriptor)
+        Rt.v_o(new_library.pipelines, Rt.sel(c"addObject:"), .Some(staged))
+        Rt.v(staged, Rt.sel(c"release"))
+    }
+}
+
+// Install between frames. A changed slot count means somebody added a
+// pipeline during compilation. Keep the old library intact and retry.
+pub fn ShaderLibrary.install_prepared(mut library: ShaderLibrary, move prepared: ShaderLibrary) -> bool needs { Rt } {
+    let slots = library.pipelines
+    let _ = Rt.lock_object(slots)
+    defer { let _ = Rt.unlock_object(slots) }
+    let count = Rt.u(slots, Rt.sel(c"count"))
+    if Rt.u(prepared.pipelines, Rt.sel(c"count")) != count {
+        prepared.free()
+        return false
     }
     for i in 0..count {
-        let slot = Rt.o_u(library.pipelines, Rt.sel(c"objectAtIndex:"), i)
-        Rt.v_uo(slot, Rt.sel(c"replaceObjectAtIndex:withObject:"), STATE_INDEX, states[i])
-        Rt.v_uo(slot, Rt.sel(c"replaceObjectAtIndex:withObject:"), DESCRIPTOR_INDEX, descriptors[i])
+        let slot = Rt.o_u(slots, Rt.sel(c"objectAtIndex:"), i)
+        let staged = Rt.o_u(prepared.pipelines, Rt.sel(c"objectAtIndex:"), i)
+        for index in [STATE_INDEX, DESCRIPTOR_INDEX] {
+            Rt.v_uo(slot, Rt.sel(c"replaceObjectAtIndex:withObject:"), index, Rt.o_u(staged, Rt.sel(c"objectAtIndex:"), index))
+        }
     }
+    Rt.v(library.id, Rt.sel(c"release"))
+    library.id = prepared.id
+    Rt.v(prepared.pipelines, Rt.sel(c"release"))
+    true
 }
 
 pub fn ShaderLibrary.free(move library: ShaderLibrary) needs { Rt } {
