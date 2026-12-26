@@ -17,6 +17,15 @@
     }
 }
 
+[ForceInline] float4 gather_heights(Texture2D<float4> heights, float2 uv) {
+    __target_switch {
+    case metal:
+        __requirePrelude("constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);");
+        __intrinsic_asm "$0.gather(nearest_sampler, $1)";
+    default: return heights.GatherRed(nearest_sampler_slot, uv);
+    }
+}
+
 [ForceInline] float4 gather_depths(DepthTexture2D depth_map, float2 place) {
     __target_switch {
     case metal:
