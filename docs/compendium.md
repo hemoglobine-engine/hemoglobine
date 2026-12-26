@@ -175,3 +175,21 @@ The VIEW-6 studio depth report at a requested 120 Hz rounds up to three subdivis
 Test 6, 9 and 11 m/s separately. BEAST-1 gives a gallop on the measured hip. Use the rotary gallop of BEAST-2, including its 0.20 duty and offsets 0, 0.13, 0.63 and 0.49. Use the matching BEAST-3 greyhound reference period of 0.29 s (Q36, 16 m/s) as a fixed cross-species trial. FEET-15 sets total travel from each request. Retain the two observed support durations 0.33 and 0.34, separated by flights of 0.16 and 0.17. The 0.01 differences follow from the actual row arithmetic. Measure both flights independently.
 
 Use the half-sine ground force in run.py once per support pair. Each pair has half the impulse required by the stride. Integrate to a periodic height with JUMP-1 free fall between supports. Q22 and BEAST-4 put the extended spine in the first flight and the rounded spine in the second. Q9 puts the peak farther back later in the cycle, at the trailing hind landing. Use the measured flexion range about neutral of the deer's two back hinges for the first reach trial. Check the directions, extrema, one withers peak per stride, all four hoof tracks, joint limits and self-contact on the complete played pose.
+
+### Low posture and directional steps
+
+The requested eye clearance is 1.15 m. UPPER-15, UPPER-16 and F22 on the measured human give 105.118 degrees of knee flexion and a 39.961 degree trunk incline in the resting pose. Minimum balance margin was 48.06 mm. Ankle movement was 0.00064 mm. The unmodified checker passed 14 gates over 21,600 samples. F22 provides the contact placements, timing and key sequences for the crouched gait. P2 limits pivot and F13 supplies lateral orientation.
+
+| Input | Body gates | GATE-22 warnings | Opposing leg crossings |
+|---|---:|---:|---:|
+| Idle with low clearance | 14 | 0 | 0 / 7,201 |
+| Forward 1.0 m/s | 25 | 2 | 0 / 204 |
+| Backward 0.8 m/s | 23 | 2 | 0 / 210 |
+| Left 0.8 m/s | 22 | 2 | 0 / 210 |
+| Right 0.8 m/s | 22 | 2 | 0 / 210 |
+
+The warning compares low knee motion to the upright walking recording. All five clips still have same-side folds. No change to the skin or checker thresholds was made. Each stored clip and its dependency record were byte-compared with the measured files before rerunning check.py.
+
+### W5 terrain measurements
+
+Preserve the raw GATE-19 test even on stairs. The actual course height is recorded separately to explain its result. For example, in one 10 degree descent the reference pelvis dropped 50.2 mm over frames 130–148 while the course dropped 64.8 mm. The fitted pelvis dropped 51.7 mm over the same interval. The 16 starts and eight ascents passed the hard gates, while all eight descents retained GATE-19. Keep the 17 reference and 18 fitted warnings in the measurements. Both rigs use the same replay inputs.
