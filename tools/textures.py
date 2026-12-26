@@ -133,8 +133,13 @@ def rougher(squared_alpha, length):
     return (squared_alpha + more) / (1 + more)
 
 
+def channel(picture, index):
+    """Extract before filtering. A BC4 texture always returns its single value in red."""
+    return levels_of(pixels(picture)[..., index : index + 1].astype("f4") / 255)
+
+
 def red(picture):
-    return levels_of(pixels(picture)[..., :1].astype("f4") / 255)
+    return channel(picture, 0)
 
 
 def lie_equally(a, b):
@@ -208,7 +213,7 @@ def compress(m, path, model, max_size=0):
         return []
     folder = Folder(path, m.pictures, model, max_size)
     for material in m.materials:
-        base, metal_roughness, bumps, occlusion, emission, transmission = material.maps
+        base, metal_roughness, bumps, occlusion, emission, transmission, specular, specular_color, thickness = material.maps
         if base:
             cutoff = None
             if material.alpha_mode:
@@ -236,5 +241,13 @@ def compress(m, path, model, max_size=0):
             bumps = folder.add(bumps, NORMAL, normal, bumps)
         if transmission:
             transmission = folder.add(transmission, ONE_NUMBER, red, transmission)
-        material.maps = [base, metal_roughness, bumps, occlusion, emission, transmission]
+        # KHR_materials_specular uses alpha for strength and sRGB for colour.
+        # They can share a source image but strength must not weight RGB mips.
+        if specular:
+            specular = folder.add(specular, ONE_NUMBER, channel, specular, 3)
+        if specular_color:
+            specular_color = folder.add(specular_color, COLOUR, colour, specular_color, None)
+        if thickness:
+            thickness = folder.add(thickness, ONE_NUMBER, channel, thickness, 1)
+        material.maps = [base, metal_roughness, bumps, occlusion, emission, transmission, specular, specular_color, thickness]
     return folder.files

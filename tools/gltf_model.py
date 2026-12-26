@@ -20,13 +20,15 @@ import tangents
 NUMBERS = {5120: "i1", 5121: "u1", 5122: "<i2", 5123: "<u2", 5125: "<u4", 5126: "<f4"}
 WIDTHS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
 GLOW, GLASS, REFRACTION, GLOSS, MOVED = "KHR_materials_emissive_strength", "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_specular", "KHR_texture_transform"
-EXTENSIONS = {GLOW, GLASS, REFRACTION, GLOSS, MOVED}
+VOLUME = "KHR_materials_volume"
+EXTENSIONS = {GLOW, GLASS, REFRACTION, GLOSS, MOVED, VOLUME}
 ALPHA_MODES = {"OPAQUE": 0, "MASK": 1, "BLEND": 2}
 WRAPS = {10497: 0, 33648: 1, 33071: 2}
 # glTF 2.0 sampler.magFilter and sampler.minFilter. The material renderer
 # uses linear filtering and interpolates between mip levels.
 FILTERS = {9728: "NEAREST", 9729: "LINEAR", 9984: "NEAREST_MIPMAP_NEAREST", 9985: "LINEAR_MIPMAP_NEAREST", 9986: "NEAREST_MIPMAP_LINEAR", 9987: "LINEAR_MIPMAP_LINEAR"}
-MAP_NAMES = ("baseColorTexture", "metallicRoughnessTexture", "normalTexture", "occlusionTexture", "emissiveTexture", "transmissionTexture")
+MAP_NAMES = ("baseColorTexture", "metallicRoughnessTexture", "normalTexture", "occlusionTexture", "emissiveTexture", "transmissionTexture",
+             "specularTexture", "specularColorTexture", "thicknessTexture")
 MOST_PARTS, MOST_SETS = 128, 2
 
 
@@ -59,10 +61,13 @@ class Material:
     ior: float
     specular: float
     specular_color: list
-    # Base colour, metal and roughness, normal, occlusion, emission, transmission.
+    # In MAP_NAMES order. The first six are the original BOD3 material.
     maps: list
     # For each set of texture coordinates the number of its TEXCOORD and what moves it.
     sets: list
+    thickness: float = 0.0
+    attenuation_distance: float = 0.0
+    attenuation_color: list = field(default_factory=lambda: [1, 1, 1])
 
 
 @dataclass
@@ -295,13 +300,42 @@ class File:
 
     def material(self, m, label):
         pbr, more = m.get("pbrMetallicRoughness", {}), m.get("extensions", {})
+        if not isinstance(pbr, dict) or not isinstance(more, dict) or any(not isinstance(more.get(key, {}), dict) for key in EXTENSIONS):
+            stop(self.model, f"{label} needs material extension objects")
         glass, gloss, normal, occlusion = more.get(GLASS, {}), more.get(GLOSS, {}), m.get("normalTexture"), m.get("occlusionTexture")
+        if occlusion is not None and not isinstance(occlusion, dict):
+            stop(self.model, f"{label} occlusionTexture needs a texture index")
+        volume = more.get(VOLUME, {})
+
+        def factor(value, name, maximum=float(np.finfo("<f4").max)):
+            if type(value) not in (float, int) or not 0 <= value <= maximum:
+                stop(self.model, f"{label} {name} needs a finite number between 0 and {maximum:g}")
+            return value
+
+        def color(extension, name):
+            values = extension.get(name, [1, 1, 1])
+            if not isinstance(values, list) or len(values) != 3:
+                stop(self.model, f"{label} {name} needs three linear colour channels")
+            return [factor(v, name, 1) for v in values]
+
+        specular = factor(gloss.get("specularFactor", 1), "specularFactor", 1)
+        ior = factor(more.get(REFRACTION, {}).get("ior", 1.5), "ior")
+        if 0 < ior < 1:
+            stop(self.model, f"{label} ior must be zero or at least one")
+        thickness = factor(volume.get("thicknessFactor", 0), "thicknessFactor")
+        # Missing attenuationDistance means infinite travel in glTF. BOD3 stores
+        # zero for that case so every value on disk and in the shader is finite.
+        distance = factor(volume.get("attenuationDistance", 0), "attenuationDistance")
+        if "attenuationDistance" in volume and np.float32(distance) == 0:
+            stop(self.model, f"{label} attenuationDistance needs a positive distance or omit it for no absorption")
         emission = [x * more.get(GLOW, {}).get("emissiveStrength", 1.0) for x in m.get("emissiveFactor", (0, 0, 0))]
-        transmission, strength = glass.get("transmissionFactor", 0.0), (occlusion or {}).get("strength", 1.0)
+        transmission = factor(glass.get("transmissionFactor", 0), "transmissionFactor", 1)
+        strength = (occlusion or {}).get("strength", 1.0)
         # A factor of 0 switches a map off.
         infos = [
             pbr.get("baseColorTexture"), pbr.get("metallicRoughnessTexture"), normal, occlusion if strength > 0 else None,
             m.get("emissiveTexture") if max(emission) > 0 else None, glass.get("transmissionTexture") if transmission > 0 else None,
+            gloss.get("specularTexture"), gloss.get("specularColorTexture"), volume.get("thicknessTexture"),
         ]
         sets = []
         maps = [self.map(info, sets, f"{label} {name}") if info is not None else None for info, name in zip(infos, MAP_NAMES)]
@@ -309,19 +343,14 @@ class File:
         if len({layer.wraps for layer in maps if layer}) > 2:
             details = ", ".join(f"{name} {layer.wraps}" for name, layer in zip(MAP_NAMES, maps) if layer)
             stop(self.model, f"{label} needs at most two wrapS/wrapT combinations. Found {details} (0 repeat, 1 mirror, 2 clamp)")
-        for name in ("specularTexture", "specularColorTexture"):
-            if name in gloss:
-                if GLOSS in self.required:
-                    stop(self.model, f"{label} requires unsupported {GLOSS}.{name}. Export with specular factors only")
-                self.left_out.add(f"{label} {GLOSS}.{name} (kept factors only)")
         self.left_out.update(f"{label} {key}" for key in set(more) - EXTENSIONS)
         alpha = m.get("alphaMode", "OPAQUE")
         if not isinstance(alpha, str) or alpha not in ALPHA_MODES:
             stop(self.model, f"{label} alphaMode must be OPAQUE, MASK or BLEND")
         made = Material(
             m.get("name", ""), pbr.get("baseColorFactor", [1, 1, 1, 1]), pbr.get("metallicFactor", 1), pbr.get("roughnessFactor", 1), (normal or {}).get("scale", 1), strength, emission,
-            ALPHA_MODES[alpha], m.get("alphaCutoff", 0.5), m.get("doubleSided", False), transmission, more.get(REFRACTION, {}).get("ior", 1.5),
-            gloss.get("specularFactor", 1), gloss.get("specularColorFactor", [1, 1, 1]), maps, sets,
+            ALPHA_MODES[alpha], m.get("alphaCutoff", 0.5), m.get("doubleSided", False), transmission, ior,
+            specular, color(gloss, "specularColorFactor"), maps, sets, thickness, distance, color(volume, "attenuationColor"),
         )
         if made.alpha_mode and maps[0] and made.base_color[3] == 1 and transmission == 0 and not has_transparency(list(self.pictures.values())[maps[0].picture]):
             print(f"levels.py: warning: {self.model}: the material {made.name} needs a transparent picture, and its base colour texture has no transparency", file=sys.stderr)

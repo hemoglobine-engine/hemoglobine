@@ -46,6 +46,15 @@ pub struct Material {
     pub emission_map: Option<MaterialMap> = .None
     // In red.
     pub transmission_map: Option<MaterialMap> = .None
+    // The importer moves glTF's specular alpha and thickness green into
+    // linear red maps. Specular colour keeps all three sRGB channels.
+    pub specular_map: Option<MaterialMap> = .None
+    pub specular_color_map: Option<MaterialMap> = .None
+    pub thickness_map: Option<MaterialMap> = .None
+    // Zero thickness is a thin surface. Zero distance means no absorption.
+    pub thickness: f32 = 0.0
+    pub attenuation_distance: f32 = 0.0
+    pub attenuation_color: math.Vec3 = math.Vec3.ONE
 }
 
 @derive(Copy) pub struct MaterialRange { pub material: u64, pub first_index: u64, pub index_count: u64 }
@@ -73,14 +82,18 @@ fn ByteReader.read_text(mut bytes: ByteReader) -> Option<str> {
 
 priv fn read_wrap(number: i32) -> WrapMode { if number == 1 { .MirroredRepeat } else if number == 2 { .ClampToEdge } else { .Repeat } }
 
-fn ByteReader.read_map(mut bytes: ByteReader) -> Option<MaterialMap> {
+// An absent slot is a valid map record. An invalid record rejects the model.
+fn ByteReader.read_map(mut bytes: ByteReader) -> Option<Option<MaterialMap>> {
     let picture = bytes.read_i32()
-    let coordinate_set = bytes.read_count()
-    let wrap_u = read_wrap(bytes.read_i32())
-    let wrap_v = read_wrap(bytes.read_i32())
+    let set_index = bytes.read_i32()
+    let u = bytes.read_i32()
+    let v = bytes.read_i32()
     let transform: [f32; 6] = [0.0; 6]
     for i in 0..6 { transform[i] = bytes.read_f32() }
-    if picture < 0 { .None } else { .Some(MaterialMap { picture: picture.to_u64(), coordinate_set, wrap_u, wrap_v, transform }) }
+    if picture == -1 { return .Some(.None) }
+    if picture < 0 || set_index < 0 || set_index > 1 || u < 0 || u > 2 || v < 0 || v > 2 { return .None }
+    for value in transform { if !value.is_finite() { return .None } }
+    .Some(.Some(MaterialMap { picture: picture.to_u64(), coordinate_set: set_index.to_u64(), wrap_u: read_wrap(u), wrap_v: read_wrap(v), transform }))
 }
 
 fn ByteReader.read_material(mut bytes: ByteReader) -> Option<Material> {
@@ -100,12 +113,12 @@ fn ByteReader.read_material(mut bytes: ByteReader) -> Option<Material> {
     let mode = bytes.read_i32()
     material.alpha_mode = if mode == 1 { .Mask } else if mode == 2 { .Blend } else { .Opaque }
     material.is_double_sided = bytes.read_i32() != 0
-    material.base_color_map = bytes.read_map()
-    material.metallic_roughness_map = bytes.read_map()
-    material.normal_map = bytes.read_map()
-    material.occlusion_map = bytes.read_map()
-    material.emission_map = bytes.read_map()
-    material.transmission_map = bytes.read_map()
+    material.base_color_map = bytes.read_map()?
+    material.metallic_roughness_map = bytes.read_map()?
+    material.normal_map = bytes.read_map()?
+    material.occlusion_map = bytes.read_map()?
+    material.emission_map = bytes.read_map()?
+    material.transmission_map = bytes.read_map()?
     .Some(material)
 }
 
@@ -116,9 +129,7 @@ fn ByteReader.read_material_section(mut bytes: ByteReader, levels: [Lod]) -> Opt
     if !bytes.has_room(4) { return .None }
     for _ in 0..bytes.read_count() {
         let material = bytes.read_material()?
-        for map in [material.base_color_map, material.metallic_roughness_map, material.normal_map, material.occlusion_map, material.emission_map, material.transmission_map] {
-            if map is .Some(own) { if own.picture >= section.pictures.len() || own.coordinate_set > 1 { return .None } }
-        }
+        if material.base_color_map is .Some(base) && base.picture >= section.pictures.len() { return .None }
         section.materials.push(move material)
     }
     if !bytes.has_room(levels.len() * section.materials.len() * 4) { return .None }
@@ -132,6 +143,44 @@ fn ByteReader.read_material_section(mut bytes: ByteReader, levels: [Lod]) -> Opt
         if first_index != level.first_index + level.index_count { return .None }
     }
     .Some(section)
+}
+
+// SPEC and VOLM are optional trailing tables. Their rows have the same
+// order as MATS, including surfaces without an optical map.
+fn ByteReader.read_specular(mut bytes: ByteReader, mut section: MaterialSection) -> Option<u64> {
+    let count = bytes.read_count()
+    if count == 0 || count != section.materials.len() || !bytes.has_room(count * BYTES_PER_MAP * 2) { return .None }
+    for material in mut section.materials {
+        material.specular_map = bytes.read_map()?
+        material.specular_color_map = bytes.read_map()?
+    }
+    .Some(count)
+}
+
+fn ByteReader.read_volume(mut bytes: ByteReader, mut section: MaterialSection) -> Option<u64> {
+    let count = bytes.read_count()
+    if count == 0 || count != section.materials.len() || !bytes.has_room(count * (20 + BYTES_PER_MAP)) { return .None }
+    for material in mut section.materials {
+        material.thickness = bytes.read_f32()
+        material.attenuation_distance = bytes.read_f32()
+        material.attenuation_color = bytes.read_vec3()
+        material.thickness_map = bytes.read_map()?
+    }
+    .Some(count)
+}
+
+fn MaterialSection.valid_maps(section: MaterialSection, sets: u64) -> bool {
+    for m in section.materials {
+        for map in [m.base_color_map, m.metallic_roughness_map, m.normal_map, m.occlusion_map, m.emission_map, m.transmission_map, m.specular_map, m.specular_color_map, m.thickness_map] {
+            if map is .Some(layer) && (layer.picture >= section.pictures.len() || layer.coordinate_set >= sets) { return false }
+        }
+        for value in [m.thickness, m.attenuation_distance] { if !value.is_finite() || value < 0.0 { return false } }
+        for color in [m.attenuation_color, m.specular_color] {
+            for value in [color.x, color.y, color.z] { if !value.is_finite() || value < 0.0 || value > 1.0 { return false } }
+        }
+        if !m.specular.is_finite() || m.specular < 0.0 || m.specular > 1.0 || !m.ior.is_finite() || m.ior != 0.0 && m.ior < 1.0 { return false }
+    }
+    true
 }
 
 // What a renderer without materials draws: the base colour textures, each with the ranges of all materials that have it. In the file these materials stand together, and those without a texture come first.

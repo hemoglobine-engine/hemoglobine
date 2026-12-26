@@ -238,11 +238,25 @@ def octahedral(v):
     return np.round(np.where(v[:, 2:] < 0, folded, v[:, :2]) * 32767).astype("<i2")
 
 
+def map_bytes(x):
+    return struct.pack("<4i6f", x.picture, x.set, *x.wraps, *x.places.reshape(-1)) if x else struct.pack("<4i6f", -1, 0, 0, 0, 1, 0, 0, 0, 1, 0)
+
+
 def material_bytes(m):
     b = text(m.name) + struct.pack("<4f", *m.base_color) + struct.pack("<4f", m.metallic, m.roughness, m.normal_scale, m.occlusion_strength) + struct.pack("<3f", *m.emission)
     b += struct.pack("<4f", m.alpha_cutoff, m.transmission, m.ior, m.specular) + struct.pack("<3f", *m.specular_color) + struct.pack("<2i", m.alpha_mode, m.is_double_sided)
-    for x in m.maps:
-        b += struct.pack("<4i6f", x.picture, x.set, *x.wraps, *x.places.reshape(-1)) if x else struct.pack("<4i6f", -1, 0, 0, 0, 1, 0, 0, 0, 1, 0)
+    return b + b"".join(map_bytes(x) for x in m.maps[:6])
+
+
+def optical_sections(materials):
+    """Append to BOD3 in the same sorted order as MATS. Older readers stop after SETS."""
+    b = b""
+    if any(m.maps[6] or m.maps[7] for m in materials):
+        b += b"SPEC" + struct.pack("<i", len(materials))
+        b += b"".join(map_bytes(m.maps[6]) + map_bytes(m.maps[7]) for m in materials)
+    if any(m.thickness or m.attenuation_distance or m.attenuation_color != [1, 1, 1] or m.maps[8] for m in materials):
+        b += b"VOLM" + struct.pack("<i", len(materials))
+        b += b"".join(struct.pack("<5f", m.thickness, m.attenuation_distance, *m.attenuation_color) + map_bytes(m.maps[8]) for m in materials)
     return b
 
 
@@ -284,7 +298,7 @@ def with_materials(m):
     b += b"TANG" + struct.pack("<i", len(rows)) + rows[:, 14:22].tobytes()
     if set_count:
         b += b"SETS" + struct.pack("<i", set_count) + b"".join(rows[:, 22 + 8 * k : 30 + 8 * k].tobytes() for k in range(set_count))
-    return b"BOD3", b, counts
+    return b"BOD3", b + optical_sections(materials), counts
 
 
 def main(source, out, made_of, kind="forma", max_texture_size=0):

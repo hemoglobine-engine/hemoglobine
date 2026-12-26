@@ -40,6 +40,8 @@ Then come sections. Each begins with four letters, and each can be missing. They
 | `MATS` | 3 | The materials, see below |
 | `TANG` | 3 | V as `i32`, then two words for each vertex, see below |
 | `SETS` | 3 | 1 or 2 as `i32`, then for each set of texture coordinates two `f32` for each vertex. A model with no maps can still store the first set for later material assignments |
+| `SPEC` | 3 | Optional specular map records, in the same order as `MATS` |
+| `VOLM` | 3 | Optional glass thickness and attenuation records, in the same order as `MATS` |
 
 In version 3 `TINT` holds what a renderer without materials needs. It comes from the factors of the material, as in version 2.
 
@@ -80,6 +82,17 @@ A map multiplies the number of its name. It has these parts:
 - In a normal map green points up on the picture, which is the way of OpenGL and of glTF. A shader computes z, see below.
 - v grows downwards, from the upper edge of the picture.
 - `KHR_texture_transform` is already in the texture coordinates of the model, so most transforms change nothing. Only a map that moves in another way than the first map of its set has a transform. The base colour never has one, and it always takes set 0.
+
+### Optical maps and glass
+
+The six original maps and all original factors stay in `MATS`. Two trailing tables use the same picture list, map format, UVs and sampler limits. A table starts with an `i32` count equal to the number of materials. Each row includes the slots for missing maps with picture index −1. Files without either table keep the defaults below.
+
+| Table | Row in file order | Defaults when absent |
+|---|---|---|
+| `SPEC` | Two 40-byte maps for specular strength and specular colour | Use the specular strength and colour factors from `MATS` |
+| `VOLM` | Five `f32` values for thickness, attenuation distance and linear attenuation RGB, then a 40-byte thickness map | Zero thickness, no distance-based absorption, white attenuation colour, no map |
+
+Thickness and attenuation distance use metres. In glTF a missing attenuation distance means infinite travel. The file and shared material use zero to represent that case. The importer extracts specular strength from source alpha and thickness from source green. Each becomes a linear BC4 red channel. Specular colour uses sRGB BC7, with RGB filtered separately from strength even when both share an image.
 
 ## Textures
 
