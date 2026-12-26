@@ -89,6 +89,17 @@ For games with levels, rules or material folders, use `--project samples/starter
 Use `--runtime PATH/TO/VCRUNTIME140.dll` with the x64 DLL from the redistributable, or install the Microsoft Visual C++ x64 Redistributable on the PC. Windows needs Vulkan 1.3. The character renderer still requires Metal. A cross-build checks linking. The packaging tool verifies the shaders. A Windows machine is needed to check display, audio and input.
 
 
+### Inspect packaged samples
+
+`tools/inspect_bundles.py` reads installed files without starting the game. Run it from the engine root with the name of a sample, the original shader pack and one or both package paths.
+
+```sh
+python3 -I tools/inspect_bundles.py outpost out/PACK/compiled_shaders \
+    --mac out/Outpost.app --windows out/Outpost-Windows --quality high
+```
+
+It checks the project and shared files, fonts, shader sources, compiled entries and quality setting. On macOS it checks the arm64 architecture and signature. For Windows it checks the x64 executable format. Use a pack produced with the same sources and headers as the program. The comparison cannot determine which resources a future code path will request.
+
 ## The editor
 
 ```zsh

@@ -33,11 +33,11 @@ Source review found two problems in the third checkpoint that the compiler and f
 
 ## Limits of these results
 
-The checks do not start games, open the editor, measure frame speed or exercise Windows hardware. They give no comparison of rendered frames, input or sound. The Metal compiler reports unused atomic return values in generated histogram code. Seven existing animal clip sets lack source records and are skipped by the module tool. The checks include a separate comparison of the protected paths. No unit tests run.
+The checks do not start games, open the editor, measure frame speed or exercise Windows hardware. The point benchmark compares its own output. There is no comparison of game frames, input or sound. The Metal compiler reports unused atomic return values in generated histogram code. Seven existing animal clip sets lack source records and are skipped by the module tool. The checks include a separate comparison of the protected paths. No unit tests run.
 
 ## Additional checks
 
-The current reader inspects the models in Room, Forest, Mountains and Outpost, plus the ten reduced PCM files and their source notes. It reads local data without opening an audio device. The compiler and shader tools run from the clean checkout named in the report.
+The current reader inspects the models in Hello, Room, Forest, Mountains and Outpost, plus the ten reduced PCM files and their source notes. It reads local data without opening an audio device. The compiler and shader tools run from the clean checkout named in the report.
 
 ### Analysing measured frames
 
