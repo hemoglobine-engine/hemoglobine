@@ -58,7 +58,7 @@ def balance(m, name, rows, frames):
         rounded.append(alternative)
         lowest.append(min(p[1] for p in contacts))
     print(f"{name}: {len(rows)} samples, UPPER-16 minimum de Leva and RIG-10 margins "
-          f"{1000 * min(margins):.3f}, {1000 * min(rounded):.3f} mm, lowest skin {1000 * min(lowest):.4f} mm")
+          f"{1000 * min(margins):.3f}, {1000 * min(rounded):.3f} mm, lowest support {1000 * min(lowest):.4f} mm")
 
 
 def seated(m, motion, rows):
@@ -110,6 +110,38 @@ def sit_up(m, motion, seat):
         print(f"  {side}: heel drift {1000 * drift:.4f} mm, wrist peak {peak:.3f} m/s at {100 * when:.2f}%")
 
 
+def stand_up(m, motion, rows):
+    frames, fps = motion["frames"], motion["fps"]
+    if motion["loop"] or not math.isclose((len(frames) - 1) / fps, .76 + .84 + .3, abs_tol=1e-6):
+        raise ValueError("JUMP-9: expected a rise from one knee, followed by settling")
+    if not any(b.startswith("calf") and b.endswith("_r") for b in rows[0]["bones"]):
+        raise ValueError("JUMP-9: knee missed the floor")
+    lean, flex, knee = [], [], []
+    for i, f in enumerate(frames):
+        _, up, fwd = m.pelvis_frame(f["hip_l"], f["hip_r"], f["pelvis"], f["chest"])
+        lean.append((math.degrees(math.atan2(-up[2], up[1])), i / fps))
+        for s in ("_l", "_r"):
+            hip, j, a, h, b = (f[k + s] for k in ("hip", "knee", "ankle", "heel", "ball"))
+            knee.append(m.knee_flexion_deg(hip, j, a))
+            # Heel to ball gives the shoe angle without toe flexion.
+            pitch = math.atan2(b[1] - h[1], h[2] - b[2])
+            shin = math.atan2(j[2] - a[2], j[1] - a[1])
+            flex.append(math.degrees(pitch - shin))
+            if m.hip_flexion_deg(hip, j, up, fwd) > 97:
+                raise ValueError(f"R35: inconsistent leg at frame {i}")
+    if not 118 <= max(knee) <= 129 or round(max(flex)) != 30 or min(flex) < -33:
+        raise ValueError(f"R35: knee {max(knee):.3f}°, ankle {min(flex):.3f} to {max(flex):.3f}°")
+    tilt, at = max(lean)
+    if abs(at - .76) > 1.5 / fps or round(tilt) != 38:
+        raise ValueError(f"UPPER-15: trunk peak {tilt:.3f}° at {at:.3f} s")
+    front = max(math.dist(f[j], frames[0][j]) for f in frames for j in ("heel_l", "ball_l", "toe_l"))
+    rear = max(math.dist(f["toe_r"], frames[0]["toe_r"]) for i, f in enumerate(frames) if i / fps < .76)
+    if max(front, rear) > .005:
+        raise ValueError(f"FEET-1: drift at a loaded foot {front}, {rear}")
+    print(f"  knee {max(knee):.3f}°, ankle {min(flex):.3f} to {max(flex):.3f}°, "
+          f"trunk {tilt:.3f}° at {at:.3f} s, front/rear drift {1000 * front:.4f}/{1000 * rear:.4f} mm")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", type=Path, required=True)
@@ -120,7 +152,7 @@ def main():
         sys.path.insert(0, str(unpack(args.book, Path(folder))))
         import measure
         for name in args.names:
-            key = "sit_ground" if name == "sit_ground_rise" else name
+            key = "sit_ground" if name in ("sit_ground_rise", "sit_ground_stand") else name
             source = json.loads((ANIMATION / "compendium" / f"{key}.json").read_bytes())
             if source != {"kind": "recovery", "action": key}:
                 parser.error(f"{name}: expected a recovery source")
@@ -132,6 +164,8 @@ def main():
             if name == "sit_ground_rise":
                 seat = json.loads((args.folder / "sit_ground.json").read_bytes())["frames"][0]
                 sit_up(measure, motion, seat)
+            if name == "sit_ground_stand":
+                stand_up(measure, motion, rows)
 
 
 if __name__ == "__main__":
