@@ -1,5 +1,6 @@
 #include "flat_renderer_lighting.slang"
 #include "flat_renderer_near.slang"
+#include "probe_light.slang"
 #include "flat_renderer_fog.slang"
 #include "flat_renderer_instance_light.slang"
 #include "flat_renderer_sky.slang"
@@ -11,6 +12,7 @@
 #include "flat_renderer_outlines.slang"
 #include "flat_renderer_materials.slang"
 #include "flat_renderer_surroundings.slang"
+#include "flat_renderer_reflections.slang"
 
 // The alpha stays 0 until something is drawn over the light, so that the antialiasing knows where that is.
 [shader("fragment")]
@@ -20,7 +22,7 @@ float4 light_fs(Full in) : SV_Target {
     if (depth <= 0) return float4(sky_behind(pixel), 0);
     SurfacePoint surface = read_surface(pixel, depth);
     Open sky = open_sky_at(pixel, surface);
-    return float4(fogged(float4(lit_color(weathered(surface, sky.all), sky, surface_normal[uint2(pixel)].w, nearby_visibility(pixel, depth)), 1), surface.position).rgb, 0);
+    return float4(fogged(float4(lit_color(weathered(surface, sky.all), sky, surface_normal[uint2(pixel)].w, nearby_visibility(pixel, depth), probe_indirect(surface.position, surface.normal)), 1), surface.position).rgb, 0);
 }
 
 struct EmissionVertex { float4 at : SV_Position; float3 position : POSITION; nointerpolation float3 emissive : EMISSIVE; nointerpolation float4 flash : FLASH; };

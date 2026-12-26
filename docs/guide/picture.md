@@ -334,6 +334,18 @@ let spark_styles = [effects_view.ParticleStyle { color: math.Vec3.new(14.0, 7.0,
 
 A game with its own frame calls the steps of `flat_renderer.Renderer`: `prepare`, `draw_opaque`, `begin_scene_pass`, `draw_output`. `draw` calls all four on one thread. `begin_surface_pass` and `draw_light` are the two halves of `draw_opaque`. `prepare` takes the frame, because the workers record all passes of the engine there, up to the scene. So call each step once, and end the passes before you commit the frame.
 
+### Reflections
+
+Set `render_settings.reflections = .Some(flat_renderer.Reflections {})` for rays against visible opaque depth. Their hits read the mip levels of this frame’s light. The profiler separates `reflection levels` and `reflections`. A hit fades at the screen boundary, distance limit and roughness limit. The remaining reflection comes from the room containing the receiver, then from the sky. Without a room capture the sky is still available.
+
+The `room` sample accepts `--reflections`. At level load, outside a frame, it calls `renderer.capture_room_probes(rooms, sky)?` after positioning the models and lights. Each `environment_light.RoomBox` has world-space corners `low` and `high`, a capture `eye` strictly inside, and a `blend` distance in metres to fade inside the walls. The helper submits and waits for six 128-pixel-square views per room. It captures the models placed in the renderer, including movable actors in their current poses. Custom draws in open passes are absent. The maps stay fixed until explicitly refreshed.
+
+A game with existing maps can call `renderer.set_room_probes(frame, probes)?` before preparing the frame. Supply up to eight `environment_light.RoomProbe` values, each with a box and a linear RGBA16F cube with a full mip chain. The engine filters all levels once. An empty list releases the room maps.
+
+- `distance` sets the maximum ray length in metres. Zero keeps only local and sky probes.
+- `steps` bounds screen samples from 1 to 128, plus five refinements at a crossing. `thickness` must be positive and rejects hits too far behind the opaque surface.
+- `max_roughness` sets the upper limit for screen rays, above zero and at most one. Rough surfaces can still use the filtered cube.
+
 ### GPU particles
 
 The `forest` sample accepts `--particles` for windblown pollen. Combine it with `--waves` to share the opaque depth copy.

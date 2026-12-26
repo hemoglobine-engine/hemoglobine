@@ -14,8 +14,9 @@
     return sum;
 }
 
-[ForceInline] float3 lit_color(SurfacePoint surface, Open sky, float transmission = 0, float2 local = float2(1)) {
+[ForceInline] float3 lit_color(SurfacePoint surface, Open sky, float transmission = 0, float2 local = float2(1), float3 bounced = float3(0)) {
     ReflectedLight sum = reflected_light(surface, direction_to_eye(surface.position), sky, local);
+    sum.diffuse += bounced * local.x;
     // Thin leaves scatter sunlight from the back. Query the lit side of the
     // shadow map and keep the same cloud cover as the direct reflection.
     float back = -dot(surface.normal, view.sun.xyz);
