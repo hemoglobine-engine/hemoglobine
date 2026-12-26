@@ -31,6 +31,38 @@ def margin(points, centre):
                for a, b in zip(hull, hull[1:]+hull[:1]))
 
 
+def muzzle(data, frames):
+    # Reconstruct the sagittal frame from the played head tip. Compare
+    # the mouth to the smallest possible inset of the measured muzzle.
+    # A sphere containing the mouth must touch before the mouth can.
+    rig = json.loads((Path(__file__).resolve().parents[1]/"assets/skeletons"/
+                      (data["creature"]+".json")).read_bytes())
+    head, mouth = data["bones"].index("head"), data["sites"].index("mouth")
+    rest = data["rest"]
+    _, y, z = rest["joints"][head]
+    _, ty, tz = rest["tips"][head]
+    _, my, mz = rest["sites"][mouth]
+    a, b = ty-y, tz-z
+    points = [(c[key][1], c[key][2], c["radius"][i])
+              for c in rig["capsules"] if c["bone"] == "head"
+              for i, key in enumerate(("from", "to"))]
+    points.extend((s["at"][1], s["at"][2], 0) for s in rig["sites"] if s["bone"] == "head")
+    inset = max(r-math.hypot(py-my, pz-mz) for py, pz, r in points)
+    inset = max(0, inset)
+    error = clearance = 0
+    for f in frames:
+        _, hy, hz = f["joints"][head]
+        _, py, pz = f["tips"][head]
+        dy, dz = py-hy, pz-hz
+        cos = (a*dy+b*dz)/(a*a+b*b)
+        sin = (a*dz-b*dy)/(a*a+b*b)
+        bottom = min(hy+cos*(j-y)-sin*(k-z)-r for j, k, r in points)
+        clearance = max(clearance, abs(bottom))
+        error = max(error, abs(f["sites"][mouth][1]-inset))
+    return max(clearance, error) < .0001, (f"muzzle error {1000*clearance:.6f} mm, "
+            f"mouth inset {1000*inset:.6f} mm, error {1000*error:.6f} mm")
+
+
 def measure(data, book, walk):
     failed = []
 
@@ -115,6 +147,8 @@ def measure(data, book, walk):
         err["head"] = max(err["head"], abs(f["joints"][head][1]-frames[0]["joints"][head][1]))
     check("UPPER-6/7", max(err.values()) < .00005, f"{len(frames)} poses, max errors mm " +
           " ".join(f"{k} {1000*x:.6f}" for k, x in err.items()))
+    if data["clip"] == "graze":
+        check("WORK-3", *muzzle(data, frames))
     if data["clip"] == "alert":
         # Eye and mouth are fixed on the head. Check the complete
         # head frame using the tip and the eye offset, including pitch.
@@ -152,6 +186,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", type=Path, required=True)
     parser.add_argument("dumps", type=Path, nargs="+")
+    parser.add_argument("--faults", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         code = unpack(args.book, Path(tmp))
@@ -161,7 +196,19 @@ def main():
         bad = False
         for path in args.dumps:
             print(path)
-            bad |= measure(json.loads(path.read_bytes()), check, walk)
+            data = json.loads(path.read_bytes())
+            if args.faults and data["clip"] == "graze":
+                for name in ("mouth", "head"):
+                    f = data["frames"][0]
+                    at = (f["sites"][data["sites"].index(name)] if name == "mouth"
+                          else f["tips"][data["bones"].index(name)])
+                    height = at[1]
+                    at[1] += .01
+                    detected = not muzzle(data, [f])[0]
+                    at[1] = height
+                    print("WORK-12", name, "caught" if detected else "missed")
+                    bad |= not detected
+            bad |= measure(data, check, walk)
         return bad
 
 

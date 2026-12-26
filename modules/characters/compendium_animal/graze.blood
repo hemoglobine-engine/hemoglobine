@@ -1,0 +1,205 @@
+namespace compendium_animal
+
+// WORK-2/3, POSE-1. Sustain a feeding contact while the standing
+// transfer and breath run. The floor touches the measured muzzle.
+// Find the pitch nearest to pointing down with the mouth still the
+// lowest point. For an inset mouth, touch the outer skin instead.
+struct Muzzle { tilt: f32, height: f32 }
+priv fn resting_face(rig: armature.Skeleton, head: u64) -> Muzzle fails { data_tables.DataError } {
+    let mouth = rig.site_at(rig.rest_pose(), rig.site("mouth")?).p.sub(rig.bones[head].rest)
+    let points: Vec<(math.Vec3,f32)> = [(mouth, 0.0f32)]
+    for cap in rig.capsules {
+        if cap.bone.to_u64() == head {
+            points.push((cap.a,cap.ra))
+            points.push((cap.b,cap.rb))
+        }
+    }
+    for mark in rig.sites {
+        if mark.bone.to_u64() == head { points.push((mark.local.p, 0.0)) }
+    }
+    let tilt = std.f32.atan2(-mouth.z,-mouth.y)
+    for (at,radius) in points {
+        let d = at.sub(mouth)
+        let length = std.f32.sqrt(d.y*d.y+d.z*d.z)
+        if length == 0.0 { continue }
+        let bound = std.f32.atan2(d.z,d.y)+std.f32.acos(std.f32.min(1.0,radius/length))
+        tilt = std.f32.min(tilt,bound)
+    }
+    let height = 0.0f32
+    for (at,radius) in points {
+        height = std.f32.max(height, radius-math.Quat.from_rotation_x(-tilt).mul_vec3(at).y)
+    }
+    Muzzle { tilt, height }
+}
+
+// RIG-5. The down direction for each link is constrained both by
+// its own hinge and by how far the next joint can open. Work back
+// from the contact, then forward from the breathing trunk.
+struct Link { bone: u64, length: math.Vec3, limit: f32, lo: f32, hi: f32 }
+fn Muzzle.chain(face: Muzzle, rig: armature.Skeleton, start: u64, head: u64) -> Vec<Link> fails { data_tables.DataError } {
+    let links: Vec<Link> = []
+    let child = head
+    let angle = face.tilt
+    while child != start {
+        let bone = rig.bones[child].parent.to_u64()
+        if bone >= rig.bones.len() { fail data_tables.make_error("No chain from neck to muzzle") }
+        let open = rig.dofs[rig.bones[child].dofs[0].to_u64()].lo
+        let hinge = rig.dofs[rig.bones[bone].dofs[0].to_u64()]
+        let length = rig.bones[child].offset
+        let down = std.f32.PI+std.f32.atan2(length.z,length.y)
+        angle = std.f32.min(down,angle-open)
+        links.push(Link { bone, length, limit: angle, lo: hinge.lo, hi: hinge.hi })
+        child = bone
+    }
+    move links
+}
+
+priv fn feed_reach(links: [Link], face: Muzzle, parent: f32, flex: f32, mut pose: armature.Pose, head: u64) -> f32 {
+    let reach = face.height
+    let angle = parent
+    for k in 0..links.len() {
+        let link = links[links.len()-1-k]
+        let bend = if k == 0 { flex } else { std.f32.clamp(link.limit-angle,link.lo,link.hi) }
+        pose.local[link.bone] = math.Quat.from_rotation_x(-bend)
+        angle += bend
+        reach -= math.Quat.from_rotation_x(-angle).mul_vec3(link.length).y
+    }
+    pose.local[head] = math.Quat.from_rotation_x(angle-face.tilt)
+    reach
+}
+
+pub fn graze(rig: armature.Skeleton, name: str) -> (animation.Clip, f32, f32, f32) fails { data_tables.DataError } {
+    let bird = rig.name == "goose"
+    let (clip, base, _, _) = if bird { perch(rig, name)? } else { quiet(rig, name)? }
+    let legs: Vec<Leg> = []
+    if bird {
+        for side in ["l","r"] { legs.push(Leg.bird(rig,side)?) }
+    } else {
+        for id in ["hind_l","hind_r"] { legs.push(Leg.of(rig,id,false)?) }
+        for id in ["front_l","front_r"] { legs.push(Leg.of(rig,id,true)?) }
+    }
+    let neck = rig.bone(if bird { "neck_1" } else { "neck" })?.to_u64()
+    let trunk = rig.bones[neck].parent.to_u64()
+    let head = rig.bone("head")?.to_u64()
+    let face = resting_face(rig,head)?
+    let links = face.chain(rig,neck,head)?
+    let first = links[links.len()-1]
+    let pose = rig.rest_pose()
+    let drop = 0.0f32
+    let angles: Vec<f32> = []
+    let (miss,gap) = (0.0f32,std.f32.INFINITY)
+    // FEET-7. Take the minimum common drop across every breath so
+    // that the UPPER-6 markers keep their original excursions.
+    let hare = rig.name == "hare"
+    let spine = if hare { rig.bone("spine")?.to_u64() } else { 0u64 }
+    let lift = 0.0f32
+    let scratch = rig.rest_angles()
+    for pass in 0..3 {
+        if pass == 1 && !hare { continue }
+        for i in 0..clip.count {
+            rig.apply(clip.angles[i*clip.width..(i+1)*clip.width], mut pose)
+            let q = pose.global[trunk].q
+            let parent = -2.0*std.f32.atan2(q.x,q.w)
+            let height = pose.global[neck].p.y
+            let (lo,hi) = (0.0f32,std.f32.min(first.hi,first.limit-parent))
+            if pass == 0 {
+                drop = std.f32.max(drop,height-feed_reach(links,face,parent,hi,mut pose,head))
+                continue
+            }
+            if pass == 1 {
+                for leg in legs {
+                    if !leg.fore { lift = std.f32.max(lift,lift_at(rig,pose,spine,leg,drop)) }
+                }
+                continue
+            }
+            if lift > 0.0 {
+                let turn = math.Quat.from_rotation_x(-lift)
+                pose.local[0] = turn
+                pose.local[spine] = turn.conjugate().mul(pose.local[spine])
+                pose.root = pose.global[spine].p.sub(turn.mul_vec3(rig.bones[spine].offset))
+            }
+            pose.root.y -= drop
+            loop {
+                let mid = (lo+hi)/2.0
+                if mid == lo || mid == hi { break }
+                let reach = feed_reach(links,face,parent,mid,mut pose,head)
+                if reach < height-drop { lo = mid } else { hi = mid }
+            }
+            rig.globals(mut pose)
+            for leg in legs { leg.solve(rig,mut pose,Step { at: rig.bones[leg.hoof].rest, fold: 0.0, planted: true, stationary: true }) }
+            if hare {
+                for leg in legs { if leg.fore { leg.level(rig,mut pose,mut scratch) } }
+            }
+            let frame = rig.angles_of(pose)
+            rig.apply(frame,mut pose)
+            for leg in legs { miss = std.f32.max(miss,pose.global[leg.hoof].p.distance(rig.bones[leg.hoof].rest)) }
+            miss = std.f32.max(miss,std.f32.abs(pose.global[head].p.y-face.height))
+            gap = std.f32.min(gap,closest(rig,pose).gap)
+            for value in frame { angles.push(value) }
+        }
+    }
+    clip.angles = move angles
+    (move clip,base+drop,miss,gap)
+}
+
+// FEET-7/8, RIG-5. A deep reach also has a minimum leg length.
+// Pivot the pelvis about the lumbar joint, holding its world frame
+// fixed, until the hind knee can reach the print at full flexion.
+priv fn lift_at(rig: armature.Skeleton, pose: armature.Pose, spine: u64, leg: Leg, drop: f32) -> f32 {
+    let joint: view armature.Bone = rig.bones[leg.joint]
+    let flex = rig.dofs[joint.dofs[0].to_u64()].hi
+    let radius = leg.a.add(math.Quat.from_axis_angle(joint.flex,flex).mul_vec3(leg.b)).length()
+    let centre = pose.global[spine].p
+    let target = rig.bones[leg.hoof].rest.add(math.Vec3.Y.scale(drop)).sub(centre)
+    let ray = pose.global[leg.root].p.sub(centre)
+    if target.distance(ray) >= radius { return 0.0 }
+    let (lo,hi) = (0.0f32,-rig.dofs[rig.bones[spine].dofs[0].to_u64()].lo)
+    loop {
+        let mid = (lo+hi)/2.0
+        if mid == lo || mid == hi { break }
+        if target.distance(math.Quat.from_rotation_x(-mid).mul_vec3(ray)) < radius {
+            lo = mid
+        } else { hi = mid }
+    }
+    hi
+}
+
+// RIG-5. Rotating the elbow around the shoulder-to-print ray
+// preserves reach. The forearm twist makes the two-axis paw level.
+// Choose the elbow position that uses least of the available limits.
+fn Leg.reach_share(leg: Leg, rig: armature.Skeleton, parent: math.Quat, upper: math.Quat, bend: math.Quat, mut angles: [f32]) -> f32 {
+    let joint: view armature.Bone = rig.bones[leg.joint]
+    let aim = rig.bones[leg.hoof].aim
+    let delta = upper.mul(bend)
+    let unit = math.Quat { x: joint.aim.x, y: joint.aim.y, z: joint.aim.z, w: 0.0 }
+    let roll = animation.wrap(2.0 * std.f32.atan2(-along(delta, aim), along(delta.mul(unit), aim)))
+    let elbow = bend.mul(math.Quat.from_axis_angle(joint.aim,roll))
+    rig.bones[leg.root].angles(parent.conjugate().mul(upper),mut angles)
+    joint.angles(elbow,mut angles)
+    rig.bones[leg.hoof].angles(upper.mul(elbow).conjugate(),mut angles)
+    let score = rig.swing_share(angles,rig.bones[leg.hoof])
+    score = std.f32.max(score, rig.swing_share(angles,rig.bones[leg.root]))
+    for id in [leg.root,leg.joint] {
+        let index = rig.bones[id].dofs[2].to_u64()
+        let limit = rig.dofs[index]
+        score = std.f32.max(score,angles[index]/(if angles[index] < 0.0 { limit.lo } else { limit.hi }))
+    }
+    score
+}
+fn Leg.level(leg: Leg, rig: armature.Skeleton, mut pose: armature.Pose, mut angles: [f32]) {
+    let parent = pose.global[rig.bones[leg.root].parent.to_u64()].q
+    let upper = parent.mul(pose.local[leg.root])
+    let bend = pose.local[leg.joint]
+    let axis = rig.bones[leg.hoof].rest.sub(pose.global[leg.root].p).normalize_or_zero()
+    let (lo,hi) = (-std.f32.PI,std.f32.PI)
+    loop {
+        let a = lo+(hi-lo)/3.0
+        let b = hi-(hi-lo)/3.0
+        if a == lo || b == hi || a >= b { break }
+        let x = leg.reach_share(rig,parent,math.Quat.from_axis_angle(axis,a).mul(upper),bend,mut angles)
+        let y = leg.reach_share(rig,parent,math.Quat.from_axis_angle(axis,b).mul(upper),bend,mut angles)
+        if x < y { hi = b } else { lo = a }
+    }
+    leg.reach_share(rig,parent,math.Quat.from_axis_angle(axis,lo).mul(upper),bend,mut angles)
+    for id in [leg.root,leg.joint,leg.hoof] { pose.local[id] = rig.bones[id].turn(angles) }
+}
