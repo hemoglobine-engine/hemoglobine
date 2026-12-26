@@ -1,0 +1,118 @@
+namespace compendium_animal
+
+// WORK-2. The flight controller travels between supports in the
+// requested interval. Solve the local height from these two events.
+@derive(std.Json) pub struct Hop { pub kind: str, pub leave: f32, pub touch: f32 }
+const HOP_G: f32 = 9.81 // JUMP-1
+const HOP_ROLL: f32 = 8.0*DEG // JUMP-4, R28
+const HOP_RATE: f32 = 1000.0 // TIME-13, millisecond contact grid
+
+priv fn ankle(leg: Leg, toe: math.Vec3, roll: f32) -> math.Vec3 {
+    toe.add(math.Quat.from_rotation_x(-roll).mul_vec3(leg.home.sub(toe)))
+}
+
+// RIG-5, BEAST-8. The two-link leg ends at the backwards hinge's
+// distal foot. Use the included angle, not the offset from rest.
+priv fn hip_at(rig: armature.Skeleton, leg: Leg, toe: math.Vec3, roll: f32, knee: f32) -> f32 {
+    let a = leg.a.length()
+    let b = leg.b.length()
+    let radius = a*a+b*b+2.0*a*b*std.f32.cos(knee)
+    let foot = ankle(leg,toe,roll)
+    let hip = rig.bones[leg.root].rest
+    let d = hip.sub(foot)
+    foot.y+std.f32.sqrt(radius-d.x*d.x-d.z*d.z)+rig.bones[0].rest.y-hip.y
+}
+
+priv fn hop_pose(rig: armature.Skeleton, legs: [Leg], toes: [math.Vec3], height: f32, roll: f32, mut pose: armature.Pose) {
+    pose.root = rig.bones[0].rest
+    pose.root.y = height
+    rig.globals(mut pose)
+    for k in 0..legs.len() {
+        let leg = legs[k]
+        leg.solve(rig,mut pose,Step { at: ankle(leg,toes[k],roll), fold: 0.0, planted: true })
+        pose.local[leg.hoof] = pose.local[leg.hoof].mul(math.Quat.from_rotation_x(-roll))
+    }
+    rig.globals(mut pose)
+}
+
+pub fn hop(rig: armature.Skeleton, request: Hop, name: str) -> (animation.Clip, f32, f32, f32) fails { data_tables.DataError } {
+    let (start,land) = (request.leave,request.touch)
+    if start <= 0.0 || land <= start { fail data_tables.make_error("Invalid flight window") }
+    let velocity = HOP_G*(land-start)/2.0 // JUMP-1
+    let height = velocity*velocity/(2.0*HOP_G)
+    // POSE-4, R24 quick jump. Shorten the preparation before the
+    // push as allowed by JUMP-2, preserving the scaled dip and push.
+    let scale = std.f32.sqrt(height/0.287)
+    let down = start-(0.448-0.276)*scale
+    let absorb = 0.23*scale // JUMP-5
+    let recover = 0.276*scale // controlled descent time, R24
+    let extend = 0.055*scale // JUMP-4
+    if down <= 0.0 || extend >= land-start { fail data_tables.make_error("JUMP-2: no preparation time") }
+    let (base,_,_,_) = perch(rig,name)?
+    let legs = [Leg.bird(rig,"l")?,Leg.bird(rig,"r")?]
+    let pose = rig.rest_pose()
+    let toes = [rig.site_at(pose,rig.site("toe_l")?).p,rig.site_at(pose,rig.site("toe_r")?).p]
+    // BEAST-11. The closed wing solution is unchanged through the hop.
+    rig.apply(base.angles[0..base.width],mut pose)
+    pose.local[0] = math.Quat.IDENTITY
+    pose.local[rig.bone("neck_1")?.to_u64()] = math.Quat.IDENTITY
+    pose.local[rig.bone("head")?.to_u64()] = math.Quat.IDENTITY
+    let stand = rig.bones[0].rest.y
+    let low = stand-0.12*scale*scale // R24
+    let high = hip_at(rig,legs[0],toes[0],HOP_ROLL,16.0*DEG) // JUMP-4
+    let loaded = hip_at(rig,legs[0],toes[0],0.0,76.0*DEG) // JUMP-5 soft
+    hop_pose(rig,legs,toes,high,HOP_ROLL,mut pose)
+    let com = rig.center_of_mass(pose)
+    let n = std.f32.ceil((land+absorb+recover)*HOP_RATE).to_u64()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false, step: 1.0/HOP_RATE
+        width: rig.dofs.len(), count: n+1, angles: [], roots: [], events: [], contacts: [], held: []
+    }
+    for leg in legs {
+        clip.contacts.push(animation.Contact { foot: leg.support, from: 0.0, to: start })
+        clip.contacts.push(animation.Contact { foot: leg.support, from: land, to: clip.duration() })
+    }
+    let (miss,gap) = (0.0f32,std.f32.INFINITY)
+    for i in 0..n+1 {
+        let t = i.to_f32()/HOP_RATE
+        let lift = 0.0f32
+        if t <= down {
+            hop_pose(rig,legs,toes,stand+(low-stand)*ease(t/down),0.0,mut pose)
+        } else if t < start {
+            let s = (t-down)/(start-down)
+            // TIME-11 Hermite. Match the outgoing ballistic velocity.
+            let y = low+(high-low)*ease(s)+velocity*(start-down)*s*s*(s-1.0)
+            let roll = HOP_ROLL*ease(1.0-(start-t)/(0.125*scale)) // R26
+            hop_pose(rig,legs,toes,y,roll,mut pose)
+        } else if t <= land {
+            let dt = t-start
+            let stretch = if t <= land-extend { ease(dt/(land-extend-start)) } else { ease((land-t)/extend) }
+            let knee = (16.0+(6.0-16.0)*stretch)*DEG // R27
+            let y = hip_at(rig,legs[0],toes[0],HOP_ROLL,knee)
+            hop_pose(rig,legs,toes,y,HOP_ROLL,mut pose)
+            lift = dt*(velocity-HOP_G*dt/2.0)
+            pose.root = pose.root.add(com.sub(rig.center_of_mass(pose))).add(math.Vec3.Y.scale(lift))
+        } else if t < land+absorb {
+            let s = (t-land)/absorb
+            // JUMP-5. No velocity step on landing. Unroll the foot
+            // about the same fixed tip as the bird takes the load.
+            let y = high+(loaded-high)*ease(s)-velocity*absorb*s*(1.0-s)*(1.0-s)
+            hop_pose(rig,legs,toes,y,HOP_ROLL*(1.0-ease(s)),mut pose)
+        } else {
+            let s = (t-land-absorb)/recover
+            hop_pose(rig,legs,toes,loaded+(stand-loaded)*ease(s),0.0,mut pose)
+        }
+        let frame = rig.angles_of(pose)
+        rig.apply(frame,mut pose)
+        if t <= start || t >= land {
+            for k in 0..legs.len() {
+                let target = pose.global[legs[k].hoof].point(toes[k].sub(legs[k].home))
+                miss = std.f32.max(miss,target.distance(toes[k]))
+            }
+        } else { miss = std.f32.max(miss,rig.center_of_mass(pose).distance(com.add(math.Vec3.Y.scale(lift)))) }
+        gap = std.f32.min(gap,closest(rig,pose).gap)
+        for v in frame { clip.angles.push(v) }
+        clip.roots.push(animation.Root {})
+    }
+    (move clip,height,miss,gap)
+}
