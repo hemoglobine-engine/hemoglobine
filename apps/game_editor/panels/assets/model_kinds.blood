@@ -1,0 +1,183 @@
+namespace game_editor
+
+// The editor reviews one catalog entry. The game watches kinds.json and rebuilds its palette on reload.
+struct ModelKindDraft {
+    model: str = ""
+    version: i64 = 0
+    before: Vec<u8> = []
+    matches: Vec<(str, str)> = []
+    name: str = ""
+    material: str = ""
+    reviewed: Option<Vec<u8>> = .None
+}
+
+enum ModelKindMsg { Open, Name(str), Choose(u64), Material(str), Review, Back, Save }
+
+priv fn ModelKindDraft.choose(mut draft: ModelKindDraft, index: u64) {
+    if index >= draft.matches.len() { return }
+    draft.name = draft.matches[index].0.clone()
+    draft.material = draft.matches[index].1.clone()
+}
+
+priv fn ModelKindDraft.open(project: workbench.Project, asset: workbench.Asset) -> ModelKindDraft needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let before = std.sys.Fs.read("${project.folder}/${levels.KINDS_FILE}")?
+    let source = std.json.Value.parse_bytes(before) catch { std.json.Bad { .. } => fail data_tables.make_error("Cannot read kinds.json.") }
+    let table = levels.KindTable.read(source, levels.KINDS_FILE)?
+    let draft = ModelKindDraft { model: asset.path.clone(), version: asset.version, before, name: asset.stem.clone() }
+    for look in table.looks {
+        if look.body is .Model { file } { if file == asset.path { draft.matches.push((look.name.clone(), look.material.clone())) } }
+    }
+    draft.choose(0)
+    draft
+}
+
+// Keep fields such as is_solid, data, field and comments starting with "_" even when changing a material.
+// Replace only the selected key. New kinds appear at the end, so the existing palette order stays intact.
+// Retain the original bytes of values outside the edited branch, including numbers in custom data.
+priv fn kind_member(table: std.json.Value, cursor: std.json.Cursor, name: str, replacement: str, depth: u64) -> str fails { data_tables.DataError, std.json.Bad } {
+    let rows: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for key in data_tables.object_keys(table) {
+        if !seen.insert(key.clone()) { fail data_tables.make_error("Duplicate key $key in kinds.json.") }
+        let text = if key == name { replacement.clone() } else { std.text.from_utf8_lossy(cursor.field(key)?.raw()?) }
+        if text != "" { rows.push("${std.json.encode(key)}: $text") }
+    }
+    if !seen.contains(name) && replacement != "" { rows.push("${std.json.encode(name)}: $replacement") }
+    if depth == 2 { return "{${std.text.join(rows, ", ")}}" }
+    let indent = "  ".repeat(depth)
+    let space = "\n$indent  "
+    "{$space${std.text.join(rows, ",$space")}\n$indent}"
+}
+
+priv fn ModelKindDraft.catalog(draft: ModelKindDraft) -> Vec<u8> fails { data_tables.DataError, std.json.Bad } {
+    let source = std.json.Value.parse_bytes(draft.before) catch { std.json.Bad { .. } => fail data_tables.make_error("Cannot read kinds.json.") }
+    let .Some(kinds) = source.get_view("kinds") else { fail data_tables.make_error("Missing kinds in kinds.json.") }
+    let cursor = std.json.Cursor.new(draft.before.clone())
+    let entries_at = cursor.field("kinds")?
+    let row = ""
+    if draft.matches.is_empty() {
+        let name = std.text.lower(draft.name)
+        for c in name.chars() { if c < 32 { fail data_tables.make_error("Choose a name without control characters.") } }
+        if name.trim() != name || name == "" || name.starts_with("_") { fail data_tables.make_error("Give this kind a name without leading spaces or underscores.") }
+        // level_commands.add_item matches built-in names and kinds without regard to case.
+        if ["point", "box area", "circle area", "path", "lamp", "sound source", "reverb zone", "particle emitter", "trigger box", "camera"].any({ item => item == name }) ||
+            data_tables.object_keys(kinds).any({ key => std.text.lower(key) == name }) { fail data_tables.make_error("That name is already in the palette. Choose another.") }
+        row = "{\"model\": ${std.json.encode(draft.model)}"
+        if draft.material != "" { row.push(", \"material\": ${std.json.encode(draft.material)}") }
+        row.push("}")
+    } else {
+        let .Some(old) = kinds.get_view(draft.name) else { fail data_tables.make_error("Select an existing model kind.") }
+        if data_tables.text_or(old, "material", "") == draft.material { fail data_tables.make_error("Choose a different material first.") }
+        row = kind_member(old, entries_at.field(draft.name)?, "material", if draft.material == "" { "" } else { std.json.encode(draft.material) }, 2)?
+    }
+    let entries = kind_member(kinds, entries_at, draft.name, row, 1)?
+    let result = kind_member(source, cursor, "kinds", entries, 0)?
+    let value = std.json.Value.parse(result) catch { std.json.Bad { .. } => fail data_tables.make_error("Cannot update kinds.json.") }
+    let table = levels.KindTable.read(value, levels.KINDS_FILE)?
+    let .Some(index) = table.find(draft.name) else { fail data_tables.make_error("The game cannot read this kind.") }
+    let look: view levels.KindLook = table.looks[index]
+    let .Model { file } = look.body else { fail data_tables.make_error("This kind is already a shape.") }
+    if file != draft.model || look.material != draft.material { fail data_tables.make_error("This change does not match the selected model and material.") }
+    std.bytes.of_str("$result\n")
+}
+
+priv fn ModelKindDraft.check(draft: ModelKindDraft, project: workbench.Project) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError, platform.GpuError } {
+    let list = project.assets()
+    let .Some(index) = list.rows.find_index({ row => row.path == draft.model && row.version == draft.version }) else { fail data_tables.make_error("The model changed. Choose it again.") }
+    let asset: view workbench.Asset = list.rows[index]
+    if !levels.project_path(asset.path) || !asset.path.ends_with(".body") || asset.stem.contains(".body") { fail data_tables.make_error("Choose a project model ending in .body.") }
+    if !list.sources.contains(levels.KINDS_FILE) || std.sys.Fs.read("${project.folder}/${levels.KINDS_FILE}")? != draft.before { fail data_tables.make_error("The palette changed. Reopen the model kind.") }
+    let mesh = model_renderer.load_model("${project.folder}/${asset.folder}", asset.stem)?
+    if draft.material != "" {
+        if !levels.material_path(draft.material) || !list.rows.any({ row => row.path == draft.material }) { fail data_tables.make_error("Choose a saved material inside this project.") }
+        let material = levels.SharedMaterial.load(project.folder, draft.material)?
+        for file in material.maps() {
+            if !list.rows.any({ row => row.path == file }) { fail data_tables.make_error("Cannot find project texture $file.") }
+        }
+        material.apply(draft.material, mut mesh)?
+        return
+    }
+    let prefix = if asset.folder != "" { "${asset.folder}/" } else { "" }
+    let maps = if mesh.has_materials() { mesh.pictures.clone() } else { mesh.texture_files.clone() }
+    for map in maps {
+        if !levels.project_path(map) || !list.rows.any({ row => row.path == "$prefix$map" }) { fail data_tables.make_error("Cannot find project texture $prefix$map.") }
+    }
+}
+
+fn Editor.receive_model_kind(mut editor: Editor, bench: workbench.Workbench, move msg: ModelKindMsg) needs { std.sys.Fs } {
+    if editor.asset_edit_problem() is .Some(problem) { return editor.refuse(problem) }
+    let .Some(index) = editor.project else { return }
+    let project: view workbench.Project = editor.projects[index]
+    let .Some(asset) = editor.panels.assets.selected_asset() else { return }
+    if !project.is_game || !asset.path.ends_with(".body") || editor.panels.assets.importing.is_some() || editor.panels.assets.plan.is_some() { return }
+    try {
+        if msg is .Open {
+            editor.panels.assets.kind = ModelKindDraft.open(project, asset)?
+            return
+        }
+        if asset.path != editor.panels.assets.kind.model { return }
+        let save = msg is .Save
+        match move msg {
+            .Open => {}
+            .Name(text) => { if editor.panels.assets.kind.matches.is_empty() { editor.panels.assets.kind.name = move text } }
+            .Material(path) => { editor.panels.assets.kind.material = move path }
+            .Choose(at) => editor.panels.assets.kind.choose(at)
+            .Back => { editor.panels.assets.kind.reviewed = .None }
+            .Review | .Save => {
+                let draft: view ModelKindDraft = editor.panels.assets.kind
+                let bytes = draft.catalog()?
+                draft.check(project)?
+                if save {
+                    let .Some(reviewed) = draft.reviewed else { return editor.refuse("Review the kind first.") }
+                    if bytes != reviewed { return editor.refuse("The draft changed. Review it again first.") }
+                    if bench.write_asset(project, levels.KINDS_FILE, .Some(draft.before.clone()), bytes) is .Some(reason) { return editor.refuse(reason) }
+                    editor.panels.assets.kind = ModelKindDraft {}
+                    editor.panels.assets.list = project.assets()
+                    editor.panels.assets.refresh_inputs()
+                    editor.panels.assets.uses = project.asset_uses(editor.panels.assets.list, asset)
+                    editor.look_at_files()
+                    editor.ask_for_level()
+                    editor.say("Saved kinds.json. Once the game reloads, drag the model onto the scene or add the kind in Level.")
+                } else { editor.panels.assets.kind.reviewed = .Some(move bytes) }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => editor.refuse("Check the keys and values in kinds.json.")
+        std.sys.IoError { kind, path } => editor.refuse("$path: ${kind.message()}")
+        data_tables.DataError { message } | platform.GpuError { message } => editor.refuse(message)
+    }
+}
+
+fn Editor.draw_model_kind(editor: Editor, mut v: ui.View<Msg>) {
+    let draft: view ModelKindDraft = editor.panels.assets.kind
+    let adding = draft.matches.is_empty()
+    note(mut v, "model", draft.model)
+    if draft.reviewed.is_some() {
+        note(mut v, "change", if adding { "Add ${draft.name} as a solid model to kinds.json." } else { "Change the material of every ${draft.name} in this game." })
+        note(mut v, "surface", if draft.material == "" { "Use the model’s original materials." } else { "Use ${draft.material} on the entire model." })
+        v.row("review", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            text_button(mut v, "back", "Back", .Plain, .Assets(.ModelKind(.Back)))
+            text_button(mut v, "save", "Confirm changes", .Strong, .Assets(.ModelKind(.Save)))
+        }
+        return
+    }
+    if adding {
+        let spec = field_style(mut v, draft.name, true)
+        v.field("kind", "New level kind", draft.name, spec) { move text => .Assets(.ModelKind(.Name(text))) }
+    } else {
+        for i in 0..draft.matches.len() {
+            editor.draw_choice(mut v, "kind$i", draft.matches[i].0, draft.name == draft.matches[i].0, .Assets(.ModelKind(.Choose(i))))
+        }
+    }
+    let spec = field_style(mut v, draft.material, true)
+    v.field("surface", "Optional material file", draft.material, spec) { move path => .Assets(.ModelKind(.Material(path))) }
+    let panel: view MaterialPanel = editor.panels.material
+    if panel.project == editor.panels.assets.project && !panel.changed && panel.opened != "" {
+        text_button(mut v, "use", "Use open material", .Plain, .Assets(.ModelKind(.Material(panel.opened.clone()))))
+    }
+    if draft.material != "" { text_button(mut v, "clear", "Use original materials", .Plain, .Assets(.ModelKind(.Material("")))) }
+    v.row("edit", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        text_button(mut v, "cancel", "Cancel", .Plain, .Assets(.Cancel))
+        text_button(mut v, "review", "Review kind", .Strong, .Assets(.ModelKind(.Review)))
+    }
+}
