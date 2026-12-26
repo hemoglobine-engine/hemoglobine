@@ -4,6 +4,7 @@ import argparse
 import filecmp
 from pathlib import Path
 import plistlib
+import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,10 +51,10 @@ def check_resources(project, shaders, resources, quality, mac):
     if {f.suffix for f in packed} != suffixes:
         raise SystemExit(f"Missing compiled shaders in {shaders}")
     installed = resources / "compiled_shaders"
-    if {p.name for p in packed} != {p.name for p in files(installed)}:
+    if {p.relative_to(shaders) for p in packed} != {p.relative_to(installed) for p in files(installed)}:
         raise SystemExit(f"Compiled shader inventory differs in {installed}")
     for item in packed:
-        expect(item, installed / item.name)
+        expect(item, installed / item.relative_to(shaders))
     print(f"{resources}: {len(required)} source files, {len(packed)} compiled files, {quality}")
 
 
@@ -73,9 +74,22 @@ def main():
     if args.mac:
         contents = args.mac.resolve() / "Contents"
         with (contents / "Info.plist").open("rb") as source:
-            program = contents / "MacOS" / plistlib.load(source)["CFBundleExecutable"]
+            info = plistlib.load(source)
+        program = contents / "MacOS" / info["CFBundleExecutable"]
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(contents.parent)], check=True)
         subprocess.run(["lipo", "-verify_arch", "arm64", str(program)], check=True)
+        commands = subprocess.check_output(["otool", "-arch", "arm64", "-l", str(program)], text=True)
+        target = re.search(r"^\s*minos\s+([0-9.]+)$", commands, re.MULTILINE)
+        declared = info.get("LSMinimumSystemVersion", "")
+        if not target or not declared:
+            raise SystemExit(f"Missing macOS deployment target in {contents}")
+
+        def version(value):
+            return (tuple(map(int, value.split("."))) + (0, 0))[:3]
+
+        if version(declared) < version(target[1]):
+            raise SystemExit(f"App declares macOS {declared} but {program.name} needs {target[1]}")
+        print(f"{program.name} requires macOS {target[1]}, bundle declares {declared}")
         check_resources(project, args.shaders, contents / "Resources", args.quality, True)
     if args.windows:
         programs = list(args.windows.glob("*.exe"))
