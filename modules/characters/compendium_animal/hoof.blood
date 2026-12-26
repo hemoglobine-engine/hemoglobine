@@ -1,0 +1,212 @@
+namespace compendium_animal
+
+@derive(std.Json) pub struct Request { pub kind: str, pub gait: str, pub speed: f64 }
+const GRAVITY: f64 = 9.81 // BEAST-1
+const DEG: f32 = std.f32.PI / 180.0
+// BEAST-2, offsets and duties in hundredths of the stride. WORK-5 takes
+// every one of these phases, including the short diagonal flight windows.
+// Preserve the measured percent boundaries and solve their midpoints,
+// where interpolation of a nearly straight leg can move a planted hoof.
+const CYCLE: u64 = 2 * 100
+@derive(Copy) struct Timing { trot: bool, offsets: [u64; 4], duty: u64, period: f64, stride: f64 }
+
+fn timing(request: Request, hip: f64) -> Timing fails { data_tables.DataError } {
+    let fr = request.speed * request.speed / (GRAVITY * hip)
+    let trot = fr >= 0.5
+    if request.speed <= 0.0 || fr > 3.0 || request.gait != (if trot { "trot" } else { "walk" }) {
+        fail data_tables.make_error("BEAST-1: ${request.gait} at ${request.speed} m/s gives Fr $fr")
+    }
+    // BEAST-2 horse rows. BEAST-3 minimum measured periods to limit reach.
+    let period = if trot { 0.6f64 } else { 1.0f64 }
+    Timing {
+        trot, period, stride: request.speed * period
+        duty: (if trot { 45u64 } else { 60u64 }) * CYCLE / 100
+        offsets: if trot { [0, CYCLE/2, 47*CYCLE/100, 97*CYCLE/100] } else { [0, CYCLE/2, CYCLE/4, 3*CYCLE/4] }
+    }
+}
+
+@derive(Copy) struct Leg {
+    root: u64, joint: u64, distal: u64, hoof: u64, support: u32, fore: bool
+    a: math.Vec3, b: math.Vec3, c: math.Vec3, home: math.Vec3
+}
+
+fn Leg.of(rig: armature.Skeleton, id: str, fore: bool) -> Leg fails { data_tables.DataError } {
+    let root = rig.bone("thigh_$id")?.to_u64()
+    let joint = rig.bone("shin_$id")?.to_u64()
+    let distal = rig.bone("cannon_$id")?.to_u64()
+    let hoof = rig.bone("hoof_$id")?.to_u64()
+    let .Some(i) = rig.feet.find_index({ foot => foot.bone.to_u64() == hoof }) else { fail data_tables.make_error("Missing support hoof_$id") }
+    let at = rig.bones[hoof].rest
+    // BEAST-7 centre the print below the origin of the leg, at the
+    // measured left/right spacing and joint height of the hoof.
+    Leg {
+        root, joint, distal, hoof, support: i.to_u32(), fore
+        a: rig.bones[joint].offset, b: rig.bones[distal].offset, c: rig.bones[hoof].offset
+        home: math.Vec3.new(at.x, at.y, rig.bones[root].rest.z)
+    }
+}
+
+// FEET-10, MOVE-3. Only use the recorded ball progress and sole clearance
+// from the book's swing_foot. BEAST-2 owns the animal's clock and contacts.
+priv fn recording(rig: armature.Skeleton, legs: [Leg], speed: f64, table: str) -> compendium_run.WalkGait needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let back = legs[0]
+    let front = legs[2]
+    let heel = rig.site_at(rig.rest_pose(), rig.site("heel_hind_l")?).p
+    let ball = rig.site_at(rig.rest_pose(), rig.site("toe_in_hind_l")?).p
+    let tip = rig.site_at(rig.rest_pose(), rig.site("toe_hind_l")?).p
+    let sheet = compendium_run.RigSheet {
+        height: rig.height.to_f64(), hip_half: std.f32.abs(rig.bones[back.root].rest.x).to_f64()
+        thigh: back.a.length().to_f64(), shank: back.b.add(back.c).length().to_f64()
+        ankle_up: back.home.y.to_f64(), ankle_fwd: (heel.z-rig.bones[back.hoof].rest.z).to_f64()
+        ball_fwd: (heel.z-ball.z).to_f64(), toe_fwd: (heel.z-tip.z).to_f64(), hinge_up: ball.y.to_f64()
+        spine: rig.bones[front.root].rest.distance(rig.bones[back.root].rest).to_f64()
+        shoulder_half: std.f32.abs(rig.bones[front.root].rest.x).to_f64()
+        upper_arm: front.a.length().to_f64(), forearm: front.b.add(front.c).length().to_f64()
+        neck_head: rig.bones[rig.bone("head")?.to_u64()].rest.distance(rig.bones[rig.bone("neck")?.to_u64()].rest).to_f64()
+        arm_hang_out: 0.0
+    }
+    // WALK-3: clamp only the lookup to the last measured row.
+    let last = data_tables.require_number(data_tables.read_json(table)?, "walk_5.scalars.speed_hat.mean", table)?
+    let limit = last * std.f64.sqrt(GRAVITY * (sheet.thigh + sheet.shank + sheet.ankle_up))
+    compendium_run.WalkGait.load(std.f64.min(speed, limit), sheet, table)?
+}
+
+@derive(Copy) struct Step { at: math.Vec3, fold: f32, planted: bool }
+
+// FEET-10. Use the full recorded toe clearance at the minimum of
+// the swing, with the MOVE-3 arch and sampling range of swing_foot.
+@derive(Copy) struct Swing { lift: f64, fold_peak: f32, outward: f64, inward: f64 }
+
+priv fn arch(s: f64) -> f64 { std.f64.sin(std.f64.PI*s)*std.f64.sin(std.f64.PI*s/2.0) }
+
+// MOVE-3: flat supports at both ends. The original recording uses
+// the first half of swing to reach full height from a flat lift.
+priv fn flat_rise(s: f64) -> f64 {
+    let t = std.f64.min(2.0*s, 2.0-2.0*s)
+    t*t*(3.0-2.0*t)
+}
+
+priv fn Swing.of(gait: compendium_run.WalkGait, clock: Timing) -> Swing {
+    let length = gait.num("stride_length_L") * gait.length
+    let height = gait.num("toe_clearance_mm") / 1000.0
+    let lift = 0.0f64
+    let peak = 0.0f64
+    let high = 0.0f64
+    // WORK-5. Use the first ball-height peak of the recording for
+    // BEAST-5 distal timing, before the middle of swing.
+    for i in 1..CYCLE/2 {
+        let s = i.to_f64() / CYCLE.to_f64()
+        let y = gait.curve("ball_up_mL", gait.duty + s*(1.0-gait.duty))
+        if y < high { break }
+        high = y
+        peak = s
+    }
+    for i in 4..20 {
+        let s = i.to_f64() / 20.0
+        let foot = gait.swing(gait.duty + s*(1.0-gait.duty), length, 0.0, 1.0)
+        lift = std.f64.max(lift, (height - foot.low_point(gait.sheet)*flat_rise(s)) / arch(s))
+    }
+    // TIME-11. A rigid hoof has no moving ball at either end. Match
+    // the recorded derivatives to the velocity of a stationary print.
+    // The table has 100 piecewise linear spans (WALK-5).
+    let first = std.f64.floor(gait.duty * 100.0) / 100.0
+    let v0 = 100.0 * (gait.curve("ball_fwd_stride", first+0.01) - gait.curve("ball_fwd_stride", first))
+    let v1 = 100.0 * (gait.curve("ball_fwd_stride", 1.0, true) - gait.curve("ball_fwd_stride", 0.99))
+    let wanted = -(CYCLE-clock.duty).to_f64() / clock.duty.to_f64()
+    let factor = (1.0-gait.duty) / gait.duty
+    Swing { lift, fold_peak: peak.to_f32(), outward: wanted-(v0-1.0)*factor, inward: wanted-(v1-1.0)*factor }
+}
+
+fn step(leg: Leg, gait: compendium_run.WalkGait, clock: Timing, swing: Swing, phase: u64) -> Step {
+    // A straight carpus is collinear in the sagittal plane. The
+    // measured rest offsets are rounded, so zero flex differs slightly.
+    let straight = if leg.fore { std.f32.atan2(leg.b.cross(leg.c).x, leg.b.y*leg.c.y+leg.b.z*leg.c.z) } else { 0.0f32 }
+    let travel = clock.stride * clock.duty.to_f64() / CYCLE.to_f64()
+    let at = leg.home
+    if phase < clock.duty {
+        // FEET-1. The print in the world is home + half the support
+        // travel at landing. Subtract the accumulated path for local IK.
+        at.z += (clock.stride * phase.to_f64() / CYCLE.to_f64() - travel / 2.0).to_f32()
+        // BEAST-5, notes/03 Q15. The rear hock loads as a spring
+        // then opens before lift. The front wrist carries straight.
+        let load = phase.to_f32()/clock.duty.to_f32()
+        let fold = if leg.fore { straight } else { 24.0*DEG*crest(load, 0.5) }
+        return Step { at, fold, planted: true }
+    }
+    let s = (phase-clock.duty).to_f64() / (CYCLE-clock.duty).to_f64()
+    let p = gait.duty + s * (1.0-gait.duty)
+    let length = gait.num("stride_length_L") * gait.length
+    let foot = gait.swing(p, length, 0.0, 1.0)
+    // One rigid hoof. Remove the two end displacements due to rolling
+    // on a human toe (TIME-11), keeping the recording between them.
+    let ease = s*s*(3.0-2.0*s)
+    let fwd = foot.fwd - std.f64.lerp(gait.stance(gait.duty).fwd, gait.stance(0.0).fwd, ease)
+    let share = 1.0 - (p - fwd / length) / gait.duty
+    share += s*(1.0-s)*(1.0-s)*swing.outward + s*s*(s-1.0)*swing.inward // TIME-11
+    at.z += (travel * (0.5-share)).to_f32()
+    at.y += (foot.low_point(gait.sheet)*flat_rise(s) + swing.lift * arch(s)).to_f32()
+    let fold = straight + 24.0 * DEG * crest(s.to_f32(), swing.fold_peak) // BEAST-5 Q14 and TIME-11
+    Step { at, fold, planted: false }
+}
+
+pub fn hooves(rig: armature.Skeleton, request: Request, name: str, table: str) -> (animation.Clip, f32, f32) needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if rig.name != "deer" || request.kind != "hoof" { fail data_tables.make_error("Expected the hoofed deer rig") }
+    let ids = ["hind_l", "hind_r", "front_l", "front_r"]
+    let legs: Vec<Leg> = []
+    for i in 0..4 { legs.push(Leg.of(rig, ids[i], i >= 2)?) }
+    let clock = timing(request, rig.bones[legs[0].root].rest.y.to_f64())?
+    let gait = recording(rig, legs, request.speed, table)?
+    let swing = Swing.of(gait, clock)
+    let trunk = Trunk {
+        spine: rig.bone("spine")?.to_u64(), chest: rig.bone("chest")?.to_u64()
+        neck: rig.bone("neck")?.to_u64(), head: rig.bone("head")?.to_u64()
+    }
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true, step: (clock.period/CYCLE.to_f64()).to_f32()
+        width: rig.dofs.len(), count: CYCLE+1, angles: [], roots: [], events: [], contacts: [], held: []
+    }
+    let poses: Vec<armature.Pose> = []
+    let targets: Vec<Step> = []
+    let lower = 0.0f32
+    let contacts: [Option<u64>; 4] = [.None; 4]
+    for i in 0..CYCLE+1 {
+        let pose = rig.rest_pose()
+        trunk.place(rig, clock, (i % CYCLE).to_f32()/CYCLE.to_f32(), mut pose)
+        let time = clip.duration()*i.to_f32()/CYCLE.to_f32()
+        clip.roots.push(animation.Root { z: -(clock.stride*i.to_f64()/CYCLE.to_f64()).to_f32() })
+        for j in 0..4 {
+            let phase = (i + CYCLE - clock.offsets[j]) % CYCLE
+            let target = step(legs[j], gait, clock, swing, phase)
+            if !target.planted {
+                // FEET-3. Clip.planted includes the end. Represent the
+                // open end of stance by the preceding float, not the
+                // preceding frame. This also covers subframe playback.
+                if contacts[j] is .Some(k) { clip.contacts[k].to = std.f32.from_bits(time.to_bits()-1) }
+                contacts[j] = .None
+            }
+            else if contacts[j] is .Some(k) { clip.contacts[k].to = time }
+            else {
+                contacts[j] = .Some(clip.contacts.len())
+                clip.contacts.push(animation.Contact { foot: legs[j].support, from: time, to: time })
+                if i > 0 && i < CYCLE { clip.events.push(animation.Event { time, name: "step_${ids[j]}" }) }
+            }
+            lower = std.f32.max(lower, legs[j].lower(rig, pose, target))
+            targets.push(target)
+        }
+        poses.push(move pose)
+    }
+    // FEET-7. Choose the highest baseline reachable over the complete
+    // periodic wave before solving a single leg. Preserve Q2 travel.
+    let miss = 0.0f32
+    for i in 0..CYCLE+1 {
+        let pose = poses[i].clone()
+        pose.root.y -= lower
+        rig.globals(mut pose)
+        for j in 0..4 { legs[j].solve(rig, mut pose, targets[4*i+j]) }
+        let angles = rig.angles_of(pose)
+        rig.apply(angles, mut pose)
+        for j in 0..4 { miss = std.f32.max(miss, pose.global[legs[j].hoof].p.distance(targets[4*i+j].at)) }
+        for angle in angles { clip.angles.push(angle) }
+    }
+    (move clip, lower, miss)
+}

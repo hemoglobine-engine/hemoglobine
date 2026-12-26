@@ -1,0 +1,97 @@
+namespace compendium_animal
+
+@derive(Copy) struct Trunk { spine: u64, chest: u64, neck: u64, head: u64 }
+
+// TIME-11. All three extrema are stationary. BEAST-4 has two waves
+// per stride, at the hind and fore landings and the middle of stance.
+fn crest(p: f32, peak: f32) -> f32 {
+    let phase = p - std.f32.floor(p)
+    let t = if phase < peak { phase / peak } else { (1.0-phase) / (1.0-peak) }
+    t*t*(3.0-2.0*t)
+}
+
+priv fn pitch_for(vector: math.Vec3, rise: f32) -> f32 {
+    let planar = std.f32.hypot(vector.y, vector.z)
+    std.f32.asin(std.f32.clamp(rise/planar, -1.0, 1.0)) - std.f32.atan2(vector.y, -vector.z)
+}
+
+fn Trunk.place(trunk: Trunk, rig: armature.Skeleton, clock: Timing, phase: f32, mut pose: armature.Pose) {
+    let duty = clock.duty.to_f32() / CYCLE.to_f32()
+    let hind = if clock.trot { 1.0 - crest(2.0*phase, duty) } else { crest(2.0*phase, duty) }
+    let fore = if clock.trot { hind } else { crest(2.0*(phase-0.25), duty) }
+    // BEAST-4 Q2, metres. Lower end of each measured travel for reach.
+    let rise = hind * (if clock.trot { 0.056f32 } else { 0.066f32 })
+    let withers = fore * (if clock.trot { 0.047f32 } else { 0.027f32 })
+    let head = (hind-1.0) * (if clock.trot { 0.061f32 } else { 0.079f32 })
+    pose.root = rig.bones[0].rest.add(math.Vec3.Y.scale(rise))
+    // Q9 and Q14 (notes/03 section 6). The wave reaches the hind
+    // joint at hind landing, a quarter stride after the front joint.
+    if !clock.trot {
+        let a = 2.0 * std.f32.PI * phase
+        pose.local[trunk.spine] = math.Quat.from_rotation_y(9.0*DEG*std.f32.cos(a))
+        pose.local[trunk.chest] = math.Quat.from_rotation_y(3.0*DEG*std.f32.cos(a+std.f32.PI/2.0))
+    }
+    let span = rig.bones[trunk.spine].offset.add(pose.local[trunk.spine].mul_vec3(rig.bones[trunk.chest].offset))
+    let yaw = math.Quat.from_rotation_y(std.f32.atan2(span.x, -span.z))
+    let pitch = pitch_for(yaw.mul_vec3(span), rig.bones[trunk.chest].rest.y + withers - pose.root.y)
+    pose.local[0] = math.Quat.from_rotation_x(pitch).mul(yaw)
+    rig.globals(mut pose)
+    let neck = rig.bones[trunk.head].rest.sub(rig.bones[trunk.neck].rest)
+    let up = rig.bones[trunk.head].rest.y + head - pose.global[trunk.neck].p.y
+    let turn = math.Quat.from_rotation_x(pitch_for(neck, up))
+    pose.local[trunk.neck] = pose.global[trunk.chest].q.conjugate().mul(turn)
+    pose.local[trunk.head] = turn.conjugate()
+    rig.globals(mut pose)
+}
+
+// BEAST-5, FEET-7. The distal phase angle makes the two lower bones
+// one effective length. Keep the ankle within reach on every support.
+fn Leg.lower(leg: Leg, rig: armature.Skeleton, pose: armature.Pose, target: Step) -> f32 {
+    let delta = pose.global[leg.root].p.sub(target.at)
+    let fold = math.Quat.from_axis_angle(rig.bones[leg.distal].flex, target.fold)
+    // Do not assume the upper and lower segments can line up. Use
+    // the measured stop of the proximal hinge (RIG-5 and FEET-7).
+    let hinge: view armature.Bone = rig.bones[leg.joint]
+    let straight = math.Quat.from_axis_angle(hinge.flex, rig.dofs[hinge.dofs[0].to_u64()].lo)
+    let length = leg.a.add(straight.mul_vec3(leg.b.add(fold.mul_vec3(leg.c)))).length()
+    let radius = length * compendium_run.walk_soft_reach((delta.length()/length).to_f64()).to_f32()
+    delta.y - std.f32.sqrt(std.f32.max(0.0, radius*radius-delta.x*delta.x-delta.z*delta.z))
+}
+
+priv fn along(q: math.Quat, axis: math.Vec3) -> f32 { q.x*axis.x + q.y*axis.y + q.z*axis.z }
+
+fn Leg.solve(leg: Leg, rig: armature.Skeleton, mut pose: armature.Pose, target: Step) {
+    let goal = target.at.sub(pose.global[leg.root].p)
+    let fold = math.Quat.from_axis_angle(rig.bones[leg.distal].flex, target.fold)
+    let shin = leg.b.add(fold.mul_vec3(leg.c))
+    let joint: view armature.Bone = rig.bones[leg.joint]
+    let flex = rig.dofs[joint.dofs[0].to_u64()]
+    let (lo, hi) = (flex.lo, flex.hi)
+    // FEET-8. Solve along the measured hinge, bisecting to floating
+    // point precision instead of assuming a straight rest leg.
+    loop {
+        let mid = (lo+hi)/2.0
+        if mid == lo || mid == hi { break }
+        let offset = math.Quat.from_axis_angle(joint.flex, mid).mul_vec3(shin)
+        if leg.a.add(offset).length_sq() > goal.length_sq() { lo = mid } else { hi = mid }
+    }
+    let bend = math.Quat.from_axis_angle(joint.flex, lo)
+    let ray = leg.a.add(bend.mul_vec3(shin))
+    let parent = pose.global[rig.bones[leg.root].parent.to_u64()].q
+    // FEET-9. Front elbows point back, hind knees point forward.
+    let pole = if leg.fore { math.Vec3.Z } else { math.Vec3.NEG_Z }
+    let upper = compendium_run.turn_onto(ray, leg.a, goal, pole.add(parent.mul_vec3(pole)))
+    // RIG-5. Resolve the remaining rotation around the hip-to-hoof
+    // line so a flat planted hoof needs no twist at its two-axis joint.
+    let end = upper.mul(bend).mul(fold)
+    let aim = rig.bones[leg.hoof].aim
+    let axis = goal.normalize_or_zero()
+    let x = along(end, aim)
+    let y = along(math.Quat { x: axis.x, y: axis.y, z: axis.z, w: 0.0 }.mul(end), aim)
+    let twist = animation.wrap(2.0 * std.f32.atan2(-x, y))
+    upper = math.Quat.from_axis_angle(axis, twist).mul(upper).normalize_or_identity()
+    pose.local[leg.root] = parent.conjugate().mul(upper)
+    pose.local[leg.joint] = bend
+    pose.local[leg.distal] = fold
+    pose.local[leg.hoof] = upper.mul(bend).mul(fold).conjugate()
+}

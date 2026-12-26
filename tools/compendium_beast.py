@@ -21,6 +21,43 @@ def slide(points, start, end):
     return max(math.hypot(px-x, pz-z) for px, _, pz in points[start:end+1])
 
 
+def contact_error(expected, measured):
+    """Pair all entry and exit edges on the loop, including across its seam."""
+    size = len(measured)
+    errors = []
+    for landing in (False, True):
+        def edges(flags):
+            return [i for i, now in enumerate(flags) if now == landing and now != flags[i-1]]
+        a, b = edges(expected), edges(measured)
+        if len(a) != len(b) or not a:
+            return size
+        # Only cyclic shifts preserve the landing order.
+        def distance(x, y):
+            return min((x-y) % size, (y-x) % size)
+        errors.append(min(max(distance(x, b[(i+k) % len(b)]) for i, x in enumerate(a)) for k in range(len(b))))
+    return max(errors)
+
+
+def time_checks(check, frames, bones, hip, fps, book):
+    # GATE-10 and GATE-11 from check.py on all the bones of this rig.
+    roots = [f["joints"][bones.index("pelvis")] for f in frames]
+    jump = max(math.dist(x, y) for x, y in zip(roots, roots[1:]))
+    check("TIME-4", jump <= .2 * hip, f"pelvis step {jump*1000:.3f} mm")
+    fast = []
+    for i in range(len(roots)):
+        a, b = max(0, i-3), min(len(roots)-1, i+3)
+        fast.append(math.dist(roots[a], roots[b]) * fps / (b-a))
+    pops = []
+    for index, bone in enumerate(bones):
+        q = [book.sub(f["joints"][index], r) for f, r in zip(frames, roots)] if bone != "pelvis" else roots
+        acc = [book.length(book.sub(book.add(a, c), book.mul(b, 2))) * fps**2 for a, b, c in zip(q, q[1:], q[2:])]
+        for i in range(2, len(acc)-2):
+            near = max(acc[max(0, i-6):i-1] + acc[i+2:i+7] + [1.0])
+            if acc[i] > 5*near and acc[i]/fps > max(2.5, 1.5*fast[i+1]):
+                pops.append((acc[i]/fps, i+1, bone))
+    check("TIME-4", not pops, f"{len(pops)} pops, largest {max(pops, default=None)}")
+
+
 def measure(data, chapter, book, gait, speed):
     results = []
 
@@ -45,6 +82,7 @@ def measure(data, chapter, book, gait, speed):
           and math.isclose(-dz, speed * period, rel_tol=1e-6) and dx == yaw == 0,
           f"stride {period:.6f} s, {-dz:.4f} m, {-dz / period:.4f} m/s")
     check("RIG-5", data["limits"], "joint intervals and cones")
+    time_checks(check, frames, bones, hip, fps, book)
     offsets = horse_row(chapter, gait)
     duty = offsets[-1]
     legs = ("hind_l", "hind_r", "front_l", "front_r")
@@ -55,12 +93,13 @@ def measure(data, chapter, book, gait, speed):
     for leg, offset in zip(legs, offsets):
         index = support.index(f"hoof_{leg}")
         intervals = [(c["from"] * fps, c["to"] * fps) for c in data["contacts"] if c["foot"] == index]
-        # BEAST-2 uses half-open intervals. Studio stores the times of the
-        # first and last keys of each contact, including the loop endpoints.
+        # Prefer actual Clip.planted samples. Older exports only had the register.
         landed = round(offset * n, 8)
         lifted = round(duty * n, 8)
         expected = [round((i-landed) % n, 8) < lifted for i in range(len(frames))]
         planned = [any(a - 1e-4 <= i % n <= b + 1e-4 for a, b in intervals) for i in range(len(frames))]
+        if "active" in data:
+            planned = [frame[index] for frame in data["active"]]
         bad = sum(a != b for a, b in zip(expected, planned))
         check("BEAST-2", bad == 0, f"{leg} offset {offset}, duty {duty}, {bad} incorrect frames")
         down = [False] * len(frames)
@@ -79,8 +118,8 @@ def measure(data, chapter, book, gait, speed):
         actual[leg] = down
         # FEET-3 uses the unchanged contact reader and both ends of every plant.
         before, after = book.runs(expected), book.runs(down)
-        delta = max((abs(x-y) for ab, cd in zip(before, after) for x, y in zip(ab, cd)), default=n)
-        check("FEET-3", len(before) == len(after) and delta <= .03*n, f"{leg} {before} vs {after}")
+        delta = contact_error(expected, down)
+        check("FEET-3", delta <= .03*n, f"{leg} error {delta} frames, {before} vs {after}")
         check("FEET-4", low >= -.01 * max(p[1] for p in data["rest"]["sites"]), f"{leg} low {low*1000:.3f} mm")
         check("FEET-1", drift <= book.SLIP and peel <= max(.030, -.03*dz),
               f"{leg} drift {drift*1000:.3f} mm, including release {peel*1000:.3f} mm")
@@ -89,12 +128,22 @@ def measure(data, chapter, book, gait, speed):
         chain = [bones.index(f"{name}_{leg}") for name in ("thigh", "shin", "cannon", "hoof")]
         sign = -1 if leg.startswith("hind") else 1
         wrong = 0
+        folds = []
         for frame in frames:
             a, b, c, d = (frame["joints"][j] for j in chain)
             def bend(p, q, r):
                 return (q[1]-p[1])*(r[2]-q[2]) - (q[2]-p[2])*(r[1]-q[1])
             wrong += sign*bend(a,b,c) <= 0 or sign*bend(b,c,d) > 1.e-6
+            def magnitude(p, q, r):
+                dot = (q[1]-p[1])*(r[1]-q[1]) + (q[2]-p[2])*(r[2]-q[2])
+                return abs(math.atan2(bend(p, q, r), dot))
+            folds.append((magnitude(a, b, c), magnitude(b, c, d)))
         check("BEAST-5", wrong == 0, f"{leg} {wrong} reversals")
+        for a, b in book.runs([not v for v in expected]):
+            if a == 0 or b == len(frames)-1:
+                continue
+            peaks = [max(range(a, b+1), key=lambda i: folds[i][k]) for k in (0, 1)]
+            check("BEAST-5", a < peaks[1] < peaks[0] < b, f"{leg} swing {a}..{b}, distal then proximal {peaks[::-1]}")
     counts = [sum(pair) for pair in zip(*actual.values())]
     if gait == "walk":
         check("BEAST-2", set(counts) <= {2, 3}, f"{min(counts)} to {max(counts)} supports")
@@ -108,8 +157,14 @@ def measure(data, chapter, book, gait, speed):
             y = ys[i:i+n]
             peaks = [k for k in range(n) if y[k-1] < y[k] >= y[(k+1) % n]]
             travel = 1000 * (max(y) - min(y))
-            check("BEAST-4", len(peaks) == 2 and lo - .001 <= travel <= hi + .001,
-                  f"{part} stride {1+i//n} peaks {peaks}, {travel:.3f} mm, expected {lo} to {hi}")
+            # BEAST-4: troughs at landing in walk and at mid-stance
+            # in trot. Sampled extrema are within one frame of the plan.
+            lows = [k for k in range(n) if y[k-1] > y[k] <= y[(k+1) % n]]
+            start = duty / 2 if gait == "trot" else (offsets[2] if part == "chest" else 0)
+            match = len(lows) == 2 and all(min(abs(((k/n - p + .5) % 1) - .5)*n for k in lows) <= 1.0001
+                                          for p in (start, start+.5))
+            check("BEAST-4", len(peaks) == 2 and match and lo - .001 <= travel <= hi + .001,
+                  f"{part} stride {1+i//n} peaks {peaks}, lows {lows}, {travel:.3f} mm, expected {lo} to {hi}")
     return results
 
 
@@ -140,7 +195,7 @@ def main():
             for rule in ("BEAST-2", "FEET-1", "BEAST-4", "BEAST-5"):
                 bad = copy.deepcopy(data)
                 if rule == "BEAST-2":
-                    bad["contacts"].pop()
+                    bad["active"][0][0] = not bad["active"][0][0]
                 elif rule == "FEET-1":
                     bad["frames"][1]["sites"][bad["sites"].index("heel_hind_l")][0] += 2*check.SLIP
                 elif rule == "BEAST-4":
