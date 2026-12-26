@@ -1,0 +1,131 @@
+namespace compendium_hand
+
+// In hand.py the thing is transformed into the hand. Evaluating its
+// distance in the other direction also works with the engine's boxes.
+@derive(Copy) pub struct Solid { pub shape: grip.Shape, pub frame: Frame }
+fn Solid.gap(solid: Solid, p: math.Vec3) -> f32 { solid.shape.distance(solid.frame.world(p)) }
+
+// use.py grip_on: the thumb side follows the bar, with its slant measured
+// from the knuckle row. The wrist is offset by the HAND-5 seat.
+pub fn Hand.grip_on(hand: Hand, middle: math.Vec3, along: math.Vec3, fingers: math.Vec3, radius: f32, pivot_deg: f32) -> Frame {
+    let thumb = along.normalize_or_zero()
+    let f = fingers.sub(thumb.scale(thumb.dot(fingers))).normalize_or_zero()
+    let palm = if hand.right { thumb.cross(f) } else { f.cross(thumb) }
+    let angle = hand.slant() + pivot_deg * DEGREE
+    let frame = Frame.of(hand.right, math.Vec3.ZERO, f.scale(std.f32.cos(angle)).add(thumb.scale(std.f32.sin(angle))), palm)
+    frame.pos = middle.sub(frame.turn(hand.seat(2.0 * radius)))
+    frame
+}
+
+// use.py bar_grip, hand.py seat. A bar for a closed fist is 10 mm across.
+pub fn Hand.bar_grip(hand: Hand, diameter: f32) -> Fingers fails { data_tables.DataError } {
+    let seat = hand.seat(diameter)
+    let slant = hand.slant()
+    let d = math.Vec3.new(std.f32.sin(slant), 0.0, std.f32.cos(slant)).scale(0.2)
+    let bar = grip.Shape {
+        a: hand.rest.world(seat.sub(d)), b: hand.rest.world(seat.add(d)), radius: diameter * 0.5
+        half: math.Vec3.ZERO, turn: math.Quat.IDENTITY, is_box: false
+    }
+    hand.power_grip(Solid { shape: bar, frame: hand.rest }, diameter)?
+}
+
+pub fn Rotations.running(rig: armature.Skeleton) -> Rotations fails { data_tables.DataError } {
+    let cache = Rotations {}
+    for side in ["l", "r"] {
+        let hand = Hand.of(rig, side)?
+        cache.add(rig, hand, hand.bar_grip(0.010)?) // HAND-11
+    }
+    cache
+}
+
+// hand.py close_digit. flexions in degrees. Only joints after the touching
+// link are free to continue, and the thumb must clear the four closed fingers.
+priv struct Closing {
+    digit: Digit, plane: Plane, rate: [f32; 3], limit: [f32; 3], solid: Solid
+    fingers: Vec<[math.Vec3; 4]>, radius: f32
+}
+
+priv fn Closing.gap(c: Closing, angles: [f32; 3], first: u64) -> (f32, u64) {
+    let chain = c.digit.chain(c.plane, angles)
+    let min_gap = std.f32.INFINITY
+    let link = first
+    for k in first..3 {
+        for x in [0.2f32, 0.4, 0.6, 0.8, 1.0] {
+            let p = chain[k].lerp(chain[k + 1], x)
+            let distance = c.solid.gap(p)
+            for f in c.fingers { for j in 0..3 {
+                distance = std.f32.min(distance, capsule_gap(f[j], f[j + 1], c.radius, p))
+            } }
+            if distance < min_gap { min_gap = distance; link = k }
+        }
+    }
+    (min_gap - c.radius, link)
+}
+
+priv fn Closing.moved(c: Closing, angles: [f32; 3], first: u64, t: f32) -> [f32; 3] {
+    let top = std.f32.max(c.rate[0], std.f32.max(c.rate[1], c.rate[2]))
+    let out = angles
+    for i in first..3 { out[i] = std.f32.min(c.limit[i], angles[i] + t * c.rate[i] / top) }
+    out
+}
+
+priv fn Closing.solve(c: Closing, start: [f32; 3]) -> Option<([f32; 3], bool)> {
+    if c.gap(start, 0).0 < 0.0 { return .None }
+    let angles = start
+    let first: u64 = 0
+    while first < 3 {
+        let lo: f32 = 0.0
+        loop {
+            let next = c.moved(angles, first, lo + 1.0)
+            if c.gap(next, first).0 < 0.0 { break }
+            lo += 1.0
+            let done = true
+            for i in first..3 { if next[i] < c.limit[i] { done = false } }
+            if done { return .Some((next, first > 0)) }
+        }
+        let hi = lo + 1.0
+        for _ in 0..30 {
+            let mid = (lo + hi) * 0.5
+            if c.gap(c.moved(angles, first, mid), first).0 >= 0.0 { lo = mid } else { hi = mid }
+        }
+        let touch = c.gap(c.moved(angles, first, hi), first).1
+        angles = c.moved(angles, first, lo)
+        first = touch + 1
+    }
+    .Some((angles, true))
+}
+
+// HAND-5: first the four fingers in the proportions of table 15-2. Then
+// search for the thumb plane that closes nearest the index and middle tips.
+pub fn Hand.power_grip(hand: Hand, solid: Solid, diameter: f32) -> Fingers fails { data_tables.DataError } {
+    let pose = hand.relaxed()
+    let tips: Vec<[math.Vec3; 4]> = []
+    for i in 1..5 {
+        let c = Closing {
+            digit: hand.digits[i], plane: Plane.spread(0.0), rate: grip_angles(diameter, i)
+            limit: [90.0, 110.0, 80.0], solid, fingers: [], radius: hand.radius // hand.py LIMIT [H4, H7]
+        }
+        let .Some((angles, _)) = c.solve([0.0; 3]) else { fail data_tables.make_error("HAND-5: open ${DIGITS[i]} already enters the prop") }
+        pose.flex[i] = angles
+        tips.push(hand.points(pose, i))
+    }
+    let aim = tips[0][3].lerp(tips[1][3], 0.5)
+    let thumb = Closing {
+        digit: hand.digits[0], plane: pose.thumb, rate: RELAXED[0], limit: [90.0, 61.0, 81.0]
+        solid, fingers: move tips, radius: hand.radius
+    }
+    let miss = std.f32.INFINITY
+    for step in 4..25 { // hand.py thumb_on: 20..120 degrees in steps of 5
+        thumb.plane = Plane.thumb(thumb.digit.base, aim, step.to_f32() * 5.0)
+        let .Some((angles, hit)) = thumb.solve([0.0; 3]) else { continue }
+        if !hit { continue }
+        let error = thumb.digit.chain(thumb.plane, angles)[3].distance(aim)
+        for i in 0..3 { if angles[i] >= thumb.limit[i] { error += 1.0; break } }
+        if error < miss { pose.thumb = thumb.plane; miss = error }
+    }
+    if !miss.is_finite() { fail data_tables.make_error("HAND-5: thumb cannot touch the prop or fingers") }
+    thumb.plane = pose.thumb
+    let .Some((angles, _)) = thumb.solve([-40.0, 0.0, 0.0]) else { fail data_tables.make_error("HAND-5: thumb starts inside the prop") }
+    pose.flex[0] = angles
+    pose
+}
