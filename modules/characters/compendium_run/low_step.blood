@@ -1,0 +1,168 @@
+namespace compendium_run
+
+// notes/04 §5 (F22). Two steps per cycle. A separate foothold placed
+// along the requested velocity, never an upright recording in reverse.
+@derive(Copy, std.Json) pub struct LowStep {
+    pub velocity: Point, pub period: f64, pub duty: f64
+    pub width: f64, pub lift: f64, pub heading: f64
+}
+
+pub fn LowStep.of(gait: WalkGait, direction: f64) -> LowStep {
+    let speed = gait.speed
+    let hz = std.f64.max(1.45 + 0.35 * speed, speed / 0.72)
+    let v = FWD.rotate(UP, direction).mul(speed)
+    // F13, notes/04 §10. On a lateral request, orient the legs toward
+    // travel and turn the upper body back toward the actor's heading.
+    LowStep {
+        velocity: v, period: 2.0 / hz, duty: std.f64.clamp(gait.duty, 0.53, 0.62)
+        width: 2.0 * LOW_HALF, lift: 0.6 * (0.08 + 0.02 * speed)
+        heading: if std.f64.abs(v.x) > std.f64.abs(v.z) { direction } else { 0.0 }
+    }
+}
+
+priv fn low_catmull(keys: [f64; 5], u: f64) -> f64 {
+    let s = std.f64.clamp(u, 0.0, 1.0) * 4.0
+    let i = std.num.min(std.f64.floor(s).to_u64(), 3u64)
+    let t = s - i.to_f64()
+    let a = keys[if i == 0 { 0u64 } else { i - 1 }]
+    let (b, c, d) = (keys[i], keys[i+1], keys[std.num.min(4u64, i+2)])
+    b + 0.5 * t * ((c - a) + t * (2.0*a - 5.0*b + 4.0*c - d + t * (3.0*(b-c) + d-a)))
+}
+fn low_swing(u: f64) -> f64 { low_catmull([0.0, 0.20, 0.50, 0.82, 1.0], u) }
+fn low_lift(u: f64) -> f64 { low_catmull([0.0, 0.75, 1.0, 0.60, 0.0], u) }
+
+// F22 §6 and FEET-6. Rotate about the contact on the actual sole.
+// Body.place_leg accounts for the nonzero height of the toe hinge.
+fn LowFoot.rolled(sheet: RigSheet, print: Point, yaw: f64, angle: f64, rise: f64, down: bool) -> LowFoot {
+    let (s, c) = std.f64.sin_cos(angle)
+    let pivot = if angle >= 0.0 { -sheet.ankle_fwd } else { sheet.ball_fwd - sheet.ankle_fwd }
+    let ahead = pivot * (1.0 - c) - sheet.ankle_up * s
+    let height = sheet.ankle_up * c - pivot * s + rise
+    LowFoot {
+        ankle: print.add(FWD.rotate(UP, yaw).mul(ahead)).add(UP.mul(height)), yaw
+        pitch: angle / DEGREE, toe: std.f64.max(0.0, angle) / DEGREE, down
+    }
+}
+
+fn low_pitch(st: f64) -> f64 {
+    0.22 * (1.0 - smooth(st / 0.18)) - 0.50 * smooth((st - 0.55) / (1.0 - 0.55))
+}
+
+pub fn LowStep.at(step: LowStep, gait: WalkGait, phase: f64) -> LowFrame {
+    let sheet = gait.sheet
+    let root = step.velocity.mul(phase * step.period)
+    let feet = low_pair(sheet)
+    for i in 0..2 {
+        let (side, shift) = SIDES[i]
+        let q = std.f64.rem_euclid(phase + shift, 1.0)
+        let at = root.add(LEFT.rotate(UP, step.heading).mul(side * step.width / 2.0))
+        let stride = step.velocity.mul(step.period)
+        let land = 0.45 * step.duty
+        let yaw = step.heading + side * LOW_YAW
+        if q < step.duty {
+            let print = at.add(stride.mul(land - q))
+            feet[i] = LowFoot.rolled(sheet, print, yaw, low_pitch(q / step.duty), 0.0, true)
+        } else {
+            let u = (q - step.duty) / (1.0 - step.duty)
+            let print = at.add(stride.mul(lerp(land - step.duty, land, low_swing(u))))
+            let angle = lerp(low_pitch(1.0), low_pitch(0.0), smooth(u))
+            feet[i] = LowFoot.rolled(sheet, print, yaw, angle, step.lift * low_lift(u), false)
+        }
+    }
+    // RIG-5 and UPPER-4. The trunk shares the look with the neck.
+    let chest = -std.f64.clamp(step.heading, -30.0 * DEGREE, 30.0 * DEGREE)
+    // UPPER-4: the eyes can take the final 20° without turning the head.
+    let lead = std.f64.clamp(step.heading, -20.0 * DEGREE, 20.0 * DEGREE)
+    let frame = LowFrame { root, feet, phase, legs: step.heading, chest, lead }
+    frame.counter(gait, 1.0)
+    frame
+}
+
+// WALK-6, WALK-8/9. Keep the recorded vertical excursion and opposing
+// arm movement on their own clock, keyed to each new foot contact.
+fn LowFrame.counter(mut frame: LowFrame, gait: WalkGait, moving: f64) {
+    let span = gait.length * moving / 1000.0
+    frame.drift = Point {
+        x: span * gait.curve("pelvis_side_mL", frame.phase)
+        y: span * (gait.curve("pelvis_up_mL", frame.phase) - gait.mean("pelvis_up_mL"))
+    }.rotate(UP, frame.yaw + frame.legs)
+    for i in 0..2 {
+        let q = frame.phase + SIDES[i].1
+        frame.swing[i] = moving * (gait.curve("upperarm_flex", q) - gait.mean("upperarm_flex"))
+        frame.bend[i] = moving * (gait.curve("elbow_flex", q) - gait.mean("elbow_flex"))
+    }
+}
+
+pub fn LowStance.moving(stance: LowStance, body: Body, frame: LowFrame) -> armature.Pose {
+    let pose = body.sequence_pose(stance.targets(body.sheet, frame))
+    // RIG-5/6. The tilted chest turns some of the sideways look into
+    // lateral flexion. Carry the remainder up the cervical chain without
+    // changing the world direction of the head.
+    let rig: view armature.Skeleton = body.rig
+    let angles = Vec.filled(rig.dofs.len(), 0.0f32)
+    for k in [body.head, rig.bones[body.head.to_u64()].parent] {
+        let index = k.to_u64()
+        let bone: view armature.Bone = rig.bones[index]
+        bone.angles(pose.local[index], mut angles)
+        let share = rig.swing_share(angles, bone)
+        if share <= 1.0 { continue }
+        for j in 0..2 { angles[bone.dofs[j].to_u64()] /= share }
+        let fitted = bone.turn(angles)
+        let p = bone.parent.to_u64()
+        pose.local[p] = pose.local[p].mul(pose.local[index]).mul(fitted.conjugate()).normalize_or_identity()
+        pose.local[index] = fitted
+    }
+    rig.globals(mut pose)
+    move pose
+}
+
+// notes/07 §2.5 and notes/04 §6. Once the measured ankle reaches its
+// limit, continue around the ball of the planted foot. The floor print
+// and the yaw stay fixed. Use the same rule for the approaching swing.
+priv fn LowStance.ankle_usage(stance: LowStance, body: Body, frame: LowFrame, i: u64) -> f32 {
+    let bone: view armature.Bone = body.rig.bones[body.sides[i].foot.to_u64()]
+    let pose = body.pose(stance.targets(body.sheet, frame))
+    let angles = Vec.filled(body.rig.dofs.len(), 0.0f32)
+    bone.angles(pose.local[body.sides[i].foot.to_u64()], mut angles)
+    body.rig.swing_share(angles, bone)
+}
+
+pub fn LowStance.roll(stance: LowStance, body: Body, mut frame: LowFrame) {
+    let sheet = body.sheet
+    for i in 0..2 {
+        if stance.ankle_usage(body, frame, i) <= 1.0 { continue }
+        let start = frame.feet[i]
+        let toe: view armature.Bone = body.rig.bones[body.sides[i].toe.to_u64()]
+        let end = body.rig.dofs[toe.dofs[0].to_u64()].hi.to_f64()
+        let initial = start.pitch * DEGREE
+        let flat = LowFoot.rolled(sheet, Point {}, start.yaw, initial, 0.0, start.down)
+        let origin = start.ankle.sub(flat.ankle)
+        let (lo, hi) = (initial, -end)
+        let trial = frame
+        for _ in 0..24 {
+            let mid = (lo + hi) / 2.0
+            trial.feet[i] = LowFoot.rolled(sheet, origin, start.yaw, mid, 0.0, start.down)
+            if stance.ankle_usage(body, trial, i) > 1.0 { lo = mid } else { hi = mid }
+        }
+        frame.feet[i] = LowFoot.rolled(sheet, origin, start.yaw, hi, 0.0, start.down)
+    }
+}
+
+// RIG-1, UPPER-3. Measure one resting opening for the entire passage,
+// including the moving thigh and bent torso. Do not edit contact frames.
+pub fn LowStance.clear_arms(mut stance: LowStance, body: Body, frames: [LowFrame]) fails { data_tables.DataError } {
+    let max_out = body.max_hang_out()
+    for frame in frames {
+        if body.arm_gap(stance.moving(body, frame)) >= CLEAR_OF_BODY { continue }
+        let (lo, hi) = (std.f64.round(10.0 * stance.outward).to_u64(), max_out)
+        while hi > lo + 1 {
+            let mid = (lo + hi) / 2
+            stance.outward = mid.to_f64() / 10.0
+            if body.arm_gap(stance.moving(body, frame)) < CLEAR_OF_BODY { lo = mid } else { hi = mid }
+        }
+        stance.outward = hi.to_f64() / 10.0
+        if body.arm_gap(stance.moving(body, frame)) < CLEAR_OF_BODY {
+            fail data_tables.make_error("UPPER-3: cannot clear the crouched thighs")
+        }
+    }
+}
