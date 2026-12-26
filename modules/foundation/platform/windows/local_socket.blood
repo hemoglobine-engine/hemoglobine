@@ -1,0 +1,120 @@
+namespace platform
+
+// Winsock AF_UNIX uses the local filesystem, as on macOS. afunix.h gives
+// SOCKADDR_UN a two-byte family followed by a zero-terminated UTF-8 path.
+priv const UNIX_BYTES: u64 = 110
+priv const WOULD_BLOCK: u64 = 10035
+priv const SOCKET_CHUNK: u64 = 65536
+
+// One startup reference per live listener or stream. The public wait API
+// carries 32-bit file numbers, so reject a handle that cannot round-trip.
+@derive(Copy) struct WinSocket { api: u64 = 0, handle: u64 = 0, scratch: u64 = 0 }
+
+priv fn WinSocket.start() -> Option<WinSocket> needs { Rt } {
+    let api = windows_system_library("ws2_32.dll")
+    if api == 0 { return .None }
+    let scratch = allocate_memory(SOCKET_CHUNK)
+    if call_windows(Rt.win_find_in_library(api, c"WSAStartup"), 0x0202, scratch) & 0xffffffff != 0 {
+        Rt.free_memory(scratch)
+        release_windows_library(api)
+        return .None
+    }
+    .Some(WinSocket { api, handle: std.u64.MAX, scratch })
+}
+
+fn WinSocket.close(socket: WinSocket) needs { Rt } {
+    if socket.handle != std.u64.MAX { let _ = call_windows(Rt.win_find_in_library(socket.api, c"closesocket"), socket.handle) }
+    let _ = call_windows(Rt.win_find_in_library(socket.api, c"WSACleanup"))
+    Rt.free_memory(socket.scratch)
+    release_windows_library(socket.api)
+}
+
+priv fn WinSocket.nonblocking(socket: WinSocket) -> bool needs { Rt } {
+    if socket.handle > 0x7fffffff { return false }
+    set_half_word_at(socket.scratch, 1)
+    call_windows(Rt.win_find_in_library(socket.api, c"ioctlsocket"), socket.handle, 0x8004667e, socket.scratch) & 0xffffffff == 0
+}
+
+fn open_windows_socket(path: str, listening: bool) -> Option<WinSocket> needs { Rt } {
+    let bytes = std.bytes.of_str(std.text.replace(path, "/", "\\"))
+    if bytes.is_empty() || bytes.len() > MAX_SOCKET_PATH_BYTES || bytes.contains(0) { return .None }
+    let socket = WinSocket.start()?
+    socket.handle = call_windows(Rt.win_find_in_library(socket.api, c"socket"), 1, 1, 0)
+    let address = socket.scratch
+    let _ = Rt.clear_memory(address, 0, UNIX_BYTES)
+    set_half_word_at(address, 1)
+    let _ = Rt.copy_bytes(address + 2, bytes, bytes.len())
+    let operation = if listening { Rt.win_find_in_library(socket.api, c"bind") } else { Rt.win_find_in_library(socket.api, c"connect") }
+    if socket.handle == std.u64.MAX || call_windows(operation, socket.handle, address, UNIX_BYTES) & 0xffffffff != 0 ||
+       (listening && call_windows(Rt.win_find_in_library(socket.api, c"listen"), socket.handle, 16) & 0xffffffff != 0) || !socket.nonblocking() {
+        socket.close()
+        return .None
+    }
+    .Some(socket)
+}
+
+fn WinSocket.accept(listener: WinSocket) -> Option<LocalConnection> needs { Rt } {
+    let handle = call_windows(Rt.win_find_in_library(listener.api, c"accept"), listener.handle, 0, 0)
+    if handle == std.u64.MAX { return .None }
+    let .Some(socket) = WinSocket.start() else {
+        let _ = call_windows(Rt.win_find_in_library(listener.api, c"closesocket"), handle)
+        return .None
+    }
+    socket.handle = handle
+    if !socket.nonblocking() { socket.close(); return .None }
+    .Some(LocalConnection { file: handle.to_i32(), windows: socket })
+}
+
+priv fn WinSocket.blocked(socket: WinSocket) -> bool needs { Rt } {
+    call_windows(Rt.win_find_in_library(socket.api, c"WSAGetLastError")) & 0xffffffff == WOULD_BLOCK
+}
+
+fn LocalConnection.receive_windows(mut connection: LocalConnection, mut out: Vec<u8>) -> Received needs { Rt } {
+    let socket = connection.windows
+    let receive = Rt.win_find_in_library(socket.api, c"recv")
+    let first = out.len()
+    let part: Vec<u8> = []
+    while true {
+        let count = call_windows(receive, socket.handle, socket.scratch, SOCKET_CHUNK, 0) & 0xffffffff
+        if count == 0xffffffff && socket.blocked() { break }
+        if count == 0 || count == 0xffffffff {
+            connection.is_open = false
+            return .Closed
+        }
+        if part.len() < count { part = Vec.filled(count, 0) }
+        let _ = Rt.bytes_at(mut part, socket.scratch, count)
+        out.push_bytes(part[0..count])
+    }
+    if first == out.len() { .Nothing } else { .Bytes }
+}
+
+fn LocalConnection.flush_windows(mut connection: LocalConnection) needs { Rt } {
+    let socket = connection.windows
+    let send = Rt.win_find_in_library(socket.api, c"send")
+    while connection.has_unsent() {
+        let count = std.num.min(connection.unsent.len() - connection.sent_count, SOCKET_CHUNK)
+        let _ = Rt.copy_bytes(socket.scratch, connection.unsent[connection.sent_count..], count)
+        let sent = call_windows(send, socket.handle, socket.scratch, count, 0) & 0xffffffff
+        if sent == 0xffffffff && socket.blocked() { return }
+        if sent == 0 || sent == 0xffffffff { connection.can_send = false; break }
+        connection.sent_count += sent
+    }
+    connection.sent_count = 0
+    connection.unsent.clear()
+}
+
+// WSAPOLLFD on x64 is a socket and two 16-bit flags, padded to 16 bytes.
+fn win_wait_for_input(files: [i32], milliseconds: u64) -> bool needs { Rt } {
+    if files.is_empty() { return false }
+    let api = windows_system_library("ws2_32.dll")
+    if api == 0 { return false }
+    defer release_windows_library(api)
+    let entries = allocate_memory(files.len() * 16)
+    defer Rt.free_memory(entries)
+    for i in 0..files.len() {
+        set_word_at(entries + i * 16, files[i].to_u64())
+        set_half_word_at(entries + i * 16 + 8, 0x0100)
+    }
+    let count = call_windows(Rt.win_find_in_library(api, c"WSAPoll"), entries, files.len(), milliseconds) & 0xffffffff
+    count > 0 && count != 0xffffffff
+}
