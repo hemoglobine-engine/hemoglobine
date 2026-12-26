@@ -81,6 +81,10 @@ struct Solver {
     dampings: Vec<(f32, f32)>
     awake: Vec<u64> = []
     contacts: Vec<Contact> = []
+    contact_colors: ConstraintColors = ConstraintColors {}
+    joint_colors: ConstraintColors = ConstraintColors {}
+    results: Vec<ConstraintResult> = []
+    width: u64 = 1
     joints: Vec<JointWork> = []
     priv heads: Vec<u32> = []
     priv previous_contacts: Vec<Contact> = []
@@ -198,7 +202,22 @@ fn Softness.new(frequency: f32, damping_ratio: f32, seconds: f32) -> Softness {
     Softness { bias_rate: speed / damping, mass_scale: stiffness / (1.0 + stiffness), impulse_scale: 1.0 / (1.0 + stiffness) }
 }
 
-fn Solver.run(mut solver: Solver, config: Config, seconds: f32) {
+fn Solver.run(mut solver: Solver, config: Config, seconds: f32) needs { std.tasks.Tasks } {
+    solver.width = std.num.max(1, std.tasks.Tasks.width())
+    let share_contacts = solver.width > 1 && solver.contacts.len() >= 2 * CONTACTS_PER_TASK
+    solver.contact_colors.begin(if share_contacts { solver.motions.len() } else { 0 })
+    if share_contacts {
+        for point in solver.contacts { solver.contact_colors.add(point.first, point.second) }
+        solver.contact_colors.finish()
+    }
+    let share_joints = solver.width > 1 && solver.joints.len() >= 2 * JOINTS_PER_TASK
+    solver.joint_colors.begin(if share_joints { solver.motions.len() } else { 0 })
+    if share_joints {
+        for joint in solver.joints { solver.joint_colors.add(joint.first, joint.second) }
+        solver.joint_colors.finish()
+    }
+    let widest = std.num.max(solver.contact_colors.widest, solver.joint_colors.widest)
+    while solver.results.len() < widest { solver.results.push(ConstraintResult {}) }
     let substep = seconds / config.substep_count.to_f32()
     let frequency = std.f32.min(config.contact_frequency, 0.25 / substep)
     let body_softness = Softness.new(frequency, config.contact_damping_ratio, substep)
@@ -263,19 +282,75 @@ priv fn Solver.move_bodies(mut solver: Solver, substep: f32) {
     }
 }
 
-priv fn Solver.solve(mut solver: Solver, config: Config, body_softness: Softness, world_softness: Softness, substep: f32, pushes_out: bool) {
-    for i in 0..solver.contacts.len() {
-        let contact = solver.contacts[i]
-        let first = solver.motions[contact.first]
-        let second = solver.motions[contact.second]
-        let softness = if first.inverse_mass == 0.0 { world_softness } else { body_softness }
-        contact.solve_normal(mut first, mut second, config, softness, substep, pushes_out)
-        contact.solve_friction(mut first, mut second)
-        if pushes_out && contact.rolling_resistance > 0.0 { contact.resist_rolling(mut first, mut second) }
-        solver.contacts[i] = contact
-        if contact.first != WORLD { solver.motions[contact.first] = first }
-        solver.motions[contact.second] = second
+@derive(Copy) priv struct Sweep {
+    config: Config
+    body_softness: Softness
+    world_softness: Softness
+    substep: f32
+    pushes_out: bool
+}
+
+priv fn Contact.solve_pair(mut contact: Contact, mut first: Motion, mut second: Motion, sweep: Sweep) {
+    let softness = if first.inverse_mass == 0.0 { sweep.world_softness } else { sweep.body_softness }
+    contact.solve_normal(mut first, mut second, sweep.config, softness, sweep.substep, sweep.pushes_out)
+    contact.solve_friction(mut first, mut second)
+    if sweep.pushes_out && contact.rolling_resistance > 0.0 { contact.resist_rolling(mut first, mut second) }
+}
+
+priv fn Solver.solve_contact(mut solver: Solver, i: u64, sweep: Sweep) {
+    let contact = solver.contacts[i]
+    let first = solver.motions[contact.first]
+    let second = solver.motions[contact.second]
+    contact.solve_pair(mut first, mut second, sweep)
+    solver.contacts[i] = contact
+    if contact.first != WORLD { solver.motions[contact.first] = first }
+    solver.motions[contact.second] = second
+}
+
+priv fn Solver.solve(mut solver: Solver, config: Config, body_softness: Softness, world_softness: Softness, substep: f32, pushes_out: bool) needs { std.tasks.Tasks } {
+    let sweep = Sweep { config, body_softness, world_softness, substep, pushes_out }
+    if solver.contact_colors.widest < 2 * CONTACTS_PER_TASK {
+        for i in 0..solver.contacts.len() { solver.solve_contact(i, sweep) }
+        return
     }
+    for color in 0..solver.contact_colors.ends.len() {
+        let (start, end) = solver.contact_colors.range(color)
+        let count = end - start
+        if count < 2 * CONTACTS_PER_TASK {
+            for place in start..end { solver.solve_contact(solver.contact_colors.order[place], sweep) }
+            continue
+        }
+        let chunk = constraint_chunk(count, CONTACTS_PER_TASK, solver.width)
+        solve_contacts(solver.contacts, solver.motions, solver.contact_colors.order[start..end], mut solver.results[0..count], chunk, sweep)
+        for place in 0..count {
+            let i = solver.contact_colors.order[start + place]
+            let first = solver.contacts[i].first
+            let second = solver.contacts[i].second
+            if first != WORLD { solver.motions[first] = solver.results[place].first }
+            solver.motions[second] = solver.results[place].second
+            solver.contacts[i].normal_impulse = solver.results[place].impulses[0]
+            solver.contacts[i].tangent_impulse = solver.results[place].impulses[1]
+            solver.contacts[i].bitangent_impulse = solver.results[place].impulses[2]
+            solver.contacts[i].peak_impulse = solver.results[place].impulses[3]
+        }
+    }
+}
+
+priv fn solve_contacts(contacts: [Contact], motions: [Motion], order: [u64], mut results: [ConstraintResult], chunk: u64, sweep: Sweep) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut results, chunk, { index, mut output =>
+        for i in 0..output.len() {
+            let contact = contacts[order[index * chunk + i]]
+            let first = motions[contact.first]
+            let second = motions[contact.second]
+            contact.solve_pair(mut first, mut second, sweep)
+            output[i].first = first
+            output[i].second = second
+            output[i].impulses[0] = contact.normal_impulse
+            output[i].impulses[1] = contact.tangent_impulse
+            output[i].impulses[2] = contact.bitangent_impulse
+            output[i].impulses[3] = contact.peak_impulse
+        }
+    })
 }
 
 priv fn Contact.relative_velocity(contact: Contact, first: Motion, second: Motion) -> math.Vec3 { second.velocity_at(contact.second_offset).sub(first.velocity_at(contact.first_offset)) }

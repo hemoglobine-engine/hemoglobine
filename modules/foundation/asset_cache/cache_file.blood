@@ -1,22 +1,7 @@
 namespace asset_cache
 
-pub shareable extern service Pages {
-    fn open(c_str: std.ffi.CStr, flags: i32) -> i32 = "open"
-    fn shut(fd: i32) -> i32 = "close"
-    fn size(fd: i32, bytes: i64) -> i32 = "ftruncate"
-    fn seek(fd: i32, at: i64, whence: i32) -> i64 = "lseek"
-    fn flush(fd: i32) -> i32 = "fsync"
-    fn lock(fd: i32, how: i32) -> i32 = "flock"
-    fn map(at: u64, bytes: u64, may: i32, how: i32, fd: i32, from: i64) -> u64 = "mmap"
-    fn at_f32(@ptr mut of: [f32], @ptr none: [u8], n: u64) -> u64 = "memcpy"
-    fn at_u32(@ptr mut of: [u32], @ptr none: [u8], n: u64) -> u64 = "memcpy"
-    fn at_u8(@ptr mut of: [u8], @ptr none: [u8], n: u64) -> u64 = "memcpy"
-    fn stir_f32(@ptr mut of: [f32], n: u64, what: i32) -> i32 = "madvise"
-    fn stir_u32(@ptr mut of: [u32], n: u64, what: i32) -> i32 = "madvise"
-    fn stir_u8(@ptr mut of: [u8], n: u64, what: i32) -> i32 = "madvise"
-    fn get(fd: i32, into: u64, bytes: u64, at: i64) -> i64 = "pread"
-    fn put(fd: i32, from: u64, bytes: u64, at: i64) -> i64 = "pwrite"
-}
+// Callers provide only the cache capability, independent of the display or audio.
+pub bundle Pages = { platform.CachePages }
 
 pub const PAGE_SIZE: u64 = 16384
 priv const MIN_MAPPED_SIZE: u64 = 1 << 20
@@ -27,11 +12,9 @@ priv const HEADER_SIZE: u64 = 65536
 priv const FIRST_ENTRY_OFFSET: u64 = 48
 priv const MAX_NAME_LENGTH: u64 = 32
 priv const ENTRY_SIZE: u64 = 56
-priv const PROT_READ_WRITE: i32 = 3
 priv const MAP_SHARED_FIXED: i32 = 0x11
 priv const MAP_PRIVATE_FIXED: i32 = 0x12
 priv const MAP_ANONYMOUS_FIXED: i32 = 0x1012
-priv const SEEK_END: i32 = 2
 
 pub struct CacheError { pub message: str }
 
@@ -45,7 +28,7 @@ struct Entry { name: str, kind: EntryKind, offset: u64, count: u64 }
 pub struct CacheFile {
     pub path: str
     priv key: [u8; 32]
-    priv fd: i32
+    priv fd: u64
     priv end_offset: u64
     priv entries: Vec<Entry>
     priv committed_count: u64
@@ -59,21 +42,14 @@ pub fn CacheFile.log_step(mut cache: CacheFile, name: str) needs { std.sys.Clock
     cache.last_step_time = now
 }
 
-priv fn open_file(path: str) -> i32 needs { Pages } {
-    provide { std.mem.Arena } {
-        let name = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return -1 }
-        Pages.open(name, 2)
-    }
-}
-
 pub fn open(path: str, key: [u8; 32]) -> CacheFile needs { Pages, std.sys.Fs } fails { CacheError, std.sys.IoError } {
     for tries in 0..2 {
         if std.sys.Fs.exists(path)? {
-            let fd = open_file(path)
-            if fd < 0 { fail CacheError { message: "$path does not open" } }
+            let fd = platform.cache_open(path)
+            if fd == std.u64.MAX { fail CacheError { message: "$path does not open" } }
             let depot = CacheFile { path: path.clone(), key, fd, end_offset: HEADER_SIZE, entries: [], committed_count: 0 }
             if depot.read_header() { return depot }
-            let _ = Pages.shut(fd)
+            platform.cache_close(fd)
             if tries > 0 { break }
         }
         let head = std.bytes.Bytes.with_capacity(HEADER_SIZE)
@@ -88,11 +64,14 @@ pub fn open(path: str, key: [u8; 32]) -> CacheFile needs { Pages, std.sys.Fs } f
     fail CacheError { message: "$path does not keep what is written to it" }
 }
 
+// Close after the last read or commit. Mapped arrays keep their pages until their own release.
+pub fn CacheFile.close(move cache: CacheFile) needs { Pages } { platform.cache_close(cache.fd) }
+
 priv fn CacheFile.read_header(mut cache: CacheFile) -> bool needs { Pages } {
     let head: Vec<u8> = Vec.filled(HEADER_SIZE, 0)
     let none: Vec<u8> = [0]
-    if Pages.get(cache.fd, Pages.at_u8(mut head, none, 0), HEADER_SIZE, 0) != HEADER_SIZE.to_i64() { return false }
-    let _ = Pages.stir_u8(mut head, 0, 0)
+    if platform.cache_transfer(cache.fd, platform.CachePages.at_u8(mut head, none, 0), HEADER_SIZE, 0, false) != HEADER_SIZE.to_i64() { return false }
+    platform.cache_sync_u8(mut head)
     if std.bytes.load_u32_le(head, 0) != MAGIC || std.bytes.load_u32_le(head, 4) != FORMAT_VERSION { return false }
     for i in 0..32 { if head[8 + i] != cache.key[i] { return false } }
     let count = std.bytes.load_u32_le(head, 40).to_u64()
@@ -112,7 +91,7 @@ priv fn CacheFile.read_header(mut cache: CacheFile) -> bool needs { Pages } {
         if kind == .Group { cache.end_offset = std.num.max(cache.end_offset, part.offset) }
         cache.entries.push(part)
     }
-    if cache.end_offset > MAX_FILE_SIZE || Pages.seek(cache.fd, 0, SEEK_END) < cache.end_offset.to_i64() { return false }
+    if cache.end_offset > MAX_FILE_SIZE || platform.cache_size(cache.fd) < cache.end_offset.to_i64() { return false }
     cache.committed_count = cache.entries.len()
     true
 }
@@ -125,13 +104,13 @@ pub fn CacheFile.has_group(cache: CacheFile, group: str) -> bool {
 pub fn CacheFile.begin_group(mut cache: CacheFile, group: str) -> bool needs { Pages } {
     assert group.len() < MAX_NAME_LENGTH
     if cache.has_group(group) { return false }
-    let _ = Pages.lock(cache.fd, 2)
+    assert platform.cache_lock(cache.fd, true)
     assert cache.read_header()
     if !cache.has_group(group) {
-        assert Pages.size(cache.fd, cache.end_offset.to_i64()) == 0
+        assert platform.cache_resize(cache.fd, cache.end_offset)
         return true
     }
-    let _ = Pages.lock(cache.fd, 8)
+    assert platform.cache_lock(cache.fd, false)
     false
 }
 
@@ -150,16 +129,16 @@ pub fn CacheFile.commit_group(mut cache: CacheFile, group: str) needs { Pages } 
         all.push_u32_le(0)
     }
     assert all.len() + 40 <= HEADER_SIZE
-    assert Pages.flush(cache.fd) == 0
+    assert platform.cache_flush(cache.fd)
     let v = std.bytes.Bytes.into_vec(move all)
     let none: Vec<u8> = [0]
-    let _ = Pages.stir_u8(mut v, 0, 0)
+    platform.cache_sync_u8(mut v)
     let long = v.len()
-    assert Pages.put(cache.fd, Pages.at_u8(mut v, none, 0), long, 40) == long.to_i64()
-    let _ = Pages.stir_u8(mut v, 0, 0)
-    let _ = Pages.flush(cache.fd)
+    assert platform.cache_transfer(cache.fd, platform.CachePages.at_u8(mut v, none, 0), long, 40, true) == long.to_i64()
+    platform.cache_sync_u8(mut v)
+    assert platform.cache_flush(cache.fd)
     cache.committed_count = cache.entries.len()
-    let _ = Pages.lock(cache.fd, 8)
+    assert platform.cache_lock(cache.fd, false)
 }
 
 // The key given to `open` must change with the code that saves the entries.
@@ -181,9 +160,9 @@ priv fn CacheFile.map_new_entry(mut cache: CacheFile, name: str, kind: EntryKind
     if can_map(at, bytes) { assert cache.try_map(at, bytes, from, MAP_SHARED_FIXED) }
 }
 
-priv fn can_map(at: u64, bytes: u64) -> bool { bytes >= MIN_MAPPED_SIZE && at % PAGE_SIZE == 0 }
+priv fn can_map(at: u64, bytes: u64) -> bool { platform.supports_cache_mapping() && bytes >= MIN_MAPPED_SIZE && at % PAGE_SIZE == 0 }
 priv fn round_up_to_page(bytes: u64) -> u64 { (bytes + PAGE_SIZE - 1) / PAGE_SIZE * PAGE_SIZE }
-priv fn try_map_zeroed(at: u64, bytes: u64) -> bool needs { Pages } { can_map(at, bytes) && Pages.map(at, round_up_to_page(bytes), PROT_READ_WRITE, MAP_ANONYMOUS_FIXED, -1, 0) == at }
+priv fn try_map_zeroed(at: u64, bytes: u64) -> bool needs { Pages } { can_map(at, bytes) && platform.cache_map(at, round_up_to_page(bytes), std.u64.MAX, 0, MAP_ANONYMOUS_FIXED) }
 
 priv fn CacheFile.allocate_entry(mut cache: CacheFile, name: str, kind: EntryKind, n: u64) -> u64 needs { Pages } {
     assert name.len() < MAX_NAME_LENGTH
@@ -191,19 +170,19 @@ priv fn CacheFile.allocate_entry(mut cache: CacheFile, name: str, kind: EntryKin
     cache.end_offset = round_up_to_page(at + n * kind.element_size())
     cache.entries.push(Entry { name: name.clone(), kind, offset: at, count: n })
     assert cache.end_offset <= MAX_FILE_SIZE
-    assert Pages.size(cache.fd, cache.end_offset.to_i64()) == 0
+    assert platform.cache_resize(cache.fd, cache.end_offset)
     at
 }
 
 priv fn CacheFile.try_map(cache: CacheFile, at: u64, bytes: u64, from: u64, how: i32) -> bool needs { Pages } {
-    can_map(at, bytes) && Pages.map(at, round_up_to_page(bytes), PROT_READ_WRITE, how, cache.fd, from.to_i64()) == at
+    can_map(at, bytes) && platform.cache_map(at, round_up_to_page(bytes), cache.fd, from, how)
 }
 
 priv fn CacheFile.copy_bytes(cache: CacheFile, at: u64, bytes: u64, from: u64, out: bool) -> bool needs { Pages } {
     let done: u64 = 0
     while done < bytes {
         let n = std.num.min(bytes - done, 1 << 30)
-        let k = if out { Pages.put(cache.fd, at + done, n, (from + done).to_i64()) } else { Pages.get(cache.fd, at + done, n, (from + done).to_i64()) }
+        let k = platform.cache_transfer(cache.fd, at + done, n, from + done, out)
         if k <= 0 { return false }
         done += k.to_u64()
     }
@@ -226,69 +205,69 @@ priv fn CacheFile.load_into(cache: CacheFile, name: str, kind: EntryKind, at: u6
 pub fn CacheFile.create_f32(mut cache: CacheFile, name: str, n: u64) -> Vec<f32> needs { Pages } {
     let v: Vec<f32> = Vec.filled(n, 0.0)
     let none: Vec<u8> = [0]
-    cache.map_new_entry(name, .F32, Pages.at_f32(mut v, none, 0), n)
-    let _ = Pages.stir_f32(mut v, 0, 0)
+    cache.map_new_entry(name, .F32, platform.CachePages.at_f32(mut v, none, 0), n)
+    platform.cache_sync_f32(mut v)
     v
 }
 pub fn CacheFile.finish_f32(mut cache: CacheFile, name: str, move v: Vec<f32>, n: u64) needs { Pages } {
     let none: Vec<u8> = [0]
-    let _ = Pages.stir_f32(mut v, 0, 0)
-    let at = Pages.at_f32(mut v, none, 0)
+    platform.cache_sync_f32(mut v)
+    let at = platform.CachePages.at_f32(mut v, none, 0)
     cache.write_back(name, .F32, at, v.len(), n)
-    let _ = Pages.stir_f32(mut v, 0, 0)
+    platform.cache_sync_f32(mut v)
 }
 pub fn CacheFile.load_f32(cache: CacheFile, name: str) -> Vec<f32> needs { Pages } {
     let v: Vec<f32> = Vec.filled(cache.element_count(name, .F32), 0.0)
     if v.len() == 0 { return v }
     let none: Vec<u8> = [0]
-    cache.load_into(name, .F32, Pages.at_f32(mut v, none, 0))
-    let _ = Pages.stir_f32(mut v, 0, 0)
+    cache.load_into(name, .F32, platform.CachePages.at_f32(mut v, none, 0))
+    platform.cache_sync_f32(mut v)
     v
 }
 
 pub fn CacheFile.create_u32(mut cache: CacheFile, name: str, n: u64) -> Vec<u32> needs { Pages } {
     let v: Vec<u32> = Vec.filled(n, 0)
     let none: Vec<u8> = [0]
-    cache.map_new_entry(name, .U32, Pages.at_u32(mut v, none, 0), n)
-    let _ = Pages.stir_u32(mut v, 0, 0)
+    cache.map_new_entry(name, .U32, platform.CachePages.at_u32(mut v, none, 0), n)
+    platform.cache_sync_u32(mut v)
     v
 }
 pub fn CacheFile.finish_u32(mut cache: CacheFile, name: str, move v: Vec<u32>, n: u64) needs { Pages } {
     let none: Vec<u8> = [0]
-    let _ = Pages.stir_u32(mut v, 0, 0)
-    let at = Pages.at_u32(mut v, none, 0)
+    platform.cache_sync_u32(mut v)
+    let at = platform.CachePages.at_u32(mut v, none, 0)
     cache.write_back(name, .U32, at, v.len(), n)
-    let _ = Pages.stir_u32(mut v, 0, 0)
+    platform.cache_sync_u32(mut v)
 }
 pub fn CacheFile.load_u32(cache: CacheFile, name: str) -> Vec<u32> needs { Pages } {
     let v: Vec<u32> = Vec.filled(cache.element_count(name, .U32), 0)
     if v.len() == 0 { return v }
     let none: Vec<u8> = [0]
-    cache.load_into(name, .U32, Pages.at_u32(mut v, none, 0))
-    let _ = Pages.stir_u32(mut v, 0, 0)
+    cache.load_into(name, .U32, platform.CachePages.at_u32(mut v, none, 0))
+    platform.cache_sync_u32(mut v)
     v
 }
 
 pub fn CacheFile.create_u8(mut cache: CacheFile, name: str, n: u64) -> Vec<u8> needs { Pages } {
     let v: Vec<u8> = Vec.filled(n, 0)
     let none: Vec<u8> = [0]
-    cache.map_new_entry(name, .U8, Pages.at_u8(mut v, none, 0), n)
-    let _ = Pages.stir_u8(mut v, 0, 0)
+    cache.map_new_entry(name, .U8, platform.CachePages.at_u8(mut v, none, 0), n)
+    platform.cache_sync_u8(mut v)
     v
 }
 pub fn CacheFile.finish_u8(mut cache: CacheFile, name: str, move v: Vec<u8>, n: u64) needs { Pages } {
     let none: Vec<u8> = [0]
-    let _ = Pages.stir_u8(mut v, 0, 0)
-    let at = Pages.at_u8(mut v, none, 0)
+    platform.cache_sync_u8(mut v)
+    let at = platform.CachePages.at_u8(mut v, none, 0)
     cache.write_back(name, .U8, at, v.len(), n)
-    let _ = Pages.stir_u8(mut v, 0, 0)
+    platform.cache_sync_u8(mut v)
 }
 pub fn CacheFile.load_u8(cache: CacheFile, name: str) -> Vec<u8> needs { Pages } {
     let v: Vec<u8> = Vec.filled(cache.element_count(name, .U8), 0)
     if v.len() == 0 { return v }
     let none: Vec<u8> = [0]
-    cache.load_into(name, .U8, Pages.at_u8(mut v, none, 0))
-    let _ = Pages.stir_u8(mut v, 0, 0)
+    cache.load_into(name, .U8, platform.CachePages.at_u8(mut v, none, 0))
+    platform.cache_sync_u8(mut v)
     v
 }
 
@@ -318,28 +297,28 @@ pub fn CacheFile.append_u32(mut cache: CacheFile, mut v: Vec<u32>) needs { Pages
     if v.len() == 0 { return }
     let last = cache.entries.len() - 1
     let none: Vec<u8> = [0]
-    let _ = Pages.stir_u32(mut v, 0, 0)
-    assert cache.copy_bytes(Pages.at_u32(mut v, none, 0), v.len() * 4, cache.entries[last].offset + cache.entries[last].count * 4, true)
-    let _ = Pages.stir_u32(mut v, 0, 0)
+    platform.cache_sync_u32(mut v)
+    assert cache.copy_bytes(platform.CachePages.at_u32(mut v, none, 0), v.len() * 4, cache.entries[last].offset + cache.entries[last].count * 4, true)
+    platform.cache_sync_u32(mut v)
     cache.entries[last].count += v.len()
 }
 pub fn CacheFile.end_append(mut cache: CacheFile) -> u64 needs { Pages } {
     let last = cache.entries.len() - 1
     let n = cache.entries[last].count
     cache.end_offset = round_up_to_page(cache.entries[last].offset + n * 4)
-    assert Pages.size(cache.fd, cache.end_offset.to_i64()) == 0
+    assert platform.cache_resize(cache.fd, cache.end_offset)
     n
 }
 
 pub fn clear_u32(mut v: Vec<u32>) needs { Pages } {
     let none: Vec<u8> = [0]
-    let at = Pages.at_u32(mut v, none, 0)
+    let at = platform.CachePages.at_u32(mut v, none, 0)
     if !try_map_zeroed(at, v.len() * 4) { for x in mut v { x = 0 } }
-    let _ = Pages.stir_u32(mut v, 0, 0)
+    platform.cache_sync_u32(mut v)
 }
 pub fn clear_f32(mut v: Vec<f32>) needs { Pages } {
     let none: Vec<u8> = [0]
-    let at = Pages.at_f32(mut v, none, 0)
+    let at = platform.CachePages.at_f32(mut v, none, 0)
     if !try_map_zeroed(at, v.len() * 4) { for x in mut v { x = 0.0 } }
-    let _ = Pages.stir_f32(mut v, 0, 0)
+    platform.cache_sync_f32(mut v)
 }

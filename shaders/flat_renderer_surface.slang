@@ -1,6 +1,7 @@
-// What a surface is: what solid things write into the targets, and what the light reads from them. flat_renderer_surface.metal holds the same for the shaders in Metal: change both.
+// What a surface is: what solid things write into the targets, and what the light reads from them.
 #include "camera.slang"
 
+// The alpha of the normal carries sunlight through a leaf. All other surfaces write zero.
 // `material` holds the occlusion, the roughness, the metallic part and the flags, and `motion` is what `screen_motion` gives. A flag says that something of it is set.
 // Without a flag everything is as in the first two targets: the light takes the shine from the alpha of `tint`, and the point has moved only because the camera has. The cleared targets say the same, for people, who write only the first two. `SURFACE_STANDS_STILL` says that surely nothing but the camera has moved. People never have it, so the antialiasing knows them.
 struct SurfaceOutput { float4 normal : SV_Target0; float4 tint : SV_Target1; float4 material : SV_Target2; float2 motion : SV_Target3; };

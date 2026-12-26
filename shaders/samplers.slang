@@ -5,6 +5,7 @@
 [[vk::binding(11, 2)]] SamplerState mip_sampler_slot : register(s11);
 [[vk::binding(12, 2)]] SamplerState sharp_sampler_slot : register(s12);
 [[vk::binding(13, 2)]] SamplerState repeating_sampler_slot : register(s13);
+[[vk::binding(14, 2)]] SamplerState tile_sampler_slot : register(s14);
 
 // The share of the four texels around `place` that are not nearer to the light than `depth`.
 [ForceInline] float compare_depth(DepthTexture2D depth_map, float2 place, float depth) {
@@ -13,6 +14,15 @@
         __requirePrelude("constexpr sampler shadow_sampler(filter::linear, address::clamp_to_edge, compare_func::greater_equal);");
         __intrinsic_asm "$0.sample_compare(shadow_sampler, $1, $2)";
     default: return depth_map.SampleCmpLevelZero(shadow_sampler_slot, place, depth);
+    }
+}
+
+[ForceInline] float4 gather_heights(Texture2D<float4> heights, float2 uv) {
+    __target_switch {
+    case metal:
+        __requirePrelude("constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);");
+        __intrinsic_asm "$0.gather(nearest_sampler, $1)";
+    default: return heights.GatherRed(nearest_sampler_slot, uv);
     }
 }
 
@@ -99,5 +109,78 @@
         __requirePrelude("constexpr sampler repeating_sampler(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(8));");
         __intrinsic_asm "$0.sample(repeating_sampler, $1, bias($2))";
     default: return image.SampleBias(repeating_sampler_slot, place, bias);
+    }
+}
+
+// The atlas stores pixel coordinates. Preserve the Metal pixel samplers and normalize for the Vulkan samplers.
+// Each Metal intrinsic needs its own helper because it replaces the entire function.
+[ForceInline] float glyph_nearest(Texture2D<float4> atlas, float2 pixel) {
+    __target_switch {
+    case metal:
+        __requirePrelude("constexpr sampler nearest_glyph_sampler(coord::pixel, filter::nearest);");
+        __intrinsic_asm "$0.sample(nearest_glyph_sampler, $1).r";
+    default:
+        uint width, height;
+        atlas.GetDimensions(width, height);
+        return atlas.SampleLevel(nearest_sampler_slot, pixel / float2(width, height), 0).r;
+    }
+}
+
+[ForceInline] float glyph_linear(Texture2D<float4> atlas, float2 pixel) {
+    __target_switch {
+    case metal:
+        __requirePrelude("constexpr sampler linear_glyph_sampler(coord::pixel, filter::linear);");
+        __intrinsic_asm "$0.sample(linear_glyph_sampler, $1).r";
+    default:
+        uint width, height;
+        atlas.GetDimensions(width, height);
+        return atlas.SampleLevel(linear_sampler_slot, pixel / float2(width, height), 0).r;
+    }
+}
+
+// Pictures with implicit derivatives. The grain uses only the first mip level.
+[ForceInline] float4 sample_image(Texture2D<float4> image, float2 uv) {
+    __target_switch {
+    case metal:
+        __requirePrelude("constexpr sampler mip_sampler(filter::linear, mip_filter::linear, address::clamp_to_edge);");
+        __intrinsic_asm "$0.sample(mip_sampler, $1)";
+    default: return image.Sample(mip_sampler_slot, uv);
+    }
+}
+
+[ForceInline] float4 sample_tile(Texture2D<float4> image, float2 uv) {
+    __target_switch {
+    case metal:
+        __requirePrelude("constexpr sampler tile_sampler(filter::linear, mip_filter::linear, address::repeat);");
+        __intrinsic_asm "$0.sample(tile_sampler, $1)";
+    default: return image.Sample(tile_sampler_slot, uv);
+    }
+}
+
+[ForceInline] float4 sample_grain(Texture2D<float4> image, float2 uv) {
+    __target_switch {
+    case metal:
+        __requirePrelude("constexpr sampler repeat_sampler(filter::linear, address::repeat);");
+        __intrinsic_asm "$0.sample(repeat_sampler, $1)";
+    default: return image.SampleLevel(tile_sampler_slot, uv, 0);
+    }
+}
+
+// Explicit gradients keep the mip level stable across the edge of a painted layer.
+[ForceInline] float4 sample_tiled_gradient(Texture2D<float4> image, float2 uv, float2 step_x, float2 step_y) {
+    __target_switch {
+    case metal:
+        __requirePrelude("constexpr sampler repeating_sampler(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(8));");
+        __intrinsic_asm "$0.sample(repeating_sampler, $1, gradient2d($2, $3))";
+    default: return image.SampleGrad(repeating_sampler_slot, uv, step_x, step_y);
+    }
+}
+
+[ForceInline] float4 sample_tile_base(Texture2D<float4> image, float2 uv) {
+    __target_switch {
+    case metal:
+        __requirePrelude("constexpr sampler tile_sampler(filter::linear, mip_filter::linear, address::repeat);");
+        __intrinsic_asm "$0.sample(tile_sampler, $1, level(0.0))";
+    default: return image.SampleLevel(tile_sampler_slot, uv, 0);
     }
 }

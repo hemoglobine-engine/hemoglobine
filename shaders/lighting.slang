@@ -1,4 +1,3 @@
-// lighting.metal holds the same for the shaders in Metal: change both.
 #include "samplers.slang"
 
 // The number of the list for a point of the picture. `place` goes from 0 to 1 to the right and down, and modules/rendering/lighting/clusters.blood makes the lists.

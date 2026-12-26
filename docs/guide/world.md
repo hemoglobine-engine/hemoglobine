@@ -149,8 +149,18 @@ app.present_scene(mut runner, move context, move scene_pass)
 - `Grass` keeps chunks near the camera, up to 46 m away. Call `reset` after a change of the ground.
 - With a `Lake`, set `ground_view.Config.has_flat_water` to `false`.
 - Rain and snow fall only where the sky is open, up to about 16 m from `focus_point`. Under a roof the ground stays dry.
-- `App.begin_surface_pass` is for solid things that are no models. A pipeline for it needs `flat_renderer.SURFACE_COLOR_FORMATS` and `SCENE_DEPTH_FORMAT`, and its shader includes `flat_renderer_surface.slang`, or `flat_renderer_surface.metal` if it is written in Metal. `surface_output` is for what stands still. `moving_surface_output` also takes the movement on the screen, which `screen_motion` gives.
+- `App.begin_surface_pass` is for solid things that are no models. A pipeline for it needs `flat_renderer.SURFACE_COLOR_FORMATS` and `SCENE_DEPTH_FORMAT`, and its shader includes `flat_renderer_surface.slang`. `surface_output` is for what stands still. `moving_surface_output` also takes the movement on the screen, which `screen_motion` gives.
 - `samples/forest` shows all of this.
+
+### Refractive lakes
+
+`samples/forest` accepts `--waves` for a spectral water surface. A game adds `water_waves` and `water_view.wave_shader_header()` beside its existing lake shader and header, then creates `water_view.Waves.new(gpu, shaders)?` once.
+
+After `app.begin_scene` and before opening any surface or shadow pass, call `wave_field.update(context.frame, mut app.renderer, wind)`. This records the row and column transforms and derives normals and curvature. The renderer shares the color copy with temporal antialiasing and saves a matching depth copy. In the scene pass use `lake.draw_waves(wave_field, pass, app.renderer, wind, rain)`. Multiple lakes can use one field per frame.
+
+`water.WaveStyle` sets the tile size, strength, full wind speed in metres per second and seed. Wind is a direction scaled from zero to one. `LakeStyle.absorption` sets relative losses in red, green and blue at `clear_depth`. `foam` and `caustics` scale the shallow-water effects. Refraction uses the opaque scene visible on screen. It falls back to the original pixel near screen edges and foreground objects. The shoreline comes from the lake mesh. River flow marks use their existing paths.
+
+For buoyancy use `water.WaveField.new(level, wind, flow, style)` and pass the same style, wind and time in seconds as the renderer. Call `field.set_wind(wind)` when the wind changes. Inside the water body, `field.sample(point, seconds)` returns absolute height, normal and water velocity including the base flow. It evaluates the 48 longest square-grid modes without GPU readback. Ripples, the shore fade and higher frequencies are visual only.
 
 `ground_view` makes its whole mesh at the load, which is good for a few hundred metres. A ground of several kilometres takes `landscape_view.LandscapeGround`, which loads the heights near the camera:
 
@@ -161,7 +171,7 @@ ground.update(app.renderer.gpu, context.frame, terrain, app.renderer.view)   // 
 ground.draw(surface_pass.pass, app.renderer.view)
 ```
 
-- `terrain` is a `landscape.Terrain` that starts at x 0 and z 0. `cache_key` must change with the heights.
+- `terrain` is a `landscape.Terrain` in world coordinates. Its origin is the x and z of the first sample and may be negative. Pass the camera and the sun view unchanged. `cache_key` must change with the heights, extent or origin. The separate `Terrain.build_backdrop` generator still requires a zero origin.
 - The config needs the shader file `landscape_ground` and the header `landscape_view.shader_header()`, and `main` provides `asset_cache.Pages` too.
 - The hills cast shadows when the game draws them into the shadow maps of the sun. There are four, one for each distance from the camera, and each has a pass of its own. `Scene.ground_heights` tells the renderer where the ground is, so that the maps fit it:
 
@@ -181,6 +191,26 @@ let surface_pass = app.draw_surfaces(context.frame, move shadow_pass)
 - A map stays as it is until the camera has moved far enough, the sun has moved, or a still model has changed. `begin_cascade` gives a pass only for a map that is drawn again. So the game draws only still things there. When one of them changes that only the game knows, it calls `app.renderer.renew_shadows()`.
 - The shadows reach 100 metres from the camera, or 1.6 times the distance from the camera to the focus point if that is more, up to 420. `app.renderer.shadow_distance` sets another distance. `ground_heights_near` takes the same number.
 - `samples/mountains` shows all of this on a ground of two kilometres.
+
+### Paint the ground
+
+`samples/mountains` accepts `--materials` to add four [CC0 terrain sets](../../assets/terrain/SOURCE.md). Its `materials.blood` builds a weight map on the worker pool. Without the flag the sample keeps its original ground.
+
+Load up to four `landscape_view.GroundMaterial` layers with `GroundMaterial.load(gpu, folder, name, meters_per_tile)`, then call `ground.set_materials(gpu, move layers, width, height, weights)?` before a frame. The ground takes ownership of the textures. `ground.clear_materials()` releases them and returns to the original colors. At level replacement, `ground.free()` releases the patch buffers, sparse texture heaps, color texture and any paint layers.
+
+Each pixel has four bytes in red, green, blue, alpha order, one per layer. Rows run along x and increase toward positive z over the terrain extent. Zero leaves the original ground visible. Partial coverage fades to the original color. To repaint a rectangle, call `ground.update_weights(x, y, width, height, weights)?` with tightly packed rows before `ground.update`. Several edits share one upload in the next frame.
+
+The shader uses displacement to blend the boundaries, projects the maps from three sides on cliffs and fades detail with distance. The same sky exposure, wetness and snow applied to other materials reach these layers too.
+
+### Stream a forest
+
+Use `--trees` in `samples/mountains` for 122,880 trees on the same height field. `--materials` can be combined with it. The example stores the tree rows and bounds in the level cache. When placements change, change the group name or cache key.
+
+Add `canopy` to the shader files and include `plants_view.shader_header()`, `weather_view.shader_header()` and `plants_view.canopy_shader_header()`. Give `TreeRenderer.new` one height in metres per variant and bounds large enough for the tallest and widest tree including its sway. Even variants have a rounded crown and odd ones taper.
+
+Call `Canopy.update` once per frame after setting the camera. This prepares the visible list and the wind of two frames. Call `Canopy.draw` in the surface pass. Nearby trees have three masked cards. The side cards taper to zero near `CanopyStyle.impostor_distance`, leaving one camera-facing impostor. Wind bends the cards and writes motion for antialiasing.
+
+For each open sun cascade, call `TreeRenderer.update_shadow_casters` and draw the same mask with `.Shadow` and the cascade index. The shadow uses the rest pose because the sun reuses its maps. Call `renew_shadows` after felling or regrowing a tree.
 
 ### A large ground behind a loading page
 

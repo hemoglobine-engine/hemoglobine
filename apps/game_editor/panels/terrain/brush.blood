@@ -1,0 +1,113 @@
+namespace game_editor
+
+// Each stroke records just the tiles it reaches. Undo and redo exchange the same samples.
+priv const TILE: u64 = 16
+struct TerrainTile { col: u64, row: u64, heights: Vec<f32> = [], weights: Vec<u8> = [] }
+struct TerrainEdit { tiles: Vec<TerrainTile> = [] }
+
+@derive(Copy, Eq) enum TerrainTool { Raise, Lower, Smooth, Flatten, Noise, Paint }
+@derive(Copy) struct TerrainBrush {
+    tool: TerrainTool = .Raise
+    radius: f32 = 1.5
+    strength: f32 = 0.25
+    height: f32 = 0.0
+    channel: u64 = 0
+}
+
+priv fn TerrainTile.capture(mut tile: TerrainTile, file: landscape.TerrainFile) {
+    for z in tile.row..std.num.min(tile.row + TILE, file.rows) {
+        for x in tile.col..std.num.min(tile.col + TILE, file.cols) {
+            let i = z * file.cols + x
+            tile.heights.push(file.heights[i])
+            for c in 0..landscape.TERRAIN_LAYERS { tile.weights.push(file.weights[i * landscape.TERRAIN_LAYERS + c]) }
+        }
+    }
+}
+
+fn TerrainEdit.exchange(mut edit: TerrainEdit, mut file: landscape.TerrainFile) {
+    for tile in mut edit.tiles {
+        let offset: u64 = 0
+        for z in tile.row..std.num.min(tile.row + TILE, file.rows) {
+            for x in tile.col..std.num.min(tile.col + TILE, file.cols) {
+                let i = z * file.cols + x
+                std.mem.swap(mut file.heights[i], mut tile.heights[offset])
+                for c in 0..landscape.TERRAIN_LAYERS { std.mem.swap(mut file.weights[i * landscape.TERRAIN_LAYERS + c], mut tile.weights[offset * landscape.TERRAIN_LAYERS + c]) }
+                offset += 1
+            }
+        }
+    }
+}
+
+priv fn local_average(source: [f32], cols: u64, rows: u64, x: u64, z: u64) -> f32 {
+    let (total, count) = (0.0f32, 0u64)
+    for row in std.num.max(1u64, z) - 1..std.num.min(rows, z + 2) {
+        for col in std.num.max(1u64, x) - 1..std.num.min(cols, x + 2) {
+            total += source[row * cols + col]
+            count += 1
+        }
+    }
+    total / count.to_f32()
+}
+
+// Mix toward the chosen material. Giving it the remainder keeps the four weights at 255.
+priv fn paint_channel(mut weights: Vec<u8>, first: u64, selected: u64, amount: f32) {
+    let remaining: u64 = 255
+    for c in 0..landscape.TERRAIN_LAYERS {
+        if c == selected { continue }
+        let kept = std.num.min(remaining, (weights[first + c].to_f32() * (1.0 - amount)).round().to_u64())
+        weights[first + c] = kept.to_u8()
+        remaining -= kept
+    }
+    weights[first + selected] = remaining.to_u8()
+}
+
+// A stroke has a single strength even when the pointer produces many events in the same place.
+// Coordinates are grid points. Take the distance to the nearest line segment of the stroke.
+fn TerrainBrush.paint(brush: TerrainBrush, mut file: landscape.TerrainFile, points: [math.Vec2], seed: u64) -> TerrainEdit {
+    let edit = TerrainEdit {}
+    if points.is_empty() || brush.channel >= landscape.TERRAIN_LAYERS { return edit }
+    let radius = std.f32.max(1.0, brush.radius / file.spacing)
+    let influence: Map<u64, f32> = Map.new()
+    for k in 0..points.len {
+        let start = points[k]
+        let end = points[std.num.min(k + 1, points.len - 1)]
+        let line = end.sub(start)
+        let length = std.f32.max(line.dot(line), 1.0e-6)
+        let col = std.f32.max(0.0, std.f32.min(start.x, end.x) - radius).to_u64()
+        let row = std.f32.max(0.0, std.f32.min(start.y, end.y) - radius).to_u64()
+        let last_x = std.num.min(file.cols, (std.f32.max(start.x, end.x) + radius).to_u64() + 1)
+        let last_z = std.num.min(file.rows, (std.f32.max(start.y, end.y) + radius).to_u64() + 1)
+        for z in row..last_z { for x in col..last_x {
+            let offset = math.Vec2.new(x.to_f32(), z.to_f32()).sub(start)
+            let along = std.f32.clamp(offset.dot(line) / length, 0.0, 1.0)
+            let distance = offset.sub(line.scale(along)).length()
+            if distance >= radius { continue }
+            let strength = 1.0 - distance / radius
+            let i = z * file.cols + x
+            influence.insert(i, std.f32.max(influence.lookup(i) ?? 0.0, strength * strength * (3.0 - 2.0 * strength)))
+        } }
+    }
+    let touched: Set<u64> = Set.new()
+    let source = if brush.tool == .Smooth { file.heights.clone() } else { Vec<f32>.new() }
+    let random = rand.Pcg.new(seed)
+    for i in influence.keys_view() {
+        let (x, z) = (i % file.cols, i / file.cols)
+        let tile_number = (z / TILE) * file.cols + (x / TILE)
+        if touched.insert(tile_number) {
+            let tile = TerrainTile { col: (x / TILE) * TILE, row: (z / TILE) * TILE }
+            tile.capture(file)
+            edit.tiles.push(move tile)
+        }
+        let amount = (influence.lookup(i) ?? 0.0) * brush.strength
+        let height = file.heights[i]
+        match brush.tool {
+            .Raise => { file.heights[i] = height + amount }
+            .Lower => { file.heights[i] = height - amount }
+            .Smooth => { file.heights[i] = std.f32.lerp(height, local_average(source, file.cols, file.rows, x, z), amount) }
+            .Flatten => { file.heights[i] = std.f32.lerp(height, brush.height, amount) }
+            .Noise => { file.heights[i] = height + rand.random_range(mut random, -amount, amount) }
+            .Paint => paint_channel(mut file.weights, i * landscape.TERRAIN_LAYERS, brush.channel, amount)
+        }
+    }
+    edit
+}

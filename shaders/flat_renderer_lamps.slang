@@ -1,4 +1,4 @@
-// The lamps and their shadows. `lighting.slang` says how much of one lamp reaches a point. flat_renderer_lamps.metal holds the same for the shaders in Metal: change both.
+// The lamps and their shadows. `lighting.slang` says how much of one lamp reaches a point.
 #include "flat_renderer_ambient.slang"
 #include "flat_renderer_reflection.slang"
 #include "lighting.slang"

@@ -47,22 +47,22 @@ These files must compile without an edit. So every public call that they use kee
 - What comes after the scene is one chain of pictures, in `finishing.blood`: the antialiasing, the exposure, the depth of field, the motion blur, the halo or the bloom, the table of the film and the output. Each pass takes the picture that the last one gave, and a part that is off has no pass and no textures. The exposure and the halo read the picture before the lens. The halo is on unless a game turns it off, and it keeps its look. A bloom takes its place when a game asks for one.
 - A slot of a shader has one owner. The table of slots stands here, and a new slot is added to it in the same commit.
 - The light has one file for each concern, so that several people can change it side by side. A new input is declared once, in its own file or in the header of its module, and no shader that lights a surface has to change.
-- The renderer is written in Slang. The app packs compiled Slang. Files marked with a star keep a Metal version for modules that still include it. Change both versions together.
+- The renderer is written in Slang. The app packs compiled Slang.
 
 | Concern | File in `shaders/` | What it gives |
 |---|---|---|
-| What a surface is | `flat_renderer_surface.slang`* | `SurfaceOutput` for the targets, `SurfacePoint` for the light, `read_surface`, `surface_point` |
-| How it answers to light | `flat_renderer_reflection.slang`* | `ArrivingLight`, `ReflectedLight`, `add_light`, `gloss`, `fresnel`. For a real material `diffuse_color`, `material_gloss`, `mirrored_share`, `all_bounces`, `mirrored_opening` |
-| The sun and its shadow | `flat_renderer_sun.slang`*, `shadows.slang`* | `add_sun`, `sunlight` |
-| Lamps and their shadows | `flat_renderer_lamps.slang`*, `lighting.slang`* | `add_lamps`, `lamps_in_glass`, `lamp_open`, `lamp_reflection` |
-| Light of the sky, and what the ground and the walls throw back | `flat_renderer_ambient.slang`*, `skylight.slang` | `open_sky_at`, `open_sky_over`, `ambient_light`, `lamp_light_from_walls`, `mirrored_sky`. For a real material `light_from_surroundings` |
-| What a point in the open sees around it, for real materials | `surroundings.slang`*, `environment_light.slang`, `flat_renderer_surroundings.slang` | `light_from`, `light_onto`, `reflectance_parts`, and the entry points that make what they read |
-| The haze of the air | `flat_renderer_mist.slang`* | `mist_kept`, `misted` |
-| The picture of the sky and the clouds | `flat_renderer_sky.slang`, `sky.slang`* | `sky_behind`, `sky_with_sun`, `sky_without_sun` |
+| What a surface is | `flat_renderer_surface.slang` | `SurfaceOutput` for the targets, `SurfacePoint` for the light, `read_surface`, `surface_point` |
+| How it answers to light | `flat_renderer_reflection.slang` | `ArrivingLight`, `ReflectedLight`, `add_light`, `gloss`, `fresnel`. For a real material `diffuse_color`, `material_gloss`, `mirrored_share`, `all_bounces`, `mirrored_opening` |
+| The sun and its shadow | `flat_renderer_sun.slang`, `shadows.slang` | `add_sun`, `sunlight` |
+| Lamps and their shadows | `flat_renderer_lamps.slang`, `lighting.slang` | `add_lamps`, `lamps_in_glass`, `lamp_open`, `lamp_reflection` |
+| Light of the sky, and what the ground and the walls throw back | `flat_renderer_ambient.slang`, `skylight.slang` | `open_sky_at`, `open_sky_over`, `ambient_light`, `lamp_light_from_walls`, `mirrored_sky`. For a real material `light_from_surroundings` |
+| What a point in the open sees around it, for real materials | `surroundings.slang`, `environment_light.slang`, `flat_renderer_surroundings.slang` | `light_from`, `light_onto`, `reflectance_parts`, and the entry points that make what they read |
+| The haze of the air | `flat_renderer_mist.slang` | `mist_kept`, `misted` |
+| The picture of the sky and the clouds | `flat_renderer_sky.slang`, `sky.slang` | `sky_behind`, `sky_with_sun`, `sky_without_sun` |
 | Rain and snow on a surface | `flat_renderer_weather.slang` | `weathered` |
-| Fog of war | `flat_renderer_fog.slang`* | `fogged` |
+| Fog of war | `flat_renderer_fog.slang` | `fogged` |
 | The light and the flash of an instance | `flat_renderer_instance_light.slang` | `instance_light`, `with_instance_light` |
-| The sum | `flat_renderer_lighting.slang`* | `reflected_light`, `lit_color` |
+| The sum | `flat_renderer_lighting.slang` | `reflected_light`, `lit_color` |
 | What the maps of a material say | `materials.slang` | `placed_corner`, `base_color`, `bumped_normal`, `occlusion_roughness_metal`, `emission_of`, `transmission_of`, `steadied_roughness` |
 | What a material draws over the lit picture | `flat_renderer_materials.slang` | The entry points for its light, for what is blended, for glass and for the mask of its outline |
 | How far a pixel has moved | `flat_renderer_motion.slang` | `place_in_last_view`, `distance_of` |
@@ -90,7 +90,15 @@ A surface with a real material mirrors the sky and the ground. `modules/renderin
 - `sky_without_sun` in `flat_renderer_sky.slang` is the only place where the light from the surroundings gets the sky from. Who gives the sky a new input also adds it to the inputs in `Renderer.plan_surroundings`. Without that the light stays as it was when the sky changes.
 - One sky takes five frames: the six faces of 256 texels with the light on matt surfaces, then the rougher levels. The last result is on the screen until the next one is complete. The first result comes in one frame, and so does that of `Renderer.draw`. With clouds the sky changes in each frame, so one result follows the other. A sky that stands still costs nothing, and neither does a game without a real material.
 - The 24 directions of `skylight` still say how much of the sky a place sees. That share darkens the light on matt surfaces and, after Lagarde and de Rousiers, what is mirrored. A mirror in a room shows the sky dimmed, but not the walls.
+- The alpha of the normal target is the fraction of sunlight transmitted by a leaf. Opaque surfaces and the character renderer write zero. Decals only change the tint.
+- The sky keeps each still depth tile with the projection that produced it. A stationary view reuses all tiles. A moving focus recenters up to three per frame. A jump or a change in a still caster refreshes all directions. Moving models and characters draw over a fresh copy of the cached atlas, so their old shadows disappear on the next frame. Both the sky light and precipitation read that combined depth.
 - The sun and the lamps are not in the cube map. They light each surface by themselves, and `all_bounces` gives them the light that a single bounce loses.
+
+### Opaque visibility
+
+For a large camera list, the first surface pass draws the materials, textured models and small batches. The depth from that pass includes any characters drawn before it. The GPU builds a pyramid of minimum depth, since a smaller depth lies farther from the eye. It compares the projected bounds of the other models against every cell they cover at a suitable level. It keeps boxes that cross the near plane. A parallel prefix sum preserves the row order within a batch. The second surface pass reads the compacted rows and indexed draw commands, and stays open for the game.
+
+The culling workers still select the camera frustum and the levels of detail, and draw shadows as before. When fewer than 1,024 rows qualify, or when there is no first group of models to block them, the renderer keeps one surface pass. Set `renderer.gpu_occlusion = false` to keep that path for all scene sizes. These cutoffs are estimates. No frame times were measured.
 
 ### Slots of the shaders
 
@@ -110,9 +118,11 @@ Vertex buffers:
 | 1 | Streaks or rings | `effects_view` | `effects_view` |
 | 1 | Cells of an area | `indicators` | `area_fill` |
 | 1 | Lines | `line_renderer` | `line_renderer` |
-| 1 | Corners of the lake | `water_view` | `lake` |
-| 1 | Rain or snow | `weather_view` | `falling_weather` |
+| 5 | Wave tiling | `water_view` | `lake` |
+| 4 | Corners of the lake | `water_view` | `lake` |
+| 4 | Rain or snow | `weather_view` | `falling_weather` |
 | 2 | Views of the sky light | `skylight` | `falling_weather` |
+| 1, 2, 3, 4 | Tree indices, streamed trees, card style and heights | `plants_view` | `canopy` |
 | 1, 2 | Tufts, style | `plants_view` | `grass` |
 | 1, 2, 3 | Corners, bones, light and colours | `portrait` | `portrait` |
 | 2 | Patches of the ground | `landscape_view` | `landscape_ground` |
@@ -128,6 +138,7 @@ Vertex textures:
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
 | 0 | Depth maps of the sky | `skylight` | `falling_weather` |
+| 4 | Wave displacement | `water_view` | `lake` |
 | 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
 
 Fragment buffers:
@@ -136,17 +147,20 @@ Fragment buffers:
 |---|---|---|---|
 | 0 | The view | `camera` | all that take one |
 | 0 | The scope | `scope_view` | `scope_view` |
+| 3 | Ground tints and repeat scales | `landscape_view` | `landscape_ground` |
 | 0, 1 | Holes and their count | `landscape_view` | none, only for a shader of a game |
 | 1 | Colours of the sky | `skylight` | `flat_renderer`, `skylight`, `lake`, `falling_weather` |
 | 1 | Decals | `flat_renderer` | `flat_renderer` |
 | 1, 2, 3 | Lines, style, colours | `line_renderer` | `line_renderer` |
 | 2 | Views of the sky light | `skylight` | `skylight` |
+| 5 | Water absorption, foam and caustics | `water_view` | `lake` |
 | 3 | The lake | `water_view` | `lake` |
 | 3 | Colour of rain or snow | `weather_view` | `falling_weather` |
 | 3 | Light and colours | `portrait` | `portrait` |
 | 4 | Exposure | `flat_renderer` | `flat_renderer_exposure`, `flat_renderer_histogram` |
 | 4 | The share of the smaller picture | `flat_renderer` | `flat_renderer_bloom` |
 | 5 | The way of the eye since the last frame, the share of the new one | `flat_renderer` | `flat_renderer_antialiasing` |
+| 0 to 4 | Camera, world bounds, batches, visible rows and indexed draw commands | `model_renderer` | `model_visibility` |
 | 5 | Counts of the histogram | `flat_renderer` | `flat_renderer_histogram` |
 | 6 | The shutter | `flat_renderer` | `flat_renderer_motion_blur` |
 | 7 | The lens | `flat_renderer` | `flat_renderer_depth_of_field` |
@@ -185,6 +199,8 @@ Fragment textures:
 | 0, 1, 2 | Mask, depth of the mask, depth of the scene | `flat_renderer` | `flat_renderer_outlines` |
 | 0 | Colour texture of a model | `model_renderer` | `model_renderer`, `model_pictures`, `flat_renderer` |
 | 0 | Large picture of a model | `flat_renderer` | `model_pictures` |
+| 1, 2 to 5, 6 to 9 | Ground weights, color and height, normal and roughness | `landscape_view` | `landscape_ground` |
+| 4, 5, 6 | Wave field and opaque color and depth copies | `water_view` | `lake` |
 | 0 | Colours of the ground | `landscape_view` | `landscape_ground` |
 | 0 to 3 | Glyphs, grain, picture, glyphs as distances | `game_ui` | `ui` |
 | 10, 11, 12, 18 | Heights, cliffs, floors, backdrop | `landscape_view` | `landscape_ground` |
@@ -199,8 +215,10 @@ Compute buffers:
 
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
+| 0 | Wave spectrum and time | `water_view` | `water_waves` |
 | 0 | What one dispatch computes | `environment_light` | `environment_light` |
 | 1 | Light on a matt surface, written | `environment_light` | `environment_light` |
+| 0 to 4 | Camera, world bounds, batches, visible rows and indexed draw commands | `model_renderer` | `model_visibility` |
 | 5 | Counts of the histogram | `flat_renderer` | `flat_renderer_histogram` |
 
 Compute textures:
@@ -208,6 +226,8 @@ Compute textures:
 | Slot | What | Owner | Files in `shaders/` |
 |---|---|---|---|
 | 0 | Light | `flat_renderer` | `flat_renderer_histogram` |
+| 0 to 2 | Written level, source pyramid and camera depth | `model_renderer` | `model_visibility` |
+| 0, 1 | Wave transform output and input | `water_view` | `water_waves` |
 | 0 | One mip level of what is mirrored, or the table, written | `environment_light` | `environment_light` |
 | 1 | The sky in a cube map | `environment_light` | `environment_light` |
 
@@ -218,7 +238,7 @@ Targets of the pass that a fragment shader reads. The number is that of the targ
 | 0 | Tint of the surfaces | `flat_renderer` | `flat_renderer`, for decals |
 | 0 | The picture behind the interface | `game_ui` | `ui` |
 
-Samplers of `samplers.slang`. They have a slot on Vulkan only, where the pipeline holds each as an immutable sampler. All clamp to the edge, but for the last one:
+Samplers of `samplers.slang`. They have a slot on Vulkan only, where the pipeline holds each as an immutable sampler. The last two repeat. The others clamp to the edge.
 
 | Slot | What | Filter |
 |---|---|---|
@@ -228,6 +248,7 @@ Samplers of `samplers.slang`. They have a slot on Vulkan only, where the pipelin
 | 11 | Pictures and cube maps with mip levels | Linear, also between the levels |
 | 12 | Decals | As 11, with an anisotropy of 8 |
 | 13 | Colour textures of models | As 12, and repeats |
+| 14 | Tiled interface pictures and grain | As 11, and repeats |
 
 Samplers with a slot on both targets, which a draw binds:
 
@@ -256,7 +277,7 @@ These ranges are reserved, with the same numbers for vertex, fragment and comput
 | Probes | 23, 24 | 40 to 47 | 4 |
 | Atmosphere | 25 | 48 to 51, 58, 59 | 5 |
 | Fog volumes | 26, 27 | 52 to 55 | 6 |
-| Ambient occlusion | 28 | 56, 57 | 7 |
+| Ambient occlusion and contact shadows | NearLight 28 | Previous visibility 56, current visibility 57 | 7 reserved |
 
 Buffer 30 and the textures 21 to 23 and from 60 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
 
@@ -280,7 +301,7 @@ One line cannot do all of this, because Blood has no trait objects and a method 
 
 ## Platforms
 
-The engine runs on macOS on Apple silicon and draws with Metal. Windows on x86-64 with Vulkan comes next. Everything that differs between them is in `platform`. A program for Windows is built on the Mac, and Windows code has been compiled so far but never run.
+The engine runs on macOS on Apple silicon with Metal. The Mac also builds Windows x86-64 programs for Vulkan. That path has been cross-linked. It still needs a run with a Windows driver.
 
 ### The folders of `platform`
 
@@ -288,7 +309,7 @@ All files have the namespace `platform`, so a file can move without a change for
 
 | Folder | What is in it |
 |---|---|
-| `platform` itself | Types that both systems share, and code that calls no system: `graphics` (formats, descriptors, handles), `shader_data`, `ring_buffer`, `upload_memory`, `frame_queue`, `input`, `keys`, `gamepad`, `rumble`, `cursor_shapes`, `display`, `audio_format`, `memory_profiler`, `data_folder`. Also the two services with the calls of both systems: `Rt` in `system_calls`, and `Probe` in `resource_usage` |
+| `platform` itself | Types that both systems share, and code that calls no system: `graphics` (formats, descriptors, handles), `shader_data`, `ring_buffer`, `upload_memory`, `frame_queue`, `input`, `keys`, `gamepad`, `rumble`, `cursor_shapes`, `display`, `audio_format`, `memory_profiler`, `data_folder`. Also the system services `Rt` in `system_calls`, `Probe` in `resource_usage`, and `CachePages` in `cache_files` |
 | `metal` | The graphics of macOS |
 | `macos` | The window, cursors, gamepads, haptics, sound, processes, local sockets, languages, and what reads Objective-C objects |
 | `windows` | What Windows does in another way. A function that a public call hands over to begins with `win_` |
@@ -296,34 +317,29 @@ All files have the namespace `platform`, so a file can move without a change for
 
 ### What each platform gives
 
-"Compiled" means that a console program for Windows with this call links.
+The Mac has linked `hello`, `mountains`, `room`, `agent_server` and `game_editor` for Windows. This verifies the target selection, declarations and imports. The driver, rendering, device input and sound still need runtime checks.
 
 | Part | macOS | Windows |
 |---|---|---|
-| Number and name of the process, is another one running, the end of the program | Foundation, `kill`, `_exit` | Compiled |
-| Working folder, values of the environment, folder for saves, languages | Foundation | Compiled. Saves go to `%APPDATA%` |
-| Clock, time of a thread | Foundation, `clock_gettime_nsec_np` | Compiled. The clock is `QueryPerformanceCounter`, as for the sound of Windows |
-| Finding and calling Vulkan | Compiled | Compiled |
-| Device, queue, memory, buffers, textures, views, samplers, uploads, reading back, the pictures of a window | Metal, and Vulkan through MoltenVK | Written, but never compiled for Windows and never run on either system |
-| Shaders, pipelines, frames, passes, fences, pass timer | Metal | Missing. `Gpu.compile_library` fails with a `GpuError`, so a game with Vulkan ends at its start with a reason |
-| Window, screen, events, clipboard | AppKit | Missing: user32. `Key` has the key codes of macOS, which are also in the saved bindings, so Windows needs a table from its own codes to `Key` |
-| Cursors | `NSCursor` | Missing: `CreateIconIndirect`. The outlines are shared, but `create_cursor` still draws the pixels and makes the `NSCursor` in one function |
-| Gamepads, rumble | GameController, Core Haptics | Missing: XInput or GameInput. `Gamepad` and `RumbleMixer` are shared |
-| Sound output, sound files | Audio Unit, AVFAudio, a queue of Dispatch | Missing: WASAPI, Media Foundation, and a thread of its own for the output |
-| Local sockets | POSIX | Missing: `AF_UNIX` of Winsock, with `WSAPoll`, `ioctlsocket` and `closesocket` in place of `poll`, `fcntl` and `close` |
-| Running a program, redirecting the errors | `NSTask`, `dup2` | Missing: `CreateProcessW`, `SetStdHandle` |
-| Files inside of an app, text editor, opening a folder, double click on a title bar | AppKit | Missing |
-| Crash reports | `~/Library/Logs/DiagnosticReports` | Missing: `crash_report_folder` gives nothing |
-| Memory, open files, page reads, slow frames | `proc_pidinfo`, `proc_pid_rusage` | Missing: `K32GetProcessMemoryInfo`. `Gpu.memory_usage` also needs the graphics |
-| A picture that two processes share | IOSurface | Missing. Only the editor and an agent that looks at a game need it |
-| Sparse textures | Metal, tiles of 16 KB | Missing. The standard blocks of Vulkan have 64 KB, so `TILE_BYTES` and `PixelFormat.tile_size` cannot stay constants of Metal |
+| Process identity and liveness | Foundation, `kill` | Process API |
+| Working folder, environment, saves and languages | Foundation | Win32, saves in `%APPDATA%` |
+| Clock and thread time | Foundation, `clock_gettime_nsec_np` | `QueryPerformanceCounter` and `GetThreadTimes` |
+| Device, queue, memory, uploads, readback and presentation | Metal or Vulkan through MoltenVK | Vulkan 1.3, a Win32 surface and swapchain |
+| Shaders, pipelines and frames | Metal or Vulkan | SPIR-V, on-disk pipeline cache and secondary command buffers recorded by workers. Timestamps measure the whole pass |
+| Window, screen, events and clipboard | AppKit | User32, DPI changes, raw mouse input and keyboard translation to the existing saved bindings |
+| Cursors | `NSCursor` | System shapes only. Custom colours still need bitmap cursors |
+| Gamepads and rumble | GameController, Core Haptics | XInput |
+| Sound output and files | Audio Unit, AVFAudio and Dispatch | WASAPI on a dedicated thread and Media Foundation with a serial file worker |
+| Local sockets | POSIX | Winsock `AF_UNIX` and `WSAPoll` |
+| Running a program and redirecting errors | `NSTask` and `dup2` | `CreateProcessW` and `SetStdHandle` |
+| Resources, folders and the text editor | AppKit | Sibling Resources folder, `ShellExecuteW` and the plain text file association |
+| Crash reports | `~/Library/Logs/DiagnosticReports` | `%LOCALAPPDATA%/CrashDumps` |
+| Memory, open files, page reads and slow frames | `proc_pidinfo`, `proc_pid_rusage` | Process counters still missing |
+| A picture that two processes share | IOSurface | Editor preview sharing still missing |
+| Terrain tile uploads | Sparse Metal textures with 16 KiB tiles | The same uploads use fully allocated images. Cleared tiles read zero. Memory use follows image dimensions instead of the tile budget |
+| Asset cache | File mapping and positional I/O | File-range locks and positional I/O. Reading into existing vectors takes a copy |
 
-Outside of `platform` these places know macOS:
-
-- `asset_cache` has a service of its own with `mmap`, `madvise`, `flock` and `pread`. A game needs it, so it comes before the first window on Windows.
-- `game_audio` calls `Rt.pool_push` and `Rt.pool_pop` itself, in `player.blood` and `file_reader.blood`.
-- `harness`, `workbench` and `shader_library` build paths from `HOME` and `Library/Caches`.
-- `workbench`, `apps/game_editor` and `apps/agent_server` start programs of macOS, such as `codesign` and `open`. Making a game stays on the Mac.
+The `asset_cache.Pages` bundle supplies `platform.CachePages`. Existing games keep the same provider. The harness, workbench and shader library use `%LOCALAPPDATA%` for Windows caches. Tooling that invokes macOS programs such as `codesign`, `open` and `/usr/bin/env` still needs macOS.
 
 ### How one adds a call
 
@@ -350,6 +366,10 @@ If a program for Windows reaches a call that is missing, the build stops and nam
 
 ```sh
 SDK=~/.local/share/hemoglobine/windows-sdk
+export PATH="/opt/homebrew/bin:/opt/homebrew/opt/llvm/bin:$PATH"
+# The UI package of game_editor also compiles C code against the SDK.
+export INCLUDE="$SDK/crt/include;$SDK/sdk/include/ucrt;$SDK/sdk/include/shared;$SDK/sdk/include/um;$SDK/sdk/include/winrt"
+export C_INCLUDE_PATH="$SDK/crt/include:$SDK/sdk/include/ucrt:$SDK/sdk/include/shared:$SDK/sdk/include/um:$SDK/sdk/include/winrt"
 export LIB="$SDK/crt/lib/x86_64;$SDK/sdk/lib/ucrt/x86_64;$SDK/sdk/lib/um/x86_64"
 blood build GAME.main --target x86_64-pc-windows-msvc -o GAME.exe
 ```
@@ -389,7 +409,7 @@ New shaders are written in Slang, in `shaders/NAME.slang`. `shader_library` give
 - A file names each engine file that it uses with `#include "camera.slang"`, at the start of a row. The library puts the text there, and only once. `slangc` itself finds no file: it runs in an empty folder, because the cache and the reload would not see a change of what it reads. So an `import` of a file, or an `#include` with a blank in front of it, is an error. The shared files of `Shaders.open` go only before `.metal` files.
 - An entry point has `[shader("vertex")]`, `[shader("fragment")]` or `[shader("compute")]` in front of it. The library compiles each one alone. A pipeline finds it by its plain name, also when two of them have helpers of the same name.
 - `samplers.slang` has a function for each way to read a texture with a filter. A new sampler goes there. `fullscreen.slang` has `full_vs`, the triangle over the whole picture. It stands alone, because each file that includes an entry point compiles it.
-- Every `.slang` file but two has a twin in Metal, and who changes one changes the other too. `samplers` and `fullscreen` have none, because each `.metal` file holds its own samplers, and `camera.metal` holds `full_vs`. `sky.metal` and `models.metal` also hold `is_sheltered` and `skinned`, which no Slang shader needs yet.
+- The character renderer and the studio use `camera.metal`. Keep the camera transforms, fullscreen triangle and color conversion there in sync with `camera.slang`, `fullscreen.slang` and `color_space.slang`.
 - The structs of Blood come through `platform.ShaderHeader`. Its field `slang` stands before the `.slang` file, and `text` before the `.metal` file. Both take `platform.shader_struct<T>()`. The library checks the size of each struct again in the Metal text. No struct of `ShaderData` has a gap, so an equal size means equal places.
 - Write helpers as `[ForceInline]`. Without it Slang puts all slots into a struct in the memory of the thread.
 - Use `SV_VulkanVertexID` and `SV_VulkanInstanceID`. They count as `[[vertex_id]]` and `[[instance_id]]` do. `SV_InstanceID` leaves out the first instance of the draw.
@@ -413,7 +433,7 @@ A slot is declared at the level of the file, never on a parameter of an entry po
 - Two things in one slot of one entry point stop the compiler of Metal. Nothing finds them for Vulkan.
 - Metal counts the slots of the vertex shader and those of the fragment shader apart, and Vulkan does not. So in one pipeline a number of a buffer, or of a texture, means the same thing in both shaders. If the vertex shader has its corners in buffer 2, the fragment shader cannot have constants there: Vulkan could not make the pipeline. Nothing finds this, because `spirv-val` sees one entry point at a time.
 - The pipelines of `flat_renderer` that draw models also keep this rule for their buffers among each other, so one layout can serve them all.
-- Two shaders that are still in Metal break the rule, and need another number for the vertex buffer when they move to Slang: `lake` has its corners in buffer 1, and `falling_weather` its rain or snow. In both the fragment shader has the colours of the sky there.
+- The lake corners and the rain or snow use vertex buffer 4. Both pipelines use fragment buffer 1 for the sky colors.
 
 ### Layouts
 
@@ -465,10 +485,10 @@ A storage texture that a shader only writes is a `WTexture2D` with `.Store` and 
 
 Another Mac has neither `slangc` nor the cache, so an app holds the compiled text of its Slang shaders. No `.slang` file needs a `.metal` file beside it.
 
-- `tools/app.sh` and the task `make_app` start the program once inside of the new app, with `--pack-shaders`, if the app holds a `.slang` file. Only the program knows the whole source, because the structs come from its Blood code. `App.new` then starts no game: it opens no window, no GPU and no sound, writes the texts into the folder `compiled_shaders` beside the other files of the app, and ends the program with 0. If a shader does not compile, the program says why and ends with 1, and there is no app. There is none either if the folder is missing after the run, because a program that does not know the word can end with 0 too. Packing needs `slangc` or its cache. Outside of an app `--pack-shaders` is an error.
+- `tools/app.sh` and the task `make_app` start the program once inside of the new app, with `--pack-shaders`, if the app holds a `.slang` file. Only the program knows the whole source, because the structs come from its Blood code. `App.new` then starts no game: it opens no window, no GPU and no sound, writes both targets into the folder `compiled_shaders` beside the other files of the app, and ends the program with 0. If a shader does not compile, the program says why and ends with 1, and there is no app. There is none either if the folder is missing after the run, because a program that does not know the word can end with 0 too. Packing needs `slangc` or its cache. Outside of an app `--pack-shaders` is an error.
 - `Shaders.pack(names, folder, target)` writes, and `Shaders.use_packed(folder)` reads. An app looks into its own folder first, then for `slangc`.
 - A file is called `KEY-HASH.metal`. `KEY` is the hash of the options, the entry point and the whole source, as in the cache, and `HASH` is the hash of the content. So a text that does not fit the program or the `.slang` file, or that is damaged, is never used. The app keeps its `.slang` files, because the library needs them to find the key.
-- `KEY-HASH.spv` is SPIR-V in the same folder. `Shaders.pack` writes it for the target `.SpirV`, and `Shaders.spirv` reads it. `--pack-shaders` writes only Metal until there is a Vulkan app.
+- `KEY-HASH.spv` is SPIR-V in the same folder. `Shaders.pack` writes it for the target `.SpirV`, and `Shaders.spirv` reads it. `--pack-shaders` and the offline compiler call `Shaders.pack_for_app`. Both read back every entry point for both targets using the keys and file checks of the player.
 - Packing knows the shaders of `App.new` and those in `AppConfig.shader_files`. A game that gives another `.slang` file to `Shaders.precompile` later names it in `shader_files` too.
 - `--pack-shaders` does not run the compiler of Metal. A fault that only that compiler finds shows at the first start, as before.
 

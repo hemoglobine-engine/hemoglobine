@@ -27,7 +27,7 @@ pub struct GameConfig {
 
 // The whole program of a game: its window, menu, settings, saves, camera, light and picture. The rules say what happens, and hold no service.
 // It returns the exit code for `main`.
-pub fn run<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules: game_rules.Rules<S>) -> u8 needs { platform.Rt, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+pub fn run<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules: game_rules.Rules<S>) -> u8 needs { platform.Rt, asset_cache.Pages, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     try { return start(config, rules)? } catch {
         platform.GpuError { message } | platform.AudioError { message } | fonts.FontError { message } | application.ScriptError { message } | data_tables.DataError { message } => std.sys.Stdio.eprintln("${config.title}: $message")
         std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("${config.title}: $path: ${kind.message()}")
@@ -35,7 +35,7 @@ pub fn run<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules: ga
     1
 }
 
-priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules: game_rules.Rules<S>) -> u8 needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules: game_rules.Rules<S>) -> u8 needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
         fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError, application.ScriptError, data_tables.DataError } {
     // The Finder starts an app in the folder `/`. `App.new` goes to the files of the app too, but only after the level is read.
     let _ = platform.enter_bundle_resources()
@@ -54,6 +54,19 @@ priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules:
     let save_files = saves.files()
     let watched: Vec<str> = []
     for path in file_paths(config.folder) { watched.push(path.clone()) }
+    for name in files.materials.keys_view() {
+        watched.push("${config.folder}/$name")
+        if files.materials.get_view(name) is .Some(material) {
+            if material.terrain_pair() is .Some(pair) {
+                let path = "${config.folder}/${pair}_roughness.dds"
+                if std.sys.Fs.exists(path)? && !watched.contains(path) { watched.push(move path) }
+            }
+            for texture in material.maps() {
+                let path = "${config.folder}/$texture"
+                if !watched.contains(path) { watched.push(move path) }
+            }
+        }
+    }
     let audio_setup = game_audio.Setup.new()
     // Two rooms overlap while the listener crosses a zone. Reserve them in the editor before the first zone is added.
     let editing = std.sys.Env.var("HEMOGLOBINE_HARNESS").is_some()
@@ -61,8 +74,11 @@ priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules:
         audio_setup.room_count = 2
     }
     let sounds = Sounds.new(mut audio_setup, level, editing)
+    let shader_files: Vec<str> = []
+    if files.terrain.is_some() { shader_files.push("landscape_ground") }
+    if level.groups.any({ group => group.fixture is .Some(.Emitter(_)) }) || level.aside.groups.any({ group => group.fixture is .Some(.Emitter(_)) }) { shader_files.push("effects_view") }
     let app_config = application.AppConfig {
-        title: config.title.clone(), shader_headers: [effects_view.shader_header()], shader_dirs: [config.shaders.clone()], font: config.font.clone(), log_folder: data_folder.clone(), saves: .Some(move saves), script: move script, watched_files: move watched, audio_setup: .Some(move audio_setup)
+        title: config.title.clone(), shader_files, shader_headers: [effects_view.shader_header(), landscape_view.shader_header()], shader_dirs: [config.shaders.clone()], font: config.font.clone(), log_folder: data_folder.clone(), saves: .Some(move saves), script: move script, watched_files: move watched, audio_setup: .Some(move audio_setup)
     }
     let app = application.App.new(app_config)?
     let game = Game.new(mut app, config, rules, move level, move files, move sounds, move data_folder)?
@@ -81,12 +97,13 @@ priv fn start<S: std.Json + std.Clone + std.Storable>(config: GameConfig, rules:
         let _ = std.tasks.Task.join(move save_task)
     }
     save.Worker.release(move save_worker)
+    release_ground(game.land.take())
     app.stop(move runner)?
     0
 }
 
 priv fn play<S: std.Json + std.Clone + std.Storable>(mut app: application.App, mut runner: application.Runner, mut game: Game<S>, config: GameConfig, rules: game_rules.Rules<S>, mut splash: brand.SplashScreen, save_worker: save.Worker<save.EncodedState>)
-        needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+        needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     app.update_saves(save_worker)
     app.finish_saves(save_worker)
     game.menu.screen.open(app.saves.slot_list, 0.0, true)
@@ -108,6 +125,8 @@ struct Game<S: std.Storable> {
     files: GameFiles
     round: Round<S>
     picture: Picture
+    land: Option<TerrainPicture>
+    terrain_watch: TerrainWatch
     shake: camera.Shake
     sounds: Sounds
     rooms: RoomZones = RoomZones {}
@@ -124,7 +143,9 @@ struct Game<S: std.Storable> {
 }
 
 priv fn Game.new<S: std.Json + std.Clone + std.Storable>(mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>, move level: levels.Level<str, std.json.Value>, move files: GameFiles, move sounds: Sounds, move data_folder: Option<str>) -> Game<S>
-        needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError, data_tables.DataError } {
+        needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, platform.GpuError, data_tables.DataError } {
+    let land = files.load_ground(mut app, config, data_folder)?
+    let terrain_watch = TerrainWatch { modified: terrain_time(config.folder) }
     let models = KindModels.load(mut app, files, config.folder, 0)?
     let picture = Picture.new(mut app, files, move models)
     let commands = Commands.new()
@@ -141,15 +162,16 @@ priv fn Game.new<S: std.Json + std.Clone + std.Storable>(mut app: application.Ap
     }
     let .Some(round) = begin_round(rules, files.world, files.numbers) else { fail data_tables.make_error(NO_SAVED_FORM) }
     let editor = level_editor.Editor.new(move level, files.palette()?)
-    let game = Game { editor: move editor, files: move files, round: move round, picture: move picture, shake: camera.Shake.new(), sounds: move sounds, commands: move commands, menu: move menu, data_folder: move data_folder }
+    let game = Game { land: move land, terrain_watch, editor: move editor, files: move files, round: move round, picture: move picture, shake: camera.Shake.new(), sounds: move sounds, commands: move commands, menu: move menu, data_folder: move data_folder }
     game.apply_settings(mut app)
     game
 }
 
 priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>, frame: platform.Frame) -> application.ScenePass
-        needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+        needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let now = app.frame_time.total_seconds
     for event in app.take_save_events() { game.handle_save_event(mut app, rules, event, now) }
+    game.terrain_watch.update(mut app, config.folder)
     if app.changed_files.len() > 0 || game.waits_for_level && !game.editor.has_unsaved_changes() { game.reload_files(mut app, config, rules) }
     game.edit_level(mut app, rules)
     game.commands.update(app, game.menu.screen.is_open())
@@ -191,7 +213,13 @@ priv fn Game.update<S: std.Json + std.Clone + std.Storable>(mut game: Game<S>, m
         cloud_cover: light.cloud_cover ?? defaults.cloud_cover, wetness: light.wetness ?? defaults.wetness, snow_cover: light.snow_cover ?? defaults.snow_cover
     }
     game.emitters.prepare(mut app, game.editor, game.round.shown.hidden)
-    let pass = app.begin_scene_pass(frame, application.Scene { focus_point, sky, render_settings })
+    let scene = application.Scene { focus_point, sky, render_settings }
+    let pass = if game.land.take() is .Some(taken) {
+        let land = move taken
+        let started = land.begin(mut app, frame, move scene)
+        game.land = .Some(move land)
+        started
+    } else { app.begin_scene_pass(frame, scene) }
     game.emitters.draw(pass.pass, app.renderer.view)
     pass
 }
@@ -250,7 +278,8 @@ priv fn Game.edit_level<S: std.Storable>(mut game: Game<S>, mut app: application
     if !app.has_harness() { return }
     for command in app.take_commands() {
         let count = game.editor.undo_count()
-        let answer = level_commands.run(mut game.editor, command, interfaces.FlatGround { height: game.files.world.ground })
+        let answer = if game.land is .Some(land) { level_commands.run(mut game.editor, command, land.terrain) }
+            else { level_commands.run(mut game.editor, command, interfaces.FlatGround { height: game.files.world.ground }) }
         // `undo` and `redo` can bring back an object whose kind is gone from the table since then. Nobody may save such a level, so the step is taken back.
         if game.editor.undo_count() != count { if game.files.missing_kind(game.editor.level) is .Some(reason) {
             while game.editor.undo_count() < count && game.editor.redo() {}
@@ -280,7 +309,7 @@ priv fn Game.edit_level<S: std.Storable>(mut game: Game<S>, mut app: application
 
 // The round goes on with the new level and the new numbers. With a file that has a fault, the old ones stay.
 // Changes of the level that are not saved stay too, and what somebody else has written into its file waits until there are none.
-priv fn Game.reload_files<S: std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>) needs { platform.Rt, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn Game.reload_files<S: std.Storable>(mut game: Game<S>, mut app: application.App, config: GameConfig, rules: game_rules.Rules<S>) needs { platform.Rt, asset_cache.Pages, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     game.waits_for_level = false
     try {
         let level_path = "${config.folder}/$LEVEL_FILE"
@@ -292,11 +321,27 @@ priv fn Game.reload_files<S: std.Storable>(mut game: Game<S>, mut app: applicati
         let files = if new_level is .Some(level) { GameFiles.load_around(config.folder, level)? } else { GameFiles.load_around(config.folder, game.editor.level)? }
         let palette = files.palette()?
         // The old picture stays until the new models are there.
-        let models = KindModels.load(mut app, files, config.folder, game.picture.models.number + 1)?
+        let rebuild_land = files.terrain_key != game.files.terrain_key
+        let land = if rebuild_land { files.load_ground(mut app, config, game.data_folder)? } else { Option<TerrainPicture>.None }
+        let models = KindModels.load(mut app, files, config.folder, game.picture.models.number + 1) catch {
+            std.sys.IoError { path, kind } => {
+                release_ground(land.take())
+                fail std.sys.IoError { path, kind }
+            }
+            platform.GpuError { message } => {
+                release_ground(land.take())
+                fail platform.GpuError { message }
+            }
+        }
         if new_level is .Some(level) { game.editor.replace_level(level.clone()) }
         game.editor.set_kinds(move palette, levels.Layout.load(level_path))
         // Other sizes move what stands by its relations.
         files.follow(game.editor.level)?
+        if rebuild_land {
+            release_ground(game.land.take())
+            game.land = move land
+            app.renderer.renew_shadows()
+        }
         game.picture.clear(mut app)
         game.picture = Picture.new(mut app, files, move models)
         game.files = move files

@@ -1,4 +1,4 @@
-// Reads the tables of the air, which atmosphere_tables.slang fills. Only a sky with `air.sun.w` above 0 has them. atmosphere.metal holds the same for the shaders in Metal: change both.
+// Reads the tables of the air, which atmosphere_tables.slang fills. Only a sky with `air.sun.w` above 0 has them.
 #include "camera.slang"
 #include "samplers.slang"
 
