@@ -8,6 +8,7 @@ import io
 import json
 import math
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,11 @@ ROOT = Path(__file__).resolve().parents[1]
 ANIMATION = ROOT / "assets/animation"
 STUDIO = ROOT / "samples/studio"
 EDITION = "f791798bf952193826904cc35dcdbb6768be57262979a29b22f343f77d1a69f9"
+BODY = {"pelvis", "spine", "chest", "head"} | {
+    name + "_" + side for name in ("hip", "knee", "ankle", "heel", "ball", "toe", "shoulder", "elbow", "wrist")
+    for side in "lr"
+}
+DIGITS = ("thumb", "index", "middle", "ring", "little")
 EXAMPLES = {"walk": ["1.3"], "run": ["3.5"], "cup": [], "pull": [], "push": [], "wheel": [], "wheel2": [], "gun": []}
 
 
@@ -58,6 +64,18 @@ def coverage(motion, hands):
     if hands:
         if not frames or not any(side in frames[0] for side in ("l", "r")):
             raise ValueError("CHECK-7 missing hand joints")
+        sides = {"l", "r"}.intersection(frames[0])
+        for i, frame in enumerate(frames):
+            if sides != {"l", "r"}.intersection(frame):
+                raise ValueError(f"CHECK-7 hand coverage changed at frame {i}")
+            for side in sides:
+                hand = frame[side]
+                if any(len(hand[digit]) != 4 for digit in DIGITS):
+                    raise ValueError(f"CHECK-7 incomplete {side} digit at frame {i}")
+                points = [hand[joint] for joint in ("shoulder", "elbow", "wrist")]
+                points.extend(point for digit in DIGITS for point in hand[digit])
+                if any(len(point) != 3 for point in points):
+                    raise ValueError(f"CHECK-7 incomplete {side} point at frame {i}")
         for hold in motion.get("holds", []):
             first, last = hold["from"], hold["to"]
             if not 0 <= first <= last < len(frames):
@@ -71,9 +89,11 @@ def coverage(motion, hands):
             raise ValueError("CHECK-2 missing radii for GATE-14")
         axes = motion["axes"]
         basis = [axes[k] for k in ("left", "up", "forward")]
-        if len(motion["rest"]) < 22 or not frames:
+        if not frames or any(BODY.difference(frame) for frame in [motion["rest"], *frames]):
             raise ValueError("CHECK-2 requires the rest pose and all 22 markers")
         for point in (p for frame in [motion["rest"], *frames] for p in frame.values()):
+            if len(point) != 3:
+                raise ValueError("CHECK-2 incomplete body point")
             local = [sum(x * y for x, y in zip(point, axis)) / axes["units_per_metre"] for axis in basis]
             for i in range(3):
                 back = axes["units_per_metre"] * sum(x * axis[i] for x, axis in zip(local, basis))
@@ -122,6 +142,40 @@ print(f"Maximum stance knee flexion {angle:.3f} deg at frame {i} {side}")
     return result.stdout.strip()
 
 
+def skin_report(motion):
+    skin = motion["skin_crossings"]
+    frames = skin["frames"]
+    if skin["triangles"] <= 0 or len(frames) != len(motion["frames"]):
+        raise ValueError("RIG-8 needs the skinned triangles for every pose")
+    if any(not 0 <= f["disjoint_digit_weights"] <= f["distinct_digits"] <= f["all"] for f in frames):
+        raise ValueError("RIG-8 invalid triangle counts")
+    if sum(f["distinct_digits"] > 0 for f in frames) != skin["distinct_frames"]:
+        raise ValueError("RIG-8 inconsistent per-frame and summary counts")
+    for key in ("all", "distinct_digits", "disjoint_digit_weights"):
+        peak, i = max((f[key], i) for i, f in enumerate(frames))
+        affected = sum(f[key] > 0 for f in frames)
+        yield ["MEASURE", "RIG-8", f"{key} crossings in {affected}/{len(frames)} frames, peak {peak} at {i}"]
+
+
+def check_scene(info, motion):
+    # Each scheduled touch needs a measured shape and mark for the correct
+    # hand over the contact interval. A camera or an unrelated hold cannot prove it.
+    if info["held"] and not motion.get("holds"):
+        yield ["ERROR", "CHECK-7", "Held props without measured grip intervals"]
+    for touch in info.get("touches", []):
+        side = ("l", "r")[touch["hand"]]
+        point = touch["point"]
+        ranges = [(h["from"], h["to"]) for h in motion.get("holds", [])
+                  if h["hand"] == side and h["thing"] == point]
+        duration = info["step"] * (info["count"] - 1)
+        period = round(duration * motion["fps"])
+        required = [i for i in range(len(motion["frames"]))
+                    if touch["from"] <= (i % period if info["loops"] else i) / motion["fps"] <= touch["to"]]
+        missing = [i for i in required if not any(a <= i <= b for a, b in ranges)]
+        if not required or missing:
+            yield ["ERROR", "CHECK-7", f"Unverified scene contact {side} {point} at {touch['from']}..{touch['to']} s"]
+
+
 def check_motion(code, path, hands):
     motion = json.loads(path.read_text())
     coverage(motion, hands)
@@ -131,6 +185,8 @@ def check_motion(code, path, hands):
     if not hands and not any(gate == "GATE-14" for _, gate, _ in rows):
         raise ValueError("GATE-14 was not exercised")
     if hands:
+        if "skin_crossings" in motion:
+            rows.extend(skin_report(motion))
         for pair, hit in motion.get("mesh_overlaps", {}).items():
             depth = hit["depth"] * 1000
             if not math.isfinite(depth) or not 0 <= hit["frame"] < len(motion["frames"]):
@@ -166,14 +222,17 @@ def measure(source, args, code, out):
                 command = [*args.prefix, args.studio, "motion", source, path]
                 if kind == "hands":
                     command.append("--hands")
+                    if args.skin:
+                        command.append("--skin")
+                elif args.legs:
+                    command.append("--legs")
                 invoke(command, STUDIO, out / f"{name}.{kind}.studio.log")
                 rows.extend(check_motion(code, path, kind == "hands"))
                 if kind == "hands":
                     hands = json.loads(path.read_bytes())
-                    if info["held"] and not hands.get("holds"):
-                        rows.append(["ERROR", "CHECK-7", "Held props without measured grip intervals"])
-                    if info.get("touches") and not hands.get("view"):
-                        rows.append(["ERROR", "CHECK-7", "Scene touches require matching hand and shape data"])
+                    if args.skin and "skin_crossings" not in hands:
+                        raise ValueError("RIG-8 requested but no hand triangles were exported")
+                    rows.extend(check_scene(info, hands))
     except (OSError, ValueError, KeyError, IndexError, TypeError, ArithmeticError) as exc:
         rows.append(["ERROR", "export", str(exc).replace("\n", " ")])
     return name, rows
@@ -187,6 +246,8 @@ def main():
     parser.add_argument("--runner", type=Path, help="Run the studio through a local command scheduler")
     parser.add_argument("--jobs", type=int, default=6)
     parser.add_argument("--examples", action="store_true", help="Run the book's eight examples")
+    parser.add_argument("--skin", action="store_true", help="Measure hand triangle crossings in every clip frame")
+    parser.add_argument("--legs", action="store_true", help="Check posed leg triangles in every clip frame")
     parser.add_argument("--hands", action="store_true", help="Require CHECK-7 format for standalone JSON inputs")
     parser.add_argument("clips", nargs="*", help="Human clip names, .clip files or .json exports. Default: all stored human clips")
     args = parser.parse_args()
@@ -203,11 +264,20 @@ def main():
         files = sorted(built.glob("*.clip"))
     if not files or len({f.stem for f in files}) != len(files) or any(f.name in (".json", ".clip") for f in files):
         parser.error("Expected at least one motion with a unique name per file")
+    if (args.legs or args.skin) and any(f.suffix != ".clip" for f in files):
+        parser.error("Mesh measurements require .clip inputs")
+    outputs = [key for f in files for key in ([f.stem + ".body", f.stem + ".hands"] if f.suffix == ".clip" else [f.stem])]
+    if len(set(outputs)) < len(outputs):
+        parser.error("Clip and JSON export names would collide")
     args.out.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(dir=args.out.resolve(), prefix="batch-"))
     print(out, flush=True)
     with tempfile.TemporaryDirectory() as directory:
         code = unpack(args.book, Path(directory))
+        if any(f.suffix == ".clip" for f in files):
+            # Keep one exporter version for the whole batch, even across a rebuild.
+            args.studio = Path(shutil.copy2(args.studio, Path(directory) / "studio"))
+            (out / "studio.sha256").write_text(hashlib.sha256(args.studio.read_bytes()).hexdigest() + "\n")
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             reports = dict(pool.map(lambda f: measure(f, args, code, out), files))
     with (out / "gates.tsv").open("w", newline="") as table:
