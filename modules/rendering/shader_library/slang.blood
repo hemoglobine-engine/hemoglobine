@@ -29,13 +29,8 @@ struct SlangJob { name: str, source: str, entry_point: str, target: SlangTarget 
 // Why a shader has no library. `is_judged` is false when no compiler has read the source, so the same source is worth another try.
 struct ShaderFailure { message: str, is_judged: bool = true }
 
-// No source for these limits. With an empty cache the two limits allow
-// up to 2 GiB from one snapshot. The largest current shader fits 512 KiB.
-priv const MAX_CACHE_ENTRIES: u64 = 4096
-priv const MAX_CACHE_ENTRY_BYTES: u64 = 512 * 1024
-
 // `path` is the program slangc. Without it only the cache answers, and `problem` says what is missing.
-struct SlangCompiler { priv path: Option<str>, priv problem: str, priv version: str, priv cache: CompiledFolder, priv entries: std.sync.Atomic<u64> }
+struct SlangCompiler { priv path: Option<str>, priv problem: str, priv version: str, priv cache: DeveloperCache }
 
 fn SlangCompiler.find() -> SlangCompiler needs { platform.Rt, std.sys.Fs } {
     SlangCompiler.find_while(0, { _ => true })
@@ -43,9 +38,7 @@ fn SlangCompiler.find() -> SlangCompiler needs { platform.Rt, std.sys.Fs } {
 
 fn SlangCompiler.find_while(ticket: u64, current: |u64| -> bool from {}) -> SlangCompiler needs { platform.Rt, std.sys.Fs } {
     let home = platform.environment_value(if std.os.target() is .Windows { "LOCALAPPDATA" } else { "HOME" })
-    let cache = open_cache(home)
-    let entries = std.sync.Atomic.new<u64>(cache.names.len())
-    let compiler = SlangCompiler { path: .None, problem: "", version: "", cache, entries }
+    let compiler = SlangCompiler { path: .None, problem: "", version: "", cache: DeveloperCache.open(home) }
     let .Some(path) = find_slangc(home) else {
         compiler.problem = if platform.environment_value("SLANGC") is .Some(path) { "SLANGC names $path, and there is no such file" } else if std.os.target() is .Windows { "put slangc.exe on PATH or set SLANGC to the full executable path" } else { "unpack Slang $SLANG_VERSION for macOS from github.com/shader-slang/slang/releases into ~/.local/slang, put slangc on the PATH, or name it in SLANGC" }
         return compiler
@@ -57,14 +50,6 @@ fn SlangCompiler.find_while(ticket: u64, current: |u64| -> bool from {}) -> Slan
     compiler.version = version
     compiler.path = .Some(path)
     compiler
-}
-
-// Without the folder each shader is compiled again at each start.
-priv fn open_cache(home: Option<str>) -> CompiledFolder needs { std.sys.Fs } {
-    let .Some(folder) = home else { return CompiledFolder {} }
-    let path = if std.os.target() is .Windows { "$folder/hemoglobine/shaders" } else { "$folder/Library/Caches/hemoglobine/shaders" }
-    let _ = try std.sys.Fs.make_dir_all(path)
-    CompiledFolder.snapshot(path) catch { std.sys.IoError { .. } => CompiledFolder {} }
 }
 
 priv fn find_slangc(home: Option<str>) -> Option<str> needs { platform.Rt, std.sys.Fs } {
@@ -92,25 +77,18 @@ priv fn followed(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { (try 
 priv fn SlangCompiler.read_version(compiler: SlangCompiler, path: str, ticket: u64, current: |u64| -> bool from {}) -> Option<str> needs { platform.Rt, std.sys.Fs } {
     let .Some(stat) = followed(path) else { return .None }
     let name = "version-${stat.len}-${stat.modified.ns}-"
-    if compiler.cache.read(name, "") is .Some(bytes) { return .Some(std.text.from_utf8_lossy(bytes)) }
+    if compiler.cache.read(name, "", "") is .Some(bytes) { return .Some(std.text.from_utf8_lossy(bytes)) }
     let .Some(answer) = platform.run_program_while(path, ["-v"], [], empty_folder(), MAX_SECONDS, ticket, current) else { return .None }
     let version = std.text.from_utf8_lossy(answer.errors).trim()
     if answer.is_late || !current(ticket) || answer.status != 0 || version.is_empty() || version.contains("/") { return .None }
-    compiler.write_cached(name, "", std.bytes.of_str(version))
+    compiler.cache.write(name, "", "", std.bytes.of_str(version))
     .Some(version)
 }
 
-// A full disk only means that the next start compiles again.
-priv fn SlangCompiler.write_cached(compiler: SlangCompiler, start: str, ending: str, bytes: [u8]) needs { std.sys.Fs } {
-    if compiler.cache.path.is_empty() || bytes.len() > MAX_CACHE_ENTRY_BYTES { return }
-    // Parallel entry points share one snapshot. Reserve before writing and
-    // count failed writes too. The caller can still use the compiled bytes.
-    if compiler.entries.fetch_add(1, .AcqRel) >= MAX_CACHE_ENTRIES { return }
-    let _ = try compiler.cache.write(start, ending, bytes)
-}
-
 // Without slangc nobody knows its version, so the output of any version serves.
-priv fn SlangCompiler.find_cached(compiler: SlangCompiler, job: SlangJob) -> Option<Vec<u8>> needs { std.sys.Fs } { if compiler.path.is_some() { compiler.cache.read("${job.key()}-${compiler.version}-", job.target.ending()) } else { compiler.cache.find(job) } }
+priv fn SlangCompiler.find_cached(compiler: SlangCompiler, job: SlangJob) -> Option<Vec<u8>> needs { platform.Rt, std.sys.Fs } {
+    compiler.cache.read(job.key(), compiler.version, job.target.ending())
+}
 
 fn SlangJob.key(job: SlangJob) -> str {
     let source = without_checks(job.source)
@@ -143,7 +121,7 @@ fn SlangCompiler.compile_while(compiler: SlangCompiler, job: SlangJob, ticket: u
     if !current(ticket) { fail ShaderFailure { message: "Shader reload cancelled", is_judged: false } }
     if result.is_late { fail ShaderFailure { message: "shader: slangc did not finish ${job.entry_point} in ${MAX_SECONDS} seconds" } }
     if result.status != 0 || result.output.is_empty() { fail ShaderFailure { message: "shader: ${error_rows(std.text.from_utf8_lossy(result.errors))}" } }
-    compiler.write_cached("${job.key()}-${compiler.version}-", job.target.ending(), result.output)
+    compiler.cache.write(job.key(), compiler.version, job.target.ending(), result.output)
     result.output
 }
 
