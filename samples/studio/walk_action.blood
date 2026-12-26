@@ -1,0 +1,82 @@
+namespace studio
+
+// MOVE-1 to MOVE-5, the named starts, stops and stepping turns. The input
+// requests speed and facing. The walk program decides the contact sequence.
+@derive(std.Json) priv struct WalkAction { kind: str, action: str, facing: str, speed: f64 }
+@derive(std.Json) priv struct Wish { speed: f64, turn: f64, frames: u64 = 1 }
+@derive(std.Json) priv struct Requests { fps: f64, initial: f64, inputs: Vec<Wish> = [] }
+priv struct Passage {
+    recording: WalkRecording, drive: compendium_run.WalkDrive
+    requests: Requests, trace: Vec<compendium_run.Moment> = []
+}
+
+priv fn Passage.advance(mut passage: Passage, body: compendium_run.Body, mut gait: compendium_run.WalkGait, speed: f64, turn: f64) fails { data_tables.DataError } {
+    let frame = passage.drive.step(mut gait, speed, 1.0 / passage.requests.fps, turn)?
+    let moment = gait.body_at(frame)
+    passage.recording.record(body, frame, moment)
+    passage.trace.push(move moment)
+    let n = passage.requests.inputs.len()
+    if n > 0 && passage.requests.inputs[n-1].speed == speed && passage.requests.inputs[n-1].turn == turn {
+        passage.requests.inputs[n-1].frames += 1
+    } else { passage.requests.inputs.push(Wish { speed, turn }) }
+}
+
+priv fn Passage.settle(mut passage: Passage, body: compendium_run.Body, mut gait: compendium_run.WalkGait) fails { data_tables.DataError } {
+    let still: f64 = 0.0
+    while !passage.drive.at_rest(gait) {
+        passage.advance(body, mut gait, 0.0, 0.0)?
+        // Once the wishes and their derivatives have settled, both feet
+        // must encounter a landing and a double support inside two cycles.
+        if gait.speed == 0.0 && passage.drive.walker.root.turn == 0.0 { still += 1.0 / passage.requests.fps }
+        if still > 2.0 * gait.period { fail data_tables.make_error("MOVE-1: did not settle on both feet") }
+    }
+}
+
+fn compile_walk_action(rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let action: WalkAction = data_tables.load(path)?
+    let yaw = match action.facing {
+        "ahead" => 0.0f64
+        "left" => std.f64.PI / 2.0
+        "back" => std.f64.PI
+        _ => fail data_tables.make_error("$name: invalid target facing")
+    }
+    if (action.action != "turn" && action.action != "start" && action.action != "stop") || (action.action == "turn") != (action.speed == 0.0) || (action.action == "stop" && yaw != 0.0) || (action.action == "turn" && yaw == 0.0) {
+        fail data_tables.make_error("$name: inconsistent walking action")
+    }
+    let body = compendium_run.Body.of(rig)?
+    let initial = if action.action == "stop" { action.speed } else { 0.0 }
+    let gait = body.walk_gait(action.speed, table)?
+    if action.action == "start" && !gait.has_steps() { fail data_tables.make_error("$name: requested stride does not lift a foot") }
+    let (drive, first) = compendium_run.WalkDrive.initial(initial, mut gait)?
+    let dt = 1.0 / LEAST_RATE
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false, step: dt.to_f32(), width: rig.dofs.len(), count: 0
+        angles: [], roots: [], events: [], contacts: [], held: []
+    }
+    let passage = Passage { recording: WalkRecording { clip: move clip }, drive: move drive, requests: Requests { fps: LEAST_RATE, initial } }
+    let rest = gait.body_at(first)
+    passage.recording.record(body, first, rest)
+    passage.trace.push(move rest)
+    if yaw > 0.0 {
+        let (frames, rate) = compendium_run.walk_turn(yaw, dt)
+        for _ in 0..frames { passage.advance(body, mut gait, 0.0, rate)? }
+        passage.settle(body, mut gait)?
+    }
+    if action.action == "start" {
+        let before = passage.recording.clip.events.len()
+        while !passage.drive.started(passage.recording.clip.events.len() - before) {
+            passage.advance(body, mut gait, action.speed, 0.0)?
+        }
+    } else if action.action == "stop" { passage.settle(body, mut gait)? }
+    let made: view animation.Clip = passage.recording.clip
+    if flag("--trace") {
+        std.sys.write_text("$folder/$name.plan.json", std.json.encode(passage.trace))?
+        std.sys.write_text("$folder/$name.rig.json", std.json.encode(body.sheet))?
+        std.sys.write_text("$folder/$name.request.json", std.json.encode(passage.requests))?
+    }
+    std.sys.Stdio.eprintln("$name: ${made.count} frames, ${made.events.len()} footfalls, final heading ${passage.drive.walker.root.yaw} radians")
+    let overlaps = body.overlaps(made)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    let inside = compendium_limits(rig, made)
+    (made.encode(), inside && overlaps.is_empty())
+}
