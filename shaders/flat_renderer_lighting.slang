@@ -5,17 +5,18 @@
 #include "flat_renderer_mist.slang"
 #include "flat_renderer_sun.slang"
 
-[ForceInline] ReflectedLight reflected_light(SurfacePoint surface, float3 to_eye, Open sky) {
-    ReflectedLight around = light_from_all_sides(surface, to_eye, sky), sum = { around.diffuse, float3(0) };
-    add_sun(sum, surface, to_eye);
+[ForceInline] ReflectedLight reflected_light(SurfacePoint surface, float3 to_eye, Open sky, float2 local = float2(1)) {
+    ReflectedLight around = light_from_all_sides(surface, to_eye, sky), sum = { around.diffuse * local.x, float3(0) };
+    add_sun(sum, surface, to_eye, local.y);
     add_lamps(sum, surface, to_eye, sky);
     if (surface.has_material) sum.shine *= all_bounces(surface, to_eye);
     sum.shine += around.shine;
     return sum;
 }
 
-[ForceInline] float3 lit_color(SurfacePoint surface, Open sky, float transmission = 0) {
-    ReflectedLight sum = reflected_light(surface, direction_to_eye(surface.position), sky);
+[ForceInline] float3 lit_color(SurfacePoint surface, Open sky, float transmission = 0, float2 local = float2(1), float3 bounced = float3(0)) {
+    ReflectedLight sum = reflected_light(surface, direction_to_eye(surface.position), sky, local);
+    sum.diffuse += bounced * local.x;
     // Thin leaves scatter sunlight from the back. Query the lit side of the
     // shadow map and keep the same cloud cover as the direct reflection.
     float back = -dot(surface.normal, view.sun.xyz);

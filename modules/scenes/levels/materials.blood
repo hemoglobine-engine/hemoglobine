@@ -1,0 +1,131 @@
+namespace levels
+
+// A model kind or a terrain layer can name the same project file. Maps use project-relative paths.
+// Colours use sRGB hex in the editor, then linear values in the renderer. The factors follow glTF 2.0.
+// The starting look and the tile size in metres have no source.
+@std.Json(deny_unknown_fields) @derive(Eq, std.Json) pub struct SharedMaterial {
+    pub color: str = "#ffffff"
+    pub opacity: f32 = 1.0
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 0.5
+    pub normal_scale: f32 = 1.0
+    pub occlusion_strength: f32 = 1.0
+    pub emission: str = "#000000"
+    pub emission_strength: f32 = 1.0
+    pub alpha_mode: str = "opaque"
+    pub alpha_cutoff: f32 = 0.5
+    pub double_sided: bool = false
+    pub transmission: f32 = 0.0
+    pub ior: f32 = 1.5
+    pub specular: f32 = 1.0
+    pub specular_color: str = "#ffffff"
+    pub base_color_map: str = ""
+    pub metallic_roughness_map: str = ""
+    pub normal_map: str = ""
+    pub occlusion_map: str = ""
+    pub emission_map: str = ""
+    pub transmission_map: str = ""
+    pub height_map: str = ""
+    pub tile_metres: f32 = 1.0
+}
+
+pub fn project_path(path: str) -> bool {
+    if path == "" || path.contains("\\") || path.contains(":") { return false }
+    for part in path.split("/") { if part == "" || part.starts_with(".") { return false } }
+    true
+}
+
+pub fn material_path(path: str) -> bool { project_path(path) && (path.ends_with(".material") || path.ends_with(".material.json") || path.ends_with(".mat")) }
+
+// Two packed BC7 maps share a stem. Colour with height in alpha is sRGB. Normal with roughness is linear.
+pub fn SharedMaterial.terrain_pair(material: SharedMaterial) -> Option<str> {
+    let .Some(stem) = (try material.height_map.strip_suffix("_height.dds")).ok() else { return .None }
+    if stem == "" || stem.ends_with("/") { return .None }
+    .Some(stem.clone())
+}
+
+pub fn SharedMaterial.maps(material: SharedMaterial) -> Vec<str> {
+    let maps: Vec<str> = []
+    for file in [material.base_color_map.clone(), material.metallic_roughness_map.clone(), material.normal_map.clone(), material.occlusion_map.clone(), material.emission_map.clone(), material.transmission_map.clone(), material.height_map.clone()] {
+        if file != "" && !maps.contains(file) { maps.push(file.clone()) }
+    }
+    maps
+}
+
+pub fn SharedMaterial.problem(material: SharedMaterial) -> Option<str> {
+    for (key, value) in [("color", material.color.clone()), ("emission", material.emission.clone()), ("specular_color", material.specular_color.clone())] {
+        if value == "" || parse_color(value).is_none() { return .Some("$key needs a colour like #ddbea0.") }
+    }
+    if !["opaque", "mask", "blend"].any({ mode => mode == material.alpha_mode }) { return .Some("Use opaque, mask or blend for alpha_mode.") }
+    for (key, value) in [("opacity", material.opacity), ("metallic", material.metallic), ("roughness", material.roughness), ("occlusion_strength", material.occlusion_strength),
+            ("alpha_cutoff", material.alpha_cutoff), ("transmission", material.transmission), ("specular", material.specular)] {
+        if !value.is_finite() || value < 0.0 || value > 1.0 { return .Some("$key must be between 0 and 1.") }
+    }
+    if !material.ior.is_finite() || material.ior < 1.0 { return .Some("The index of refraction must be at least 1.") }
+    if !material.normal_scale.is_finite() || material.normal_scale < 0.0 { return .Some("Normal scale must be nonnegative.") }
+    if !material.emission_strength.is_finite() || material.emission_strength < 0.0 { return .Some("Emission strength must be nonnegative.") }
+    if !material.tile_metres.is_finite() || material.tile_metres <= 0.0 { return .Some("Use a positive tile size in metres.") }
+    for path in material.maps() {
+        if !project_path(path) { return .Some("Keep $path inside the project.") }
+        if !path.ends_with(".dds") && !path.ends_with(".png") && !path.ends_with(".jpg") && !path.ends_with(".jpeg") { return .Some("$path needs a DDS, PNG or JPEG texture.") }
+    }
+    for path in [material.metallic_roughness_map.clone(), material.normal_map.clone(), material.occlusion_map.clone(), material.transmission_map.clone()] {
+        if path != "" && !path.ends_with(".dds") { return .Some("Use a linear .dds file for $path. Colour images have a different transfer curve.") }
+    }
+    .None
+}
+
+pub fn SharedMaterial.read(bytes: [u8], file: str) -> SharedMaterial fails { data_tables.DataError } {
+    let material = std.json.decode_bytes<SharedMaterial>(bytes) catch { std.json.Bad { field, .. } => fail data_tables.make_error("$file: ${field ?? "the material"} does not read") }
+    if material.problem() is .Some(problem) { fail data_tables.make_error("$file: $problem") }
+    material
+}
+
+pub fn SharedMaterial.load(folder: str, file: str) -> SharedMaterial needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    if !material_path(file) { fail data_tables.make_error("$file needs a material file inside the project.") }
+    let material = SharedMaterial.read(std.sys.Fs.read("$folder/$file")?, file)?
+    for path in material.maps() { if !std.sys.Fs.exists("$folder/$path")? { fail data_tables.make_error("$file: cannot find $path") } }
+    material
+}
+
+// The renderer receives linear colours. Use the same sRGB transfer curve as its texture importer.
+priv fn linear_channel(value: u32) -> f32 {
+    let unit = (value & 255).to_f32() / 255.0
+    if unit <= 0.04045 { unit / 12.92 } else { std.f32.pow((unit + 0.055) / 1.055, 2.4) }
+}
+
+pub fn linear_color(text: str) -> math.Vec3 {
+    let value = parse_color(text) ?? 0xffffff
+    math.Vec3.new(linear_channel(value >> 16), linear_channel(value >> 8), linear_channel(value))
+}
+
+priv fn material_map(mut pictures: Vec<str>, path: str) -> Option<models.MaterialMap> {
+    if path == "" { return .None }
+    if pictures.find_index({ file => file == path }) is .Some(i) { return .Some(models.MaterialMap { picture: i }) }
+    pictures.push(path.clone())
+    .Some(models.MaterialMap { picture: pictures.len() - 1 })
+}
+
+// Replace the whole model's appearance. Every LOD keeps its original geometry and UV set.
+pub fn SharedMaterial.apply(source: SharedMaterial, name: str, mut mesh: models.Model) fails { data_tables.DataError } {
+    if source.problem() is .Some(reason) { fail data_tables.make_error("$name: $reason") }
+    if mesh.tangent_frames.len() != mesh.vertex_count() * 2 { fail data_tables.make_error("${mesh.name} needs tangents. Import it again with tools/models.sh.") }
+    let base = linear_color(source.color)
+    let pictures: Vec<str> = []
+    let material = models.Material {
+        name: name.clone(), base_color: [base.x, base.y, base.z, source.opacity], metallic: source.metallic, roughness: source.roughness
+        normal_scale: source.normal_scale, occlusion_strength: source.occlusion_strength, emission: linear_color(source.emission).scale(source.emission_strength)
+        alpha_mode: match source.alpha_mode { "mask" => .Mask, "blend" => .Blend, _ => .Opaque }
+        alpha_cutoff: source.alpha_cutoff, is_double_sided: source.double_sided, transmission: source.transmission
+        ior: source.ior, specular: source.specular, specular_color: linear_color(source.specular_color)
+        base_color_map: material_map(mut pictures, source.base_color_map), metallic_roughness_map: material_map(mut pictures, source.metallic_roughness_map)
+        normal_map: material_map(mut pictures, source.normal_map), occlusion_map: material_map(mut pictures, source.occlusion_map)
+        emission_map: material_map(mut pictures, source.emission_map), transmission_map: material_map(mut pictures, source.transmission_map)
+    }
+    if !pictures.is_empty() && mesh.texture_coordinates.len() != mesh.vertex_count() * 2 { fail data_tables.make_error("${mesh.name} needs texture coordinates for $name.") }
+    mesh.materials = [move material]
+    mesh.material_ranges = [models.MaterialRange { material: 0, first_index: lod.first_index, index_count: lod.index_count } for lod in mesh.lods]
+    mesh.texture_files.clear()
+    mesh.texture_ranges.clear()
+    mesh.pictures = move pictures
+}

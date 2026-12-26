@@ -37,6 +37,10 @@ The editor command "Make app" (palette, ⌘K) and the MCP tool `make_app` make t
 
 The new game is a copy of `samples/starter`: a ball that rolls, jumps and collects coins, with a main menu, a pause menu, settings and a save slot. The engine owns the program and its frames: `main.blood` only calls `rules_game.run`. What happens in the game stands in `rules.blood`, as plain functions that hold no service. Its numbers stand in `numbers.json`, its level in `level.json`, the kinds of things in `kinds.json`, and what must be true of the level in `rules.json`. The numbers, the kinds and the level load again while the game runs.
 
+When upgrading a project that calls `rules_game.run`, add `asset_cache.Pages` beside `platform.Rt` in the `provide` block of `main.blood`. The terrain renderer uses it to cache levels of detail. New projects already include it.
+
+The Terrain panel creates an optional `terrain.json` beside the level. Drag on the map to sculpt or paint, then choose **Create terrain** or **Save**. The game reloads the grid during editing. Projects without that file keep their flat field. Terrain changes the rendered ground and the positions picked in the editor. Existing rules that read the single flat `world.ground` still use the field height.
+
 | File | What it holds |
 |---|---|
 | `rules.blood` | The state that a save holds, and one fixed step |
@@ -60,6 +64,8 @@ tools/windows_app.py --program out/hello.exe --assets samples/hello/assets --app
 ```
 
 The destination must be new. Packing checks the executable, compiles the engine shaders on the Mac and validates the SPIR-V. It leaves the executable beside `Resources`. At startup that folder becomes the working directory. A game can open `assets`, and the engine reads `shaders` and `compiled_shaders`. A game with custom shader headers needs its own entries in `tools/shader_pack`.
+
+For a game with separate data files, repeat `--data` for each JSON file such as `level.json` or `kinds.json`. The Windows packer also looks for `terrain.json` beside the assets directory. The Mac packers look in the project root. When they find that file, they include it and fill missing presets in `assets/terrain` from the engine.
 
 Use `--runtime PATH/TO/VCRUNTIME140.dll` with the x64 DLL from the redistributable, or install the Microsoft Visual C++ x64 Redistributable on the PC. Windows needs Vulkan 1.3. The character renderer still requires Metal. A cross-build checks linking. The packaging tool verifies the shaders. A Windows machine is needed to check display, audio and input.
 

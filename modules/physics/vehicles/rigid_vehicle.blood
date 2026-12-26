@@ -1,0 +1,105 @@
+namespace vehicles
+
+// No source for the tuning defaults. The wheel mass fraction covers all
+// wheels together. Ride frequency is for the sprung weight at one corner.
+@derive(Copy, std.Json) pub struct ChassisConfig {
+    pub wheel_width: f32 = 0.22
+    pub wheel_mass_fraction: f32 = 0.1
+    pub ride_frequency: f32 = 1.5
+    pub damping_ratio: f32 = 0.8
+}
+
+@derive(Copy, std.Json) pub struct RigidAxle {
+    pub wheel: rigid_bodies.BodyHandle
+    pub joint: rigid_bodies.JointHandle
+}
+
+// The rigid world saves the bodies and their joints. Save these handles
+// with the vehicle to recover their association after loading that world.
+@derive(std.Json) pub struct RigidVehicle {
+    pub chassis: rigid_bodies.BodyHandle
+    pub axles: Vec<RigidAxle> = []
+    pub steering: f32 = 0.0
+}
+
+// Vehicle coordinates are +x forwards and +z along the axle. A cylinder's
+// axis is +y. The drive joint's spin axis is +x and its travel axis +y.
+priv fn upright_axle() -> math.Quat { math.Quat.from_rotation_x(std.f32.PI * 0.5) }
+
+pub fn RigidVehicle.new(mut bodies: rigid_bodies.RigidBodies, kind: Kind, pose: BodyPose, chassis_shape: rigid_bodies.Shape, config: ChassisConfig = ChassisConfig {}) -> RigidVehicle {
+    assert !kind.wheels.is_empty() && kind.wheels.len() <= MAX_WHEELS && kind.mass > 0.0 && pose.scale > 0.0
+    assert config.wheel_width > 0.0 && config.wheel_mass_fraction > 0.0 && config.wheel_mass_fraction < 1.0 && config.ride_frequency > 0.0 && config.damping_ratio >= 0.0
+    let count = kind.wheels.len().to_f32()
+    let wheel_mass = kind.mass * config.wheel_mass_fraction / count
+    let sprung_mass = kind.mass * (1.0 - config.wheel_mass_fraction)
+    let chassis = bodies.add(rigid_bodies.BodyConfig { shape: chassis_shape, position: pose.position, rotation: pose.rotation, mass: sprung_mass })
+    let rig = RigidVehicle { chassis }
+    let joint_axis = math.Quat.from_rotation_y(-std.f32.PI * 0.5)
+    let spindle = upright_axle()
+    // Hooke's law, k = m (2πf)². The joint computes its spring against
+    // reduced mass. Preload it to support a level chassis at zero travel.
+    let reduced = sprung_mass * wheel_mass / (sprung_mass + wheel_mass)
+    let frequency = config.ride_frequency * std.f32.sqrt(sprung_mass / (count * reduced))
+    let omega = std.f32.TAU * config.ride_frequency
+    let preload = bodies.config.gravity / (omega * omega)
+    for wheel in kind.wheels {
+        assert wheel.radius > 0.0 && wheel.travel_down >= 0.0 && wheel.travel_up >= 0.0
+        let tire = rigid_bodies.Shape.Cylinder { radius: wheel.radius * pose.scale, height: config.wheel_width * pose.scale }
+        // The tyre model supplies tangential forces once per step.
+        let material = rigid_bodies.Material { friction: 0.0, rolling_resistance: 0.0, bounciness: 0.0, angular_damping: 0.0 }
+        let hub = bodies.add(rigid_bodies.BodyConfig { shape: tire, position: pose.to_world(wheel.position), rotation: pose.rotation.mul(spindle), mass: wheel_mass, material })
+        let suspension = rigid_bodies.Suspension {
+            spring: rigid_bodies.Spring { frequency, damping_ratio: config.damping_ratio }, rest: -preload
+            travel: .Some(rigid_bodies.JointLimits { min: -wheel.travel_down * pose.scale, max: wheel.travel_up * pose.scale })
+        }
+        let joint = bodies.add_joint(rigid_bodies.Joint {
+            kind: .Wheel(suspension), first: .Some(chassis), second: hub
+            first_frame: rigid_bodies.JointFrame.new(wheel.position.scale(pose.scale), joint_axis)
+            second_frame: rigid_bodies.JointFrame.new(math.Vec3.ZERO, spindle.conjugate().mul(joint_axis))
+        })
+        rig.axles.push(RigidAxle { wheel: hub, joint })
+    }
+    rig
+}
+
+pub fn RigidVehicle.is_intact(rig: RigidVehicle, bodies: rigid_bodies.RigidBodies, kind: Kind) -> bool {
+    if !bodies.contains(rig.chassis) || rig.axles.len() != kind.wheels.len() { return false }
+    for axle in rig.axles {
+        let .Some(joint) = bodies.get_joint(axle.joint) else { return false }
+        if !(joint.kind is .Wheel(_)) || joint.first != .Some(rig.chassis) || joint.second != axle.wheel || !bodies.contains(axle.wheel) { return false }
+    }
+    true
+}
+
+pub fn RigidVehicle.remove(move rig: RigidVehicle, mut bodies: rigid_bodies.RigidBodies) {
+    for axle in rig.axles { if bodies.contains(axle.wheel) { bodies.remove(axle.wheel) } }
+    if bodies.contains(rig.chassis) { bodies.remove(rig.chassis) }
+}
+
+pub fn RigidVehicle.reset(mut rig: RigidVehicle, mut bodies: rigid_bodies.RigidBodies, kind: Kind, pose: BodyPose) {
+    assert rig.is_intact(bodies, kind)
+    bodies.set_pose(rig.chassis, rigid_bodies.Pose { position: pose.position, rotation: pose.rotation })
+    bodies.set_velocity(rig.chassis, math.Vec3.ZERO, math.Vec3.ZERO)
+    rig.steering = 0.0
+    for i in 0..rig.axles.len() {
+        let axle = rig.axles[i]
+        bodies.set_pose(axle.wheel, rigid_bodies.Pose { position: pose.to_world(kind.wheels[i].position), rotation: pose.rotation.mul(upright_axle()) })
+        bodies.set_velocity(axle.wheel, math.Vec3.ZERO, math.Vec3.ZERO)
+        let .Some(joint) = bodies.get_joint(axle.joint) else { continue }
+        let .Wheel(suspension) = joint.kind else { continue }
+        suspension.steering = 0.0
+        suspension.spin = .None
+        joint.kind = .Wheel(suspension)
+        assert bodies.set_joint(axle.joint, joint)
+    }
+}
+
+pub fn RigidVehicle.body(rig: RigidVehicle, bodies: rigid_bodies.RigidBodies, fraction: f32, scale: f32 = 1.0) -> BodyPose {
+    let pose = bodies.pose(rig.chassis, fraction)
+    BodyPose { position: pose.position, rotation: pose.rotation, axle_rotation: pose.rotation, scale }
+}
+
+pub fn RigidVehicle.wheel(rig: RigidVehicle, bodies: rigid_bodies.RigidBodies, index: u64, fraction: f32) -> PartPose {
+    let pose = bodies.pose(rig.axles[index].wheel, fraction)
+    PartPose { position: pose.position, rotation: pose.rotation.mul(upright_axle().conjugate()) }
+}

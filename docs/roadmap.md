@@ -94,6 +94,12 @@ A surface with a real material mirrors the sky and the ground. `modules/renderin
 - The sky keeps each still depth tile with the projection that produced it. A stationary view reuses all tiles. A moving focus recenters up to three per frame. A jump or a change in a still caster refreshes all directions. Moving models and characters draw over a fresh copy of the cached atlas, so their old shadows disappear on the next frame. Both the sky light and precipitation read that combined depth.
 - The sun and the lamps are not in the cube map. They light each surface by themselves, and `all_bounces` gives them the light that a single bounce loses.
 
+### Opaque visibility
+
+For a large camera list, the first surface pass draws the materials, textured models and small batches. The depth from that pass includes any characters drawn before it. The GPU builds a pyramid of minimum depth, since a smaller depth lies farther from the eye. It compares the projected bounds of the other models against every cell they cover at a suitable level. It keeps boxes that cross the near plane. A parallel prefix sum preserves the row order within a batch. The second surface pass reads the compacted rows and indexed draw commands, and stays open for the game.
+
+The culling workers still select the camera frustum and the levels of detail, and draw shadows as before. When fewer than 1,024 rows qualify, or when there is no first group of models to block them, the renderer keeps one surface pass. Set `renderer.gpu_occlusion = false` to keep that path for all scene sizes. These cutoffs are estimates. No frame times were measured.
+
 ### Slots of the shaders
 
 These tables hold every slot of `shaders/`. On Metal only the samplers of the materials have a slot. Each other one stands in its shader as a `constexpr sampler`.
@@ -155,6 +161,7 @@ Fragment buffers:
 | 4 | Exposure | `flat_renderer` | `flat_renderer_exposure`, `flat_renderer_histogram` |
 | 4 | The share of the smaller picture | `flat_renderer` | `flat_renderer_bloom` |
 | 5 | The way of the eye since the last frame, the share of the new one | `flat_renderer` | `flat_renderer_antialiasing` |
+| 0 to 4 | Camera, world bounds, batches, visible rows and indexed draw commands | `model_renderer` | `model_visibility` |
 | 5 | Counts of the histogram | `flat_renderer` | `flat_renderer_histogram` |
 | 6 | The shutter | `flat_renderer` | `flat_renderer_motion_blur` |
 | 7 | The lens | `flat_renderer` | `flat_renderer_depth_of_field` |
@@ -216,6 +223,7 @@ Compute buffers:
 | 0 | Wave spectrum and time | `water_view` | `water_waves` |
 | 0 | What one dispatch computes | `environment_light` | `environment_light` |
 | 1 | Light on a matt surface, written | `environment_light` | `environment_light` |
+| 0 to 4 | Camera, world bounds, batches, visible rows and indexed draw commands | `model_renderer` | `model_visibility` |
 | 5 | Counts of the histogram | `flat_renderer` | `flat_renderer_histogram` |
 
 Compute textures:
@@ -224,6 +232,7 @@ Compute textures:
 |---|---|---|---|
 | 0 | Light | `flat_renderer` | `flat_renderer_histogram` |
 | 0, 1 | Opaque depth and normals, for particle collisions | `effects_view` | `gpu_particles` |
+| 0 to 2 | Written level, source pyramid and camera depth | `model_renderer` | `model_visibility` |
 | 0, 1 | Wave transform output and input | `water_view` | `water_waves` |
 | 0 | One mip level of what is mirrored, or the table, written | `environment_light` | `environment_light` |
 | 1 | The sky in a cube map | `environment_light` | `environment_light` |
@@ -274,7 +283,7 @@ These ranges are reserved, with the same numbers for vertex, fragment and comput
 | Probes | 23, 24 | 40 to 47 | 4 |
 | Atmosphere | 25 | 48 to 51, 58, 59 | 5 |
 | Fog volumes | 26, 27 | 52 to 55 | 6 |
-| Ambient occlusion | 28 | 56, 57 | 7 |
+| Ambient occlusion and contact shadows | NearLight 28 | Previous visibility 56, current visibility 57 | 7 reserved |
 
 Buffer 30 and the textures 21 to 23 and from 60 on are free. Samplers 8 to 15 stay without a slot on Metal, as room for the `constexpr` ones. On Vulkan the samplers of `samplers.slang` take them, from 8 up.
 
@@ -298,7 +307,7 @@ One line cannot do all of this, because Blood has no trait objects and a method 
 
 ## Platforms
 
-The engine runs on macOS on Apple silicon and draws with Metal. Windows on x86-64 with Vulkan comes next. Everything that differs between them is in `platform`. A program for Windows is built on the Mac, and Windows code has been compiled so far but never run.
+The engine runs on macOS on Apple silicon with Metal. The Mac also builds Windows x86-64 programs for Vulkan. That path has been cross-linked. It still needs a run with a Windows driver.
 
 ### The folders of `platform`
 
@@ -306,7 +315,7 @@ All files have the namespace `platform`, so a file can move without a change for
 
 | Folder | What is in it |
 |---|---|
-| `platform` itself | Types that both systems share, and code that calls no system: `graphics` (formats, descriptors, handles), `shader_data`, `ring_buffer`, `upload_memory`, `frame_queue`, `input`, `keys`, `gamepad`, `rumble`, `cursor_shapes`, `display`, `audio_format`, `memory_profiler`, `data_folder`. Also the two services with the calls of both systems: `Rt` in `system_calls`, and `Probe` in `resource_usage` |
+| `platform` itself | Types that both systems share, and code that calls no system: `graphics` (formats, descriptors, handles), `shader_data`, `ring_buffer`, `upload_memory`, `frame_queue`, `input`, `keys`, `gamepad`, `rumble`, `cursor_shapes`, `display`, `audio_format`, `memory_profiler`, `data_folder`. Also the system services `Rt` in `system_calls`, `Probe` in `resource_usage`, and `CachePages` in `cache_files` |
 | `metal` | The graphics of macOS |
 | `macos` | The window, cursors, gamepads, haptics, sound, processes, local sockets, languages, and what reads Objective-C objects |
 | `windows` | What Windows does in another way. A function that a public call hands over to begins with `win_` |
@@ -314,34 +323,29 @@ All files have the namespace `platform`, so a file can move without a change for
 
 ### What each platform gives
 
-"Compiled" means that a console program for Windows with this call links.
+The Mac has linked `hello`, `mountains`, `room`, `agent_server` and `game_editor` for Windows. This verifies the target selection, declarations and imports. The driver, rendering, device input and sound still need runtime checks.
 
 | Part | macOS | Windows |
 |---|---|---|
-| Number and name of the process, is another one running, the end of the program | Foundation, `kill`, `_exit` | Compiled |
-| Working folder, values of the environment, folder for saves, languages | Foundation | Compiled. Saves go to `%APPDATA%` |
-| Clock, time of a thread | Foundation, `clock_gettime_nsec_np` | Compiled. The clock is `QueryPerformanceCounter`, as for the sound of Windows |
-| Finding and calling Vulkan | Compiled | Compiled |
-| Device, queue, memory, buffers, textures, views, samplers, uploads, reading back, the pictures of a window | Metal, and Vulkan through MoltenVK | Written, but never compiled for Windows and never run on either system |
-| Shaders, pipelines, frames, passes, fences, pass timer | Metal | Missing. `Gpu.compile_library` fails with a `GpuError`, so a game with Vulkan ends at its start with a reason |
-| Window, screen, events, clipboard | AppKit | Missing: user32. `Key` has the key codes of macOS, which are also in the saved bindings, so Windows needs a table from its own codes to `Key` |
-| Cursors | `NSCursor` | Missing: `CreateIconIndirect`. The outlines are shared, but `create_cursor` still draws the pixels and makes the `NSCursor` in one function |
-| Gamepads, rumble | GameController, Core Haptics | Missing: XInput or GameInput. `Gamepad` and `RumbleMixer` are shared |
-| Sound output, sound files | Audio Unit, AVFAudio, a queue of Dispatch | Missing: WASAPI, Media Foundation, and a thread of its own for the output |
-| Local sockets | POSIX | Missing: `AF_UNIX` of Winsock, with `WSAPoll`, `ioctlsocket` and `closesocket` in place of `poll`, `fcntl` and `close` |
-| Running a program, redirecting the errors | `NSTask`, `dup2` | Missing: `CreateProcessW`, `SetStdHandle` |
-| Files inside of an app, text editor, opening a folder, double click on a title bar | AppKit | Missing |
-| Crash reports | `~/Library/Logs/DiagnosticReports` | Missing: `crash_report_folder` gives nothing |
-| Memory, open files, page reads, slow frames | `proc_pidinfo`, `proc_pid_rusage` | Missing: `K32GetProcessMemoryInfo`. `Gpu.memory_usage` also needs the graphics |
-| A picture that two processes share | IOSurface | Missing. Only the editor and an agent that looks at a game need it |
-| Sparse textures | Metal, tiles of 16 KB | Missing. The standard blocks of Vulkan have 64 KB, so `TILE_BYTES` and `PixelFormat.tile_size` cannot stay constants of Metal |
+| Process identity and liveness | Foundation, `kill` | Process API |
+| Working folder, environment, saves and languages | Foundation | Win32, saves in `%APPDATA%` |
+| Clock and thread time | Foundation, `clock_gettime_nsec_np` | `QueryPerformanceCounter` and `GetThreadTimes` |
+| Device, queue, memory, uploads, readback and presentation | Metal or Vulkan through MoltenVK | Vulkan 1.3, a Win32 surface and swapchain |
+| Shaders, pipelines and frames | Metal or Vulkan | SPIR-V, on-disk pipeline cache and secondary command buffers recorded by workers. Timestamps measure the whole pass |
+| Window, screen, events and clipboard | AppKit | User32, DPI changes, raw mouse input and keyboard translation to the existing saved bindings |
+| Cursors | `NSCursor` | System shapes only. Custom colours still need bitmap cursors |
+| Gamepads and rumble | GameController, Core Haptics | XInput |
+| Sound output and files | Audio Unit, AVFAudio and Dispatch | WASAPI on a dedicated thread and Media Foundation with a serial file worker |
+| Local sockets | POSIX | Winsock `AF_UNIX` and `WSAPoll` |
+| Running a program and redirecting errors | `NSTask` and `dup2` | `CreateProcessW` and `SetStdHandle` |
+| Resources, folders and the text editor | AppKit | Sibling Resources folder, `ShellExecuteW` and the plain text file association |
+| Crash reports | `~/Library/Logs/DiagnosticReports` | `%LOCALAPPDATA%/CrashDumps` |
+| Memory, open files, page reads and slow frames | `proc_pidinfo`, `proc_pid_rusage` | Process counters still missing |
+| A picture that two processes share | IOSurface | Editor preview sharing still missing |
+| Terrain tile uploads | Sparse Metal textures with 16 KiB tiles | The same uploads use fully allocated images. Cleared tiles read zero. Memory use follows image dimensions instead of the tile budget |
+| Asset cache | File mapping and positional I/O | File-range locks and positional I/O. Reading into existing vectors takes a copy |
 
-Outside of `platform` these places know macOS:
-
-- `asset_cache` has a service of its own with `mmap`, `madvise`, `flock` and `pread`. A game needs it, so it comes before the first window on Windows.
-- `game_audio` calls `Rt.pool_push` and `Rt.pool_pop` itself, in `player.blood` and `file_reader.blood`.
-- `harness`, `workbench` and `shader_library` build paths from `HOME` and `Library/Caches`.
-- `workbench`, `apps/game_editor` and `apps/agent_server` start programs of macOS, such as `codesign` and `open`. Making a game stays on the Mac.
+The `asset_cache.Pages` bundle supplies `platform.CachePages`. Existing games keep the same provider. The harness, workbench and shader library use `%LOCALAPPDATA%` for Windows caches. Tooling that invokes macOS programs such as `codesign`, `open` and `/usr/bin/env` still needs macOS.
 
 ### How one adds a call
 
@@ -368,6 +372,10 @@ If a program for Windows reaches a call that is missing, the build stops and nam
 
 ```sh
 SDK=~/.local/share/hemoglobine/windows-sdk
+export PATH="/opt/homebrew/bin:/opt/homebrew/opt/llvm/bin:$PATH"
+# The UI package of game_editor also compiles C code against the SDK.
+export INCLUDE="$SDK/crt/include;$SDK/sdk/include/ucrt;$SDK/sdk/include/shared;$SDK/sdk/include/um;$SDK/sdk/include/winrt"
+export C_INCLUDE_PATH="$SDK/crt/include:$SDK/sdk/include/ucrt:$SDK/sdk/include/shared:$SDK/sdk/include/um:$SDK/sdk/include/winrt"
 export LIB="$SDK/crt/lib/x86_64;$SDK/sdk/lib/ucrt/x86_64;$SDK/sdk/lib/um/x86_64"
 blood build GAME.main --target x86_64-pc-windows-msvc -o GAME.exe
 ```

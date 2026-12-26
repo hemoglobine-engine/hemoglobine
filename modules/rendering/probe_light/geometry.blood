@@ -1,0 +1,133 @@
+namespace probe_light
+
+// A leaf stores a 24-bit offset and an 8-bit count. The lower budget also
+// caps the triangle buffer at 64 MiB. No source for the budget or leaf size.
+priv const MAX_TRIANGLES: u64 = 1048576
+priv const LEAF_SIZE: u64 = 6
+@derive(Copy) priv struct Face { a: math.Vec3, b: math.Vec3, c: math.Vec3, color: math.Vec3, emission: math.Vec3 }
+struct Geometry { nodes: platform.Buffer, faces: platform.Buffer, count: u64 }
+
+fn Geometry.free(move geometry: Geometry) needs { platform.Rt } {
+    let Geometry { nodes, faces, count: _ } = move geometry
+    nodes.free()
+    faces.free()
+}
+
+priv fn multiply(a: math.Vec3, b: math.Vec3) -> math.Vec3 { math.Vec3.new(a.x * b.x, a.y * b.y, a.z * b.z) }
+
+priv fn vertex_color(model: models.Model, index: u32) -> math.Vec3 {
+    if model.tints.is_empty() { return math.Vec3.ONE }
+    let tint = model.tints[index.to_u64()]
+    math.Vec3.new((tint & 255).to_f32(), (tint >> 8 & 255).to_f32(), (tint >> 16 & 255).to_f32()).scale(1.0 / 255.0)
+}
+
+priv fn add_faces(mut faces: Vec<Face>, mesh: models.Model, transform: math.Mat3, at: math.Vec3, first: u64, count: u64, tint: math.Vec3, emission: math.Vec3) {
+    for i in 0..(count / 3) {
+        let start = first + i * 3
+        let (u, v, w) = (mesh.indices[start], mesh.indices[start + 1], mesh.indices[start + 2])
+        let a = at.add(transform.mul_vec3(models.vertex_position(mesh.vertices, u)))
+        let b = at.add(transform.mul_vec3(models.vertex_position(mesh.vertices, v)))
+        let c = at.add(transform.mul_vec3(models.vertex_position(mesh.vertices, w)))
+        let average = vertex_color(mesh, u).add(vertex_color(mesh, v)).add(vertex_color(mesh, w)).scale(1.0 / 3.0)
+        faces.push(Face { a, b, c, color: multiply(average, tint), emission })
+    }
+}
+
+priv fn world_faces(instance: model_renderer.ModelInstance, mesh: models.Model) -> Vec<Face> {
+    let faces: Vec<Face> = []
+    let scale = instance.axis_scale.scale(instance.scale)
+    let turn = instance.rotation.to_mat3()
+    let transform = math.Mat3.from_cols(turn.x_axis.scale(scale.x), turn.y_axis.scale(scale.y), turn.z_axis.scale(scale.z))
+    let (r, g, b) = instance.tint.channels()
+    let tint = math.Vec3.new(r, g, b)
+    let (er, eg, eb) = instance.emissive_color.channels()
+    let glow = math.Vec3.new(er, eg, eb).scale(instance.emissive_strength)
+    if mesh.materials.is_empty() {
+        let level = mesh.lods[0]
+        add_faces(mut faces, mesh, transform, instance.position, level.first_index, level.index_count, tint, glow)
+    } else {
+        for i in 0..mesh.materials.len() {
+            let material: view models.Material = mesh.materials[i]
+            if material.alpha_mode != .Opaque || material.transmission > 0.0 { continue }
+            let range = mesh.material_range(0, i)
+            let factor = math.Vec3.new(material.base_color[0], material.base_color[1], material.base_color[2]).scale(1.0 - material.metallic)
+            add_faces(mut faces, mesh, transform, instance.position, range.first_index, range.index_count, multiply(tint, factor), glow.add(material.emission))
+        }
+    }
+    faces
+}
+
+priv fn write_row(mut words: Vec<u32>, v: math.Vec3, w: u32) {
+    words.push(v.x.to_bits())
+    words.push(v.y.to_bits())
+    words.push(v.z.to_bits())
+    words.push(w)
+}
+
+priv fn component(v: math.Vec3, axis: u64) -> f32 { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+
+// Split at the midpoint of the longest axis. If a cluster is lopsided,
+// bisect by count to bound recursion even for identical triangles.
+priv fn add_node(mut nodes: Vec<u32>, mut faces: Vec<Face>, start: u64, end: u64) {
+    let low = faces[start].a
+    let high = low
+    for i in start..end {
+        let f = faces[i]
+        low = low.min(f.a).min(f.b).min(f.c)
+        high = high.max(f.a).max(f.b).max(f.c)
+    }
+    let here = nodes.len()
+    let count = end - start
+    write_row(mut nodes, low, 0)
+    write_row(mut nodes, high, if count <= LEAF_SIZE { (count.to_u32() << 24) | start.to_u32() } else { 0 })
+    if count > LEAF_SIZE {
+        let size = high.sub(low)
+        let axis: u64 = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 }
+        let pivot = component(low.add(high), axis) * 1.5
+        let middle = start
+        for i in start..end {
+            let f = faces[i]
+            if component(f.a.add(f.b).add(f.c), axis) < pivot {
+                faces[i] = faces[middle]
+                faces[middle] = f
+                middle += 1
+            }
+        }
+        if middle - start <= count / 8 || end - middle <= count / 8 { middle = start + count / 2 }
+        add_node(mut nodes, mut faces, start, middle)
+        add_node(mut nodes, mut faces, middle, end)
+    }
+    nodes[here + 3] = (nodes.len() / 8).to_u32()
+}
+
+fn geometry(gpu: platform.Gpu, draws: model_renderer.Renderer, instances: model_renderer.Instances) -> Geometry needs { platform.Rt, std.tasks.Tasks } fails { platform.GpuError } {
+    let selected: Vec<model_renderer.InstanceHandle> = []
+    let total: u64 = 0
+    for handle in instances.handles() {
+        let instance: view model_renderer.ModelInstance = instances.get(handle)
+        if instance.is_moving || !instance.is_visible || instance.opacity < 1.0 || !instance.pose.is_empty() || !draws.is_loaded(instance.model) { continue }
+        let mesh: view models.Model = draws.mesh(instance.model)
+        if mesh.lods.is_empty() { continue }
+        total += mesh.lods[0].index_count / 3
+        if total > MAX_TRIANGLES { fail platform.GpuError { message: "The static probe scene exceeds $MAX_TRIANGLES triangles." } }
+        selected.push(handle)
+    }
+    let parts = std.tasks.par_map_dynamic(selected, 1, { handle =>
+        let instance: view model_renderer.ModelInstance = instances.get(handle)
+        world_faces(instance, draws.mesh(instance.model))
+    })
+    let faces: Vec<Face> = []
+    for part in parts { for face in part { faces.push(face) } }
+    let count = faces.len()
+    if count == 0 { fail platform.GpuError { message: "The probe scene has no static opaque triangles." } }
+    let nodes: Vec<u32> = []
+    add_node(mut nodes, mut faces, 0, count)
+    let words: Vec<u32> = []
+    for face in faces {
+        write_row(mut words, face.a, face.color.x.to_bits())
+        write_row(mut words, face.b.sub(face.a), face.color.y.to_bits())
+        write_row(mut words, face.c.sub(face.a), face.color.z.to_bits())
+        write_row(mut words, face.emission, 0)
+    }
+    Geometry { nodes: gpu.create_buffer_u32(nodes), faces: gpu.create_buffer_u32(words), count: nodes.len() / 8 }
+}
