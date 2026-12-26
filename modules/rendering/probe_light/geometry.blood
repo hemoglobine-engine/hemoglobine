@@ -1,10 +1,16 @@
 namespace probe_light
 
-// A leaf stores a 24-bit offset and an 8-bit count. The lower budget also
-// caps the triangle buffer at 64 MiB. No source for the budget or leaf size.
+// Leaf layout in probe_grid.slang: 20-bit offset, 8 caster bits, 4-bit count.
+// The static triangle buffer is at most 64 MiB and a moving buffer 8 MiB.
+// No source for these limits or the leaf size.
 priv const MAX_TRIANGLES: u64 = 1048576
+priv const MAX_MOVING_TRIANGLES: u64 = 131072
 priv const LEAF_SIZE: u64 = 6
-@derive(Copy) priv struct Face { a: math.Vec3, b: math.Vec3, c: math.Vec3, color: math.Vec3, emission: math.Vec3 }
+@derive(Copy) priv struct Face {
+    a: math.Vec3, b: math.Vec3, c: math.Vec3, color: math.Vec3, emission: math.Vec3
+    owner: u32 = 0, casts: bool = true
+}
+struct Tree { nodes: Vec<u32> = [], faces: Vec<u32> = [] }
 struct Geometry { nodes: platform.Buffer, faces: platform.Buffer, count: u64 }
 
 fn Geometry.free(move geometry: Geometry) needs { platform.Rt } {
@@ -21,31 +27,31 @@ priv fn vertex_color(model: models.ProbeGeometry, index: u32) -> math.Vec3 {
     math.Vec3.new((tint & 255).to_f32(), (tint >> 8 & 255).to_f32(), (tint >> 16 & 255).to_f32()).scale(1.0 / 255.0)
 }
 
-priv fn add_faces(mut faces: Vec<Face>, mesh: models.ProbeGeometry, transform: math.Mat3, at: math.Vec3, first: u64, count: u64, tint: math.Vec3, emission: math.Vec3) {
+priv fn add_faces(mut faces: Vec<Face>, mesh: models.ProbeGeometry, positions: [math.Vec3], transform: math.Mat3, at: math.Vec3, first: u64, count: u64, tint: math.Vec3, emission: math.Vec3) {
     for i in 0..(count / 3) {
         let start = first + i * 3
         let (u, v, w) = (mesh.indices[start], mesh.indices[start + 1], mesh.indices[start + 2])
-        let a = at.add(transform.mul_vec3(mesh.positions[u.to_u64()]))
-        let b = at.add(transform.mul_vec3(mesh.positions[v.to_u64()]))
-        let c = at.add(transform.mul_vec3(mesh.positions[w.to_u64()]))
+        let a = at.add(transform.mul_vec3(positions[u.to_u64()]))
+        let b = at.add(transform.mul_vec3(positions[v.to_u64()]))
+        let c = at.add(transform.mul_vec3(positions[w.to_u64()]))
         let average = vertex_color(mesh, u).add(vertex_color(mesh, v)).add(vertex_color(mesh, w)).scale(1.0 / 3.0)
         faces.push(Face { a, b, c, color: multiply(average, tint), emission })
     }
 }
 
-priv fn world_faces(mesh: models.Model, source: models.ProbeGeometry, position: math.Vec3, transform: math.Mat3, tint: math.Vec3, glow: math.Vec3) -> Vec<Face> {
+priv fn world_faces(mesh: models.Model, source: models.ProbeGeometry, positions: [math.Vec3], position: math.Vec3, transform: math.Mat3, tint: math.Vec3, glow: math.Vec3) -> Vec<Face> {
     // Match InstanceBlock.read_instance, including a non-centred model origin.
     let at = position.add(transform.mul_vec3(mesh.center))
     let faces: Vec<Face> = Vec.with_capacity(source.indices.len() / 3)
     if mesh.materials.is_empty() {
-        add_faces(mut faces, source, transform, at, 0, source.indices.len(), tint, glow)
+        add_faces(mut faces, source, positions, transform, at, 0, source.indices.len(), tint, glow)
     } else {
         for i in 0..mesh.materials.len() {
             let material: view models.Material = mesh.materials[i]
             if material.alpha_mode != .Opaque || material.transmission > 0.0 { continue }
             let range = mesh.material_range(0, i)
             let factor = math.Vec3.new(material.base_color[0], material.base_color[1], material.base_color[2]).scale(1.0 - material.metallic)
-            add_faces(mut faces, source, transform, at, range.first_index - mesh.lods[0].first_index, range.index_count, multiply(tint, factor), glow.add(material.emission))
+            add_faces(mut faces, source, positions, transform, at, range.first_index - mesh.lods[0].first_index, range.index_count, multiply(tint, factor), glow.add(material.emission))
         }
     }
     faces
@@ -62,15 +68,35 @@ priv fn instance_faces(instance: model_renderer.ModelInstance, mesh: models.Mode
     let tint = math.Vec3.new(r, g, b)
     let (er, eg, eb) = instance.emissive_color.channels()
     let glow = math.Vec3.new(er, eg, eb).scale(instance.emissive_strength)
-    world_faces(mesh, source, instance.position, transform, tint, glow)
+    let faces = if instance.pose.is_empty() {
+        world_faces(mesh, source, source.positions, instance.position, transform, tint, glow)
+    } else {
+        // Match InstanceBlock.read_pose. The file stores positions relative to
+        // the mesh centre, while the part transform acts on model coordinates.
+        if source.parts.len() != source.positions.len() { fail platform.GpuError { message: "Missing probe parts in ${mesh.name}." } }
+        let posed: Vec<math.Vec3> = Vec.with_capacity(source.positions.len())
+        for i in 0..source.positions.len() {
+            let part = source.parts[i].to_u64()
+            if part >= instance.pose.len() { fail platform.GpuError { message: "Missing part $part in the pose of ${mesh.name}." } }
+            let bone = instance.pose[part]
+            let point = bone.rotation.to_mat3().mul_vec3(source.positions[i].add(mesh.center))
+            posed.push(point.add(bone.position).sub(mesh.center))
+        }
+        world_faces(mesh, source, posed, instance.position, transform, tint, glow)
+    }
+    for i in 0..faces.len() {
+        faces[i].owner = instance.owner_id
+        faces[i].casts = instance.casts_shadow
+    }
+    faces
 }
 
 // Report the extracted opaque triangles and resident CPU payload, without
 // opening a device. Each distinct mesh is placed once at its own origin.
 pub fn inspect_geometry(mesh: models.Model) -> (u64, u64) fails { platform.GpuError } {
     let .Some(source) = mesh.probe_geometry else { fail platform.GpuError { message: "Missing probe geometry in ${mesh.name}" } }
-    let faces = world_faces(mesh, source, math.Vec3.ZERO, math.Mat3.IDENTITY, math.Vec3.ONE, math.Vec3.ZERO)
-    let bytes = source.positions.len() * std.mem.size_of<math.Vec3>() + (source.indices.len() + source.tints.len()) * std.mem.size_of<u32>()
+    let faces = world_faces(mesh, source, source.positions, math.Vec3.ZERO, math.Mat3.IDENTITY, math.Vec3.ONE, math.Vec3.ZERO)
+    let bytes = source.positions.len() * std.mem.size_of<math.Vec3>() + (source.indices.len() + source.tints.len()) * std.mem.size_of<u32>() + source.parts.len()
     (faces.len(), bytes)
 }
 
@@ -96,7 +122,12 @@ priv fn add_node(mut nodes: Vec<u32>, mut faces: Vec<Face>, start: u64, end: u64
     let here = nodes.len()
     let count = end - start
     write_row(mut nodes, low, 0)
-    write_row(mut nodes, high, if count <= LEAF_SIZE { (count.to_u32() << 24) | start.to_u32() } else { 0 })
+    let leaf: u32 = 0
+    if count <= LEAF_SIZE {
+        leaf = (count.to_u32() << 28) | start.to_u32()
+        for i in 0..count { if faces[start + i].casts { leaf |= 1u32 << (20 + i) } }
+    }
+    write_row(mut nodes, high, leaf)
     if count > LEAF_SIZE {
         let size = high.sub(low)
         let axis: u64 = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 }
@@ -135,16 +166,75 @@ fn geometry(gpu: platform.Gpu, draws: model_renderer.Renderer, instances: model_
     })
     let faces: Vec<Face> = Vec.with_capacity(total)
     for part in move parts { for face in part? { faces.push(face) } }
+    if faces.is_empty() { fail platform.GpuError { message: "The probe scene has no static opaque triangles." } }
+    let tree = build_tree(move faces)
+    Geometry { nodes: gpu.create_buffer_u32(tree.nodes), faces: gpu.create_buffer_u32(tree.faces), count: tree.nodes.len() / 8 }
+}
+
+priv fn build_tree(move faces: Vec<Face>) -> Tree {
     let count = faces.len()
-    if count == 0 { fail platform.GpuError { message: "The probe scene has no static opaque triangles." } }
+    if count == 0 { return Tree {} }
     let nodes: Vec<u32> = []
     add_node(mut nodes, mut faces, 0, count)
-    let words: Vec<u32> = []
+    let words: Vec<u32> = Vec.with_capacity(count * 16)
     for face in faces {
         write_row(mut words, face.a, face.color.x.to_bits())
         write_row(mut words, face.b.sub(face.a), face.color.y.to_bits())
         write_row(mut words, face.c.sub(face.a), face.color.z.to_bits())
-        write_row(mut words, face.emission, 0)
+        write_row(mut words, face.emission, face.owner)
     }
-    Geometry { nodes: gpu.create_buffer_u32(nodes), faces: gpu.create_buffer_u32(words), count: nodes.len() / 8 }
+    Tree { nodes, faces: move words }
+}
+
+// The static tree stays on the GPU. Only the much smaller moving tree is
+// reconstructed, and only for a changed placement, pose or membership.
+struct MovingGeometry {
+    tree: Tree = Tree {}
+    placements: Vec<model_renderer.ModelInstance> = []
+    skipped: u64 = 0
+}
+
+priv fn same_placement(a: model_renderer.ModelInstance, b: model_renderer.ModelInstance) -> bool {
+    if a.model != b.model || a.position != b.position || a.rotation != b.rotation || a.scale != b.scale || a.axis_scale != b.axis_scale ||
+        a.tint != b.tint || a.emissive_color != b.emissive_color || a.emissive_strength != b.emissive_strength ||
+        a.owner_id != b.owner_id || a.casts_shadow != b.casts_shadow || a.pose.len() != b.pose.len() { return false }
+    for i in 0..a.pose.len() {
+        if a.pose[i].position != b.pose[i].position || a.pose[i].rotation != b.pose[i].rotation { return false }
+    }
+    true
+}
+
+fn MovingGeometry.refresh(mut moving: MovingGeometry, draws: model_renderer.Renderer, instances: model_renderer.Instances) -> bool needs { std.tasks.Tasks } {
+    let selected: Vec<model_renderer.InstanceHandle> = []
+    let total: u64 = 0
+    let skipped: u64 = 0
+    let changed = false
+    for handle in instances.handles() {
+        let instance: view model_renderer.ModelInstance = instances.get(handle)
+        if (!instance.is_moving && instance.pose.is_empty()) || !instance.is_visible || instance.opacity < 1.0 || !draws.is_loaded(instance.model) { continue }
+        let mesh: view models.Model = draws.mesh(instance.model)
+        if mesh.lods.is_empty() || mesh.probe_geometry.is_none() || mesh.lods[0].index_count / 3 > MAX_MOVING_TRIANGLES - total {
+            skipped += 1
+            continue
+        }
+        total += mesh.lods[0].index_count / 3
+        if selected.len() >= moving.placements.len() || !same_placement(instance, moving.placements[selected.len()]) { changed = true }
+        selected.push(handle)
+    }
+    if !changed && selected.len() == moving.placements.len() && skipped == moving.skipped { return false }
+    let parts = std.tasks.par_map_dynamic(selected, 1, { handle =>
+        let instance: view model_renderer.ModelInstance = instances.get(handle)
+        try { instance_faces(instance, draws.mesh(instance.model))? }
+    })
+    let faces: Vec<Face> = Vec.with_capacity(total)
+    for part in move parts {
+        match move part {
+            .Ok(triangles) => { for face in triangles { faces.push(face) } }
+            .Err(_) => { skipped += 1 }
+        }
+    }
+    moving.placements = [instances.get(handle).clone() for handle in selected]
+    moving.tree = build_tree(move faces)
+    moving.skipped = skipped
+    true
 }

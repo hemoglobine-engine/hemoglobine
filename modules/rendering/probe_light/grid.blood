@@ -15,6 +15,12 @@ namespace probe_light
 priv struct Field {
     grid: Grid
     scene: Geometry
+    moving: MovingGeometry = MovingGeometry {}
+    moving_nodes: platform.RingBuffer
+    moving_faces: platform.RingBuffer
+    lamps: platform.RingBuffer
+    lamp_rows: Vec<f32> = []
+    dropped_lamps: u64 = 0
     colors: platform.Texture
     depths: platform.Texture
     next: u64 = 0
@@ -36,8 +42,11 @@ pub fn Diffuse.new(gpu: platform.Gpu, shaders: shader_library.Shaders) -> Diffus
 
 pub fn Diffuse.clear(mut light: Diffuse) needs { platform.Rt } {
     if light.field.take() is .Some(field) {
-        let Field { scene, colors, depths, .. } = move field
+        let Field { scene, moving_nodes, moving_faces, lamps, colors, depths, .. } = move field
         scene.free()
+        moving_nodes.free()
+        moving_faces.free()
+        lamps.free()
         colors.free()
         depths.free()
     }
@@ -56,7 +65,10 @@ pub fn Diffuse.build(mut light: Diffuse, grid: Grid, gpu: platform.Gpu, draws: m
     let (w, h) = (grid.columns * 6, grid.rows * grid.layers)
     let colors = gpu.create_texture(.Rgba16F, w, h, false, false, .Private, true)
     let depths = gpu.create_texture(.Rgba16F, w, h, false, false, .Private, true)
-    light.field = .Some(Field { grid, scene, colors, depths })
+    light.field = .Some(Field {
+        grid, scene, colors, depths, moving_nodes: gpu.create_ring_buffer(32), moving_faces: gpu.create_ring_buffer(64)
+        lamps: gpu.create_ring_buffer(platform.shader_size<lighting.LightData>())
+    })
 }
 
 pub fn Diffuse.set_enabled(mut light: Diffuse, enabled: bool) {
@@ -77,6 +89,56 @@ pub fn Diffuse.images(light: Diffuse) -> Option<[platform.TextureRef; 2]> {
 }
 
 pub fn Diffuse.needs_update(light: Diffuse) -> bool { if light.field is .Some(field) { field.count > 0 } else { false } }
+
+@derive(Copy) pub struct UpdateStats {
+    pub lamps: u64 = 0, pub dropped_lamps: u64 = 0
+    pub moving_triangles: u64 = 0, pub skipped_models: u64 = 0
+    pub updated_layers: u64 = 0, pub remaining_layers: u64 = 0
+}
+
+pub fn Diffuse.update_stats(light: Diffuse) -> UpdateStats {
+    if !light.enabled { return UpdateStats {} }
+    let .Some(field) = light.field else { return UpdateStats {} }
+    UpdateStats {
+        lamps: field.lamp_rows.len() * 4 / platform.shader_size<lighting.LightData>(), dropped_lamps: field.dropped_lamps
+        moving_triangles: field.moving.tree.faces.len() / 16, skipped_models: field.moving.skipped
+        updated_layers: field.count, remaining_layers: field.remaining
+    }
+}
+
+priv fn same_lamps(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].to_bits() != b[i].to_bits() { return false } }
+    true
+}
+
+// Call after Lights.update. Never restart the slice cursor on motion. Each
+// layer is replaced within one grid cycle, even while an object keeps moving.
+pub fn Diffuse.prepare_scene(mut light: Diffuse, sky: skylight.Sky, continuous: bool, draws: model_renderer.Renderer, instances: model_renderer.Instances, lamps: lighting.Lights) needs { platform.Rt, std.tasks.Tasks } {
+    if !light.enabled { return }
+    let .Some(field) = light.field.take() else { return }
+    let grid = field.grid
+    let half = math.Vec3.new((grid.columns - 1).to_f32(), (grid.rows - 1).to_f32(), (grid.layers - 1).to_f32()).scale(0.5 * grid.spacing)
+    let (rows, dropped) = lamps.probe_rows(grid.origin.add(half), grid.reach + half.length())
+    field.dropped_lamps = dropped
+    if rows.len() != field.lamp_rows.len() { field.fresh = true }
+    if !same_lamps(field.lamp_rows, rows) {
+        field.lamp_rows = move rows
+        field.remaining = grid.layers
+    }
+    if field.moving.refresh(draws, instances) { field.remaining = grid.layers }
+    light.field = .Some(move field)
+    light.prepare(sky, continuous)
+    if !light.needs_update() { return }
+    // Every trace advances all three rings, even when only a sky slice
+    // changed. No buffer is reused by an outstanding earlier command.
+    let .Some(active) = light.field.take() else { return }
+    let tree: view Tree = active.moving.tree
+    active.moving_nodes.next_buffer(tree.nodes.len() * 4).write_u32(0, tree.nodes)
+    active.moving_faces.next_buffer(tree.faces.len() * 4).write_u32(0, tree.faces)
+    active.lamps.next_buffer(active.lamp_rows.len() * 4).write_f32(0, active.lamp_rows)
+    light.field = .Some(move active)
+}
 
 // Fill every layer before the first read. Changing skies then update
 // one slice per frame until each slice has seen the final light.
@@ -116,6 +178,10 @@ pub fn Diffuse.trace(light: Diffuse, pass: platform.ComputePass) needs { platfor
     pass.set_data(30, light.data)
     pass.set_buffer(2, field.scene.nodes, 0)
     pass.set_buffer(3, field.scene.faces, 0)
+    pass.set_buffer(4, field.moving_nodes.current_buffer(), 0)
+    pass.set_buffer(5, field.moving_faces.current_buffer(), 0)
+    pass.set_data(6, [(field.moving.tree.nodes.len() / 8).to_f32(), (field.lamp_rows.len() * 4 / platform.shader_size<lighting.LightData>()).to_f32(), 0.0, 0.0])
+    pass.set_buffer(20, field.lamps.current_buffer(), 0)
     pass.set_texture(0, field.colors)
     pass.set_texture(1, field.depths)
     pass.dispatch_groups(platform.Extent { w: field.grid.columns, h: field.grid.rows, d: field.count }, platform.Extent { w: 64 })
