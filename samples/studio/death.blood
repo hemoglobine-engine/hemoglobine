@@ -1,0 +1,130 @@
+namespace studio
+
+@derive(std.Json) priv struct Loss { kind: str, direction: str }
+@derive(std.Json) priv struct Impact { time: f32, left: f32, right: f32, pelvis: f32, lowest: f32 }
+priv struct FallFloor {}
+
+impl interfaces.SphereTouches for FallFloor {
+    fn touch_sphere(floor: FallFloor, center: math.Vec3, radius: f32, mut touches: Vec<interfaces.SphereTouch>) {
+        rigid_bodies.touch_height(0.0, math.Vec3.Y, center, radius, mut touches)
+    }
+}
+
+priv fn record_fall(mut clip: animation.Clip, rig: armature.Skeleton, pose: armature.Pose) {
+    for value in rig.angles_of(pose) { clip.angles.push(value) }
+    clip.roots.push(animation.Root {})
+    clip.count += 1
+}
+
+fn compile_death(assets: str, rig: armature.Skeleton, path: str, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let source: Loss = data_tables.load(path)?
+    let direction = match source.direction {
+        "back" => math.Vec3.Z
+        "forward" => math.Vec3.NEG_Z
+        "side" => math.Vec3.NEG_X
+        _ => fail data_tables.make_error("$name: unknown fall direction")
+    }
+    if source.kind != "death" || name != "death_${source.direction}" { fail data_tables.make_error("$name: inconsistent loss source") }
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let skin = FloorSkin.load(assets, body)?
+    let finish = if direction.z > 0.0 {
+        let back = body.supine(gait)?
+        skin.settle(body, mut back, true)?
+        move back
+    } else {
+        let face = body.impact_pose(gait, direction)?
+        skin.impact_support(body, mut face, direction)?
+        move face
+    }
+    let tip = body.tip(gait, finish, direction)?
+    let step = compendium_run.LOSS_STEP.to_f32()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false
+        step, width: rig.dofs.len(), count: 0
+        angles: [], roots: [], events: [], held: [], contacts: []
+    }
+    let last = clip.clone()
+    record_fall(mut last, rig, finish)
+    let raw = compendium_limits(rig, last)
+    let hands = skin.palms(body)
+    let pelvis = skin.pelvic_vertices(body)
+    let rows: Vec<Impact> = []
+    let save = flag("--trace")
+    let before = tip.frame(body, 0)
+    let pose = before.clone()
+    let hand = std.f32.INFINITY
+    let hip = std.f32.INFINITY
+    let depth = 0.0f32
+    for i in 0..tip.turns.len() {
+        before = move pose
+        pose = tip.frame(body, i)
+        skin.support_fall(body, mut pose, direction, hands, i)
+        record_fall(mut clip, rig, pose)
+        let a = skin.lowest(rig, pose, skin.arms[0])
+        let b = skin.lowest(rig, pose, skin.arms[1])
+        let seat = skin.lowest(rig, pose, skin.seat)
+        let palm_a = skin.lowest(rig, pose, hands[0])
+        let palm_b = skin.lowest(rig, pose, hands[1])
+        let l = skin.lowest(rig, pose, skin.lower[0])
+        let r = skin.lowest(rig, pose, skin.lower[1])
+        let pelvis_y = skin.lowest(rig, pose, pelvis).y
+        let lowest = std.f32.min(std.f32.min(l.y, r.y), std.f32.min(seat.y, std.f32.min(a.y, b.y)))
+        let time = step * i.to_f32()
+        if save { rows.push(Impact { time, left: palm_a.y, right: palm_b.y, pelvis: pelvis_y, lowest }) }
+        if std.f32.min(palm_a.y, palm_b.y) <= 0.005 { hand = std.f32.min(hand, time) }
+        if pelvis_y <= 0.005 { hip = std.f32.min(hip, time) }
+        depth = std.f32.min(depth, lowest)
+    }
+    std.sys.Stdio.eprintln("JUMP-8 $name: first hand $hand s, pelvis $hip s, lowest skin ${depth * 1000.0} mm")
+    if save { std.sys.write_text("$folder/$name.impact.json", std.json.encode(rows))? }
+    let planned = clip.clone()
+    let (warnings, hip_only) = body.capsule_report(planned)
+    for line in warnings { std.sys.Stdio.eprintln("  planned $line") }
+    if hip_only { std.sys.Stdio.eprintln("  UPPER-3: both endpoints above hip pivots") }
+    let inside = compendium_limits(rig, planned)
+    let clear = check_leg_skin(assets, body, Playing.of(planned, LEAST_RATE))?
+    let contact = hand >= 0.70 && hand <= 0.75 && hip >= 0.70 && hip <= 0.75 && hand <= hip + 0.05
+    let solved = raw && inside && clear && (warnings.is_empty() || hip_only) && depth >= -0.005 && contact
+    let released = audit_release(assets, body, mut clip, before, mut pose, folder, name)?
+    (planned.encode(), solved && released)
+}
+
+// The action is a target. The limp body takes over in the actor.
+// Exercise the actual passive solver as a separate, mandatory check
+// and preserve the complete played sequence as a diagnostic clip.
+priv fn audit_release(assets: str, body: compendium_run.Body, mut clip: animation.Clip, before: armature.Pose, mut pose: armature.Pose, folder: str, name: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let step = clip.step
+    let physical = ragdoll.Ragdoll.new(rig)
+    physical.start(rig, before, pose, step)
+    physical.go_limp()
+    let angles = rig.angles_of(pose)
+    let target = angles.clone()
+    let root = pose.global[0]
+    let energy: Vec<f64> = [physical.energy()]
+    let floor = FallFloor {}
+    let penetration: f32 = 0.0
+    // BEAST-13. No extra impulse: the last two poses transfer the
+    // velocities. Keep every step, including the final sleep sample.
+    while !physical.is_resting && clip.count.to_f32() * step <= 5.0 {
+        physical.step(rig, target, root, floor, step)
+        physical.write(rig, armature.Transform.IDENTITY, mut angles, mut pose)
+        record_fall(mut clip, rig, pose)
+        energy.push(physical.energy())
+        penetration = std.f32.max(penetration, physical.deepest_overlap(floor))
+    }
+    if flag("--trace") {
+        std.sys.write_text("$folder/$name.energy.json", std.json.encode(energy))?
+        std.sys.Fs.write("$folder/$name.limp.clip", clip.encode())?
+    }
+    std.sys.Stdio.eprintln("BEAST-13 $name: maximum floor penetration ${penetration * 1000.0} mm")
+    std.sys.Stdio.eprintln("BEAST-13: energy at contact ${energy[0]} J, final ${energy[energy.len() - 1]} J, asleep ${physical.is_resting} at ${clip.duration()} s")
+    let (overlaps, hip_only) = body.capsule_report(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  released $line") }
+    if hip_only { std.sys.Stdio.eprintln("  UPPER-3: both endpoints above hip pivots") }
+    let inside = compendium_limits(rig, clip)
+    let clear = check_leg_skin(assets, body, Playing.of(clip, LEAST_RATE))?
+    let settled = physical.is_resting && clip.duration() <= 5.0 && energy[energy.len() - 1] < energy[0]
+    inside && clear && (overlaps.is_empty() || hip_only) && settled && penetration <= 0.005
+}
