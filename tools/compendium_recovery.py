@@ -86,6 +86,30 @@ def seated(m, motion, rows):
     print(f"  {spans / fps:.5f} s period, identical through both seams, compensated drift {1000 * drift:.5f} mm")
 
 
+def sit_up(m, motion, seat):
+    frames, fps = motion["frames"], motion["fps"]
+    if motion["loop"] or not math.isclose((len(frames) - 1) / fps, .63 + 1.6, abs_tol=1e-6):
+        raise ValueError("JUMP-9: expected the first support transfer")
+    # POSE-1. The seated loop and the end of the transfer have
+    # different origins. Compare the two poses from the same print.
+    endpoint = frames[-1]
+    worst = max(math.dist(m.sub(endpoint[j], endpoint["heel_l"]), m.sub(seat[j], seat["heel_l"]))
+                for j in seat)
+    if worst >= .020:
+        raise ValueError(f"POSE-1: end differs from seat by {worst * 1000:.4f} mm")
+    print(f"  POSE-1 maximum end landmark error {1000 * worst:.4f} mm")
+    for side in "lr":
+        heel, wrist = f"heel_{side}", f"wrist_{side}"
+        drift = max(math.dist(f[heel], frames[0][heel]) for f in frames)
+        if drift > .005:
+            raise ValueError(f"FEET-1: sliding {heel}")
+        peak, when = max((math.dist(a[wrist], b[wrist]) * fps, (i + .5) / (.63 * fps))
+                         for i, (a, b) in enumerate(zip(frames, frames[1:])) if i + .5 < .63 * fps)
+        if not .25 <= when <= .44 or not .82 <= peak <= 1.47:
+            raise ValueError(f"UPPER-8: {wrist} {peak:.3f} m/s at {100 * when:.2f}%")
+        print(f"  {side}: heel drift {1000 * drift:.4f} mm, wrist peak {peak:.3f} m/s at {100 * when:.2f}%")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", type=Path, required=True)
@@ -96,14 +120,18 @@ def main():
         sys.path.insert(0, str(unpack(args.book, Path(folder))))
         import measure
         for name in args.names:
-            source = json.loads((ANIMATION / "compendium" / f"{name}.json").read_bytes())
-            if source != {"kind": "recovery", "action": name}:
+            key = "sit_ground" if name == "sit_ground_rise" else name
+            source = json.loads((ANIMATION / "compendium" / f"{key}.json").read_bytes())
+            if source != {"kind": "recovery", "action": key}:
                 parser.error(f"{name}: expected a recovery source")
             motion = json.loads((args.folder / f"{name}.json").read_bytes())
             rows = json.loads((args.folder / f"{name}.support.json").read_bytes())
             balance(measure, name, rows, motion["frames"])
             if name == "sit_ground":
                 seated(measure, motion, rows)
+            if name == "sit_ground_rise":
+                seat = json.loads((args.folder / "sit_ground.json").read_bytes())["frames"][0]
+                sit_up(measure, motion, seat)
 
 
 if __name__ == "__main__":
