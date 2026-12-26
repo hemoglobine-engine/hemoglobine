@@ -477,7 +477,7 @@ A shader file belongs to the module of the same name. `models.metal` and `sky.me
 
 `Shaders.precompile` compiles the named files on all cores. `Shaders.library` gives a compiled file, and it fails with the name of the file if `precompile` did not get that name. `App` compiles its own files and the files in `AppConfig.shader_files`, and keeps them in `App.shaders`.
 
-A shader can hold `#include "name.metal"`. A file of the game wins over a file of the engine. So a game adds its own icons to `game_ui` with its own `ui_icons.metal`, and sets the depth of `line_renderer` with its own `line_renderer_style.slang`.
+A shader can hold `#include "name.metal"`. A file of the game wins over a file of the engine. So a game adds its own icons to `game_ui` with its own `ui_icons.slang`, and sets the depth of `line_renderer` with its own `line_renderer_style.slang`.
 
 `Shaders.enable_reload` is for development. After it, `Shaders.reload_changed` compiles the files that changed and gives their pipelines the new functions. A `platform.Pipeline` that a module keeps draws with the new shader, so no module does anything for it. If a shader has an error, its old form stays and the report holds the text of the error. Structs that Blood shares with a shader come from the program, so a change there needs a build.
 

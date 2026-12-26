@@ -218,7 +218,7 @@ Targets of the pass that a fragment shader reads. The number is that of the targ
 | 0 | Tint of the surfaces | `flat_renderer` | `flat_renderer`, for decals |
 | 0 | The picture behind the interface | `game_ui` | `ui` |
 
-Samplers of `samplers.slang`. They have a slot on Vulkan only, where the pipeline holds each as an immutable sampler. All clamp to the edge, but for the last one:
+Samplers of `samplers.slang`. They have a slot on Vulkan only, where the pipeline holds each as an immutable sampler. The last two repeat. The others clamp to the edge.
 
 | Slot | What | Filter |
 |---|---|---|
@@ -228,6 +228,7 @@ Samplers of `samplers.slang`. They have a slot on Vulkan only, where the pipelin
 | 11 | Pictures and cube maps with mip levels | Linear, also between the levels |
 | 12 | Decals | As 11, with an anisotropy of 8 |
 | 13 | Colour textures of models | As 12, and repeats |
+| 14 | Tiled interface pictures and grain | As 11, and repeats |
 
 Samplers with a slot on both targets, which a draw binds:
 
