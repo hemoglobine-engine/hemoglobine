@@ -1,0 +1,171 @@
+namespace compendium_run
+
+// JUMP-8. The planned phase ends at the first floor supports.
+// BEAST-13 receives both the final pose and the incoming velocity.
+pub const LOSS_STEP: f64 = 0.01 // TIME-13
+pub const PALM_TIME: f64 = 0.70 // R33, R34
+pub const HIT_TIME: f64 = 0.75
+priv const ARM_REACTION: f64 = 0.09 // JUMP-8, middle of 0.07..0.11
+priv const TRUNK_REACTION: f64 = 0.11
+priv const HEAD_REACTION: f64 = 0.14
+
+pub struct Tip {
+    start: armature.Pose, finish: armature.Pose
+    pivot: math.Vec3, mark: u32, direction: math.Vec3
+    pub turns: Vec<f64> = []
+}
+
+priv fn share(time: f64, delay: f64) -> f32 {
+    let u = std.f64.clamp((time - delay) / (HIT_TIME - delay), 0.0, 1.0)
+    (u * u * u * (10.0 + u * (-15.0 + 6.0 * u))).to_f32()
+}
+
+// Tipping over fixed feet is slower at first than free fall.
+// Integrate the gravitational torque of the hips about the leading
+// sole point. Shoot for the speed that puts the hips down at R33.
+priv fn Tip.fall(tip: Tip, speed: f64) -> Vec<f64> {
+    let offset = tip.start.root.sub(tip.pivot)
+    let y = offset.y.to_f64()
+    let x = offset.dot(tip.direction).to_f64()
+    let acceleration = 9.81 / (x * x + y * y)
+    let at = 0.0f64
+    let omega = speed
+    let turns: Vec<f64> = [at]
+    let count = std.f64.round(HIT_TIME / LOSS_STEP).to_u64()
+    for i in 1..=count {
+        let time = i.to_f64() * LOSS_STEP
+        if time > PALM_TIME {
+            // R34. Over the measured hand-to-pelvis interval the
+            // planted palms arrest the incoming angular velocity.
+            let window = HIT_TIME - PALM_TIME
+            let u = (time - PALM_TIME) / window
+            let before = (time - PALM_TIME - LOSS_STEP) / window
+            at += omega * window * ((u - before) + (std.f64.sin(std.f64.PI * u) - std.f64.sin(std.f64.PI * before)) / std.f64.PI) / 2.0
+        } else if time > TRUNK_REACTION {
+            let (s, c) = std.f64.sin_cos(at)
+            omega += (y * s + x * c) * acceleration * LOSS_STEP
+            at += omega * LOSS_STEP
+        }
+        turns.push(at)
+    }
+    turns
+}
+
+pub fn Body.tip(body: Body, gait: WalkGait, finish: armature.Pose, direction: math.Vec3) -> Tip fails { data_tables.DataError } {
+    let start = Standing {}.pose(body, gait)?
+    let mark = body.rig.feet[0].points[if direction.z <= 0.0 { 3u64 } else { 0u64 }]
+    let pivot = body.rig.site_at(start, mark).p
+    let initial = start.root.sub(pivot)
+    let final = finish.root.sub(body.rig.site_at(finish, mark).p)
+    let contact = std.f64.atan2(final.dot(direction).to_f64(), final.y.to_f64()) - std.f64.atan2(initial.dot(direction).to_f64(), initial.y.to_f64())
+    let tip = Tip { start: move start, finish: finish.clone(), pivot, mark, direction }
+    let low = 0.0f64
+    let high = std.f64.PI / (HIT_TIME - TRUNK_REACTION)
+    for _ in 0..CONTACT_ROUNDS {
+        let speed = (low + high) / 2.0
+        let marks = tip.fall(speed)
+        if marks[marks.len() - 1] < contact { low = speed } else { high = speed }
+    }
+    tip.turns = tip.fall(high)
+    move tip
+}
+
+pub fn Tip.frame(tip: Tip, body: Body, i: u64) -> armature.Pose {
+    let rig: view armature.Skeleton = body.rig
+    let pose = tip.start.clone()
+    let time = i.to_f64() * LOSS_STEP
+    let roll = (tip.turns[i] / tip.turns[tip.turns.len() - 1]).to_f32()
+    for j in 0..pose.local.len() {
+        let part = if j == 0 { roll }
+            else if tip.direction.x < 0.0 && (rig.under(j.to_u32(), body.sides[0].thigh) || rig.under(j.to_u32(), body.sides[1].thigh)) { std.f32.sin(roll * std.f32.PI / 2.0) }
+            else if rig.under(j.to_u32(), body.sides[0].upper_arm) || rig.under(j.to_u32(), body.sides[1].upper_arm) { share(time, ARM_REACTION) }
+            else { share(time, 0.25) } // R33: first 0.2..0.3 seconds passive
+        pose.local[j] = pose.local[j].slerp(tip.finish.local[j], part)
+    }
+    rig.globals(mut pose)
+    pose.root = pose.root.add(tip.pivot.sub(rig.site_at(pose, tip.mark).p))
+    rig.globals(mut pose)
+    let neck = body.neck.to_u64()
+    let head = body.head.to_u64()
+    let was = pose.global[head].p.sub(pose.global[neck].p).normalize_or_zero()
+    let target = tip.start.global[head].p.sub(pose.global[neck].p).normalize_or_zero()
+    let keep = math.Quat.from_rotation_arc(was, target).mul(pose.global[neck].q)
+    body.turn_bone(mut pose, body.neck, keep.slerp(pose.global[neck].q, share(time, HEAD_REACTION)))
+    // FEET-6. Peel the heel up onto the toe as the lead leg
+    // turns. It must be free of the floor to sweep sideways.
+    if tip.direction.x < 0.0 {
+        let foot = body.sides[0].foot
+        let sites: view Vec<u32> = rig.feet[0].points
+        let first = rig.site_at(tip.start, sites[0]).p.sub(tip.pivot)
+        let line = rig.site_at(pose, sites[0]).p.sub(rig.site_at(pose, sites[3]).p)
+        let heading = std.f32.atan2(first.cross(line).y, first.x*line.x + first.z*line.z)
+        let pitch = std.f32.abs(heading) * std.f32.cos(roll * std.f32.PI / 2.0)
+        let axis = line.cross(math.Vec3.Y).normalize_or_zero()
+        body.impact_joint(mut pose, foot, axis, pose.global[foot.to_u64()].q, pitch)
+    }
+    let angles = rig.angles_of(pose)
+    rig.clamp(mut angles)
+    rig.apply(angles, mut pose)
+    if tip.direction.x == 0.0 {
+        for j in 0..2 {
+            let bone = body.sides[j].thigh
+            let hip = pose.global[bone.to_u64()]
+            let site = rig.feet[j].points[if tip.direction.z < 0.0 { 3u64 } else { 0u64 }]
+            let leg = rig.site_at(pose, site).p.sub(hip.p)
+            let x = rig.site_at(tip.start, site).p.x - hip.p.x + (pose.root.x - tip.start.root.x)
+            let length = std.f32.sqrt(std.f32.max(0.0, leg.length_sq() - x*x))
+            let target = math.Vec3.new(0.0, leg.y, leg.z).normalize_or_zero().scale(length)
+            target.x = x
+            let q = math.Quat.from_rotation_arc(leg.normalize_or_zero(), target.normalize_or_zero())
+            body.turn_bone(mut pose, bone, q.mul(hip.q))
+        }
+    }
+    pose.root = pose.root.add(tip.pivot.sub(rig.site_at(pose, tip.mark).p))
+    rig.globals(mut pose)
+    move pose
+}
+
+// Orient the body on the floor before fitting the skinned supports.
+pub fn Body.impact_pose(body: Body, gait: WalkGait, direction: math.Vec3) -> armature.Pose fails { data_tables.DataError } {
+    let pose = Standing {}.pose(body, gait)?
+    let axis = math.Vec3.Y.cross(direction)
+    let q = math.Quat.from_axis_angle(axis, std.f32.PI / 2.0)
+    pose.local[0] = q.mul(pose.local[0]).normalize_or_identity()
+    body.rig.globals(mut pose)
+    let a = body.sheet.upper_arm
+    let b = body.sheet.forearm
+    let reach = (a + b) * 0.98
+    let bend = std.f64.acos((reach * reach - a * a - b * b) / (2.0 * a * b))
+    if direction.x < 0.0 {
+        // FEET-1, RIG-5. Turn onto the leading toe. The pelvis
+        // contributes the turn that the thigh and ankle cannot supply.
+        let side: view Side = body.sides[0]
+        let trial = pose.clone()
+        let marks: view Vec<u32> = body.rig.feet[0].points
+        let remaining = std.f32.PI / 2.0
+        for joint in [side.thigh, side.foot] {
+            body.impact_joint(mut trial, joint, direction, trial.global[joint.to_u64()].q, remaining)
+            let values = body.rig.angles_of(trial)
+            body.rig.clamp_bone(mut values, joint.to_u64())
+            trial.local[joint.to_u64()] = body.rig.bones[joint.to_u64()].turn(values)
+            body.rig.globals_under(mut trial, joint)
+            let foot = body.rig.site_at(trial, marks[3]).p.sub(body.rig.site_at(trial, marks[0]).p)
+            remaining = std.f32.atan2(-foot.z, -foot.y)
+        }
+        let heading = math.Quat.from_axis_angle(direction, remaining)
+        pose.local[0] = heading.mul(pose.local[0]).normalize_or_identity()
+        body.rig.globals(mut pose)
+        for i in 0..2 { body.place_arm(mut pose, i, FWD, bend, LEFT) }
+    } else {
+        for i in 0..2 {
+            let upper = arm_direction(0.0, body.sheet.arm_hang_out * DEGREE, SIDES[i].0)
+            body.place_arm(mut pose, i, to_book(q.mul_vec3(to_engine(upper))), bend, UP.mul(-1.0))
+        }
+    }
+    move pose
+}
+
+pub fn Body.impact_joint(body: Body, mut pose: armature.Pose, bone: u32, axis: math.Vec3, base: math.Quat, angle: f32) {
+    let q = math.Quat.from_axis_angle(axis, angle)
+    body.turn_bone(mut pose, bone, q.mul(base))
+}
