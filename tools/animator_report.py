@@ -43,6 +43,16 @@ def support(checker, motion, intervals, turn=None, plot=None, drive=None):
     print(f"  air {count}/{len(frames)} frames over {len(air)} intervals")
     if intervals and air:
         print("  air " + " ".join(f"{a}-{b}" for a, b in air))
+    # RUN-10. Keep the observed stance flexion in the report even
+    # when all the gates pass. Use the drawn sole contact intervals.
+    knees = [(checker["knee_flexion_deg"](f["hip_" + side], f["knee_" + side], f["ankle_" + side]), i, side)
+             for i, (p, f) in enumerate(zip(motion["playback"], frames))
+             if gait(p) == "run" or motion["kind"] == "run"
+             for side in "lr" if down[side][i]]
+    if knees:
+        peak, i, side = max(knees)
+        speed = math.hypot(*motion["playback"][i]["velocity"])
+        print(f"  RUN-10 maximum knee flexion in stance {peak:.2f}° at frame {i} {side}, {speed:.3f} m/s")
     status = compare_plan(checker, motion["playback"], down, intervals, motion["loop"])
     if turn is not None:
         status = max(status, check_turn(checker, motion, down, turn, plot))
