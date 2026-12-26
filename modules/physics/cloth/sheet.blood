@@ -1,0 +1,142 @@
+namespace cloth
+
+// A rectangular sheet with a regular grid. Positions are in world space.
+// The dimensions count vertices, and the two vectors span the whole cloth.
+@derive(Copy) pub struct Grid {
+    pub origin: math.Vec3
+    pub across: math.Vec3
+    pub down: math.Vec3
+    pub columns: u64
+    pub rows: u64
+}
+
+@derive(Copy, Eq) pub enum Attachment { Free, LeftEdge, TopEdge, TopCorners }
+
+// No source for the defaults. Density is kg/m², compliance metres/newton,
+// thickness metres and damping per second. Zero compliance is inextensible.
+@derive(Copy, std.Json) pub struct Fabric {
+    pub density: f32 = 0.3
+    pub stretch: f32 = 0.00001
+    pub shear: f32 = 0.0001
+    pub bend: f32 = 0.03
+    pub thickness: f32 = 0.01
+    pub damping: f32 = 0.3
+    pub friction: f32 = 0.4
+    pub drag: f32 = 1.0
+    pub gravity: f32 = 9.81
+    pub substeps: u64 = 4
+    pub iterations: u64 = 3
+    pub mask: u32 = interfaces.ALL_LAYERS
+}
+
+@derive(Copy) struct Node {
+    position: math.Vec3
+    previous: math.Vec3
+    velocity: math.Vec3 = math.Vec3 {}
+    weight: f32
+}
+
+@derive(Copy) struct Edge { a: u64, b: u64, length: f32, compliance: f32, lambda: f32 = 0.0 }
+@derive(Copy) struct Bend { a: u64, b: u64, c: u64, lambda: math.Vec3 = math.Vec3 {} }
+
+pub struct Sheet {
+    priv grid: Grid
+    priv fabric: Fabric
+    priv weight: f32
+    priv nodes: Vec<Node> = []
+    priv edges: Vec<Edge> = []
+    priv bends: Vec<Bend> = []
+    priv triangles: Vec<u32> = []
+    priv contacts: Vec<interfaces.WorldHit> = []
+}
+
+fn Grid.is_valid(grid: Grid) -> bool {
+    grid.columns > 1 && grid.rows > 1 && grid.columns <= std.u32.MAX.to_u64() / grid.rows && grid.across.cross(grid.down).length() > 0.0
+}
+
+fn Fabric.is_valid(fabric: Fabric) -> bool {
+    fabric.density > 0.0 && fabric.thickness > 0.0 && fabric.iterations > 0 && fabric.substeps > 0
+        && fabric.stretch >= 0.0 && fabric.shear >= 0.0 && fabric.bend >= 0.0 && fabric.friction >= 0.0 && fabric.drag >= 0.0 && fabric.damping >= 0.0
+}
+
+pub fn Sheet.new(grid: Grid, fabric: Fabric = Fabric {}, attachment: Attachment = .Free) -> Sheet {
+    assert grid.is_valid() && fabric.is_valid()
+    let area = grid.across.cross(grid.down).length()
+    let weight = (grid.rows * grid.columns).to_f32() / (area * fabric.density)
+    let sheet = Sheet { grid, fabric, weight }
+    let n = grid.columns
+    for y in 0..grid.rows { for x in 0..n {
+        let at = grid.origin.add(grid.across.scale(x.to_f32() / (n - 1).to_f32())).add(grid.down.scale(y.to_f32() / (grid.rows - 1).to_f32()))
+        let pinned = match attachment {
+            .Free => false
+            .LeftEdge => x == 0
+            .TopEdge => y == 0
+            .TopCorners => y == 0 && (x == 0 || x + 1 == n)
+        }
+        let i = sheet.nodes.len()
+        sheet.nodes.push(Node { position: at, previous: at, weight: if pinned { 0.0 } else { weight } })
+        if x > 0 { sheet.join(i - 1, i, fabric.stretch) }
+        if y > 0 { sheet.join(i - n, i, fabric.stretch) }
+        if x > 1 { sheet.bends.push(Bend { a: i - 2, b: i - 1, c: i }) }
+        if y > 1 { sheet.bends.push(Bend { a: i - 2 * n, b: i - n, c: i }) }
+        if x > 0 && y > 0 {
+            sheet.join(i - n - 1, i, fabric.shear)
+            sheet.join(i - n, i - 1, fabric.shear)
+            for vertex in [i - n - 1, i - n, i, i - n - 1, i, i - 1] { sheet.triangles.push(vertex.to_u32()) }
+        }
+    } }
+    sheet
+}
+
+priv fn Sheet.join(mut sheet: Sheet, a: u64, b: u64, compliance: f32) {
+    sheet.edges.push(Edge { a, b, compliance, length: sheet.nodes[b].position.sub(sheet.nodes[a].position).length() })
+}
+
+pub fn Sheet.count(sheet: Sheet) -> u64 { sheet.nodes.len() }
+pub fn Sheet.position(sheet: Sheet, index: u64) -> math.Vec3 { sheet.nodes[index].position }
+pub fn Sheet.indices(sheet: Sheet) -> [u32] { sheet.triangles }
+
+pub fn Sheet.pin(mut sheet: Sheet, index: u64, position: math.Vec3) {
+    sheet.nodes[index] = Node { position, previous: position, weight: 0.0 }
+}
+pub fn Sheet.release(mut sheet: Sheet, index: u64) { sheet.nodes[index].weight = sheet.weight }
+
+// Macklin, Müller and Chentanez, "XPBD: Position-Based Simulation of
+// Compliant Constrained Dynamics" (2016). Retain the multiplier between
+// iterations and reset it at each substep. A pinned node has no mobility.
+fn Sheet.constrain(mut sheet: Sheet, dt: f32) {
+    for edge in mut sheet.edges { edge.lambda = 0.0 }
+    for bend in mut sheet.bends { bend.lambda = math.Vec3.ZERO }
+    let inverse_dt2 = 1.0 / (dt * dt)
+    for _ in 0..sheet.fabric.iterations {
+        for edge in mut sheet.edges {
+            let a = sheet.nodes[edge.a]
+            let b = sheet.nodes[edge.b]
+            let delta = b.position.sub(a.position)
+            let length = delta.length()
+            if length <= interfaces.PARALLEL_LIMIT || a.weight + b.weight == 0.0 { continue }
+            let alpha = edge.compliance * inverse_dt2
+            let amount = (edge.length - length - alpha * edge.lambda) / (a.weight + b.weight + alpha)
+            edge.lambda += amount
+            let along = delta.scale(amount / length)
+            sheet.nodes[edge.a].position = a.position.sub(along.scale(a.weight))
+            sheet.nodes[edge.b].position = b.position.add(along.scale(b.weight))
+        }
+        // Discrete curvature along each yarn. Three consecutive nodes of
+        // the rest sheet have zero second difference in every orientation.
+        let alpha = sheet.fabric.bend * inverse_dt2
+        for bend in mut sheet.bends {
+            let a = sheet.nodes[bend.a]
+            let b = sheet.nodes[bend.b]
+            let c = sheet.nodes[bend.c]
+            let sum = a.weight + 4.0 * b.weight + c.weight
+            if sum == 0.0 { continue }
+            let error = a.position.sub(b.position).add(c.position.sub(b.position))
+            let change = error.add(bend.lambda.scale(alpha)).scale(-1.0 / (sum + alpha))
+            bend.lambda = bend.lambda.add(change)
+            sheet.nodes[bend.a].position = a.position.add(change.scale(a.weight))
+            sheet.nodes[bend.b].position = b.position.sub(change.scale(2.0 * b.weight))
+            sheet.nodes[bend.c].position = c.position.add(change.scale(c.weight))
+        }
+    }
+}
