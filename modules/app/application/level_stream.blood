@@ -2,7 +2,7 @@ namespace application
 
 // Partition the GPU allowance into equal slots. The byte counts cover
 // streamed geometry, image payloads and unfinished replacements. Driver
-// padding, deferred retirement and CPU decode buffers are separate.
+// padding is separate from the retirement and CPU payload allowances.
 @derive(Copy) pub struct StreamBudget {
     pub gpu_bytes: u64
     pub cell_bytes: u64
@@ -10,6 +10,8 @@ namespace application
     pub mip_bytes_per_cell: u64 = std.u64.MAX
     pub decode_bytes: u64 = std.u64.MAX
     pub geometry_bytes_per_cell: u64 = std.u64.MAX
+    // A finite retirement budget requires record_frame before each submission.
+    pub retiring_gpu_bytes: u64 = std.u64.MAX
     // Keep one slot inside gpu_bytes free for replacing a complete cell.
     pub reserve_replacement: bool = false
 }
@@ -17,8 +19,11 @@ namespace application
     pub ready: u64 = 0
     pub failed: u64 = 0
     pub loading: u64 = 0
+    pub waiting_for_gpu: bool = false
     pub staging_bytes: u64 = 0
     pub reserved_bytes: u64 = 0
+    pub retiring_bytes: u64 = 0
+    pub device_bytes: u64 = 0
     pub uploaded_bytes: u64 = 0
     pub retained_mip_bytes: u64 = 0
 }
@@ -29,6 +34,8 @@ namespace application
     pub staging_bytes: u64 = 0
     pub retained_mip_bytes: u64 = 0
     pub reserved_bytes: u64 = 0
+    pub retiring_bytes: u64 = 0
+    pub device_bytes: u64 = 0
     pub uploaded_bytes: u64 = 0
 }
 
@@ -49,6 +56,7 @@ pub struct LevelStream {
     priv generation: std.sync.Shared<std.sync.Atomic<u64>>
     priv first: u64 = 0
     priv new_problem: Option<u64> = .None
+    priv retirement: platform.FrameRetirement = platform.FrameRetirement.new()
     pub stats: StreamStats = StreamStats {}
     pub peaks: StreamPeaks = StreamPeaks {}
 }
@@ -59,6 +67,10 @@ pub fn LevelStream.new(move cells: Vec<LevelCell>, budget: StreamBudget) -> Leve
     }
     if budget.reserve_replacement && budget.gpu_bytes / budget.cell_bytes < 2 {
         fail platform.GpuError { message: "A cell replacement reserve needs room for two slots inside the GPU budget." }
+    }
+    let maximum_live = std.num.min(cells.len(), budget.capacity()) * budget.cell_bytes
+    if budget.retiring_gpu_bytes < maximum_live {
+        fail platform.GpuError { message: "Retiring all resident groups together requires at least $maximum_live GPU bytes." }
     }
     let slots: Vec<CellSlot> = []
     for source in move cells {
@@ -117,6 +129,7 @@ priv fn LevelStream.reclaim(mut cells: LevelStream, mut renderer: flat_renderer.
     }
     let .Some(index) = candidate else { return false }
     let .Some(old) = move cells.slots[index].content.take() else { return false }
+    cells.retirement.retire(old.stream.published_bytes())
     model_renderer.ModelStream.release(move old.stream, mut renderer.model_draws, mut renderer.instances)
     true
 }
@@ -257,7 +270,8 @@ priv fn ResidentCell.upload(mut cell: ResidentCell, mut renderer: flat_renderer.
 }
 
 priv fn LevelStream.measure(mut cells: LevelStream) {
-    cells.stats = StreamStats {}
+    cells.stats = StreamStats { retiring_bytes: cells.retirement.pending_bytes() }
+    cells.peaks.retiring_bytes = std.num.max(cells.peaks.retiring_bytes, cells.stats.retiring_bytes)
     if cells.reading.is_some() { cells.stats.loading += 1 }
     for slot in cells.slots {
         if slot.problem != "" { cells.stats.failed += 1 }
@@ -275,11 +289,43 @@ priv fn LevelStream.measure(mut cells: LevelStream) {
     cells.peaks.reserved_bytes = std.num.max(cells.peaks.reserved_bytes, cells.stats.reserved_bytes)
 }
 
+// Record on the issuing thread before presenting a frame that can use the cells.
+// No call is needed for an update that produced no frame.
+pub fn LevelStream.record_frame(mut cells: LevelStream, frame: platform.Frame) needs { platform.Rt } {
+    if cells.stats.ready > 0 { cells.retirement.record(frame) }
+}
+
+// At most the previously published groups can retire in one update. A new
+// group, or an unpublished partial upload, has no previous frame consumers.
+priv fn LevelStream.can_retire(cells: LevelStream) -> bool {
+    let available = cells.budget.retiring_gpu_bytes - cells.retirement.pending_bytes()
+    for slot in cells.slots {
+        let .Some(cell) = slot.content else { continue }
+        let bytes = cell.stream.published_bytes()
+        if bytes > available { return false }
+        available -= bytes
+    }
+    true
+}
+
+priv fn LevelStream.sample_device(mut cells: LevelStream, gpu: platform.Gpu) needs { platform.Rt } {
+    if cells.budget.retiring_gpu_bytes == std.u64.MAX { return }
+    cells.stats.device_bytes = gpu.allocated_bytes()
+    cells.peaks.device_bytes = std.num.max(cells.peaks.device_bytes, cells.stats.device_bytes)
+}
+
 // Call before App.next_frame. Reserve the load worker for interactive use.
 // A single-worker or scripted caller can read synchronously with the same
 // bounded uploads and a repeatable sequence of published cells.
 pub fn LevelStream.update(mut cells: LevelStream, worker: CellWorker, mut renderer: flat_renderer.Renderer, eye: math.Vec2, background: bool) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } fails { platform.GpuError } {
     if cells.slots.is_empty() { return }
+    cells.retirement.collect()
+    if !cells.can_retire() {
+        cells.measure()
+        cells.stats.waiting_for_gpu = true
+        cells.sample_device(renderer.gpu)
+        return
+    }
     cells.select(eye, mut renderer)
     cells.new_problem = .None
     cells.fetch(worker, mut renderer, background)
@@ -294,10 +340,12 @@ pub fn LevelStream.update(mut cells: LevelStream, worker: CellWorker, mut render
         cells.stats.reserved_bytes -= cell.stream.reserved_bytes()
         let result = try { cell.upload(mut renderer, cells.slots[i].distance, cells.slots[i].source.detail_distance, mut left)? }
         if move result is .Err(reason) {
+            cells.retirement.retire(cell.stream.published_bytes())
             model_renderer.ModelStream.release(move cell.stream, mut renderer.model_draws, mut renderer.instances)
             cells.reject(i, reason.message)
             continue
         }
+        cells.retirement.retire(cell.stream.retired_bytes)
         // Other cells keep their current payload while this one advances.
         cells.peaks.reserved_bytes = std.num.max(cells.peaks.reserved_bytes, cells.stats.reserved_bytes + cell.stream.transfer_peak)
         cells.stats.reserved_bytes += cell.stream.reserved_bytes()
@@ -305,6 +353,7 @@ pub fn LevelStream.update(mut cells: LevelStream, worker: CellWorker, mut render
     }
     cells.trim(mut renderer)
     cells.measure()
+    cells.sample_device(renderer.gpu)
     cells.first = (cells.first + 1) % cells.slots.len()
     cells.stats.uploaded_bytes = cells.budget.bytes_per_frame - left
     cells.peaks.uploaded_bytes = std.num.max(cells.peaks.uploaded_bytes, cells.stats.uploaded_bytes)
@@ -317,6 +366,7 @@ pub fn LevelStream.release(move cells: LevelStream, mut renderer: flat_renderer.
     let _ = cells.generation.with({ value => value.fetch_add(1, .AcqRel) })
     cells.generation.release()
     std.sync.Channel.release(move cells.replies)
+    platform.FrameRetirement.finish(move cells.retirement)
     for slot in move cells.slots {
         if move slot.content is .Some(old) { model_renderer.ModelStream.release(move old.stream, mut renderer.model_draws, mut renderer.instances) }
     }
