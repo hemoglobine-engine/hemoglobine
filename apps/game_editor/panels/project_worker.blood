@@ -1,0 +1,60 @@
+namespace game_editor
+
+// Only one scan is in flight. A project switch, a folder click or an explicit
+// check invalidates its answer. The checker cache moves with the request.
+struct ProjectScan { folder: str, open_folders: Vec<str>, generation: u64, checks: LevelChecks }
+struct ProjectReport { folder: str, rows: Vec<FileRow>, generation: u64, checks: LevelChecks }
+struct ProjectWorker { requests: std.sync.Channel<ProjectScan>, responses: std.sync.Channel<ProjectReport> }
+
+fn ProjectWorker.new() -> ProjectWorker { ProjectWorker { requests: std.sync.Channel.new<ProjectScan>(1), responses: std.sync.Channel.new<ProjectReport>(1) } }
+
+fn ProjectWorker.stop(worker: ProjectWorker) {
+    worker.requests.close()
+    worker.responses.close()
+}
+
+fn ProjectWorker.release(move worker: ProjectWorker) {
+    let ProjectWorker { requests, responses } = move worker
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move responses)
+}
+
+fn ProjectWorker.run(worker: ProjectWorker) needs { std.sys.Fs, std.sys.Clock } {
+    loop {
+        let request = try { worker.requests.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let ProjectScan { folder, open_folders, generation, checks } = move request
+        let rows = read_files(folder, open_folders)
+        checks.look()
+        let _ = worker.responses.send(ProjectReport { folder: move folder, rows: move rows, generation, checks: move checks })
+    }
+}
+
+fn Editor.update_files(mut editor: Editor, worker: ProjectWorker, mut runner: ui.app.Runner<Pane, Msg>) needs { ui.WindowHost } {
+    if worker.responses.try_recv().ok() is .Some(done) {
+        editor.panels.files.busy = false
+        let ProjectReport { folder, rows, generation, checks } = move done
+        if editor.project is .Some(index) {
+            if folder == editor.projects[index].folder && generation == editor.panels.files.generation {
+                if rows != editor.panels.files.rows {
+                    editor.panels.files.rows = move rows
+                    editor.panels.files.revision += 1
+                }
+                editor.panels.problems.checks = .Some(move checks)
+                runner.invalidate(.Main)
+            }
+        }
+    }
+    if editor.panels.files.busy || !editor.panels.files.wants_check { return }
+    let .Some(index) = editor.project else { return }
+    let .Some(checks) = editor.panels.problems.checks.take() else { return }
+    let folder = editor.projects[index].folder.clone()
+    // Keep showing the last complete result. A start requested by an agent
+    // can still ask for a fresh synchronous validation while a scan runs.
+    editor.panels.problems.checks = .Some(LevelChecks {
+        checker: scene_checks.Checker.new(folder), faults: checks.faults.clone(), notes: checks.notes.clone()
+    })
+    let request = ProjectScan { folder: move folder, checks: move checks, generation: editor.panels.files.generation, open_folders: editor.panels.files.open_folders.clone() }
+    let _ = worker.requests.send(move request)
+    editor.panels.files.busy = true
+    editor.panels.files.wants_check = false
+}
