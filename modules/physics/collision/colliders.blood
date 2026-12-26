@@ -53,13 +53,22 @@ pub fn Colliders.continues(colliders: Colliders, collider: Collider, i: u64, aft
     BucketRange { col_start: colliders.grid.col(p.x - e.x), col_end: colliders.grid.col(p.x + e.x), row_start: colliders.grid.row(p.y - e.y), row_end: colliders.grid.row(p.y + e.y) }
 }
 
+@inline priv fn Colliders.collider_buckets(colliders: Colliders, collider: Collider) -> BucketRange {
+    colliders.bucket_range(collider.center, collider.half_extents().add(math.Vec2.splat(BUCKET_MARGIN)))
+}
+
+// Each collider already reaches BUCKET_MARGIN beyond its bounds in the index.
+@inline priv fn Colliders.agent_buckets(colliders: Colliders, at: math.Vec2, radius: f32) -> BucketRange {
+    colliders.bucket_range(at, math.Vec2.splat(std.f32.max(radius - BUCKET_MARGIN, 0.0)))
+}
+
 @inline fn Colliders.bucket_index(colliders: Colliders, p: math.Vec2) -> u64 { colliders.grid.cell_index(p) }
 @inline fn Colliders.items_in(colliders: Colliders, b: u64) -> [u32] { colliders.bucket_items[colliders.bucket_starts[b].to_u64()..colliders.bucket_starts[b + 1].to_u64()] }
 
 priv fn Colliders.count_buckets(colliders: Colliders, mut first: [u32]) {
     for i in 0..colliders.count() {
         let s = colliders.get(i)
-        let b = colliders.bucket_range(s.center, s.half_extents().add(math.Vec2.new(BUCKET_MARGIN, BUCKET_MARGIN)))
+        let b = colliders.collider_buckets(s)
         for r in b.row_start..b.row_end + 1 { for c in b.col_start..b.col_end + 1 { first[r * colliders.grid.cols + c + 1] += 1 } }
     }
     for i in 0..colliders.grid.cols * colliders.grid.rows { first[i + 1] += first[i] }
@@ -69,7 +78,7 @@ priv fn Colliders.fill_buckets(colliders: Colliders, first: [u32], mut items: [u
     let next = first.to_vec()
     for i in 0..colliders.count() {
         let s = colliders.get(i)
-        let q = colliders.bucket_range(s.center, s.half_extents().add(math.Vec2.new(BUCKET_MARGIN, BUCKET_MARGIN)))
+        let q = colliders.collider_buckets(s)
         for r in q.row_start..q.row_end + 1 { for c in q.col_start..q.col_end + 1 {
             let b = r * colliders.grid.cols + c
             items[next[b].to_u64()] = i.to_u32()
@@ -120,19 +129,34 @@ pub fn Colliders.load_baked(cache: asset_cache.CacheFile, group: str, cylinder_c
     solids
 }
 
-@inline priv fn Colliders.blocks_agent(colliders: Colliders, collider: Collider, i: u64, y: f32, height: f32) -> bool {
-    collider.is_obstacle() && colliders.damage_stages.at(i) != REMOVED && collider.bottom <= y + height && collider.top >= y + colliders.agent_size.step_height
+// A collider can cover several buckets. Only its first bucket shared with the
+// query counts, so a push cannot meet the same obstacle twice in one pass.
+@inline priv fn Colliders.blocking_collider(colliders: Colliders, query: BucketRange, row: u64, col: u64, i: u64, y: f32, height: f32) -> Option<Collider> {
+    let state = colliders.damage_stages.at(i)
+    if state == REMOVED { return .None }
+    let collider = colliders.get(i)
+    if !collider.is_obstacle() || collider.bottom > y + height { return .None }
+    let top = collider.top_in_state(state, colliders.cylinders.config.broken_height)
+    if top < y + colliders.agent_size.step_height { return .None }
+    if row != query.row_start || col != query.col_start {
+        let own = colliders.collider_buckets(collider)
+        if row != std.num.max(query.row_start, own.row_start) || col != std.num.max(query.col_start, own.col_start) { return .None }
+    }
+    .Some(Collider { top, ..collider })
 }
 
 pub fn Colliders.push_out(colliders: Colliders, p: math.Vec2, r: f32, y: f32) -> math.Vec2 {
     let at = p
     for _ in 0..2 {
-        for item in colliders.items_in(colliders.bucket_index(at)) {
-            let o = colliders.get(item.to_u64())
-            if !colliders.blocks_agent(o, item.to_u64(), y, colliders.agent_size.height) { continue }
-            let (gap, out) = o.distance_to(at)
-            if gap < r { at = at.add(out.scale(r - gap)) }
-        }
+        // Keep the range fixed during this pass. The next pass follows the corrected position.
+        let q = colliders.agent_buckets(at, r)
+        for w in q.row_start..q.row_end + 1 { for c in q.col_start..q.col_end + 1 {
+            for item in colliders.items_in(w * colliders.grid.cols + c) {
+                let .Some(o) = colliders.blocking_collider(q, w, c, item.to_u64(), y, colliders.agent_size.height) else { continue }
+                let (gap, out) = o.distance_to(at)
+                if gap < r { at = at.add(out.scale(r - gap)) }
+            }
+        } }
     }
     at
 }
@@ -140,12 +164,10 @@ pub fn Colliders.push_out(colliders: Colliders, p: math.Vec2, r: f32, y: f32) ->
 pub fn Colliders.is_clear(colliders: Colliders, p: math.Vec2, r: f32, y: f32) -> bool { colliders.find_overlap(p, r, y, colliders.agent_size.height) is .None }
 
 pub fn Colliders.find_overlap(colliders: Colliders, p: math.Vec2, r: f32, y: f32, height: f32) -> Option<Collider> {
-    let more = std.f32.max(r - BUCKET_MARGIN, 0.0)
-    let q = colliders.bucket_range(p, math.Vec2.new(more, more))
+    let q = colliders.agent_buckets(p, r)
     for w in q.row_start..q.row_end + 1 { for c in q.col_start..q.col_end + 1 {
         for item in colliders.items_in(w * colliders.grid.cols + c) {
-            let o = colliders.get(item.to_u64())
-            if !colliders.blocks_agent(o, item.to_u64(), y, height) { continue }
+            let .Some(o) = colliders.blocking_collider(q, w, c, item.to_u64(), y, height) else { continue }
             if o.distance_to(p).0 < r { return .Some(o) }
         }
     } }
@@ -154,13 +176,14 @@ pub fn Colliders.find_overlap(colliders: Colliders, p: math.Vec2, r: f32, y: f32
 
 pub fn Colliders.highest_top(colliders: Colliders, p: math.Vec2, r: f32, y: f32, height: f32) -> f32 {
     let top = std.f32.NEG_INFINITY
-    for item in colliders.items_in(colliders.bucket_index(p)) {
-        let i = item.to_u64()
-        let o = colliders.get(i)
-        if !o.is_obstacle() || colliders.damage_stages.at(i) == REMOVED || o.bottom > y + height || colliders.top_height(i) < y + colliders.agent_size.step_height { continue }
-        if o.distance_to(p).0 < r { top = if o.see_through { std.f32.INFINITY } else { std.f32.max(top, colliders.top_height(i)) } }
-        if top == std.f32.INFINITY { return top }
-    }
+    let q = colliders.agent_buckets(p, r)
+    for w in q.row_start..q.row_end + 1 { for c in q.col_start..q.col_end + 1 {
+        for item in colliders.items_in(w * colliders.grid.cols + c) {
+            let .Some(o) = colliders.blocking_collider(q, w, c, item.to_u64(), y, height) else { continue }
+            if o.distance_to(p).0 < r { top = if o.see_through { std.f32.INFINITY } else { std.f32.max(top, o.top) } }
+            if top == std.f32.INFINITY { return top }
+        }
+    } }
     top
 }
 
