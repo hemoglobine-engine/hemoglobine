@@ -1,0 +1,114 @@
+namespace compendium_hand
+
+// HAND-10. On this skeleton clamping the analytical thumb can point
+// its pad away from the index even with a perfect gap. Solve the same
+// objective on FK, preserving thumb and index coupling and checking
+// both 45 degree pad limits (hand.py, NO SOURCE) and the 50 degree pair.
+fn pad_angle(a: math.Vec3, b: math.Vec3) -> f32 {
+    std.f32.atan2(a.cross(b).length(), a.dot(b)) / DEGREE
+}
+
+@derive(Copy) priv struct Fit {
+    pinch: Pinch, error: f32, cost: f32, valid: bool
+}
+
+priv fn square(x: f32) -> f32 { x * x }
+
+// HAND-5, CHECK-7. Every point on the bar axis is the center of a
+// sphere inside it. Reject impossible center fits before trying bar turns.
+fn Hand.pinch_depth(hand: Hand, rig: armature.Skeleton, pose: armature.Pose, center: math.Vec3, width: f32) -> f32 {
+    let depth = 0.0f32
+    for digit in hand.digits { for c in digit.shapes {
+        let own = pose.global[c.bone.to_u64()]
+        let end = rig.bones[c.bone.to_u64()].end
+        for t in [0.25f32, 0.5, 0.75, 1.0] {
+            let p = own.point(end.scale(t))
+            let skin = own.point(c.a.lerp(c.b, t))
+            depth = std.f32.max(depth, hand.radius + width * 0.5 - p.distance(center))
+            depth = std.f32.max(depth, std.f32.lerp(c.ra, c.rb, t) + width * 0.5 - skin.distance(center))
+        }
+    } }
+    depth
+}
+
+priv fn Hand.fit(hand: Hand, rig: armature.Skeleton, mut angles: [f32], mut pose: armature.Pose, width: f32, round: bool, x: [f32; 7]) -> Fit {
+    let thumb = hand.digits[0]
+    let index = hand.digits[1]
+    let base: view armature.Bone = rig.bones[thumb.bones[0].to_u64()]
+    for k in 0..3 { angles[base.dofs[k].to_u64()] = x[4 + k] * DEGREE }
+    rig.clamp_bone(mut angles, thumb.bones[0].to_u64())
+    let turn = base.turn(angles)
+    let u = hand.rest.direction(turn.mul_vec3(base.direction()))
+    let v = hand.rest.direction(turn.mul_vec3(base.flex.cross(base.direction()).normalize_or_zero()))
+    let digits = Fingers { flex: RELAXED, thumb: Plane { u, v }, thumb_contact: PAD }
+    digits.flex[0] = [0.0, x[3], x[3] * RELAXED[0][2] / RELAXED[0][1]]
+    digits.flex[1] = [x[0], x[1], 0.52 * x[1]] // RIG-6
+    digits.spread[1] = x[2] // HAND-3, 20 degrees at most
+    hand.write(rig, digits, mut angles)
+    for digit in hand.digits { for bone in digit.bones { rig.apply_bone(angles, mut pose, bone) } }
+    let (a, n) = index.actual_pad(rig, pose)
+    let (b, m) = thumb.actual_pad(rig, pose)
+    let gap = a.distance(b) - thumb.radius - index.radius
+    let axis = b.sub(a).normalize_or_zero()
+    let center = hand.rest.local(a.add(axis.scale(0.5 * gap + index.radius)))
+    let facing = pad_angle(n, m.neg())
+    let (i, t) = (pad_angle(n, axis), pad_angle(m, axis.neg()))
+    let cost = square(i) + square(t) + square(x[2])
+    for k in 0..3 { cost += square(digits.flex[1][k] - RELAXED[1][k]) }
+    for k in 1..3 { cost += square(digits.flex[0][k] - RELAXED[0][k]) }
+    // Express gap error as the angle subtended at the measured pad
+    // separation. The objective weights do not set a contact threshold.
+    let error = square(std.f32.atan2(gap - width, width + thumb.radius + index.radius) / DEGREE)
+    for excess in [i - 45.0, t - 45.0, facing - 50.0] { error += square(std.f32.max(0.0, excess)) }
+    let depth = if round { hand.pinch_depth(rig, pose, hand.rest.world(center), width) } else { 0.0f32 }
+    error += square(std.f32.atan2(depth, width + thumb.radius + index.radius) / DEGREE)
+    let valid = depth <= 0.002 && gap > 0.0 && std.f32.abs(gap - width) <= 0.002 && i <= 45.0 && t <= 45.0 && facing <= 50.0
+    Fit { pinch: Pinch { pose: digits, center, direction: hand.rest.direction(axis), gap, facing }, error, cost, valid }
+}
+
+fn Hand.fit_pinch(hand: Hand, rig: armature.Skeleton, ideal: Fingers, width: f32, round: bool) -> Pinch fails { data_tables.DataError } {
+    let pose = rig.rest_pose()
+    let angles = rig.rest_angles()
+    hand.write(rig, ideal, mut angles)
+    let thumb: view armature.Bone = rig.bones[hand.digits[0].bones[0].to_u64()]
+    let lo: [f32; 7] = [0.0, 0.0, -20.0, 0.0, 0.0, 0.0, 0.0]
+    let hi: [f32; 7] = [90.0, 105.0, 20.0, 61.0, 0.0, 0.0, 0.0]
+    let seed: [f32; 7] = [ideal.flex[1][0], ideal.flex[1][1], 0.0, ideal.flex[0][1], 0.0, 0.0, 0.0]
+    for k in 0..3 {
+        let d = thumb.dofs[k].to_u64()
+        lo[k + 4] = rig.dofs[d].lo / DEGREE
+        hi[k + 4] = rig.dofs[d].hi / DEGREE
+        seed[k + 4] = angles[d] / DEGREE
+    }
+    let answer: Option<Pinch> = .None
+    let cost = std.f32.INFINITY
+    let closest = std.f32.INFINITY
+    // Numerical coordinate search. Start at hand.py and also span
+    // the available thumb twist and base side range on this rig.
+    for side in [lo[5], 0.0f32, hi[5], seed[5]] { for twist in [lo[6], 0.0f32, hi[6], seed[6]] {
+        let at = seed
+        if side != seed[5] { at[4] = 0.0 }
+        at[5] = side
+        at[6] = twist
+        let best = hand.fit(rig, mut angles, mut pose, width, round, at)
+        if best.valid && best.cost < cost { answer = .Some(best.pinch); cost = best.cost }
+        let step = 0.25f32
+        for _ in 0..10 {
+            for _ in 0..10 {
+                let changed = false
+                for k in 0..7 { for sign in [-1.0f32, 1.0] {
+                    let next = at
+                    next[k] = std.f32.clamp(at[k] + sign * (hi[k] - lo[k]) * step, lo[k], hi[k])
+                    if next[k] == at[k] { continue }
+                    let fit = hand.fit(rig, mut angles, mut pose, width, round, next)
+                    if fit.valid && fit.cost < cost { answer = .Some(fit.pinch); cost = fit.cost }
+                    if fit.error < best.error { at = next; best = fit; changed = true }
+                } }
+                if !changed { break }
+            }
+            step *= 0.5
+        }
+        closest = std.f32.min(closest, best.error)
+    } }
+    answer ?? fail data_tables.make_error("HAND-10: no constrained pinch for $width m, smallest squared angular error $closest")
+}
