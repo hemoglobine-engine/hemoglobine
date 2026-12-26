@@ -237,13 +237,37 @@ app.renderer.instances.update(instance_of_crate) { mut instance =>
 - `apply_impulse` hits a body at a point, and `explode` throws all bodies in a radius. Both take newton seconds: an impulse of 50 gives a body of 25 kg a speed of 2 m/s. A blast goes through walls.
 - A `Hit` tells how fast two things met, for a sound. A body that rests or slides gives none.
 - A pile that is still for half a second falls asleep and costs almost nothing. A touch wakes it. After a change of the world, such as an open door, call `wake_area`.
-- Fast bodies sweep against each other and static shapes. Rotation follows the shortest arc between poses. A return to an obstacle the body touched at the start can escape detection. The solver limits how many successive impacts it follows in one step.
-- By default fast bodies sample terrain along footprint paths. A narrow ridge can lie between them. For a landscape grid, set `Config.ground_cells` to `.Some(rigid_bodies.GroundCells { cell_size: spacing, origin })` with the landscape’s spacing and origin. Moving parts also sweep against the triangles used for ordinary ground contacts. Each sweep allows 4,096 height samples including the border. A larger or invalid window falls back to the footprint paths. Ordinary contacts allow 1,048,576 samples and fall back to corner contacts. Use smaller outer steps to reduce travel and turning per sweep.
+- Fast bodies sweep against each other and static shapes. For large turns and reversals, the engine checks the solver's substeps. It checks for separation and a second impact even if two parts touched at the start. A very brief separation between probes can still be missed.
+- A landscape reports its grid automatically. Other height functions use a 5 cm grid by default. Ridges between samples can disappear. For a known grid, return `.Grid { cell_size, origin }` from `Terrain.collision_sampling` or override it with `Config.ground_cells`. A flat plane can return `.Plane`.
 - Call `step` only with fixed steps. The same calls give the same result.
 - `save_state` holds all bodies, and saved handles stay valid. A pile that was awake can settle a little differently after a load.
 - The numbers in `rigid_bodies.Config` are in metres, kilograms and seconds. The mass of two bodies that touch should differ by less than 20 times.
 - `add_moving_solid` adds a solid that the game moves: a lift, a door, the bed of a truck. It carries and pushes bodies, and no body moves it. Call `move_solid` with its new pose before each `step`. Use `set_pose` for a jump to another place. It goes through the ground and through other moving solids. For a loose load in a truck, make one moving solid for each board of its bed.
 - In [workshop.blood](../../samples/crates/workshop.blood), a moving solid holds the gate post in place. The gate is a compound attached to the post by a spring hinge with angle limits and a breaking force.
+
+### Reading a sweep
+
+After each fixed step, read `bodies.sweep_stats()`. The counters start fresh each step. A sweep can stop at the last checked pose before the solver reports a `Hit`. Use a smaller step if the limits recur.
+
+- `path_slices` counts the checked portions of a replay. `path_limits` reports motion cut short after 64 recorded substeps or a turn needing more than 32 slices of 22.5° in a substep. The renderer still interpolates between the outer poses. Give `move_solid` intermediate targets for turns over 180°.
+- `axis_limits`, `root_limits` and `advance_limits` count exhausted contact searches. `impact_limits` reports stalled or exhausted impact chains. A body follows at most eight successive contacts per segment. `redirected_stops` counts stops after a carrier changes its path.
+- `sampled_ground` counts uses of the default grid. Invalid or oversized sweep windows stop travel and increment `ground_limits`. Each sweep allows 65,536 height samples including the border. Ordinary contacts allow 1,048,576 and record corner fallbacks in `ground_contact_fallbacks`. `chord_limits` counts turns cut short at eight ground chords.
+
+### Choosing sensor visitors
+
+A sensor never blocks motion. Use `add_sensor` for a whole sensor, or set a compound part's `sensor` filter. To enable extra visitors for one owner and all its sensor parts, call `bodies.set_sensor_targets(owner, rigid_bodies.SensorTargets { sensors: true, scenery: true, ground: true })`. Each option defaults to false.
+
+| Visitor | Enable with | Event stream and identity | Filter |
+| --- | --- | --- | --- |
+| Body or moving solid | Default | `sensor_events()` gives a visitor handle | Both filters must meet |
+| Another owner's sensor | `sensors` | `sensor_target_events()` gives `.Sensor { handle, part }` | Both filters must meet. Only the observer needs to opt in |
+| Static solid | `scenery` | `sensor_target_events()` gives `.Solid(id)` | Sensor mask includes a solid layer |
+| Static hull or mesh | `scenery` | `sensor_target_events()` gives `.Shape(id)` | Sensor mask includes a shape layer |
+| Terrain | `ground` | `sensor_target_events()` gives `.Ground` | Sensor mask includes `interfaces.GROUND_LAYER` |
+
+A sensor with no layers sees nothing. Part numbers use the original compound list, with zero for a whole sensor. Read both streams after `step`. A pass through can give `.Begin` then `.End` in one step. A later re-entry can give another begin. For current occupants use `find_visitors` and `find_sensor_targets`.
+
+Removing a body or changing a filter can end a visit on the next step. Check `bodies.contains(handle)` before reading a body from an event. A new body in the same slot has a different handle. Keep the IDs returned by a custom `Solids` provider stable across steps. Save and restore include the chosen options and active visits.
 
 ### Baking a breakable wall
 
