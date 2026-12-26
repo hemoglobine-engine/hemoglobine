@@ -88,7 +88,41 @@ priv fn breath(time: f32) -> f32 {
     if phase < BREATHING_IN { minimum_jerk(phase / BREATHING_IN) } else { 1.0 - minimum_jerk((phase - BREATHING_IN) / (1.0 - BREATHING_IN)) }
 }
 
-fn style_of(kit: authoring.Kit, group: str) -> authoring.GroupStyle { kit.style.group(group) }
+// POSE-5 calls for a single overshoot. The damped half-period is the
+// joint delay, and the decay rate is use.py's spring for arm motion.
+// This is a derivation, not a measured weapon response. # no source
+const ARM_DECAY: f32 = 45.0 // USE-3, use.py arm, # no source
+@derive(Copy) priv struct TiltSpring {
+    motion: animation.Spring = animation.Spring {}
+    returning: bool = false
+}
+
+priv fn TiltSpring.step(mut spring: TiltSpring, target: f32, dt: f32) {
+    let damped = std.f32.PI / NEXT_PART_LATER
+    let omega = std.f32.hypot(ARM_DECAY, damped)
+    let hz = omega / std.f32.TAU
+    let damping = ARM_DECAY / omega
+    let half = 1.386294 / ARM_DECAY // TIME-3
+    if target > 0.0 && target < 1.0 { spring.returning = false }
+    if spring.returning { spring.motion.follow(target, half, dt); return }
+    let before = spring.motion
+    spring.motion.swing(target, hz, damping, dt)
+    if target > 0.0 && target < 1.0 { return }
+    if before.speed * spring.motion.speed >= 0.0 { return }
+    // At the extremum speed is zero. Find that instant inside the
+    // frame, then return monotonically with the critical TIME-3 law.
+    let (lo, hi) = (0.0f32, dt)
+    for _ in 0..30 {
+        let middle = (lo + hi) * 0.5
+        let probe = before
+        probe.swing(target, hz, damping, middle)
+        if probe.speed * before.speed > 0.0 { lo = middle } else { hi = middle }
+    }
+    spring.motion = before
+    spring.motion.swing(target, hz, damping, hi)
+    spring.motion.follow(target, half, dt - hi)
+    spring.returning = true
+}
 
 const FIELD: f32 = 66.0 // VIEW-6, studio EYE_FIELD = FirstPersonConfig.fov
 const WIDTH_OF_VIEW: f32 = 16.0 / 9.0 // VIEW-6, studio EYE_WIDTH / EYE_HEIGHT
@@ -225,8 +259,8 @@ pub fn compile(kit: authoring.Kit, source: ReloadSource, name: str) -> Reload fa
         contacts: [animation.Contact { foot: 0, from: 0.0, to: end }, animation.Contact { foot: 1, from: 0.0, to: end }]
     }
 
-    let hand_style = style_of(kit, "hand")
-    let spring = animation.Spring {}
+    let spring = TiltSpring {}
+    let (above, below): (u64, u64) = (0, 0)
     let pose = rig.rest_pose()
     let ribs = rig.bones[body.spine[2].to_u64()].dofs[0].to_u64()
     let neck = rig.bones[body.neck.to_u64()].dofs[0].to_u64()
@@ -244,11 +278,14 @@ pub fn compile(kit: authoring.Kit, source: ReloadSource, name: str) -> Reload fa
     for f in 0..=steps {
         let t = f.to_f32() * step
         let wanted = reach_share(raise.share(t)) - reach_share(lower.share(t))
-        if f > 0 { spring.swing(wanted, hand_style.frequency, hand_style.damping, step) }
-        tops = std.f32.max(tops, spring.at)
+        let previous = spring.motion.at
+        if f > 0 { spring.step(wanted, step) }
+        if previous <= 1.0 && spring.motion.at > 1.0 { above += 1 }
+        if previous >= 0.0 && spring.motion.at < 0.0 { below += 1 }
+        tops = std.f32.max(tops, spring.motion.at)
         // VIEW-7 table 17-1, no locomotion or aim input during this reload.
         // Both hands and the seated magazine inherit the same weapon frame.
-        let now = idle(t, 0.0).apply(work.stance.tilted(work.tilt, spring.at))
+        let now = idle(t, 0.0).apply(work.stance.tilted(work.tilt, spring.motion.at))
         let angles = work.stance.angles.clone()
         let lift = breath(t) * CHEST_RISE / chest
         angles[ribs] -= lift
@@ -308,11 +345,11 @@ pub fn compile(kit: authoring.Kit, source: ReloadSource, name: str) -> Reload fa
         "the chest turns ${work.stance.turn} degrees to the right, ${feet} of them with the feet, and the collarbone of the trigger hand goes back by ${work.stance.drawn} degrees (UPPER-1)"
         "WORK-10: authored inputs ${source.gun}/${source.part}, ${source.trigger}, ${source.support}, ${source.hold}, pouch at rig site ${source.pouch}. Spacing ${mm(beside)} mm from measured clearances"
         "WORK-10: no source for UPPER-2 pole weights, USE-3 spring frequency, HAND-7 reach shares, VIEW-4 crosshair allowance, VIEW-10 tilt range or reload timing. Motion times from UPPER-8 and HAND-9"
-        "POSE-5: hand spring from assets/animation/style.json, frequency ${hand_style.frequency} Hz, damping ${hand_style.damping}"
+        "POSE-5, TIME-3: one overshoot, ${ms(NEXT_PART_LATER)} ms damped half-period from joint delay, ${ARM_DECAY}/s from use.py. No measured weapon spring in the book"
         "WORK-10: no source for HAND-3 sideways allowance, HAND-5 thumb angles or USE-3 fourth power and 75 degree swing"
         "VIEW-6: studio ${FIELD} degree vertical view, 16 by 9, ${mm(EYE_NEAR)} mm near plane"
         "VIEW-7: idle amplitude 0.4 degrees at rest, period 2 pi seconds (H31)"
-        "the gun turns ${tenth(work.tilt.length() / DEGREE)} degrees about its stock: muzzle up ${tenth(turned.x)}, rolled ${tenth(turned.z)}, and goes past it by ${tenth((tops - 1.0) * 100.0)} % (VIEW-10, POSE-5)"
+        "the gun turns ${tenth(work.tilt.length() / DEGREE)} degrees about its stock: muzzle up ${tenth(turned.x)}, rolled ${tenth(turned.z)}, and goes past it by ${(tops - 1.0) * 100.0} % ($above above, $below below, VIEW-10, POSE-5)"
         "gun up ${ms(raise.seconds)} ms over ${mm(raise_way)} mm"
         "hand to the ${source.part} ${ms(grasp.seconds)} ms over ${mm(far)} mm, opens ${mm(work.hold.gap)} mm for ${mm(work.hold.width)} mm"
         "${source.part} to the pouch ${ms(remove.seconds)} ms over ${mm(work.old.length(up))} mm, ${mm(work.old.depth)} mm into the pouch, ${if pouch.lug_down { "upside down" } else { "upright" }}"
