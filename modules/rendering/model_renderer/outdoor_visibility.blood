@@ -1,0 +1,178 @@
+namespace model_renderer
+
+// The same compact_visible ABI as models. A camera patch has one indexed
+// draw. Crossed tree cards and distant impostors have distinct vertex counts.
+priv struct OutdoorBuffers {
+    bounds: platform.RingBuffer
+    groups: platform.RingBuffer
+    rows: platform.PrivateBuffer
+    commands: platform.PrivateBuffer
+}
+
+pub struct OutdoorList {
+    priv buffers: Option<OutdoorBuffers> = .None
+    priv boxes: Vec<u32> = []
+    priv batches: Vec<u32> = []
+    priv groups: u64 = 0
+    priv readback: VisibilityReadback
+}
+
+pub struct OutdoorVisibility {
+    pub terrain: OutdoorList
+    pub canopy: OutdoorList
+    pub queued: bool = false
+}
+
+pub fn OutdoorVisibility.new() -> OutdoorVisibility {
+    OutdoorVisibility { terrain: OutdoorList { readback: VisibilityReadback.new() }, canopy: OutdoorList { readback: VisibilityReadback.new() } }
+}
+
+// Consume a request just once, even if the next view has no vegetation.
+pub fn OutdoorVisibility.begin(mut outdoor: OutdoorVisibility) {
+    outdoor.terrain.groups = 0
+    outdoor.canopy.groups = 0
+    outdoor.queued = true
+}
+
+pub fn OutdoorVisibility.active(outdoor: OutdoorVisibility) -> bool { outdoor.queued && (outdoor.terrain.active() || outdoor.canopy.active()) }
+pub fn OutdoorList.active(list: OutdoorList) -> bool { list.groups != 0 }
+pub fn OutdoorList.latest(list: OutdoorList) -> VisibilityStats { list.readback.latest() }
+
+pub fn OutdoorList.skip(mut list: OutdoorList, gpu: platform.Gpu, frame: platform.Frame, reason: str) needs { platform.Rt } {
+    list.groups = 0
+    list.readback.begin(gpu, frame, 0, 0, 0, reason)
+}
+
+pub fn OutdoorList.begin(
+    mut list: OutdoorList, gpu: platform.Gpu, frame: platform.Frame, reason: str, total: u64, direct: u64,
+    first_run: u64, first_vertices: u64, other_vertices: u64 = 0
+) -> bool needs { platform.Rt } {
+    let eligible = total - direct
+    let remaining = eligible - first_run
+    let near = (first_run + BATCH_ROWS - 1) / BATCH_ROWS
+    let groups = near + (remaining + BATCH_ROWS - 1) / BATCH_ROWS
+    list.groups = 0
+    list.batches.clear()
+    list.boxes.clear()
+    if reason != "" || eligible < ROWS_PER_BLOCK || groups > MAX_GROUPS {
+        let why = if reason != "" { reason } else if groups > MAX_GROUPS { "dispatch limit" } else { "small batch" }
+        list.readback.begin(gpu, frame, 0, 0, total, why)
+        return false
+    }
+    list.groups = groups
+    list.readback.begin(gpu, frame, groups, eligible, direct, "")
+    let start: u64 = 0
+    for batch in 0..groups {
+        let end = if batch < near { first_run } else { eligible }
+        let count = std.num.min(end - start, BATCH_ROWS)
+        list.batches.push(start.to_u32())
+        list.batches.push(count.to_u32())
+        list.batches.push((groups + batch).to_u32())
+        list.batches.push(1)
+        start += count
+    }
+    // One template per group, following the group headers.
+    for batch in 0..groups {
+        list.batches.push(0)
+        list.batches.push(if batch < near { first_vertices.to_u32() } else { other_vertices.to_u32() })
+        list.batches.push(batch.to_u32())
+        list.batches.push(batch.to_u32())
+    }
+    true
+}
+
+pub fn OutdoorList.add(mut list: OutdoorList, row: u32, lo: math.Vec3, hi: math.Vec3) {
+    list.boxes.push(lo.x.to_bits())
+    list.boxes.push(lo.y.to_bits())
+    list.boxes.push(lo.z.to_bits())
+    list.boxes.push(row)
+    list.boxes.push(hi.x.to_bits())
+    list.boxes.push(hi.y.to_bits())
+    list.boxes.push(hi.z.to_bits())
+    list.boxes.push(0)
+}
+
+pub fn OutdoorList.upload(mut list: OutdoorList, gpu: platform.Gpu) needs { platform.Rt } {
+    let words = list.boxes.len()
+    let row_bytes = words / 8 * 4
+    let command_bytes = list.groups * INDEXED_DRAW_BYTES
+    if list.buffers.is_none() {
+        list.buffers = .Some(OutdoorBuffers {
+            bounds: gpu.create_ring_buffer(words * 4), groups: gpu.create_ring_buffer(list.batches.len() * 4)
+            rows: gpu.create_private_buffer(row_bytes), commands: gpu.create_private_buffer(command_bytes)
+        })
+    }
+    let .Some(old) = list.buffers.take() else { return }
+    let data = move old
+    data.bounds.next_buffer(words * 4).write_u32(0, list.boxes)
+    data.groups.next_buffer(list.batches.len() * 4).write_u32(0, list.batches)
+    if data.rows.bytes < row_bytes { data.rows.replace(gpu.create_private_buffer(row_bytes)) }
+    if data.commands.bytes < command_bytes { data.commands.replace(gpu.create_private_buffer(command_bytes)) }
+    list.buffers = .Some(move data)
+}
+
+pub fn OutdoorVisibility.output_ids(outdoor: OutdoorVisibility) -> Vec<platform.ResourceId> {
+    let ids: Vec<platform.ResourceId> = []
+    outdoor.terrain.add_ids(mut ids)
+    outdoor.canopy.add_ids(mut ids)
+    ids
+}
+
+priv fn OutdoorList.add_ids(list: OutdoorList, mut ids: Vec<platform.ResourceId>) {
+    if !list.active() { return }
+    let .Some(data) = list.buffers else { return }
+    ids.push(data.rows.as_ref().resource_id())
+    ids.push(data.commands.as_ref().resource_id())
+}
+
+pub fn OutdoorVisibility.compact(outdoor: OutdoorVisibility, visibility: Visibility, pass: platform.ComputePass, view: camera.View) needs { platform.Rt } {
+    visibility.bind_compact(pass, view)
+    outdoor.terrain.dispatch(pass)
+    outdoor.canopy.dispatch(pass)
+}
+
+priv fn OutdoorList.dispatch(list: OutdoorList, pass: platform.ComputePass) needs { platform.Rt } {
+    if !list.active() { return }
+    let .Some(data) = list.buffers else { return }
+    pass.set_buffer(1, data.bounds.current_buffer(), 0)
+    pass.set_buffer(2, data.groups.current_buffer(), 0)
+    pass.set_buffer(3, data.rows, 0)
+    pass.set_buffer(4, data.commands, 0)
+    list.readback.bind(pass)
+    pass.dispatch_groups(platform.Extent { w: list.groups }, platform.Extent { w: ROWS_PER_BLOCK })
+}
+
+pub fn OutdoorList.draw_patches(list: OutdoorList, pass: platform.RenderPass, slot: u64, indices: platform.Buffer) needs { platform.Rt } {
+    let .Some(data) = list.buffers else { return }
+    for batch in 0..list.groups {
+        pass.set_vertex_buffer(slot, data.rows, list.batches[batch * 4].to_u64() * 4)
+        pass.draw_indexed_indirect(indices, data.commands, batch * INDEXED_DRAW_BYTES)
+    }
+}
+
+// The indexed command's first four words also describe a nonindexed draw
+// with first vertex and first instance both zero. Bind the ordered row slice.
+pub fn OutdoorList.draw_cards(list: OutdoorList, pass: platform.RenderPass, slot: u64) needs { platform.Rt } {
+    let .Some(data) = list.buffers else { return }
+    for batch in 0..list.groups {
+        pass.set_vertex_buffer(slot, data.rows, list.batches[batch * 4].to_u64() * 4)
+        pass.draw_indirect(.Triangles, data.commands, batch * INDEXED_DRAW_BYTES)
+    }
+}
+
+priv fn OutdoorList.finish(mut list: OutdoorList) needs { platform.Rt } {
+    list.readback.finish()
+    if list.buffers.take() is .Some(old) {
+        let OutdoorBuffers { bounds, groups, rows, commands } = move old
+        bounds.free()
+        groups.free()
+        rows.free()
+        commands.free()
+    }
+    list.groups = 0
+}
+
+pub fn OutdoorVisibility.finish(mut outdoor: OutdoorVisibility) needs { platform.Rt } {
+    outdoor.terrain.finish()
+    outdoor.canopy.finish()
+}
