@@ -18,11 +18,36 @@ Commit `b74cab49` passed all 48 steps, including the same 36 native builds. The 
 
 On `4ec620f2` the expanded check found a missing kind definition for the Hills scene and absent include paths for the Windows editor. The first repair exposed a second problem in the scene checker. Its penetration threshold missed contact between zero-thickness triangles. The repaired checker clips the footprint before measuring the height difference. The Windows check now passes both the MSVC and Clang include paths to the compiler.
 
-The packer compares Metal and SPIR-V entry points, stages and binding slots and checks the Vulkan binaries again after the engine rewrites them. Metal's UI and decal variants read the framebuffer directly. Vulkan uses their blend variants instead. The slot comparison does not verify the types of resources set by a command encoder.
+The packer compares Metal and SPIR-V entry points, stages and binding slots and checks the Vulkan binaries again after the engine rewrites them. Metal's UI and decal variants read the framebuffer directly. Vulkan uses their blend variants instead. The slot comparison does not verify the resources set by a command encoder.
 
 Commit `0af00741` passed all 54 steps. This run included the three Windows x64 executables, all 36 native links, 166 modules, 26 Metal libraries, 135 paired shader entries and 133 rewritten Vulkan modules. The asset tools checked five levels with zero faults, decoded 32 models and 25 textures across four samples, and read ten recordings.
 
 With the packers at `bea07cdd`, the same Outpost executables and shader pack produced arm64 macOS and x64 Windows packages at High quality. The Mac property list and ad hoc signature passed validation. The assets, fonts, shader sources and quality files agreed across platforms. The compiled files matched the input pack, including all 135 SPIR-V files copied into the Windows folder. Windows still needs the Microsoft Visual C++ x64 Redistributable.
+
+## Integration review
+
+The extended offline run on `370075df` passed 54 steps, including all 36 native programs. Subsequent source review found the model and launcher issues below. The next run on `72f0d734` passed 58 of 59 steps. Its six Windows x64 builds were AI Planning, Outpost, Game Editor, Hello, Mountains and Hills. The editor's shared live preview still needs macOS.
+
+The native Room link failed during Blood's ownership checks. A borrowed stream remained live while the wall trace mutated its sound path. Room was the only sample to instantiate this generic call. Commit `deaf2a72` copies the two inputs before updating the path. Room then linked and the affected audio file had zero lint findings. The original batch remains recorded as a failure.
+
+The level inspector uses the engine's loader and writer twice in a new folder. The five shipped levels produced stable consecutive saves. They contain no prefab overrides. An isolated, hand-authored variant of the Level Editor sample added nested prefabs, three parent links, two layers and a position and data override. The two saves remained identical, including resolved placements and IDs. Interactive editing and changes to the prefab files themselves still need observation.
+
+The shader checker at `96796ef1` compared 135 Metal and SPIR-V entries by stage, class and binding. It checked all 133 rewritten Vulkan modules, 68 vertex and fragment combinations and three depth-only pipelines. It checks varying locations and types on the declared engine pipelines. It cannot prove live encoder state or cover arbitrary custom shader combinations.
+
+### Package checks
+
+The local High profile packages used executables from `72f0d734`, except for Room at `deaf2a72`. Each Mac app contained 270 compiled shader files and each Windows package contained 135. The Windows executable headers and imports were inspected with `llvm-readobj`. The Mac packages passed arm64, property-list and ad hoc signature checks. Each ZIP was extracted and compared with the original package, and signatures were verified again on the extracted Mac apps.
+
+| Sample | macOS arm64 | Windows x64 | Source files matched per package |
+|---|---|---|---:|
+| Hello | Yes | Yes | 85 |
+| Outpost | Yes | Yes | 98 |
+| Hills | Yes | Yes | 96 |
+| Mountains | Yes | Yes | 104 |
+| Forest | Yes | — | 97 |
+| Room | Yes | — | 129 |
+
+The source counts include required assets, shared fonts and shader sources. Mac and Windows resources matched outside the different compiled shader folders. Separate Mac builds of Tactics, Country Roads and Short Story confirmed that their shared model files, road network and dialogue data made it into their packages. These checks establish file contents, architecture and packaging. They do not establish runtime startup or audio, input and graphics behavior.
 
 ## What the build missed
 
