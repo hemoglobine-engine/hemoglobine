@@ -309,7 +309,7 @@ def clasp_report(motion):
         raise ValueError("HAND-5/8: clasp exceeds 2 mm")
 
 
-def press_report(motion, clip):
+def press_report(motion, clip, components=None):
     # USE-10. Recompute the control path from the two moving gun marks
     # independently of the pad. Both are measured in the same FK frame.
     from use import press
@@ -329,6 +329,9 @@ def press_report(motion, clip):
     hold, = motion["holds"]
     if hold["hand"] != "r" or hold["from"] != 0 or hold["to"] != len(frames) - 1 or "support" in motion:
         raise ValueError("HAND-8: expected one continuous trigger hold")
+    modeled = clip["name"] == "clear_jam_rifle"
+    if components is not None and (not modeled or len(components) != len(frames)):
+        raise ValueError("USE-10: moving part sample count or source mismatch")
     worst, miss, lead, off, lag = 0, 0, 0, 0, 0
     for i, frame in enumerate(frames):
         if "camera" in frame:
@@ -336,6 +339,16 @@ def press_report(motion, clip):
         data = frame["press"]
         button, opened = (frame["marks"][k] for k in ("control", "opened"))
         pad, cap = data["pad"], data["cap"]
+        if modeled != (data["triangles"] > 0):
+            raise ValueError(f"USE-10: wrong moving component at frame {i}")
+        offset = math.dist(frame["marks"]["landmark"], button)
+        if not math.isclose(offset, data["offset"], abs_tol=1e-6):
+            raise ValueError(f"USE-10: guide surface moved off its landmark at frame {i}")
+        if components is not None:
+            part = components[i]
+            if (part["vertices"] <= 0 or part["stationary"] <= 0 or not 0 <= part["error"] <= 1e-6
+                    or not math.isclose(part["travel"], data["travel"], abs_tol=1e-6)):
+                raise ValueError(f"USE-10: rendered geometry differs from cap at frame {i}")
         u = min(1, max(0, (i / fps - .5) / .3))
         depth = math.dist(opened, button)
         if not all(math.isfinite(x) for x in (*pad, *cap, *button, *opened, data["u"], data["travel"], data["wanted"])):
@@ -357,7 +370,14 @@ def press_report(motion, clip):
         lead = max(lead, data["travel"] - pushed)
         if u >= .5:
             miss = max(miss, math.dist(pad, cap))
-    print(f"USE-10: {depth * 1000:.3f} mm point stroke. Worst pad path error {worst * 1000:.3f} mm, "
+    if modeled:
+        print(f'USE-10: {data["triangles"]} bolt triangles. Landmark to surface {offset * 1000:.3f} mm.')
+        if components is not None:
+            print(f'USE-10: {part["vertices"]} moving vertices and {part["stationary"]} stationary vertices '
+                  f'verified in {len(components)} rendered poses.')
+    else:
+        print("USE-10: pistol model has no separate slide. Point cap only.")
+    print(f"USE-10: {depth * 1000:.3f} mm stroke. Worst pad path error {worst * 1000:.3f} mm, "
           f"raw finger lag {lag * 1000:.3f} mm, cap travel error {off * 1000:.3f} mm, "
           f"contact gap {miss * 1000:.3f} mm, lead {lead * 1000:.5f} mm.")
     if max(miss, worst, off) > .002 or lead > 1e-6:
@@ -429,6 +449,7 @@ def main():
     parser.add_argument("clip", type=Path)
     parser.add_argument("hands", type=Path)
     parser.add_argument("--book", type=Path, required=True)
+    parser.add_argument("--components", type=Path, help="Eye depth export for the moving rifle bolt")
     parser.add_argument("--room", type=float, help="Eye-to-wall clearance in metres")
     parser.add_argument("--near", type=float, help="Engine near plane in metres")
     parser.add_argument("--pitch", type=float, nargs=2, help="Minimum and maximum camera pitch")
@@ -437,6 +458,8 @@ def main():
     weapon = clip["name"] in ("rifle_ready", "rifle_aim", "pistol_ready", "pistol_aim")
     action = clip["name"] in ("clear_jam_pistol", "clear_jam_rifle")
     world = action or weapon or clip["name"] == "rifle_reload"
+    if args.components and clip["name"] != "clear_jam_rifle":
+        parser.error("Only clear_jam_rifle has moving components")
     if not world:
         if args.pitch is None or args.near is None or args.room is None:
             parser.error("The player camera requires --pitch, --near and --room")
@@ -450,7 +473,8 @@ def main():
         sys.path.insert(0, str(code))
         import view
         if action:
-            press_report(motion, clip)
+            components = json.loads(args.components.read_bytes())["components"] if args.components else None
+            press_report(motion, clip, components)
             box_turns(motion, 1)
         elif weapon:
             weapon_report(motion, clip)

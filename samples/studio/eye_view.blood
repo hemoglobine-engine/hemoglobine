@@ -8,16 +8,16 @@ const FILM_HEIGHT: u64 = 1440
 const GUN_COLOR: math.Vec3 = math.Vec3 { x: 0.16, y: 0.17, z: 0.18 }
 const PART_COLOR: math.Vec3 = math.Vec3 { x: 0.30, y: 0.31, z: 0.32 }
 
-priv struct PropMesh { name: str, points: Vec<math.Vec3>, normals: Vec<math.Vec3>, triangles: Vec<u32>, colors: Vec<math.Vec3> }
+priv struct PropMesh { name: str, groups: Vec<u8>, guide: Option<PropGuide> = .None, points: Vec<math.Vec3>, normals: Vec<math.Vec3>, triangles: Vec<u32>, colors: Vec<math.Vec3> }
 
 // What the player sees: the body from its own eye, without its head, and the props that the clip holds.
 priv struct EyeView { rig: armature.Skeleton, character: character_mesh.Character, playing: Playing, props: Vec<PropMesh>, layer: character_mesh.ArmLayer, space: EyeSpace }
 
-priv fn PropMesh.load(assets: str, name: str, color: math.Vec3) -> PropMesh needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+priv fn PropMesh.load(assets: str, name: str, color: math.Vec3, guide: Option<PropGuide>) -> PropMesh needs { std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
     let path = "$assets/../samples/animation/assets/models/$name.body"
     let raw = models.RawMesh.decode(std.sys.Fs.read(path)?) ?? fail data_tables.make_error("$path is not a model")
     let mesh = raw.weld()
-    PropMesh { name: name.clone(), normals: models.compute_normals(mesh.points, mesh.indices), colors: Vec.filled(mesh.points.len(), color), triangles: mesh.indices.clone(), points: mesh.points.clone() }
+    PropMesh { name: name.clone(), guide, groups: mesh.groups.clone(), normals: models.compute_normals(mesh.points, mesh.indices), colors: Vec.filled(mesh.points.len(), color), triangles: mesh.indices.clone(), points: mesh.points.clone() }
 }
 
 priv fn EyeView.load(assets: str, name: str) -> EyeView needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
@@ -32,7 +32,16 @@ priv fn EyeView.load(assets: str, name: str) -> EyeView needs { std.sys.Fs, std.
     let layer = character.arm_layer(0, character.head)?
     let playing = Playing.of(load_human_clip(assets, name)?, std.f64.max(LEAST_RATE, number_option("--fps", LEAST_RATE)))
     let props: Vec<PropMesh> = []
-    for held in playing.clip.held { if !props.any({ own => own.name == held.prop }) { props.push(PropMesh.load(assets, held.prop, if props.len() == 0 { GUN_COLOR } else { PART_COLOR })?) } }
+    for held in playing.clip.held {
+        if props.any({ own => own.name == held.prop }) { continue }
+        let guide: Option<PropGuide> = .None
+        if playing.clip.name == "clear_jam_rifle" && held.prop == "rifle" {
+            let source: first_person_reload.WeaponSource = data_tables.load("$assets/animation/compendium/clear_jam_rifle.json")?
+            let gun = grip.Prop.load("$assets/props/${held.prop}.json")?
+            guide = .Some(PropGuide.load(assets, rig, gun, source)?)
+        }
+        props.push(PropMesh.load(assets, held.prop, if props.len() == 0 { GUN_COLOR } else { PART_COLOR }, guide)?)
+    }
     EyeView { rig: move rig, character: move character, playing: move playing, props: move props, layer: move layer, space }
 }
 
@@ -40,7 +49,12 @@ priv fn EyeView.seconds(shown: EyeView, frame: u64) -> f64 { shown.playing.clip.
 
 priv struct PlacedProp { index: u64, points: Vec<math.Vec3>, normals: Vec<math.Vec3> }
 
+@derive(std.Json) priv struct GuideTravel {
+    vertices: u64 = 0, stationary: u64 = 0, travel: f32 = 0.0, error: f32 = 0.0
+}
+
 priv struct EyeScene {
+    components: Vec<GuideTravel>
     eye: contact_sheet.Eye, arms: contact_sheet.Eye, body: character_mesh.Posed
     held: Vec<PlacedProp>, depth: EyeDepth
 }
@@ -58,6 +72,7 @@ priv fn EyeView.scene(shown: EyeView, frame: u64) -> EyeScene fails { data_table
     for i in shown.layer.points { depth.add(eye, body.points[i]) }
     let time = shown.seconds(frame).to_f32()
     let placed: Vec<PlacedProp> = []
+    let components: Vec<GuideTravel> = []
     for held in shown.playing.clip.held {
         if !held_at(held, time, shown.playing.clip.duration()) { continue }
         let place = held_place(shown.rig, pose, held)
@@ -65,12 +80,28 @@ priv fn EyeView.scene(shown: EyeView, frame: u64) -> EyeScene fails { data_table
             let mesh: view PropMesh = shown.props[index]
             if mesh.name != held.prop { continue }
             let points = [place.point(p) for p in mesh.points]
+            if mesh.guide is .Some(guide) {
+                let moving = guide.at(shown.rig, pose, place, time)
+                let check = GuideTravel { travel: moving.travel }
+                for i in 0..points.len() {
+                    let part = mesh.groups[i].to_u64() == guide.group
+                    let rest = points[i]
+                    if part {
+                        points[i] = place.point(mesh.points[i].add(moving.shift))
+                        check.vertices += 1
+                    } else { check.stationary += 1 }
+                    let expected = if part { place.turn(moving.shift) } else { math.Vec3.ZERO }
+                    check.error = std.f32.max(check.error, points[i].sub(rest).distance(expected))
+                }
+                if check.vertices == 0 || check.stationary == 0 { fail data_tables.make_error("USE-10: incomplete component mesh") }
+                components.push(move check)
+            }
             for p in points { depth.add(eye, p) }
             placed.push(PlacedProp { index, points: move points, normals: [place.turn(n) for n in mesh.normals] })
         }
     }
     let arms = depth.layer(eye, shown.space)?
-    EyeScene { eye, arms, depth, body: move body, held: move placed }
+    EyeScene { components: move components, eye, arms, depth, body: move body, held: move placed }
 }
 
 priv fn EyeView.draw(shown: EyeView, mut picture: contact_sheet.Picture, cell: contact_sheet.Cell, frame: u64) fails { data_tables.DataError } {
@@ -90,11 +121,13 @@ priv fn EyeView.draw(shown: EyeView, mut picture: contact_sheet.Picture, cell: c
 
 priv fn EyeView.report(shown: EyeView, path: str) needs { std.sys.Stdio, std.sys.Fs } fails { data_tables.DataError, std.sys.IoError } {
     let frames: Vec<EyeDepth> = []
+    let parts: Vec<GuideTravel> = []
     let (separate, clipped, covered, cone): (u64, u64, u64, u64) = (0, 0, 0, 0)
     let nearest = std.f32.INFINITY
     let farthest = 0.0f32
     for frame in 0..shown.playing.frames {
         let scene = shown.scene(frame)?
+        for part in scene.components { parts.push(part.clone()) }
         let depth = scene.depth
         depth.rays(scene.eye, scene.body.points, shown.layer.body)
         depth.rays(scene.arms, scene.body.points, shown.layer.arms)
@@ -108,8 +141,9 @@ priv fn EyeView.report(shown: EyeView, path: str) needs { std.sys.Stdio, std.sys
         farthest = std.f32.max(farthest, depth.far * depth.scale)
         frames.push(depth)
     }
+    let guides = if parts.is_empty() { "" } else { ",\"components\":${std.json.encode(parts)}" }
     std.sys.write_text(path, """
-        {"room":${shown.space.room},"near":${shown.space.near},"vertical_fov":$EYE_FIELD,"free":$AIM_CLEAR_DEGREES,"frames":${std.json.encode(frames)}}
+        {"room":${shown.space.room},"near":${shown.space.near},"vertical_fov":$EYE_FIELD,"free":$AIM_CLEAR_DEGREES,"frames":${std.json.encode(frames)}$guides}
         """)?
     std.sys.Stdio.eprintln("VIEW-6: $separate of ${frames.len()} frames need the separate arm range, $clipped with visible vertices cut by the world near plane, nearest on screen $nearest m, farthest $farthest m after scaling")
     std.sys.Stdio.eprintln("VIEW-4: $covered of ${frames.len()} frames cover at least one of the five aim rays, $cone intersect the full $AIM_CLEAR_DEGREES degree cone")
