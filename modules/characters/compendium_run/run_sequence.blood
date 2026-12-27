@@ -76,6 +76,31 @@ priv fn RunSequence.brake_pitch(seq: RunSequence, gait: RunGait, ahead: f64, str
     std.f64.max(strike.pitch, std.f64.min(limit, (arc - std.f64.atan2(b, h)) / DEGREE))
 }
 
+// FEET-6, TIME-11. Carry the closing speed of the swing through
+// the new ball pivot. Its tangent changes both the height and
+// forward position of the ankle. Match the component along the
+// incoming hip-ankle line before solving the leg.
+priv fn RunSequence.landing_roll(seq: RunSequence, gait: RunGait, strike: FootState, index: u64, ahead: f64) -> (f64, f64, f64) {
+    let sheet = gait.sheet
+    let b = sheet.ball_fwd - sheet.ankle_fwd
+    let h = sheet.ankle_up - sheet.hinge_up
+    let (s, c) = std.f64.sin_cos(strike.pitch * DEGREE)
+    let y = strike.ankle(sheet).1 - seq.gait.height0
+    let z = ahead + std.f64.sin(hip_yaw(0.0) * DEGREE) * sheet.hip_half
+    let arm = z * (b*s - h*c) - y * (b*c + h*s)
+    // Same last free sample and swing clock as flying. Difference
+    // one phase epsilon before that key to avoid wrapping to stance.
+    let lag = seq.plan.contacts[index - 1].flight - gait.flight
+    let span = gait.period - gait.contact + lag
+    let epsilon = 1.0e-7
+    let last = gait.swing_leg(1.0 - epsilon)
+    let prior = gait.swing_leg(1.0 - 2.0 * epsilon)
+    let vy = (last.up - prior.up) * (1.0 - gait.duty) / (epsilon * span)
+    if arm <= 0.0 || vy >= 0.0 { return (0.0, 0.0, 0.0) }
+    let speed = vy * y / arm
+    (speed, speed * (b*s - h*c), -speed * (b*c + h*s) - vy)
+}
+
 priv fn RunSequence.pressure(seq: RunSequence, gait: RunGait, index: u64, u: f64) -> PrintPose {
     let side = SIDES[index % 2].0
     let marks: view Vec<RunContact> = seq.plan.contacts
@@ -112,8 +137,15 @@ priv fn RunSequence.pressure(seq: RunSequence, gait: RunGait, index: u64, u: f64
         let strike = gait.stance(0.0)
         if strike.pitch < 0.0 {
             let pitch = seq.brake_pitch(gait, ahead, strike)
-            contact.pitch *= lerp(pitch / strike.pitch, 1.0, smooth(u))
             strike.pitch = pitch
+            if u > 0.0 {
+                // TIME-11. Longest monotone Hermite roll for that
+                // angular speed and zero speed at the flat foot.
+                let speed = seq.landing_roll(gait, strike, index, ahead).0
+                let t = std.f64.min(1.0, u * marks[index].contact * speed / (-3.0 * pitch * DEGREE))
+                let roll = (1.0 - t) * (1.0 - t) * (1.0 - t)
+                contact.pitch = lerp(pitch * roll, contact.pitch, smooth(u))
+            } else { contact.pitch = pitch }
             origin = strike.ankle(gait.sheet).0
             let ankle = contact.ankle(gait.sheet)
             f = ankle.0
@@ -209,9 +241,19 @@ priv fn RunSequence.flying(seq: RunSequence, gait: RunGait, next: u64, time: f64
             goal.pitch = lerp(goal.pitch, gait.stance(0.0).pitch, carry)
             // FEET-11, TIME-11. The first free toe knows its
             // destination over the last tenth of the stride.
-            // Reach the print with zero longitudinal speed.
             let u = std.f64.max(0.0, 1.0 + time / (0.1 * gait.period))
             ankle.z = lerp(ankle.z, goal.at.z, u * u)
+            // RUN-5. Over the last 30 ms the ankle travels back
+            // relative to the pelvis. TIME-11's end tangent joins
+            // that free swing to the same rolling ankle velocity.
+            let strike = gait.stance(0.0)
+            if time > -0.03 && strike.pitch < 0.0 {
+                strike.pitch = seq.brake_pitch(gait, marks[next].ahead, strike)
+                let (_, vz, vy) = seq.landing_roll(gait, strike, next, marks[next].ahead)
+                let x = 1.0 + time / 0.03
+                ankle.z += time * x * x * vz
+                ankle.y += time * x * x * vy
+            }
         }
     }
     let pose = PrintPose {
@@ -397,9 +439,17 @@ pub fn RunSequence.moment(seq: RunSequence, time: f64) -> Moment {
     let next = if i + 1 < seq.plan.contacts.len() { seq.plan.contacts[i + 1].lean } else { mark.lean_off }
     let release = if seq.brake_wish < 0.0 && mark.flight == 0.0 { next } else { mark.lean_off }
     let lean = lerp(lerp(mark.lean, release, smooth(u)), next, smooth(coast)) * (1.0 - smooth(recovery)) * DEGREE
-    if seq.brake_wish < 0.0 && time < 0.0 {
-        let change = smooth(1.0 - time / seq.brake_wish)
-        lean = lerp(LEAN, seq.plan.contacts[seq.plan.index(0.0)].lean, change) * DEGREE
+    // RUN-7, MOVE-8. At sprint entry anticipate the loading at
+    // FEET-11's committed print. Reach the backward lean within
+    // the first 50 ms of support (peak force, R19, notes/02 §9).
+    if seq.brake_wish < 0.0 {
+        let sprint = gait.sprint.is_some()
+        let peak = if sprint { 0.05f64 } else { 0.0f64 }
+        if time < peak {
+            let prep = if sprint { std.f64.min(-seq.brake_wish, 0.1 * gait.period) } else { -seq.brake_wish }
+            let change = smooth((time + prep) / (prep + peak))
+            lean = lerp(LEAN, seq.plan.contacts[seq.plan.index(0.0)].lean, change) * DEGREE
+        }
     }
     let trunk = UP.mul(std.f64.cos(lean)).add(FWD.mul(std.f64.sin(lean)))
     let chest = pelvis.add(trunk.mul(sheet.spine))
