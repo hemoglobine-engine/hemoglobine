@@ -1216,7 +1216,7 @@ def main():
     parser.add_argument("--pitch", type=float, nargs=2, help="Minimum and maximum camera pitch")
     args = parser.parse_args()
     clip = clip_info(args.clip)
-    weapon = clip["name"] in ("rifle_ready", "rifle_aim", "pistol_ready", "pistol_aim", "down_pistol")
+    weapon = clip["name"] in ("downed_rifle", "rifle_ready", "rifle_aim", "pistol_ready", "pistol_aim", "down_pistol")
     action = clip["name"] in ("clear_jam_pistol", "clear_jam_rifle")
     carry = clip["name"] == "eat"
     pour = clip["name"] == "pour"
@@ -1282,6 +1282,13 @@ def main():
             disarm_report(motion, clip)
         elif weapon:
             weapon_report(motion, clip)
+            if clip["name"] == "downed_rifle":
+                check_digit_mesh(motion)
+                offsets = [math.dist(f["marks"]["stock_toe"], f["marks"]["shoulder_r"])
+                           for f in motion["frames"]]
+                if any(not math.isfinite(d) or d > .002 for d in offsets):
+                    raise ValueError("HAND-8: stock toe left its shoulder contact")
+                print(f"HAND-8: maximum stock toe to right shoulder {max(offsets) * 1000:.5f} mm.")
             box_turns(motion, 1 if clip["name"].startswith("pistol_") or clip["name"] == "down_pistol" else 2)
         else:
             slot_report(motion, clip)
