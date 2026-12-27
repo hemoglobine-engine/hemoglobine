@@ -220,10 +220,44 @@ def check_scene(info, motion):
             yield ["ERROR", "CHECK-7", f"Unverified scene contact {side} {point} at {touch['from']}..{touch['to']} s"]
 
 
+def palm_check_input(source, destination):
+    # check_hands.py:99-100 executes min() if any frame supplies trunk.
+    # With only point targets there are no trunk/solid pairs to reduce.
+    # Keep the original trace intact, including trunk and raw mesh data.
+    motion = json.loads(source.read_bytes())
+    if not motion["frames"] or motion["holds"] != [] or "view" in motion:
+        raise ValueError("Expected a world contact trace without rigid holds")
+    sides = {None: "lr", "adjust_belt": "lr", "adjust_strap": "r", "shout": "l", "scratch_neck": "r", "check_cuff": "r", "drink": "lr"}[motion.get("site_action")]
+    fields = ("palm", "target", "inward", "up") if motion.get("site_action") else ("palm", "target", "inward")
+    required = {f"{key}_{side}" for side in sides for key in fields}
+    for index, frame in enumerate(motion["frames"]):
+        if frame["things"] != {} or "camera" in frame or not required <= frame["marks"].keys():
+            raise ValueError(f"GATE-42: frame {index} is not the expected solid-free palm contact")
+        trunk = frame.pop("trunk")
+        if len(trunk) != 3 or not all(math.isfinite(x) for x in trunk):
+            raise ValueError(f"GATE-42: invalid trunk at frame {index}")
+    with destination.open("x", encoding="utf-8") as out:
+        json.dump(motion, out, allow_nan=False, separators=(",", ":"))
+    print(f"GATE-42 not applicable: {len(motion['frames'])} frames with trunk, zero scene solids. "
+          f"Only trunk was removed from {destination}. Full trace in {source}.")
+    tool = "compendium_signal.py" if motion.get("site_action") else "compendium_view.py"
+    print(f"GATE-34 has no solids to measure. Check palm contacts in the full trace with {tool}.")
+
+
 def check_motion(code, path, hands):
     motion = json.loads(path.read_text())
     coverage(motion, hands)
-    rows = check(code, path, hands)
+    points_only = (hands and motion.get("holds") == [] and "view" not in motion
+                   and any("trunk" in f for f in motion["frames"])
+                   and all(f.get("things") == {} for f in motion["frames"]))
+    if points_only:
+        with tempfile.TemporaryDirectory() as folder:
+            prepared = Path(folder) / path.name
+            palm_check_input(path, prepared)
+            rows = check(code, prepared, hands)
+        rows.append(["MEASURE", "GATE-42", "No solid pairs. Checked joint and palm data without optional trunk."])
+    else:
+        rows = check(code, path, hands)
     if not hands and motion["kind"] == "run":
         rows.append(["MEASURE", "RUN-10", stance_knee(code, path)])
     if not hands and not any(gate == "GATE-14" for _, gate, _ in rows):
