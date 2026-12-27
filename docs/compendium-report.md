@@ -1,6 +1,6 @@
 # Dwar animation checkpoint
 
-**181 of 208 sources have current builds on the Hemoglobine integration branch.** This includes 121 of 148 human sources and all 60 animal sources. Across speed and side variants, 207 of 234 stored outputs have current records. Each source can produce several clips for different speeds or directions. A build counts only when every variant has current source records. The separate examples stay outside Dwar coverage. The playback evidence and unresolved issues are tracked separately.
+**201 of 208 sources have current builds on the Hemoglobine integration branch.** This includes 141 of 148 human sources and all 60 animal sources. Across speed and side variants, 227 of 234 stored outputs have current records. Each source can produce several clips for different speeds or directions. A build counts only when every variant has current source records. The separate examples stay outside Dwar coverage. The playback evidence and unresolved issues are tracked separately.
 
 ## What changed and why
 
@@ -12,6 +12,10 @@
 | Paired actions | The shove and fall now share one timeline. The first partner checks found a hand penetrating another body by 109.6 mm during the rear restraint. Fitting the hand to the moving partner reduced that to 1.864 mm. |
 | Injuries and support | Pressing a wound, treatment, a side fall and the passive drag and carry poses use real support contacts. The carried pose has a separate shoulder test because the foot-only checker interprets the passenger as falling. |
 | Existing traversal and tools | Walking, running, braking, turning, crouching, crawling, climbing, vaults and tool handling retain their original measurement checks. The two vaults kept wrist drift below 1.3 mm. |
+| Water and fishing | Swimming and treading water have their own body support. Five rod actions cover waiting, casting, setting the hook, reeling and fighting a fish. The reel follows the actual grip. Both hands remain on the rod through the final key. |
+| Archery and disarming | Bow draw ends on the exact starting pose for release. The string reaches the cheek. The two sides of a disarm agree on when hands meet and when possession changes. |
+| Boarding and climbing | Entry and exit track the door and wheel. Mounting uses the seat and controls. The slope has fixed palm and toe prints and no longer borrows the ladder grip. |
+| Ground work | Picking up, gathering, setting a trap, cooking and cutting wire follow the measured contact positions. Rolling and opening a bedroll use their two different game clocks. Lying down plays the same measured rise backward. |
 
 ## Verification boundaries
 
@@ -21,7 +25,7 @@ The original checker results remain visible even where a separate physical measu
 
 ## Remaining original work
 
-The 27 outstanding sources cover boarding, mounting, fishing, swimming, carrying and dragging, disarming, projectile and bow actions, ammunition, sorting, recovery, and work with tools. Dwar also labels nine motion requests as stand-ins. Those are tracked separately so that an existing alias cannot inflate the number of distinct builds.
+Seven original sources remain in progress. These are sorting, digging, both throws, the two active hauling motions and hiding a body. The separate consumer check resolves 109 of 123 Dwar human requests. Five declared substitutes still need dedicated work on kneeling speech, snare restraint, healing, downed rifle and pistol reload. Three other previous substitutes now have their own recordings and lying down follows the verified descending clock. The two inventories count different things and overlap.
 
 ## Backlog of new ideas
 
