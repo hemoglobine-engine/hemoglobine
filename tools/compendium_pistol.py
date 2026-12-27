@@ -1,4 +1,4 @@
-"""Measure the detachable pistol magazine and its seating transform from Dwar."""
+"""Measure the detachable pistol magazine and its seating transform from project equipment."""
 import argparse
 import json
 import math
@@ -32,7 +32,7 @@ def rounded(a):
 
 
 def body(path):
-    # Dwar tools/models/levels.py write. Rigid BOD2 positions are
+    # tools/models/levels.py write. Rigid BOD2 positions are
     # quantised on the three bounding intervals, then stored by axis.
     data = path.read_bytes()
     raw = zlib.decompress(data[72:])
@@ -52,12 +52,12 @@ def body(path):
     return sorted(set(zip(*axes)))
 
 
-def measure(dwar):
-    char = dwar / "character"
-    item = json.loads((dwar / "assets/items.json").read_bytes())["weapons"]["pistol"]
+def measure(project):
+    char = project / "character"
+    item = json.loads((project / "assets/items.json").read_bytes())["weapons"]["pistol"]
     if item["shape"] != "pistol" or item["look"] != "makarov":
-        raise ValueError("Expected Dwar's pistol and its detachable box")
-    parts = body(dwar / f"assets/models/wear_magazine_{item['look']}.body")
+        raise ValueError("Expected the project pistol and its detachable box")
+    parts = body(project / f"assets/models/wear_magazine_{item['look']}.body")
     if len(parts) != 16:
         raise ValueError("Expected two rigid prisms in the pistol magazine")
     # hero_looks.blood and gun_points.blood. Socket coordinates are
@@ -96,7 +96,7 @@ def measure(dwar):
     direction = scale(slide, 1 / math.hypot(*slide))
     flat = [0, direction[2], -direction[1]]
     if math.hypot(*centre(top)) > 1.e-6 or abs(base[1] - min(p[1] for p in plate)) > 1.e-6:
-        raise ValueError("Dwar sockets have moved away from the loaded piece")
+        raise ValueError("The project sockets have moved away from the loaded piece")
 
     def shape(corners, along, normal, radius):
         c = centre(corners)
@@ -122,10 +122,10 @@ def measure(dwar):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dwar", type=Path, required=True)
+    parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--write", action="store_true", help="Refresh only the measured prop")
     args = parser.parse_args()
-    result = measure(args.dwar)
+    result = measure(args.project)
     if args.write:
         PROP.write_text(json.dumps(result, indent=2) + "\n")
     if json.loads(PROP.read_bytes()) != result:
