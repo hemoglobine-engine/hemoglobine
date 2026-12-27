@@ -1,0 +1,94 @@
+namespace queens_domain
+
+priv const TITLE: str = "Queen's Domain"
+priv const MOVE_CONFIG: character_controller.MoveConfig = character_controller.MoveConfig {}
+priv const TURN_SPEED: f32 = 1.8
+priv const HELP: str = "W A S D: Walk    Shift: Run    Arrow Keys: Look    F: Fly Along the Canal    R: Back to the Start"
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    provide { platform.Rt, std.tasks.PoolTasks } {
+        try { run()? } catch {
+            platform.GpuError { message } | platform.AudioError { message } | fonts.FontError { message } | application.ScriptError { message } | data_tables.DataError { message } => {
+                std.sys.Stdio.eprintln("$TITLE: $message")
+                return 1
+            }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$TITLE: $path: ${kind.message()}")
+                return 1
+            }
+            _ => {
+                std.sys.Stdio.eprintln("$TITLE: cannot write a picture")
+                return 1
+            }
+        }
+    }
+    0
+}
+
+fn run() needs { platform.Rt, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+        fails { platform.GpuError, platform.AudioError, fonts.FontError, std.sys.IoError, application.ScriptError, image.Error, data_tables.DataError } {
+    let config = application.AppConfig {
+        title: TITLE, shader_dirs: ["../../shaders"], font: "../hello/assets/fonts/IBMPlexSans.ttf", script: application.ScriptConfig.from_arguments()
+        shader_files: ["lake", "water_waves"], shader_headers: [water_view.lake_shader_header(), water_view.wave_shader_header()]
+    }
+    let app = application.App.new(config)?
+    let kinds = Kinds.load(mut app)?
+    let editor: level_editor.Editor<str, std.json.Value> = level_editor.Editor.new(levels.Level.load(LEVEL_FILE)?, kinds.palette()?)
+    let ruin = Ruin.new(mut app)?
+    ruin.show(mut app, editor, kinds)?
+    if std.os.args().contains("--measure") { return measure(mut app, ruin, editor.level)? }
+    let place = Place.new(editor.level, kinds)?
+    let body = place.new_visitor()
+    let rig = camera_rig.Rig.new_third_person(camera_rig.Config {}, body.position, 0.0)
+    rig.set_first_person(true)
+    let flown: Option<f32> = .None
+    app.offer_commands(level_commands.commands_for(.Workbench))
+    let runner = app.start(config)
+    app.run_frames(mut runner) { mut app, mut runner =>
+        let .Some(context) = app.next_frame(mut runner) else { return }
+        edit_level(mut app, mut editor, mut ruin, mut place, kinds)
+        // Nobody can climb out of the canal.
+        if app.input.pressed.contains(.R) { body = place.new_visitor() }
+        if app.input.pressed.contains(.F) { flown = if flown.is_some() { .None } else { .Some(0.0) } }
+        rig.rotate(key_axis(app.input, .Left, .Right) * TURN_SPEED * context.dt, key_axis(app.input, .Up, .Down) * TURN_SPEED * 0.5 * context.dt)
+        let direction = rig.rotate_to_world(math.Vec2.new(key_axis(app.input, .A, .D), key_axis(app.input, .W, .S)))
+        for _ in 0..app.steps.count { let _ = body.step(place.world.for_body(MOVE_CONFIG), MOVE_CONFIG, character_controller.Input { direction, run: app.input.is_down(.Shift) }, app.steps.seconds) }
+        let foot_height = std.f32.lerp(body.previous_foot_height, body.foot_height, app.steps.fraction)
+        let target = camera_rig.FollowTarget { position: body.interpolated_position(app.steps.fraction), foot_height, steering: .Keys }
+        let walking = rig.update(place.world.for_body(MOVE_CONFIG).at_height(foot_height), target, context.target.w.to_f32(), context.target.h.to_f32(), context.dt)
+        if flown is .Some(seconds) { flown = if seconds < FLIGHT_SECONDS { .Some(seconds + context.dt) } else { .None } }
+        let _ = app.begin_scene(if flown is .Some(seconds) { flight_camera(seconds) } else { walking })
+        let _ = app.canvas.draw_text(24.0, app.canvas.h - 24.0, HELP, game_ui.semibold(15.0), app.canvas.draw_list.theme.text, .Left)
+        let pass = ruin.draw(mut app, context.frame, editor.level)
+        app.present_scene(mut runner, move context, move pass)
+    }
+    app.stop(move runner)?
+}
+
+// The editor of the engine and agents change the level through these commands while the game runs. A change that the game cannot show goes back.
+priv fn edit_level(mut app: application.App, mut editor: level_editor.Editor<str, std.json.Value>, mut ruin: Ruin, mut place: Place, kinds: Kinds) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !app.has_harness() { return }
+    for command in app.take_commands() {
+        let count = editor.undo_count()
+        match level_commands.run(mut editor, command, Land {}) {
+            .Ok(value) => {
+                try {
+                    if editor.revision != 0 { place = Place.new(editor.level, kinds)? }
+                    app.answer_text(command, value)
+                } catch { data_tables.DataError { message } => {
+                    while editor.undo_count() > count && editor.undo() {}
+                    while editor.undo_count() < count && editor.redo() {}
+                    app.refuse(command, message)
+                } }
+            }
+            .Err(reason) => app.refuse(command, reason)
+        }
+    }
+    app.note_unsaved_changes(level_commands.unsaved_changes(editor))
+    let changed: Vec<levels.ItemId> = []
+    editor.take_changed_ids(mut changed)
+    if changed.is_empty() { return }
+    try { ruin.show(mut app, editor, kinds)? } catch { data_tables.DataError { message } => app.log.write(.Error, message) }
+}
+
+fn key_axis(input: platform.Input, negative: platform.Key, positive: platform.Key) -> f32 { (if input.is_down(positive) { 1.0f32 } else { 0.0 }) - (if input.is_down(negative) { 1.0f32 } else { 0.0 }) }
