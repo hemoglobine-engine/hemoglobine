@@ -1,0 +1,105 @@
+namespace studio
+
+// USE-2, HAND-8. One rigid tool drives both arms. The right wrist
+// owns its transform at runtime. Solve every other wrist against
+// the same object, then measure the result on the decoded frames.
+struct TaskGrip {
+    side: u64, hand: compendium_hand.Hand, held: first_person_reload.HeldBar
+    part: u64
+}
+
+fn TaskGrip.cost(h: TaskGrip, body: compendium_run.Body, mut pose: armature.Pose, place: armature.Transform) -> f32 {
+    let wrist = place.mul(h.held.wrist)
+    let limb: view compendium_run.Side = body.sides[h.side]
+    let shoulder = pose.global[limb.upper_arm.to_u64()].p
+    if wrist.p.distance(shoulder) > (0.98*(body.sheet.upper_arm+body.sheet.forearm)).to_f32() { return std.f32.INFINITY }
+    let (miss, strain) = body.brace(mut pose, h.side, wrist.p, wrist.q, true, true)
+    if miss > 0.00001 { return std.f32.INFINITY }
+    let elbow = pose.global[limb.lower_arm.to_u64()].p
+    let load = h.hand.rest.at(pose.global[limb.hand.to_u64()]).wrist_angles(shoulder, elbow).strain()
+    std.f32.max(strain, load)
+}
+
+// RIG-8. Keep the hip line and both legs fixed. Redistribute pitch
+// through the spine until the loaded mesh clears on both sides.
+fn task_stance(body: compendium_run.Body, skin: FloorSkin, rest: armature.Pose, seated: bool) -> armature.Pose needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let thigh = body.sides[0].thigh.to_u64()
+    let base = rest.clone()
+    let fitted = false
+    for tilt in 0..=90 {
+        let angle = tilt.to_f32()*std.f32.PI/180.0
+        base.local[0] = math.Quat.from_rotation_x(angle).mul(rest.local[0])
+        for side in body.sides {
+            let i = side.thigh.to_u64()
+            base.local[i] = base.local[0].conjugate().mul(rest.global[i].q)
+        }
+        for (bone, share) in body.spine_shares() {
+            base.local[bone.to_u64()] = math.Quat.from_rotation_x(-angle * share).mul(rest.local[bone.to_u64()])
+        }
+        rig.globals(mut base)
+        base.root = base.root.add(rest.global[thigh].p.sub(base.global[thigh].p))
+        rig.globals(mut base)
+        if seated { skin.settle(body, mut base, false)? }
+        if !clear_leg_pose(body, skin.surface, base) { continue }
+        std.sys.Stdio.eprintln("R35: fitted pelvic adjustment $tilt degrees")
+        fitted = true
+        break
+    }
+    if !fitted { fail data_tables.make_error("RIG-8: no clear work stance") }
+    move base
+}
+
+fn tool_clip(assets: str, kit: authoring.Kit, body: compendium_run.Body, skin: FloorSkin, folder: str, name: str, item: grip.Prop, seconds: f64, poses: [armature.Pose], places: [armature.Transform], grips: [TaskGrip], events: Vec<animation.Event>, stands: bool, external: bool = false) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, data_tables.DataError } {
+    let rig: view armature.Skeleton = kit.rig
+    let at = grips[0].held.wrist.inverse()
+    let spans = places.len()
+    let held = animation.Held { prop: item.name.clone(), hand: kit.hand("r")?.to_u32(), from: 0.0, to: seconds.to_f32(), at: [at.p.x, at.p.y, at.p.z], turn: [at.q.x, at.q.y, at.q.z, at.q.w] }
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: true, count: spans + 1
+        width: rig.dofs.len(), step: (seconds / spans.to_f64()).to_f32()
+        angles: [], roots: [], held: if external { [] } else { [held.clone()] }, events: events.clone(), contacts: []
+    }
+    if stands {
+        for foot in [0u32, 1u32] { clip.contacts.push(animation.Contact { foot, from: 0.0, to: seconds.to_f32() }) }
+    }
+    let cost = 0.0f32
+    for i in 0..=spans {
+        let pose = poses[i % poses.len()].clone()
+        for h in grips { cost = std.f32.max(cost, h.cost(body, mut pose, places[i % spans])) }
+        let angles = rig.angles_of(pose)
+        for h in grips { h.hand.write(rig, h.held.digits, mut angles) }
+        for angle in angles { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    let played = Playing.of(clip, LEAST_RATE)
+    let parts = played.spans/spans
+    let pose = rig.rest_pose()
+    let gap = 0.0f32
+    let missed: u64 = 0
+    for i in 0..played.frames {
+        played.pose(rig, i, mut pose)
+        let actual = held_place(rig, pose, held)
+        let j = (i % played.spans)/parts
+        let a = places[j]
+        let b = places[(j+1)%spans]
+        let t = (i % parts).to_f32()/parts.to_f32()
+        let goal = armature.Transform { p: a.p.lerp(b.p,t), q: a.q.slerp(b.q,t).normalize_or_identity() }
+        for point in item.shapes {
+            gap = std.f32.max(gap, actual.point(point.a).distance(goal.point(point.a)))
+            gap = std.f32.max(gap, actual.point(point.b).distance(goal.point(point.b)))
+        }
+        for h in grips {
+            let frame = (if external { goal } else { actual }).inverse().mul(pose.global[h.hand.wrist.to_u64()])
+            if !h.hand.grasp(rig, pose, frame, item, h.part).valid() { missed += 1 }
+            gap = std.f32.max(gap, frame.p.distance(h.held.wrist.p))
+        }
+    }
+    std.sys.Stdio.eprintln("HAND-5/6: $missed missed of ${grips.len() * played.frames} tool holds, object and grip drift ${1000.0 * gap} mm, USE-3 cost $cost")
+    let (overlaps, hip_only) = body.capsule_report(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    let inside = compendium_limits(rig, clip)
+    let supported = skin.check_recovery(body, played, folder, name, 0, true)?
+    let clear = check_leg_skin(assets, body, played, true)?
+    (clip.encode(), inside && supported && clear && missed == 0 && gap <= 0.001 && cost <= 1.0 && (overlaps.is_empty() || hip_only))
+}
