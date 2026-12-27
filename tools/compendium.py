@@ -387,7 +387,7 @@ def main():
     parser.add_argument("--book", type=Path, default=ROOT / "docs/animation-compendium",
                         help="Checked-in Compendium directory or unmodified animation-compendium.zip")
     parser.add_argument("--production", action="store_true",
-                        help="Require both native playback and a second pass bisecting every native interval")
+                        help="Require native playback and every midpoint (automatic for a full library scan)")
     parser.add_argument("--fps", type=int, action="append", default=[],
                         help="Add a playback rate (at least 60, repeatable). Studio rounds up to whole subdivisions.")
     parser.add_argument("--out", type=Path, default=ROOT / "out/measurements")
@@ -410,6 +410,7 @@ def main():
     elif args.clips:
         files = [Path(c).resolve() if c.endswith((".clip", ".json")) else built / f"{c}.clip" for c in args.clips]
     else:
+        args.production = True
         files = sorted(built.glob("*.clip"))
     if not files or len({f.stem for f in files}) != len(files) or any(f.name in (".json", ".clip") for f in files):
         parser.error("Expected at least one motion with a unique name per file")
