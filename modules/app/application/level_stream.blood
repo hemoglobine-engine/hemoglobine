@@ -65,6 +65,7 @@ pub struct LevelStream {
     priv budget: StreamBudget
     priv replies: std.sync.Channel<CellResponse>
     priv reading: Option<u64> = .None
+    priv draining: bool = false
     priv generation: std.sync.Shared<std.sync.Atomic<u64>>
     priv first: u64 = 0
     priv awaiting_frame: bool = false
@@ -113,11 +114,12 @@ priv fn LevelStream.reject(mut cells: LevelStream, index: u64, message: str) {
     cells.new_problem = .Some(index)
 }
 
-// Retire the inbox, including a reply that raced cancellation.
+// Invalidate the ticket immediately, but retain the reservation until the
+// worker has dropped its decode or handed the result to the old inbox.
 priv fn LevelStream.drop_request(mut cells: LevelStream) {
     let _ = cells.generation.with({ value => value.fetch_add(1, .AcqRel) })
     cells.reading = .None
-    std.sync.Channel.release(std.mem.replace(mut cells.replies, std.sync.Channel.new<CellResponse>(1)))
+    cells.draining = true
 }
 
 priv fn StreamBudget.capacity(budget: StreamBudget) -> u64 {
@@ -218,6 +220,14 @@ priv fn LevelStream.accept(mut cells: LevelStream, move response: CellResponse, 
 }
 
 priv fn LevelStream.fetch(mut cells: LevelStream, worker: CellWorker, mut renderer: flat_renderer.Renderer, background: bool) needs { platform.Rt, std.sys.Fs, std.tasks.Tasks } {
+    if cells.draining {
+        // The job owns the only sink. Wait without blocking the frame and
+        // discard a send that won the race with cancellation, even if the
+        // same cell was selected again or the caller switched to inline.
+        if !cells.replies.is_closed() { return }
+        let _ = cells.replies.try_recv()
+        cells.draining = false
+    }
     if cells.reading is .Some(i) {
         // The last sink closes the channel after sending. Sample the closed
         // bit first so a send between the two observations cannot look lost.
@@ -289,7 +299,7 @@ priv fn ResidentCell.upload(mut cell: ResidentCell, mut renderer: flat_renderer.
 priv fn LevelStream.measure_reservations(mut cells: LevelStream) {
     let budget = cells.budget
     let charge = StreamReservations {}
-    if cells.reading.is_some() {
+    if cells.reading.is_some() || cells.draining {
         charge.requests = 1
         if budget.decode_bytes != std.u64.MAX { charge.decode_bytes = budget.decode_bytes }
         if budget.geometry_bytes_per_cell != std.u64.MAX { charge.geometry_bytes = budget.geometry_bytes_per_cell }
@@ -313,7 +323,7 @@ priv fn LevelStream.measure(mut cells: LevelStream) {
     cells.stats = StreamStats { retiring_bytes: cells.retirement.pending_bytes() }
     cells.measure_reservations()
     cells.peaks.retiring_bytes = std.num.max(cells.peaks.retiring_bytes, cells.stats.retiring_bytes)
-    if cells.reading.is_some() { cells.stats.loading += 1 }
+    if cells.reading.is_some() || cells.draining { cells.stats.loading += 1 }
     for slot in cells.slots {
         if slot.problem != "" { cells.stats.failed += 1 }
         let .Some(cell) = slot.content else { continue }

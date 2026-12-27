@@ -33,12 +33,6 @@ fn LevelCell.request(cell: LevelCell, slot: u64, budget: StreamBudget, ticket: u
 priv fn CellRequest.placements(request: CellRequest, current: |u64| -> bool from {}) -> (Vec<str>, Vec<CellPlacement>) needs { std.sys.Fs } fails { platform.GpuError } {
     if !current(request.ticket) { fail platform.GpuError { message: "Cell load cancelled" } }
     if !request.names.is_empty() { return (request.names.clone(), []) }
-    if request.limits.decode_bytes != std.u64.MAX {
-        let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(request.file)) catch {
-            std.sys.IoError { path, kind } => fail platform.GpuError { message: "$path: ${kind.message()}" }
-        }
-        if info.kind != .File || info.len > request.limits.decode_bytes { fail platform.GpuError { message: "Expected a level file within ${request.limits.decode_bytes} bytes at ${request.file}." } }
-    }
     let level: levels.Level<str, std.json.Value> = levels.Level.load(request.file, request.limits.decode_bytes, request.limits.geometry_bytes) catch {
         data_tables.DataError { message } => fail platform.GpuError { message: message.clone() }
         std.sys.IoError { path, .. } => fail platform.GpuError { message: "Cannot read the level cell $path" }
@@ -99,6 +93,17 @@ pub struct CellWorker {
 
 pub fn CellWorker.new() -> CellWorker { CellWorker { requests: std.sync.Channel.new<CellJob>(1), caller: std.perf.thread_id(), inline_run: std.sync.Atomic.new<u64>(0) } }
 
+// Keep the response in this scope so a cancelled payload is dropped before
+// releasing the sole reply sink signals that admission can resume.
+priv fn CellJob.process(job: CellJob, worker: CellWorker) needs { std.sys.Fs, std.tasks.Tasks } {
+    let response = job.request.read({ ticket =>
+        !worker.requests.is_closed() && job.generation.with({ value => value.load(.Acquire) }) == ticket
+    })
+    if !worker.requests.is_closed() && job.generation.with({ value => value.load(.Acquire) }) == response.ticket {
+        let _ = job.reply.try_send(move response)
+    }
+}
+
 pub fn CellWorker.run(worker: CellWorker) needs { std.sys.Fs, std.tasks.Tasks } {
     // Width describes the pool. A fork can still run on the issuing thread.
     // Finish any already queued job there, but never wait for the frame loop.
@@ -110,14 +115,7 @@ pub fn CellWorker.run(worker: CellWorker) needs { std.sys.Fs, std.tasks.Tasks } 
             move queued
         } else { worker.requests.recv() catch { std.sync.ChannelClosed {} => return } }
         if worker.requests.is_closed() { job.cancel(); return }
-        // One job per stream can be in flight. The sole reply slot is
-        // empty until this job finishes, or closed when the stream left.
-        let response = job.request.read({ ticket =>
-            !worker.requests.is_closed() && job.generation.with({ value => value.load(.Acquire) }) == ticket
-        })
-        if !worker.requests.is_closed() && job.generation.with({ value => value.load(.Acquire) }) == response.ticket {
-            let _ = job.reply.try_send(move response)
-        }
+        job.process(worker)
         job.discard()
     }
 }
