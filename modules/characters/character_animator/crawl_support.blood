@@ -1,0 +1,240 @@
+namespace character_animator
+
+// FEET-1, UPPER-1. The crawl loads a toe and the opposite palm.
+// Use the wrist pivot that was fitted to the skin in studio.
+@derive(Copy) priv struct Diagonal {
+    tip: math.Vec3 = math.Vec3.ZERO
+    wrist: math.Vec3 = math.Vec3.ZERO
+}
+
+priv fn Diagonal.between(a: Diagonal, b: Diagonal, u: f32) -> Diagonal {
+    Diagonal { tip: a.tip.lerp(b.tip, u), wrist: a.wrist.lerp(b.wrist, u) }
+}
+
+priv fn Diagonal.world(pair: Diagonal, frame: armature.Transform, size: f32) -> Diagonal {
+    Diagonal { tip: frame.point(pair.tip.scale(size)), wrist: frame.point(pair.wrist.scale(size)) }
+}
+
+priv fn Diagonal.local(pair: Diagonal, frame: armature.Transform, size: f32) -> Diagonal {
+    let to = frame.inverse()
+    Diagonal { tip: to.point(pair.tip).scale(1.0 / size), wrist: to.point(pair.wrist).scale(1.0 / size) }
+}
+
+priv fn Diagonal.read(rig: armature.Skeleton, pose: armature.Pose, i: u64, scale: f32) -> Diagonal {
+    let tip = rig.site_at(pose, rig.feet[i].points[3]).p
+    let wrist = pose.global[rig.hands[1 - i].bone.to_u64()].p
+    Diagonal { tip: tip.scale(scale), wrist: wrist.scale(scale) }
+}
+
+struct CrawlBindings {
+    body: compendium_run.Body
+    keys: Vec<[Diagonal; 2]>
+    idle: [Diagonal; 2]
+    duty: f32, stride: f32, period: f32, scale: f32
+    still: u32, moving: u32, full_body: SlotId
+}
+
+// RIG-5, FEET-7. Recover every print from the original FK, before
+// fitting the shoe. Translate the whole stroke by the midpoint of
+// the feasible interval shared by all frames. The stride is unchanged.
+pub fn CharacterAnimations.bind_crawl(mut animations: CharacterAnimations, source: armature.Skeleton, rig: armature.Skeleton, scale: f32, idle_name: str, moving_name: str, slot: str) fails { data_tables.DataError } {
+    let body = compendium_run.Body.of(rig)?
+    let library: view animation.Library = animations.set.library
+    let moving = library.index(moving_name)?
+    let still = library.index(idle_name)?
+    let clip: view animation.Clip = library.clips[moving]
+    let stride = -clip.roots[clip.count - 1].z * scale
+    let .Some(first) = clip.contacts.find_index({ c => c.foot == 0 && c.from == 0.0 }) else {
+        fail data_tables.make_error("$moving_name: no opening toe support")
+    }
+    let duty = clip.contacts[first].to / clip.duration()
+    if !clip.loops || stride <= 0.0 || duty <= 0.5 || duty >= 1.0 {
+        fail data_tables.make_error("$moving_name: expected alternating crawl contacts on a forward cycle")
+    }
+    let angles = rig.rest_angles()
+    let pose = rig.rest_pose()
+    let raw = source.rest_pose()
+    library.clips[still].sample(0.0, mut angles)
+    for i in 0..3 { angles[i] *= scale }
+    rig.apply(angles, mut pose)
+    body.prone_feet(mut pose)
+    let idle = [Diagonal.read(rig, pose, 0, 1.0), Diagonal.read(rig, pose, 1, 1.0)]
+    let keys: Vec<[Diagonal; 2]> = []
+    let (lo, hi) = (-std.f32.INFINITY, std.f32.INFINITY)
+    for k in 0..clip.count {
+        clip.sample(k.to_f32() * clip.step, mut angles)
+        source.apply(angles, mut raw)
+        for j in 0..3 { angles[j] *= scale }
+        rig.apply(angles, mut pose)
+        let pair = [Diagonal.read(source, raw, 0, scale), Diagonal.read(source, raw, 1, scale)]
+        for i in 0..2 {
+            let leg = body.crawl_leg(mut pose, i)
+            let (a, b) = leg.at_width(pair[i].tip.x)
+            lo = std.f32.max(lo, a - pair[i].tip.z)
+            hi = std.f32.min(hi, b - pair[i].tip.z)
+        }
+        keys.push(pair)
+    }
+    if lo > hi { fail data_tables.make_error("$moving_name: no common reach on the fitted rig") }
+    for pair in mut keys {
+        for i in 0..2 { pair[i].tip.z += 0.5 * (lo + hi) }
+    }
+    let full_body = animations.slot(slot)?
+    animations.crawl = .Some(CrawlBindings {
+        body: move body, keys: move keys, idle, duty, stride, period: clip.duration(), scale, full_body
+        still: still.to_u32(), moving: moving.to_u32()
+    })
+}
+
+priv fn CrawlBindings.sample(bind: CrawlBindings, phase: f32, i: u64, turn: math.Quat) -> Diagonal {
+    let k = phase * (bind.keys.len() - 1).to_f32()
+    let before = std.num.min(std.f32.floor(k).to_u64(), bind.keys.len() - 2)
+    let p = bind.keys[before][i].between(bind.keys[before + 1][i], k - before.to_f32())
+    Diagonal { tip: turn.mul_vec3(p.tip), wrist: turn.mul_vec3(p.wrist) }
+}
+
+@derive(Copy) priv struct CrawlPrint {
+    at: Diagonal = Diagonal {}
+    error: Diagonal = Diagonal {}
+    turn: math.Quat = math.Quat.IDENTITY
+    coast: f32 = 0.0
+    swinging: bool = false
+    returning: bool = false
+    rested: bool = true
+}
+
+struct CrawlState { phase: f32 = 0.0, active: bool = false, feet: [CrawlPrint; 2] = [CrawlPrint {}, CrawlPrint {}] }
+
+@derive(Copy) priv struct Passage {
+    now: armature.Transform, previous: armature.Transform, size: f32
+    phase: f32, advance: f32, yaw: f32, moving: bool
+}
+
+// FEET-3, MOVE-3/4. Cross the actual contact boundary between
+// samples. Aim at mid-stance in a curve and keep the destination
+// from phase 0.9. A stop finishes each outstanding swing before
+// returning that diagonal to the narrower prone supports.
+priv fn CrawlPrint.place(mut foot: CrawlPrint, bind: CrawlBindings, step: Passage, i: u64) -> Diagonal {
+    let side = 0.5 * i.to_f32()
+    let p = std.f32.rem_euclid(step.phase + side, 1.0)
+    if step.moving {
+        foot.rested = false
+        if !foot.swinging || p >= bind.duty && p < 0.9 {
+            foot.turn = math.Quat.from_rotation_y(step.yaw * (0.5 * bind.duty) / step.advance)
+        }
+    }
+    let locked = foot.at.local(step.now, step.size)
+    if p < bind.duty || foot.rested {
+        if !foot.swinging { return locked }
+        foot.swinging = false
+        foot.rested = foot.returning
+        let hit = step.previous.lerp(step.now, std.f32.clamp(1.0 - p / step.advance, 0.0, 1.0))
+        let target = if foot.returning { bind.idle[i] } else { bind.sample(side, i, foot.turn) }
+        if !foot.returning {
+            if !step.moving { foot.coast += (step.advance - p) * bind.stride }
+            target.tip.z -= foot.coast
+            target.wrist.z -= foot.coast
+        }
+        foot.at = target.world(hit, step.size)
+        return foot.at.local(step.now, step.size)
+    }
+    if !foot.swinging {
+        foot.coast = 0.0
+        foot.swinging = true
+        foot.returning = !step.moving
+        let lift = step.previous.lerp(step.now, std.f32.clamp(1.0 - (p - bind.duty) / step.advance, 0.0, 1.0))
+        let before = foot.at.local(lift, step.size)
+        let start = bind.sample(bind.duty - side, i, foot.turn)
+        foot.error = Diagonal { tip: before.tip.sub(start.tip), wrist: before.wrist.sub(start.wrist) }
+    }
+    // TIME-11. Remove only the difference between prints. Keep
+    // the source lift, even on the short last step.
+    let u = (p - bind.duty) / (1.0 - bind.duty)
+    let share = u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+    let pair = bind.sample(step.phase, i, foot.turn)
+    let target = locked.between(bind.idle[i], share)
+    if !foot.returning {
+        if !step.moving { foot.coast += step.advance * bind.stride }
+        target.tip = pair.tip.add(foot.error.tip.scale(1.0 - share))
+        target.wrist = pair.wrist.add(foot.error.wrist.scale(1.0 - share))
+        target.tip.z -= foot.coast
+        target.wrist.z -= foot.coast
+    }
+    target.tip.y = pair.tip.y
+    target.wrist.y = pair.wrist.y
+    target
+}
+
+// FEET-1. In a turn the outside support travels farther than the
+// root. Use the longer path for the stride clock so neither chain
+// has to reach farther than the measured stroke.
+priv fn CrawlState.targets(mut state: CrawlState, bind: CrawlBindings, previous: armature.Transform, now: armature.Transform, size: f32, dt: f32) -> [Diagonal; 2] {
+    let distance = now.p.distance(previous.p) / size
+    let (yaw, _) = animation.facing(previous.q.conjugate().mul(now.q))
+    if yaw != 0.0 {
+        for i in 0..2 {
+            let at = bind.keys[0][i].tip.scale(size)
+            distance = std.f32.max(distance, now.point(at).distance(previous.point(at)) / size)
+        }
+    }
+    let moving = distance > 0.0
+    if !state.active {
+        if !moving { return bind.idle }
+        state.active = true
+        for i in 0..2 { state.feet[i].at = bind.idle[i].world(previous, size) }
+    }
+    let advance = if moving { distance / bind.stride } else { dt / bind.period }
+    state.phase = std.f32.rem_euclid(state.phase + advance, 1.0)
+    let step = Passage { now, previous, size, phase: state.phase, advance, yaw, moving }
+    let wants = [state.feet[0].place(bind, step, 0), state.feet[1].place(bind, step, 1)]
+    if !moving && state.feet[0].rested && state.feet[1].rested { state = CrawlState {} }
+    wants
+}
+
+fn CharacterAnimator.follow_crawl(mut actor: CharacterAnimator, rig: armature.Skeleton, animations: CharacterAnimations, request: Request, frame: armature.Transform, dt: f32) -> bool {
+    let .Some(bind) = animations.crawl else { return false }
+    let tracks = actor.animator.base_tracks()
+    if request.stance != .Prone || request.mount.is_some() || request.actions.any({ action => action.slot == bind.full_body }) ||
+        tracks.len() != 1 || (tracks[0].clip != bind.still && tracks[0].clip != bind.moving) {
+        actor.crawl = CrawlState {}
+        return false
+    }
+    let size = actor.scale / bind.scale
+    let body: view compendium_run.Body = bind.body
+    let previous = if actor.is_first_step { frame } else { actor.output.root }
+    let wants = actor.crawl.targets(bind, previous, frame, size, dt)
+    actor.local_pose.root = actor.local_pose.root.scale(1.0 / size)
+    body.rig.globals(mut actor.local_pose)
+    // FEET-7. Project the pelvis onto the interval shared by the
+    // loaded and swinging legs before solving either chain.
+    let legs = [body.crawl_leg(mut actor.local_pose, 0), body.crawl_leg(mut actor.local_pose, 1)]
+    let (lo, hi) = (-std.f32.INFINITY, std.f32.INFINITY)
+    for i in 0..2 {
+        let tip = wants[i].tip
+        let (first, last) = legs[i].at_width(tip.x, tip.y)
+        lo = std.f32.max(lo, tip.z - last)
+        hi = std.f32.min(hi, tip.z - first)
+    }
+    let shift = if lo <= hi { std.f32.clamp(0.0, lo, hi) } else { (lo + hi) * 0.5 }
+    actor.local_pose.root.z += shift
+    body.rig.globals(mut actor.local_pose)
+    for i in 0..2 {
+        actor.animator.planted[i] = if actor.crawl.feet[i].swinging { 0.0 } else { 1.0 }
+        legs[i].shift(shift)
+        let _ = body.crawl_foot(mut actor.local_pose, i, legs[i], wants[i].tip.z, wants[i].tip.y)
+    }
+    actor.local_pose.root = actor.local_pose.root.scale(size)
+    rig.read_angles(actor.local_pose, mut actor.joint_angles)
+    for foot in rig.feet { rig.clamp_bone(mut actor.joint_angles, foot.toe.to_u64()) }
+    rig.apply(actor.joint_angles, mut actor.local_pose)
+    if actor.crawl.active && request.actions.len() == 0 && request.props.len() == 0 && request.contacts.len() == 0 {
+        for i in 0..2 {
+            let hand = body.sides[1 - i].hand
+            let slot = rig.limbs.find_index({ limb => limb.end == hand }) ?? continue
+            let goal = armature.Transform { p: wants[i].wrist.scale(size), q: actor.local_pose.global[hand.to_u64()].q }
+            actor.limbs.reach(rig, slot, mut actor.joint_angles, mut actor.local_pose, goal, 1.0, math.Vec3.ZERO, std.f32.INFINITY, true)
+        }
+        rig.globals(mut actor.local_pose)
+    }
+    true
+}
