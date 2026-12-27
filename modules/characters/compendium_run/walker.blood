@@ -3,7 +3,7 @@ namespace compendium_run
 // WALK-5. The ball in world space, yaw in radians and pitches in degrees.
 @derive(Copy) pub struct WalkStep { pub x: f64, pub z: f64, pub yaw: f64, pub pitch: f64, pub toe: f64, pub up: f64, pub stands: bool, pub grade: f64 = 0.0, pub spread: f64 = 0.0, pub back: f64 = 0.0 }
 
-pub struct WalkFrame { pub root: Point, pub yaw: f64, pub phase: f64, pub lean: f64, pub lead: f64, pub feet: Vec<WalkStep>, single_load: bool = false }
+pub struct WalkFrame { pub root: Point, pub yaw: f64, pub phase: f64, pub lean: f64, pub lead: f64, pub feet: Vec<WalkStep>, single_load: bool = false, shortened: bool = false }
 
 priv const NO_STEP: f64 = 0.02 // MOVE-3, metres
 priv const FIXED_FROM: f64 = 0.9 // MOVE-3, leg phase
@@ -32,7 +32,7 @@ pub fn WalkRoot.at(root: WalkRoot, t: f64) -> WalkRoot {
     out
 }
 
-@derive(Copy) priv struct HeelPrint { x: f64, z: f64, yaw: f64, spread: f64 = 0.0, back: f64 = 0.0 }
+@derive(Copy) priv struct HeelPrint { pivot: bool = false, x: f64, z: f64, yaw: f64, spread: f64 = 0.0, back: f64 = 0.0 }
 
 priv fn WalkRoot.seen(root: WalkRoot, heel: HeelPrint) -> (f64, f64) {
     let (s, c) = std.f64.sin_cos(root.yaw)
@@ -51,7 +51,7 @@ priv fn HeelPrint.way(old: HeelPrint, goal: HeelPrint, sheet: RigSheet) -> f64 {
 }
 
 // WALK-6. Solve the contact geometry once per gait before placing either foot.
-@derive(Copy) priv struct HeelPlan { half: f64, fwd: f64, spread: f64, back: f64 }
+@derive(Copy) priv struct HeelPlan { across: f64 = 0.0, support: f64 = 0.0, lead: f64 = 0.0, half: f64, fwd: f64, spread: f64, back: f64 }
 
 priv fn WalkGait.heel_plan(gait: WalkGait) -> HeelPlan {
     let (s, c) = std.f64.sin_cos(gait.curve("foot_pitch", 0.0) * gait.slow * DEGREE)
@@ -66,6 +66,15 @@ priv fn WalkGait.heel_plan(gait: WalkGait) -> HeelPlan {
 
 priv fn HeelPlan.place(plan: HeelPlan, root: WalkRoot, side: f64, t: f64) -> HeelPrint {
     let heel = root.at(t).back(side * plan.half, plan.fwd)
+    // MOVE-3, F22. Include lateral travel through midstance for the
+    // inside foot so the next support stays on its side of the body.
+    if side * plan.across > 0.0 {
+        let d = plan.across * (t + plan.support)
+        heel.x += d * std.f64.cos(heel.yaw)
+        heel.z -= d * std.f64.sin(heel.yaw)
+    }
+    heel.pivot = plan.lead != 0.0
+    heel.yaw += plan.lead
     heel.spread = side * plan.spread
     heel.back = plan.back
     heel
@@ -217,6 +226,9 @@ priv fn Walker.foot(mut walker: Walker, gait: WalkGait, plan: HeelPlan, k: u64) 
     if cycle != leg.cycle { leg = WalkLeg { cycle } }
     leg.planted = .Some(old)
     let target = plan.place(root, side, (1.0 - p) * gait.period)
+    // MOVE-4. A change in turn rate after lift can otherwise exceed
+    // the angular limit even with the shortened period.
+    if plan.lead != 0.0 || old.pivot { target.yaw = old.yaw + std.f64.clamp(target.yaw - old.yaw, -TURN_PER_STEP, TURN_PER_STEP) }
     let phase = p
     if leg.carry is .Some(going) { p = going.at(p) }
     if p >= gait.duty && leg.lift.is_none() && old.way(target, gait.sheet) <= NO_STEP { leg.stay = true }
@@ -249,8 +261,32 @@ priv fn Walker.foot(mut walker: Walker, gait: WalkGait, plan: HeelPlan, k: u64) 
     at.ball(foot, false)
 }
 
+// F22, notes/04 §11. After a pivot the short print can be left
+// behind on the return to walking. Project the hip and ankle at
+// toe-off and finish the load before the horizontal gap exceeds 0.5 m.
+priv fn Walker.release_pivot(walker: Walker, mut gait: WalkGait, speed: f64, dt: f64) {
+    for i in 0..2 {
+        let (cycle, p) = walk_phase(walker.phase, i)
+        if p >= gait.duty { continue }
+        let .Some(print) = walker.legs[i].print_at(cycle) else { continue }
+        if !print.pivot { continue }
+        let q = gait.duty + 0.5 * i.to_f64()
+        let axis = LEFT.rotate(UP, gait.curve("pelvis_yaw", q) * gait.slow * DEGREE).mul(walk_side(i) * gait.sheet.hip_half)
+        let (s, c) = std.f64.sin_cos(print.yaw)
+        let ankle = gait.ankle(gait.duty).0 - print.back
+        let m = gait.length / 1000.0 * gait.slow
+        let across = print.x + s * ankle + c * print.spread - axis.x - m * gait.curve("pelvis_side_mL", q)
+        let end = print.z + c * ankle - s * print.spread - axis.z - m * gait.curve("pelvis_fwd_mL", q)
+        let distance = end + std.f64.sqrt(std.f64.max(0.0, 0.5 * 0.5 - across * across)) - walker.root.z
+        // F22. If the foot is already at the limit it must lift now.
+        // Never advance past the other step in a single evaluation.
+        let remaining = if distance > 0.0 { distance / speed } else { dt }
+        gait.period = std.f64.min(gait.period, std.f64.max(2.0 * dt, remaining / (gait.duty - p)))
+    }
+}
+
 // code/walk.py Walker.step, chapter 08. Supply speed and turn already smoothed by TIME-3.
-pub fn Walker.step(mut walker: Walker, mut gait: WalkGait, speed: f64, dt: f64, turn: f64 = 0.0) -> WalkFrame fails { data_tables.DataError } {
+pub fn Walker.step(mut walker: Walker, mut gait: WalkGait, speed: f64, dt: f64, turn: f64 = 0.0, pivot: bool = false, drift: f64 = 0.0) -> WalkFrame fails { data_tables.DataError } {
     if !std.f64.is_finite(dt) || dt < 0.0 { fail data_tables.make_error("Walker.step needs a nonnegative time step in seconds") }
     let standing = false
     if walker.root.speed == 0.0 && walker.root.turn == 0.0 && walker.legs[0].planted.is_some() {
@@ -258,9 +294,20 @@ pub fn Walker.step(mut walker: Walker, mut gait: WalkGait, speed: f64, dt: f64, 
         standing = walker.standing(gait)
     }
     gait.set_speed(speed, turn)?
+    if pivot { gait.width = std.f64.max(gait.width, 2.0 * gait.sheet.hip_half) }
+
+    if speed > 0.0 { walker.release_pivot(mut gait, speed, dt) }
     let still = standing && speed == 0.0 && turn == 0.0
     if standing && !still { walker.start(gait, turn) }
     let plan = gait.heel_plan()
+    if pivot {
+        plan.across = drift
+        plan.support = gait.duty * gait.period / 2.0
+        plan.lead = turn * plan.support
+    }
+    // MOVE-3. Do not flatten the departing long step when braking.
+    // Scale the smaller steps only once they have taken the load.
+    if pivot && !((walker.legs[0].planted is .Some(a) && !a.pivot) && (walker.legs[1].planted is .Some(b) && !b.pivot)) { gait.slow = gait.stride / (gait.num("stride_length_L") * gait.length) }
     walker.release_feet(gait, plan)
     walker.root.speed = speed
     walker.root.turn = turn
@@ -409,4 +456,46 @@ pub fn LivePace.after_turn(mut pace: LivePace, drive: WalkDrive) fails { data_ta
         let (x, z) = old.root.seen(print)
         pace.walk.drive.walker.legs[i].planted = .Some(HeelPrint { x, z, yaw: print.yaw - old.root.yaw, spread: print.spread, back: print.back })
     }
+}
+
+// MOVE-3. Express both saved world prints in the next facing frame.
+// The free foot's departure remains relative to the body.
+priv fn HeelPrint.after(heel: HeelPrint, move_by: WalkRoot, z: f64) -> HeelPrint {
+    let (x, fwd) = move_by.seen(heel)
+    HeelPrint { x, z: fwd + z, yaw: heel.yaw - move_by.yaw, ..heel }
+}
+
+// C15, C33, notes/08. Plant, pivot through the centre and push off.
+// The controller has already turned the root. Only the predicted
+// footprints use the tangent to the turn.
+fn Walker.bend(mut walker: Walker, mut gait: WalkGait, speed: f64, dt: f64, delta: WalkRoot) -> Moment fails { data_tables.DataError } {
+    let z = walker.root.z + speed * dt
+    let turn = delta.yaw / dt
+    let origin = WalkRoot { z: walker.root.z + delta.z, ..delta }
+    for i in 0..2 {
+        let leg = walker.legs[i]
+        if leg.planted is .Some(heel) { leg.planted = .Some(heel.after(origin, z)) }
+        if leg.landing is .Some(heel) { leg.landing = .Some(heel.after(origin, z)) }
+        walker.legs[i] = leg
+    }
+    walker.root = WalkRoot { z, speed, turn }.at(-dt)
+    let frame = walker.step(mut gait, speed, dt, turn, std.f64.abs(turn) > 1.0, delta.x / dt)?
+    // MOVE-5 [X2], maximum lead in a fast turn. This pivot turns
+    // about the body centre, without a steady curve's lateral lean.
+    frame.lead = std.f64.clamp(frame.lead, -22.0 * DEGREE, 22.0 * DEGREE)
+    frame.shortened = std.f64.abs(turn) > 1.0
+    frame.lean = 0.0
+    if std.f64.abs(turn) <= 1.0 { walker.end_match(gait, mut frame) }
+    else { walker.joins = [LandingJoin {}; 2] }
+    gait.keep_clearance(mut frame)
+    let pose = gait.body_at(frame, true)
+    // F22 pole, notes/04. Return to the walk pole as the turn ends.
+    if turn != 0.0 {
+        for i in 0..2 {
+            let ahead = FWD.add(FWD.rotate(UP, pose.legs[i].yaw))
+            let pole = if ahead.length() > 0.0 { ahead.unit() } else { FWD }
+            pose.legs[i].pole = .Some(pole.add(LEFT.mul(0.12 * walk_side(i) * std.f64.min(1.0, std.f64.abs(turn)))))
+        }
+    }
+    pose
 }
