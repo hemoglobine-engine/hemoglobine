@@ -1,0 +1,212 @@
+namespace studio
+
+// HAND-2. Locate the grip one half palm across the measured forearm
+// from its wide end. Reverse a capsule whose wrist is point b.
+@derive(Copy) struct PullSite {
+    skin: armature.Capsule, line: math.Vec3, middle: math.Vec3, radius: f32, half: f32
+}
+fn pull_site(body: compendium_run.Body, load: armature.Pose, place: armature.Transform, index: u64, hand: compendium_hand.Hand) -> PullSite fails { data_tables.DataError } {
+    let bone = body.sides[index].lower_arm
+    let at = place.mul(load.global[bone.to_u64()])
+    let wrist = place.point(load.global[body.sides[index].hand.to_u64()].p)
+    let rig: view armature.Skeleton = body.rig
+    let k = rig.capsules.find_index({ c => c.bone == bone }) ?? fail data_tables.make_error("HAND-2: missing partner forearm")
+    let sleeve = rig.capsules[k]
+    sleeve.a = at.point(sleeve.a)
+    sleeve.b = at.point(sleeve.b)
+    if sleeve.a.distance(wrist) > sleeve.b.distance(wrist) {
+        sleeve = armature.Capsule { a: sleeve.b, b: sleeve.a, ra: sleeve.rb, rb: sleeve.ra, ..sleeve }
+    }
+    let a = hand.digits[1]
+    let b = hand.digits[4]
+    let span = a.base.distance(b.base) + a.shapes[0].ra + b.shapes[0].ra
+    let lower = 0.5 * span
+    let length = sleeve.a.distance(sleeve.b)
+    let t = (length - lower)/length
+    if t <= 0.5 || t >= 1.0 { fail data_tables.make_error("USE-2: forearm shorter than palm width") }
+    PullSite {
+        skin: sleeve, half: span * 0.5, middle: sleeve.a.lerp(sleeve.b, t), radius: std.f32.lerp(sleeve.ra, sleeve.rb, t)
+        line: sleeve.b.sub(sleeve.a).normalize_or_zero()
+    }
+}
+
+// The Compendium checker accepts a constant radius. Export the local
+// grasp cross-section and keep the full measured taper for HAND-5.
+fn PullSite.section(site: PullSite) -> armature.Capsule {
+    armature.Capsule { a: site.middle.sub(site.line.scale(site.half)), b: site.middle.add(site.line.scale(site.half)), ra: site.radius, rb: site.radius, ..site.skin }
+}
+
+@derive(Copy) struct PullHold {
+    hand: u64, frame: compendium_hand.Frame, digits: compendium_hand.Fingers
+}
+
+fn PullHold.aim(plan: PullHold, body: compendium_run.Body, mut pose: armature.Pose, hand: compendium_hand.Hand, mut swing: compendium_hand.Swing, dt: f32) -> (f64, f32) fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let side: view compendium_run.Side = body.sides[plan.hand]
+    let arm = compendium_hand.Arm.of(rig, hand)?
+    arm.shoulder = pose.global[side.upper_arm.to_u64()].p
+    arm.bend = pose.global[body.spine[4].to_u64()].turn(arm.bend)
+    let bar = compendium_hand.Bar.fixed(plan.frame, hand.right)
+    let goal = plan.frame.wrist(hand.rest)
+    let reach = arm.shoulder.distance(goal.p)
+    let limit = (arm.upper + arm.fore) * 0.98
+    if reach > limit { return ((reach-limit).to_f64(), std.f32.INFINITY) }
+    let target = swing.arm(arm, bar, 0.0, dt)
+    let pole = target.elbow.sub(arm.shoulder)
+    let direction = compendium_run.Point { x: -pole.x.to_f64(), y: pole.y.to_f64(), z: -pole.z.to_f64() }
+    let (miss, upper) = body.brace(mut pose, plan.hand, goal.p, goal.q, true, true, .Some(direction), true)
+    let strain = plan.frame.wrist_angles(arm.shoulder, pose.global[side.lower_arm.to_u64()].p).strain()
+    (miss, std.f32.max(upper, strain))
+}
+
+// USE-3. Sweep both ways around the arm. Score against both ends
+// of the breath. HAND-6 requires opposed contact on the actual
+// skin and on the cross-section read by the independent checker.
+fn fit_pull(body: compendium_run.Body, hand: compendium_hand.Hand, site: PullSite, poses: [armature.Pose], idx: u64, caps: [armature.Capsule], skin: FloorSkin, partner: CarrySkin, tight: bool) -> PullHold fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let best: Option<PullHold> = .None
+    let least = std.f32.INFINITY
+    let own = [rig.under(if rig.bones[k].bend_of == armature.NONE { k.to_u32() } else { rig.bones[k].bend_of }, body.sides[idx].lower_arm) for k in 0..rig.bones.len()]
+    let witness = rig.rest_pose()
+    // HAND-5/6. Seat midway inside the 2 mm touch interval.
+    // The final opposed-contact tests use the unpadded surfaces.
+    let clearance = HAND_CLEARANCE / 2.0
+    let width = 2.0 * (site.radius + clearance)
+    let padded = [armature.Capsule { ra: c.ra + clearance, rb: c.rb + clearance, ..c } for c in caps]
+    let plane = site.section()
+    // Refine the angular search for the single arm at full reach.
+    let around = if tight { 72u64 } else { 24u64 }
+    for axis in [site.line, site.line.neg()] {
+        let bar = compendium_hand.Bar.of(hand, site.middle, axis, math.Vec3.NEG_Z, width/2.0)
+        for i in 0..around { for j in [0.0f32, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0] {
+            let frame = bar.rolled(i.to_f32() * (360.0/around.to_f32())).at(j)
+            if !clear_palm(rig, hand, padded, mut frame) { continue }
+            let goal = frame.wrist(hand.rest)
+            let plan = PullHold { hand: idx, frame, digits: hand.relaxed() }
+            let worst = 0.0f32
+            let good = true
+            for initial in poses {
+                let pose = initial.clone()
+                let swing = compendium_hand.Swing {}
+                let (miss, score) = plan.aim(body, mut pose, hand, mut swing, 0.0)?
+                if miss > 0.0001 { good = false; break }
+                worst = std.f32.max(worst, score)
+                if score > 1.0 { good = false; break }
+            }
+            let total = worst + compendium_hand.fourth(j / 30.0)
+            if !good || total >= least { continue }
+            let taper = compendium_hand.Solid { frame, shape: .Skin(site.skin) }
+            let section = compendium_hand.Solid { frame, shape: .Skin(plane) }
+            let digits = hand.power_grip(taper, width) catch { _ => continue }
+            let origins: Vec<compendium_hand.Solid> = [taper, section]
+            for cap in padded { origins.push(compendium_hand.Solid { frame, shape: .Skin(cap) }) }
+            plan.digits = hand.contacts(rig, origins, digits) catch { _ => continue }
+            let angles = rig.rest_angles()
+            hand.write(rig, plan.digits, mut angles)
+            rig.apply(angles, mut witness)
+            if !hand.on_forearm(rig, witness, goal, site.skin).valid() || !hand.on_forearm(rig, witness, goal, site.section()).valid() { continue }
+            let depth = 0.0f32
+            for cap in caps {
+                let seen = hand.on_forearm(rig, witness, goal, cap)
+                let d = std.f32.max(seen.depth, seen.skin_depth)
+                depth = std.f32.max(depth, d)
+            }
+            if depth > 0.002 { continue }
+            let fitted = poses[0].clone()
+            let swing = compendium_hand.Swing {}
+            let _ = plan.aim(body, mut fitted, hand, mut swing, 0.0)?
+            let dress = rig.angles_of(fitted)
+            hand.write(rig, plan.digits, mut dress)
+            rig.apply(dress, mut fitted)
+            let pair = first_person_reload.partner_contact(rig, fitted, hand, caps)
+            if !pair.valid() { continue }
+            let counts = Vec.filled(rig.bones.len(), 0u64)
+            let cuts = partner.cuts(skin.triangles(rig, fitted), own, mut counts)
+            if cuts != 0 { continue }
+            least = total
+            best = .Some(plan)
+        } }
+    }
+    best ?? fail data_tables.make_error("HAND-6: cannot grip the partner with hand $idx")
+}
+
+fn pull_contacts(assets: str, rig: armature.Skeleton, clip: animation.Clip) -> HandFrame needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, data_tables.DataError } {
+    let frame = HandFrame {}
+    if clip.name != "carry" && clip.name != "drag" { return move frame }
+    let body = compendium_run.Body.of(rig)?
+    let entry = CompendiumSource.load(assets, HUMAN, clip.name)?
+    let gait = body.walk_gait(0.0, "$assets/${entry.table}")?
+    let source: PullSource = data_tables.load("$assets/${entry.files[0]}")?
+    let scene = pull_scene(assets, body, gait, source, clip.name)?
+    // A fixed section on the passive rig. CHECK-7 checks the
+    // encoded hand against this mark on every replay sample.
+    let count = scene.sites.len()
+    for i in 0..count {
+        let site = scene.sites[i]
+        let c = site.section()
+        let name = "partner_$i"
+        frame.things.push("\"$name\":{\"capsule\":[${hand_point(c.a)},${hand_point(c.b)},${c.ra}]}")
+        for cap in pull_guards(body, scene.load, if count == 1 { 1u64 } else { i }) {
+            frame.solids.push(HandSolid { name: "partner_${rig.bones[cap.bone.to_u64()].name}", shape: .Skin(cap), inverse: armature.Transform.IDENTITY })
+        }
+        frame.marks.push("\"$name\":${hand_point(site.middle)}")
+    }
+    move frame
+}
+
+fn pull_guards(body: compendium_run.Body, pose: armature.Pose, i: u64) -> Vec<armature.Capsule> {
+    let caps: Vec<armature.Capsule> = []
+    let rig: view armature.Skeleton = body.rig
+    for c in rig.capsules {
+        if !rig.under(c.bone, body.sides[i].upper_arm) { continue }
+        let t = pose.global[c.bone.to_u64()]
+        caps.push(armature.Capsule { a: t.point(c.a), b: t.point(c.b), ..c })
+    }
+    caps
+}
+
+// HAND-2. The half lift places the trailing wrists too low for
+// USE-3. Pull across the exposed row of distal finger pads. Keep
+// every adjacent phalanx in both closure and opposition checks.
+fn loaded_row(load: armature.Pose, hand: compendium_hand.Hand) -> PullSite {
+    let point = math.Vec3.ZERO
+    let last = math.Vec3.ZERO
+    let radius = 0.0f32
+    for i in 1..5 {
+        let cap = hand.digits[i].shapes[2]
+        let origin = load.global[cap.bone.to_u64()]
+        let a = origin.point(cap.a)
+        let b = origin.point(cap.b)
+        let same = a.distance(origin.p) < b.distance(origin.p)
+        let p = if same { b } else { a }
+        if i == 1 { point = p }
+        if i == 4 { last = p }
+        radius = std.f32.max(radius, if same { cap.rb } else { cap.ra })
+    }
+    let half = point.distance(last) * 0.5
+    let line = point.sub(last).normalize_or_zero()
+    let skin = armature.Capsule { a: last, b: point, ra: radius, rb: radius, ..hand.digits[1].shapes[2] }
+    PullSite { skin, line, middle: point.lerp(last,0.5), radius, half }
+}
+
+priv fn clear_palm(rig: armature.Skeleton, hand: compendium_hand.Hand, caps: [armature.Capsule], mut frame: compendium_hand.Frame) -> bool {
+    for _ in 0..10 {
+        let wr = frame.wrist(hand.rest)
+        let deepest = 0.0f32
+        let normal = math.Vec3.ZERO
+        for c in rig.capsules {
+            if c.bone != hand.wrist { continue }
+            let a = wr.point(c.a)
+            let b = wr.point(c.b)
+            for cap in caps {
+                let (u,v) = body_measure.closest_shares(a,b,cap.a,cap.b)
+                let delta = a.lerp(b,u).sub(cap.a.lerp(cap.b,v))
+                let d = std.f32.lerp(c.ra,c.rb,u) + std.f32.lerp(cap.ra,cap.rb,v) - delta.length()
+                if d > deepest { deepest = d; normal = delta.normalize_or_zero() }
+            }
+        }
+        if deepest < 0.00001 { return true }
+        frame.pos = frame.pos.add(normal.scale(deepest))
+    }
+    false
+}
