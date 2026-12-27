@@ -1,0 +1,353 @@
+namespace studio
+
+priv fn FloorSkin.loaded_step(skin: FloorSkin, body: compendium_run.Body, both: armature.Pose, one: armature.Pose, step: f32, name: str) -> animation.Clip needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let seconds = 2.0 * compendium_run.SHIFT + compendium_run.EXTEND
+    let spans = std.f64.round(seconds / step.to_f64()).to_u64()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false
+        step, width: rig.dofs.len(), count: spans + 1
+        angles: [], roots: [], held: [], events: [], contacts: []
+    }
+    // RIG-5. Measure the residual side travel at this ankle's
+    // actual plantarflexion with the shin and toe held in place.
+    let ankle = rig.bones[body.sides[1].foot.to_u64()]
+    let (width, upper) = (0.0f32, body.sheet.hip_half.to_f32())
+    for _ in 0..22 {
+        let mid = (width + upper) / 2.0
+        let trial = body.kneel_step(both, one, mid, 0.0, upper)
+        if rig.swing_share(rig.angles_of(trial), ankle) > 1.0 { upper = mid } else { width = mid }
+    }
+    std.sys.Stdio.eprintln("RIG-5: loaded side travel ${width * 1000.0} mm")
+    let foot = rig.feet[1].points[3]
+    let kneecap: Vec<u64> = []
+    let ball: Vec<u64> = []
+    for i in 0..skin.surface.points.len() {
+        let w = skin.surface.weights[i]
+        let best: u64 = 0
+        for j in 1..4 { if w.share[j] > w.share[best] { best = j } }
+        let bone = w.bone[best]
+        if bone == body.sides[1].toe { ball.push(i) }
+        if rig.bones[bone.to_u64()].name == "calf_corrective_r" { kneecap.push(i) }
+    }
+    let toe = rig.site_at(both, foot).p.lerp(skin.lowest(rig, both, ball), 0.5)
+    for i in 0..=spans {
+        let t = seconds * i.to_f64() / spans.to_f64()
+        let phase = std.f64.clamp((t - compendium_run.SHIFT) / compendium_run.EXTEND, 0.0, 1.0)
+        let load = rise_smooth(std.f64.min(t, seconds - t) / compendium_run.SHIFT)
+        let shift = width
+        for _ in 0..24 {
+            let trial = body.kneel_step(both, one, shift, phase, width)
+            let center = posed_center(body, trial)?
+            let knee = skin.lowest(rig, trial, kneecap)
+            let axis = knee.lerp(toe, (center.z - knee.z)/(toe.z - knee.z))
+            let error = axis.x - center.x
+            shift += error * 0.25
+            if std.f32.abs(error) < 1.0e-6 { break }
+        }
+        let pose = body.kneel_step(both, one, load * shift, phase, width)
+        for angle in rig.angles_of(pose) { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    move clip
+}
+
+// JUMP-9. All prone phases use the get-up grid. Keep the next
+// phase's coincident key so even its first knee sample is exactly
+// the solved supine passage's knee sample.
+priv fn join_ground(mut clip: animation.Clip, rig: armature.Skeleton, next: animation.Clip, start: u64 = 0) fails { data_tables.DataError } {
+    let a = rig.rest_pose()
+    let b = rig.rest_pose()
+    clip.pose_at(rig, clip.duration(), mut a)
+    next.pose_at(rig, next.step * start.to_f32(), mut b)
+    for bone in 0..rig.bones.len() {
+        let distance = a.global[bone].p.distance(b.global[bone].p)
+        if distance > 0.0001 { fail data_tables.make_error("POSE-1: ${next.name} begins $distance m away on ${rig.bones[bone].name}") }
+    }
+    for k in 0..clip.width { clip.angles[(clip.count - 1) * clip.width + k] = next.angles[start * clip.width + k] }
+    for f in (start + 1)..next.count {
+        for k in 0..clip.width { clip.angles.push(next.angles[f * clip.width + k]) }
+        clip.roots.push(animation.Root {})
+        clip.count += 1
+    }
+}
+
+fn compile_ground_rise(assets: str, rig: armature.Skeleton, table: str, name: str, folder: str) -> (Vec<u8>, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { data_tables.DataError, std.sys.IoError } {
+    let body = compendium_run.Body.of(rig)?
+    let gait = body.walk_gait(0.0, table)?
+    let skin = FloorSkin.load(assets, body)?
+    let seat = body.sitting(gait)?
+    skin.settle(body, mut seat, false)?
+    let flat = loaded_supine(assets, body, gait)?
+    let passage = skin.recovery(body, gait, flat, seat, "${name}_shared", folder)?
+    let step = passage.step
+    let stand = skin.from_knee(body, gait, "stand")?
+    let both = body.sequence_pose(skin.kneel_both(body, gait))
+    let one = rig.rest_pose()
+    stand.pose_at(rig, 0.0, mut one)
+    let landing = skin.loaded_step(body, both, one, step, "landing")?
+    // Dwar mirrors the standing rise. Reverse that mirror here so
+    // the played elbow support starts on prone_idle's exact side.
+    let rest = body.downed(gait, skin.prone(body, gait)?, false)
+    let unmirrored = rest.supported(body, 0.0)?
+    let first = rig.rest_pose()
+    let opening = rig.mirror_angles(rig.angles_of(unmirrored))
+    rig.apply(opening, mut first)
+    let clip = floor_press(body, first, both, step, name)?
+    for k in 0..clip.width { clip.angles[k] = opening[k] }
+    let low = rig.rest_pose()
+    clip.pose_at(rig, clip.duration(), mut low)
+    let rock = skin.rock(body, low, both, step, "rock")?
+    let pushed = clip.count - 1
+    join_ground(mut clip, rig, rock)?
+    let upright = clip.count - 1
+    join_ground(mut clip, rig, landing)?
+    let kneel = clip.count - 1
+    join_ground(mut clip, rig, passage, passage.count - stand.count)?
+    let end = clip.duration()
+    let knee = kneel.to_f32() * step
+    clip.events = [
+        animation.Event { name: "elbows", time: 0.0 }
+        animation.Event { name: "kneels", time: knee }
+        animation.Event { name: "stands", time: end }
+    ]
+    let press = compendium_run.SHIFT.to_f32()
+    let extend = compendium_run.EXTEND.to_f32()
+    let scale = step / stand.step
+    let hold = std.f32.floor(press * (landing.count - 1).to_f32() / (2.0 * press + extend))
+    let leave = (upright.to_f32() + hold) * step
+    let land = (kneel.to_f32() - hold) * step
+    let fold = pushed.to_f32() / (press + 2.0 * extend)
+    let transfer = std.f32.round((press + extend) * fold) * step
+    clip.contacts = [
+        animation.Contact { foot: 0, from: 0.0, to: std.f32.floor(press*fold)*step }
+        animation.Contact { foot: 1, from: 0.0, to: transfer }
+        animation.Contact { foot: 0, from: transfer, to: leave }
+        animation.Contact { foot: 1, from: pushed.to_f32()*step, to: knee+press * scale }
+        animation.Contact { foot: 0, from: land, to: end }
+        animation.Contact { foot: 1, from: knee+(press+extend) * scale, to: end }
+    ]
+    if flag("--trace") {
+        std.sys.Fs.write("$folder/${name}_mirrored.clip", clip.mirrored(rig).encode())?
+        let keys: Vec<u64> = [pushed, upright, kneel, clip.count - 1]
+        std.sys.write_text("$folder/$name.keys.json", std.json.encode(keys))?
+    }
+    let played = Playing.of(clip, 2.0 * LEAST_RATE)
+    let (overlaps, hip_only) = body.capsule_report(clip)
+    for line in overlaps { std.sys.Stdio.eprintln("  $line") }
+    let inside = compendium_limits(rig, clip)
+    let supported = skin.check_recovery(body, played, folder, "${name}_minima", 0, true)?
+    let patch = skin.knee_patch(body, played, folder, name)?
+    let clear = check_leg_skin(assets, body, played)?
+    (clip.encode(), inside && supported && patch && clear && (overlaps.is_empty() || hip_only))
+}
+
+// UPPER-16. Also retain the actual loaded knee's contact width.
+// Keep the one-vertex-per-bone measurement alongside this trace.
+priv fn FloorSkin.knee_patch(skin: FloorSkin, body: compendium_run.Body, playing: Playing, folder: str, name: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { data_tables.DataError, std.sys.IoError } {
+    let rig: view armature.Skeleton = body.rig
+    let pose = rig.rest_pose()
+    let trace: Vec<GroundSupport> = []
+    let margin = std.f32.INFINITY
+    let save = flag("--trace")
+    let bone = rig.bone("calf_corrective_r")?
+    let patch: Vec<u64> = []
+    for i in 0..skin.surface.points.len() {
+        let w = skin.surface.weights[i]
+        let best: u64 = 0
+        for j in 1..4 { if w.share[j] > w.share[best] { best = j } }
+        if w.bone[best] == bone { patch.push(i) }
+    }
+    for frame in 0..playing.frames {
+        playing.pose(rig, frame, mut pose)
+        let row = skin.support(body, pose, true)?
+        let low = math.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, 0.0)
+        let high = math.Vec3.new(-std.f32.INFINITY, std.f32.INFINITY, 0.0)
+        for i in patch {
+            let p = skin_point(rig, pose, skin.surface, i)
+            if std.f32.abs(p.y) <= 0.005 {
+                if p.x < low.x { low = p }
+                if p.x > high.x { high = p }
+            }
+        }
+        for p in [low, high] {
+            if p.y <= 0.005 {
+                row.contacts.push([p.x, p.y, p.z])
+                row.bones.push(rig.bones[bone.to_u64()].name.clone())
+            }
+        }
+        let points = [math.Vec3.new(p[0], p[1], p[2]) for p in row.contacts]
+        row.margin = projection_margin(points, math.Vec3.new(row.center[0], row.center[1], row.center[2]))
+        margin = std.f32.min(margin, row.margin)
+        if save { trace.push(move row) }
+    }
+    if save { std.sys.write_text("$folder/$name.support.json", std.json.encode(trace))? }
+    std.sys.Stdio.eprintln("UPPER-16: loaded knee patch margin ${margin * 1000.0} mm")
+    margin >= 0.0
+}
+
+priv fn floor_press(body: compendium_run.Body, first: armature.Pose, both: armature.Pose, step: f32, name: str) -> animation.Clip needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let seconds = compendium_run.SHIFT + 2.0 * compendium_run.EXTEND
+    let spans = std.f64.round(seconds / step.to_f64()).to_u64()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false
+        step, width: rig.dofs.len(), count: spans + 1
+        angles: [], roots: [], held: [], events: [], contacts: []
+    }
+    // TIME-4. Begin the trunk rotation with the hip lift. Waiting
+    // for the first stretched elbow produces a velocity break.
+    let (raised, _, _) = body.prone_push(first, both, 1.0, [0.0, 0.0])
+    let lean = armature.to_rotation_vector(first.local[0].mul(raised.local[0].conjugate())).x
+    let worst = 0.0f32
+    let error = 0.0f64
+    for i in 0..=spans {
+        let t = seconds * i.to_f64() / spans.to_f64()
+        let rise = std.f64.min(t / compendium_run.SHIFT, 1.0)
+        let advance = (t - compendium_run.SHIFT) / compendium_run.EXTEND
+        let a = std.f64.clamp(advance, 0.0, 1.0)
+        let b = std.f64.clamp(advance - 1.0, 0.0, 1.0)
+        let (pose, gap, cost) = body.prone_push(first, both, rise, [a, b], lean)
+        worst = std.f32.max(worst, cost)
+        error = std.f64.max(error, gap)
+        for angle in rig.angles_of(pose) { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    std.sys.Stdio.eprintln("UPPER-1: max ${error * 1000.0} mm, shoulder load $worst")
+    if error > 0.0001 || worst > 1.0 { fail data_tables.make_error("UPPER-1: prone support out of reach") }
+    move clip
+}
+
+priv fn arm_to(body: compendium_run.Body, mut pose: armature.Pose, i: u64, a: armature.Pose, b: armature.Pose, weight: f32) {
+    let rig: view armature.Skeleton = body.rig
+    let side: view compendium_run.Side = body.sides[i]
+    for k in 0..rig.bones.len() {
+        if rig.under(k.to_u32(), side.upper_arm) {
+            pose.local[k] = a.local[k].slerp(b.local[k], weight).normalize_or_identity()
+        }
+    }
+    rig.globals_under(mut pose, side.upper_arm)
+}
+
+priv fn FloorSkin.rock(skin: FloorSkin, body: compendium_run.Body, low: armature.Pose, both: armature.Pose, step: f32, name: str) -> animation.Clip needs { std.sys.Stdio } fails { data_tables.DataError } {
+    let rig: view armature.Skeleton = body.rig
+    let load = std.f64.round(compendium_run.SHIFT / step.to_f64()).to_u64()
+    let rise = std.f64.round(compendium_run.EXTEND / step.to_f64()).to_u64()
+    // UPPER-2/16. Replant a forearm and hand ahead of each hip,
+    // with the fingertips vertical so the trunk can rise before
+    // the hips settle back over the knees.
+    let prints = [skin.brace_print(body, low, i) for i in 0..2]
+    for i in 0..2 {
+        let side = body.sides[i]
+        let hip = low.global[side.thigh.to_u64()].p
+        prints[i].inward = 0.0
+        prints[i].pivot = math.Vec3.ZERO
+        prints[i].goal.x = hip.x
+        let goal = prints[i].target(std.f32.PI / 2.0).0
+        prints[i].goal.z += hip.z - body.sheet.forearm.to_f32() - goal.y - goal.z
+        prints[i].first = std.f32.PI / 2.0
+    }
+    let range = (0.98 * (body.sheet.upper_arm + body.sheet.forearm)).to_f32()
+    let goals = [prints[i].target(std.f32.PI / 2.0) for i in 0..2]
+    let (a, b) = (0.0f32, std.f32.PI/2.0)
+    for _ in 0..18 {
+        let mid = (a+b)/2.0
+        let scan = body.rock_on_knees(low, 1.0, mid)
+        let shoulder = scan.global[body.sides[0].upper_arm.to_u64()].p
+        if shoulder.distance(goals[0].0) > range { a = mid } else { b = mid }
+    }
+    let start = -armature.to_rotation_vector(low.local[0]).x
+    let finish = -armature.to_rotation_vector(both.local[0]).x
+    // RIG-5. Choose the yaw allowing both ends of the hand load.
+    for i in 0..2 {
+        let best = std.f32.INFINITY
+        let picked = 0.0f32
+        let scan = low.clone()
+        let high = body.rock_on_knees(low, 1.0, b)
+        for j in 0..360 {
+            let angle = (j.to_f32() - 180.0) * std.f32.PI / 180.0
+            prints[i].inward = angle
+            let (at, q) = prints[i].target(prints[i].first)
+            let (_, first_cost) = body.brace(mut scan, i, at, q)
+            let (_, final_cost) = body.brace(mut high, i, at, q)
+            let value = std.f32.max(first_cost, final_cost)
+            if value <= 1.0 && (best > 1.0 || std.f32.abs(angle) < std.f32.abs(picked)) { best = value; picked = angle }
+        }
+        if best > 1.0 { fail data_tables.make_error("RIG-5: no feasible brace for $i") }
+        prints[i].inward = picked
+        std.sys.Stdio.eprintln("  brace $i yaw $picked cost $best")
+    }
+    // UPPER-8 [U14,U17]. Keep both transfers on the quick
+    // reach clock, limited by the longer wrist path.
+    let seconds = HAND_TIME
+    for i in 0..2 {
+        let way = prints[i].home.p.distance(goals[i].0)
+        seconds = std.f64.max(seconds, 1.875 * way.to_f64() / 1.47)
+    }
+    let reach = std.f64.ceil(seconds / step.to_f64()).to_u64()
+    let clip = animation.Clip {
+        name: name.clone(), skeleton: rig.name.clone(), loops: false
+        step, width: rig.dofs.len(), count: 2 * reach + load + rise + 1
+        angles: [], roots: [], held: [], events: [], contacts: []
+    }
+    let down = low.clone()
+    let back = low.clone()
+    let worst = 0.0f32
+    let error = 0.0f64
+    for f in 0..=load {
+        let s = rise_smooth(f.to_f64()/load.to_f64())
+        let pose = body.rock_on_knees(low, s, std.f32.lerp(start, b, s))
+        for i in 0..2 {
+            let (wrist, q) = prints[i].target(prints[i].first)
+            let (miss, strain) = body.brace(mut pose, i, wrist, q, true)
+            worst = std.f32.max(worst, strain)
+            error = std.f64.max(error, miss)
+        }
+        if f == load {
+            let center = posed_center(body, pose)?
+            std.sys.Stdio.eprintln("UPPER-16: release center Z ${center.z}, brace load $worst, miss $error m")
+        }
+        if f == 0 {
+            down = pose.clone()
+            for n in 0..2*reach {
+                let forward = low.clone()
+                for i in 0..2 {
+                    let t = rise_reach(n.to_f64() / reach.to_f64() - i.to_f64())
+                    if t == 0.0 { continue }
+                    if t == 1.0 { arm_to(body, mut forward, i, low, down, t); continue }
+                    let side = body.sides[i]
+                    let initial = low.global[side.hand.to_u64()]
+                    let final = down.global[side.hand.to_u64()]
+                    let wrist = initial.p.lerp(final.p, t)
+                    let lift = 4.0 * initial.p.y * t * (1.0 - t)
+                    wrist.y += lift
+                    for _ in 0..6 {
+                        body.transfer_arm(mut forward, i, wrist, low, down, t)
+                        let bottom = skin.lowest(rig, forward, skin.arms[i])
+                        if bottom.y >= lift - 1.0e-6 { break }
+                        wrist.y += lift - bottom.y
+                    }
+                }
+                for angle in rig.angles_of(forward) { clip.angles.push(angle) }
+                clip.roots.push(animation.Root {})
+            }
+        }
+        if f == load { back = pose.clone() }
+        for angle in rig.angles_of(pose) { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    if error > 0.0001 || worst > 1.0 { fail data_tables.make_error("UPPER-1: knee support out of reach") }
+    for f in 1..=rise {
+        let s = rise_smooth(f.to_f64()/rise.to_f64())
+        let pose = body.rock_on_knees(low, 1.0 - s, std.f32.lerp(b, finish, s))
+        for k in 1..rig.bones.len() {
+            if !body.sides.any({ limb => rig.under(k.to_u32(), limb.thigh) }) {
+                pose.local[k] = back.local[k].slerp(both.local[k], s).normalize_or_identity()
+            }
+        }
+        rig.globals(mut pose)
+        for angle in rig.angles_of(pose) { clip.angles.push(angle) }
+        clip.roots.push(animation.Root {})
+    }
+    move clip
+}
