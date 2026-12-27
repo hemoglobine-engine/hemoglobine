@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 from compendium import ANIMATION, unpack
-from compendium_crouch import DIRECTION, contact, fwd, keys, same, sole, target, xz
+from compendium_crouch import DIRECTION, contact, fwd, keys, lagged_arm, same, sole, steady_plant, target, xz
 from compendium_walk import vectors, xyz
 
 
@@ -20,7 +20,6 @@ def body(w, rig, gait, sample, phase, heading, limping=False):
     """WALK-6..10 on the F22 ankle targets, followed by F13 orientation."""
     add, sub, mul, rot = w.add, w.sub, w.mul, w.rotate
     left, up, forward = w.LEFT, w.UP, w.FWD
-    curve = lambda name: gait.curve(name, phase)
     rad = math.radians
     yaw = heading
     if limping:
@@ -35,6 +34,32 @@ def body(w, rig, gait, sample, phase, heading, limping=False):
     def axes(part, pitch=0):
         angle, roll, tilt = (rad(x * gait.slow) for x in (curve(part + "_yaw"), curve(part + "_roll"), pitch))
         return tuple(rot(rot(rot(v, forward, roll), left, tilt), up, yaw + angle) for v in (left, up, forward))
+
+    def curve(name):
+        value = gait.curve(name, phase)
+        if not limping or not name.startswith("shoulder_"):
+            return value
+        period = 2 / max(1.45 + 0.35 * gait.v, gait.v / 0.72)
+        dt = 2 * period / 100
+        old = gait.curve(name, 1, end=True)
+        new = gait.curve(name, 0)
+        v_old = (old - gait.curve(name, 0.99)) / ((1 - RIGHT) * dt)
+        v_new = (gait.curve(name, 0.01) - new) / (RIGHT * dt)
+        blend = 0.5
+        x = min(1, (phase % 1) * (2 * period * RIGHT) / blend)
+        return (value + (1 - x)**2 * (1 + 2*x) * (old - new)
+                + x * (1 - x)**2 * blend * (v_old - v_new))
+
+    def arm_curve(name, p):
+        if not limping:
+            return gait.curve(name, p)
+        period = 2 / max(1.45 + 0.35 * gait.v, gait.v / 0.72)
+        raw = [gait.curve(name, i / 100) for i in range(100)]
+        delayed = lagged_arm(raw, period)
+        if name == "elbow_flex":
+            p -= (1 / 25) / period
+        index, weight = divmod(p % 1 * 100, 1)
+        return w.lerp(delayed[int(index) % 100], delayed[(int(index) + 1) % 100], weight)
 
     result = {"root": xyz(sample["root"])}
     names = ("left", "right")
@@ -81,9 +106,9 @@ def body(w, rig, gait, sample, phase, heading, limping=False):
         hip = result["hip_" + n] = add(pelvis, mul(hips, sides[i] * rig.hip_half))
         knee, ankle, _ = w.two_bone(hip, result["ankle_" + n], rig.thigh, rig.shank, add(pole, result["foot_forward_" + n]))
         result["knee_" + n], result["ankle_" + n] = knee, ankle
-        swing = rad(gait.curve("upperarm_flex", phases[i]) * gait.slow)
-        out = rad(rig.arm_hang_out + (gait.curve("upperarm_out", phases[i]) - gait.mean("upperarm_out")) * gait.slow)
-        bend = rad(gait.mean("elbow_flex") + (gait.curve("elbow_flex", phases[i]) - gait.mean("elbow_flex")) * gait.slow)
+        swing = rad(arm_curve("upperarm_flex", phases[i]) * gait.slow)
+        out = rad(rig.arm_hang_out + (arm_curve("upperarm_out", phases[i]) - gait.mean("upperarm_out")) * gait.slow)
+        bend = rad(gait.mean("elbow_flex") + (arm_curve("elbow_flex", phases[i]) - gait.mean("elbow_flex")) * gait.slow)
         upper = add(mul(sl, sides[i] * math.sin(out)), mul(add(mul(su, -math.cos(swing)), mul(sf, math.sin(swing))), math.cos(out)))
         upper = rot(upper, up, chest_turn)
         shoulder = result["shoulder_" + n] = add(chest, mul(rot(sl, trunk, chest_turn), sides[i] * rig.shoulder_half))
@@ -93,28 +118,6 @@ def body(w, rig, gait, sample, phase, heading, limping=False):
     result["head"] = add(chest, mul(head_up, rig.neck_head))
     result["head_forward"] = rot(look, up, eyes - yaw)
     return result
-
-def steady_plant(q, duty, speed, period):
-    """F1's 5-frame correction around the two MOVE-3 endpoints."""
-    def position(p):
-        u = (p - duty) / (1 - duty)
-        return p + duty * (keys([0, 0.20, 0.50, 0.82, 1], u) - 0.55)
-
-    landing = (q - duty) / (1 - duty) >= 0.5
-    near, far = (1.0, duty) if landing else (duty, 1.0)
-    point = position(near)
-    for _ in range(24):
-        mid = (near + far) / 2
-        if abs(position(mid) - point) * speed * period < 0.02:
-            near = mid
-        else:
-            far = mid
-    t = (near - q if landing else q - near) * period * 30 / 5
-    if t <= 0:
-        return point - q
-    t = min(1, t)
-    return position(q) - q + (point - position(near)) * (1 - 3 * t**2 + 2 * t**3)
-
 
 def run_body(w, run, rig, sheet, gait, sample, phase, yaw):
     """RUN-2,4,7,8 with F13 orientation and the measured F22 prints."""

@@ -7,6 +7,7 @@ and the F22 lift and placement independently of that upright comparison.
 import argparse
 import json
 import math
+import sys
 from pathlib import Path
 import tempfile
 
@@ -76,6 +77,28 @@ def contact(frame, foot, key, q, duty):
         raise ValueError(f"FEET-3: {key} swing close to the floor at phase {q:.6f}")
 
 
+def steady_plant(q, duty, speed, period):
+    """F1's 5-frame correction around the two MOVE-3 endpoints."""
+    def position(p):
+        u = (p - duty) / (1 - duty)
+        return p + duty * (keys([0, 0.20, 0.50, 0.82, 1], u) - 0.55)
+
+    landing = (q - duty) / (1 - duty) >= 0.5
+    near, far = (1.0, duty) if landing else (duty, 1.0)
+    point = position(near)
+    for _ in range(24):
+        mid = (near + far) / 2
+        if abs(position(mid) - point) * speed * period < 0.02:
+            near = mid
+        else:
+            far = mid
+    t = (near - q if landing else q - near) * period * 30 / 5
+    if t <= 0:
+        return point - q
+    t = min(1, t)
+    return position(q) - q + (point - position(near)) * (1 - 3 * t**2 + 2 * t**3)
+
+
 def low_walk(source, step, phase, sample, rig, frame):
     v = source["speed"]
     yaw = DIRECTION[source["facing"]]
@@ -98,7 +121,7 @@ def low_walk(source, step, phase, sample, rig, frame):
             along, rise = 0.45 * duty - q, 0
         else:
             u = (q - duty) / (1 - duty)
-            along = duty * (keys([0, 0.20, 0.50, 0.82, 1], u) - 0.55)
+            along = steady_plant(q, duty, v, period)
             rise = 0.6 * (0.08 + 0.02 * v) * keys([0, 0.75, 1, 0.60, 0], u)
         expected = stride * (phase + along) + side * 0.10 * fwd(facing + math.pi / 2)
         point, height = sole(leg, rig)
@@ -125,6 +148,7 @@ def action_clock(source, step, plan, rig, fps, frames):
         raise ValueError("Unexpected stationary interval")
     v_target = source["speed"]
     phase = step["duty"] if starts else 0
+    clock = []
     position = yaw = 0
     for i, row in enumerate(plan):
         if i < first:
@@ -151,6 +175,8 @@ def action_clock(source, step, plan, rig, fps, frames):
             else:
                 phase += dt * max(1.45 + 0.35 * speed, speed / 0.72) / 2
                 position += dt * speed * fwd(target_yaw)
+        period = 2 / max(1.45 + 0.35 * speed, speed / 0.72)
+        clock.append((phase, yaw, speed / v_target, period))
         same(f"TIME-3 frame {i} yaw", row["yaw"], yaw)
         same(f"TIME-3 frame {i} position", abs(xz(row["root"]) - position), 0)
         for shift, key in ((0, "left"), (0.5, "right")):
@@ -168,9 +194,61 @@ def action_clock(source, step, plan, rig, fps, frames):
         raise ValueError("MOVE-2: start did not end at the fifth load")
     if not starts and (speed or not all(plan[-1][key]["down"] for key in ("left", "right"))):
         raise ValueError("MOVE-1: stop not at rest")
+    return clock
 
 
-def verify(folder, name):
+def lagged_arm(raw, period):
+    # POSE-5. Apply TIME-2 per original sample until repeated cycles agree.
+    k = 1 - math.exp(-(period / len(raw)) / (1 / 25))
+    end = raw[-1]
+    while True:
+        start = end
+        values = []
+        for x in raw:
+            end += k * (x - end)
+            values.append(end)
+        if abs(end - start) < 1e-12:
+            return values
+
+
+def arm_clock(source, rig, stance, frames, clock, gait_type):
+    length = rig["thigh"] + rig["shank"] + rig["ankle_up"]
+    gait = gait_type(source["speed"], length)
+    rest = gait_type(0, length).mean("elbow_flex")
+
+    def curve(channel):
+        return [gait.curve(channel, i / 100) - gait.mean(channel) for i in range(100)]
+
+    def at(row, phase):
+        p = phase % 1 * 100
+        i = math.floor(p)
+        return (1 - (p - i)) * row[i % 100] + (p - i) * row[(i + 1) % 100]
+
+    arm = curve("upperarm_flex")
+    forearm = curve("elbow_flex")
+    diffs = []
+    for frame, (phase, yaw, moving, period) in zip(frames, clock, strict=True):
+        swing = lagged_arm(arm, period)
+        bend = lagged_arm(forearm, period)
+        for side, shift in (("l", 0), ("r", 0.5)):
+            q = phase + shift
+            sh, el, wr = (frame[name + "_" + side] for name in ("shoulder", "elbow", "wrist"))
+            u = [x - y for x, y in zip(el, sh)]
+            v = [x - y for x, y in zip(wr, el)]
+            forward = -math.sin(yaw) * u[0] - math.cos(yaw) * u[2]
+            flex = math.degrees(math.atan2(forward, -u[1]))
+            cosine = sum(a * b for a, b in zip(u, v)) / (math.hypot(*u) * math.hypot(*v))
+            roll = math.degrees(math.acos(max(-1, min(1, cosine))))
+            elbow = stance["elbow"] + at(bend, q - (1 / 25) / period)
+            diffs.append((abs(flex - moving * at(swing, q)),
+                          abs(roll - (1 - moving) * rest - moving * elbow)))
+    upper, lower = (max(d) for d in zip(*diffs))
+    if max(upper, lower) > 0.001:
+        raise ValueError(f"TIME-2/6 arm reconstruction missed by {upper:g}, {lower:g} degrees")
+    print(f"POSE-5 upper arm and elbow errors {upper:.6f}, {lower:.6f} degrees")
+
+
+def verify(folder, name, gait_type):
     source = json.loads((ANIMATION / "compendium" / f"{name}.json").read_bytes())
     if source["kind"] != "crouch":
         raise ValueError(f"{name}: expected a crouch source")
@@ -196,8 +274,15 @@ def verify(folder, name):
     if not stride or rem:
         raise ValueError("Plan and playback have different clocks")
     same("MOVE-4 end yaw", plan[-1]["yaw"], 0 if loop else DIRECTION[source["facing"]])
-    if not loop:
-        action_clock(source, step, plan, rig, round(playback["fps"] / stride), frames[::stride])
+    if loop:
+        yaw = step["heading"]
+        yaw -= max(-math.pi / 6, min(math.pi / 6, yaw))
+        samples = frames[:spans:stride]
+        clock = [(i / len(samples), yaw, 1, step["period"]) for i in range(len(samples))]
+    else:
+        samples = frames[::stride]
+        clock = action_clock(source, step, plan, rig, round(playback["fps"] / stride), samples)
+    arm_clock(source, rig, stance, samples, clock, gait_type)
     previous = {}
     error = 0
     for i, sample in enumerate(plan):
@@ -231,9 +316,11 @@ def main():
     parser.add_argument("names", nargs="+")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        unpack(args.book, Path(directory))
-    for name in args.names:
-        verify(args.folder, name)
+        code = unpack(args.book, Path(directory))
+        sys.path.insert(0, str(code))
+        from walk import Gait
+        for name in args.names:
+            verify(args.folder, name, Gait)
 
 
 if __name__ == "__main__":
