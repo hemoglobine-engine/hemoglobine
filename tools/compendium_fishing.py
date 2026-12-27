@@ -4,6 +4,7 @@ import json
 import math
 from pathlib import Path
 import sys
+import struct
 import tempfile
 
 from compendium import unpack, clip_info
@@ -33,6 +34,14 @@ def inspect(file, hand, walk):
         print("PASS" if ok else "FAIL",rule,line)
         if not ok:
             bad.append(rule)
+    # The engine stores decimal JSON as f32 and compares the end
+    # sample directly to each grip's inclusive upper bound.
+    def f32(value):
+        return struct.unpack("<f",struct.pack("<f",value))[0]
+    end = f32(f32(meta["step"])*total)
+    gate("HAND-8",all(x["from"]==0 and f32(x["to"])==end for x in meta["held"]) and
+         len(meta["contacts"])==2 and all(x["from"]==0 and f32(x["to"])==end for x in meta["contacts"]),
+         f"both holds and both supports include final key at {end:.9f} s")
     rod = json.loads((ROOT/"assets/props/rod.json").read_text())
     knob = json.loads((ROOT/"assets/props/rod_knob.json").read_text())["shapes"][0]
     points = {p["name"]:p["at"] for p in rod["points"]}
