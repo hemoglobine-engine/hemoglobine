@@ -131,6 +131,123 @@ def check_aim(name, hands):
     print(f'{name}, {len(frames)} passenger samples, {worst:.5f} degrees worst sight error')
 
 
+def check_boarding(name, motion, trace, vehicles, hands):
+    vehicle = vehicles['motorbike' if name == 'mount_bike' else 'sedan']
+    action = 'ride_motorbike' if name == 'mount_bike' else 'seat_drive'
+    seat, feet, palms = targets(vehicles, action)
+    seconds = vehicle['getOut' if name == 'get_out' else 'getIn']
+    frames = motion['frames']
+    if motion['loop'] or len(trace) != len(frames) or abs((len(frames)-1)/motion['fps'] - seconds) > 1e-6:
+        raise ValueError('TIME-7: unsupported boarding clock')
+    if name == 'get_out':
+        trace.reverse()
+        frames.reverse()
+    x, y, _ = vehicle['seat']
+    dx, dy = vehicle['exit']
+    if abs(trace[0][0] - (y - dy)) > .005 or abs(trace[0][2] - (x - dx)) > .2:
+        raise ValueError('USE-4: first pose outside door')
+    last = trace[-1]
+    for i in range(2):
+        if math.dist(last[3+6*i:6+6*i], feet[i]) > .005 or math.dist(last[6+6*i:9+6*i], palms[i]) > .002:
+            raise ValueError('USE-9: wrong measured seating controls')
+    if math.dist(last[:3], (0, seat, 0)) > .001:
+        raise ValueError('USE-9: misses seat')
+    bike = name == 'mount_bike'
+    # UPPER-15: .84 / 1.60 = 21/40. Each approach step takes
+    # one third of this. Use exact integer comparisons at contacts.
+    transfer = 33 if bike else 21
+    spans = len(frames)-1
+    hip_support = 0
+    max_slip = 0.
+    def verify_contact(side, first, last, target=None):
+        nonlocal max_slip
+        start = 3 + 6*side
+        for i, sample in enumerate(trace):
+            if first*spans <= 40*i <= last*spans:
+                actual = sample[start:start+3]
+                if target is None:
+                    target = [actual[0], 0., actual[2]]
+                max_slip = max(max_slip, math.dist(actual, target))
+    verify_contact(0, 0, 7)
+    verify_contact(1, 7, 14)
+    verify_contact(0, 14, 40 if bike else 21, feet[0] if bike else None)
+    verify_contact(1, 33 if bike else 37, 40, feet[1])
+    if max_slip > .005:
+        raise ValueError(f'FEET-1: road or control slip {max_slip} m')
+    gap = 0.
+    margin = float('inf')
+    under = float('inf')
+    # UPPER-16: as seen from the side while stepping. The line
+    # through the two hip joints defines the viewing direction.
+    for k, (row, frame) in enumerate(zip(trace, frames)):
+        # In CHECK-2 pelvis is the midpoint of the two hip joints.
+        gap = max(gap, abs(math.dist(row[:3], frame['pelvis']) - .045))
+        u = k / (len(trace)-1)
+        if 40*k >= transfer*spans:
+            if abs(row[1] - seat) > .001 or row[0] < (0 if bike else y - .895) - .001 or abs(row[2]) > .001:
+                raise ValueError(f'UPPER-15: misses seat height at frame {k}')
+            if not bike and transfer*spans < 40*k < 37*spans:
+                hip_support += 1
+        else:
+            l, r = frame['hip_l'], frame['hip_r']
+            axis = (l[2]-r[2], r[0]-l[0])
+            length = math.hypot(*axis)
+            points = [row[j:j+3] for j in range(19,43,3) if (j-19)//3%4 != 1]
+            directions = [(axis[0]*(a-row[15])+axis[1]*(b-row[17])) / length for a, _, b in points]
+            here = min(max(directions), -min(directions))
+            if abs(here-row[18]) > .0001:
+                raise ValueError(f'UPPER-16: support projection mismatch at {k}')
+            margin = min(margin, here)
+        if (1-u)*seconds <= .08:
+            for j, target in enumerate(palms):
+                if math.dist(row[6+6*j:9+6*j], target) > .002:
+                    raise ValueError(f'HAND-8: grip {j} missed at frame {k}')
+        for j in range(2):
+            suffix = 'lr'[j]
+            for part, site in (('heel', 0), ('toe', 3)):
+                m = 19 + 12*j + 3*site
+                if math.dist(frame[part+'_'+suffix], row[m:m+3]) > .0001:
+                    raise ValueError(f'FEET-1: {part}_{suffix} disagrees with playback at frame {k}')
+    # Dwar tools/models/motorbike.forma saddle x[-.92,-.22],
+    # y[-.13,.13], z<=.88. sedan.forma low_front y=.895,
+    # open door sill z=.39. Compare the crossings of each sole site.
+    if bike:
+        for row in trace:
+            for j in range(31,43,3):
+                lateral, up, aft = row[j:j+3]
+                if abs(lateral) <= .13:
+                    if aft < x + .92 and up < .88:
+                        raise ValueError('FEET-13: shoe in saddle')
+                    under = min(under, max(up-.88, aft-x-.92))
+    else:
+        edge = y - .895
+        for j in range(19,43,3):
+            heights = [a[j+1] + (b[j+1]-a[j+1]) * (edge-a[j])/(b[j]-a[j])
+                       for a,b in zip(trace,trace[1:]) if (a[j] < edge) != (b[j] < edge)]
+            if len(heights) != 1 or heights[0] < .39:
+                raise ValueError(f'FEET-13: invalid sill crossings at {(j-19)//3}: {heights}')
+            under = min(under, heights[0] - .39)
+    # USE-1 explicitly sends the driver's gaze to the road (USE-9).
+    # A fixed handlebar is also a familiar control. Keep GATE-39 in
+    # the original report and check the actual roadway direction here.
+    if len(hands['frames']) != len(frames):
+        raise ValueError('TIME-7: hands and body clocks disagree')
+    gaze = 0.
+    for f in hands['frames']:
+        eye, aim = f['look']['eye'], f['look']['at']
+        gaze = max(gaze, math.degrees(math.acos(min(1., (eye[2]-aim[2])/math.dist(eye, aim)))))
+    if gaze > 5.:
+        raise ValueError(f'USE-9: driver facing {gaze:.2f} degrees from road')
+    print(f'USE-9 road gaze within {gaze:.5f} degrees')
+    print(f'FEET-1 worst planted ball error {max_slip*1000:.3f} mm, UPPER-15 seat alone supports {hip_support} samples')
+    if margin < 0:
+        raise ValueError(f'UPPER-16: mass passes support by {-margin*1000:.2f} mm')
+    if gap > .001:
+        raise ValueError(f'RIG-3: mount to hip midpoint changed by {gap} m')
+    print(f'{name}, {len(frames)} samples in {seconds} s, door and controls matched, max pelvis offset error {gap*1000:.3f} mm')
+    print(f'FEET-13 clearance {under*1000:.2f} mm, UPPER-16 support margin {margin*1000:.2f} mm')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('vehicles', type=Path)
@@ -138,6 +255,12 @@ def main():
     args = parser.parse_args()
     if args.motion.stem.startswith('seat_aim_'):
         check_aim(args.motion.stem, json.loads(args.motion.with_suffix('.hands.json').read_bytes()))
+        return
+    if args.motion.stem in {'get_in', 'get_out', 'mount_bike'}:
+        check_boarding(args.motion.stem, json.loads(args.motion.read_bytes()),
+                       json.loads(args.motion.with_suffix('.seat.json').read_bytes()),
+                       json.loads(args.vehicles.read_bytes()),
+                       json.loads(args.motion.with_suffix('.hands.json').read_bytes()))
         return
     check(args.motion.stem, json.loads(args.motion.read_bytes()), json.loads(args.motion.with_suffix('.seat.json').read_bytes()), json.loads(args.vehicles.read_bytes()))
     if args.motion.stem == 'seat_drive':
