@@ -1,8 +1,8 @@
 """Evaluate paired offline Dwar goose strides, including graze entry and exit.
 
 Use studio goose-blends GRAPH.json CAPTURE.json --speed 0.375 --blend 0.25.
-The unlayered comparison keeps its own FEET-1/3 results. Exit status covers
-the added layer, continuity, ground clearance and the WORK-12 fault probes.
+Both takes must pass the same support, timing, ground and continuity checks.
+The grazing take additionally has a ground target and Q26 head path.
 """
 import argparse
 import copy
@@ -76,6 +76,8 @@ def compare(data, book, walk, verbose=True):
     length = (math.dist(rest["thigh_l"], rest["calf_l"])
               + math.dist(rest["calf_l"], rest["foot_l"]) + rest["foot_l"][1])
     gate("WORK-5", base["frames"][:onset] == feed["frames"][:onset], "same lead-in")
+    gate("TIME-7", base["phase"] == feed["phase"] and base["planted"] == feed["planted"],
+         "same stride phase and support plan with and without the feeding layer")
     for label, take in (("base", base), ("feed", feed)):
         frames = take["frames"]
         finite = all(math.isfinite(v) for frame in frames for key in ("joints", "tips", "sites")
@@ -94,19 +96,13 @@ def compare(data, book, walk, verbose=True):
         gate("RIG-5", limit < 1e-5, f"{label} max clamp delta {limit:.8g} rad")
         slip, error, drift = supports(take, sites, onset, end, book)
         tolerance = .03 * stride * fps / speed
-        if take is base:
-            if verbose:
-                print("BASELINE", "FAIL" if slip > book.SLIP or error > tolerance else "PASS",
-                      f"FEET-1/3 GATE-05 {slip*1000:.5f} mm, plan drift {drift*1000:.5f} mm, "
-                      f"edges {error} frames (unmodified gait)")
-        else:
-            gate("FEET-1", slip <= book.SLIP and drift < .0001,
-                 f"GATE-05 {slip*1000:.5f} mm, plan drift {drift*1000:.5f} mm")
-            gate("FEET-3", error <= tolerance,
-                 f"edges {error} frames, limit {tolerance:.3f} frames")
-            high = max(min(f["sites"][j][1] for j in soles) for f in frames[onset:end])
-            gate("FEET-5/Q28", high <= book.TOUCH and all(any(row) for row in take["planted"][onset:end]),
-                 f"highest supporting sole {high*1000:.6f} mm")
+        gate("FEET-1", slip <= book.SLIP and drift < .0001,
+             f"{label} GATE-05 {slip*1000:.5f} mm, plan drift {drift*1000:.5f} mm")
+        gate("FEET-3", error <= tolerance,
+             f"{label} edges {error} frames, limit {tolerance:.3f} frames")
+        high = max(min(f["sites"][j][1] for j in soles) for f in frames[onset:end])
+        gate("FEET-5/Q28", high <= book.TOUCH and all(any(row) for row in take["planted"][onset:end]),
+             f"{label} highest supporting sole {high*1000:.6f} mm")
     head = bones.index("head")
     bill = sites.index("mouth")
     frames = feed["frames"]
@@ -152,9 +148,10 @@ def verify(data, book, walk):
     if failures:
         return False
     # WORK-12. Each deliberate fault is confined to its own copy.
-    for rule in ("WORK-3", "Q26", "FEET-1", "TIME-4"):
+    for target, rule in ((1, "WORK-3"), (1, "Q26"), (1, "FEET-1"), (1, "TIME-4"),
+                         (0, "FEET-1"), (0, "FEET-3")):
         broken = copy.deepcopy(data)
-        take = broken["takes"][1]
+        take = broken["takes"][target]
         i = data["release"]-data["onset"]
         frame = take["frames"][i]
         if rule == "WORK-3":
@@ -164,10 +161,13 @@ def verify(data, book, walk):
         elif rule == "FEET-1":
             side = "l" if take["planted"][i][0] else "r"
             frame["sites"][data["sites"].index("heel_"+side)][2] += .01
+        elif rule == "FEET-3":
+            for row in take["planted"]:
+                row.reverse()
         else:
             frame["joints"][data["bones"].index("pelvis")][1] += .1
         found = rule in compare(broken, book, walk, False)
-        print("PASS" if found else "FAIL", "WORK-12", rule, "fault detection")
+        print("PASS" if found else "FAIL", "WORK-12", "feed" if target else "base", rule, "fault detection")
         if not found:
             return False
     return True
