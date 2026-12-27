@@ -1,0 +1,154 @@
+namespace character_animator
+
+// USE-7. The same skin points on the partner, sampled on the displayed
+// body and at contact. A withdrawing hand leaves the latter in place.
+@derive(Copy) pub struct PressSite {
+    pub point: math.Vec3
+    pub at_contact: math.Vec3
+    pub from: f32
+    pub to: f32
+}
+
+// UPPER-8. Apply the target correction along the existing curved reach,
+// with the measured early speed maximum. Retain the authored palm turn.
+priv fn reaching(t: f32) -> f32 {
+    let u = std.f32.pow(std.f32.clamp(t,0.0,1.0),0.8)
+    u*u*u*(10.0+u*(-15.0+6.0*u))
+}
+
+// UPPER-1, USE-5. The approach already faces both points squarely.
+// The two hip centres define a hinge. Intersect the shoulder's circle
+// about that hinge with the sphere of allowed arm reach about the wrist.
+@derive(Copy) priv struct HipAxis { p: math.Vec3, axis: math.Vec3, left: u64, right: u64, limit: f32 }
+
+priv fn HipAxis.of(rig: armature.Skeleton, pose: armature.Pose) -> Option<HipAxis> {
+    if rig.feet.len() != 2 { return .None }
+    let l = animation.limb_of(rig,rig.feet[0].bone) ?? return .None
+    let r = animation.limb_of(rig,rig.feet[1].bone) ?? return .None
+    let left = rig.limbs[l].root.to_u64()
+    let right = rig.limbs[r].root.to_u64()
+    if rig.bones[left].parent != 0 || rig.bones[right].parent != 0 { return .None }
+    let p = pose.global[left].p
+    let axis = p.sub(pose.global[right].p).normalize_or_zero()
+    if axis.x > 0.0 { axis = axis.neg() }
+    let trunk = animation.Chains.of(rig).trunk
+    if trunk.is_empty() { return .None }
+    let up = pose.global[trunk[trunk.len()-1].to_u64()].q.mul_vec3(math.Vec3.Y)
+    let used = std.f32.atan2(-up.z,up.y)
+    let limit = std.f32.max(0.0,40.0*std.f32.PI/180.0-used)
+    .Some(HipAxis { p, axis, left, right, limit })
+}
+
+priv fn HipAxis.bend(hip: HipAxis, shoulder: math.Vec3, target: math.Vec3, radius: f32) -> f32 {
+    if shoulder.distance(target) <= radius { return 0.0 }
+    let a = shoulder.sub(hip.p)
+    let b = target.sub(hip.p)
+    let side = a.dot(hip.axis)*b.dot(hip.axis)
+    let x = a.dot(b)-side
+    let y = hip.axis.cross(a).dot(b)
+    let size = std.f32.hypot(x,y)
+    if size == 0.0 { return 0.0 }
+    let cosine = ((a.length_sq()+b.length_sq()-radius*radius)*0.5-side)/size
+    let angle = std.f32.atan2(y,x)-std.f32.acos(std.f32.clamp(cosine,-1.0,1.0))
+    std.f32.clamp(angle,0.0,hip.limit)
+}
+
+// FEET-8. Rotate the pelvis around its hip line. Neither thigh moves
+// in model space, so both ankle and toe placements remain unchanged.
+priv fn HipAxis.lean(hip: HipAxis, rig: armature.Skeleton, mut angles: [f32], mut pose: armature.Pose, angle: f32) {
+    if angle <= 0.0 { return }
+    let bend = math.Quat.from_axis_angle(hip.axis,angle)
+    let p = hip.p.add(bend.mul_vec3(pose.root.sub(hip.p)))
+    angles[0] = p.x
+    angles[1] = p.y
+    angles[2] = p.z
+    let root = animation.turn_bone(rig,mut angles,0,math.Quat.IDENTITY,bend.mul(pose.global[0].q))
+    for i in [hip.left,hip.right] { let _ = animation.turn_bone(rig,mut angles,i,root,pose.global[i].q) }
+    rig.apply(angles,mut pose)
+}
+
+pub fn CharacterAnimator.press_on(mut body: CharacterAnimator, rig: armature.Skeleton, animations: CharacterAnimations, mut pose: armature.Pose, clip: ClipId, sites: [Option<PressSite>; 2], share: f32) -> bool {
+    let k = body.animator.slots.find_index({ s => s.clip == clip.index && s.is_playing() }) ?? return false
+    let slot: view animation.SlotState = body.animator.slots[k]
+    let time = std.f32.lerp(slot.from,slot.to,share)
+    let motion: view animation.Clip = animations.set.library.clips[clip.index.to_u64()]
+    let root = body.output.root_between(share)
+    let from = root.inverse()
+    body.output.pose_between(rig,share,mut pose)
+    let local = rig.rest_pose()
+    let reference = rig.rest_pose()
+    rig.place(pose,from,mut local)
+    let angles = rig.angles_of(local)
+    let hip = HipAxis.of(rig,local)
+    let bend = 0.0f32
+    let full = 0.0f32
+    let progress = [0.0f32; 2]
+    let goals = [math.Vec3.ZERO; 2]
+    let turns = [math.Quat.IDENTITY; 2]
+    let unadjusted = [math.Vec3.ZERO; 2]
+    let wrists = [armature.Transform.IDENTITY; 2]
+    for i in 0..2 {
+        let .Some(site) = sites[i] else { continue }
+        let hand: view armature.Hand = rig.hands[i]
+        let limb = animation.limb_of(rig,hand.bone) ?? continue
+        let arm: view armature.Limb = rig.limbs[limb]
+        motion.pose_at(rig,site.from,mut reference)
+        let anchor = rig.sites[hand.palm.to_u64()].local.p
+        let ref_wrist = reference.global[arm.end.to_u64()]
+        turns[i] = ref_wrist.q
+        let ref_shoulder = reference.global[arm.root.to_u64()].p
+        let shoulder = ref_shoulder.add(reference.root.scale(body.scale-1.0))
+        wrists[i] = local.global[hand.bone.to_u64()]
+        unadjusted[i] = ref_wrist.p.add(reference.root.scale(body.scale-1.0))
+        let point = if time > site.to { site.at_contact } else { site.point }
+        goals[i] = from.point(point).sub(ref_wrist.turn(anchor))
+        progress[i] = if time < site.from { reaching(time/site.from)*std.f32.smoothstep(0.0,1.0,body.slot_actions[k].blend) }
+            else if time > site.to { 1.0-reaching((time-site.to)/(motion.duration()-site.to)) }
+            else { 1.0f32 }
+        if hip is .Some(axis) {
+            let length = rig.bones[arm.joint.to_u64()].offset.length()+rig.bones[arm.end.to_u64()].offset.length()
+            let planned = axis.bend(shoulder,goals[i],0.9*length)
+            full = std.f32.max(full,planned)
+            bend = std.f32.max(bend,progress[i]*planned)
+        }
+    }
+    // First solve the held frame with the real palm radius and joint
+    // stops. Carry that wrist solution into both ends of the arc.
+    reference.root = reference.root.scale(body.scale)
+    rig.globals(mut reference)
+    let held = rig.angles_of(reference)
+    if HipAxis.of(rig,reference) is .Some(axis) { axis.lean(rig,mut held,mut reference,full) }
+    if hip is .Some(axis) { axis.lean(rig,mut angles,mut local,bend) }
+    for i in 0..2 {
+        let .Some(site) = sites[i] else { continue }
+        let hand: view armature.Hand = rig.hands[i]
+        let limb = animation.limb_of(rig,hand.bone) ?? continue
+        let arm: view armature.Limb = rig.limbs[limb]
+        let length = rig.bones[arm.joint.to_u64()].offset.length()+rig.bones[arm.end.to_u64()].offset.length()
+        let palm = rig.sites[hand.palm.to_u64()].local.p
+        let goal = armature.Transform { p: goals[i], q: turns[i] }
+        if time >= site.from && time <= site.to {
+            body.limbs.reach(rig,limb,mut angles,mut local,goal,1.0,palm,0.98*length)
+            continue
+        }
+        body.limbs.reach(rig,limb,mut held,mut reference,goal,1.0,palm,0.98*length)
+        let fit = reference.global[arm.end.to_u64()]
+        // UPPER-8. Keep the curved trip, changing only its endpoint.
+        let p = wrists[i].p.add(fit.p.sub(unadjusted[i]).scale(progress[i]))
+        let change = math.Quat.IDENTITY.slerp(fit.q.mul(turns[i].conjugate()),progress[i])
+        let target = armature.Transform { p, q: change.mul(wrists[i].q) }
+        // Collarbone rise changes the origin during the reach. Leave
+        // the two-bone solver's numerical tolerance for world-space FK.
+        let allowed = 0.98*length - 1.0e-5
+        for _ in 0..4 {
+            let start = local.global[arm.root.to_u64()].p
+            let d = p.sub(start)
+            target.p = if d.length() > allowed { start.add(d.normalize_or_zero().scale(allowed)) } else { p }
+            body.limbs.reach(rig,limb,mut angles,mut local,target,1.0)
+            if local.global[arm.end.to_u64()].p.distance(local.global[arm.root.to_u64()].p) <= 0.98*length { break }
+        }
+    }
+    rig.apply(angles,mut local)
+    rig.place(local,root,mut pose)
+    true
+}
