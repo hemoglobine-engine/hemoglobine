@@ -11,7 +11,8 @@ import sys
 import tempfile
 
 import built_clips as clips
-from compendium import BODY, chord_report, clip_info, coverage, skin_report
+from compendium import BODY, DENSE_STEPS, chord_report, clip_info, coverage, skin_report
+from compendium_rebuild import source_digest
 from compendium_inventory import EXAMPLES, TRANSFERS, check_game, sources
 
 
@@ -70,7 +71,17 @@ def production():
     return outputs
 
 
-def rebuilds(directory):
+def rebuilds(directory, legacy):
+    # The comparison table can be complete even if the build process failed.
+    # Only successfully finished rebuilds write provenance.json.
+    stamp = directory / "provenance.json"
+    if not legacy or stamp.exists():
+        compiler = json.loads(stamp.read_bytes())
+        require(isinstance(compiler, dict) and compiler.get("source_sha256") == source_digest()
+                and re.fullmatch("[a-f0-9]{64}", compiler.get("studio_sha256", "")),
+                "Missing or stale compiler provenance")
+    else:
+        print("Archived comparison. Compiler provenance was not recorded.")
     pairs = {}
     for row in table(directory / "comparison.tsv", "rig clip result"):
         key = (row["rig"], row["clip"])
@@ -154,7 +165,22 @@ def human_inputs(args, names):
             require(re.fullmatch(r"[a-zA-Z0-9_-]+", args.pass_name), "Invalid pass name")
             folder /= args.pass_name
         fields = "motion pass actual_fps body_samples hands_samples clip_sha256 body_sha256 hands_sha256 gates_sha256"
-        rows = index(row for row in table(args.rates, fields) if row["pass"] == args.pass_name)
+        rates = list(table(args.rates, fields))
+        rows = index(row for row in rates if row["pass"] == args.pass_name)
+        if args.pass_name == "dense":
+            native = index(row for row in rates if row["pass"] == "native")
+            exact("native playback", native, names)
+            for name, row in rows.items():
+                base = native[name]
+                info = clip_info(clips.folder_of(clips.HUMAN) / "built" / (name + ".clip"))
+                endpoint = 0 if info["loops"] else 1
+                spans = int(base["body_samples"]) - endpoint
+                require(base["clip_sha256"] == row["clip_sha256"]
+                        and base["hands_samples"] == base["body_samples"]
+                        and int(row["body_samples"]) - endpoint == DENSE_STEPS * spans
+                        and math.isclose(float(row["actual_fps"]), DENSE_STEPS * float(base["actual_fps"]),
+                                         rel_tol=1e-6), f"Incorrect dense subdivision for {name}")
+        print(f"Human playback and gate flags cover the {args.pass_name} pass only.")
         reports = gates(folder / "gates.tsv")
         sha = digest((folder / "gates.tsv").read_bytes())
         require(all(r["gates_sha256"] == sha for r in rows.values()), "Stale batch gate report")
@@ -260,7 +286,7 @@ def surface(name, row, archived, info, sha, hands):
 
 def report(args):
     expected = production()
-    comparison = rebuilds(args.rebuild)
+    comparison = rebuilds(args.rebuild, legacy=bool(args.motions))
     exact("rebuilt pairs", comparison, set(expected))
     installed, pin, requests = installation(args.dwar)
     names = {name for rig, name in expected if rig == clips.HUMAN}
@@ -298,14 +324,15 @@ def report(args):
             count = animal(animals[f"{rig}/{name}"], info, sha)
             details = [""] * 6
         results.append([rig, source, name, scope, requested, "solved", "identical", count,
-                        *details, recipe, sha, inputs, pin])
+                        *details, recipe, sha, inputs, pin,
+                        (args.pass_name if args.rates else "archived") if rig == clips.HUMAN else ""])
     require(results, "No production clips")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("x", newline="", encoding="utf-8") as file:
         writer = csv.writer(file, delimiter="\t", lineterminator="\n")
         writer.writerow("rig source clip scope human_requests build rebuilt_and_installed played_samples "
                         "hand_mesh_samples hold_intervals distinct_finger_crossings unresolved_web_lines "
-                        "raw_flags warnings recipe clip_sha256 inputs_sha256 engine".split())
+                        "raw_flags warnings recipe clip_sha256 inputs_sha256 engine human_pass".split())
         writer.writerows(sorted(results, key=lambda r: (r[0] != clips.HUMAN, r[0], r[2])))
     print(f"Installed {pin} matches {len(results)} rebuilt clip and source pairs")
     for rig in clips.creatures():

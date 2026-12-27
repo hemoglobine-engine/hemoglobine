@@ -19,6 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 ANIMATION = ROOT / "assets/animation"
 STUDIO = ROOT / "samples/studio"
 EDITION = "f791798bf952193826904cc35dcdbb6768be57262979a29b22f343f77d1a69f9"
+# GATE-11 and GATE-41 need neighbours beyond the sampled velocity change.
+# Midpoints alone miss a hitch at the penultimate stored key.
+DENSE_STEPS = 4
 BODY = {"pelvis", "spine", "chest", "head"} | {
     name + "_" + side for name in ("hip", "knee", "ankle", "heel", "ball", "toe", "shoulder", "elbow", "wrist")
     for side in "lr"
@@ -310,7 +313,7 @@ def measure(source, args, code, out, label, target, native):
             if label == "dense":
                 if "actual_fps" not in native:
                     raise ValueError("Dense playback requires the measured native clock")
-                target = rate["requested_fps"] = 2 * native["actual_fps"]
+                target = rate["requested_fps"] = DENSE_STEPS * native["actual_fps"]
             info = clip_info(source)
             if info["name"] != name or info["skeleton"] != "humanoid":
                 raise ValueError(f"Expected humanoid/{name}, got {info['skeleton']}/{info['name']}")
@@ -355,8 +358,8 @@ def measure(source, args, code, out, label, target, native):
                 raise ValueError(f"Requested {target} Hz, measured only {actual} Hz")
             if label == "dense":
                 endpoint = 0 if info["loops"] else 1
-                if rate["body_samples"] - endpoint != 2 * (native["body_samples"] - endpoint):
-                    raise ValueError("Dense playback must bisect every native interval")
+                if rate["body_samples"] - endpoint != DENSE_STEPS * (native["body_samples"] - endpoint):
+                    raise ValueError("Dense playback must include every quarter of each native interval")
     except (OSError, ValueError, KeyError, IndexError, TypeError, ArithmeticError) as exc:
         rows.append(["ERROR", "export", str(exc).replace("\n", " ")])
     return name, rows, rate
@@ -387,7 +390,7 @@ def main():
     parser.add_argument("--book", type=Path, default=ROOT / "docs/animation-compendium",
                         help="Checked-in Compendium directory or unmodified animation-compendium.zip")
     parser.add_argument("--production", action="store_true",
-                        help="Require native playback and every midpoint (automatic for a full library scan)")
+                        help="Require native playback and every quarter interval (automatic for a full library scan)")
     parser.add_argument("--fps", type=int, action="append", default=[],
                         help="Add a playback rate (at least 60, repeatable). Studio rounds up to whole subdivisions.")
     parser.add_argument("--out", type=Path, default=ROOT / "out/measurements")

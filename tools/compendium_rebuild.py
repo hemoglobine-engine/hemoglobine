@@ -11,7 +11,7 @@ import built_clips as clips
 from compendium_inventory import EXAMPLES, TRANSFERS, sources, state
 
 
-def provenance(studio):
+def source_digest():
     # A clip's .sources covers its data, not the code that interpreted it.
     # Include uncommitted solvers and new modules as well as the selected binary.
     root = clips.ROOT
@@ -24,8 +24,12 @@ def provenance(studio):
     for path in sorted(files):
         source.update(path.relative_to(root).as_posix().encode() + b"\0")
         source.update(hashlib.sha256(path.read_bytes()).digest())
+    return source.hexdigest()
+
+
+def provenance(studio):
     return json.dumps({"studio_sha256": hashlib.sha256(studio.read_bytes()).hexdigest(),
-                       "source_sha256": source.hexdigest()}, indent=2) + "\n"
+                       "source_sha256": source_digest()}, indent=2) + "\n"
 
 
 def previous_pairs(folder, compiler):
