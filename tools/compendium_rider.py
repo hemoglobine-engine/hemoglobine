@@ -222,11 +222,19 @@ def check_boarding(name, motion, trace, vehicles, hands):
     else:
         edge = y - .895
         for j in range(19,43,3):
-            heights = [a[j+1] + (b[j+1]-a[j+1]) * (edge-a[j])/(b[j]-a[j])
-                       for a,b in zip(trace,trace[1:]) if (a[j] < edge) != (b[j] < edge)]
-            if len(heights) != 1 or heights[0] < .39:
-                raise ValueError(f'FEET-13: invalid sill crossings at {(j-19)//3}: {heights}')
-            under = min(under, heights[0] - .39)
+            # sedan.forma door_hole. Below window level, the forward
+            # coordinate of the opening runs from -.23 to .89 m.
+            crossings = []
+            for a, b in zip(trace, trace[1:]):
+                if (a[j] < edge) == (b[j] < edge):
+                    continue
+                t = (edge - a[j]) / (b[j] - a[j])
+                height = a[j+1] + (b[j+1]-a[j+1])*t
+                ahead = x - (a[j+2] + (b[j+2]-a[j+2])*t)
+                crossings.append((height, ahead))
+                under = min(under, height-.39, ahead+.23, .89-ahead)
+            if len(crossings) != 1 or under <= 0 or crossings[0][0] >= .95:
+                raise ValueError(f'FEET-13: invalid door crossings at {(j-19)//3}: {crossings}')
     # USE-1 explicitly sends the driver's gaze to the road (USE-9).
     # A fixed handlebar is also a familiar control. Keep GATE-39 in
     # the original report and check the actual roadway direction here.
